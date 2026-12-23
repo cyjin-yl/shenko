@@ -107,6 +107,10 @@
 
 ## 能力与插件
 
+- **工具插件包（`shenko plugin`）** — 已接线：安装、更新、回滚与进程管理；工具作为原生任务定义提供给被授予的模型子代理。插件进程是普通主机进程，不受出网策略限制。
+  - [包格式、版本与调用结果](specs/plugins.md#tool-plugin-packages)；源码 `crates/shenko-compat/src/package.rs`、`crates/shenko-compat-mcp/src/plugin_host.rs`。
+  - 已有的证据是本机夹具进程的测试；真实模型使用尚未取证。
+
 - **DSH 工具兼容（`adapters/dsh`）** — 部分已接线：独立 Node 程序使用上游 Cordis、DSH 工具运行时和 native executor，将明确选定的插件导出为 stdio MCP；现有 `compat.mcp` 连接安装与 native handler 承载调用，Rust 主体与内核没有专用 DSH 分支。
   - [DSH v0 合同与 Why](specs/ecosystem-adapters.md#dsh-tool-compat-v0)；[配置、检查、导入与使用说明](../adapters/dsh/README.md)。
   - `check` 真实装载并清理插件；`profile` 仅生成静态连接资料；`serve` 拥有外部 Node 宿主。Node 是唯一安装权威，Store 是调用/未知结果的事实来源。

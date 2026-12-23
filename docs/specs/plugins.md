@@ -315,6 +315,105 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
 | 卸载时有在途派发 | 等待租约屏障后再释放资源；不谎报完成 |
 | 注册表服务不存在 | 明确错误；不用假的 0 或空视图代替 |
 
+<a id="tool-plugin-packages"></a>
+
+## 工具插件包：自带进程、自己更新程序的插件
+
+所有者的要求是：插件与它使用的实际程序分开，插件包里不放大的二进制，程序由插件自己下载、
+自己更新；模型能在自己的 bash 里调用插件的工具。这里规定包的格式、安装和进程的管理。
+实现：`crates/shenko-compat/src/package.rs`（包）、
+`crates/shenko-compat-mcp/src/plugin_host.rs`（进程与工具）、`bin/shenko/src/plugins.rs`（命令）。
+
+**插件进程是普通的主机进程，不受本文的出网策略限制，也不在沙箱里。** 它以 Shenko 的系统用户
+身份运行，能访问该用户能访问的文件和网络。安装一个插件等于信任它的作者。包里的摘要只证明
+文件没有变，不证明文件是安全的。
+
+### 包
+
+一个目录（或 `.tar.gz`，可以有一层顶级目录），内有 `plugin.json` 和它要运行的文件：
+
+```json
+{"schema": "shenko.plugin.v1", "id": "web-search", "version": "1.0.0", "description": "...",
+ "run": {"program": "/usr/bin/python3", "args": ["-I", "server.py"], "env": ["PATH", "HOME"]},
+ "tools": [{"kind": "web.search", "version": 1, "mcp_tool": "web_search",
+            "description": "Input {\"query\":\"...\"}. ...", "input_schema": {"type": "object"},
+            "effect": "none", "timeout_secs": 60,
+            "command": {"name": "search", "positional": ["query"]}}],
+ "provides": {"browser_engine": false}}
+```
+
+- `run.program` 是绝对路径，或包内的一个可执行文件。进程的工作目录是安装后的包目录。
+  进程只得到 `run.env` 点名的环境变量，以及 `SHENKO_PLUGIN_DATA`。
+- `SHENKO_PLUGIN_DATA` 是 `<data-dir>/plugins/<id>/data`。更新、回滚和删除都保留它；下载的程序、
+  缓存和状态都写在这里。它不进 CAS，也不进受管 home。
+- 工具的 `description` 就是子代理看到的说明，必须写出每个必填字段的 JSON 形状。`input_schema` 是
+  JSON Schema；每次调用先按它核对输入，不符合的调用立即失败，不会送到插件。`effect` 为
+  `external` 表示一次调用可能改变外部事物。
+- 包里只能有普通文件。任何链接、设备文件、越出目录的路径或重复路径都会使整个安装失败；
+  上限是 4096 个文件、256 MiB。
+
+### 安装与版本
+
+```
+shenko plugin install <dir|.tar.gz> [--enabled]   # 用新版本再执行一次就是更新
+shenko plugin enable|disable|rollback|remove <id>
+shenko plugin list
+shenko plugin status <id>                         # 版本、摘要、是否在运行、最近错误、最后几行 stderr
+```
+
+安装、启用、回滚和删除是 Node 单元 `plugin.<id>` 上的普通操作；内容摘要覆盖清单和每个文件。
+文件放在 `<data-dir>/plugins/<id>/<摘要>/`，每次启动进程前都重新核对，多出、缺少或改变的文件都会使
+启动失败（Python 的 `__pycache__` 会先被删除）。更新保持原来的启用状态，并保留前一个版本供回滚。
+同一版本号不能换内容。被中断的安装或删除留下的文件，由下一次安装、回滚或删除清理。数据目录里还没有实例时（从未运行过 `shenko start`），安装会被拒绝。正在运行的 `shenko start` 通常在一秒内跟上，不需要重启；主体正在提交一步时可能晚几秒。
+
+工具的定义只来自清单，不来自进程的 `tools/list`；进程少了清单里的工具则启动失败。工具名不能与
+Shenko 自己的工具或另一个插件相同，命令名也不能与另一个插件相同；回滚也按这条规则检查。
+这个版本的 Shenko 读不懂的插件记录（例如由更新的版本安装）不影响其他插件，`plugin list` 会列出它和错误。
+
+**已经授予子代理的工具不会在它下面改变。** 子代理拿到的是确切的工具版本。改了说明、输入格式、
+效果或命令的工具必须提高 `version`，否则安装被拒绝，插件删除后重装也一样。工具版本被换掉之后，
+旧子代理的新调用立即得到失败结果，其中写明已被替换和现有版本；什么也不会执行。插件停用后得到
+`unavailable`。这个答复记在子代理的任务上，它之后每一步读到的都一样。已经完成的调用，结果始终可读。只修实现、不改工具约定的更新可以保留工具版本。
+
+### 进程与调用
+
+- 每个启用的插件有一个长期进程，经 stdio 说 MCP。它在第一次调用时启动；提供浏览器引擎的插件在
+  启用时就启动。进程退出后按 1、2、4 秒直到 60 秒的间隔重新启动。
+- 插件随主体的运行时启动。没有配置模型时 `shenko start` 只运行恢复界面，插件也不启动。
+- 更新或停用时，正在进行的调用最多再有 30 秒完成，然后旧进程及其进程组结束；新版本的进程在旧进程
+  结束后才启动，因为两者共用数据目录。Shenko 正常停止（Ctrl-C）时进程组一起结束。Shenko 被信号
+  直接终止（包括 SIGTERM，它目前没有处理）时，留下的进程组会在下次启动时结束，主进程已经退出、只剩它的
+  子进程时也一样。这只在 Linux 和 Android 上有效，并且要求组里至少有一个进程保留了 `SHENKO_PLUGIN_DATA`
+  环境变量；插件自己放进另一个进程组的进程不会被结束，插件要自己清理。
+- 一次调用超时或被取消，只结束这一次调用。连续三次没有回答且没有其他调用在用时，进程才会重新启动。
+- 每次调用都会有结果：
+
+| 情况 | 记录 |
+| --- | --- |
+| 插件回答 | 成功；插件报告错误则为失败 |
+| 请求没有送到插件（没能启动、等待超时） | 失败，无外部效果 |
+| 送到之前被取消，或插件恰好在此时被更新、停用 | 已取消，无外部效果 |
+| 已送到但没有回答，`effect: none` | 失败，无外部效果 |
+| 已送到但没有回答，`effect: external` | 未知；不会自动重发 |
+| 回答超过 4 MiB | 立即失败并写明原因；`effect: external` 的外部效果记为已完成 |
+
+  “已送到”指管道至少收下了请求的一个字节。
+
+- 一条消息最多 4 MiB。结果里保留最多约 200 KiB 文本；更长的截断并注明，完整回答留在 CAS。
+  **模型子代理每次只读到结果 JSON 的前 16 KiB**，后面以 `…[truncated]` 结尾，这时没有 CAS 引用；
+  所以工具应当把最重要的内容放在前面，并提供分页参数。
+- 回答里的 `structuredContent` 会附在文本后面，除非某段文本已经是同样的 JSON。
+- stderr 写入 `<data-dir>/plugins/<id>/stderr.log`，到 256 KiB 时轮换一次。
+
+### 浏览器引擎与 shell 命令
+
+`provides.browser_engine` 的插件把浏览器装在自己的数据目录里，再以原子替换写出
+`SHENKO_PLUGIN_DATA/browser-engine.json`：
+`{"schema":"shenko.browser-engine.v1","family":"firefox","program":"/abs/path","version":"...","env":{}}`。
+`package::browser_engine_files` 列出启用插件的这个文件；`package::shell_commands` 列出启用工具的
+命令。两者都不授予任何权限：子代理仍然只能用授予它的工具，主体仍然没有 shell 和直接工具
+（[§5.2](subject-runtime.md#spec-5-2)）。
+
 ## 内核边界失败进入同一个 Store 日志（[§45.14](cognition-units.md#spec-45-14)）
 
 插件运行时有两类"无法继续/降级"边界不在调用者的错误路径里留第二条记录，它们直接观察进

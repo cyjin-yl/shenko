@@ -4050,3 +4050,64 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
     let _ = run.await;
     Ok(())
 }
+
+/// A child keeps the exact tool version it was granted. When that version was
+/// replaced, its next step reads so, and the answer is durable.
+#[tokio::test]
+async fn a_child_reads_that_its_granted_tool_version_was_replaced() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    struct NextVersion(EntityId);
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for NextVersion {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
+            Ok(NativeTaskDescriptor {
+                kind: "fixture.replaced".into(), definition_version: 2,
+                implementation_ref: ImplementationRef { plugin_id: self.0,
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?, registry_revision: 0 },
+                role_revision: "native-child/1".into(), authority_refs: vec![], prompt_section: None,
+            })
+        }
+        async fn execute(&self, _: NativeTaskInvocation) -> anyhow::Result<shenko_types::operation::OperationRecord> {
+            anyhow::bail!("another version was executed")
+        }
+        async fn reconcile(&self, _: &TaskRecord, _: EntityId) -> anyhow::Result<shenko_types::operation::OperationRecord> {
+            anyhow::bail!("nothing to reconcile")
+        }
+    }
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let (mut first, _) = read_wire(&listener).await;
+        reply_text(&mut first, "[tool:fixture.replaced:1] {}").await;
+        let (mut second, wire) = read_wire(&listener).await;
+        reply_text(&mut second, "The tool was replaced.").await;
+        wire
+    });
+    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle, subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
+        "goal":"Use the tool.","system_prompt":"Report what the tool says.","model":"tool-child","max_tokens":64,
+        "budget":{"max_steps":3,"max_total_tokens":192,"max_tool_calls":3},
+        "tools":[{"kind":"fixture.replaced","definition_version":1}]
+    }))).await;
+    let task = store.native_task_candidates_after(None, 8)?.pop().context("child task")?.1;
+    native.install(Arc::new(NextVersion(EntityId::new())))?;
+    let run = tokio::spawn(broker.run());
+    drive_until(&native, || store.native_task_result(task.task_id).unwrap().is_some(), || "the child did not finish".into()).await;
+    let wire = server.await?;
+    let read = wire["messages"].as_array().context("messages")?.iter().filter_map(|message| message["content"].as_str())
+        .find(|text| text.starts_with("[tool_result:fixture.replaced:1]")).context("no tool result")?;
+    assert!(read.contains("] failed {") && read.contains("was replaced") && read.contains("\"installed_versions\":[2]"), "{read}");
+    let result = store.native_task_result(task.task_id)?.and_then(|result| result.result).context("no child result")?;
+    let call_id = result["transcript"][0]["tool_calls"][0]["call_id"].as_str().context("no call")?;
+    let kept = store.unexecuted_child_tool(task.task_id, crate::model_child::tool_task_id(call_id))?.context("the answer was not kept")?;
+    assert_eq!(kept["outcome"], "failed");
+    native.close_and_join(0).await;
+    run.abort();
+    let _ = run.await;
+    Ok(())
+}

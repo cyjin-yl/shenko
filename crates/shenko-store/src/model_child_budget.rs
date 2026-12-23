@@ -19,6 +19,8 @@ use crate::{
 
 pub(crate) const BUDGET_USAGE: &str = "model_child_budget_usage";
 pub(crate) const TOOL_REFUSALS: &str = "model_child_tool_refusals";
+/// Answers to tool calls that had no installed tool, keyed by subtask identity.
+pub(crate) const UNEXECUTED_TOOLS: &str = "model_child_unexecuted_tools";
 pub(crate) const CONTINUATION_RESERVATIONS: &str = "model_child_continuation_reservations";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,6 +211,13 @@ impl Store {
             .map(serde_json::from_value)
             .transpose()
             .map_err(Into::into)
+    }
+
+    /// The answer kept by [`Store::record_unexecuted_child_tool`].
+    pub fn unexecuted_child_tool(&self, parent_id: EntityId, tool_task_id: EntityId) -> Result<Option<serde_json::Value>> {
+        let conn = self.ledger.conn.lock();
+        let task = crate::child::read_task(&conn, parent_id)?.context("model child task missing")?;
+        Ok(task.memos.get(UNEXECUTED_TOOLS).and_then(|answers| answers.get(tool_task_id.to_string())).cloned())
     }
 
     pub(crate) fn model_child_budget_usage_tx(

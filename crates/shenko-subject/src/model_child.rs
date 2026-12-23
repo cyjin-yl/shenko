@@ -637,13 +637,13 @@ fn refused_tool_reason(contract: &FrozenModelChild, call: &ModelChildToolCall) -
         ));
     }
     if call.kind != MODEL_CHILD_KIND {
-        // A granted tool of another kind either ran as a durable subtask or
-        // had no registered definition when it was called. No subtask exists,
-        // so it definitely never executed.
+        // Neither a subtask nor a kept answer exists: the run stopped before
+        // it made this call, or it is older than kept answers. Either way the
+        // tool never executed.
         return Some(format!(
             "unavailable {}",
             serde_json::json!({
-                "reason": "the shared native runtime had no registered definition for this tool, so nothing was executed",
+                "reason": "this call never reached a tool; nothing was executed",
                 "kind": call.kind,
                 "definition_version": call.definition_version,
             })
@@ -2833,8 +2833,8 @@ impl ModelChildHandler {
                     None => {
                         if !record.protocol_errors.is_empty() {
                             "not_executed: the generation contained invalid controls".into()
-                        } else if let Some(refusal) = self.store.model_child_tool_refusal(contract.task_id, subtask)? {
-                            format!("failed: {refusal}")
+                        } else if let Some(answer) = self.unexecuted_tool_text(contract, subtask)? {
+                            answer
                         } else {
                             self.unsettled_tool_text(contract, call)?
                         }
@@ -2858,6 +2858,23 @@ impl ModelChildHandler {
             results.push(step_results);
         }
         Ok(results)
+    }
+
+    /// The answer kept for a call that never became a subtask. A continued
+    /// discussion keeps the answers of the runs it continues.
+    fn unexecuted_tool_text(&self, contract: &FrozenModelChild, subtask: EntityId) -> Result<Option<String>> {
+        let (mut run, mut previous) = (contract.task_id, contract.continued_from);
+        loop {
+            if let Some(refusal) = self.store.model_child_tool_refusal(run, subtask)? {
+                return Ok(Some(format!("failed: {refusal}")));
+            }
+            if let Some(answer) = self.store.unexecuted_child_tool(run, subtask)? {
+                return Ok(Some(format!("{} {}", answer["outcome"].as_str().unwrap_or("unavailable"), answer["result"])));
+            }
+            let Some(task_id) = previous else { return Ok(None) };
+            let continued: FrozenModelChild = serde_json::from_value(self.store.native_task_input(&self.store.external_task(task_id)?)?)?;
+            (run, previous) = (task_id, continued.continued_from);
+        }
     }
 
     /// Missing T2 is not missing evidence. Read the original E1 without

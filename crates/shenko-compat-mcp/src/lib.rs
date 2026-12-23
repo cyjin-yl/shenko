@@ -3,6 +3,7 @@
 
 pub mod native;
 mod http;
+pub mod plugin_host;
 pub mod protocol;
 
 /// Publishes the native MCP surface only while `compat.mcp` is enabled.

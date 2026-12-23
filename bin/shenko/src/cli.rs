@@ -49,6 +49,28 @@ pub enum CompatCommand {
     },
 }
 
+#[cfg(feature = "compat-mcp")]
+#[derive(Subcommand, Debug)]
+pub enum PluginCommand {
+    /// Install or update from a directory or a .tar.gz file. An update keeps
+    /// the plugin enabled or disabled as it was, and keeps the version before it.
+    Install {
+        source: std::path::PathBuf,
+        /// Also enable the plugin.
+        #[arg(long)]
+        enabled: bool,
+    },
+    Enable { id: String },
+    Disable { id: String },
+    /// Switch to the kept previous version.
+    Rollback { id: String },
+    /// Remove every version. The plugin's own data directory stays.
+    Remove { id: String },
+    List,
+    /// Version, digest, process state, last error and last stderr lines.
+    Status { id: String },
+}
+
 #[cfg(feature = "compat-poppy")]
 #[derive(Subcommand, Debug)]
 pub enum CompatPoppyCommand {
