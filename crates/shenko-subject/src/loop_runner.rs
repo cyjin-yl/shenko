@@ -10,7 +10,7 @@ use crate::context_projection::{ContextPreparer, CorrectionInput, FrozenContextI
 use crate::context_projection::wait_for_context_preparer_bounded;
 use crate::context_projection::PreparerWait;
 use crate::outbox::OutboxMessage;
-use crate::quota_gate::{FrozenQuotaSelection, QuotaGate, QuotaRoute, QuotaRouteOwner, select_quota_route, subject_quota_dispatch_gate, observe_quota_response, settle_quota_terminal};
+use crate::quota_gate::{FrozenQuotaSelection, QuotaGate, QuotaRoute, QuotaRouteOwner, select_quota_route, subject_quota_dispatch_gate, observe_quota_response, release_unsent_quota, settle_quota_terminal};
 use futures::future::{Either, select};
 use shenko_identity::IdentityService;
 use shenko_kernel::hooks::{HookPayload, HookPointId, HookRegistry, HookSnapshot};
@@ -31,7 +31,7 @@ use shenko_types::object::{Digest, ObjectRef};
 use shenko_types::output::OutputAction;
 use shenko_types::subject::{
     AttentionPolicy, DelegationIntent, DialogueIntent, Disposition,
-    EventDisposition, InferenceRetryFact, refusal_is_about_input, refusal_needs_repair, MemoryIntent, MemoryIntentKind, PendingObligation,
+    EventDisposition, InferenceRetryFact, refusal_is_about_input, MemoryIntent, MemoryIntentKind, PendingObligation,
     PolicyIntent, PolicyKind, SemanticWait, SemanticWaitReceipt, SemanticWaitOutcome,
     StepDecision, SubjectBranchHead, SubjectRetryEvidence, SubjectStep, SubjectMode,
     SubjectStepState,
@@ -350,6 +350,13 @@ pub(crate) fn scoped_rejected_input_limit(
     } else {
         Ok(Some(endpoint_limit.min(constraint.input_limit)))
     }
+}
+
+/// A re-bound seal keeps its content, so only a firm limit can refuse it.
+fn rebind_input_limit(store: &shenko_store::store::Store, step: &SubjectStep,
+    binding: &shenko_broker::request::ProviderBinding) -> Result<Option<u32>, ShenkoError> {
+    if store.rejected_input_constraint(step)?.is_some_and(|constraint| constraint.best_effort) { return Ok(None); }
+    scoped_rejected_input_limit(store, step, Some(binding))
 }
 
 fn reconciled_needs_capability_reseal(
@@ -946,13 +953,11 @@ fn retry_continuation(
                 {
                     return Err(ShenkoError::conflict("rejection does not match the active sealed request"));
                 }
-                // Enforce the once-per-(branch, step) automatic reselection cap
-                // unconditionally, even after switching to another model endpoint.
-                if state.store.rejected_input_constraint(&step)?.is_some() {
-                    return Ok(RetryDecision::Stopped(ShenkoError::conflict("provider rejected the replanned input; no further automatic reselection")));
-                }
-                if input.context.correction_observation.is_some() {
-                    reselect_inference(state, InferenceReselection::RejectedCorrection)?;
+                // One automatic reselection per (branch, step), on any route.
+                // Each later one needs newly arrived interactive input.
+                let limited = state.store.rejected_input_constraint(&step)?.is_some();
+                if limited && state.store.refused_input_has_news(state.agent_id, &step)? {
+                    reselect_inference(state, InferenceReselection::RejectedInput)?;
                     return Ok(RetryDecision::Continue(Some((std::time::Duration::ZERO, 1))));
                 }
                 // A plain 400 is routed by the binding the rejected request
@@ -969,7 +974,16 @@ fn retry_continuation(
                         Some(binding) => broker.for_binding(binding).is_err(),
                         None => false,
                     });
-                if !changed { return Ok(RetryDecision::Stopped(ShenkoError::conflict("provider rejected the sealed input; checking for updated capabilities"))); }
+                let correction = input.context.correction_observation.is_some();
+                if limited && !changed {
+                    return Ok(RetryDecision::Stopped(ShenkoError::conflict("provider rejected the replanned input; no further automatic reselection")));
+                }
+                // A plain input can be sealed again for the changed route.
+                if correction || !changed {
+                    reselect_inference(state, if correction && !limited { InferenceReselection::RejectedCorrection }
+                        else { InferenceReselection::RejectedInput })?;
+                    return Ok(RetryDecision::Continue(Some((std::time::Duration::ZERO, 1))));
+                }
             }
         }
         if lost {
@@ -2764,24 +2778,6 @@ async fn execute_step_with_hooks(
     };
     let in_semantic_wait = input.semantic_wait.as_ref().is_some_and(SemanticWait::is_active);
     let input_identity = input.identity.clone();
-    // The graph that dispatches must be the graph the request was sealed
-    // under. A hot swap between S0 and the send is a typed conflict, not a
-    // silent re-run under a new graph.
-    if let Some(sealed_ref) = input.hook_graph_ref.as_ref() {
-        let sealed: serde_json::Value = serde_json::from_slice(&read_sealed(&store, sealed_ref)?)?;
-        let sealed_digest = sealed
-            .get("graph_digest")
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        let pinned = hooks_ref
-            .map(|graph| graph.graph_digest().0.clone())
-            .unwrap_or_default();
-        if sealed_digest != pinned {
-            return Err(ShenkoError::conflict(
-                "the sealed hook graph changed before dispatch; re-seal the step explicitly",
-            ));
-        }
-    }
     // A resumed AwaitingModel step consults its OWN durable receipts before
     // anything else: the terminal evidence decides whether the result
     // already exists, an unknown outcome is reconciled instead of replayed,
@@ -2874,6 +2870,18 @@ async fn execute_step_with_hooks(
         }
         (Some(sealed), outcome.stop_reason)
     } else {
+        // The graph that dispatches must be the graph the request was sealed
+        // under. A swap before the send plans the same inputs again under the
+        // current graph; an existing result was adopted above without it.
+        if let Some(sealed_ref) = input.hook_graph_ref.as_ref() {
+            let sealed: serde_json::Value = serde_json::from_slice(&read_sealed(&store, sealed_ref)?)?;
+            let sealed_digest = sealed.get("graph_digest").and_then(|value| value.as_str()).unwrap_or_default();
+            let pinned = hooks_ref.map(|graph| graph.graph_digest().0.clone()).unwrap_or_default();
+            if sealed_digest != pinned {
+                reselect_inference(state, InferenceReselection::HookGraphChanged)?;
+                return Ok(None);
+            }
+        }
         if step.state == SubjectStepState::Preparing {
             if let Some(reg) = hooks_ref {
                 let dispatch = reg
@@ -2930,13 +2938,16 @@ async fn execute_step_with_hooks(
                     state.model_capabilities.as_deref(),
                 )
             {
-                rebind_reconciled_input(
+                if let Err(error) = rebind_reconciled_input(
                     &mut input,
                     configured_broker.binding(),
                     state.max_tokens,
                     state.model_capabilities.as_deref(),
-                    scoped_rejected_input_limit(&store, &step, Some(configured_broker.binding()))?,
-                )?;
+                    rebind_input_limit(&store, &step, configured_broker.binding())?,
+                ) {
+                    reselect_unbindable(state, &step, error)?;
+                    return Ok(None);
+                }
                 let rebound_ref = seal_step_object(
                     &store,
                     step.step_no,
@@ -2961,13 +2972,16 @@ async fn execute_step_with_hooks(
                 }
                 Err(error) => {
                     if step_retry_is_reconciled(&store, &step)? {
-                        rebind_reconciled_input(
+                        if let Err(error) = rebind_reconciled_input(
                             &mut input,
                             configured_broker.binding(),
                             state.max_tokens,
                             state.model_capabilities.as_deref(),
-                            scoped_rejected_input_limit(&store, &step, Some(configured_broker.binding()))?,
-                        )?;
+                            rebind_input_limit(&store, &step, configured_broker.binding())?,
+                        ) {
+                            reselect_unbindable(state, &step, error)?;
+                            return Ok(None);
+                        }
                         let rebound_ref = seal_step_object(
                             &store,
                             step.step_no,
@@ -4218,6 +4232,16 @@ fn reselect_inference(state: &mut SubjectLoopState, cause: InferenceReselection)
     Ok(())
 }
 
+/// A refused input that the changed route cannot take as sealed is selected again.
+fn reselect_unbindable(state: &mut SubjectLoopState, step: &SubjectStep, error: ShenkoError) -> Result<(), ShenkoError> {
+    let attempt = step.active_request_id.map(|request| state.store.subject_request_attempt(request)).transpose()?.flatten();
+    let refused = attempt.as_ref().and_then(|attempt| attempt.latest_terminal())
+        .and_then(|terminal| terminal.outcome.pointer("/status/rejected/http_status")?.as_u64())
+        .and_then(|status| u16::try_from(status).ok()).is_some_and(refusal_is_about_input);
+    if !refused || !matches!(error, ShenkoError::Conflict(_)) { return Err(error); }
+    reselect_inference(state, InferenceReselection::RejectedInput)
+}
+
 fn record_retry(state: &mut SubjectLoopState, fact: InferenceRetryFact) -> Result<(), ShenkoError> {
     let request_id = state
         .step
@@ -4286,6 +4310,7 @@ fn admit_model_result(
     // later quota admission for the same sealed step.
     if let Some(send_id) = send_id {
         observe_quota_response(&state.store, binding, result, result.request_id, send_id);
+        release_unsent_quota(&state.store, result, send_id);
     }
     match result.status {
         InferenceStatus::QueuedCapacityWait => {
@@ -4315,21 +4340,24 @@ fn admit_model_result(
         InferenceStatus::Rejected { http_status } => {
             // Without a retry fact this receipt would answer every later
             // resume, even after the credential or the route was repaired.
-            if refusal_needs_repair(http_status) {
-                record_retry(state, InferenceRetryFact::ProviderRejected { http_status })?;
-            }
+            record_retry(state, InferenceRetryFact::ProviderRejected { http_status })?;
             return Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
                 "PROVIDER_REJECTED", shenko_types::error::ErrorScope::Request,
                 shenko_types::error::RetryStrategy::NewRevision,
             ).with_details(serde_json::json!({"http_status":http_status}))));
         }
         InferenceStatus::InvalidRequest { code } => {
+            // The same sealed input would be refused again.
+            reselect_inference(state, InferenceReselection::Interrupted("the frozen request is not valid for its provider"))?;
             return Err(ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
                 code.as_str(), shenko_types::error::ErrorScope::Request,
                 shenko_types::error::RetryStrategy::NewRevision,
             )));
         }
-        InferenceStatus::Unavailable => {
+        InferenceStatus::Unavailable | InferenceStatus::Failed
+            if result.termination.kind == TerminationKind::NeverDispatched =>
+        {
+            record_retry(state, InferenceRetryFact::NeverDispatched)?;
             return Err(ShenkoError::other("MODEL_PROVIDER_UNAVAILABLE: no provider was dispatched"));
         }
         InferenceStatus::Success if result.termination.kind == TerminationKind::ProviderTerminal => {}
@@ -4346,8 +4374,15 @@ fn admit_model_result(
                 "model outcome unknown ({evidence}); this step's output is not applied and its inputs stay pending until the original dispatch is reconciled"
             )));
         }
+        // Recovery reads a cancellation before the send as its own retry fact.
+        InferenceStatus::Cancelled if result.termination.kind == TerminationKind::NeverDispatched => {
+            return Err(ShenkoError::other("the request was cancelled before it was sent"));
+        }
         _ => {
-            return Err(ShenkoError::other("model outcome not conclusive; preserve original awaiting_model for reconciliation"));
+            // The request ended and has no usable result. Its receipt and its
+            // quota debt stay; asking it again would give the same answer.
+            reselect_inference(state, InferenceReselection::Interrupted("the original request ended without a usable result"))?;
+            return Err(ShenkoError::other("the original request ended without a usable result; its inputs are selected again"));
         }
     }
     if let Some(send_id) = send_id {
@@ -4534,6 +4569,7 @@ fn recover_awaiting_model(
         if result.status == shenko_broker::request::InferenceStatus::Cancelled
             && result.termination.kind == shenko_broker::request::TerminationKind::NeverDispatched
         {
+            if let Some(send_id) = attempt.send_id { release_unsent_quota(&store, &result, send_id); }
             record_retry(state, InferenceRetryFact::NeverDispatched)?;
             return Ok(AwaitingRecovery::RetryRecorded);
         }

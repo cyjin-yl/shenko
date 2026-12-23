@@ -655,10 +655,17 @@ pub fn refusal_is_about_input(http_status: u16) -> bool {
     matches!(http_status, 400 | 413 | 415 | 422)
 }
 
-/// The credential or the route was refused. The same sealed input may be sent
-/// again once that is repaired, but not in quick succession.
+/// The provider had no capacity at that moment.
+fn refusal_is_capacity(http_status: u16) -> bool {
+    matches!(http_status, 429 | 502 | 503 | 504)
+}
+
+/// Every other refusal: the credential, the route, the account or the server
+/// itself. The same sealed input may be sent again once that is repaired, but
+/// not in quick succession. The three classes cover every status, so no
+/// refusal can leave a step without a way on.
 pub fn refusal_needs_repair(http_status: u16) -> bool {
-    matches!(http_status, 401 | 403 | 404 | 405 | 406)
+    !refusal_is_about_input(http_status) && !refusal_is_capacity(http_status)
 }
 
 impl SubjectRetryEvidence {
@@ -683,8 +690,7 @@ impl SubjectRetryEvidence {
     pub fn permits_retry(&self, request_id: Option<EntityId>) -> bool {
         self.reconciled(request_id) || request_id == Some(self.request_id) && match self.fact {
             InferenceRetryFact::NeverDispatched => true,
-            InferenceRetryFact::ProviderRejected { http_status } =>
-                matches!(http_status, 429 | 502 | 503 | 504) || refusal_needs_repair(http_status),
+            InferenceRetryFact::ProviderRejected { http_status } => !refusal_is_about_input(http_status),
             _ => false,
         }
     }
@@ -1020,14 +1026,14 @@ mod reasoning_tests {
         assert_eq!(extract_reasoning_from_raw_response(plain), None);
 
         let req = EntityId::new();
-        for status in [401u16, 403, 404, 429, 502, 503, 504] {
+        for status in [401u16, 402, 403, 404, 408, 429, 500, 502, 503, 504, 529] {
             let ev = SubjectRetryEvidence {
                 request_id: req,
                 fact: InferenceRetryFact::ProviderRejected { http_status: status },
             };
             assert!(ev.permits_retry(Some(req)));
         }
-        for status in [400u16, 413, 422, 500] {
+        for status in [400u16, 413, 422] {
             let ev = SubjectRetryEvidence {
                 request_id: req,
                 fact: InferenceRetryFact::ProviderRejected { http_status: status },

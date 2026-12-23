@@ -57,7 +57,8 @@ pub struct TaskSummary {
     pub result_preview: Option<String>,
     /// Total durable operations recorded under this task.
     pub operation_count: u64,
-    /// True for an ancestor branch's `subject_root` superseded by a branch fork.
+    /// True for an ancestor branch's `subject_root`, and for a delegated task
+    /// which was unfinished when a branch fork left it behind.
     pub superseded: bool,
 }
 
@@ -440,6 +441,37 @@ fn summary_with_extras(
     })
 }
 
+/// A fork never transfers pending execution, so the dispatcher will not touch
+/// an unfinished task of an ancestor branch again. Its record stays immutable;
+/// the view must not present it as work in progress. A task cancelled before
+/// it armed an operation, or refused by its handler before that, is over too,
+/// although its record stays `pending`.
+fn mark_ended(conn: &rusqlite::Connection, summary: &mut TaskSummary, data: &str) {
+    if summary.state == "terminal" || !matches!(summary.role, TaskRole::Delegation | TaskRole::Tool) {
+        return;
+    }
+    let Ok(task) = serde_json::from_str::<shenko_types::task::TaskRecord>(data) else { return };
+    if let Some(abort) = task.abort_request.as_ref().filter(|_| summary.operation_count == 0) {
+        summary.state = "cancelled".into();
+        summary.outcome = Some("cancelled".into());
+        summary.outcome_reason = Some(abort.reason.clone());
+        return;
+    }
+    if summary.operation_count == 0 && crate::child::park_reason(&task) == Some("handler_failed") {
+        summary.state = "failed".into();
+        summary.outcome = Some("failed".into());
+        summary.outcome_reason = task.memos.get("native_diagnostic")
+            .and_then(|diagnostic| diagnostic.get("detail")).and_then(Value::as_str).map(str::to_owned);
+        return;
+    }
+    let current = crate::child::read_head(conn, task.agent_id)
+        .and_then(|head| crate::child::task_in_current_branch(conn, &task, &head));
+    if matches!(current, Ok(false)) {
+        summary.superseded = true;
+        summary.state = "superseded".into();
+    }
+}
+
 impl Store {
     /// Enrich task labels, titles and concise brief summaries from frozen input
     /// strictly via structural JSON fields (never hardcoding plugin registries).
@@ -584,9 +616,13 @@ impl Store {
         for (id, data, created_at, root, intent, extras) in rows {
             let mut row = summary_with_extras(id, &data, created_at, root, intent, Some(extras))?;
             self.delegate_labels(&mut row, &data);
-            out.push(row);
+            out.push((row, data));
         }
-        Ok(out)
+        let conn = self.ledger.conn.lock();
+        Ok(out.into_iter().map(|(mut row, data)| {
+            mark_ended(&conn, &mut row, &data);
+            row
+        }).collect())
     }
 
     /// The subject's task trajectory, or `None` for an absent or foreign task.
@@ -636,6 +672,7 @@ impl Store {
             let mut task_summary =
                 summary_with_extras(task.0, &task.1, task.2, task.3, task.4, Some(task.7))?;
             self.delegate_labels(&mut task_summary, &task.1);
+            mark_ended(&conn, &mut task_summary, &task.1);
             let source = input_source(&task_summary, &record, input_ref.as_ref(), task.5.as_deref(), task.6.as_deref());
             let task = (task_summary, input_ref, source);
             let mut stmt = conn.prepare(
@@ -673,6 +710,7 @@ impl Store {
             for (id, data, at, root, intent, extras) in children_raw {
                 let mut child = summary_with_extras(id, &data, at, root, intent, Some(extras))?;
                 self.delegate_labels(&mut child, &data);
+                mark_ended(&conn, &mut child, &data);
                 children.push(child);
             }
             let mut stmt = conn.prepare(

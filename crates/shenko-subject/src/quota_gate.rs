@@ -829,6 +829,20 @@ fn uncached_input_tokens(usage: &shenko_broker::request::TokenUsage) -> Option<u
         .map(|(input, cache_write)| input.saturating_add(cache_write))
 }
 
+/// A result that never reached the provider costs nothing. Each retry of the
+/// step arms a new send, so a kept charge would add up without any request.
+pub(crate) fn release_unsent_quota(
+    store: &shenko_store::store::Store,
+    result: &shenko_broker::request::InferenceResult,
+    send_id: EntityId,
+) {
+    if result.termination.kind == shenko_broker::request::TerminationKind::NeverDispatched
+        && let Err(error) = store.release_unsent_quota_send(result.request_id, send_id)
+    {
+        warn!(%error, "unsent quota charge is kept");
+    }
+}
+
 /// A provider-terminal result records, for every bound attempt row of the
 /// send in one transaction, that the provider finished it, and settles what
 /// the provider actually reported. Windows that cannot be measured keep

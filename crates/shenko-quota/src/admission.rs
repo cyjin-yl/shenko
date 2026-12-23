@@ -851,3 +851,19 @@ pub fn cancel(pacer: &mut Pacer, admission: &QuotaAdmission, evidence: DispatchE
     };
     Ok((cancelled, retained))
 }
+
+/// The caller holds the sealed result of an armed send, and it says that the
+/// provider was never reached. The send costs nothing and its reservation
+/// ends. Returns false when the send is not armed any more.
+pub fn release_unsent(pacer: &mut Pacer, send_id: EntityId) -> Result<bool, CancellationError> {
+    let Some(reservation) = pacer.reservations.get_mut(&send_id)
+        .filter(|reservation| reservation.dispatch == Some(DispatchEvidence::ArmedOrUnknown))
+    else { return Ok(false); };
+    let revision = reservation.admission.record_revision.checked_add(1).ok_or(CancellationError::RevisionOverflow)?;
+    reservation.admission.state = AdmissionState::Cancelled;
+    reservation.admission.record_revision = revision;
+    reservation.dispatch = Some(DispatchEvidence::NeverDispatched);
+    reservation.outstanding.clear();
+    reservation.attempts.clear();
+    Ok(true)
+}

@@ -177,19 +177,31 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
         (
             InferenceStatus::Rejected { http_status: 429 },
             TerminationKind::TransportRejected,
-            true,
+            SubjectStepState::RetryPending,
             "provider rejection persisted",
         ),
         (
             InferenceStatus::Rejected { http_status: 401 },
             TerminationKind::TransportRejected,
-            true,
+            SubjectStepState::RetryPending,
             "PROVIDER_REJECTED",
+        ),
+        (
+            InferenceStatus::Rejected { http_status: 500 },
+            TerminationKind::TransportRejected,
+            SubjectStepState::RetryPending,
+            "PROVIDER_REJECTED",
+        ),
+        (
+            InferenceStatus::Failed,
+            TerminationKind::ProviderTerminal,
+            SubjectStepState::Planned,
+            "without a usable result",
         ),
         (
             InferenceStatus::Unavailable,
             TerminationKind::NeverDispatched,
-            false,
+            SubjectStepState::RetryPending,
             "MODEL_PROVIDER_UNAVAILABLE",
         ),
         (
@@ -197,11 +209,11 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
                 code: WireErrorCode::MessageRuleViolation,
             },
             TerminationKind::NeverDispatched,
-            false,
+            SubjectStepState::Planned,
             "PROVIDER_MESSAGE_RULE_VIOLATION",
         ),
     ];
-    for (status, kind, retry, expected_error) in cases {
+    for (status, kind, next, expected_error) in cases {
         let refused = match &status { InferenceStatus::Rejected { http_status } => Some(*http_status), _ => None };
         let (dir, store, agent) = fixture();
         let (_old_broker, handle) = broker();
@@ -231,15 +243,10 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
         assert_eq!(handle.active_count(), 0);
         assert!(subject.step.model_result_ref.is_none());
         assert_eq!(subject.head.committed_step_no, 0);
-        assert_eq!(
-            subject.step.state,
-            if retry {
-                SubjectStepState::RetryPending
-            } else {
-                SubjectStepState::AwaitingModel
-            }
-        );
-        if retry {
+        assert_eq!(subject.step.state, next);
+        // A selection with new input is a new step of the same position.
+        assert_eq!(subject.step.step_id == attempt.step_id, next == SubjectStepState::RetryPending);
+        if next == SubjectStepState::RetryPending {
             let proof: SubjectRetryEvidence = serde_json::from_slice(
                 &store
                     .cas
@@ -248,10 +255,11 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
             )
             .unwrap();
             assert_eq!(proof.request_id, attempt.request_id);
-            assert!(matches!(
-                proof.fact,
-                InferenceRetryFact::ProviderRejected { http_status } if Some(http_status) == refused
-            ));
+            assert!(match proof.fact {
+                InferenceRetryFact::ProviderRejected { http_status } => Some(http_status) == refused,
+                InferenceRetryFact::NeverDispatched => refused.is_none(),
+                _ => false,
+            });
         }
         let retained = store
             .subject_request_attempt(attempt.request_id)
@@ -260,6 +268,39 @@ async fn terminal_refusals_reopen_with_live_policy_instead_of_model_text_adoptio
         assert_eq!(retained.state, SubjectRequestState::Terminal);
         assert_eq!(retained.terminal.unwrap().result_ref, terminal.result_ref);
     }
+}
+
+/// A plugin change between the seal and the send used to return the same
+/// conflict on every resume, until the old graph was installed again.
+#[tokio::test]
+async fn a_changed_hook_graph_plans_the_unsent_step_again() {
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = broker();
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    execute_step(1, &[], &mut subject, &cancel).await.unwrap();
+    assert_eq!(subject.step.state, SubjectStepState::Preparing);
+    let sealed = subject.step.step_id;
+
+    let registry = shenko_kernel::hooks::HookRegistry::new();
+    registry.install_generation(vec![super::hook_entry(EntityId::new(), EntityId::new(), "later")]).unwrap();
+    subject = subject.with_hooks(Arc::new(registry));
+    execute_step(1, &[], &mut subject, &cancel).await.unwrap();
+    assert_eq!(subject.step.state, SubjectStepState::Planned);
+    assert_ne!(subject.step.step_id, sealed);
+    execute_step(1, &[], &mut subject, &cancel).await.unwrap();
+    assert_eq!(subject.step.state, SubjectStepState::Preparing, "the new step is sealed under the current graph");
+    // An input the provider refused is planned again only when its refusal
+    // was reconciled with a changed route.
+    let attempt = arm(&mut subject).await;
+    receipt(&subject, &attempt, InferenceStatus::Rejected { http_status: 400 }, TerminationKind::TransportRejected);
+    let replan = |subject: &SubjectLoopState| subject.store.reselect_inference_input(
+        &subject.head, &subject.step, shenko_store::subject_request::InferenceReselection::HookGraphChanged);
+    super::super::record_retry(&mut subject, InferenceRetryFact::DispatchLost { reason: "refused".into() }).unwrap();
+    assert!(replan(&subject).is_err());
+    super::super::record_retry(&mut subject, InferenceRetryFact::OperatorReconciled { reason: "new route".into() }).unwrap();
+    replan(&subject).unwrap();
 }
 
 #[tokio::test]
@@ -3750,6 +3791,106 @@ async fn run_rejected_correction(reject_again: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The refused first input of a step used to wait for another provider.
+#[tokio::test]
+async fn a_refused_first_input_is_selected_again_without_a_provider_change() -> anyhow::Result<()> {
+    for refusal in ["400 Bad Request", "413 Payload Too Large", "415 Unsupported Media Type", "422 Unprocessable Entity"] {
+        let (_dir, store, agent) = fixture();
+        let (first, second) = (message("first input"), message("second input"));
+        let refused = || (refusal, r#"{"error":{"message":"refused"}}"#.to_owned());
+        let dispositions = [first.event_id, second.event_id].map(|id|
+            ("dispose", serde_json::json!({"event_id": id, "disposition": "acknowledged"})));
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let provider = LocalModelProvider::new(format!("http://{}", listener.local_addr()?), "refusing-fixture".into());
+        let (wires_tx, mut wires) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(serve(listener, "refusing-fixture",
+            vec![refused(), refused(), ("200 OK", chat_body("done\n[end]", &dispositions))], wires_tx));
+        let (broker, handle) = Broker::with_local_provider(provider, 1)?;
+        let worker = tokio::spawn(broker.run());
+        let cancel = CancellationToken::new();
+        let run = || -> anyhow::Result<_> {
+            let subject = state(store.clone(), agent)?.with_broker(handle.clone()).with_output_end_required(true)
+                .with_model_capabilities(Some(ProviderCapabilities {
+                    binding: handle.binding().clone(), max_context_tokens: Some(262_000), vision: None,
+                }));
+            Ok(tokio::spawn(super::super::run_subject_loop(subject, cancel.clone())))
+        };
+        admit_web_event(&store, agent, "first", &first);
+        let original = store.load_subject(agent)?.1.step_id;
+        // The input cannot get smaller, so the new selection is still sent
+        // once. Later runs send nothing until new input arrives.
+        for expected in ["PROVIDER_REJECTED", "no further automatic", "no further automatic"] {
+            let error = tokio::time::timeout(Duration::from_secs(15), run()?).await??.unwrap_err();
+            assert!(error.to_string().contains(expected), "{refusal}: {error}");
+        }
+        let step = store.load_subject(agent)?.1;
+        assert_ne!(step.step_id, original);
+        assert!(wires.recv().await.is_some() && wires.recv().await.is_some() && wires.try_recv().is_err());
+
+        admit_web_event(&store, agent, "second", &second);
+        let task = run()?;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while store.load_subject(agent).unwrap().0.committed_step_no == 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await?;
+        cancel.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(10), task).await??;
+        let wire = wires.recv().await.unwrap().to_string();
+        assert!(wire.contains("first input") && wire.contains("second input"));
+        server.abort();
+        worker.abort();
+    }
+    Ok(())
+}
+
+/// Frozen images cannot be sealed again for another provider, so the refused
+/// input is selected again once its own provider is gone.
+#[tokio::test]
+async fn a_refused_image_input_is_selected_again_for_another_provider() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let mut png = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png, 14, 14);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.write_header()?.write_image_data(&vec![7; 14 * 14 * 4])?;
+    }
+    let mut event = message("look at this");
+    event.payload["attachment_refs"] = serde_json::json!([store.seal_web_attachment(&png, "p.png", "image/png")?]);
+    admit_web_event(&store, agent, "image", &event);
+    let done = chat_body("done\n[end]", &[("dispose", serde_json::json!({"event_id": event.event_id, "disposition": "acknowledged"}))]);
+    let cancel = CancellationToken::new();
+    let mut original = None;
+    for (model, reply) in [("first-fixture", ("400 Bad Request", "{}".to_owned())), ("second-fixture", ("200 OK", done))] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let provider = LocalModelProvider::new(format!("http://{}", listener.local_addr()?), model.into());
+        let (wires_tx, mut wires) = tokio::sync::mpsc::unbounded_channel();
+        let server = tokio::spawn(serve(listener, model, vec![reply], wires_tx));
+        let (broker, handle) = Broker::with_local_provider(provider, 1)?;
+        let worker = tokio::spawn(broker.run());
+        let subject = state(store.clone(), agent)?.with_broker(handle.clone()).with_output_end_required(true)
+            .with_model_capabilities(Some(ProviderCapabilities {
+                binding: handle.binding().clone(), max_context_tokens: Some(262_000),
+                vision: Some(ProviderVisionCaps { max_image_context: 262_000, patch_px: 14, max_images_per_request: None }),
+            }));
+        let task = tokio::spawn(super::super::run_subject_loop(subject, cancel.clone()));
+        if let Some(original) = original {
+            let wire = tokio::time::timeout(Duration::from_secs(15), wires.recv()).await?.unwrap();
+            assert!(wire.to_string().contains("image_url"));
+            assert_ne!(store.load_subject(agent)?.1.step_id, original);
+            cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(10), task).await??;
+        } else {
+            tokio::time::timeout(Duration::from_secs(15), task).await??.unwrap_err();
+            original = Some(store.load_subject(agent)?.1.step_id);
+        }
+        server.abort();
+        worker.abort();
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under_image_cap() {
     fn tiny_png(seed: u8) -> Vec<u8> {
@@ -3901,20 +4042,6 @@ async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under
     drop((subject1, store));
 
     let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
-    let (_unchanged, same_handle) = Broker::with_local_provider(provider.clone(), 1).unwrap();
-    let mut unchanged = state(store.clone(), agent)
-        .unwrap()
-        .with_broker(same_handle);
-    let check = super::super::retry_continuation(&mut unchanged, None, false).unwrap();
-    assert!(matches!(check, super::super::RetryDecision::Stopped(_)));
-    assert_eq!(
-        store
-            .subject_request_attempts_for_step(agent, step_after_400.step_id)
-            .unwrap()
-            .len(),
-        1
-    );
-
     let capped_caps = ProviderCapabilities {
         binding: binding.clone(),
         max_context_tokens: Some(131_072),

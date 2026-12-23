@@ -588,17 +588,32 @@ impl Store {
             ensure!(event.event_id.to_string() == id && event.kind == InboxEventKind::SystemEvent
                 && event.source == CONTROL_RECONCILIATION_SOURCE,
                 "control reconciliation event identity mismatch");
-            let admission = match event.payload["kind"].as_str() {
-                Some("authority.reconciliation_required") => {
-                    let grant: CommitAuthorityGrant = serde_json::from_value(event.payload.get("grant")
-                        .cloned().context("control reconciliation grant missing")?)?;
-                    grant.admission
-                },
-                Some("authority.prepared_transition_blocked") => serde_json::from_value(event.payload["admission"].clone())?,
-                _ => anyhow::bail!("unknown control reconciliation kind"),
-            };
-            if !admission_materialized(&conn, &admission)? { debts.push(event); }
+            if !admission_materialized(&conn, &reconciling_admission(&event)?)? { debts.push(event); }
         }
         Ok(debts)
+    }
+
+    /// The decision positions which this subject's retained debts still hold.
+    /// No other action can take one before its original is reconciled.
+    pub(crate) fn reconciling_positions(&self, agent_id: EntityId) -> Result<std::collections::HashSet<String>> {
+        let mut held = std::collections::HashSet::new();
+        for event in self.pending_control_reconciliations(agent_id)? {
+            let admission = reconciling_admission(&event)?;
+            held.insert(admission.conflict_key);
+            held.extend(admission.conflict_aliases);
+        }
+        Ok(held)
+    }
+}
+
+fn reconciling_admission(event: &InboxEvent) -> Result<CommitAdmission> {
+    match event.payload["kind"].as_str() {
+        Some("authority.reconciliation_required") => {
+            let grant: CommitAuthorityGrant = serde_json::from_value(event.payload.get("grant")
+                .cloned().context("control reconciliation grant missing")?)?;
+            Ok(grant.admission)
+        },
+        Some("authority.prepared_transition_blocked") => Ok(serde_json::from_value(event.payload["admission"].clone())?),
+        _ => anyhow::bail!("unknown control reconciliation kind"),
     }
 }
