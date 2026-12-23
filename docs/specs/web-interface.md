@@ -28,9 +28,10 @@ Playground 让它长期保留兴趣和交流产生的作品。作品可以有前
 
 | type | 语义 |
 |---|---|
-| `hello` (v2) | `subject_id`（当前连接真实绑定的主体，未绑定时为 null）+ `server_version` + `capabilities`（append/steer/withdraw/actions/documents/attachments/durable_input_receipts/committed_replay/streaming）+ `surface`（基线能力事实，revision 0）+ `branch_id` + `replay_epoch`（本服务进程的标识，用于续接，见 1.3） |
+| `hello` (v2) | `subject_id`（当前连接真实绑定的主体，未绑定时为 null）+ `server_version` + `capabilities`（append/steer/withdraw/actions/documents/attachments/durable_input_receipts/committed_replay/streaming）+ `surface`（基线能力事实，revision 0）+ `branch_id` + `replay_epoch`（本服务进程的标识，用于续接，见 1.3）+ `timeline`（`resumed`：是否从客户端的位置继续；`floor`：本次回放的最早一步，没有更早的步骤时为 null） |
 | `capabilities` (v2) | `client_hello` 的应答：`surface` 重算（revision 递增，含 `valid_until`） |
 | `timeline_part` (v2) | 已提交 part：全量正文，`chunk_seq=0`，`terminal=true`，`committed_only=true`；`stream/request/attempt` 缺省（当前 OutboxMessage 无此绑定，不推断）。流式前缀与正式正文不一致时，发出修正 part（`part_id="text/0@<commit>"`），客户端按替换处理 |
+| `timeline_page` (v2) | `timeline_before` 的应答：`before`（回显）+ `items`（最多 64 步的 `timeline_part`、`document`、`document_error`，由旧到新）+ `floor`（本页最早一步，没有更早的步骤时为 null）；读取失败时只有 `error` |
 | `stream_part` (v2) | 流式 public-text chunk（仅当真实生产者接入；`streaming:false` 时永不发送）。`step` 可为 0（尚无已提交步；客户端不得虚构）；其余 identity 与 `timeline_part` 同构 |
 | `document` (v1) | 已校验并按本连接能力降级的 SemanticDocument（见 [§3](#web-rich-rendering)） |
 | `document_error` (v1) | 文档块无法成为界面；原文仍可见，富层丢弃，原因可读 |
@@ -54,6 +55,7 @@ Inspect 打开时用握手中的主体绑定和能力启用输入，按原提交
 | type | 语义 |
 |---|---|
 | `client_hello` (v2) | 显示事实 attestation：`viewport`、`language`、`theme`、`font_scale?`、`reduced_motion?`、`low_bandwidth?`。仅影响降级，不产生权限 |
+| `timeline_before` (v2) | 读取某一步之前的一页已提交步骤：`before: {seq, step_no, step_id}`，取自当前的 `floor` |
 | `submit` (v2) | `submission_id`/`message_id`/`subject_id`/`mode: append\|steer`/`content`/`attachment_refs`/`observed_step_id?`。拒绝未知字段 |
 | `query_submission` (v2) | 重连对账：`submission_id`+`subject_id`+`send_epoch?`（客户端计数，仅回显） |
 | `withdraw` (v2) | `submission_id`+`subject_id`+`cancel_id`；持久控制记录，不删除已接纳事实 |
@@ -64,9 +66,16 @@ Inspect 打开时用握手中的主体绑定和能力启用输入，按原提交
 同一页面重连时，在 URL 中带上已收到的提交位置：
 `/ws?branch=<branch_id>&epoch=<replay_epoch>&after_seq=<commit_seq>&after_step=<step_id>`。
 文档在所属步骤之后到达，因此客户端用倒数第二个已收到的步骤作位置，最新一步重发一次并按身份去重。
-`branch` 等于当前分支、`epoch` 等于当前进程，且该步骤确实以这个序号提交在当前分支谱系上时，
-已提交回放从该位置之后开始；否则从头回放。
-进程重启后从头回放，因为校验动作的文档缓存由回放填充。刷新页面不带位置，因为标签页只保留最近的部分历史。
+`branch` 等于当前分支、`epoch` 等于当前进程，且该步骤是当前分支谱系上最近 256 个已提交步骤之一、
+序号也一致时，已提交回放从该位置之后开始；否则从最近 64 步开始。回放从不由第一步开始，因为账本可以有上万步。
+进程重启后重新开始，因为校验动作的文档缓存由回放和更早的页填充。刷新页面不带位置，因为标签页只保留最近的部分历史。
+
+Inspect 持有的已提交步骤始终是一段连续的历史：从 `floor` 到最新一步，中间没有缺口。
+读者要求更早的内容时，客户端用 `timeline_before` 逐页向前读取，每页接在 `floor` 之前。
+随输入回执先到的较早回复只在对话中显示，等所在的一页读到后才进入时间线。
+作品按最近一次变更的时间放进时间线；变更早于 `floor` 的作品等所在的一页读到后再出现。
+
+网页连接在单独的线程上服务，因此主体自身的计算和磁盘工作不会拖慢页面、接口和握手。
 
 `tasks_changed` 带有 `works_revision`（作品记录最近一次变更的账本位置）。客户端只在它变化时重读
 `/api/playground`。同一视图的读取同时最多一个，期间的多次刷新合并为其后的一次。

@@ -251,6 +251,7 @@ impl ChannelPlugin for FeishuChannel {
             // advertised.
             typing: false,
             proactive: true,
+            administration: false,
             notes: vec![
                 "posts carry plain text and uploaded media blocks; inline Markdown is rendered as readable text".to_string(),
                 "a thread audience is the thread's root message; answering it posts into the thread".to_string(),
@@ -560,6 +561,10 @@ impl ChannelPlugin for FeishuChannel {
                         .map_err(|error| map_api_error(&dispatch.channel, error))?;
                     receipt_of(answer)
                 }
+                ChannelAction::Admin => Err(ChannelError::UnsupportedTarget {
+                    channel: dispatch.channel.clone(),
+                    kind: dispatch.platform_action.clone(),
+                }),
             }
         })
     }

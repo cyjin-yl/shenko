@@ -43,14 +43,18 @@ request, and effects already committed stand.
 - **R0 work record** — cell source, outputs, outcomes, order and environment
   metadata are durable (fsynced journal, content-addressed digests).
 - **R1 object checkpoint** — driver kernels serialize supported objects to
-  the declared state file. Each completed checkpoint is copied into an
+  the declared state file. The target is that a WASM session's home joins
+  the one version chain of the WASM space
+  ([decision 0015](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)); today
+  the REPL keeps its own history: each completed checkpoint is copied into an
   immutable cell-owned file and its size/digest enters the cell journal.
   CPython restores only restricted data pickles, never arbitrary encoded
   globals/callables. Native JavaScript uses the real REPL evaluator and its
   completion/scope view; QuickJS's JSON checkpoint covers enumerable global
   properties, not inaccessible lexical bindings. Non-serializable objects
   are reported in `dropped`; this is not R2 lexical/closure restoration.
-- **R2 VM state** — not implemented by any kernel; nothing in this crate
+- **R2 VM state** — not implemented by any kernel. `shenko-wasm::state` has
+  capture and restore code, but no REPL kernel uses it; nothing in this crate
   claims it.
 
 Recovery never re-executes declared-effect cells. Live backends restore
@@ -90,6 +94,11 @@ code can escape a process group by daemonizing: group absence is not proof
 that such descendants stopped.
 
 ## Dependency installation (candidate environments)
+
+A REPL session mounts its own private directory as `/home`. It does not see
+the subject's `/home` or `/memory` unless a kernel profile declares extra
+mounts. The target is that this directory joins the version chain of the
+[WASM space](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain).
 
 `install_dependencies` installs into a **candidate** directory under
 `home/.shenko/envs/.candidate-<uuid>`, verifies it, and only then commits:
@@ -298,6 +307,8 @@ R0 是所有 backend 的最低保证；有状态会话在进程存活时保留�
 REPL 僵死可单独终止并恢复，不拖垮主体。输出包含结构化错误、stdout/stderr、表格/图像/文件引用与截断标记；大对象按需读取，防止塞满模型 context。插件关闭时不占常驻解释器内存，热实例数量受设备 profile 控制。
 
 <!-- /migrated-contract: SPEC:19 -->
+
+目标（尚未实现）：WASM 后端会话的家目录进入[WASM 空间的版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)，不另设会话自己的文件历史。解释器内存今天不能恢复，回执须如实说明；native 与 SSH 后端的外部状态不在链内。
 
 <a id="spec-19-1"></a>
 <!-- migrated-contract: SPEC:19.1 -->

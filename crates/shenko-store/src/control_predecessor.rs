@@ -158,7 +158,7 @@ struct ControlDeltaScope {
     declared_roots: Vec<ObjectRef>,
     external: Vec<Digest>,
     /// `(bytes, expansion)` of every object this scope's closure verified.
-    verified: crate::cognition::VerifiedObjectMap,
+    verified: crate::object_references::VerifiedObjectMap,
     /// Optional bare hints the sealed closure traversed, frozen with it.
     optional: std::collections::BTreeSet<Digest>,
     /// Owned-task keys added for a direct completion's child-absence proof.
@@ -644,7 +644,7 @@ impl Store {
         let (objects, missing, verified_map) = crate::timing::measure("control.inspect_closure", || -> Result<_> {
             match &inventory {
                 Some(inventory) if manifest.schema >= 13 => {
-                    let verified = self.collect_closure_in_inventory_verified(&roots, inventory)?;
+                    let verified = self.collect_closure_verified(&roots, Some(inventory))?;
                     Ok((verified.objects, verified.missing, Some(verified.verified)))
                 }
                 Some(inventory) => {

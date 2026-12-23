@@ -38,7 +38,7 @@
       "path": "docs/specs/architecture.md",
       "anchor": "spec-1",
       "heading": "1 文档状态与产品定义",
-      "migrated_sha256": "38edbfcbb6ae2a2df1dba866f291a404f2b404113e4aa6c1c3b828dcec908ff1"
+      "migrated_sha256": "c6713a37a9bc86fbc1d982160d94a6e8f0e3f2b62baaaf7df036b0de8863d54d"
     },
     {
       "id": "SPEC:2",
@@ -49,7 +49,7 @@
       "path": "docs/specs/architecture.md",
       "anchor": "spec-2",
       "heading": "2 已确认的产品约束",
-      "migrated_sha256": "c665da7088500bff4de2c30ecf7d7d5db0c18bba5431045f807c7e4c5742bf56"
+      "migrated_sha256": "1990376d1f0c527c5ca95f8a3595d91c6592aff18dff15c05e40ace628f536b3"
     },
     {
       "id": "SPEC:3",
@@ -247,7 +247,7 @@
       "path": "docs/specs/plugins.md",
       "anchor": "spec-7",
       "heading": "7 系统架构与故障边界",
-      "migrated_sha256": "e84fe9911577577512d24515a37d3ebbf4443872efb783b92074eba1c133990d"
+      "migrated_sha256": "67240b73d0a3db83f9c5b64aa793fac8f47181ba8bd7b83fd088f7d23dfd4857"
     },
     {
       "id": "SPEC:8",
@@ -291,7 +291,7 @@
       "path": "docs/specs/wasm-home.md",
       "anchor": "spec-8-3",
       "heading": "8.3 执行和挂载合同",
-      "migrated_sha256": "8981beac2183172836c951ff0b263d20bd2503805e63875f6b7b01df4d6e37cd"
+      "migrated_sha256": "d70aee435596e82d607ade11bf1aba61255ba45c89ae52ee67e69f9d75a439ac"
     },
     {
       "id": "SPEC:9",
@@ -302,7 +302,7 @@
       "path": "docs/specs/self-update.md",
       "anchor": "spec-9",
       "heading": "9 Nix-like 包与自我改进",
-      "migrated_sha256": "cf1f9e5a5a4cae471cd5bebf505fd1ba5cf543aef6acc45b7de48ec164b76895"
+      "migrated_sha256": "3c6a4925cf351177863af6b029fad946fa85bc86e666515aa628bbad214733fd"
     },
     {
       "id": "SPEC:9.1",
@@ -379,7 +379,7 @@
       "path": "docs/specs/durable-state.md",
       "anchor": "spec-10-1",
       "heading": "10.1 三个状态域",
-      "migrated_sha256": "3c86ad0308dbf34de06d7e8b24871d2b1f52242a2af46e2bcb8f18e2bbe12415"
+      "migrated_sha256": "6ab371e6b2343434eec7645cc1fd9852cb322199c05978e41733712509c42f97"
     },
     {
       "id": "SPEC:10.2",
@@ -390,7 +390,7 @@
       "path": "docs/specs/durable-state.md",
       "anchor": "spec-10-2",
       "heading": "10.2 二进制友好的版本层",
-      "migrated_sha256": "b72770813bbd473d4e387b47d02519ebb7f80db83a6505d900869bd11b4ff4a2"
+      "migrated_sha256": "18e3deb40588d3145b746dc64cab36da2793128a350bbe1743f38c52ddd85172"
     },
     {
       "id": "SPEC:10.2.1",
@@ -412,7 +412,7 @@
       "path": "docs/specs/memory.md",
       "anchor": "spec-10-3",
       "heading": "10.3 默认 Git 记忆和私有仓库",
-      "migrated_sha256": "68a2f17d6bbcd0e3749b674d92d896519b4170abc85f5fa3c7ee885926dd77aa"
+      "migrated_sha256": "256ab7a1dfd2b7e6319ff5c2c19c18b4a848f1b7c249e74bfc48ec05182334fd"
     },
     {
       "id": "SPEC:10.4",
@@ -445,7 +445,7 @@
       "path": "docs/specs/durable-state.md",
       "anchor": "spec-10-6",
       "heading": "10.6 参考 Pi Durable 的持久执行协议",
-      "migrated_sha256": "65bf40208d28ccab9c2c4f96040c67ff430f3eeca32e05073c91b91135e2840c"
+      "migrated_sha256": "d97ed2379822d4a0e1775cff3aee3c193dd2362d2c4070b24d3228c735655b6d"
     },
     {
       "id": "SPEC:11",
@@ -489,7 +489,7 @@
       "path": "docs/specs/memory.md",
       "anchor": "spec-12-2",
       "heading": "12.2 记忆请求与提交",
-      "migrated_sha256": "700ff56085d4421984e8e94c0babc314a737ec363402cda2cd946912ddeb2df4"
+      "migrated_sha256": "486fe82afede05c7df2225c6881e778c2bf64954c9d6c5689d75143ddbc7524c"
     },
     {
       "id": "SPEC:12.3",
@@ -896,7 +896,7 @@
       "path": "docs/specs/plugins.md",
       "anchor": "spec-18-1",
       "heading": "18.1 原生插件优先和生态兼容",
-      "migrated_sha256": "fa77dcc760970eb4dfdfa1515e2bc7ea120fd9d6482b5968f8edd81996df3fa7"
+      "migrated_sha256": "f161163746085c10d604f0e10bbe65497bc69e7d0fba05aac3d3559668b60ea4"
     },
     {
       "id": "SPEC:18.2",
@@ -1215,7 +1215,7 @@
       "path": "docs/specs/desktop-runtime.md",
       "anchor": "spec-24-1",
       "heading": "24.1 正式能力及插件边界",
-      "migrated_sha256": "41030a53b131bb548c47ddc1e5bbc9578b492eebba0340d8ff2c8b450ae45404"
+      "migrated_sha256": "83ae699d9182e391b7fc920396083fb1dc0edceada6811af1d61c7cb37ec3336"
     },
     {
       "id": "SPEC:24.2",
@@ -1281,7 +1281,7 @@
       "path": "docs/specs/browser.md",
       "anchor": "spec-24-6",
       "heading": "24.6 原生浏览器能力、持久身份与人类接管",
-      "migrated_sha256": "cebc826de00b3f115435de0bdfd6bf2b6b88aff2fec8a1330406dbc6a2ff4c05"
+      "migrated_sha256": "ff8014d2db1c7f1781e9def4964a72c0a04131e65d08e19e072552d8853ddaa4"
     },
     {
       "id": "SPEC:24.6.1",
@@ -1523,7 +1523,7 @@
       "path": "docs/specs/desktop-runtime.md",
       "anchor": "spec-34-3",
       "heading": "34.3 持久化、快照与任意挂载的真实边界",
-      "migrated_sha256": "0c0404f74109b0462b4ed0cf7f2a5b56021c15c0af390df3b6d3241e83a90fcb"
+      "migrated_sha256": "a0e44ad2e2e4ec24699ec9ce65ffa8790ec146d08a5df69ce16e9151d713ff11"
     },
     {
       "id": "SPEC:34.4",
@@ -1600,7 +1600,7 @@
       "path": "docs/specs/wasm-home.md",
       "anchor": "spec-35-2",
       "heading": "35.2 开发者机器与 WASM 家园的关系",
-      "migrated_sha256": "29a3c1829e157089ea951f3c0483a4e0ca57ae70ddee2dc601911b2162c0e0c8"
+      "migrated_sha256": "6b31578ef3ee2bea1d6f7001a7b2425528f29492406c9c0597074abf13e2ea20"
     },
     {
       "id": "SPEC:35.3",
@@ -1611,7 +1611,7 @@
       "path": "docs/specs/plugins.md",
       "anchor": "spec-35-3",
       "heading": "35.3 首版默认插件闭包",
-      "migrated_sha256": "a81679df7eee03db758eebea33b4922f8a82abf90dc39e6e9ce70ea248e19f38"
+      "migrated_sha256": "cfacccac4ec0bc9f69519ec135915e7189d59a78624554b5ddc201ec7aa428b5"
     },
     {
       "id": "SPEC:35.4",
@@ -1743,7 +1743,7 @@
       "path": "docs/specs/durable-state.md",
       "anchor": "spec-36-4",
       "heading": "36.4 调用时解析实际恢复边界",
-      "migrated_sha256": "64452f64969434c1838868d0028ba616b2243407c3da3a1ecc3fe58b64fb4cd1"
+      "migrated_sha256": "962e91655664a5f750b39d3c5c5b3451e29b06f90e83d601479d558865ed57b8"
     },
     {
       "id": "SPEC:36.5",
@@ -2711,7 +2711,7 @@
       "path": "docs/specs/plugins.md",
       "anchor": "spec-44",
       "heading": "44 首次启动与种子发行",
-      "migrated_sha256": "2e30663e4f974602753683e0cde2ebb0d274204cf3dfc83a0bc112db5033cf17"
+      "migrated_sha256": "1d8b726846866beaedf5675b7b08d10b61198f787b2e7b8251b73f6def0c9e4f"
     },
     {
       "id": "SPEC:44.1",
@@ -2733,7 +2733,7 @@
       "path": "docs/specs/plugins.md",
       "anchor": "spec-44-2",
       "heading": "44.2 无 LLM 时种子发行必须已经具备的闭包",
-      "migrated_sha256": "424784eb645bafd04965d7aa61ff0767d8997d5401979a46b52a1a840d52b2a3"
+      "migrated_sha256": "e01801dc9222cca92d231c6e8440202040fb05c9cb795ab69ff50cf48a015085"
     },
     {
       "id": "SPEC:44.3",
@@ -2821,7 +2821,7 @@
       "path": "docs/specs/cognition-units.md",
       "anchor": "spec-45",
       "heading": "45 可独立安装的 Awareness、感知与依赖装配",
-      "migrated_sha256": "04e2286e7c9a995a56f542ab4244dbd994cb25a1471bde9731fe93916d242f4f"
+      "migrated_sha256": "e3bd2265ff09128fe94899e6e42e5bafd639d42200d8f930092c2f940fe48908"
     },
     {
       "id": "SPEC:45.1",
@@ -3393,7 +3393,7 @@
       "path": "docs/specs/ecosystem-adapters.md",
       "anchor": "spec-50-2",
       "heading": "50.2 使用中学习的确定性使用摘要",
-      "migrated_sha256": "27420d1a204c17107adc7115ae9aeedc7d098739a22e683bfbd3e295e92f0d64"
+      "migrated_sha256": "1cd762fed1c44e3f8bdcd7092b72388f8d9cc6117a2cf7e6045b65a0860a5428"
     },
     {
       "id": "SPEC:50.3",
@@ -3470,7 +3470,7 @@
       "path": "docs/specs/cognition-units.md",
       "anchor": "spec-51-4",
       "heading": "51.4 可学习",
-      "migrated_sha256": "637ba250205e1bd6d83f0fdbb8b9f09dfb884f912e758376132b3edccf0f4592"
+      "migrated_sha256": "86fe9d6e4222c96f98c4f576a6da0506c677c54de41c23aad7dad74b2431e4d2"
     },
     {
       "id": "SPEC:51.5",
@@ -3492,7 +3492,7 @@
       "path": "docs/specs/cognition-units.md",
       "anchor": "spec-51-6",
       "heading": "51.6 尚未实现",
-      "migrated_sha256": "2bac7b908b99d7ac0f82d7ab5db081f4fa085c510a4e1227ea3bb16bd0e34d71"
+      "migrated_sha256": "7c1266f2ed0abcc09b1f478b921a0f42ae3b7eb7034b4f2a41122097143c8212"
     },
     {
       "id": "SPEC:51.7",
@@ -3525,7 +3525,7 @@
       "path": "docs/specs/cognition-units.md",
       "anchor": "spec-51-9",
       "heading": "51.9 助手代定（用户授权）",
-      "migrated_sha256": "cda11a60d81aef6ce51ded265c4b1f377c469552f4ab675e716a88812043d196"
+      "migrated_sha256": "2c12a89f0feeb0b86ea14c5a07a6914b711eda4a55e32979ca9ba496cef9d6c7"
     },
     {
       "id": "SPEC:51.10",
@@ -3536,7 +3536,7 @@
       "path": "docs/specs/cognition-units.md",
       "anchor": "spec-51-10",
       "heading": "51.10 读法治理",
-      "migrated_sha256": "4e6672f355547dba9e05e0f8956626b8e9e33114e83ef053fcff13eb127cabc6"
+      "migrated_sha256": "c5bc7e3ab810686e30efef22cdb67900f5b6b269ce1d2208e21ddcab7e7eefda"
     },
     {
       "id": "SPEC:52",
@@ -3624,7 +3624,7 @@
       "path": "docs/specs/architecture.md",
       "anchor": "spec-54-5",
       "heading": "54.5 同行参考 / Peer Reference",
-      "migrated_sha256": "a106a1348da637ce70a6b0dee38486341144c034bf7129f334a53282c0f91c47"
+      "migrated_sha256": "13f5e584c5521350c3220eae1e435802dc6f9db6dc08897853258862c3cda7eb"
     },
     {
       "id": "SPEC:55",
@@ -3690,7 +3690,7 @@
       "path": "docs/specs/verification.md",
       "anchor": "spec-55-5",
       "heading": "55.5 同行参考的落地边界",
-      "migrated_sha256": "93b4eaf2b27cc3ab4d7e81091c9353fbb60cec264bc60af08a089b732a65a1f0"
+      "migrated_sha256": "ed50c7f2458450109805b99951eb0df93002dacc57de682154d4b76d5a0a7619"
     },
     {
       "id": "SPEC:56",
@@ -3833,7 +3833,7 @@
       "path": "docs/specs/self-update.md",
       "anchor": "spec-57-10",
       "heading": "57.10 自迭代闭环",
-      "migrated_sha256": "44d81e57fe5fe16bb26bb481c2990ef405248b2d25014172ed18d345b4c612ef"
+      "migrated_sha256": "df5a908a7ef5b69013e8dcf7cbda61b0b9d33c264af05586f3b751b72102371e"
     },
     {
       "id": "SPEC:57.11",

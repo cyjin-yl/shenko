@@ -448,8 +448,9 @@ CREATE TABLE IF NOT EXISTS memory_document_intents (
 CREATE INDEX IF NOT EXISTS idx_memory_document_intents_pending
     ON memory_document_intents(agent_id, created_at_ms, operation_id)
     WHERE state = 'accepted';
-CREATE INDEX IF NOT EXISTS idx_memory_document_intents_candidate
-    ON memory_document_intents(agent_id, operation_id)
+DROP INDEX IF EXISTS idx_memory_document_intents_candidate;
+CREATE INDEX IF NOT EXISTS idx_memory_document_intents_observed
+    ON memory_document_intents(agent_id)
     WHERE state = 'candidate';
 
 CREATE TABLE IF NOT EXISTS memory_document_tree (
@@ -1200,37 +1201,37 @@ impl Store {
             .collect()
     }
 
-    /// Identities of one subject's retained candidates, in identity order. They
-    /// are durable and observable, and no publication ever picks them up by
-    /// itself. `after` seeks past an identity, so a caller can walk the whole
-    /// retained set in pages.
-    pub fn memory_document_candidate_ids(
+    /// One subject's retained candidates with their positions, in the order of
+    /// writing. They are durable and observable, and no publication ever picks
+    /// them up by itself. No candidate is removed or changed, so a caller that
+    /// keeps its position sees each later one exactly once.
+    pub fn memory_document_candidates_after(
         &self,
         agent_id: EntityId,
-        after: Option<EntityId>,
+        after: i64,
         limit: usize,
-    ) -> Result<Vec<EntityId>, ShenkoError> {
+    ) -> Result<Vec<(i64, EntityId)>, ShenkoError> {
         let conn = self.ledger.conn.lock();
         let mut stmt = conn
             .prepare_cached(
-                "SELECT operation_id FROM memory_document_intents
-                  WHERE agent_id=?1 AND state='candidate' AND operation_id>?2
-                  ORDER BY operation_id LIMIT ?3",
+                "SELECT rowid, operation_id FROM memory_document_intents
+                  WHERE agent_id=?1 AND state='candidate' AND rowid>?2
+                  ORDER BY rowid LIMIT ?3",
             )
             .map_err(db)?;
         let ids = stmt
             .query_map(
                 params![
                     agent_id.to_string(),
-                    after.map_or_else(String::new, |id| id.to_string()),
+                    after,
                     limit.clamp(1, 4096) as i64
                 ],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
             )
             .map_err(db)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(db)?;
-        ids.iter().map(|id| parse_id(id, "operation")).collect()
+        ids.iter().map(|(position, id)| Ok((*position, parse_id(id, "operation")?))).collect()
     }
 
     /// One current document row, including a retired one.

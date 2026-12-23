@@ -45,7 +45,7 @@ impl Store {
         let decision: StepDecision = serde_json::from_slice(&bytes)?;
         if decision.output.schema_version != 6 { return Ok(None); }
         let plan = self.native_plan(&decision)?;
-        let name = decision.output.controls.iter().find(|c| c.action_id == id && matches!(c.action, OutputAction::Reply { .. }))
+        let name = decision.output.controls.iter().find(|c| c.action_id == id && matches!(c.action, OutputAction::Reply { .. } | OutputAction::ChannelOp { .. }))
             .and_then(|c| c.tool_call.as_ref()).map(|c| &c.name);
         plan.offered_tools.into_iter().find(|tool| Some(&tool.name) == name && matches!(tool.executor, ToolExecutor::Channel { .. }))
             .map(|tool| Some(tool.executor)).ok_or_else(|| ShenkoError::conflict("publication is missing its frozen channel"))
@@ -98,6 +98,13 @@ impl Store {
                     && (target.schema_version == shenko_types::output::STRUCTURED_PUBLICATION_TARGET_VERSION)
                         == tool.parameters["properties"].get("reply_to_message_id").is_some()
                     && decision.publication_intents.iter().any(|i| i.intent_id == id && i.target == *target && i.content == *text && i.reply_grant_id.is_none()) => { publications.insert(id); }
+                (ToolExecutor::Channel { channel, account, .. }, OutputAction::ChannelOp { target, operation, params })
+                    if target.channel == *channel && target.account == *account
+                    && args["operation"].as_str() == Some(operation)
+                    && args.get("params") == Some(params)
+                    && decision.publication_intents.iter().any(|i| i.intent_id == id && i.target == *target
+                        && i.content == shenko_types::channel::channel_operation_content(operation, params)
+                        && i.reply_grant_id.is_none()) => { publications.insert(id); }
                 (ToolExecutor::Subject { .. }, OutputAction::Remember { text, supersedes_entry_id, knowledge_kind, applicability, sources })
                     if call.name == "remember" => {
                     // 原始参数必须原样解码成已封存的动作：显式 null、缺省和字节都保留。

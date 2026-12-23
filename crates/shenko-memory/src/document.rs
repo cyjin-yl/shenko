@@ -32,7 +32,7 @@
 //! supersession chains and original bytes are untouched here; migration is
 //! one-way and journaled in the store, and a forgotten entry migrates as a
 //! retired version of itself.
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -154,9 +154,9 @@ pub struct MemoryDocumentMigrationOutcome {
 pub struct MemoryDocumentStore {
     store: Arc<Store>,
     knowledge: Arc<GitKnowledgeStore>,
-    /// Observations whose admission row this process has seen. The row is
-    /// never deleted, so they need no further lookup.
-    admitted: parking_lot::Mutex<HashSet<EntityId>>,
+    /// The position up to which every observation of a subject has its
+    /// admission. Admissions are never deleted, so the walk continues there.
+    admitted_through: parking_lot::Mutex<HashMap<EntityId, i64>>,
 }
 
 impl MemoryDocumentStore {
@@ -164,7 +164,7 @@ impl MemoryDocumentStore {
     /// ledger. The repository itself is owned by [`GitKnowledgeStore`]; this
     /// surface publishes into it under the same whole-repository lock.
     pub fn open(store: Arc<Store>, knowledge: Arc<GitKnowledgeStore>) -> Result<Self> {
-        Ok(Self { store, knowledge, admitted: Default::default() })
+        Ok(Self { store, knowledge, admitted_through: Default::default() })
     }
 
     pub fn root(&self) -> &Path {
@@ -1060,25 +1060,21 @@ impl MemoryDocumentStore {
         // The retained set is walked to its end, so a first page of
         // already-admitted observations cannot starve the observation behind
         // it. The first walk of a process looks up every admission; later
-        // walks look up only the observations not yet seen as admitted.
+        // walks continue behind the last one in an unbroken admitted run.
         const ADMISSION_PAGE: usize = 1024;
-        let mut admitted = self.admitted.lock();
-        let mut after = None;
+        let mut positions = self.admitted_through.lock();
+        let through = positions.entry(agent_id).or_insert(0);
         let admissible = 'walk: loop {
-            let page = self.store.memory_document_candidate_ids(agent_id, after, ADMISSION_PAGE)?;
-            let Some(last) = page.last().copied() else { return Ok(None) };
-            for id in page {
-                if admitted.contains(&id) {
-                    continue;
-                }
+            let page = self.store.memory_document_candidates_after(agent_id, *through, ADMISSION_PAGE)?;
+            if page.is_empty() { return Ok(None) }
+            for (position, id) in page {
                 if self.store.memory_document_intent(admission_operation(id))?.is_none() {
                     break 'walk id;
                 }
-                admitted.insert(id);
+                *through = position;
             }
-            after = Some(last);
         };
-        drop(admitted);
+        drop(positions);
         let candidate = self
             .store
             .memory_document_intent(admissible)?

@@ -2,7 +2,10 @@
 
 **Position.** `history.obelisk` is a reference plugin over the existing Node
 installation authority, Cordis lifecycle and native task registry. It adds
-`history.external.query/1`; the current-branch `history.query/1` remains the
+`history.external.query/1`. The planned read-only
+[`/history` tree](../decisions/0015-unified-wasm-space-2026-12-23.md#shape) shows conversation
+history; whether imported archives appear there is undecided, so they stay
+behind this query. The current-branch `history.query/1` remains the
 same capability. The plugin is absent from the subject's available tools
 until its Node unit is explicitly enabled.
 

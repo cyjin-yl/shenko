@@ -111,6 +111,19 @@ pub struct SubmissionView {
     pub accepted_commit: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_step_id: Option<String>,
+    /// Wire identity and committed public text of the selected step, so the
+    /// conversation can render a committed reply as soon as its admission
+    /// fact is known instead of waiting for the replay lane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_step_commit_ref: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_step_commit_seq: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_step_no: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_step_committed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_step_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub committed_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,6 +168,11 @@ impl SubmissionView {
             event_id: None,
             accepted_commit: None,
             selected_step_id: None,
+            selected_step_commit_ref: None,
+            selected_step_commit_seq: None,
+            selected_step_no: None,
+            selected_step_committed_at: None,
+            selected_step_text: None,
             committed_at: None,
             placement: None,
             withdrawal: None,
@@ -704,6 +722,11 @@ impl WebInputService {
             event_id: None,
             accepted_commit: None,
             selected_step_id: None,
+            selected_step_commit_ref: None,
+            selected_step_commit_seq: None,
+            selected_step_no: None,
+            selected_step_committed_at: None,
+            selected_step_text: None,
             committed_at: None,
             placement: None,
             withdrawal: None,
@@ -739,6 +762,16 @@ impl WebInputService {
         let committed = store.event_disposition_commit(subject_id, record.event_id)?;
         view.selected_step_id = selected_step(committed.is_some())?
             .map(|step_id| step_id.to_string());
+        if view.selected_step_id.is_some()
+            && let Ok(Some(facts)) =
+                store.web_input_selection_facts(subject_id, record.event_id)
+        {
+            view.selected_step_commit_ref = Some(facts.commit_ref);
+            view.selected_step_commit_seq = Some(facts.commit_seq);
+            view.selected_step_no = Some(facts.step_no);
+            view.selected_step_committed_at = facts.committed_at;
+            view.selected_step_text = facts.text;
+        }
         view.stage = Some(if committed.is_some() { "committed" }
             else if view.selected_step_id.is_some() { "selected" } else { "accepted" });
         view.committed_at = committed.map(|commit| commit.to_string());
