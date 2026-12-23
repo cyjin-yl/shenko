@@ -5,7 +5,7 @@
 //! kinds. Every handler follows the same contract: arm the durable T1 record
 //! before any external effect, run the real browser work, then settle the
 //! operation with fresh evidence. Nothing is ever replayed.
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Result, anyhow, ensure};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use shenko_store::Store;
@@ -25,75 +25,75 @@ use shenko_types::{
 };
 use std::sync::Arc;
 
+use super::protocol::{FaultStage, fault_stage};
 use super::{
-    ActionRequest, BrowserProvider, ControlRequest, IdentityRequest, ObserveOptions, SessionRequest,
+    ActionRequest, BrowserProvider, ControlOp, ControlRequest, IdentityOp, IdentityRequest,
+    ObserveOptions, PageAction, RequestedMode, SessionRequest, view,
 };
 use std::future::Future;
 
 const CONTRACT: &[u8] = super::CONTRACT;
+/// How many tabs one listing shows.
+const MAX_LISTED_TABS: usize = 24;
 
 /// One handler outcome: what actually happened, in durable form.
-pub(crate) enum BrowserOutcome {
-    /// The work completed; `normalized` is the durable result document.
-    Done {
-        outcome: OperationOutcome,
-        effect: EffectStatus,
-        level: ObservationLevel,
-        normalized: serde_json::Value,
-    },
-    /// The requested capability is honestly unavailable on this node. The
-    /// operation settles Failed with the exact missing thing named.
-    Unavailable {
-        reason: String,
-        detail: String,
-        normalized: serde_json::Value,
-    },
+struct BrowserOutcome {
+    outcome: OperationOutcome,
+    effect: EffectStatus,
+    level: Option<ObservationLevel>,
+    /// The result document the caller reads.
+    normalized: serde_json::Value,
+    /// The whole observation behind it, when the result is a part of it.
+    raw: Option<serde_json::Value>,
 }
 
 impl BrowserOutcome {
-    pub(crate) fn done(
+    fn done(
         outcome: OperationOutcome,
         effect: EffectStatus,
         level: ObservationLevel,
         normalized: serde_json::Value,
     ) -> Self {
-        Self::Done {
+        Self {
             outcome,
             effect,
-            level,
+            level: Some(level),
             normalized,
+            raw: None,
         }
     }
 
-    fn unavailable(reason: &str, detail: String, normalized: serde_json::Value) -> Self {
-        Self::Unavailable {
-            reason: reason.into(),
-            detail,
-            normalized,
-        }
+    fn with_raw(mut self, raw: serde_json::Value) -> Self {
+        self.raw = Some(raw);
+        self
     }
-}
 
-/// Classify a provider error into a typed-unavailable outcome. Runtime
-/// errors that are not capability gaps are returned as-is so the dispatcher
-/// can park the task with an honest reason.
-fn typed_outcome(error: anyhow::Error) -> Result<BrowserOutcome> {
-    let text = error.to_string();
-    let unavailable = text.contains("no installed browser engine")
-        || text.contains("no display capability")
-        || text.contains("virtual-headed mode was requested but unavailable");
-    if unavailable {
-        return Ok(BrowserOutcome::unavailable(
-            "browser_capability_unavailable",
-            text.clone(),
-            serde_json::json!({
-                "status": "unavailable",
-                "reason": "browser_capability_unavailable",
-                "detail": text,
+    /// What a provider error proves. The provider checks its preconditions
+    /// before it sends anything, so an error is a failure without an effect
+    /// unless the engine had already accepted a command that `changes`
+    /// something. A command that was sent and never answered stays unknown.
+    fn failed(error: &anyhow::Error, changes: bool) -> Self {
+        let (outcome, effect) = match fault_stage(error).filter(|_| changes) {
+            Some(FaultStage::Lost) => (OperationOutcome::Interrupted, EffectStatus::Unknown),
+            Some(FaultStage::Answered | FaultStage::Raised) => {
+                (OperationOutcome::Failed, EffectStatus::Partial)
+            }
+            Some(FaultStage::NotSent | FaultStage::Refused) | None => {
+                (OperationOutcome::Failed, EffectStatus::None)
+            }
+        };
+        Self {
+            outcome,
+            effect,
+            level: None,
+            normalized: serde_json::json!({
+                "status": if effect == EffectStatus::Unknown { "unknown" } else { "failed" },
+                "effect": effect,
+                "detail": view::clip(&format!("{error:#}"), 4000),
             }),
-        ));
+            raw: None,
+        }
     }
-    Err(error)
 }
 
 // ---------------------------------------------------------------------------
@@ -101,7 +101,8 @@ fn typed_outcome(error: anyhow::Error) -> Result<BrowserOutcome> {
 // ---------------------------------------------------------------------------
 
 /// Arm the durable T1 record, run the browser work, settle with fresh
-/// evidence. Mirrors the desktop provider's drive; nothing replays.
+/// evidence. Mirrors the desktop provider's drive; nothing replays. `changes`
+/// says whether the work can change the browser or a site.
 #[allow(clippy::too_many_arguments)]
 async fn drive(
     provider: &Arc<BrowserProvider>,
@@ -111,6 +112,7 @@ async fn drive(
     frozen_input: serde_json::Value,
     extra_binding: serde_json::Value,
     acceptance: &str,
+    changes: bool,
     work: impl Future<Output = Result<BrowserOutcome>>,
 ) -> Result<OperationRecord> {
     let store = provider.store();
@@ -139,9 +141,9 @@ async fn drive(
         },
         symbol: format!("{operation_name}.execute"),
         schema: SchemaRef {
-            name: "browser-observation-v1".into(),
+            name: "browser-observation-v2".into(),
             major: 1,
-            digest: shenko_kernel::native_artifact::native_schema_digest("browser-observation-v1", 1),
+            digest: shenko_kernel::native_artifact::native_schema_digest("browser-observation-v2", 1),
         },
     };
     let zero = CommitRef::new(EntityId::nil(), LedgerSeq::ZERO);
@@ -204,36 +206,9 @@ async fn drive(
         return Ok(existing);
     }
 
-    let outcome = match work.await {
-        Ok(outcome) => outcome,
-        Err(error) => match typed_outcome(error) {
-            Ok(outcome) => outcome,
-            Err(error) => return Err(error),
-        },
-    };
-    let (op_outcome, effect, level, normalized) = match outcome {
-        BrowserOutcome::Done {
-            outcome,
-            effect,
-            level,
-            normalized,
-        } => (Some(outcome), effect, Some(level), normalized),
-        BrowserOutcome::Unavailable {
-            reason,
-            detail,
-            normalized,
-        } => {
-            let _ = (reason, detail);
-            (
-                Some(OperationOutcome::Failed),
-                EffectStatus::None,
-                None,
-                normalized,
-            )
-        }
-    };
-    let raw = seal(store, &normalized, "browser-observation")?;
-    let normalized_ref = seal(store, &normalized, "browser-result")?;
+    let outcome = work.await.unwrap_or_else(|error| BrowserOutcome::failed(&error, changes));
+    let normalized_ref = seal(store, &outcome.normalized, "browser-result")?;
+    let raw = seal(store, outcome.raw.as_ref().unwrap_or(&outcome.normalized), "browser-observation")?;
     let evidence = EvidenceReceipt {
         record_schema_version: 1,
         receipt_id: EntityId::new(),
@@ -247,7 +222,7 @@ async fn drive(
         raw_ref: raw,
         decoder_ref: Some(operation.contract_ref.receipt_reader_ref.clone()),
         decode_status: DecodeStatus::Decoded,
-        observation_level: level,
+        observation_level: outcome.level,
         normalized_ref: Some(normalized_ref),
         observed_at: Some(chrono::Utc::now()),
         received_commit: operation.prepared_commit,
@@ -256,8 +231,8 @@ async fn drive(
         invocation.operation_id,
         attempt.attempt_id,
         evidence,
-        op_outcome,
-        effect,
+        Some(outcome.outcome),
+        outcome.effect,
     )
 }
 
@@ -329,19 +304,36 @@ fn effect_contract_builder(
 // browser.session — open / close / list real browser sessions
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum SessionOp {
+    #[default]
+    Open,
+    Close,
+    List,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SessionOpInput {
-    op: Option<String>,
+    /// Default: open.
+    #[serde(default)]
+    op: SessionOp,
+    /// open: the persistent identity; lowercase letters, digits, '-' and '_'. Default: "default".
     profile_id: Option<String>,
-    mode: Option<String>,
+    /// open: default auto.
+    mode: Option<RequestedMode>,
+    /// open: "auto", "chromium", "firefox", or a program name or absolute path.
     engine: Option<String>,
+    /// open: the first page.
     url: Option<String>,
+    /// open: a label for the first tab.
     group: Option<String>,
+    /// close: required.
     session_id: Option<EntityId>,
 }
 
-const SESSION_PROMPT: &str = "browser.session/v1 opens, closes and lists real browser sessions of a real installed engine {\"op\":\"open\"|\"close\"|\"list\",\"profile_id\":\"name\",\"mode\":\"auto\"|\"virtual_headed\"|\"headless\",\"engine\":\"auto\"|\"chromium\"|\"firefox\"|<path>,\"url\":\"https://…\",\"group\":\"label\",\"session_id\":uuid?}. Multiple profiles are persistent identities with separate cookies and storage; the default mode is virtual-headed (a real headful browser on a virtual display, take-over-able by a human), headless is the real no-display option. A reopened profile restores persistent profile state only — live tabs and in-page memory are never restored.";
+const SESSION_PROMPT: &str = "browser.session/v1 opens, closes and lists real browser sessions of an installed engine {\"op\":\"open\"|\"close\"|\"list\",\"profile_id\":\"name\",\"mode\":\"auto\"|\"virtual_headed\"|\"headless\",\"engine\":\"auto\"|\"chromium\"|\"firefox\"|<program name or path>,\"url\":\"https://…\",\"group\":\"label\",\"session_id\":uuid}. open returns the session_id that the other browser tools need. Order of work: open; browser.page observe; browser.control acquire; browser.action; close when done, which also saves recent cookies. Each profile_id is a persistent identity with its own cookies and storage and one open session at a time. The default mode is a headed browser on a virtual display, which a human can take over; headless needs no display. A reopened profile restores persistent profile state only, never live tabs or in-page memory.";
 
 pub struct BrowserSessionHandler {
     provider: Arc<BrowserProvider>,
@@ -354,13 +346,12 @@ impl BrowserSessionHandler {
 
     async fn exec(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         let input: SessionOpInput = serde_json::from_value(invocation.input.clone())?;
-        let op = input.op.clone().unwrap_or_else(|| "open".into());
         let caller = invocation.context.caller_instance_id;
         let node = invocation.task_invocation.node_id.to_string();
-        match op.as_str() {
-            "open" => {
+        match input.op {
+            SessionOp::Open => {
                 let request = SessionRequest {
-                    mode: input.mode.clone(),
+                    mode: input.mode,
                     engine: input.engine.clone(),
                     profile_id: input.profile_id.clone(),
                     url: input.url.clone(),
@@ -376,11 +367,11 @@ impl BrowserSessionHandler {
                 "a real browser process is bound to the persistent profile, its control \
                  endpoint answers, and the session facts name the engine, the mode and the \
                  restore coverage",
+                true,
                 async move {
                     let facts = provider
                         .open_session(request, caller, &node)
-                        .await
-                        .map_err(|error| anyhow!(error))?;
+                        .await?;
                     Ok(BrowserOutcome::done(
                         OperationOutcome::Succeeded,
                         EffectStatus::None,
@@ -390,7 +381,7 @@ impl BrowserSessionHandler {
                 },)
                 .await
             }
-            "close" => {
+            SessionOp::Close => {
                 let session_id = input
                     .session_id
                     .ok_or_else(|| anyhow!("close requires session_id"))?;
@@ -403,11 +394,11 @@ impl BrowserSessionHandler {
                 serde_json::json!({"op": "close"}),
                 "the browser process is stopped, the virtual display is released and the \
                  profile's single write ownership is given back",
+                true,
                 async move {
                     let facts = provider
-                        .close_session(session_id, caller)
-                        .await
-                        .map_err(|error| anyhow!(error))?;
+                        .close_session(session_id)
+                        .await?;
                     Ok(BrowserOutcome::done(
                         OperationOutcome::Succeeded,
                         EffectStatus::None,
@@ -417,7 +408,7 @@ impl BrowserSessionHandler {
                 },)
                 .await
             }
-            "list" => {
+            SessionOp::List => {
                 let frozen = serde_json::json!({"op":"list"});
                 let provider = Arc::clone(&self.provider);
                 drive(&self.provider, invocation,
@@ -426,6 +417,7 @@ impl BrowserSessionHandler {
                 frozen.clone(),
                 serde_json::json!({"op": "list"}),
                 "every live session of this process is listed with its engine, mode and tabs",
+                false,
                 async move {
                     let facts = provider.list_sessions().await?;
                     Ok(BrowserOutcome::done(
@@ -437,7 +429,6 @@ impl BrowserSessionHandler {
                 },)
                 .await
             }
-            other => Err(anyhow!("unknown browser.session op {other}")),
         }
     }
 }
@@ -446,18 +437,38 @@ impl BrowserSessionHandler {
 // browser.page — observe / navigate / tab management (read path)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum PageOp {
+    #[default]
+    Observe,
+    Navigate,
+    Tabs,
+    OpenTab,
+    CloseTab,
+}
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PageOpInput {
-    op: Option<String>,
-    session_id: Option<EntityId>,
+    /// Default: observe.
+    #[serde(default)]
+    op: PageOp,
+    session_id: EntityId,
+    /// Default: the session's oldest open tab. close_tab: required.
     tab_id: Option<String>,
+    /// navigate: required. open_tab: the page to load.
     url: Option<String>,
+    /// observe: the first character of the page text to return; pass text_next_offset to read on.
+    #[serde(default)]
+    text_offset: usize,
+    /// observe: also store a PNG and return its digest.
     screenshot: Option<bool>,
+    /// observe: also return accessibility nodes (Chromium only).
     accessibility: Option<bool>,
 }
 
-const PAGE_PROMPT: &str = "browser.page/v1 reads and navigates pages of a live browser session {\"op\":\"observe\"|\"navigate\"|\"tabs\"|\"open_tab\"|\"close_tab\",\"session_id\":uuid,\"tab_id\":str?,\"url\":\"https://…\",\"screenshot\":bool,\"accessibility\":bool}. observe returns a content-bound observation_id, the page text, structured links/inputs/buttons and an optional screenshot and accessibility tree; later browser.action calls must carry that observation_id, and a page that changed since it was taken rejects the action. Reading never needs an input lease.";
+const PAGE_PROMPT: &str = "browser.page/v1 reads and navigates pages of a live browser session {\"op\":\"observe\"|\"navigate\"|\"tabs\"|\"open_tab\"|\"close_tab\",\"session_id\":uuid,\"tab_id\":str,\"url\":\"https://…\",\"text_offset\":n,\"screenshot\":bool,\"accessibility\":bool}. observe returns observation_id, url, title, the page text and usable_targets (fields, buttons and links with a selector for browser.action). A long page returns a part of its text: call observe again with text_offset set to text_next_offset until it is null; usable_targets_total says how many targets exist. browser.action must carry the newest observation_id of the tab, and a page that changed since rejects the action. navigate waits up to 15 s for the page to load and reports ready_state. Tabs that a page opens are listed by tabs. Reading needs no input lease.";
 
 pub struct BrowserPageHandler {
     provider: Arc<BrowserProvider>,
@@ -470,12 +481,9 @@ impl BrowserPageHandler {
 
     async fn exec(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         let input: PageOpInput = serde_json::from_value(invocation.input.clone())?;
-        let op = input.op.clone().unwrap_or_else(|| "observe".into());
-        let session_id = input
-            .session_id
-            .ok_or_else(|| anyhow!("browser.page requires session_id"))?;
-        match op.as_str() {
-            "observe" => {
+        let session_id = input.session_id;
+        match input.op {
+            PageOp::Observe => {
                 let options = ObserveOptions {
                     screenshot: input.screenshot.unwrap_or(false),
                     accessibility: input.accessibility.unwrap_or(false),
@@ -490,21 +498,22 @@ impl BrowserPageHandler {
                 "the observation is content-bound: its id is the digest of the page state it \
                  actually captured, and its restore coverage says a reopened profile does not \
                  restore live tabs or in-page memory",
+                false,
                 async move {
                     let observation = provider
                         .observe(session_id, input.tab_id.as_deref(), options)
-                        .await
-                        .map_err(|error| anyhow!(error))?;
+                        .await?;
                     Ok(BrowserOutcome::done(
                         OperationOutcome::Succeeded,
                         EffectStatus::None,
                         ObservationLevel::PostconditionVerified,
-                        serde_json::to_value(&observation)?,
-                    ))
+                        view::page(&observation, input.text_offset, view::RESULT_BYTES).into(),
+                    )
+                    .with_raw(serde_json::to_value(&observation)?))
                 },)
                 .await
             }
-            "navigate" => {
+            PageOp::Navigate => {
                 let url = input
                     .url
                     .clone()
@@ -519,38 +528,33 @@ impl BrowserPageHandler {
                 serde_json::json!({"op": "navigate"}),
                 "the engine accepted the navigation and reports the resulting URL, or names \
                  its own refusal (e.g. net::ERR_NAME_NOT_RESOLVED)",
+                true,
                 async move {
                     let session = provider
-                        .session(session_id)
-                        .map_err(|error| anyhow!(error))?;
+                        .session(session_id)?;
                     let tab = provider
                         .resolve_tab(&session, input.tab_id.as_deref())
-                        .await
-                        .map_err(|error| anyhow!(error))?;
-                    let outcome = session
-                        .protocol
-                        .navigate(&tab.handle, &url)
-                        .await
-                        .map_err(|error| anyhow!(error))?;
-                    let (success, effect, detail) = match &outcome.error_text {
-                        Some(error) => (false, EffectStatus::None, error.clone()),
-                        None => (true, EffectStatus::None, outcome.url.clone()),
-                    };
+                        .await?;
+                    let outcome = provider.navigate(&session, &tab.handle, &url).await?;
                     Ok(BrowserOutcome::done(
-                        if success {
+                        if outcome.error_text.is_none() {
                             OperationOutcome::Succeeded
                         } else {
                             OperationOutcome::Failed
                         },
-                        effect,
+                        if outcome.stopped { EffectStatus::Partial } else { EffectStatus::None },
                         ObservationLevel::RemoteCompleted,
-                        serde_json::to_value(&outcome)?,
-                    )
-                    .with_detail(detail))
+                        serde_json::json!({
+                            "url": view::clip(&outcome.url, 1000),
+                            "error_text": outcome.error_text,
+                            "ready_state": outcome.ready_state,
+                            "tab_id": tab.handle.id,
+                        }),
+                    ))
                 },)
                 .await
             }
-            "tabs" => {
+            PageOp::Tabs => {
                 let frozen = serde_json::json!({"op":"tabs","session_id":session_id});
                 let provider = Arc::clone(&self.provider);
                 drive(&self.provider, invocation,
@@ -559,26 +563,25 @@ impl BrowserPageHandler {
                 frozen.clone(),
                 serde_json::json!({"op": "tabs"}),
                 "the engine lists its own open tabs",
+                false,
                 async move {
                     let session = provider
-                        .session(session_id)
-                        .map_err(|error| anyhow!(error))?;
-                    let tabs = session
-                        .protocol
-                        .list_tabs()
-                        .await
-                        .map_err(|error| anyhow!(error))?;
+                        .session(session_id)?;
+                    provider.sync_tabs(&session).await?;
+                    let mut tabs = provider.tab_facts(&session).await;
+                    let total = tabs.len();
+                    tabs.truncate(MAX_LISTED_TABS);
                     Ok(BrowserOutcome::done(
                         OperationOutcome::Succeeded,
                         EffectStatus::None,
                         ObservationLevel::PostconditionVerified,
-                        serde_json::json!({"tabs": tabs}),
+                        serde_json::json!({"tabs": tabs, "tabs_total": total}),
                     ))
                 },)
                 .await
             }
-            "open_tab" => {
-                let url = input.url.clone().unwrap_or_else(|| "about:blank".into());
+            PageOp::OpenTab => {
+                let url = input.url.clone().unwrap_or_else(|| super::session::BLANK.into());
                 ensure!(url.len() <= 4096, "url is too long");
                 let frozen = serde_json::json!({"op":"open_tab","session_id":session_id,"url":url});
                 let provider = Arc::clone(&self.provider);
@@ -588,25 +591,26 @@ impl BrowserPageHandler {
                 frozen.clone(),
                 serde_json::json!({"op": "open_tab"}),
                 "the engine created a new tab and reports its own tab id",
+                true,
                 async move {
                     let session = provider
-                        .session(session_id)
-                        .map_err(|error| anyhow!(error))?;
-                    let tab = session
-                        .protocol
-                        .create_tab(&url)
-                        .await
-                        .map_err(|error| anyhow!(error))?;
+                        .session(session_id)?;
+                    let (tab, navigation) = provider.open_tab(&session, &url, "default".into()).await?;
                     Ok(BrowserOutcome::done(
                         OperationOutcome::Succeeded,
                         EffectStatus::None,
                         ObservationLevel::PostconditionVerified,
-                        serde_json::to_value(&tab)?,
+                        serde_json::json!({
+                            "tab_id": tab.id,
+                            "url": navigation.as_ref().map(|outcome| view::clip(&outcome.url, 1000)),
+                            "error_text": navigation.as_ref().and_then(|outcome| outcome.error_text.clone()),
+                            "ready_state": navigation.and_then(|outcome| outcome.ready_state),
+                        }),
                     ))
                 },)
                 .await
             }
-            "close_tab" => {
+            PageOp::CloseTab => {
                 let tab_id = input
                     .tab_id
                     .clone()
@@ -619,54 +623,24 @@ impl BrowserPageHandler {
                 frozen.clone(),
                 serde_json::json!({"op": "close_tab"}),
                 "the engine closed the tab",
+                true,
                 async move {
                     let session = provider
-                        .session(session_id)
-                        .map_err(|error| anyhow!(error))?;
-                    let tab = provider
-                        .resolve_tab(&session, Some(&tab_id))
-                        .await
-                        .map_err(|error| anyhow!(error))?;
-                    session
-                        .protocol
-                        .close_tab(&tab.handle)
-                        .await
-                        .map_err(|error| anyhow!(error))?;
+                        .session(session_id)?;
+                    let closed = provider.close_tab(&session, &tab_id).await?;
                     Ok(BrowserOutcome::done(
-                        OperationOutcome::Succeeded,
+                        if closed { OperationOutcome::Succeeded } else { OperationOutcome::Failed },
                         EffectStatus::None,
                         ObservationLevel::PostconditionVerified,
-                        serde_json::json!({"closed": tab_id}),
+                        serde_json::json!({
+                            "tab_id": tab_id,
+                            "closed": closed,
+                            "detail": (!closed).then_some("the engine accepted the close but still lists the tab"),
+                        }),
                     ))
                 },)
                 .await
             }
-            other => Err(anyhow!("unknown browser.page op {other}")),
-        }
-    }
-}
-
-impl BrowserOutcome {
-    fn with_detail(self, detail: String) -> Self {
-        match self {
-            BrowserOutcome::Done {
-                outcome,
-                effect,
-                level,
-                normalized,
-            } => {
-                let mut normalized = normalized;
-                if let Some(object) = normalized.as_object_mut() {
-                    object.insert("detail".into(), serde_json::Value::String(detail));
-                }
-                BrowserOutcome::Done {
-                    outcome,
-                    effect,
-                    level,
-                    normalized,
-                }
-            }
-            other => other,
         }
     }
 }
@@ -675,17 +649,22 @@ impl BrowserOutcome {
 // browser.action — bound, leased page actions
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ActionOpInput {
-    session_id: Option<EntityId>,
+    session_id: EntityId,
+    /// Default: the session's oldest open tab.
     tab_id: Option<String>,
-    observation_id: Option<String>,
-    lease_token: Option<EntityId>,
-    actions: Option<serde_json::Value>,
+    /// The newest observation_id of this tab.
+    observation_id: String,
+    /// From browser.control acquire.
+    lease_token: EntityId,
+    /// Run in order.
+    #[schemars(length(min = 1, max = 32))]
+    actions: Vec<PageAction>,
 }
 
-const ACTION_PROMPT: &str = "browser.action/v1 performs page actions bound to one observation and one input lease {\"session_id\":uuid,\"tab_id\":str?,\"observation_id\":\"blake3:…\",\"lease_token\":uuid,\"actions\":[{\"kind\":\"navigate\",\"url\":\"…\"}|{\"kind\":\"click\",\"selector\":\"…\"}|{\"kind\":\"click\",\"text\":\"Sign in\"}|{\"kind\":\"fill\",\"selector\":\"…\",\"value\":\"…\",\"submit\":bool}|{\"kind\":\"type\",\"text\":\"…\"}|{\"kind\":\"press\",\"key\":\"Enter\"}|{\"kind\":\"scroll\",\"dy\":n}|{\"kind\":\"wait_for\",\"selector\":\"…\",\"timeout_ms\":n}|{\"kind\":\"evaluate\",\"script\":\"…\"}|{\"kind\":\"screenshot\"}]}. Actions run only while the controller epoch is live; a human takeover revokes it and the agent's late input is rejected. A delivered action whose effect cannot be seen is recorded unknown, never replayed.";
+const ACTION_PROMPT: &str = "browser.action/v1 performs page actions bound to one observation and one input lease {\"session_id\":uuid,\"tab_id\":str,\"observation_id\":\"blake3:…\",\"lease_token\":uuid,\"actions\":[{\"kind\":\"navigate\",\"url\":\"…\"}|{\"kind\":\"click\",\"selector\":\"…\"}|{\"kind\":\"click\",\"text\":\"Sign in\"}|{\"kind\":\"fill\",\"selector\":\"…\",\"value\":\"…\",\"submit\":bool}|{\"kind\":\"type\",\"text\":\"…\"}|{\"kind\":\"press\",\"key\":\"Enter\"}|{\"kind\":\"scroll\",\"dy\":n}|{\"kind\":\"wait_for\",\"selector\":\"…\",\"timeout_ms\":n}|{\"kind\":\"evaluate\",\"script\":\"…\"}|{\"kind\":\"screenshot\"}]}. The result has one receipt per action, then the page after the batch with its new observation_id for the next call. A receipt with effect partial means the page took the input but nobody checked what the application did: read the page that follows, or observe again if it loads later. transport rejected or refused means the action was not run, and detail says why. unknown means it was sent and never answered; do not repeat it before you looked at the page. evaluate returns any value, a plain string too; about 4 KB of it is shown when it is the only action, so return only the part you need. While an action runs, alerts are accepted and confirm or prompt dialogs dismissed; notices lists them and any tab that opened. A human takeover revokes the lease and rejects later input.";
 
 pub struct BrowserActionHandler {
     provider: Arc<BrowserProvider>,
@@ -698,19 +677,7 @@ impl BrowserActionHandler {
 
     async fn exec(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         let input: ActionOpInput = serde_json::from_value(invocation.input.clone())?;
-        let session_id = input
-            .session_id
-            .ok_or_else(|| anyhow!("browser.action requires session_id"))?;
-        let observation_id = input
-            .observation_id
-            .clone()
-            .ok_or_else(|| anyhow!("browser.action requires observation_id"))?;
-        let lease_token = input
-            .lease_token
-            .ok_or_else(|| anyhow!("browser.action requires lease_token"))?;
-        let actions: Vec<super::PageAction> =
-            serde_json::from_value(input.actions.clone().unwrap_or(serde_json::json!([])))
-                .context("parse browser action list")?;
+        let ActionOpInput { session_id, tab_id, observation_id, lease_token, actions } = input;
         ensure!(
             !actions.is_empty() && actions.len() <= 32,
             "actions must be 1..=32 entries"
@@ -718,7 +685,7 @@ impl BrowserActionHandler {
         let caller = invocation.context.caller_instance_id;
         let frozen = serde_json::json!({
             "session_id": session_id,
-            "tab_id": input.tab_id,
+            "tab_id": tab_id,
             "observation_id": observation_id,
             "lease_token": lease_token,
             "actions": actions,
@@ -730,18 +697,18 @@ impl BrowserActionHandler {
         frozen.clone(),
         serde_json::json!({"op": "action"}),
         "every action ran only after the bound observation re-verified and the lease epoch \
-         was live; a delivered action without a visible effect is recorded unknown",
+         was live; each receipt says how far its action got and what is not verified",
+        false,
         async move {
             let report = provider
                 .act(ActionRequest {
                     session_id,
-                    tab_id: input.tab_id.clone(),
+                    tab_id,
                     observation_id,
                     lease_token,
                     actions,
                 }, caller)
-                .await
-                .map_err(|error| anyhow!(error))?;
+                .await?;
             let effect = match report.effect.as_str() {
                 "complete" => EffectStatus::Complete,
                 "partial" => EffectStatus::Partial,
@@ -753,12 +720,18 @@ impl BrowserActionHandler {
             } else {
                 ObservationLevel::RemoteCompleted
             };
+            let acknowledged = report.receipts.iter().any(|receipt| receipt.transport == "acked");
             Ok(BrowserOutcome::done(
-                OperationOutcome::Succeeded,
+                match effect {
+                    EffectStatus::Unknown => OperationOutcome::Interrupted,
+                    _ if acknowledged => OperationOutcome::Succeeded,
+                    _ => OperationOutcome::Failed,
+                },
                 effect,
                 level,
-                serde_json::to_value(&report)?,
-            ))
+                view::report(&report),
+            )
+            .with_raw(serde_json::to_value(&report)?))
         },)
         .await
     }
@@ -768,16 +741,19 @@ impl BrowserActionHandler {
 // browser.control — controller epoch / input lease
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ControlOpInput {
-    op: Option<String>,
-    session_id: Option<EntityId>,
+    /// Default: status.
+    #[serde(default)]
+    op: ControlOp,
+    session_id: EntityId,
     role: Option<super::ControllerRole>,
+    /// release: the lease to give back.
     lease_token: Option<EntityId>,
 }
 
-const CONTROL_PROMPT: &str = "browser.control/v1 manages the single controller of a live browser session {\"op\":\"acquire\"|\"release\"|\"takeover\"|\"hand_back\"|\"status\",\"session_id\":uuid,\"role\":\"agent\"|\"human\",\"lease_token\":uuid?}. Exactly one controller writes input at a time: takeover revokes the agent's epoch so its late input is rejected; hand_back lets the agent acquire a new lease and observe again. Reading never needs the lease.";
+const CONTROL_PROMPT: &str = "browser.control/v1 manages the single controller of a live browser session {\"op\":\"acquire\"|\"release\"|\"takeover\"|\"hand_back\"|\"status\",\"session_id\":uuid,\"role\":\"agent\"|\"human\",\"lease_token\":uuid?}. acquire returns the lease_token that browser.action needs. Exactly one controller writes input at a time: takeover revokes the agent's epoch so its late input is rejected; hand_back lets the agent acquire a new lease and observe again. Reading never needs the lease.";
 
 pub struct BrowserControlHandler {
     provider: Arc<BrowserProvider>,
@@ -790,10 +766,7 @@ impl BrowserControlHandler {
 
     async fn exec(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         let input: ControlOpInput = serde_json::from_value(invocation.input.clone())?;
-        let op = input.op.clone().unwrap_or_else(|| "status".into());
-        let session_id = input
-            .session_id
-            .ok_or_else(|| anyhow!("browser.control requires session_id"))?;
+        let ControlOpInput { op, session_id, .. } = input;
         let caller = invocation.context.caller_instance_id;
         let frozen = serde_json::json!({
             "op": op,
@@ -809,6 +782,7 @@ impl BrowserControlHandler {
         serde_json::json!({"op": op}),
         "exactly one controller holds the session's input at any time; a takeover moves the \
          controller epoch so the previous controller's late input is rejected",
+        false,
         async move {
             let facts = provider
                 .control(
@@ -820,8 +794,7 @@ impl BrowserControlHandler {
                     },
                     caller,
                 )
-                .await
-                .map_err(|error| anyhow!(error))?;
+                .await?;
             Ok(BrowserOutcome::done(
                 OperationOutcome::Succeeded,
                 EffectStatus::None,
@@ -837,14 +810,20 @@ impl BrowserControlHandler {
 // browser.identity — persistent identities and storageState
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct IdentityOpInput {
-    op: Option<String>,
+    /// Default: list.
+    #[serde(default)]
+    op: IdentityOp,
+    /// create, describe: required.
     profile_id: Option<String>,
+    /// create: "chromium" (default) or "firefox".
     engine: Option<String>,
+    /// export_state, import_state: required.
     session_id: Option<EntityId>,
     tab_id: Option<String>,
+    /// import_state: the exported storage state document.
     state: Option<serde_json::Value>,
 }
 
@@ -861,9 +840,7 @@ impl BrowserIdentityHandler {
 
     async fn exec(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         let input: IdentityOpInput = serde_json::from_value(invocation.input.clone())?;
-        let op = input.op.clone().unwrap_or_else(|| "list".into());
-        let caller = invocation.context.caller_instance_id;
-        let node = invocation.task_invocation.node_id.to_string();
+        let op = input.op;
         let frozen = serde_json::json!({
             "op": op,
             "profile_id": input.profile_id,
@@ -878,6 +855,7 @@ impl BrowserIdentityHandler {
         "the operation is bound to the real profile directory or the live session's own \
          storage; storageState is reported as the weaker form it is, never as live page \
          continuity",
+        matches!(op, IdentityOp::ImportState),
         async move {
             let facts = provider
                 .identity_op(IdentityRequest {
@@ -887,9 +865,8 @@ impl BrowserIdentityHandler {
                     session_id: input.session_id,
                     tab_id: input.tab_id,
                     state: input.state,
-                }, caller, &node)
-                .await
-                .map_err(|error| anyhow!(error))?;
+                })
+                .await?;
             Ok(BrowserOutcome::done(
                 OperationOutcome::Succeeded,
                 EffectStatus::None,
@@ -909,6 +886,10 @@ impl BrowserIdentityHandler {
 impl NativeTaskHandler for BrowserSessionHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         descriptor_for("browser.session", "browser.session.manage/v1", SESSION_PROMPT)
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<SessionOpInput>()
     }
 
     fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
@@ -955,6 +936,10 @@ impl NativeTaskHandler for BrowserPageHandler {
         descriptor_for("browser.page", "browser.page.observe/v1", PAGE_PROMPT)
     }
 
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<PageOpInput>()
+    }
+
     fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
         let descriptor = self.descriptor()?;
         Ok(vec![effect_contract_builder(&descriptor, "browser.page")
@@ -990,6 +975,10 @@ impl NativeTaskHandler for BrowserPageHandler {
 impl NativeTaskHandler for BrowserActionHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         descriptor_for("browser.action", "browser.action.perform/v1", ACTION_PROMPT)
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<ActionOpInput>()
     }
 
     fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
@@ -1029,6 +1018,10 @@ impl NativeTaskHandler for BrowserControlHandler {
         descriptor_for("browser.control", "browser.control.lease/v1", CONTROL_PROMPT)
     }
 
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<ControlOpInput>()
+    }
+
     fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
         let descriptor = self.descriptor()?;
         Ok(vec![effect_contract_builder(&descriptor, "browser.control")
@@ -1063,6 +1056,10 @@ impl NativeTaskHandler for BrowserControlHandler {
 impl NativeTaskHandler for BrowserIdentityHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         descriptor_for("browser.identity", "browser.identity.manage/v1", IDENTITY_PROMPT)
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<IdentityOpInput>()
     }
 
     fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
@@ -1220,4 +1217,31 @@ fn resolve_reconcile_session(
         .values()
         .find(|session| session.profile_id == profile_id)
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::protocol::fault;
+    use super::*;
+
+    /// Only a command that was sent and never answered keeps an operation
+    /// open. Every other error settles it with the reason.
+    #[test]
+    fn provider_errors_settle_unless_a_sent_command_was_lost() {
+        use EffectStatus::{None, Partial, Unknown};
+        for (error, changes, effect) in [
+            (anyhow!("unknown tab tab-9"), true, None),
+            (fault(FaultStage::NotSent, "the connection is closed"), true, None),
+            (fault(FaultStage::Refused, "invalid argument"), true, None),
+            (fault(FaultStage::Answered, "target crashed"), true, Partial),
+            (fault(FaultStage::Lost, "no answer"), true, Unknown),
+            (fault(FaultStage::Lost, "no answer"), false, None),
+        ] {
+            let text = error.to_string();
+            let outcome = BrowserOutcome::failed(&error.context("navigate"), changes);
+            assert_eq!(outcome.effect, effect, "{text}");
+            assert_eq!(outcome.outcome == OperationOutcome::Interrupted, effect == Unknown, "{text}");
+            assert!(outcome.normalized["detail"].as_str().unwrap().contains(&text), "{}", outcome.normalized);
+        }
+    }
 }

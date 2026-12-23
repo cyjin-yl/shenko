@@ -1265,7 +1265,7 @@ impl NativeChildService {
                     &self.store,
                     &claim.task,
                     "handler_failed",
-                    &format!("tool handler did not produce a settled result: {error}"),
+                    &format!("tool handler did not produce a settled result: {error:#}"),
                     true,
                 );
                 return Ok(unavailable(

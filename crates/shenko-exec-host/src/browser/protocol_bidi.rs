@@ -4,8 +4,11 @@
 //! and replies arrive as `success`/`error` envelopes. BiDi has no
 //! accessibility domain in this adapter, so the AX path honestly reports
 //! "unavailable" instead of inventing nodes.
-use super::protocol::{AxNode, BrowserProtocol, Cookie, NavOutcome, TabHandle, TabInfo, WsClient};
-use anyhow::{Context, Result, anyhow, bail};
+use super::protocol::{
+    AxNode, BrowserProtocol, Cookie, FaultStage, NavOutcome, TabHandle, TabInfo, WsClient, fault,
+    script_value,
+};
+use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 
 /// A real WebDriver BiDi client bound to one Firefox-family browser process.
@@ -18,7 +21,7 @@ pub struct BidiClient {
 
 impl BidiClient {
     pub async fn connect(endpoint: String, product: String) -> Result<Self> {
-        let ws = WsClient::connect(&endpoint).await?;
+        let ws = WsClient::connect(&endpoint, None).await?;
         let result = ws
             .request("session.new", json!({"capabilities": {}}), None)
             .await
@@ -61,7 +64,7 @@ impl BrowserProtocol for BidiClient {
         self.product.clone()
     }
 
-    async fn create_tab(&self, url: &str) -> Result<TabHandle> {
+    async fn create_tab(&self) -> Result<TabHandle> {
         let result = self
             .call("browsingContext.create", json!({"type": "tab"}))
             .await
@@ -71,18 +74,7 @@ impl BrowserProtocol for BidiClient {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("BiDi create returned no context id"))?
             .to_string();
-        if !url.is_empty() && url != "about:blank" {
-            let _ = self
-                .call(
-                    "browsingContext.navigate",
-                    json!({"context": context, "url": url, "wait": "complete"}),
-                )
-                .await;
-        }
-        Ok(TabHandle {
-            id: context,
-            kind: "bidi-context".into(),
-        })
+        Ok(TabHandle { id: context })
     }
 
     async fn list_tabs(&self) -> Result<Vec<TabInfo>> {
@@ -148,21 +140,12 @@ impl BrowserProtocol for BidiClient {
             .and_then(Value::as_str)
             .unwrap_or(url)
             .to_string();
-        let ready_state = self
-            .evaluate_json(tab, "JSON.stringify({readyState: document.readyState})")
-            .await
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("readyState")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
         Ok(NavOutcome {
             url: navigated,
             loader: None,
             error_text,
-            ready_state,
+            stopped: false,
+            ready_state: None,
         })
     }
 
@@ -185,19 +168,9 @@ impl BrowserProtocol for BidiClient {
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or("page script raised an exception");
-            bail!("{text}");
+            return Err(fault(FaultStage::Raised, text));
         }
-        let value = result
-            .get("result")
-            .and_then(|inner| inner.get("value"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        match value {
-            Value::String(text) => {
-                serde_json::from_str(&text).context("page script did not return a JSON document")
-            }
-            other => Ok(other),
-        }
+        Ok(script_value(result.pointer("/result/value").cloned().unwrap_or(Value::Null)))
     }
 
     async fn screenshot(&self, tab: &TabHandle) -> Result<Vec<u8>> {
@@ -354,6 +327,10 @@ impl BrowserProtocol for BidiClient {
         .await
         .context("BiDi wheel action failed")?;
         Ok(())
+    }
+
+    async fn close_browser(&self) {
+        let _ = self.call("browser.close", json!({})).await;
     }
 
     async fn shutdown(&self) {

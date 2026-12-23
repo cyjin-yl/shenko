@@ -15,14 +15,13 @@
 //! - The protocol client is bound to one browser process. A crashed engine is
 //!   a dead session, not a resumable one; recovery re-opens the profile and
 //!   reports a NEW run identity.
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, oneshot};
 use tokio_tungstenite::MaybeTlsStream;
@@ -30,12 +29,19 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+/// Longest wait for the websocket handshake with a local engine.
+const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Longest wait for one protocol reply: above any bounded browser wait
 /// (30 s) and a slow page load, below holding a worker slot indefinitely.
 const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Largest page payload the adapter returns as text (bytes).
-pub const MAX_TEXT_BYTES: usize = 256 * 1024;
+/// Longest wait for the engine to answer `Page.navigate` (it answers when the
+/// server does).
+pub(super) const NAVIGATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Longest wait for a navigated page to finish loading. A page that is still
+/// loading after it is usable and reports its own `readyState`.
+pub(super) const LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// Largest script an action may carry.
 pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 /// Largest typed text an action may carry.
@@ -44,6 +50,43 @@ pub const MAX_TYPED_CHARS: usize = 4096;
 pub const MAX_TARGETS: usize = 256;
 /// Largest number of accessibility nodes an observation carries.
 pub const MAX_AX_NODES: usize = 256;
+
+// ---------------------------------------------------------------------------
+// How far a failed command got
+// ---------------------------------------------------------------------------
+
+/// How far a command got before it failed. Only `Lost` leaves its effect
+/// unknown: the command was sent and no answer to it was read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FaultStage {
+    /// The connection was already gone; nothing was sent.
+    NotSent,
+    /// The engine answered that it did not run the command.
+    Refused,
+    /// The engine accepted the command and answered with an error.
+    Answered,
+    /// The page script ran and raised an exception.
+    Raised,
+    /// The command was sent and its answer never arrived.
+    Lost,
+}
+
+/// A failed protocol command.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct ProtocolFault {
+    pub stage: FaultStage,
+    pub message: String,
+}
+
+pub(super) fn fault(stage: FaultStage, message: impl Into<String>) -> anyhow::Error {
+    ProtocolFault { stage, message: message.into() }.into()
+}
+
+/// The stage of the protocol fault behind an error, when there is one.
+pub(super) fn fault_stage(error: &anyhow::Error) -> Option<FaultStage> {
+    error.downcast_ref::<ProtocolFault>().map(|fault| fault.stage)
+}
 
 // ---------------------------------------------------------------------------
 // Shared protocol types
@@ -55,7 +98,6 @@ pub const MAX_AX_NODES: usize = 256;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TabHandle {
     pub id: String,
-    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,7 +116,19 @@ pub struct NavOutcome {
     pub url: String,
     pub loader: Option<String>,
     pub error_text: Option<String>,
+    /// The server had not answered in time and loading was stopped: the
+    /// request may have reached it.
+    pub stopped: bool,
     pub ready_state: Option<String>,
+}
+
+/// What the current document of a tab reports about itself.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PageState {
+    pub url: String,
+    pub title: String,
+    pub ready_state: String,
 }
 
 /// A browser cookie in a protocol-neutral shape.
@@ -159,12 +213,55 @@ pub trait BrowserProtocol: Send + Sync {
     fn endpoint(&self) -> String;
     /// The browser's own reported product/version string.
     fn product(&self) -> String;
-    async fn create_tab(&self, url: &str) -> Result<TabHandle>;
+    /// Open an empty tab.
+    async fn create_tab(&self) -> Result<TabHandle>;
     async fn list_tabs(&self) -> Result<Vec<TabInfo>>;
     async fn close_tab(&self, tab: &TabHandle) -> Result<()>;
     async fn navigate(&self, tab: &TabHandle, url: &str) -> Result<NavOutcome>;
-    /// Evaluate a script that must produce a JSON string; the adapter parses
-    /// it and returns real JSON.
+    /// The loader of the tab's current document, when the engine names one.
+    async fn document_loader(&self, _tab: &TabHandle) -> Option<String> {
+        None
+    }
+    /// Wait until the document of `loader` (any document when `None`) has
+    /// loaded, at most `limit`. Returns the last state the page reported.
+    async fn wait_loaded(
+        &self,
+        tab: &TabHandle,
+        loader: Option<&str>,
+        limit: std::time::Duration,
+    ) -> Option<PageState> {
+        const POLL: std::time::Duration = std::time::Duration::from_millis(100);
+        let mut last = None;
+        let _ = tokio::time::timeout(limit, async {
+            // The previous document answers until the new one is committed.
+            while let (Some(wanted), Some(current)) = (loader, self.document_loader(tab).await) {
+                if current == wanted {
+                    break;
+                }
+                tokio::time::sleep(POLL).await;
+            }
+            loop {
+                match self.evaluate_json(tab, super::scripts::PAGE_STATE_SCRIPT).await {
+                    Ok(value) => {
+                        let state: PageState = serde_json::from_value(value).unwrap_or_default();
+                        let loaded = state.ready_state == "complete";
+                        last = Some(state);
+                        if loaded {
+                            return;
+                        }
+                    }
+                    // A document being replaced refuses scripts for a moment.
+                    Err(error) if fault_stage(&error) == Some(FaultStage::Answered) => {}
+                    Err(_) => return,
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        })
+        .await;
+        last
+    }
+    /// Evaluate a script. A string result that is JSON is parsed; any other
+    /// string is returned as it is.
     async fn evaluate_json(&self, tab: &TabHandle, script: &str) -> Result<Value>;
     async fn screenshot(&self, tab: &TabHandle) -> Result<Vec<u8>>;
     /// The browser's own accessibility tree, when the engine exposes one.
@@ -178,19 +275,34 @@ pub trait BrowserProtocol: Send + Sync {
     async fn press_key(&self, tab: &TabHandle, key: &str) -> Result<()>;
     /// Scroll the viewport by a real wheel/gesture amount.
     async fn scroll(&self, tab: &TabHandle, delta_y: f64) -> Result<()>;
+    /// Page events the adapter answered by itself since the last call, in
+    /// plain words.
+    fn take_notices(&self) -> Vec<String> {
+        vec![]
+    }
+    /// Ask the engine to exit by itself, so it writes its profile.
+    async fn close_browser(&self);
     async fn shutdown(&self);
+}
+
+/// A string result of a page script: parsed when it is JSON.
+pub(super) fn script_value(value: Value) -> Value {
+    match value {
+        Value::String(text) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        other => other,
+    }
 }
 
 // ---------------------------------------------------------------------------
 // WebSocket JSON transport
 // ---------------------------------------------------------------------------
 
-type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value>>>>>;
+/// Requests waiting for their reply; `None` once the connection has ended.
+type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Result<Value>>>>>>;
 
 /// A multiplexed JSON-over-WebSocket client. Requests are correlated by the
-/// protocol's own numeric id; unsolicited events are consumed, never guessed
-/// at, and a closed connection fails every outstanding request instead of
-/// hanging it.
+/// protocol's own numeric id; unsolicited events go to `events`, and a closed
+/// connection fails every outstanding request instead of hanging it.
 pub struct WsClient {
     sink: Mutex<futures::stream::SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>>,
     pending: Pending,
@@ -198,15 +310,19 @@ pub struct WsClient {
 }
 
 impl WsClient {
-    pub async fn connect(url: &str) -> Result<Self> {
+    pub async fn connect(
+        url: &str,
+        events: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    ) -> Result<Self> {
         let request = url
             .into_client_request()
             .context("browser protocol endpoint is not a valid websocket URL")?;
-        let (stream, _response) = tokio_tungstenite::connect_async(request)
+        let (stream, _response) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(request))
             .await
+            .context("the browser protocol endpoint did not answer the websocket handshake")?
             .context("browser protocol websocket handshake failed")?;
         let (sink, mut source) = stream.split();
-        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let reader_pending = Arc::clone(&pending);
         tokio::spawn(async move {
             while let Some(message) = source.next().await {
@@ -219,20 +335,24 @@ impl WsClient {
                 let Ok(value) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
-                // Only replies carry an id. Events are consumed here and never
-                // mistaken for an answer.
+                // Only replies carry an id. An event is never an answer.
                 let Some(id) = value.get("id").and_then(Value::as_u64) else {
+                    if let Some(events) = &events {
+                        let _ = events.send(value);
+                    }
                     continue;
                 };
-                let waiter = reader_pending.lock().await.remove(&id);
+                let waiter = reader_pending.lock().await.as_mut().and_then(|waiters| waiters.remove(&id));
                 if let Some(waiter) = waiter {
                     let payload = protocol_result(&value);
                     let _ = waiter.send(payload);
                 }
             }
-            let mut guard = reader_pending.lock().await;
-            for (_, waiter) in guard.drain() {
-                let _ = waiter.send(Err(anyhow!("browser protocol connection closed")));
+            for waiter in reader_pending.lock().await.take().into_iter().flat_map(HashMap::into_values) {
+                let _ = waiter.send(Err(fault(
+                    FaultStage::Lost,
+                    "the browser connection closed before a reply; the effect of the command is unknown",
+                )));
             }
         });
         Ok(Self {
@@ -248,39 +368,60 @@ impl WsClient {
         params: Value,
         session: Option<&str>,
     ) -> Result<Value> {
+        self.request_within(method, params, session, REPLY_TIMEOUT).await
+    }
+
+    /// One command and its reply. A command can wait forever on a page that
+    /// stays loaded (a script awaiting a promise that never settles), holding
+    /// one of the shared native worker slots, so every reply is bounded.
+    pub async fn request_within(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+        limit: std::time::Duration,
+    ) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
+        match self.pending.lock().await.as_mut() {
+            Some(waiters) => waiters.insert(id, tx),
+            None => {
+                return Err(fault(
+                    FaultStage::NotSent,
+                    format!("the browser connection is closed; {method} was not sent"),
+                ));
+            }
+        };
         let mut message = json!({"id": id, "method": method, "params": params});
         if let Some(session) = session {
             message["sessionId"] = json!(session);
         }
-        let send = self
-            .sink
-            .lock()
-            .await
-            .send(Message::text(message.to_string()))
-            .await;
-        if let Err(error) = send {
-            self.pending.lock().await.remove(&id);
-            return Err(anyhow!("browser protocol send failed: {error}"));
+        let exchange = async {
+            self.sink
+                .lock()
+                .await
+                .send(Message::text(message.to_string()))
+                .await
+                .map_err(|error| {
+                    fault(
+                        FaultStage::Lost,
+                        format!("sending {method} to the browser failed: {error}; its effect is unknown"),
+                    )
+                })?;
+            rx.await.unwrap_or_else(|_| {
+                Err(fault(FaultStage::Lost, format!("the browser connection closed before {method} was answered")))
+            })
+        };
+        let result = tokio::time::timeout(limit, exchange).await.unwrap_or_else(|_| {
+            Err(fault(
+                FaultStage::Lost,
+                format!("{method} got no reply within {}s; its effect is unknown", limit.as_secs()),
+            ))
+        });
+        if let Some(waiters) = self.pending.lock().await.as_mut() {
+            waiters.remove(&id);
         }
-        // A command can wait forever on a page that stays loaded (a model
-        // script awaiting a promise that never settles), holding one of the
-        // shared native worker slots. Bound every reply; the outcome of an
-        // expired command is unknown, not failed, so callers keep treating it
-        // as an observation they did not get.
-        match tokio::time::timeout(REPLY_TIMEOUT, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(anyhow!("browser protocol connection closed before a reply")),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(anyhow!(
-                    "browser protocol {method} got no reply within {}s; its effect is unknown",
-                    REPLY_TIMEOUT.as_secs()
-                ))
-            }
-        }
+        result
     }
 
     pub async fn close(&self) {
@@ -288,83 +429,29 @@ impl WsClient {
     }
 }
 
-/// Extract the protocol's own error, if the reply carries one.
+/// The result of a reply, or the engine's own error. BiDi names its error in
+/// `error` and explains it in `message`; CDP nests a code and a message.
 fn protocol_result(value: &Value) -> Result<Value> {
-    if let Some(error) = value.get("error") {
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("browser protocol error");
-        let detail = error
-            .get("data")
-            .and_then(Value::as_str)
-            .filter(|data| !data.is_empty());
-        return Err(anyhow!(
-            "{message}{}",
-            detail.map(|data| format!(" ({data})")).unwrap_or_default()
-        ));
-    }
-    Ok(value.get("result").cloned().unwrap_or(Value::Null))
-}
-
-// ---------------------------------------------------------------------------
-// Minimal HTTP GET for the DevTools HTTP endpoint
-// ---------------------------------------------------------------------------
-
-/// Fetch a small JSON document from a loopback HTTP endpoint. Only
-/// `127.0.0.1` is ever used: the DevTools endpoint is a local socket owned
-/// by the browser process this provider started.
-pub async fn http_get_json(host: &str, port: u16, path: &str) -> Result<Value> {
-    let mut stream = TcpStream::connect((host, port))
-        .await
-        .context("connect to browser devtools http endpoint")?;
-    let request = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\
-         User-Agent: shenko-browser/1\r\nAccept: application/json\r\n\r\n"
-    );
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .context("write devtools http request")?;
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .await
-        .context("read devtools http response")?;
-    let text = String::from_utf8_lossy(&raw).to_string();
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| anyhow!("devtools http response had no header/body split"))?;
-    let status = head.lines().next().unwrap_or_default();
-    ensure!(
-        status.contains(" 200"),
-        "devtools http endpoint answered {status}"
-    );
-    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
-        decode_chunked(body)?
-    } else {
-        body.to_string()
+    let Some(error) = value.get("error") else {
+        return Ok(value.get("result").cloned().unwrap_or(Value::Null));
     };
-    serde_json::from_str(body.trim()).context("devtools http response was not JSON")
-}
-
-fn decode_chunked(body: &str) -> Result<String> {
-    let mut out = String::new();
-    let mut rest = body;
-    loop {
-        let (size_line, tail) = rest
-            .split_once("\r\n")
-            .ok_or_else(|| anyhow!("truncated chunked body"))?;
-        let size = usize::from_str_radix(size_line.trim(), 16)
-            .context("chunk size was not hexadecimal")?;
-        if size == 0 {
-            break;
-        }
-        if tail.len() < size {
-            return Err(anyhow!("truncated chunked body"));
-        }
-        out.push_str(&tail[..size]);
-        rest = tail[size..].strip_prefix("\r\n").unwrap_or(&tail[size..]);
-    }
-    Ok(out)
+    let (stage, message, detail) = match error.as_str() {
+        Some(name) => (
+            if name == "unknown error" { FaultStage::Answered } else { FaultStage::Refused },
+            name,
+            value.get("message"),
+        ),
+        None => (
+            // Protocol-level refusals and a session that no longer exists
+            // precede execution; -32000 says only that the command failed.
+            match error.get("code").and_then(Value::as_i64) {
+                Some(-32700..=-32600 | -32001) => FaultStage::Refused,
+                _ => FaultStage::Answered,
+            },
+            error.get("message").and_then(Value::as_str).unwrap_or("browser protocol error"),
+            error.get("data"),
+        ),
+    };
+    let detail = detail.and_then(Value::as_str).filter(|detail| !detail.is_empty());
+    Err(fault(stage, format!("{message}{}", detail.map(|detail| format!(" ({detail})")).unwrap_or_default())))
 }

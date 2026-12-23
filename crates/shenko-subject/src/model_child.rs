@@ -2877,6 +2877,12 @@ impl ModelChildHandler {
             return Ok(missing());
         };
         let Some(operation) = self.store.get_operation(operation_id)? else {
+            // The handler failed before it armed anything: the call is over
+            // and its park holds the reason.
+            if shenko_store::child::park_reason(&task) == Some("handler_failed") {
+                let detail = task.memos.get("native_diagnostic").and_then(|diagnostic| diagnostic["detail"].as_str());
+                return Ok(format!("failed: {}; nothing was executed", detail.unwrap_or("the tool handler failed")));
+            }
             return Ok(missing());
         };
         let observation = crate::child::NativeChildService::unsettled_tool_outcome(

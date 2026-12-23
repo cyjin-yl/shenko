@@ -164,6 +164,13 @@ attempt、evidence 与 T2，走的是主体委派时完全相同的 handler、au
 或 `reconcile`，不创建 T2、不重放效果。原始引用先于有界诊断正文；正文超限仍按工具
 结果预算裁剪，完整证据由引用指认。没有 E1 时才保留“尚无持久结果”的未知提示。
 
+**没有 operation 的失败是确定的失败。** handler 在登记 operation 之前报错（输入不合
+schema、缺字段）时，什么都没有发出：任务停在 `handler_failed`，不再被认领。下一模型步
+读到 `failed: <原因>; nothing was executed`，可以改正后重新调用。这样的子任务不算未完成的
+工作，不阻止外层 child 收束；它自己名下若还有未决子任务，仍按那些子任务计算。已登记
+operation 的任务不适用本条：效果未决时外层 child 继续等待对账。这条规则对所有 handler
+成立，因为任何效果都必须先登记 operation。
+
 ### 4.1 嵌套的模型 child
 
 `kind = "model.child"` 的工具调用是一个**真实的嵌套 child 运行**：它有自己的冻结合同、
