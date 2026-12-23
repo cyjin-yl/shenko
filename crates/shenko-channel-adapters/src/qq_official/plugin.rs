@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use shenko_types::capabilities::ChannelCapabilities;
 use shenko_types::channel::{
     AttachmentError, BoxFuture, ChannelAction, ChannelAttachment, ChannelDispatch, ChannelEnvelope,
-    ChannelError, ChannelPlugin, ChannelReceipt, ChannelRegistry, ChannelRegistryError, ReplyKind,
-    ResolvedAttachment,
+    ChannelError, ChannelOperation, ChannelPlugin, ChannelReceipt, ChannelRegistry,
+    ChannelRegistryError, ReplyKind, ResolvedAttachment,
 };
 use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
@@ -32,7 +32,8 @@ use super::config::QqOfficialConfig;
 use super::outbound::{OutboundScope, build_outbound};
 use super::events::{
     QQ_OFFICIAL_CHANNEL_ID, QQ_OFFICIAL_KIND_CHANNEL, QQ_OFFICIAL_KIND_GROUP,
-    QQ_OFFICIAL_KIND_PRIVATE, QQ_OFFICIAL_KIND_RETRACT, QQ_OFFICIAL_SOURCE,
+    QQ_OFFICIAL_KIND_GROUP_ADMIN, QQ_OFFICIAL_KIND_PRIVATE, QQ_OFFICIAL_KIND_RETRACT,
+    QQ_OFFICIAL_KIND_STRATEGY_ADMIN, QQ_OFFICIAL_KIND_USER_ADMIN, QQ_OFFICIAL_SOURCE,
 };
 
 /// The platform action of a single-chat send.
@@ -90,6 +91,360 @@ pub const QQ_OFFICIAL_REPLY_KINDS: &[ReplyKind] = &[
         audience: "撤回本账号在该会话的最后一条消息",
     },
 ];
+
+/// The management audience kinds of this plugin.
+///
+/// They are never replyable: they do not appear in [`QQ_OFFICIAL_REPLY_KINDS`]
+/// and the send tool never offers them. They name the target of a channel
+/// management operation, so a sealed intent and its receipt carry the same
+/// audience the operation declared.
+pub const QQ_OFFICIAL_ADMIN_KINDS: &[&str] = &[
+    QQ_OFFICIAL_KIND_GROUP_ADMIN,
+    QQ_OFFICIAL_KIND_USER_ADMIN,
+    QQ_OFFICIAL_KIND_STRATEGY_ADMIN,
+];
+
+/// The contract digest of one official QQ management call.
+///
+/// It states the real boundary: the platform decides what the bot may do in
+/// a group and answers its own permission errors, a 2xx answer without a
+/// business error is the platform's acceptance, a lost answer is reconciled
+/// instead of repeated, and a 5xx answer stays unknown.
+pub const QQ_OFFICIAL_ADMIN_CONTRACT: &[u8] =
+    b"shenko.qq-official/openapi-v2-management/1;platform-decides-permission;2xx-without-business-error;no-blind-replay;5xx-stays-unknown";
+
+/// The channel management operations of the official QQ plugin.
+///
+/// Every operation is a real, named endpoint of the official platform's
+/// management family. The parameter schemas state what the platform itself
+/// requires: member muting is capped at 30 days and 20 members per call,
+/// batch removal at 20 members, blacklist operations at 20 members, strategy
+/// whitelist at 10000 numbers. The platform's own permission errors (a
+/// closed owner switch, a missing interface permission) are reported
+/// verbatim; the table never promises a permission the platform decides.
+pub fn admin_operations() -> &'static [ChannelOperation] {
+    static OPERATIONS: std::sync::LazyLock<Vec<ChannelOperation>> =
+        std::sync::LazyLock::new(|| {
+            let openid = json!({"type": "string", "minLength": 1, "maxLength": 128});
+            let group_openid = json!({
+                "type": "string", "minLength": 1, "maxLength": 128,
+                "description": "群OpenID",
+            });
+            let cursor = json!({"type": "string", "description": "平台返回的分页游标"});
+            let op = |values: &[&'static str]| json!({"type": "string", "enum": values});
+            vec![
+                ChannelOperation {
+                    name: "user_info",
+                    audience: QQ_OFFICIAL_KIND_USER_ADMIN,
+                    id_param: "user_openid",
+                    description: "获取用户基础信息（昵称、头像等）。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {"user_openid": openid},
+                        "required": ["user_openid"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "group_info",
+                    audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                    id_param: "group_openid",
+                    description: "获取群基础信息（群名、群主、人数等）。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {"group_openid": group_openid},
+                        "required": ["group_openid"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "bot_state",
+                    audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                    id_param: "group_openid",
+                    description: "获取本机器人在群内的状态，包括管理员权限（移除成员、撤回他人消息、@全体成员）。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {"group_openid": group_openid},
+                        "required": ["group_openid"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "member_list",
+                    audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                    id_param: "group_openid",
+                    description: "获取群成员列表，支持游标分页。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "group_openid": group_openid,
+                            "cursor": cursor,
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                        },
+                        "required": ["group_openid"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "member_info",
+                    audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                    id_param: "group_openid",
+                    description: "获取指定群成员的详细信息。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "group_openid": group_openid,
+                            "member_openid": openid,
+                        },
+                        "required": ["group_openid", "member_openid"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "blacklist_list",
+                    audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                    id_param: "group_openid",
+                    description: "获取群黑名单列表（平台侧白名单接口，无权限时返回 11253）。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "group_openid": group_openid,
+                            "cursor": cursor,
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                        },
+                        "required": ["group_openid"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "join_requests",
+                    audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                    id_param: "group_openid",
+                    description: "获取申请入群列表。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "group_openid": group_openid,
+                            "cursor": cursor,
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                        },
+                        "required": ["group_openid"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "restrict_chat_status",
+                    audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                    id_param: "group_openid",
+                    description: "查询群禁言状态。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {"group_openid": group_openid},
+                        "required": ["group_openid"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "announce_list",
+                    audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                    id_param: "group_openid",
+                    description: "查询群公告列表。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "group_openid": group_openid,
+                            "cursor": cursor,
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                        },
+                        "required": ["group_openid"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "batch_remove_members",
+                    audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                    id_param: "group_openid",
+                    description: "批量移除群成员，单次最多 20 个；需机器人具备移除成员权限。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "group_openid": group_openid,
+                            "member_openids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20},
+                        },
+                        "required": ["group_openid", "member_openids"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "blacklist_operate",
+                    audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                    id_param: "group_openid",
+                    description: "加入或移出群黑名单，单次最多 20 个；仅当目标用户不在群中时可加入。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "group_openid": group_openid,
+                            "op": op(&["add", "del"]),
+                            "member_openids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20},
+                        },
+                        "required": ["group_openid", "op", "member_openids"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "set_member_mute",
+                    audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                    id_param: "group_openid",
+                    description: "设置群成员禁言，单次最多 20 人，最长 30 天；需机器人具备群管理员身份。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "group_openid": group_openid,
+                            "members": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": 20,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "op": op(&["add", "update", "del"]),
+                                        "member_openid": {"type": "string", "minLength": 1, "maxLength": 128},
+                                        "mute_expire_at": {"type": "string", "description": "禁言到期时间（RFC3339）；op=del 时可传空串立即解除"},
+                                    },
+                                    "required": ["op", "member_openid"],
+                                    "additionalProperties": false,
+                                },
+                            },
+                        },
+                        "required": ["group_openid", "members"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "approval_join_request",
+                    audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                    id_param: "group_openid",
+                    description: "审批入群申请：approve 通过，decline 拒绝。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "group_openid": group_openid,
+                            "member_openid": {"type": "string", "minLength": 1, "maxLength": 128},
+                            "op": op(&["approve", "decline"]),
+                            "join_request_id": {"type": "string"},
+                            "reject_reason": {"type": "string"},
+                            "add_to_member_blacklist": {"type": "boolean"},
+                        },
+                        "required": ["group_openid", "member_openid", "op"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "strategy_list",
+                    audience: QQ_OFFICIAL_KIND_STRATEGY_ADMIN,
+                    id_param: "",
+                    description: "查询入群自动审批策略列表（机器人级列表，与目标群无关）。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "cursor": cursor,
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                        },
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "create_approval_strategy",
+                    audience: QQ_OFFICIAL_KIND_STRATEGY_ADMIN,
+                    id_param: "",
+                    description: "创建入群自动审批策略：group_openids 与 group_ids 二选一；一个机器人最多 20 个策略。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "group_openids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 100},
+                            "group_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 100},
+                            "is_enable": op(&["on", "off"]),
+                            "expire_at": {"type": "string", "description": "过期时间（RFC3339）；不传默认一年过期"},
+                            "remark": {"type": "string", "maxLength": 255},
+                        },
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "update_approval_strategy",
+                    audience: QQ_OFFICIAL_KIND_STRATEGY_ADMIN,
+                    id_param: "strategy_id",
+                    description: "修改入群自动审批策略的启用状态、过期时间或关联群。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "strategy_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                            "is_enable": op(&["on", "off"]),
+                            "expire_at": {"type": "string"},
+                            "remark": {"type": "string", "maxLength": 255},
+                            "group_action": {
+                                "type": "object",
+                                "properties": {
+                                    "op": op(&["add", "del"]),
+                                    "group_openids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 100},
+                                    "group_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 100},
+                                },
+                                "required": ["op"],
+                                "additionalProperties": false,
+                            },
+                        },
+                        "required": ["strategy_id"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "execute_approval_strategy",
+                    audience: QQ_OFFICIAL_KIND_STRATEGY_ADMIN,
+                    id_param: "strategy_id",
+                    description: "执行入群自动审批策略：对关联群全量扫描，异步执行约 10 分钟完成。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "strategy_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                        },
+                        "required": ["strategy_id"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "strategy_whitelist",
+                    audience: QQ_OFFICIAL_KIND_STRATEGY_ADMIN,
+                    id_param: "strategy_id",
+                    description: "修改策略白名单号码：add 新增，del 删除；单次最多 10000 个。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "strategy_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                            "op": op(&["add", "del"]),
+                            "whitelist_users": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 10000},
+                        },
+                        "required": ["strategy_id", "op", "whitelist_users"],
+                        "additionalProperties": false,
+                    }),
+                },
+                ChannelOperation {
+                    name: "delete_approval_strategy",
+                    audience: QQ_OFFICIAL_KIND_STRATEGY_ADMIN,
+                    id_param: "strategy_id",
+                    description: "删除入群自动审批策略。",
+                    params: json!({
+                        "type": "object",
+                        "properties": {
+                            "strategy_id": {"type": "string", "minLength": 1, "maxLength": 128},
+                        },
+                        "required": ["strategy_id"],
+                        "additionalProperties": false,
+                    }),
+                },
+            ]
+        });
+    &OPERATIONS
+}
 
 /// One mapping for target resolution, sealed parameters and the actual wire.
 struct SendRoute {
@@ -297,6 +652,81 @@ impl QqOfficialChannel {
     pub fn reply_window(&self) -> Duration {
         Duration::from_secs(self.config.reply_window_seconds)
     }
+
+    /// Describe one sealed management operation.
+    ///
+    /// The intent's content is the canonical operation document; the
+    /// declared operation must exist and its audience must be the target's
+    /// kind. The platform's own exclusivity rule (a strategy addresses
+    /// groups by OpenID or by group number, never both and never neither)
+    /// is checked here, so a wrong call is refused before the platform sees
+    /// it and the subject gets the reason on the next turn.
+    fn describe_admin(
+        &self,
+        target: &PublicationTarget,
+        content: &str,
+    ) -> Result<ChannelDispatch, ChannelError> {
+        let rejected = |detail: &str| ChannelError::Rejected {
+            channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+            detail: detail.to_string(),
+        };
+        let envelope: Value = serde_json::from_str(content)
+            .map_err(|error| rejected(&format!("management operation content is not a JSON document: {error}")))?;
+        let operation = envelope["operation"]
+            .as_str()
+            .ok_or_else(|| rejected("management operation content carries no operation"))?;
+        let declared = admin_operations()
+            .iter()
+            .find(|op| op.name == operation)
+            .ok_or_else(|| rejected(&format!("unknown management operation {operation}")))?;
+        if declared.audience != target.kind {
+            return Err(ChannelError::UnsupportedTarget {
+                channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
+                kind: target.kind.clone(),
+            });
+        }
+        let params = &envelope["params"];
+        if !params.is_object() {
+            return Err(rejected("management operation carries no params object"));
+        }
+        // The platform's own exclusivity: a strategy addresses groups by
+        // OpenID or by group number, exactly one form.
+        let exclusive_group_forms = |value: &Value| {
+            let openids = value.get("group_openids").is_some();
+            let ids = value.get("group_ids").is_some();
+            openids != ids
+        };
+        match declared.name {
+            "create_approval_strategy" if !exclusive_group_forms(params) => {
+                return Err(rejected(
+                    "group_openids and group_ids are exclusive: pass exactly one",
+                ));
+            }
+            "update_approval_strategy" => {
+                if let Some(action) = params.get("group_action")
+                    && !exclusive_group_forms(action)
+                {
+                    return Err(rejected(
+                        "group_action group_openids and group_ids are exclusive: pass exactly one",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Ok(ChannelDispatch {
+            channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
+            action: ChannelAction::Admin,
+            platform_action: declared.name.to_string(),
+            params: params.clone(),
+            account: self.config.account_scope(),
+            tenant: None,
+            conversation: Some(target.id.clone()),
+            attachments: vec![],
+            contract_digest: Digest::blake3(QQ_OFFICIAL_ADMIN_CONTRACT),
+            acceptance_predicate: "qq_official_management_2xx_without_business_error".to_string(),
+            echo: None,
+        })
+    }
 }
 
 /// The source labels of the official QQ plugin.
@@ -346,6 +776,7 @@ impl ChannelPlugin for QqOfficialChannel {
             // really produce, so typing is not advertised.
             typing: false,
             proactive: true,
+            administration: true,
             notes: vec![
                 "typing is a channel-only endpoint, and one reply is one effect: the indicator would arrive after the answer, so it is not offered as a capability".to_string(),
                 "the platform has no message-edit endpoint: a message that was sent cannot be changed, only retracted".to_string(),
@@ -354,8 +785,22 @@ impl ChannelPlugin for QqOfficialChannel {
                 "active messages are the platform's business: a user can switch off the bot's active messages, a group owner has to allow the bot to speak in the group first, and the rate limits are 60 per minute per bot (30 unverified), 20 per minute per conversation, 1000 per day per conversation".to_string(),
                 "full group traffic needs a platform-side permission; by default only messages that mention the bot arrive".to_string(),
                 "the official platform issues per-application OpenIDs; the numeric QQ number is not available here".to_string(),
+                "group management operations require the bot to hold the group admin identity in that group; the platform answers its own permission errors verbatim (40103012 the owner closed the member-removal switch, 40103011 the bot closed it, 11253 the app lacks the interface permission)".to_string(),
+                "the official OpenAPI v2 has no endpoint to rename a group or to grant group admin; the adapter does not pretend otherwise".to_string(),
+                "the member blacklist, join request list and approval strategy endpoints are whitelist-gated on the platform side: error 11253 when the app lacks the interface permission".to_string(),
+                "member mute is capped at 30 days and 20 members per call; batch removal and blacklist operations are capped at 20 members per call; strategy execution is asynchronous (about 10 minutes) and a bot holds at most 20 strategies".to_string(),
             ],
         }
+    }
+
+    /// The channel management operations this plugin offers.
+    ///
+    /// They are the official platform's management family: group and member
+    /// information, muting, member removal, blacklist, join requests and
+    /// approval strategies. The platform decides what the bot may actually
+    /// do in a group and answers its own permission errors.
+    fn operations(&self) -> &[ChannelOperation] {
+        admin_operations()
     }
 
     fn sources(&self) -> &[String] {
@@ -400,7 +845,38 @@ impl ChannelPlugin for QqOfficialChannel {
             .with_scope(None, Some(id.to_string())))
     }
 
-    fn describe(&self, target: &PublicationTarget, _content: &str) -> Result<ChannelDispatch, ChannelError> {
+    /// Resolve one management operation into its sealed target.
+    ///
+    /// The target id is the operation's `id_param`; an operation that
+    /// addresses the bot's own application (the strategy list and the
+    /// creation) carries the app id. The id is the platform's own opaque
+    /// token: it is stored exactly as reported and only checked for the
+    /// characters a URL path would misread.
+    fn resolve_operation(
+        &self,
+        operation: &ChannelOperation,
+        params: &Value,
+    ) -> Option<PublicationTarget> {
+        let id = if operation.id_param.is_empty() {
+            self.config.app_id.trim()
+        } else {
+            params[operation.id_param].as_str()?.trim()
+        };
+        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_whitespace)
+            || id.contains(['/', '?', '#', '%', '\\'])
+        {
+            return None;
+        }
+        Some(PublicationTarget::new(
+            QQ_OFFICIAL_CHANNEL_ID,
+            operation.audience,
+            id,
+            self.account_scope(),
+        )
+        .with_scope(None, Some(id.to_string())))
+    }
+
+    fn describe(&self, target: &PublicationTarget, content: &str) -> Result<ChannelDispatch, ChannelError> {
         let scope = self.config.account_scope();
         if target.channel != QQ_OFFICIAL_CHANNEL_ID || target.tenant.is_some()
             || (!target.account.is_empty() && target.account != scope)
@@ -416,6 +892,9 @@ impl ChannelPlugin for QqOfficialChannel {
                 channel: target.channel.clone(),
                 id: target.id.clone(),
             });
+        }
+        if QQ_OFFICIAL_ADMIN_KINDS.contains(&target.kind.as_str()) {
+            return self.describe_admin(target, content);
         }
         if matches!(target.kind.as_str(), QQ_OFFICIAL_KIND_RETRACT) {
             let conversation = target
@@ -476,9 +955,14 @@ impl ChannelPlugin for QqOfficialChannel {
                 kind: target.kind.clone(),
             })?;
         route.validate(&self.ledger, &target.id)?;
-        let mut params = json!({ (route.parameter): target.id, "msg_seq": 1 });
+        let mut params = json!({ (route.parameter): target.id });
         if let Some(context) = self.replies.get(&target.id) {
+            // The platform drops a repeated msg_id and msg_seq pair.
+            let msg_seq = self.ledger.next_reply_number(&context.message_id).map_err(|detail| {
+                ChannelError::ValidationUnavailable { channel: QQ_OFFICIAL_CHANNEL_ID.into(), detail }
+            })?;
             params["msg_id"] = Value::String(context.message_id);
+            params["msg_seq"] = json!(msg_seq);
         }
         Ok(ChannelDispatch {
             channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
@@ -663,6 +1147,154 @@ impl ChannelPlugin for QqOfficialChannel {
                     api.typing(channel).await
                         .map_err(|error| map_api_error(&dispatch.channel, error))
                 }
+                ChannelAction::Admin => {
+                    let unsupported = || ChannelError::UnsupportedTarget {
+                        channel: dispatch.channel.clone(),
+                        kind: dispatch.platform_action.clone(),
+                    };
+                    if dispatch.account != ledger.account() || dispatch.tenant.is_some() {
+                        return Err(unsupported());
+                    }
+                    // The target id was sealed at admission; the conversation
+                    // is exactly what the operation addressed.
+                    let conversation = dispatch.conversation.as_deref().ok_or_else(unsupported)?;
+                    let params = &dispatch.params;
+                    let string_array = |key: &str| -> Option<Vec<String>> {
+                        let items = params[key].as_array()?;
+                        let mut out = Vec::with_capacity(items.len());
+                        for item in items {
+                            out.push(item.as_str()?.to_owned());
+                        }
+                        Some(out)
+                    };
+                    let result = match dispatch.platform_action.as_str() {
+                        "user_info" => {
+                            api.user_info(params["user_openid"].as_str().ok_or_else(unsupported)?)
+                                .await
+                        }
+                        "group_info" => api.group_info(conversation).await,
+                        "bot_state" => api.group_bot_state(conversation).await,
+                        "member_list" => {
+                            api.group_members(
+                                conversation,
+                                params["cursor"].as_str(),
+                                params["limit"].as_i64(),
+                            )
+                            .await
+                        }
+                        "member_info" => {
+                            api.group_member(
+                                conversation,
+                                params["member_openid"].as_str().ok_or_else(unsupported)?,
+                            )
+                            .await
+                        }
+                        "blacklist_list" => {
+                            api.group_member_blacklist(
+                                conversation,
+                                params["cursor"].as_str(),
+                                params["limit"].as_i64(),
+                            )
+                            .await
+                        }
+                        "join_requests" => {
+                            api.group_join_requests(
+                                conversation,
+                                params["cursor"].as_str(),
+                                params["limit"].as_i64(),
+                            )
+                            .await
+                        }
+                        "restrict_chat_status" => {
+                            api.group_restrict_chat_setting(conversation).await
+                        }
+                        "announce_list" => {
+                            api.group_announces(
+                                conversation,
+                                params["cursor"].as_str(),
+                                params["limit"].as_i64(),
+                            )
+                            .await
+                        }
+                        "strategy_list" => {
+                            api.join_approval_strategies(
+                                params["cursor"].as_str(),
+                                params["limit"].as_i64(),
+                            )
+                            .await
+                        }
+                        "batch_remove_members" => {
+                            api.batch_remove_members(
+                                conversation,
+                                &string_array("member_openids").ok_or_else(unsupported)?,
+                            )
+                            .await
+                        }
+                        "blacklist_operate" => {
+                            api.operate_member_blacklist(
+                                conversation,
+                                params["op"].as_str().ok_or_else(unsupported)?,
+                                &string_array("member_openids").ok_or_else(unsupported)?,
+                            )
+                            .await
+                        }
+                        "set_member_mute" => {
+                            api.set_member_mute(
+                                conversation,
+                                params.get("members").ok_or_else(unsupported)?,
+                            )
+                            .await
+                        }
+                        "approval_join_request" => {
+                            let mut body =
+                                json!({"op": params["op"].as_str().ok_or_else(unsupported)?});
+                            if let Some(id) =
+                                params.get("join_request_id").and_then(Value::as_str)
+                            {
+                                body["join_request_id"] = json!(id);
+                            }
+                            if let Some(reason) =
+                                params.get("reject_reason").and_then(Value::as_str)
+                            {
+                                body["reject_reason"] = json!(reason);
+                            }
+                            if let Some(block) = params
+                                .get("add_to_member_blacklist")
+                                .and_then(Value::as_bool)
+                            {
+                                body["add_to_member_blacklist"] = json!(block);
+                            }
+                            api.approval_join_request(
+                                conversation,
+                                params["member_openid"].as_str().ok_or_else(unsupported)?,
+                                &body,
+                            )
+                            .await
+                        }
+                        "create_approval_strategy" => {
+                            api.create_join_approval_strategy(params).await
+                        }
+                        "update_approval_strategy" => {
+                            api.update_join_approval_strategy(conversation, params).await
+                        }
+                        "execute_approval_strategy" => {
+                            api.execute_join_approval_strategy(conversation).await
+                        }
+                        "strategy_whitelist" => {
+                            api.update_strategy_whitelist(
+                                conversation,
+                                params["op"].as_str().ok_or_else(unsupported)?,
+                                &string_array("whitelist_users").ok_or_else(unsupported)?,
+                            )
+                            .await
+                        }
+                        "delete_approval_strategy" => {
+                            api.delete_join_approval_strategy(conversation).await
+                        }
+                        _ => return Err(unsupported()),
+                    };
+                    result.map_err(|error| map_admin_api_error(&dispatch.channel, error))
+                }
             }
         })
     }
@@ -792,6 +1424,21 @@ pub fn map_api_error(channel: &str, error: QqApiError) -> ChannelError {
             detail,
         },
     }
+}
+
+/// Map a management API failure onto the channel error vocabulary, keeping
+/// the platform's own error code in the detail: a permission refusal is
+/// only actionable when the subject can read which permission failed
+/// (the owner's removal switch, the bot's own switch, the app's interface
+/// permission).
+pub fn map_admin_api_error(channel: &str, error: QqApiError) -> ChannelError {
+    if let QqApiError::Rejected { .. } = &error {
+        return ChannelError::Rejected {
+            channel: channel.to_string(),
+            detail: error.to_string(),
+        };
+    }
+    map_api_error(channel, error)
 }
 
 /// Register the official QQ plugin into a registry.

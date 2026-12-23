@@ -42,6 +42,35 @@ use super::api::QqOfficialApi;
 use super::config::QqOfficialConfig;
 use super::events::{QQ_OFFICIAL_SOURCE, classify};
 
+/// The longest wait between two connection attempts.
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+
+/// How long one connection may take to reach a sent identify or resume.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+
+type GatewaySocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// What the platform's close code asks of the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AfterClose {
+    Resume,
+    Identify,
+    /// The bot was taken down or banned; no connection is allowed.
+    Stop,
+}
+
+/// The platform's rule: rate limit and expiry keep the session, a bot that is
+/// down or banned must not connect, every other platform code identifies again.
+fn after_close(code: u16) -> AfterClose {
+    match code {
+        4914 | 4915 => AfterClose::Stop,
+        4008 | 4009 => AfterClose::Resume,
+        4000..=4999 => AfterClose::Identify,
+        _ => AfterClose::Resume,
+    }
+}
+
 /// The durable cursor of one gateway session.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct GatewayCursor {
@@ -96,6 +125,9 @@ pub enum GatewayError {
     /// The platform closed the session.
     #[error("qq official gateway closed: {0}")]
     Closed(String),
+    /// The platform does not allow this bot to connect.
+    #[error("qq official gateway refuses this bot: {0}")]
+    Refused(String),
     /// The event could not be made durable, so the cursor must not move.
     #[error("qq official ingress refused the event: {0}")]
     Ingress(String),
@@ -153,6 +185,7 @@ impl QqGatewaySession {
             self.health
                 .transition("connecting", Some("opening the gateway connection".into()))
                 .await;
+            let started = tokio::time::Instant::now();
             let outcome = self
                 .run_once(&cancel, &mut cursor)
                 .await;
@@ -167,7 +200,18 @@ impl QqGatewaySession {
                     self.health
                         .transition("degraded", Some(error.to_string()))
                         .await;
+                    // Only the owner can lift this, so another attempt is noise.
+                    if matches!(error, GatewayError::Refused(_)) {
+                        tracing::error!(err=%error, "qq official gateway stops connecting");
+                        cancel.cancelled().await;
+                        self.health.transition("stopped", None).await;
+                        return Ok(());
+                    }
                 }
+            }
+            // A connection that lasted is not part of a failure streak.
+            if started.elapsed() > MAX_BACKOFF {
+                backoff = Duration::from_secs(1);
             }
             tokio::select! {
                 biased;
@@ -177,16 +221,12 @@ impl QqGatewaySession {
                 }
                 _ = tokio::time::sleep(backoff) => {}
             }
-            backoff = (backoff * 2).min(Duration::from_secs(30));
+            backoff = (backoff * 2).min(MAX_BACKOFF);
         }
     }
 
-    /// One connection attempt.
-    async fn run_once(
-        &self,
-        cancel: &CancellationToken,
-        cursor: &mut GatewayCursor,
-    ) -> Result<(), GatewayError> {
+    /// Connect and send the identify or resume.
+    async fn open(&self, cursor: &GatewayCursor) -> Result<(GatewaySocket, Duration), GatewayError> {
         let gateway = self
             .api
             .gateway_url()
@@ -206,7 +246,23 @@ impl QqGatewaySession {
         let heartbeat_interval = self
             .handshake(&mut socket, &token, cursor)
             .await
-            .map_err(|error| GatewayError::Transport(error.to_string()))?;
+            .map_err(GatewayError::Transport)?;
+        Ok((socket, heartbeat_interval))
+    }
+
+    /// One connection attempt.
+    async fn run_once(
+        &self,
+        cancel: &CancellationToken,
+        cursor: &mut GatewayCursor,
+    ) -> Result<(), GatewayError> {
+        let opening = tokio::time::timeout(OPEN_TIMEOUT, self.open(cursor));
+        let Some(opened) = cancel.run_until_cancelled(opening).await else { return Ok(()) };
+        let (mut socket, heartbeat_interval) = opened
+            .map_err(|_| GatewayError::Transport("gateway handshake timed out".into()))??;
+        // The platform answers every heartbeat. A silent interval after one
+        // means the connection is dead even if the socket never closes.
+        let mut unanswered = false;
         let mut heartbeat = tokio::time::interval(heartbeat_interval);
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -217,6 +273,10 @@ impl QqGatewaySession {
                     return Ok(());
                 }
                 _ = heartbeat.tick() => {
+                    if unanswered {
+                        return Err(GatewayError::Closed("gateway stopped answering heartbeats".into()));
+                    }
+                    unanswered = true;
                     let payload = json!({
                         "op": 1,
                         "d": cursor.seq,
@@ -231,8 +291,23 @@ impl QqGatewaySession {
                         return Err(GatewayError::Closed("gateway closed the connection".into()));
                     };
                     let message = message.map_err(|error| GatewayError::Transport(error.to_string()))?;
-                    let Message::Text(text) = message else {
-                        continue;
+                    unanswered = false;
+                    let text = match message {
+                        Message::Text(text) => text,
+                        Message::Close(Some(close)) => {
+                            let code = u16::from(close.code);
+                            let next = after_close(code);
+                            if next != AfterClose::Resume {
+                                *cursor = GatewayCursor::default();
+                                store_cursor(&self.cursor_path, cursor).await.map_err(GatewayError::Ingress)?;
+                            }
+                            let detail = format!("code {code}: {}", close.reason);
+                            return Err(match next {
+                                AfterClose::Stop => GatewayError::Refused(detail),
+                                _ => GatewayError::Closed(detail),
+                            });
+                        }
+                        _ => continue,
                     };
                     let frame: Value = serde_json::from_str(&text)
                         .map_err(|error| GatewayError::Transport(error.to_string()))?;
@@ -280,9 +355,7 @@ impl QqGatewaySession {
     /// Identify or resume, and read the heartbeat interval from the Hello.
     async fn handshake(
         &self,
-        socket: &mut tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
+        socket: &mut GatewaySocket,
         token: &str,
         cursor: &GatewayCursor,
     ) -> Result<Duration, String> {

@@ -22,6 +22,7 @@
 - perception 是教主体如何观察的无状态单元。观察事件属于原始经历。观察得到的结果是 fact，理由停在那次观察上。不同主体（人类、Shenko、不同的 Shenko）有不同的 perception。用他人的 perception 解释同一段经验，就是换位思考。
 - 能力一律是可安装插件，不进内核。这包括时间感知、世界感知、预测、awareness 宿主、perception、换位思考和维护习惯。发行版由 `humanlike-mind` 等宏包预装其中一些。账本可以记录一条经历是何时写入的；那是记录的机制字段，不是时间感知能力。
 - **两种可更改。** awareness、fact、conclusion、attitude 等元定义，以及插件里的这类内容，可以在线学习修订。修订是带理由的内容。旧版本保留；默认只显示数量和最新修改时间；旧内容按最新定义重新理解。core 运行时不在线学习。core 和有实现的插件通过「编写新版本 → 整体替换 → 可回滚」更改。新版本是不可变对象，旧版本保留。主体自主替换与回滚，说明风险与收益，不新增人工审批或权限禁止。要一起回滚的是 core、有实现的插件、perception、awareness 等内容单元，以及 WASM 线性内存、执行栈和解释器对象图。只有外部副作用不能撤回，并先对账、记为无法撤回（[§10.1](../specs/durable-state.md#spec-10-1)）。回滚不是把指针倒回去。它在版本链尾追加一个新节点，内容与该历史节点相同，对象按摘要复用。链和日志只增不减。回滚用自有的版本化根，沿用 [§10.2.1](../specs/durable-state.md#spec-10-2-1) 已写的 WASM 状态原则：内容寻址、不可变对象、原子根引用、持久提交。提议把家园文件提交、core/插件软件槽和 `unit_current`（awareness、perception 的当前版本）收进同一个根：一份 manifest 引用三者。整体回滚就是链尾追加一个根与旧节点相同的新节点。`crates/shenko-wasm/src/cow.rs` 的 `discard_abs` 会删除 `commits.jsonl` 和 `head`，与只增日志冲突，这是实现缺口。WASM 线性内存、执行栈和解释器对象图都纳入该根。今天的 `HomeCheckpoint` 只有 `FilesAndMetadata`，三者都不在里面，这是实现缺口。换 core 前的具体验证步骤由实现者自主设计，不设人工审批。回滚后 `agent_id` 保持切换前的值：主体没变，只是故障切换。DeepSeek Harness 的自修改只在进程内存；Shenko 的版本节点要持久化。参照见 [§51.4](../specs/cognition-units.md#spec-51-4)。
+  - 2026-12-23 补记：家园文件不再与软件一起回滚，见[决定 0015](0015-unified-wasm-space-2026-12-23.md)；`discard_abs` 已改为追加节点。
 - **awareness 拆到原子。** 一则 awareness 只承担一个可单独安装、替换和学习的注意，不做打包式的大 awareness。同一则可以被多个状态或插件复用。
 
 ## 留给实现 Agent：时间、世界与预测的拆法

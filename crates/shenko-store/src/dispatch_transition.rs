@@ -36,6 +36,10 @@ use crate::{
 
 const CODEC: &str = "store-native-dispatch-transition";
 
+pub(crate) fn allows_head_progress(reference: &ObjectRef) -> bool {
+    reference.codec.name == CODEC && reference.codec.major == 2
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DispatchPlan {
@@ -308,6 +312,12 @@ impl Store {
         operation: OperationRecord,
         attempt: AttemptRecord,
     ) -> Result<NativeDispatchTransition, ShenkoError> {
+        crate::native_transition::with_current_head(|| self.dispatch_at_current_head(invocation, operation.clone(), attempt.clone()))
+    }
+
+    fn dispatch_at_current_head(
+        &self, invocation: &TaskInvocation, operation: OperationRecord, attempt: AttemptRecord,
+    ) -> Result<NativeDispatchTransition, ShenkoError> {
         let _phase = crate::timing::Phase::bound("native.dispatch_commit", crate::timing::Binding {
             task_id: Some(invocation.task_id), operation_id: Some(operation.operation_id),
             attempt_id: Some(attempt.attempt_id), ..Default::default()
@@ -430,7 +440,7 @@ impl Store {
     ) -> Result<(Vec<UpdatedEntity>, ()), ShenkoError> {
         let current = crate::store::read_subject(tx, head.agent_id)?.0;
         if !same(&current, head)? {
-            return Err(conflict("subject changed before dispatch"));
+            return Err(crate::native_transition::head_moved(head, &current));
         }
         let task = crate::child::read_task(tx, plan.task.task_id)
             .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?
@@ -577,9 +587,6 @@ impl Store {
                 }
                 if transition.rows.schema_version == NATIVE_ANCESTRY_READ_SCHEMA {
                     let (head, _) = crate::store::read_subject(&tx, admission.subject_id)?;
-                    if !same(&head, &transition.rows.original_head)? {
-                        return Err(conflict("native dispatch subject predecessor differs"));
-                    }
                     crate::child::ensure_owner_active(&tx, &transition.plan.task, &head)
                         .map_err(|error| source_error(error, NativeErrorDomain::Dispatch))?;
                 }

@@ -132,6 +132,7 @@ impl ChannelPlugin for ILinkChannel {
             retract: false,
             typing: false,
             proactive: true,
+            administration: false,
             notes: vec![
                 "text items carry plain text, with Markdown formatting converted for display".to_string(),
                 "the protocol has no edit endpoint and no retract endpoint".to_string(),

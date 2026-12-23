@@ -351,6 +351,63 @@ impl Store {
         Ok(())
     }
 
+    /// Return the archived events of `wired_sources` that arrived at or after
+    /// `since` to the pending inbox and count them per source. Their archive
+    /// rows stay as `restored`; older events stay archived and readable.
+    pub fn restore_wired_channel_inbox(
+        &self,
+        agent_id: EntityId,
+        wired_sources: &[&str],
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<BTreeMap<String, u64>, ShenkoError> {
+        let agent_str = agent_id.to_string();
+        // An event is archived after it arrives, so the archive time rules out
+        // an old backlog without reading its originals.
+        let since = since.to_rfc3339();
+        let sources_json = serde_json::to_string(wired_sources)?;
+        self.ledger
+            .with_mutation(
+                || -> anyhow::Result<BTreeMap<String, u64>> {
+                    let mut conn = self.ledger.conn.lock();
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                    let restored = tx
+                        .prepare_cached(
+                            "SELECT source, COUNT(*) FROM inbox_unwired_channel_archives
+                             WHERE agent_id=?1 AND state='archived'
+                               AND source IN (SELECT value FROM json_each(?2))
+                               AND archived_at>=?3
+                               AND EXISTS(SELECT 1 FROM inbox_events event
+                                 WHERE event.event_id=inbox_unwired_channel_archives.event_id
+                                   AND datetime(event.created_at)>=datetime(?3))
+                             GROUP BY source",
+                        )?
+                        .query_map(params![agent_str, sources_json, since], |row| {
+                            Ok((row.get(0)?, row.get::<_, i64>(1)?.max(0) as u64))
+                        })?
+                        .collect::<rusqlite::Result<BTreeMap<String, u64>>>()?;
+                    if restored.is_empty() {
+                        return Ok(restored);
+                    }
+                    let seq = self.ledger.allocate_seq(&tx)?;
+                    let written = tx.execute(
+                        "UPDATE inbox_unwired_channel_archives SET state='restored', updated_seq=?3
+                         WHERE agent_id=?1 AND state='archived'
+                           AND source IN (SELECT value FROM json_each(?2))
+                           AND archived_at>=?4
+                           AND EXISTS(SELECT 1 FROM inbox_events event
+                             WHERE event.event_id=inbox_unwired_channel_archives.event_id
+                               AND datetime(event.created_at)>=datetime(?4))",
+                        params![agent_str, sources_json, seq.0 as i64, since],
+                    )?;
+                    self.ledger.record_commit(&tx, seq, written)?;
+                    tx.commit()?;
+                    Ok(restored)
+                },
+                |error| error.is::<rusqlite::Error>(),
+            )
+            .map_err(|error| ShenkoError::storage(format!("{error:#}")))
+    }
+
     /// Read-only per-source summary of archived unwired-channel inbox events.
     pub fn archived_unwired_inbox_summary(
         &self,

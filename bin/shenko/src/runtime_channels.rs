@@ -26,6 +26,30 @@ pub(crate) struct ChannelConfig {
     pub(crate) encounter_lan: Option<u16>,
 }
 
+impl ChannelConfig {
+    /// These options as the environment `start` reads them from, so the
+    /// successor of an update serves the same channels.
+    pub(crate) fn start_environment(&self) -> Vec<(&'static str, std::ffi::OsString)> {
+        let napcat = &self.napcat;
+        let admins: Vec<String> = napcat.napcat_admin_qq.iter().map(u64::to_string).collect();
+        let encounter_lan = crate::EncounterLan(self.encounter_lan).to_string();
+        [
+            ("NAPCAT_WS_URL", napcat.napcat.clone().map(Into::into)),
+            ("NAPCAT_BOT_QQ", napcat.napcat_account.map(|account| account.to_string().into())),
+            ("NAPCAT_ACCESS_TOKEN", napcat.napcat_access_token.clone().map(Into::into)),
+            ("NAPCAT_ADMIN_QQ", (!admins.is_empty()).then(|| admins.join(",").into())),
+            ("NAPCAT_FILE_ROOT", napcat.napcat_file_root.clone().map(Into::into)),
+            ("NAPCAT_FILE_HOST", napcat.napcat_file_host.clone().map(Into::into)),
+            ("NAPCAT_CLI_URL", napcat.napcat_cli_url.clone().map(Into::into)),
+            ("SHENKO_CHANNELS_CONFIG", self.channels_config.clone().map(Into::into)),
+            ("SHENKO_ENCOUNTER_LAN", Some(encounter_lan.into())),
+        ]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name, value?)))
+        .collect()
+    }
+}
+
 pub(crate) struct ChannelServices {
     pub(crate) registry: shenko_types::channel::ChannelRegistry,
     wired_sources: BTreeSet<String>,
@@ -143,9 +167,29 @@ pub(crate) fn unwired_external_channel_sources(
         .collect()
 }
 
-/// Archive pending inbox backlog from unwired external channel adapters in
-/// bounded batches, logging counts and recording auditable channel facts when
-/// events are archived.
+/// How far back a channel that is wired again gets its archived messages. An
+/// older conversation is history to read, not a message waiting for an answer.
+const RESTORED_BACKLOG_DAYS: i64 = 1;
+
+/// Return the recent messages that were archived while a now wired channel was
+/// absent, and record the change as a channel fact.
+pub(crate) fn restore_wired_channel_inbox(
+    store: &shenko_store::Store,
+    agent_id: shenko_types::ids::EntityId,
+    wired_sources: &BTreeSet<String>,
+) -> Result<()> {
+    let wired: Vec<&str> = wired_sources.iter().map(String::as_str).collect();
+    let since = chrono::Utc::now() - chrono::Duration::days(RESTORED_BACKLOG_DAYS);
+    let restored = store.restore_wired_channel_inbox(agent_id, &wired, since)?;
+    if !restored.is_empty() {
+        tracing::info!(per_source = ?restored, "restored archived inbox backlog of wired channels");
+        record_archive_facts(store, agent_id, &restored, "wired", "restored");
+    }
+    Ok(())
+}
+
+/// Archive the pending backlog of unwired channels in bounded batches, and
+/// record the change as a channel fact.
 pub(crate) fn archive_unwired_channel_inbox(
     store: &shenko_store::Store,
     agent_id: shenko_types::ids::EntityId,
@@ -165,24 +209,34 @@ pub(crate) fn archive_unwired_channel_inbox(
             wired_sources = ?wired_sources,
             "archived unwired external channel inbox backlog"
         );
-        for (source, count) in &report.per_source {
-            if let Err(error) = store.record_channel_fact(&shenko_store::channel::NewChannelFact {
-                channel: source.clone(),
-                account: "unwired".to_string(),
-                kind: "unwired_inbox_archive".to_string(),
-                state: "archived".to_string(),
-                subject_ref: Some(agent_id.to_string()),
-                detail: serde_json::json!({
-                    "source": source,
-                    "archived_count": count,
-                    "reason": shenko_store::ARCHIVED_UNWIRED_CHANNEL_REASON,
-                }),
-            }) {
-                tracing::warn!(err=%error, source, "unwired inbox archive channel fact not recorded");
-            }
-        }
+        record_archive_facts(store, agent_id, &report.per_source, "unwired", "archived");
     }
     Ok(report)
+}
+
+fn record_archive_facts(
+    store: &shenko_store::Store,
+    agent_id: shenko_types::ids::EntityId,
+    per_source: &std::collections::BTreeMap<String, u64>,
+    account: &str,
+    state: &str,
+) {
+    for (source, count) in per_source {
+        if let Err(error) = store.record_channel_fact(&shenko_store::channel::NewChannelFact {
+            channel: source.clone(),
+            account: account.to_string(),
+            kind: "unwired_inbox_archive".to_string(),
+            state: state.to_string(),
+            subject_ref: Some(agent_id.to_string()),
+            detail: serde_json::json!({
+                "source": source,
+                (format!("{state}_count")): count,
+                "reason": shenko_store::ARCHIVED_UNWIRED_CHANNEL_REASON,
+            }),
+        }) {
+            tracing::warn!(err=%error, source, "unwired inbox archive channel fact not recorded");
+        }
+    }
 }
 
 /// Resolve one classified envelope's attachment locators through the owning
@@ -441,6 +495,11 @@ mod tests {
             Ok(id)
         };
 
+        let old_id = admit(InboxEventKind::Message, "napcat", "old napcat")?;
+        rusqlite::Connection::open(dir.join("store.db"))?.execute(
+            "UPDATE inbox_events SET created_at=datetime('now','-2 days') WHERE event_id=?1",
+            [old_id.to_string()],
+        )?;
         let napcat_id = admit(InboxEventKind::Message, "napcat", "stale napcat")?;
         let qqofficial_id = admit(InboxEventKind::Message, "qqofficial", "live qq official")?;
         let web_id = admit(InboxEventKind::Message, "web_ui", "live web ui")?;
@@ -450,8 +509,8 @@ mod tests {
 
         let wired = BTreeSet::from(["qqofficial".to_string(), "encounter".to_string()]);
         let report = super::archive_unwired_channel_inbox(&store, agent, &wired)?;
-        assert_eq!(report.archived, 1);
-        assert_eq!(report.per_source.get("napcat"), Some(&1));
+        assert_eq!(report.archived, 2);
+        assert_eq!(report.per_source.get("napcat"), Some(&2));
 
         let pending: Vec<EntityId> = store
             .pending_inbox_events(agent, 32)?
@@ -471,6 +530,16 @@ mod tests {
         // Idempotent on restart/re-run.
         let again = super::archive_unwired_channel_inbox(&store, agent, &wired)?;
         assert_eq!(again.archived, 0);
+
+        // Wiring the channel again returns only its recent messages.
+        let rewired = BTreeSet::from(["napcat".to_string(), "qqofficial".to_string()]);
+        super::restore_wired_channel_inbox(&store, agent, &rewired)?;
+        let pending = store.pending_inbox_events(agent, 32)?;
+        assert!(pending.iter().any(|(id, _)| *id == napcat_id));
+        assert!(!pending.iter().any(|(id, _)| *id == old_id));
+        assert_eq!(store.archived_unwired_inbox_summary(agent)?[0].count, 1);
+        // A later removal archives the same row again.
+        assert_eq!(super::archive_unwired_channel_inbox(&store, agent, &wired)?.archived, 1);
 
         drop(store);
         std::fs::remove_dir_all(&dir)?;

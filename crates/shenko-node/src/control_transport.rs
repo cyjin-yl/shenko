@@ -452,7 +452,10 @@ impl Node {
             let seen = self.seen.seen();
             digests.iter().cloned().partition(|digest| seen.held.contains(digest))
         };
-        let unseen: Vec<_> = unseen.into_iter().collect();
+        // In key order the probes walk the index once. In hash order each one
+        // lands on another page, and a disk has to seek for it.
+        let mut unseen: Vec<_> = unseen.into_iter().collect();
+        unseen.sort_unstable();
         let mut found = Vec::new();
         for page in unseen.chunks(400) {
             let placeholders = vec!["?"; page.len()].join(",");

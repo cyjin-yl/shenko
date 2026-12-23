@@ -64,6 +64,8 @@ pub mod recovery_sources;
 pub mod retained_objects;
 pub use retained_objects::{RetainedObjectSnapshot, RetentionLimits};
 mod object_gc;
+mod object_references;
+mod predecessor_memo;
 pub use object_gc::{ObjectGcPolicy, ObjectGcReport};
 pub mod semantic_wait;
 pub mod seat;

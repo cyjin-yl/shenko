@@ -11,7 +11,7 @@ use shenko_types::ids::EntityId;
 use crate::cognition_archive::{CognitionGap, CognitionManifest, CognitionRow};
 use crate::store::Store;
 
-use super::closure::VerifiedObjectMap;
+use crate::object_references::VerifiedObjectMap;
 use super::rows::{TABLES, read_table, spec_for};
 use shenko_types::subject::SubjectBranchHead;
 use super::snapshot::fingerprint_of_manifest;
