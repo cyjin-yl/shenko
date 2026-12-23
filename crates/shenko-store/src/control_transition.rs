@@ -214,8 +214,11 @@ pub(crate) struct PreparedTransition {
 }
 
 impl RowTransition {
-    fn direct_completion_head(&self, table: &TableTransition) -> bool {
-        self.schema_version == NATIVE_DIRECT_COMPLETION_READ_SCHEMA
+    /// The subject head a child action read. `follows_prepared_head` decides
+    /// whether the live one continues it, so the row itself may have moved.
+    fn followed_head(&self, table: &TableTransition) -> bool {
+        matches!(self.schema_version, NATIVE_ANCESTRY_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
+            && table.changes.is_empty()
             && table.before.table.name == "subject_branch_heads"
     }
 
@@ -253,7 +256,7 @@ impl RowTransition {
                     .collect::<Vec<_>>().as_slice(), [table] if !table.complete_read
                         && table.changes.is_empty() && table.before.rows.len() == 1)
                 && (self.schema_version != NATIVE_DIRECT_COMPLETION_READ_SCHEMA
-                    || matches!(self.tables.iter().filter(|table| self.direct_completion_head(table))
+                    || matches!(self.tables.iter().filter(|table| self.followed_head(table))
                         .collect::<Vec<_>>().as_slice(), [table] if table.changes.is_empty() && table.before.rows.len() == 1
                             && table.read_selector == Some(NativeReadSelector::DirectCompletionHead {
                                 agent_id: self.original_head.agent_id,
@@ -301,8 +304,8 @@ impl RowTransition {
             // receiver, in this same transaction. S0 state/input changes are
             // not dependencies of the separately proven native delegation.
             let (head, _) = crate::store::read_subject(tx, self.original_head.agent_id)?;
-            let same_head = if self.schema_version == NATIVE_DIRECT_COMPLETION_READ_SCHEMA {
-                follows_direct_completion_head(tx, &self.original_head, &head)?
+            let same_head = if matches!(self.schema_version, NATIVE_ANCESTRY_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA) {
+                follows_prepared_head(tx, &self.original_head, &head)?
             } else {
                 serde_json::to_value(&head)? == serde_json::to_value(&self.original_head)?
             };
@@ -329,7 +332,7 @@ impl RowTransition {
                 return Err(conflict(format!("predecessor/schema differs for {}", expected.table.name)));
             }
             let actual = current_image(tx, table, self.schema_version)?;
-            if self.direct_completion_head(table) {
+            if self.followed_head(table) {
                 direct_head = Some(actual);
             } else if actual != *expected {
                 return Err(conflict(format!(
@@ -358,9 +361,9 @@ impl RowTransition {
         drop(_writes);
         let _postconditions = crate::timing::Phase::new("materialize.postconditions");
         for table in &self.tables {
-            if self.direct_completion_head(table) {
+            if self.followed_head(table) {
                 if direct_head.take() != Some(current_image(tx, table, self.schema_version)?) {
-                    return Err(invalid("direct native action changed the live subject head"));
+                    return Err(invalid("native action changed the live subject head"));
                 }
                 continue;
             }
@@ -1690,14 +1693,16 @@ impl Store {
             let current = {
                 let conn = self.ledger.conn.lock();
                 let (live, _) = crate::store::read_subject(&conn, subject)?;
-                let follows_head = (kind == Some("native.complete")
-                    && crate::native_transition::is_direct_completion(&reference))
+                let follows_head = (matches!(kind, Some("native.complete" | "native.finish"))
+                    && crate::native_transition::allows_head_progress(&reference))
+                    || (kind == Some("native.dispatch")
+                        && crate::dispatch_transition::allows_head_progress(&reference))
                     || (kind == Some("native.arm")
                         && crate::arming_transition::allows_head_progress(&reference))
                     || (kind == Some("native.claim")
                         && crate::claim_transition::allows_head_progress(&reference));
                 if follows_head {
-                    follows_direct_completion_head(&conn, &head, &live)?
+                    follows_prepared_head(&conn, &head, &live)?
                 } else {
                     serde_json::to_value(live)? == serde_json::to_value(&head)?
                 }
@@ -1978,10 +1983,12 @@ pub(crate) fn prepared_transition_at(
     .transpose()
 }
 
-/// A direct native action with a schema-6 head witness can follow ordinary
-/// S1 progress on the same owner. Its recorded head still authenticates the
-/// original preparation; the action's other reads and writes remain exact.
-fn follows_direct_completion_head(
+/// A child action does not consume the subject's step position, so a step that
+/// commits between its preparation and its local apply does not refute it. The
+/// recorded head still authenticates the original preparation, and the same
+/// owner, branch, epoch, generation and mode are required; the action's other
+/// reads and writes remain exact.
+fn follows_prepared_head(
     conn: &Connection, original: &SubjectBranchHead, current: &SubjectBranchHead,
 ) -> Result<bool, ShenkoError> {
     if current.agent_id != original.agent_id || current.branch_id != original.branch_id
