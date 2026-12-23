@@ -173,6 +173,14 @@ pub struct SubjectCallEvidence {
     pub task_result: Option<TaskResult>,
 }
 
+/// Where one committed step sits in the replay order: by receiving commit, then by step number across branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CommittedPosition {
+    pub seq: u64,
+    pub step_no: u64,
+    pub step_id: EntityId,
+}
+
 impl Store {
     pub fn subject_call_evidence(
         &self,
@@ -1377,22 +1385,6 @@ impl Store {
         Ok(())
     }
 
-    /// Whether this step was committed at this sequence on the subject's
-    /// current lineage, so that a replay can continue after it.
-    pub fn is_committed_replay_position(&self, agent_id: EntityId, seq: u64, step_id: EntityId) -> Result<bool> {
-        let conn = self.ledger.conn.lock();
-        let row: Option<(String, i64, String)> = conn.query_row(
-            "SELECT s.branch_id,s.step_no,h.branch_id FROM subject_steps s
-             JOIN subject_branch_heads h ON h.agent_id=?2
-             WHERE s.step_id=?1 AND s.state='committed' AND s.updated_commit_seq=?3",
-            rusqlite::params![step_id.to_string(), agent_id.to_string(), i64::try_from(seq)?],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()?;
-        let Some((branch, step_no, head)) = row else { return Ok(false) };
-        let step_no = u64::try_from(step_no)?;
-        Ok(crate::subject_branches::branch_lineage(&conn, head.parse()?)?.iter().any(|segment|
-            segment.branch_id.to_string() == branch && segment.max_step_no.is_none_or(|bound| step_no <= bound)))
-    }
-
     pub fn committed_decisions_after(
         &self,
         agent_id: EntityId,
@@ -1472,24 +1464,71 @@ impl Store {
                 .collect::<Vec<_>>()
         };
         rows.into_iter()
-            .map(|(replay_seq, cumulative_step_no, _step_id, data)| {
-                let mut step: SubjectStep = serde_json::from_str(&data)?;
-                // Project monotonic step number across branch forks without
-                // altering the immutable persisted row on disk.
-                step.step_no = cumulative_step_no;
-                let object = step
-                    .decision_ref
-                    .as_ref()
-                    .ok_or_else(|| anyhow::anyhow!("committed step missing decision"))?;
-                let bytes = self.cas.read_object(&object.digest)?;
-                ensure!(
-                    bytes.len() as u64 == object.bytes && Digest::blake3(&bytes) == object.digest,
-                    "decision_object_corruption"
-                );
-                let decision = serde_json::from_slice(&bytes)?;
-                Ok((replay_seq, step, decision))
-            })
+            .map(|(replay_seq, cumulative_step_no, _, data)| self.committed_decision(replay_seq, cumulative_step_no, &data))
             .collect()
+    }
+
+    fn committed_decision(&self, replay_seq: u64, step_no: u64, data: &str) -> Result<(u64, SubjectStep, StepDecision)> {
+        let mut step: SubjectStep = serde_json::from_str(data)?;
+        // Project monotonic step number across branch forks without
+        // altering the immutable persisted row on disk.
+        step.step_no = step_no;
+        let object = step
+            .decision_ref
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("committed step missing decision"))?;
+        let bytes = self.cas.read_object(&object.digest)?;
+        ensure!(
+            bytes.len() as u64 == object.bytes && Digest::blake3(&bytes) == object.digest,
+            "decision_object_corruption"
+        );
+        let decision = serde_json::from_slice(&bytes)?;
+        Ok((replay_seq, step, decision))
+    }
+
+    /// Positions of the newest committed steps on the subject's current
+    /// lineage, newest first, in the reverse of the replay order. `before`
+    /// leaves out that position and everything after it.
+    pub fn committed_positions_before(&self, agent_id: EntityId, before: Option<CommittedPosition>, limit: usize)
+        -> Result<Vec<CommittedPosition>> {
+        let conn = self.ledger.conn.lock();
+        let head: Option<String> = conn.query_row("SELECT branch_id FROM subject_branch_heads WHERE agent_id=?1",
+            [agent_id.to_string()], |row| row.get(0)).optional()?;
+        let Some(head) = head else { return Ok(Vec::new()) };
+        let (last_seq, last_step) = match before {
+            Some(at) => (i64::try_from(at.seq)?, at.step_no),
+            None => (i64::MAX, 0),
+        };
+        let mut found = Vec::new();
+        for segment in crate::subject_branches::branch_lineage(&conn, head.parse()?)? {
+            let bound = segment.max_step_no.map_or(Ok(i64::MAX), i64::try_from)?;
+            let offset = segment.cumulative_step_offset;
+            // Several steps can share one sequence after an import. The step
+            // number orders them, so the cursor compares both.
+            let mut query = conn.prepare_cached(
+                "SELECT updated_commit_seq,step_no,step_id FROM subject_steps INDEXED BY idx_subject_steps_branch_commit
+                 WHERE branch_id=?1 AND state='committed' AND step_no<=?3
+                   AND (updated_commit_seq,step_no)<(?2,?4)
+                 ORDER BY updated_commit_seq DESC,step_no DESC,step_id DESC LIMIT ?5")?;
+            let own_step = i64::try_from(last_step.saturating_sub(offset))?;
+            let rows = query.query_map(params![segment.branch_id.to_string(), last_seq, bound, own_step, i64::try_from(limit)?],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (seq, step_no, step_id) in rows {
+                found.push(CommittedPosition { seq: u64::try_from(seq)?,
+                    step_no: offset.saturating_add(u64::try_from(step_no)?), step_id: step_id.parse()? });
+            }
+        }
+        found.sort_by_key(|at| std::cmp::Reverse((at.seq, at.step_no)));
+        found.truncate(limit);
+        Ok(found)
+    }
+
+    /// The decision committed at one position that `committed_positions_before` returned.
+    pub fn committed_decision_at(&self, at: CommittedPosition) -> Result<(u64, SubjectStep, StepDecision)> {
+        let data: String = self.ledger.conn.lock().query_row(
+            "SELECT data FROM subject_steps WHERE step_id=?1 AND state='committed'", [at.step_id.to_string()], |row| row.get(0))?;
+        self.committed_decision(at.seq, at.step_no, &data)
     }
 
     pub(crate) fn intent_log(&self, tx: &Transaction<'_>, commit: CommitRef) -> Result<()> {

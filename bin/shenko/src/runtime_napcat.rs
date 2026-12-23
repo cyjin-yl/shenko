@@ -192,52 +192,61 @@ pub(super) async fn install(input: NapCatInstall<'_>) -> Result<Vec<cordis_core:
         let connection_cancel = cancel_napcat.clone();
         let connection_store = Arc::clone(store);
         let connection_agent = agent_id;
-        if napcat.is_some() {
-            tokio::spawn(async move {
-                if let Err(error) =
-                    shenko_channel_napcat::client::NapCatClient::run_connection_loop(
-                        connection_config,
-                        event_tx,
-                        napcat_action_rx,
-                        pending_actions,
-                        connection_spool,
-                        connection_cancel.clone(),
-                    )
-                    .await
-                {
-                    // The failure is a durable fact of the subject's
-                    // history, not just a stderr line: journal it with
-                    // the actual agent identity before stopping.
-                    journal_channel_error(
-                        &connection_store,
-                        connection_agent,
-                        "napcat_ingress_failed",
-                        "shenko_channel_napcat::client",
-                        error.to_string(),
-                        serde_json::json!({}),
-                    );
-                    tracing::error!(err=%error, "NapCat ingress failed — stopping runtime for recovery");
-                    connection_cancel.cancel();
-                }
-            });
-        }
+        // One delivery loop reads the spool for both sources: the connection
+        // loop contains it, and a CLI-only installation runs it alone.
+        let has_connection = napcat.is_some();
+        tokio::spawn(async move {
+            use shenko_channel_napcat::client::NapCatClient;
+            let result = if has_connection {
+                NapCatClient::run_connection_loop(
+                    connection_config,
+                    event_tx,
+                    napcat_action_rx,
+                    pending_actions,
+                    connection_spool,
+                    connection_cancel.clone(),
+                )
+                .await
+            } else {
+                NapCatClient::delivery_loop(event_tx, connection_spool, connection_cancel.clone()).await
+            };
+            if let Err(error) = result {
+                // The failure is a durable fact of the subject's
+                // history, not just a stderr line: journal it with
+                // the actual agent identity before stopping.
+                journal_channel_error(
+                    &connection_store,
+                    connection_agent,
+                    "napcat_ingress_failed",
+                    "shenko_channel_napcat::client",
+                    error.to_string(),
+                    serde_json::json!({}),
+                );
+                tracing::error!(err=%error, "NapCat ingress failed — stopping runtime for recovery");
+                connection_cancel.cancel();
+            }
+        });
 
         // napcat-cli is a second SOURCE of the same QQ plugin: its
         // events enter the same spool, dedup by the same source
         // identity, and are classified by the same plugin.
         if let Some(cli_url) = napcat_cli_url.clone() {
             let cli_spool = Arc::clone(&spool);
-            let cli_events = client.event_sender();
             let cli_cancel = cancel_napcat.clone();
             let cli_store = Arc::clone(store);
             let cli_agent = agent_id;
             tokio::spawn(async move {
-                if let Err(error) = shenko_channel_napcat::NapCatCliSource::new(
-                    cli_url,
-                    napcat_config.bot_qq,
-                )
-                .run(cli_spool, cli_events, cli_cancel.clone())
-                .await
+                let outage = |error: &str| journal_channel_error(
+                    &cli_store,
+                    cli_agent,
+                    "napcat_cli_unreachable",
+                    "shenko_channel_napcat::napcat_cli",
+                    error.to_string(),
+                    serde_json::json!({}),
+                );
+                if let Err(error) = shenko_channel_napcat::NapCatCliSource::new(cli_url)
+                    .run(cli_spool, outage, cli_cancel.clone())
+                    .await
                 {
                     journal_channel_error(
                         &cli_store,

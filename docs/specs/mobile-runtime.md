@@ -259,7 +259,7 @@ fact about material, independent of ciphertext readability).
   frame/process-capture implementation on a native JVM. They do not exercise
   the Android service, the full APK build, Binder grants or a real device.
   The development container currently lacks the Android SDK/NDK and Gradle;
-  the proof recipe in [§8](wasm-home.md#spec-8) remains required before claiming on-device support.
+  the proof recipe in [section 8 below](#8-native-proof-recipe-verification-gate) remains required before claiming on-device support.
 - `MediaProjection` pixel capture and app-supported export adapters are not
   bundled; without a shell-grade authority, `screen_capture` reports
   `typed_unavailable` rather than synthesizing pixels, and `app_export`

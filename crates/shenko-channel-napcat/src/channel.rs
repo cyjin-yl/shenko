@@ -320,6 +320,7 @@ impl ChannelPlugin for NapCatChannel {
             retract: false,
             typing: false,
             proactive: true,
+            administration: false,
             notes: vec![
                 "this plugin calls only send_group_msg and send_private_msg: it offers neither editing nor retracting, because it cannot produce either".to_string(),
                 "there is no typing action in the OneBot actions this plugin calls, and one reply is one effect".to_string(),

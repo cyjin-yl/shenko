@@ -1409,6 +1409,148 @@ test('a socket the server closes right after opening keeps backing off', async (
   assert.equal(sockets.length, 4, 'a connection that stayed up resets the backoff');
 });
 
+test('first screen seeds committed replies and shows the quiet line only after replay catches up', async (t) => {
+  const { sockets } = environment(t);
+  const json = (value) => new Response(JSON.stringify(value));
+  const withFacts = (seq, stepId, stepNo, text) => {
+    const row = historicalInput(seq, stepId);
+    row.view.selected_step_commit_ref = `ledger/${stepNo}`;
+    row.view.selected_step_commit_seq = stepNo;
+    row.view.selected_step_no = stepNo;
+    row.view.selected_step_committed_at = '2026-01-02T00:00:00Z';
+    row.view.selected_step_text = text;
+    return row;
+  };
+  const admitted = withFacts(5, 'step-10', 10, '十号步的回复');
+  const unselected = historicalInput(14);
+  unselected.view.stage = 'accepted';
+  delete unselected.view.selected_step_id;
+  delete unselected.view.committed_at;
+  globalThis.fetch = async (path) => json(path === '/api/self' ? { subject_id: 'fixture-subject' }
+    : String(path).startsWith('/api/submissions?') ? {
+      available: true, subject_id: 'fixture-subject', total: 2,
+      items: [unselected, admitted], has_older: false, next_before: null,
+    } : {});
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  const socket = sockets[0];
+  open(socket);
+  // The independent round reaches the replay lane before the history page is
+  // applied, so the snapshot is not stale when the quiet count is read.
+  socket.receive(committedPart('step-12', 12, '独立轮次的正文'));
+  await setImmediate();
+  const direct = () => collectThreads({ projection: controller.projection(), tasks: [], conversations: [] })[0];
+  // Input 5's reply is committed in the Store but its step has not reached
+  // the replay lane yet: the first screen must still show both sides, seeded
+  // from receipt facts. The un-replayed independent run is Unknown, not a
+  // count, so no quiet line appears and nothing jumps from it later.
+  assert.deepEqual(direct().messages.map((message) => message.text),
+    ['原始输入 5', '十号步的回复', '原始输入 14']);
+  assert.equal(direct().messages.some((message) => message.kind === 'system'), false);
+  socket.receive({ schema_version: 2, type: 'replay_caught_up' });
+  // The replay of the seeded identity is absorbed by its wire identity: no
+  // duplicate bubble. The quiet line lands at its own chronological position
+  // with the true count.
+  socket.receive(committedPart('step-10', 10, '十号步的回复'));
+  assert.deepEqual(direct().messages.map((message) => [message.kind, message.text]), [
+    ['message', '原始输入 5'],
+    ['message', '十号步的回复'],
+    ['system', 'Subject thought independently for one round'],
+    ['message', '原始输入 14'],
+  ]);
+});
+
+test('a server without durable replay shows the quiet count as soon as hello lands', async (t) => {
+  const { sockets } = environment(t);
+  const json = (value) => new Response(JSON.stringify(value));
+  const withFacts = (seq, stepId, stepNo, text) => {
+    const row = historicalInput(seq, stepId);
+    row.view.selected_step_commit_ref = `ledger/${stepNo}`;
+    row.view.selected_step_commit_seq = stepNo;
+    row.view.selected_step_no = stepNo;
+    row.view.selected_step_committed_at = '2026-01-02T00:00:00Z';
+    row.view.selected_step_text = text;
+    return row;
+  };
+  const admitted = withFacts(5, 'step-10', 10, '十号步的回复');
+  const unselected = historicalInput(14);
+  unselected.view.stage = 'accepted';
+  delete unselected.view.selected_step_id;
+  delete unselected.view.committed_at;
+  globalThis.fetch = async (path) => json(path === '/api/self' ? { subject_id: 'fixture-subject' }
+    : String(path).startsWith('/api/submissions?') ? {
+      available: true, subject_id: 'fixture-subject', total: 2,
+      items: [unselected, admitted], has_older: false, next_before: null,
+    } : {});
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  const socket = sockets[0];
+  socket.open();
+  // A server without a store/subject announces no durable replay and never
+  // sends replay_caught_up: treating caught-up as Unknown there would hide
+  // the quiet line forever, so hello alone completes the history.
+  socket.receive({
+    schema_version: 2, type: 'hello',
+    capabilities: { append: true, durable_input_receipts: true, committed_replay: false },
+  });
+  // The independent round reaches the lane before the history page is
+  // applied, so the snapshot is not stale when the quiet count is read.
+  socket.receive(committedPart('step-12', 12, '独立轮次的正文'));
+  await setImmediate();
+  const direct = () => collectThreads({ projection: controller.projection(), tasks: [], conversations: [] })[0];
+  assert.deepEqual(direct().messages.map((message) => [message.kind, message.text]), [
+    ['message', '原始输入 5'],
+    ['message', '十号步的回复'],
+    ['system', 'Subject thought independently for one round'],
+    ['message', '原始输入 14'],
+  ]);
+});
+
+test('entries without a ledger position keep a total order instead of NaN-arbitrary sorting', async (t) => {
+  const { sockets } = environment(t);
+  globalThis.fetch = async (path) => new Response(JSON.stringify(
+    path === '/api/self' ? { subject_id: 'fixture-subject' } : {}));
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  const socket = sockets[0];
+  socket.open();
+  socket.receive({
+    schema_version: 2, type: 'hello',
+    capabilities: { append: true, durable_input_receipts: true, committed_replay: true, streaming: true },
+  });
+  await setImmediate();
+  intent(controller, 'composer', 'composer.draft', { value: '尚无回执的输入' });
+  intent(controller, 'composer', 'composer.append');
+  const liveStreamChunk = (messageId, extra) => ({
+    schema_version: 2, type: 'stream_part', role: 'subject',
+    content: '流式正文', message_id: messageId, part_id: 'text/0',
+    part_revision: `stream-rev-${messageId}`, chunk_seq: 0, terminal: false,
+    committed_only: true, step: 19, step_id: messageId,
+    commit_ref: `ledger/stream-${messageId}`, stream_id: `stream-${messageId}`,
+    request_id: `req-${messageId}`, attempt_id: `att-${messageId}`,
+    ...extra,
+  });
+  socket.receive(liveStreamChunk('step-19', { recorded_at: '2026-01-01T00:00:00Z' }));
+  socket.receive(liveStreamChunk('step-20'));
+  socket.receive(liveStreamChunk('step-21'));
+  // A stream part with its own clock precedes the pending attempt's clock;
+  // attempts with a clock precede ones without; the two clock-less streams
+  // keep arrival order. The old comparator returned NaN for every pair here,
+  // leaving the order arbitrary.
+  assert.deepEqual(timelineNode(controller).props.entries.map((entry) => [
+    entry.kind,
+    entry.kind === 'subject_part' ? entry.props.part.message_id : 'pending',
+  ]), [
+    ['subject_part', 'step-19'],
+    ['user_submission', 'pending'],
+    ['subject_part', 'step-20'],
+    ['subject_part', 'step-21'],
+  ]);
+});
+
 test('a reconnect continues after the last complete step and restarts for another process', async (t) => {
   const { sockets } = environment(t);
   document.documentElement.dataset.timelineScope = 'fixture-subject/branch-a';
@@ -1435,6 +1577,58 @@ test('a reconnect continues after the last complete step and restarts for anothe
   sockets.at(-1).open();
   sockets.at(-1).receive({ ...hello, replay_epoch: 'process-2' });
   assert.deepEqual(query(reconnect()), {});
+});
+
+test('the timeline opens at the newest page and adds older pages above it without a gap', async (t) => {
+  const { sockets } = environment(t);
+  document.documentElement.dataset.timelineScope = 'fixture-subject/branch-a';
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  const at = (step) => ({ seq: step, step_no: step, step_id: `step-${step}` });
+  const hello = (timeline) => ({ type: 'hello', subject_id: 'fixture-subject', branch_id: 'branch-a',
+    replay_epoch: 'process-1', capabilities: { committed_replay: true }, timeline });
+  const steps = () => {
+    const { entries, window_start } = timelineNode(controller).props;
+    return entries.slice(window_start).filter((row) => row.kind === 'subject_part').map((row) => row.props.part.step);
+  };
+  const window = () => timelineNode(controller).props.window;
+  const asked = (socket) => socket.sent.filter((row) => row.type === 'timeline_before');
+  const [socket] = sockets;
+  socket.open();
+  socket.receive(hello({ resumed: false, floor: at(8) }));
+  // A reply that came with its receipt is older than the window: the chat has it, the transcript waits.
+  for (const step of [3, 8, 9]) socket.receive(committedPart(`step-${step}`, step, `text ${step}`));
+  assert.deepEqual(steps(), [8, 9]);
+  assert.equal(timelineNode(controller).props.entries.filter((row) => row.kind === 'subject_part').length, 3);
+  const { new_count } = timelineNode(controller).props;
+  intent(controller, 'timeline', 'timeline.load_older');
+  intent(controller, 'timeline', 'timeline.load_older');
+  assert.deepEqual(asked(socket).map((row) => row.before), [at(8)]);
+  const page = { schema_version: 2, type: 'timeline_page', before: at(8), floor: at(3),
+    items: [3, 4, 5, 6, 7].map((step) => committedPart(`step-${step}`, step, `text ${step}`)) };
+  socket.receive(page);
+  assert.deepEqual(steps(), [3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(window(), { floor: at(3), loading: false });
+  assert.equal(timelineNode(controller).props.new_count, new_count);
+  // The same page again, and one for another place, change nothing.
+  socket.receive(page);
+  assert.equal(steps().length, 7);
+  // A page lost with its connection can be asked for again on the next one.
+  intent(controller, 'timeline', 'timeline.load_older');
+  assert.equal(window().loading, true);
+  socket.close();
+  assert.equal(window().loading, false);
+  t.mock.timers.tick(20_000);
+  const next = sockets.at(-1);
+  next.open();
+  next.receive(hello({ resumed: true, floor: null }));
+  assert.deepEqual(window().floor, at(3));
+  intent(controller, 'timeline', 'timeline.load_older');
+  next.receive({ schema_version: 2, type: 'timeline_page', before: at(3), floor: null,
+    items: [1, 2].map((step) => committedPart(`step-${step}`, step, `text ${step}`)) });
+  assert.deepEqual(steps(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.equal(window().floor, undefined);
 });
 
 test('change notices share one read per view and only a moved work reloads the works list', async (t) => {

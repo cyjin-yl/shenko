@@ -2511,6 +2511,7 @@ pub fn discord_capabilities() -> ChannelCapabilities {
         retract: true,
         typing: true,
         proactive: true,
+        administration: false,
         notes: vec![
             "Discord has no passive reply window: a bot may speak at any time, and the platform's own per-route and global rate limits are the only schedule; those limits are read from the platform's answer, never hard coded".to_string(),
             "a reply always addresses a channel the platform already named; opening a direct message channel is a separate external action and this connector never performs it".to_string(),

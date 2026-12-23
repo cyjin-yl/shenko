@@ -151,7 +151,7 @@
 - **记忆（shenko-memory：MemoryStore、intent 链、search）** — 已接线（`MemoryHandler` 与 `MemoryWorkerPlugin` 安装在共享运行库；worker 使用 `GitKnowledgeStore` 消费已提交 intent，接受意图与完成记忆分别记账）
   - [§12](specs/memory.md#spec-12)
   - docs/specs/memory.md
-- **文档化默认记忆与全麻式维护（决定 0014）** — 目标，未实现/未验收；现行 `GitKnowledgeStore::entry_path` 为 `knowledge/{scope}/{kind}/{entry_id}.md`，`sync_entry_locked` 从 entry 单向写 Git。`MemoryBackend`、原始 Store/CAS、受管目录/提交、身份版本及 pause/交接是复用基础，不证明主题文档编辑、迁移、维护排他或只读阅读体验已成立。须按 [DOCMEM-01–08](specs/memory.md#document-first-memory-20261214) 交付；[维护](specs/self-update.md#cognitive-maintenance-20261214)、[界面](specs/web-interface.md#cognitive-files-20261214) 与 [上下文](specs/context-policies.md#document-memory-context-20261214) 独立核验。
+- **文档化默认记忆与全麻式维护（决定 0014）** — 文档工作面已实现并接线（`shenko-memory::document`、`memory_documents` 台账、`MemoryWorker`），运行验收未完成；全麻式维护与只读界面仍待实现。旧 `GitKnowledgeStore` 的 entry 投影保留供迁移与历史读取。`MemoryBackend`、原始 Store/CAS、受管目录/提交、身份版本及 pause/交接是复用基础，不证明主题文档编辑、迁移、维护排他或只读阅读体验已成立。须按 [DOCMEM-01–08](specs/memory.md#document-first-memory-20261214) 交付；[维护](specs/self-update.md#cognitive-maintenance-20261214)、[界面](specs/web-interface.md#cognitive-files-20261214) 与 [上下文](specs/context-policies.md#document-memory-context-20261214) 独立核验。
 
 - **研究 / PMA** — 部分已接线（`research_handlers` 安装研究 epoch、candidate、bank 与 retention 原生操作；`MemoryInterventionPlugin` 装配模型驱动的记忆干预。完整研究效果与真实模型成效仍看各自证据）
   - [§14](specs/research-memory.md#spec-14)、[§12.4](specs/memory.md#spec-12-4)
@@ -161,14 +161,17 @@
 
 - **工作区文件工具与编辑 profile（shenko-exec-host / CLI）** — 本轮新增读取、搜索、创建及 replace / hashline 互斥装配；持久配置复用 Node Code unit `tools.workspace`，`shenko tool profile inspect/configure/enable/disable` 的改变在下次 runtime start 生效。
   - [工作区工具合同](specs/workspace-tools.md)与[默认选择及可运行诊断](development/workspace-tool-defaults.md)。默认 replace 为推理选取；[首次小模型诊断](evidence/workspace-tools-diagnostic-20261117.json)在主体控制协议阶段失败，尚未到达编辑器成效比较。
-  - 工具仍须由 child 作者显式授予；复用既有 WASI、REPL、SSH，不把本轮接线记成新的 code mode tools callback 桥或 patch 实现。
+  - 工具仍须由 child 作者显式授予；复用既有 WASI、REPL、SSH，不把本轮接线记成新的 code mode tools callback 桥或 patch 实现；授予的工具成为 WASM shell 的命令是[决定 0015](decisions/0015-unified-wasm-space-2026-12-23.md#shell) 的目标，尚未实现。
 
 - **WASM 运行时与家园（shenko-wasm：WasmRuntime、MountSpec、BoundedOutputPipe）** — 已接线（`wasi.exec` 处理器在受管 mount 下执行已安装工具；home manifest 由 seed 准备）
   - `bin/shenko/tests/ssh_wasi_client.rs` 保留单一真实 OpenSSH 旅程，经 CLI 无模型 bootstrap、`tool install` 分块工件、具名 `tool exec` 执行；编译不等于该候选已运行，不替代 native `wasi.exec` T1/E1/T2 验收。运行说明见 [SSH WASI 配方](../crates/shenko-wasm/ports/ssh-wasi/README.md#verification)。
   - [§8](specs/wasm-home.md#spec-8)、[§9](specs/self-update.md#spec-9)、[§10](specs/durable-state.md#spec-10)
   - docs/specs/wasm-home.md
 
-- **WASM 家园 COW（copy_on_write mount）** — 未实现（`MountSpec::validate` 明确以 `MOUNT_MODE_UNSUPPORTED` 拒绝，不降级为直接读写）
+- **统一的 WASM 空间（决定 0015）** — 目标，尚未实现：版本链、`/versions`、`/skills`、`/tools`、`/history`、shell、二进制之外的独立插件与引擎下载都不在主干。今天的起点是 `crates/shenko-wasm/src/checkpoint.rs`、`cow.rs`、`state.rs`、`crates/shenko-repl` 各自的历史，`crates/shenko-store/src/cognitive_root.rs` 中引用家园的根节点，以及 `crates/shenko-memory` 的文档提交；`crates/shenko-memory/src/worker.rs` 的 `flush_documents` 仍会自动发布观察到的改动，待修。
+  - [决定 0015](decisions/0015-unified-wasm-space-2026-12-23.md)、[WASM 家园](specs/wasm-home.md)、[记忆](specs/memory.md#document-first-memory-20261214)、[插件](specs/plugins.md#spec-18-1)、[浏览器](specs/browser.md)
+
+- **WASM 家园 COW（copy_on_write mount）** — 已实现（`crates/shenko-wasm/src/cow.rs`：覆盖层、删除标记、封存提交、fork/merge/promote 与追加式回滚）；默认 `/home`、`/memory` 没有使用它，`workspace.version` 因此默认不注册
   - [§8.3](specs/wasm-home.md#spec-8-3) / A08
   - docs/specs/wasm-home.md
 

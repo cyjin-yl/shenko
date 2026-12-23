@@ -260,6 +260,7 @@ pub(crate) async fn start(
         data_dir.clone(),
         Arc::clone(&store),
         Arc::clone(&handoff_participants),
+        channels.start_environment(),
         cancel.clone(),
     )
     .await?;
@@ -347,6 +348,7 @@ pub(crate) async fn start(
         let archive_store = Arc::clone(&store);
         let wired_sources = channel_services.wired_sources().clone();
         tokio::task::spawn_blocking(move || {
+            runtime_channels::restore_wired_channel_inbox(&archive_store, agent_id, &wired_sources)?;
             runtime_channels::archive_unwired_channel_inbox(&archive_store, agent_id, &wired_sources)
         })
         .await

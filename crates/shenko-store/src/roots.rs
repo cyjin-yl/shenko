@@ -12,12 +12,16 @@ use shenko_types::cognitive_root::{
     UNIT_SELECTOR_CODEC_MAJOR, UNIT_SELECTOR_NAMESPACE,
 };
 use shenko_types::object::{Digest, ObjectRef, SchemaRef};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use crate::cas::ContentStore;
+use crate::predecessor_memo::DeclaredObjects;
+use crate::object_references::{CompactRef, ObjectKey, VerifiedObjectMap, key_digest, object_key, opaque_object};
 
 /// The lease file that keeps writers and reclamation apart.
 ///
@@ -633,7 +637,16 @@ pub(crate) fn expansion_of(object: &ObjectRef) -> u8 {
 
 /// The verified closure of the given roots inside the CAS.
 pub fn object_closure(cas: &ContentStore, roots: Vec<ObjectRef>) -> RootObjects {
-    object_closure_with(cas, roots, |_, _| {})
+    let walk = object_closure_with(cas, &roots, |_, _| {});
+    RootObjects { digests: walk.verified.into_digests().collect(), missing: walk.missing }
+}
+
+/// The outcome of one closure walk.
+#[derive(Default)]
+pub(crate) struct ClosureWalk {
+    pub(crate) verified: VerifiedObjectMap,
+    /// Required objects that are absent, unreadable or fail integrity checks.
+    pub(crate) missing: BTreeSet<Digest>,
 }
 
 /// Visit verified declarations without a second CAS traversal. The boolean
@@ -641,9 +654,9 @@ pub fn object_closure(cas: &ContentStore, roots: Vec<ObjectRef>) -> RootObjects 
 /// Collectors need no metadata allocation; archive writers retain declarations.
 pub(crate) fn object_closure_with(
     cas: &ContentStore,
-    roots: Vec<ObjectRef>,
+    roots: &[ObjectRef],
     on_verified: impl FnMut(&ObjectRef, bool),
-) -> RootObjects {
+) -> ClosureWalk {
     let mut budget = ClosureBudget::default();
     object_closure_visit(cas, roots, &mut budget, ClosureVisitOptions::default(), on_verified)
 }
@@ -652,9 +665,9 @@ pub(crate) fn object_closure_with(
 /// hint into an old snapshot. Typed ObjectRefs and schema-required children
 /// still traverse and verify normally, even when absent from this inventory.
 pub(crate) fn object_closure_with_inventory(
-    cas: &ContentStore, roots: Vec<ObjectRef>, inventory: &BTreeSet<Digest>,
+    cas: &ContentStore, roots: &[ObjectRef], inventory: &BTreeSet<Digest>,
     on_verified: impl FnMut(&ObjectRef, bool),
-) -> RootObjects {
+) -> ClosureWalk {
     object_closure_visit(
         cas,
         roots,
@@ -667,47 +680,22 @@ pub(crate) fn object_closure_with_inventory(
     )
 }
 
-pub(crate) fn object_closure_with_inventory_verified(
-    cas: &ContentStore,
-    roots: Vec<ObjectRef>,
-    inventory: &BTreeSet<Digest>,
-    verified_out: &mut HashMap<Digest, (u64, u8)>,
-    optional_out: &mut HashSet<Digest>,
-    on_verified: impl FnMut(&ObjectRef, bool),
-) -> RootObjects {
-    object_closure_visit(
-        cas,
-        roots,
-        &mut ClosureBudget::default(),
-        ClosureVisitOptions {
-            optional_inventory: Some(inventory),
-            verified_out: Some(verified_out),
-            optional_out: Some(optional_out),
-            ..Default::default()
-        },
-        on_verified,
-    )
-}
-
-/// The verified closure of these roots, retaining each verified object's
-/// `(bytes, expansion)` pair and every optional bare hint it traversed.
-/// An allowlist freezes which of those hints a scope proved: a publication
-/// that arrives after the seal cannot grow an already frozen scope.
+/// The verified closure of these roots and every optional bare hint it
+/// traversed. An allowlist freezes which of those hints a scope proved: a
+/// publication that arrives after the seal cannot grow an already frozen scope.
 pub(crate) fn object_closure_verified(
     cas: &ContentStore,
-    roots: Vec<ObjectRef>,
+    roots: &[ObjectRef],
     optional_inventory: Option<&BTreeSet<Digest>>,
-    verified_out: &mut HashMap<Digest, (u64, u8)>,
     optional_out: &mut HashSet<Digest>,
     on_verified: impl FnMut(&ObjectRef, bool),
-) -> RootObjects {
+) -> ClosureWalk {
     object_closure_visit(
         cas,
         roots,
         &mut ClosureBudget::default(),
         ClosureVisitOptions {
             optional_inventory,
-            verified_out: Some(verified_out),
             optional_out: Some(optional_out),
             ..Default::default()
         },
@@ -720,12 +708,12 @@ pub(crate) fn object_closure_verified(
 /// including schema checks that inspect a child before it reaches the queue.
 pub(crate) fn object_closure_with_limits(
     cas: &ContentStore,
-    roots: Vec<ObjectRef>,
+    roots: &[ObjectRef],
     max_objects: usize,
     max_bytes: u64,
     gate: ClosureGate<'_>,
     on_verified: impl FnMut(&ObjectRef, bool),
-) -> Result<RootObjects> {
+) -> Result<ClosureWalk> {
     let mut budget = ClosureBudget {
         gate,
         limits: if max_objects == usize::MAX && max_bytes == u64::MAX { None } else { Some((max_objects, max_bytes)) },
@@ -748,36 +736,20 @@ pub(crate) fn object_closure_with_limits(
 /// an E1 transport boundary, never a truncated archive or GC root traversal.
 pub(crate) fn object_closure_increment_with_limits(
     cas: &ContentStore,
-    roots: Vec<ObjectRef>,
-    predecessors: Vec<ObjectRef>,
+    roots: &[ObjectRef],
+    predecessors: &[ObjectRef],
     max_objects: usize,
     max_bytes: u64,
     on_verified: impl FnMut(&ObjectRef, bool),
-) -> Result<RootObjects> {
-    let mut base = BTreeSet::new();
-    let mut unlimited = ClosureBudget::default();
-    let predecessor = object_closure_visit(
-        cas,
-        predecessors,
-        &mut unlimited,
-        ClosureVisitOptions {
-            exact_aliases: true,
-            ..Default::default()
-        },
-        |object, _| {
-            base.insert(shenko_types::native_evidence::NativeEvidenceObjectIdentity::from(object));
-        },
-    );
-    if !predecessor.missing.is_empty() {
-        bail!("anchored E1 predecessor closure is missing or corrupt");
-    }
+) -> Result<ClosureWalk> {
+    let base = verified_predecessors(cas, predecessors)?;
     let mut budget = ClosureBudget { limits: Some((max_objects, max_bytes)), ..Default::default() };
     let closure = object_closure_visit(
         cas,
         roots,
         &mut budget,
         ClosureVisitOptions {
-            predecessors: Some(&base),
+            predecessors: Some(base.as_ref()),
             exact_aliases: true,
             ..Default::default()
         },
@@ -785,6 +757,35 @@ pub(crate) fn object_closure_increment_with_limits(
     );
     if let Some(error) = budget.error { bail!(error); }
     Ok(closure)
+}
+
+/// Every declaration in the closure of `predecessors`, after a complete check.
+/// One settlement asks for the same predecessors several times; the answer
+/// stands while each stored file it came from is still the same one.
+fn verified_predecessors(cas: &ContentStore, predecessors: &[ObjectRef]) -> Result<Arc<DeclaredObjects>> {
+    if let Some(base) = cas.predecessor_memo.get(cas, predecessors) { return Ok(base); }
+    let started = std::time::SystemTime::now();
+    let mut base = BTreeSet::new();
+    let mut absent = Vec::new();
+    let walk = object_closure_visit(
+        cas,
+        predecessors,
+        &mut ClosureBudget::default(),
+        ClosureVisitOptions {
+            exact_aliases: true,
+            absent_out: Some(&mut absent),
+            ..Default::default()
+        },
+        |object, _| {
+            base.insert(shenko_types::native_evidence::NativeEvidenceObjectIdentity::from(object));
+        },
+    );
+    if !walk.missing.is_empty() {
+        bail!("anchored E1 predecessor closure is missing or corrupt");
+    }
+    let base = Arc::new(base);
+    cas.predecessor_memo.remember(cas, predecessors, base.clone(), absent, started);
+    Ok(base)
 }
 
 #[derive(Default)]
@@ -963,178 +964,166 @@ struct ClosureVisitOptions<'a> {
     exact_aliases: bool,
     optional_inventory: Option<&'a BTreeSet<Digest>>,
     optional_out: Option<&'a mut HashSet<Digest>>,
-    verified_out: Option<&'a mut HashMap<Digest, (u64, u8)>>,
+    /// Receives each bare digest that named no object.
+    absent_out: Option<&'a mut Vec<ObjectKey>>,
 }
 
 fn object_closure_visit(
     cas: &ContentStore,
-    roots: Vec<ObjectRef>,
+    roots: &[ObjectRef],
     budget: &mut ClosureBudget<'_>,
     options: ClosureVisitOptions<'_>,
     mut on_verified: impl FnMut(&ObjectRef, bool),
-) -> RootObjects {
+) -> ClosureWalk {
     let ClosureVisitOptions {
         predecessors,
         exact_aliases,
         optional_inventory,
         mut optional_out,
-        verified_out,
+        mut absent_out,
     } = options;
-    let mut out = RootObjects::default();
+    let mut out = ClosureWalk::default();
     if !exact_aliases && !budget.queue(roots.len()) { return out; }
     let started = Instant::now();
-    // A later declared schema can reveal more roots than an earlier opaque
-    // or generic JSON alias. Cache integrity and expansion authority separately.
-    let mut verified: HashMap<Digest, (u64, u8)> = HashMap::new();
     let dedup_queue = !exact_aliases && budget.limits.is_none();
-    let mut seen_bare: HashSet<Digest> = HashSet::new();
-    let mut queue: VecDeque<ObjectRef> = roots.into_iter().collect();
-    while let Some(object) = queue.pop_front() {
+    // Exact aliases record a digest again under each declaration, but the same
+    // bare digest is one declaration: it needs one lookup per walk.
+    let mut settled_hints: HashSet<ObjectKey> = HashSet::new();
+    let mut roots = roots.iter();
+    let mut queue: VecDeque<CompactRef> = VecDeque::new();
+    while let Some(object) = roots.next().map(Cow::Borrowed)
+        .or_else(|| queue.pop_front().map(|object| Cow::Owned(object.object())))
+    {
+        let object = object.as_ref();
         if let Some(stop) = budget.gate.stopped(started) {
             budget.stopped = Some(stop);
             break;
         }
         if exact_aliases {
-            let identity = shenko_types::native_evidence::NativeEvidenceObjectIdentity::from(&object);
+            let identity = shenko_types::native_evidence::NativeEvidenceObjectIdentity::from(object);
             if predecessors.is_some_and(|base| base.contains(&identity))
                 || budget.typed_objects.contains(&identity)
             {
                 continue;
             }
-            if !budget.admit_typed(&object) { break; }
+            if !budget.admit_typed(object) { break; }
         }
         // The increment counts new unique typed declarations, not repeated
         // pending aliases or verified base references. Payload byte admission
         // still precedes reads. Keep the legacy queue bound unchanged.
-        if (!exact_aliases && !budget.queue(queue.len().saturating_add(1)))
+        if (!exact_aliases && !budget.queue(roots.len() + queue.len() + 1))
             || !budget.admit(&object.digest, object.bytes) { break; }
-        let expansion = expansion_of(&object);
-        if let Some((bytes, expanded)) = verified.get(&object.digest) {
-            if *bytes != object.bytes {
-                out.missing.insert(object.digest);
+        let Some(key) = object_key(&object.digest) else {
+            out.missing.insert(object.digest.clone());
+            continue;
+        };
+        // A later declared schema can reveal more roots than an earlier opaque
+        // or generic JSON alias, so length and followed expansions are checked
+        // separately.
+        let expansion = expansion_of(object);
+        if let Some((bytes, expanded)) = out.verified.verified(&key) {
+            if bytes != object.bytes {
+                out.missing.insert(object.digest.clone());
                 continue;
             }
             if expansion == 0 || expanded & expansion != 0 {
-                if exact_aliases { on_verified(&object, expansion > 1); }
+                if exact_aliases { on_verified(object, expansion > 1); }
                 continue;
             }
         }
         // Refuse inconsistent lengths before allocating or hashing payloads.
         if budget.limits.is_some() && cas.object_size(&object.digest) != Some(object.bytes) {
-            out.missing.insert(object.digest);
+            out.missing.insert(object.digest.clone());
             continue;
         }
-        if expansion == 0 {
-            // Opaque artifacts may be large: verify through the existing
-            // streaming reader instead of allocating their full contents.
-            let valid = if budget.gate.cancel.is_none() && budget.gate.budget.is_none() {
-                cas.verify_object(&object).is_ok()
+        if expansion <= 1 {
+            let remembered = if expansion == 1 { cas.reference_memo.lock().get(&key) } else { None };
+            let scan = expansion == 1 && remembered.is_none();
+            let mut nested = Vec::new();
+            let mut external = Vec::new();
+            // Every object is read and checked here, also when its references
+            // are remembered. Large opaque artifacts are streamed, and read
+            // again only when their stored file changed.
+            let valid = if scan {
+                stream_object(cas, object, budget, started, Some((&mut nested, &mut external)))
+            } else if expansion == 0 {
+                cas.verify_artifact_once(object, || if budget.gate.cancel.is_none() && budget.gate.budget.is_none() {
+                    cas.verify_object(object).is_ok()
+                } else {
+                    stream_object(cas, object, budget, started, None)
+                })
             } else {
-                stream_object(cas, &object, budget, started, None)
+                stream_object(cas, object, budget, started, None)
             };
             if !valid {
                 if budget.stopped.is_some() { break; }
-                out.missing.insert(object.digest);
+                out.missing.insert(object.digest.clone());
                 continue;
             }
-            on_verified(&object, false);
-            out.digests.insert(object.digest.clone());
-            verified.insert(object.digest, (object.bytes, 0));
+            on_verified(object, false);
+            let followed = out.verified.record(key, object.bytes, expansion);
+            if expansion == 0 { continue; }
+            // Generic JSON labels permit reference discovery; byte integrity is
+            // sufficient when that reading fails.
+            let references = remembered.unwrap_or_else(||
+                cas.reference_memo.lock().remember(key, nested, external));
+            // A declared schema already named the children of these bytes.
+            if !exact_aliases && followed != 0 { continue; }
+            out.missing.extend(references.unresolvable.iter().cloned());
+            let released = (object.codec.name == crate::control_predecessor::ROOT_CODEC)
+                .then(|| cas.read_object(&object.digest).ok()).flatten()
+                .and_then(|bytes| crate::control_predecessor::unretained_inventory(object, &bytes))
+                .and_then(|inventory| object_key(&inventory.digest));
+            let children = references.objects.iter().filter(|child| Some(child.key) != released).cloned();
+            if dedup_queue {
+                for child in children { out.verified.enqueue(child, &mut queue); }
+            } else {
+                queue.extend(children);
+            }
+            for hint in &references.hints {
+                if dedup_queue && !out.verified.is_new_hint(hint) || settled_hints.contains(hint) { continue; }
+                let digest = key_digest(hint);
+                if optional_inventory.is_some_and(|inventory| !inventory.contains(&digest)) { continue; }
+                let found = cas.object_len(&digest).ok().flatten();
+                if exact_aliases || (dedup_queue && found.is_none()) { settled_hints.insert(*hint); }
+                let Some(bytes) = found else {
+                    if let Some(absent) = absent_out.as_deref_mut() { absent.push(*hint); }
+                    continue;
+                };
+                if let Some(followed) = optional_out.as_deref_mut() { followed.insert(digest); }
+                let child = CompactRef::opaque(*hint, bytes);
+                if dedup_queue {
+                    out.verified.enqueue_hint(child, &mut queue);
+                } else {
+                    queue.push_back(child);
+                }
+            }
             continue;
         }
-        let mut nested = Vec::new();
-        let mut external = Vec::new();
-        let bytes = if expansion == 1 {
-            if !stream_object(cas, &object, budget, started, Some((&mut nested, &mut external))) {
-                if budget.stopped.is_some() { break; }
-                out.missing.insert(object.digest);
+        let bytes = match cas.read_object(&object.digest) {
+            Ok(bytes) if bytes.len() as u64 == object.bytes
+                && Digest::blake3(&bytes) == object.digest => bytes,
+            _ => {
+                out.missing.insert(object.digest.clone());
                 continue;
-            }
-            Vec::new()
-        } else {
-            match cas.read_object(&object.digest) {
-                Ok(bytes) if bytes.len() as u64 == object.bytes
-                    && Digest::blake3(&bytes) == object.digest => bytes,
-                _ => {
-                    out.missing.insert(object.digest);
-                    continue;
-                }
             }
         };
-        if expansion == 1 {
-            if object.codec.name == crate::control_predecessor::ROOT_CODEC
-                && let Some(inventory) = cas.read_object(&object.digest).ok()
-                    .and_then(|bytes| crate::control_predecessor::unretained_inventory(&object, &bytes))
-            {
-                nested.retain(|child| child.digest != inventory.digest);
-            }
-            // Generic JSON labels permit reference discovery; byte integrity is
-            // sufficient when that reading fails. Use the zero-DOM streaming
-            // scanner so large histories avoid allocating serde_json::Value trees.
-            on_verified(&object, false);
-            out.digests.insert(object.digest.clone());
-            let entry = verified.entry(object.digest.clone()).or_insert((object.bytes, 0));
-            let already_json = if exact_aliases { entry.1 & 1 != 0 } else { entry.1 != 0 };
-            entry.1 |= 1;
-            if !already_json {
-                if dedup_queue {
-                    for child in nested {
-                        let child_exp = expansion_of(&child);
-                        if verified.get(&child.digest).is_some_and(|&(v_bytes, v_exp)| {
-                            v_bytes == child.bytes && (child_exp == 0 || (v_exp & child_exp) != 0)
-                        }) {
-                            continue;
-                        }
-                        queue.push_back(child);
-                    }
-                    for digest in external {
-                        if optional_inventory.is_some_and(|inventory| !inventory.contains(&digest)) {
-                            continue;
-                        }
-                        if verified.contains_key(&digest) || !seen_bare.insert(digest.clone()) {
-                            continue;
-                        }
-                        if let Some(child) = bare_object(cas, &digest) {
-                            if let Some(out) = optional_out.as_deref_mut() {
-                                out.insert(digest.clone());
-                            }
-                            queue.push_back(child);
-                        }
-                    }
-                } else {
-                    queue.extend(nested);
-                    for digest in external {
-                        if optional_inventory.is_some_and(|inventory| !inventory.contains(&digest)) {
-                            continue;
-                        }
-                        if let Some(child) = bare_object(cas, &digest) {
-                            if let Some(out) = optional_out.as_deref_mut() {
-                                out.insert(digest.clone());
-                            }
-                            queue.push_back(child);
-                        }
-                    }
-                }
-            }
-            continue;
-        }
         // Declared recovery schemas require decodable content before their
         // closure can be certified.
         let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-            out.missing.insert(object.digest);
+            out.missing.insert(object.digest.clone());
             continue;
         };
-        on_verified(&object, true);
-        out.digests.insert(object.digest.clone());
-        let entry = verified.entry(object.digest.clone()).or_insert((object.bytes, 0));
-        entry.1 |= expansion;
+        on_verified(object, true);
+        out.verified.record(key, object.bytes, expansion);
+        let mut required = Vec::new();
         if expansion == 2 {
             match serde_json::from_value::<CognitiveRootContent>(json) {
                 Ok(content) if content.validate().is_ok() => {
-                    enqueue_cognitive_root(cas, &content, &mut queue, &mut out);
+                    enqueue_cognitive_root(cas, &content, &mut required, &mut out.missing);
                 }
                 _ => {
-                    out.missing.insert(object.digest);
+                    out.missing.insert(object.digest.clone());
                     continue;
                 }
             }
@@ -1143,12 +1132,12 @@ fn object_closure_visit(
                 Ok(snapshot) if snapshot.schema_version == UnitSelectorSnapshot::SCHEMA_VERSION => {
                     for unit in snapshot.entries {
                         enqueue_required_object(
-                            cas, &unit.artifact_digest, None, &mut queue, &mut out,
+                            cas, &unit.artifact_digest, None, &mut required, &mut out.missing,
                         );
                     }
                 }
                 _ => {
-                    out.missing.insert(object.digest);
+                    out.missing.insert(object.digest.clone());
                     continue;
                 }
             }
@@ -1156,13 +1145,13 @@ fn object_closure_visit(
             let module = match WasmStateManifestModule::deserialize(&json) {
                 Ok(module) => module,
                 Err(_) => {
-                    out.missing.insert(object.digest);
+                    out.missing.insert(object.digest.clone());
                     continue;
                 }
             };
             match module.format {
                 "shenko-wasm-state/1" => {},
-                "shenko-wasm-state/2" => queue.push_back(ObjectRef {
+                "shenko-wasm-state/2" => required.push(ObjectRef {
                     digest: module.module,
                     bytes: module.module_bytes,
                     media_type: "application/octet-stream".into(),
@@ -1171,46 +1160,50 @@ fn object_closure_visit(
                     codec: crate::cognition::raw_codec(),
                 }),
                 _ => {
-                    out.missing.insert(object.digest);
+                    out.missing.insert(object.digest.clone());
                     continue;
                 }
             }
             // Memories and continuation bytes carry complete references in
             // both formats. Bare module/graph identities in /1 grant no CAS
             // publication authority, so do not promote those strings to roots.
-            queue.extend(json_object_references(&json));
+            required.extend(json_object_references(&json));
+        }
+        for child in required {
+            match CompactRef::new(child) {
+                Ok(child) if dedup_queue => out.verified.enqueue(child, &mut queue),
+                Ok(child) => queue.push_back(child),
+                Err(digest) => { out.missing.insert(digest); }
+            }
         }
     }
     // A final slow object (or an empty queue) must not escape the deadline.
     if budget.stopped.is_none() { budget.stopped = budget.gate.stopped(started); }
-    if let Some(dest) = verified_out {
-        *dest = verified;
-    }
     out
 }
 
 fn enqueue_cognitive_root(
     cas: &ContentStore,
     content: &CognitiveRootContent,
-    pending: &mut VecDeque<ObjectRef>,
-    objects: &mut RootObjects,
+    pending: &mut Vec<ObjectRef>,
+    missing: &mut BTreeSet<Digest>,
 ) {
     for (digest, namespace, codec) in [
         (&content.home.manifest, HOME_CONTENT_NAMESPACE, HOME_CONTENT_CODEC),
         (&content.software.manifest, SOFTWARE_SLOT_NAMESPACE, SOFTWARE_SLOT_CODEC),
         (&content.units.snapshot, UNIT_SELECTOR_NAMESPACE, UNIT_SELECTOR_CODEC),
-    ] { enqueue_required_object(cas, digest, Some((namespace, codec, 1)), pending, objects); }
+    ] { enqueue_required_object(cas, digest, Some((namespace, codec, 1)), pending, missing); }
     if let Some(artifact) = &content.software.artifact_digest {
-        enqueue_required_object(cas, artifact, None, pending, objects);
+        enqueue_required_object(cas, artifact, None, pending, missing);
     }
     if let Some(runtime) = content.runtime.captured() {
         enqueue_required_object(
             cas, &runtime.manifest, Some(("seed-wasm-state", "shenko-wasm-state", 1)),
-            pending, objects,
+            pending, missing,
         );
-        enqueue_required_object(cas, &runtime.module, None, pending, objects);
+        enqueue_required_object(cas, &runtime.module, None, pending, missing);
         for memory in &runtime.memories {
-            enqueue_required_object(cas, memory, None, pending, objects);
+            enqueue_required_object(cas, memory, None, pending, missing);
         }
     }
 }
@@ -1219,11 +1212,11 @@ fn enqueue_required_object(
     cas: &ContentStore,
     digest: &Digest,
     schema: Option<(&str, &str, u32)>,
-    pending: &mut VecDeque<ObjectRef>,
-    objects: &mut RootObjects,
+    pending: &mut Vec<ObjectRef>,
+    missing: &mut BTreeSet<Digest>,
 ) {
     let Some(mut object) = bare_object(cas, digest) else {
-        objects.missing.insert(digest.clone());
+        missing.insert(digest.clone());
         return;
     };
     if let Some((namespace, codec, major)) = schema {
@@ -1233,19 +1226,11 @@ fn enqueue_required_object(
             name: codec.into(), major, digest: Digest::blake3(codec.as_bytes()),
         };
     }
-    pending.push_back(object);
+    pending.push(object);
 }
 
 /// A digest that exists in the CAS, seen as a plain object.
 fn bare_object(cas: &ContentStore, digest: &Digest) -> Option<ObjectRef> {
     let bytes = cas.object_len(digest).ok().flatten()?;
-    Some(ObjectRef {
-        digest: digest.clone(),
-        bytes,
-        media_type: "application/octet-stream".into(),
-        store_namespace: "replicated".into(),
-        locator: String::new(),
-        codec: crate::cognition::raw_codec(),
-    })
+    Some(opaque_object(digest, bytes))
 }
-

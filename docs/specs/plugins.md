@@ -1,6 +1,6 @@
 # 插件运行时、Hook 图与能力目录
 
-**内核定位。** 本文承载[内核合同](kernel.md)中[内核 7](kernel.md#kernel-7)（一个门，两个架子）的具体形状：一个生命周期，能力目录与钩子图两处登记。当前实现还有三处绕路，列在[内核收敛计划](../development/kernel-convergence.md)里。
+**内核定位。** 本文承载[内核合同](kernel.md)中[内核 7](kernel.md#kernel-7)（一个门，两个架子）的具体形状：一个生命周期，能力目录与钩子图两处登记。当前实现还有两处绕路：主体仍直接调用上下文贡献注册表，没有经过 `context.collect` 钩子点；原生任务处理器的登记写死在装配代码里。两处都列在[内核收敛计划](../development/kernel-convergence.md)里。
 
 本文是插件运行时的功能与接口合同，对应 [§7](plugins.md#spec-7)、[§18](plugins.md#spec-18)、[§36](durable-state.md#spec-36)、[§37](context-policies.md#spec-37)、[§41.2](durable-state.md#spec-41-2)、[§41.7](plugins.md#spec-41-7)、[§41.8](context-policies.md#spec-41-8)、[§45](cognition-units.md#spec-45)。
 它描述**目标行为与实际接口**，不声称任何运行期证据已经取得；真实能力、模型行为与长周期观察
@@ -81,7 +81,7 @@ provider 或 capability。
 完成，被模型验证过是另一个事实。
 
 用户可见的发现入口是 `shenko capabilities`：它执行与运行中的 agent **同一条**安装路径
-（`bin/shenko/src/main.rs::install_native_definitions`），然后打印实时注册表视图、hook
+（`bin/shenko/src/runtime_plugins.rs::install_native_definitions`），然后打印实时注册表视图、hook
 合同与 hook 图摘要。它不是静态清单。
 
 ## 原生 handler 的 EffectContract
@@ -210,7 +210,7 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
 它租到的合同派发。每张图带一个确定性 `graph_digest`（对合同与有序成员 spec 的 blake3），
 所以保留的回执在热更新和重启之后仍然可解释。
 
-标准安装 profile 声明这些点：
+标准装配由 `shenko-awareness-core` 的 `CognitionHookPlugin` 另外声明四个 decide 点并各登记一个处理器：`subject.role_frame`、`subject.idle_perception`、`subject.attention_policy`、`child.role_frame`。标准安装 profile 声明这七个点：
 
 | 点 | 模式 | 写权限 |
 | --- | --- | --- |
@@ -238,7 +238,7 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
 `HookPayload::CapabilityChanged { capability_id, enabled }`）。注册表自己不开异步运行时，
 事件在下一个明确边界派发：
 
-- 运行中的 agent 由 `bin/shenko/src/main.rs::spawn_runtime_hook_pump` 驱动：它订阅
+- 运行中的 agent 由 `bin/shenko/src/runtime_lifecycle.rs::spawn_runtime_hook_pump` 驱动：它订阅
   `PluginRuntime::changed()`（一个 `watch` 通道，晚订阅者也看得到当前修订号），有变化就
   `HookRegistry::drain_pending()`。这是事件驱动，不是轮询。
 - `shenko capabilities` 发现命令在安装完成后排干一次并把回执打进报告。
@@ -425,7 +425,7 @@ subject 的同一份 runtime-error 日志：
   （`declare_point` / `swap_generation` 校验失败——旧图继续生效，正是降级点）。
 
 观察走 `shenko_kernel::errors::ErrorObservation`：assembly 在 genesis 之后挂接唯一的
-store-backed `ErrorSink`（`bin/shenko/src/main.rs::StoreErrorSink`），写入
+store-backed `ErrorSink`（`bin/shenko/src/runtime_lifecycle.rs::StoreErrorSink`），写入
 `Store::journal_runtime_error`——与 `subject_loop`、native child 等边界同一份日志、同一个
 store；没有第二个 DB，也不触发任何硬编码自治动作。sink 挂接之前（启动早期、尚无 branch）
 失败只留在 stderr + 计数（`pre_sink_failures` 如实 surfaced），不虚构日志条目；
@@ -448,8 +448,8 @@ flowchart TD
   H[人类与消息渠道] --> I[持久 Inbox]
   I --> T[当选主体的串行思考循环]
   T --> W[子 Agent 服务]
-  W --> X[WASM 工作区与远端节点]
-  W --> M[记忆与版本服务]
+  W --> X["WASM 空间（一条版本链）与远端节点"]
+  W --> M["记忆候选，由主体发布"]
   T --> B[全局推理调度器]
   W --> B
   B --> L[本地或选定模型后端]
@@ -488,7 +488,7 @@ Web API 与 UI 共用类型 schema，支持事件游标恢复、任务查询与�
 <!-- migrated-contract: SPEC:18.1 -->
 ## 18.1 原生插件优先和生态兼容
 
-支持原生插件、传统 Skill 包、独立可安装的 awareness/感知单元与 MCP 市场。常用执行能力优先包装成原生插件：明确类型/效果/错误/恢复，减少常驻进程，共享资源与上下文控制。Skill 偏怎样执行，awareness 偏应想到什么；感知提供可追溯状态。它们可以组成 provider 的自动依赖闭包，也能独立查阅和演进，具体合同见 [§45](cognition-units.md#spec-45)。Skill/MCP 不被禁用，通过兼容 provider 进入同一版本、能力和成本模型。
+支持原生插件、传统 Skill 包、独立可安装的 awareness/感知单元与 MCP 市场。常用执行能力优先包装成原生插件；需要独立更新或依赖大型外部程序的，做成二进制之外的可安装插件：明确类型/效果/错误/恢复，减少常驻进程，共享资源与上下文控制。Skill 偏怎样执行，awareness 偏应想到什么；感知提供可追溯状态。它们可以组成 provider 的自动依赖闭包，也能独立查阅和演进，具体合同见 [§45](cognition-units.md#spec-45)。Skill/MCP 不被禁用，通过兼容 provider 进入同一版本、能力和成本模型。
 
 独立安装是复用与交付方式，不是主体领悟的前置条件。时间、任务、项目与社交/邮件状态可由原子感知提供，新的 prompt、聊天、帖子或视频也可当场带来察觉；有价值的经验再自主沉淀为 awareness。[§38](cognition-units.md#spec-38) 提供来源、Why 与实际能力的自解释，[§45](cognition-units.md#spec-45) 给出组合和生命周期，[§46](../governance/COMPLETION.md#spec-46) 的必读 shenko-dev/原子开发 Skill 则服务仓库开发者。
 
@@ -497,6 +497,8 @@ Web API 与 UI 共用类型 schema，支持事件游标恢复、任务查询与�
 Skill 文档作为按需加载的任务指导，不因此获得高于用户/宿主的权限。MCP schema、资源和提示按选定任务展开，处理认证、取消、server 失效和工具列表变化；不得把所有市场工具一次塞进主体 system。外部 MCP 安装并不自动代表其内部模型调用已经纳入 broker。 独立 awareness 与 Skill 使用相似的渐进披露机制；安装依赖的内容会进入可查目录和适用情境索引，不因此把全文常驻每次 prompt，也不将其天然变成 system prompt 中不可覆盖的命令。
 
 <!-- /migrated-contract: SPEC:18.1 -->
+
+2026-12-23 用户决定：[可安装插件是二进制之外的目录](../decisions/0015-unified-wasm-space-2026-12-23.md#plugins)，不需要重新构建 Shenko；它依赖的大型外部程序（如浏览器引擎）由插件自己下载、校验、更新和回滚。安装不等于授予；授予后的工具是有限 child 在 WASM shell 里的命令，说明在 `/tools` 下，做法在 `/skills` 下。目标，尚未实现。
 
 <a id="spec-18-2"></a>
 <!-- migrated-contract: SPEC:18.2 -->
@@ -559,8 +561,8 @@ Plugin Use Auditor 是有界审计 worker，抽样成功、失败和未使用工
 | 可替换组成 | 第一版必须完成的事情 |
 | --- | --- |
 | 主体 Harness 与 ChildProvider | 永续串行决策、双向委派、任务恢复、主动提出改进；主 loop 不直接操作文件或终端 |
-| WASM Runtime／WorkspaceProvider | 实际文件与工具操作、可恢复家园、受管分支、明确的挂载与 checkpoint 边界 |
-| Session／Memory／DurableExecution | SQLite 原始事实与 FTS5、宿主挂载 Git 记忆、任务与调用回执、可恢复 inbox/outbox |
+| WASM Runtime／WorkspaceProvider | 实际文件与工具操作、整个空间[一条可回溯的版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)、空间内的 shell 与只读文件树、明确的宿主挂载边界 |
+| Session／Memory／DurableExecution | SQLite 原始事实与 FTS5、`/memory` 文档树及其 Git 历史、任务与调用回执、可恢复 inbox/outbox |
 | ModelProvider／InferenceBroker | 接入真实基线后端，四流 128K 及 C=1 测试；原生能力透传、递归资源核算和公平轮转 |
 | Budget Compact 与 Snapcompact | 两个独立交付的正式插件；按模型能力选择启用，不能把二者合成一个不可拆开关 |
 | NapCat ChannelProvider | QQ 私聊/群聊、引用、图片/文件与附件读取；原生 OneBot 接入和已有 napcat-cli 兼容入口 |
@@ -742,7 +744,7 @@ Attempt 的 `ended` 不自动表示没有副作用；命令退出非零仍可写
 <!-- migrated-contract: SPEC:44 -->
 # 44 首次启动与种子发行
 
-来源：U44/U45/U47/U48、REF-USER、REF-CORDIS、REF-DURABLE、REF-DESIGN。以下是 Shenko 的首启设计，未实现；承接现有持久执行、包与插件合同。
+来源：U44/U45/U47/U48、REF-USER、REF-CORDIS、REF-DURABLE、REF-DESIGN。以下是 Shenko 的首启合同，已部分实现：家园准备、genesis 和安装认领已有代码，§44.5 的接口与 §44.9 的验收尚未完成；承接现有持久执行、包与插件合同。
 
 <!-- /migrated-contract: SPEC:44 -->
 
@@ -771,7 +773,7 @@ Seed 是一个可替换、版本化的发行装配，不是把下列功能焊入
 | Bootstrap / identity / secret / Web | 识别新安装或已有实例、认领入口、保存配置草稿与凭据句柄、显示同一时间线、提供确定性的故障配置入口 |
 | Store / CAS / Inbox / task / effect | 打开 I/L 与对象存储、完成 schema/对象闭包检查、接纳可恢复输入和初始化任务、提供 T1/T2/E1 与观察协议 |
 | 实际 WASM RuntimeProvider 与家园 FS | 启动所选平台的 WASM runtime、持久家园和已知可恢复的初始状态，记录挂载与副作用边界；加载种子中已验证的基础工具 |
-| 默认 memory / history | 创建挂在主机私有数据目录上的本地 Git 记忆仓库并挂入 WASM；建立会话原文存储与可重建检索索引。默认不添加外部 Git remote，不需要云账号 |
+| 默认 memory / history | 建立记忆文档台账与本地 Git 历史，并把文档树作为 `/memory` 放进 WASM 空间；建立会话原文存储与可重建检索索引。默认不添加外部 Git remote，不需要云账号 |
 | Broker / provider / capability probe | 先登记真实资源组、容量与后端身份，再进行任何模型探测；保存未知能力，不伪造 KV/取消能力 |
 | Main / child harness 与委派服务 | 装载连续串行主体规则、有限 child、S0/S1 和任务恢复；主体只能委派、语义记忆、自解释及提交相关意图，无直接文件/SSH 工具 |
 | Capability / self-knowledge | 离线列出实际已装能力、用法、source/doc/contract 身份与恢复边界；能说明哪些未连接或未实现，无需额外 LLM 分类 |
@@ -784,6 +786,8 @@ Seed 还可预装几项彼此独立的小 awareness，例如“网络变更可�
 发行包含目标平台真实支持的基础工具，不因“WASM/POSIX”名字推定已有完整 Linux、gh、Node 或任意 native 扩展。缺少的增强能力接通模型后可自行发现、移植和安装。主机开发工具与未来的 BoxLite/远端 runtime 不取代首版 WASM 家园。
 
 <!-- /migrated-contract: SPEC:44.2 -->
+
+目标（尚未实现）：初始状态是[版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)的第一个提交；首启同时提供 shell、基础 unix 工具与只读的 `/skills`、`/tools`、`/history`。
 
 <a id="spec-44-3"></a>
 <!-- migrated-contract: SPEC:44.3 -->
@@ -1019,4 +1023,4 @@ Seed 可带 [§44.2](plugins.md#spec-44-2) 所列的若干小 awareness。其说
 [§18.1](#spec-18-1) 的“常用执行能力优先包装成原生插件”与 [Decision 0009 §1](../decisions/0009-agent-loop-tools-and-self-optimization-2026-11-20.md) 的“通用组合优先，专用工具仅在满足五项判据之一时才建”按两阶段适用（见 [Decision 0011 §5](../decisions/0011-s2-spec-reconciliation-2026-11-29.md#reconcile-cross-spec)）：
 
 1. **是否创建专用工具**：先按 Decision 0009 §1 评估；未满足五项判据（通用能力触不到、需要类型化持久收据/原子边界、上下文成本大、高频调用、或安全/凭证隔离需要）的流程优先以脚本/REPL/WASM/远端座席组合完成，不为单次或低频流程新建专用插件。
-2. **专用工具的实现形态**：一旦满足上述判据决定提供专用能力，按 [§18.1](#spec-18-1) 优先包装为 Shenko 原生插件（而非另起外部 MCP 或常驻 wrapper 进程），并在 [§18.2](#spec-18-2) 可使用性包中写明对应的 Decision 0009 判据与恢复边界。
+2. **专用工具的实现形态**：一旦满足上述判据决定提供专用能力，按 [§18.1](#spec-18-1) 优先做成 Shenko 插件，用同一个安装权威、能力目录和效果合同；需要独立更新或大型外部程序的，做成[二进制之外的可安装插件](../decisions/0015-unified-wasm-space-2026-12-23.md#plugins)，经 stdio 上的 MCP 提供能力，其余可以随 Shenko 编译，并在 [§18.2](#spec-18-2) 可使用性包中写明对应的 Decision 0009 判据与恢复边界。

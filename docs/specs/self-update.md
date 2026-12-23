@@ -365,7 +365,7 @@ Missing or conflicting retained evidence refuses this legacy recovery.
 A helper error re-reads committed selection before restoring the previous
 closure. New facts, revocations, tombstones and external debt cannot disappear
 because a workspace or software pointer moves backwards.
-Cognitive and home rollback follows [§51.4](cognition-units.md#spec-51-4): append a new node whose
+Cognitive and home rollback are separate from it and follow [§51.4](cognition-units.md#spec-51-4): append a new node whose
 content matches a historical node, keep the log, and keep `agent_id`.
 This section describes the current software-generation activation. It is
 not the definition of that rollback, and it does not allow deleting the
@@ -378,9 +378,13 @@ helper result explicitly says `launch_succeeded: false`.
 
 ## Integrated qualification still required
 
-Parent integration must bind managed home/memory/REPL/Playground paths to the
-selected state copy using their owners' actual rebind contracts; an installation
-root mount cannot masquerade as migrated candidate state. It must include the
+Parent integration must bind Playground paths to the selected state copy using
+their owners' actual rebind contracts; an installation root mount cannot
+masquerade as migrated candidate state. Target, not implemented: the WASM space
+leaves the slot, so switching or rolling back software never moves its files
+back ([decision 0015](../decisions/0015-unified-wasm-space-2026-12-23.md#past)).
+Today each slot still copies the managed home and memory, so until the version
+chain exists, home, memory and REPL paths need the same explicit rebind. Parent integration must also include the
 new launch facts in Ledger's declared schema/closure membership, reconcile the
 stable installation callers, and qualify incompatible-schema migrator/reader
 closures. These are not proven by the current source or local SQLite equality.
@@ -406,9 +410,11 @@ require their own real receipts. None was executed in this source phase.
 
 这些是必须达到的 Nix-like 语义，不等于承诺把完整 Nix 在 WASM 内跑通。开发/构建节点可使用真正 Nix 构建工具链，设备消费可复现产物；package provider 保留替换为原生 Nix 的可能。[Nix profiles 参考](https://nix.dev/manual/nix/2.35/package-management/profiles)
 
-安装与更新由子 Agent 执行。主体或受委派任务可使用 awareness 能力识别依赖、兼容性或恢复方面的注意事项，再组合包解析、构建、检查、试用、迁移、修复和恢复能力；选择哪些步骤与顺序属于当前任务策略。涉及软件代际交接时使用相应 Activation 合同。是否自动更新和采用哪种策略由 Agent 自主决定，无逐项人类批准。真实能力、操作授权和已发生效果分别记录；新包的文字说明不会自动授予它外部账户权限。
+插件包与 Shenko 自身的安装与更新由子 Agent 执行；插件所需的大型外部程序由插件自己下载、校验、更新和回滚（目标，尚未实现）。主体或受委派任务可使用 awareness 能力识别依赖、兼容性或恢复方面的注意事项，再组合包解析、构建、检查、试用、迁移、修复和恢复能力；选择哪些步骤与顺序属于当前任务策略。涉及软件代际交接时使用相应 Activation 合同。是否自动更新和采用哪种策略由 Agent 自主决定，无逐项人类批准。真实能力、操作授权和已发生效果分别记录；新包的文字说明不会自动授予它外部账户权限。
 
 <!-- /migrated-contract: SPEC:9 -->
+
+自己管理大型外部程序的插件另外声明其来源与版本；该程序不属于包的闭包，包的 digest 不代表它的版本，实际版本与摘要单独报告（[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md#plugins)；目标，尚未实现）。
 
 <a id="spec-9-1"></a>
 <!-- migrated-contract: SPEC:9.1 -->
@@ -718,7 +724,7 @@ ReplyGrant 绑定 task generation/revision、受众和逻辑回复责任，不�
 
 **合同。** 主体改进自己的路径统一为：写候选 → 沙箱对照试验 → 采纳/撤回 → 下一个有效边界生效。适用范围从 awareness 扩展到 frame、idle、注意力政策与 child 角色框。core 运行时本身不被在线改写：整体替换或回滚（[§51.4](cognition-units.md#spec-51-4)）。
 
-**child 角色框。** [§5.3](model-children.md#spec-5-3)、[§6](subject-runtime.md#spec-6) 说可自由写 child 的完整 system prompt；今天只能写尾巴（`model_child.rs:92-105` 的 `ROLE_CONTRACT`）。child 角色框成为可修订内容后，主体才能真正"派一个不同的人"。
+**child 角色框。** [§5.3](model-children.md#spec-5-3)、[§6](subject-runtime.md#spec-6) 说可自由写 child 的完整 system prompt；现在 child 角色框由提供 `cap.child-role-frame` 的单元给出，经 `child.role_frame` 钩子点到达 child；没有提供者或有多个提供者时使用编译进来的 `ROLE_CONTRACT`。真实模型行为验收尚未完成。child 角色框成为可修订内容后，主体才能真正"派一个不同的人"。
 
 <!-- /migrated-contract: SPEC:57.10 -->
 

@@ -7,13 +7,13 @@ Sources: `crates/shenko-exec-host/src/desktop.rs` (neutral contract),
 `computer_use.rs` (product + X11 provider + native task kinds),
 `desktop_windows.rs`, `desktop_macos.rs` (real FFI providers),
 `layerfs.rs` + `scripts/layerfs-companion.mjs` (original LayerFS VM adapter),
-registration in `bin/shenko/src/main.rs`.
+registration in `bin/shenko/src/runtime_sessions.rs`.
 
 ## Kinds and callers
 
 Six Cordis-registered native task kinds share one `ComputerUseBackend`
 (store + provider registry + session map + human-input fanout + LayerFS
-adapter). Registration is real in `bin/shenko/src/main.rs`:
+adapter). Registration is real in `bin/shenko/src/runtime_sessions.rs`:
 
 | kind | handler | verb surface |
 | --- | --- | --- |
@@ -75,9 +75,9 @@ of the live X11 connection.
   negotiated AND raw selection ACKed on its own connection) revokes on any
   non-XTEST XI2 raw input, releases/restores, then dispatches the domain id
   through `HumanInputFanout` so the browser provider drops its agent lease
-  on the same domain (integration: Main wires the 3-line adapter impl +
-  `register_human_input_observer` in main.rs; signature `on_human_input(&self,
-  domain_id: &str)`).
+  on the same domain (wired: `BrowserProvider` implements `HumanInputObserver`,
+  and `bin/shenko/src/runtime_sessions.rs` calls
+  `register_human_input_observer`).
 - Input batches call the product's durable cancel probe (`store.get_task`,
   committed `abort_request`) before every atomic send unit; cancellation
   releases held inputs and reports partial facts (`result:"cancelled"`),
@@ -167,7 +167,7 @@ verification): all of the above, plus Windows/macOS builds
 
 Computer Use 是正式规划中的执行能力。WASM 是 Agent 的基础家园；Agent 可以接入用户给予的完整 Linux、Windows、macOS 环境。具体环境可以是物理机器、受支持的 VM、桌面会话、远程桌面，或有适当显示服务的 Linux 容器。路由器/Android 控制节点可以仅安装轻型 transport，把桌面与重型视觉模型放在别的节点。
 
-BoxLite ComputerBox / BrowserBox 列为 Linux 桌面与浏览器的优先验证候选，细节见 [§34](desktop-runtime.md#spec-34)。本地 helper 与远端 REST 存在具体能力差异，需 companion 或 tunnel adapter；观察版本、输入 lease、人工接管及原生 Windows/macOS provider 继续按本章合同实现。
+BoxLite ComputerBox 列为 Linux 桌面的优先验证候选，BrowserBox 是可选的隔离环境候选；浏览器引擎由[独立插件](browser.md)提供，细节见 [§34](desktop-runtime.md#spec-34)。本地 helper 与远端 REST 存在具体能力差异，需 companion 或 tunnel adapter；观察版本、输入 lease、人工接管及原生 Windows/macOS provider 继续按本章合同实现。
 
 ComputerUseProvider 提供节点发现与能力协商、建立/恢复会话、观察、输入、订阅变化、接管/释放和效果核验。它与 RuntimeProvider、ExecutionProvider、CredentialProvider、RemoteAgentProvider 共用节点/任务/身份体系；GUI 桌面、浏览器 context 和 tmux pane 保留各自准确的输入域。主体可以委派任意已有 GUI 能力；点击、输入、浏览器操作和文件传输由子 Agent 执行。
 
@@ -276,7 +276,7 @@ BoxLite 的当前生产执行链为宿主 Rust runtime → shim 子进程 → li
 
 当前 quiesce 先尝试 guest filesystem freeze，再暂停 shim；freeze RPC 存在 best-effort 降级。因此 snapshot 成功不自动等于所有应用完成 checkpoint，也不构成跨宿主目录与控制数据库的事务。Adapter 能观测降级时须记录；无法判定时采用较低保证等级，不擅自宣称应用一致性。需要更强一致性的 SQLite/Git/REPL 工作负载，由 worker 先完成相应 checkpoint。断电持久性仍待目标文件系统故障验收。[quiesce 实现](https://github.com/boxlite-ai/boxlite/blob/b59b8c1f39e45e49adede56a65749a431d1380e7/src/boxlite/src/litebox/box_impl.rs)、[guest freeze](https://github.com/boxlite-ai/boxlite/blob/b59b8c1f39e45e49adede56a65749a431d1380e7/src/guest/src/storage/fsfreeze.rs)
 
-**磁盘 clone 不会把宿主共享目录自动分叉。** 克隆配置可能继续指向同一个 host path，因此多方案研究必须另建 worktree/COW workspace/独立目录，或显式声明共享。默认 host-mounted Git 记忆继续采用 [§10](durable-state.md#spec-10) 的工作树与发布合同。主事件账本、已确认消息、身份/撤销、外部副作用与正在进行的更新交接不随 Box 工作区回退；恢复需重新取得有效 lease。QCOW2 不提供本产品所需的跨 runtime CAS、语义冲突合并或全局 GC，仍由 [§10](durable-state.md#spec-10) 的可替换 storage 层统筹。
+**磁盘 clone 不会把宿主共享目录自动分叉。** 克隆配置可能继续指向同一个 host path，因此多方案研究必须另建 worktree/COW workspace/独立目录，或显式声明共享。记忆不随 Box 分叉：Box 里的副本只是候选，由主体按[记忆合同](memory.md#document-first-memory-20261214)发布。主事件账本、已确认消息、身份/撤销、外部副作用与正在进行的更新交接不随 Box 工作区回退；恢复需重新取得有效 lease。QCOW2 不提供本产品所需的跨 runtime CAS、语义冲突合并或全局 GC，仍由 [§10](durable-state.md#spec-10) 的可替换 storage 层统筹。
 
 凭据也须按实际数据流处理：`Secret.value` 在所查源码中参与宿主 DB/管道序列化；export 将 BoxOptions 放入 manifest。由这条调用链可推断，包含此类配置的归档可能携带真实 secret，Debug 隐藏不等于归档加密。本轮未用真实凭据生成归档。Adapter 应采用受控归档、过滤/重绑定 secret 与 host path；不能默认把它提交进普通记忆 Git。[Secret 与序列化](https://github.com/boxlite-ai/boxlite/blob/b59b8c1f39e45e49adede56a65749a431d1380e7/src/boxlite/src/runtime/options.rs)、[export manifest](https://github.com/boxlite-ai/boxlite/blob/b59b8c1f39e45e49adede56a65749a431d1380e7/src/boxlite/src/litebox/clone_export.rs)、[archive 打包](https://github.com/boxlite-ai/boxlite/blob/b59b8c1f39e45e49adede56a65749a431d1380e7/src/boxlite/src/litebox/archive.rs)
 

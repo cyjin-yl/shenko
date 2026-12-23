@@ -26,9 +26,10 @@ This is the upstream source referenced by the `toybox` named target.
 - `ACQUISITION.md` — pinned upstream tarball + wasi-sdk-34 with checksums.
 - `SMOKE.md` — post-build verification through `shenko tool exec`.
 
-This source recipe has not been built or executed in this slice. The named
-Toybox target remains unresolved until real artifacts and execution evidence
-exist; patch application alone is not a successful port build.
+The recipe has been built: 91 applets, with their sha256 in the kept build
+receipt and in `toybox-wasi.manifest.json`. The artifacts are kept with the
+build and are not in this repository. `SMOKE.md` has not been run on an
+installed applet yet, so installation is not accepted.
 
 ## Design constraints
 

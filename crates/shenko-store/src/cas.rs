@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
+use crate::object_references::ReferenceMemo;
 use shenko_types::object::{Digest, ObjectRef, SchemaRef, SealedObjectRef};
 use shenko_types::error::ShenkoError;
 
@@ -15,7 +16,7 @@ use crate::cas_delta::{self, COMPACT_SUFFIX, Chains, DEPENDENTS_SUFFIX};
 
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SyncedLink {
+pub(crate) struct SyncedLink {
     dev: u64,
     ino: u64,
     ctime: i64,
@@ -33,6 +34,13 @@ impl SyncedLink {
             ctime_nsec: meta.ctime_nsec(),
         }
     }
+
+    /// Whether the file last changed clearly before `time`. The margin covers
+    /// the coarse clock that stamps files.
+    pub(crate) fn settled_before(&self, time: std::time::SystemTime) -> bool {
+        let limit = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as i128;
+        i128::from(self.ctime) * 1_000_000_000 + i128::from(self.ctime_nsec) + 20_000_000 < limit
+    }
 }
 
 /// Retained program files. They are large, so they are never held in memory.
@@ -48,12 +56,20 @@ pub struct ContentStore {
     payload_read_bytes: AtomicU64,
     /// Where the next compact object of each family finds its base.
     chains: Mutex<Chains>,
+    /// References of recently walked JSON objects.
+    pub(crate) reference_memo: Mutex<ReferenceMemo>,
+    /// Predecessor closures this process checked completely.
+    pub(crate) predecessor_memo: crate::predecessor_memo::PredecessorMemo,
     /// Directory links whose ancestor directories THIS `ContentStore` already
     /// durably synced (`sync_directory`). Keyed by exact `(dev, ino, ctime)`
     /// so any unlink, replacement, or in-place mutation invalidates the entry;
     /// full disk-byte verification (`verify_file`) ALWAYS runs unconditionally.
     #[cfg(unix)]
     synced_links: RwLock<HashMap<Digest, SyncedLink>>,
+    /// Large artifacts this process already verified, by the stored file it
+    /// read. A replaced or modified file has another identity.
+    #[cfg(unix)]
+    verified_artifacts: RwLock<HashMap<Digest, SyncedLink>>,
     /// Eager logical-identity dedup memo. Merges a logically-identical object
     /// into the canonical representative already sealed instead of writing a
     /// byte-distinct duplicate that only volatile transfer fields distinguish.
@@ -163,8 +179,12 @@ impl ContentStore {
             base,
             payload_read_bytes: AtomicU64::new(0),
             chains: Mutex::new(Chains::new()),
+            reference_memo: Mutex::default(),
+            predecessor_memo: Default::default(),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
+            #[cfg(unix)]
+            verified_artifacts: RwLock::new(HashMap::new()),
             dedup,
         })
     }
@@ -183,8 +203,12 @@ impl ContentStore {
             base,
             payload_read_bytes: AtomicU64::new(0),
             chains: Mutex::new(Chains::new()),
+            reference_memo: Mutex::default(),
+            predecessor_memo: Default::default(),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
+            #[cfg(unix)]
+            verified_artifacts: RwLock::new(HashMap::new()),
             dedup,
         })
     }
@@ -665,6 +689,62 @@ impl ContentStore {
         }.map_err(|error| ShenkoError::storage(format!("CAS object verification: {error}")))?;
         self.payload_read_bytes.fetch_add(object.bytes, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Run `verify` for an artifact unless this process already did and the
+    /// stored file is still the same one. Every admission walks the installed
+    /// executables; reading an unchanged file again only rereads the page
+    /// cache. Above `MAX_BYTES` a compact object has no base, so one file
+    /// holds all its bytes.
+    pub(crate) fn verify_artifact_once(&self, object: &ObjectRef, verify: impl FnOnce() -> bool) -> bool {
+        #[cfg(unix)]
+        if object.bytes > cas_delta::MAX_BYTES as u64
+            && let Some(file) = self.stored_file(object)
+        {
+            if self.verified_artifacts.read().get(&object.digest) == Some(&file) { return true; }
+            let valid = verify();
+            if valid && self.stored_file(object) == Some(file) {
+                remember_synced(&mut self.verified_artifacts.write(), object.digest.clone(), file);
+            }
+            return valid;
+        }
+        verify()
+    }
+
+    #[cfg(unix)]
+    fn stored_file(&self, object: &ObjectRef) -> Option<SyncedLink> {
+        let path = self.object_path(&object.digest).ok()?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.len() != object.bytes => return None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::symlink_metadata(compact_path(&path)).ok()?,
+            metadata => metadata.ok()?,
+        };
+        metadata.is_file().then(|| SyncedLink::from_metadata(&metadata))
+    }
+
+    /// The files that hold this object now: its own, and for a compact object
+    /// each base it is decoded from. `None` when one of them is gone.
+    #[cfg(unix)]
+    pub(crate) fn stored_files(&self, digest: &Digest) -> Option<Vec<(Digest, SyncedLink)>> {
+        let mut files = Vec::new();
+        let mut next = Some(digest.clone());
+        while let Some(digest) = next.take() {
+            if files.len() > cas_delta::MAX_DEPTH { return None; }
+            let path = self.object_path(&digest).ok()?;
+            if fs::symlink_metadata(&path).is_err() {
+                next = cas_delta::read_header(&mut open_regular(&compact_path(&path)).ok()?).ok()?.base;
+            }
+            let file = self.stored_identity(&digest)?;
+            files.push((digest, file));
+        }
+        Some(files)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn stored_identity(&self, digest: &Digest) -> Option<SyncedLink> {
+        let path = self.object_path(digest).ok()?;
+        let metadata = fs::symlink_metadata(&path).or_else(|_| fs::symlink_metadata(compact_path(&path))).ok()?;
+        metadata.is_file().then(|| SyncedLink::from_metadata(&metadata))
     }
 
     fn verify_compact(&self, digest: &Digest, bytes: u64) -> io::Result<()> {
@@ -1393,6 +1473,29 @@ mod tests {
 
     fn seal_plan(cas: &ContentStore, n: usize) -> Result<ObjectRef> {
         Ok(cas.seal_object(&plan(n), "application/json", "input_plans", "subject_step_input", 18)?.object)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_large_artifact_is_read_once_and_a_damaged_one_is_refused() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cas = ContentStore::new(directory.path().join("cas"))?;
+        let mut bytes = vec![0u8; cas_delta::MAX_BYTES + 1];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        let object = cas.seal_object(&bytes, "application/octet-stream", "native-implementation", "native-executable", 1)?.object;
+        let closure = || crate::roots::object_closure(&cas, vec![object.clone()]).missing.len();
+        // A new form is another file and is read again, each form once.
+        assert_eq!((closure(), closure()), (0, 0));
+        assert_eq!(cas.payload_read_bytes(), object.bytes);
+        cas.compact_executable(&object.digest)?;
+        assert_eq!((closure(), closure()), (0, 0));
+        assert_eq!(cas.payload_read_bytes(), 2 * object.bytes);
+        let stored = compact_path(&cas.object_path(&object.digest)?);
+        let mut damaged = fs::read(&stored)?;
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&stored, damaged)?;
+        assert_eq!(closure(), 1);
+        Ok(())
     }
 
     #[test]

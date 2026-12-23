@@ -386,11 +386,44 @@ impl UiServer {
     pub async fn run(self) -> Result<()> {
         let bind = self.bind;
         let playground_root = self.playground_root.clone();
+        if let Some(native) = &self.native { native.run_workers_on(tokio::runtime::Handle::current()); }
         let app = self.build_router()?;
         info!(addr=%bind, playground=%playground_root.display(), "UI server starting");
-        let listener = tokio::net::TcpListener::bind(bind).await?;
-        axum::serve(listener, app).await?;
+        // The subject's own work can hold a thread for seconds. The browser
+        // connections get threads of their own, so that work never delays them.
+        let web = WebRuntime::new()?;
+        web.runtime().spawn(async move {
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            axum::serve(listener, app).await
+        }).await??;
         Ok(())
+    }
+}
+
+/// The threads that serve browser connections.
+struct WebRuntime(Option<tokio::runtime::Runtime>);
+
+impl WebRuntime {
+    fn new() -> Result<Self> {
+        Ok(Self(Some(tokio::runtime::Builder::new_multi_thread().worker_threads(2)
+            .thread_name("shenko-web").enable_all().build()?)))
+    }
+
+    fn runtime(&self) -> &tokio::runtime::Runtime {
+        self.0.as_ref().expect("the runtime is taken only on drop")
+    }
+}
+
+impl Drop for WebRuntime {
+    /// A runtime must not be dropped on an async thread. The blocking task
+    /// keeps the host runtime open until the requests in progress have
+    /// released the Store, as they did when both shared one runtime.
+    fn drop(&mut self) {
+        let Some(runtime) = self.0.take() else { return };
+        match tokio::runtime::Handle::try_current() {
+            Ok(host) => drop(host.spawn_blocking(move || drop(runtime))),
+            Err(_) => runtime.shutdown_background(),
+        }
     }
 }
 

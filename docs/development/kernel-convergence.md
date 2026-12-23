@@ -8,14 +8,14 @@
 
 内核合同九条里，[内核 1](../specs/kernel.md#kernel-1) 到[内核 5](../specs/kernel.md#kernel-5) 的机制已经在代码里；[内核 6](../specs/kernel.md#kernel-6) 的原则写在合同和注释里，尚未逐个入口核对；[内核 7](../specs/kernel.md#kernel-7) 到[内核 9](../specs/kernel.md#kernel-9) 只做了一部分。
 
-扩展机制的现状是一个门、两个架子，外加三处绕路。
+扩展机制的现状是一个门、两个架子，外加两处绕路（原有三处，第一处已于 2026-12-08 去除）。
 
 | 机制 | 现状 |
 | --- | --- |
 | 生命周期（`shenko-kernel` 的 `PluginRegistry`，Cordis） | 在用 |
 | 能力架（`PluginRuntime`：提供者、能力、效果合同、说明） | 在用；原生任务处理器经 `NativeTaskHandlerPlugin` 登记 |
-| 钩子架（`HookRegistry`：七个钩子点、五种模式） | 主体每步在四处派发，但生产装配没有登记任何处理器 |
-| 绕路一：主体直接读认知目录 | `shenko-subject` 持有 `shenko-awareness-core` 的 `CognitionCatalog`，按 `cap.subject-frame`、`cap.attention-policy`、`cap.idle-perception`、`cap.child-role-frame` 四个固定名字读取 |
+| 钩子架（`HookRegistry`：七个标准点、四个 decide 点、五种模式） | 标准点在四处派发；四个 decide 点由 `shenko-awareness-core` 在生产装配中登记处理器 |
+| 绕路一（2026-12-08 已去除）：主体直接读认知目录 | 原先 `shenko-subject` 持有 `shenko-awareness-core` 的 `CognitionCatalog`，按 `cap.subject-frame`、`cap.attention-policy`、`cap.idle-perception`、`cap.child-role-frame` 四个固定名字读取 |
 | 绕路二：平行的收集路径 | 主体直接调用 `shenko-context-policy` 的 `ContributionRegistry::collect`；`context.collect` 钩子点只有定义，主体没有派发它 |
 | 绕路三：装配写死 | `bin/shenko/src/lib.rs` 里有三十多处手写的处理器登记，启停不由安装单元的状态决定 |
 

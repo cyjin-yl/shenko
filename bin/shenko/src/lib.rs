@@ -96,7 +96,7 @@ pub enum Command {
         /// comma-separated NAPCAT_ADMIN_QQ). Administration is a separate
         /// owner-set fact; it is never derived from a group role, the
         /// transport token or familiarity.
-        #[arg(long = "napcat-admin", env = "NAPCAT_ADMIN_QQ", requires = "napcat")]
+        #[arg(long = "napcat-admin", env = "NAPCAT_ADMIN_QQ", value_delimiter = ',', requires = "napcat")]
         napcat_admin_qq: Vec<u64>,
         /// Media root on the NapCat host that holds the attachment files the
         /// platform reports. Locators resolve inside it and nowhere else.
@@ -358,6 +358,12 @@ pub fn run_owned(command: Command, data_dir: PathBuf) -> Result<()> {
         });
         bootstrap.validate_target()?;
         owner.verify_path(&data_dir)?;
+        // The parsed command holds these now, and the hand-over helper gets
+        // them from there. No other child process may inherit a channel secret.
+        // SAFETY: this runs on the launching thread before any runtime exists.
+        for name in ["NAPCAT_ACCESS_TOKEN", "NAPCAT_WS_URL", "NAPCAT_CLI_URL"] {
+            unsafe { std::env::remove_var(name) };
+        }
         (Some(owner), data_dir)
     } else {
         (None, data_dir)
