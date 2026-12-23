@@ -6,6 +6,7 @@ import { Icon } from './icons';
 import { Button, MessageRoot, ReadingViewport, ScrollScrollbar, ScrollThumb, type Emit, type ReadingViewportHandle } from './ui-kit';
 import { EmptyTimeline, TimelineEntries } from './timeline-entries';
 import { SubmissionHistory } from './submission-history';
+import { WINDOW_ENTRIES, windowStart, type TranscriptWindow } from './transcript-window';
 
 interface AnchorSnapshot {
   key?: string;
@@ -35,10 +36,18 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
   private capture = React.createRef<HTMLDivElement>();
   private scrollElement: HTMLElement | null = null;
   private lastAnchor: AnchorSnapshot | null = null;
+  /** The place before earlier entries were mounted. Their content arrives over
+   * several layouts, so it holds until the reader moves. */
+  private heldAnchor: AnchorSnapshot | null = null;
+  /** Where this component last left the scroller. Another value means that the reader scrolled. */
+  private placedAt = 0;
   private resizeFrame = 0;
   private anchorFrame = 0;
   private selectionTimer: number | undefined;
   private restoredSelection: ReadingSelection | undefined;
+  /** The browser already held a selection here, so there is none to replay. A
+   * replay after the reader clears it would bring it back. */
+  private selectionSeen = false;
   /** The committed entry this surface already announced. */
   private announcedEntry: string | undefined;
   private viewport: ReadingViewportHandle | null = null;
@@ -47,10 +56,16 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
   private epoch = 0;
   private contentObserver: ResizeObserver | null = null;
   private restoreOnMaterialization = true;
+  /** The mounted part of the transcript, as of the last commit. */
+  private mounted: TranscriptWindow = { count: 0, whole: false };
+  private start = 0;
+  /** A place was reported and the controller may not have settled it yet. */
+  private reported: ReadingAnchor | undefined;
   private readonly initialAnchor = this.props.node.props.anchor as ReadingAnchor | undefined;
 
   componentDidMount() {
     this.active = true;
+    this.rememberWindow();
     this.scrollElement = this.findScrollElement();
     if (this.props.node.props.reading !== 'following_latest') {
       this.viewport?.getExposes().pauseFollowing();
@@ -64,6 +79,12 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
   }
 
   componentWillUnmount() {
+    // The next mount reads the place from the projection, so settle it now.
+    if (this.reported && this.props.node.props.reading !== 'following_latest') {
+      this.props.emit('timeline', 'timeline.reading', {
+        state: this.props.node.props.reading, at_end: false, anchor: this.reported, settled: true,
+      });
+    }
     this.active = false;
     this.epoch += 1;
     this.offFollowing?.();
@@ -80,12 +101,15 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
   }
 
   getSnapshotBeforeUpdate(): AnchorSnapshot | null {
-    return this.captureAnchor();
+    return this.heldAnchor ?? this.captureAnchor();
   }
 
   componentDidUpdate(previous: TimelineSurfaceProps, _state: unknown, snapshot: AnchorSnapshot | null) {
+    this.rememberWindow();
     if (!this.scrollElement?.isConnected) this.scrollElement = this.findScrollElement();
     if (this.props.node.props.reading === 'following_latest') {
+      this.reported = undefined;
+      this.heldAnchor = null;
       if (previous.node.props.reading !== 'following_latest') this.viewport?.getExposes().jumpToEnd();
     } else {
       if (previous.node.props.reading === 'following_latest') this.viewport?.getExposes().pauseFollowing();
@@ -95,6 +119,43 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
     this.restoreSavedSelection();
     this.announceCommitted();
   }
+
+  private windowStart(entries: UiNode[]): number {
+    const following = this.props.node.props.reading === 'following_latest';
+    const restoring = this.restoreOnMaterialization && !following;
+    return windowStart(entries.map((entry) => entry.node_id), this.mounted, !following && !restoring,
+      restoring ? this.initialAnchor : undefined,
+      restoring ? (this.props.node.props.selection as ReadingSelection | undefined)?.entry_key : undefined);
+  }
+
+  private rememberWindow() {
+    const entries = this.props.node.props.entries as UiNode[];
+    this.start = this.windowStart(entries);
+    this.mounted = { first: entries[this.start]?.node_id, count: entries.length - this.start, whole: this.start === 0 };
+  }
+
+  /** New reader input owns the place from here on. */
+  private readerMoved = () => {
+    this.restoreOnMaterialization = false;
+    this.heldAnchor = null;
+  };
+
+  private showEarlier = () => {
+    const entries = this.props.node.props.entries as UiNode[];
+    const start = Math.max(0, this.start - WINDOW_ENTRIES);
+    this.readerMoved();
+    this.heldAnchor = this.captureAnchor();
+    this.placedAt = this.scrollElement?.scrollTop ?? 0;
+    this.viewport?.getExposes().pauseFollowing();
+    this.props.emit('timeline', 'timeline.reading', { state: 'selecting_or_interacting' });
+    this.mounted = { first: entries[start]?.node_id, count: entries.length - start, whole: start === 0 };
+    this.forceUpdate(() => {
+      // The button is gone with the last entries. Keep the keyboard in the transcript.
+      if (start > 0 || !this.scrollElement) return;
+      if (!this.scrollElement.hasAttribute('tabindex')) this.scrollElement.tabIndex = -1;
+      this.scrollElement.focus({ preventScroll: true });
+    });
+  };
 
   /// Announce newly committed content once, in bounded words.
   private announceCommitted() {
@@ -150,7 +211,8 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
       offset: anchor.getBoundingClientRect().top - container.top,
       scrollTop: scroller.scrollTop,
       index,
-      previousKey: index > 0 ? entries[index - 1].dataset.entryKey : undefined,
+      previousKey: index > 0 ? entries[index - 1].dataset.entryKey
+        : (this.props.node.props.entries as UiNode[])[this.start - 1]?.node_id,
     };
   }
 
@@ -163,10 +225,12 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
       if (anchor && typeof snapshot.offset === 'number') {
         const nextOffset = anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
         scroller.scrollTop += nextOffset - snapshot.offset;
+        this.placedAt = scroller.scrollTop;
         return;
       }
     }
     scroller.scrollTop = snapshot.scrollTop;
+    this.placedAt = scroller.scrollTop;
   }
 
   /// Restore the saved place against the entries rendered now. An entry that
@@ -230,8 +294,8 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
     const epoch = this.epoch;
     this.anchorFrame = requestAnimationFrame(() => {
       this.anchorFrame = 0;
-      if (!this.active || epoch !== this.epoch || this.viewport?.getExposes().following.get() === 'following') return;
-      const snapshot = this.captureAnchor();
+      if (!this.active || epoch !== this.epoch || this.viewport?.getExposes().following.get() !== 'paused') return;
+      const snapshot = this.lastAnchor ?? this.captureAnchor();
       const anchor: ReadingAnchor | undefined = snapshot?.key
         ? {
           entry_key: snapshot.key,
@@ -241,6 +305,7 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
           scroll_top: snapshot.scrollTop,
         }
         : undefined;
+      this.reported = anchor;
       this.props.emit('timeline', 'timeline.reading', {
         state: this.props.node.props.reading === 'selecting_or_interacting' ? 'selecting_or_interacting' : 'reading_history',
         at_end: false,
@@ -250,7 +315,7 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
   }
 
   private rememberAnchor() {
-    this.lastAnchor = this.captureAnchor();
+    this.lastAnchor = this.heldAnchor ?? this.captureAnchor();
   }
 
   private entryElements(): HTMLElement[] {
@@ -268,6 +333,7 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
     if (currentSelection && !currentSelection.isCollapsed
       && this.capture.current?.contains(currentSelection.anchorNode)
       && this.capture.current.contains(currentSelection.focusNode)) {
+      this.selectionSeen = true;
       this.viewport?.getExposes().pauseFollowing();
       if (this.props.node.props.reading !== 'selecting_or_interacting') {
         this.props.emit('timeline', 'timeline.reading', { state: 'selecting_or_interacting' });
@@ -318,7 +384,7 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
     // would drag the viewport away from the newest committed text.
     if (this.props.node.props.reading === 'following_latest') return;
     const saved = this.props.node.props.selection as ReadingSelection | undefined;
-    if (!saved || saved === this.restoredSelection) return;
+    if (!saved || this.selectionSeen || saved === this.restoredSelection) return;
     const selection = window.getSelection();
     if (!selection || !selection.isCollapsed) return;
     const entry = this.entryElements().find((row) => row.dataset.entryKey === saved.entry_key);
@@ -369,6 +435,7 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
     const target = event.target as HTMLElement;
     if (!this.scrollElement) this.scrollElement = this.findScrollElement();
     if (target !== this.scrollElement) return;
+    if (this.heldAnchor && Math.abs(target.scrollTop - this.placedAt) > 1) this.heldAnchor = null;
     this.rememberAnchor();
     // Reading upward records a real place: the entry at the viewport top plus
     // its offset, so backfilled history above it does not move the reader.
@@ -380,7 +447,7 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
     // Tab navigation can natively scroll a message action into view without
     // wheel/pointer input. The App owns that content interaction and its
     // stable anchor; the shared scroller still owns the follow lease.
-    this.restoreOnMaterialization = false;
+    this.readerMoved();
     this.viewport?.getExposes().pauseFollowing();
     this.rememberAnchor();
     this.props.emit('timeline', 'timeline.reading', { state: 'selecting_or_interacting' });
@@ -390,6 +457,7 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
     const { node, projection, emit } = this.props;
     const entries = node.props.entries as UiNode[];
     const name = projection.identity?.display_name || undefined;
+    const start = this.windowStart(entries);
     return (
       <section className="timeline" hidden={node.props.hidden} aria-label={t('timeline.label')}>
         {/* One bounded announcement per committed round; the answer itself is
@@ -401,10 +469,10 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
           data-reading={node.props.reading}
           data-wrap={node.props.wrap === true ? 'on' : 'off'}
           onScrollCapture={this.onScroll}
-          onWheelCapture={() => { this.restoreOnMaterialization = false; }}
-          onKeyDownCapture={() => { this.restoreOnMaterialization = false; }}
+          onWheelCapture={this.readerMoved}
+          onKeyDownCapture={this.readerMoved}
           onPointerDown={(event) => {
-            this.restoreOnMaterialization = false;
+            this.readerMoved();
             if ((event.target as Element).closest('pre,button,details,input,textarea,select,[role="button"]')) {
               this.viewport?.getExposes().pauseFollowing();
               emit('timeline', 'timeline.reading', { state: 'selecting_or_interacting' });
@@ -414,10 +482,14 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
           <MessageRoot className="timeline-root" a11yLabel={t('timeline.label')} newContentCount={node.props.new_count}>
             <ReadingViewport className="timeline-viewport" ref={this.bindViewport}>
               <div className="timeline-column" ref={this.bindContent} onFocusCapture={this.onContentFocus}>
-                <SubmissionHistory node={node} emit={emit} />
+                {start === 0
+                  ? <SubmissionHistory node={node} emit={emit} />
+                  : <div className="im-system"><Button variant="ghost" size="sm" onClick={this.showEarlier}>
+                    {t('timeline.earlier', { count: Math.min(start, WINDOW_ENTRIES) })}
+                  </Button></div>}
                 {entries.length === 0
                   ? <EmptyTimeline connection={projection.connection} demo={projection.source === 'demo'} name={name} />
-                  : <TimelineEntries entries={entries} emit={emit} name={name} onOpenWork={this.props.onOpenWork} stepsInspect={this.props.projection.steps_inspect} liveSource={this.props.projection.source === 'live'} />}
+                  : <TimelineEntries entries={entries} start={start} emit={emit} name={name} onOpenWork={this.props.onOpenWork} stepsInspect={this.props.projection.steps_inspect} liveSource={this.props.projection.source === 'live'} />}
               </div>
             </ReadingViewport>
             <ScrollScrollbar orientation="vertical" className="timeline-scrollbar">

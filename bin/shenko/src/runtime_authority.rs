@@ -438,23 +438,22 @@ impl CommitAuthorityProvider for RuntimeAuthority {
         // is bounded by that scope. Carry only the bytes this Node does not
         // hold yet, learned by one point lookup per object instead of scanning
         // the Node's whole object table; it verifies the closure itself.
-        let missing = store
-            .admission_missing_objects(&admission.payload_ref)
+        let mut objects = store
+            .admission_closure(&admission.payload_ref)
             .map_err(|error| self.failure(error, term))?;
+        let digests: Vec<_> = objects.iter().map(|object| object.digest.clone()).collect();
         let held = Node::open(&self.data_dir.join("node"))
             .and_then(|mut node| {
                 node.share_object_memory(self.seen_objects.clone());
-                node.held_object_digests(&missing)
+                node.held_object_digests(&digests)
             })
             .map_err(|error| self.failure(error, term))?;
-        let objects = store
-            .stream_admission_objects(&admission.payload_ref, &held)
-            .map_err(|error| self.failure(error, term))?;
+        objects.retain(|object| !held.contains(&object.digest));
         let grant = crate::node_sync::commit_admission(
             &self.data_dir,
             &store,
             admission,
-            objects,
+            store.read_admission_objects(objects),
             self.seen_objects.clone(),
             &self.cancel,
         )

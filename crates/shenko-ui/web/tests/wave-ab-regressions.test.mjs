@@ -142,6 +142,32 @@ test('absorbed stream chunks stay idempotent through stream and committed replay
   assert.equal(state.timeline[0].committed, true);
 });
 
+test('a visible change to a rendered part makes a new object and a repeat keeps it', (t) => {
+  withBrowserLocation(t);
+  const state = mod.initialState();
+  let emits = 0;
+  const reducer = new mod.TimelineReducer(state, () => { emits += 1; }, {
+    noteFreshlyCommitted() {},
+    scheduleTaskRefresh() {},
+  });
+  const chunk = { schema_version: 2, type: 'timeline_part', role: 'subject', content: 'a', message_id: 'm', part_id: 'text/0',
+    part_revision: 'r1', chunk_seq: 0, committed_only: true, step: 1, step_id: 'm', commit_ref: 'l/1', commit_seq: 1, observed_at: '' };
+  const next = (data) => {
+    const [before, count] = [state.timeline[0], emits];
+    reducer.handleTimelinePart({ ...chunk, ...data });
+    return { replaced: state.timeline[0] !== before, emitted: emits - count };
+  };
+  next({});
+  assert.deepEqual(next({}), { replaced: false, emitted: 0 });
+  assert.deepEqual(next({ recorded_at: '2026-12-01T00:00:00Z' }), { replaced: true, emitted: 1 });
+  assert.deepEqual(next({ commit_seq: 7 }), { replaced: true, emitted: 1 });
+  assert.deepEqual(next({ chunk_seq: 2, content: 'c' }), { replaced: true, emitted: 1 });
+  assert.equal(state.timeline[0].gap, true);
+  assert.deepEqual(next({ chunk_seq: 1, content: 'b' }), { replaced: true, emitted: 1 });
+  assert.equal(state.timeline[0].content, 'abc');
+  assert.equal(state.timeline[0].gap, false);
+});
+
 test('FilePreviewPlugin registry resolves built-ins and honors higher-priority plugin overrides', () => {
   const fileEntry = (name, bytes) => ({ id: name, name, kind: 'file', bytes, modified: null });
   const pngPlugin = mod.resolveFilePreviewPlugin(fileEntry('photo.png', 120), 'image/png');

@@ -39,12 +39,20 @@ export function saveTimelineHistory(scope: string, state: UiState): void {
     const inputs = state.submissions.filter(row => row.payload.subject_id === subject && row.accepted_commit && row.event_id
       && ['accepted', 'selected', 'committed'].includes(row.receipt)).sort((a, b) => (a.accepted_seq ?? 0) - (b.accepted_seq ?? 0))
       .slice(-100).map(({ edit: _edit, ...row }) => row);
-    let encoded = JSON.stringify({scope, parts, inputs});
-    while (encoded.length > maxChars && (parts.length || inputs.length)) {
-      if (!inputs.length || parts.length && (parts[0].commit_seq ?? 0) <= (inputs[0].accepted_seq ?? 0)) parts.shift();
-      else inputs.shift();
-      encoded = JSON.stringify({scope, parts, inputs});
+    // Each row is encoded once. A row costs its text and the comma after it;
+    // the last row of a list has no comma.
+    const partRows = parts.map(row => JSON.stringify(row));
+    const inputRows = inputs.map(row => JSON.stringify(row));
+    const size = (rows: string[]) => rows.reduce((total, row) => total + row.length + 1, 0);
+    let total = JSON.stringify({scope, parts: [], inputs: []}).length + size(partRows) + size(inputRows);
+    let part = 0;
+    let input = 0;
+    const length = () => total - (part < parts.length ? 1 : 0) - (input < inputs.length ? 1 : 0);
+    while (length() > maxChars && (part < parts.length || input < inputs.length)) {
+      if (input === inputs.length || part < parts.length
+        && (parts[part].commit_seq ?? 0) <= (inputs[input].accepted_seq ?? 0)) total -= partRows[part++].length + 1;
+      else total -= inputRows[input++].length + 1;
     }
-    sessionStorage.setItem(key, encoded);
+    sessionStorage.setItem(key, `{"scope":${JSON.stringify(scope)},"parts":[${partRows.slice(part).join(',')}],"inputs":[${inputRows.slice(input).join(',')}]}`);
   } catch { /* The Store remains available on reconnect when browser storage is full or disabled. */ }
 }

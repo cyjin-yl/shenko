@@ -714,7 +714,8 @@ impl WebInputService {
 
     fn view_for(&self, submission_id: &str, send_epoch: Option<u64>) -> SubmissionView {
         match self.store.web_submission(self.subject_id, submission_id) {
-            Ok(Some(record)) => Self::view_for_record(&self.store, self.subject_id, &record, send_epoch)
+            Ok(Some(record)) => Self::view_for_record(&self.store, self.subject_id, &record, send_epoch,
+                |_| self.store.web_input_selected_step(self.subject_id, record.event_id))
                 .unwrap_or_else(|_| self.view_base(submission_id, send_epoch)),
             Ok(None) => SubmissionView {
                 result: "not_admitted",
@@ -729,13 +730,14 @@ impl WebInputService {
         subject_id: EntityId,
         record: &WebSubmissionRecord,
         send_epoch: Option<u64>,
+        selected_step: impl FnOnce(bool) -> Result<Option<EntityId>, shenko_types::error::ShenkoError>,
     ) -> Result<SubmissionView, shenko_types::error::ShenkoError> {
         let mut view = SubmissionView::unavailable(&record.submission_id, send_epoch);
         view.result = "found";
         view.event_id = Some(record.event_id.to_string());
         view.accepted_commit = Some(record.accepted_commit.to_string());
         let committed = store.event_disposition_commit(subject_id, record.event_id)?;
-        view.selected_step_id = store.web_input_selected_step(subject_id, record.event_id)?
+        view.selected_step_id = selected_step(committed.is_some())?
             .map(|step_id| step_id.to_string());
         view.stage = Some(if committed.is_some() { "committed" }
             else if view.selected_step_id.is_some() { "selected" } else { "accepted" });
@@ -768,8 +770,10 @@ impl WebInputService {
     ) -> anyhow::Result<SubmissionHistoryPage> {
         let page = store.web_submissions_page(subject_id, before, limit)?;
         let mut items = Vec::with_capacity(page.items.len());
+        let mut plans = shenko_store::web_input::SelectionPlans::default();
         for row in page.items {
-            let view = Self::view_for_record(store, subject_id, &row.record, None)?;
+            let view = Self::view_for_record(store, subject_id, &row.record, None, |committed|
+                store.web_history_selected_step(subject_id, row.record.event_id, committed, &mut plans))?;
             items.push(SubmissionHistoryEntry {
                 payload: serde_json::from_str(&row.record.payload)?,
                 created_at: row.created_at,

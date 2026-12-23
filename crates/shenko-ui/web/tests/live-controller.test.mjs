@@ -30,7 +30,7 @@ function environment(t) {
     readyState = 0;
     sent = [];
     persistedAtSend = [];
-    constructor() { sockets.push(this); }
+    constructor(url) { this.url = url; sockets.push(this); }
     open() { this.readyState = 1; this.onopen?.({}); }
     receive(data) { this.onmessage?.({ data: JSON.stringify(data) }); }
     send(text) {
@@ -1407,4 +1407,124 @@ test('a socket the server closes right after opening keeps backing off', async (
   sockets[2].close();
   t.mock.timers.tick(1000);
   assert.equal(sockets.length, 4, 'a connection that stayed up resets the backoff');
+});
+
+test('a reconnect continues after the last complete step and restarts for another process', async (t) => {
+  const { sockets } = environment(t);
+  document.documentElement.dataset.timelineScope = 'fixture-subject/branch-a';
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  const hello = { type: 'hello', subject_id: 'fixture-subject', branch_id: 'branch-a', replay_epoch: 'process-1',
+    capabilities: { committed_replay: true } };
+  const query = (socket) => Object.fromEntries(new URL(socket.url).searchParams);
+  const reconnect = () => { sockets.at(-1).close(); t.mock.timers.tick(20_000); return sockets.at(-1); };
+  assert.deepEqual(query(sockets[0]), {});
+  sockets[0].open();
+  sockets[0].receive(hello);
+  sockets[0].receive(committedPart('step-1', 1, 'one'));
+  sockets[0].receive(committedPart('step-2', 2, 'two'));
+  // The documents of step-2 may still be on the way, so step-2 is asked for again.
+  const second = reconnect();
+  assert.deepEqual(query(second), { branch: 'branch-a', epoch: 'process-1', after_seq: '1', after_step: 'step-1' });
+  second.open();
+  second.receive(hello);
+  second.receive(committedPart('step-2', 2, 'two'));
+  assert.equal(timelineNode(controller).children.filter((row) => row.kind === 'subject_part').length, 2);
+  assert.equal(query(reconnect()).after_step, 'step-1');
+  sockets.at(-1).open();
+  sockets.at(-1).receive({ ...hello, replay_epoch: 'process-2' });
+  assert.deepEqual(query(reconnect()), {});
+});
+
+test('change notices share one read per view and only a moved work reloads the works list', async (t) => {
+  const { sockets } = environment(t);
+  const requests = [];
+  globalThis.fetch = (path) => new Promise((resolve) => {
+    requests.push({ path, answer: (body) => resolve({ ok: true, json: async () => body }) });
+  });
+  const reads = (path) => requests.filter((request) => request.path === path);
+  const works = { available: true, artifacts: [], roots: [], namespaces: [{ namespace: 'ui' }] };
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  open(sockets[0]);
+  const changed = { schema_version: 2, type: 'tasks_changed', works_revision: 7 };
+  for (let index = 0; index < 5; index += 1) sockets[0].receive(changed);
+  assert.equal(reads('/api/tasks').length, 1);
+  assert.equal(reads('/api/playground').length, 1);
+  reads('/api/tasks')[0].answer({ items: [] });
+  reads('/api/playground')[0].answer(works);
+  await setImmediate();
+  assert.equal(reads('/api/tasks').length, 2);
+  assert.equal(reads('/api/playground').length, 2);
+  reads('/api/tasks')[1].answer({ items: [] });
+  reads('/api/playground')[1].answer(works);
+  await setImmediate();
+  sockets[0].receive(committedPart('step-1', 1, 'one'));
+  t.mock.timers.tick(600);
+  sockets[0].receive(changed);
+  await setImmediate();
+  assert.equal(reads('/api/tasks').length, 3);
+  assert.equal(reads('/api/playground').length, 2);
+  assert.equal(reads('/api/config/namespaces').length, 0);
+  sockets[0].receive({ ...changed, works_revision: 8 });
+  assert.equal(reads('/api/playground').length, 3);
+});
+
+test('socket frames share one paint while an intent and its draft paint at once', async (t) => {
+  const { sockets } = environment(t);
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  open(sockets[0]);
+  t.mock.timers.tick(200);
+  let paints = 0;
+  controller.subscribe(() => { paints += 1; });
+  for (let step = 1; step <= 40; step += 1) sockets[0].receive(committedPart(`burst-${step}`, step, `body ${step}`));
+  assert.equal(paints, 0);
+  assert.equal(timelineNode(controller).children.length, 40);
+  intent(controller, 'composer', 'composer.draft', { value: 'typed' });
+  assert.equal(paints, 1);
+  t.mock.timers.tick(50);
+  assert.equal(paints, 1, 'the intent already painted the waiting frames');
+  sockets[0].receive(committedPart('burst-41', 41, 'body 41'));
+  t.mock.timers.tick(2000);
+  assert.ok(paints >= 2);
+  t.mock.timers.tick(2000);
+  const before = paints;
+  sockets[0].receive(committedPart('burst-41', 41, 'body 41'));
+  t.mock.timers.tick(200);
+  assert.equal(paints, before, 'a repeated frame adds no fact and no paint');
+});
+
+test('scrolling records a place without painting and stores it once it settles', async (t) => {
+  const { storage, sockets } = environment(t);
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  open(sockets[0]);
+  const place = (scroll_top) => ({ state: 'reading_history', at_end: false,
+    anchor: { entry_key: 'part.a', entry_index: 0, offset: -4, scroll_top } });
+  const saved = () => JSON.parse(storage.get('shenko.display.v1') ?? '{}').anchor?.scroll_top;
+  intent(controller, 'timeline', 'timeline.reading', place(100));
+  t.mock.timers.tick(300);
+  t.mock.timers.tick(300);
+  assert.equal(saved(), 100);
+  let paints = 0;
+  controller.subscribe(() => { paints += 1; });
+  for (const top of [200, 300, 400]) {
+    intent(controller, 'timeline', 'timeline.reading', place(top));
+    assert.equal(timelineNode(controller).props.anchor.scroll_top, top);
+  }
+  assert.equal(paints, 0);
+  assert.equal(saved(), 100);
+  intent(controller, 'timeline', 'timeline.reading', { ...place(400), settled: true });
+  assert.equal(paints, 1, 'an unmounting view settles its place at once');
+  assert.equal(saved(), 400);
+  // A late write must not bring back a place the reader cleared.
+  intent(controller, 'timeline', 'timeline.reading', place(500));
+  intent(controller, 'timeline', 'timeline.latest');
+  t.mock.timers.tick(1000);
+  assert.equal(saved(), undefined);
+  assert.equal(timelineNode(controller).props.anchor, undefined);
 });

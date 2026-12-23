@@ -16752,7 +16752,7 @@
       "crates/shenko-ui/web/src/timeline-entries.tsx#RECEIPT": [
         "docs/specs/web-interface.md#spec-41-18"
       ],
-      "crates/shenko-ui/web/src/timeline-entries.tsx#SubjectPart::stepLabel": [
+      "crates/shenko-ui/web/src/timeline-entries.tsx#SubjectPartView::stepLabel": [
         "docs/specs/web-interface.md#spec-21-11"
       ],
       "crates/shenko-ui/web/src/timeline-entries.tsx#WorkEntry": [
@@ -43982,7 +43982,7 @@
       },
       "aab49598b240a32b0a004c3c671a9dcc672359e3ed9cd69f80fe55ce810d7d9c": {
         "symbol_refs": [
-          "crates/shenko-ui/web/src/timeline-entries.tsx#SubjectPart::stepLabel"
+          "crates/shenko-ui/web/src/timeline-entries.tsx#SubjectPartView::stepLabel"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {

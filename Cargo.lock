@@ -4887,6 +4887,7 @@ dependencies = [
  "bytes",
  "cap-std",
  "chrono",
+ "flate2",
  "futures",
  "libc",
  "parking_lot",

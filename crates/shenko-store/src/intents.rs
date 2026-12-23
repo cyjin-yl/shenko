@@ -1377,6 +1377,22 @@ impl Store {
         Ok(())
     }
 
+    /// Whether this step was committed at this sequence on the subject's
+    /// current lineage, so that a replay can continue after it.
+    pub fn is_committed_replay_position(&self, agent_id: EntityId, seq: u64, step_id: EntityId) -> Result<bool> {
+        let conn = self.ledger.conn.lock();
+        let row: Option<(String, i64, String)> = conn.query_row(
+            "SELECT s.branch_id,s.step_no,h.branch_id FROM subject_steps s
+             JOIN subject_branch_heads h ON h.agent_id=?2
+             WHERE s.step_id=?1 AND s.state='committed' AND s.updated_commit_seq=?3",
+            rusqlite::params![step_id.to_string(), agent_id.to_string(), i64::try_from(seq)?],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()?;
+        let Some((branch, step_no, head)) = row else { return Ok(false) };
+        let step_no = u64::try_from(step_no)?;
+        Ok(crate::subject_branches::branch_lineage(&conn, head.parse()?)?.iter().any(|segment|
+            segment.branch_id.to_string() == branch && segment.max_step_no.is_none_or(|bound| step_no <= bound)))
+    }
+
     pub fn committed_decisions_after(
         &self,
         agent_id: EntityId,
@@ -1401,36 +1417,38 @@ impl Store {
             let mut candidates: Vec<(u64, u64, String, String)> = Vec::new();
             let mut after_key: Option<(u64, u64, String)> = None;
             let after_str = after_step_id.map(|id| id.to_string());
+            // Rows at the cursor's own sequence are ordered by the step number
+            // across branches, so all of them are read; later rows need no
+            // more than one page per segment.
             for segment in &lineage {
-                let mut q = c.prepare_cached(
-                    "SELECT updated_commit_seq, step_no, step_id, data
-                     FROM subject_steps
-                     WHERE branch_id=?1 AND state='committed' AND updated_commit_seq>=?2
-                     ORDER BY updated_commit_seq, step_no, step_id",
-                )?;
-                let step_rows = q
-                    .query_map(rusqlite::params![segment.branch_id.to_string(), i64::try_from(seq)?], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, i64>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
-                for (replay_seq, step_no, step_id, data) in step_rows {
-                    let replay_seq = u64::try_from(replay_seq)?;
-                    let step_no = u64::try_from(step_no)?;
-                    if let Some(max_step) = segment.max_step_no
-                        && step_no > max_step
-                    {
-                        continue;
+                let bound = segment.max_step_no.map_or(Ok(i64::MAX), i64::try_from)?;
+                for (range, count) in [
+                    ("updated_commit_seq=?2", if after_str.is_some() { i64::MAX } else { 0 }),
+                    ("updated_commit_seq>?2", i64::try_from(limit)?),
+                ] {
+                    let mut q = c.prepare_cached(&format!(
+                        "SELECT updated_commit_seq, step_no, step_id, data
+                         FROM subject_steps
+                         WHERE branch_id=?1 AND state='committed' AND {range} AND step_no<=?3
+                         ORDER BY updated_commit_seq, step_no, step_id LIMIT ?4"))?;
+                    let step_rows = q
+                        .query_map(rusqlite::params![segment.branch_id.to_string(), i64::try_from(seq)?, bound, count], |r| {
+                            Ok((
+                                r.get::<_, i64>(0)?,
+                                r.get::<_, i64>(1)?,
+                                r.get::<_, String>(2)?,
+                                r.get::<_, String>(3)?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    for (replay_seq, step_no, step_id, data) in step_rows {
+                        let replay_seq = u64::try_from(replay_seq)?;
+                        let cumulative_step_no = segment.cumulative_step_offset.saturating_add(u64::try_from(step_no)?);
+                        if after_str.as_deref() == Some(step_id.as_str()) {
+                            after_key = Some((replay_seq, cumulative_step_no, step_id.clone()));
+                        }
+                        candidates.push((replay_seq, cumulative_step_no, step_id, data));
                     }
-                    let cumulative_step_no = segment.cumulative_step_offset.saturating_add(step_no);
-                    if after_str.as_deref() == Some(step_id.as_str()) {
-                        after_key = Some((replay_seq, cumulative_step_no, step_id.clone()));
-                    }
-                    candidates.push((replay_seq, cumulative_step_no, step_id, data));
                 }
             }
             candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));

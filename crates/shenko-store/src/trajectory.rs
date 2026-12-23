@@ -578,6 +578,20 @@ impl Store {
         )?)
     }
 
+    /// The validator of [`Self::channel_conversation_messages`]. Read it before
+    /// the messages. An imported row keeps the sequence of its source, so a
+    /// maximum sequence can stand still while rows change; the execution clock
+    /// moves with every write of an intent or a task. The incarnation covers a
+    /// changed reader.
+    pub fn conversation_validator(&self, agent_id: EntityId) -> Result<String> {
+        let trajectory = self.trajectory_revision(agent_id)?.map(|part| part.to_string()).join(".");
+        let inbox = self.conversation_inbox_revision(agent_id)?;
+        let clock: i64 = self.ledger.conn.lock().query_row(
+            "SELECT revision FROM context_execution_clock WHERE singleton=1", [], |row| row.get(0),
+        )?;
+        Ok(format!("{}-{agent_id}-{trajectory}-{inbox}-{clock}", self.capabilities.incarnation))
+    }
+
     /// Recent tasks with their parent and creating step, newest first.
     pub fn list_task_summaries(&self, agent_id: EntityId, limit: usize) -> Result<Vec<TaskSummary>> {
         let rows = {
@@ -586,12 +600,13 @@ impl Store {
                 "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
                         i.kind, t.title, i.payload, i.state, i.result_ref, tr.data, \
                         (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=+t.task_id) \
-                 FROM tasks t \
+                 FROM (SELECT task_id FROM tasks WHERE json_extract(data,'$.agent_id')=?1 \
+                       ORDER BY created_at DESC, task_id DESC LIMIT ?2) page \
+                 JOIN tasks t ON t.task_id=page.task_id \
                  LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
                  LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
                  LEFT JOIN task_results tr ON tr.task_id=t.task_id \
-                 WHERE json_extract(t.data,'$.agent_id')=?1 \
-                 ORDER BY t.created_at DESC, t.task_id DESC LIMIT ?2",
+                 ORDER BY t.created_at DESC, t.task_id DESC",
             )?;
             let mapped = stmt.query_map(rusqlite::params![agent_id.to_string(), limit.clamp(1, 500) as i64], |r| {
                 Ok((
@@ -854,11 +869,12 @@ impl Store {
                          AND cl.ledger_id=json_extract(s.data,'$.commit_ref.ledger_id') LIMIT 1), \
                         s.updated_commit_seq, s.step_id \
                      FROM subject_steps s \
-                     WHERE s.branch_id=?1 \
-                     ORDER BY s.updated_commit_seq DESC, s.step_no DESC, s.step_id DESC",
+                     WHERE s.branch_id=?1 AND (s.state<>'committed' OR s.step_no<=?2) \
+                     ORDER BY s.updated_commit_seq DESC, s.step_no DESC, s.step_id DESC LIMIT ?3",
                 )?;
+                let bound = segment.max_step_no.map_or(Ok(i64::MAX), i64::try_from)?;
                 let step_rows = stmt
-                    .query_map([segment.branch_id.to_string()], |r| {
+                    .query_map(rusqlite::params![segment.branch_id.to_string(), bound, i64::try_from(limit)?], |r| {
                         Ok((
                             (
                                 r.get::<_, String>(0)?,
@@ -871,18 +887,11 @@ impl Store {
                             r.get::<_, i64>(6)?,
                             r.get::<_, String>(7)?,
                             segment.cumulative_step_offset,
-                            segment.max_step_no,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                for (row, commit_seq, step_id, offset, max_step) in step_rows {
+                for (row, commit_seq, step_id, offset) in step_rows {
                     let step_no = u64::try_from(row.1.max(0)).unwrap_or(0);
-                    if let Some(bound) = max_step
-                        && row.2 == "committed"
-                        && step_no > bound
-                    {
-                        continue;
-                    }
                     collected.push(RecentStepRow { commit_seq, number: offset.saturating_add(step_no), id: step_id, data: row, offset });
                 }
             }
@@ -1345,7 +1354,38 @@ fn extract_step_s0_facts(frozen: InspectInput<'_>) -> Result<(Vec<StepPerturbati
 pub enum ConversationPart {
     Text { text: String },
     Attachment { id: String, file: crate::web_attachment::WebAttachment },
-    Unavailable { id: String, name: String },
+    Unavailable {
+        id: String,
+        name: String,
+        /// The object is recorded but its bytes are absent. They can return
+        /// without a ledger change.
+        #[serde(skip)]
+        bytes_absent: bool,
+    },
+}
+
+/// Accepted provider message ids by receipt digest. A receipt never changes,
+/// so one read is enough. Bounded: when full it starts over.
+static RECEIPT_MESSAGE_IDS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<Digest, Option<String>>>,
+> = std::sync::LazyLock::new(Default::default);
+const RECEIPT_MESSAGE_IDS_CAPACITY: usize = 4096;
+
+/// An uncertain receipt can carry an id for reconciliation. It cannot prove
+/// that a matching inbound message is our echo, so only an accepted one counts.
+fn accepted_message_id(store: &Store, receipt: &Digest) -> Result<Option<String>> {
+    if let Some(known) = RECEIPT_MESSAGE_IDS.lock().get(receipt) {
+        return Ok(known.clone());
+    }
+    let bytes = store.cas.read_object(receipt)?;
+    let answer = serde_json::from_slice::<shenko_types::channel::ChannelReceipt>(&bytes)?;
+    let message_id = answer.accepted.then_some(answer.provider_message_id).flatten();
+    let mut known = RECEIPT_MESSAGE_IDS.lock();
+    if known.len() >= RECEIPT_MESSAGE_IDS_CAPACITY {
+        known.clear();
+    }
+    known.insert(receipt.clone(), message_id.clone());
+    Ok(message_id)
 }
 
 fn conversation_parts(store: &Store, envelope: &shenko_types::channel::ChannelEnvelope) -> Vec<ConversationPart> {
@@ -1364,14 +1404,14 @@ fn conversation_parts(store: &Store, envelope: &shenko_types::channel::ChannelEn
                             media_type = crate::web_attachment::raster_media_type(&bytes).map(str::to_owned)
                                 .unwrap_or_else(|| crate::web_attachment::normalise_media_type(attachment.and_then(|a| a.mime.as_deref())));
                         }
-                        Err(_) => return ConversationPart::Unavailable { id: id.to_owned(), name },
+                        Err(_) => return ConversationPart::Unavailable { id: id.to_owned(), name, bytes_absent: true },
                     }
                 }
                 ConversationPart::Attachment { id: id.to_owned(), file: crate::web_attachment::WebAttachment {
                     digest: object.digest.clone(), bytes: object.bytes, name, media_type,
                 } }
             }
-            None => ConversationPart::Unavailable { id: id.to_owned(), name },
+            None => ConversationPart::Unavailable { id: id.to_owned(), name, bytes_absent: false },
         }
     };
     let mut parts = Vec::new();
@@ -1458,7 +1498,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<ConversationMessage>> {
         use chrono::SecondsFormat;
-        use shenko_types::channel::{ChannelEnvelope, ChannelReceipt};
+        use shenko_types::channel::ChannelEnvelope;
         use shenko_types::evidence::EvidenceReceipt;
         let limit = limit.clamp(1, 2000);
         let agent_key = agent_id.to_string();
@@ -1505,13 +1545,7 @@ impl Store {
             let provider_id = match evidence.as_ref().filter(|evidence| {
                 evidence.producer_schema_version.as_deref() == Some("channel_receipt")
             }) {
-                Some(evidence) => {
-                    let bytes = self.cas.read_object(&evidence.raw_ref.digest)?;
-                    // An uncertain receipt can carry an id for reconciliation.
-                    // It cannot prove a matching inbound message is our echo.
-                    let receipt = serde_json::from_slice::<ChannelReceipt>(&bytes)?;
-                    receipt.accepted.then_some(receipt.provider_message_id).flatten()
-                }
+                Some(evidence) => accepted_message_id(self, &evidence.raw_ref.digest)?,
                 None => None,
             };
             let at = match evidence.and_then(|evidence| evidence.observed_at) {

@@ -616,6 +616,13 @@ impl Store {
         Ok(out)
     }
 
+    /// The ledger position of the newest change to any artifact record.
+    pub fn artifact_records_revision(&self) -> Result<u64> {
+        let revision: i64 = self.ledger.conn.lock().query_row(
+            "SELECT COALESCE(MAX(updated_commit_seq),0) FROM artifact_records", [], |row| row.get(0))?;
+        Ok(u64::try_from(revision)?)
+    }
+
     /// The artifact roots this installation can enumerate.
     ///
     /// A root is only usable when the recorded identity still matches the

@@ -48,6 +48,9 @@ CREATE INDEX IF NOT EXISTS idx_subject_output_parts_origin
     ON subject_output_parts(agent_id, message_id, request_id, attempt_id, stream_id);
 CREATE INDEX IF NOT EXISTS idx_subject_output_parts_replay
     ON subject_output_parts(agent_id, commit_seq, stream_id, message_id, part_id, chunk_seq);
+-- Only imported rows spell an id with capitals, so this index is normally empty.
+CREATE INDEX IF NOT EXISTS idx_subject_output_parts_capitals
+    ON subject_output_parts(agent_id, lower(message_id), commit_seq) WHERE message_id<>lower(message_id);
 DROP INDEX IF EXISTS idx_subject_output_parts_cursor;
 CREATE TABLE IF NOT EXISTS inspect_reasoning_parts (
     agent_id TEXT NOT NULL, message_id TEXT NOT NULL, request_id TEXT NOT NULL,
@@ -265,28 +268,42 @@ impl Store {
 
     /// A new live UI connection only needs stream fragments for the current step.
     /// Seek to the first retained fragment of the current step, or to the last
-    /// output commit when it has none. The single query includes ties and future rows.
+    /// output commit when it has none. One lock covers both reads.
     /// A standalone stream without a subject head still replays its entire journal.
     pub fn live_output_replay_start(&self, agent_id: EntityId) -> Result<Option<OutputPartCursor>, ShenkoError> {
         let conn = self.ledger.conn.lock();
-        let first: Option<(i64, bool)> = conn.query_row(
-            "SELECT COALESCE((SELECT MIN(p.commit_seq) FROM subject_output_parts p
-                               WHERE p.agent_id=h.agent_id AND lower(p.message_id)=lower(h.next_step_id)),
-                             (SELECT MAX(p.commit_seq) FROM subject_output_parts p WHERE p.agent_id=h.agent_id), 0),
-                    EXISTS(SELECT 1 FROM subject_output_parts p
-                           WHERE p.agent_id=h.agent_id AND lower(p.message_id)=lower(h.next_step_id))
-             FROM subject_branch_heads h WHERE h.agent_id=?1",
-            [agent_id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional().map_err(storage_error)?;
-        first.map(|(seq, has_current)| Ok(OutputPartCursor {
+        let Some(step): Option<String> = conn.query_row(
+            "SELECT next_step_id FROM subject_branch_heads WHERE agent_id=?1",
+            [agent_id.to_string()], |row| row.get(0),
+        ).optional().map_err(storage_error)? else { return Ok(None); };
+        // Ids match in any letter case. The planner answers MIN(commit_seq)
+        // from the replay index by reading every retained fragment, so both
+        // seeks on the message are named.
+        let current: Option<i64> = conn.query_row(
+            "SELECT MIN(first) FROM (
+                SELECT MIN(commit_seq) AS first FROM subject_output_parts INDEXED BY idx_subject_output_parts_origin
+                 WHERE agent_id=?1 AND message_id=lower(?2)
+                UNION ALL
+                SELECT MIN(commit_seq) FROM subject_output_parts INDEXED BY idx_subject_output_parts_capitals
+                 WHERE agent_id=?1 AND lower(message_id)=lower(?2) AND message_id<>lower(message_id))",
+            [agent_id.to_string(), step], |row| row.get(0),
+        ).map_err(storage_error)?;
+        let seq = match current {
+            Some(seq) => seq,
+            None => conn.query_row(
+                "SELECT COALESCE(MAX(commit_seq),0) FROM subject_output_parts WHERE agent_id=?1",
+                [agent_id.to_string()], |row| row.get(0),
+            ).map_err(storage_error)?,
+        };
+        Ok(Some(OutputPartCursor {
             commit_seq: u64::try_from(seq).map_err(|_| ShenkoError::storage("negative stream commit"))?,
             // Every stored stream key is nonempty. An empty key includes all rows at this commit.
             stream_key: String::new(),
             message_key: String::new(),
             part_id: String::new(),
             chunk_seq: 0,
-            after_commit: !has_current,
-        })).transpose()
+            after_commit: current.is_none(),
+        }))
     }
 
     /// Durable replay after a complete row cursor, or from the beginning for
