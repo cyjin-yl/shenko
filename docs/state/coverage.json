@@ -182,14 +182,14 @@
         "crates/shenko-wasm/src/p1.rs — preview1 host surface (path_open, fd_read/pread, fd_readdir, clock_time_get, poll_oneoff, proc_exit); no fork/exec, no POSIX process model",
         "crates/shenko-seed/src/bootstrap.rs:1182 fn home_capabilities — wasi_preview1 Available, special_file_semantics Unknown, live_wasm_memory_checkpoint / model_kv_checkpoint / socket_checkpoint NotCaptured",
         "crates/shenko-wasm/src/tool.rs:356 NAMED_TARGETS — toybox unresolved_reason 'no toybox applet is installed in this installation yet'; gcc-wasm unresolved_reason 'no verified WASM-hosted compiler artifact exists yet'",
-        "docs/development/named-wasm-tools.md — named-target status table (toybox/gcc-wasm/git/gh/tea unresolved)",
+        "docs/development/named-wasm-tools.md — named-target status table (toybox has a real artifact, installed per applet; gcc-wasm/git/gh/tea unresolved)",
         "tests: crates/shenko-wasm/src/runtime.rs:1068 wasi_start_runs_and_reports_exit_code, :1116 home_dir_preopened_and_guest_writable; crates/shenko-wasm/tests/home_mounts.rs"
       ],
       "audit_gap": "Needs an installed POSIX userland inside the sandbox (shell plus toybox applets, i.e. a W1 profile) and a qualified statement of which Linux special-file semantics work; today the sandbox is W0 preview1 only, with no fork/exec and no installed applet.",
       "evidence_refs": [],
       "blockers": [],
       "satisfied": false,
-      "note": "wasmtime 45 Engine/Module 实例化与 call_func 可用；checkpoint/restore 仅写/读标记文件，WASI/VFS/宿主挂载未实现",
+      "note": "wasmtime 45 Engine/Module 实例化与 call_func 可用；WASI preview1、宿主挂载、COW 与家园文件检查点已实现；沙箱内没有 shell，默认也没有已安装的 userland",
       "reference_migration": {
         "implementation_refs": [
           "crates/shenko-wasm/src/runtime.rs"
@@ -589,13 +589,13 @@
         "crates/shenko-wasm/src/state.rs — immutable content objects, capture/verify/restore, records, latest, verified_roots; crates/shenko-wasm/src/cow.rs — BranchStore with mount, head_abs, commits_abs, diff_abs, commit_abs, publish_marker_abs, discard_abs, rollback_abs, verify_history_abs, roots_abs (atomic branch head, binary-safe content addressing)",
         "crates/shenko-wasm/src/checkpoint.rs — home+memory closure capture/restore; crates/shenko-wasm/src/gc.rs — roots-based collection",
         "tests: crates/shenko-wasm/tests/wasm_state.rs, tests/checkpoint_closure.rs, tests/install_gc_closure.rs, tests/home_mounts.rs cow_* cases",
-        "crates/shenko-exec-host/src/workspace_tools/mod.rs — finite-child workspace tools are read/search/create/replace/edit with snapshot-digest preconditions only; no fork, branch, diff, merge or promote",
+        "crates/shenko-exec-host/src/workspace_tools/mod.rs — finite-child workspace tools are read/search/create/replace/edit with snapshot-digest preconditions only; fork, checkpoint, diff, merge, promote and discard are in the separate workspace.version service, installed only when the home has a writable versioned COW mount",
         "crates/shenko-exec-host/src/wasi_task.rs:61 WasiExecInput exposes only mount_profile managed_home/read_only, so a child cannot select a COW workspace/branch",
-        "no merge or promote exists in the version layer (grep for merge/promote/fork over cow.rs, state.rs and workspace_tools returns nothing)",
+        "crates/shenko-wasm/src/cow.rs has fork_abs, merge_abs, merge_candidate_abs and promote_abs, exposed through workspace.version; the default home has no COW mount, so the service is not installed there",
         "docs/evidence/merged-components-342-20261120.json receipt-scope and output-archive limits (copied slot never activated as a running replacement; complete rollback journeys unproved)",
         "FINDING: the ledger's implementation_refs (bin/shenko/src/main.rs#main, Store, locally_materialized_subject, cognition/reconcile.rs#apply_recovery_fact) do not point at the version layer at all"
       ],
-      "audit_gap": "Needs branch merge and promote (keeping binary conflicts as candidates) and a version service that exposes fork/checkpoint/diff/merge/promote/discard to finite children, which today only get file-level workspace tools.",
+      "audit_gap": "Needs one version chain over the whole WASM space (docs/decisions/0015-unified-wasm-space-2026-12-23.md); default /home and /memory are still direct read-write, and the version service is absent from the default home.",
       "evidence_refs": [
         "docs/evidence/merged-components-342-20261120.json"
       ],

@@ -10,6 +10,7 @@
 
 ## 当前入口
 
+- [决定 0015：统一的 WASM 空间——一条版本链、一种文件形状、一个 shell、可独立更新的插件（2026-12-23）](decisions/0015-unified-wasm-space-2026-12-23.md)。目标合同，逐步实现；与旧条款冲突处以它为准。
 - [决定 0014：文档化记忆、主体自主整理与全麻式维护（2026-12-14）](decisions/0014-document-first-memory-2026-12-14.md)；[记忆目标合同](specs/memory.md#document-first-memory-20261214)、[维护边界](specs/self-update.md#cognitive-maintenance-20261214)、[只读家园](specs/web-interface.md#cognitive-files-20261214)。所有者日常只读，主体自行维护；新目标尚未运行验收。
 
 - [内核合同](specs/kernel.md)：先读这一份。九条不变量，每条带意图、前提、可观察效果、灵活边界、失效条件、来源，以及当前实现状态。

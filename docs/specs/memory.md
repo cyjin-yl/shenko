@@ -56,7 +56,7 @@ Rust（`shenko-memory`）：
 - `MemoryWorker` + `MemoryWorkerPlugin`（Cordis）：常驻 drain，间隔 5s，token 关闭即停；不阻塞主体循环，不持台账写锁。
 - `GitKnowledgeStore`：`open(data_dir/memory)`（缺 `.git` 时初始化，恢复复制来的数据目录同样成立）、`sync_entry`、`sync_pending`、`record_pointer`、`health`。
 
-原生 child（shenko-exec-host/src/memory_task.rs）：
+原生 child（shenko-exec-host/src/memory_task.rs；只查旧 entry 台账。文档记忆在 WASM 空间里用普通 unix 工具直接查 `/memory`）：
 - `memory.query/v1`，只读、仅本主体（task.agent_id 必须是活体主体分支）、有界。op：
   - `search`：`{"op":"search","query":"…","knowledge_kinds":[],"scopes":[],"include_retired":false,"limit":20}` → hits（含 excerpt + supersession_status）。
   - `read`：`{"op":"read","entry_id":"…"}` → 全文（含已遗忘原文）。
@@ -78,14 +78,14 @@ Rust（`shenko-memory`）：
 ## 7. 显式未覆盖
 
 - 研究 worker 的 MemoryInterventionPolicy/bank（ArchResearch，在同一 `MemoryBackend` 合同上实现）。
-- 原始会话历史检索（`history.query`，既有）。
+- 原始会话历史检索：今天的入口是 `history.query`；目标另有只读的 [`/history`](../decisions/0015-unified-wasm-space-2026-12-23.md#shape) 文件树，尚未实现。
 - 受众/亲密度过滤：合同层面不存在（[§6](subject-runtime.md#spec-6)/R104）。
 
 <a id="spec-10-3"></a>
 <!-- migrated-contract: SPEC:10.3 -->
 ## 10.3 默认 Git 记忆和私有仓库
 
-首次启动创建宿主 memory 目录，初始化本地 Git，并挂载为 guest 的 /memory。目录的实际位置可配置。factory 恢复重新挂载该目录，不清空它。文件化记忆与知识由 worker 维护，保留出处引用和 schema；SQLite 原始事件独立存放，不将持续变化的数据库二进制每轮提交进 Git。
+首次启动创建宿主 memory 目录，初始化本地 Git，并挂载为 guest 的 /memory。目录的实际位置可配置。factory 恢复把原目录改名保留到备份，不删除。文件化记忆与知识由主体自己组织与发布，worker 只应落实主体已接纳的变更（今天的缺口见[实现状态](#document-first-memory-20261214)），保留出处引用和 schema；SQLite 原始事件独立存放，不将持续变化的数据库二进制每轮提交进 Git。
 
 GitHub/Gitea remote 支持私有认证、多个仓库、read/write scope、pull 冲突和 token 到期。默认不创建公开仓库、不自动推任何远端。配置私库同步后，在授权范围内自动提交与推送；远端可见性变更、认证失败、同步落后要明确可见。SSH key、token 和会话凭据不进入普通 memory Git/snapshot。
 
@@ -131,7 +131,7 @@ SQLite 原始事件是“发生了什么”的证据；Git 文件是明确整理
 <!-- migrated-contract: SPEC:12.2 -->
 ## 12.2 记忆请求与提交
 
-memory save 接收语义内容、source refs、scope、期望 revision 和幂等键，不接收任意文件路径、脚本或裸 SQL。运行时先持久登记 intent，返回 accepted/pending。memory worker 检索相关项、处理冲突、写文件/选定 backend、提交 Git 或 revision，再返回 committed/failed/conflicted 与出处。
+memory save 接收语义内容、source refs、scope、期望 revision 和幂等键，不接收任意文件路径、脚本或裸 SQL；按路径编辑文档走[文档化默认记忆](memory.md#document-first-memory-20261214)的候选与提交。运行时先持久登记 intent，返回 accepted/pending。memory worker 检索相关项、处理冲突、写文件/选定 backend、提交 Git 或 revision，再返回 committed/failed/conflicted 与出处。
 
 **accepted 不等于 remembered。** 主体和 UI 只有收到 committed 回执才称“已记住”。需要 read-your-writes 时可以返回清楚标记的 pending overlay；任务承诺/权限等关键状态需要等待正式提交，普通补充知识可最终一致。SQLite intent、Git commit 与搜索索引不是一个天然跨系统事务，采用可重放的提交 ledger；崩溃后按 intent ID 找回 commit，补齐 receipt/索引，不重复写一条新记忆。
 
@@ -162,6 +162,8 @@ D8 已裁决：原始文字、录音和实际采集的屏幕帧默认永久保�
 原始数据保存期限已裁决为默认永久，不再等待固定天数。Agent 的自主真实删除能力不把 compact、研究 reset、回滚或投票落选变成隐式删档；每种操作保留准确语义与可核对结果。
 
 <!-- /migrated-contract: SPEC:12.4 -->
+
+WASM 空间改为[版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#secrets)后，erase 从最早含有该内容的节点起重写链，并保留新旧节点对照；其他节点上的副本另行报告。目标，尚未实现。
 
 <a id="spec-45-12"></a>
 <!-- migrated-contract: SPEC:45.12 -->
@@ -208,7 +210,7 @@ D8 已裁决：原始文字、录音和实际采集的屏幕帧默认永久保�
 <a id="document-first-memory-20261214"></a>
 ## 文档化默认记忆（2026-12-14）
 
-[决定 0014](../decisions/0014-document-first-memory-2026-12-14.md) 是目标合同。前文 §1–7 描述现有 entry/intent/Git 投影实现；迁移保留其事实与操作语义，但不再把 entry ID 文件当成默认认知组织单位。这里在默认组织和写入方向上补充 §10.3、§12.2，不改变 §12.4、§45.12、原始会话真相和内核 3。尚无新运行验收。
+[决定 0014](../decisions/0014-document-first-memory-2026-12-14.md) 是目标合同。前文 §1–7 描述较早的 entry/intent/Git 投影实现，它仍在运行；文档工作面已经落地并与它并存，见下方实现状态；迁移保留其事实与操作语义，但不再把 entry ID 文件当成默认认知组织单位。这里在默认组织和写入方向上补充 §10.3、§12.2，不改变 §12.4、§45.12、原始会话真相和内核 3。尚无新运行验收。
 
 ### 家园与文档的所有权
 
@@ -225,6 +227,8 @@ D8 已裁决：原始文字、录音和实际采集的屏幕帧默认永久保�
   objects/                  # 受管的对象引用（非正文分类）
 ```
 
+`/skills`、`/tools`、`/history` 将与 `/memory` [形状相同](../decisions/0015-unified-wasm-space-2026-12-23.md#shape)，但只读；尚未实现。
+
 主体可自行创建/重命名/移动/拆分/合并文档、增删目录、修订/撤回内容与更新链接，无须 owner 批准。一个文档可以包含多条事实或结论，开放 kind、scope、来源和修订等语义仍可记录于文档或绑定元数据，不能因为不同主题而新增强制认知类别。日期格式、标题、分类和文档长度由主体决定。MEMORY.md 是可替换默认策略的入口，不必包含所有知识，不强制每轮注入全文。文件名不是永久身份；同一文档移动保留稳定身份及历史引用，旧链接可解析或如实显示已迁移。独立知识、反思、日志均属于同一记忆，不为 child 建长期人格记忆库。
 
 owner 正常运行时只读（含 CLI、WebUI、远端入口）；可在对话中提供建议、事实和纠正，交由主体按自身判断修订，不从人类消息直接生成覆盖操作。唯一外部直接编辑例外见 [全麻式维护](self-update.md#cognitive-maintenance-20261214)，其事实与主体自产记忆明确区别。该约束作用于产品入口与受管认知状态，不假装能约束拥有宿主 root 的外部物理操作；发现未授权改动时保留候选并拒绝无声采纳。真实擦除仍服从 §12.4 与内核 3 的明确用户权利，不借普通编辑规避。
@@ -233,9 +237,9 @@ owner 正常运行时只读（含 CLI、WebUI、远端入口）；可在对话�
 
 - 原始消息、工具结果、决定与回执继续由 Store/CAS 封存。记忆文档的**已提交版本**是默认语义记忆；SQLite 台账记录唯一当前文档树/版本、作者/主体或维护来源、来源引用及 intent/receipt，实际正文可按内容引用保存。Git/工作树、FTS、embedding、UI 与旧 entry 展示由此派生，不可独立成为当前知识。实际编码复用已有 Store/CAS、版本及受管文件能力，不要求新增专用数据库或逐段强制结构化。
 - 主体使用现有可发现文件操作和受管提交路径；普通编辑体验应接近编辑 Markdown，而不是每次手填 UUID、JSON 信封或 SQL。实际操作仍绑定主体/分支、写入权、稳定 document ID、预期旧 revision/路径、操作 ID、新内容摘要及出处；支持创建、修改、移动、合并、拆分、撤回与一次多文档变更。文件写入只是候选；必须经一个可恢复提交链发布新树及正式回执。不能令直接 WASM 写入、Git push/pull 或编辑工作树绕过提交。
-- 复用现有受管 COW/版本机制或等价的确切提交：先封存候选及引用闭包，再以期望版本提交当前树及 receipt，最后可重放地物化 Git/视图。所有读取只承认已提交版本或明确标记的 pending 工作副本。重启、并发、磁盘不足、Git 失败不能丢候选或伪造成功；多文档操作不得出现半拆分/半移动。接受、已提交、已投影、已复制各自可观察。
+- `/memory` 的工作副本属于 WASM 空间的一条版本链，不另设版本机制；当前认知由[已发布的头与账本行](../decisions/0015-unified-wasm-space-2026-12-23.md#publication)决定。目标，今天 `/memory` 仍不在链内。提交的步骤是：先封存候选及引用闭包，再以期望版本提交当前树及 receipt，最后可重放地物化 Git/视图。所有读取只承认已提交版本或明确标记的 pending 工作副本。重启、并发、磁盘不足、Git 失败不能丢候选或伪造成功；多文档操作不得出现半拆分/半移动。接受、已提交、已投影、已复制各自可观察。
 - 过时/矛盾材料允许并存为来源或待主体处理的候选；修订当前文档不改写已提交版本。删除文档或段落的语义遗忘应退休对应当前表示，不能因旧索引、Git checkout、复制副本、恢复根而复活；物理擦除另走既有合同。原条目的 tombstone、supersession、来源、稳定 ID、旧 revision 和旧历史读回能力保留；迁移不得把退休内容重新注入。
-- 检索面向已提交文档，可中文全文搜索、列目录、按路径/稳定 ID 读完整文档、按命中段落读回来源与修订，索引不可用仍能按已提交树读取。若兼容 recall/entry API 保留，必须读取同一当前文档版本或注明是历史，不并行维护互相漂移的两套当前知识。原有知识类型、scope 的过滤在 LIMIT 前生效；不增加 audience ACL。
+- 检索分两种：在 WASM 空间里用 `grep`、`ls`、`cat` 等普通 unix 工具直接查 `/memory` 工作副本，不另设专用查找命令，结果可能含未发布的候选，不能当作已发布的认知；面向已提交文档，可中文全文搜索、按路径/稳定 ID 读完整文档、按命中段落读回来源与修订，索引不可用仍能按已提交树读取。若兼容 recall/entry API 保留，必须读取同一当前文档版本或注明是历史，不并行维护互相漂移的两套当前知识。原有知识类型、scope 的过滤在 LIMIT 前生效；不增加 audience ACL。
 - 多节点沿现有认知复制/权威机制保留文档树、版本、出处、冲突候选与退休标记。并发变更不按墙钟 LWW、不静默选择 Git 合并结果、不把远端 commit 直接当作本地主体判断。保留可合并差异，由主体裁决；节点尚未完成复制时如实披露水位和缺口。
 
 ### 自主整理与上下文
@@ -252,14 +256,14 @@ owner 正常运行时只读（含 CLI、WebUI、远端入口）；可在对话�
 `document` 模块落地：主题文档的创建、修订、移动、拆分、合并与退休都由主体自行
 决定，默认入口 `MEMORY.md` 只在仓库与台账都没有文档时播种一次。任何文件写入只是
 候选：候选先封入 CAS、按主体与分支登记持久 intent（含预期树版本与出处），再一次性
-提交整组路径、核对已提交字节并写入回执。裸文件或外部 Git 变化永不成为当前认知：
+提交整组路径、核对已提交字节并写入回执。按合同，裸文件或外部 Git 变化不能自行成为当前认知；现有实现尚未做到：常驻 worker 会把在受管 memory 目录观察到的改动当作主体的改动发布，与[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md#publication)不符，待修。合同要求：
 未纳管的工作树改动与外部 head 都被拒绝并保留候选，中断在 Git 提交与台账落账之间
 的发布按"仅本组路径差异"恢复。旧 entry 一次性迁移到 `legacy/entries/<entry_id>.md`
 并由迁移日志记账（原文、kind、scope、来源、supersession、退休标记全部保留），迁移
 失败保留旧状态；已迁移条目不再重复投影。中文全文检索、按路径/稳定 ID 读回、版本
 导航与索引重建均基于已提交版本；并发发布、重启与回放都保持唯一当前树。
 
-### 验收（目标，全部待实施）
+### 验收（目标；实现状态见上节，逐项验收证据待取得）
 
 - DOCMEM-01：真实首启、重启、既有数据升级，主体能浏览 MEMORY.md、创建人类可读主题文档、移动/拆分/合并并按旧身份找到历史。
 - DOCMEM-02：主体/受托 child 的真实编辑经过同一提交链；正常 owner 的直接编辑、普通暂停下编辑与未经准入的远端改动均不能成为当前认知。
