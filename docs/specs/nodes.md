@@ -810,10 +810,28 @@ clears generation failure counts nor extends the earlier generation proof after
 a failure. Unknown observations remain unknown and keep the prior original expiry.
 Only a new successful generation or a genuinely changed configured binding can
 clear a generation refusal; no synthetic second failure is recorded.
-A subject step refused with `401`, `403`, `404`, `405` or `406` records that
-refusal as retry evidence: the same sealed input is sent again once the binding
-is eligible, or after the supervisor's backoff, never at once. `400`, `413`,
-`415` and `422` concern the input and are never resent unchanged.
+A subject step refused with `400`, `413`, `415` or `422` concerns its input. The
+route counts as changed when the refused binding is no longer installed or its
+observed capabilities need a new seal; selecting another default alone does not
+count. On a changed route the same step is sealed again, or its events are
+selected again when that seal cannot fit. On an unchanged route the step is
+retired and its events are selected again with whatever arrived since. With a
+known context limit the new input is prepared below the size of the refused one
+where it can get smaller, and otherwise at its normal size. This happens once
+per step position. After a second refusal nothing is sent until the route
+changes or new selectable interactive input arrives; each arrival allows one
+more selection. A refused control correction is always selected again, and its
+smaller size is a firm limit on that endpoint: input that cannot meet it is not
+sent there. Every
+other refusal is retry evidence: the same
+sealed input is sent again once the binding is eligible, or after the
+supervisor's backoff, and at once only for `429`, `502`, `503` and `504`. A
+request that ended in any other way without a usable result, and a step whose
+hook graph changed before the send, are planned again from the same inputs.
+The original receipt and its quota debt stay as they were, except that a
+request whose sealed result says it never reached the provider releases its
+charge. An input the provider refused is planned again after a hook change
+only when that refusal was reconciled with a changed route or capability.
 
 The installation retains its exact profile/provider/credential-fingerprint
 binding, observation references, eligibility projection and predecessor in a

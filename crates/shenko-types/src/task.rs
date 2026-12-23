@@ -77,6 +77,14 @@ impl ImplementationRef {
         self.plugin_id == other.plugin_id
             && self.artifact_digest == other.artifact_digest
     }
+
+    /// Whether `installed` may start a task that was offered under `self` and
+    /// has never been claimed. Nothing ran, so there is no original attempt to
+    /// protect: another artifact of the same plugin executes the same published
+    /// kind and definition version. A claimed task keeps `same_implementation`.
+    pub fn may_start_with(&self, installed: &Self) -> bool {
+        self.plugin_id == EntityId::nil() || self.plugin_id == installed.plugin_id
+    }
 }
 
 /// 取消请求

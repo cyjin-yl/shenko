@@ -2564,6 +2564,56 @@ fn structural_task_roles_survive_reopen_and_archive_without_kind_inference() -> 
     Ok(())
 }
 
+/// A task delegated on a branch which was forked before it started can never
+/// answer. It becomes a definite cancellation; one that armed an operation
+/// keeps its record, because that operation's effect is a separate fact.
+#[test]
+fn unstarted_tasks_of_a_superseded_branch_are_cancelled_once() -> Result<()> {
+    use shenko_types::{ids::{BranchId, EntityId}, subject::*, task::*};
+
+    let (dir, store, agent) = initialized_subject();
+    let (head, first) = store.load_subject(agent)?;
+    let next = EntityId::new();
+    let result = recorded_result(&store, &head, first)?;
+    let mut step = committed_candidate(&store, result, next);
+    let decision_ref = step.decision_ref.as_ref().context("sealed decision")?;
+    let mut decision: StepDecision = serde_json::from_slice(&store.cas.read_object(&decision_ref.digest)?)?;
+    let [unstarted, armed] = [EntityId::new(), EntityId::new()];
+    for intent_id in [unstarted, armed] {
+        decision.delegated_task_intents.push(DelegationIntent {
+            intent_id, goal: "Observe".into(), system_prompt: String::new(), model: None,
+            capabilities: vec![], budget_hint: None, reply_grant: None,
+            definition: Some(NativeTaskDefinition {
+                kind: "future.plugin.observe".into(), definition_version: 7, input: serde_json::json!({}),
+            }),
+        });
+    }
+    step.decision_ref = Some(store.cas.seal_object(
+        &serde_json::to_vec(&decision)?, "application/json", "test", "StepDecision", 8,
+    )?.object);
+    store.commit_step_and_advance_head(&step, &head, next)?;
+    store.start_subject_dispatcher().unwrap();
+    rusqlite::Connection::open(dir.join("head.db"))?.execute(
+        "INSERT INTO operations(operation_id,data,updated_commit_seq) VALUES(?1,json_object('task_id',?2),0)",
+        [EntityId::new().to_string(), armed.to_string()])?;
+
+    assert_eq!(store.cancel_abandoned_native_tasks()?, 0, "the current branch still owns both");
+    let (head, _) = store.load_subject(agent)?;
+    store.fork_subject_branch(&head, BranchId(EntityId::new().0), "test fork")?;
+    let armed_before = serde_json::to_value(store.external_task(armed)?)?;
+    assert_eq!(store.cancel_abandoned_native_tasks()?, 1);
+    assert_eq!(store.cancel_abandoned_native_tasks()?, 0);
+
+    let cancelled = store.external_task(unstarted)?;
+    assert_eq!(cancelled.abort_request.as_ref().map(|abort| abort.reason.as_str()), Some("branch_superseded"));
+    assert_eq!(serde_json::to_value(store.external_task(armed)?)?, armed_before);
+    let states = store.list_task_summaries(agent, 10)?.into_iter()
+        .map(|task| (task.task_id, task.state)).collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(states[&unstarted.to_string()], "cancelled");
+    assert_eq!(states[&armed.to_string()], "superseded");
+    Ok(())
+}
+
 fn publication_state(store: &Store, intent_id: shenko_types::ids::EntityId) -> String {
     store
         .committed_intents(Some("publication"), None, 16)

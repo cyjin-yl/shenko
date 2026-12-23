@@ -7275,8 +7275,8 @@ async fn an_unresolved_reconciliation_wave_cannot_starve_a_later_ready_child() {
 
 /// C04: registry revision is a local installation epoch, not implementation
 /// identity. A generic frozen task remains executable after the same plugin and
-/// artifact are uninstalled and registered again, while a real artifact change
-/// is still refused by Store admission.
+/// artifact are uninstalled and registered again, while another plugin's
+/// implementation is refused by Store admission.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_generic_task_survives_same_implementation_reregistration() {
     let (_dir, store, agent) = fixture();
@@ -7343,7 +7343,7 @@ async fn frozen_generic_task_survives_same_implementation_reregistration() {
     assert!(offered.same_implementation(&frozen.implementation_ref));
 
     let mut changed = frozen.implementation_ref.clone();
-    changed.artifact_digest = shenko_types::object::Digest::blake3(b"fixture.gated/different");
+    changed.plugin_id = EntityId::new();
     let error = store
         .claim_native_task(frozen.task_id, changed, false)
         .unwrap_err();
@@ -7372,8 +7372,34 @@ async fn frozen_generic_task_survives_same_implementation_reregistration() {
     supervisor.stop().await.unwrap();
 }
 
-/// C04 restart: a fresh Store/runtime registry starts its own epoch counter. The
-/// persisted task still names the same immutable plugin/artifact and must run.
+/// The same plugin after an update of the installation.
+struct UpdatedHandler(GatedHandler);
+
+#[async_trait::async_trait]
+impl shenko_kernel::task::NativeTaskHandler for UpdatedHandler {
+    fn joins_execution_on_cancel(&self) -> bool { true }
+
+    fn descriptor(&self) -> anyhow::Result<shenko_kernel::task::NativeTaskDescriptor> {
+        let mut descriptor = self.0.descriptor()?;
+        descriptor.implementation_ref.artifact_digest =
+            shenko_types::object::Digest::blake3(b"fixture.gated/updated");
+        Ok(descriptor)
+    }
+
+    async fn execute(
+        &self, invocation: shenko_kernel::task::NativeTaskInvocation,
+    ) -> anyhow::Result<OperationRecord> {
+        self.0.execute(invocation).await
+    }
+
+    async fn reconcile(&self, task: &TaskRecord, operation_id: EntityId) -> anyhow::Result<OperationRecord> {
+        self.0.reconcile(task, operation_id).await
+    }
+}
+
+/// C04 restart: a fresh Store/runtime registry starts its own epoch counter. A
+/// task offered by the previous artifact and never claimed is parked while the
+/// plugin is absent, then started by the artifact an update installed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frozen_generic_task_survives_store_and_registry_restart() {
     let (dir, store, agent) = fixture();
@@ -7431,18 +7457,22 @@ async fn frozen_generic_task_survives_store_and_registry_restart() {
         .await
         .unwrap();
     let handler = || {
-        Arc::new(GatedHandler {
+        Arc::new(UpdatedHandler(GatedHandler {
             store: store.clone(),
             started: Arc::new(tokio::sync::Notify::new()),
             release: Arc::new(tokio::sync::Notify::new()),
             hold_reconcile: false,
-        }) as Arc<dyn shenko_kernel::task::NativeTaskHandler>
+        })) as Arc<dyn shenko_kernel::task::NativeTaskHandler>
     };
     let transient = restarted
         .spawn(crate::NativeTaskHandlerPlugin, handler())
         .await
         .unwrap();
     restarted.uninstall(&transient).await.unwrap();
+    let dispatcher = restarted.context().try_service::<crate::NativeChildService>().unwrap();
+    dispatcher.run_once().await.unwrap();
+    assert_eq!(shenko_store::child::park_reason(&store.external_task(frozen.task_id).unwrap()),
+        Some("handler_unavailable"));
     let _installed = restarted
         .spawn(crate::NativeTaskHandlerPlugin, handler())
         .await
@@ -7464,7 +7494,7 @@ async fn frozen_generic_task_survives_store_and_registry_restart() {
         offered.registry_revision,
         frozen.implementation_ref.registry_revision
     );
-    assert!(offered.same_implementation(&frozen.implementation_ref));
+    assert!(!offered.same_implementation(&frozen.implementation_ref));
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         while store.native_task_result(frozen.task_id).unwrap().is_none() {
@@ -7473,7 +7503,7 @@ async fn frozen_generic_task_survives_store_and_registry_restart() {
         }
     })
     .await
-    .expect("same implementation must dispatch after Store and registry restart");
+    .expect("an unclaimed task must dispatch after the update");
     assert!(matches!(
         store
             .native_task_result(frozen.task_id)
@@ -7482,6 +7512,7 @@ async fn frozen_generic_task_survives_store_and_registry_restart() {
             .outcome,
         TaskOutcome::Succeeded
     ));
+    assert!(store.external_task(frozen.task_id).unwrap().implementation_ref.same_implementation(&offered));
     restarted.stop().await.unwrap();
 }
 
@@ -8004,13 +8035,46 @@ impl HookHandler for FailingHook {
     }
 }
 
+fn hook_entry(hook_id: EntityId, plugin_id: EntityId, label: &str) -> HookEntry {
+    use shenko_types::object::{ArtifactRef, Digest, SchemaRef, VersionedRef};
+    let digest = Digest::blake3(format!("hook-impl/{label}").as_bytes());
+    HookEntry::new(
+        HookSpec {
+            hook_id,
+            plugin_id,
+            point: HookPointId::RUNTIME_CAPABILITY_CHANGED,
+            name: label.into(),
+            schema_version: HOOK_SCHEMA_VERSION,
+            point_major: STANDARD_HOOK_POINT_MAJOR,
+            implementation: VersionedRef {
+                artifact: ArtifactRef {
+                    digest: digest.clone(),
+                    locator: format!("test:hook/{label}"),
+                },
+                symbol: format!("hook.{label}.handle"),
+                schema: SchemaRef {
+                    name: "hook-payload-v1".into(),
+                    major: HOOK_SCHEMA_VERSION,
+                    digest,
+                },
+            },
+            before: vec![],
+            after: vec![],
+            requires: vec![],
+            possible_model_call: false,
+            deterministic: true,
+        },
+        Arc::new(FailingHook(Arc::new(std::sync::atomic::AtomicBool::new(
+            false,
+        )))),
+    )
+}
+
 /// Force the publication between capture and sealing, without scheduler timing
 /// or a test-only production callback. Use the real lifecycle publication API
 /// and the same Store/CAS helper that seals production S0 hook bindings.
 #[tokio::test]
 async fn hook_graph_seal_keeps_captured_binding_after_registry_upgrade() {
-    use shenko_types::object::{ArtifactRef, Digest, SchemaRef, VersionedRef};
-
     let (_dir, store, _agent) = fixture();
     let registry = HookRegistry::new();
     let plugin_id = EntityId::new();
@@ -8018,39 +8082,7 @@ async fn hook_graph_seal_keeps_captured_binding_after_registry_upgrade() {
     let new_id = EntityId::new();
     // Follow hook_generation_lifecycle's real install/upgrade fixture. The
     // existing handler suffices: dispatch outcomes retain exact handler IDs.
-    let entry = |hook_id, label: &str| {
-        let digest = Digest::blake3(format!("hook-impl/{label}").as_bytes());
-        HookEntry::new(
-            HookSpec {
-                hook_id,
-                plugin_id,
-                point: HookPointId::RUNTIME_CAPABILITY_CHANGED,
-                name: label.into(),
-                schema_version: HOOK_SCHEMA_VERSION,
-                point_major: STANDARD_HOOK_POINT_MAJOR,
-                implementation: VersionedRef {
-                    artifact: ArtifactRef {
-                        digest: digest.clone(),
-                        locator: format!("test:hook/{label}"),
-                    },
-                    symbol: format!("hook.{label}.handle"),
-                    schema: SchemaRef {
-                        name: "hook-payload-v1".into(),
-                        major: HOOK_SCHEMA_VERSION,
-                        digest,
-                    },
-                },
-                before: vec![],
-                after: vec![],
-                requires: vec![],
-                possible_model_call: false,
-                deterministic: true,
-            },
-            Arc::new(FailingHook(Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )))),
-        )
-    };
+    let entry = |hook_id, label: &str| hook_entry(hook_id, plugin_id, label);
     registry
         .install_generation(vec![entry(old_id, "seal-a")])
         .unwrap();
@@ -8179,8 +8211,9 @@ async fn stop_unit_boundaries_leave_recoverable_step_state() {
     assert_eq!(head.committed_step_no, 0);
     assert_eq!(step.state, SubjectStepState::Preparing);
     assert!(step.active_request_id.is_none());
-    // Withdrawing a sealed handler cannot silently turn its failed decision
-    // into permission to dispatch. Keep the original seal for reconciliation.
+    // Withdrawing a sealed handler cannot turn its failed decision into
+    // permission to dispatch the old seal. The inputs are planned again as a
+    // new step, which the hooks of the current graph decide on.
     subject
         .hooks
         .as_ref()
@@ -8188,18 +8221,16 @@ async fn stop_unit_boundaries_leave_recoverable_step_state() {
         .unregister(&registration)
         .unwrap();
     cancel.cancel();
-    assert!(matches!(
-        execute_step(1, &[], &mut subject, &cancel).await,
-        Err(ShenkoError::Conflict(_))
-    ));
-    assert_eq!(subject.step.input_plan_ref, step.input_plan_ref);
+    assert!(execute_step(1, &[], &mut subject, &cancel).await.unwrap().is_none());
+    assert_ne!(subject.step.step_id, step.step_id);
+    assert!(subject.step.input_plan_ref.is_none());
     assert!(
         store
             .subject_request_attempts_for_step(agent, step.step_id)
             .unwrap()
             .is_empty()
     );
-    assert_eq!(subject.step.state, SubjectStepState::Preparing);
+    assert_eq!(subject.step.state, SubjectStepState::Planned);
     drop(subject);
     drop(store);
     std::fs::remove_dir_all(&dir).unwrap();

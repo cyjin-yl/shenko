@@ -95,7 +95,9 @@ ObjectRef，canonical claim 的原件同样携带它。仓库 HEAD、源文件�
 验证器，改变 wire 合同时仍须显式修订 schema 合同。
 
 同 kind/version 的不同工件可各自在 Cordis 生命周期内显式装机。新调用只使用当前
-被选中的装机；已冻结任务按 kind/version/artifact/plugin 精确寻找原实现。卸载当前
+被选中的装机；已领取的任务按 kind/version/artifact/plugin 精确寻找原实现。从未领取的
+任务没有原尝试可重放：安装更新后，由同一 plugin 当前装机的同 kind/version 实现启动，
+领取时冻结实际执行的工件。卸载当前
 工件不隐式回退到旧实现，撤回的工件不能由缓存复活。已有 conclusive E1 可由通用
 T2 使用原 implementation identity 完成，无需执行新版 handler；未知原效果仍需原
 实现/reader 协调。保留工件不等于已加载可执行：缺失原实现时保持明确的
