@@ -638,6 +638,12 @@ fn imported_committed_steps_replay_in_step_order_with_a_one_item_page() -> Resul
     assert_eq!(second.step_no, 2);
     assert_eq!(second.commit_ref, Some(second_receipt.commit_ref));
     assert!(target.committed_decisions_after(agent, *next_seq, Some(second.step_id), 1)?.is_empty());
+    // Backward pages split the same shared commit without a loss or a repeat.
+    let newest = target.committed_positions_before(agent, None, 1)?;
+    assert_eq!(newest.iter().map(|at| (at.step_id, at.step_no)).collect::<Vec<_>>(), [(second_id, 2)]);
+    let older = target.committed_positions_before(agent, Some(newest[0]), 1)?;
+    assert_eq!(older.iter().map(|at| (at.step_id, at.step_no)).collect::<Vec<_>>(), [(first_id, 1)]);
+    assert!(target.committed_positions_before(agent, Some(older[0]), 1)?.is_empty());
     Ok(())
 }
 
@@ -6454,6 +6460,10 @@ fn web_input_selection_facts_project_cumulative_step_numbers_across_fork() -> Re
     assert_eq!(replayed.len(), 2, "ancestor + child committed steps must both replay across the fork");
     assert_eq!(replayed[0].1.step_no, 1);
     assert_eq!(replayed[1].1.step_no, 2, "the child step must continue monotonically across the fork");
+    let backward = store.committed_positions_before(agent, None, 64)?;
+    assert_eq!(backward.iter().rev().map(|at| (at.seq, at.step_no, at.step_id)).collect::<Vec<_>>(),
+        replayed.iter().map(|(seq, step, _)| (*seq, step.step_no, step.step_id)).collect::<Vec<_>>(),
+        "pages read backward must cross the fork in the replay order");
 
     let child_facts = store
         .web_input_selection_facts(agent, child_event.event_id)?

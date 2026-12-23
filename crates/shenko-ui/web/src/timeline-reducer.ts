@@ -71,6 +71,54 @@ export class TimelineReducer {
     return discarded;
   }
 
+  /** An older page adds committed steps above everything held here. It is
+   * neither new content nor a new step, so no counter or refresh follows it. */
+  mergeOlder(items: readonly unknown[]): void {
+    const held = new Set(this.state.timeline.filter((part) => part.committed).map((part) => part.message_id));
+    const parts: TimelinePart[] = [];
+    const documents = new Map(this.state.documents.map((row) => [row.document_id, row]));
+    const older: DegradedDocument[] = [];
+    for (const item of items) {
+      if (!isObject(item)) continue;
+      if (item.type === 'timeline_part' && isTimelineChunk(item) && typeof item.step_id === 'string') {
+        if (!held.has(item.message_id)) parts.push(this.committedPart(item, item.step_id));
+      } else if (item.type === 'document') {
+        const document = this.degradedDocument(item);
+        if (document && !documents.has(document.document_id)) {
+          documents.set(document.document_id, document);
+          older.push(document);
+        }
+      } else if (item.type === 'document_error') this.noteDocumentError(item);
+    }
+    this.state.timeline = [...parts, ...this.state.timeline];
+    this.state.documents = [...older, ...this.state.documents];
+  }
+
+  private committedPart(data: TimelineChunk, stepId: string): TimelinePart {
+    return {
+      role: 'subject',
+      web_content: typeof data.web_content === 'boolean' ? data.web_content : undefined,
+      content: data.content, message_id: data.message_id, part_id: data.part_id, part_revision: data.part_revision,
+      next_chunk_seq: data.chunk_seq + 1, committed: true, step: data.step, step_id: stepId, commit_ref: data.commit_ref,
+      ...(validRevision(data.commit_seq) ? { commit_seq: data.commit_seq } : {}),
+      observed_at: '', recorded_at: typeof data.recorded_at === 'string' ? data.recorded_at : undefined,
+      ...(typeof data.stream_id === 'string' ? { stream_id: data.stream_id } : {}),
+      ...(typeof data.request_id === 'string' ? { request_id: data.request_id } : {}),
+      ...(typeof data.attempt_id === 'string' ? { attempt_id: data.attempt_id } : {}),
+      terminal: true, gap: false,
+    };
+  }
+
+  /** Replay repeats a committed failure; the same reason for the same step is one fact. */
+  noteDocumentError(data: Record<string, unknown>): string | undefined {
+    if (typeof data.reason !== 'string') return;
+    const view = { source_step_id: String(data.source_step_id ?? ''), source_commit: String(data.source_commit ?? ''), reason: data.reason };
+    if (!this.state.document_errors.some((row) => row.source_step_id === view.source_step_id && row.reason === view.reason)) {
+      this.state.document_errors = [...this.state.document_errors, view];
+    }
+    return view.reason;
+  }
+
   handleTimelinePart(data: Record<string, unknown>): void {
     if (
       !isTimelineChunk(data) ||
@@ -244,25 +292,12 @@ export class TimelineReducer {
   // projection of a document_id is the newest committed one; the source
   // step it came from is projected so the surface renders beside that step.
   handleDocument(data: Record<string, unknown>): void {
-    if (data.schema_version !== 1 || !isObject(data.degraded)) return;
-    const degraded = data.degraded as unknown as DegradedDocument;
-    if (typeof degraded.document_id !== 'string' || typeof degraded.revision !== 'string') return;
-    if (!Array.isArray(degraded.options)) return;
-    const sourceStepId = typeof data.source_step_id === 'string' && data.source_step_id
-      ? data.source_step_id
-      : undefined;
-    const sourceCommit = typeof data.source_commit === 'string' && data.source_commit
-      ? data.source_commit
-      : undefined;
-    const next: DegradedDocument = {
-      ...degraded,
-      ...(sourceStepId ? { source_step_id: sourceStepId } : {}),
-      ...(sourceCommit ? { source_commit: sourceCommit } : {}),
-    };
+    const next = this.degradedDocument(data);
+    if (!next) return;
     // Replacing in place keeps commit arrival order, so an unplaced surface
     // still reads in the order the subject produced it.
     const index = this.state.documents.findIndex(
-      (row) => row.document_id === degraded.document_id,
+      (row) => row.document_id === next.document_id,
     );
     this.state.documents = index >= 0
       ? this.state.documents.map((row, at) => (at === index ? next : row))
@@ -271,6 +306,18 @@ export class TimelineReducer {
       this.state.display.scroll_request += 1;
     }
     this.emit();
+  }
+
+  private degradedDocument(data: Record<string, unknown>): DegradedDocument | undefined {
+    if (data.schema_version !== 1 || !isObject(data.degraded)) return;
+    const degraded = data.degraded as unknown as DegradedDocument;
+    if (typeof degraded.document_id !== 'string' || typeof degraded.revision !== 'string') return;
+    if (!Array.isArray(degraded.options)) return;
+    return {
+      ...degraded,
+      ...(typeof data.source_step_id === 'string' && data.source_step_id ? { source_step_id: data.source_step_id } : {}),
+      ...(typeof data.source_commit === 'string' && data.source_commit ? { source_commit: data.source_commit } : {}),
+    };
   }
 
   // Stream parts obey the same part/chunk contract as committed parts, with

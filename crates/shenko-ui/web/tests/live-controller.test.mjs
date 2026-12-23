@@ -1579,6 +1579,58 @@ test('a reconnect continues after the last complete step and restarts for anothe
   assert.deepEqual(query(reconnect()), {});
 });
 
+test('the timeline opens at the newest page and adds older pages above it without a gap', async (t) => {
+  const { sockets } = environment(t);
+  document.documentElement.dataset.timelineScope = 'fixture-subject/branch-a';
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  const at = (step) => ({ seq: step, step_no: step, step_id: `step-${step}` });
+  const hello = (timeline) => ({ type: 'hello', subject_id: 'fixture-subject', branch_id: 'branch-a',
+    replay_epoch: 'process-1', capabilities: { committed_replay: true }, timeline });
+  const steps = () => {
+    const { entries, window_start } = timelineNode(controller).props;
+    return entries.slice(window_start).filter((row) => row.kind === 'subject_part').map((row) => row.props.part.step);
+  };
+  const window = () => timelineNode(controller).props.window;
+  const asked = (socket) => socket.sent.filter((row) => row.type === 'timeline_before');
+  const [socket] = sockets;
+  socket.open();
+  socket.receive(hello({ resumed: false, floor: at(8) }));
+  // A reply that came with its receipt is older than the window: the chat has it, the transcript waits.
+  for (const step of [3, 8, 9]) socket.receive(committedPart(`step-${step}`, step, `text ${step}`));
+  assert.deepEqual(steps(), [8, 9]);
+  assert.equal(timelineNode(controller).props.entries.filter((row) => row.kind === 'subject_part').length, 3);
+  const { new_count } = timelineNode(controller).props;
+  intent(controller, 'timeline', 'timeline.load_older');
+  intent(controller, 'timeline', 'timeline.load_older');
+  assert.deepEqual(asked(socket).map((row) => row.before), [at(8)]);
+  const page = { schema_version: 2, type: 'timeline_page', before: at(8), floor: at(3),
+    items: [3, 4, 5, 6, 7].map((step) => committedPart(`step-${step}`, step, `text ${step}`)) };
+  socket.receive(page);
+  assert.deepEqual(steps(), [3, 4, 5, 6, 7, 8, 9]);
+  assert.deepEqual(window(), { floor: at(3), loading: false });
+  assert.equal(timelineNode(controller).props.new_count, new_count);
+  // The same page again, and one for another place, change nothing.
+  socket.receive(page);
+  assert.equal(steps().length, 7);
+  // A page lost with its connection can be asked for again on the next one.
+  intent(controller, 'timeline', 'timeline.load_older');
+  assert.equal(window().loading, true);
+  socket.close();
+  assert.equal(window().loading, false);
+  t.mock.timers.tick(20_000);
+  const next = sockets.at(-1);
+  next.open();
+  next.receive(hello({ resumed: true, floor: null }));
+  assert.deepEqual(window().floor, at(3));
+  intent(controller, 'timeline', 'timeline.load_older');
+  next.receive({ schema_version: 2, type: 'timeline_page', before: at(3), floor: null,
+    items: [1, 2].map((step) => committedPart(`step-${step}`, step, `text ${step}`)) });
+  assert.deepEqual(steps(), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.equal(window().floor, undefined);
+});
+
 test('change notices share one read per view and only a moved work reloads the works list', async (t) => {
   const { sockets } = environment(t);
   const requests = [];

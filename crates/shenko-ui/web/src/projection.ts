@@ -328,6 +328,24 @@ export interface Submission {
   send_epoch: number;
 }
 
+/** The place of one committed step in the ledger that this page reads. */
+export interface TimelinePosition { seq: number; step_no: number; step_id: string }
+
+/** The committed steps held here run from `floor` to the newest one without a gap. */
+export interface TimelineWindow {
+  /** Absent when the first step is held. */
+  floor?: TimelinePosition;
+  loading: boolean;
+  error?: string;
+}
+
+/** A reply read with its receipt can be older than the window. It belongs to the chat, not to the transcript. */
+export function inTimelineWindow(row: { seq?: number; step?: number }, window: TimelineWindow | undefined): boolean {
+  const floor = window?.floor;
+  if (!floor || row.seq === undefined || row.seq > floor.seq) return true;
+  return row.seq === floor.seq && (row.step === undefined || row.step >= floor.step_no);
+}
+
 export interface SubmissionCursor {
   seq: number;
   submission_id: string;
@@ -477,7 +495,7 @@ export interface SelfView {
   model_configured?: boolean;
   auth_mode?: 'local_model' | 'api_key' | 'unconfigured' | 'unknown' | string;
   inference_capacity?: string;
-  control_reconciliations?: unknown[];
+  control_reconciliations?: number | null;
   recent_runtime_errors?: Array<StepRuntimeErrorDto | Record<string, unknown> | string>;
   identity?: IdentityView;
   subject_id?: string;
@@ -594,6 +612,8 @@ export interface UiState {
    *  this connection. Counts that sum the whole history are honest only
    *  after it; before that an un-replayed run is Unknown, not a number. */
   committed_replay_caught_up: boolean;
+  /** Absent until the server says which steps it sends. */
+  timeline_window?: TimelineWindow;
   /** True only when the server advertised a durable stream sink AND the
    *  provider capability fact says streaming. Never drives a typewriter. */
   streaming: boolean;
@@ -1012,12 +1032,38 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
   for (const row of surfaceRows) {
     if (!row.placed) timelineChildren.push(row.node);
   }
-  // The subject's works ride the timeline: a reader meets the
-  // work where the subject made it and can open it there. Only the most
-  // recent works are carried — the timeline is the subject's story, not a
-  // work management screen.
+  // The transcript starts at the first entry of the unbroken window. Entries
+  // are in ledger order, so everything before that index is older.
+  const located = timelineChildren.findIndex((entry) => {
+    if (entry.kind === 'subject_part') {
+      const part = entry.props.part as TimelinePart;
+      return inTimelineWindow({ seq: part.commit_seq, step: part.step }, state.timeline_window);
+    }
+    return entry.kind === 'user_submission'
+      && inTimelineWindow({ seq: (entry.props.submission as Submission).accepted_seq }, state.timeline_window);
+  });
+  const windowStart = located < 0 ? timelineChildren.length : located;
+  // The subject's works ride the timeline: a reader meets the work where the
+  // subject last changed it and can open it there. Only the most recent works
+  // are carried; one from before the window waits for its page.
   const works = (state.playground?.artifacts ?? []) as WorkView[];
-  for (const work of works.filter((item) => item.lifecycle !== 'archived').slice(-6)) {
+  const timeAt = timelineChildren.map((entry) => entry.kind === 'subject_part'
+    ? Date.parse(timelinePartTime(entry.props.part, state.steps_inspect[entry.props.part.step_id]) ?? '')
+    : entry.kind === 'user_submission' ? Date.parse(entry.props.submission.created_at) : Number.NaN);
+  const recentWorks = works.filter((item) => item.lifecycle !== 'archived').slice(-6)
+    .sort((left, right) => (Date.parse(right.updated_at ?? '') || 0) - (Date.parse(left.updated_at ?? '') || 0));
+  // Newest first, so an inserted card does not move the place of the next one.
+  for (const work of recentWorks) {
+    const changed = Date.parse(work.updated_at ?? '');
+    let index = timelineChildren.length;
+    if (Number.isFinite(changed)) {
+      let before = timeAt.length - 1;
+      while (before >= 0 && !(timeAt[before] <= changed)) before -= 1;
+      if (before < windowStart && state.timeline_window?.floor) continue;
+      index = before + 1;
+      // A surface stays with the step that carried it.
+      while (index < timeAt.length && ['semantic_document', 'document_error'].includes(timelineChildren[index].kind)) index += 1;
+    }
     const openRef = addAction(
       actions,
       `work.open.${work.artifact_id}`,
@@ -1026,7 +1072,8 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
       state.source === 'live' && state.connection === 'online',
       { artifact_id: work.artifact_id },
     );
-    timelineChildren.push(node(
+    timeAt.splice(index, 0, changed);
+    timelineChildren.splice(index, 0, node(
       `work.${work.artifact_id}`,
       'work',
       { work },
@@ -1034,6 +1081,10 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
       { action_refs: [openRef], fallback: 'read_only_list' },
     ));
   }
+  const olderAction = addAction(
+    actions, 'timeline.load_older', 'timeline.load_older', `timeline:${JSON.stringify(state.timeline_window?.floor ?? null)}`,
+    state.connection === 'online' && Boolean(state.timeline_window?.floor) && !state.timeline_window?.loading,
+  );
   const historyAction = addAction(
     actions, 'submissions.load_older', 'submissions.load_older',
     `submissions:${state.subject_id}:${JSON.stringify(state.submission_history?.next_before ?? null)}`,
@@ -1045,6 +1096,8 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
     'timeline',
     {
       entries: timelineChildren,
+      window_start: windowStart,
+      window: state.timeline_window,
       reading: state.display.reading,
       new_count: state.display.new_count,
       scroll_request: state.display.scroll_request,
@@ -1064,6 +1117,7 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
     {
       action_refs: [
         historyAction,
+        olderAction,
         addAction(actions, 'timeline.reading', 'timeline.reading', 'display-v1'),
         addAction(actions, 'timeline.latest', 'timeline.latest', 'display-v1'),
         addAction(actions, 'timeline.code_wrap', 'timeline.code_wrap', 'display-v1'),
