@@ -612,10 +612,16 @@ impl Store {
     ) -> Result<Option<WebInputSelectionFacts>, ShenkoError> {
         let mut selected: Option<SubjectStep> = None;
         self.selected_step(agent_id, event_id, |key, step, original| {
-            let bytes = self.sealed_plan_bytes(key)?;
+            // A settled entry reads no plan again: the memoized reading was
+            // made from bytes already verified against the sealed digest, so
+            // checking it before touching the CAS keeps repeat history pages
+            // free of plan reads.
             let chosen = match sealed_selection(key) {
                 Some(chosen) => chosen,
-                None => read_selection_plan(&bytes)?.selects(step, &key.raw_id, original)?,
+                None => {
+                    let bytes = self.sealed_plan_bytes(key)?;
+                    read_selection_plan(&bytes)?.selects(step, &key.raw_id, original)?
+                }
             };
             if chosen {
                 selected = Some(step.clone());
