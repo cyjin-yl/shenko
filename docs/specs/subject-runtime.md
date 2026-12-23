@@ -131,13 +131,13 @@ park or mutate the subject's own root task.
 
 | Phase | What commits | What may still fail |
 | --- | --- | --- |
-| S0 (`planned → preparing`) | the sealed input plan (schemas 12–16; new seals emit 15, or 16 when quota `max_output_tokens` is active) | the plan CAS may reject a moved source; the step stays `planned` and is re-projected |
+| S0 (`planned → preparing`) | the sealed input plan (schemas 12–18; new seals emit 17, or 18 when quota `max_output_tokens` is active) | the plan CAS may reject a moved source; the step stays `planned` and is re-projected |
 | dispatch (`preparing → awaiting_model`) | the `AwaitingModel` transition, the quota send claim and the **armed request row** in ONE transaction | nothing may be sent before the arm is committed |
 | result (`awaiting_model → result_recorded`) | the sealed model text and the sealed outcome | the result may be non-terminal; that is a retry fact, not a decision |
 | S1 (`result_recorded → committed`) | the decision, the per-event dispositions, the intents, the head and the unique successor in ONE transaction | a rejected commit leaves the step resumable; it never creates a second successor |
 
 <a id="the-sealed-request-schema-12"></a>
-## The sealed request (schemas 12–16)
+## The sealed request (schemas 12–18)
 
 `FrozenStepInput` is the immutable projection of one step's input. It is
 sealed into CAS and read back by the store, the retry path and the recovery
@@ -145,7 +145,7 @@ path, so all of them see the same facts.
 
 | Field | Why it is sealed |
 | --- | --- |
-| `schema_version` | currently `12..=16` (12 baseline; 13 reconciliation docket; 14 payload layout & major-matched codec; 15 frozen `child_provider_bindings` per [model-children.md](model-children.md); 16 quota `max_output_tokens` per [quota-resources.md](quota-resources.md)). New seals emit `15` (or `16` when a quota output cap applies); readers enforce version-specific invariants and refuse any unrecognized version instead of guessing. |
+| `schema_version` | currently `12..=18` (12 baseline; 13 reconciliation docket; 14 payload layout & major-matched codec; 15 frozen `child_provider_bindings` per [model-children.md](model-children.md); 16 quota `max_output_tokens` per [quota-resources.md](quota-resources.md)). 17 and 18 correspond to 15 and 16 with the offered tool declarations frozen in `offered_tools`. New seals emit `17` (or `18` when a quota output cap applies); readers enforce version-specific invariants and refuse any unrecognized version instead of guessing. |
 | `step_id`, `step_no` | the plan belongs to exactly one step of one branch. |
 | `events` | the original inbox events selected into this step, with their durable ids. A disposition may only name one of them. |
 | `provider_binding`, `payload` | the exact wire request. The store re-checks the seal against the provider binding on every admission. |
@@ -644,6 +644,8 @@ U55 明确允许主体自己选择**基于语义条件的等待**：例如等到
 “禁止主体写文件”不禁止运行时保存主体状态。会话事件、已提交决定、child handle 和恢复所需的游标由宿主按协议落盘；这不是赋给模型的文件操作权。用户所说版本、进度和记忆机制在子 Agent 中，具体体现为只有 worker 能提交工作区 checkpoint、进度事件和 memory change；宿主负责可靠存储这些记录。
 
 <!-- /migrated-contract: SPEC:5.2 -->
+
+WASM 空间里的 [shell](../decisions/0015-unified-wasm-space-2026-12-23.md#shell) 和文件树由主体委派的有限 child 使用，不构成主体自己的执行、文件或网络通道。child 写入 `/memory` 只是候选，发布仍是主体自己的操作。
 
 <a id="spec-5-6"></a>
 <!-- migrated-contract: SPEC:5.6 -->

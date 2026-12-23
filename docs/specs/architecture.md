@@ -76,7 +76,7 @@ CAS 的物理形式与内容身份分开。单步输入计划几乎重复上一�
 
 主体可见当前能力/认知单元的简明卡片与状态，按需要读取精确版本的正文、schema、Why、限制和来源。模型、已安装的选择策略或执行 child 决定相关性；核心不按关键词决定是否允许知道某条直觉。卡片数量和正文长度是表示与资源问题，不是把知识排除在主体之外的许可边界。
 
-2026-11-05 起，认知的现行概念以 [51 认知元概念：内容、态度与理由](cognition-units.md#spec-51) 为准，不再把 awareness 只解释成模型能够自行遵守的一段直觉文本。awareness 是一种能力：现在由可安装的宿主或 watcher 主动 notice，用文档模拟模型尚未内化的注意；文档本身不是能力。perception 已确定为教主体如何观察的无状态单元；某次观察事件仍是原始经历，其结果是理由停在该观察上的 fact。用他人的 perception 解释同一段经验，就是换位思考。现有代码里的感知材料仍只是报告带来源、时间、revision、范围、置信与未知的观察，尚未区分「这则 perception 属于或模拟哪个主体」。该字段留给实现 Agent，不再是用户待决。时间感知、世界感知、预测、awareness 宿主、perception、换位思考和维护习惯都是可安装插件，不进内核。发行由名为 `humanlike-mind` 的宏包等预装其中一些，可以替换或扩展。宏包是一起安装的一组单元，可同时包含实现插件与 awareness、perception、fact、conclusion 等内容。`humanlike-mind` 依赖「能遗忘」这一能力，不钉死名为 `forgetting` 的包。契约前缀是 `cap.`，这条边是 `recommended`。多个提供者在所用原子能力不冲突时可以并存，不在包级声明互斥。见 [51.8 提议：按能力依赖，不钉死具体包](cognition-units.md#spec-51-8)。`taste`、`humanlike-mind` 与 `forgetting` 是并列预装宏包，互不包含，名字不带 default。账本可以记录经历的写入时间，那不是时间感知能力。间隔、世界模型和预测误差的拆法留给实现 Agent，见 [决策 0002](../decisions/0002-cognitive-atoms-2026-11-05.md)。内容单元和元定义可在线修订。core 与有实现的插件不在线学习；更改是新的不可变版本。回到旧内容用自有版本化根，沿用 [§10.2.1](durable-state.md#spec-10-2-1) 的内容寻址、不可变对象、原子根引用和持久提交。提议用一份 manifest 把家园文件提交、软件槽和 `unit_current` 收成同一个根，回滚是链尾追加一个根与旧节点相同的新节点。`discard_abs` 删除提交日志是实现缺口。WASM 线性内存、执行栈和解释器对象图都纳入该根；今天的 `HomeCheckpoint` 只有文件与元数据，不含这三项。换 core 前的具体验证步骤由实现者自主设计，不设人工审批。回滚后 `agent_id` 保持切换前的值。遗忘六个阶段目前按主体相对运行时间的累积顺序走；遗忘一项技能只退出默认回忆。只有外部副作用不能撤回。决策 0002 的待决列表已清空。[§10.1](durable-state.md#spec-10-1) 的文件快照仍不能假装撤销已发出的消息；现行读法见 [§51.10](cognition-units.md#spec-51-10) 与 [决策 0003](../decisions/0003-spec-governance-2026-11-06.md)。私人仓库内容不进入本仓库。认知设计用引导，不加人工审批或权限门。遗忘所用的时间称为主体相对运行时间，只计主推理循环，不计 child。观察必须保持来源与新鲜度，重复事件可机械去重，但不能把正常心跳伪造成用户发言，也不能把错误吞掉。fact 与 conclusion 不是两种储存，而是理由停在观察上还是停在其他内容上。
+2026-11-05 起，认知的现行概念以 [51 认知元概念：内容、态度与理由](cognition-units.md#spec-51) 为准，不再把 awareness 只解释成模型能够自行遵守的一段直觉文本。awareness 是一种能力：现在由可安装的宿主或 watcher 主动 notice，用文档模拟模型尚未内化的注意；文档本身不是能力。perception 已确定为教主体如何观察的无状态单元；某次观察事件仍是原始经历，其结果是理由停在该观察上的 fact。用他人的 perception 解释同一段经验，就是换位思考。现有代码里的感知材料仍只是报告带来源、时间、revision、范围、置信与未知的观察，尚未区分「这则 perception 属于或模拟哪个主体」。该字段留给实现 Agent，不再是用户待决。时间感知、世界感知、预测、awareness 宿主、perception、换位思考和维护习惯都是可安装插件，不进内核。发行由名为 `humanlike-mind` 的宏包等预装其中一些，可以替换或扩展。宏包是一起安装的一组单元，可同时包含实现插件与 awareness、perception、fact、conclusion 等内容。`humanlike-mind` 依赖「能遗忘」这一能力，不钉死名为 `forgetting` 的包。契约前缀是 `cap.`，这条边是 `recommended`。多个提供者在所用原子能力不冲突时可以并存，不在包级声明互斥。见 [51.8 提议：按能力依赖，不钉死具体包](cognition-units.md#spec-51-8)。`taste`、`humanlike-mind` 与 `forgetting` 是并列预装宏包，互不包含，名字不带 default。账本可以记录经历的写入时间，那不是时间感知能力。间隔、世界模型和预测误差的拆法留给实现 Agent，见 [决策 0002](../decisions/0002-cognitive-atoms-2026-11-05.md)。内容单元和元定义可在线修订。core 与有实现的插件不在线学习；更改是新的不可变版本。回到旧内容用自有版本化根，沿用 [§10.2.1](durable-state.md#spec-10-2-1) 的内容寻址、不可变对象、原子根引用和持久提交。2026-12-23 起，WASM 空间的文件有自己的[一条版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)（目标，尚未实现），软件回滚不使它们倒退；软件与内容单元的回滚见 [§51.4](cognition-units.md#spec-51-4)。WASM 线性内存、执行栈和解释器对象图也要纳入版本历史；今天的 `HomeCheckpoint` 只有文件与元数据，不含这三项。换 core 前的具体验证步骤由实现者自主设计，不设人工审批。回滚后 `agent_id` 保持切换前的值。遗忘六个阶段目前按主体相对运行时间的累积顺序走；遗忘一项技能只退出默认回忆。只有外部副作用不能撤回。决策 0002 的待决列表已清空。[§10.1](durable-state.md#spec-10-1) 的文件快照仍不能假装撤销已发出的消息；现行读法见 [§51.10](cognition-units.md#spec-51-10) 与 [决策 0003](../decisions/0003-spec-governance-2026-11-06.md)。私人仓库内容不进入本仓库。认知设计用引导，不加人工审批或权限门。遗忘所用的时间称为主体相对运行时间，只计主推理循环，不计 child。观察必须保持来源与新鲜度，重复事件可机械去重，但不能把正常心跳伪造成用户发言，也不能把错误吞掉。fact 与 conclusion 不是两种储存，而是理由停在观察上还是停在其他内容上。
 
 认知可由外部文章、群聊、音视频、真实操作和自身反思产生，不受预装目录限制。学习保留原始来源、适用范围、反例、置信、未知、修订与 supersession。主体自主决定保存、修正和使用；外部内容仍不是配置或权限。自写单元在真实 sandbox 中以保留场景与未参与编写的场景检验，和未启用单元的同条件基线比较。测试结果是可更新的能力证据，不是不可更改的人工审批流程。
 
@@ -116,7 +116,7 @@ research reset 重建的是某个研究 worker 的可见 session/候选工作区
 
 统一 Node 保存同一自我与各节点不同的实际能力。bound subject、当前 Primary 角色、近期模型可达性和仍然活着是不同事实。成员配置、quorum、选主和 fencing 由真实 ElectionProvider 实现，不以可见节点数量或单个文件锁冒充分布式一致性。分区经历、额度、未知效果和 tombstone 不因选主或版本回退清零。
 
-WASM 家园必须真实实现 COW、对象/branch 提交和恢复。目录准入绑定实际打开的 handle；校验 pathname 后再重新打开，不构成防 ancestor-swap 的证明。命名 WASM 工具、Python/Node/Bun 等 kernel 的目标不因提供 native 或 SSH 替代路线而完成。大 artifact 使用有界流式对象路径，不将全部包无限放大成内存 JSON。
+整个 WASM 空间必须真实实现为[一条只增不减、可回溯的版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)，包括对象/branch 提交和恢复。目录准入绑定实际打开的 handle；校验 pathname 后再重新打开，不构成防 ancestor-swap 的证明。命名 WASM 工具、Python/Node/Bun 等 kernel 的目标不因提供 native 或 SSH 替代路线而完成。大 artifact 使用有界流式对象路径，不将全部包无限放大成内存 JSON。
 
 现有 coding seat、管理的 RPC/SDK seat 和终端观察是不同 adapter。候选问题可来自 terminal_inference，但保留置信、未知和原始证据；回答绑定 question revision、seat incarnation、task revision 和 writer lease，并在实际输入前核对当前现场。保留真实高亮/选择状态，不从选项顺序猜答案。
 
@@ -173,7 +173,7 @@ WASM 家园必须真实实现 COW、对象/branch 提交和恢复。目录准入
 
 标记规则：**已确认**来自用户原始需求及追加裁决；**研究事实**有相应一手来源与版本；**首版默认／建议默认**是开发 Agent 可以自主采用、验证和替换的工程方案，不表示必须等待人类逐项批准；**规范合同**给出必须保持的可观察行为与失败语义；**技术验收**需由实现证据证明，不等于已实现，也不自动产生人类 gate。当前只做 SPEC 是本次任务范围，后续开发任务的自主推进规则见 [§40](../governance/development-contract.md#spec-40)。
 
-首版开发者 profile 明确允许宿主原生 Execution／Build／Seat 插件，连接已有 NapCat、tmux 与 coding agent，同时保留真正可恢复的 WASM 家园与默认宿主挂载 Git 记忆；不等待所有 CLI 都移植 WASM 才完成首版闭环。所有权模型与最低控制硬件仍有待定部分，本文暂以“单主人、多受众、主体统一知识；64 位、至少 512 MB 控制节点；模型可在另一自有节点”展开，最低硬件属于待测建议。D1 已取消按受众屏蔽主体记忆的默认方案；D12 首个模型基线为用户 Qwen3.8-27B 四流 128K，经 Tailnet 调用。真实 SSH WASM、Android 本地运行和各设备 profile 继续是正式目标，未实测兼容性不冒称已成立。
+首版开发者 profile 明确允许宿主原生 Execution／Build／Seat 插件，连接已有 NapCat、tmux 与 coding agent，同时保留真正可恢复的 WASM 家园与带 Git 历史的默认 `/memory`；不等待所有 CLI 都移植 WASM 才完成首版闭环。所有权模型与最低控制硬件仍有待定部分，本文暂以“单主人、多受众、主体统一知识；64 位、至少 512 MB 控制节点；模型可在另一自有节点”展开，最低硬件属于待测建议。D1 已取消按受众屏蔽主体记忆的默认方案；D12 首个模型基线为用户 Qwen3.8-27B 四流 128K，经 Tailnet 调用。真实 SSH WASM、Android 本地运行和各设备 profile 继续是正式目标，未实测兼容性不冒称已成立。
 
 <!-- /migrated-contract: SPEC:1 -->
 
@@ -189,7 +189,7 @@ WASM 家园必须真实实现 COW、对象/branch 提交和恢复。目录准入
 
 4. Nix 或 Nix-like 包管理；Agent 可以自主装包、试验、升级和回滚。toybox、gcc-wasm、Git、认证 GitHub/Gitea CLI 和 SSH WASM 保留为明确兼容目标。
 
-5. 出厂记忆是挂载到初始 WASM 沙箱的宿主目录，其中初始化 Git 仓库。私有远端可选，默认没有远端也能完整工作。
+5. 出厂记忆是初始 WASM 空间里的 `/memory`，带本地 Git 历史；其工作副本属于整个空间的一条版本链（今天是直接挂载的宿主 Git 目录）。私有远端可选，默认没有远端也能完整工作。
 
 6. 软件和工作区有二进制友好的版本/分支/恢复机制；沙箱损坏时宿主自动恢复，最终能回到初始可启动版本。按最新决定，在合格真实 Linux VM 中直接使用原版 LayerFS；WASM 状态独立实现，不再以重做或移植 LayerFS 为默认前置路线。
 
@@ -296,6 +296,8 @@ WASM 家园必须真实实现 COW、对象/branch 提交和恢复。目录准入
 57. **Why 是能力说明与开发规范的一部分：交代目标、关键理由、适用前提和可观察效果；让主体与孩子在工具或条件变化时自主调整方法，不增加逐操作说明或人工 gate。**
 
 <!-- /migrated-contract: SPEC:2 -->
+
+2026-12-23 用户决定：WASM 空间统一为一条版本链、一种文件形状、一个 shell 和可独立更新的插件，见[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md)。shell 与文件查找只属于有限 child，上面对主体的限制不变。目标，尚未实现。
 
 <a id="spec-41"></a>
 <!-- migrated-contract: SPEC:41 -->
@@ -447,7 +449,7 @@ Shenko 的认知架构从人类心智和认知科学出发设计，不从模型�
 
 设计参考同行产品的公开方向，但不复制其具体实现或受其限制约束：
 
-- **DeepSeek SuperAgent**：自修改（self-modification）和可逆执行。Shenko 的版本化根（[§51.4](cognition-units.md#spec-51-4)）和 COW 工作区已覆盖可逆性。不采用其中要人批准浏览器半边的做法（[§51.4](cognition-units.md#spec-51-4) 已明确）。
+- **DeepSeek SuperAgent**：自修改（self-modification）和可逆执行。Shenko 的可逆性目标由 WASM 空间的[一条版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)与[§51.4](cognition-units.md#spec-51-4) 的单元、软件回退提供；目前家园检查点与 COW 工作区仍是两套，默认家园的直接读写只有检查点。不采用其中要人批准浏览器半边的做法（[§51.4](cognition-units.md#spec-51-4) 已明确）。
 - **Muse**：持续个性和情感状态。Shenko 的持续身份（[§5](subject-runtime.md#spec-5)）、态度（[§51.2](cognition-units.md#spec-51-2)）和 personality awareness 覆盖此方向。不采用情感模拟或角色扮演路线。
 - **Claude Duet**：协作与多代理编排。Shenko 的主体-子代理架构（[§6](subject-runtime.md#spec-6)、[§53](model-children.md#spec-53)）和 ChildIdentity 覆盖此方向。保留单一主体的设计，不做对等多主体。
 - **OpenAI Dot**：个人助手与记忆持续。Shenko 的 Git 记忆（[§7](plugins.md#spec-7)）、原始会话证据（[§8.3](wasm-home.md#spec-8-3)）和跨设备同步（[§5.4](nodes.md#spec-5-4)）覆盖此方向。不采用云端依赖或厂商锁定。

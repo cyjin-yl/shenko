@@ -706,6 +706,8 @@ Skill、perception、awareness 的包、单元身份、版本、依赖与配置�
 
 <!-- /migrated-contract: SPEC:5.4.4 -->
 
+WASM 空间共用[一条版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)不改变上面的同步范围：记忆必须复制，工作区按需，本机缺少的内容如实标明。浏览器引擎等由插件下载的程序是节点本地事实，不随单元同步；三棵只读树由各节点自己的数据库应答。这是据决定 0015 作的工程推断，尚未实现。
+
 <a id="spec-22"></a>
 <!-- migrated-contract: SPEC:22 -->
 # 22 部署和资源目标

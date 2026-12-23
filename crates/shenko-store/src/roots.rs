@@ -1022,11 +1022,16 @@ fn object_closure_visit(
             let mut nested = Vec::new();
             let mut external = Vec::new();
             // Every object is read and checked here, also when its references
-            // are remembered. Large opaque artifacts are streamed.
+            // are remembered. Large opaque artifacts are streamed, and read
+            // again only when their stored file changed.
             let valid = if scan {
                 stream_object(cas, object, budget, started, Some((&mut nested, &mut external)))
-            } else if expansion == 0 && budget.gate.cancel.is_none() && budget.gate.budget.is_none() {
-                cas.verify_object(object).is_ok()
+            } else if expansion == 0 {
+                cas.verify_artifact_once(object, || if budget.gate.cancel.is_none() && budget.gate.budget.is_none() {
+                    cas.verify_object(object).is_ok()
+                } else {
+                    stream_object(cas, object, budget, started, None)
+                })
             } else {
                 stream_object(cas, object, budget, started, None)
             };
