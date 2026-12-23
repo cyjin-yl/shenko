@@ -156,6 +156,29 @@ impl ChildToolRuntime for NativeToolRuntime {
         self.service.describe_tools(allowed)
     }
 
+    fn shell_tools(
+        &self,
+        allowed: &[shenko_types::output::ModelChildTool],
+    ) -> Vec<shenko_kernel::task::ShellTool> {
+        let mut names = std::collections::HashSet::new();
+        allowed
+            .iter()
+            .filter_map(|tool| {
+                let registered = self.service.handler(&tool.kind, tool.definition_version)?;
+                // A tool whose name is not free is still called by its kind.
+                let command = registered.handler.shell_command().filter(|command| {
+                    command.validate().is_ok() && names.insert(command.name.clone())
+                });
+                Some(shenko_kernel::task::ShellTool {
+                    kind: tool.kind.clone(),
+                    version: tool.definition_version,
+                    command,
+                    input_schema: registered.handler.input_schema(),
+                })
+            })
+            .collect()
+    }
+
     async fn call_tool(
         &self,
         call: &ChildToolCall,

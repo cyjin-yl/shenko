@@ -309,6 +309,10 @@ pub struct WasiCommand<I, O, E> {
     /// deadline or a cancellation handle, so no host socket call can park the
     /// run indefinitely.
     pub network: Option<crate::net::NetworkAdmission>,
+    /// A connected stream to the host that starts this run, published to the
+    /// guest as `SHENKO_HOST_STREAM`. It has the same bound as `network`.
+    /// Make the pair with [`crate::net::host_stream_pair`].
+    pub host_stream: Option<std::net::TcpStream>,
     stdin: I,
     stdout: O,
     stderr: E,
@@ -328,6 +332,7 @@ impl<I, O, E> WasiCommand<I, O, E> {
             replay_io: None,
             control: WasiRunControl::default(),
             network: None,
+            host_stream: None,
             stdin,
             stdout,
             stderr,
@@ -362,6 +367,36 @@ impl<I, O, E> WasiCommand<I, O, E> {
 pub struct WasiResourceLimits {
     pub max_fuel: Option<u64>,
     pub max_memory_bytes: Option<usize>,
+}
+
+/// A compiled module for [`WasmRuntime::run_prepared_module`]. It keeps its own
+/// epoch engine, so one compilation serves many runs, also at the same time:
+/// a tick from another run only makes the stop check happen sooner.
+pub struct PreparedModule {
+    engine: Engine,
+    module: Module,
+}
+
+impl PreparedModule {
+    pub fn new(wasm: &[u8]) -> Result<Self> {
+        let engine = control_engine()?;
+        let module = Module::new(&engine, wasm).map_err(|e| anyhow!("compile WASI module: {e}"))?;
+        Ok(Self { engine, module })
+    }
+}
+
+fn control_engine() -> Result<Engine> {
+    let mut config = Config::new();
+    config.epoch_interruption(true);
+    config.parallel_compilation(false);
+    config.consume_fuel(true);
+    Engine::new(&config).map_err(|e| anyhow!("create epoch-enabled engine: {e}"))
+}
+
+#[derive(Clone, Copy)]
+enum ModuleSource<'a> {
+    Bytes(&'a [u8]),
+    Prepared(&'a PreparedModule),
 }
 
 /// Real WASM runtime backed by wasmtime-45.
@@ -500,6 +535,40 @@ impl WasmRuntime {
         O: StdoutStream + 'static,
         E: StdoutStream + 'static,
     {
+        self.run_module(ModuleSource::Bytes(wasm_or_wat), command)
+    }
+
+    /// Run an already compiled command module under the same contract as
+    /// [`Self::run_wasi_module`]. The run needs a deadline or a cancellation
+    /// handle, because the module belongs to an epoch engine.
+    pub fn run_prepared_module<I, O, E>(
+        &mut self,
+        module: &PreparedModule,
+        command: WasiCommand<I, O, E>,
+    ) -> Result<WasiRunOutcome>
+    where
+        I: StdinStream + 'static,
+        O: StdoutStream + 'static,
+        E: StdoutStream + 'static,
+    {
+        ensure!(
+            command.control.deadline.is_some() || command.control.cancel.is_some(),
+            "a prepared module needs a run deadline or a cancellation handle"
+        );
+        ensure!(command.replay_io.is_none(), "a prepared module cannot be replayed");
+        self.run_module(ModuleSource::Prepared(module), command)
+    }
+
+    fn run_module<I, O, E>(
+        &mut self,
+        source: ModuleSource<'_>,
+        command: WasiCommand<I, O, E>,
+    ) -> Result<WasiRunOutcome>
+    where
+        I: StdinStream + 'static,
+        O: StdoutStream + 'static,
+        E: StdoutStream + 'static,
+    {
         if self.home_dir.as_os_str().is_empty() {
             return Err(anyhow!(
                 "WASM_PROFILE_UNAVAILABLE: call with_mounts before running WASI"
@@ -514,7 +583,7 @@ impl WasmRuntime {
         // deterministic transcript cannot represent a live socket either, so
         // replay and transport are refused together rather than silently
         // mixing a recorded run with real I/O.
-        if command.network.is_some() {
+        if command.network.is_some() || command.host_stream.is_some() {
             ensure!(
                 control.deadline.is_some() || control.cancel.is_some(),
                 "WASI_NETWORK_RUN_UNBOUNDED: a networked guest needs a run deadline or a \
@@ -559,28 +628,20 @@ impl WasmRuntime {
         debug!(
             stage = "budget_started",
             deadline_secs = ?control.deadline.map(|duration| duration.as_secs_f64()),
-            module_bytes = wasm_or_wat.len(),
+            prepared = matches!(source, ModuleSource::Prepared(_)),
             "WASI run timing"
         );
 
         let controlled = control.deadline.is_some() || control.cancel.is_some();
-        let engine = if controlled {
-            if self.control_engine.is_none() {
-                let mut config = Config::new();
-                config.epoch_interruption(true);
-                config.parallel_compilation(false);
-                config.consume_fuel(true);
-                self.control_engine = Some(
-                    Engine::new(&config)
-                        .map_err(|e| anyhow!("create epoch-enabled engine: {e}"))?,
-                );
+        let engine = match source {
+            ModuleSource::Prepared(prepared) => prepared.engine.clone(),
+            ModuleSource::Bytes(_) if controlled => {
+                if self.control_engine.is_none() {
+                    self.control_engine = Some(control_engine()?);
+                }
+                self.control_engine.as_ref().expect("control engine just built").clone()
             }
-            self.control_engine
-                .as_ref()
-                .expect("control engine just built")
-                .clone()
-        } else {
-            self.engine.clone()
+            ModuleSource::Bytes(_) => self.engine.clone(),
         };
         let home = &self.home_dir;
         let mounts = &self.mounts;
@@ -621,7 +682,7 @@ impl WasmRuntime {
             let worker = std::thread::Builder::new()
                 .name("shenko-wasi".into())
                 .spawn_scoped(scope, move || {
-                    run_wasi_blocking(engine_ref, home, mounts, wasm_or_wat, command, deadline_at, run_started)
+                    run_wasi_blocking(engine_ref, home, mounts, source, command, deadline_at, run_started)
                 })
                 .context("spawn wasi execution thread")?;
 
@@ -684,7 +745,7 @@ fn run_wasi_blocking<I, O, E>(
     engine: &Engine,
     home: &Path,
     mounts: &[MountSpec],
-    wasm_or_wat: &[u8],
+    source: ModuleSource<'_>,
     command: WasiCommand<I, O, E>,
     deadline_at: Option<Instant>,
     run_started: Instant,
@@ -699,15 +760,19 @@ where
     // One stop cell per run: the epoch callback and every host socket call
     // observe and commit the same first outcome.
     let stop = RunStop::new(command.control.cancel.clone(), deadline_at);
-    if let Some(io) = &command.replay_io {
+    if let (Some(io), ModuleSource::Bytes(wasm_or_wat)) = (&command.replay_io, source) {
         let invocation = crate::replay_io::invocation_digest(&command.arguments, &command.environment, mounts, home)?;
         io.verify_execution(wasm_or_wat, &invocation)?;
     }
     validate_mounts(mounts, home)?;
     let compilation_started = Instant::now();
     debug!(stage = "compile_started", run_elapsed_secs = run_started.elapsed().as_secs_f64(), "WASI run timing");
-    let module =
-        Module::new(engine, wasm_or_wat).map_err(|e| anyhow!("compile WASI module: {e}"))?;
+    let module = match source {
+        ModuleSource::Bytes(bytes) => {
+            Module::new(engine, bytes).map_err(|e| anyhow!("compile WASI module: {e}"))?
+        }
+        ModuleSource::Prepared(prepared) => prepared.module.clone(),
+    };
     debug!(stage = "compile_finished", compile_secs = compilation_started.elapsed().as_secs_f64(),
         run_elapsed_secs = run_started.elapsed().as_secs_f64(), "WASI run timing");
 
@@ -730,6 +795,10 @@ where
                 return Ok(outcome);
             }
         }
+    }
+
+    if let Some(stream) = command.host_stream {
+        host.install_host_stream(stream);
     }
 
     if !controlled {

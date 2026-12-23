@@ -56,9 +56,31 @@ pub const IO_POLL_INTERVAL: Duration = Duration::from_millis(5);
 pub const GUEST_ENV_ROOT: &str = "SHENKO_NET";
 const GUEST_ENV_PREFIX: &str = "SHENKO_NET_";
 
-/// Whether `key` belongs to the host-owned guest network descriptor namespace.
+/// Environment key naming the descriptor of the stream to the host itself.
+pub const HOST_STREAM_ENV: &str = "SHENKO_HOST_STREAM";
+
+/// Whether `key` is one of the descriptor names only the host may publish.
 pub fn is_reserved_env_key(key: &str) -> bool {
-    key == GUEST_ENV_ROOT || key.starts_with(GUEST_ENV_PREFIX)
+    key == HOST_STREAM_ENV || key == GUEST_ENV_ROOT || key.starts_with(GUEST_ENV_PREFIX)
+}
+
+/// A connected pair for [`crate::runtime::WasiCommand::host_stream`]: the end
+/// the host keeps and the end the guest gets.
+pub fn host_stream_pair() -> std::io::Result<(TcpStream, TcpStream)> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+    let host = TcpStream::connect(listener.local_addr()?)?;
+    let address = host.local_addr()?;
+    // Another local process may reach the port first; only our own end counts.
+    let guest = loop {
+        let (stream, peer) = listener.accept()?;
+        if peer == address {
+            break stream;
+        }
+    };
+    host.set_nodelay(true)?;
+    guest.set_nodelay(true)?;
+    guest.set_nonblocking(true)?;
+    Ok((host, guest))
 }
 
 /// One operation a granted target permits.

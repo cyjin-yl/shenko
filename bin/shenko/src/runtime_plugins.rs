@@ -298,12 +298,25 @@ pub(crate) async fn install_native_definitions(
     let wasi_handler: Arc<dyn shenko_kernel::task::NativeTaskHandler> =
         Arc::new(shenko_exec_host::WasiExecHandler::new(
             Arc::clone(store),
-            wasi_mounts,
+            wasi_mounts.clone(),
             data_dir.to_path_buf(),
         ));
     let _native_wasi_plugin = supervisor
         .spawn(shenko_subject::NativeTaskHandlerPlugin, wasi_handler)
         .await?;
+    // The shell of a model child. Without its module there is nothing to offer.
+    if let Err(error) = crate::tool_install::install_packaged_shell(data_dir, store) {
+        tracing::warn!(%error, "the packaged shell module was not installed");
+    }
+    let bash_handler = shenko_exec_host::BashHandler::new(
+        Arc::clone(store),
+        wasi_mounts,
+        data_dir.to_path_buf(),
+    );
+    if bash_handler.installed() {
+        let bash_handler: Arc<dyn shenko_kernel::task::NativeTaskHandler> = Arc::new(bash_handler);
+        supervisor.spawn(shenko_subject::NativeTaskHandlerPlugin, bash_handler).await?;
+    }
     // Subject/child-accessible installation uses the same Node/Store/Cordis
     // lifecycle and publishes into the current capability/help directory.
     crate::plugin_root::control::install(supervisor, store, data_dir).await?;

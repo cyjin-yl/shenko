@@ -28,7 +28,7 @@ pub use dispatch::*;
 pub use inbox::*;
 pub use loop_runner::*;
 pub use outbox::*;
-pub use model_child::ModelChildHandler;
+pub use model_child::{ModelChildHandler, derived_id};
 pub use intervention::PmaEvaluateHandler;
 pub use quota_strategies::{QuotaStrategyPlugin, QuotaStrategyService};
 pub use stream_journal::SubjectStreamJournal;

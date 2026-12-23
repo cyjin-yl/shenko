@@ -587,7 +587,7 @@ pub(crate) fn check_continuation_allocations(store: &Store, intents: &[Delegatio
 /// A deterministic identity derived from stable facts. The same facts always
 /// produce the same identity, so a restarted child reuses its own steps and
 /// tool calls instead of creating a second run.
-fn derived_id(namespace: &str, parts: &[&str]) -> EntityId {
+pub fn derived_id(namespace: &str, parts: &[&str]) -> EntityId {
     let mut hasher = blake3::Hasher::new();
     hasher.update(namespace.as_bytes());
     for part in parts {
