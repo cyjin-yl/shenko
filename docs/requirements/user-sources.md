@@ -581,3 +581,16 @@ Shenko 的智能能力就算完全怀掉了，依然会打系统日志，也能�
 [决策 0004](../decisions/0004-proactive-being-refine-2026-11-09.md) 保留受托架构审视、版本归属与当时实现评估；它是设计记录，不是独立原始会话回执。本次只读审计没有取得或核实 U64 的原始会话 transcript；引文的完整上下文、逐字会话比对与委托时间仍未独立核实，不伪称原始对话已回收。U63 的协作席转述来源和 2026-11-17 工作区工具决定均保持原有身份，不将它们改号或代替 U64。
 
 R148–R165 对 U64 的既有引用及全部需求/行为/验收身份继续保留。该来源导航不赋予任何实现或 case 通过状态。R133/R134 的现行合同继续见[配置 §43.1](../specs/configuration-playground.md#spec-43-1)、[作品 §43.2](../specs/configuration-playground.md#spec-43-2)、[验收 §43.3](../specs/configuration-playground.md#spec-43-3) 与[§57.6](../specs/configuration-playground.md#spec-57-6)；源码定位修正不能替代真实消费者或完整产品旅程。
+
+<a id="plugin-engine-20261223"></a>
+## 2026-12-23：插件形态与自带更新的浏览器引擎
+
+来源：协作负责人在开发任务中逐字转述的用户决定，日期按 UTC 记载。本次未独立核对原始会话，也未取得时分，不补造时间戳。
+
+> 做成shenko插件吧
+
+> 浏览器建议找camofox之类的
+
+> 也做成和实际二进制解耦合的那种插件 我们不需要在插件打包camofox二进制它会自己下载自己更新的思路 而且模型要能在自己的 wasm bash 里调用它
+
+对应[浏览器合同 §9](../specs/browser.md#browser-engine-plugin)。选用 Camoucat（Camoufox 的现名）、交接文件格式、校验与保留规则、检查间隔是据此形成的工程选择，不伪称用户逐项指定。

@@ -4,12 +4,18 @@
 //! page itself says. The adapter never fabricates a target, a coordinate or
 //! a text node: when the page cannot answer, the observation says so.
 
+/// What a page reports about its own document while it loads.
+pub const PAGE_STATE_SCRIPT: &str =
+    "JSON.stringify({url: location.href, title: document.title, readyState: document.readyState})";
+
 /// The observation script: location, title, visible text and the structured
 /// targets a worker can act on.
 pub fn snapshot_script() -> String {
     r##"(function () {
-  const MAX_TEXT = 65536;
+  const MAX_TEXT = 262144;
   const MAX_TARGETS = 256;
+  // A cut inside a surrogate pair is not valid JSON text.
+  const cut = (text, limit) => String(text).slice(0, limit).replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
   const text = (document.body && document.body.innerText) || "";
   const truncated = text.length > MAX_TEXT;
   const visible = (el) => {
@@ -25,11 +31,25 @@ pub fn snapshot_script() -> String {
   };
   const describe = (el, role) => {
     let selector = el.tagName.toLowerCase();
-    if (el.id) selector += "#" + el.id;
+    if (el.id) selector += "#" + CSS.escape(el.id);
     if (el.getAttribute("name")) selector += "[name=" + JSON.stringify(el.getAttribute("name")) + "]";
+    // An action takes the first match, so the selector must lead to this element.
+    if (document.querySelector(selector) !== el) {
+      const path = [];
+      for (let node = el; node && node.nodeType === 1; node = node.parentElement) {
+        const tag = node.tagName.toLowerCase();
+        const same = node.parentElement ? Array.from(node.parentElement.children).filter((other) => other.tagName === node.tagName) : [];
+        path.unshift(same.length > 1 ? tag + ":nth-of-type(" + (same.indexOf(node) + 1) + ")" : tag);
+      }
+      selector = path.join(" > ");
+    }
+    // A field is named by its label; what was typed into it is not its name.
+    const field = role === "input" && !/^(submit|button|reset)$/.test(el.type);
+    const label = field && ((el.labels && el.labels[0] && el.labels[0].innerText) || el.getAttribute("placeholder"));
+    const caption = label || el.innerText || (field ? "" : el.value);
     return {
       role: role,
-      name: (el.getAttribute("aria-label") || el.innerText || el.value || el.getAttribute("title") || "").trim().slice(0, 200),
+      name: cut((el.getAttribute("aria-label") || caption || el.getAttribute("title") || "").trim(), 200),
       selector: selector,
       href: el.tagName === "A" ? (el.getAttribute("href") || null) : null,
       input_type: el.tagName === "INPUT" ? (el.getAttribute("type") || "text") : null,
@@ -43,9 +63,9 @@ pub fn snapshot_script() -> String {
   const buttons = Array.from(document.querySelectorAll("button, input[type=submit], input[type=button], [role=button]")).slice(0, MAX_TARGETS).map((el) => describe(el, "button"));
   return JSON.stringify({
     url: location.href,
-    title: document.title || "",
+    title: cut(document.title || "", 1024),
     readyState: document.readyState,
-    text: text.slice(0, MAX_TEXT),
+    text: cut(text, MAX_TEXT),
     textTruncated: truncated,
     viewport: {
       width: window.innerWidth,
@@ -100,8 +120,7 @@ pub fn fill_script(selector: &str, value: &str, submit: bool) -> String {
   if (!el) return JSON.stringify({{found: false}});
   el.scrollIntoView({{block: "center"}});
   el.focus();
-  const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-  const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
+  const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value");
   if (descriptor && descriptor.set) descriptor.set.call(el, {value});
   else el.value = {value};
   el.dispatchEvent(new Event("input", {{bubbles: true}}));
@@ -165,5 +184,3 @@ pub fn set_local_storage_script(items: &serde_json::Map<String, serde_json::Valu
 }})()"#
     )
 }
-
-

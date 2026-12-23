@@ -4,50 +4,116 @@
 //! session so page commands never leak into another tab. Every reply is the
 //! engine's own reply: an engine refusal is reported as a refusal.
 use super::protocol::{
-    AxNode, BrowserProtocol, Cookie, NavOutcome, TabHandle, TabInfo, WsClient, http_get_json,
+    AxNode, BrowserProtocol, Cookie, FaultStage, NAVIGATE_TIMEOUT, NavOutcome, STEER_TIMEOUT, TabHandle,
+    TabInfo, WsClient, fault, fault_stage, script_value,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 /// A real CDP client bound to one browser process.
 pub struct CdpClient {
-    ws: WsClient,
+    ws: Arc<WsClient>,
     endpoint: String,
     product: String,
     /// target id -> flattened session id
     attached: Mutex<HashMap<String, String>>,
+    dialogs: Arc<Dialogs>,
+}
+
+/// JavaScript dialogs. A dialog stops its page, and with it every command
+/// sent to the page, until it is answered. One that blocks a command of this
+/// client is answered here: alert and beforeunload are accepted, confirm and
+/// prompt are dismissed. One that opens while no command runs stays open for
+/// a human until the next command needs the page.
+#[derive(Default)]
+struct Dialogs(StdMutex<DialogState>);
+
+#[derive(Default)]
+struct DialogState {
+    in_flight: HashMap<String, usize>,
+    open: HashMap<String, Value>,
+    answered: Vec<String>,
+}
+
+impl Dialogs {
+    fn state(&self) -> MutexGuard<'_, DialogState> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn answer(&self, ws: &WsClient, session: &str, dialog: &Value) {
+        let kind = dialog.get("type").and_then(Value::as_str).unwrap_or("unknown");
+        let accept = matches!(kind, "alert" | "beforeunload");
+        let answered = ws
+            .request_within("Page.handleJavaScriptDialog", json!({"accept": accept}), Some(session), STEER_TIMEOUT)
+            .await;
+        if answered.is_ok() {
+            let message: String =
+                dialog.get("message").and_then(Value::as_str).unwrap_or_default().chars().take(300).collect();
+            self.state().answered.push(format!(
+                "the page opened a {kind} dialog {message:?}; it was {} automatically",
+                if accept { "accepted" } else { "dismissed" }
+            ));
+        }
+    }
+
+    async fn watch(self: Arc<Self>, ws: Arc<WsClient>, mut events: tokio::sync::mpsc::UnboundedReceiver<Value>) {
+        while let Some(event) = events.recv().await {
+            let Some(session) = event.get("sessionId").and_then(Value::as_str) else { continue };
+            match event.get("method").and_then(Value::as_str) {
+                Some("Page.javascriptDialogOpening") => {
+                    let dialog = event.get("params").cloned().unwrap_or(Value::Null);
+                    let blocks = {
+                        let mut state = self.state();
+                        let blocks = state.in_flight.get(session).is_some_and(|count| *count > 0);
+                        if !blocks {
+                            state.open.insert(session.into(), dialog.clone());
+                        }
+                        blocks
+                    };
+                    if blocks {
+                        self.answer(&ws, session, &dialog).await;
+                    }
+                }
+                Some("Page.javascriptDialogClosed") => {
+                    self.state().open.remove(session);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Counts one page command while it runs, also when its future is dropped.
+struct InFlight<'a>(&'a Dialogs, &'a str);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if let Some(count) = self.0.state().in_flight.get_mut(self.1) {
+            *count -= 1;
+        }
+    }
 }
 
 impl CdpClient {
-    pub async fn connect(endpoint: String, product: String) -> Result<Self> {
-        let ws = WsClient::connect(&endpoint).await?;
+    /// Connect to the browser-level endpoint and read the product it names.
+    pub async fn connect(endpoint: String) -> Result<Self> {
+        let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
+        let ws = Arc::new(WsClient::connect(&endpoint, Some(events_tx)).await?);
+        let version = ws.request_within("Browser.getVersion", json!({}), None, STEER_TIMEOUT).await?;
+        let product = version.get("product").and_then(Value::as_str).unwrap_or("chromium").to_string();
+        let dialogs = Arc::new(Dialogs::default());
+        tokio::spawn(Arc::clone(&dialogs).watch(Arc::clone(&ws), events));
         Ok(Self {
             ws,
             endpoint,
             product,
             attached: Mutex::new(HashMap::new()),
+            dialogs,
         })
-    }
-
-    /// Read the browser-level endpoint from the DevTools HTTP endpoint.
-    /// The port is the one the browser actually bound, not one we guessed.
-    pub async fn discover_endpoint(port: u16) -> Result<(String, String)> {
-        let version = http_get_json("127.0.0.1", port, "/json/version")
-            .await
-            .context("read devtools /json/version")?;
-        let endpoint = version
-            .get("webSocketDebuggerUrl")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("devtools /json/version carried no webSocketDebuggerUrl"))?
-            .to_string();
-        let product = version
-            .get("Browser")
-            .and_then(Value::as_str)
-            .unwrap_or("chromium")
-            .to_string();
-        Ok((endpoint, product))
     }
 
     async fn attach(&self, target_id: &str) -> Result<String> {
@@ -71,16 +137,38 @@ impl CdpClient {
             .lock()
             .await
             .insert(target_id.to_string(), session.clone());
+        // Dialog events need the page domain.
+        let _ = self.ws.request("Page.enable", json!({}), Some(&session)).await;
         Ok(session)
     }
 
-    async fn page(&self, tab: &TabHandle) -> Result<String> {
-        self.attach(&tab.id).await
+    async fn call(&self, tab: &TabHandle, method: &str, params: Value) -> Result<Value> {
+        self.call_within(tab, method, params, None).await
     }
 
-    async fn call(&self, tab: &TabHandle, method: &str, params: Value) -> Result<Value> {
-        let session = self.page(tab).await?;
-        self.ws.request(method, params, Some(&session)).await
+    async fn call_within(
+        &self,
+        tab: &TabHandle,
+        method: &str,
+        params: Value,
+        limit: Option<Duration>,
+    ) -> Result<Value> {
+        let session = self.attach(&tab.id).await.map_err(|error| {
+            fault(FaultStage::NotSent, format!("{method} was not sent, the tab cannot be reached: {error:#}"))
+        })?;
+        let open = {
+            let mut state = self.dialogs.state();
+            *state.in_flight.entry(session.clone()).or_default() += 1;
+            state.open.remove(&session)
+        };
+        let _in_flight = InFlight(&self.dialogs, &session);
+        if let Some(dialog) = open {
+            self.dialogs.answer(&self.ws, &session, &dialog).await;
+        }
+        match limit {
+            Some(limit) => self.ws.request_within(method, params, Some(&session), limit).await,
+            None => self.ws.request(method, params, Some(&session)).await,
+        }
     }
 }
 
@@ -98,29 +186,18 @@ impl BrowserProtocol for CdpClient {
         self.product.clone()
     }
 
-    async fn create_tab(&self, url: &str) -> Result<TabHandle> {
+    async fn create_tab(&self) -> Result<TabHandle> {
         let result = self
             .ws
-            .request("Target.createTarget", json!({"url": url}), None)
+            .request("Target.createTarget", json!({"url": "about:blank"}), None)
             .await?;
-        let target_id = result
+        let id = result
             .get("targetId")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("CDP createTarget returned no targetId"))?
             .to_string();
-        let session = self.attach(&target_id).await?;
-        // Enable the domains this adapter reads. A refusal is not fatal, but
-        // a domain that stays off is reported by the observation instead of
-        // being silently missing.
-        let _ = self.ws.request("Page.enable", json!({}), Some(&session)).await;
-        let _ = self
-            .ws
-            .request("Runtime.enable", json!({}), Some(&session))
-            .await;
-        Ok(TabHandle {
-            id: target_id,
-            kind: "cdp-target".into(),
-        })
+        self.attach(&id).await?;
+        Ok(TabHandle { id })
     }
 
     async fn list_tabs(&self) -> Result<Vec<TabInfo>> {
@@ -166,38 +243,46 @@ impl BrowserProtocol for CdpClient {
     }
 
     async fn navigate(&self, tab: &TabHandle, url: &str) -> Result<NavOutcome> {
-        let result = self
-            .call(tab, "Page.navigate", json!({"url": url}))
-            .await
-            .context("CDP Page.navigate failed")?;
-        let error_text = result
-            .get("errorText")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let ready_state = self
-            .call(
-                tab,
-                "Runtime.evaluate",
-                json!({"expression": "document.readyState", "returnByValue": true}),
-            )
-            .await
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("result")
-                    .and_then(|inner| inner.get("value"))
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
+        let sent = self
+            .call_within(tab, "Page.navigate", json!({"url": url}), Some(NAVIGATE_TIMEOUT))
+            .await;
+        let result = match sent {
+            Ok(result) => result,
+            Err(error) => {
+                // A server that does not answer keeps the command waiting. An
+                // engine that still answers can end that wait.
+                if fault_stage(&error) == Some(FaultStage::Lost)
+                    && self.call_within(tab, "Page.stopLoading", json!({}), Some(STEER_TIMEOUT)).await.is_ok()
+                {
+                    return Ok(NavOutcome {
+                        url: url.to_string(),
+                        loader: None,
+                        error_text: Some(format!(
+                            "the server did not answer within {}s and loading was stopped; the request may have reached it",
+                            NAVIGATE_TIMEOUT.as_secs()
+                        )),
+                        stopped: true,
+                        ready_state: None,
+                    });
+                }
+                return Err(error.context("CDP Page.navigate failed"));
+            }
+        };
+        let text = |key: &str| {
+            result.get(key).and_then(Value::as_str).filter(|text| !text.is_empty()).map(str::to_string)
+        };
         Ok(NavOutcome {
             url: url.to_string(),
-            loader: result
-                .get("loaderId")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            error_text,
-            ready_state,
+            loader: text("loaderId"),
+            error_text: text("errorText"),
+            stopped: false,
+            ready_state: None,
         })
+    }
+
+    async fn document_loader(&self, tab: &TabHandle) -> Option<String> {
+        let tree = self.call(tab, "Page.getFrameTree", json!({})).await.ok()?;
+        tree.pointer("/frameTree/frame/loaderId").and_then(Value::as_str).map(str::to_string)
     }
 
     async fn evaluate_json(&self, tab: &TabHandle, script: &str) -> Result<Value> {
@@ -221,19 +306,9 @@ impl BrowserProtocol for CdpClient {
                 .and_then(Value::as_str)
                 .or_else(|| details.get("text").and_then(Value::as_str))
                 .unwrap_or("page script raised an exception");
-            bail!("{text}");
+            return Err(fault(FaultStage::Raised, text));
         }
-        let value = result
-            .get("result")
-            .and_then(|inner| inner.get("value"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        match value {
-            Value::String(text) => {
-                serde_json::from_str(&text).context("page script did not return a JSON document")
-            }
-            other => Ok(other),
-        }
+        Ok(script_value(result.pointer("/result/value").cloned().unwrap_or(Value::Null)))
     }
 
     async fn screenshot(&self, tab: &TabHandle) -> Result<Vec<u8>> {
@@ -251,16 +326,8 @@ impl BrowserProtocol for CdpClient {
     }
 
     async fn ax_nodes(&self, tab: &TabHandle) -> Result<Option<Vec<AxNode>>> {
-        let session = self.page(tab).await?;
-        let _ = self
-            .ws
-            .request("Accessibility.enable", json!({}), Some(&session))
-            .await;
-        let Ok(result) = self
-            .ws
-            .request("Accessibility.getFullAXTree", json!({}), Some(&session))
-            .await
-        else {
+        let _ = self.call(tab, "Accessibility.enable", json!({})).await;
+        let Ok(result) = self.call(tab, "Accessibility.getFullAXTree", json!({})).await else {
             return Ok(None);
         };
         let mut nodes = Vec::new();
@@ -414,8 +481,12 @@ impl BrowserProtocol for CdpClient {
             }),
         )
         .await
-        .context("CDP keyUp failed")?;
-        Ok(())
+        .map_err(|error| match fault_stage(&error) {
+            Some(FaultStage::Lost) => error,
+            // The key went down, so the page may have acted on it.
+            _ => fault(FaultStage::Answered, format!("the key went down but was not released: {error:#}")),
+        })
+        .map(|_| ())
     }
 
     async fn scroll(&self, tab: &TabHandle, delta_y: f64) -> Result<()> {
@@ -433,6 +504,14 @@ impl BrowserProtocol for CdpClient {
         .await
         .context("CDP mouseWheel failed")?;
         Ok(())
+    }
+
+    fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut self.dialogs.state().answered)
+    }
+
+    async fn close_browser(&self) {
+        let _ = self.ws.request_within("Browser.close", json!({}), None, STEER_TIMEOUT).await;
     }
 
     async fn shutdown(&self) {

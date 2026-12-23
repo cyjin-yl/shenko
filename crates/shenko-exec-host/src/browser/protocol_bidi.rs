@@ -4,9 +4,13 @@
 //! and replies arrive as `success`/`error` envelopes. BiDi has no
 //! accessibility domain in this adapter, so the AX path honestly reports
 //! "unavailable" instead of inventing nodes.
-use super::protocol::{AxNode, BrowserProtocol, Cookie, NavOutcome, TabHandle, TabInfo, WsClient};
-use anyhow::{Context, Result, anyhow, bail};
+use super::protocol::{
+    AxNode, BrowserProtocol, Cookie, FaultStage, NAVIGATE_TIMEOUT, NavOutcome, STEER_TIMEOUT, TabHandle, TabInfo,
+    WsClient, fault, fault_stage, script_value,
+};
+use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
+use std::sync::{Arc, Mutex};
 
 /// A real WebDriver BiDi client bound to one Firefox-family browser process.
 pub struct BidiClient {
@@ -14,13 +18,18 @@ pub struct BidiClient {
     endpoint: String,
     product: String,
     session_id: String,
+    notices: Arc<Mutex<Vec<String>>>,
 }
 
 impl BidiClient {
     pub async fn connect(endpoint: String, product: String) -> Result<Self> {
-        let ws = WsClient::connect(&endpoint).await?;
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let ws = WsClient::connect(&endpoint, Some(sender)).await?;
+        // The engine answers dialogs by itself, as the CDP adapter does: an
+        // open dialog would stop its page and every command sent to it.
+        let answers = json!({"alert": "accept", "beforeUnload": "accept", "confirm": "dismiss", "prompt": "dismiss", "default": "dismiss"});
         let result = ws
-            .request("session.new", json!({"capabilities": {}}), None)
+            .request("session.new", json!({"capabilities": {"alwaysMatch": {"unhandledPromptBehavior": answers}}}), None)
             .await
             .context("BiDi session.new failed")?;
         let session_id = result
@@ -28,11 +37,30 @@ impl BidiClient {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("BiDi session.new returned no sessionId"))?
             .to_string();
+        ws.request("session.subscribe", json!({"events": ["browsingContext.userPromptOpened"]}), Some(&session_id))
+            .await
+            .context("BiDi session.subscribe failed")?;
+        let notices = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&notices);
+        tokio::spawn(async move {
+            while let Some(event) = events.recv().await {
+                if event["method"] == "browsingContext.userPromptOpened" {
+                    let dialog = &event["params"];
+                    let message: String = dialog["message"].as_str().unwrap_or_default().chars().take(300).collect();
+                    kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(format!(
+                        "the page opened a {} dialog {message:?}; it was {} automatically",
+                        dialog["type"].as_str().unwrap_or("unknown"),
+                        if dialog["handler"] == "accept" { "accepted" } else { "dismissed" }
+                    ));
+                }
+            }
+        });
         Ok(Self {
             ws,
             endpoint,
             product,
             session_id,
+            notices,
         })
     }
 
@@ -61,7 +89,7 @@ impl BrowserProtocol for BidiClient {
         self.product.clone()
     }
 
-    async fn create_tab(&self, url: &str) -> Result<TabHandle> {
+    async fn create_tab(&self) -> Result<TabHandle> {
         let result = self
             .call("browsingContext.create", json!({"type": "tab"}))
             .await
@@ -71,18 +99,7 @@ impl BrowserProtocol for BidiClient {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow!("BiDi create returned no context id"))?
             .to_string();
-        if !url.is_empty() && url != "about:blank" {
-            let _ = self
-                .call(
-                    "browsingContext.navigate",
-                    json!({"context": context, "url": url, "wait": "complete"}),
-                )
-                .await;
-        }
-        Ok(TabHandle {
-            id: context,
-            kind: "bidi-context".into(),
-        })
+        Ok(TabHandle { id: context })
     }
 
     async fn list_tabs(&self) -> Result<Vec<TabInfo>> {
@@ -112,11 +129,8 @@ impl BrowserProtocol for BidiClient {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string(),
-                title: context
-                    .get("originalOpener")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
+                // The tree names no titles.
+                title: String::new(),
                 group: String::new(),
             });
         }
@@ -130,40 +144,45 @@ impl BrowserProtocol for BidiClient {
     }
 
     async fn navigate(&self, tab: &TabHandle, url: &str) -> Result<NavOutcome> {
-        let result = self
-            .call(
+        // The answer comes when the new document is there, before its pictures.
+        let sent = self
+            .ws
+            .request_within(
                 "browsingContext.navigate",
-                json!({"context": tab.id, "url": url, "wait": "complete"}),
+                json!({"context": tab.id, "url": url, "wait": "interactive"}),
+                Some(&self.session_id),
+                NAVIGATE_TIMEOUT,
             )
-            .await
-            .context("BiDi browsingContext.navigate failed")?;
-        let error_text = result
-            .get("error")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        // The navigate result names the document url at the top level; the
-        // requested url is only a fallback.
-        let navigated = result
-            .get("url")
-            .and_then(Value::as_str)
-            .unwrap_or(url)
-            .to_string();
-        let ready_state = self
-            .evaluate_json(tab, "JSON.stringify({readyState: document.readyState})")
-            .await
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("readyState")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-            });
-        Ok(NavOutcome {
-            url: navigated,
-            loader: None,
-            error_text,
-            ready_state,
-        })
+            .await;
+        let mut outcome =
+            NavOutcome { url: url.into(), loader: None, error_text: None, stopped: false, ready_state: None };
+        match sent {
+            Ok(result) => {
+                if let Some(url) = result["url"].as_str() {
+                    outcome.url = url.into();
+                }
+            }
+            // The engine names a page that cannot be loaded as a failed command.
+            Err(error) if fault_stage(&error) == Some(FaultStage::Answered) => {
+                outcome.error_text = Some(format!("{error:#}"));
+            }
+            Err(error) => {
+                // A server that does not answer keeps the command waiting. The
+                // document that is still shown can end that wait.
+                let stop = json!({"expression": "window.stop()", "target": {"context": tab.id}, "awaitPromise": false});
+                if fault_stage(&error) != Some(FaultStage::Lost)
+                    || self.ws.request_within("script.evaluate", stop, Some(&self.session_id), STEER_TIMEOUT).await.is_err()
+                {
+                    return Err(error.context("BiDi browsingContext.navigate failed"));
+                }
+                outcome.stopped = true;
+                outcome.error_text = Some(format!(
+                    "the page did not appear within {}s and loading was stopped; the request may have reached the server",
+                    NAVIGATE_TIMEOUT.as_secs()
+                ));
+            }
+        }
+        Ok(outcome)
     }
 
     async fn evaluate_json(&self, tab: &TabHandle, script: &str) -> Result<Value> {
@@ -185,19 +204,9 @@ impl BrowserProtocol for BidiClient {
                 .get("text")
                 .and_then(Value::as_str)
                 .unwrap_or("page script raised an exception");
-            bail!("{text}");
+            return Err(fault(FaultStage::Raised, text));
         }
-        let value = result
-            .get("result")
-            .and_then(|inner| inner.get("value"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        match value {
-            Value::String(text) => {
-                serde_json::from_str(&text).context("page script did not return a JSON document")
-            }
-            other => Ok(other),
-        }
+        Ok(script_value(plain(&result["result"])))
     }
 
     async fn screenshot(&self, tab: &TabHandle) -> Result<Vec<u8>> {
@@ -231,87 +240,63 @@ impl BrowserProtocol for BidiClient {
             .cloned()
             .unwrap_or_default()
         {
+            // A value that is not text comes as base64 and has no neutral form.
+            if cookie["value"]["type"] != "string" {
+                continue;
+            }
+            let text = |field: &Value| field.as_str().unwrap_or_default().to_string();
             cookies.push(Cookie {
-                name: cookie
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                value: cookie
-                    .get("value")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                domain: cookie
-                    .get("domain")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                path: cookie
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("/")
-                    .to_string(),
-                expires: cookie.get("expiry").and_then(Value::as_f64).unwrap_or(-1.0),
-                http_only: cookie
-                    .get("http")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                secure: cookie
-                    .get("secure")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                same_site: cookie
-                    .get("sameSite")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
+                name: text(&cookie["name"]),
+                value: text(&cookie["value"]["value"]),
+                domain: text(&cookie["domain"]),
+                path: cookie["path"].as_str().unwrap_or("/").into(),
+                expires: cookie["expiry"].as_f64().unwrap_or(-1.0),
+                http_only: cookie["httpOnly"].as_bool().unwrap_or(false),
+                secure: cookie["secure"].as_bool().unwrap_or(false),
+                same_site: match cookie["sameSite"].as_str() {
+                    Some("strict") => Some("Strict".into()),
+                    Some("lax") => Some("Lax".into()),
+                    Some("none") => Some("None".into()),
+                    _ => None,
+                },
             });
         }
         Ok(cookies)
     }
 
     async fn set_cookies(&self, cookies: &[Cookie]) -> Result<()> {
-        let payload: Vec<Value> = cookies
-            .iter()
-            .map(|cookie| {
-                let mut value = json!({
-                    "name": cookie.name,
-                    "value": cookie.value,
-                    "domain": cookie.domain,
-                    "path": cookie.path,
-                    "http": cookie.http_only,
-                    "secure": cookie.secure,
-                });
-                if cookie.expires >= 0.0 {
-                    value["expiry"] = json!(cookie.expires);
-                }
-                if let Some(same_site) = &cookie.same_site {
-                    value["sameSite"] = json!(same_site);
-                }
-                value
-            })
-            .collect();
-        self.call("storage.setCookies", json!({"cookies": payload}))
-            .await?;
+        for cookie in cookies {
+            let mut value = json!({
+                "name": cookie.name,
+                "value": {"type": "string", "value": cookie.value},
+                "domain": cookie.domain,
+                "path": cookie.path,
+                "httpOnly": cookie.http_only,
+                "secure": cookie.secure,
+            });
+            if cookie.expires >= 0.0 {
+                value["expiry"] = json!(cookie.expires as i64);
+            }
+            if let Some(same_site) = &cookie.same_site {
+                value["sameSite"] = json!(same_site.to_ascii_lowercase());
+            }
+            self.call("storage.setCookie", json!({"cookie": value}))
+                .await
+                .with_context(|| format!("BiDi storage.setCookie failed for {}", cookie.name))?;
+        }
         Ok(())
     }
 
     async fn insert_text(&self, tab: &TabHandle, text: &str) -> Result<()> {
         // BiDi has no "insert text" primitive: the real input channel is a
-        // key sequence, which is what a human produces.
-        let actions: Vec<Value> = text
+        // key sequence, which is what a human produces. One keyboard types it,
+        // so the characters arrive one after another.
+        let keys: Vec<Value> = text
+            .replace("\r\n", "\n")
             .chars()
-            .map(|character| {
-                json!({
-                    "type": "key",
-                    "id": "shenko-text",
-                    "actions": [
-                        {"type": "keyDown", "value": character.to_string()},
-                        {"type": "keyUp", "value": character.to_string()},
-                    ],
-                })
-            })
+            .flat_map(|character| ["keyDown", "keyUp"].map(|kind| json!({"type": kind, "value": character.to_string()})))
             .collect();
+        let actions = json!([{"type": "key", "id": "shenko-text", "actions": keys}]);
         self.call("input.performActions", json!({"context": tab.id, "actions": actions}))
             .await
             .context("BiDi input.performActions failed")?;
@@ -356,28 +341,56 @@ impl BrowserProtocol for BidiClient {
         Ok(())
     }
 
+    fn take_notices(&self) -> Vec<String> {
+        std::mem::take(&mut *self.notices.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    async fn close_browser(&self) {
+        let _ = self.call("browser.close", json!({})).await;
+    }
+
     async fn shutdown(&self) {
         let _ = self.call("session.end", json!({})).await;
         self.ws.close().await;
     }
 }
 
-/// BiDi key values are WebDriver key names or single characters.
+/// A script result as plain JSON. BiDi names the type of every value and
+/// gives objects as pairs. A value without a JSON form is named by its type.
+fn plain(result: &Value) -> Value {
+    let value = &result["value"];
+    match result["type"].as_str().unwrap_or("undefined") {
+        "undefined" | "null" => Value::Null,
+        "string" | "number" | "boolean" => value.clone(),
+        "array" => value.as_array().into_iter().flatten().map(plain).collect(),
+        "object" => Value::Object(
+            value
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|pair| Some((pair[0].as_str()?.to_owned(), plain(&pair[1]))))
+                .collect(),
+        ),
+        other => json!(format!("[{other}]")),
+    }
+}
+
+/// BiDi names a key by the code point the WebDriver standard gives it, or by its character.
 fn bidi_key_value(key: &str) -> String {
     match key {
         "Enter" => "\u{e007}".into(),
         "Tab" => "\u{e004}".into(),
         "Escape" => "\u{e00c}".into(),
         "Backspace" => "\u{e003}".into(),
-        "Delete" => "\u{e006}".into(),
+        "Delete" => "\u{e017}".into(),
         "ArrowUp" => "\u{e013}".into(),
         "ArrowDown" => "\u{e015}".into(),
         "ArrowLeft" => "\u{e012}".into(),
         "ArrowRight" => "\u{e014}".into(),
-        "PageUp" => "\u{e011}".into(),
-        "PageDown" => "\u{e017}".into(),
-        "Home" => "\u{e010}".into(),
-        "End" => "\u{e018}".into(),
+        "PageUp" => "\u{e00e}".into(),
+        "PageDown" => "\u{e00f}".into(),
+        "Home" => "\u{e011}".into(),
+        "End" => "\u{e010}".into(),
         "Space" => " ".into(),
         other => other.to_string(),
     }

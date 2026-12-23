@@ -10,16 +10,16 @@
 
 浏览器是原生可发现、可解释的受委派能力：worker 通过类型化原生任务（native task kind）打开/复用标签页、导航、观察、交互并取得结构化结果；本包不新增第二条 agent 循环，不内置自主策略。`shenko browser` CLI 子命令是同一 `BrowserProvider` 的直接驱动面，仅用于原生验证与诊断。
 
-引擎发现只用节点上已安装、路径被钉住的浏览器（`chromium`/`chrome`、`firefox`/`camoufox` 的系统与 PATH 候选，加 `SHENKO_BROWSER_ENGINE` 覆盖），并实测 `--version`。从不自动下载浏览器；无可用引擎时打开会话返回明确错误并报告探测过的位置。默认虚拟显示（Xvfb）+ 有头引擎 = virtual-headed；`SHENKO_BROWSER_DISPLAY` 可指向人类显示域；`mode: headless` 显式真无头。节点无任何显示能力时，`auto` 模式如实降级为 headless 并在 `mode_degradation` 记录原因。
+内建 provider 只启动节点上已有的引擎，并实测 `--version`。选择顺序：请求中点名的引擎 → `SHENKO_BROWSER_ENGINE` → [已启用插件供给的引擎](#browser-engine-plugin) → 已安装的浏览器（`chromium`/`chrome`、`firefox`/`camoucat`/`camoufox` 的系统与 PATH 候选）。没有偏好时，已被浏览器使用过的 profile 保持它的引擎族（族记录在盘上，进程重启后仍有效）；该族当前没有可用引擎时，打开会话返回错误并写明原因，不改用另一族，因为另一族读不到其中的登录态。点名引擎可以用另一族打开它，但不改变记录的族。新 profile 用顺序中的第一个。内建 provider 从不自己下载浏览器；下载只由已安装的引擎插件完成。无可用引擎时打开会话返回明确错误，写明插件尚未就绪的原因。默认虚拟显示（Xvfb）+ 有头引擎 = virtual-headed；`SHENKO_BROWSER_DISPLAY` 可指向人类显示域；`mode: headless` 显式真无头。节点无任何显示能力时，`auto` 模式如实降级为 headless 并在 `mode_degradation` 记录原因。
 
 ## 2 协议适配层
 
 `protocol.rs` 定义引擎无关 `BrowserProtocol` trait（目标/标签页、导航、JS 求值、点击/输入/滚轮、cookie/storageState、截图、AX、关闭），两种真实适配：
 
 - `protocol_cdp.rs` — Chromium DevTools Protocol（`Target.createTarget` + flatten session、`Page`/`Runtime`/`Input`/`Storage`/`Accessibility`），endpoint 从 DevToolsActivePort 文件读取，端口 0 由浏览器自选，不猜测。
-- `protocol_bidi.rs` — WebDriver BiDi（Firefox，`session.new` + browsingContext/script/storage/input 模块），ws URL 从引擎 stderr 解析。
+- `protocol_bidi.rs` — WebDriver BiDi（Firefox 族，含 Camoucat；`session.new` + browsingContext/script/storage/input 模块），ws URL 从引擎 stderr 解析。对话框按与 CDP 相同的规则处理：alert 与 beforeunload 接受，confirm 与 prompt 取消，并作为 notices 报告；BiDi 由引擎自己执行这条规则，因此无命令运行时打开的对话框也立即被处理。
 
-两者共用 `WsClient`：请求/响应按 id 配对、事件进广播 channel、协议级错误文本进 `error_text`（导航失败、JS 异常都不静默为成功）。HTTP helper 支持 chunked 解码用于 CDP 发现。不支持的观察维度如实上报（如 BiDi 的 `ax_available=false, ax_note`），不伪造。
+两者共用 `WsClient`：请求/响应按 id 配对、事件进广播 channel、协议级错误文本进 `error_text`（导航失败、JS 异常都不静默为成功）。不支持的观察维度如实上报（如 BiDi 的 `ax_available=false, ax_note`），不伪造。
 
 会话枚举保留原生查询错误：某个会话的事实读取失败时返回错误，不把该会话静默删出结果并报告成功。Firefox 发布首个 BiDi 地址后继续排空 stderr；一次性地址通知不重复消费 sender。
 
@@ -64,10 +64,33 @@ Store 记录沿用既有外部操作原语：`arm_external_operation` → 执行
 
 ## 8 明确不做
 
-- 不下载/安装浏览器引擎；不做 Camoufox 反检测适配的核心固定（Camoufox 走同一 `EngineFamily::Firefox` 发现路线即可用）。
+- 内建 provider 不下载/安装浏览器引擎，引擎插件自己下载；不做 Camoucat 反检测适配的核心固定（Camoucat 走同一 `EngineFamily::Firefox` 路线，不生成设备身份）。
 - 不恢复活页面 RAM/表单/WebSocket 跨重启续接（SPEC 明确不承诺）。
 - 无头/有头模式切换需重开会话并恢复持久状态，不承诺无损热切换。
 - 不把 VNC/RDP 端口当共享入口；接管语义只用既有显示域控制锁。
+
+<a id="browser-engine-plugin"></a>
+## 9 引擎插件：浏览器与插件解耦（2026-12-23）
+
+用户于 2026-12-23 决定（[来源](../requirements/user-sources.md#plugin-engine-20261223)）：「也做成和实际二进制解耦合的那种插件 我们不需要在插件打包camofox二进制它会自己下载自己更新的思路」。因此「从不下载浏览器」只约束内建 provider。插件包里没有浏览器；驱动页面的仍是内建 `browser.*`，插件只供给和更新引擎。
+
+**交接文件。** 插件把当前引擎写入 `SHENKO_PLUGIN_DATA/browser-engine.json`，一次替换，读者只会看到旧的或新的完整内容：
+
+```json
+{"schema":"shenko.browser-engine.v1","family":"firefox","program":"/abs/path","version":"...","env":{}}
+```
+
+`family` 是 `firefox` 或 `chromium`；`env` 是启动引擎时附加的环境变量。provider 在每次打开会话时重新读取已启用插件的交接文件，所以启用、停用、更新和回退只影响之后打开的会话。文件缺失、格式错误，或程序运行 `--version` 失败、10 秒内没有回答时，跳过该引擎，使用下一个候选引擎，并在 `notes` 中写明原因；已使用过的 profile 仍只用本族的引擎。
+
+**[`plugins/browser-camoucat`](../../plugins/browser-camoucat/plugin.json)** 供给 Camoucat（原名 Camoufox）：
+
+- 只从上游 GitHub 发布页取当前架构的 Linux 包，默认只取非预发布版本。首次启动即下载，此后每天检查一次，时间带随机偏移。
+- 下载可断点续传；下载前和解包前检查剩余空间；sha256 与发布页给出的摘要一致才解包；解包拒绝越出目录的路径和链接；真正启动一次并连上远程控制端口后才写交接文件。
+- 每个版本有自己的目录，发布后不再改动。保留当前版本和恰好一个旧版本；仍有进程在运行的更旧版本留到之后的检查再删除。
+- 同一时刻只有一个进程下载。服务器不支持续传时会从头重发，连续 5 次没有越过已到达的最远位置就结束这次尝试。网络失败按 15 分钟、1、4、16 小时、每天的间隔重试；摘要不符、包不安全或不能启动的版本不再自动重取，直到有人要求更新或出现新版本。上游限流时等到它给出的时间。
+- 工具 `browser.engine`（命令 `browser-engine`）：`status`、`update`、`rollback`、`use`。`update` 立即返回，进度见 `status`。回退离开的版本不会自动装回；`use` 固定在一个版本。更新下载期间做出的 `use` 或 `rollback` 优先，该次更新不再切换版本。
+
+Firefox 族以 `--allow-downgrade` 启动，因为回退后的旧引擎要打开新引擎写过的 profile。
 
 <a id="spec-24-6"></a>
 <!-- migrated-contract: SPEC:24.6 -->
