@@ -34,7 +34,7 @@ use shenko_store::cas::ContentStore;
 use shenko_types::ids::EntityId;
 use shenko_types::object::{Digest, ObjectRef, SchemaRef};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -528,10 +528,12 @@ impl<'a> HomeCheckpointStore<'a> {
         Ok(roots)
     }
 
-    /// Capture both persistent mounts, seal every file's bytes, and publish the
-    /// closure unless the captured view equals the published head.
+    /// Capture both persistent mounts, seal the bytes of every file the
+    /// published head does not already hold, and publish the closure unless
+    /// the captured view equals that head. An unchanged view writes nothing.
     pub fn capture(&self, reason: &str) -> Result<CaptureOutcome> {
         let parent = self.head()?;
+        let previous = parent.as_ref().map(|head| self.manifest(head)).transpose()?;
         let mut mounts = BTreeMap::new();
         let mut stats = CaptureStats::default();
         for (guest, dir) in &self.mounts {
@@ -556,7 +558,8 @@ impl<'a> HomeCheckpointStore<'a> {
                 }
             };
             let mut entries = BTreeMap::new();
-            capture_dir(self.cas, admitted.dir(), "", 0, &mut entries, &mut stats)
+            let known = previous.as_ref().and_then(|manifest| manifest.mounts.get(guest));
+            capture_dir(self.cas, admitted.dir(), known, "", 0, &mut entries, &mut stats)
                 .with_context(|| format!("capture {guest} at {}", dir.display()))?;
             mounts.insert(
                 guest.clone(),
@@ -575,17 +578,16 @@ impl<'a> HomeCheckpointStore<'a> {
             mounts,
         };
 
-        if let Some(head) = &parent {
-            let previous = self.manifest(head)?;
-            if previous.mounts == manifest.mounts {
-                return Ok(CaptureOutcome {
-                    manifest: previous,
-                    id: head.clone(),
-                    published: false,
-                    objects_sealed: stats.objects,
-                    bytes: stats.bytes,
-                });
-            }
+        if let (Some(head), Some(previous)) = (&parent, previous)
+            && previous.mounts == manifest.mounts
+        {
+            return Ok(CaptureOutcome {
+                manifest: previous,
+                id: head.clone(),
+                published: false,
+                objects_sealed: stats.objects,
+                bytes: stats.bytes,
+            });
         }
 
         let bytes = serde_json::to_vec(&manifest).expect("checkpoint manifest serialize");
@@ -901,6 +903,7 @@ struct CaptureStats {
 fn capture_dir(
     cas: &ContentStore,
     dir: &Dir,
+    known: Option<&MountTree>,
     prefix: &str,
     depth: usize,
     entries: &mut BTreeMap<String, CheckpointEntry>,
@@ -947,22 +950,50 @@ fn capture_dir(
         } else if file_type.is_dir() {
             entries.insert(rel.clone(), CheckpointEntry::directory(entry_mode(&metadata)));
             let child = dir.open_dir(name).with_context(|| format!("open {rel:?}"))?;
-            capture_dir(cas, &child, &rel, depth + 1, entries, stats)?;
+            capture_dir(cas, &child, known, &rel, depth + 1, entries, stats)?;
         } else if file_type.is_file() {
             // The file is read through the admitted handle. A file whose
             // identity changes underneath the capture makes the view unstable,
             // and that is refused instead of published.
             let before = file_identity(&metadata);
             let mut file = dir.open(name).with_context(|| format!("open {rel:?}"))?;
-            let sealed = cas
-                .seal_reader(
-                    &mut file,
-                    FILE_MEDIA_TYPE,
-                    STORE_NAMESPACE,
-                    CODEC_NAME,
-                    CODEC_MAJOR,
-                )
-                .map_err(|error| anyhow!("seal {rel:?}: {error}"))?;
+            let mut recorded = CheckpointEntry {
+                kind: CheckpointEntryKind::File,
+                mode: entry_mode(&metadata),
+                bytes: metadata.len(),
+                digest: Digest::blake3(b""),
+                target: None,
+            };
+            let known_file = known
+                .and_then(|tree| tree.entries.get(&rel))
+                .filter(|entry| entry.kind == CheckpointEntryKind::File && entry.bytes == recorded.bytes);
+            let unchanged = match known_file {
+                Some(entry) => {
+                    let mut hash = blake3::Hasher::new();
+                    hash.update_reader(&mut file).with_context(|| format!("read {rel:?}"))?;
+                    file.rewind().with_context(|| format!("rewind {rel:?}"))?;
+                    entry.digest.0 == format!("blake3:{}", hash.finalize().to_hex())
+                        && cas.verify_object(&entry.object_ref()).is_ok()
+                }
+                None => false,
+            };
+            if let Some(entry) = known_file.filter(|_| unchanged) {
+                recorded.digest = entry.digest.clone();
+            } else {
+                let sealed = cas
+                    .seal_reader(
+                        &mut file,
+                        FILE_MEDIA_TYPE,
+                        STORE_NAMESPACE,
+                        CODEC_NAME,
+                        CODEC_MAJOR,
+                    )
+                    .map_err(|error| anyhow!("seal {rel:?}: {error}"))?;
+                stats.objects += 1;
+                stats.bytes += sealed.object.bytes;
+                recorded.bytes = sealed.object.bytes;
+                recorded.digest = sealed.object.digest;
+            }
             let after = dir
                 .symlink_metadata(name)
                 .with_context(|| format!("re-inspect {rel:?}"))?;
@@ -970,18 +1001,7 @@ fn capture_dir(
                 file_identity(&after) == before,
                 "HOME_CHECKPOINT_UNSTABLE: {rel:?} changed while it was captured; capture a quiescent home"
             );
-            stats.objects += 1;
-            stats.bytes += sealed.object.bytes;
-            entries.insert(
-                rel,
-                CheckpointEntry {
-                    kind: CheckpointEntryKind::File,
-                    mode: entry_mode(&metadata),
-                    bytes: sealed.object.bytes,
-                    digest: sealed.object.digest,
-                    target: None,
-                },
-            );
+            entries.insert(rel, recorded);
         } else {
             bail!(
                 "HOME_CHECKPOINT_UNSUPPORTED: {rel:?} is a special file; \"/home\" and \"/memory\" checkpoints cover regular files, directories and symbolic links only"
