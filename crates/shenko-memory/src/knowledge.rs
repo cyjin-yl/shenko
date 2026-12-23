@@ -400,7 +400,7 @@ impl GitKnowledgeStore {
             let tree = self.run_git_indexed(&index.0, &["write-tree"])?.trim().to_string();
             let head_tree = (!head.is_empty())
                 .then(|| {
-                    self.run_git_command(&[
+                    self.run_git(&[
                         "rev-parse",
                         "--verify",
                         "--quiet",
@@ -416,7 +416,7 @@ impl GitKnowledgeStore {
                     args.extend(["-p", &head]);
                 }
                 args.extend(["-m", message]);
-                let commit = self.run_git_command(&args)?.trim().to_string();
+                let commit = self.run_git(&args)?.trim().to_string();
                 ensure!(!commit.is_empty(), "memory document commit-tree produced no commit");
                 self.move_head(&commit)?;
                 commit
@@ -492,23 +492,32 @@ impl GitKnowledgeStore {
         Ok(staged)
     }
 
-    /// Seal these exact bytes as a blob without any filter: the object store
-    /// receives the bytes the publication verified, not a filtered form.
-    fn write_blob(&self, bytes: &[u8]) -> Result<String> {
-        let output = Command::new("git")
+    /// One Git command on this repository. No hook runs, the identity never
+    /// comes from repository configuration, and what the command writes is on
+    /// disk when it returns: the ledger calls a commit published right after.
+    fn git(&self) -> Command {
+        let mut command = Command::new("git");
+        command
             .arg("--git-dir")
             .arg(&self.git_dir)
             .arg("--work-tree")
             .arg(&self.root)
-            .arg("-c")
+            .args(["-c", "core.fsync=objects,reference", "-c"])
             .arg(format!("core.hooksPath={}", self.hooks_dir().display()))
-            .args(["hash-object", "-w", "--no-filters", "--stdin"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
             .env("GIT_AUTHOR_NAME", "Shenko Memory")
             .env("GIT_AUTHOR_EMAIL", "memory@shenko.local")
             .env("GIT_COMMITTER_NAME", "Shenko Memory")
-            .env("GIT_COMMITTER_EMAIL", "memory@shenko.local")
+            .env("GIT_COMMITTER_EMAIL", "memory@shenko.local");
+        command
+    }
+
+    /// Seal these exact bytes as a blob without any filter: the object store
+    /// receives the bytes the publication verified, not a filtered form.
+    fn write_blob(&self, bytes: &[u8]) -> Result<String> {
+        let output = self.git()
+            .args(["hash-object", "-w", "--no-filters", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .spawn()
             .and_then(|mut child| {
                 use std::io::Write as _;
@@ -528,34 +537,6 @@ impl GitKnowledgeStore {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
     }
 
-    /// Run one Git plumbing command. No hook and no filter of this repository
-    /// runs here; the identity comes from the environment, never from a
-    /// repository-local configuration the guest could have written.
-    fn run_git_command(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new("git")
-            .arg("--git-dir")
-            .arg(&self.git_dir)
-            .arg("--work-tree")
-            .arg(&self.root)
-            .arg("-c")
-            .arg(format!("core.hooksPath={}", self.hooks_dir().display()))
-            .args(args)
-            .env("GIT_AUTHOR_NAME", "Shenko Memory")
-            .env("GIT_AUTHOR_EMAIL", "memory@shenko.local")
-            .env("GIT_COMMITTER_NAME", "Shenko Memory")
-            .env("GIT_COMMITTER_EMAIL", "memory@shenko.local")
-            .output()
-            .with_context(|| format!("execute git commit-tree {:?} in {}", args, self.root.display()))?;
-        ensure!(
-            output.status.success(),
-            "git {:?} failed in {}: {}",
-            args,
-            self.root.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-        Ok(String::from_utf8_lossy(&output.stdout).to_string())
-    }
-
     /// Move the checked-out branch to one commit. A detached HEAD moves
     /// itself, never a branch it does not name.
     fn move_head(&self, commit: &str) -> Result<()> {
@@ -564,9 +545,9 @@ impl GitKnowledgeStore {
             .trim()
             .to_string();
         if reference.is_empty() {
-            self.run_git_command(&["update-ref", "--no-deref", "HEAD", commit])?;
+            self.run_git(&["update-ref", "--no-deref", "HEAD", commit])?;
         } else {
-            self.run_git_command(&["update-ref", &reference, commit])?;
+            self.run_git(&["update-ref", &reference, commit])?;
         }
         Ok(())
     }
@@ -574,19 +555,9 @@ impl GitKnowledgeStore {
     /// Run one git command against a private index, so staging publication
     /// never disturbs the index another chain is staging into.
     fn run_git_indexed(&self, index: &Path, args: &[&str]) -> Result<String> {
-        let output = Command::new("git")
-            .arg("--git-dir")
-            .arg(&self.git_dir)
-            .arg("--work-tree")
-            .arg(&self.root)
-            .arg("-c")
-            .arg(format!("core.hooksPath={}", self.hooks_dir().display()))
+        let output = self.git()
             .args(args)
             .env("GIT_INDEX_FILE", index)
-            .env("GIT_AUTHOR_NAME", "Shenko Memory")
-            .env("GIT_AUTHOR_EMAIL", "memory@shenko.local")
-            .env("GIT_COMMITTER_NAME", "Shenko Memory")
-            .env("GIT_COMMITTER_EMAIL", "memory@shenko.local")
             .output()
             .with_context(|| format!("execute git {:?} in {}", args, self.root.display()))?;
         ensure!(
@@ -605,25 +576,11 @@ impl GitKnowledgeStore {
 
     fn run_git(&self, args: &[&str]) -> Result<String> {
         Ok(String::from_utf8_lossy(&self.run_git_bytes(args)?).to_string())
-   }
-
-    pub(crate) fn run_git_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
-        self.run_git_command_bytes(args)
     }
 
-    fn run_git_command_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
-        let output = Command::new("git")
-            .arg("--git-dir")
-            .arg(&self.git_dir)
-            .arg("--work-tree")
-            .arg(&self.root)
-            .arg("-c")
-            .arg(format!("core.hooksPath={}", self.hooks_dir().display()))
+    pub(crate) fn run_git_bytes(&self, args: &[&str]) -> Result<Vec<u8>> {
+        let output = self.git()
             .args(args)
-            .env("GIT_AUTHOR_NAME", "Shenko Memory")
-            .env("GIT_AUTHOR_EMAIL", "memory@shenko.local")
-            .env("GIT_COMMITTER_NAME", "Shenko Memory")
-            .env("GIT_COMMITTER_EMAIL", "memory@shenko.local")
             .output()
             .with_context(|| format!("execute git {:?} in {}", args, self.root.display()))?;
         ensure!(
