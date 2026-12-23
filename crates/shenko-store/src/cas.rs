@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
+use crate::object_references::ReferenceMemo;
 use shenko_types::object::{Digest, ObjectRef, SchemaRef, SealedObjectRef};
 use shenko_types::error::ShenkoError;
 
@@ -48,12 +49,20 @@ pub struct ContentStore {
     payload_read_bytes: AtomicU64,
     /// Where the next compact object of each family finds its base.
     chains: Mutex<Chains>,
+    /// References of recently walked JSON objects.
+    pub(crate) reference_memo: Mutex<ReferenceMemo>,
     /// Directory links whose ancestor directories THIS `ContentStore` already
     /// durably synced (`sync_directory`). Keyed by exact `(dev, ino, ctime)`
     /// so any unlink, replacement, or in-place mutation invalidates the entry;
     /// full disk-byte verification (`verify_file`) ALWAYS runs unconditionally.
     #[cfg(unix)]
     synced_links: RwLock<HashMap<Digest, SyncedLink>>,
+    /// Eager logical-identity dedup memo. Merges a logically-identical object
+    /// into the canonical representative already sealed instead of writing a
+    /// byte-distinct duplicate that only volatile transfer fields distinguish.
+    /// A write-path memo, not a source of truth: a hit re-checks presence and a
+    /// lost entry only re-seals once.
+    dedup: RwLock<crate::dedup::DedupIndex>,
 }
 
 /// Bound on remembered synced links. The map is only a skip-fsync cache: a
@@ -90,6 +99,19 @@ impl PendingObjectGraph<'_> {
     ) -> Result<ObjectRef, ShenkoError> {
         let cas = self.cas;
         let digest = Digest::blake3(data);
+        // Eager logical dedup, mirroring `seal_object`: child objects inside a
+        // graph build merge into an already-sealed logical representative. Only
+        // when a canonicalizer changed the identity; a logical hit must not skip
+        // the digest/size verification the content-addressed path performs.
+        let logical = crate::dedup::logical_identity(&digest, namespace, codec_name, codec_major,
+            media_type, data);
+        let dedup_applies = logical != digest;
+        if dedup_applies
+            && let Some(existing) = cas.dedup_lookup(&logical)
+            && cas.verify_object(&existing).is_ok()
+        {
+            return Ok(existing);
+        }
         let path = cas.object_path(&digest)?;
         let directories = &mut self.directories;
         #[cfg(unix)]
@@ -107,8 +129,12 @@ impl PendingObjectGraph<'_> {
             }
             Ok(())
         })?;
-        Ok(ContentStore::object_reference(&path, digest, data.len() as u64,
-            media_type, namespace, codec_name, codec_major))
+        let object = ContentStore::object_reference(&path, digest, data.len() as u64,
+            media_type, namespace, codec_name, codec_major);
+        if dedup_applies {
+            cas.dedup_insert(logical, object.clone());
+        }
+        Ok(object)
     }
 
     fn finish(self) -> io::Result<()> {
@@ -135,12 +161,15 @@ impl ContentStore {
         if !base.is_dir() {
             return Err(ShenkoError::not_found("CAS directory does not exist"));
         }
+        let dedup = RwLock::new(crate::dedup::DedupIndex::new(&base));
         Ok(Self {
             base,
             payload_read_bytes: AtomicU64::new(0),
             chains: Mutex::new(Chains::new()),
+            reference_memo: Mutex::default(),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
+            dedup,
         })
     }
 
@@ -153,12 +182,15 @@ impl ContentStore {
             sync_directory(directory)
                 .map_err(|error| ShenkoError::storage(format!("CAS directory sync: {error}")))?;
         }
+        let dedup = RwLock::new(crate::dedup::DedupIndex::new(&base));
         Ok(Self {
             base,
             payload_read_bytes: AtomicU64::new(0),
             chains: Mutex::new(Chains::new()),
+            reference_memo: Mutex::default(),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
+            dedup,
         })
     }
 
@@ -193,6 +225,16 @@ impl ContentStore {
         remember_synced(&mut self.synced_links.write(), digest.clone(), link);
     }
 
+    /// The canonical object a logical identity merges into, if already sealed.
+    fn dedup_lookup(&self, logical: &Digest) -> Option<ObjectRef> {
+        self.dedup.write().get(logical)
+    }
+
+    /// Record a new logical-identity mapping for the dedup memo.
+    fn dedup_insert(&self, logical: Digest, object: ObjectRef) {
+        self.dedup.write().insert(logical, object);
+    }
+
     pub fn seal_object(
         &self,
         data: &[u8],
@@ -202,6 +244,27 @@ impl ContentStore {
         codec_major: u32,
     ) -> Result<SealedObjectRef, ShenkoError> {
         let digest = Digest::blake3(data);
+        // Eager logical dedup: merge a logically-identical object into the
+        // canonical representative already sealed, instead of writing a
+        // byte-distinct duplicate that only volatile transfer fields separate.
+        // Only when a canonicalizer changed the identity; a logical hit must not
+        // skip the digest/size verification the content-addressed path performs.
+        let logical = crate::dedup::logical_identity(&digest, namespace, codec_name, codec_major,
+            media_type, data);
+        let dedup_applies = logical != digest;
+        if dedup_applies
+            && let Some(existing) = self.dedup_lookup(&logical)
+            && self.verify_object(&existing).is_ok()
+        {
+            return Ok(SealedObjectRef {
+                object: existing,
+                sealed_at: chrono::Utc::now(),
+                sealed_commit: shenko_types::commit::CommitRef {
+                    ledger_id: shenko_types::ids::EntityId::nil(),
+                    seq: shenko_types::ids::LedgerSeq::ZERO,
+                },
+            });
+        }
         let path = self.object_path(&digest)?;
         let family = cas_delta::eligible(media_type, data.len())
             .then(|| format!("{namespace}/{codec_name}"));
@@ -214,9 +277,13 @@ impl ContentStore {
             Ok(())
         })?;
 
+        let object = Self::object_reference(&path, digest, data.len() as u64,
+            media_type, namespace, codec_name, codec_major);
+        if dedup_applies {
+            self.dedup_insert(logical, object.clone());
+        }
         Ok(SealedObjectRef {
-            object: Self::object_reference(&path, digest, data.len() as u64,
-                media_type, namespace, codec_name, codec_major),
+            object,
             sealed_at: chrono::Utc::now(),
             sealed_commit: shenko_types::commit::CommitRef {
                 ledger_id: shenko_types::ids::EntityId::nil(),

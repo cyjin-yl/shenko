@@ -35,6 +35,8 @@ pub mod cas;
 mod cas_delta;
 mod object_upkeep;
 pub use object_upkeep::ObjectUpkeepReport;
+/// Eager content-addressed-store dedup keyed on logical event identity.
+mod dedup;
 pub mod sealed_json;
 /// Shared-CAS roots, publication leases and retained owner exclusions.
 pub mod roots;
@@ -62,6 +64,7 @@ pub mod recovery_sources;
 pub mod retained_objects;
 pub use retained_objects::{RetainedObjectSnapshot, RetentionLimits};
 mod object_gc;
+mod object_references;
 pub use object_gc::{ObjectGcPolicy, ObjectGcReport};
 pub mod semantic_wait;
 pub mod seat;

@@ -1538,7 +1538,7 @@ impl Store {
         }
         drop(_preimages);
         let object_roots = self.transition_object_roots(&transitions);
-        let (_, missing) = crate::timing::measure("capture.closure", || self.collect_closure(&object_roots)).map_err(storage_error)?;
+        let missing = crate::timing::measure("capture.closure", || self.missing_from_closure(&object_roots));
         if !missing.is_empty() {
             return Err(ShenkoError::ObjectClosureIncomplete { missing_count: missing.len() });
         }
@@ -1778,7 +1778,7 @@ impl Store {
         transition.validate_capture_shape()?;
         let _phase = crate::timing::Phase::new("materialize.closure");
         let roots = self.transition_object_roots(&transition.tables);
-        let (_, missing) = self.collect_closure(&roots).map_err(storage_error)?;
+        let missing = self.missing_from_closure(&roots);
         if !missing.is_empty() {
             return Err(ShenkoError::ObjectClosureIncomplete {
                 missing_count: missing.len(),

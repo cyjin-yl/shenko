@@ -576,8 +576,9 @@ impl Store {
             return Err(invalid("E1 codec and frozen fold disagree"));
         }
         if reference.codec.major == 1 {
-            let (_, missing) = self.collect_closure(std::slice::from_ref(reference)).map_err(storage_error)?;
-            if !missing.is_empty() { return Err(invalid("original E1 closure is incomplete")); }
+            if !self.missing_from_closure(std::slice::from_ref(reference)).is_empty() {
+                return Err(invalid("original E1 closure is incomplete"));
+            }
         } else if envelope.is_none() {
             self.native_evidence_closure(reference, None)?;
         }
