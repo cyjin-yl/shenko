@@ -653,6 +653,13 @@ fn input_history_recovers_committed_selection_from_sealed_s0_and_s1() -> anyhow:
     assert_eq!(history.items[0].payload["content"], message.content);
     assert_eq!(history.items[0].view.selected_step_id, view.selected_step_id);
     assert_eq!(history.items[0].view.committed_at, view.committed_at);
+    // A settled page reads no plan again; a receipt query still verifies it.
+    let settled = reopened.cas.payload_read_bytes();
+    let again = WebInputService::history(&reopened, agent, None, 8)?;
+    assert_eq!(again.items[0].view.selected_step_id, view.selected_step_id);
+    assert_eq!(reopened.cas.payload_read_bytes(), settled);
+    reader.get(&message.submission_id, &message.subject_id, None);
+    assert!(reopened.cas.payload_read_bytes() > settled);
     Ok(())
 }
 

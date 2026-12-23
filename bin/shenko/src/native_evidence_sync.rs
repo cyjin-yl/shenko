@@ -1,8 +1,11 @@
 //! Authenticated bounded E1 delivery, separate from chosen control and archives.
+use std::{collections::HashSet, sync::LazyLock};
+
 use anyhow::{Context as _, Result, ensure};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use shenko_node::{Identity, Node, Request, SyncPeer};
-use shenko_store::{NativeEvidenceDeliveryOutcome, Store};
+use shenko_store::{NativeEvidenceDeliveryOutcome, NativeEvidenceDeliveryState, Store};
 use shenko_types::{ids::EntityId, native_evidence::*, object::Digest};
 use tokio_util::sync::CancellationToken;
 
@@ -198,6 +201,11 @@ fn validate_page(
     Ok(())
 }
 
+/// Deliveries that this process verified in full, by receiving ledger. Applied
+/// evidence is verified again once after each process start, which finds
+/// evidence lost or changed on disk.
+static VERIFIED: LazyLock<Mutex<HashSet<(EntityId, EntityId)>>> = LazyLock::new(Default::default);
+
 /// The caller obtains the peer from this installation's registered SSH routes.
 /// Losing a reply can only repeat factual intake, never arm a new operation.
 pub(super) fn pull(
@@ -294,6 +302,11 @@ pub(super) fn pull(
                 item: item.clone(),
             };
             let retained = store.queue_native_evidence_delivery(&delivery)?;
+            let verified = (store.ledger.ledger_id(), retained.delivery_id);
+            if retained.state == NativeEvidenceDeliveryState::Applied && VERIFIED.lock().contains(&verified) {
+                report.already_applied += 1;
+                continue;
+            }
             let objects = match &item.availability {
                 NativeEvidenceAvailability::Sealed { evidence_ref } => node
                     .pull_native_evidence_objects(evidence_ref, &mut |request| {
@@ -319,9 +332,11 @@ pub(super) fn pull(
                 NativeEvidenceDeliveryOutcome::Applied { .. } => report.applied += 1,
                 NativeEvidenceDeliveryOutcome::AlreadyApplied { .. } => report.already_applied += 1,
                 NativeEvidenceDeliveryOutcome::ReconciliationRequired { .. } => {
-                    report.reconciliation_required += 1
+                    report.reconciliation_required += 1;
+                    continue;
                 }
             }
+            VERIFIED.lock().insert(verified);
         }
         report.pages += 1;
         report.source = Some(page.source);

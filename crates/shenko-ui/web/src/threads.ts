@@ -256,7 +256,7 @@ export function isAttentionTask(task: { role?: unknown; kind?: unknown; state?: 
     && ['running', 'pending', 'waiting', 'queued'].includes(String(task.state));
 }
 
-const TASK_STATES = ['pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal', 'succeeded', 'failed', 'cancelled'] as const;
+const TASK_STATES = ['pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal', 'succeeded', 'failed', 'cancelled', 'superseded'] as const;
 
 /// A task state in the owner's language; an unrecognized state stays as the
 /// store wrote it rather than being mapped to a near word.

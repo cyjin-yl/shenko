@@ -363,19 +363,45 @@ export function formatTime(value: unknown): string {
   return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`;
 }
 
+const dayFormats = new Map<string, Intl.DateTimeFormat>();
+/** Labels of the days shown, valid while `labelledToday` is today. */
+const dayLabels = new Map<string, string>();
+let labelledToday = '';
+
 export function dayLabel(value: string | null): string {
   if (value === null) return t('time.unknown');
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return t('time.unknown');
   const now = new Date();
+  const locale = preferredLocale();
+  const today = now.toDateString();
+  if (today !== labelledToday) {
+    labelledToday = today;
+    dayLabels.clear();
+  }
+  const key = `${locale} ${date.toDateString()}`;
+  const known = dayLabels.get(key);
+  if (known !== undefined) return known;
+  const label = buildDayLabel(date, now, locale);
+  dayLabels.set(key, label);
+  return label;
+}
+
+function buildDayLabel(date: Date, now: Date, locale: ReturnType<typeof preferredLocale>): string {
   const sameDay = (left: Date, right: Date) => left.getFullYear() === right.getFullYear()
     && left.getMonth() === right.getMonth() && left.getDate() === right.getDate();
   const yesterday = new Date(now);
   yesterday.setDate(now.getDate() - 1);
-  const base = new Intl.DateTimeFormat(preferredLocale(), {
-    month: 'short', day: 'numeric', weekday: 'short',
-    ...(date.getFullYear() === now.getFullYear() ? {} : { year: 'numeric' as const }),
-  }).format(date);
+  const withYear = date.getFullYear() !== now.getFullYear();
+  const formatKey = `${locale} ${withYear}`;
+  let format = dayFormats.get(formatKey);
+  if (!format) {
+    format = new Intl.DateTimeFormat(locale, {
+      month: 'short', day: 'numeric', weekday: 'short', ...(withYear ? { year: 'numeric' as const } : {}),
+    });
+    dayFormats.set(formatKey, format);
+  }
+  const base = format.format(date);
   if (sameDay(date, now)) return t('time.today', { date: base });
   if (sameDay(date, yesterday)) return t('time.yesterday', { date: base });
   return base;

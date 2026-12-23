@@ -635,12 +635,9 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
 }) {
   const out: React.ReactNode[] = [];
   let lastDay = '';
-  const localTimestamp = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
   messages.forEach((message, index) => {
-    const at = message.at ? Date.parse(message.at) : NaN;
-    const timestamp = Number.isFinite(at) ? localTimestamp.format(at) : undefined;
-    if (timestamp && message.kind === 'message') {
-      const day = dayLabel(message.at ?? null);
+    if (message.kind === 'message' && message.at && Number.isFinite(Date.parse(message.at))) {
+      const day = dayLabel(message.at);
       if (day !== lastDay) out.push(<p className="im-time" key={`day-${message.key}`}>{day}</p>);
       lastDay = day;
     }
@@ -653,60 +650,103 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
       );
       return;
     }
-    const previous = messages[index - 1];
-    const next = messages[index + 1];
     const same = (other?: ThreadMessage) => other && other.kind === 'message' && other.from.id === message.from.id;
-    const self = message.from.id === viewer;
-    const first = !same(previous);
-    const tail = !same(next);
-    const attachment = message.text === '' && message.node ? renderAttachment(message) : null;
-    const actions = messageActions(message);
-    out.push(
-      <div
-        className={`im-msg ${self ? 'is-self' : 'is-other'}${first ? ' is-first' : ''}${tail ? ' is-tail' : ''}`}
-        key={message.key}
-        data-message-key={message.key}
-        data-entry-key={message.node?.node_id}
-      >
-        {!self && group && first && <span className="im-sender">{message.from.name}</span>}
-        {message.attachments && message.attachments.length > 0 && (
-          <div className="im-attachments">
-            {message.attachments.map((file) => <AttachmentView key={file.digest} file={file} />)}
-          </div>
-        )}
-        {(message.text || message.parts?.length || attachment || message.tone === 'pending' || !message.attachments?.length) && <div className="im-line">
-          {!self && group && <span className="im-avatar-slot">{tail && <span className={`monogram role-${message.from.role}`}>{initials(message.from.name)}</span>}</span>}
-          {attachment ?? (
-            <MessageBubble side={self ? 'self' : 'other'} tail={tail} tone={message.tone ?? 'plain'}>
-              {message.tag && <span className="bubble-tag">{message.tone === 'steer' && <Icon name="steer" size={12} />}{message.tag}</span>}
-              {message.parts?.length ? message.parts.map((part, index) => {
-                if (part.kind === 'text') return <span key={index} className="bubble-text">{part.text}</span>;
-                if (part.kind === 'attachment') return <AttachmentView key={index} file={part.file} />;
-                return <span key={index} className="im-unavailable">{t('channel.attachmentUnavailable', { name: part.name })}</span>;
-              }) : message.tone === 'pending' && !message.text
-                ? <span className="typing" aria-label={t('timeline.streaming')}><i /><i /><i /></span>
-                : message.from.role === 'owner' || message.from.role === 'person'
-                  ? <span className="bubble-text">{message.text}</span>
-                  : <Markdown text={message.text} />}
-            </MessageBubble>
-          )}
-        </div>}
-        {(timestamp || message.meta || actions.length > 0) && (
-          <div className="im-meta">
-            {timestamp && <time dateTime={message.at} title={timestamp}>{formatTime(message.at)}</time>}
-            {message.meta && <span>{message.meta}</span>}
-            {actions.map((action) => (
-              <button key={action.id} type="button" className="im-link" data-action-id={action.id} onClick={() => message.node && emit(message.node.node_id, action.id)}>
-                {action.label}
-              </button>
-            ))}
-          </div>
-        )}
-      </div>,
-    );
+    out.push(<MessageRow
+      key={message.key}
+      message={message}
+      self={message.from.id === viewer}
+      group={group}
+      first={!same(messages[index - 1])}
+      tail={!same(messages[index + 1])}
+      actions={messageActions(message)}
+      renderAttachment={renderAttachment}
+      emit={emit}
+    />);
   });
   return <>{out}</>;
 }
+
+const localTimestamp = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
+
+interface MessageRowProps {
+  message: ThreadMessage;
+  self: boolean;
+  group: boolean;
+  first: boolean;
+  tail: boolean;
+  actions: Array<{ id: string; label: string }>;
+  renderAttachment: (message: ThreadMessage) => React.ReactNode;
+  emit: Emit;
+}
+
+/** A message that is only its UI node, such as a document. */
+const isNodeOnly = (message: ThreadMessage) => message.text === '' && message.node !== undefined;
+
+/** Compares what the row shows. Submissions change in place, so the node behind
+ * a message proves nothing; a node-only row always renders again. */
+function sameMessageRow(previous: MessageRowProps, next: MessageRowProps): boolean {
+  const a = previous.message;
+  const b = next.message;
+  return !isNodeOnly(a) && !isNodeOnly(b)
+    && a.text === b.text && a.tone === b.tone && a.meta === b.meta && a.tag === b.tag && a.at === b.at
+    && a.from.id === b.from.id && a.from.name === b.from.name && a.from.role === b.from.role
+    && a.attachments === b.attachments && a.parts === b.parts && a.node?.node_id === b.node?.node_id
+    && previous.self === next.self && previous.group === next.group
+    && previous.first === next.first && previous.tail === next.tail
+    && previous.emit === next.emit
+    && previous.actions.length === next.actions.length
+    && previous.actions.every((action, index) => action.id === next.actions[index].id);
+}
+
+const MessageRow = React.memo(function MessageRow({
+  message, self, group, first, tail, actions, renderAttachment, emit,
+}: MessageRowProps) {
+  const at = message.at ? Date.parse(message.at) : NaN;
+  const timestamp = Number.isFinite(at) ? localTimestamp.format(at) : undefined;
+  const attachment = isNodeOnly(message) ? renderAttachment(message) : null;
+  return (
+    <div
+      className={`im-msg ${self ? 'is-self' : 'is-other'}${first ? ' is-first' : ''}${tail ? ' is-tail' : ''}`}
+      data-message-key={message.key}
+      data-entry-key={message.node?.node_id}
+    >
+      {!self && group && first && <span className="im-sender">{message.from.name}</span>}
+      {message.attachments && message.attachments.length > 0 && (
+        <div className="im-attachments">
+          {message.attachments.map((file) => <AttachmentView key={file.digest} file={file} />)}
+        </div>
+      )}
+      {(message.text || message.parts?.length || attachment || message.tone === 'pending' || !message.attachments?.length) && <div className="im-line">
+        {!self && group && <span className="im-avatar-slot">{tail && <span className={`monogram role-${message.from.role}`}>{initials(message.from.name)}</span>}</span>}
+        {attachment ?? (
+          <MessageBubble side={self ? 'self' : 'other'} tail={tail} tone={message.tone ?? 'plain'}>
+            {message.tag && <span className="bubble-tag">{message.tone === 'steer' && <Icon name="steer" size={12} />}{message.tag}</span>}
+            {message.parts?.length ? message.parts.map((part, index) => {
+              if (part.kind === 'text') return <span key={index} className="bubble-text">{part.text}</span>;
+              if (part.kind === 'attachment') return <AttachmentView key={index} file={part.file} />;
+              return <span key={index} className="im-unavailable">{t('channel.attachmentUnavailable', { name: part.name })}</span>;
+            }) : message.tone === 'pending' && !message.text
+              ? <span className="typing" aria-label={t('timeline.streaming')}><i /><i /><i /></span>
+              : message.from.role === 'owner' || message.from.role === 'person'
+                ? <span className="bubble-text">{message.text}</span>
+                : <Markdown text={message.text} />}
+          </MessageBubble>
+        )}
+      </div>}
+      {(timestamp || message.meta || actions.length > 0) && (
+        <div className="im-meta">
+          {timestamp && <time dateTime={message.at} title={timestamp}>{formatTime(message.at)}</time>}
+          {message.meta && <span>{message.meta}</span>}
+          {actions.map((action) => (
+            <button key={action.id} type="button" className="im-link" data-action-id={action.id} onClick={() => message.node && emit(message.node.node_id, action.id)}>
+              {action.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}, sameMessageRow);
 
 /// An attachment as Messages shows one: a photo stands alone with rounded
 /// corners; any other file is a card with its name and size that downloads

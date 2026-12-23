@@ -15,7 +15,7 @@ import {
   type UiProjection,
   type ViewName,
 } from './projection';
-import { applyDisplayIntent, DRAFT_KEY, storageSet } from './ui-preferences';
+import { applyDisplayIntent, DRAFT_KEY, ReadingPlace, storageSet } from './ui-preferences';
 import { saveSubmission, saveAction, storedActions, type PendingAction } from './pending-inputs';
 import { initialState } from './live-state';
 import { isObject, validRevision } from './live-validation';
@@ -27,6 +27,10 @@ import { UiApi } from './ui-api';
 import { readTimelineHistory, saveTimelineHistory } from './timeline-history';
 
 const RECEIPT_REFRESH_MS = 2000;
+const PAINT_MS = 50;
+const MAX_PAINT_GAP_MS = 500;
+/** Longer than a scheduler hop, so the timer runs after the renderer's own task. */
+const PAINT_PROBE_MS = 16;
 const VALID_VIEWS: Record<ViewName, true> = { timeline: true, tasks: true, memory: true, config: true, playground: true };
 
 function uid(): string {
@@ -47,6 +51,17 @@ class LiveController implements ProjectionController {
   private listeners = new Set<() => void>();
   private revision = 0;
   private cached: UiProjection;
+  /** The state changed after `cached` was built. */
+  private stale = false;
+  /** Listeners have not been told about the newest state. */
+  private unpainted = false;
+  private paintTimer: number | null = null;
+  private nextPaintAt = 0;
+  private paintedDraft = this.state.draft;
+  private handlingIntent = false;
+  /** A reading place changes no action and nothing on screen, so moving it only makes `cached` stale. */
+  private placeMoved = false;
+  private readonly place = new ReadingPlace(() => { this.placeMoved = true; }, () => this.emit());
   private readonly api = new UiApi();
   private readonly readModels: LiveReadModels;
   private readonly timeline: TimelineReducer;
@@ -56,6 +71,11 @@ class LiveController implements ProjectionController {
   private inspectActive = false;
   private historyScope = document.documentElement.dataset.timelineScope || '';
   private historyTimer: number | null = null;
+  private replayEpoch = '';
+  /// The newest committed step received, and the one before it. Documents
+  /// follow their step, so only the earlier step is known to be complete.
+  private newestCommitted: { seq: number; step: string } | undefined;
+  private resumeAfter: { seq: number; step: string } | undefined;
   private receiptTimer: number | null = null;
   /// One durable origin identity per (key, exact desired bytes): pressing save
   /// again for the same value resolves the original change instead of
@@ -95,6 +115,7 @@ class LiveController implements ProjectionController {
     });
     this.timeline = new TimelineReducer(this.state, () => this.emit(), this.readModels);
     this.transport = new SocketTransport({
+      resume: () => this.resumeQuery(),
       connection: (connection, seconds) => {
         this.state.connection = connection;
         this.state.reconnect_seconds = seconds;
@@ -123,6 +144,11 @@ class LiveController implements ProjectionController {
   }
 
   projection(): UiProjection {
+    if (this.stale || this.placeMoved) {
+      this.cached = buildProjection(this.state, ++this.revision);
+      this.stale = false;
+      this.placeMoved = false;
+    }
     return this.cached;
   }
 
@@ -131,15 +157,61 @@ class LiveController implements ProjectionController {
     return () => this.listeners.delete(listener);
   }
 
+  /** Socket frames and read results share one paint. An intent paints before
+   * dispatch returns, and a changed draft paints at once because the next
+   * keystroke edits the text on screen. */
   private emit(): void {
     this.queueHistorySave();
-    this.cached = buildProjection(this.state, ++this.revision);
+    this.stale = true;
+    this.unpainted = true;
+    if (this.handlingIntent) return;
+    if (this.state.draft !== this.paintedDraft) this.notify();
+    else this.schedulePaint();
+  }
+
+  private notify(): void {
+    this.unpainted = false;
+    this.paintedDraft = this.state.draft;
     this.listeners.forEach((listener) => listener());
+  }
+
+  private schedulePaint(): void {
+    if (this.paintTimer !== null || this.disposed) return;
+    this.paintTimer = window.setTimeout(() => this.paint(), Math.max(PAINT_MS, this.nextPaintAt - performance.now()));
+  }
+
+  /** Paints that follow each other leave a gap as long as the last one took,
+   * so a long history cannot keep the main thread busy. A frame after a quiet
+   * time waits only PAINT_MS. */
+  private paint(): void {
+    this.paintTimer = null;
+    if (!this.unpainted) return;
+    const started = performance.now();
+    this.notify();
+    this.paintTimer = window.setTimeout(() => {
+      this.paintTimer = null;
+      const now = performance.now();
+      this.nextPaintAt = now + Math.min(MAX_PAINT_GAP_MS, now - started);
+      if (this.unpainted) this.schedulePaint();
+    }, PAINT_PROBE_MS);
   }
 
   dispatch(intent: UiIntent): void {
     if (this.disposed) return;
-    const current = this.cached;
+    const waiting = this.unpainted;
+    this.unpainted = false;
+    this.handlingIntent = true;
+    try {
+      this.handleIntent(intent);
+    } finally {
+      this.handlingIntent = false;
+      if (this.unpainted) this.notify();
+      else this.unpainted = waiting;
+    }
+  }
+
+  private handleIntent(intent: UiIntent): void {
+    const current = this.stale ? this.projection() : this.cached;
     const action = current.actions[intent.action_id];
     if (
       intent.schema_version !== UI_INTENT_SCHEMA ||
@@ -160,7 +232,7 @@ class LiveController implements ProjectionController {
       this.emit();
       return;
     }
-    if (applyDisplayIntent(this.state, action.kind, intent.payload, () => this.emit())) return;
+    if (applyDisplayIntent(this.state, action.kind, intent.payload, () => this.emit(), this.place)) return;
 
     switch (action.kind) {
       case 'view.select': {
@@ -704,6 +776,25 @@ class LiveController implements ProjectionController {
     this.transport.send(JSON.stringify({ schema_version: 2, type: 'inspect_subscription', enabled: this.inspectActive }));
   }
 
+  private forgetReplayPosition(): void {
+    this.newestCommitted = undefined;
+    this.resumeAfter = undefined;
+  }
+
+  private noteReplayPosition(data: Record<string, unknown>): void {
+    if (typeof data.step_id !== 'string' || !validRevision(data.commit_seq)) return;
+    if (data.step_id !== this.newestCommitted?.step) this.resumeAfter = this.newestCommitted;
+    this.newestCommitted = { seq: data.commit_seq, step: data.step_id };
+  }
+
+  private resumeQuery(): string {
+    if (!this.resumeAfter) return '';
+    return `?${new URLSearchParams({
+      branch: this.historyScope.split('/')[1], epoch: this.replayEpoch,
+      after_seq: String(this.resumeAfter.seq), after_step: this.resumeAfter.step,
+    })}`;
+  }
+
   private onOpen(): void {
       // Attest this connection's display facts so the server degrades
       // documents to what THIS surface can actually render.
@@ -776,10 +867,14 @@ class LiveController implements ProjectionController {
         if (data.subject_id === null || typeof data.subject_id === 'string' && data.subject_id.length > 0) {
           this.state.subject_id = data.subject_id;
         }
+        const replayEpoch = typeof data.replay_epoch === 'string' ? data.replay_epoch : '';
+        if (replayEpoch !== this.replayEpoch) this.forgetReplayPosition();
+        this.replayEpoch = replayEpoch;
         if (Object.hasOwn(data, 'branch_id')) {
           const scope = typeof data.subject_id === 'string' && typeof data.branch_id === 'string'
             ? `${data.subject_id}/${data.branch_id}` : '';
           if (scope !== this.historyScope) {
+            this.forgetReplayPosition();
             this.timeline.dispose();
             this.state.timeline = [];
             this.state.steps_inspect = {};
@@ -865,6 +960,7 @@ class LiveController implements ProjectionController {
       }
       if (data.type === 'timeline_part') {
         this.timeline.handleTimelinePart(data);
+        this.noteReplayPosition(data);
         return;
       }
       if (data.type === 'inspect_reasoning') {
@@ -889,6 +985,7 @@ class LiveController implements ProjectionController {
         this.emit();
         void this.readModels.loadTasks();
         void this.readModels.loadSelf();
+        this.readModels.noteWorksRevision(data.works_revision);
       }
     } catch {
       // One malformed DTO or projection is contained; transport stays alive.
@@ -1119,6 +1216,9 @@ class LiveController implements ProjectionController {
       this.historyTimer = null;
       saveTimelineHistory(this.historyScope, this.state);
     }
+    this.place.flush();
+    if (this.paintTimer !== null) clearTimeout(this.paintTimer);
+    this.paintTimer = null;
     this.transport.dispose();
     this.readModels.dispose();
     this.timeline.dispose();
