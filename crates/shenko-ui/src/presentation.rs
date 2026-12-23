@@ -644,6 +644,25 @@ impl PresentationService {
         (documents, errors)
     }
 
+    /// The documents of a step from before the cached ones. They fill free
+    /// places only, so reading history never evicts a newer document.
+    pub fn project_older(
+        &self,
+        text: &str,
+        source_step_id: EntityId,
+        source_commit: shenko_types::commit::CommitRef,
+    ) -> (Vec<ExtractedDocument>, Vec<DocumentExtractionError>) {
+        let (documents, errors) = extract_documents(text, source_step_id, source_commit);
+        let mut cache = self.cache.lock();
+        for extracted in &documents {
+            let key = format!("{}:{}", extracted.document.document_id, extracted.document.revision);
+            if cache.len() < self.capacity && !cache.iter().any(|entry| entry.key == key) {
+                cache.push_front(CacheEntry { key, document: extracted.document.clone(), digest: extracted.digest.clone() });
+            }
+        }
+        (documents, errors)
+    }
+
     /// Look up a cached validated document by identity + revision.
     pub fn document(&self, document_id: &str, revision: &str) -> Option<SemanticDocument> {
         let key = format!("{document_id}:{revision}");

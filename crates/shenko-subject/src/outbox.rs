@@ -88,23 +88,41 @@ pub fn committed_after(
     store
         .committed_decisions_after(subject_id, seq, after_step_id, limit)?
         .into_iter()
-        .map(|(replay_seq, step, decision)| {
-            let identity_revision = store
-                .identity_receipt(step.step_id)?
-                .and_then(|r| r.outcome.revision());
-            Ok(OutboxMessage {
-                kind: content_kind(&decision.output).into(),
-                step: step.step_no,
-                step_id: step.step_id,
-                origin: store.step_output_origin(subject_id, &step)?,
-                commit_ref: step
-                    .commit_ref
-                    .ok_or_else(|| anyhow::anyhow!("missing committed ref"))?,
-                replay_seq,
-                text: decision.output.text,
-                publications: decision.publication_intents,
-                identity_revision,
-            })
-        })
+        .map(|decision| committed_message(store, subject_id, decision))
         .collect()
+}
+
+/// The committed steps at these positions, in the given order.
+pub fn committed_at(
+    store: &shenko_store::Store,
+    subject_id: shenko_types::ids::EntityId,
+    positions: &[shenko_store::intents::CommittedPosition],
+) -> anyhow::Result<Vec<OutboxMessage>> {
+    positions
+        .iter()
+        .map(|at| committed_message(store, subject_id, store.committed_decision_at(*at)?))
+        .collect()
+}
+
+fn committed_message(
+    store: &shenko_store::Store,
+    subject_id: shenko_types::ids::EntityId,
+    (replay_seq, step, decision): (u64, shenko_types::subject::SubjectStep, shenko_types::subject::StepDecision),
+) -> anyhow::Result<OutboxMessage> {
+    let identity_revision = store
+        .identity_receipt(step.step_id)?
+        .and_then(|r| r.outcome.revision());
+    Ok(OutboxMessage {
+        kind: content_kind(&decision.output).into(),
+        step: step.step_no,
+        step_id: step.step_id,
+        origin: store.step_output_origin(subject_id, &step)?,
+        commit_ref: step
+            .commit_ref
+            .ok_or_else(|| anyhow::anyhow!("missing committed ref"))?,
+        replay_seq,
+        text: decision.output.text,
+        publications: decision.publication_intents,
+        identity_revision,
+    })
 }
