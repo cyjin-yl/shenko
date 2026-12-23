@@ -35,6 +35,8 @@ pub mod cas;
 mod cas_delta;
 mod object_upkeep;
 pub use object_upkeep::ObjectUpkeepReport;
+/// Eager content-addressed-store dedup keyed on logical event identity.
+mod dedup;
 pub mod sealed_json;
 /// Shared-CAS roots, publication leases and retained owner exclusions.
 pub mod roots;
