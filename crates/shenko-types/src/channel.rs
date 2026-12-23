@@ -89,11 +89,11 @@ pub struct ChannelOperation {
 /// bytes. One function to build it, so decode and verification cannot
 /// drift.
 pub fn channel_operation_content(operation: &str, params: &Value) -> String {
-    serde_json::to_string(&serde_json::json!({
+    serde_json::json!({
         "operation": operation,
         "params": params,
-    }))
-    .expect("operation content is a JSON document")
+    })
+    .to_string()
 }
 
 impl ChannelOperation {
