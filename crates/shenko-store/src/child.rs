@@ -2723,18 +2723,44 @@ fn operation_exists(conn: &rusqlite::Connection, id: EntityId) -> Result<bool> {
         .is_some())
 }
 
+impl Store {
+    /// Whether any operation or task belongs to this task.
+    pub fn task_owns_work(&self, task_id: EntityId) -> Result<bool> {
+        Ok(self.ledger.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE json_extract(data,'$.task_id')=?1)
+                 OR EXISTS(SELECT 1 FROM tasks WHERE json_extract(data,'$.owner.kind')='task'
+                           AND json_extract(data,'$.owner.id')=?1)",
+            [task_id.to_string()], |row| row.get(0))?)
+    }
+}
+
+/// Whether a task still waits for work it owns. A handler that failed before
+/// it armed an operation is over: nothing was sent, and its park is never
+/// claimed again. Work such a child owned itself still counts.
 pub(crate) fn unfinished_children(conn: &rusqlite::Connection, task_id: EntityId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT 1 FROM tasks
-             WHERE json_extract(data,'$.owner.kind')='task'
-               AND json_extract(data,'$.owner.id')=?1
-               AND json_extract(data,'$.background')=0
-               AND json_extract(data,'$.state.status')!='terminal' LIMIT 1",
-        )?
-        .query_row([task_id.to_string()], |_| Ok(()))
-        .optional()?
-        .is_some())
+    let mut open = conn.prepare_cached(
+        "SELECT task_id,
+                json_extract(data,'$.state.status')='pending'
+                AND json_extract(data,'$.memos.native_park') IS 'handler_failed'
+                AND NOT EXISTS(SELECT 1 FROM operations
+                               WHERE json_extract(operations.data,'$.task_id')=tasks.task_id)
+         FROM tasks
+         WHERE json_extract(data,'$.owner.kind')='task'
+           AND json_extract(data,'$.owner.id')=?1
+           AND json_extract(data,'$.background')=0
+           AND json_extract(data,'$.state.status')!='terminal'",
+    )?;
+    let mut owners = vec![task_id.to_string()];
+    while let Some(owner) = owners.pop() {
+        let mut rows = open.query([owner])?;
+        while let Some(row) = rows.next()? {
+            if !row.get::<_, bool>(1)? {
+                return Ok(true);
+            }
+            owners.push(row.get(0)?);
+        }
+    }
+    Ok(false)
 }
 
 fn child_log(tx: &Transaction<'_>, store: &Store, commit: CommitRef, count: i64) -> Result<()> {

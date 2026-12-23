@@ -10,18 +10,20 @@
 
 浏览器是原生可发现、可解释的受委派能力：worker 通过类型化原生任务（native task kind）打开/复用标签页、导航、观察、交互并取得结构化结果；目标上，授予的 `browser.*` 同时是 [WASM shell](../decisions/0015-unified-wasm-space-2026-12-23.md#shell) 里的命令，授权与回执不变（尚未实现）；本包不新增第二条 agent 循环，不内置自主策略。`shenko browser` CLI 子命令是同一 `BrowserProvider` 的直接驱动面，仅用于原生验证与诊断。
 
-内建 provider 只启动节点上已有的引擎，并实测 `--version`。选择顺序：请求中点名的引擎 → `SHENKO_BROWSER_ENGINE` → [已启用插件供给的引擎](#browser-engine-plugin) → 已安装的浏览器（`chromium`/`chrome`、`firefox`/`camoucat`/`camoufox` 的系统与 PATH 候选）。没有偏好时，已被浏览器使用过的 profile 保持它的引擎族（族记录在盘上，进程重启后仍有效）；该族当前没有可用引擎时，打开会话返回错误并写明原因，不改用另一族，因为另一族读不到其中的登录态。点名引擎可以用另一族打开它，但不改变记录的族。新 profile 用顺序中的第一个。内建 provider 从不自己下载浏览器；下载只由已安装的引擎插件完成。无可用引擎时打开会话返回明确错误，写明插件尚未就绪的原因。默认虚拟显示（Xvfb）+ 有头引擎 = virtual-headed；`SHENKO_BROWSER_DISPLAY` 可指向人类显示域；`mode: headless` 显式真无头。节点无任何显示能力时，`auto` 模式如实降级为 headless 并在 `mode_degradation` 记录原因。
+内建 provider 只启动节点上已有的引擎，并实测 `--version`。选择顺序：请求中点名的引擎 → `SHENKO_BROWSER_ENGINE` → [已启用插件供给的引擎](#browser-engine-plugin) → 已安装的浏览器（`chromium`/`chrome`、`firefox`/`camoucat`/`camoufox` 的系统与 PATH 候选）。`engine` 可以是 `auto`（无偏好）、`chromium` 或 `firefox`（只选该家族）、程序名，或绝对路径；路径可以直接指向程序，也可以指向 Playwright 式的安装目录（其中含 `chrome-linux/chrome`、`chrome-linux64/chrome` 或 `firefox/firefox`）。指名的程序不存在是错误，不改用别的引擎。没有偏好时，已被浏览器使用过的 profile 保持它的引擎族（族记录在盘上，进程重启后仍有效）；该族当前没有可用引擎时，打开会话返回错误并写明原因，不改用另一族，因为另一族读不到其中的登录态。点名引擎可以用另一族打开它，但不改变记录的族。新 profile 用顺序中的第一个。内建 provider 从不自己下载浏览器；下载只由已安装的引擎插件完成。无可用引擎时打开会话返回明确错误，写明插件尚未就绪的原因。默认虚拟显示（Xvfb）+ 有头引擎 = virtual-headed；`SHENKO_BROWSER_DISPLAY` 可指向人类显示域；`mode: headless` 显式真无头。节点无任何显示能力时，`auto` 模式如实降级为 headless 并在 `mode_degradation` 记录原因。私有 Xvfb 用 SIGTERM 停止，由它自己删除锁文件与 socket；选择显示号时，持有者已死的残留文件被清除，仍有服务应答的显示号不动。
 
 ## 2 协议适配层
 
 `protocol.rs` 定义引擎无关 `BrowserProtocol` trait（目标/标签页、导航、JS 求值、点击/输入/滚轮、cookie/storageState、截图、AX、关闭），两种真实适配：
 
-- `protocol_cdp.rs` — Chromium DevTools Protocol（`Target.createTarget` + flatten session、`Page`/`Runtime`/`Input`/`Storage`/`Accessibility`），endpoint 从 DevToolsActivePort 文件读取，端口 0 由浏览器自选，不猜测。
+- `protocol_cdp.rs` — Chromium DevTools Protocol（`Target.createTarget` + flatten session、`Page`/`Runtime`/`Input`/`Storage`/`Accessibility`），端口 0 由浏览器自选，浏览器级 WebSocket 地址（端口与每进程唯一的路径）直接从 profile 的 DevToolsActivePort 文件读取，不猜测，也不经过 HTTP 发现端点。
 - `protocol_bidi.rs` — WebDriver BiDi（Firefox 族，含 Camoucat；`session.new` + browsingContext/script/storage/input 模块），ws URL 从引擎 stderr 解析。对话框按与 CDP 相同的规则处理：alert 与 beforeunload 接受，confirm 与 prompt 取消，并作为 notices 报告；BiDi 由引擎自己执行这条规则，因此无命令运行时打开的对话框也立即被处理。
 
-两者共用 `WsClient`：请求/响应按 id 配对、事件进广播 channel、协议级错误文本进 `error_text`（导航失败、JS 异常都不静默为成功）。不支持的观察维度如实上报（如 BiDi 的 `ax_available=false, ax_note`），不伪造。
+两者共用 `WsClient`：请求/响应按 id 配对，每个请求有时限，连接关闭使所有未答请求立即失败。失败带有阶段（`FaultStage`）：`NotSent` 未发出、`Refused` 引擎在执行前拒绝、`Answered` 引擎执行后报错、`Raised` 页面脚本抛出异常、`Lost` 已发出但没有应答。只有 `Lost` 是未知效果。
 
-会话枚举保留原生查询错误：某个会话的事实读取失败时返回错误，不把该会话静默删出结果并报告成功。Firefox 发布首个 BiDi 地址后继续排空 stderr；一次性地址通知不重复消费 sender。
+导航等待页面加载，最长 15 秒，并报告页面自己的 `ready_state`；服务器 30 秒没有应答时停止加载，如实报告请求可能已到达。Chromium 页面弹出的 JavaScript 对话框会挡住发给该页的命令：命令执行期间出现的 alert/beforeunload 自动接受，confirm/prompt 自动取消，并写进结果的 `notices`；没有命令在执行时，对话框留给人处理，直到下一条命令需要该页。新标签页一打开就自动接入，弹窗加载途中的对话框同样处理；弹窗与打开它的页面算同一组，任一页的对话框都会挡住另一页。标签页关闭时，发给它而未答的命令立即以 `Lost` 结束。输入、滚轮和截图之前先把标签页切到前台，因为 Chromium 不应答发给后台标签页的滚轮事件。不支持的观察维度如实上报（如 BiDi 的 `ax_available=false, ax_note`），不伪造。
+
+会话枚举保留原生查询错误：某个会话的事实读取失败时返回错误，不把该会话静默删出结果并报告成功。两种引擎的 stderr 在整个进程期间持续排空；末尾内容写进启动失败的错误文本。
 
 ## 3 身份与会话（[§24.6.1](browser.md#spec-24-6-1)）
 
@@ -31,8 +33,10 @@
 | --- | --- |
 | `profile_id` | 长期身份。`data_dir/browser/profiles/<profile_id>/` 即真实引擎 profile 目录（chromium `--user-data-dir` / firefox `--profile`），cookies/localStorage/登录态由引擎自己持久化。多身份天然隔离。 |
 | `session_id` | 一次实际运行（新 `EntityId` + 派生 `run_id`）。重启后 open 形成新运行身份。 |
-| `tab_group`/`tab_id` | 会话内分组与具名标签页；不形成独立登录身份。 |
+| `tab_group`/`tab_id` | 会话内分组与具名标签页；不形成独立登录身份。每次使用前与引擎的实际标签页对齐：页面或人打开的标签页以 `opened-elsewhere` 分组加入，已关闭的移除。 |
 | `controller_epoch`/`input lease` | 每会话原子 epoch + 互斥 lease（`Agent`/`Human`）；迟到输入携带旧 epoch 即被拒。 |
+
+关闭会话时先请浏览器自行退出，使最近的 cookie 落盘；8 秒内没有退出才杀掉，并在结果的 `notes` 说明最近的修改可能丢失。
 
 同 profile 单写者：文件锁（`create_new` + `/proc` PID 存活核对 + 持有者 instance/session 匹配）保证任何时刻只有一个进程/会话以写者身份打开 profile 目录；跨进程/节点接续前核对原 writer 状态。`IdentityFacts` 分别报告持久状态（profile 在盘）、活进程状态（engine 会话）、以及恢复覆盖缺口（见 [§6](subject-runtime.md#spec-6)）。
 
@@ -42,7 +46,25 @@
 
 `observe` 返回结构化 `Observation`：DOM 快照（url/title/具名元素矩形）、内容文本、AX 树（能力可用时；按 `MAX_AX_NODES` 截断）、可选截图（PNG 字节进 CAS，digest 入回执）、content/identity digest。`observation_id` 由内容绑定 digest 派生——同一页面状态重复观察得到同一 id，变化才产生新 id。
 
-每个 `PageAction` 一个 `ActionReceipt`：请求摘要、观察前内容 digest、观察后内容 digest（动作前后各强制一次快照，迟到的旧观察直接被拒）、per-action `error_text`、聚合 `EffectStatus`。未知效果一律 `Unknown` 且带原因，不猜。
+模型 child 只看得到工具结果的前 16 KiB，因此 normalized 结果由 `view.rs` 控制在 15 KiB 内：先放 `observation_id`、url、标题、回执与正文，再用剩余空间放 `usable_targets`。`usable_targets_total` 给出总数；正文未完时 `text_next_offset` 给出续读位置，用 `observe` 的 `text_offset` 接着读。完整观察作为该 operation 的 raw 证据保存。
+
+每个 `PageAction` 一个 `ActionReceipt`，写明 `transport`、`effect`、`detail` 与 `observed_effect`：
+
+| 情形 | transport | effect |
+| --- | --- | --- |
+| 点击、填写、输入、按键、滚动已被确认 | `acked` | `partial`，`detail` 写明应用如何反应未经验证 |
+| 导航完成、脚本返回值、截图、等到了目标 | `acked` | `complete` |
+| `wait_for` 在时限内没有等到 | `acked` | `none`，`detail` 写明结果 |
+| 导航失败，且错误发生在连接建立之前（如域名无法解析、连接被拒绝） | `acked` | `none` |
+| 导航因其他错误失败，请求可能已到达服务器 | `acked` | `partial` |
+| 输入不可用、目标不存在、填写的元素不保存值、命令未发出或在执行前被拒绝 | `rejected` | `none` |
+| 引擎执行后报错，或 `evaluate` 的脚本中途抛出异常 | `acked` | `partial` |
+| 命令已发出但没有应答 | `unknown` | `unknown` |
+| 前一动作未知，或执行期间租约被撤销 | `refused` | `none` |
+
+批次在第一个未知回执处停止。聚合效果：有未知即 `unknown`，全部为 `none` 即 `none`，全部为 `complete` 即 `complete`，其余为 `partial`。批次结束后等待页面加载并重新观察，结果带新的 `observation_id`；批次中新开的标签页写进 `notices`。
+
+除未知效果外，operation 一律终结：提供者在发出命令之前的错误（页面已变化、租约不符、标签页或会话不存在、profile 被占用、找不到引擎、启动失败）以 `Failed` / `None` 终结，正文带原因；没有任何动作被确认的批次以 `Failed` 终结。只读操作失败没有外部效果，因此也不会未知；进程重启打断的只读操作同样以 `Failed` / `None` 终结。未知效果保持 `Reconciling`，不猜测、不重放。
 
 ## 5 接管（[§24.6.2](browser.md#spec-24-6-2)、[§24.3](desktop-runtime.md#spec-24-3)）
 
@@ -53,14 +75,14 @@
 三种恢复边界分别实现，不混同：
 
 1. **provider 重启、浏览器存活**：chromium profile 的 DevToolsActivePort 仍被服务时，open 直接 reattach 到活进程（新 session_id/run_id，但浏览器状态——含未提交表单——原样保留），不重复执行任何已发生的页面状态。
-2. **浏览器崩溃**：活会话协议调用失败即出据 `Unavailable` + 明确错误文本；旧 session/run/epoch/回执关联保留在 Store。`reconcile` 读取冻结输入（CAS 中的原始 `ActionRequest`），按 session_id/profile_id 找到（或重开）会话，**重新观察当前页面**，效果记 `Unknown`——绝不因重开页面自动重发提交/发送/付款。重开产生新 run_id；新观察不抹去原先未知结果。
+2. **浏览器崩溃**：连接断开时已发出而未应答的动作记为未知；之后的调用以 `Failed` 终结并写明连接已断开；旧 session/run/epoch/回执关联保留在 Store。`reconcile` 读取冻结输入（CAS 中的原始 `ActionRequest`），按 session_id/profile_id 找到（或重开）会话，**重新观察当前页面**，效果记 `Unknown`——绝不因重开页面自动重发提交/发送/付款。重开产生新 run_id；新观察不抹去原先未知结果。
 3. **对账完成的副作用**：`EffectStatus` 与证据（截图、前后 digest、错误文本）一起封存，恢复后由主体基于事实判断，代码不内置自动重试。
 
-Store 记录沿用既有外部操作原语：`arm_external_operation` → 执行 → `seal` 证据 → `record_external_evidence`；handler 失败置 `handler_failed` 不自动重跑（[§41.4](durable-state.md#spec-41-4)）。
+Store 记录沿用既有外部操作原语：`arm_external_operation` → 执行 → `seal` 证据 → `record_external_evidence`；输入不合 schema 时在登记 operation 之前失败，任务置 `handler_failed`，不自动重跑（[§41.4](durable-state.md#spec-41-4)），调用它的 child 读到原因并可继续（[model-children §4](model-children.md)）。
 
 ## 7 注册与调用路径
 
-`bin/shenko` start 路径注册 5 个原生任务处理器（`browser.session`/`browser.page`/`browser.action`/`browser.control`/`browser.identity`，prompt 进模型可见能力目录），与 `computer_use` 同等待遇。CLI：`shenko browser --file batch.json`，step 形态 `op: identity|session|page|action|control`，同一 batch 内 session 句柄有效。
+`bin/shenko` start 路径注册 5 个原生任务处理器（`browser.session`/`browser.page`/`browser.action`/`browser.control`/`browser.identity`，prompt 与由输入类型导出的 JSON Schema 进模型可见能力目录），与 `computer_use` 同等待遇。CLI：`shenko browser --file batch.json`，step 形态 `op: identity|session|page|action|control`，同一 batch 内 session 句柄有效。
 
 ## 8 明确不做
 

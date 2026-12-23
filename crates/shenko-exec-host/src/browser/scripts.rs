@@ -120,11 +120,20 @@ pub fn fill_script(selector: &str, value: &str, submit: bool) -> String {
   if (!el) return JSON.stringify({{found: false}});
   el.scrollIntoView({{block: "center"}});
   el.focus();
-  const descriptor = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value");
-  if (descriptor && descriptor.set) descriptor.set.call(el, {value});
-  else el.value = {value};
-  el.dispatchEvent(new Event("input", {{bubbles: true}}));
-  el.dispatchEvent(new Event("change", {{bubbles: true}}));
+  let setter = null;
+  for (let owner = Object.getPrototypeOf(el); owner && !setter; owner = Object.getPrototypeOf(owner)) {{
+    setter = (Object.getOwnPropertyDescriptor(owner, "value") || {{}}).set || null;
+  }}
+  if (setter) {{
+    setter.call(el, {value});
+    el.dispatchEvent(new Event("input", {{bubbles: true}}));
+    el.dispatchEvent(new Event("change", {{bubbles: true}}));
+  }} else if (el.isContentEditable) {{
+    window.getSelection().selectAllChildren(el);
+    document.execCommand({value} ? "insertText" : "delete", false, {value});
+  }} else {{
+    return JSON.stringify({{found: true, holdsValue: false, tag: el.tagName.toLowerCase()}});
+  }}
   let submitted = false;
   if ({submit}) {{
     const form = el.form || el.closest("form");
@@ -134,7 +143,7 @@ pub fn fill_script(selector: &str, value: &str, submit: bool) -> String {
       else form.submit();
     }}
   }}
-  return JSON.stringify({{found: true, submitted: submitted, valueLen: String(el.value || "").length}});
+  return JSON.stringify({{found: true, submitted: submitted, holdsValue: true, valueLen: (setter ? String(el.value || "") : el.innerText).length}});
 }})()"#
     )
 }

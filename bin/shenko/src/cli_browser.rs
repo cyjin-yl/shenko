@@ -65,7 +65,7 @@ pub(crate) async fn browser_batch(data_dir: &std::path::Path, file: Option<&std:
         let result: serde_json::Value = match op {
             "identity" => {
                 let request: IdentityRequest = serde_json::from_value(step.clone())?;
-                serde_json::to_value(provider.identity_op(request, caller, &node).await?)?
+                serde_json::to_value(provider.identity_op(request).await?)?
             }
             "session" => {
                 let action = step

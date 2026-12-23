@@ -53,8 +53,8 @@ impl HumanInputObserver for BrowserProvider {
 /// The default persistent identity name.
 pub const DEFAULT_PROFILE: &str = "default";
 const DEFAULT_GROUP: &str = "default";
-/// The group of tabs a page or a human opened.
-const ADOPTED_GROUP: &str = "opened-by-page";
+/// The group of tabs that a page, the browser itself or a human opened.
+const ADOPTED_GROUP: &str = "opened-elsewhere";
 pub(super) const BLANK: &str = "about:blank";
 /// How long a browser may take to exit by itself.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -127,7 +127,10 @@ impl BrowserProvider {
         let session_id = EntityId::new();
         let writer = self.acquire_writer(&profile_id, caller, node, session_id)?;
         let record = writer.record.clone();
-        let launched = engine::launch(&engine, &directory, mode, display_handle.as_ref()).await?;
+        // A browser that did not come up has loaded no page.
+        let launched = engine::launch(&engine, &directory, mode, display_handle.as_ref())
+            .await
+            .map_err(|error| fault(FaultStage::NotSent, format!("{error:#}")))?;
 
         // A failure from here on drops the session: its process is killed, its
         // display stops and the profile's write ownership is given back.
@@ -439,9 +442,12 @@ impl BrowserProvider {
             match self.sync_tabs(session).await {
                 Ok(()) if session.tabs.lock().await.contains_key(tab_id) => {}
                 Ok(()) => return Ok(true),
-                // A browser may exit with its last tab.
-                Err(error) if fault_stage(&error).is_some() => return Ok(true),
-                Err(error) => return Err(error),
+                // A browser may exit with its last tab. Any other failure to
+                // list leaves the accepted close unconfirmed.
+                Err(_) => {
+                    let gone = session.protocol.list_tabs().await.err();
+                    return Ok(gone.is_some_and(|error| fault_stage(&error) == Some(FaultStage::NotSent)));
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }

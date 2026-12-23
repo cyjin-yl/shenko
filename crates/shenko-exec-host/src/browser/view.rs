@@ -7,7 +7,7 @@
 use serde_json::{Map, Value, json};
 
 use super::protocol::PageTarget;
-use super::{ActionReport, Observation};
+use super::{ActionReport, Observation, SessionFacts, TabFacts};
 
 /// Below the 16 KiB of a tool result shown to a model child.
 pub(super) const RESULT_BYTES: usize = 15 * 1024;
@@ -102,6 +102,7 @@ pub(super) fn page(observation: &Observation, offset: usize, limit: usize) -> Ma
         let mut room = limit / 4;
         let shown: Vec<Value> = nodes
             .iter()
+            .filter(|node| !node.name.trim().is_empty() || node.value.is_some())
             .map(|node| json!({"role": node.role, "name": clip(&node.name, 160), "value": node.value.as_deref().map(|value| clip(value, 160))}))
             .take_while(|row| take(&mut room, encoded(row) + 1))
             .collect();
@@ -126,6 +127,21 @@ pub(super) fn page(observation: &Observation, offset: usize, limit: usize) -> Ma
         Value::Object(view) => view,
         _ => Map::new(),
     }
+}
+
+/// The oldest tabs that fit `limit` bytes.
+pub(super) fn tabs(tabs: &[TabFacts], limit: usize) -> Vec<Value> {
+    let mut room = limit.saturating_sub(200);
+    tabs.iter().map(|tab| json!(tab)).take_while(|row| take(&mut room, encoded(row) + 1)).collect()
+}
+
+/// One session within `limit` bytes, with the number of its tabs.
+pub(super) fn session(facts: &SessionFacts, limit: usize) -> anyhow::Result<Value> {
+    let mut view = serde_json::to_value(facts)?;
+    view["tabs"] = json!([]);
+    view["tabs_total"] = json!(facts.tabs.len());
+    view["tabs"] = json!(tabs(&facts.tabs, limit.saturating_sub(encoded(&view))));
+    Ok(view)
 }
 
 fn take(room: &mut usize, size: usize) -> bool {

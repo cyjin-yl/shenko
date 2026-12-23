@@ -110,8 +110,15 @@ impl BrowserProvider {
             }
             receipts.push(self.run_action(&session, &tab.handle, action, index).await);
         }
-        // A click may have started loading another page.
+        // A click may have started loading another page or opened a tab.
         tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut notices = session.protocol.take_notices();
+        let known: Vec<String> = session.tabs.lock().await.keys().cloned().collect();
+        if self.sync_tabs(&session).await.is_ok() {
+            notices.extend(self.tab_facts(&session).await.into_iter().filter(|tab| !known.contains(&tab.tab_id)).map(
+                |tab| format!("a new tab opened during the batch: tab_id {}, {}", tab.tab_id, tab.url),
+            ));
+        }
         session.protocol.wait_loaded(&tab.handle, None, SETTLE_TIMEOUT).await;
         let after = self
             .observe_tab(&session, &tab.handle, &ObserveOptions::default())
@@ -130,7 +137,7 @@ impl BrowserProvider {
             receipts,
             after,
             effect,
-            notices: session.protocol.take_notices(),
+            notices,
         })
     }
 
@@ -191,9 +198,9 @@ impl BrowserProvider {
                     return rejected(receipt, "url is too long");
                 }
                 match self.navigate(session, tab, url).await {
-                    Ok(outcome) => match outcome.error_text {
+                    Ok(outcome) => match &outcome.error_text {
                         Some(error) => {
-                            receipt.effect = if outcome.stopped { "partial" } else { "none" }.into();
+                            receipt.effect = if outcome.may_have_arrived() { "partial" } else { "none" }.into();
                             receipt.detail = Some(format!("the page did not load: {error}"));
                         }
                         None => {
@@ -242,6 +249,10 @@ impl BrowserProvider {
                 match session.protocol.evaluate_json(tab, &script).await {
                     Ok(result) if !found(&result) => {
                         return rejected(receipt, "no element matched the requested field");
+                    }
+                    Ok(result) if result.get("holdsValue").and_then(Value::as_bool) == Some(false) => {
+                        let tag = result.get("tag").and_then(Value::as_str).unwrap_or("element");
+                        return rejected(receipt, &format!("a <{tag}> holds no value; click it and use type"));
                     }
                     Ok(result) => {
                         let submitted = result
@@ -507,12 +518,7 @@ impl BrowserProvider {
     // ------------------------------------------------------------------
 
     /// Manage persistent identities and the weaker storageState form.
-    pub async fn identity_op(
-        &self,
-        request: IdentityRequest,
-        caller: EntityId,
-        node: &str,
-    ) -> Result<IdentityFacts> {
+    pub async fn identity_op(&self, request: IdentityRequest) -> Result<IdentityFacts> {
         match request.op {
             IdentityOp::Create => {
                 let profile_id = request
