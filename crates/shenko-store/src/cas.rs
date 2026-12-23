@@ -16,7 +16,7 @@ use crate::cas_delta::{self, COMPACT_SUFFIX, Chains, DEPENDENTS_SUFFIX};
 
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SyncedLink {
+pub(crate) struct SyncedLink {
     dev: u64,
     ino: u64,
     ctime: i64,
@@ -33,6 +33,13 @@ impl SyncedLink {
             ctime: meta.ctime(),
             ctime_nsec: meta.ctime_nsec(),
         }
+    }
+
+    /// Whether the file last changed clearly before `time`. The margin covers
+    /// the coarse clock that stamps files.
+    pub(crate) fn settled_before(&self, time: std::time::SystemTime) -> bool {
+        let limit = time.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos() as i128;
+        i128::from(self.ctime) * 1_000_000_000 + i128::from(self.ctime_nsec) + 20_000_000 < limit
     }
 }
 
@@ -51,6 +58,8 @@ pub struct ContentStore {
     chains: Mutex<Chains>,
     /// References of recently walked JSON objects.
     pub(crate) reference_memo: Mutex<ReferenceMemo>,
+    /// Predecessor closures this process checked completely.
+    pub(crate) predecessor_memo: crate::predecessor_memo::PredecessorMemo,
     /// Directory links whose ancestor directories THIS `ContentStore` already
     /// durably synced (`sync_directory`). Keyed by exact `(dev, ino, ctime)`
     /// so any unlink, replacement, or in-place mutation invalidates the entry;
@@ -171,6 +180,7 @@ impl ContentStore {
             payload_read_bytes: AtomicU64::new(0),
             chains: Mutex::new(Chains::new()),
             reference_memo: Mutex::default(),
+            predecessor_memo: Default::default(),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
             #[cfg(unix)]
@@ -194,6 +204,7 @@ impl ContentStore {
             payload_read_bytes: AtomicU64::new(0),
             chains: Mutex::new(Chains::new()),
             reference_memo: Mutex::default(),
+            predecessor_memo: Default::default(),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
             #[cfg(unix)]
@@ -708,6 +719,31 @@ impl ContentStore {
             Err(error) if error.kind() == io::ErrorKind::NotFound => fs::symlink_metadata(compact_path(&path)).ok()?,
             metadata => metadata.ok()?,
         };
+        metadata.is_file().then(|| SyncedLink::from_metadata(&metadata))
+    }
+
+    /// The files that hold this object now: its own, and for a compact object
+    /// each base it is decoded from. `None` when one of them is gone.
+    #[cfg(unix)]
+    pub(crate) fn stored_files(&self, digest: &Digest) -> Option<Vec<(Digest, SyncedLink)>> {
+        let mut files = Vec::new();
+        let mut next = Some(digest.clone());
+        while let Some(digest) = next.take() {
+            if files.len() > cas_delta::MAX_DEPTH { return None; }
+            let path = self.object_path(&digest).ok()?;
+            if fs::symlink_metadata(&path).is_err() {
+                next = cas_delta::read_header(&mut open_regular(&compact_path(&path)).ok()?).ok()?.base;
+            }
+            let file = self.stored_identity(&digest)?;
+            files.push((digest, file));
+        }
+        Some(files)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn stored_identity(&self, digest: &Digest) -> Option<SyncedLink> {
+        let path = self.object_path(digest).ok()?;
+        let metadata = fs::symlink_metadata(&path).or_else(|_| fs::symlink_metadata(compact_path(&path))).ok()?;
         metadata.is_file().then(|| SyncedLink::from_metadata(&metadata))
     }
 
