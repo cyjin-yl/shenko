@@ -93,11 +93,11 @@ Git/SSH 端到端认证）。
 
 | 目标 | 状态 | 真实原因 |
 | --- | --- | --- |
-| toybox | **unresolved**（移植配方已就绪） | 上游无已发布 WASI 工件；landley/toybox 0.8.15 源码移植配方在 `crates/shenko-wasm/ports/toybox-wasi/`（miniconfig + build.sh + patches + ACQUISITION），需受管构建者以 wasi-sdk-34 构建后逐 applet 安装 |
+| toybox | **已有真实工件**（91 个 applet，逐个安装；不含 `sh`） | 上游无已发布 WASI 工件；清单与 landley/toybox 0.8.15 源码移植配方在 `crates/shenko-wasm/ports/toybox-wasi/`（miniconfig + build.sh + patches + ACQUISITION），工件由 wasi-sdk-34 构建得到，每个安装仍需逐 applet 安装 |
 | gcc-wasm | unresolved | 未核验 WASM 编译器成品；hosted-vs-target 含义未定（[§8.2](../specs/wasm-tools.md#spec-8-2)） |
-| git | unresolved | 无已核验 wasm32-wasip1 Git client；WASIX ports 需要 WASIX runtime |
-| gh | unresolved | wasi-gh 存在但需专用 HTTP/exec host imports（[§8.2](../specs/wasm-tools.md#spec-8-2) W2），本 runtime 不提供 |
-| tea | unresolved | 未发现可核验的 Gitea CLI WASM 成品 |
+| git | unresolved | 运行时已有准入 socket；缺移植本身，状态见 `crates/shenko-wasm/ports/git-wasi/PORT-STATUS.json` |
+| gh | unresolved | 运行时已有准入 socket；缺一个真正使用它的 wasip1 构建，状态见 `crates/shenko-wasm/ports/gh-wasi/PORT-STATUS.json` |
+| tea | unresolved | 同 gh，状态见 `crates/shenko-wasm/ports/tea-wasi/PORT-STATUS.json` |
 | ssh | **源码端口与真实模块旅程已验证；每个安装仍需导入确切工件** | `ports/ssh-wasi/` 的 pinned russh 0.65.0 preview1 guest 在 WASM 内完成 keygen、认证、exec 和 SFTP；宿主只提供准入后的 TCP、时钟与熵；本次未验明真实远端安装（R019） |
 
 ## 给受管构建者的获取配方（parent action）

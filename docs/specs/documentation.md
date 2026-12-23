@@ -129,4 +129,5 @@ README 介绍产品、安装、使用和扩展，不再重复易过期的完整�
 
 PR 准入约定包含两个独立检查名：`docs` 执行普通 `scripts/check_docs.py`，核对完整现行合同、索引与实现引用；`docs-migration` 执行 `scripts/check_docs.py --verify-migration`，在同样的现行检查之外校验原始冻结迁移块。两个检查都使用 [固定解析依赖](../../scripts/requirements-ci.txt)，并需由仓库的分支保护或规则集要求成功。本地退出成功只记录本地结果，平台强制状态以实际仓库规则为准。
 
-新增义务追加在原始冻结块之外，并进入现行文档清单与索引，两道检查均包含新增内容。原始用户话语、已有义务、迁移块与归档摘要继续保全。上述检查的 `product_tested` 保持 `false`；源码追踪完整性与产品运行验收分别保存证据。
+<a id="migrated-block-correction-20261223"></a>
+新增义务追加在迁移块之外，并进入现行文档清单与索引，两道检查均包含新增内容。迁移块里与新的用户决定直接矛盾的句子可以改正：同一提交更新 `docs/contract-migration.json` 中该块的 `migrated_sha256`，保留 `source_sha256`、行号范围与归档原件，并引用对应决定。原始用户话语（SPEC:33）与归档原件永不改写。上述检查的 `product_tested` 保持 `false`；源码追踪完整性与产品运行验收分别保存证据。

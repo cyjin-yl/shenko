@@ -496,8 +496,8 @@ section and keep claiming a verified recovery.
 | 状态域 | 示例 | 回滚规则 |
 | --- | --- | --- |
 | 可替换软件 | rootfs、包闭包、harness/plugin generation | 可退到健康版本，最终退 factory |
-| 受管理工作区 | 子任务文件、试验产物、受管记忆分支 | 以指定 snapshot 分叉/比较/恢复/提升 |
-| 不随沙箱倒退的持久事实 | 身份、公钥绑定、权限撤销、原始会话、任务/副作用回执、删除墓碑 | 沙箱恢复不可回滚；专用备份/迁移/删除协议 |
+| WASM 空间（目标；今天只有 COW 分支与家园检查点） | 家园与工作区文件、子任务文件、试验产物、记忆的工作副本；不含密钥与登录文件 | [一条版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)：可分叉/比较/合并，恢复是在链尾追加旧内容的新提交 |
+| 不随沙箱倒退的持久事实 | 身份、公钥绑定、权限撤销、已发布的记忆、原始会话、任务/副作用回执、删除墓碑 | 沙箱恢复不可回滚；专用备份/迁移/删除协议 |
 
 快照是文件状态，不是 CPU/进程内存、活跃 SSH 连接、模型 KV 或已经发出的消息。直接 RW host mount、远端 SSH 写入与对外推送均是外部状态；恢复文件快照不能宣称撤销了这些行为。
 
@@ -507,9 +507,9 @@ section and keep claiming a verified recovery.
 <!-- migrated-contract: SPEC:10.2 -->
 ## 10.2 二进制友好的版本层
 
-本产品的 WASM 状态层采用独立实现：不可变内容对象、文件树与原子 branch head，研究内容定义分块/rope 和 copy-on-write；二进制共享已有对象，文本支持人类可读 diff。二进制冲突保留候选，不假合并；已压缩/加密文件是否适合细分块需基准验证。它不是重新实现完整 LayerFS；完整 Linux 分支环境按下一节直接使用原版。
+本产品的 WASM 状态层采用独立实现，目标是整个空间[一条由 git 对象组成的版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)，未变化的内容按摘要共享；内容定义分块/rope 仍待研究；二进制共享已有对象，文本支持人类可读 diff。二进制冲突保留候选，不假合并；已压缩/加密文件是否适合细分块需基准验证。它不是重新实现完整 LayerFS；完整 Linux 分支环境按下一节直接使用原版。
 
-每个 workspace 绑定 task、worker instance、scope、capability、base generation 和 parent branch。fork 不复制凭据或控制 ledger。多个 memory worker 用不同 worktree/COW branch，再串行发布，不能同时 checkout 同一个 live Git 工作树。版本服务向子 Agent 提供 fork/checkpoint/diff/merge/promote/discard，主体只能委派这些动作并接收回执。
+每个 workspace 绑定 task、worker instance、scope、capability、base generation 和 parent branch。fork 不复制凭据或控制 ledger。多个 child 整理记忆时，各自在版本链的不同分支上编辑 `/memory` 的工作副本，不能同时改写同一个 live Git 工作树；合并分支不等于发布，[发布只由主体自己的操作完成](../decisions/0015-unified-wasm-space-2026-12-23.md#publication)。版本服务向子 Agent 提供 fork/checkpoint/diff/merge/promote/discard，主体只能委派这些动作并接收回执。
 
 <!-- /migrated-contract: SPEC:10.2 -->
 
@@ -543,6 +543,8 @@ BoxLite 作为 [§34](desktop-runtime.md#spec-34) 的优先候选进入组合验
 
 <!-- /migrated-contract: SPEC:10.4 -->
 
+版本链只增不减，但仍须满足上面的“被撤销密钥和被删除记忆不能因为旧 snapshot 回来”：[密钥与登录文件从一开始就不进入版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#secrets)，恢复 `/memory` 只产生候选，真正的擦除会从最早含有该内容的节点起重写链。目标，尚未实现。
+
 <a id="spec-10-6"></a>
 <!-- migrated-contract: SPEC:10.6 -->
 ## 10.6 参考 Pi Durable 的持久执行协议
@@ -565,7 +567,7 @@ Pi Durable 的规范明确使用 intent → effect → outcome，并要求 inten
 
 断电承诺由实际 storage profile 决定。Pi 的 Node SQLite 默认 WAL + `synchronous=NORMAL`，README 明示最新 commit 可能因断电/宿主故障丢失；JSONL 的 `fsync:true` 是显式选项且完整历史会占用内存。本产品需选择满足 [§10.4](durable-state.md#spec-10-4) ACK 语义的 SQLite/对象持久策略，并在目标设备验证；不能仅借用 durable 名称就宣称断电通过。Pi 的单进程 storage ownership 也不替代本产品跨节点 epoch/fencing。[storage 说明](https://github.com/earendil-works/pi/blob/c60de42e98428dc1ef7440d78c23f5915966cdb3/packages/durable/README.md#L752)、[Node SQLite adapter](https://github.com/earendil-works/pi/blob/c60de42e98428dc1ef7440d78c23f5915966cdb3/packages/chord/src/sqlite/node.ts)
 
-原始 session、语义记忆、WASM 文件状态、LayerFS 分支、BoxLite 磁盘和 durable task journal 是可关联而不同的状态。Checkpoint manifest 保存它们的稳定引用和保证等级；恢复按有效任务与外部事实对账，不能用一次 VM/FS 回滚覆盖全部状态。所有需要模型的恢复、诊断和协作照常经过 [§13](inference.md#spec-13) broker；等待与持久休眠的子任务不占推理许可，主体持续思考语义保持不变。
+原始 session、已发布的语义记忆、WASM 空间的版本链、LayerFS 分支、BoxLite 磁盘和 durable task journal 是可关联而不同的状态。Checkpoint manifest 保存它们的稳定引用和保证等级；恢复按有效任务与外部事实对账，不能用一次 VM/FS 回滚覆盖全部状态。所有需要模型的恢复、诊断和协作照常经过 [§13](inference.md#spec-13) broker；等待与持久休眠的子任务不占推理许可，主体持续思考语义保持不变。
 
 插件逐操作的静态声明、动态资源绑定、checkpoint manifest、外部效果回执和跨版本恢复合同详见 [§36](durable-state.md#spec-36)；插件/hook 的生命周期清理不能替代这份持久合同。
 
@@ -631,9 +633,9 @@ Pi Durable 的规范明确使用 intent → effect → outcome，并要求 inten
 
 | 资源及实际绑定 | 沙箱恢复的默认含义 | 需要额外提供的证据 |
 | --- | --- | --- |
-| 受管 WASM 工作区／COW 分支 | 可恢复本次 checkpoint 明确覆盖的文件/对象 | root/对象闭包、版本、并发写入规则与持久等级 |
+| WASM 空间（[一条版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)及其分支；今天是分开的 COW 分支与家园检查点） | 可恢复到任一已提交节点的文件；解释器内存今天不能恢复，如实列为缺口 | root/对象闭包、版本、并发写入规则与持久等级 |
 | 挂到 /work 的宿主 direct RW 目录 | 默认不随 WASM reset 回退 | 真实挂载来源和资源身份；如要恢复，由 HostWorkspaceProvider 显式加入本次捕获 |
-| 默认宿主挂载 Git 记忆 | 恢复工具环境不清空个人记忆；工作分支和已发布记忆分别处理 | 工作树/commit、原始事件引用、未发布变更与外部 writer |
+| `/memory`（今天是宿主挂载的 Git 目录） | 恢复 WASM 空间只改变记忆的工作副本，即候选；不清空个人记忆，也不把旧记忆重新发布为当前认知 | 工作树/commit、原始事件引用、未发布变更与外部 writer |
 | SQLite／CAS／多文件应用状态 | 只在一致捕获与对象闭包完整时恢复相应域 | 一致性水位、WAL/事务条件、对象可取性、reader/migrator |
 | VM/容器磁盘与外部共享目录 | 只恢复 provider 声明的磁盘或状态部分 | VM 内存、进程、挂载目录、网络连接是否分别包含；磁盘 snapshot 不自动等于进程恢复 |
 | 本机/远端 tmux、SSH 命令、coding agent | 默认仍按外部实际状态存在或退出 | seat/process/任务身份、存活与进度查询、终止回执；本地控制 child 停止不证明它们停止 |
