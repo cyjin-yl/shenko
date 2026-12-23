@@ -441,24 +441,10 @@ impl BoundedStreamPublisher {
         }
         if let StreamEvent::TextDelta { text } = &event {
             if self.identity.literal_content {
-                // The web reads the provider's own visible body: each delta
-                // leaves as it arrives, in order, without the control gate.
-                if !text.is_empty() {
-                    let chunk = PublicTextChunk {
-                        web_content: Some(self.identity.direct_content),
-                        request_id: self.request_id,
-                        message_id: self.identity.message_id.clone(),
-                        part_id: self.identity.part_id.clone(),
-                        stream_id: self.identity.stream_id,
-                        attempt_id: self.identity.attempt_id,
-                        chunk_seq: state.chunk_seq,
-                        text: text.clone(),
-                    };
-                    state.chunk_seq += 1;
-                    if let Some(public) = &self.public {
-                        public.publish_text(&chunk)?;
-                    }
-                }
+                // The web reads the provider's own visible body, without the
+                // control gate. Every chunk is one durable commit, so it
+                // leaves with its batch and not per token.
+                state.public_text.push_str(text);
             } else {
                 // Gated content stays invisible until the gate releases it;
                 // every released piece becomes visible with its batch.
@@ -516,7 +502,7 @@ impl BoundedStreamPublisher {
             None
         } else {
             let chunk = PublicTextChunk {
-                web_content: None,
+                web_content: self.identity.literal_content.then_some(self.identity.direct_content),
                 request_id: self.request_id,
                 message_id: self.identity.message_id.clone(),
                 part_id: self.identity.part_id.clone(),
@@ -893,6 +879,17 @@ mod publisher_tests {
         publisher.finish(&TerminationEvidence::unknown(), STREAM_FLUSH_INTERVAL_MS as i64 + 20)?;
         assert_eq!(*sink.0.lock().expect("recorded chunks"),
             vec![(0, "你好呀\n".to_string()), (1, "再见".to_string())]);
+
+        // The provider's own body skips the gate and keeps the same batches.
+        let sink = Arc::new(Recorded::default());
+        let publisher = BoundedStreamPublisher::new(
+            EntityId::new(), StreamIdentity { literal_content: true, ..StreamIdentity::default() }, None,
+            Some(Arc::clone(&sink) as Arc<dyn PublicStreamSink>));
+        for at in 0..=STREAM_FLUSH_INTERVAL_MS as i64 { publisher.push(delta("字"), at)?; }
+        publisher.push(delta("[remember] 原文"), STREAM_FLUSH_INTERVAL_MS as i64 + 10)?;
+        publisher.finish(&TerminationEvidence::unknown(), STREAM_FLUSH_INTERVAL_MS as i64 + 20)?;
+        assert_eq!(*sink.0.lock().expect("recorded chunks"),
+            vec![(0, "字".repeat(STREAM_FLUSH_INTERVAL_MS as usize + 1)), (1, "[remember] 原文".to_string())]);
         Ok(())
     }
 }
