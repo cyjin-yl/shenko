@@ -5,6 +5,11 @@
 use std::sync::Arc;
 
 use shenko_channel_napcat::{QQ_CHANNEL_ID, qq_test_registry};
+use shenko_channel_adapters::common::{HealthState, PlatformHttp, ReplyContextCache};
+use shenko_channel_adapters::qq_official::events::QQ_OFFICIAL_CHANNEL_ID;
+use shenko_channel_adapters::qq_official::{QqOfficialChannel, QqOfficialConfig};
+use shenko_channel_adapters::qq_official::api::QqOfficialApi;
+use shenko_channel_adapters::AdapterIngress;
 use shenko_store::{Store, raw_session::SubjectContextRef};
 use shenko_subject::native_output::{DecisionContext, catalog_for, parse as parse_native};
 use shenko_subject::{canonical_system_prompt, staged_message_text};
@@ -16,7 +21,7 @@ use shenko_types::ids::EntityId;
 use shenko_types::object::{Digest, ObjectRef};
 use shenko_types::output::{OutputAction, ParsedOutput, ProviderToolCall, PublicationTarget};
 use shenko_types::subject::SubjectModelOutcome;
-use shenko_types::tool::provider_tool_name;
+use shenko_types::tool::{channel_op_tool_name, provider_tool_name};
 
 fn raw_object(raw: &str) -> ObjectRef {
     ObjectRef {
@@ -136,6 +141,7 @@ impl ChannelPlugin for StubChannel {
             retract: false,
             typing: false,
             proactive: false,
+            administration: false,
             notes: vec!["a test stub that serves one room audience".to_string()],
         }
     }
@@ -603,4 +609,77 @@ fn legacy_qq_publication_records_still_read() {
     assert!(
         serde_json::from_str::<Intent>(r#"{"target":{"kind":"qq_group","id":7}}"#).is_err()
     );
+}
+
+/// A registry with the official QQ connector installed: its capability table
+/// declares the management surface, so the channel operation tool is offered.
+fn qq_admin_registry() -> ChannelRegistry {
+    let config = Arc::new(QqOfficialConfig::new("app-1", "secret-1"));
+    let api = QqOfficialApi::new(Arc::clone(&config), PlatformHttp::new().expect("http"));
+    let reply_window = std::time::Duration::from_secs(config.reply_window_seconds);
+    let mut registry = ChannelRegistry::new();
+    registry
+        .register(Arc::new(QqOfficialChannel::new(
+            config,
+            api,
+            HealthState::disabled("qq-official", "app-1", "test fixture"),
+            ReplyContextCache::new(16, reply_window),
+            Arc::new(AdapterIngress::in_memory("qq-official", "qq:app-1").expect("ingress")),
+        )))
+        .expect("register the official QQ connector");
+    registry
+}
+
+/// The channel operation tool is offered only by a channel that declares the
+/// management surface, and its call decodes to the typed channel operation
+/// the subject dispatches through the registry — never to a reply. An unknown
+/// operation is a tool error with a reason.
+#[test]
+fn a_channel_op_tool_call_decodes_to_a_channel_operation() {
+    let channels = qq_admin_registry();
+    let op_tool = channel_op_tool_name(QQ_OFFICIAL_CHANNEL_ID, "qq:app-1");
+    let catalog = catalog_for(&channels, None, Vec::new()).expect("build the catalog");
+    assert!(
+        catalog.iter().any(|tool| tool.name == op_tool),
+        "the operation tool is offered by the management-capable connector"
+    );
+
+    let parsed = parse(
+        "",
+        &[(
+            &op_tool,
+            serde_json::json!({"operation": "batch_remove_members", "params": {"group_openid": "g1", "member_openids": ["m1"]}}),
+        )],
+        &channels,
+    )
+    .expect("decode");
+    match &parsed.controls[0].action {
+        OutputAction::ChannelOp { operation, params, .. } => {
+            assert_eq!(operation, "batch_remove_members");
+            assert_eq!(params["member_openids"][0].as_str(), Some("m1"));
+        }
+        other => panic!("expected a channel operation control: {other:?}"),
+    }
+
+    // An unknown operation is a tool error with a reason, never a silent reply.
+    let parsed = parse(
+        "",
+        &[(&op_tool, serde_json::json!({"operation": "no_such_op", "params": {}}))],
+        &channels,
+    )
+    .expect("decode");
+    assert!(
+        !tool_error(&parsed).is_empty(),
+        "an unknown operation is refused with a reason"
+    );
+
+    // A channel without the management surface offers no operation tool.
+    let stub_only = stub_registry();
+    let parsed = parse(
+        "",
+        &[(&op_tool, serde_json::json!({"operation": "group_info", "params": {"group_openid": "g1"}}))],
+        &stub_only,
+    )
+    .expect("decode");
+    assert_eq!(tool_error(&parsed), "该工具未在本请求中提供");
 }

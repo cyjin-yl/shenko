@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use shenko_types::{
     authority::{CommitAdmission, CommitAuthorityGrant},
     commit::{CommitRef, UpdatedEntity},
-    error::ShenkoError,
+    error::{ControlPreparationRecord, ShenkoError},
     evidence::EvidenceReceipt,
     ids::{EntityId, RecordRevision},
     object::{Digest, ObjectRef},
@@ -44,8 +44,8 @@ use crate::{
 pub(crate) const CODEC: &str = "store-native-t2-transition";
 pub(crate) const DIRECT_COMPLETION_CODEC_MAJOR: u32 = 6;
 
-pub(crate) fn is_direct_completion(reference: &ObjectRef) -> bool {
-    reference.codec.name == CODEC && reference.codec.major == DIRECT_COMPLETION_CODEC_MAJOR
+pub(crate) fn allows_head_progress(reference: &ObjectRef) -> bool {
+    reference.codec.name == CODEC && matches!(reference.codec.major, 5 | DIRECT_COMPLETION_CODEC_MAJOR)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -534,12 +534,42 @@ fn result_cells(
     Ok(cells)
 }
 
+/// A step committed while this child action was still being prepared. Nothing
+/// is sealed for it yet.
+pub(crate) fn head_moved(expected: &SubjectBranchHead, actual: &SubjectBranchHead) -> ShenkoError {
+    ShenkoError::ControlPreparationChanged {
+        subject_id: expected.agent_id, record: ControlPreparationRecord::SubjectHead, record_id: expected.agent_id,
+        expected_revision: expected.record_revision.0, actual_revision: actual.record_revision.0,
+    }
+}
+
+/// Prepare a child action again when only the subject head moved under it.
+/// The error exists before the action is chosen, and each pass reads the task,
+/// operation and evidence afresh, so no effect can repeat.
+pub(crate) fn with_current_head<T>(
+    mut attempt: impl FnMut() -> Result<T, ShenkoError>,
+) -> Result<T, ShenkoError> {
+    for _ in 0..3 {
+        match attempt() {
+            Err(ShenkoError::ControlPreparationChanged { record: ControlPreparationRecord::SubjectHead, .. }) => {}
+            settled => return settled,
+        }
+    }
+    attempt()
+}
+
 impl Store {
     pub(crate) fn canonical_native_completion(
         &self,
         task_id: EntityId,
         phase: NativeT2Phase,
         completion: CompletionMemo,
+    ) -> Result<Option<TaskResult>, ShenkoError> {
+        with_current_head(|| self.complete_at_current_head(task_id, phase.clone(), completion.clone()))
+    }
+
+    fn complete_at_current_head(
+        &self, task_id: EntityId, phase: NativeT2Phase, completion: CompletionMemo,
     ) -> Result<Option<TaskResult>, ShenkoError> {
         let _phase = crate::timing::Phase::bound("native.t2", crate::timing::Binding {
             task_id: Some(task_id), operation_id: Some(completion.operation_id), ..Default::default()
@@ -727,7 +757,7 @@ impl Store {
     ) -> Result<(Vec<UpdatedEntity>, Option<TaskResult>), ShenkoError> {
         let current = crate::store::read_subject(tx, head.agent_id)?.0;
         if !same(&current, head)? {
-            return Err(conflict("subject predecessor changed before T2"));
+            return Err(head_moved(head, &current));
         }
         let task = crate::child::read_task(tx, plan.task.task_id)
             .map_err(|error| source_error(error, NativeErrorDomain::T2))?

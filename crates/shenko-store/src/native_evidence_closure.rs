@@ -196,8 +196,7 @@ impl Store {
     pub fn validate_native_evidence_predecessor(&self, root: &ObjectRef) -> Result<(), ShenkoError> {
         let conn = self.ledger.conn.lock();
         self.verify_native_evidence_predecessor_application(&conn, root)?;
-        let closure = crate::roots::object_closure(&self.cas, vec![root.clone()]);
-        if !closure.missing.is_empty() {
+        if !self.missing_from_closure(std::slice::from_ref(root)).is_empty() {
             return Err(invalid("native E1 local predecessor closure is missing or corrupt"));
         }
         Ok(())
@@ -236,7 +235,7 @@ impl Store {
         envelope: &AnchoredNativeEvidence,
     ) -> Result<(), ShenkoError> {
         crate::roots::object_closure_increment_with_limits(
-            &self.cas, Vec::new(), envelope.predecessor_roots.clone(),
+            &self.cas, &[], &envelope.predecessor_roots,
             NATIVE_EVIDENCE_CLOSURE_OBJECTS, NATIVE_EVIDENCE_CLOSURE_BYTES, |_, _| {},
         ).map_err(invalid)?;
         Ok(())
@@ -252,7 +251,7 @@ impl Store {
         if let Some(envelope) = envelope {
             let mut objects = BTreeMap::new();
             let closure = crate::roots::object_closure_increment_with_limits(
-                &self.cas, vec![reference.clone()], envelope.predecessor_roots.clone(),
+                &self.cas, std::slice::from_ref(reference), &envelope.predecessor_roots,
                 NATIVE_EVIDENCE_CLOSURE_OBJECTS, NATIVE_EVIDENCE_CLOSURE_BYTES,
                 |object, _| { objects.insert(NativeEvidenceObjectIdentity::from(object), object.clone()); },
             ).map_err(invalid)?;

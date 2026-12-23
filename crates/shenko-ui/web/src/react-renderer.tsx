@@ -208,9 +208,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
     || Boolean(selfInfo?.blocked_reason)
     || selfInfo?.model_configured === false
   );
-  const pendingReconciliations = Array.isArray(selfInfo?.control_reconciliations)
-    ? selfInfo.control_reconciliations.length
-    : 0;
+  const pendingReconciliations = selfInfo?.control_reconciliations ?? 0;
   const loadDemoTrajectory = React.useMemo(
     () => (demo && demoData ? (id: string) => Promise.resolve(demoData.trajectory(id)) : undefined),
     [demo, demoData],

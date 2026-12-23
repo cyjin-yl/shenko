@@ -22,8 +22,9 @@
 - [`shenko-wasm::cow`](../../crates/shenko-wasm/src/cow.rs) 定义 `BranchStore`、`CowMountStore`、`CommitRecord`、`CowDiff` 与删除标记。分支身份不能由一个可变的宿主路径替代。
 - [`shenko-wasm::runtime`](../../crates/shenko-wasm/src/runtime.rs) 承担真实 WASM 实例、导入接口和调用生命周期。工具工件与安装单元的关系见 [WASM 工具合同](wasm-tools.md)，交互会话状态见 [REPL 合同](repl.md)。
 - [`LaunchService`](../../crates/shenko-seed/src/launch.rs) 把进程启动绑定到已提交的 activation selector；选定代际、slot、home 与 memory 必须一致。完整交接合同见 [自升级](self-update.md)。
+- **一条版本链（目标，尚未实现）。** 整个空间的受管可写挂载共用[一条只增不减、可回溯的版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)；分支与合并、恢复、不在链内的内容、密钥排除和擦除都按决定 0015。今天仍是几套各自的历史：`shenko-wasm::cow` 的分支提交、`shenko-wasm::checkpoint` 的家园检查点、`shenko-wasm::state` 的运行状态记录（尚无运行时调用者）、`shenko-repl` 的会话日志与检查点，以及 `shenko-store::cognitive_root` 中引用家园的根节点和 `shenko-memory` 的文档提交。
 
-`/home` 是运行时声明的持久家园，`/memory` 是记忆边界；二者不能因重新打开数据库、改变 writer ledger 身份或复制目录而指向另一安装。安装、主体、分支、软件代际、写入者与一次调用各有自己的身份，不能互相代替。
+`/home` 是运行时声明的持久家园，`/memory` 是记忆边界；目标中的 `/skills`、`/tools`、`/history` 与 `/memory` [形状相同](../decisions/0015-unified-wasm-space-2026-12-23.md#shape)，但只读，由数据库在 WASI 调用处应答，不另设专用查找命令。首启今天只声明 `/home` 与 `/memory`。这两处不能因重新打开数据库、改变 writer ledger 身份或复制目录而指向另一安装。安装、主体、分支、软件代际、写入者与一次调用各有自己的身份，不能互相代替。
 
 本地 home 准备与读回成功后，seed 把完整 manifest 封入 CAS，并由 Store 的
 `local_installation_provisioning` 保存初次安装 ID、对象引用和本地提交收据。
@@ -47,10 +48,13 @@
 | `ReadOnly` | 已准入的源目录 | 不提供写能力 | 先写入再回滚，或只靠应用层约定不写 |
 | `ReadWrite` | 已准入的源目录 | 直接修改声明的源目录 | 把直接修改声称为版本化分支提交 |
 | `CopyOnWrite` | 只读基底与本分支覆盖层的合成视图 | 只修改覆盖层与删除标记 | 把 COW 重标为 RW，或把工作副本当作不可变基底 |
+| 数据库视图（目标，尚未实现） | 由数据库应答的只读树：`/skills`、`/tools`、`/history`、`/versions` | 不提供写能力 | 在磁盘上另存一份副本，或把视图当成安装、授权或历史的权威 |
+
+目标上，对 `/home` 与其他受管可写挂载的写入都进入版本链；显式挂入的真实宿主目录直接读写，在链外。今天首启把 `/home` 与 `/memory` 声明为未版本化的 `ReadWrite`。
 
 撤回 `writable` 只撤回写能力，不改变模式和可见分支。只读 COW 仍须看见该分支已有的覆盖内容，不能突然退回基底。
 
-`/home` 必须是唯一、与所选安装绑定的 preopen。客体路径必须规范、绝对且无重复。不同挂载的内部存储身份也必须不同：仅拒绝重复 `guest_path` 不足以防止 `/a/b` 与 `/a_b` 等不同路径在一个有损编码中相撞。
+每次执行必须恰有一个 `/home` preopen，并与所选安装绑定；同时挂入的 `/memory` 等属于同一安装，不得指向另一安装。客体路径必须规范、绝对且无重复。不同挂载的内部存储身份也必须不同：仅拒绝重复 `guest_path` 不足以防止 `/a/b` 与 `/a_b` 等不同路径在一个有损编码中相撞。
 
 内部挂载键使用 `mount-` 加规范 `guest_path` 原始 UTF-8 字节的 BLAKE3 摘要；覆盖目录与删除标记使用同一键。不折叠路径分隔符、反斜杠或下划线。旧有损键若曾被用于存储，迁移必须另有原挂载绑定，不能从一个已经相撞的目录名猜测归属。
 
@@ -71,7 +75,7 @@
 
 ## COW 分支与提交
 
-受管分支位于家园的 workspace store，区分 workspace、branch、mount 和 commit。有效视图是覆盖层优先的“覆盖层与基底的并集，扣除删除标记”。
+本节描述现有实现：受管分支位于家园的 workspace store，区分 workspace、branch、mount 和 commit，只覆盖声明为 COW 的挂载。目标是由[版本链上的分支与合并](../decisions/0015-unified-wasm-space-2026-12-23.md#branches)取代它，不与它并列。有效视图是覆盖层优先的“覆盖层与基底的并集，扣除删除标记”。
 
 - 首次修改基底文件时复制其实际内容到本分支；不修改基底。
 - 删除基底项须留下本分支的持久删除事实；仅从覆盖目录移除文件不能让基底内容重新出现。
@@ -86,7 +90,7 @@
 
 分支重新准入仅允许把未找到的删除标记文件解释为空集合；其他打开、读取和解析错误都拒绝准入。生命周期扫描要求基底和覆盖目录实际存在，丢失任一所需根或遇到读取错误时，commit 必须在追加历史和发布 head 前失败并保留原状态。这些局部检查不代替不可变检查点闭包、分支写入者互斥、运行中撤回和根感知 GC 的完整验收。
 
-**版本服务（2026-12-08）。** `BranchStore` 新增 `fork_abs`、`merge_abs`、`merge_candidate_abs` 与 `promote_abs`。fork 只改写新分支的身份和父链接，复用不可变对象；merge 按累积覆盖层做三方合并，双侧不同修改保留为带双方 Exact entry 的 candidate，不移动 head；无冲突 candidate 显式 promote 后才追加新节点。candidate 引用的对象进入 GC roots，discard 不删除 candidate。有限 child 通过 `workspace.version` 调用 fork/checkpoint/diff/merge/promote/discard；分支、挂载基底与 checkpoint mount 来自宿主配置，child 不能传绝对路径，越权分支、缺理由或超预算调用被拒绝，armed mutation 恢复时不重放。
+**版本服务（2026-12-08）。** `BranchStore` 新增 `fork_abs`、`merge_abs`、`merge_candidate_abs` 与 `promote_abs`。fork 只改写新分支的身份和父链接，复用不可变对象；merge 按累积覆盖层做三方合并，双侧不同修改保留为带双方 Exact entry 的 candidate，不移动 head；无冲突 candidate 显式 promote 后才追加新节点。candidate 引用的对象进入 GC roots，discard 不删除 candidate。有限 child 通过 `workspace.version` 调用 fork/checkpoint/diff/merge/promote/discard；处理器只在家园清单含可写的版本化 COW 挂载时注册，首启没有这种挂载，所以默认安装今天没有这项能力；分支、挂载基底与 checkpoint mount 来自宿主配置，child 不能传绝对路径，越权分支、缺理由或超预算调用被拒绝，armed mutation 恢复时不重放。
 
 ## 工件、调用与资源生命周期
 
@@ -104,18 +108,18 @@
 
 首启使用被封口的 seed、profile、home manifest 与真实 guest 探针，绑定主体的 genesis 和初始运行代际。标记文件、目录存在或宿主可写，都不等于 guest 能在声明的 preopen 中读写。
 
-seed 的 `copy_on_write_mounts` 能力声明对应已有的受管 COW 实现，状态为 `Available`。
+seed 的 `copy_on_write_mounts` 能力声明对应已有的受管 COW 实现，状态为 `Available`。它只表示运行时支持 COW 挂载，不表示默认的 `/home` 或 `/memory` 已有版本历史。
 旧家园若完整能力表仅保留此前的 COW `Unsupported` 声明，`prepare` 在 guest 探针与宿主回读
 成功后持久更新该声明，保留安装身份、挂载、创建时间与已有文件。其他能力表差异仍须显式迁移，
 拒绝时保留原 manifest 和数据；能力声明本身不代替具体分支的运行验证。
 
-`HomeCheckpoint::FilesAndMetadata` 表示今天已经做到的文件与元数据层恢复，不承诺 WASM 线性内存、执行栈、解释器对象图或进程恢复。更高恢复等级必须由对应运行时及 [REPL 合同](repl.md) 的实际机制和证据支持。现行目标见 [51.4 可学习](cognition-units.md#spec-51-4)：这三项纳入自有版本化根；本检查点尚未保存它们，是实现缺口，不是把它们留在回滚目标之外。回滚是在链尾追加一个内容相同的新节点，日志只增不减，不把 `head` 倒回去并删掉 `commits.jsonl`。外部效果仍不撤回。`agent_id` 保持切换前的值。
+`HomeCheckpoint::FilesAndMetadata` 表示今天已经做到的文件与元数据层恢复，不承诺 WASM 线性内存、执行栈、解释器对象图或进程恢复。更高恢复等级必须由对应运行时及 [REPL 合同](repl.md) 的实际机制和证据支持。现行目标见 [51.4 可学习](cognition-units.md#spec-51-4)：这三项仍要纳入版本历史。`shenko-wasm::state` 已有捕获与恢复的源码，但没有运行时调用者，本检查点也不保存它们，这是实现缺口，不是把它们留在回滚目标之外。[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md) 的版本链保存文件，解释器内存今天不能恢复，回执须如实说明。回滚是在链尾追加一个内容相同的新节点，日志只增不减，不把 `head` 倒回去并删掉 `commits.jsonl`。外部效果仍不撤回。`agent_id` 保持切换前的值。
 
 恢复要保持以下区分：
 
 1. **已有可用家园**：验证安装、挂载、检查点、工件与代际绑定，不能悄悄重建成空环境。
 2. **候选损坏或闭包缺失**：保留原因与原件，依据实际存在的 LKG/factory 闭包恢复；不得把“尝试过”记为已恢复。
-3. **代际切换**：只使用被选中的 slot 及其受管根；旧代际释放所有权后，新代际才能取得独占运行权。
+3. **代际切换**：只使用被选中的 slot 及其受管根；旧代际释放所有权后，新代际才能取得独占运行权。今天家园与记忆随 slot 复制；目标是 slot 不再包含 WASM 空间，切换或回滚软件不使其文件倒退（[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md#past)）。
 4. **外部效果**：恢复文件或解释器状态不撤销已发送的消息、网络请求或其他外部操作。未知结果仍是需要核对的事实，不能自动重放。
 
 没有模型或 provider 不得使已有离线恢复能力失效；恢复也不能捏造模型判断、安装成功或缺失工件。
@@ -166,15 +170,17 @@ BoxLite 作为完整 Linux microVM 的可选 RuntimeProvider 候选列入 [§34]
 
 支持任意宿主可访问路径映射到任意合理 guest 路径，不限制为固定 workspace。每项 mount 明确：来源路径、guest 路径、读写模式、是否持久、是否受版本管理、可见 worker 和撤销行为。路径解析抵御 symlink/rename 越界；不会绕过宿主 OS 权限。特殊文件、设备、proc/socket 等应单独声明兼容能力，不承诺 Linux 特殊文件语义全部可用。
 
-挂载模式必须同时存在：只读；直接读写；受管理 COW。直接读写用于真实主机文件协作，COW 用于分支试验。解除挂载后的已有 handle 行为有明确规则；撤销后新操作被拒，进行中的 IO 尽力终止并记录结果。Agent 能否自主增加新 host mount 由已授能力决定，不能通过初始任意挂载支持自动获得整个主机。
+挂载模式必须同时存在：只读；直接读写；受管理 COW。直接读写用于显式挂入的真实宿主目录，它们在版本链之外；空间内的受管写入目标上都进入[一条版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)，分支按写时复制；今天只有 COW 挂载有分支。解除挂载后的已有 handle 行为有明确规则；撤销后新操作被拒，进行中的 IO 尽力终止并记录结果。Agent 能否自主增加新 host mount 由已授能力决定，不能通过初始任意挂载支持自动获得整个主机。
 
 <!-- /migrated-contract: SPEC:8.3 -->
+
+WASM 空间里还要有[一个真正的 shell](../decisions/0015-unified-wasm-space-2026-12-23.md#shell)，授予本次有限 child 的工具就是其中的命令。目标，尚未实现：`wasi.exec` 今天每次只运行一个模块，运行时没有进程创建导入。
 
 <a id="spec-35-2"></a>
 <!-- migrated-contract: SPEC:35.2 -->
 ## 35.2 开发者机器与 WASM 家园的关系
 
-首版采用真正运行、可恢复的 WASM 家园和默认宿主挂载 Git 记忆；工作区、原始 session、任务与事实账本按 [§10](durable-state.md#spec-10) 分域。开发机已有的 Claude Code、OMP、tmux、Rust 工具链与其他编译器可以经 HostExecution／BuildProvider／AgentSeat 插件使用，也可以连接已授权 SSH 节点。无需把全部宿主 CLI 先移植到 WASM 才允许自开发。
+首版采用真正运行、可恢复的 WASM 家园和其中的 `/memory` 文档树（今天是宿主挂载的 Git 目录）。目标是家园、工作区与记忆的工作副本共用[一条版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)；已发布的记忆、原始 session、任务与事实账本按 [§10](durable-state.md#spec-10) 分域，恢复空间不使它们倒退。开发机已有的 Claude Code、OMP、tmux、Rust 工具链与其他编译器可以经 HostExecution／BuildProvider／AgentSeat 插件使用，也可以连接已授权 SSH 节点。无需把全部宿主 CLI 先移植到 WASM 才允许自开发。
 
 “使用宿主能力”必须展示实际执行位置与 [§36](durable-state.md#spec-36) 恢复边界，不能把 host wrapper 标成 WASM 原生实现。真实 WASM SSH、认证 Git、包管理与 REPL 目标继续推进；是否已移植、可运行或已实测分别记录。路由器可委派其他节点构建；开发者发行不要求每台最小设备都安装 LLVM。
 
@@ -186,13 +192,13 @@ BoxLite 作为完整 Linux microVM 的可选 RuntimeProvider 候选列入 [§34]
 
 家园损坏继续使用 `HomeDamageKind` 的结构分类。检查点恢复另记录 `CheckpointMissing`、`CheckpointJournalUnreadable`、`CheckpointInvalid`、`RestoreInterrupted`、`RestoreFailed` 与 `CheckpointPublishFailed`，失败阶段不会被改写成成功恢复。
 
-`SeedConfig.recovery_max_closure_attempts` 限制一次恢复最多尝试的检查点数量，默认 2，允许 1..=8。存在有效未完成 restore intent 时先续用同一闭包；否则从发布日志最新条目向前尝试，校验失败才选择更早的 last-known-good。每次成功回执记录实际选择 `Latest`、`LastKnownGood` 或 `Resumed`、checkpoint、safety、head 与写入数量。
+`SeedConfig.recovery_max_closure_attempts` 限制一次恢复最多尝试的检查点数量，默认 2，允许 1..=8。存在有效未完成 restore intent 时先续用同一闭包；否则从发布日志最新条目向前尝试，校验失败才选择更早的 last-known-good。发布日志今天是 `home-checkpoints/journal.jsonl`；`/home` 与 `/memory` 进入版本链后，改为沿链选择最近的完整提交，尝试上限、阶段回执与原件保留规则不变。每次成功回执记录实际选择 `Latest`、`LastKnownGood` 或 `Resumed`、checkpoint、safety、head 与写入数量。
 
 没有可用闭包或达到尝试上限时进入 factory：原 manifest、`home` 与 `memory` 被重命名保留到 `home-checkpoints/factory-backups/<id>/`，随后真实 seed 重新生成可启动家园并发布新闭包。不可用或无法解析的未完成 intent 被保留到 `home-checkpoints/abandoned-restores/` 并附原因。每次 checkpoint/factory 恢复追加到 `home-checkpoints/recovery-receipts.jsonl`，记录实际选择与失败阶段；factory 回执保留备份路径。任何无法读取的原始事实仍是不可读，不因新家园存在而伪造恢复。
 
 <a id="cognitive-home-20261214"></a>
 ## 默认认知文件工作面（2026-12-14）
 
-`/memory` 继续与实际安装绑定，默认提供 [主体维护的文档树](memory.md#document-first-memory-20261214)。在普通文件视图中可将身份文件（如 `/home/SOUL.md`，若安装提供）、记忆入口、目录、已安装技能与普通工作区组成可理解的家园视图；各自实际挂载、能力、版本与事实权威保持独立，不虚构宿主根或复制出第二套可写认知。目录树和名称由主体组织，首启种子不强制固定分类。
+`/memory` 继续与实际安装绑定，默认提供 [主体维护的文档树](memory.md#document-first-memory-20261214)。身份文件（如 `/home/SOUL.md`，若安装提供）与普通工作区在 `/home` 下；`/memory` 与目标中的 `/skills`、`/tools`、`/history` 是[形状相同的文件树](../decisions/0015-unified-wasm-space-2026-12-23.md#shape)。安装、历史与记忆的事实权威仍各归原来的账本，这些树不是第二份可写事实，也不虚构宿主根。目录树和名称由主体组织，首启种子不强制固定分类。
 
-主体编辑使用已有受管目录/文件能力和记忆提交边界，候选工作副本的普通写入不是正式认知发布。现有直接 RW /memory 是当前实现，不证明已具备版本化文档提交；迁移必须隔离直接可写副本与已提交版本，验证 preopen、目录句柄、COW 或等价原子树发布，不能允许裸文件变化绕过正式权威。普通 owner 即使浏览了 RW guest mount，也只有读权；极端维护复用 [维护权威](self-update.md#cognitive-maintenance-20261214)，不扩大所有者对其它挂载、节点、网络根的访问。普通外部文件或未经验证的 Git 修改不自动成为当前认知。检查点、复制和恢复保留实际文档树、原件、未提交候选及来源；恢复不能因缺文件而重新 seed 覆盖既有记忆。
+主体编辑使用已有受管目录/文件能力和记忆提交边界，候选工作副本的普通写入不是正式认知发布。`/memory` 今天仍以直接 RW 挂入。版本化文档提交已经存在，但常驻记忆 worker 会把在该目录观察到的改动当作主体的改动发布，与[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md#publication)不符，是待修缺口；迁移必须隔离直接可写副本与已提交版本，验证 preopen、目录句柄、COW 或等价原子树发布，不能允许裸文件变化绕过正式权威。普通 owner 即使浏览了 RW guest mount，也只有读权；极端维护复用 [维护权威](self-update.md#cognitive-maintenance-20261214)，不扩大所有者对其它挂载、节点、网络根的访问。普通外部文件或未经验证的 Git 修改不自动成为当前认知。检查点、复制和恢复保留实际文档树、原件、未提交候选及来源；恢复不能因缺文件而重新 seed 覆盖既有记忆。

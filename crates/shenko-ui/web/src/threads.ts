@@ -167,19 +167,33 @@ registerThreadSource({
     const history = timeline?.props.submission_history;
     const historyIncomplete = projection.source === 'live'
       && (!history || history.loading || history.error || history.has_older || history.stale === true);
+    // Until the server's durable replay has drained on this connection an
+    // un-replayed run is Unknown, not a number: show no quiet line rather
+    // than a count that later jumps (1296 -> 1). The line lands at its own
+    // chronological position once the count is honest.
+    const replayCaughtUp = timeline?.props.replay_caught_up !== false;
     const messages: ThreadMessage[] = [];
+    // Replies read with their receipts can be older than the window. The
+    // rounds between those are not held, so they have no count.
+    const windowStart = (timeline?.props.window_start as number | undefined) ?? 0;
+    let fromStart = !timeline?.props.window?.floor;
     let quiet = 0;
     let quietKey = '';
     const flushQuiet = () => {
       if (quiet === 0) return;
+      if (!replayCaughtUp) {
+        quiet = 0;
+        return;
+      }
       messages.push({
         key: `quiet-${quietKey}`, from: subject, kind: 'system',
-        text: historyIncomplete ? t('delegation.quietIncomplete', { count: quiet }) : quiet === 1 ? t('delegation.quietOne', { name: subject.name }) : t('delegation.quiet', { name: subject.name, count: quiet }),
+        text: historyIncomplete ? t('delegation.quietIncomplete', { count: quiet }) : !fromStart ? t('delegation.quietAtLeast', { name: subject.name, count: quiet }) : quiet === 1 ? t('delegation.quietOne', { name: subject.name }) : t('delegation.quiet', { name: subject.name, count: quiet }),
         link: { label: t('delegation.inspect'), target: 'inspect' },
       });
       quiet = 0;
+      fromStart = true;
     };
-    for (const entry of entries) {
+    for (const [index, entry] of entries.entries()) {
       if (entry.kind === 'user_submission') {
         const submission = entry.props.submission as Submission;
         flushQuiet();
@@ -205,6 +219,7 @@ registerThreadSource({
           flushQuiet();
           messages.push({ key: entry.node_id, from: subject, kind: 'message', at: timelinePartTime(part, projection.steps_inspect?.[part.step_id]), text: part.content, tone: 'pending', node: entry });
         } else {
+          if (index < windowStart) continue;
           quiet += 1;
           quietKey = entry.node_id;
         }

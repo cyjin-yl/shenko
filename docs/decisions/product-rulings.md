@@ -41,4 +41,16 @@ D1/D2/D3/D7/D8/D9/D11/D12 已收到用户答案并落实正文；四流 128K 与
 
 > 所有者只能浏览是对的。顶多让它自己整理，必须要在极端的维护模式类似全麻下才能动这些。
 
-继承 [0008 §3](0008-files-encounters-attachments-2026-11-19.md) 的日常只读；主体自己维护文档与记忆。普通 pause 不是认知编辑权；仅极端、显式、可核对的排他维护例外，恢复后主体知情。原始事实与既有擦除合同不变。工程语义见[记忆](../specs/memory.md#document-first-memory-20261214)、[维护](../specs/self-update.md#cognitive-maintenance-20261214)，目标尚未实现。
+继承 [0008 §3](0008-files-encounters-attachments-2026-11-19.md) 的日常只读；主体自己维护文档与记忆。普通 pause 不是认知编辑权；仅极端、显式、可核对的排他维护例外，恢复后主体知情。原始事实与既有擦除合同不变。工程语义见[记忆](../specs/memory.md#document-first-memory-20261214)、[维护](../specs/self-update.md#cognitive-maintenance-20261214)，目标尚未实现。（2026-12-23 补记：文档工作面已实现，维护模式与验收尚未完成。）
+
+## 2026-12-23：统一的 WASM 空间与独立更新的插件
+
+[决定 0015](0015-unified-wasm-space-2026-12-23.md) 登记 owner 原话，全文见[用户来源](../requirements/user-sources.md#unified-wasm-space-20261223)。其中关于历史、查找和插件的三句：
+
+> 其实我觉得整个wasm空间都应该是git类的长链可回溯空间 而且cow之类的优化完全不占太多内存
+
+> 其实不用专门find，wasm空间里不是有grep之类的unix工具吗 模型更熟悉这个 我们把wasm空间的syscall转发成数据库请求就可以
+
+> 也做成和实际二进制解耦合的那种插件 我们不需要在插件打包camofox二进制它会自己下载自己更新的思路 而且模型要能在自己的 wasm bash 里调用它
+
+密钥与登录文件不进入永久历史，旧检查点中的同类文件在迁移时清掉，也由 owner 确认。[0014](0014-document-first-memory-2026-12-14.md) 的记忆合同与 [0009](0009-agent-loop-tools-and-self-optimization-2026-11-20.md) 的通用组合优先继续有效。目标尚未实现。

@@ -142,6 +142,7 @@ kind 为空）保留原文与结构诊断；当次不执行任何控制，并在
 修复预算耗尽为 `protocol_invalid`，不能把控制错误当作纯文本任务成功。
 
 * 只有 `spec.tools` 里列出的 `(kind, definition_version)` 才被允许；
+* 目标（尚未实现）：授予 child 的工具同时是它在 [WASM shell](../decisions/0015-unified-wasm-space-2026-12-23.md#shell) 里的命令，授权、预算与回执不变；
 * 只有 **registry 里真实注册**的 handler 才会出现在给 child 的工具目录里
   （`NativeChildService::describe_tools`：作者写下的工具名不等于能力）；
 * 未授权的工具 → 结果 `not_allowed`；未注册的工具 → 结果 `unavailable`；

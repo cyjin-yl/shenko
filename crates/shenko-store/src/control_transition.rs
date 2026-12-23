@@ -214,8 +214,11 @@ pub(crate) struct PreparedTransition {
 }
 
 impl RowTransition {
-    fn direct_completion_head(&self, table: &TableTransition) -> bool {
-        self.schema_version == NATIVE_DIRECT_COMPLETION_READ_SCHEMA
+    /// The subject head a child action read. `follows_prepared_head` decides
+    /// whether the live one continues it, so the row itself may have moved.
+    fn followed_head(&self, table: &TableTransition) -> bool {
+        matches!(self.schema_version, NATIVE_ANCESTRY_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
+            && table.changes.is_empty()
             && table.before.table.name == "subject_branch_heads"
     }
 
@@ -253,7 +256,7 @@ impl RowTransition {
                     .collect::<Vec<_>>().as_slice(), [table] if !table.complete_read
                         && table.changes.is_empty() && table.before.rows.len() == 1)
                 && (self.schema_version != NATIVE_DIRECT_COMPLETION_READ_SCHEMA
-                    || matches!(self.tables.iter().filter(|table| self.direct_completion_head(table))
+                    || matches!(self.tables.iter().filter(|table| self.followed_head(table))
                         .collect::<Vec<_>>().as_slice(), [table] if table.changes.is_empty() && table.before.rows.len() == 1
                             && table.read_selector == Some(NativeReadSelector::DirectCompletionHead {
                                 agent_id: self.original_head.agent_id,
@@ -301,8 +304,8 @@ impl RowTransition {
             // receiver, in this same transaction. S0 state/input changes are
             // not dependencies of the separately proven native delegation.
             let (head, _) = crate::store::read_subject(tx, self.original_head.agent_id)?;
-            let same_head = if self.schema_version == NATIVE_DIRECT_COMPLETION_READ_SCHEMA {
-                follows_direct_completion_head(tx, &self.original_head, &head)?
+            let same_head = if matches!(self.schema_version, NATIVE_ANCESTRY_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA) {
+                follows_prepared_head(tx, &self.original_head, &head)?
             } else {
                 serde_json::to_value(&head)? == serde_json::to_value(&self.original_head)?
             };
@@ -329,7 +332,7 @@ impl RowTransition {
                 return Err(conflict(format!("predecessor/schema differs for {}", expected.table.name)));
             }
             let actual = current_image(tx, table, self.schema_version)?;
-            if self.direct_completion_head(table) {
+            if self.followed_head(table) {
                 direct_head = Some(actual);
             } else if actual != *expected {
                 return Err(conflict(format!(
@@ -352,15 +355,18 @@ impl RowTransition {
         let _writes = crate::timing::Phase::new("materialize.writes");
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")
             .map_err(storage_error)?;
+        let physical = physical::Observer::start(tx, BTreeMap::new(), BTreeSet::new(), false);
         for table in &self.tables {
             apply_table(tx, table, sequence)?;
         }
+        let mut physical = physical.finish();
+        if let Some(error) = physical.refusal.take() { return Err(error); }
         drop(_writes);
         let _postconditions = crate::timing::Phase::new("materialize.postconditions");
         for table in &self.tables {
-            if self.direct_completion_head(table) {
+            if self.followed_head(table) {
                 if direct_head.take() != Some(current_image(tx, table, self.schema_version)?) {
-                    return Err(invalid("direct native action changed the live subject head"));
+                    return Err(invalid("native action changed the live subject head"));
                 }
                 continue;
             }
@@ -372,8 +378,13 @@ impl RowTransition {
                     expected.rows.remove(&change.key);
                 }
             }
-            if current_image(tx, table, self.schema_version)? != expected
-                || match &table.read_range { Some(range) => read_range_digest(tx, &expected.table, range.scope.as_ref())? != range.after, None => false } {
+            // The precondition proved the range of an untouched table already.
+            let range_differs = match &table.read_range {
+                Some(range) if !physical.tables.contains(&expected.table.name) => range.after != range.before,
+                Some(range) => read_range_digest(tx, &expected.table, range.scope.as_ref())? != range.after,
+                None => false,
+            };
+            if current_image(tx, table, self.schema_version)? != expected || range_differs {
                 return Err(invalid(format!("applied writes differ from frozen result for {}", expected.table.name)));
             }
         }
@@ -1478,7 +1489,9 @@ impl Store {
                     }
                     image
                 } else if !full_witness {
-                    if summarize_reads && accesses.reads.contains(name) {
+                    // A range that no row write touched is the same before and
+                    // after, so it is hashed once, with the preimages.
+                    if summarize_reads && accesses.reads.contains(name) && physical.tables.contains(name) {
                         range_after.insert(name.clone(), read_range_digest(tx, table, scopes.get(name))?);
                     }
                     image_for_keys_with_budget(tx, table,
@@ -1492,7 +1505,7 @@ impl Store {
         // Even a refused/failed evaluation is rolled back before returning.
         tx.execute_batch("ROLLBACK TO canonical_row_evaluation; RELEASE canonical_row_evaluation")
             .map_err(storage_error)?;
-        let (updated, result, after, range_after, accesses, mut remaining) = captured?;
+        let (updated, result, after, mut range_after, accesses, mut remaining) = captured?;
         // FTS rollback closes its own incremental reader. An application-owned
         // cursor must not escape the one captured evaluation either.
         if tx.is_busy() { return Err(conflict("capture ended with an active SQLite statement")); }
@@ -1523,9 +1536,15 @@ impl Store {
             }
             let read_range = if summarize_reads && complete_read {
                 let scope = scopes.get(&name);
+                let before = read_range_digest(tx, &tables[&name], scope)?;
+                let after = match range_after.remove(&name) {
+                    Some(after) => after,
+                    None if !physical.tables.contains(&name) => before.clone(),
+                    None => return Err(invalid("missing captured post-range")),
+                };
                 Some(RangeImage {
-                    before: read_range_digest(tx, &tables[&name], scope)?,
-                    after: range_after.get(&name).cloned().ok_or_else(|| invalid("missing captured post-range"))?,
+                    before,
+                    after,
                     scope: scope.cloned(),
                 })
             } else { None };
@@ -1538,7 +1557,7 @@ impl Store {
         }
         drop(_preimages);
         let object_roots = self.transition_object_roots(&transitions);
-        let (_, missing) = crate::timing::measure("capture.closure", || self.collect_closure(&object_roots)).map_err(storage_error)?;
+        let missing = crate::timing::measure("capture.closure", || self.missing_from_closure(&object_roots));
         if !missing.is_empty() {
             return Err(ShenkoError::ObjectClosureIncomplete { missing_count: missing.len() });
         }
@@ -1690,14 +1709,16 @@ impl Store {
             let current = {
                 let conn = self.ledger.conn.lock();
                 let (live, _) = crate::store::read_subject(&conn, subject)?;
-                let follows_head = (kind == Some("native.complete")
-                    && crate::native_transition::is_direct_completion(&reference))
+                let follows_head = (matches!(kind, Some("native.complete" | "native.finish"))
+                    && crate::native_transition::allows_head_progress(&reference))
+                    || (kind == Some("native.dispatch")
+                        && crate::dispatch_transition::allows_head_progress(&reference))
                     || (kind == Some("native.arm")
                         && crate::arming_transition::allows_head_progress(&reference))
                     || (kind == Some("native.claim")
                         && crate::claim_transition::allows_head_progress(&reference));
                 if follows_head {
-                    follows_direct_completion_head(&conn, &head, &live)?
+                    follows_prepared_head(&conn, &head, &live)?
                 } else {
                     serde_json::to_value(live)? == serde_json::to_value(&head)?
                 }
@@ -1778,7 +1799,7 @@ impl Store {
         transition.validate_capture_shape()?;
         let _phase = crate::timing::Phase::new("materialize.closure");
         let roots = self.transition_object_roots(&transition.tables);
-        let (_, missing) = self.collect_closure(&roots).map_err(storage_error)?;
+        let missing = self.missing_from_closure(&roots);
         if !missing.is_empty() {
             return Err(ShenkoError::ObjectClosureIncomplete {
                 missing_count: missing.len(),
@@ -1978,10 +1999,12 @@ pub(crate) fn prepared_transition_at(
     .transpose()
 }
 
-/// A direct native action with a schema-6 head witness can follow ordinary
-/// S1 progress on the same owner. Its recorded head still authenticates the
-/// original preparation; the action's other reads and writes remain exact.
-fn follows_direct_completion_head(
+/// A child action does not consume the subject's step position, so a step that
+/// commits between its preparation and its local apply does not refute it. The
+/// recorded head still authenticates the original preparation, and the same
+/// owner, branch, epoch, generation and mode are required; the action's other
+/// reads and writes remain exact.
+fn follows_prepared_head(
     conn: &Connection, original: &SubjectBranchHead, current: &SubjectBranchHead,
 ) -> Result<bool, ShenkoError> {
     if current.agent_id != original.agent_id || current.branch_id != original.branch_id

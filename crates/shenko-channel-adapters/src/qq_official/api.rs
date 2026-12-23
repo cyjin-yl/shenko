@@ -16,6 +16,25 @@
 //! | media send | `POST /v2/{users\|groups}/{openid}/messages` |
 //! | media pre-upload | `POST /v2/{users\|groups}/{openid}/upload_prepare` |
 //! | media part finish | `POST /v2/{users\|groups}/{openid}/upload_part_finish` |
+//! | user info | `GET /v2/users/{user_openid}/info` |
+//! | group info | `GET /v2/groups/{group_openid}/info` |
+//! | bot group state | `GET /v2/groups/{group_openid}/bot_state` |
+//! | group members | `GET /v2/groups/{group_openid}/members` |
+//! | group member | `GET /v2/groups/{group_openid}/members/{member_openid}` |
+//! | member blacklist list | `GET /v2/groups/{group_openid}/member_blacklist` |
+//! | join request list | `GET /v2/groups/{group_openid}/join_request_list` |
+//! | restrict chat status | `GET /v2/groups/{group_openid}/restrict_chat_setting` |
+//! | announces list | `GET /v2/groups/{group_openid}/announces` |
+//! | approval strategy list | `GET /v2/groups/join_approval_strategy` |
+//! | batch remove members | `POST /v2/groups/{group_openid}/batch_remove_members` |
+//! | member blacklist operate | `POST /v2/groups/{group_openid}/member_blacklist` |
+//! | set member mute | `POST /v2/groups/{group_openid}/restrict_chat_setting` |
+//! | approval join request | `POST /v2/groups/{group_openid}/approval_join_request/{member_openid}` |
+//! | create approval strategy | `POST /v2/groups/join_approval_strategy` |
+//! | update approval strategy | `PATCH /v2/groups/join_approval_strategy/{strategy_id}` |
+//! | execute approval strategy | `POST /v2/groups/join_approval_strategy/{strategy_id}/execute` |
+//! | strategy whitelist users | `POST /v2/groups/join_approval_strategy/{strategy_id}/whitelist_users` |
+//! | delete approval strategy | `DELETE /v2/groups/join_approval_strategy/{strategy_id}` |
 //!
 //! The access token is requested with the app ticket and renewed before it
 //! expires. It is sent as `Authorization: QQBot {token}` and never appears in
@@ -200,6 +219,71 @@ fn message_receipt(
         raw: body,
         observed_at: chrono::Utc::now(),
     })
+}
+
+/// The platform's answer to one group-management call.
+///
+/// Management endpoints answer with their own data or an empty object on
+/// success, and with the platform's error fields on refusal. A 2xx answer
+/// carrying a nonzero business code is the platform's own refusal; a 5xx
+/// answer leaves the effect unknown, because the request may have been
+/// executed even when the answer was lost. The body is kept verbatim
+/// either way.
+fn management_receipt(answer: PlatformAnswer) -> Result<ChannelReceipt, QqApiError> {
+    let (status, body) = match answer {
+        PlatformAnswer::Answered { status, body }
+        | PlatformAnswer::Rejected { status, body, .. } => (status, body),
+        PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(detail)),
+    };
+    let refusal = |code| QqApiError::Rejected {
+        status,
+        code,
+        message: text_field(&body, "message")
+            .or_else(|| text_field(&body, "msg"))
+            .unwrap_or_default(),
+    };
+    if status >= 500 {
+        return Err(QqApiError::Unknown(format!(
+            "management call HTTP {status}: the platform may have executed it"
+        )));
+    }
+    if !(200..300).contains(&status) {
+        return Err(refusal(
+            integer_field(&body, "err_code").or_else(|| integer_field(&body, "code")),
+        ));
+    }
+    match integer_field(&body, "err_code").or_else(|| integer_field(&body, "code")) {
+        Some(0) | None => Ok(ChannelReceipt {
+            status: status.to_string(),
+            retcode: 0,
+            accepted: true,
+            provider_message_id: None,
+            raw: body,
+            observed_at: chrono::Utc::now(),
+        }),
+        Some(code) => Err(refusal(Some(code))),
+    }
+}
+
+/// A percent-encoded query fragment for the optional list parameters.
+///
+/// A cursor is the platform's own opaque token; it may carry characters
+/// that a raw URL would misread, so it is encoded like any other query
+/// value.
+fn list_query(cursor: Option<&str>, limit: Option<i64>) -> String {
+    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(cursor) = cursor {
+        serializer.append_pair("cursor", cursor);
+    }
+    if let Some(limit) = limit {
+        serializer.append_pair("limit", &limit.to_string());
+    }
+    let query = serializer.finish();
+    if query.is_empty() {
+        String::new()
+    } else {
+        format!("?{query}")
+    }
 }
 
 /// Why one official QQ call did not produce an accepted result.
@@ -420,6 +504,269 @@ impl QqOfficialApi {
         message_receipt(ChannelAction::Typing, self.post_authorized(&url, &json!({})).await?)
     }
 
+    // ----------------------------------------------------------------
+    // Group management
+    //
+    // Every call below is a named endpoint of the official platform's
+    // management family. The platform decides what the bot may actually
+    // do: a group-admin-only endpoint answers with its own permission
+    // error (for example 40103012 when the owner closed the removal
+    // switch, or 11253 when the app lacks the interface permission), and
+    // this client reports that answer verbatim instead of guessing.
+    // ----------------------------------------------------------------
+
+    /// Basic information of one user.
+    pub async fn user_info(&self, user_openid: &str) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/users/{user_openid}/info",
+            self.config.api_base()
+        );
+        management_receipt(self.get_authorized(&url).await?)
+    }
+
+    /// Basic information of one group, including its owner.
+    pub async fn group_info(&self, group_openid: &str) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/{group_openid}/info",
+            self.config.api_base()
+        );
+        management_receipt(self.get_authorized(&url).await?)
+    }
+
+    /// This bot's state inside one group, including its admin permissions.
+    pub async fn group_bot_state(&self, group_openid: &str) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/{group_openid}/bot_state",
+            self.config.api_base()
+        );
+        management_receipt(self.get_authorized(&url).await?)
+    }
+
+    /// The member list of one group, paginated by the platform's cursor.
+    pub async fn group_members(
+        &self,
+        group_openid: &str,
+        cursor: Option<&str>,
+        limit: Option<i64>,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/{group_openid}/members{}",
+            self.config.api_base(),
+            list_query(cursor, limit)
+        );
+        management_receipt(self.get_authorized(&url).await?)
+    }
+
+    /// One member of one group.
+    pub async fn group_member(
+        &self,
+        group_openid: &str,
+        member_openid: &str,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/{group_openid}/members/{member_openid}",
+            self.config.api_base()
+        );
+        management_receipt(self.get_authorized(&url).await?)
+    }
+
+    /// The member blacklist of one group, paginated by the platform's cursor.
+    pub async fn group_member_blacklist(
+        &self,
+        group_openid: &str,
+        cursor: Option<&str>,
+        limit: Option<i64>,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/{group_openid}/member_blacklist{}",
+            self.config.api_base(),
+            list_query(cursor, limit)
+        );
+        management_receipt(self.get_authorized(&url).await?)
+    }
+
+    /// The pending join requests of one group, paginated by the cursor.
+    pub async fn group_join_requests(
+        &self,
+        group_openid: &str,
+        cursor: Option<&str>,
+        limit: Option<i64>,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/{group_openid}/join_request_list{}",
+            self.config.api_base(),
+            list_query(cursor, limit)
+        );
+        management_receipt(self.get_authorized(&url).await?)
+    }
+
+    /// The restrict-chat status of one group.
+    pub async fn group_restrict_chat_setting(
+        &self,
+        group_openid: &str,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/{group_openid}/restrict_chat_setting",
+            self.config.api_base()
+        );
+        management_receipt(self.get_authorized(&url).await?)
+    }
+
+    /// The announce list of one group, paginated by the platform's cursor.
+    pub async fn group_announces(
+        &self,
+        group_openid: &str,
+        cursor: Option<&str>,
+        limit: Option<i64>,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/{group_openid}/announces{}",
+            self.config.api_base(),
+            list_query(cursor, limit)
+        );
+        management_receipt(self.get_authorized(&url).await?)
+    }
+
+    /// The join-approval strategy list of this bot, paginated by the cursor.
+    pub async fn join_approval_strategies(
+        &self,
+        cursor: Option<&str>,
+        limit: Option<i64>,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/join_approval_strategy{}",
+            self.config.api_base(),
+            list_query(cursor, limit)
+        );
+        management_receipt(self.get_authorized(&url).await?)
+    }
+
+    /// Remove up to 20 members from one group in one call.
+    pub async fn batch_remove_members(
+        &self,
+        group_openid: &str,
+        member_openids: &[String],
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/{group_openid}/batch_remove_members",
+            self.config.api_base()
+        );
+        let body = json!({"member_openids": member_openids});
+        management_receipt(self.post_authorized(&url, &body).await?)
+    }
+
+    /// Add or remove members of one group's blacklist, at most 20 at a time.
+    pub async fn operate_member_blacklist(
+        &self,
+        group_openid: &str,
+        op: &str,
+        member_openids: &[String],
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/{group_openid}/member_blacklist",
+            self.config.api_base()
+        );
+        let body = json!({"op": op, "member_openids": member_openids});
+        management_receipt(self.post_authorized(&url, &body).await?)
+    }
+
+    /// Set member-level muting in one group. The `members` array carries the
+    /// platform's own `SetMemberMuteState` objects (`op`, `member_openid`,
+    /// `mute_expire_at`), at most 20 at a time.
+    pub async fn set_member_mute(
+        &self,
+        group_openid: &str,
+        members: &Value,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/{group_openid}/restrict_chat_setting",
+            self.config.api_base()
+        );
+        let body = json!({"members": members});
+        management_receipt(self.post_authorized(&url, &body).await?)
+    }
+
+    /// Approve or decline one join request of one group. The `body` carries
+    /// the platform's own approval fields (`op`, `join_request_id`,
+    /// `reject_reason`, `add_to_member_blacklist`).
+    pub async fn approval_join_request(
+        &self,
+        group_openid: &str,
+        member_openid: &str,
+        body: &Value,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/{group_openid}/approval_join_request/{member_openid}",
+            self.config.api_base()
+        );
+        management_receipt(self.post_authorized(&url, body).await?)
+    }
+
+    /// Create one join-approval strategy. The `body` carries the platform's
+    /// own creation fields; `group_openids` and `group_ids` are exclusive.
+    pub async fn create_join_approval_strategy(
+        &self,
+        body: &Value,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!("{}/v2/groups/join_approval_strategy", self.config.api_base());
+        management_receipt(self.post_authorized(&url, body).await?)
+    }
+
+    /// Modify one join-approval strategy. The `body` carries the platform's
+    /// own modification fields.
+    pub async fn update_join_approval_strategy(
+        &self,
+        strategy_id: &str,
+        body: &Value,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/join_approval_strategy/{strategy_id}",
+            self.config.api_base()
+        );
+        management_receipt(self.patch_authorized(&url, body).await?)
+    }
+
+    /// Execute one join-approval strategy. The platform scans asynchronously
+    /// (about ten minutes) and answers with its own acceptance.
+    pub async fn execute_join_approval_strategy(
+        &self,
+        strategy_id: &str,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/join_approval_strategy/{strategy_id}/execute",
+            self.config.api_base()
+        );
+        management_receipt(self.post_authorized(&url, &json!({})).await?)
+    }
+
+    /// Add or remove whitelist QQ numbers of one join-approval strategy, at
+    /// most 10000 at a time.
+    pub async fn update_strategy_whitelist(
+        &self,
+        strategy_id: &str,
+        op: &str,
+        whitelist_users: &[String],
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/join_approval_strategy/{strategy_id}/whitelist_users",
+            self.config.api_base()
+        );
+        let body = json!({"op": op, "whitelist_users": whitelist_users});
+        management_receipt(self.post_authorized(&url, &body).await?)
+    }
+
+    /// Delete one join-approval strategy.
+    pub async fn delete_join_approval_strategy(
+        &self,
+        strategy_id: &str,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/v2/groups/join_approval_strategy/{strategy_id}",
+            self.config.api_base()
+        );
+        management_receipt(self.delete_raw_authorized(&url).await?)
+    }
+
     /// Upload media and return the platform's `file_info`.
     ///
     /// Small payloads are uploaded directly as base64 (`file_data`); larger
@@ -539,6 +886,28 @@ impl QqOfficialApi {
         let authorization = self.authorization().await?;
         let headers = vec![("Authorization".to_string(), authorization)];
         Ok(self.http.post_json_with_headers(url, &headers, body).await)
+    }
+
+    /// `GET` with the bot's authorization header.
+    async fn get_authorized(&self, url: &str) -> Result<PlatformAnswer, QqApiError> {
+        let authorization = self.authorization().await?;
+        let headers = vec![("Authorization".to_string(), authorization)];
+        Ok(self.http.get_with_headers(url, &headers).await)
+    }
+
+    /// `PATCH` with the bot's authorization header.
+    async fn patch_authorized(&self, url: &str, body: &Value) -> Result<PlatformAnswer, QqApiError> {
+        let authorization = self.authorization().await?;
+        let headers = vec![("Authorization".to_string(), authorization)];
+        Ok(self.http.patch_json_with_headers(url, &headers, body).await)
+    }
+
+    /// `DELETE` with the bot's authorization header, settled by the caller's
+    /// own acceptance vocabulary rather than the retract one.
+    async fn delete_raw_authorized(&self, url: &str) -> Result<PlatformAnswer, QqApiError> {
+        let authorization = self.authorization().await?;
+        let headers = vec![("Authorization".to_string(), authorization)];
+        Ok(self.http.delete_with_headers(url, &headers).await)
     }
 
     async fn post_upload(&self, url: &str, body: &Value) -> Result<Value, QqApiError> {

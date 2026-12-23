@@ -2,15 +2,15 @@
 
 **内核定位。** 参考插件，登记在能力架上，建立在[内核合同](kernel.md)的[内核 5](kernel.md#kernel-5)、[内核 6](kernel.md#kernel-6)与[内核 7](kernel.md#kernel-7)之上。浏览器引擎、会话与接管方式都可以替换。
 
-绑定：[§24.6](browser.md#spec-24-6)（原生浏览器能力、持久身份与人类接管）、[§19.1](repl.md#spec-19-1)（多 kernel 与统一会话生命周期）、[§41](architecture.md#spec-41)（插件效果声明、重试/取消/补偿与恢复边界）、[§24.3](desktop-runtime.md#spec-24-3)（显示域接管语义）。实现位于 `crates/shenko-exec-host/src/browser/`，共享运行装配位于 `bin/shenko/src/lib.rs`。
+绑定：[§24.6](browser.md#spec-24-6)（原生浏览器能力、持久身份与人类接管）、[§19.1](repl.md#spec-19-1)（多 kernel 与统一会话生命周期）、[§41](architecture.md#spec-41)（插件效果声明、重试/取消/补偿与恢复边界）、[§24.3](desktop-runtime.md#spec-24-3)（显示域接管语义）。实现位于 `crates/shenko-exec-host/src/browser/`，共享运行装配位于 `bin/shenko/src/runtime_sessions.rs`。
 
 本文件定义浏览器能力的功能、接口与恢复合同。身份/会话/接管/恢复语义以 [§24.6](browser.md#spec-24-6) 为准；源码存在或编译通过不替代真实引擎运行证据。
 
 ## 1 能力定位
 
-浏览器是原生可发现、可解释的受委派能力：worker 通过类型化原生任务（native task kind）打开/复用标签页、导航、观察、交互并取得结构化结果；本包不新增第二条 agent 循环，不内置自主策略。`shenko browser` CLI 子命令是同一 `BrowserProvider` 的直接驱动面，仅用于原生验证与诊断。
+浏览器是原生可发现、可解释的受委派能力：worker 通过类型化原生任务（native task kind）打开/复用标签页、导航、观察、交互并取得结构化结果；目标上，授予的 `browser.*` 同时是 [WASM shell](../decisions/0015-unified-wasm-space-2026-12-23.md#shell) 里的命令，授权与回执不变（尚未实现）；本包不新增第二条 agent 循环，不内置自主策略。`shenko browser` CLI 子命令是同一 `BrowserProvider` 的直接驱动面，仅用于原生验证与诊断。
 
-引擎发现只用节点上已安装的浏览器（`chromium`/`chrome`、`firefox`/`camoufox` 的系统与 PATH 候选），并实测 `--version`。`engine` 可以是 `auto`（无偏好）、`chromium` 或 `firefox`（只选该家族）、程序名，或绝对路径；路径可以直接指向程序，也可以指向 Playwright 式的安装目录（其中含 `chrome-linux/chrome`、`chrome-linux64/chrome` 或 `firefox/firefox`）。请求没有偏好时采用节点的 `SHENKO_BROWSER_ENGINE`，取值规则相同；两者都没有偏好时，已有身份沿用创建时的引擎家族。指名的程序不存在是错误，不改用别的引擎。从不自动下载浏览器；无可用引擎时打开会话返回明确错误并报告探测过的位置。默认虚拟显示（Xvfb）+ 有头引擎 = virtual-headed；`SHENKO_BROWSER_DISPLAY` 可指向人类显示域；`mode: headless` 显式真无头。节点无任何显示能力时，`auto` 模式如实降级为 headless 并在 `mode_degradation` 记录原因。私有 Xvfb 用 SIGTERM 停止，由它自己删除锁文件与 socket；选择显示号时，持有者已死的残留文件被清除，仍有服务应答的显示号不动。
+引擎发现只用节点上已安装的浏览器（`chromium`/`chrome`、`firefox`/`camoufox` 的系统与 PATH 候选），并实测 `--version`。`engine` 可以是 `auto`（无偏好）、`chromium` 或 `firefox`（只选该家族）、程序名，或绝对路径；路径可以直接指向程序，也可以指向 Playwright 式的安装目录（其中含 `chrome-linux/chrome`、`chrome-linux64/chrome` 或 `firefox/firefox`）。请求没有偏好时采用节点的 `SHENKO_BROWSER_ENGINE`，取值规则相同；两者都没有偏好时，已有身份沿用创建时的引擎家族。指名的程序不存在是错误，不改用别的引擎。Shenko 核心不下载浏览器；无可用引擎时打开会话返回明确错误并报告探测过的位置。目标是由[独立的引擎插件](../decisions/0015-unified-wasm-space-2026-12-23.md#plugins)在启用后自己下载、按摘要校验、更新和回滚引擎，`browser.*` 继续驱动页面；这个插件尚未实现，今天只能使用节点上已安装的引擎。默认虚拟显示（Xvfb）+ 有头引擎 = virtual-headed；`SHENKO_BROWSER_DISPLAY` 可指向人类显示域；`mode: headless` 显式真无头。节点无任何显示能力时，`auto` 模式如实降级为 headless 并在 `mode_degradation` 记录原因。私有 Xvfb 用 SIGTERM 停止，由它自己删除锁文件与 socket；选择显示号时，持有者已死的残留文件被清除，仍有服务应答的显示号不动。
 
 ## 2 协议适配层
 
@@ -68,7 +68,7 @@
 
 ## 5 接管（[§24.6.2](browser.md#spec-24-6-2)、[§24.3](desktop-runtime.md#spec-24-3)）
 
-`control` 操作：`acquire`（取 lease+当前 epoch）、`release`、`takeover`（撤销旧 lease、epoch+1，旧输入全部失效）、`hand_back`（同样 bump epoch 交还 agent）、`status`。同一显示域的接管只影响该域的会话，不暂停主体思考；跨域会话独立。`HumanInputObserver` trait 暴露给 display 域实现：检测到人类真实输入时调用 `on_human_input(domain_id)`，该域所有会话的 agent lease 被撤销、epoch+1（协议绑定点由 computer_use 侧接线）。
+`control` 操作：`acquire`（取 lease+当前 epoch）、`release`、`takeover`（撤销旧 lease、epoch+1，旧输入全部失效）、`hand_back`（同样 bump epoch 交还 agent）、`status`。同一显示域的接管只影响该域的会话，不暂停主体思考；跨域会话独立。`HumanInputObserver` trait 暴露给 display 域实现：检测到人类真实输入时调用 `on_human_input(domain_id)`，该域所有会话的 agent lease 被撤销、epoch+1（已由 `bin/shenko/src/runtime_sessions.rs` 接线）。
 
 ## 6 崩溃恢复（[§24.6.3](browser.md#spec-24-6-3)）
 
@@ -86,7 +86,7 @@ Store 记录沿用既有外部操作原语：`arm_external_operation` → 执行
 
 ## 8 明确不做
 
-- 不下载/安装浏览器引擎；不做 Camoufox 反检测适配的核心固定（Camoufox 走同一 `EngineFamily::Firefox` 发现路线即可用）。
+- Shenko 核心不下载、不打包、不更新浏览器引擎；这由[引擎插件](../decisions/0015-unified-wasm-space-2026-12-23.md#plugins)负责（目标，尚未实现）。核心不固定 Camoufox：现有代码能按 `EngineFamily::Firefox` 发现已安装的 Camoufox，本文没有它的真实运行证据。
 - 不恢复活页面 RAM/表单/WebSocket 跨重启续接（SPEC 明确不承诺）。
 - 无头/有头模式切换需重开会话并恢复持久状态，不承诺无损热切换。
 - 不把 VNC/RDP 端口当共享入口；接管语义只用既有显示域控制锁。
@@ -95,9 +95,9 @@ Store 记录沿用既有外部操作原语：`arm_external_operation` → 执行
 <!-- migrated-contract: SPEC:24.6 -->
 ## 24.6 原生浏览器能力、持久身份与人类接管
 
-2026-10-26 用户要求浏览器像 OMP 自带能力一样自然，支持多个持久状态及有头/无头运行，人类可以接管有头会话。本节与 [§19.1](repl.md#spec-19-1) 是**设计补充，尚未实现或完成验收**；沿用统一 Node、最小核心、Cordis 插件、能力目录和主委派合同，关联 [#71](https://github.com/cyjin-yl/shenko/issues/71) 及既有 REPL/OS 工作包。
+2026-10-26 用户要求浏览器像 OMP 自带能力一样自然，支持多个持久状态及有头/无头运行，人类可以接管有头会话。本节与 [§19.1](repl.md#spec-19-1) 是**设计补充**；浏览器部分已有实现（见上文 1–7 节），尚未完成真实引擎验收，引擎插件与 shell 命令尚未实现；沿用统一 Node、最小核心、Cordis 插件、能力目录和主委派合同，关联 [#71](https://github.com/cyjin-yl/shenko/issues/71) 及既有 REPL/OS 工作包。
 
-浏览器是原生可发现、可解释的能力：worker 可通过类型化工具或 Eval/REPL facade 打开/复用标签页、导航、观察、交互和取得结构化结果，无需每次通过 shell 临时拼脚本。facade 与底层 adapter 分离；Camofox/Camoufox 是拟适配路线，不固定在核心，也不把反检测特征当作通用访问成功保证。Browser 能力与可替换 kernel 可以组合，但不要求所有 kernel 都执行相同浏览器脚本或具备完整 Node API。
+浏览器是原生可发现、可解释的能力：worker 可通过类型化工具、Eval/REPL facade 或（目标）WASM shell 里的同名命令打开/复用标签页、导航、观察、交互和取得结构化结果，三者是同一组操作，无需临时拼驱动脚本。facade 与底层 adapter 分离；Camofox/Camoufox 是拟适配路线，不固定在核心，也不把反检测特征当作通用访问成功保证。Browser 能力与可替换 kernel 可以组合，但不要求所有 kernel 都执行相同浏览器脚本或具备完整 Node API。
 
 参考 [OMP 固定 browser 文档](https://github.com/can1357/oh-my-pi/blob/9519abfe7d5068868555ef6d9cbe00beccddf519/docs/tools/browser.md)：其 browser 默认在启用 Eval 时提供 facade，并非独立 AgentTool；managed 后端为 Chromium，不是 Camoufox。采用的是自然发现、具名句柄、结构化观察与会话复用的交互思路，不原样移植其工具权限制度或宣称后端已经兼容。
 
@@ -125,6 +125,8 @@ Store 记录沿用既有外部操作原语：`arm_external_operation` → 执行
 Cookies/profile 包含敏感登录持久态，不因 [§5.4](nodes.md#spec-5-4) 的记忆同步自动复制凭据、扩大账号或节点访问权。只同步任务/认知不表示已转移浏览器登录身份；实际持久态保全、恢复和迁移按既有凭据/数据合同单独表达。本次设计未创建任何用户凭据。
 
 <!-- /migrated-contract: SPEC:24.6.1 -->
+
+浏览器 profile 与引擎[不在 WASM 空间的版本链内](../decisions/0015-unified-wasm-space-2026-12-23.md#past)：恢复旧版本不会恢复旧登录，也不撤销网页上已经发生的动作。
 
 <a id="spec-24-6-2"></a>
 <!-- migrated-contract: SPEC:24.6.2 -->

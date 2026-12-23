@@ -14,9 +14,19 @@ use shenko_types::object::{Digest, ObjectRef, SchemaRef};
 use crate::cognition_archive::{
     CognitionGap, CognitionManifest, CognitionObjectDescriptor, CognitionRow,
 };
+use crate::object_references::{ObjectKey, VerifiedObjectMap, object_key, opaque_object};
 use crate::store::Store;
 
-pub(crate) type VerifiedObjectMap = HashMap<Digest, (u64, u8)>;
+/// Everything of a descriptor but its digest, with the priority of the
+/// declaration it comes from.
+type VerifiedDeclarations = BTreeMap<Digest, ((bool, bool), Declared)>;
+
+struct Declared {
+    bytes: u64,
+    media_type: String,
+    store_namespace: String,
+    codec: SchemaRef,
+}
 
 pub(crate) struct VerifiedInventoryClosure {
     pub(crate) objects: Vec<CognitionObjectDescriptor>,
@@ -45,7 +55,7 @@ impl Store {
             match size {
                 Some(bytes) => {
                     if pushed_external.insert(digest) {
-                        resolved.push(bare_object_with_len(digest, bytes));
+                        resolved.push(opaque_object(digest, bytes));
                     }
                 }
                 None => missing_external.push(digest.clone()),
@@ -125,58 +135,33 @@ impl Store {
         self.collect_closure_inner(roots, usize::MAX, u64::MAX, Some(inventory), None)
     }
 
-    /// Verify closure in `inventory` and return the verified `(bytes, expansion)`
-    /// map so predecessor inspection can verify `declared_object_roots(&manifest.rows)`
-    /// without a second full-CAS hash pass.
-    pub(crate) fn collect_closure_in_inventory_verified(
-        &self,
-        roots: &[ObjectRef],
-        inventory: &BTreeSet<Digest>,
-    ) -> Result<VerifiedInventoryClosure> {
-        let mut objects: BTreeMap<Digest, ((bool, bool), CognitionObjectDescriptor)> = BTreeMap::new();
-        let mut verified_map: VerifiedObjectMap = HashMap::new();
-        let mut traversed: HashSet<Digest> = HashSet::new();
-        let closure = crate::roots::object_closure_with_inventory_verified(
-            &self.cas,
-            roots.to_vec(),
-            inventory,
-            &mut verified_map,
-            &mut traversed,
-            |object, required| record_verified_descriptor(&mut objects, object, required),
-        );
-        Ok(VerifiedInventoryClosure {
-            objects: objects.into_values().map(|(_, object)| object).collect(),
-            missing: closure.missing.into_iter().collect(),
-            verified: verified_map,
-            optional: traversed,
-        })
-    }
-
-    /// The same single-pass verified closure for a root set that is itself
-    /// the whole read scope: there is no frozen inventory to restrict
-    /// optional bare hints, because the action's declared rows are the scope.
+    /// The verified closure with its `(bytes, expansion)` map, so predecessor
+    /// inspection can verify `declared_object_roots(&manifest.rows)` without a
+    /// second full-CAS hash pass. `optional` restricts the bare hints that the
+    /// walk follows to a frozen set; without it the roots are the whole scope.
     pub(crate) fn collect_closure_verified(
         &self,
         roots: &[ObjectRef],
         optional: Option<&BTreeSet<Digest>>,
     ) -> Result<VerifiedInventoryClosure> {
-        let mut objects: BTreeMap<Digest, ((bool, bool), CognitionObjectDescriptor)> = BTreeMap::new();
-        let mut verified_map: VerifiedObjectMap = HashMap::new();
+        let mut objects = VerifiedDeclarations::new();
         let mut traversed: HashSet<Digest> = HashSet::new();
         let closure = crate::roots::object_closure_verified(
-            &self.cas,
-            roots.to_vec(),
-            optional,
-            &mut verified_map,
-            &mut traversed,
+            &self.cas, roots, optional, &mut traversed,
             |object, required| record_verified_descriptor(&mut objects, object, required),
         );
         Ok(VerifiedInventoryClosure {
-            objects: objects.into_values().map(|(_, object)| object).collect(),
+            objects: descriptors(objects),
             missing: closure.missing.into_iter().collect(),
-            verified: verified_map,
+            verified: closure.verified,
             optional: traversed,
         })
+    }
+
+    /// The required objects of a closure that this store lacks. The walk
+    /// verifies every object, and keeps no descriptor of it.
+    pub(crate) fn missing_from_closure(&self, roots: &[ObjectRef]) -> BTreeSet<Digest> {
+        crate::roots::object_closure_with(&self.cas, roots, |_, _| {}).missing
     }
 
     /// Every object the closure of `roots` reaches, in first-visit order,
@@ -190,9 +175,9 @@ impl Store {
         roots: &[ObjectRef],
     ) -> Result<(Vec<ObjectRef>, Vec<Digest>)> {
         let mut order: Vec<ObjectRef> = Vec::new();
-        let mut seen: HashSet<Digest> = HashSet::new();
-        let closure = crate::roots::object_closure_with(&self.cas, roots.to_vec(), |object, _| {
-            if seen.insert(object.digest.clone()) { order.push(object.clone()); }
+        let mut seen: HashSet<ObjectKey> = HashSet::new();
+        let closure = crate::roots::object_closure_with(&self.cas, roots, |object, _| {
+            if object_key(&object.digest).is_some_and(|key| seen.insert(key)) { order.push(object.clone()); }
         });
         Ok((order, closure.missing.into_iter().collect()))
     }
@@ -205,25 +190,24 @@ impl Store {
         // One schema-aware traversal verifies required bare-digest children
         // as well as complete ObjectRefs. Retain the strongest declaration
         // when opaque, generic JSON and required-child aliases share bytes.
-        let mut objects: BTreeMap<Digest, ((bool, bool), CognitionObjectDescriptor)> = BTreeMap::new();
+        let mut objects = VerifiedDeclarations::new();
         let verified = |object: &ObjectRef, required: bool| {
             record_verified_descriptor(&mut objects, object, required);
         };
         let closure = match inventory {
             Some(inventory) => crate::roots::object_closure_with_inventory(
-                &self.cas, roots.to_vec(), inventory, verified),
+                &self.cas, roots, inventory, verified),
             None => crate::roots::object_closure_with_limits(
-                &self.cas, roots.to_vec(), max_objects, max_bytes,
+                &self.cas, roots, max_objects, max_bytes,
                 gate.copied().unwrap_or_default(), verified)?,
         };
-        Ok((objects.into_values().map(|(_, object)| object).collect(),
-            closure.missing.into_iter().collect()))
+        Ok((descriptors(objects), closure.missing.into_iter().collect()))
     }
 
     /// A digest that exists in this store's CAS, seen as a plain object.
     fn bare_object(&self, digest: &Digest) -> Option<ObjectRef> {
         let bytes = self.cas.object_len(digest).ok().flatten()?;
-        Some(bare_object_with_len(digest, bytes))
+        Some(opaque_object(digest, bytes))
     }
 
     /// Verify that every typed root declared by `manifest.rows` was already
@@ -244,7 +228,7 @@ impl Store {
         let mut seen_gap = HashSet::new();
         for object in declared {
             let needed = crate::roots::expansion_of(&object);
-            let satisfied = verified_map.get(&object.digest).is_some_and(|&(v_bytes, v_exp)| {
+            let satisfied = verified_map.get(&object.digest).is_some_and(|(v_bytes, v_exp)| {
                 v_bytes == object.bytes && (needed == 0 || (v_exp & needed) != 0)
             });
             if !satisfied && seen_gap.insert(object.digest.clone()) {
@@ -284,12 +268,12 @@ impl Store {
             codec: descriptor.codec.clone(),
         }));
         let closure = if manifest.schema >= 13 {
-            crate::roots::object_closure_with_inventory(&self.cas, roots, &listed, |_, _| {})
+            crate::roots::object_closure_with_inventory(&self.cas, &roots, &listed, |_, _| {})
         } else {
-            crate::roots::object_closure(&self.cas, roots)
+            crate::roots::object_closure_with(&self.cas, &roots, |_, _| {})
         };
         let mut missing = closure.missing;
-        missing.extend(closure.digests.into_iter().filter(|digest| !listed.contains(digest)));
+        missing.extend(closure.verified.into_digests().filter(|digest| !listed.contains(digest)));
         missing.into_iter().map(|digest| CognitionGap {
             kind: if listed.contains(&digest) { "corrupt_retained_object" } else { "missing_object" }.into(),
             detail: digest.to_string(),
@@ -751,40 +735,25 @@ fn scan_object_map<'de, A: MapAccess<'de>>(
     Ok(parsed_schema)
 }
 
-fn record_verified_descriptor(
-    objects: &mut BTreeMap<Digest, ((bool, bool), CognitionObjectDescriptor)>,
-    object: &ObjectRef,
-    required: bool,
-) {
+fn record_verified_descriptor(objects: &mut VerifiedDeclarations, object: &ObjectRef, required: bool) {
     let priority = (required, is_json_reference(&object.media_type));
-    let descriptor = || CognitionObjectDescriptor {
-        digest: object.digest.clone(),
+    if objects.get(&object.digest).is_some_and(|(held, _)| *held >= priority) { return; }
+    objects.insert(object.digest.clone(), (priority, Declared {
         bytes: object.bytes,
         media_type: object.media_type.clone(),
         store_namespace: object.store_namespace.clone(),
         codec: object.codec.clone(),
-    };
-    match objects.entry(object.digest.clone()) {
-        std::collections::btree_map::Entry::Vacant(entry) => {
-            entry.insert((priority, descriptor()));
-        }
-        std::collections::btree_map::Entry::Occupied(mut entry) => {
-            if priority > entry.get().0 {
-                entry.insert((priority, descriptor()));
-            }
-        }
-    }
+    }));
 }
 
-fn bare_object_with_len(digest: &Digest, bytes: u64) -> ObjectRef {
-    ObjectRef {
-        digest: digest.clone(),
-        bytes,
-        media_type: "application/octet-stream".into(),
-        store_namespace: "replicated".into(),
-        locator: String::new(),
-        codec: raw_codec(),
-    }
+fn descriptors(objects: VerifiedDeclarations) -> Vec<CognitionObjectDescriptor> {
+    objects.into_iter().map(|(digest, (_, declared))| CognitionObjectDescriptor {
+        digest,
+        bytes: declared.bytes,
+        media_type: declared.media_type,
+        store_namespace: declared.store_namespace,
+        codec: declared.codec,
+    }).collect()
 }
 
 /// Opaque bytes never acquire reference-graph authority by parsing as JSON.

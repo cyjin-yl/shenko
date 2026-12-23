@@ -24,17 +24,17 @@ shenko tool profile disable
 shenko tool profile enable
 ```
 
-显式创建 profile 且未提供 root 时，从已配置 WASM `/home` 的可写 `ReadWrite` host mount 取得真实宿主目录，不把虚拟 `/home` 当作宿主路径，也不猜测当前 shell 目录。COW mount 的 source 只是 base，不能据此推定写入目录；没有合适挂载时明确报告工具包 unavailable，主体仍可启动，使用该包前需配置实际 root。所选编辑器与 root 由本节点的 `tools.workspace` Code unit 持久保存；之后 `configure` 省略 `--root` 会保留旧值。旧／新 Node 缺少该单元时保持缺少；已有单元仍迁移至编译包，保留 root、editor 和 enabled 状态，disabled 不被启动重新打开。现有记录不区分早期自动启用与显式启用，保留 enabled 不证明旧记录曾被显式选择，也不会覆盖可能已有的用户选择。未配置的包也可以关闭，disabled 且未配置与已有有效配置分别可见。Node 自身保留的 `cognition` 观察元数据独立于严格校验的工具配置，不因登记观察而使工具配置失效。
+今天，显式创建 profile 且未提供 root 时，从可写 `ReadWrite` 的 `/home` host mount 取得真实宿主目录直接读写；COW mount 的 source 只是 base，不能据此推定写入目录。目标是默认 root 为 WASM 空间内的 `/home`，写入进入[版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)；显式给出的宿主 root 仍直接读写，在链外。不把虚拟 `/home` 当作宿主路径，也不猜测当前 shell 目录；没有合适挂载时明确报告工具包 unavailable，主体仍可启动，使用该包前需配置实际 root。所选编辑器与 root 由本节点的 `tools.workspace` Code unit 持久保存；之后 `configure` 省略 `--root` 会保留旧值。旧／新 Node 缺少该单元时保持缺少；已有单元仍迁移至编译包，保留 root、editor 和 enabled 状态，disabled 不被启动重新打开。现有记录不区分早期自动启用与显式启用，保留 enabled 不证明旧记录曾被显式选择，也不会覆盖可能已有的用户选择。未配置的包也可以关闭，disabled 且未配置与已有有效配置分别可见。Node 自身保留的 `cognition` 观察元数据独立于严格校验的工具配置，不因登记观察而使工具配置失效。
 
 配置及启停改变下次 runtime start 的装配选择，不能把写入配置报告为已热切换当前运行器。这是本轮 CLI 的实现边界，[共享能力与运行时替换](model-children.md#spec-5-5)的既有目标不因此缩减。
 
 目录已注册与某个 child 已获工具是不同事实。作者仍在 `ModelChildSpec.tools` 显式选择真实 `(kind, definition_version)`；已有 `tools: []` 的纯文本 child 保持原义，不能因为 profile 已安装工具就自动获得它们。主体本身的角色边界保持不变。
 
-`wasi.exec`、REPL 和 SSH 继续复用各自已经存在的执行路径。这里没有新增 code mode 的 tools callback 桥接，也没有实现 patch 方言；能运行代码不能被记成代码可以回调任意工具。工作区编辑插件也不是对全部 shell／远端写入的全局拦截器。
+`wasi.exec`、REPL 和 SSH 继续复用各自已经存在的执行路径。目标是让有限 child 在 [WASM 空间的 shell](../decisions/0015-unified-wasm-space-2026-12-23.md#shell) 里把授予的工具当命令调用，每次调用仍走该工具自己的授权与回执。这座桥与 patch 方言今天都没有实现；能运行代码不能被记成代码可以调用任意工具。工作区编辑插件也不是对全部 shell／远端写入的全局拦截器。
 
 ## 编辑方言与结果
 
-`workspace.read` 接收 `path` 及可选 `start_line` / `max_lines`，返回范围和完整文件的 BLAKE3 `digest`；replace 模式提供 `text`，hashline 模式提供含文本及行结束信息的 `anchors`，不重复输出同一段源码。`workspace.search` 默认按字面 query 搜索内容，提供实际命中的路径、行号、上下文和摘要；`mode: "path"` 搜索真实文件路径，空 query 可以列路径。结果明确标记边界及截断，跳过遍历中的 symlink 与 `.git`。搜索摘要不代表未显示的内容已经进入模型上下文。`workspace.create` 接收 `path` / `text`，只创建不存在的文件，不覆盖已有文件，父目录须已存在。
+`workspace.read` 接收 `path` 及可选 `start_line` / `max_lines`，返回范围和完整文件的 BLAKE3 `digest`；replace 模式提供 `text`，hashline 模式提供含文本及行结束信息的 `anchors`，不重复输出同一段源码。`workspace.search` 默认按字面 query 搜索内容，提供实际命中的路径、行号、上下文和摘要；`mode: "path"` 搜索真实文件路径，空 query 可以列路径。它只搜索所配置的 root；查记忆、技能、工具说明与历史用 WASM 空间里的 `grep`、`ls` 等普通工具（[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md#shape)；除 `/memory` 外尚未实现）。结果明确标记边界及截断，跳过遍历中的 symlink 与 `.git`。搜索摘要不代表未显示的内容已经进入模型上下文。`workspace.create` 接收 `path` / `text`，只创建不存在的文件，不覆盖已有文件，父目录须已存在。
 
 本参考实现处理最多 1 MiB 的普通 UTF-8 文件；路径相对于显式配置的 root，不接受 `..` 或 root 外的解析结果。两个编辑器均不能给已存在的空文件插入首段文字，空文件、二进制、大文件和超长单行可使用既有执行能力处理。读写采用同步文件 IO；字节上限不承诺慢磁盘或网络文件系统的墙钟期限，执行中的操作也不承诺可被中断。没有用未追踪的后台写入伪造取消完成。
 

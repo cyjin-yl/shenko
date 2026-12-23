@@ -47,7 +47,7 @@ entry (frontmatter included) is the stored artifact, so installed content
 stays self-describing. Bounds: entry ≤ 64 KiB, card ≤ 512 bytes, disclosed
 index ≤ 4 KiB, one read body ≤ 16 KiB, one discovery page ≤ 32 cards.
 
-Kinds: `awareness`, `perception`, `skill`, `code` — one storage and install
+Kinds: `awareness`, `perception`, `skill`, `code`, `metapackage` — one storage and install
 path, distinguished only by the kind field.
 
 2026-11-05 conceptual contract ([51 认知元概念：内容、态度与理由](cognition-units.md#spec-51)):
@@ -55,7 +55,7 @@ awareness is a capability, not a document the model can be assumed to follow.
 Text units and an external watcher are the present harness. fact and conclusion
 are not extra kinds; they are one content type whose justification stops at an
 observation or at other content. This file still describes the installed-unit
-mechanism. It does not implement attitudes, justification pointers, or metapackages.
+mechanism. Attitudes and justification pointers are ledger records in `shenko-store::atoms`, metapackages are a unit kind, and `crates/shenko-subject/src/attitude_application.rs` projects both into each subject step.
 
 ## Disclosure: bounded cards, paged discovery, bodies read on demand
 
@@ -91,7 +91,7 @@ Only short cards of units in state `enabled`, `candidate` or `adopted` are
 offered; the card names the unit, its revision, when it tends to apply, and
 the exact call that reads its body. The body of a unit is **never injected
 whole**: the model reads it on demand at an exact version through
-`cognition.unit.read:1`.
+`cognition.unit.read:1`. The target adds read-only [`/skills` and `/tools` trees](../decisions/0015-unified-wasm-space-2026-12-23.md#shape) for finite children; they are views of the same installation records, not a second registry, and are not implemented yet.
 
 No lexical gate decides relevance. A symptom names a symptom, not the concept
 that would explain it, so a keyword filter hides exactly the perspective that
@@ -757,7 +757,7 @@ self_contract(capability_id: string, target?: SelfTarget): Promise<SelfContractR
 <!-- migrated-contract: SPEC:45 -->
 # 45 可独立安装的 Awareness、感知与依赖装配
 
-来源：U44/U46/U47/U48/U54/U56；Cordis 更正见 U45。awareness 的独立安装粒度、与 Skill 的倾向区别、provider 自动依赖以及从任意外部输入产生直觉来自用户裁决；以下包形式、发现与执行组合为 Shenko 拟定合同，尚未实现。
+来源：U44/U46/U47/U48/U54/U56；Cordis 更正见 U45。awareness 的独立安装粒度、与 Skill 的倾向区别、provider 自动依赖以及从任意外部输入产生直觉来自用户裁决；以下包形式、发现与执行组合为 Shenko 拟定合同；单元安装、发现与按版本读取已有实现，其余差距在各节标明。
 
 <!-- /migrated-contract: SPEC:45 -->
 
@@ -1267,15 +1267,15 @@ awareness 是一种**能力**：注意到原本容易忽略的关系。现在的
 
 core 运行时不在线学习，否则会不稳定。主体仍可随时编写新的 core，整体替换自己，或回滚。有实现的插件同样如此：不在运行中改写正在执行的程序，而是新版本、整体替换、可回滚。新版本是不可变的版本对象，旧版本保留。替换和回滚由主体自主进行，说明风险与收益，不新增人工审批或权限禁止。
 
-要一起回滚的范围是：core、有实现的插件、perception、awareness 等内容单元，以及 WASM 线性内存、执行栈和解释器对象图。它们随家园的一个版本一起回到某个历史内容。只有外部副作用不能撤回。回滚不是把分支指针倒回旧节点。它在版本链尾追加一个新节点，其内容与该历史节点完全相同，并按内容寻址复用已有对象。链和日志只增不减。[§9.5](self-update.md#spec-9-5) 已要求切换之后产生的经历不能被一次退回抹掉；那些记录留在日志里，当前内容与所选历史节点一致。
+可以回滚的范围是：core、有实现的插件、perception、awareness 等内容单元、WASM 空间的文件，以及 WASM 线性内存、执行栈和解释器对象图。2026-12-23 起，其中 WASM 空间的文件不随软件一起回滚：它们有自己的一条版本链，软件升级或回滚不使它们倒退（[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md)）。只有外部副作用不能撤回。回滚不是把分支指针倒回旧节点。它在版本链尾追加一个新节点，其内容与该历史节点完全相同，并按内容寻址复用已有对象。链和日志只增不减。[§9.5](self-update.md#spec-9-5) 已要求切换之后产生的经历不能被一次退回抹掉；那些记录留在日志里，当前内容与所选历史节点一致。
 
 回滚用自有的版本化根。原则沿用 [§10.2.1](durable-state.md#spec-10-2-1) 已经写明的 WASM 状态：内容寻址、不可变对象、原子根引用、持久提交。
 
-**提议：** 把家园文件提交、core 与插件的软件槽、以及 `unit_current` 里 awareness 和 perception 的当前版本，收进同一个版本化根。一份 manifest 引用这三者。整体回滚就是在链尾追加一个新节点，其根与某个旧节点相同，对象按内容寻址复用。日志只增不减。今天它们不在同一次提交里：软件槽见 `docs/specs/self-update.md`，单元当前版本见 `crates/shenko-node/src/units.rs` 的 `unit_current`。
+**2026-12-23 决定：** 整个 WASM 空间是[一条只增不减的版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#one-chain)，尚未实现。家园文件因此不再并入软件的整体回滚。**仍为提议：** 把 core 与插件的软件槽和 `unit_current` 收进同一个版本化根。今天 `shenko-store::cognitive_root` 已能记录同时引用家园、软件槽、单元和运行状态的节点；`shenko root` 只追加记录，不恢复文件，写入的单元快照为空。其中的家园引用须按决定 0015 调整。软件槽见 `docs/specs/self-update.md`，单元当前版本见 `crates/shenko-node/src/units.rs` 的 `unit_current`。
 
-实现缺口：`crates/shenko-wasm/src/cow.rs` 的 `discard_abs` 会删除 `commits.jsonl` 和 `head`。这与只增日志冲突。同文件的提交清单目前只记摘要，工作区是可变 overlay，旧提交的字节不能按节点取回。这些按上面的原则补上。
+`crates/shenko-wasm/src/cow.rs` 已按只增日志实现：`discard_abs` 追加一个重置节点，提交把文件字节封入 CAS，`rollback_abs` 在链尾追加内容相同的新节点。剩余缺口是覆盖范围：它只覆盖声明为 COW 的挂载，默认的 `/home` 与 `/memory` 不在其中；版本链落地后由链取代它。
 
-WASM 线性内存、执行栈和解释器对象图都在这个版本化根里。`crates/shenko-seed/src/bootstrap.rs` 的 `HomeCheckpoint` 今天只有 `FilesAndMetadata`。`docs/specs/wasm-home.md` 写明它不恢复线性内存、执行栈和解释器对象图。这是实现缺口，不是把它们留在根外。COW 今天也不回滚 REPL 或外部进程。
+WASM 线性内存、执行栈和解释器对象图也要纳入版本历史（用户已决定，见[决策 0002](../decisions/0002-cognitive-atoms-2026-11-05.md)），决定 0015 没有改变这一点；捕获与恢复尚未实现。`crates/shenko-seed/src/bootstrap.rs` 的 `HomeCheckpoint` 今天只有 `FilesAndMetadata`。`docs/specs/wasm-home.md` 写明它不恢复线性内存、执行栈和解释器对象图。这是实现缺口，不是把它们留在版本历史之外；今天的回执须如实说明解释器内存没有恢复。`shenko-wasm::state` 已有捕获与恢复的源码，尚未接入运行时装配或 REPL。外部进程不在版本链内。
 
 [§10.1](durable-state.md#spec-10-1) 与 `docs/specs/wasm-home.md` 的恢复边界仍然有效：一次文件回滚不得宣称撤销了已经发出的消息、直接改过的宿主目录或远端写入。
 
@@ -1297,11 +1297,11 @@ WASM 线性内存、执行栈和解释器对象图都在这个版本化根里。
 <!-- migrated-contract: SPEC:51.6 -->
 ## 51.6 尚未实现
 
-当前运行时仍把认知单元显示为可阅读的卡片与正文，没有态度/理由指针这种一等记录，没有宏包 kind，也没有按「旧版本数量 + 最新修改时间」投影修订链。这些缺口不把本节降回旧的文档读法。概念上的待决列表已经清空；还没改的是运行代码。见决策 0002 的盘点表。
+当前运行时仍把认知单元显示为可阅读的卡片与正文，态度/理由指针、宏包 kind 与修订计数已有一等记录，态度与宏包已投影进主体步骤；余下差距见下方落地状态。这些缺口不把本节降回旧的文档读法。概念上的待决列表已经清空；还没改的是运行代码。见决策 0002 的盘点表。
 
 <!-- /migrated-contract: SPEC:51.6 -->
 
-**当前落地状态（2026-11-24）。** 安装与账本层已有一等记录：`shenko-store::atoms` 的 `cognition_contents` / `cognition_attitudes`（内容按摘要封存、态度只追加、理由指针与置信显式），`shenko-store::cognitive_root` 的自有版本化根（链尾追加、回退不倒退指针），`crates/shenko-node/src/units/codec.rs` 的 `metapackage` kind 与成员查询，以及 `shenko-context-policy::taste` 的修订投影与 `shenko-store::atoms::revision_disclosure` 的计数。仍未闭合的是运行时采用面：主体 S0 仍以卡片和正文披露认知单元，单元自己的旧版本数量尚未进入披露投影；记忆默认 recall 的修订投影已按 [memory](memory.md) 接入；态度与认知根在主体提示中的投影仍由并行切片实现。存储机制的存在不构成上述采用面的验收，见决策 0002 的盘点表。
+**当前落地状态（2026-11-24）。** 安装与账本层已有一等记录：`shenko-store::atoms` 的 `cognition_contents` / `cognition_attitudes`（内容按摘要封存、态度只追加、理由指针与置信显式），`shenko-store::cognitive_root` 的自有版本化根（链尾追加、回退不倒退指针），`crates/shenko-node/src/units/codec.rs` 的 `metapackage` kind 与成员查询，以及 `shenko-context-policy::taste` 的修订投影与 `shenko-store::atoms::revision_disclosure` 的计数。仍未闭合的是运行时采用面：主体 S0 仍以卡片和正文披露认知单元，单元自己的旧版本数量尚未进入披露投影；记忆默认 recall 的修订投影已按 [memory](memory.md) 接入；态度与认知根在主体提示中的投影仍由并行切片实现。（2026-12-23 补记：态度与宏包已由 `crates/shenko-subject/src/attitude_application.rs` 投影进每个主体步骤；认知根尚未投影。）存储机制的存在不构成上述采用面的验收，见决策 0002 的盘点表。
 
 **自我修改态度（2026-12-08）。** `cognition.unit.judge` 的 adopted 判断与 `cognition.unit.write` 对 `cap.subject-frame`、`cap.attention-policy`、`cap.idle-perception`、`cap.child-role-frame` 的能力修订在写入前要求非空理由；缺理由返回 `attitude_reason_required`，不记录采纳、不改变当前版本，也不写态度行。成功路径把 Exact 版本内容与理由指针写入现有 `cognition_attitudes`。`CognitionRollback` 回到保留版本时在 `unit_version_history` 尾部追加新节点，并写带理由的态度；旧版本与 artifact 不删除、不覆盖。插件安装入口目前没有显式理由字段，因此本切片不把安装说明冒充主体理由。
 
@@ -1357,11 +1357,11 @@ WASM 线性内存、执行栈和解释器对象图都在这个版本化根里。
 <!-- migrated-contract: SPEC:51.9 -->
 ## 51.9 助手代定（用户授权）
 
-用户授权助手把当时剩下的待决项定下来。下列都是已决，不是待决。运行代码尚未改名或改存储。
+用户授权助手把当时剩下的待决项定下来。下列都是已决，不是待决。各项的落地情况在条目中标明。
 
 - `knowledge_kind` 保留为自由标签。它可以学习，只作提示，不当 fact 与 conclusion 的种类边界。那条边界仍是理由停在何处。
-- 上下文贡献枚举 `ContributionKind::Fact` 改为 `SourcedContent`。它是带来源的上下文材料，不是一种独立储存。现有变体注释写的是 “a plain fact with a source”；运行代码里的名字仍是 `Fact`。
-- `shenko-mobile` 的 `Fact` 改为 `SnapshotDimension`，`DbFacts` 改为 `DbSnapshot`。它们记录快照各维度是否达到，不声称语义完整，不是认知 fact。运行代码尚未改名。
+- 上下文贡献枚举 `ContributionKind::Fact` 改为 `SourcedContent`。它是带来源的上下文材料，不是一种独立储存。原变体注释写的是 “a plain fact with a source”；运行代码已改名为 `SourcedContent`，旧封存记录里的 `fact` 仍可读取。
+- `shenko-mobile` 的 `Fact` 改为 `SnapshotDimension`，`DbFacts` 改为 `DbSnapshot`。它们记录快照各维度是否达到，不声称语义完整，不是认知 fact。运行代码已改名。
 - `PendingObligation` 并进态度，读作「尚未完成」，不再另做一种循环记录。运行代码里它仍是独立记录。
 - 上下文压缩服从 taste：窗口里出现修订过的单元或态度时，默认只露出旧版本数量和最新修改时间，不另定一套披露，也不删掉日志或原始字节。
 - 研究库的 `environment_fact` 改为一条态度，不再作为一种 kind。现有字段留到实现时改。
@@ -1372,11 +1372,11 @@ WASM 线性内存、执行栈和解释器对象图都在这个版本化根里。
 <!-- migrated-contract: SPEC:51.10 -->
 ## 51.10 读法治理
 
-2026-11-06 的读法治理。不改 [§1](architecture.md#spec-1)–[§47](inference.md#spec-47) 的字节。那些章节里的历史句子继续留在原地。与本节或 [§51.1](cognition-units.md#spec-51-1)–[§51.9](cognition-units.md#spec-51-9) 冲突时，以本节和 [决策 0003](../decisions/0003-spec-governance-2026-11-06.md) 的现行读法为准，不把旧句涂掉。
+2026-11-06 的读法治理。当时没有改 [§1](architecture.md#spec-1)–[§47](inference.md#spec-47) 的字节。2026-12-23 起，与新的用户决定直接冲突的句子在原处改正，旧文留在归档与 Git 历史中（[规则](documentation.md#migrated-block-correction-20261223)）。尚未改正的句子与本节或 [§51.1](cognition-units.md#spec-51-1)–[§51.9](cognition-units.md#spec-51-9) 冲突时，以本节和 [决策 0003](../decisions/0003-spec-governance-2026-11-06.md) 的现行读法为准。
 
 - [§45.1](cognition-units.md#spec-45-1) 与 [§48.3](architecture.md#spec-48-3) 的旧句把 awareness 写成读过就会遵守的文档。现行读法：awareness 是能力；文档与外部 watcher 的 notice 是会变薄的 harness。[§48.3](architecture.md#spec-48-3) 已有一句取代说明，原文保留。
-- [§10.1](durable-state.md#spec-10-1) 把快照写成文件状态，并把身份、原始会话和副作用回执排除在沙箱倒退之外。现行读法：外部副作用不撤回；回滚后 `agent_id` 保持切换前的值；原始会话留在只增日志里，不因回滚被涂掉。WASM 线性内存、执行栈和解释器对象图纳入自有版本化根，不再被「快照不是 CPU 内存」排除在回滚目标之外。一次文件快照仍然不能假装撤销已经发出的消息。
-- [§10.2.1](durable-state.md#spec-10-2-1) 的 LayerFS 仍是合格 Linux VM 上的工作区集成。认知状态回滚不用它，只用自有版本化根。
+- [§10.1](durable-state.md#spec-10-1) 把快照写成文件状态，并把身份、原始会话和副作用回执排除在沙箱倒退之外。现行读法：外部副作用不撤回；回滚后 `agent_id` 保持切换前的值；原始会话留在只增日志里，不因回滚被涂掉。[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md) 的版本链保存文件；WASM 线性内存、执行栈和解释器对象图仍要纳入版本历史，不被「快照不是 CPU 内存」排除在回滚目标之外；今天不能恢复。一次文件快照仍然不能假装撤销已经发出的消息。
+- [§10.2.1](durable-state.md#spec-10-2-1) 的 LayerFS 仍是合格 Linux VM 上的工作区集成。认知状态回滚不用它，只用自有的版本历史。
 - 上游或操作系统自己的检查（例如打开 Store 前的文件系统类型、设备上的 su 策略）是外部事实。它们不是本节新加的认知 allowlist 或静态 hard deny。
 - 主体的判断不用关键词表、人工审批、权限门或静态 hard deny 来强制。真实的账户、设备和操作系统限制仍然是事实。[§48.1](architecture.md#spec-48-1) 已写不把这些事实改写成人类审批。
 <!-- /migrated-contract: SPEC:51.10 -->

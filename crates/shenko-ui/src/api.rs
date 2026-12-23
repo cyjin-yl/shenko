@@ -1235,7 +1235,8 @@ async fn self_status_handler(State(state): State<ApiState>) -> Json<Value> {
 
     let (control_reconciliations, control_reconciliations_error) = match (&state.store, subject_id) {
         (Some(store), Some(agent_id)) => match store.pending_control_reconciliations(agent_id) {
-            Ok(facts) => (Some(facts), None),
+            // The records hold whole grants, and a reader of this view only needs their number.
+            Ok(facts) => (Some(facts.len()), None),
             Err(error) => (None, Some(error.to_string())),
         },
         _ => (None, None),
