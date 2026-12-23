@@ -1372,6 +1372,22 @@ impl Store {
         Ok(())
     }
 
+    /// Whether this step was committed at this sequence on the subject's
+    /// current lineage, so that a replay can continue after it.
+    pub fn is_committed_replay_position(&self, agent_id: EntityId, seq: u64, step_id: EntityId) -> Result<bool> {
+        let conn = self.ledger.conn.lock();
+        let row: Option<(String, i64, String)> = conn.query_row(
+            "SELECT s.branch_id,s.step_no,h.branch_id FROM subject_steps s
+             JOIN subject_branch_heads h ON h.agent_id=?2
+             WHERE s.step_id=?1 AND s.state='committed' AND s.updated_commit_seq=?3",
+            rusqlite::params![step_id.to_string(), agent_id.to_string(), i64::try_from(seq)?],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))).optional()?;
+        let Some((branch, step_no, head)) = row else { return Ok(false) };
+        let step_no = u64::try_from(step_no)?;
+        Ok(crate::subject_branches::branch_lineage(&conn, head.parse()?)?.iter().any(|segment|
+            segment.branch_id.to_string() == branch && segment.max_step_no.is_none_or(|bound| step_no <= bound)))
+    }
+
     pub fn committed_decisions_after(
         &self,
         agent_id: EntityId,

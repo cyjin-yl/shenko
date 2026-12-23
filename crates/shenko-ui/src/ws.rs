@@ -425,10 +425,17 @@ impl WsState {
     }
 
     /// Where the committed lane starts: at the client's cursor when this
-    /// process issued it for the current branch, otherwise at the beginning.
+    /// process issued it for the current branch and the Store holds that exact
+    /// position, otherwise at the beginning.
     fn replay_start(&self, resume: Option<ResumeCursor>, branch: Option<EntityId>) -> (u64, Option<EntityId>) {
         match resume {
-            Some(resume) if Some(resume.branch) == branch && resume.epoch == self.replay_epoch =>
+            Some(resume) if Some(resume.branch) == branch && resume.epoch == self.replay_epoch
+                && self.store.as_ref().zip(self.subject_id).is_some_and(|(store, subject)| store
+                    .is_committed_replay_position(subject, resume.after_seq, resume.after_step)
+                    .unwrap_or_else(|error| {
+                        warn!(%error, "replay position unavailable; replaying from the beginning");
+                        false
+                    })) =>
                 (resume.after_seq, Some(resume.after_step)),
             _ => (0, None),
         }
@@ -1695,7 +1702,10 @@ mod tests {
         assert_eq!((seq, step), (50, Some(step1_id)));
         assert!(shenko_subject::outbox::committed_after(&reopened, agent, seq, step, 10)?.is_empty());
         assert_eq!(state.replay_start(Some(resume.clone()), Some(EntityId::new())), (0, None));
-        assert_eq!(state.replay_start(Some(ResumeCursor { epoch: EntityId::new(), ..resume }), current), (0, None));
+        assert_eq!(state.replay_start(Some(ResumeCursor { epoch: EntityId::new(), ..resume.clone() }), current), (0, None));
+        // An unknown step at a real sequence, and a real step at another one.
+        assert_eq!(state.replay_start(Some(ResumeCursor { after_step: EntityId::new(), ..resume.clone() }), current), (0, None));
+        assert_eq!(state.replay_start(Some(ResumeCursor { after_seq: 51, ..resume }), current), (0, None));
         assert!(reopened.trajectory_revision(agent).is_ok());
         std::fs::remove_dir_all(&dir).ok();
         Ok(())
