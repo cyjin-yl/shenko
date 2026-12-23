@@ -163,7 +163,8 @@ committed step, current successor structure, and unchanged task and E1.
 Generic dispatch codec 2 and ordinary T2 codec 5 accept that later S1 on the
 same terms: a child action never consumes the subject's step position, and
 once the Node has chosen it, its local application must not depend on whether a
-step landed first. An S1 that lands while such an action is still being prepared
+step landed first. The same holds when an unusable model result retired the open
+step and put another one at its position. An S1 that lands while such an action is still being prepared
 makes the source read its current facts and prepare it again; nothing has been
 chosen at that point.
 Application leaves the current subject head intact. Earlier T2 codecs keep
@@ -209,6 +210,10 @@ rules, and their earlier execution receipts remain historical evidence.
 Schemas 10–13 share the
 same family-membership gate. This source update is not a new runtime pass claim;
 actual candidate execution is reported with its own source identity.
+
+Display reads use their own read-only connection to the same database and see the
+last committed state. A subject write can hold the write connection for seconds;
+display reads do not wait for it, and nothing can be written through theirs.
 
 ### Schema 14 Root facts and refused receipts
 

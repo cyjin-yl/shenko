@@ -397,22 +397,39 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     assert!(store.arm_external_operation(&first_claim.invocation, &mut operation, &mut attempt)?.is_some());
     assert_eq!(store.current_commit_seq()?, before_duplicate);
     assert_eq!(store.external_operation_attempts(operation.operation_id)?.len(), 1);
-    // A step commits after the Node chose the dispatch, and another after it
-    // chose the completion. Neither chosen child action may be lost to it.
-    let step_during = |act: &(dyn Fn() -> Result<()> + Sync)| -> Result<()> {
+    // The open step is replaced after the Node chose the dispatch, and a step
+    // commits after it chose the completion. Neither may lose the child action.
+    let replace_step = || -> Result<()> {
+        let (head, mut step) = store.load_subject(agent)?;
+        let prior = step.record_revision;
+        step.input_plan_ref = Some(crate::recovery_integration_tests::prepare_fixture_s0(&store, &head, &step));
+        step.state = SubjectStepState::Preparing;
+        step.record_revision = prior.next();
+        store.upsert_step(&step, &head, prior)?;
+        store.reselect_inference_input(&head, &step, shenko_store::subject_request::InferenceReselection::HookGraphChanged)?;
+        let (replaced, _) = store.load_subject(agent)?;
+        anyhow::ensure!(replaced.committed_step_no == head.committed_step_no && replaced.next_step_id != head.next_step_id,
+            "the open step was not replaced");
+        Ok(())
+    };
+    let commit_step = || -> Result<()> {
+        let (head, step, next) = prepared_fixture_step(&store, agent)?;
+        store.commit_step_and_advance_head(&step, &head, next)?;
+        Ok(())
+    };
+    let step_during = |step: &dyn Fn() -> Result<()>, act: &(dyn Fn() -> Result<()> + Sync)| -> Result<()> {
         let (entered, release) = pausing(&store, authority.clone(), PausePoint::AfterOrder)?;
         std::thread::scope(|scope| {
             let acting = scope.spawn(act);
             let interleaved = entered.recv_timeout(Duration::from_secs(30)).map_err(anyhow::Error::from)
-                .and_then(|()| prepared_fixture_step(&store, agent))
-                .and_then(|(head, step, next)| Ok(store.commit_step_and_advance_head(&step, &head, next)?));
+                .and_then(|()| step());
             let released = release.send(());
             acting.join().map_err(|_| anyhow::anyhow!("child action panicked"))??;
             interleaved?;
             Ok(released?)
         })
     };
-    step_during(&|| {
+    step_during(&replace_step, &|| {
         assert_eq!(store.commit_native_dispatch(&first_claim.invocation,
             operation.operation_id, attempt.attempt_id)?, NativeDispatchTransition::Won);
         Ok(())
@@ -434,7 +451,7 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
             received_commit: operation.prepared_commit,
         }, Some(shenko_types::operation::OperationOutcome::Succeeded),
         shenko_types::operation::EffectStatus::Complete)?;
-    step_during(&|| {
+    step_during(&commit_step, &|| {
         store.complete_native_task(&first_claim, &resolved)?.context("chosen completion was lost")?;
         Ok(())
     })?;
