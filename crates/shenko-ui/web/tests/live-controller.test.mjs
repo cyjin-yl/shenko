@@ -1409,6 +1409,148 @@ test('a socket the server closes right after opening keeps backing off', async (
   assert.equal(sockets.length, 4, 'a connection that stayed up resets the backoff');
 });
 
+test('first screen seeds committed replies and shows the quiet line only after replay catches up', async (t) => {
+  const { sockets } = environment(t);
+  const json = (value) => new Response(JSON.stringify(value));
+  const withFacts = (seq, stepId, stepNo, text) => {
+    const row = historicalInput(seq, stepId);
+    row.view.selected_step_commit_ref = `ledger/${stepNo}`;
+    row.view.selected_step_commit_seq = stepNo;
+    row.view.selected_step_no = stepNo;
+    row.view.selected_step_committed_at = '2026-01-02T00:00:00Z';
+    row.view.selected_step_text = text;
+    return row;
+  };
+  const admitted = withFacts(5, 'step-10', 10, '十号步的回复');
+  const unselected = historicalInput(14);
+  unselected.view.stage = 'accepted';
+  delete unselected.view.selected_step_id;
+  delete unselected.view.committed_at;
+  globalThis.fetch = async (path) => json(path === '/api/self' ? { subject_id: 'fixture-subject' }
+    : String(path).startsWith('/api/submissions?') ? {
+      available: true, subject_id: 'fixture-subject', total: 2,
+      items: [unselected, admitted], has_older: false, next_before: null,
+    } : {});
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  const socket = sockets[0];
+  open(socket);
+  // The independent round reaches the replay lane before the history page is
+  // applied, so the snapshot is not stale when the quiet count is read.
+  socket.receive(committedPart('step-12', 12, '独立轮次的正文'));
+  await setImmediate();
+  const direct = () => collectThreads({ projection: controller.projection(), tasks: [], conversations: [] })[0];
+  // Input 5's reply is committed in the Store but its step has not reached
+  // the replay lane yet: the first screen must still show both sides, seeded
+  // from receipt facts. The un-replayed independent run is Unknown, not a
+  // count, so no quiet line appears and nothing jumps from it later.
+  assert.deepEqual(direct().messages.map((message) => message.text),
+    ['原始输入 5', '十号步的回复', '原始输入 14']);
+  assert.equal(direct().messages.some((message) => message.kind === 'system'), false);
+  socket.receive({ schema_version: 2, type: 'replay_caught_up' });
+  // The replay of the seeded identity is absorbed by its wire identity: no
+  // duplicate bubble. The quiet line lands at its own chronological position
+  // with the true count.
+  socket.receive(committedPart('step-10', 10, '十号步的回复'));
+  assert.deepEqual(direct().messages.map((message) => [message.kind, message.text]), [
+    ['message', '原始输入 5'],
+    ['message', '十号步的回复'],
+    ['system', 'Subject thought independently for one round'],
+    ['message', '原始输入 14'],
+  ]);
+});
+
+test('a server without durable replay shows the quiet count as soon as hello lands', async (t) => {
+  const { sockets } = environment(t);
+  const json = (value) => new Response(JSON.stringify(value));
+  const withFacts = (seq, stepId, stepNo, text) => {
+    const row = historicalInput(seq, stepId);
+    row.view.selected_step_commit_ref = `ledger/${stepNo}`;
+    row.view.selected_step_commit_seq = stepNo;
+    row.view.selected_step_no = stepNo;
+    row.view.selected_step_committed_at = '2026-01-02T00:00:00Z';
+    row.view.selected_step_text = text;
+    return row;
+  };
+  const admitted = withFacts(5, 'step-10', 10, '十号步的回复');
+  const unselected = historicalInput(14);
+  unselected.view.stage = 'accepted';
+  delete unselected.view.selected_step_id;
+  delete unselected.view.committed_at;
+  globalThis.fetch = async (path) => json(path === '/api/self' ? { subject_id: 'fixture-subject' }
+    : String(path).startsWith('/api/submissions?') ? {
+      available: true, subject_id: 'fixture-subject', total: 2,
+      items: [unselected, admitted], has_older: false, next_before: null,
+    } : {});
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  const socket = sockets[0];
+  socket.open();
+  // A server without a store/subject announces no durable replay and never
+  // sends replay_caught_up: treating caught-up as Unknown there would hide
+  // the quiet line forever, so hello alone completes the history.
+  socket.receive({
+    schema_version: 2, type: 'hello',
+    capabilities: { append: true, durable_input_receipts: true, committed_replay: false },
+  });
+  // The independent round reaches the lane before the history page is
+  // applied, so the snapshot is not stale when the quiet count is read.
+  socket.receive(committedPart('step-12', 12, '独立轮次的正文'));
+  await setImmediate();
+  const direct = () => collectThreads({ projection: controller.projection(), tasks: [], conversations: [] })[0];
+  assert.deepEqual(direct().messages.map((message) => [message.kind, message.text]), [
+    ['message', '原始输入 5'],
+    ['message', '十号步的回复'],
+    ['system', 'Subject thought independently for one round'],
+    ['message', '原始输入 14'],
+  ]);
+});
+
+test('entries without a ledger position keep a total order instead of NaN-arbitrary sorting', async (t) => {
+  const { sockets } = environment(t);
+  globalThis.fetch = async (path) => new Response(JSON.stringify(
+    path === '/api/self' ? { subject_id: 'fixture-subject' } : {}));
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  const socket = sockets[0];
+  socket.open();
+  socket.receive({
+    schema_version: 2, type: 'hello',
+    capabilities: { append: true, durable_input_receipts: true, committed_replay: true, streaming: true },
+  });
+  await setImmediate();
+  intent(controller, 'composer', 'composer.draft', { value: '尚无回执的输入' });
+  intent(controller, 'composer', 'composer.append');
+  const liveStreamChunk = (messageId, extra) => ({
+    schema_version: 2, type: 'stream_part', role: 'subject',
+    content: '流式正文', message_id: messageId, part_id: 'text/0',
+    part_revision: `stream-rev-${messageId}`, chunk_seq: 0, terminal: false,
+    committed_only: true, step: 19, step_id: messageId,
+    commit_ref: `ledger/stream-${messageId}`, stream_id: `stream-${messageId}`,
+    request_id: `req-${messageId}`, attempt_id: `att-${messageId}`,
+    ...extra,
+  });
+  socket.receive(liveStreamChunk('step-19', { recorded_at: '2026-01-01T00:00:00Z' }));
+  socket.receive(liveStreamChunk('step-20'));
+  socket.receive(liveStreamChunk('step-21'));
+  // A stream part with its own clock precedes the pending attempt's clock;
+  // attempts with a clock precede ones without; the two clock-less streams
+  // keep arrival order. The old comparator returned NaN for every pair here,
+  // leaving the order arbitrary.
+  assert.deepEqual(timelineNode(controller).props.entries.map((entry) => [
+    entry.kind,
+    entry.kind === 'subject_part' ? entry.props.part.message_id : 'pending',
+  ]), [
+    ['subject_part', 'step-19'],
+    ['user_submission', 'pending'],
+    ['subject_part', 'step-20'],
+    ['subject_part', 'step-21'],
+  ]);
+});
+
 test('a reconnect continues after the last complete step and restarts for another process', async (t) => {
   const { sockets } = environment(t);
   document.documentElement.dataset.timelineScope = 'fixture-subject/branch-a';

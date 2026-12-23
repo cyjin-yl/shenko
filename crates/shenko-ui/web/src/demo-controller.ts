@@ -100,6 +100,8 @@ function demoState(): UiState {
     append_available: false,
     durable_receipts: false,
     committed_replay: false,
+    // The demo has no replay lane: every history-wide count is honest now.
+    committed_replay_caught_up: true,
     streaming: false,
     documents: [demoDocument],
     document_errors: [],
