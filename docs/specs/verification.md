@@ -206,6 +206,14 @@
 
 <!-- /migrated-contract: SPEC:23 -->
 
+2026-12-23 补充的观察点（[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md)；目标，尚未验收）：
+
+- 恢复旧版本后，链不截断，已发布的记忆不倒退；`/versions` 能列出并读取旧版本；密钥与登录文件不在链内。
+- 两个分支改了同一路径时，主链不动，基底与双方版本都保留。
+- shell 里 `grep` 能查到 `/memory`、`/skills`、`/tools`、`/history`，后三者拒绝写入；授予的工具可作为命令执行，未授予的被拒绝。
+- 引擎插件在启用后才下载并校验引擎；更新失败时旧版本仍可用。
+- 上文与[完成合同](../governance/COMPLETION.md)里的“默认 host-mounted Git memory”指今天的形态；版本链落地后，由带本地 Git 历史的默认 `/memory` 满足，发布规则不变。
+
 <a id="spec-27"></a>
 <!-- migrated-contract: SPEC:27 -->
 # 27 共同排障与接入验收 Common troubleshooting
@@ -450,7 +458,7 @@ RT 编号独立于已有 A/E/H/K/P 编号。均为实现后的可执行用例；
 
 [§54.5](architecture.md#spec-54-5) 的四个参考方向，各自对应一条可验收的落地边界：
 
-- 自修改/可逆（DeepSeek SuperAgent）：版本化根追加节点 + COW 工作区 = 结构可逆；验收为「切换后追加一个与某历史节点内容相同的新根节点，日志不截断」。
+- 自修改/可逆（DeepSeek SuperAgent）：WASM 空间的一条版本链与单元、软件的版本历史都在链尾追加节点 = 结构可逆；验收为「切换后追加一个与某历史节点内容相同的新根节点，日志不截断」。
 - 持续个性/情感（Muse）：持续身份 + 态度一等记录 + personality awareness；验收为「跨重启主体身份与态度连续，不重置为出厂态」。
 - 协作/多代理（Claude Duet）：主体-子代理 + ChildIdentity；验收为「单一主体，委派可命名、可接续、可双向」。
 - 个人助手/记忆（OpenAI Dot）：Git 记忆 + 原始会话证据 + 跨设备同步；验收为「经历字节不覆盖，按版本可读，跨节点可同步声明」。

@@ -58,6 +58,60 @@ pub struct ReplyKind {
     pub audience: &'static str,
 }
 
+/// One channel management operation a plugin offers on top of its send
+/// capabilities.
+///
+/// The subject core exposes operations through one management tool per
+/// channel; the plugin decides what exists, what parameters it takes and
+/// how a sealed operation becomes a dispatch. `name` is the canonical
+/// operation id, stable across restarts: the durable intent and the
+/// receipt record it, and the same name must keep the same meaning.
+/// `audience` names the [`ReplyKind::tag`] the operation's target id
+/// belongs to. `id_param` names the `params` field that carries the
+/// target id; an empty `id_param` means the operation addresses the
+/// plugin's own application instead of a conversation. `params` is the
+/// JSON Schema the call's `params` object is validated against before
+/// the plugin's describe runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelOperation {
+    pub name: &'static str,
+    pub audience: &'static str,
+    pub id_param: &'static str,
+    pub description: &'static str,
+    pub params: Value,
+}
+
+/// The canonical publication content of one channel management operation.
+///
+/// The intent carries the operation as a JSON document and its receipt
+/// returns the same bytes: the plugin's own `describe` reads exactly this
+/// shape back, so the S0 verification and the commit compare identical
+/// bytes. One function to build it, so decode and verification cannot
+/// drift.
+pub fn channel_operation_content(operation: &str, params: &Value) -> String {
+    serde_json::json!({
+        "operation": operation,
+        "params": params,
+    })
+    .to_string()
+}
+
+impl ChannelOperation {
+    /// Validate one call's `params` object against this operation's schema.
+    ///
+    /// The schema is the plugin's own declaration of what the platform
+    /// requires; a mismatch is a same-turn correction for the subject, not
+    /// a platform round trip.
+    pub fn validate_params(&self, params: &Value) -> Result<(), String> {
+        let validator =
+            jsonschema::validator_for(&self.params).map_err(|error| error.to_string())?;
+        validator
+            .validate(params)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+}
+
 /// The normalized inbound envelope every channel plugin produces.
 ///
 /// The raw provider payload is kept verbatim next to it (`raw_ref` in the
@@ -480,6 +534,11 @@ pub enum ChannelAction {
     Retract,
     /// Publish a typing indicator.
     Typing,
+    /// A channel management operation: the plugin calls one of the
+    /// platform's management endpoints for the addressed target. It
+    /// changes group state or reads platform data; it produces no message
+    /// and no attachment.
+    Admin,
 }
 
 /// One described outbound action: what the platform must do, with which
@@ -624,6 +683,16 @@ pub trait ChannelPlugin: Send + Sync {
     /// can produce (RT19).
     fn capabilities(&self) -> ChannelCapabilities;
 
+    /// The channel management operations this plugin offers.
+    ///
+    /// An empty list is a promise that the plugin exposes no management
+    /// surface beyond its send capabilities. The operations are part of
+    /// the plugin's sealed descriptor: changing one invalidates requests
+    /// sealed against the old table, exactly like changing a capability.
+    fn operations(&self) -> &[ChannelOperation] {
+        &[]
+    }
+
     /// The `InboxEvent.source` labels this plugin produces. At most one plugin
     /// may claim a given label.
     fn sources(&self) -> &[String];
@@ -655,6 +724,21 @@ pub trait ChannelPlugin: Send + Sync {
     /// The model copies the opaque id out of the staged message header, so
     /// this is the exact round trip of that id.
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget>;
+
+    /// Resolve one management operation into its sealed target.
+    ///
+    /// The plugin owns the id semantics of each audience: it reads the
+    /// target id from the operation's `id_param`, or from its own
+    /// application identity when `id_param` is empty. The default plugin
+    /// declares no operations, so the default resolves nothing.
+    fn resolve_operation(
+        &self,
+        operation: &ChannelOperation,
+        params: &Value,
+    ) -> Option<PublicationTarget> {
+        let _ = (operation, params);
+        None
+    }
 
     /// Describe the platform action for a sealed target.
     fn describe(&self, target: &PublicationTarget, content: &str) -> Result<ChannelDispatch, ChannelError>;
@@ -931,6 +1015,18 @@ impl InstalledChannel {
     ) -> Result<Option<PublicationTarget>, ChannelBindingError> {
         self.ensure_bound()?;
         Ok(self.plugin.resolve_reply(kind, id))
+    }
+
+    /// Resolve one management operation into its sealed target. A displaced
+    /// generation resolves nothing: the subject gets a correction instead of
+    /// an operation against a stale implementation.
+    pub fn resolve_operation(
+        &self,
+        operation: &ChannelOperation,
+        params: &Value,
+    ) -> Result<Option<PublicationTarget>, ChannelBindingError> {
+        self.ensure_bound()?;
+        Ok(self.plugin.resolve_operation(operation, params))
     }
 
     /// Describe one sealed target. A displaced generation is a deterministic
@@ -1471,12 +1567,26 @@ pub fn channel_descriptor_digest(
             })
         })
         .collect();
+    let operations: Vec<Value> = plugin
+        .operations()
+        .iter()
+        .map(|operation| {
+            serde_json::json!({
+                "name": operation.name,
+                "audience": operation.audience,
+                "id_param": operation.id_param,
+                "description": operation.description,
+                "params": operation.params,
+            })
+        })
+        .collect();
     let descriptor = serde_json::json!({
-        "schema": "shenko.channel-descriptor/1",
+        "schema": "shenko.channel-descriptor/2",
         "channel_id": plugin.channel_id(),
         "account_scope": plugin.account_scope(),
         "sources": plugin.sources(),
         "kinds": kinds,
+        "operations": operations,
         "prompt_names": plugin.prompt_names(),
         "capabilities": plugin.capabilities(),
     });
@@ -1722,6 +1832,7 @@ mod tests {
                 retract: false,
                 typing: false,
                 proactive: false,
+                administration: false,
                 notes: vec![self.notes.to_string()],
             }
         }

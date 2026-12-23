@@ -94,6 +94,20 @@ interface SubjectPartProps {
   node: UiNode; emit: Emit; name?: string; continued: boolean; stepInfo?: StepInspectDto; liveSource?: boolean;
 }
 
+/** Whether the element has been on screen. The controls of a long transcript
+ * mount then, because each one costs far more than the text beside it. */
+function useSeen(ref: React.RefObject<HTMLElement | null>): boolean {
+  const [seen, setSeen] = React.useState(typeof IntersectionObserver === 'undefined');
+  React.useEffect(() => {
+    const element = ref.current;
+    if (seen || !element) return;
+    const observer = new IntersectionObserver(rows => { if (rows.some(row => row.isIntersecting)) setSeen(true); });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [seen, ref]);
+  return seen;
+}
+
 /** The node is new in every projection, but it holds only facts of its part. */
 const SubjectPart = React.memo(SubjectPartView, (previous, next) => previous.node.props.part === next.node.props.part
   && previous.continued === next.continued && previous.name === next.name && previous.liveSource === next.liveSource
@@ -104,6 +118,7 @@ function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: 
   const state = partState(part);
   const live = state.streaming && !part.terminal;
   const entryRef = React.useRef<HTMLElement>(null);
+  const seen = useSeen(entryRef);
   const [fetchedStep, setFetchedStep] = React.useState<StepInspectDto>();
   const stepId = part.step_id;
   const detailKey = JSON.stringify([stepId, part.request_id, state.committed ? part.commit_ref : null]);
@@ -213,7 +228,7 @@ function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: 
         )}
         {afterFacets.map((facet) => <React.Fragment key={facet.id}>{facet.render(facetCtx)}</React.Fragment>)}
         {state.committed && <DelegationBranches stepId={part.step_id} />}
-        <footer className="entry-tools">
+        <footer className="entry-tools">{seen && <>
           <Button variant="ghost" size="sm" label={t('timeline.copyRound')} onClick={() => emit(node.node_id, node.action_refs[0])}>
             <Icon name="copy" size={15} /><span>{t('common.copy')}</span>
           </Button>
@@ -230,7 +245,7 @@ function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: 
               <div><dt>{t('common.state')}</dt><dd>{state.committed ? t('timeline.committed') : t('timeline.durableUncommitted')}</dd></div>
             </dl></CollapsibleContent>
           </CollapsibleRoot>
-        </footer>
+        </>}</footer>
       </div>
     </article>
   );

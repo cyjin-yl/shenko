@@ -229,6 +229,7 @@ pub struct NativeChildService {
     /// only advances over candidates a pass actually visited, so a full
     /// worker budget pauses the scan instead of skipping unseen work.
     scan: std::sync::Mutex<ScanState>,
+    worker_runtime: OnceLock<tokio::runtime::Handle>,
 }
 
 #[derive(Default)]
@@ -251,7 +252,14 @@ impl NativeChildService {
             run_lock: Arc::new(tokio::sync::Mutex::new(())),
             executions: parking_lot::Mutex::new(Executions::default()),
             scan: std::sync::Mutex::new(ScanState::default()),
+            worker_runtime: OnceLock::new(),
         }
+    }
+
+    /// Workers run here even when another runtime, such as the one that serves
+    /// browsers, admits the task. They outlive the request that started them.
+    pub fn run_workers_on(&self, runtime: tokio::runtime::Handle) {
+        let _ = self.worker_runtime.set(runtime);
     }
 
     /// Retain the built-in implementation before strategy discovery begins.
@@ -827,7 +835,8 @@ impl NativeChildService {
         let worker_cancellation = cancellation.clone();
         let claim = Arc::new(OnceLock::new());
         let owned = claim.clone();
-        let handle = tokio::spawn(async move {
+        let runtime = self.worker_runtime.get().cloned().unwrap_or_else(tokio::runtime::Handle::current);
+        let handle = runtime.spawn(async move {
             drive_execution(store, registered, job, worker_cancellation, &owned).await;
         });
         executions.workers.insert(task_id, Worker { task_id, claim, cancellation, handle });

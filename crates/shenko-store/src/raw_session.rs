@@ -1935,7 +1935,7 @@ impl Store {
                 append_identified_fact(tx, session_id, id, "tool_call", serde_json::to_string(&row)?)?;
                 let receipt = match &control.action {
                     OutputAction::Delegate { .. } | OutputAction::DelegateModel { .. } | OutputAction::Reply { .. }
-                    | OutputAction::Remember { .. } => continue,
+                    | OutputAction::ChannelOp { .. } | OutputAction::Remember { .. } => continue,
                     OutputAction::ToolError { reason } => serde_json::json!({"status":"rejected", "reason":reason}),
                     OutputAction::Dispose { spec } => serde_json::json!({"commit":step.commit_ref, "disposition":decision.event_dispositions.iter().find(|d| d.event_id == spec.event_id)}),
                     OutputAction::Reconcile { spec } => {

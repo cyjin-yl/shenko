@@ -9,7 +9,8 @@
 ## 产品边界
 
 产品**不内置**任何第三方实现：没有厂商 MCP server、没有厂商 Skill、没有厂商账号流程、没有
-自动安装脚本。产品提供**可选适配器**，让操作者自己选定的外部实现可以在既有安装、
+自动安装脚本。操作者安装并启用的插件可以[自己下载所需的外部程序](../decisions/0015-unified-wasm-space-2026-12-23.md#plugins)
+（目标，尚未实现），这不是 Shenko 自带的安装脚本。产品提供**可选适配器**，让操作者自己选定的外部实现可以在既有安装、
 任务效果与认知单元机制下被使用；第三方实现保持独立、可移除，并由操作者自己的安装与账号
 状态负责。
 
@@ -55,7 +56,7 @@ shenko compat skill read  skill.example --revision <rev> [--artifact-digest blak
 
 `import` 只记录字节：不连接端点、不启动进程、不读取任何凭据值，也不安装声明的依赖。外部
 单元的 title、描述与来源引用作为认知 metadata 进入安装记录，因此主体可以用既有的
-`cognition.unit.list/read` 发现自己装了什么，而不需要适配器自己再做一套发现接口。
+`cognition.unit.list/read` 发现自己装了什么，而不需要适配器自己再做一套发现接口。目标上，它们也出现在只读的 [`/skills` 与 `/tools`](../decisions/0015-unified-wasm-space-2026-12-23.md#shape) 下。
 
 `status` 和 `skill read` 使用 Node 的只读打开方式，不初始化或迁移安装；损坏安装直接报错，
 不伪装成可用性为 false 的成功命令。`skill read` 使用既有安装 CAS 的只读打开方式，也不初始化
@@ -118,7 +119,7 @@ min(请求方配置, 16 MiB)；超限的一次请求结算为 unknown，不重�
 - `SKILL.md` 与所有成员按原字节保留（BOM、CRLF、可执行位都在内），frontmatter 用 YAML 解析
   只为了取 `name`/`description` 与保留未识别字段，正文从不重写。
 - 未识别 metadata、`metadata.requires.*`、`allowed-tools` 都保留为**声明**：不安装、不授权、
-  不执行。读取返回分页成员清单或单个成员的精确字节范围，由主体自己决定下一步。
+  不执行。读取返回分页成员清单或单个成员的精确字节范围，由主体自己决定下一步。目标上，Skill 成员在 `/skills` 下也是普通只读文件；需要旧版本或精确字节范围时仍用 `compat.skill.source`。
 - 安装单元是三个普通包加一个独立插件包：内联 `SKILL.md` 根单元 → 内联 JSON 索引单元 →
   外置原始字节单元。索引含成员名、长度、可执行位、按字节序拼接的原始归档位置、每成员
   摘要以及按全局 1 MiB 边界切的每块摘要；外置原始字节通过既有 Node
@@ -331,6 +332,8 @@ MCP 与 Agent Skills 是两个**独立**的可选单元与独立 crate：`compat
 
 <!-- /migrated-contract: SPEC:49.2 -->
 
+目标中的 `/tools` 由数据库应答，读取它同样不连接外部端点，只显示已经观察并记录的工具；调用命令才会连接。
+
 <a id="spec-49-3"></a>
 <!-- migrated-contract: SPEC:49.3 -->
 ## 49.3 Skill 适配器的真实边界
@@ -384,7 +387,7 @@ MCP 与 Agent Skills 是两个**独立**的可选单元与独立 crate：`compat
 本节记录 2026-11-04 已实现的 `compat.usage.digest`（native 定义版本 1），作为 [§49.4](ecosystem-adapters.md#spec-49-4) 的补充事实，不修改 [§1](architecture.md#spec-1)–[§49](ecosystem-adapters.md#spec-49) 原文：
 
 - 同一 MCP 代际在 `compat.artifact.read` 之后注册该定义；扫描本安装账本中 `compat.mcp.request`、`compat.skill.source`、`compat.artifact.read` 三类操作的已提交 E1 证据，不新增平行 SQL。
-- 输入 `{unit?,window?,grouping}`：`unit` 按冻结输入的 `unit.unit_id/revision/artifact_digest` 过滤；`window.max_records` ≤ 200（缺省 200）取按 `observed_at` 与 `receipt_id` 排序后的最新记录，`since_rfc3339` 过滤更早观察；`grouping` 为 `method` 或 `method+status`。方法取归一化观察 `protocol.method`，否则取冻结输入 `request.method`，最后回退操作名；状态是已结算 `OperationOutcome`（无结果记 unknown）。
+- 输入 `{unit?,window?,grouping,cursor?}`，`cursor` 取自上一次返回的 `next_cursor`：`unit` 按冻结输入的 `unit.unit_id/revision/artifact_digest` 过滤；`window.max_records` ≤ 200（缺省 200）取按 `observed_at` 与 `receipt_id` 排序后的最新记录，`since_rfc3339` 过滤更早观察；`grouping` 为 `method` 或 `method+status`。方法取归一化观察 `protocol.method`，否则取冻结输入 `request.method`，最后回退操作名；状态是已结算 `OperationOutcome`（无结果记 unknown）。
 - 输出至多 200 组，每组 `{method,status,count,first_seen_utc,latest_occurrence_utc,exemplar_digests(≤3)}`；exemplar 是归一化结果对象的 CAS 摘要，先经 `read_object` + blake3 认证才进入结果，认证失败的省略而不是断言。扫描总量有界并如实报告 `scan_truncated`；同一输入重复调用返回同一观察，不新增外部效果（`EffectStatus::None`），T1/E1 与 reconcile 沿用既有 `RecordedCall` 机制。
 - 结果声明 `observations_only`：摘要不代替主体判断。采纳路径不变——主体以某个 exemplar 摘要作 `cognition.unit.write` 的 `derived_from{kind:"cas_object"}`，写出的单元仍为候选。
 

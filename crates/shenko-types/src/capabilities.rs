@@ -44,6 +44,13 @@ pub struct ChannelCapabilities {
     pub typing: bool,
     /// Sending without an inbound message (proactive delivery).
     pub proactive: bool,
+    /// Channel management operations: the plugin can call the platform's
+    /// management endpoints (group mute, member removal, member and group
+    /// information, join approval, blacklist, announces) for the subject.
+    /// A `false` here is a promise that the plugin exposes no management
+    /// surface at all, beyond its send capabilities.
+    #[serde(default)]
+    pub administration: bool,
     /// Human-readable notes about the real limits of the above.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,

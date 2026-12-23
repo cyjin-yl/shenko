@@ -132,6 +132,7 @@ impl EncounterChannel {
                 retract: false,
                 typing: false,
                 proactive: false,
+                administration: false,
                 notes: vec![
                     listening,
                     "identity is the peer's Ed25519 public key; the name and capabilities on a card are self-declared labels".to_string(),

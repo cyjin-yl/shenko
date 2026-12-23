@@ -76,11 +76,11 @@ Web 界面默认在 `http://127.0.0.1:<port>/`，提供同一条主体时间线�
 
 能力通过插件进入运行时，装配点见 `bin/shenko/src/lib.rs`。扩展只有一个入口：插件经同一个生命周期进入，向能力目录登记它能做什么，向钩子图登记它在什么时刻被调用。哪些规则属于内核、哪些是可以替换的参考插件，见[内核合同](docs/specs/kernel.md)；当前实现与它的差距见[内核收敛计划](docs/development/kernel-convergence.md)。
 
-- **原生任务**：实现 `NativeTaskHandler`（`descriptor` / `execute` / `reconcile`），用 `NativeTaskHandlerPlugin` 注册。已有例子：WASI 工具执行、Computer Use、Playground 后端、错误读取、issue 草稿与自解释。
+- **原生任务**：实现 `NativeTaskHandler`（`descriptor` / `execute` / `reconcile`），用 `NativeTaskHandlerPlugin` 注册。已有例子：WASI 工具执行、Computer Use、Playground 后端、错误读取、issue 草稿与自解释。计划中：二进制之外的独立插件，例如自己下载、校验和更新浏览器引擎的插件。
 - **provider**：实现 broker 的 provider 合同接入推理；额度观测与 admission 是独立策略，不写死模型名单。
 - **渠道插件**：插件同时拥有入站分类、来源/账户命名空间与出站描述、派发与回执。目标标识是不透明字符串。
 - **意识与感知单元**：`shenko-awareness-core` 解析 awareness 文档，`shenko-node` 的单位库保存版本、依赖、启停与试用结果。纯文本单元不启动 daemon；文档是 awareness harness，不是能力本身。概念合同见 [51 认知元概念](docs/specs/cognition-units.md#spec-51)。
-- **WASM 工具**：`shenko tool install --file <artifact> --name <n> --version <v> --abi wasi_preview1` 安装真实二进制；`shenko tool exec --tool <name>` 在受管 mount 下执行。声明了 ABI 但没有可核验工件的目标会被标记为未解析。
+- **WASM 工具**：`shenko tool install --file <artifact> --name <n> --version <v> --abi wasi_preview1` 安装真实二进制；`shenko tool exec --tool <name>` 在受管 mount 下执行。计划中：WASM 空间里有真正的 shell，授予的工具就是命令；记忆、技能、工具和历史都是 Markdown 文件（[决定 0015](docs/decisions/0015-unified-wasm-space-2026-12-23.md)）。声明了 ABI 但没有可核验工件的目标会被标记为未解析。
 - **第三方生态适配**：`compat.mcp` 与 `compat.skill` 是两个独立、可选、默认未启用的插件。`shenko compat mcp import <file> --unit-id <id>` 记录显式配置的 MCP 端点，`shenko compat skill import <dir> --unit-id <id>` 原样导入 Agent Skill 材料；`shenko compat enable <unit-id>` 之后才向主体提供。产品不内置任何厂商 server、Skill、账号流程或依赖安装，说明见 [ecosystem-adapters](docs/specs/ecosystem-adapters.md)。
 - **外部历史研究（可选）**：`shenko history obelisk configure --file <config.json>` 配置已审计的独立 Obelisk 源码 CLI 与 Codex / OMP / Pi 来源，再用 `shenko history obelisk enable` 发布 `history.external.query` 能力。完整原文和引用保存在现有 CAS / 认知归档中，离线后仍能读取已归档证据。见[合同与配置](docs/specs/external-history.md)、[TODO 与验证状态](docs/development/obelisk-history.md)。
 
