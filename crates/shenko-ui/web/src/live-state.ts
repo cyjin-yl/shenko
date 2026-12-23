@@ -38,6 +38,7 @@ export function initialState(): UiState {
     append_available: false,
     durable_receipts: false,
     committed_replay: false,
+    committed_replay_caught_up: false,
     streaming: false,
     documents: [],
     document_errors: [],

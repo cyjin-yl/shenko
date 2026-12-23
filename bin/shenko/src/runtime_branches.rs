@@ -409,7 +409,11 @@ mod tests {
         assert!(store.pending_inbox_events(agent, 8)?.is_empty());
         assert_eq!(
             store.web_input_selected_step(agent, original.event_id)?,
-            None
+            // The fork branch has not sealed its own selection yet, but the
+            // ancestor's committed selection remains readable: a receipt
+            // reader must render an old reply from history instead of
+            // losing it behind the current branch head.
+            Some(parent_step.step_id)
         );
         assert_eq!(fork.inherited_inputs.len(), 1);
         assert_eq!(fork.inherited_inputs[0].source_step_id, parent_step.step_id);

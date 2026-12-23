@@ -613,7 +613,13 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
             }
             out = recv_committed(&state, &mut committed_cursor, &mut committed_history, &mut committed_caught_up, &mut committed_poll_at, &mut outbox_rx) => {
                 match out {
-                    Some((out, replayed)) => {
+                    // The durable replay drained for this connection: tell the
+                    // client so it may show counts that sum the whole history.
+                    Some(CommittedLane::CaughtUp) => {
+                        let note = serde_json::json!({ "schema_version": 2, "type": "replay_caught_up" });
+                        if socket.send(Message::Text(note.to_string().into())).await.is_err() { break; }
+                    }
+                    Some(CommittedLane::Message(out, replayed)) => {
                         active_stream_messages.retain(|origin| origin.message != out.step_id);
                         if out.identity_revision.is_some() && out.identity_revision != identity_revision {
                             identity_revision = out.identity_revision;
@@ -931,6 +937,14 @@ async fn recv_outbox(rx: &mut Option<broadcast::Receiver<OutboxMessage>>) -> Opt
     }
 }
 
+/// One event of the committed replay lane: a durable message (with whether it
+/// belongs to the connection's initial replay), or the moment the initial
+/// replay drained for this connection.
+enum CommittedLane {
+    Message(OutboxMessage, bool),
+    CaughtUp,
+}
+
 async fn recv_committed(
     state: &WsState,
     cursor: &mut (u64, Option<EntityId>),
@@ -938,9 +952,9 @@ async fn recv_committed(
     caught_up: &mut bool,
     poll_at: &mut tokio::time::Instant,
     wake: &mut Option<broadcast::Receiver<OutboxMessage>>,
-) -> Option<(OutboxMessage, bool)> {
+) -> Option<CommittedLane> {
     let Some(store) = &state.store else {
-        return recv_outbox(wake).await.map(|m| (m, false));
+        return recv_outbox(wake).await.map(|m| CommittedLane::Message(m, false));
     };
     let Some(subject_id) = state.subject_id else {
         // Missing or ambiguous local identity never selects another subject.
@@ -949,7 +963,7 @@ async fn recv_committed(
     loop {
         if let Some(out) = history.pop_front() {
             *cursor = (out.replay_seq, Some(out.step_id));
-            return Some((out, !*caught_up));
+            return Some(CommittedLane::Message(out, !*caught_up));
         }
         tokio::time::sleep_until(*poll_at).await;
         match shenko_subject::outbox::committed_after(store, subject_id, cursor.0, cursor.1, 64) {
@@ -960,8 +974,12 @@ async fn recv_committed(
             }
         }
         if history.is_empty() {
+            let just_caught_up = !*caught_up;
             *caught_up = true;
             *poll_at = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+            if just_caught_up {
+                return Some(CommittedLane::CaughtUp);
+            }
         }
     }
 }

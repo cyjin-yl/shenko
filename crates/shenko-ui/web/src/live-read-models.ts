@@ -141,6 +141,7 @@ export class LiveReadModels {
         submission.created_at = row.created_at;
         submission.accepted_seq = row.seq;
         this.effects.applySubmissionView(submission, row.view, false);
+        this.seedCommittedReply(row.view);
       }
       if (before === undefined) this.historySnapshotAt = snapshotAt;
       this.state.submission_history = {
@@ -174,6 +175,41 @@ export class LiveReadModels {
     if (history && !history.stale) this.state.submission_history = { ...history, stale: true };
     if (this.submissionHistoryLoading) this.newestHistoryPending = true;
     this.scheduleTaskRefresh();
+  }
+
+  /** Render a committed reply from receipt facts. The replay lane delivers
+   *  committed steps at its own pace, but the conversation must show both
+   *  sides on the first screen; seeded parts carry the same wire identity as
+   *  the lane, so its later arrival is absorbed without a duplicate bubble.
+   *  A view without the facts (older server) seeds nothing. */
+  private seedCommittedReply(view: Record<string, unknown>): void {
+    const text = view.selected_step_text;
+    const commitRef = view.selected_step_commit_ref;
+    const commitSeq = view.selected_step_commit_seq;
+    const stepNo = view.selected_step_no;
+    const stepId = view.selected_step_id;
+    if (typeof text !== 'string' || !text || typeof commitRef !== 'string' || !commitRef
+      || !validRevision(commitSeq) || !validRevision(stepNo)
+      || typeof stepId !== 'string' || !stepId) return;
+    if (this.state.timeline.some((part) => part.committed && part.commit_ref === commitRef)) return;
+    this.state.timeline.push({
+      role: 'subject',
+      content: text,
+      message_id: stepId,
+      part_id: 'text/0',
+      part_revision: commitRef,
+      next_chunk_seq: 1,
+      terminal: true,
+      committed: true,
+      step: stepNo,
+      step_id: stepId,
+      commit_ref: commitRef,
+      commit_seq: commitSeq,
+      recorded_at: typeof view.selected_step_committed_at === 'string'
+        ? view.selected_step_committed_at : undefined,
+      observed_at: '',
+      gap: false,
+    });
   }
 
   private applyIdentity(identity: IdentityView | undefined): void {

@@ -109,6 +109,27 @@ pub struct WebSubmissionPage {
     pub next_before: Option<WebSubmissionCursor>,
 }
 
+/// Durable wire facts about the step a web input was selected into, so a
+/// receipt reader can render the committed reply as soon as its admission
+/// fact is known instead of waiting for the replay lane.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WebInputSelectionFacts {
+    /// Wire commit identity in `ledger_id/seq` form, matching the replay lane.
+    pub commit_ref: String,
+    pub commit_seq: u64,
+    pub step_no: u64,
+    pub committed_at: Option<String>,
+    pub text: Option<String>,
+}
+
+/// Committed step facts memoized for receipt reads: committed steps are
+/// immutable, so a CAS text read happens at most once per step. Bounded like
+/// [`SEALED_SELECTIONS`]: when full it starts over rather than growing.
+static WEB_INPUT_FACTS: std::sync::LazyLock<
+    parking_lot::Mutex<std::collections::HashMap<String, WebInputSelectionFacts>>,
+> = std::sync::LazyLock::new(Default::default);
+const WEB_INPUT_FACTS_CAPACITY: usize = 4096;
+
 pub enum WebAdmission {
     /// New input committed; caller must attempt live-loop delivery once.
     Admitted(WebSubmissionRecord),
@@ -569,6 +590,79 @@ impl Store {
         agent_id: EntityId,
         event_id: EntityId,
     ) -> Result<Option<EntityId>, ShenkoError> {
+        self.web_input_selection(agent_id, event_id)
+            .map(|selection| selection.map(|step| step.step_id))
+    }
+
+    /// Durable wire facts about the selected step, for a receipt reader that
+    /// must render a committed reply as soon as its admission fact is known
+    /// instead of waiting for the replay lane. The committed text is memoized
+    /// per step: committed steps are immutable.
+    pub fn web_input_selection_facts(
+        &self,
+        agent_id: EntityId,
+        event_id: EntityId,
+    ) -> Result<Option<WebInputSelectionFacts>, ShenkoError> {
+        let Some(step) = self.web_input_selection(agent_id, event_id)? else {
+            return Ok(None);
+        };
+        let step_id = step.step_id.to_string();
+        if let Some(facts) = web_input_facts_get(&step_id) {
+            return Ok(Some(facts));
+        }
+        let Some(commit) = step.commit_ref.as_ref() else {
+            return Ok(None);
+        };
+        let committed_at = {
+            let conn = self.ledger.conn.lock();
+            conn.query_row(
+                "SELECT created_at FROM commit_log WHERE seq=?1 AND ledger_id=?2",
+                params![commit.seq.0 as i64, commit.ledger_id.to_string()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(storage_error)?
+            .as_deref()
+            .map(crate::trajectory::utc_timestamp)
+            .transpose()
+            .map_err(storage_error)?
+        };
+        let text = step
+            .decision_ref
+            .as_ref()
+            .and_then(|object| committed_text_bytes(self, object))
+            .and_then(|bytes| {
+                serde_json::from_slice::<shenko_types::subject::StepDecision>(&bytes)
+                    .map(|decision| decision.output.text)
+                    .ok()
+            })
+            .or_else(|| {
+                step.model_result_ref
+                    .as_ref()
+                    .and_then(|object| committed_text_bytes(self, object))
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+            });
+        let facts = WebInputSelectionFacts {
+            commit_ref: commit.to_string(),
+            commit_seq: commit.seq.0,
+            step_no: step.step_no,
+            committed_at,
+            text,
+        };
+        remember_web_input_facts(step_id, facts.clone());
+        Ok(Some(facts))
+    }
+
+    /// The first sealed step, newest commit first, that selected this input
+    /// event on any branch of the agent. The agent scope comes from the inbox
+    /// event itself: a fork re-stages inherited inputs, and an ancestor's
+    /// committed selection is still the fact a receipt reader renders an old
+    /// reply from, so the scan is not limited to the current branch head.
+    fn web_input_selection(
+        &self,
+        agent_id: EntityId,
+        event_id: EntityId,
+    ) -> Result<Option<SubjectStep>, ShenkoError> {
         // The browser polls this for every unsettled submission. Collect the
         // candidate rows and release the ledger lock before reading sealed
         // plans: a plan can be megabytes, and verifying it must not block the
@@ -578,10 +672,9 @@ impl Store {
             let mut stmt = conn.prepare_cached(
                 "SELECT s.data, r.raw_event_id, i.data FROM subject_raw_inputs r
                  JOIN subject_steps s ON s.step_id = r.step_id
-                 JOIN subject_branch_heads h ON h.branch_id = s.branch_id
                  JOIN inbox_events i ON i.event_id = r.source_event_id
-                   AND i.agent_id = h.agent_id
-                 WHERE h.agent_id = ?1 AND r.source_event_id = ?2
+                   AND i.agent_id = ?1
+                 WHERE r.source_event_id = ?2
                    AND s.state != 'planned'
                  ORDER BY r.commit_seq DESC, r.seq DESC",
             ).map_err(storage_error)?;
@@ -624,11 +717,42 @@ impl Store {
                 }
             };
             if selected {
-                return Ok(Some(step.step_id));
+                return Ok(Some(step));
             }
         }
         Ok(None)
     }
+}
+
+/// Verified CAS bytes for one committed reference, digest-checked like every
+/// other CAS read here; `None` when absent or unreadable.
+fn committed_text_bytes(
+    store: &Store,
+    object: &shenko_types::object::ObjectRef,
+) -> Option<Vec<u8>> {
+    if object.locator.is_empty() || object.bytes > 2 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = store.cas.read_object(&object.digest).ok()?;
+    if bytes.len() as u64 != object.bytes
+        || shenko_types::object::Digest::blake3(&bytes) != object.digest
+    {
+        None
+    } else {
+        Some(bytes)
+    }
+}
+
+fn web_input_facts_get(step_id: &str) -> Option<WebInputSelectionFacts> {
+    WEB_INPUT_FACTS.lock().get(step_id).cloned()
+}
+
+fn remember_web_input_facts(step_id: String, facts: WebInputSelectionFacts) {
+    let mut readings = WEB_INPUT_FACTS.lock();
+    if readings.len() >= WEB_INPUT_FACTS_CAPACITY {
+        readings.clear();
+    }
+    readings.insert(step_id, facts);
 }
 
 /// One reading of a sealed input plan: whether that plan selected this raw
