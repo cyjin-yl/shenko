@@ -1461,6 +1461,53 @@ test('first screen seeds committed replies and shows the quiet line only after r
   ]);
 });
 
+test('a server without durable replay shows the quiet count as soon as hello lands', async (t) => {
+  const { sockets } = environment(t);
+  const json = (value) => new Response(JSON.stringify(value));
+  const withFacts = (seq, stepId, stepNo, text) => {
+    const row = historicalInput(seq, stepId);
+    row.view.selected_step_commit_ref = `ledger/${stepNo}`;
+    row.view.selected_step_commit_seq = stepNo;
+    row.view.selected_step_no = stepNo;
+    row.view.selected_step_committed_at = '2026-01-02T00:00:00Z';
+    row.view.selected_step_text = text;
+    return row;
+  };
+  const admitted = withFacts(5, 'step-10', 10, '十号步的回复');
+  const unselected = historicalInput(14);
+  unselected.view.stage = 'accepted';
+  delete unselected.view.selected_step_id;
+  delete unselected.view.committed_at;
+  globalThis.fetch = async (path) => json(path === '/api/self' ? { subject_id: 'fixture-subject' }
+    : String(path).startsWith('/api/submissions?') ? {
+      available: true, subject_id: 'fixture-subject', total: 2,
+      items: [unselected, admitted], has_older: false, next_before: null,
+    } : {});
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  await setImmediate();
+  const socket = sockets[0];
+  socket.open();
+  // A server without a store/subject announces no durable replay and never
+  // sends replay_caught_up: treating caught-up as Unknown there would hide
+  // the quiet line forever, so hello alone completes the history.
+  socket.receive({
+    schema_version: 2, type: 'hello',
+    capabilities: { append: true, durable_input_receipts: true, committed_replay: false },
+  });
+  // The independent round reaches the lane before the history page is
+  // applied, so the snapshot is not stale when the quiet count is read.
+  socket.receive(committedPart('step-12', 12, '独立轮次的正文'));
+  await setImmediate();
+  const direct = () => collectThreads({ projection: controller.projection(), tasks: [], conversations: [] })[0];
+  assert.deepEqual(direct().messages.map((message) => [message.kind, message.text]), [
+    ['message', '原始输入 5'],
+    ['message', '十号步的回复'],
+    ['system', 'Subject thought independently for one round'],
+    ['message', '原始输入 14'],
+  ]);
+});
+
 test('entries without a ledger position keep a total order instead of NaN-arbitrary sorting', async (t) => {
   const { sockets } = environment(t);
   globalThis.fetch = async (path) => new Response(JSON.stringify(

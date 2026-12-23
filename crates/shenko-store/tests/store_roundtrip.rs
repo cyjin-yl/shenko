@@ -6229,6 +6229,176 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     Ok(())
 }
 
+/// A receipt reader seeds a committed reply from `web_input_selection_facts`
+/// before the replay lane delivers it; the seeded bubble and the lane chunk
+/// then share one wire identity. The facts must therefore carry the same
+/// monotonic cross-lineage step number `committed_decisions_after` projects,
+/// not the branch-local number of the persisted row.
+#[test]
+fn web_input_selection_facts_project_cumulative_step_numbers_across_fork() -> Result<()> {
+    use shenko_types::{
+        ids::{BranchId, EntityId, RecordRevision},
+        inbox::{InboxEvent, InboxEventKind},
+        object::Digest,
+        subject::{SubjectBranchHead, SubjectModelOutcome, SubjectStep, SubjectStepState},
+    };
+
+    let (_dir, store, agent) = initialized_subject();
+    let retained = |text: &str| -> Result<InboxEvent> {
+        let event = InboxEvent {
+            event_id: EntityId::new(),
+            kind: InboxEventKind::Message,
+            source: "napcat".into(),
+            payload: serde_json::json!({ "content": { "text": text } }),
+            created_at: chrono::Utc::now(),
+        };
+        store.retain_inbox_event(agent, &event)?;
+        Ok(event)
+    };
+    // Stage one raw event into `step`, seal the S0 plan over it, drive the
+    // step to Committed and advance the head. The sealed plan carries the
+    // raw identity and the admitted event, exactly like the subject loop.
+    let commit_step_selecting = |scope: EntityId,
+                                 head: &SubjectBranchHead,
+                                 mut step: SubjectStep,
+                                 event: &InboxEvent,
+                                 profile: &[u8]| -> Result<()> {
+        let initial_rev = step.record_revision.0;
+        let ledger = shenko_context_policy::WindowLedger::new(Arc::new(
+            shenko_context_policy::StoreWindowLog::new(Arc::clone(&store), scope),
+        ));
+        let profile = Digest::blake3(profile);
+        ledger.rebind_model(1, &profile.0).map_err(anyhow::Error::msg)?;
+        let window = ledger.current().map_err(anyhow::Error::msg)?;
+        let staged = store.stage_subject_inputs(
+            head,
+            &step,
+            &[shenko_store::raw_session::SubjectHistoryInput {
+                event_id: event.event_id,
+                event_type: "user".into(),
+                data: serde_json::json!({ "v": 1, "inbox_event": event, "text": "facts fixture" }),
+            }],
+        )?;
+        let input_raw_event_ids: Vec<_> = staged.iter().map(|r| r.event_id).collect();
+        let staged_events = staged
+            .iter()
+            .map(|record| {
+                serde_json::from_str::<serde_json::Value>(&record.data)
+                    .map(|data| data["inbox_event"].clone())
+            })
+            .collect::<serde_json::Result<Vec<_>>>()?;
+        let frozen_s0 = serde_json::json!({
+            "schema_version": 12,
+            "reconciliation_docket": [],
+            "step_id": step.step_id,
+            "step_no": step.step_no,
+            "events": staged_events,
+            "provider_selection": {
+                "schema_version": 1, "binding": null, "model": null, "profile_id": null,
+                "profile_revision": null, "credential_fingerprint": null,
+                "resource_domain_id": null, "serializer_revision": null
+            },
+            "request_id": "00000000-0000-0000-0000-000000000000",
+            "provider_binding": null,
+            "semantic_wait": null,
+            "identity": null,
+            "identity_provider_revision": "shenko.identity/default@1",
+            "context": {
+                "source": {
+                    "scope_id": scope,
+                    "source_commit_seq": store.current_commit_seq()?,
+                    "leaf_seq": store.session_leaf_seq(scope)?,
+                    "input_raw_event_ids": input_raw_event_ids,
+                    "window_id": window.id,
+                    "window_generation": window.generation,
+                    "model_generation": 1
+                },
+                "profile_digest": profile,
+                "estimated_input_tokens": null,
+                "budget_input_tokens": null,
+                "trigger_budget_input_tokens": null,
+                "budget_provenance": "store fixture",
+                "reserved_output_tokens": 4096,
+                "unfinished_call_ids": [],
+                "capabilities": null,
+                "observed_input_tokens": null,
+                "token_counter": "heuristic:cjk-1-other-4@1",
+                "policy_contract": shenko_context_policy::CONTRACT_VERSION,
+                "selection": { "outcome": "unavailable", "reason": "store_fixture" }
+            },
+            "payload": { "system_prompt": "facts fixture", "messages": [], "max_tokens": 4096, "tools": [] }
+        });
+        let s0_ref = store.cas.seal_object(
+            &serde_json::to_vec(&frozen_s0)?, "application/json", "input_plans", "subject_step_input", 12,
+        )?.object;
+        step.state = SubjectStepState::Preparing;
+        step.record_revision = RecordRevision(initial_rev + 1);
+        step.input_plan_ref = Some(s0_ref);
+        store.upsert_step(&step, head, RecordRevision(initial_rev))?;
+        step.state = SubjectStepState::AwaitingModel;
+        step.record_revision = RecordRevision(initial_rev + 2);
+        step.active_request_id = Some(EntityId::new());
+        store.upsert_step(&step, head, RecordRevision(initial_rev + 1))?;
+        let result_ref = store.cas.seal_object("收到啦".as_bytes(), "text/plain", "test", "raw", 1)?.object;
+        let outcome = SubjectModelOutcome {
+            schema_version: 2,
+            tool_calls: vec![], request_id: step.active_request_id.unwrap(),
+            result_ref: result_ref.clone(),
+            stop_reason: "stop".into(),
+            raw_response: r#"{"stop_reason":"stop"}"#.into(),
+            usage: None,
+        };
+        let outcome_ref = store.cas.seal_object(
+            &serde_json::to_vec(&outcome)?, "application/json", "model_outcomes", "SubjectModelOutcome", 2,
+        )?.object;
+        step.state = SubjectStepState::ResultRecorded;
+        step.record_revision = RecordRevision(initial_rev + 3);
+        step.model_result_ref = Some(result_ref);
+        step.model_outcome_ref = Some(outcome_ref);
+        store.upsert_step(&step, head, RecordRevision(initial_rev + 2))?;
+        let next = EntityId::new();
+        let committed = committed_candidate(&store, step, next);
+        store.commit_step_and_advance_head(&committed, head, next)?;
+        Ok(())
+    };
+
+    // Root branch: step 1 selects its staged event (branch-local == cumulative).
+    let root_event = retained("根分支来信")?;
+    let (head, step1) = store.load_subject(agent)?;
+    commit_step_selecting(EntityId(head.branch_id.0), &head, step1, &root_event, b"facts-root-profile")?;
+
+    // Fork a child branch: its first step gets branch-local step_no 1, but
+    // the replay lane projects it as cumulative step_no 2.
+    let (parent_head, _) = store.load_subject(agent)?;
+    let child_branch = BranchId(EntityId::new().0);
+    store.fork_subject_branch(&parent_head, child_branch, "facts test fork")?;
+    let child_event = retained("分支来信")?;
+    let (child_head, child_step) = store.load_subject(agent)?;
+    commit_step_selecting(
+        EntityId(child_head.branch_id.0), &child_head, child_step, &child_event, b"facts-child-profile",
+    )?;
+
+    let replayed = store.committed_decisions_after(agent, 0, None, 64)?;
+    assert_eq!(replayed.len(), 2, "ancestor + child committed steps must both replay across the fork");
+    assert_eq!(replayed[0].1.step_no, 1);
+    assert_eq!(replayed[1].1.step_no, 2, "the child step must continue monotonically across the fork");
+
+    let child_facts = store
+        .web_input_selection_facts(agent, child_event.event_id)?
+        .context("the child-selected event must report selection facts")?;
+    assert_eq!(child_facts.step_no, 2,
+        "receipt facts must carry the cumulative step number the replay lane uses, not the branch-local one");
+    assert_eq!(child_facts.commit_ref, replayed[1].1.commit_ref.as_ref().map(ToString::to_string).unwrap_or_default());
+    assert_eq!(child_facts.text.as_deref(), Some("继续先前关注"));
+
+    let root_facts = store
+        .web_input_selection_facts(agent, root_event.event_id)?
+        .context("the root-selected event must report selection facts")?;
+    assert_eq!(root_facts.step_no, 1, "a root-branch step keeps cumulative == branch-local");
+    assert_eq!(root_facts.commit_ref, replayed[0].1.commit_ref.as_ref().map(ToString::to_string).unwrap_or_default());
+    Ok(())
+}
+
 #[test]
 fn task_summary_projects_title_publication_role_and_superseded_root() -> Result<()> {
     use shenko_types::{

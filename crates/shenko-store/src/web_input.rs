@@ -613,19 +613,33 @@ impl Store {
         let Some(commit) = step.commit_ref.as_ref() else {
             return Ok(None);
         };
-        let committed_at = {
+        let (committed_at, step_no) = {
             let conn = self.ledger.conn.lock();
-            conn.query_row(
-                "SELECT created_at FROM commit_log WHERE seq=?1 AND ledger_id=?2",
-                params![commit.seq.0 as i64, commit.ledger_id.to_string()],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(storage_error)?
-            .as_deref()
-            .map(crate::trajectory::utc_timestamp)
-            .transpose()
-            .map_err(storage_error)?
+            // Project the step number the way the committed replay lane does
+            // (`committed_decisions_after`): the persisted row keeps its
+            // branch-local number, but every wire consumer compares against
+            // the monotonic cross-lineage number. Seeding a receipt reply
+            // with the branch-local number of a forked-branch step would
+            // strand the bubble at the wrong step position once the replay
+            // lane absorbs the same commit_ref.
+            let lineage = crate::subject_branches::branch_lineage(&conn, EntityId(step.branch_id.0))?;
+            let step_no = lineage
+                .last()
+                .map(|segment| segment.cumulative_step_offset.saturating_add(step.step_no))
+                .unwrap_or(step.step_no);
+            let committed_at = conn
+                .query_row(
+                    "SELECT created_at FROM commit_log WHERE seq=?1 AND ledger_id=?2",
+                    params![commit.seq.0 as i64, commit.ledger_id.to_string()],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(storage_error)?
+                .as_deref()
+                .map(crate::trajectory::utc_timestamp)
+                .transpose()
+                .map_err(storage_error)?;
+            (committed_at, step_no)
         };
         let text = step
             .decision_ref
@@ -645,7 +659,7 @@ impl Store {
         let facts = WebInputSelectionFacts {
             commit_ref: commit.to_string(),
             commit_seq: commit.seq.0,
-            step_no: step.step_no,
+            step_no,
             committed_at,
             text,
         };

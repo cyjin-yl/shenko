@@ -800,8 +800,10 @@ class LiveController implements ProjectionController {
         this.state.durable_receipts = capabilities.durable_input_receipts === true;
         this.state.committed_replay = capabilities.committed_replay === true;
         // A new connection replays durable history again: history-wide
-        // counts are Unknown until its replay_caught_up marker arrives.
-        this.state.committed_replay_caught_up = false;
+        // counts are Unknown until its replay_caught_up marker arrives. A
+        // server without durable replay never sends that marker, so its
+        // history is complete the moment hello lands.
+        this.state.committed_replay_caught_up = !this.state.committed_replay;
         // Streaming is real only when the server advertises a durable sink;
         // the client never fabricates a typewriter from this flag alone.
         this.state.streaming = caps.streaming;
