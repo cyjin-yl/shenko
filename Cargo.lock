@@ -4297,6 +4297,7 @@ dependencies = [
  "chrono",
  "futures",
  "hex",
+ "jsonschema",
  "md5",
  "parking_lot",
  "pulldown-cmark",

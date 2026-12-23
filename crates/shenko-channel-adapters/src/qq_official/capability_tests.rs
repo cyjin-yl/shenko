@@ -11,11 +11,12 @@ use shenko_types::output::PublicationTarget;
 
 use crate::common::{HealthState, ReplyContextCache, PlatformHttp};
 use crate::qq_official::events::{
-    QQ_OFFICIAL_KIND_EDIT, QQ_OFFICIAL_KIND_GROUP, QQ_OFFICIAL_KIND_PRIVATE,
-    QQ_OFFICIAL_KIND_RETRACT,
+    QQ_OFFICIAL_KIND_EDIT, QQ_OFFICIAL_KIND_GROUP, QQ_OFFICIAL_KIND_GROUP_ADMIN,
+    QQ_OFFICIAL_KIND_PRIVATE, QQ_OFFICIAL_KIND_RETRACT, QQ_OFFICIAL_KIND_STRATEGY_ADMIN,
+    QQ_OFFICIAL_KIND_USER_ADMIN,
 };
-use crate::qq_official::plugin::QqOfficialChannel;
-use crate::qq_official::api::QqOfficialApi;
+use crate::qq_official::api::{QqApiError, QqOfficialApi};
+use crate::qq_official::plugin::{QqOfficialChannel, admin_operations};
 use crate::qq_official::config::QqOfficialConfig;
 
 fn plugin() -> QqOfficialChannel {
@@ -341,5 +342,329 @@ fn default_passive_reply_window_is_sixty_minutes_and_notes_match() {
         dispatch.params.get("msg_id").and_then(|v| v.as_str()),
         Some("inbound-10m-ago"),
         "a 10-minute-old group inbound message must remain inside the 60-minute passive window"
+    );
+}
+
+/// The capability table declares the management surface and states its real
+/// limits: the platform decides the group permission, and the two abilities
+/// the official OpenAPI v2 does not have are named as absent.
+#[test]
+fn the_management_capability_table_states_the_platforms_real_limits() {
+    let plugin = plugin();
+    let capabilities = plugin.capabilities();
+    assert!(
+        capabilities.administration,
+        "the plugin really calls the platform's management endpoints"
+    );
+    let notes = capabilities.notes.join("\n");
+    assert!(
+        notes.contains("40103012") && notes.contains("11253"),
+        "the platform's own permission errors are named: {notes}"
+    );
+    assert!(
+        notes.contains("rename a group") && notes.contains("grant group admin"),
+        "the abilities the official OpenAPI lacks are named as absent: {notes}"
+    );
+}
+
+/// The operation table is internally consistent: unique names, compilable
+/// parameter schemas, declared management audiences, and an `id_param` that
+/// either names a required schema field or marks a bot-level operation.
+#[test]
+fn the_operation_table_is_internally_consistent() {
+    let operations = admin_operations();
+    assert!(!operations.is_empty());
+    let mut names: Vec<&str> = Vec::new();
+    for operation in operations {
+        assert!(
+            !names.contains(&operation.name),
+            "duplicate operation name {}",
+            operation.name
+        );
+        names.push(operation.name);
+        assert!(
+            [
+                QQ_OFFICIAL_KIND_GROUP_ADMIN,
+                QQ_OFFICIAL_KIND_USER_ADMIN,
+                QQ_OFFICIAL_KIND_STRATEGY_ADMIN
+            ]
+            .contains(&operation.audience),
+            "{} addresses a declared management audience",
+            operation.name
+        );
+        operation
+            .validate_params(&serde_json::json!({}))
+            .ok();
+        let validator = jsonschema::validator_for(&operation.params)
+            .unwrap_or_else(|error| panic!("{} params schema compiles: {error}", operation.name));
+        let _ = validator;
+        if operation.id_param.is_empty() {
+            continue;
+        }
+        let required: Vec<&str> = operation.params["required"]
+            .as_array()
+            .map(|items| items.iter().filter_map(|item| item.as_str()).collect())
+            .unwrap_or_default();
+        assert!(
+            operation.params["properties"][operation.id_param].is_object(),
+            "{} declares its target id field in the schema",
+            operation.name
+        );
+        assert!(
+            required.contains(&operation.id_param),
+            "{} requires its target id field",
+            operation.name
+        );
+    }
+}
+
+/// A management operation resolves its target from the declared parameter;
+/// a bot-level operation addresses the bot's own application.
+#[test]
+fn management_operations_resolve_their_targets() {
+    let plugin = plugin();
+    let group_operation = admin_operations()
+        .iter()
+        .find(|operation| operation.name == "group_info")
+        .expect("group_info exists");
+    let target = plugin
+        .resolve_operation(group_operation, &serde_json::json!({"group_openid": "group-openid-9"}))
+        .expect("a group operation resolves its target");
+    assert_eq!(target.kind, QQ_OFFICIAL_KIND_GROUP_ADMIN);
+    assert_eq!(target.id, "group-openid-9");
+    assert_eq!(target.conversation.as_deref(), Some("group-openid-9"));
+
+    let user_operation = admin_operations()
+        .iter()
+        .find(|operation| operation.name == "user_info")
+        .expect("user_info exists");
+    let target = plugin
+        .resolve_operation(user_operation, &serde_json::json!({"user_openid": "user-openid-9"}))
+        .expect("a user operation resolves its target");
+    assert_eq!(target.kind, QQ_OFFICIAL_KIND_USER_ADMIN);
+    assert_eq!(target.id, "user-openid-9");
+
+    let strategy_operation = admin_operations()
+        .iter()
+        .find(|operation| operation.name == "strategy_list")
+        .expect("strategy_list exists");
+    let target = plugin
+        .resolve_operation(strategy_operation, &serde_json::json!({}))
+        .expect("a bot-level operation resolves the application");
+    assert_eq!(target.kind, QQ_OFFICIAL_KIND_STRATEGY_ADMIN);
+    assert_eq!(target.id, "app", "the bot-level operation addresses the app id");
+
+    // A target id a URL path would misread is not resolvable.
+    assert!(plugin
+        .resolve_operation(group_operation, &serde_json::json!({"group_openid": "a/b"}))
+        .is_none());
+    assert!(plugin
+        .resolve_operation(group_operation, &serde_json::json!({"group_openid": ""}))
+        .is_none());
+}
+
+/// A sealed management operation describes to an Admin dispatch; the declared
+/// operation must exist, its audience must be the target's kind, and the
+/// platform's exclusivity rule is checked before the platform sees the call.
+#[test]
+fn a_sealed_management_operation_describes_to_an_admin_dispatch() {
+    let plugin = plugin();
+    let target = PublicationTarget::new(
+        "qq-official",
+        QQ_OFFICIAL_KIND_GROUP_ADMIN,
+        "group-openid-9",
+        plugin.config().account_scope(),
+    )
+    .with_scope(None, Some("group-openid-9".to_string()));
+    let content = shenko_types::channel::channel_operation_content(
+        "batch_remove_members",
+        &serde_json::json!({"group_openid": "group-openid-9", "member_openids": ["member-1"]}),
+    );
+    let dispatch = plugin
+        .describe(&target, &content)
+        .expect("the operation is describable");
+    assert_eq!(dispatch.action, ChannelAction::Admin);
+    assert_eq!(dispatch.platform_action, "batch_remove_members");
+    assert_eq!(
+        dispatch.params["member_openids"][0].as_str(),
+        Some("member-1")
+    );
+    assert_eq!(dispatch.conversation.as_deref(), Some("group-openid-9"));
+    assert_eq!(
+        dispatch.acceptance_predicate,
+        "qq_official_management_2xx_without_business_error"
+    );
+
+    // An unknown operation is refused with a reason, not a platform round trip.
+    let error = plugin
+        .describe(&target, &shenko_types::channel::channel_operation_content("no_such_op", &serde_json::json!({})))
+        .expect_err("an unknown operation is refused");
+    assert!(
+        matches!(error, ChannelError::Rejected { .. }),
+        "the refusal is a rejection: {error:?}"
+    );
+
+    // An operation whose audience is not the target's kind is not served here.
+    let user_target = PublicationTarget::new(
+        "qq-official",
+        QQ_OFFICIAL_KIND_USER_ADMIN,
+        "user-openid-9",
+        plugin.config().account_scope(),
+    )
+    .with_scope(None, Some("user-openid-9".to_string()));
+    let error = plugin
+        .describe(&user_target, &shenko_types::channel::channel_operation_content("group_info", &serde_json::json!({"group_openid": "x"})))
+        .expect_err("the audience must be the target's kind");
+    assert!(
+        matches!(error, ChannelError::UnsupportedTarget { .. }),
+        "the refusal says the target is not one this operation serves: {error:?}"
+    );
+
+    // The platform's exclusivity: a strategy addresses groups by OpenID or by
+    // group number, exactly one form.
+    let strategy_target = PublicationTarget::new(
+        "qq-official",
+        QQ_OFFICIAL_KIND_STRATEGY_ADMIN,
+        "app",
+        plugin.config().account_scope(),
+    )
+    .with_scope(None, Some("app".to_string()));
+    let both = shenko_types::channel::channel_operation_content(
+        "create_approval_strategy",
+        &serde_json::json!({"group_openids": ["g1"], "group_ids": ["123"]}),
+    );
+    let error = plugin
+        .describe(&strategy_target, &both)
+        .expect_err("both group forms are refused");
+    assert!(matches!(error, ChannelError::Rejected { .. }), "{error:?}");
+    let neither = shenko_types::channel::channel_operation_content(
+        "create_approval_strategy",
+        &serde_json::json!({"is_enable": "on"}),
+    );
+    assert!(
+        plugin.describe(&strategy_target, &neither).is_err(),
+        "neither group form is refused"
+    );
+    let one = shenko_types::channel::channel_operation_content(
+        "create_approval_strategy",
+        &serde_json::json!({"group_openids": ["g1"], "is_enable": "on"}),
+    );
+    assert!(
+        plugin.describe(&strategy_target, &one).is_ok(),
+        "exactly one group form is describable"
+    );
+}
+
+/// The management endpoints match the official OpenAPI paths, the cursor is
+/// percent-encoded like any other query value, and the platform's own answer
+/// settles the call: a business error is a refusal that keeps its code, a
+/// lost 5xx answer stays unknown.
+#[tokio::test]
+async fn management_endpoints_match_official_paths_and_settle_platform_answers() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("local addr");
+    let recorded = Arc::new(parking_lot::Mutex::new(Vec::<(String, String)>::new()));
+    let recorded_server = Arc::clone(&recorded);
+
+    let server = tokio::spawn(async move {
+        for index in 0..9 {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let n = stream.read(&mut buf).await.expect("read");
+            let raw = String::from_utf8_lossy(&buf[..n]);
+            let head = raw.split("\r\n\r\n").next().unwrap_or_default();
+            let mut req = head.lines().next().unwrap_or_default().split_whitespace();
+            let method = req.next().unwrap_or_default().to_string();
+            let path = req.next().unwrap_or_default().to_string();
+            recorded_server.lock().push((method, path.clone()));
+
+            let (status, body) = if path == "/app/getAppAccessToken" {
+                ("200 OK", r#"{"code":0,"access_token":"mock-qq-token","expires_in":7200}"#.to_string())
+            } else if index == 5 {
+                // A platform refusal keeps its own code.
+                (
+                    "400 Bad Request",
+                    r#"{"err_code":40103012,"message":"owner closed the removal switch"}"#.to_string(),
+                )
+            } else if index == 6 {
+                // A lost answer stays unknown; the effect may have run.
+                ("503 Service Unavailable", r#"{"message":"try later"}"#.to_string())
+            } else if path.contains("/members") {
+                ("200 OK", r#"{"members":[],"next_cursor":"next"}"#.to_string())
+            } else {
+                ("200 OK", "{}".to_string())
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).await.expect("write");
+        }
+    });
+
+    let base = format!("http://{addr}");
+    let mut config = QqOfficialConfig::new("app-1", "secret-1");
+    config.api_base = base.clone();
+    config.token_base = base;
+    let api = QqOfficialApi::new(Arc::new(config), PlatformHttp::new().expect("http"));
+
+    assert!(api.user_info("u1").await.expect("user_info").accepted);
+    assert!(api.group_info("g1").await.expect("group_info").accepted);
+    assert!(api.group_bot_state("g1").await.expect("bot_state").accepted);
+    let members = api
+        .group_members("g1", Some("cur+1"), Some(50))
+        .await
+        .expect("member_list");
+    assert!(members.accepted);
+    assert_eq!(members.raw["next_cursor"].as_str(), Some("next"));
+
+    let refusal = api
+        .batch_remove_members("g1", &["m1".to_string()])
+        .await
+        .expect_err("the platform refused with its own code");
+    match refusal {
+        QqApiError::Rejected { code, message, .. } => {
+            assert_eq!(code, Some(40103012));
+            assert!(message.contains("removal switch"), "{message}");
+        }
+        other => panic!("a business error is a rejection that keeps its code: {other:?}"),
+    }
+    assert!(matches!(
+        api.set_member_mute("g1", &serde_json::json!([{"op": "del", "member_openid": "m1"}]))
+            .await,
+        Err(QqApiError::Unknown(_))
+    ));
+    assert!(
+        api.update_join_approval_strategy("st1", &serde_json::json!({"is_enable": "off"}))
+            .await
+            .expect("update")
+            .accepted
+    );
+    assert!(api.delete_join_approval_strategy("st1").await.expect("delete").accepted);
+    server.await.expect("server done");
+
+    let paths: Vec<String> = recorded
+        .lock()
+        .iter()
+        .map(|(m, p)| format!("{m} {p}"))
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "POST /app/getAppAccessToken",
+            "GET /v2/users/u1/info",
+            "GET /v2/groups/g1/info",
+            "GET /v2/groups/g1/bot_state",
+            "GET /v2/groups/g1/members?cursor=cur%2B1&limit=50",
+            "POST /v2/groups/g1/batch_remove_members",
+            "POST /v2/groups/g1/restrict_chat_setting",
+            "PATCH /v2/groups/join_approval_strategy/st1",
+            "DELETE /v2/groups/join_approval_strategy/st1",
+        ]
     );
 }

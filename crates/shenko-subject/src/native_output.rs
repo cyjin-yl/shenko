@@ -3,12 +3,13 @@ use crate::{NativeChildService, loop_runner::SubjectLoopState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use shenko_types::{
-    channel::ChannelRegistry,
+    channel::{ChannelOperation, ChannelRegistry},
     error::{ErrorScope, ProtocolError, RetryStrategy, ShenkoError},
     identity::IdentityProfile,
     ids::EntityId, object::{Digest, ObjectRef}, output::*,
     subject::{ObligationTerminalChange, SemanticWait, SemanticWaitChange},
-    task::NativeTaskDefinition, tool::{OfferedTool, ToolExecutor, parameters_for, provider_tool_name},
+    task::NativeTaskDefinition, tool::{OfferedTool, ToolExecutor, channel_op_tool_name,
+        channel_send_tool_name, parameters_for},
 };
 use std::collections::HashSet;
 
@@ -42,6 +43,103 @@ struct Reply {
     /// 回复哪条原消息。爬楼或回应特定发言时，复制同一会话内那条消息的 message_id。主动发言可省略。
     #[serde(default)]
     reply_to_message_id: Option<String>,
+}
+
+/// 一次渠道管理操作调用的参数。各操作的参数要求由插件的操作表声明，
+/// 在解码时按该操作的 schema 校验。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelOp {
+    /// 渠道管理操作名。
+    operation: String,
+    /// 该操作的参数对象。
+    params: Value,
+}
+
+/// The management tool's schema: one closed branch per operation, plus the
+/// merged top-level field hints that providers reading top-level properties
+/// need. The plugin's per-operation schemas are the authoritative validation
+/// and run at decode time.
+fn management_tool_parameters(operations: &[ChannelOperation]) -> Value {
+    let mut branches = Vec::with_capacity(operations.len());
+    let mut names = Vec::with_capacity(operations.len());
+    for operation in operations {
+        names.push(operation.name);
+        branches.push(json!({
+            "type": "object",
+            "properties": {
+                "operation": {"const": operation.name},
+                "params": operation.params,
+            },
+            "required": ["operation", "params"],
+            "additionalProperties": false,
+        }));
+    }
+    json!({
+        "type": "object",
+        "oneOf": branches,
+        "properties": {
+            "operation": {"type": "string", "enum": names},
+            "params": {"type": "object"},
+        },
+        "required": ["operation", "params"],
+        "additionalProperties": false,
+    })
+}
+
+/// A compact per-operation parameter summary for the management tool's
+/// description: the model reads the operation list from the description, and
+/// the per-operation schemas validate at decode time.
+fn operation_param_summary(schema: &Value) -> String {
+    let Some(properties) = schema["properties"].as_object() else {
+        return "无".to_string();
+    };
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut parts = Vec::new();
+    for (name, prop) in properties {
+        let type_name = prop["type"].as_str().unwrap_or("object");
+        let mut details = vec![type_name.to_string()];
+        if let Some(values) = prop["enum"].as_array() {
+            let joined: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
+            if !joined.is_empty() {
+                details.push(format!("enum {}", joined.join("|")));
+            }
+        }
+        if required.contains(&name.as_str()) {
+            parts.push(format!("{name}: {}", details.join(", ")));
+        } else {
+            parts.push(format!("{name}?: {}", details.join(", ")));
+        }
+    }
+    if parts.is_empty() {
+        "无".to_string()
+    } else {
+        parts.join("；")
+    }
+}
+
+/// The management tool's description: the operation list the model may call,
+/// each with what it does and the shape of its parameters.
+fn management_tool_description(
+    channel_id: &str,
+    account: &str,
+    operations: &[ChannelOperation],
+) -> String {
+    let mut lines = vec![format!(
+        "通过 {channel_id} 账号 {account} 执行渠道管理操作。operation 为操作名，params 为该操作的参数对象。可用操作："
+    )];
+    for operation in operations {
+        lines.push(format!(
+            "- {}：{}（参数：{}）",
+            operation.name,
+            operation.description,
+            operation_param_summary(&operation.params)
+        ));
+    }
+    lines.join("\n")
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -85,19 +183,28 @@ pub fn catalog_for(
         tools.push(subject_tool::<shenko_types::identity::IdentityChange>("identity", "修订自己的名字、灵魂或性格。", &artifact));
     }
     for channel in channels.plugins() {
-        let audiences: Vec<_> = channel.kinds().iter().map(|kind| kind.tag).collect();
-        if audiences.is_empty() { continue; }
-        let mut parameters = parameters_for::<Reply>();
-        parameters["properties"]["audience"]["enum"] = json!(audiences);
-        let capabilities = channel.capabilities_current().map_err(|e| ShenkoError::conflict(e.to_string()))?;
-        if !capabilities.message_reference {
-            parameters["properties"].as_object_mut().ok_or_else(|| ShenkoError::conflict("Reply 缺少对象参数声明"))?.remove("reply_to_message_id");
-        }
         let channel_id = channel.channel_id();
         let account = channel.account_scope();
-        tools.push(OfferedTool { name: provider_tool_name("send", &format!("{channel_id}_{account}"), 1),
-            description: format!("通过 {channel_id} 账号 {account} 发送消息。id 为目标会话的原始标识，audience 为受众类型。"),
-            parameters, executor: ToolExecutor::channel(&channel, &artifact).map_err(ShenkoError::conflict)? });
+        let executor = ToolExecutor::channel(&channel, &artifact).map_err(ShenkoError::conflict)?;
+        let audiences: Vec<_> = channel.kinds().iter().map(|kind| kind.tag).collect();
+        if !audiences.is_empty() {
+            let mut parameters = parameters_for::<Reply>();
+            parameters["properties"]["audience"]["enum"] = json!(audiences);
+            let capabilities = channel.capabilities_current().map_err(|e| ShenkoError::conflict(e.to_string()))?;
+            if !capabilities.message_reference {
+                parameters["properties"].as_object_mut().ok_or_else(|| ShenkoError::conflict("Reply 缺少对象参数声明"))?.remove("reply_to_message_id");
+            }
+            tools.push(OfferedTool { name: channel_send_tool_name(channel_id, &account),
+                description: format!("通过 {channel_id} 账号 {account} 发送消息。id 为目标会话的原始标识，audience 为受众类型。"),
+                parameters, executor: executor.clone() });
+        }
+        let operations = channel.plugin().operations();
+        if !operations.is_empty() {
+            tools.push(OfferedTool { name: channel_op_tool_name(channel_id, &account),
+                description: management_tool_description(channel_id, &account, operations),
+                parameters: management_tool_parameters(operations),
+                executor });
+        }
     }
     tools.extend(native);
     tools.sort_by(|a,b| a.name.cmp(&b.name));
@@ -133,22 +240,35 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
     let value = tool.arguments(&call.arguments)?;
     match &tool.executor {
         ToolExecutor::Channel { channel, account, artifact, .. } => {
-            let reply: Reply = argument(value)?;
-            if reply.text.trim().is_empty() || reply.id.trim().is_empty() { return Err("消息和会话标识必须非空".into()); }
             let handle = channels.plugins().into_iter().find(|handle| handle.channel_id()==channel && handle.account_scope()==*account)
                 .ok_or("本轮封存的渠道或账号已不可用")?;
             let installed = shenko_kernel::native_artifact::native_artifact_digest().map_err(|e| e.to_string())?;
             if &installed != artifact || ToolExecutor::channel(&handle, &installed)? != tool.executor { return Err("渠道实现与本轮封存身份不一致".into()); }
-            let target = handle.resolve_reply(&reply.audience, &reply.id).map_err(|e| e.to_string())?.ok_or("渠道无法解析此目标")?;
-            if target.channel != *channel || target.account != *account { return Err("渠道返回了另一个账号或通道".into()); }
-            if target.kind != reply.audience || target.id != reply.id {
-                return Err(format!("请使用渠道的原始会话标识 {}", target.id));
+            if call.name == channel_op_tool_name(channel, account) {
+                let op: ChannelOp = argument(value)?;
+                if op.operation.trim().is_empty() { return Err("操作名必须非空".into()); }
+                let declared = handle.plugin().operations().iter().find(|o| o.name == op.operation)
+                    .ok_or_else(|| format!("未知的渠道管理操作 {}", op.operation))?;
+                declared.validate_params(&op.params)
+                    .map_err(|error| format!("操作 {} 的参数不符合要求：{error}", op.operation))?;
+                let target = handle.resolve_operation(declared, &op.params).map_err(|e| e.to_string())?
+                    .ok_or("渠道无法解析此操作的目标")?;
+                if target.channel != *channel || target.account != *account { return Err("渠道返回了另一个账号或通道".into()); }
+                Ok(OutputAction::ChannelOp { target, operation: op.operation, params: op.params })
+            } else {
+                let reply: Reply = argument(value)?;
+                if reply.text.trim().is_empty() || reply.id.trim().is_empty() { return Err("消息和会话标识必须非空".into()); }
+                let target = handle.resolve_reply(&reply.audience, &reply.id).map_err(|e| e.to_string())?.ok_or("渠道无法解析此目标")?;
+                if target.channel != *channel || target.account != *account { return Err("渠道返回了另一个账号或通道".into()); }
+                if target.kind != reply.audience || target.id != reply.id {
+                    return Err(format!("请使用渠道的原始会话标识 {}", target.id));
+                }
+                let target = if tool.parameters["properties"].get("reply_to_message_id").is_some() {
+                    if reply.reply_to_message_id.as_ref().is_some_and(|id| id.trim().is_empty()) { return Err("原消息 ID 不能为空".into()); }
+                    target.with_message_reference(reply.reply_to_message_id)
+                } else { target };
+                Ok(OutputAction::Reply { target, text: reply.text })
             }
-            let target = if tool.parameters["properties"].get("reply_to_message_id").is_some() {
-                if reply.reply_to_message_id.as_ref().is_some_and(|id| id.trim().is_empty()) { return Err("原消息 ID 不能为空".into()); }
-                target.with_message_reference(reply.reply_to_message_id)
-            } else { target };
-            Ok(OutputAction::Reply { target, text: reply.text })
         }
         ToolExecutor::Native { kind, .. } if kind == crate::model_child::MODEL_CHILD_KIND => {
             Ok(OutputAction::DelegateModel { spec: Box::new(argument(value)?) })

@@ -61,6 +61,22 @@ pub const QQ_OFFICIAL_KIND_EDIT: &str = "qqo-edit";
 /// conversation.
 pub const QQ_OFFICIAL_KIND_RETRACT: &str = "qqo-retract";
 
+/// The management audience of a group: the id is the group OpenID.
+///
+/// These kinds are not replyable — they never appear in the reply kinds
+/// and the send tool never offers them. They name the target of a channel
+/// management operation, so the sealed intent and the receipt carry the
+/// same audience the operation declared.
+pub const QQ_OFFICIAL_KIND_GROUP_ADMIN: &str = "qqo-group-admin";
+
+/// The management audience of a user: the id is the user OpenID.
+pub const QQ_OFFICIAL_KIND_USER_ADMIN: &str = "qqo-user-admin";
+
+/// The management audience of a join-approval strategy: the id is the
+/// strategy id. A strategy operation that addresses the bot's own
+/// application (the strategy list and the creation) carries the app id.
+pub const QQ_OFFICIAL_KIND_STRATEGY_ADMIN: &str = "qqo-strategy-admin";
+
 /// The classified view of one official QQ event.
 ///
 /// `None` means the frame is not a message this connector owns; the frame
