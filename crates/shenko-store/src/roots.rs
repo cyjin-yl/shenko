@@ -17,8 +17,10 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use crate::cas::ContentStore;
+use crate::predecessor_memo::DeclaredObjects;
 use crate::object_references::{CompactRef, ObjectKey, VerifiedObjectMap, key_digest, object_key, opaque_object};
 
 /// The lease file that keeps writers and reclamation apart.
@@ -740,30 +742,14 @@ pub(crate) fn object_closure_increment_with_limits(
     max_bytes: u64,
     on_verified: impl FnMut(&ObjectRef, bool),
 ) -> Result<ClosureWalk> {
-    let mut base = BTreeSet::new();
-    let mut unlimited = ClosureBudget::default();
-    let predecessor = object_closure_visit(
-        cas,
-        predecessors,
-        &mut unlimited,
-        ClosureVisitOptions {
-            exact_aliases: true,
-            ..Default::default()
-        },
-        |object, _| {
-            base.insert(shenko_types::native_evidence::NativeEvidenceObjectIdentity::from(object));
-        },
-    );
-    if !predecessor.missing.is_empty() {
-        bail!("anchored E1 predecessor closure is missing or corrupt");
-    }
+    let base = verified_predecessors(cas, predecessors)?;
     let mut budget = ClosureBudget { limits: Some((max_objects, max_bytes)), ..Default::default() };
     let closure = object_closure_visit(
         cas,
         roots,
         &mut budget,
         ClosureVisitOptions {
-            predecessors: Some(&base),
+            predecessors: Some(base.as_ref()),
             exact_aliases: true,
             ..Default::default()
         },
@@ -771,6 +757,35 @@ pub(crate) fn object_closure_increment_with_limits(
     );
     if let Some(error) = budget.error { bail!(error); }
     Ok(closure)
+}
+
+/// Every declaration in the closure of `predecessors`, after a complete check.
+/// One settlement asks for the same predecessors several times; the answer
+/// stands while each stored file it came from is still the same one.
+fn verified_predecessors(cas: &ContentStore, predecessors: &[ObjectRef]) -> Result<Arc<DeclaredObjects>> {
+    if let Some(base) = cas.predecessor_memo.get(cas, predecessors) { return Ok(base); }
+    let started = std::time::SystemTime::now();
+    let mut base = BTreeSet::new();
+    let mut absent = Vec::new();
+    let walk = object_closure_visit(
+        cas,
+        predecessors,
+        &mut ClosureBudget::default(),
+        ClosureVisitOptions {
+            exact_aliases: true,
+            absent_out: Some(&mut absent),
+            ..Default::default()
+        },
+        |object, _| {
+            base.insert(shenko_types::native_evidence::NativeEvidenceObjectIdentity::from(object));
+        },
+    );
+    if !walk.missing.is_empty() {
+        bail!("anchored E1 predecessor closure is missing or corrupt");
+    }
+    let base = Arc::new(base);
+    cas.predecessor_memo.remember(cas, predecessors, base.clone(), absent, started);
+    Ok(base)
 }
 
 #[derive(Default)]
@@ -949,6 +964,8 @@ struct ClosureVisitOptions<'a> {
     exact_aliases: bool,
     optional_inventory: Option<&'a BTreeSet<Digest>>,
     optional_out: Option<&'a mut HashSet<Digest>>,
+    /// Receives each bare digest that named no object.
+    absent_out: Option<&'a mut Vec<ObjectKey>>,
 }
 
 fn object_closure_visit(
@@ -963,12 +980,15 @@ fn object_closure_visit(
         exact_aliases,
         optional_inventory,
         mut optional_out,
+        mut absent_out,
     } = options;
     let mut out = ClosureWalk::default();
     if !exact_aliases && !budget.queue(roots.len()) { return out; }
     let started = Instant::now();
     let dedup_queue = !exact_aliases && budget.limits.is_none();
-    let mut absent_hints: HashSet<ObjectKey> = HashSet::new();
+    // Exact aliases record a digest again under each declaration, but the same
+    // bare digest is one declaration: it needs one lookup per walk.
+    let mut settled_hints: HashSet<ObjectKey> = HashSet::new();
     let mut roots = roots.iter();
     let mut queue: VecDeque<CompactRef> = VecDeque::new();
     while let Some(object) = roots.next().map(Cow::Borrowed)
@@ -1061,11 +1081,13 @@ fn object_closure_visit(
                 queue.extend(children);
             }
             for hint in &references.hints {
-                if dedup_queue && (!out.verified.is_new_hint(hint) || absent_hints.contains(hint)) { continue; }
+                if dedup_queue && !out.verified.is_new_hint(hint) || settled_hints.contains(hint) { continue; }
                 let digest = key_digest(hint);
                 if optional_inventory.is_some_and(|inventory| !inventory.contains(&digest)) { continue; }
-                let Some(bytes) = cas.object_len(&digest).ok().flatten() else {
-                    if dedup_queue { absent_hints.insert(*hint); }
+                let found = cas.object_len(&digest).ok().flatten();
+                if exact_aliases || (dedup_queue && found.is_none()) { settled_hints.insert(*hint); }
+                let Some(bytes) = found else {
+                    if let Some(absent) = absent_out.as_deref_mut() { absent.push(*hint); }
                     continue;
                 };
                 if let Some(followed) = optional_out.as_deref_mut() { followed.insert(digest); }
