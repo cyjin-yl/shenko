@@ -122,6 +122,20 @@ pub struct NavOutcome {
     pub ready_state: Option<String>,
 }
 
+impl NavOutcome {
+    /// Whether the server may have received the request of a page that did
+    /// not load. Only errors that precede a connection rule it out.
+    pub fn may_have_arrived(&self) -> bool {
+        const BEFORE_ANY_REQUEST: [&str; 14] = [
+            "ERR_NAME_NOT_RESOLVED", "ERR_NAME_RESOLUTION_FAILED", "ERR_CONNECTION_REFUSED",
+            "ERR_CONNECTION_TIMED_OUT", "ERR_ADDRESS_UNREACHABLE", "ERR_ADDRESS_INVALID",
+            "ERR_INTERNET_DISCONNECTED", "ERR_INVALID_URL", "ERR_UNKNOWN_URL_SCHEME", "ERR_UNSAFE_PORT",
+            "ERR_FILE_NOT_FOUND", "NS_ERROR_UNKNOWN_HOST", "NS_ERROR_CONNECTION_REFUSED", "NS_ERROR_MALFORMED_URI",
+        ];
+        self.error_text.as_ref().is_some_and(|text| !BEFORE_ANY_REQUEST.iter().any(|name| text.contains(name)))
+    }
+}
+
 /// What the current document of a tab reports about itself.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -297,8 +311,14 @@ pub(super) fn script_value(value: Value) -> Value {
 // WebSocket JSON transport
 // ---------------------------------------------------------------------------
 
+/// A request waiting for its reply, and the page session it was sent to.
+struct Waiter {
+    session: Option<String>,
+    reply: oneshot::Sender<Result<Value>>,
+}
+
 /// Requests waiting for their reply; `None` once the connection has ended.
-type Pending = Arc<Mutex<Option<HashMap<u64, oneshot::Sender<Result<Value>>>>>>;
+type Pending = Arc<Mutex<Option<HashMap<u64, Waiter>>>>;
 
 /// A multiplexed JSON-over-WebSocket client. Requests are correlated by the
 /// protocol's own numeric id; unsolicited events go to `events`, and a closed
@@ -345,11 +365,11 @@ impl WsClient {
                 let waiter = reader_pending.lock().await.as_mut().and_then(|waiters| waiters.remove(&id));
                 if let Some(waiter) = waiter {
                     let payload = protocol_result(&value);
-                    let _ = waiter.send(payload);
+                    let _ = waiter.reply.send(payload);
                 }
             }
             for waiter in reader_pending.lock().await.take().into_iter().flat_map(HashMap::into_values) {
-                let _ = waiter.send(Err(fault(
+                let _ = waiter.reply.send(Err(fault(
                     FaultStage::Lost,
                     "the browser connection closed before a reply; the effect of the command is unknown",
                 )));
@@ -384,7 +404,7 @@ impl WsClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         match self.pending.lock().await.as_mut() {
-            Some(waiters) => waiters.insert(id, tx),
+            Some(waiters) => waiters.insert(id, Waiter { session: session.map(str::to_string), reply: tx }),
             None => {
                 return Err(fault(
                     FaultStage::NotSent,
@@ -422,6 +442,21 @@ impl WsClient {
             waiters.remove(&id);
         }
         result
+    }
+
+    /// End every request to a page session that no longer exists: the engine
+    /// never answers them.
+    pub(super) async fn session_ended(&self, session: &str) {
+        let mut pending = self.pending.lock().await;
+        let Some(waiters) = pending.as_mut() else { return };
+        let ended: Vec<u64> =
+            waiters.iter().filter(|(_, waiter)| waiter.session.as_deref() == Some(session)).map(|(id, _)| *id).collect();
+        for waiter in ended.iter().filter_map(|id| waiters.remove(id)) {
+            let _ = waiter.reply.send(Err(fault(
+                FaultStage::Lost,
+                "the tab closed before it answered; the effect of the command is unknown",
+            )));
+        }
     }
 
     pub async fn close(&self) {

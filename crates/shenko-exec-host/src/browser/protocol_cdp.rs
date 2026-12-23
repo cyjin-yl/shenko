@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
-use tokio::sync::Mutex;
 
 /// Longest wait for a command that only steers the engine.
 const STEER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -22,28 +21,56 @@ pub struct CdpClient {
     ws: Arc<WsClient>,
     endpoint: String,
     product: String,
-    /// target id -> flattened session id
-    attached: Mutex<HashMap<String, String>>,
-    dialogs: Arc<Dialogs>,
+    pages: Arc<Pages>,
 }
 
-/// JavaScript dialogs. A dialog stops its page, and with it every command
-/// sent to the page, until it is answered. One that blocks a command of this
-/// client is answered here: alert and beforeunload are accepted, confirm and
-/// prompt are dismissed. One that opens while no command runs stays open for
-/// a human until the next command needs the page.
+/// The engine's own events: tabs that open, and JavaScript dialogs.
+///
+/// A dialog stops its page, and with it every command sent to the page or to
+/// a page that shares its opener, until it is answered. One that blocks a
+/// command of this client is answered here: alert and beforeunload are
+/// accepted, confirm and prompt are dismissed. One that opens while no command
+/// runs stays open for a human until the next command needs the page.
 #[derive(Default)]
-struct Dialogs(StdMutex<DialogState>);
+struct Pages(StdMutex<PageStates>);
 
 #[derive(Default)]
-struct DialogState {
+struct PageStates {
+    /// target id -> flattened session id
+    attached: HashMap<String, String>,
+    /// session id -> the first tab of its line of openers
+    family: HashMap<String, String>,
+    /// family -> commands that run now
     in_flight: HashMap<String, usize>,
+    /// session id -> its open dialog
     open: HashMap<String, Value>,
     answered: Vec<String>,
 }
 
-impl Dialogs {
-    fn state(&self) -> MutexGuard<'_, DialogState> {
+impl PageStates {
+    fn family_of(&self, session: &str) -> String {
+        self.family.get(session).cloned().unwrap_or_else(|| session.into())
+    }
+
+    fn joined(&mut self, target: &Value, session: &str) {
+        let text = |key: &str| target.get(key).and_then(Value::as_str);
+        let Some(id) = text("targetId") else { return };
+        let family = text("openerId")
+            .and_then(|opener| self.attached.get(opener))
+            .map_or_else(|| id.to_string(), |opener| self.family_of(opener));
+        self.family.insert(session.into(), family);
+        self.attached.insert(id.into(), session.into());
+    }
+
+    fn left(&mut self, session: &str) {
+        self.attached.retain(|_, attached| attached != session);
+        self.family.remove(session);
+        self.open.remove(session);
+    }
+}
+
+impl Pages {
+    fn state(&self) -> MutexGuard<'_, PageStates> {
         self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
@@ -65,23 +92,44 @@ impl Dialogs {
 
     async fn watch(self: Arc<Self>, ws: Arc<WsClient>, mut events: tokio::sync::mpsc::UnboundedReceiver<Value>) {
         while let Some(event) = events.recv().await {
-            let Some(session) = event.get("sessionId").and_then(Value::as_str) else { continue };
-            match event.get("method").and_then(Value::as_str) {
-                Some("Page.javascriptDialogOpening") => {
-                    let dialog = event.get("params").cloned().unwrap_or(Value::Null);
+            let params = event.get("params").cloned().unwrap_or(Value::Null);
+            let of_target = params.get("sessionId").and_then(Value::as_str);
+            let session = event.get("sessionId").and_then(Value::as_str);
+            match (event.get("method").and_then(Value::as_str), of_target, session) {
+                // A new target waits until it is released here, so its page
+                // domain reports a dialog that opens while it loads.
+                (Some("Target.attachedToTarget"), Some(target_session), _) => {
+                    let target = params.get("targetInfo").cloned().unwrap_or(Value::Null);
+                    let (ws, target_session) = (Arc::clone(&ws), target_session.to_string());
+                    let is_page = target.get("type").and_then(Value::as_str) == Some("page");
+                    if is_page {
+                        self.state().joined(&target, &target_session);
+                    }
+                    tokio::spawn(async move {
+                        for method in is_page.then_some("Page.enable").into_iter().chain(["Runtime.runIfWaitingForDebugger"]) {
+                            let _ = ws.request_within(method, json!({}), Some(&target_session), STEER_TIMEOUT).await;
+                        }
+                    });
+                }
+                (Some("Target.detachedFromTarget"), Some(target_session), _) => {
+                    self.state().left(target_session);
+                    ws.session_ended(target_session).await;
+                }
+                (Some("Page.javascriptDialogOpening"), _, Some(session)) => {
                     let blocks = {
                         let mut state = self.state();
-                        let blocks = state.in_flight.get(session).is_some_and(|count| *count > 0);
+                        let family = state.family_of(session);
+                        let blocks = state.in_flight.get(&family).is_some_and(|count| *count > 0);
                         if !blocks {
-                            state.open.insert(session.into(), dialog.clone());
+                            state.open.insert(session.into(), params.clone());
                         }
                         blocks
                     };
                     if blocks {
-                        self.answer(&ws, session, &dialog).await;
+                        self.answer(&ws, session, &params).await;
                     }
                 }
-                Some("Page.javascriptDialogClosed") => {
+                (Some("Page.javascriptDialogClosed"), _, Some(session)) => {
                     self.state().open.remove(session);
                 }
                 _ => {}
@@ -91,12 +139,16 @@ impl Dialogs {
 }
 
 /// Counts one page command while it runs, also when its future is dropped.
-struct InFlight<'a>(&'a Dialogs, &'a str);
+struct InFlight<'a>(&'a Pages, String);
 
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
-        if let Some(count) = self.0.state().in_flight.get_mut(self.1) {
+        let mut state = self.0.state();
+        if let Some(count) = state.in_flight.get_mut(&self.1) {
             *count -= 1;
+            if *count == 0 {
+                state.in_flight.remove(&self.1);
+            }
         }
     }
 }
@@ -108,41 +160,40 @@ impl CdpClient {
         let ws = Arc::new(WsClient::connect(&endpoint, Some(events_tx)).await?);
         let version = ws.request_within("Browser.getVersion", json!({}), None, STEER_TIMEOUT).await?;
         let product = version.get("product").and_then(Value::as_str).unwrap_or("chromium").to_string();
-        let dialogs = Arc::new(Dialogs::default());
-        tokio::spawn(Arc::clone(&dialogs).watch(Arc::clone(&ws), events));
-        Ok(Self {
-            ws,
-            endpoint,
-            product,
-            attached: Mutex::new(HashMap::new()),
-            dialogs,
-        })
+        let pages = Arc::new(Pages::default());
+        tokio::spawn(Arc::clone(&pages).watch(Arc::clone(&ws), events));
+        ws.request_within(
+            "Target.setAutoAttach",
+            json!({"autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true}),
+            None,
+            STEER_TIMEOUT,
+        )
+        .await?;
+        Ok(Self { ws, endpoint, product, pages })
     }
 
+    /// The session of a tab. The engine attaches every tab by itself; a tab
+    /// it has just named may take a moment.
     async fn attach(&self, target_id: &str) -> Result<String> {
-        if let Some(session) = self.attached.lock().await.get(target_id) {
-            return Ok(session.clone());
+        let deadline = tokio::time::Instant::now() + STEER_TIMEOUT;
+        loop {
+            if let Some(session) = self.pages.state().attached.get(target_id) {
+                return Ok(session.clone());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(anyhow!("the browser has no tab {target_id}"));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let result = self
-            .ws
-            .request(
-                "Target.attachToTarget",
-                json!({"targetId": target_id, "flatten": true}),
-                None,
-            )
-            .await?;
-        let session = result
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| anyhow!("CDP attachToTarget returned no sessionId"))?
-            .to_string();
-        self.attached
-            .lock()
-            .await
-            .insert(target_id.to_string(), session.clone());
-        // Dialog events need the page domain.
-        let _ = self.ws.request("Page.enable", json!({}), Some(&session)).await;
-        Ok(session)
+    }
+
+    /// Input and pictures need the tab in the foreground: the engine never
+    /// answers a wheel event sent to a background tab.
+    async fn to_front(&self, tab: &TabHandle) -> Result<()> {
+        self.call_within(tab, "Page.bringToFront", json!({}), Some(STEER_TIMEOUT)).await.map_err(|error| {
+            fault(FaultStage::NotSent, format!("the tab could not be brought to the front, so nothing was sent to it: {error:#}"))
+        })?;
+        Ok(())
     }
 
     async fn call(&self, tab: &TabHandle, method: &str, params: Value) -> Result<Value> {
@@ -159,14 +210,19 @@ impl CdpClient {
         let session = self.attach(&tab.id).await.map_err(|error| {
             fault(FaultStage::NotSent, format!("{method} was not sent, the tab cannot be reached: {error:#}"))
         })?;
-        let open = {
-            let mut state = self.dialogs.state();
-            *state.in_flight.entry(session.clone()).or_default() += 1;
-            state.open.remove(&session)
+        let (family, open) = {
+            let mut state = self.pages.state();
+            let family = state.family_of(&session);
+            *state.in_flight.entry(family.clone()).or_default() += 1;
+            let blocking: Vec<String> =
+                state.open.keys().filter(|open| state.family_of(open) == family).cloned().collect();
+            let open: Vec<(String, Value)> =
+                blocking.into_iter().filter_map(|session| state.open.remove_entry(&session)).collect();
+            (family, open)
         };
-        let _in_flight = InFlight(&self.dialogs, &session);
-        if let Some(dialog) = open {
-            self.dialogs.answer(&self.ws, &session, &dialog).await;
+        let _in_flight = InFlight(&self.pages, family);
+        for (session, dialog) in open {
+            self.pages.answer(&self.ws, &session, &dialog).await;
         }
         match limit {
             Some(limit) => self.ws.request_within(method, params, Some(&session), limit).await,
@@ -238,7 +294,6 @@ impl BrowserProtocol for CdpClient {
     }
 
     async fn close_tab(&self, tab: &TabHandle) -> Result<()> {
-        self.attached.lock().await.remove(&tab.id);
         self.ws
             .request("Target.closeTarget", json!({"targetId": tab.id}), None)
             .await?;
@@ -317,6 +372,7 @@ impl BrowserProtocol for CdpClient {
     async fn screenshot(&self, tab: &TabHandle) -> Result<Vec<u8>> {
         use base64::Engine;
         use base64::engine::general_purpose::STANDARD as B64;
+        self.to_front(tab).await?;
         let result = self
             .call(tab, "Page.captureScreenshot", json!({"format": "png"}))
             .await
@@ -450,6 +506,7 @@ impl BrowserProtocol for CdpClient {
     }
 
     async fn insert_text(&self, tab: &TabHandle, text: &str) -> Result<()> {
+        self.to_front(tab).await?;
         self.call(tab, "Input.insertText", json!({"text": text}))
             .await
             .context("CDP Input.insertText failed")?;
@@ -457,6 +514,7 @@ impl BrowserProtocol for CdpClient {
     }
 
     async fn press_key(&self, tab: &TabHandle, key: &str) -> Result<()> {
+        self.to_front(tab).await?;
         let (code, key_code, text) = key_descriptor(key);
         self.call(
             tab,
@@ -493,6 +551,7 @@ impl BrowserProtocol for CdpClient {
     }
 
     async fn scroll(&self, tab: &TabHandle, delta_y: f64) -> Result<()> {
+        self.to_front(tab).await?;
         self.call(
             tab,
             "Input.dispatchMouseEvent",
@@ -510,7 +569,7 @@ impl BrowserProtocol for CdpClient {
     }
 
     fn take_notices(&self) -> Vec<String> {
-        std::mem::take(&mut self.dialogs.state().answered)
+        std::mem::take(&mut self.pages.state().answered)
     }
 
     async fn close_browser(&self) {

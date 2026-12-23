@@ -58,6 +58,7 @@ impl NativeTaskDescriptor {
     }
 }
 
+#[derive(Clone)]
 pub struct NativeTaskInvocation {
     /// Stop this local execution lifetime. This is not evidence that a
     /// provider stopped; original T1/E1 and Unknown remain on their ledger.

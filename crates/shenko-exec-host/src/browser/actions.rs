@@ -198,9 +198,9 @@ impl BrowserProvider {
                     return rejected(receipt, "url is too long");
                 }
                 match self.navigate(session, tab, url).await {
-                    Ok(outcome) => match outcome.error_text {
+                    Ok(outcome) => match &outcome.error_text {
                         Some(error) => {
-                            receipt.effect = if outcome.stopped { "partial" } else { "none" }.into();
+                            receipt.effect = if outcome.may_have_arrived() { "partial" } else { "none" }.into();
                             receipt.detail = Some(format!("the page did not load: {error}"));
                         }
                         None => {
@@ -249,6 +249,10 @@ impl BrowserProvider {
                 match session.protocol.evaluate_json(tab, &script).await {
                     Ok(result) if !found(&result) => {
                         return rejected(receipt, "no element matched the requested field");
+                    }
+                    Ok(result) if result.get("holdsValue").and_then(Value::as_bool) == Some(false) => {
+                        let tag = result.get("tag").and_then(Value::as_str).unwrap_or("element");
+                        return rejected(receipt, &format!("a <{tag}> holds no value; click it and use type"));
                     }
                     Ok(result) => {
                         let submitted = result

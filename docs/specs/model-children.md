@@ -401,6 +401,9 @@ outcome 与其原始 E1 保持不变。修复前 run 可能会被误记为 `Comp
 原样读取。E1 已落盘但 run-result 尚未生成时，恢复按已有失败步收束，不发送下一步。
 完整 SPEC 验收、真实模型行为与所有恢复组合仍需分别验证。
 
+嵌套 child 的运行在生成之外出错时，以 `termination = run_stopped` 和 `Failed` 收束，`answer` 带原因，
+外层 child 不再等待它。仍有结果未知的 step 时不收束，保留原来的未知状态。
+
 有限验证（2026-11-04）：`subject-controls-verification-r6` 的 65 项主体库回归通过，
 包括真实 broker 已落 E1、handler 不再被 poll、run-result 尚不存在时替换服务与
 重开 Store 的恢复用例；同一原始 step/receipt/E1 保留，没有第二次 provider 请求。

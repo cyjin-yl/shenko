@@ -2723,6 +2723,17 @@ fn operation_exists(conn: &rusqlite::Connection, id: EntityId) -> Result<bool> {
         .is_some())
 }
 
+impl Store {
+    /// Whether any operation or task belongs to this task.
+    pub fn task_owns_work(&self, task_id: EntityId) -> Result<bool> {
+        Ok(self.ledger.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE json_extract(data,'$.task_id')=?1)
+                 OR EXISTS(SELECT 1 FROM tasks WHERE json_extract(data,'$.owner.kind')='task'
+                           AND json_extract(data,'$.owner.id')=?1)",
+            [task_id.to_string()], |row| row.get(0))?)
+    }
+}
+
 /// Whether a task still waits for work it owns. A handler that failed before
 /// it armed an operation is over: nothing was sent, and its park is never
 /// claimed again. Work such a child owned itself still counts.

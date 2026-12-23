@@ -33,8 +33,6 @@ use super::{
 use std::future::Future;
 
 const CONTRACT: &[u8] = super::CONTRACT;
-/// How many tabs one listing shows.
-const MAX_LISTED_TABS: usize = 24;
 
 /// One handler outcome: what actually happened, in durable form.
 struct BrowserOutcome {
@@ -376,7 +374,7 @@ impl BrowserSessionHandler {
                         OperationOutcome::Succeeded,
                         EffectStatus::None,
                         ObservationLevel::PostconditionVerified,
-                        serde_json::to_value(&facts)?,
+                        view::session(&facts, view::RESULT_BYTES)?,
                     ))
                 },)
                 .await
@@ -403,7 +401,7 @@ impl BrowserSessionHandler {
                         OperationOutcome::Succeeded,
                         EffectStatus::None,
                         ObservationLevel::PostconditionVerified,
-                        serde_json::to_value(&facts)?,
+                        view::session(&facts, view::RESULT_BYTES)?,
                     ))
                 },)
                 .await
@@ -424,7 +422,10 @@ impl BrowserSessionHandler {
                         OperationOutcome::Succeeded,
                         EffectStatus::None,
                         ObservationLevel::PostconditionVerified,
-                        serde_json::json!({"sessions": facts}),
+                        serde_json::json!({"sessions": facts
+                            .iter()
+                            .map(|session| view::session(session, view::RESULT_BYTES / facts.len()))
+                            .collect::<Result<Vec<_>>>()?}),
                     ))
                 },)
                 .await
@@ -542,7 +543,7 @@ impl BrowserPageHandler {
                         } else {
                             OperationOutcome::Failed
                         },
-                        if outcome.stopped { EffectStatus::Partial } else { EffectStatus::None },
+                        if outcome.may_have_arrived() { EffectStatus::Partial } else { EffectStatus::None },
                         ObservationLevel::RemoteCompleted,
                         serde_json::json!({
                             "url": view::clip(&outcome.url, 1000),
@@ -568,14 +569,12 @@ impl BrowserPageHandler {
                     let session = provider
                         .session(session_id)?;
                     provider.sync_tabs(&session).await?;
-                    let mut tabs = provider.tab_facts(&session).await;
-                    let total = tabs.len();
-                    tabs.truncate(MAX_LISTED_TABS);
+                    let tabs = provider.tab_facts(&session).await;
                     Ok(BrowserOutcome::done(
                         OperationOutcome::Succeeded,
                         EffectStatus::None,
                         ObservationLevel::PostconditionVerified,
-                        serde_json::json!({"tabs": tabs, "tabs_total": total}),
+                        serde_json::json!({"tabs": view::tabs(&tabs, view::RESULT_BYTES), "tabs_total": tabs.len()}),
                     ))
                 },)
                 .await
@@ -1116,38 +1115,36 @@ async fn reconcile_browser(
     if attempt.dispatch_stage == AttemptDispatchStage::Ended {
         return Ok(operation);
     }
+    let reads_only = reads_only(store, &operation);
     // The live session is the only honest oracle. When it is gone, the
     // effect of the armed operation is not observable: keep it unknown.
-    let session = resolve_reconcile_session(provider, &operation);
+    let session = resolve_reconcile_session(provider, &operation).filter(|_| !reads_only);
     let observation = match session {
-        Some(session) => {
-            let tab = provider.resolve_tab(&session, None).await.ok();
-            match tab {
-                Some(tab) => provider
-                    .observe_tab(&session, &tab.handle, &ObserveOptions::default())
-                    .await
-                    .ok()
-                    .map(|observation| {
-                        (
-                            observation,
-                            "the live session still exists; the current page state is recorded as \
-                             fresh evidence and the original effect stays unknown until observed"
-                                .to_string(),
-                        )
-                    }),
-                None => None,
-            }
-        }
+        Some(session) => match provider.resolve_tab(&session, None).await {
+            Ok(tab) => provider.observe_tab(&session, &tab.handle, &ObserveOptions::default()).await.ok(),
+            Err(_) => None,
+        },
         None => None,
     };
-    let (normalized, detail) = match observation {
-        Some((observation, note)) => (
+    let (normalized, outcome, effect) = match observation {
+        _ if reads_only => (
+            serde_json::json!({
+                "status": "failed",
+                "effect": EffectStatus::None,
+                "detail": "the call was interrupted before its result was stored; it only reads, so nothing was changed and it can be made again",
+            }),
+            Some(OperationOutcome::Failed),
+            EffectStatus::None,
+        ),
+        Some(observation) => (
             serde_json::json!({
                 "status": "reconciling",
-                "note": note,
+                "note": "the live session still exists; the current page state is recorded as \
+                         fresh evidence and the original effect stays unknown until observed",
                 "current_page": serde_json::to_value(&observation).unwrap_or(serde_json::Value::Null),
             }),
-            note,
+            None,
+            EffectStatus::Unknown,
         ),
         None => (
             serde_json::json!({
@@ -1155,10 +1152,10 @@ async fn reconcile_browser(
                 "note": "the browser session is not live in this process; the armed operation's \
                          external effect is not observable and is never replayed",
             }),
-            "browser session not live".to_string(),
+            None,
+            EffectStatus::Unknown,
         ),
     };
-    let _ = detail;
     let raw = seal(store, &normalized, "browser-recovery")?;
     let evidence = EvidenceReceipt {
         record_schema_version: 1,
@@ -1170,11 +1167,11 @@ async fn reconcile_browser(
         source_event_key: Some(format!("controller-recovery:{}", attempt.attempt_id)),
         producer_epoch: None,
         producer_schema_version: Some("1".into()),
+        normalized_ref: outcome.is_some().then(|| raw.clone()),
         raw_ref: raw,
         decoder_ref: Some(operation.contract_ref.receipt_reader_ref.clone()),
         decode_status: DecodeStatus::Decoded,
         observation_level: None,
-        normalized_ref: None,
         observed_at: Some(chrono::Utc::now()),
         received_commit: operation.prepared_commit,
     };
@@ -1182,9 +1179,26 @@ async fn reconcile_browser(
         operation_id,
         attempt.attempt_id,
         evidence,
-        None,
-        EffectStatus::Unknown,
+        outcome,
+        effect,
     )
+}
+
+/// The operation of a frozen input.
+fn frozen_input(store: &Store, operation: &OperationRecord) -> Option<serde_json::Value> {
+    serde_json::from_slice(&store.cas.read_object(&operation.final_input_ref.digest).ok()?).ok()
+}
+
+/// Whether the operation could change neither the browser nor a site.
+fn reads_only(store: &Store, operation: &OperationRecord) -> bool {
+    let op = frozen_input(store, operation).and_then(|input| input.get("op")?.as_str().map(str::to_string));
+    match (operation.operation_name.as_str(), op.as_deref()) {
+        ("browser.control", _) => true,
+        ("browser.identity", Some(op)) => op != "import_state",
+        ("browser.page", Some(op)) => matches!(op, "observe" | "tabs"),
+        ("browser.session", Some(op)) => op == "list",
+        _ => false,
+    }
 }
 
 /// Recover the live session an armed operation belongs to. The frozen input
@@ -1196,12 +1210,7 @@ fn resolve_reconcile_session(
     provider: &Arc<BrowserProvider>,
     operation: &OperationRecord,
 ) -> Option<Arc<super::BrowserSession>> {
-    let frozen = provider
-        .store()
-        .cas
-        .read_object(&operation.final_input_ref.digest)
-        .ok()?;
-    let frozen: serde_json::Value = serde_json::from_slice(&frozen).ok()?;
+    let frozen = frozen_input(provider.store(), operation)?;
     if let Some(session_id) = frozen.get("session_id").and_then(|value| {
         value
             .as_str()

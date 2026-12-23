@@ -513,6 +513,8 @@ enum ModelChildTermination {
     GenerationFailed,
     /// Invalid controls remained when the existing finite repair budget ran out.
     ProtocolInvalid,
+    /// The run stopped with an error outside a generation.
+    RunStopped,
     /// Interactive input asked the running generation to yield. The original
     /// provider request finished and its transcript/effects remain in E1.
     Cancelled,
@@ -2740,7 +2742,8 @@ impl ModelChildHandler {
         };
         // A nested child runs the same finite contract, so the recursive
         // call is boxed: the future's own size cannot be computed otherwise.
-        let operation = match Box::pin(self.run(nested_invocation)).await {
+        let run = Box::pin(self.run(nested_invocation.clone())).await;
+        let operation = match run.or_else(|error| self.finish_stopped(nested_invocation, &nested, error)) {
             Ok(operation) => operation,
             Err(error) => {
                 self.store.park_native_task(
@@ -2775,6 +2778,25 @@ impl ModelChildHandler {
             result: settled.as_ref().and_then(|result| result.result.clone()),
             evidence_ref: settled.as_ref().map(|result| result.evidence_ref.clone()),
         })
+    }
+
+    /// The failed result of a nested run that stopped with an error, so that
+    /// its owner does not wait for it. A run with a step whose outcome is not
+    /// known, or that is being cancelled, keeps its original error.
+    fn finish_stopped(
+        &self,
+        mut invocation: NativeTaskInvocation,
+        contract: &FrozenModelChild,
+        error: anyhow::Error,
+    ) -> Result<OperationRecord> {
+        let history = self.history(contract)?;
+        if history.pending.is_some() || invocation.cancellation.is_cancelled() {
+            return Err(error);
+        }
+        let dialogue = self.dialogue_report(contract, &history)?;
+        self.refresh_invocation(&mut invocation)?;
+        self.finish(&invocation, contract, &history, ModelChildTermination::RunStopped,
+            format!("the run stopped: {error:#}"), vec![], &dialogue)
     }
 
     /// The durable outcome of an already existing nested child run.
@@ -2878,8 +2900,11 @@ impl ModelChildHandler {
         };
         let Some(operation) = self.store.get_operation(operation_id)? else {
             // The handler failed before it armed anything: the call is over
-            // and its park holds the reason.
-            if shenko_store::child::park_reason(&task) == Some("handler_failed") {
+            // and its park holds the reason. A nested child has no operation
+            // under this identity but may have worked under its own.
+            if shenko_store::child::park_reason(&task) == Some("handler_failed")
+                && !self.store.task_owns_work(task_id)?
+            {
                 let detail = task.memos.get("native_diagnostic").and_then(|diagnostic| diagnostic["detail"].as_str());
                 return Ok(format!("failed: {}; nothing was executed", detail.unwrap_or("the tool handler failed")));
             }

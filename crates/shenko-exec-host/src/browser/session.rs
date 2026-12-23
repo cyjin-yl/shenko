@@ -413,9 +413,12 @@ impl BrowserProvider {
             match self.sync_tabs(session).await {
                 Ok(()) if session.tabs.lock().await.contains_key(tab_id) => {}
                 Ok(()) => return Ok(true),
-                // A browser may exit with its last tab.
-                Err(error) if fault_stage(&error).is_some() => return Ok(true),
-                Err(error) => return Err(error),
+                // A browser may exit with its last tab. Any other failure to
+                // list leaves the accepted close unconfirmed.
+                Err(_) => {
+                    let gone = session.protocol.list_tabs().await.err();
+                    return Ok(gone.is_some_and(|error| fault_stage(&error) == Some(FaultStage::NotSent)));
+                }
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
