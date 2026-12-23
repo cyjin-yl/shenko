@@ -355,6 +355,25 @@ pub(crate) async fn start(
         .map_err(|error| anyhow::anyhow!("unwired channel inbox archival task failed: {error}"))??;
     }
 
+    // Last among the definitions, so that a plugin cannot take a name that
+    // Shenko registers itself.
+    #[cfg(feature = "compat-mcp")]
+    {
+        let node = Arc::new(parking_lot::Mutex::new(node_sync::open_node(&data_dir, &store)?));
+        let (runtime, children) = (Arc::clone(&supervisor.runtime), Arc::clone(&native_child));
+        let (knowledge, cognition) = (Arc::clone(&self_knowledge), Arc::clone(&cognition));
+        state.plugin_watcher = Some(shenko_compat_mcp::plugin_host::watch_plugins(
+            supervisor, Arc::clone(&store), node, &data_dir, cancel.clone(),
+            move || match cognition.units() {
+                Ok(units) => {
+                    knowledge.install_runtime_capabilities(&children.installed_definitions(), &units);
+                    knowledge.install_agent_capabilities(&runtime.agent_capabilities());
+                }
+                Err(error) => tracing::error!(%error, "could not refresh the capability view after a plugin change"),
+            },
+        ).await?);
+    }
+
     // Built after any connector-scoped handler install so the sealed
     // tool contract advertises exactly the installed definitions.
     // The provider stream: a durable journal for the stream itself

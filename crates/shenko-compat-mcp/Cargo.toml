@@ -25,13 +25,18 @@ futures.workspace = true
 http = "1"
 sse-stream = "0.2.6"
 tracing.workspace = true
+chrono.workspace = true
 tokio.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 rmcp = { version = "=3.8.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 process-wrap = { version = "10", features = ["tokio1"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
+tempfile = "3"
 shenko-broker = { path = "../shenko-broker" }
 shenko-exec-host = { path = "../shenko-exec-host" }
 shenko-compat-skill = { path = "../shenko-compat-skill" }

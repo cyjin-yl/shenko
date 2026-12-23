@@ -1142,17 +1142,8 @@ impl NativeChildService {
             result: Some(result),
             evidence_ref: None,
         };
-        let Some(registered) = self.handler(&call.kind, call.definition_version) else {
-            return Ok(unavailable(
-                "unavailable".into(),
-                serde_json::json!({
-                    "reason": "no registered native definition for this tool",
-                    "kind": call.kind,
-                    "definition_version": call.definition_version,
-                }),
-            ));
-        };
-        // An existing subtask is read, never re-run.
+        // An existing subtask is read, never re-run, also when its tool was
+        // updated or removed since.
         if let Some(existing) = self.store.get_task(call.task_id)? {
             let result = self.store.native_task_result(call.task_id)?;
             if result.is_none() && existing.abort_request.is_none() {
@@ -1191,6 +1182,33 @@ impl NativeChildService {
                 evidence_ref: result.map(|result| result.evidence_ref),
             });
         }
+        let model_child = parent.kind == crate::model_child::MODEL_CHILD_KIND;
+        if model_child && let Some(answer) = self.store.unexecuted_child_tool(parent.task_id, call.task_id)? {
+            let outcome = answer["outcome"].as_str().unwrap_or("unavailable").to_owned();
+            return Ok(unavailable(outcome, answer["result"].clone()));
+        }
+        let Some(registered) = self.handler(&call.kind, call.definition_version) else {
+            // The child was granted an exact version. Another version may
+            // behave differently, so the call ends here instead.
+            let installed = self.installed_definitions().into_iter()
+                .filter(|(kind, _)| *kind == call.kind).map(|(_, version)| version).collect::<Vec<_>>();
+            let (outcome, reason) = if installed.is_empty() {
+                ("unavailable", "no registered native definition for this tool")
+            } else {
+                ("failed", "this version of the tool was replaced; nothing was executed. A new child can use an installed version")
+            };
+            let result = serde_json::json!({
+                "reason": reason,
+                "kind": call.kind,
+                "definition_version": call.definition_version,
+                "installed_versions": installed,
+            });
+            // A model child reads its results back from the ledger.
+            if model_child {
+                self.store.record_unexecuted_child_tool(parent, call.task_id, &serde_json::json!({"outcome": outcome, "result": result}))?;
+            }
+            return Ok(unavailable(outcome.into(), result));
+        };
         // Freeze the tool input as the subtask's sealed input object.
         let bytes = serde_json::to_vec(&call.input)?;
         let sealed = self

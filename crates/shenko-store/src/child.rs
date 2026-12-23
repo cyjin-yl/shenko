@@ -1531,6 +1531,41 @@ impl Store {
         )
     }
 
+    /// Keep the answer to a tool call that had no installed tool, so no
+    /// subtask exists for it. The child reads this same answer in every later
+    /// step, also when the installed tools change again. The first answer stays.
+    pub fn record_unexecuted_child_tool(&self, parent: &TaskRecord, tool_task_id: EntityId, answer: &serde_json::Value) -> Result<()> {
+        let authority = self.reserve_task_control(parent.task_id, "unexecuted-tool", &serde_json::json!({
+            "kind":"native.unexecuted_tool", "parent_id":parent.task_id, "task_id":tool_task_id, "answer":answer,
+        }))?;
+        authority.with_mutation(&self.ledger,
+            || {
+                let mut conn = self.ledger.conn.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                authority.check(&tx, self.capabilities.incarnation, None)?;
+                self.check_dispatch_owner(&tx)?;
+                let mut task = read_task(&tx, parent.task_id)?.context("tool parent missing")?;
+                ensure!(task.task_revision == parent.task_revision && task.abort_request.is_none() && !task.is_terminal(),
+                    "child_tool_parent_inactive");
+                let answers = task.memos.entry(crate::model_child_budget::UNEXECUTED_TOOLS)
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut().context("invalid unexecuted tool answers")?;
+                if answers.contains_key(&tool_task_id.to_string()) { return Ok(()); }
+                answers.insert(tool_task_id.to_string(), answer.clone());
+                task.record_revision = task.record_revision.next();
+                let commit = CommitRef::new(self.ledger.ledger_id(), self.ledger.allocate_seq(&tx)?);
+                task.updated_commit = commit;
+                write_task(&tx, &task)?;
+                authority.record_admission(&tx, commit)?;
+                child_log(&tx, self, commit, 1)?;
+                tx.commit()?;
+                authority.materialized();
+                Ok(())
+            },
+            storage_failure,
+        )
+    }
+
     /// Admit a fresh native task durably outside a subject S1 decision.
     ///
     /// This is the same task ledger dispatch already scans — no second

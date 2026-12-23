@@ -2,6 +2,7 @@
 //! MCP and Skill are separate crates with independent runtime lifetimes.
 
 pub mod installation;
+pub mod package;
 pub mod artifact;
 pub mod recorded;
 pub mod runtime;

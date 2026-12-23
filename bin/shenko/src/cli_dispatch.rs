@@ -217,6 +217,8 @@ pub(crate) async fn dispatch(
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Command::Context { command } => context_policy::command(&data_dir, command)?,
+        #[cfg(feature = "compat-mcp")]
+        Command::Plugin { command } => crate::plugins::command(&data_dir, command)?,
         Command::Compat { command } => compat::command(&data_dir, command).await?,
         Command::History { command } => obelisk::command(&data_dir, command).await?,
         Command::Admin { command } => {
