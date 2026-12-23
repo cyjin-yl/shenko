@@ -590,6 +590,10 @@ export interface UiState {
   append_available: boolean;
   durable_receipts: boolean;
   committed_replay: boolean;
+  /** True once the server finished replaying durable committed history on
+   *  this connection. Counts that sum the whole history are honest only
+   *  after it; before that an un-replayed run is Unknown, not a number. */
+  committed_replay_caught_up: boolean;
   /** True only when the server advertised a durable stream sink AND the
    *  provider capability fact says streaming. Never drives a typewriter. */
   streaming: boolean;
@@ -859,7 +863,13 @@ function entryNodes(state: UiState, actions: Record<string, UiAction>): UiNode[]
   const sequenceOf = (entry: UiNode): number | undefined => entry.kind === 'subject_part'
     ? (entry.props.part as TimelinePart).commit_seq
     : (entry.props.submission as Submission).accepted_seq;
-  const chronological = [...subjectRows, ...submissionRows].sort((left, right) => {
+  // A total order: durable ledger positions first (commit sequence), then
+  // attempts without one by their own clock, then arrival. The clock-only
+  // fallback used to return NaN whenever either side lacked a parseable
+  // time, which made the order arbitrary and unstable across renders.
+  const unsorted = [...subjectRows, ...submissionRows];
+  const arrival = new Map<UiNode, number>(unsorted.map((entry, index) => [entry, index]));
+  const chronological = unsorted.sort((left, right) => {
     const leftSeq = sequenceOf(left);
     const rightSeq = sequenceOf(right);
     if (leftSeq !== undefined && rightSeq !== undefined) {
@@ -876,14 +886,19 @@ function entryNodes(state: UiState, actions: Record<string, UiAction>): UiNode[]
     // durable history until a real admission tells us where it belongs.
     if (leftSeq !== undefined) return -1;
     if (rightSeq !== undefined) return 1;
-    const timeOf = (entry: UiNode): string => entry.kind === 'subject_part'
-      ? timelinePartTime(entry.props.part, state.steps_inspect[entry.props.part.step_id]) ?? ''
-      : entry.kind === 'user_submission'
-        ? entry.props.submission.created_at
-        : '';
+    const timeOf = (entry: UiNode): number => {
+      const time = entry.kind === 'subject_part'
+        ? timelinePartTime(entry.props.part, state.steps_inspect[entry.props.part.step_id])
+        : entry.kind === 'user_submission'
+          ? entry.props.submission.created_at
+          : undefined;
+      return time === undefined ? Number.NaN : Date.parse(time);
+    };
     const leftTime = timeOf(left);
     const rightTime = timeOf(right);
-    return Date.parse(leftTime) - Date.parse(rightTime);
+    if (Number.isFinite(leftTime) !== Number.isFinite(rightTime)) return Number.isFinite(leftTime) ? -1 : 1;
+    if (Number.isFinite(leftTime) && leftTime !== rightTime) return leftTime - rightTime;
+    return (arrival.get(left) ?? 0) - (arrival.get(right) ?? 0);
   });
   // If a source has no order cursor, its actual selected step still gives a
   // causal placement. Known ledger positions retain their admission order.
@@ -1043,6 +1058,7 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
       step: state.step,
       subject_status: state.self?.status ?? 'unknown',
       submission_history: state.submission_history,
+      replay_caught_up: state.source === 'live' ? state.committed_replay_caught_up : true,
     },
     timelineChildren,
     {

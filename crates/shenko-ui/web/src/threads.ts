@@ -167,11 +167,20 @@ registerThreadSource({
     const history = timeline?.props.submission_history;
     const historyIncomplete = projection.source === 'live'
       && (!history || history.loading || history.error || history.has_older || history.stale === true);
+    // Until the server's durable replay has drained on this connection an
+    // un-replayed run is Unknown, not a number: show no quiet line rather
+    // than a count that later jumps (1296 -> 1). The line lands at its own
+    // chronological position once the count is honest.
+    const replayCaughtUp = timeline?.props.replay_caught_up !== false;
     const messages: ThreadMessage[] = [];
     let quiet = 0;
     let quietKey = '';
     const flushQuiet = () => {
       if (quiet === 0) return;
+      if (!replayCaughtUp) {
+        quiet = 0;
+        return;
+      }
       messages.push({
         key: `quiet-${quietKey}`, from: subject, kind: 'system',
         text: historyIncomplete ? t('delegation.quietIncomplete', { count: quiet }) : quiet === 1 ? t('delegation.quietOne', { name: subject.name }) : t('delegation.quiet', { name: subject.name, count: quiet }),

@@ -589,7 +589,9 @@ impl NapCatClient {
         result
     }
 
-    async fn delivery_loop(
+    /// Hand every pending spooled event to `event_tx`. `run_connection_loop`
+    /// already runs it; a source without a socket runs it alone.
+    pub async fn delivery_loop(
         event_tx: mpsc::Sender<OneBotEvent>,
         spool: Arc<IngressSpool>,
         cancel: tokio_util::sync::CancellationToken,

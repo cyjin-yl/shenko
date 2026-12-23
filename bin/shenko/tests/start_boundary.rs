@@ -727,7 +727,7 @@ fn recovery_stop_during_owned_teardown(root: &Path, port: u16, observer: &Observ
     let authority = shenko_node::Node::open(&data_dir.join("node"))?.reserve_authority()?;
     let term_before = authority.snapshot().term;
     let mut writer = rusqlite::Connection::open(data_dir.join("shenko.db"))?;
-    writer.busy_timeout(Duration::from_secs(5))?;
+    writer.busy_timeout(Duration::from_secs(30))?;
     let barrier = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     runtime.pause()?;
     drop(authority);

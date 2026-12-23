@@ -83,7 +83,7 @@ fn command_activation(command: &UpdateCommand) -> Option<(EntityId, u64)> {
     }
 }
 
-async fn prepare_process_handoff(command: UpdateCommand, data_dir: &Path, store: &Arc<shenko_store::Store>, service: &UpdateService, agent: EntityId) -> Result<serde_json::Value> {
+async fn prepare_process_handoff(command: UpdateCommand, data_dir: &Path, store: &Arc<shenko_store::Store>, service: &UpdateService, agent: EntityId, start_environment: &[(&'static str, std::ffi::OsString)]) -> Result<serde_json::Value> {
     let (activation, expected) = command_activation(&command).context("not a handoff command")?;
     let source_selector = store.activation_selector(agent)?.context("source selector missing")?;
     ensure!(source_selector.selector_revision == expected, "SELECTOR_REVISION_CONFLICT");
@@ -116,6 +116,8 @@ async fn prepare_process_handoff(command: UpdateCommand, data_dir: &Path, store:
     // owner's file description, otherwise waiting for retirement deadlocks.
     if let Err(error) = std::process::Command::new(helper).arg("--data-dir").arg(data_dir)
         .arg("complete-update").arg(&path).arg(frozen.digest.to_string())
+        // The successor is started without flags and reads these instead.
+        .envs(start_environment.iter().map(|(name, value)| (name, value)))
         .stdin(std::process::Stdio::null()).spawn() {
         let resume = service.resume_process_handoff(agent, request_id).await;
         anyhow::bail!("handoff helper spawn failed: {error}; old-runtime resume: {resume:?}");
@@ -124,7 +126,7 @@ async fn prepare_process_handoff(command: UpdateCommand, data_dir: &Path, store:
         "request_ref": frozen, "state": "awaiting_old_process_retirement", "activation_succeeded": false}))
 }
 
-pub async fn spawn_control(data_dir: PathBuf, store: Arc<shenko_store::Store>, participants: Arc<HandoffParticipantRegistry>, cancel: tokio_util::sync::CancellationToken) -> Result<tokio::task::JoinHandle<Result<()>>> {
+pub async fn spawn_control(data_dir: PathBuf, store: Arc<shenko_store::Store>, participants: Arc<HandoffParticipantRegistry>, start_environment: Vec<(&'static str, std::ffi::OsString)>, cancel: tokio_util::sync::CancellationToken) -> Result<tokio::task::JoinHandle<Result<()>>> {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
     let endpoint = Endpoint { address: listener.local_addr()?, capability: format!("{}{}", EntityId::new(), EntityId::new()), runtime_id: EntityId::new() };
     let staging = data_dir.join(format!(".update-control-{}", endpoint.runtime_id));
@@ -145,7 +147,7 @@ pub async fn spawn_control(data_dir: PathBuf, store: Arc<shenko_store::Store>, p
                 Ok(Ok(count)) if count > 0 && (count as u64) <= LIMIT && line.ends_with('\n') => match serde_json::from_str::<Request>(&line) {
                     Ok(request) if request.capability == endpoint.capability => {
                         let result = if command_activation(&request.command).is_some() {
-                            prepare_process_handoff(request.command, &data_dir, &store, &service, agent).await
+                            prepare_process_handoff(request.command, &data_dir, &store, &service, agent, &start_environment).await
                         } else { shenko_update::cli::execute(request.command, &service, agent).await };
                         match result {
                             Ok(result) => { retire = result.get("state").and_then(|value| value.as_str()) == Some("awaiting_old_process_retirement"); Response { result: Some(result), error: None } },

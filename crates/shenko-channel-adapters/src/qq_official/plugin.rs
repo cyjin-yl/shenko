@@ -476,9 +476,14 @@ impl ChannelPlugin for QqOfficialChannel {
                 kind: target.kind.clone(),
             })?;
         route.validate(&self.ledger, &target.id)?;
-        let mut params = json!({ (route.parameter): target.id, "msg_seq": 1 });
+        let mut params = json!({ (route.parameter): target.id });
         if let Some(context) = self.replies.get(&target.id) {
+            // The platform drops a repeated msg_id and msg_seq pair.
+            let msg_seq = self.ledger.next_reply_number(&context.message_id).map_err(|detail| {
+                ChannelError::ValidationUnavailable { channel: QQ_OFFICIAL_CHANNEL_ID.into(), detail }
+            })?;
             params["msg_id"] = Value::String(context.message_id);
+            params["msg_seq"] = json!(msg_seq);
         }
         Ok(ChannelDispatch {
             channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),

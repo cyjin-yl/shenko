@@ -652,7 +652,14 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
             }
             out = recv_committed(&state, &mut committed, &mut outbox_rx) => {
                 match out {
-                    Some((out, replayed)) => {
+                    // The durable replay drained for this connection: tell the
+                    // client so it may show counts that sum the whole history.
+                    Some(CommittedReplay::CaughtUp) => {
+                        let note = serde_json::json!({ "schema_version": 2, "type": "replay_caught_up" });
+                        if socket.send(Message::Text(note.to_string().into())).await.is_err() { break; }
+                    }
+                    Some(CommittedReplay::Message(boxed, replayed)) => {
+                        let out = *boxed;
                         active_stream_messages.retain(|origin| origin.message != out.step_id);
                         if out.identity_revision.is_some() && out.identity_revision != identity_revision {
                             identity_revision = out.identity_revision;
@@ -983,13 +990,23 @@ struct CommittedLane {
     page: Option<tokio::task::JoinHandle<anyhow::Result<Vec<OutboxMessage>>>>,
 }
 
+/// One event of the committed replay lane: a durable message (with whether it
+/// belongs to the connection's initial replay), or the moment the initial
+/// replay drained for this connection.
+/// The message is boxed to keep the caught-up variant from dragging the
+/// whole envelope into every lane size (clippy::large_enum_variant).
+enum CommittedReplay {
+    Message(Box<OutboxMessage>, bool),
+    CaughtUp,
+}
+
 async fn recv_committed(
     state: &WsState,
     lane: &mut CommittedLane,
     wake: &mut Option<broadcast::Receiver<OutboxMessage>>,
-) -> Option<(OutboxMessage, bool)> {
+) -> Option<CommittedReplay> {
     let Some(store) = &state.store else {
-        return recv_outbox(wake).await.map(|m| (m, false));
+        return recv_outbox(wake).await.map(|m| CommittedReplay::Message(Box::new(m), false));
     };
     let Some(subject_id) = state.subject_id else {
         // Missing or ambiguous local identity never selects another subject.
@@ -998,7 +1015,7 @@ async fn recv_committed(
     loop {
         if let Some(out) = lane.history.pop_front() {
             lane.cursor = (out.replay_seq, Some(out.step_id));
-            return Some((out, !lane.caught_up));
+            return Some(CommittedReplay::Message(Box::new(out), !lane.caught_up));
         }
         // The outbox only shortens the wait: a step imported from another Node
         // is committed without one, so the ledger is also read at the deadline.
@@ -1023,8 +1040,12 @@ async fn recv_committed(
             }
         }
         if lane.history.is_empty() {
+            let just_caught_up = !lane.caught_up;
             lane.caught_up = true;
             lane.poll_at = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            if just_caught_up {
+                return Some(CommittedReplay::CaughtUp);
+            }
         }
     }
 }

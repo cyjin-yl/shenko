@@ -65,6 +65,8 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
 - **官方 QQ**：游标是网关 `s` 序号 + `session_id`，逐帧持久化，断线按
   opcode 7/9 决定 resume 还是重新 identify。[恢复连接](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/event-emit/websocket.html)时先补发消息再收到 RESUMED。消息先入账再推进游标，按账号、消息 ID 和平台提供的 `msg_seq` 去重，网关序号不参与消息身份。
   重投只补缺失的被动回复上下文，沿用账本原消息时间（缺失时用原接收时间），不续期。迟到的旧消息仍入账，不覆盖更新的回复目标。升级时从同会话原帧核对 `msg_seq`，保留旧 `s` 身份与确认记录。两侧都无业务序号时按消息 ID 去重，只有一侧有序号时不能证明相同，分别留存。
+  关闭码 4008、4009 和普通断线先 resume；4914（已下架）、4915（已封禁）停止连接，等主人处理后重启；其余 4xxx 清空游标后重新 identify。发出心跳后整个间隔没有任何帧时，连接视为已断开。
+  被动回复的出站 `msg_seq` 对同一 `msg_id` 逐条递增，发送前先写入该账号的入账账本，重启后也不重复。
   空消息 ID 的原帧先在本账号入站账本中隔离保存，再推进游标。同一会话的完全相同异常帧只保留一次，不生成可回复的消息。任何写入失败都不能越过该帧。
   接入目标群需要机器人已加入群、可用的 WebSocket 订阅与 `GROUP_AND_C2C_EVENT`（`1 << 25`）。从[群 @ 事件](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_at_message_create.html)取得本应用的 `group_openid` 和被动回复所需的 `d.id`。[全量群消息](https://bot.q.qq.com/wiki/develop/api-v2/autogen/event/group_message_create.html)须另行开启。
 - **iLink**：游标是 provider 的 `get_updates_buf`，每次轮询后原样持久化；
@@ -136,7 +138,7 @@ channel id：`qq-official` / `ilink` / `feishu`；source 标签：`qqofficial` /
   为传输侧，保守按未知处理）。
 - 传输错误经 `redact_transport_error` 去凭证（reqwest 会把带 token 的 URL
   嵌进错误串，只留 scheme+host）。
-- **未装配外部渠道入站积压归档（本地非破坏性治理）**：运行时在安装完所有已配置渠道后（或显式执行 `shenko check --archive-unwired-inbox --channels-config ... / --wired-source ...` 时；离线 CLI 同样须先取得停机目录锁 `RuntimeOwner`，运行中实例直接拒绝），仅针对**显式外部渠道适配器白名单**（`napcat` / `qqofficial` / `ilink` / `feishu` / `discord`）中**当前未装配**来源的待处理交互事件（`message` / `media_priority`），按有界事务批次持续排空（不静默截断）并在本地 `inbox_unwired_channel_archives` 表记录 `state='archived', reason='archived_unwired_channel'`，使主循环入站选入与待处理统计跳过这些已失去回复能力的旧积压。Store 层同时拒绝任何内部/核心来源（`web_ui`、`commit-authority`、`commit-authority-reconciliation`、`native-child`、`encounter`、`system` 等）及当前已装配渠道。归档绝不删除或改写 `inbox_events` 原件（连 `consumed` 亦不伪造），不伪造 S1 处置或回复回执；所有原始事件仍可通过 `inbox_event_original` / `inbox_events_after` 只读查询，且重复执行幂等。
+- **未装配外部渠道入站积压归档（本地非破坏性治理）**：运行时在安装完所有已配置渠道后（或显式执行 `shenko check --archive-unwired-inbox --channels-config ... / --wired-source ...` 时；离线 CLI 同样须先取得停机目录锁 `RuntimeOwner`，运行中实例直接拒绝），仅针对**显式外部渠道适配器白名单**（`napcat` / `qqofficial` / `ilink` / `feishu` / `discord`）中**当前未装配**来源的待处理交互事件（`message` / `media_priority`），按有界事务批次持续排空（不静默截断）并在本地 `inbox_unwired_channel_archives` 表记录 `state='archived', reason='archived_unwired_channel'`，使主循环入站选入与待处理统计跳过这些已失去回复能力的旧积压。Store 层同时拒绝任何内部/核心来源（`web_ui`、`commit-authority`、`commit-authority-reconciliation`、`native-child`、`encounter`、`system` 等）及当前已装配渠道。归档绝不删除或改写 `inbox_events` 原件（连 `consumed` 亦不伪造），不伪造 S1 处置或回复回执；渠道重新装配后，启动时把该来源最近 1 天内到达的归档行改为 `state='restored'`，原件重新进入待处理；更早的保持归档，只读可查，不再要求回应；所有原始事件仍可通过 `inbox_event_original` / `inbox_events_after` 只读查询，且重复执行幂等。
 
 ## 验证状态（诚实登记）
 
