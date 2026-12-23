@@ -575,12 +575,7 @@ impl Store {
         }
         let mut reader = self.snapshot_reader.lock();
         if reader.is_none() {
-            let conn = rusqlite::Connection::open_with_flags(&self.db_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)
-                .context("open the cognition snapshot reader")?;
-            conn.busy_timeout(std::time::Duration::from_secs(30)).map_err(db)?;
-            crate::contacts::register_profile_slot(&conn).map_err(db)?;
-            *reader = Some(conn);
+            *reader = Some(self.open_reader().context("open the cognition snapshot reader")?);
         }
         Ok(Some(reader))
     }
