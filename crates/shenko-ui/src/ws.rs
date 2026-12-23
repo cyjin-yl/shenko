@@ -695,6 +695,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
         _ => None,
     };
     let mut older: Option<tokio::task::JoinHandle<serde_json::Value>> = None;
+    let mut loaded = None;
     let mut inspect_enabled = false;
     let mut inspect_cursor = 0;
     let mut inspect_ready = false;
@@ -792,13 +793,14 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                     None => break,
                 }
             }
-            page = async {
+            _ = async {
                 match &mut older {
-                    Some(page) => page.await,
+                    Some(page) => loaded = Some(page.await),
                     None => std::future::pending().await,
                 }
             } => {
                 older = None;
+                let Some(page) = loaded.take() else { continue };
                 let page = page.unwrap_or_else(|error| serde_json::json!({
                     "schema_version": 2, "type": "timeline_page", "error": error.to_string() }));
                 if !send_json(&mut socket, &page).await { break; }
