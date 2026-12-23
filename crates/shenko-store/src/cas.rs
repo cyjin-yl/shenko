@@ -57,6 +57,10 @@ pub struct ContentStore {
     /// full disk-byte verification (`verify_file`) ALWAYS runs unconditionally.
     #[cfg(unix)]
     synced_links: RwLock<HashMap<Digest, SyncedLink>>,
+    /// Large artifacts this process already verified, by the stored file it
+    /// read. A replaced or modified file has another identity.
+    #[cfg(unix)]
+    verified_artifacts: RwLock<HashMap<Digest, SyncedLink>>,
     /// Eager logical-identity dedup memo. Merges a logically-identical object
     /// into the canonical representative already sealed instead of writing a
     /// byte-distinct duplicate that only volatile transfer fields distinguish.
@@ -169,6 +173,8 @@ impl ContentStore {
             reference_memo: Mutex::default(),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
+            #[cfg(unix)]
+            verified_artifacts: RwLock::new(HashMap::new()),
             dedup,
         })
     }
@@ -190,6 +196,8 @@ impl ContentStore {
             reference_memo: Mutex::default(),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
+            #[cfg(unix)]
+            verified_artifacts: RwLock::new(HashMap::new()),
             dedup,
         })
     }
@@ -670,6 +678,37 @@ impl ContentStore {
         }.map_err(|error| ShenkoError::storage(format!("CAS object verification: {error}")))?;
         self.payload_read_bytes.fetch_add(object.bytes, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Run `verify` for an artifact unless this process already did and the
+    /// stored file is still the same one. Every admission walks the installed
+    /// executables; reading an unchanged file again only rereads the page
+    /// cache. Above `MAX_BYTES` a compact object has no base, so one file
+    /// holds all its bytes.
+    pub(crate) fn verify_artifact_once(&self, object: &ObjectRef, verify: impl FnOnce() -> bool) -> bool {
+        #[cfg(unix)]
+        if object.bytes > cas_delta::MAX_BYTES as u64
+            && let Some(file) = self.stored_file(object)
+        {
+            if self.verified_artifacts.read().get(&object.digest) == Some(&file) { return true; }
+            let valid = verify();
+            if valid && self.stored_file(object) == Some(file) {
+                remember_synced(&mut self.verified_artifacts.write(), object.digest.clone(), file);
+            }
+            return valid;
+        }
+        verify()
+    }
+
+    #[cfg(unix)]
+    fn stored_file(&self, object: &ObjectRef) -> Option<SyncedLink> {
+        let path = self.object_path(&object.digest).ok()?;
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.len() != object.bytes => return None,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::symlink_metadata(compact_path(&path)).ok()?,
+            metadata => metadata.ok()?,
+        };
+        metadata.is_file().then(|| SyncedLink::from_metadata(&metadata))
     }
 
     fn verify_compact(&self, digest: &Digest, bytes: u64) -> io::Result<()> {
@@ -1398,6 +1437,29 @@ mod tests {
 
     fn seal_plan(cas: &ContentStore, n: usize) -> Result<ObjectRef> {
         Ok(cas.seal_object(&plan(n), "application/json", "input_plans", "subject_step_input", 18)?.object)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_large_artifact_is_read_once_and_a_damaged_one_is_refused() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cas = ContentStore::new(directory.path().join("cas"))?;
+        let mut bytes = vec![0u8; cas_delta::MAX_BYTES + 1];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        let object = cas.seal_object(&bytes, "application/octet-stream", "native-implementation", "native-executable", 1)?.object;
+        let closure = || crate::roots::object_closure(&cas, vec![object.clone()]).missing.len();
+        // A new form is another file and is read again, each form once.
+        assert_eq!((closure(), closure()), (0, 0));
+        assert_eq!(cas.payload_read_bytes(), object.bytes);
+        cas.compact_executable(&object.digest)?;
+        assert_eq!((closure(), closure()), (0, 0));
+        assert_eq!(cas.payload_read_bytes(), 2 * object.bytes);
+        let stored = compact_path(&cas.object_path(&object.digest)?);
+        let mut damaged = fs::read(&stored)?;
+        *damaged.last_mut().unwrap() ^= 1;
+        fs::write(&stored, damaged)?;
+        assert_eq!(closure(), 1);
+        Ok(())
     }
 
     #[test]
