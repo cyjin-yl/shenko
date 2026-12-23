@@ -37,11 +37,13 @@ pub fn plugin_dependency(unit_id: &str) -> Result<DependencySpec> {
 
 /// Exact installation identity, also retained in the frozen operation and its
 /// learning receipt. Human-readable upstream labels do not replace this hash.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct UnitRef {
     pub unit_id: String,
     pub revision: String,
+    /// "blake3:" followed by the hexadecimal digest.
+    #[schemars(with = "String")]
     pub artifact_digest: Digest,
 }
 

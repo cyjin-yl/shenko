@@ -212,6 +212,12 @@ pub(crate) fn subject_delegable_kind(kind: &str) -> bool {
     SUBJECT_DELEGABLE_KINDS.contains(&kind)
 }
 
+/// Every native kind the subject calls through its own tool table. All other
+/// registered kinds run only as tools of a finite child.
+pub(crate) fn subject_callable_kind(kind: &str) -> bool {
+    kind == crate::model_child::MODEL_CHILD_KIND || subject_delegable_kind(kind)
+}
+
 /// Decode an unframed result against its complete archived source.
 pub fn parse_output(
     step_id: EntityId,

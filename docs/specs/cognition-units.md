@@ -472,7 +472,12 @@ index.
 
 - `self://runtime/capabilities` — the native definitions, the live
   agent-visible capability catalog and the installed cognition units that
-  actually registered. Installing, enabling or judging a unit rebuilds this
+  actually registered. The definitions the subject calls itself and those only
+  a finite child can use are separate lists with their own call forms, both
+  derived from `SUBJECT_DELEGABLE_KINDS`. The running service compares the
+  native registry, the runtime registry and the Node once a second and renders
+  the view again after a change, including one made by another `shenko`
+  process. Installing, enabling or judging a unit rebuilds this
   view from the installation authority again, so the answer about "is it
   enabled" is the live fact and not the snapshot from startup.
 - `self://runtime/manifest` — the build manifest (source revision, artifact

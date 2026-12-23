@@ -15,19 +15,67 @@ use shenko_types::{effect::*, evidence::ObservationLevel, ids::EntityId, operati
     plugin_runtime::NativeCapabilityDeclaration, task::TaskRecord};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
-use crate::{McpConnection, UNIT_ID, protocol::{Response, Session}};
+use crate::{McpConnection, UNIT_ID, protocol::{CANCELLED_BEFORE_DISPATCH, ENDED_BEFORE_DISPATCH, Response, Session}};
 
 const NAME: &str = "compat.mcp.request";
 
-#[derive(Debug, Serialize, Deserialize)]
+/// Bytes of a failure reason kept in one receipt.
+const REASON_BYTES: usize = 4096;
+
+#[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Input {
+    /// The exact installed connection.
     unit: UnitRef,
+    /// One MCP request: {"method":"tools/list"} or {"method":"tools/call","params":{"name":"...","arguments":{...}}}.
+    #[schemars(with = "RequestSchema")]
     request: Value,
+    /// Seconds to wait for the response.
     #[serde(default = "default_timeout")]
+    #[schemars(range(min = 1, max = 600))]
     timeout_secs: u64,
 }
 fn default_timeout() -> u64 { 60 }
+
+/// The published shape of `request`; its value is forwarded unchanged.
+#[derive(schemars::JsonSchema)]
+#[allow(dead_code)]
+struct RequestSchema {
+    method: String,
+    #[serde(default)]
+    params: serde_json::Map<String, Value>,
+}
+
+impl Input {
+    /// Everything that can be checked before a connection is opened.
+    fn checked(raw: &Value, node: &Node) -> Result<Self> {
+        ensure!(serde_json::to_vec(raw)?.len() <= 64 * 1024, "MCP request exceeds 64 KiB");
+        let input: Self = serde_json::from_value(raw.clone()).context("invalid compat.mcp.request input")?;
+        ensure!((1..=600).contains(&input.timeout_secs), "timeout must be 1..=600 seconds");
+        input.unit.installed(node, UNIT_ID)?;
+        let _: rmcp::model::ClientRequest = serde_json::from_value(input.request.clone())
+            .context("invalid MCP request; expected {method,params}")?;
+        Ok(input)
+    }
+}
+
+/// The input as it was judged: the parsed request, or the original of a refused one.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Frozen<'a> { Checked(&'a Input), Refused(&'a Value) }
+
+/// Why no response was observed. Only a dispatched request can have an
+/// unknown outcome.
+enum Failure { NotSent(anyhow::Error), Unsettled(anyhow::Error) }
+
+fn reason(error: &anyhow::Error) -> String {
+    let mut text = format!("{error:#}");
+    if text.len() > REASON_BYTES {
+        text.truncate(text.floor_char_boundary(REASON_BYTES));
+        text.push('…');
+    }
+    text
+}
 
 type ConnectionKey = (String, String, String);
 struct Connection { session: RwLock<Option<Session>>, stop: CancellationToken }
@@ -39,36 +87,23 @@ pub struct McpRuntime {
 impl Service for McpRuntime { const NAME: &'static str = "shenko.compat.mcp.runtime"; }
 
 impl McpRuntime {
-    async fn request(&self, input: &Input, task_id: EntityId, execution_stop: &CancellationToken) -> Result<(Value, Response)> {
-        let (fact, bytes) = input.unit.installed(&self.node.lock(), UNIT_ID)?;
-        ensure!(fact.descriptor.config["compat"]["format"] == "mcp-connection", "unit is not an MCP connection");
-        let profile: McpConnection = serde_json::from_slice(&bytes)?;
-        let request = serde_json::from_value(input.request.clone())?;
-        let key = (input.unit.unit_id.clone(), input.unit.revision.clone(), input.unit.artifact_digest.0.clone());
-        let connection = self.connections.lock().entry(key.clone()).or_insert_with(|| Arc::new(Connection {
-            session: RwLock::new(None), stop: self.workers.stop.child_token(),
-        })).clone();
-        // Single-flight opening per profile; established requests share a read
-        // lease and can run concurrently in the same real MCP session.
-        if connection.session.read().await.is_none() {
-            let mut slot = connection.session.write().await;
-            if slot.is_none() {
-                ensure!(!connection.stop.is_cancelled(), "MCP connection is retiring");
-                *slot = Some(Session::connect(&profile.connection, Duration::from_secs(input.timeout_secs.min(30))).await?);
-            }
-        }
+    async fn request(&self, input: &Input, task_id: EntityId, execution_stop: &CancellationToken)
+        -> std::result::Result<(Value, Response), Failure> {
+        let (connection, key) = self.connection(input).await.map_err(Failure::NotSent)?;
         let cancellation = connection.stop.child_token();
         let server;
         let result = {
             let slot = connection.session.read().await;
-            let session = slot.as_ref().context("MCP connection was retired")?;
+            let session = slot.as_ref().context("MCP connection was retired").map_err(Failure::NotSent)?;
             // Recheck a durable abort after the handshake: a cancellation
             // committed while Session::connect awaited negotiation must not
             // still dispatch tools/call once the read lease is held.
-            if self.store.external_task(task_id)?.abort_request.is_some() || connection.stop.is_cancelled() || execution_stop.is_cancelled() {
-                return Ok((session.server_info()?, Response::Unknown { reason: "cancelled_before_request_dispatch" }));
+            server = session.server_info().map_err(Failure::NotSent)?;
+            let abort = self.store.external_task(task_id).map_err(|error| Failure::NotSent(error.into()))?.abort_request;
+            if abort.is_some() || connection.stop.is_cancelled() || execution_stop.is_cancelled() {
+                return Ok((server, Response::Unknown { reason: CANCELLED_BEFORE_DISPATCH }));
             }
-            server = session.server_info()?;
+            let request = serde_json::from_value(input.request.clone()).map_err(|error| Failure::NotSent(error.into()))?;
             let request = session.request(request, Duration::from_secs(input.timeout_secs), &cancellation);
             tokio::pin!(request);
             loop {
@@ -92,49 +127,87 @@ impl McpRuntime {
             let mut connections = self.connections.lock();
             if connections.get(&key).is_some_and(|current| Arc::ptr_eq(current, &connection)) { connections.remove(&key); }
             match (result, cleanup) {
-                (Err(error), Err(cleanup)) => Err(error.context(format!("MCP retirement also failed: {cleanup}"))),
-                (Err(error), _) => Err(error), (_, Err(error)) => Err(error),
+                // The process or socket is owned by this connection, not by the
+                // request, so a request that never left keeps that outcome.
+                (Ok(Response::Unknown { reason: ENDED_BEFORE_DISPATCH }), cleanup) => {
+                    let error = anyhow::anyhow!("the MCP server connection had already ended; the next request opens a new one");
+                    Err(Failure::NotSent(match cleanup {
+                        Ok(()) => error,
+                        Err(cleanup) => error.context(format!("MCP retirement also failed: {cleanup:#}")),
+                    }))
+                }
+                (Err(error), Err(cleanup)) => Err(Failure::Unsettled(error.context(format!("MCP retirement also failed: {cleanup:#}")))),
+                (Err(error), _) | (_, Err(error)) => Err(Failure::Unsettled(error)),
                 (Ok(response), Ok(())) => Ok((server, response)),
             }
-        } else { result.map(|response| (server, response)) }
+        } else { result.map(|response| (server, response)).map_err(Failure::Unsettled) }
+    }
+
+    /// The live session of one exact unit, opened when there is none.
+    async fn connection(&self, input: &Input) -> Result<(Arc<Connection>, ConnectionKey)> {
+        let (fact, bytes) = input.unit.installed(&self.node.lock(), UNIT_ID)?;
+        ensure!(fact.descriptor.config["compat"]["format"] == "mcp-connection", "unit is not an MCP connection");
+        let profile: McpConnection = serde_json::from_slice(&bytes)?;
+        let key = (input.unit.unit_id.clone(), input.unit.revision.clone(), input.unit.artifact_digest.0.clone());
+        let connection = self.connections.lock().entry(key.clone()).or_insert_with(|| Arc::new(Connection {
+            session: RwLock::new(None), stop: self.workers.stop.child_token(),
+        })).clone();
+        // Single-flight opening per profile; established requests share a read
+        // lease and can run concurrently in the same real MCP session.
+        if connection.session.read().await.is_none() {
+            let mut slot = connection.session.write().await;
+            if slot.is_none() {
+                ensure!(!connection.stop.is_cancelled(), "MCP connection is retiring");
+                *slot = Some(Session::connect(&profile.connection, Duration::from_secs(input.timeout_secs.min(30))).await?);
+            }
+        }
+        Ok((connection, key))
     }
 
     async fn run(self: Arc<Self>, mut invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         ensure!(invocation.task.kind == NAME && invocation.task.definition_version == 1, "MCP task identity mismatch");
-        ensure!(serde_json::to_vec(&invocation.input)?.len() <= 64 * 1024, "MCP request exceeds 64 KiB");
-        let input: Input = serde_json::from_value(std::mem::take(&mut invocation.input))?;
-        ensure!((1..=600).contains(&input.timeout_secs), "timeout must be 1..=600 seconds");
-        input.unit.installed(&self.node.lock(), UNIT_ID)?;
-        // Reject malformed protocol input before arming, without connecting.
-        let _: rmcp::model::ClientRequest = serde_json::from_value(input.request.clone())?;
-        let mut call = RecordedCall::prepare(&self.store, &invocation, &descriptor()?, &input, serde_json::to_value(&input.unit)?,
+        let raw = std::mem::take(&mut invocation.input);
+        let checked = Input::checked(&raw, &self.node.lock());
+        let (frozen, source) = match &checked {
+            Ok(input) => (Frozen::Checked(input), serde_json::to_value(&input.unit)?),
+            Err(_) => (Frozen::Refused(&raw), raw["unit"].clone()),
+        };
+        let mut call = RecordedCall::prepare(&self.store, &invocation, &descriptor()?, &frozen, source.clone(),
             "observed MCP response or explicit unknown; isError remains failure; no claim of remote business success",
             "an armed MCP request is never automatically repeated, including after controller replacement")?;
         if let Some(existing) = call.arm(&self.store, &invocation)? { return Ok(existing); }
         if self.workers.stop.is_cancelled() || invocation.cancellation.is_cancelled() || self.store.external_task(invocation.task.task_id)?.abort_request.is_some() {
-            return call.observe(&self.store, json!({"source":input.unit,"status":"cancelled_before_dispatch"}),
+            return call.observe(&self.store, json!({"source":source,"status":"cancelled_before_dispatch"}),
                 Some(OperationOutcome::Cancelled), EffectStatus::None, None);
         }
+        let input = match checked {
+            Ok(input) => input,
+            Err(error) => return call.observe(&self.store, json!({"source":source,"protocol":{"status":"not_sent",
+                "request_sent":false,"reason":reason(&error)}}), Some(OperationOutcome::Failed), EffectStatus::None, None),
+        };
         let (value, outcome, level) = match self.request(&input, invocation.task.task_id, &invocation.cancellation).await {
             Ok((server, Response::Received { result })) => {
                 let outcome = if result.get("isError").and_then(Value::as_bool) == Some(true) { OperationOutcome::Failed } else { OperationOutcome::Succeeded };
                 (json!({"status":"received","result":result,"server":server}), Some(outcome), Some(ObservationLevel::RemoteCompleted))
             }
             Ok((server, Response::Rejected { error })) => (json!({"status":"rejected","error":error,"server":server}), Some(OperationOutcome::Failed), Some(ObservationLevel::RemoteCompleted)),
-            Ok((server, Response::Unknown { reason: "cancelled_before_request_dispatch" })) => (json!({"status":"cancelled_before_dispatch","server":server}), Some(OperationOutcome::Cancelled), None),
+            Ok((server, Response::Unknown { reason: CANCELLED_BEFORE_DISPATCH })) => (json!({"status":"cancelled_before_dispatch","server":server}), Some(OperationOutcome::Cancelled), None),
             Ok((server, Response::Unknown { reason })) => (json!({"status":"unknown","reason":reason,"server":server}), None, None),
-            Err(error) => (json!({"status":"unknown","reason":error.to_string()}), None, None),
+            Err(Failure::NotSent(error)) => (json!({"status":"not_sent","request_sent":false,"reason":reason(&error)}), Some(OperationOutcome::Failed), None),
+            Err(Failure::Unsettled(error)) => (json!({"status":"unknown","reason":reason(&error)}), None, None),
         };
         // This operation owns the request/response exchange, not the remote
         // business goal. A response completes that exchange even if isError
         // reports failure or the result describes an ongoing server task.
-        // Absence of a response never becomes a completed exchange.
+        // Absence of a response never becomes a completed exchange, and a
+        // request that was not sent has no exchange at all.
         let effect = match outcome {
             Some(OperationOutcome::Cancelled) => EffectStatus::None,
+            Some(_) if value["request_sent"] == false => EffectStatus::None,
             Some(_) => EffectStatus::Complete,
             None => EffectStatus::Unknown,
         };
-        call.observe(&self.store, json!({"source":input.unit,"protocol":value,
+        call.observe(&self.store, json!({"source":source,"protocol":value,
             "effect_scope":"protocol_exchange","remote_business_success_proven":false,
             "remote_business_effect_status":"not_independently_verified"}), outcome, effect, level)
     }
@@ -186,7 +259,7 @@ impl McpRuntime {
     }
 }
 
-const PROMPT: &str = "Optional MCP adapter, not a bundled external service. Input {unit:{unit_id,revision,artifact_digest},request:{method,params},timeout_secs?}. One request on the exact installed connection; pagination and follow-ups are explicit. Results retain server metadata and unknown completion. A receipt's learning_source can support a separate, correctable cognition unit; it does not authorize adoption or global rules.";
+const PROMPT: &str = "Optional MCP adapter, not a bundled external service. Input {\"unit\":{\"unit_id\":\"...\",\"revision\":\"...\",\"artifact_digest\":\"...\"},\"request\":{\"method\":\"...\",\"params\":{...}},\"timeout_secs\"?:1..600}. Copy unit unchanged from the connected units listed in the child's tool catalog. {\"method\":\"tools/list\"} returns the server's tools and their arguments; {\"method\":\"tools/call\",\"params\":{\"name\":\"...\",\"arguments\":{...}}} runs one. One request on the exact installed connection; pagination and follow-ups are explicit. Status not_sent means that the request never reached the server and gives the reason; status unknown means that the server may have acted. Results retain server metadata. A receipt's learning_source can support a separate, correctable cognition unit; it does not authorize adoption or global rules.";
 
 fn descriptor() -> anyhow::Result<NativeTaskDescriptor> {
     Ok(NativeTaskDescriptor { kind: NAME.into(), definition_version: 1,
@@ -197,15 +270,49 @@ fn descriptor() -> anyhow::Result<NativeTaskDescriptor> {
         prompt_section: Some(PROMPT.into()) })
 }
 
+/// The text that lists the connected units stays below this size.
+const CONNECTED_UNITS_BYTES: usize = 2048;
+
+/// The enabled connections with the exact `unit` value of each.
+fn connected_units(node: &Node) -> Result<String> {
+    let mut units = node.installed_unit_facts()?.into_iter()
+        .filter(|fact| fact.enabled && fact.descriptor.config["compat"]["format"] == "mcp-connection")
+        .collect::<Vec<_>>();
+    if units.is_empty() {
+        return Ok("Connected units: none is enabled, so no request can succeed.".into());
+    }
+    units.sort_by(|left, right| left.unit_id.cmp(&right.unit_id));
+    let mut text = String::from("Connected units:");
+    let total = units.len();
+    for (index, fact) in units.into_iter().enumerate() {
+        let card = fact.descriptor.config["cognition"]["capability_card"].as_str().unwrap_or_default();
+        let card = card.split_whitespace().collect::<Vec<_>>().join(" ");
+        let short = &card[..card.floor_char_boundary(200)];
+        let unit = UnitRef { unit_id: fact.unit_id, revision: fact.revision, artifact_digest: fact.artifact_digest };
+        let line = format!("\n- {short}{} \"unit\":{}", if short.len() < card.len() { "…" } else { "" }, serde_json::to_string(&unit)?);
+        if text.len() + line.len() > CONNECTED_UNITS_BYTES - 64 {
+            text.push_str(&format!("\n- {} more; cognition.unit.list names them", total - index));
+            break;
+        }
+        text.push_str(&line);
+    }
+    Ok(text)
+}
+
 struct Handler(Arc<McpRuntime>);
 #[async_trait]
 impl NativeTaskHandler for Handler {
+    fn purpose(&self) -> Option<&'static str> { Some("外部 MCP 服务，如网页搜索") }
     fn joins_execution_on_cancel(&self) -> bool { true }
-
+    fn input_schema(&self) -> Value { shenko_types::tool::parameters_for::<Input>() }
+    fn installed_facts(&self) -> Option<String> {
+        Some(connected_units(&self.0.node.lock())
+            .unwrap_or_else(|error| format!("Connected units could not be read: {error:#}")))
+    }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> { descriptor() }
     fn capabilities(&self) -> Vec<NativeCapabilityDeclaration> {
         vec![NativeCapabilityDeclaration { capability_id: NAME.into(), version: "1".into(), description: PROMPT.into(),
-            usage: Some("delegate:compat.mcp.request:1 {\"unit\":{\"unit_id\":\"...\",\"revision\":\"...\",\"artifact_digest\":\"blake3:...\"},\"request\":{\"method\":\"tools/list\",\"params\":{}}}".into()) }]
+            usage: Some("child tool [tool:compat.mcp.request:1] {\"unit\":{\"unit_id\":\"...\",\"revision\":\"...\",\"artifact_digest\":\"blake3:...\"},\"request\":{\"method\":\"tools/list\",\"params\":{}}}".into()) }]
     }
     fn effect_contracts(&self) -> anyhow::Result<Vec<EffectContract>> {
         let descriptor = descriptor()?;

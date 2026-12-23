@@ -295,6 +295,12 @@ pub(crate) async fn start(
     let cognition = runtime_cognition::install(
         supervisor, &store, &data_dir, &native_child, &self_knowledge,
     ).await?;
+    state.runtime_facts = Some(runtime_cognition::RuntimeFacts {
+        runtime: Arc::clone(&supervisor.runtime),
+        native_child: Arc::clone(&native_child),
+        cognition: Arc::clone(&cognition),
+        self_knowledge: Arc::clone(&self_knowledge),
+    }.watch(&cancel));
     let consumer_cancel = &tokio_util::sync::CancellationToken::new();
     let _stop_consumers_on_exit = consumer_cancel.clone().drop_guard();
 

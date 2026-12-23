@@ -313,6 +313,7 @@ impl Handler {
 
 #[async_trait]
 impl NativeTaskHandler for Handler {
+    fn purpose(&self) -> Option<&'static str> { Some("工作区文件与版本") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: self.kind().into(),

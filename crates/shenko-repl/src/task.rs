@@ -1586,6 +1586,7 @@ fn resolve_entry(sessions: &SessionStore, entry: &str)
 
 #[async_trait]
 impl NativeTaskHandler for ReplSessionHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("代码解释器") }
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
@@ -1876,6 +1877,7 @@ impl ReplCellHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ReplCellHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("代码解释器") }
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {

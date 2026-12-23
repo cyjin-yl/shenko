@@ -461,6 +461,7 @@ impl UpdateControlHandler {
 
 #[async_trait]
 impl NativeTaskHandler for UpdateControlHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("软件更新") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "update.control".into(),

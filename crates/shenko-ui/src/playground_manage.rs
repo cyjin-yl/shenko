@@ -618,6 +618,7 @@ impl PlaygroundManageHandler {
 
 #[async_trait]
 impl shenko_kernel::task::NativeTaskHandler for PlaygroundManageHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("Playground 作品") }
     fn descriptor(&self) -> anyhow::Result<shenko_kernel::task::NativeTaskDescriptor> {
         Ok(shenko_kernel::task::NativeTaskDescriptor {
             kind: PLAYGROUND_MANAGE_KIND.into(),

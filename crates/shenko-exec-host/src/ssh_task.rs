@@ -82,6 +82,7 @@ impl NativeSshTaskHandler {
 
 #[async_trait]
 impl NativeTaskHandler for NativeSshTaskHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("远程主机命令") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         let names = self.targets.iter().map(|(id, target)| format!("{id} → node {}", target.seal().registered_node_id)).collect::<Vec<_>>().join(", ");
         Ok(NativeTaskDescriptor { kind: "ssh.native".into(), definition_version: 1,

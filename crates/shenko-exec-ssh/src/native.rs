@@ -127,6 +127,7 @@ enum ExecObservation {
 
 #[async_trait]
 impl NativeTaskHandler for SshExecHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("远程主机命令") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "ssh.exec".into(),
@@ -459,6 +460,7 @@ struct PtyFrozen {
 
 #[async_trait]
 impl NativeTaskHandler for SshPtyHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("远程主机命令") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "ssh.pty".into(),
@@ -643,6 +645,7 @@ struct ObserveFrozen {
 
 #[async_trait]
 impl NativeTaskHandler for SeatObserveHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("外部 coding agent 会话") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "seat.observe".into(),
@@ -829,6 +832,7 @@ struct FleetInput {
 
 #[async_trait]
 impl NativeTaskHandler for SeatFleetHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("外部 coding agent 会话") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "seat.fleet".into(),
@@ -971,6 +975,7 @@ struct RespondFrozen {
 
 #[async_trait]
 impl NativeTaskHandler for SeatRespondHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("外部 coding agent 会话") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "seat.respond".into(),
@@ -1469,6 +1474,7 @@ impl ClaudeSeatHandler {
 
 #[async_trait]
 impl NativeTaskHandler for OmpSeatHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("外部 coding agent 会话") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "omp.seat".into(),
@@ -1563,6 +1569,7 @@ impl NativeTaskHandler for OmpSeatHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ClaudeSeatHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("外部 coding agent 会话") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "claude.seat".into(),

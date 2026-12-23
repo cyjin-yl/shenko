@@ -7,6 +7,7 @@ struct BoundaryFixture {
     parent: TaskRecord,
     authority: AuthorityRef,
     unit: UnitRef,
+    node: Arc<Mutex<Node>>,
 }
 
 impl BoundaryFixture {
@@ -36,9 +37,18 @@ impl BoundaryFixture {
         let supervisor = Supervisor::new(RuntimeGeneration::default());
         supervisor.publish_services().await?;
         supervisor.spawn(NativeChildPlugin, (store.clone(), RuntimeGeneration::default())).await?;
-        supervisor.spawn(McpPlugin, AdapterHost::new(&supervisor, store.clone(), node)).await?;
+        supervisor.spawn(McpPlugin, AdapterHost::new(&supervisor, store.clone(), node.clone())).await?;
         let native = supervisor.context().try_service::<NativeChildService>()?;
-        Ok(Self { root, store, supervisor, native, parent, authority, unit })
+        Ok(Self { root, store, supervisor, native, parent, authority, unit, node })
+    }
+
+    fn connect(&self, unit_id: &str, connection: ConnectionSpec) -> Result<UnitRef> {
+        let export = McpConnection { description: unit_id.into(), provenance_refs: vec![], connection }.export(unit_id, true)?;
+        let unit = UnitRef { unit_id: unit_id.into(), revision: export.root_revision.clone().context("revision")?,
+            artifact_digest: export.root_artifact_digest.clone().context("digest")? };
+        self.node.lock().handle_unit_request(UnitRequest::Import { export,
+            package_root: self.root.join("units").display().to_string(), enable: Some(true) })?;
+        Ok(unit)
     }
 
     async fn finish(&self, outcome: Result<()>) -> Result<()> {
@@ -140,6 +150,69 @@ async fn receipt_boundary_abort_during_initialize_prevents_dispatch() -> Result<
         ensure!(effects.is_empty() && operation.outcome == Some(shenko_types::operation::OperationOutcome::Cancelled)
             && operation.effect_status == shenko_types::operation::EffectStatus::None,
             "cancelled handshake still dispatched or did not settle cancelled/no-effect: {operation:?}; {effects:?}");
+        Ok(())
+    }.await;
+    fixture.finish(outcome).await
+}
+
+/// A request that never reached a server settles its task with the cause, and
+/// no text repeats the value of a referenced environment variable.
+#[tokio::test]
+async fn receipt_boundary_request_that_never_left_settles_with_its_cause() -> Result<()> {
+    const SECRET: &str = "CARGO_MANIFEST_DIR";
+    let value = std::env::var(SECRET)?;
+    let fixture = BoundaryFixture::open("never-sent", false).await?;
+    let outcome = async {
+        let stdio = |program: &str, args: &[&str], source: &str| ConnectionSpec::Stdio { program: program.into(),
+            args: args.iter().map(|arg| arg.to_string()).collect(), cwd: None, env_refs: BTreeMap::from([("TOKEN".into(), source.into())]) };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/mcp", listener.local_addr()?);
+        let reply = format!("rejected credential {value}");
+        let server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0; 16 * 1024];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut stream, format!("HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\n\
+                    Content-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).as_bytes()).await;
+            }
+        }));
+        let exits = "import os, sys; sys.stderr.write('x' * 20000 + ' missing setting, token=' + os.environ['TOKEN'] + ' refused\\n'); sys.exit(7)";
+        let cases = [
+            (call(&fixture.connect("mcp.variable", stdio("/usr/bin/python3", &[], "SHENKO_FIXTURE_ABSENT"))?, "record"),
+                vec!["SHENKO_FIXTURE_ABSENT is not set"]),
+            (call(&fixture.connect("mcp.program", stdio("/absent/mcp-server", &[], SECRET))?, "record"),
+                vec!["cannot start MCP program /absent/mcp-server", "No such file"]),
+            (call(&fixture.connect("mcp.exits", stdio("/usr/bin/python3", &["-c", exits], SECRET))?, "record"),
+                vec!["exit status: 7", "missing setting, token=[value of CARGO_MANIFEST_DIR] refused"]),
+            (call(&fixture.connect("mcp.http", ConnectionSpec::StreamableHttp { url,
+                header_env_refs: BTreeMap::from([("X-Token".into(), SECRET.into())]) })?, "record"),
+                vec!["MCP HTTP negotiation failed", "rejected credential [value of CARGO_MANIFEST_DIR]"]),
+            (call(&UnitRef { revision: "absent".into(), ..fixture.unit.clone() }, "record"), vec!["not retained"]),
+            (BoundaryFixture::tool("compat.mcp.request", json!({"unit":fixture.unit})), vec!["missing field `request`"]),
+        ];
+        let mut rows = Vec::new();
+        for (call, expected) in cases {
+            let result = fixture.native.call_tool(&call, &fixture.parent, &fixture.authority).await?;
+            let operation = fixture.store.external_operation(result.operation_id)?;
+            let reason = result.result.as_ref().context("result")?["observation"]["protocol"]["reason"].as_str().context("reason")?.to_owned();
+            ensure!(result.outcome == "failed" && operation.state == shenko_types::operation::OperationState::Resolved
+                && operation.effect_status == shenko_types::operation::EffectStatus::None
+                && fixture.store.external_task(call.task_id)?.is_terminal(), "{result:?}; {operation:?}");
+            ensure!(expected.iter().all(|part| reason.contains(part)) && !reason.contains(&value) && reason.len() <= 4200, "{reason}");
+            rows.push(json!({"task_id":call.task_id,"reason":reason}));
+        }
+        drop(server);
+        // A connection that ended while idle did not receive the next request.
+        let sent = fixture.native.call_tool(&call(&fixture.unit, "record"), &fixture.parent, &fixture.authority).await?;
+        ensure!(sent.outcome == "succeeded", "{sent:?}");
+        let pid = std::fs::read_to_string(fixture.root.join("server.pid"))?;
+        ensure!(std::process::Command::new("kill").arg(pid.trim()).status()?.success(), "fixture server was not running");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let idle = fixture.native.call_tool(&call(&fixture.unit, "record"), &fixture.parent, &fixture.authority).await?;
+        ensure!(idle.outcome == "failed" && idle.result.as_ref().context("idle")?["observation"]["protocol"]["request_sent"] == false, "{idle:?}");
+        let reopened = fixture.native.call_tool(&call(&fixture.unit, "record"), &fixture.parent, &fixture.authority).await?;
+        ensure!(reopened.outcome == "succeeded" && effects(&fixture.root)?.len() == 2, "{reopened:?}");
+        std::fs::write(fixture.root.join("receipt.json"), serde_json::to_vec_pretty(&rows)?)?;
         Ok(())
     }.await;
     fixture.finish(outcome).await

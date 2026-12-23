@@ -187,6 +187,41 @@ struct RegistryState {
     retained_artifacts: BTreeSet<Digest>,
 }
 
+/// The text that names the tools only a child can use stays below this size.
+/// Every optional plugin of this repository together takes about 2.2 KB.
+const CHILD_TOOLS_BYTES: usize = 2304;
+
+impl RegistryState {
+    /// Registered kinds the subject can grant but not call, one line per
+    /// purpose. The order follows the registry, so the text changes only with
+    /// it. A definition without guidance is not written for a model to call.
+    fn child_tools(&self) -> String {
+        let mut lines: Vec<(&str, String)> = Vec::new();
+        for ((kind, version), digest) in &self.current {
+            if crate::output::subject_callable_kind(kind) { continue; }
+            let Some(registered) = self.handlers.get(&(kind.clone(), *version, digest.clone())) else { continue };
+            if registered.descriptor.prompt_section.is_none() { continue; }
+            let purpose = registered.handler.purpose().unwrap_or("其他");
+            let name = if *version == 1 { kind.clone() } else { format!("{kind}（definition_version {version}）") };
+            match lines.iter_mut().find(|(known, _)| *known == purpose) {
+                Some((_, names)) => { names.push_str(", "); names.push_str(&name); }
+                None => lines.push((purpose, name)),
+            }
+        }
+        if lines.is_empty() { return String::new(); }
+        let mut text = String::from("\n\n只有 child 能用、你不能直接调用的工具如下，把需要的 kind 写进 tools（未注明时 definition_version 是 1）。你能直接调用的 native 任务也可以写进去。");
+        for (index, (purpose, names)) in lines.iter().enumerate() {
+            let line = format!("\n- {purpose}：{names}");
+            if text.len() + line.len() > CHILD_TOOLS_BYTES - 96 {
+                text.push_str(&format!("\n- 另有 {} 类未列出，见 self://runtime/capabilities", lines.len() - index));
+                break;
+            }
+            text.push_str(&line);
+        }
+        text
+    }
+}
+
 /// The one native runtime registry. It is published/withdrawn by Cordis, not by
 /// a model-facing tool schema or a second in-memory service locator.
 pub struct NativeChildService {
@@ -1032,6 +1067,18 @@ impl NativeChildService {
             .collect()
     }
 
+    /// The registered definitions split by who can call them: the subject
+    /// through its own tool table, or only a finite child.
+    pub fn definitions_by_caller(&self) -> (Vec<(String, u32)>, Vec<(String, u32)>) {
+        self.installed_definitions().into_iter()
+            .partition(|(kind, _)| crate::output::subject_callable_kind(kind))
+    }
+
+    /// Advances with every installed or withdrawn handler.
+    pub fn registry_revision(&self) -> u64 {
+        self.registry.read().revision
+    }
+
     /// The exact registered descriptors, including implementation and role
     /// identity, for self-knowledge contract answers.
     pub fn installed_descriptors(&self) -> Vec<NativeTaskDescriptor> {
@@ -1053,14 +1100,18 @@ impl NativeChildService {
         registry.current.iter().filter_map(|((kind, version), digest)| {
             let offered = match allowed {
                 Some(grants) => grants.iter().any(|grant| grant.kind == *kind && grant.definition_version == *version),
-                None => kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind),
+                None => crate::output::subject_callable_kind(kind),
             };
             if !offered { return None; }
             let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
             let descriptor = &registered.descriptor;
+            let mut description = descriptor.prompt_section.as_ref().map_or_else(|| kind.clone(), |section| format!("{kind} v{version}\n{section}"));
+            if allowed.is_none() && kind == crate::model_child::MODEL_CHILD_KIND {
+                description.push_str(&registry.child_tools());
+            }
             Some(OfferedTool {
                 name: provider_tool_name("task", kind, *version),
-                description: descriptor.prompt_section.as_ref().map_or_else(|| kind.clone(), |section| format!("{kind} v{version}\n{section}")),
+                description,
                 parameters: registered.handler.input_schema(),
                 executor: ToolExecutor::Native { kind: kind.clone(), definition_version: *version, implementation: descriptor.implementation_ref.clone() },
             })
@@ -1088,11 +1139,12 @@ impl NativeChildService {
             .filter_map(|tool| {
                 self.handler(&tool.kind, tool.definition_version)
                     .map(|registered| {
-                        (
-                            tool.kind.clone(),
-                            tool.definition_version,
-                            registered.descriptor.prompt_section.unwrap_or_default(),
-                        )
+                        let mut description = registered.descriptor.prompt_section.unwrap_or_default();
+                        if let Some(facts) = registered.handler.installed_facts() {
+                            description.push('\n');
+                            description.push_str(&facts);
+                        }
+                        (tool.kind.clone(), tool.definition_version, description)
                     })
             })
             .collect()
@@ -2402,6 +2454,8 @@ mod subject_prompt_tests {
 
     #[async_trait]
     impl NativeTaskHandler for FakeHandler {
+        fn purpose(&self) -> Option<&'static str> { Some("fixture purpose") }
+        fn installed_facts(&self) -> Option<String> { Some(format!("fixture facts for {}", self.kind)) }
         fn descriptor(&self) -> Result<NativeTaskDescriptor> {
             Ok(NativeTaskDescriptor {
                 kind: self.kind.into(),
@@ -2454,7 +2508,13 @@ mod subject_prompt_tests {
         let names: Vec<_> = subject.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(names, [provider_tool_name("task", "history.query", 1),
                            provider_tool_name("task", "model.child", 1)]);
+        // The subject learns the child-only kinds where it chooses "tools".
+        assert!(!subject[0].description.contains("wasi.exec"));
+        assert!(subject[1].description.ends_with("\n- fixture purpose：wasi.exec"), "{}", subject[1].description);
+        assert_eq!(service.definitions_by_caller(), (
+            vec![("history.query".into(), 1), ("model.child".into(), 1)], vec![("wasi.exec".into(), 1)]));
         let grants = [shenko_types::output::ModelChildTool { kind: "wasi.exec".into(), definition_version: 1 }];
+        assert_eq!(service.describe_tools(&grants)[0].2, "fixture help for wasi.exec\nfixture facts for wasi.exec");
         let child = service.offered_tools(Some(&grants));
         assert_eq!(child.len(), 1);
         assert_eq!(child[0].name, provider_tool_name("task", "wasi.exec", 1));

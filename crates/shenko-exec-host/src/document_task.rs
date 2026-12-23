@@ -1993,6 +1993,7 @@ impl DocumentParseHandler {
 
 #[async_trait]
 impl NativeTaskHandler for DocumentParseHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("解析文档") }
     fn joins_execution_on_cancel(&self) -> bool { true }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(self.definition())

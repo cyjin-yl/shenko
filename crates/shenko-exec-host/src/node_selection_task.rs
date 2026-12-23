@@ -344,6 +344,7 @@ impl NodeSelectionHandler {
 
 #[async_trait]
 impl NativeTaskHandler for NodeSelectionHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("记录节点选择") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "node.selection.record".into(),

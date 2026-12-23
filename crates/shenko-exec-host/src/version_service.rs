@@ -560,6 +560,7 @@ fn parse_digest(value: &str) -> Result<Digest> {
 
 #[async_trait]
 impl NativeTaskHandler for VersionServiceHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("工作区文件与版本") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "workspace.version".into(),

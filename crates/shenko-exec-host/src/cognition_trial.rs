@@ -1750,6 +1750,7 @@ impl CognitionTrialHandler {
 
 #[async_trait]
 impl NativeTaskHandler for CognitionTrialHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("写入与评价认知单元") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "cognition.unit.trial".into(),

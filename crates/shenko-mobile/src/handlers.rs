@@ -113,6 +113,7 @@ impl AndroidDeviceProbeHandler {
 
 #[async_trait]
 impl NativeTaskHandler for AndroidDeviceProbeHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作 Android 设备") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(descriptor_for(
             "android.device.probe",
@@ -226,6 +227,7 @@ impl AndroidScreenObserveHandler {
 
 #[async_trait]
 impl NativeTaskHandler for AndroidScreenObserveHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作 Android 设备") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(descriptor_for(
             "android.screen.observe",
@@ -303,6 +305,7 @@ impl AndroidControlLeaseHandler {
 
 #[async_trait]
 impl NativeTaskHandler for AndroidControlLeaseHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作 Android 设备") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(descriptor_for(
             "android.control.lease",
@@ -465,6 +468,7 @@ fn load_observation(
 
 #[async_trait]
 impl NativeTaskHandler for AndroidControlInputHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作 Android 设备") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(descriptor_for(
             "android.control.input",
@@ -571,6 +575,7 @@ impl AndroidShellExecHandler {
 
 #[async_trait]
 impl NativeTaskHandler for AndroidShellExecHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作 Android 设备") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(descriptor_for(
             "android.shell.exec",
@@ -1051,6 +1056,7 @@ fn key_material_note(state: &KeyMaterialState) -> &'static str {
 
 #[async_trait]
 impl NativeTaskHandler for AndroidAppDbSnapshotHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作 Android 设备") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(descriptor_for(
             "android.appdb.snapshot",

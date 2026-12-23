@@ -397,6 +397,7 @@ impl CapabilityGrowthHandler {
 
 #[async_trait]
 impl NativeTaskHandler for CapabilityGrowthHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("学习与补全能力") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "capability.growth".into(),

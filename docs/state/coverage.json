@@ -2986,7 +2986,7 @@
       ],
       "audit_evidence_refs": [
         "Skills: crates/shenko-compat-skill/src/{lib,source,native}.rs (byte-preserving SKILL.md plus member index, symlinks refused); MCP: crates/shenko-compat-mcp/src/{protocol,http,native}.rs; shared install/receipt/usage: crates/shenko-compat/src/{installation,runtime,recorded,usage}.rs",
-        "production wiring: bin/shenko/src/compat.rs:505 spawn_adapters (called from bin/shenko/src/cli_dispatch.rs:95); features bin/shenko/Cargo.toml:22-25 (compat-mcp + compat-skill default, compat-poppy opt-in)",
+        "production wiring: bin/shenko/src/compat.rs:522 spawn_adapters (called from bin/shenko/src/cli_dispatch.rs:95); features bin/shenko/Cargo.toml:22-25 (compat-mcp + compat-skill default, compat-poppy opt-in)",
         "real compatibility range stated: docs/specs/ecosystem-adapters.md §49.2 (MCP boundaries), §49.3 (Skill boundaries), \"验证状态\"; transport bounds 128 KiB JSON / SSE min(config,16 MiB) / stdio 16 MiB",
         "tests: crates/shenko-compat-mcp/tests/plugin_lifecycle.rs, tests/dsh_native.rs, tests/plugin_root_native.rs, tests/learning_efficacy.rs (real-model gated)",
         "no marketplace anywhere: grep for marketplace|market over crates/ and bin/ returns nothing"
@@ -3016,7 +3016,7 @@
       "audit_evidence_refs": [
         "native semantic plugins for common capabilities: bin/shenko/src/runtime_plugins.rs (memory, message filter, research, errors/issues, person directory, document, net probe, capability growth, self-knowledge, cognition), bin/shenko/src/runtime_sessions.rs:183-221 (eleven seat handlers), bin/shenko/src/runtime_inference.rs (broker, model child, PMA, cognition trial), bin/shenko/src/runtime_plugins.rs:43 spawn_media_services, :309 install_repl_sessions",
         "typed native contract per handler: definition_version / implementation_ref / role_revision / authority_refs / prompt_section (e.g. crates/shenko-exec-ssh/src/native.rs:834-848) plus EffectContract in crates/shenko-types/src/effect.rs",
-        "Skills/MCP remain enabled through compat providers into the same installation authority and capability model: crates/shenko-compat/src/runtime.rs AdapterHost, bin/shenko/src/compat.rs:505, docs/specs/ecosystem-adapters.md §49.1",
+        "Skills/MCP remain enabled through compat providers into the same installation authority and capability model: crates/shenko-compat/src/runtime.rs AdapterHost, bin/shenko/src/compat.rs:522, docs/specs/ecosystem-adapters.md §49.1",
         "trusted core separated from installable untrusted plugins: bin/shenko/src/plugin_root/control.rs:42 wasi.plugin.control (verified digest, capability declaration, live capability/help discovery, retire), crates/shenko-wasm/src/install.rs:122 install_wasi_plugin, bin/shenko/src/capability_growth.rs (isolated worktree build -> verified WASI install)"
       ],
       "evidence_refs": [],
@@ -3052,7 +3052,7 @@
       ],
       "audit_evidence_refs": [
         "installable: bin/shenko/src/plugin_root/control.rs wasi.plugin.control install/inspect/retire, crates/shenko-node/src/units.rs (single installation authority), bin/shenko/src/capability_growth.rs build/install backend",
-        "discoverable: crates/shenko-awareness-core/src/self_knowledge.rs:380 self://runtime/capabilities (live registry view), crates/shenko-exec-host/src/node_capabilities_task.rs:322 node.capabilities.query, bounded paged disclosure in crates/shenko-awareness-core/src/cognition.rs, external MCP/Skill units discoverable via cognition.unit.list/read (docs/specs/ecosystem-adapters.md:60-64)",
+        "discoverable: crates/shenko-awareness-core/src/self_knowledge.rs:387 self://runtime/capabilities (live registry view), crates/shenko-exec-host/src/node_capabilities_task.rs:322 node.capabilities.query, bounded paged disclosure in crates/shenko-awareness-core/src/cognition.rs, external MCP/Skill units discoverable via cognition.unit.list/read (docs/specs/ecosystem-adapters.md:60-64)",
         "learnable: crates/shenko-exec-host/src/cognition_task.rs:1094 cognition.unit.write with derived_from and source_verified (docs/specs/cognition-units.md:164-178), crates/shenko-compat/src/usage.rs compat.usage.digest (observations_only)",
         "correct use measured on requests that do not name the plugin: crates/shenko-exec-host/tests/seat_fleet_behavior.rs (3/3 installed vs 0/3 absent; unrelated-task trials avoid the handler), crates/shenko-exec-host/tests/awareness_efficacy.rs (12 held-out scenarios, accepted:false), crates/shenko-compat-mcp/tests/learning_efficacy.rs (6 repetitions, held-out slots retained)"
       ],

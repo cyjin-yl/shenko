@@ -61,10 +61,11 @@ fn descriptor() -> anyhow::Result<NativeTaskDescriptor> {
 struct Handler(Arc<Runtime>);
 #[async_trait]
 impl NativeTaskHandler for Handler {
+    fn purpose(&self) -> Option<&'static str> { Some("外部 Skill 文件") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> { descriptor() }
     fn capabilities(&self) -> Vec<NativeCapabilityDeclaration> {
         vec![NativeCapabilityDeclaration { capability_id: NAME.into(), version: "2".into(), description: PROMPT.into(),
-            usage: Some("delegate:compat.skill.source:2 {\"unit\":{\"unit_id\":\"...\",\"revision\":\"...\",\"artifact_digest\":\"blake3:...\"},\"query\":{\"path\":\"SKILL.md\"}}".into()) }]
+            usage: Some("child tool [tool:compat.skill.source:2] {\"unit\":{\"unit_id\":\"...\",\"revision\":\"...\",\"artifact_digest\":\"blake3:...\"},\"query\":{\"path\":\"SKILL.md\"}}".into()) }]
     }
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         joined(self.0.workers.spawn(self.0.clone().run(invocation))?).await

@@ -513,6 +513,7 @@ impl ResearchResetHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ResearchResetHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("记录研究") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "research.reset".into(),
@@ -698,6 +699,7 @@ impl ResearchCandidateHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ResearchCandidateHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("记录研究") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "research.candidate".into(),
@@ -1004,6 +1006,7 @@ impl ResearchBankHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ResearchBankHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("记录研究") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "research.bank".into(),

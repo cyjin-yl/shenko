@@ -1196,6 +1196,7 @@ impl PersonDirectoryHandler {
 
 #[async_trait]
 impl NativeTaskHandler for PersonDirectoryHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("维护联系人") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "person.directory".into(),

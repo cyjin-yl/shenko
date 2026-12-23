@@ -179,6 +179,15 @@ pub trait NativeTaskHandler: Send + Sync + 'static {
         serde_json::json!({"type":"object", "additionalProperties":true})
     }
 
+    /// What this definition is for, in a few words. The subject reads it when it
+    /// chooses the tools of a child; definitions with equal text share one line.
+    fn purpose(&self) -> Option<&'static str> { None }
+
+    /// Installed facts a child needs to call this definition, read when the
+    /// child starts and shown after `prompt_section`. Equal facts must give
+    /// equal text.
+    fn installed_facts(&self) -> Option<String> { None }
+
     /// An executor owning work outside its async future (blocking guests,
     /// threads, resident sessions), or nested executors, must opt in. It
     /// propagates `invocation.cancellation` to that work and joins it before

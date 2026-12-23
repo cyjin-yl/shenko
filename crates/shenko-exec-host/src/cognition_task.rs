@@ -1242,6 +1242,7 @@ impl CognitionWriteHandler {
 
 #[async_trait]
 impl NativeTaskHandler for CognitionWriteHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("写入与评价认知单元") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "cognition.unit.write".into(),

@@ -59,7 +59,6 @@ pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<Infere
         cognition, installed, endpoints, cancel, consumer_cancel, model_health, authority, host_stop,
     } = input;
     let handoff_participants = &installed.handoff_participants;
-    let self_knowledge = &installed.self_knowledge;
     // Start inference only after the model-independent recovery services.
     let (context_head, _) = store.load_subject(agent_id)?;
     let context_registry = Arc::new(shenko_context_policy::PolicyRegistry::with_ledger(
@@ -313,9 +312,5 @@ pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<Infere
             return Ok(None);
         }
     };
-    // The broker and model-child registrations above joined the live
-    // catalog; the self-knowledge snapshot is a registry view and the
-    // re-render is idempotent, so refresh it once more here.
-    self_knowledge.install_agent_capabilities(&supervisor.runtime.agent_capabilities());
     Ok(Some(InferenceServices { context_registry, broker_handle, capabilities, task }))
 }

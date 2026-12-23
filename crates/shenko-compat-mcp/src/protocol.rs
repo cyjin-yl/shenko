@@ -13,7 +13,7 @@ use rmcp::{
     ClientLifecycleMode, RoleClient,
     model::{ClientCapabilities, ClientConfig, ClientRequest, GetExtensions, Implementation, ProtocolVersion},
     service::{
-        PeerRequestOptions, RunningService, RxJsonRpcMessage, ServiceError, TxJsonRpcMessage,
+        ClientInitializeError, PeerRequestOptions, RunningService, RxJsonRpcMessage, ServiceError, TxJsonRpcMessage,
         serve_client_with_lifecycle_and_ct,
     },
     transport::{
@@ -26,7 +26,107 @@ use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::task::task_tracker::TaskTrackerToken;
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{sync::CancellationToken, task::{AbortOnDropHandle, TaskTracker}};
+
+/// Bytes of the server's standard error that are kept while it runs.
+const STDERR_BUFFER_BYTES: usize = 8 * 1024;
+/// Bytes of the redacted standard error that a failure message may show.
+const STDERR_MESSAGE_BYTES: usize = 1024;
+/// How long a failed connection waits for the exit status and last output.
+const EXIT_OBSERVATION: Duration = Duration::from_millis(500);
+
+/// The environment values resolved for one connection. Text from the server or
+/// the transport passes through [`Self::redact`] before it is cut or reported.
+#[derive(Clone, Default)]
+pub(crate) struct ResolvedValues(Vec<(String, String)>);
+
+impl ResolvedValues {
+    fn resolve(&mut self, source: &str) -> Result<std::ffi::OsString> {
+        let value = std::env::var_os(source)
+            .with_context(|| format!("environment variable {source} is not set in this Shenko process"))?;
+        let text = value.to_string_lossy();
+        let mut forms = vec![text.to_string(), text.escape_debug().to_string()];
+        // The server may repeat only the credential of "Bearer <credential>".
+        // A short first word is an authorization scheme, not a secret.
+        forms.extend(text.split_whitespace().enumerate()
+            .filter(|(index, word)| *index > 0 || word.len() >= 8)
+            .map(|(_, word)| word.to_owned()));
+        self.0.extend(forms.into_iter().filter(|form| !form.trim().is_empty())
+            .map(|form| (source.to_owned(), form)));
+        self.0.sort_by_key(|(_, form)| std::cmp::Reverse(form.len()));
+        Ok(value)
+    }
+
+    pub(crate) fn redact(&self, text: &str) -> String {
+        let mut text = text.to_owned();
+        for (source, form) in &self.0 {
+            let mut output = String::with_capacity(text.len());
+            let mut rest = text.as_str();
+            while let Some(at) = rest.find(form.as_str()) {
+                let end = at + form.len();
+                let inside_word = |side: Option<char>| side.is_some_and(char::is_alphanumeric);
+                // Values such as "1" are replaced as whole words only.
+                if form.len() < 8 && (inside_word(rest[..at].chars().next_back()
+                    .or_else(|| output.chars().next_back())) || inside_word(rest[end..].chars().next())) {
+                    output.push_str(&rest[..end]);
+                } else {
+                    output.push_str(&rest[..at]);
+                    output.push_str(&format!("[value of {source}]"));
+                }
+                rest = &rest[end..];
+            }
+            output.push_str(rest);
+            text = output;
+        }
+        text
+    }
+}
+
+/// The last output of a server's standard error. The reader drains the pipe
+/// for the whole session, so a talkative server never blocks on it.
+struct StderrTail {
+    kept: Arc<Mutex<(Vec<u8>, bool)>>,
+    reader: AbortOnDropHandle<()>,
+}
+
+impl StderrTail {
+    fn read(mut stderr: tokio::process::ChildStderr) -> Self {
+        let kept = Arc::new(Mutex::new((Vec::new(), false)));
+        let sink = kept.clone();
+        let reader = tokio::spawn(async move {
+            let mut chunk = [0; 4096];
+            while let Ok(count @ 1..) = tokio::io::AsyncReadExt::read(&mut stderr, &mut chunk).await {
+                let mut kept = sink.lock();
+                kept.0.extend_from_slice(&chunk[..count]);
+                let excess = kept.0.len().saturating_sub(STDERR_BUFFER_BYTES);
+                if excess > 0 {
+                    kept.0.drain(..excess);
+                    kept.1 = true;
+                }
+            }
+        });
+        Self { kept, reader: AbortOnDropHandle::new(reader) }
+    }
+
+    async fn message(mut self, values: &ResolvedValues) -> String {
+        let _ = tokio::time::timeout(EXIT_OBSERVATION, &mut self.reader).await;
+        let (bytes, cut) = self.kept.lock().clone();
+        let text = String::from_utf8_lossy(&bytes);
+        // The first word of a cut buffer can be the end of a value.
+        let text = if cut { text.split_once(char::is_whitespace).map_or("", |(_, rest)| rest) } else { &text };
+        let text = values.redact(text).chars()
+            .filter(|character| matches!(character, '\n' | '\t') || !character.is_control())
+            .collect::<String>();
+        let text = text.trim();
+        let start = text.ceil_char_boundary(text.len().saturating_sub(STDERR_MESSAGE_BYTES));
+        text[start..].to_owned()
+    }
+
+    async fn stop(self) {
+        self.reader.abort();
+        let _ = self.reader.await;
+    }
+}
 
 /// Per-request authorization owned by the application that holds credentials.
 /// Implementations only change headers, never the method, URL or body that the
@@ -374,6 +474,10 @@ impl ConnectionSpec {
     }
 }
 
+/// Reasons that prove the request never reached the server.
+pub const CANCELLED_BEFORE_DISPATCH: &str = "cancelled_before_request_dispatch";
+pub const ENDED_BEFORE_DISPATCH: &str = "mcp_connection_ended_before_request_dispatch";
+
 /// One request's actual protocol observation. An MCP result can still report
 /// `isError`, `input_required`, or an ongoing task; none means business success.
 #[derive(Debug, Serialize)]
@@ -395,6 +499,7 @@ pub enum Response {
 pub struct Session {
     service: RunningService<RoleClient, ClientConfig>,
     child: Option<Box<dyn ChildWrapper>>,
+    stderr: Option<StderrTail>,
     retirement: CancellationToken,
     // The cleanup future is polled only by the exclusive owner in close().
     // A mutex keeps Session shareable while that Send future is parked.
@@ -446,6 +551,8 @@ impl Session {
         let http_lifetimes = TaskTracker::new();
         let mut reclaim = None;
         let mut child: Option<Box<dyn ChildWrapper>> = None;
+        let mut stderr = None;
+        let mut values = ResolvedValues::default();
         let capture_state = CaptureState::default();
         let connection_capture = RequestCapture::new(deadline);
         let connect = async {
@@ -462,10 +569,7 @@ impl Session {
                         command.current_dir(cwd);
                     }
                     for (key, source) in env_refs {
-                        let value = std::env::var_os(source).with_context(|| {
-                            format!("MCP environment reference is unavailable: {source}")
-                        })?;
-                        command.env(key, value);
+                        command.env(key, values.resolve(source)?);
                     }
                     let mut wrapped = CommandWrap::from(command);
                     #[cfg(unix)]
@@ -474,14 +578,16 @@ impl Session {
                     wrapped.wrap(process_wrap::tokio::JobObject);
                     wrapped.wrap(KillOnDrop);
                     // Third-party stderr must not inherit Shenko's pane/logs
-                    // (it may contain account credentials). Protocol failures
-                    // remain visible through the MCP connection itself.
+                    // (it may contain account credentials). A bounded, redacted
+                    // tail explains a server that ends during negotiation.
                     wrapped
                         .command_mut()
                         .stdin(Stdio::piped())
                         .stdout(Stdio::piped())
-                        .stderr(Stdio::null());
-                    child = Some(wrapped.spawn()?);
+                        .stderr(Stdio::piped());
+                    child = Some(wrapped.spawn().with_context(|| {
+                        format!("cannot start MCP program {}", program.display())
+                    })?);
                     let process = child
                         .as_mut()
                         .context("MCP process disappeared after spawn")?;
@@ -495,6 +601,7 @@ impl Session {
                         .stdin()
                         .take()
                         .context("MCP stdin pipe missing")?;
+                    stderr = process.inner_mut().stderr().take().map(StderrTail::read);
                     let transport = AsyncRwTransport::new_client(stdout, stdin);
                     let (transport, cleanup) = ReclaimTransport::new(transport, || {
                         std::io::Error::other("MCP transport already reclaimed")
@@ -507,7 +614,7 @@ impl Session {
                         retirement.clone(),
                     )
                     .await
-                    .context("MCP stdio negotiation failed")
+                    .map_err(|error| negotiation_error(&error).context("MCP stdio negotiation failed"))
                 }
                 ConnectionSpec::StreamableHttp {
                     url,
@@ -522,17 +629,17 @@ impl Session {
                     let mut config = StreamableHttpClientTransportConfig::with_uri(url.as_str())
                         .reinit_on_expired_session(false);
                     for (header, source) in header_env_refs {
-                        let value = std::env::var(source).with_context(|| {
-                            format!("MCP header environment reference is unavailable: {source}")
-                        })?;
+                        let value = values.resolve(source)?;
                         let name = reqwest::header::HeaderName::from_bytes(header.as_bytes())?;
-                        let mut value = reqwest::header::HeaderValue::from_str(&value)
-                            .context("invalid MCP credential header value")?;
+                        let mut value = value.to_str()
+                            .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok())
+                            .with_context(|| format!("environment variable {source} is not a valid HTTP header value"))?;
                         value.set_sensitive(true);
                         config.custom_headers.insert(name, value);
                     }
                     let http = crate::http::BoundedHttpClient::new(
                         http, authorizer.clone(), capture_state.clone(), connection_capture.clone(),
+                        Arc::new(values.clone()),
                     ).with_retirement(retirement.clone(), http_lifetimes.token());
                     let transport = StreamableHttpClientTransport::with_client(http, config);
                     let (transport, cleanup) = ReclaimTransport::new(transport, || {
@@ -546,7 +653,7 @@ impl Session {
                         retirement.clone(),
                     )
                     .await
-                    .context("MCP HTTP negotiation failed")
+                    .map_err(|error| negotiation_error(&error).context("MCP HTTP negotiation failed"))
                 }
             }
         };
@@ -558,6 +665,7 @@ impl Session {
             Ok(service) => Ok(Self {
                 service,
                 child,
+                stderr,
                 retirement,
                 reclaim: Mutex::new(reclaim),
                 http_lifetimes,
@@ -570,11 +678,19 @@ impl Session {
                     None => error,
                 };
                 retirement.cancel();
+                let mut ended = None;
                 let process = async {
                     if let Some(mut child) = child {
-                        Box::into_pin(child.kill())
-                            .await
-                            .context("MCP process cleanup failed")?;
+                        if let Ok(Ok(status)) = tokio::time::timeout(EXIT_OBSERVATION, child.wait()).await {
+                            ended = Some(status);
+                            // A helper the server left in its process group must not
+                            // outlive it; an empty group is the usual case.
+                            let _ = child.start_kill();
+                        } else {
+                            Box::into_pin(child.kill())
+                                .await
+                                .context("MCP process cleanup failed")?;
+                        }
                     }
                     Ok(())
                 };
@@ -591,7 +707,25 @@ impl Session {
                     Ok(()) => error,
                     Err(cleanup) => error.context(format!("MCP capture cleanup also failed: {cleanup:#}")),
                 };
-                Err(with_cleanup_error(error, process, transport))
+                let error = with_cleanup_error(error, process, transport);
+                let error = match stderr {
+                    Some(stderr) => {
+                        let output = stderr.message(&values).await;
+                        let state = ended.map_or_else(
+                            || "the MCP server started but did not complete negotiation and was stopped".to_owned(),
+                            |status| format!("the MCP server started and ended during negotiation ({status})"),
+                        );
+                        error.context(if output.is_empty() {
+                            format!("{state}, with no output on stderr")
+                        } else {
+                            format!("{state}, last stderr output: {output}")
+                        })
+                    }
+                    None => error,
+                };
+                let text = format!("{error:#}");
+                let redacted = values.redact(&text);
+                Err(if redacted == text { error } else { anyhow::Error::msg(redacted) })
             }
         }
     }
@@ -611,7 +745,7 @@ impl Session {
     ) -> Result<Response> {
         if cancellation.is_cancelled() {
             return Ok(Response::Unknown {
-                reason: "cancelled_before_request_dispatch",
+                reason: CANCELLED_BEFORE_DISPATCH,
             });
         }
         let capture = self.capture_requests.then(|| RequestCapture::new(deadline));
@@ -627,10 +761,18 @@ impl Session {
                     .service
                     .peer()
                     .send_cancellable_request(request, PeerRequestOptions::with_timeout(deadline))
-                    .await?;
-                handle.await_response().await
+                    .await;
+                match handle {
+                    Ok(handle) => Some(handle.await_response().await),
+                    // The session worker had already ended, so it never took the request.
+                    Err(ServiceError::TransportClosed) => None,
+                    Err(error) => Some(Err(error)),
+                }
             }.await;
-            Self::response(result)
+            match result {
+                Some(result) => Self::response(result),
+                None => Ok(Response::Unknown { reason: ENDED_BEFORE_DISPATCH }),
+            }
         };
         let result = tokio::select! {
             biased;
@@ -703,6 +845,9 @@ impl Session {
             (Err(error), _) => Err(error),
             (Ok(_), process) => process,
         };
+        if let Some(stderr) = self.stderr.take() {
+            stderr.stop().await;
+        }
         let reclaim = self.reclaim.get_mut().take();
         let reclaimed = if let Some(reclaim) = reclaim {
             reclaim.await
@@ -812,6 +957,30 @@ impl<T: Transport<RoleClient> + 'static> Transport<RoleClient> for ReclaimTransp
         }
         Ok(())
     }
+}
+
+/// The SDK names neither the two attempts of a failed fallback nor the source
+/// of a transport failure in its own message.
+fn negotiation_error(error: &ClientInitializeError) -> anyhow::Error {
+    fn describe(error: &ClientInitializeError) -> String {
+        match error {
+            ClientInitializeError::LegacyFallbackFailed { discover, fallback } => {
+                format!("initialize: {}; server/discover: {}", describe(fallback), describe(discover))
+            }
+            ClientInitializeError::TransportError { error, context } => {
+                let mut text = format!("{context}: {}", error.error);
+                let mut source = error.error.source();
+                while let Some(cause) = source {
+                    let cause_text = cause.to_string();
+                    if !text.contains(&cause_text) { text.push_str(&format!(": {cause_text}")); }
+                    source = cause.source();
+                }
+                text
+            }
+            error => error.to_string(),
+        }
+    }
+    anyhow::Error::msg(describe(error))
 }
 
 fn with_cleanup_error(

@@ -907,6 +907,7 @@ impl BrowserIdentityHandler {
 
 #[async_trait]
 impl NativeTaskHandler for BrowserSessionHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作网页浏览器") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         descriptor_for("browser.session", "browser.session.manage/v1", SESSION_PROMPT)
     }
@@ -951,6 +952,7 @@ impl NativeTaskHandler for BrowserSessionHandler {
 
 #[async_trait]
 impl NativeTaskHandler for BrowserPageHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作网页浏览器") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         descriptor_for("browser.page", "browser.page.observe/v1", PAGE_PROMPT)
     }
@@ -988,6 +990,7 @@ impl NativeTaskHandler for BrowserPageHandler {
 
 #[async_trait]
 impl NativeTaskHandler for BrowserActionHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作网页浏览器") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         descriptor_for("browser.action", "browser.action.perform/v1", ACTION_PROMPT)
     }
@@ -1025,6 +1028,7 @@ impl NativeTaskHandler for BrowserActionHandler {
 
 #[async_trait]
 impl NativeTaskHandler for BrowserControlHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作网页浏览器") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         descriptor_for("browser.control", "browser.control.lease/v1", CONTROL_PROMPT)
     }
@@ -1061,6 +1065,7 @@ impl NativeTaskHandler for BrowserControlHandler {
 
 #[async_trait]
 impl NativeTaskHandler for BrowserIdentityHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作网页浏览器") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         descriptor_for("browser.identity", "browser.identity.manage/v1", IDENTITY_PROMPT)
     }

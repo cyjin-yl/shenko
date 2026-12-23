@@ -198,43 +198,60 @@ async fn mcp(data_dir: &Path, command: CompatMcpCommand) -> Result<()> {
             unit_id,
             enabled,
         } => {
-            let bytes = std::fs::read(&file)
-                .with_context(|| format!("read MCP connection {}", file.display()))?;
-            let connection: McpConnection = serde_json::from_slice(&bytes)
-                .with_context(|| format!("parse MCP connection {}", file.display()))?;
-            let mut node = node_of(data_dir)?;
-            let root = data_dir.join("compat-units");
-            ensure_plugin(&mut node, &root, MCP_UNIT)?;
-            let export = connection.export(&unit_id, false)?;
-            let revision = export.root_revision.clone().unwrap_or_default();
-            let artifact_digest = export.root_artifact_digest.clone();
-            let imported = node.handle_unit_request(UnitRequest::Import {
-                export,
-                package_root: root.to_string_lossy().into_owned(),
-                // Import never enables an adapter on the subject's behalf.
-                enable: Some(false),
-            })?;
-            if enabled {
-                node.handle_unit_request(UnitRequest::SetEnabled {
-                    unit_id: unit_id.clone(),
-                    enabled: true,
-                })?;
-            }
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "unit_id": unit_id,
-                    "revision": revision,
-                    "artifact_digest": artifact_digest,
-                    "imported": imported,
-                    "enabled": node.installed_unit_fact(&unit_id)?.context("imported MCP unit missing")?.enabled,
-                    "connection_attempted": false,
-                    "note": "Importing describes an endpoint. No process was started and no credential was read.",
-                }))?
-            );
+            let report = import_mcp(data_dir, &file, &unit_id, enabled)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
     }
+}
+
+/// Record one connection, then report what the node offers afterwards: the
+/// connection and the adapter that serves it are separate installations.
+#[cfg(feature = "compat-mcp")]
+fn import_mcp(data_dir: &Path, file: &Path, unit_id: &str, enabled: bool) -> Result<Value> {
+    let bytes = std::fs::read(file)
+        .with_context(|| format!("read MCP connection {}", file.display()))?;
+    let connection: McpConnection = serde_json::from_slice(&bytes)
+        .with_context(|| format!("parse MCP connection {}", file.display()))?;
+    let mut node = node_of(data_dir)?;
+    let root = data_dir.join("compat-units");
+    ensure_plugin(&mut node, &root, MCP_UNIT)?;
+    let export = connection.export(unit_id, false)?;
+    let revision = export.root_revision.clone().context("MCP connection export has no revision")?;
+    let artifact_digest = export.root_artifact_digest.clone().context("MCP connection export has no digest")?;
+    let imported = node.handle_unit_request(UnitRequest::Import {
+        export,
+        package_root: root.to_string_lossy().into_owned(),
+        // Import never enables an adapter on the subject's behalf.
+        enable: Some(false),
+    })?;
+    // The node keeps its current version when an older one is imported again.
+    let current = node.current_unit_selection(unit_id)?.context("imported MCP unit missing")?;
+    let selected = current.revision == revision && current.artifact_digest == artifact_digest;
+    if enabled && selected {
+        node.handle_unit_request(UnitRequest::SetEnabled {
+            unit_id: unit_id.to_owned(),
+            enabled: true,
+        })?;
+    }
+    let mut adapter = json!({"unit_id": MCP_UNIT, "enabled": shenko_compat::installation::plugin_enabled(&node, MCP_UNIT)?});
+    if adapter["enabled"] == false {
+        adapter["enable_command"] = json!(format!("shenko compat enable {MCP_UNIT}"));
+    }
+    Ok(json!({
+        "unit_id": unit_id,
+        "revision": revision,
+        "artifact_digest": artifact_digest,
+        "requested_selected": selected,
+        "current_revision": current.revision,
+        "current_artifact_digest": current.artifact_digest,
+        "imported": imported,
+        "enabled": node.current_unit_selection(unit_id)?.context("imported MCP unit missing")?.enabled,
+        "adapter": adapter,
+        "connection_attempted": false,
+        "note": "Importing describes an endpoint. No process was started and no credential was read. \
+The subject can use the connection when requested_selected, enabled and adapter.enabled are all true.",
+    }))
 }
 
 /// Read one selected directory as exact Skill source material.
@@ -586,4 +603,74 @@ mod tests {
     }
 }
 
+#[cfg(all(test, feature = "compat-mcp"))]
+mod import_tests {
+    use super::*;
+    use std::sync::Arc;
 
+    #[tokio::test]
+    async fn an_imported_connection_reaches_a_running_service() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-mcp-import-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let store = store_fixture(&dir)?;
+        let supervisor = shenko_kernel::Supervisor::new(Default::default());
+        supervisor.publish_services().await?;
+        supervisor.spawn(shenko_subject::NativeChildPlugin, (store.clone(), Default::default())).await?;
+        let native = supervisor.context().try_service::<shenko_subject::NativeChildService>()?;
+        let knowledge = Arc::new(shenko_awareness_core::SelfKnowledgeProvider::new("fixture", "fixture"));
+        let cognition = crate::runtime_cognition::install(&supervisor, &store, &dir, &native, &knowledge).await?;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let watcher = crate::runtime_cognition::RuntimeFacts {
+            runtime: supervisor.runtime.clone(), native_child: native.clone(), cognition, self_knowledge: knowledge.clone(),
+        }.watch(&cancel);
+        let capabilities = || knowledge.get("self://runtime/capabilities").map(|resource| resource.content).unwrap_or_default();
+        ensure!(!capabilities().contains("compat.mcp.request:1"));
+
+        // Everything below is what another `shenko compat` process does.
+        let file = dir.join("connection.json");
+        let write = |description: &str| std::fs::write(&file, serde_json::to_vec(&json!({"description": description,
+            "connection": {"transport": "stdio", "program": "/absent", "cwd": null}})).unwrap());
+        write("first search")?;
+        let first = import_mcp(&dir, &file, "mcp.search", true)?;
+        ensure!(first["requested_selected"] == true && first["enabled"] == true && first["adapter"] == json!({
+            "unit_id": "compat.mcp", "enabled": false, "enable_command": "shenko compat enable compat.mcp"}), "{first}");
+        set_enabled(&dir, MCP_UNIT, true)?;
+        write("second search")?;
+        let second = import_mcp(&dir, &file, "mcp.search", true)?;
+        ensure!(second["adapter"] == json!({"unit_id": "compat.mcp", "enabled": true}), "{second}");
+        write("first search")?;
+        let again = import_mcp(&dir, &file, "mcp.search", true)?;
+        ensure!(again["requested_selected"] == false && again["revision"] == first["revision"]
+            && again["current_revision"] == second["revision"], "{again}");
+
+        let shown = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                let text = capabilities();
+                let child_only = text.split_once("只有 child 能用").map_or("", |(_, rest)| rest);
+                if child_only.contains("compat.mcp.request:1") && text.contains("second search") { break; }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }).await;
+        ensure!(shown.is_ok(), "the running service did not show the new installation: {}", capabilities());
+        // The child reads the exact identity instead of a copied digest.
+        let grant = [shenko_types::output::ModelChildTool { kind: "compat.mcp.request".into(), definition_version: 1 }];
+        let description = native.describe_tools(&grant).remove(0).2;
+        ensure!(description.contains(&format!("- second search \"unit\":{{\"unit_id\":\"mcp.search\",\"revision\":{},\"artifact_digest\":{}}}",
+            second["revision"], second["artifact_digest"])) && !description.contains("first search"), "{description}");
+        cancel.cancel();
+        watcher.await?;
+        supervisor.stop().await?;
+        drop((native, supervisor, store));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    fn store_fixture(dir: &Path) -> Result<Arc<shenko_store::Store>> {
+        let store = Arc::new(shenko_store::Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let home = shenko_seed::Bootstrap::new(shenko_seed::SeedConfig { data_dir: dir.to_owned(), ..Default::default() })
+            .prepare(store.ledger.ledger_id())?;
+        crate::runtime_bootstrap::bootstrap_genesis(&store, None, &home.manifest, &shenko_seed::ModelProfile::from_env())?;
+        store.start_subject_dispatcher()?;
+        Ok(store)
+    }
+}

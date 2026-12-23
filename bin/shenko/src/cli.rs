@@ -104,7 +104,8 @@ pub enum CompatMcpCommand {
         /// Unit identity to install under, e.g. `mcp.example-search`.
         #[arg(long)]
         unit_id: String,
-        /// Offer the connection to the subject after importing it.
+        /// Offer the connection after importing it, if the imported version is
+        /// the current one. The adapter `compat.mcp` is enabled separately.
         #[arg(long)]
         enabled: bool,
     },

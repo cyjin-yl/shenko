@@ -3405,6 +3405,7 @@ impl ComputerUseObserveHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ComputerUseCapabilitiesHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作桌面与虚拟机") }
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
@@ -3439,6 +3440,7 @@ impl NativeTaskHandler for ComputerUseCapabilitiesHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ComputerUseVmHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作桌面与虚拟机") }
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
@@ -3560,6 +3562,7 @@ impl ComputerUseLeaseHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ComputerUseSessionHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作桌面与虚拟机") }
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
@@ -3613,6 +3616,7 @@ impl NativeTaskHandler for ComputerUseSessionHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ComputerUseObserveHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作桌面与虚拟机") }
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
@@ -3649,6 +3653,7 @@ impl NativeTaskHandler for ComputerUseObserveHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ComputerUseInputHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作桌面与虚拟机") }
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
@@ -3696,6 +3701,7 @@ impl NativeTaskHandler for ComputerUseInputHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ComputerUseLeaseHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("操作桌面与虚拟机") }
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {

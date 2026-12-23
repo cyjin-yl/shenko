@@ -173,10 +173,11 @@ fn legacy_discover(
     ))
 }
 
-fn body_preview(body: &[u8]) -> String {
-    let body = String::from_utf8_lossy(body);
+/// Values are removed before the cut, which could otherwise leave part of one.
+fn body_preview(body: &[u8], values: &crate::protocol::ResolvedValues) -> String {
+    let body = values.redact(&String::from_utf8_lossy(body));
     if body.len() <= 256 {
-        return body.into_owned();
+        return body;
     }
     let mut end = 256;
     while !body.is_char_boundary(end) {
@@ -290,6 +291,7 @@ pub struct BoundedHttpClient {
     lifetime: Option<TaskTrackerToken>,
     capture_state: crate::protocol::CaptureState,
     connection_capture: crate::protocol::RequestCapture,
+    values: Arc<crate::protocol::ResolvedValues>,
 }
 
 impl BoundedHttpClient {
@@ -298,6 +300,7 @@ impl BoundedHttpClient {
         authorizer: Option<Arc<dyn crate::protocol::HttpRequestAuthorizer>>,
         capture_state: crate::protocol::CaptureState,
         connection_capture: crate::protocol::RequestCapture,
+        values: Arc<crate::protocol::ResolvedValues>,
     ) -> Self {
         Self {
             client,
@@ -306,6 +309,7 @@ impl BoundedHttpClient {
             lifetime: None,
             capture_state,
             connection_capture,
+            values,
         }
     }
 
@@ -546,7 +550,7 @@ impl StreamableHttpClient for BoundedHttpClient {
                     return Err(error.into());
                 }
                 return Err(StreamableHttpError::UnexpectedServerResponse(Cow::Owned(
-                    format!("HTTP {status}: {}", body_preview(&body)),
+                    format!("HTTP {status}: {}", body_preview(&body, &self.values)),
                 )));
             }
             match content_type.as_deref() {
@@ -582,7 +586,7 @@ impl StreamableHttpClient for BoundedHttpClient {
                         Err(error) => Err(StreamableHttpError::UnexpectedServerResponse(
                             Cow::Owned(format!(
                                 "could not parse JSON response as ServerJsonRpcMessage: {error}: {}",
-                                body_preview(&body)
+                                body_preview(&body, &self.values)
                             )),
                         )),
                     }

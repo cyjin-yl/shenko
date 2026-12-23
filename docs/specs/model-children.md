@@ -144,6 +144,11 @@ kind 为空）保留原文与结构诊断；当次不执行任何控制，并在
 * 只有 `spec.tools` 里列出的 `(kind, definition_version)` 才被允许；
 * 只有 **registry 里真实注册**的 handler 才会出现在给 child 的工具目录里
   （`NativeChildService::describe_tools`：作者写下的工具名不等于能力）；
+* handler 的 `installed_facts` 是调用所需的安装事实（例如当前 MCP 连接的确切身份），
+  child 启动时读取一次，接在该工具说明之后；同样的事实给出同样的文本；
+* 主体只能直接调用 `SUBJECT_DELEGABLE_KINDS` 中的 kind 和 `model.child`。`model.child` 的工具说明
+  列出其余已注册的 kind，按 handler 的 `purpose` 分组，不超过 2304 字节，只随注册表变化；
+  没有 `prompt_section` 的内部定义不列出；
 * 未授权的工具 → 结果 `not_allowed`；未注册的工具 → 结果 `unavailable`；
   handler 失败 → 结果 `failed`；结果尚未落地 → `unknown`。
   这些都以事实形式回灌给模型，不伪装成成功。

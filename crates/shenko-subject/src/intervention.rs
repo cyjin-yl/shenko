@@ -734,6 +734,7 @@ impl InferenceRecoverySource for InterventionReceiptSink {
 
 #[async_trait]
 impl NativeTaskHandler for PmaEvaluateHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("判断是否提醒主体") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: PMA_EVALUATE_KIND.into(),

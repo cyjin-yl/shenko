@@ -6,6 +6,88 @@ use tracing::info;
 
 use crate::{compat, node_sync, obelisk};
 
+/// How often the running service compares its registries and its Node with the
+/// facts it last rendered.
+const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The registries that `self://runtime/capabilities` and the native contracts
+/// are rendered from.
+pub(crate) struct RuntimeFacts {
+    pub(crate) runtime: Arc<shenko_kernel::PluginRuntime>,
+    pub(crate) native_child: Arc<shenko_subject::NativeChildService>,
+    pub(crate) cognition: Arc<shenko_awareness_core::CognitionCatalog>,
+    pub(crate) self_knowledge: Arc<shenko_awareness_core::SelfKnowledgeProvider>,
+}
+
+impl RuntimeFacts {
+    fn refresh(&self) -> Result<()> {
+        let (direct, child_only) = self.native_child.definitions_by_caller();
+        self.self_knowledge.install_runtime_capabilities(&direct, &child_only, &self.cognition.units()?);
+        let contracts: Vec<shenko_awareness_core::SelfContractRecord> = self.native_child
+            .installed_descriptors()
+            .into_iter()
+            .map(|descriptor| -> Result<_> {
+                let contract_digest = shenko_types::object::Digest::blake3(
+                    &serde_json::to_vec(&serde_json::json!({
+                        "kind": descriptor.kind,
+                        "definition_version": descriptor.definition_version,
+                        "role_revision": descriptor.role_revision,
+                        "authority_refs": descriptor.authority_refs,
+                    }))
+                    .context("native descriptor contract JSON")?,
+                );
+                Ok(shenko_awareness_core::SelfContractRecord {
+                    capability_id: descriptor.kind.clone(),
+                    contract: format!("self://runtime/contracts/{}", descriptor.kind),
+                    contract_digest: contract_digest.0,
+                    implementation: descriptor.implementation(),
+                    documentation: vec![],
+                    recovery: vec![],
+                    conformance_cases: vec![],
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.self_knowledge.install_contracts(&contracts);
+        // The live agent-visible capability catalog names what this
+        // process currently offers; the snapshot is a registry view, not
+        // a product list.
+        self.self_knowledge.install_agent_capabilities(&self.runtime.agent_capabilities());
+        Ok(())
+    }
+
+    /// What the rendered facts depend on. The Node token also covers a unit
+    /// that another process imported, enabled or disabled.
+    fn token(&self) -> Result<(u64, u64, (i64, u64))> {
+        Ok((self.native_child.registry_revision(), self.runtime.revision(),
+            self.cognition.node().lock().change_token()?))
+    }
+
+    /// Render again whenever an adapter generation, a provider or an
+    /// installed unit changes, until `cancel` ends the run.
+    pub(crate) fn watch(self, cancel: &tokio_util::sync::CancellationToken) -> tokio::task::JoinHandle<()> {
+        let facts = Arc::new(self);
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let mut rendered = None;
+            loop {
+                let reader = Arc::clone(&facts);
+                // Node reads can wait for a writer in another process.
+                let pass = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let token = reader.token()?;
+                    if rendered != Some(token) { reader.refresh()?; }
+                    Ok(token)
+                }).await.map_err(anyhow::Error::from).and_then(std::convert::identity);
+                match pass {
+                    Ok(token) => rendered = Some(token),
+                    Err(error) => tracing::warn!(error = %format!("{error:#}"),
+                        "runtime capability facts could not be read; keeping the previous view"),
+                }
+                if cancel.run_until_cancelled(tokio::time::sleep(REFRESH_INTERVAL)).await.is_none() { break; }
+            }
+        })
+    }
+}
+
 pub(crate) async fn install(
     supervisor: &shenko_kernel::Supervisor,
     store: &Arc<shenko_store::Store>,
@@ -162,40 +244,12 @@ pub(crate) async fn install(
         .await?;
     // Record what actually registered so self-knowledge answers from
     // the real registries instead of a stale product feature list.
-    self_knowledge.install_runtime_capabilities(
-        &native_child.installed_definitions(),
-        &cognition.units()?,
-    );
-    let contracts: Vec<shenko_awareness_core::SelfContractRecord> = native_child
-        .installed_descriptors()
-        .into_iter()
-        .map(|descriptor| -> Result<_> {
-            let contract_digest = shenko_types::object::Digest::blake3(
-                &serde_json::to_vec(&serde_json::json!({
-                    "kind": descriptor.kind,
-                    "definition_version": descriptor.definition_version,
-                    "role_revision": descriptor.role_revision,
-                    "authority_refs": descriptor.authority_refs,
-                }))
-                .context("native descriptor contract JSON")?,
-            );
-            Ok(shenko_awareness_core::SelfContractRecord {
-                capability_id: descriptor.kind.clone(),
-                contract: format!("self://runtime/contracts/{}", descriptor.kind),
-                contract_digest: contract_digest.0,
-                implementation: descriptor.implementation(),
-                documentation: vec![],
-                recovery: vec![],
-                conformance_cases: vec![],
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    self_knowledge.install_contracts(&contracts);
-    // The live agent-visible capability catalog names what this
-    // process currently offers; the snapshot is a registry view, not
-    // a product list. Providers that register later (e.g. the broker)
-    // refresh the view with a second, idempotent call below.
-    self_knowledge.install_agent_capabilities(&supervisor.runtime.agent_capabilities());
+    RuntimeFacts {
+        runtime: Arc::clone(&supervisor.runtime),
+        native_child: Arc::clone(native_child),
+        cognition: Arc::clone(&cognition),
+        self_knowledge: Arc::clone(self_knowledge),
+    }.refresh()?;
     // the build manifest and the source index are runtime
     // facts of this artifact, not of the repository's main branch.
     self_knowledge.install_manifest_resource();

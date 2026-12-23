@@ -850,6 +850,7 @@ impl NapCatContactsHandler {
 
 #[async_trait]
 impl NativeTaskHandler for NapCatContactsHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("QQ 联系人与会话") }
     fn input_schema(&self) -> serde_json::Value {
         match self.surface {
             QuerySurface::Contacts => shenko_types::tool::parameters_for::<ContactInput>(),

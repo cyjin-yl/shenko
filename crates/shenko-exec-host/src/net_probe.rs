@@ -575,6 +575,7 @@ impl NetProbeHandler {
 
 #[async_trait]
 impl NativeTaskHandler for NetProbeHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("探测网络端点") }
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {

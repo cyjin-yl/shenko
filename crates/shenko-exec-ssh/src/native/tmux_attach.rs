@@ -160,6 +160,7 @@ fn freeze_tmux_seat(
 
 #[async_trait]
 impl NativeTaskHandler for TmuxSeatAttachHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("外部 coding agent 会话") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "tmux.seat".into(),
@@ -377,6 +378,7 @@ struct SeatSubmitFrozen {
 
 #[async_trait]
 impl NativeTaskHandler for SeatSubmitHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("外部 coding agent 会话") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "seat.submit".into(),

@@ -303,6 +303,7 @@ impl HostPrintfHandler {
 
 #[async_trait]
 impl NativeTaskHandler for HostPrintfHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("原样输出文本") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "host.printf".into(),

@@ -298,6 +298,7 @@ async fn bind_acp_seat(
 
 #[async_trait]
 impl NativeTaskHandler for SeatAcpHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("外部 coding agent 会话") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "seat.acp".into(),

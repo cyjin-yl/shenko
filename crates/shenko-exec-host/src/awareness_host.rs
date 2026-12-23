@@ -301,6 +301,7 @@ impl AwarenessNoticeHandler {
 
 #[async_trait]
 impl NativeTaskHandler for AwarenessNoticeHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("觉察提示") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: NOTICE_KIND.into(),

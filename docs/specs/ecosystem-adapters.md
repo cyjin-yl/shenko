@@ -59,7 +59,11 @@ shenko compat skill read  skill.example --revision <rev> [--artifact-digest blak
 
 `status` 和 `skill read` 使用 Node 的只读打开方式，不初始化或迁移安装；损坏安装直接报错，
 不伪装成可用性为 false 的成功命令。`skill read` 使用既有安装 CAS 的只读打开方式，也不初始化
-CAS 目录。导入结果中的 enabled 是实际安装状态；重导入保留状态时不会仅回显命令参数。旧版本
+CAS 目录。`mcp import` 的结果分开报告三件事：连接单元是否启用（`enabled`）、适配器
+`compat.mcp` 是否启用（`adapter.enabled`，未启用时附 `enable_command`）、本次请求的版本是否成为
+当前版本（`requested_selected`，以及 `current_revision` 和 `current_artifact_digest`）。重新导入
+一个已保留的旧版本不会改变当前版本，此时 `--enabled` 也不启用另一个版本。
+导入结果中的 enabled 是实际安装状态；重导入保留状态时不会仅回显命令参数。旧版本
 资源仍可读取，同一 revision 有多个摘要时必须明确指定摘要。状态列表只读取安装 metadata，
 不为展示标题而导出全部资源闭包。
 
@@ -81,7 +85,9 @@ CAS 目录。导入结果中的 enabled 是实际安装状态；重导入保留�
 `streamable_http` 变体接受 `url` 与 `header_env_refs`，要求 HTTP(S)、无 URL 内嵌凭据、无
 fragment。两种变体里的凭据都只写**环境变量名**：连接时才解析，stdio 子进程 `env_clear()` 后
 只注入被引用项，HTTP 头部值标记为 sensitive。适配器不把这些解析出的值复制回安装资料，
-第三方 stderr 也不继承 Shenko 的终端。此边界不保证用户提供的配置字面值或服务返回内容
+第三方 stderr 也不继承 Shenko 的终端：会话期间持续读取，只在内存中保留最后 8 KiB。server
+启动后在协商期间退出时，失败原因包含退出状态和最后至多 1 KiB 的 stderr。失败原因中出现的被引用
+变量的值替换为 `[value of 变量名]`；替换先于截断，因此不会留下值的一部分。此边界不保证用户提供的配置字面值或服务返回内容
 不含敏感信息；原始请求与观察会按既有证据机制保留，不能把环境引用机制当作通用脱敏器。
 
 请求是显式的一次协议交换：
@@ -106,7 +112,12 @@ min(请求方配置, 16 MiB)；超限的一次请求结算为 unknown，不重�
 | --- | --- | --- |
 | 收到 result，`isError:false` | `received`，`RemoteCompleted` | 否，只证明这次交换被观察到 |
 | 收到 result，`isError:true` | `rejected/failed` | 否 |
-| 超时 / 取消 / 传输不确定 | `unknown`，`EffectStatus::Unknown` | 否，且不声称远端已停止 |
+| 请求没有发出：输入或单元身份无效、环境变量缺失、程序不存在、协商失败、连接在派发前已结束 | `not_sent`，`request_sent:false`，`Failed` 与 `EffectStatus::None`，附完整原因 | 否；server 若已启动，它自身的行为没有被观察 |
+| 派发之后超时 / 取消 / 传输不确定 | `unknown`，`EffectStatus::Unknown` | 否，且不声称远端已停止 |
+
+得到 `compat.mcp.request` 的 child 在工具目录里直接看到当前启用的连接：每行是单元描述和可原样
+复制的 `unit`（`unit_id`、`revision`、`artifact_digest`）。列表在 child 启动时从 Node 读取，按
+`unit_id` 排序，不超过 2 KiB，超出部分给出数量；安装不变时文本不变。
 
 分页、`input_required` 续接与后续调用都是调用方显式的下一次请求，适配器不猜、不循环、不
 自动重发。过期 session 不重连重发（SDK 的 `reinit_on_expired_session` 关闭）；HTTP 重定向与

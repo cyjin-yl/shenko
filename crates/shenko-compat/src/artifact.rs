@@ -132,10 +132,11 @@ fn descriptor() -> anyhow::Result<NativeTaskDescriptor> {
 struct Handler(Arc<Runtime>);
 #[async_trait]
 impl NativeTaskHandler for Handler {
+    fn purpose(&self) -> Option<&'static str> { Some("MCP 与 Skill 调用记录") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> { descriptor() }
     fn capabilities(&self) -> Vec<NativeCapabilityDeclaration> {
         vec![NativeCapabilityDeclaration { capability_id: NAME.into(), version: "1".into(), description: PROMPT.into(),
-            usage: Some("delegate:compat.artifact.read:1 {\"digest\":\"blake3:...\",\"offset\":0,\"limit\":131072}".into()) }]
+            usage: Some("child tool [tool:compat.artifact.read:1] {\"digest\":\"blake3:...\",\"offset\":0,\"limit\":131072}".into()) }]
     }
     fn effect_contracts(&self) -> anyhow::Result<Vec<EffectContract>> {
         let descriptor = descriptor()?;

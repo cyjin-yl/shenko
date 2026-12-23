@@ -686,6 +686,7 @@ mod tests {
         // the caller actually populated.
         knowledge.install_runtime_capabilities(
             &[("self.knowledge.query".into(), 1)],
+            &[("fixture.child-only".into(), 1)],
             &[],
         );
 
@@ -741,12 +742,10 @@ mod tests {
         let (get, outcome) =
             query(serde_json::json!({"op":"get","uri":"self://runtime/capabilities"})).unwrap();
         assert_eq!(outcome, OperationOutcome::Succeeded);
-        assert!(
-            get["resource"]["content"]
-                .as_str()
-                .unwrap()
-                .contains("self.knowledge.query:1")
-        );
+        let content = get["resource"]["content"].as_str().unwrap();
+        let (direct, child_only) = content.split_once("只有 child 能用").unwrap();
+        assert!(direct.contains("self.knowledge.query:1") && !direct.contains("fixture.child-only"));
+        assert!(child_only.contains("fixture.child-only:1"));
 
         let (miss, outcome) =
             query(serde_json::json!({"op":"get","uri":"self://runtime/teleportation"})).unwrap();

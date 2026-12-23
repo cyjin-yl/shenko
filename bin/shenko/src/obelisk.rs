@@ -511,6 +511,7 @@ pub fn handler(
 
 #[async_trait]
 impl NativeTaskHandler for Handler {
+    fn purpose(&self) -> Option<&'static str> { Some("外部 agent 历史") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(descriptor())
     }

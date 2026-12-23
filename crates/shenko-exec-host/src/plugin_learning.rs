@@ -337,6 +337,7 @@ impl PluginLearningHandler {
 
 #[async_trait]
 impl NativeTaskHandler for PluginLearningHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("学习与补全能力") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "plugin.learning".into(),

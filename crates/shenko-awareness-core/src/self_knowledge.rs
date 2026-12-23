@@ -173,7 +173,8 @@ pub struct SelfKnowledgeProvider {
     generation_revision: AtomicU64,
     contracts: RwLock<Vec<SelfContractRecord>>,
     /// The native finite-child definitions this instance actually registered.
-    native_definitions: RwLock<Vec<(String, u32)>>,
+    /// The definitions the subject calls, then those only a child can use.
+    native_definitions: RwLock<(Vec<(String, u32)>, Vec<(String, u32)>)>,
     /// The cognition units this instance actually installed.
     cognition_units: RwLock<Vec<crate::cognition::CognitionUnit>>,
     /// The live agent-visible capability catalog of the runtime registry.
@@ -222,7 +223,7 @@ impl SelfKnowledgeProvider {
             state_revision: AtomicU64::new(1),
             generation_revision: AtomicU64::new(1),
             contracts: RwLock::new(vec![]),
-            native_definitions: RwLock::new(vec![]),
+            native_definitions: RwLock::default(),
             cognition_units: RwLock::new(vec![]),
             agent_capabilities: RwLock::new(vec![]),
             channel_capabilities: RwLock::new(vec![]),
@@ -344,10 +345,11 @@ impl SelfKnowledgeProvider {
 
     /// Record what this instance actually installed, R124.
     ///
-    /// `self://runtime/capabilities` is built from the real registries at
-    /// startup, not from a template: `native_definitions` are the registered
-    /// finite-child `(kind, version)` pairs and `cognition_units` the installed
-    /// cognition units with version and state. The live agent-visible
+    /// `self://runtime/capabilities` is built from the real registries, not from
+    /// a template: `direct` are the registered `(kind, version)` pairs the
+    /// subject calls itself, `child_only` those it can only grant to a finite
+    /// child, and `cognition_units` the installed cognition units with version
+    /// and state. The live agent-visible
     /// capability catalog is added separately by
     /// [`SelfKnowledgeProvider::install_agent_capabilities`]; all three
     /// sections are rendered into the same resource. A capability absent
@@ -355,10 +357,11 @@ impl SelfKnowledgeProvider {
     /// not blend registry facts with a static product feature list.
     pub fn install_runtime_capabilities(
         &self,
-        native_definitions: &[(String, u32)],
+        direct: &[(String, u32)],
+        child_only: &[(String, u32)],
         cognition_units: &[crate::cognition::CognitionUnit],
     ) {
-        *self.native_definitions.write() = native_definitions.to_vec();
+        *self.native_definitions.write() = (direct.to_vec(), child_only.to_vec());
         *self.cognition_units.write() = cognition_units.to_vec();
         self.render_runtime_capabilities();
     }
@@ -407,21 +410,30 @@ impl SelfKnowledgeProvider {
     /// product feature list: a capability absent from this text is absent
     /// from the running instance.
     fn render_runtime_capabilities(&self) {
-        let native_definitions = self.native_definitions.read().clone();
+        let (direct, child_only) = self.native_definitions.read().clone();
         let cognition_units = self.cognition_units.read().clone();
         let agent_capabilities = self.agent_capabilities.read().clone();
         let channel_capabilities = self.channel_capabilities.read().clone();
         let mut content = String::from(
-            "本实例启动时实际注册的能力（注册表快照；不是产品全量功能清单，\
+            "本实例当前实际注册的能力（注册表快照，安装变化后更新；不是产品全量功能清单，\
             未列出的能力不存在于当前实例）。\n\n\
-            已注册的 native definitions（用 [delegate:kind:version] 委派有限 child）：",
+            你能直接调用的 native 任务（格式 kind:version；调用工具表中的同名工具）：",
         );
-        if native_definitions.is_empty() {
-            content.push_str("\n- （无）");
-        }
-        for (kind, version) in native_definitions {
-            content.push_str(&format!("\n- {kind}:{version}"));
-        }
+        let list = |content: &mut String, definitions: Vec<(String, u32)>| {
+            if definitions.is_empty() {
+                content.push_str("\n- （无）");
+            }
+            for (kind, version) in definitions {
+                content.push_str(&format!("\n- {kind}:{version}"));
+            }
+        };
+        list(&mut content, direct);
+        content.push_str(
+            "\n\n只有 child 能用的 native 任务（格式 kind:version；你直接调用会被拒绝。\
+            委派 model.child，在 tools 中写 {\"kind\":\"…\",\"definition_version\":版本}，\
+            child 再用 [tool:kind:version] {json} 调用）：",
+        );
+        list(&mut content, child_only);
         content.push_str("\n\n已安装的认知单元（安装权威：Node 安装单元）：");
         if cognition_units.is_empty() {
             content.push_str("\n- （无）");
@@ -498,6 +510,13 @@ impl SelfKnowledgeProvider {
             }
         }
         let revision = self.build_manifest.read().source_revision.clone();
+        // An unchanged registry keeps the resource a reader already cited.
+        if self.resources.read().iter().any(|resource| resource.uri == "self://runtime/capabilities"
+            && resource.status == ResourceStatus::Current && resource.content == content
+            && resource.source_revision.as_ref() == Some(&revision))
+        {
+            return;
+        }
         self.install_resource(SelfResource {
             resource_id: EntityId::new(),
             kind: SelfResourceKind::Runtime,

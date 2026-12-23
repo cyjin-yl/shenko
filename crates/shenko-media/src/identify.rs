@@ -470,6 +470,7 @@ impl MediaIdentifyHandler {
 
 #[async_trait]
 impl NativeTaskHandler for MediaIdentifyHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("媒体转写与说话人") }
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "media.identify".into(),

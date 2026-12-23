@@ -173,6 +173,7 @@ struct Handler(Arc<PoppyRuntime>);
 
 #[async_trait]
 impl NativeTaskHandler for Handler {
+    fn purpose(&self) -> Option<&'static str> { Some("Poppy 账号与购物") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(descriptor())
     }

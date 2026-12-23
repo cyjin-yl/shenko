@@ -305,6 +305,7 @@ impl RetentionApplyHandler {
 
 #[async_trait]
 impl NativeTaskHandler for RetentionApplyHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("归档或遗忘内容") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "retention.apply".into(),

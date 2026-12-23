@@ -889,6 +889,7 @@ impl IssueSubmitHandler {
 
 #[async_trait]
 impl NativeTaskHandler for IssueSubmitHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("写 issue 草稿") }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "issue.submit".into(),

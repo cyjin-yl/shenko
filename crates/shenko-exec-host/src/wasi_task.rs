@@ -990,6 +990,7 @@ impl WasiExecHandler {
 
 #[async_trait]
 impl NativeTaskHandler for WasiExecHandler {
+    fn purpose(&self) -> Option<&'static str> { Some("沙箱中运行程序") }
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
