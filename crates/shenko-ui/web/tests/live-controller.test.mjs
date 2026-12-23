@@ -1477,7 +1477,7 @@ test('entries without a ledger position keep a total order instead of NaN-arbitr
   await setImmediate();
   intent(controller, 'composer', 'composer.draft', { value: '尚无回执的输入' });
   intent(controller, 'composer', 'composer.append');
-  const stream = (messageId, extra) => ({
+  const liveStreamChunk = (messageId, extra) => ({
     schema_version: 2, type: 'stream_part', role: 'subject',
     content: '流式正文', message_id: messageId, part_id: 'text/0',
     part_revision: `stream-rev-${messageId}`, chunk_seq: 0, terminal: false,
@@ -1486,9 +1486,9 @@ test('entries without a ledger position keep a total order instead of NaN-arbitr
     request_id: `req-${messageId}`, attempt_id: `att-${messageId}`,
     ...extra,
   });
-  socket.receive(stream('step-19', { recorded_at: '2026-01-01T00:00:00Z' }));
-  socket.receive(stream('step-20'));
-  socket.receive(stream('step-21'));
+  socket.receive(liveStreamChunk('step-19', { recorded_at: '2026-01-01T00:00:00Z' }));
+  socket.receive(liveStreamChunk('step-20'));
+  socket.receive(liveStreamChunk('step-21'));
   // A stream part with its own clock precedes the pending attempt's clock;
   // attempts with a clock precede ones without; the two clock-less streams
   // keep arrival order. The old comparator returned NaN for every pair here,

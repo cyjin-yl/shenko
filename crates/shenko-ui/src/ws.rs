@@ -619,7 +619,8 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                         let note = serde_json::json!({ "schema_version": 2, "type": "replay_caught_up" });
                         if socket.send(Message::Text(note.to_string().into())).await.is_err() { break; }
                     }
-                    Some(CommittedLane::Message(out, replayed)) => {
+                    Some(CommittedLane::Message(boxed, replayed)) => {
+                        let out = *boxed;
                         active_stream_messages.retain(|origin| origin.message != out.step_id);
                         if out.identity_revision.is_some() && out.identity_revision != identity_revision {
                             identity_revision = out.identity_revision;
@@ -940,8 +941,10 @@ async fn recv_outbox(rx: &mut Option<broadcast::Receiver<OutboxMessage>>) -> Opt
 /// One event of the committed replay lane: a durable message (with whether it
 /// belongs to the connection's initial replay), or the moment the initial
 /// replay drained for this connection.
+/// The message is boxed to keep the caught-up variant from dragging the
+/// whole envelope into every lane size (clippy::large_enum_variant).
 enum CommittedLane {
-    Message(OutboxMessage, bool),
+    Message(Box<OutboxMessage>, bool),
     CaughtUp,
 }
 
@@ -954,7 +957,7 @@ async fn recv_committed(
     wake: &mut Option<broadcast::Receiver<OutboxMessage>>,
 ) -> Option<CommittedLane> {
     let Some(store) = &state.store else {
-        return recv_outbox(wake).await.map(|m| CommittedLane::Message(m, false));
+        return recv_outbox(wake).await.map(|m| CommittedLane::Message(Box::new(m), false));
     };
     let Some(subject_id) = state.subject_id else {
         // Missing or ambiguous local identity never selects another subject.
@@ -963,7 +966,7 @@ async fn recv_committed(
     loop {
         if let Some(out) = history.pop_front() {
             *cursor = (out.replay_seq, Some(out.step_id));
-            return Some(CommittedLane::Message(out, !*caught_up));
+            return Some(CommittedLane::Message(Box::new(out), !*caught_up));
         }
         tokio::time::sleep_until(*poll_at).await;
         match shenko_subject::outbox::committed_after(store, subject_id, cursor.0, cursor.1, 64) {
