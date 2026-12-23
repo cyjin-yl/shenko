@@ -1103,9 +1103,9 @@ fn unattested_changes_are_retained_and_deletions_publish() -> Result<()> {
 
     fixture.write_worktree("notes/external.md", "# 外部写法\n\n没人归属的正文\n".as_bytes())?;
     assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
-    let candidates = fixture.store.memory_document_candidate_ids(fixture.agent, None, 10)?;
+    let candidates = fixture.store.memory_document_candidates_after(fixture.agent, 0, 10)?;
     assert_eq!(candidates.len(), 1, "the change is retained and observable");
-    let candidate = fixture.store.memory_document_intent(candidates[0])?
+    let candidate = fixture.store.memory_document_intent(candidates[0].1)?
         .context("the retained candidate has a record")?;
     assert_eq!(candidate.state, MemoryDocumentIntentState::Candidate);
     assert!(candidate.provenance.is_none());
@@ -1119,12 +1119,12 @@ fn unattested_changes_are_retained_and_deletions_publish() -> Result<()> {
     assert_eq!(
         fixture
             .store
-            .memory_document_candidate_ids(fixture.agent, None, 10)?
+            .memory_document_candidates_after(fixture.agent, 0, 10)?
             .len(),
         1
     );
     assert_eq!(fixture.documents.publish_pending(fixture.agent)?, 0);
-    let outcome = fixture.documents.publish(candidates[0])?;
+    let outcome = fixture.documents.publish(candidates[0].1)?;
     assert!(
         matches!(outcome, MemoryDocumentPublishOutcome::Rejected { .. }),
         "publishing a candidate directly must be refused, got {outcome:?}"
