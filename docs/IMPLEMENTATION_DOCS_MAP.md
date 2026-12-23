@@ -164,6 +164,10 @@
   - [§8](specs/wasm-home.md#spec-8)、[§9](specs/self-update.md#spec-9)、[§10](specs/durable-state.md#spec-10)
   - docs/specs/wasm-home.md
 
+- **模型 child 的 WASM shell（shenko-exec-host：BashHandler；端口 `crates/shenko-wasm/ports/bash-wasi`）** — 已接线；安装里有 `bash` 模块时登记 `bash` 第 1 版
+  - 授给 child 的工具在 shell 里是命令，每次使用是独立的持久子任务；合同、引擎依据和限制见 [WASM 工具](specs/wasm-tools.md#bash-child)
+  - 真实模块测试 `bash_task::tests::the_real_shell_runs_pipelines_files_and_tools` 需要 `SHENKO_BASH_WASM`，默认跳过
+
 - **WASM 家园 COW（copy_on_write mount）** — 未实现（`MountSpec::validate` 明确以 `MOUNT_MODE_UNSUPPORTED` 拒绝，不降级为直接读写）
   - [§8.3](specs/wasm-home.md#spec-8-3) / A08
   - docs/specs/wasm-home.md

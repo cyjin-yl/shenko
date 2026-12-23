@@ -8,7 +8,7 @@ use shenko_types::{
     ids::EntityId,
     object::{Digest, ObjectRef},
     operation::OperationRecord,
-    output::ModelChildBudget,
+    output::{ModelChildBudget, ModelChildTool},
     task::{TaskOwner, TaskRecord},
 };
 
@@ -117,6 +117,37 @@ impl Store {
         )?;
         ensure!(budget.is_finite(), "model child budget is not finite");
         Ok(budget)
+    }
+
+    /// The nearest model child above a task: the direct owner of a tool call,
+    /// or the child whose shell made it. `None` when no model child owns the
+    /// task.
+    pub fn model_child_above(&self, task_id: EntityId) -> Result<Option<TaskRecord>> {
+        let mut task = self.get_task(task_id)?.context("task missing")?;
+        for _ in 0..64 {
+            let TaskOwner::Task { id } = task.owner else {
+                return Ok(None);
+            };
+            task = self.get_task(id)?.context("task owner missing")?;
+            if task.kind == MODEL_CHILD_KIND {
+                return Ok(Some(task));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The nearest model child above a task, and the tools its sealed contract
+    /// grants it.
+    pub fn granting_model_child(
+        &self,
+        task_id: EntityId,
+    ) -> Result<Option<(EntityId, Vec<ModelChildTool>)>> {
+        let Some(child) = self.model_child_above(task_id)? else {
+            return Ok(None);
+        };
+        let contract = self.model_child_contract(&child)?;
+        let tools = contract.pointer("/spec/tools").cloned().unwrap_or_else(|| serde_json::json!([]));
+        Ok(Some((child.task_id, serde_json::from_value(tools)?)))
     }
 
     pub fn model_child_budget_usage(&self, task_id: EntityId) -> Result<ModelChildBudgetUsage> {

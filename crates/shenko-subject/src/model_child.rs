@@ -585,7 +585,7 @@ pub(crate) fn check_continuation_allocations(store: &Store, intents: &[Delegatio
 /// A deterministic identity derived from stable facts. The same facts always
 /// produce the same identity, so a restarted child reuses its own steps and
 /// tool calls instead of creating a second run.
-fn derived_id(namespace: &str, parts: &[&str]) -> EntityId {
+pub fn derived_id(namespace: &str, parts: &[&str]) -> EntityId {
     let mut hasher = blake3::Hasher::new();
     hasher.update(namespace.as_bytes());
     for part in parts {
@@ -2877,6 +2877,12 @@ impl ModelChildHandler {
             return Ok(missing());
         };
         let Some(operation) = self.store.get_operation(operation_id)? else {
+            // The handler failed before it armed anything: the call is over
+            // and its park holds the reason.
+            if shenko_store::child::park_reason(&task) == Some("handler_failed") {
+                let detail = task.memos.get("native_diagnostic").and_then(|diagnostic| diagnostic["detail"].as_str());
+                return Ok(format!("failed: {}; nothing was executed", detail.unwrap_or("the tool handler failed")));
+            }
             return Ok(missing());
         };
         let observation = crate::child::NativeChildService::unsettled_tool_outcome(

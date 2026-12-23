@@ -4050,3 +4050,89 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
     let _ = run.await;
     Ok(())
 }
+
+/// A tool that refuses its input before it armed an operation did nothing.
+/// The child reads the reason, and its own result is not held back.
+#[tokio::test]
+async fn tool_refused_before_arming_is_a_failure_the_child_reads_and_outlives() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    use shenko_types::operation::OperationRecord;
+
+    struct RefusingTool(EntityId);
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for RefusingTool {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
+            Ok(NativeTaskDescriptor {
+                kind: "fixture.refusing".into(),
+                definition_version: 1,
+                implementation_ref: ImplementationRef {
+                    plugin_id: self.0,
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                    registry_revision: 0,
+                },
+                role_revision: "native-child/1".into(),
+                authority_refs: vec!["fixture.refusing/1".into()],
+                prompt_section: Some("Refuse every input.".into()),
+            })
+        }
+        async fn execute(&self, _: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+            anyhow::bail!("field session_id is missing")
+        }
+        async fn reconcile(&self, _: &TaskRecord, _: EntityId) -> anyhow::Result<OperationRecord> {
+            anyhow::bail!("nothing to reconcile")
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let mut wires = vec![];
+        for text in ["[tool:fixture.refusing:1] {\"payload\":1}", "The tool refused the input."] {
+            let (mut socket, wire) = read_wire(&listener).await;
+            wires.push(wire);
+            let raw = serde_json::json!({
+                "choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":12,"completion_tokens":7},
+            })
+            .to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await?;
+            socket.shutdown().await?;
+        }
+        Ok::<_, anyhow::Error>(wires)
+    });
+    let (broker, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle, subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
+        "goal":"Call the tool once.","system_prompt":"Report what the tool said.",
+        "model":"evidence-child","max_tokens":64,
+        "budget":{"max_steps":3,"max_total_tokens":192,"max_tool_calls":3},
+        "tools":[{"kind":"fixture.refusing","definition_version":1}]
+    }))).await;
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("the subject admitted the finite child")?
+        .1;
+    native.install(Arc::new(RefusingTool(EntityId::new())))?;
+    let run = tokio::spawn(broker.run());
+    drive_until(
+        &native,
+        || store.native_task_result(task.task_id).unwrap().is_some(),
+        || format!("child={:?}", store.external_task(task.task_id).map(|task| task.state)),
+    )
+    .await;
+    let wires = server.await??;
+    let feedback = wires[1]["messages"].to_string();
+    assert!(feedback.contains("field session_id is missing; nothing was executed"), "{feedback}");
+    let result = store.native_task_result(task.task_id)?.context("the child settled")?;
+    assert!(matches!(result.outcome, shenko_types::task::TaskOutcome::Succeeded), "{:?}", result.outcome);
+    native.close_and_join(0).await;
+    run.abort();
+    let _ = run.await;
+    Ok(())
+}

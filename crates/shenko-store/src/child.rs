@@ -1402,22 +1402,28 @@ impl Store {
         implementation: ImplementationRef,
     ) -> Result<Option<NativeTaskClaim>> {
         if self.get_task(tool_task_id)?.is_some() { return Ok(None); }
-        if parent.kind == crate::external::MODEL_CHILD_KIND
-            && let Some(refusal) = self.model_child_tool_refusal(parent.task_id, tool_task_id)?
+        let (head, mut position) = self.task_admission_position(parent.task_id,
+            format!("task/{tool_task_id}/create"))?;
+        // A call spends the balance of the nearest model child above it: the
+        // parent itself, or the child whose shell made the call. The call
+        // consumes that child's revision at the authority source as well as
+        // locally, so siblings cannot both reserve against the same balance.
+        // Every other task in the chain is only read.
+        let payer = position.expected_tasks.iter()
+            .position(|task| task.kind == crate::external::MODEL_CHILD_KIND)
+            .map(|index| (index, position.expected_tasks[index].task_id));
+        if let Some((_, payer)) = payer
+            && let Some(refusal) = self.model_child_tool_refusal(payer, tool_task_id)?
         {
             return Err(refusal.into());
         }
-        let (head, mut position) = self.task_admission_position(parent.task_id,
-            format!("task/{tool_task_id}/create"))?;
         let current_parent = position.expected_tasks.first().context("tool parent missing")?;
         ensure!(current_parent.task_revision == parent.task_revision
             && current_parent.record_revision == parent.record_revision
             && current_parent.abort_request.is_none() && !current_parent.is_terminal(), "stale_child_tool_parent");
-        // Tool admission spends its model parent's balance, so it consumes
-        // that parent's revision at the authority source as well as locally.
-        // Siblings cannot both reserve against the same pre-spend revision.
-        if parent.kind != crate::external::MODEL_CHILD_KIND {
-            position.reads.append(&mut position.aliases);
+        position.reads.splice(0..0, std::mem::take(&mut position.aliases));
+        if let Some((index, _)) = payer {
+            position.aliases.push(position.reads.remove(index));
         }
         let authority = self.reserve_admission(&head, position, &serde_json::json!({
             "kind":"native.child_tool_claim", "parent":parent, "task_id":tool_task_id,
@@ -1430,7 +1436,7 @@ impl Store {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 authority.check(&tx, self.capabilities.incarnation, None)?;
                 self.check_dispatch_owner(&tx)?;
-                let Some(mut current_parent) = read_task(&tx, parent.task_id)? else {
+                let Some(current_parent) = read_task(&tx, parent.task_id)? else {
                     return Ok(None);
                 };
                 ensure!(
@@ -1452,21 +1458,22 @@ impl Store {
                 ensure_owner_active(&tx, &current_parent, &head)?;
                 let seq = self.ledger.allocate_seq(&tx)?;
                 let commit = CommitRef::new(self.ledger.ledger_id(), seq);
-                if current_parent.kind == crate::external::MODEL_CHILD_KIND {
-                    let budget = self.model_child_budget(&current_parent)?;
-                    let mut usage = self.model_child_budget_usage_tx(&tx, &current_parent)?;
+                if let Some((_, payer)) = payer {
+                    let mut child = read_task(&tx, payer)?.context("model child task missing")?;
+                    let budget = self.model_child_budget(&child)?;
+                    let mut usage = self.model_child_budget_usage_tx(&tx, &child)?;
                     let (tokens, calls) = self.model_child_tool_charge(kind, &input_ref)?;
                     let refusal = usage.charge(&budget, tokens, calls).err();
-                    current_parent.record_revision = RecordRevision(current_parent.record_revision.0 + 1);
-                    current_parent.updated_commit = commit;
-                    current_parent.memos.insert(crate::model_child_budget::BUDGET_USAGE.into(), serde_json::to_value(&usage)?);
+                    child.record_revision = RecordRevision(child.record_revision.0 + 1);
+                    child.updated_commit = commit;
+                    child.memos.insert(crate::model_child_budget::BUDGET_USAGE.into(), serde_json::to_value(&usage)?);
                     if let Some(refusal) = &refusal {
-                        let refusals = current_parent.memos.entry(crate::model_child_budget::TOOL_REFUSALS)
+                        let refusals = child.memos.entry(crate::model_child_budget::TOOL_REFUSALS)
                             .or_insert_with(|| serde_json::json!({}));
                         refusals.as_object_mut().context("invalid model child tool refusals")?
                             .insert(tool_task_id.to_string(), serde_json::to_value(refusal)?);
                     }
-                    write_task(&tx, &current_parent)?;
+                    write_task(&tx, &child)?;
                     if let Some(refusal) = refusal {
                         // Refusal is durable feedback for this exact call; a
                         // restart neither dispatches it nor calls it Unknown.
@@ -2723,18 +2730,33 @@ fn operation_exists(conn: &rusqlite::Connection, id: EntityId) -> Result<bool> {
         .is_some())
 }
 
+/// Whether a task still waits for work it owns. A handler that failed before
+/// it armed an operation is over: nothing was sent, and its park is never
+/// claimed again. Work such a child owned itself still counts.
 pub(crate) fn unfinished_children(conn: &rusqlite::Connection, task_id: EntityId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(
-            "SELECT 1 FROM tasks
-             WHERE json_extract(data,'$.owner.kind')='task'
-               AND json_extract(data,'$.owner.id')=?1
-               AND json_extract(data,'$.background')=0
-               AND json_extract(data,'$.state.status')!='terminal' LIMIT 1",
-        )?
-        .query_row([task_id.to_string()], |_| Ok(()))
-        .optional()?
-        .is_some())
+    let mut open = conn.prepare_cached(
+        "SELECT task_id,
+                json_extract(data,'$.state.status')='pending'
+                AND json_extract(data,'$.memos.native_park') IS 'handler_failed'
+                AND NOT EXISTS(SELECT 1 FROM operations
+                               WHERE json_extract(operations.data,'$.task_id')=tasks.task_id)
+         FROM tasks
+         WHERE json_extract(data,'$.owner.kind')='task'
+           AND json_extract(data,'$.owner.id')=?1
+           AND json_extract(data,'$.background')=0
+           AND json_extract(data,'$.state.status')!='terminal'",
+    )?;
+    let mut owners = vec![task_id.to_string()];
+    while let Some(owner) = owners.pop() {
+        let mut rows = open.query([owner])?;
+        while let Some(row) = rows.next()? {
+            if !row.get::<_, bool>(1)? {
+                return Ok(true);
+            }
+            owners.push(row.get(0)?);
+        }
+    }
+    Ok(false)
 }
 
 fn child_log(tx: &Transaction<'_>, store: &Store, commit: CommitRef, count: i64) -> Result<()> {

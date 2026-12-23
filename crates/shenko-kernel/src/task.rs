@@ -102,6 +102,62 @@ pub struct ChildToolOutcome {
     pub evidence_ref: Option<shenko_types::object::ObjectRef>,
 }
 
+/// How a tool appears as a command in a model child's shell. The options come
+/// from the properties of the tool's input schema.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShellCommand {
+    pub name: String,
+    /// The input properties filled by the plain arguments, in order. The last
+    /// one takes the rest of the line, or piped input when there is none.
+    #[serde(default)]
+    pub positional: Vec<String>,
+}
+
+/// Names a tool command cannot take: `tool` and `browser`, and every keyword,
+/// builtin and text command of the shell in `crates/shenko-wasm/ports/bash-wasi`.
+const SHELL_NAMES: &str = "tool browser \
+    if then else elif fi case esac for select while until do done in function time coproc \
+    alias bg break builtin caller cd command compgen complete compopt continue declare dirs disown \
+    echo enable eval exec exit export false fc fg getopts hash help history jobs kill let local \
+    logout mapfile popd printf pushd pwd read readarray readonly return set shift shopt source \
+    suspend test times trap true type typeset ulimit umask unalias unset wait \
+    awk base64 basename bash cat chmod clear column comm cp cut date diff dirname du egrep env \
+    expand expr fgrep file find fold grep gunzip gzip head hostname html-to-markdown join jq ln ls \
+    md5sum mkdir mktemp mv nl od paste printenv readlink rev rg rm rmdir sed seq sh sha1sum \
+    sha256sum sleep sort split stat strings tac tail tee timeout touch tr tree unexpand uniq wc \
+    which whoami xargs yes zcat";
+
+impl ShellCommand {
+    /// Whether this command can stand beside the shell's own commands.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.name.len() <= 64
+                && self.name.starts_with(|first: char| first.is_ascii_lowercase())
+                && self.name.bytes().all(|byte| {
+                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+                }),
+            "command name {:?} must be lowercase letters, digits, - and _",
+            self.name
+        );
+        ensure!(
+            !SHELL_NAMES.split_whitespace().any(|name| name == self.name),
+            "command name {} belongs to the shell",
+            self.name
+        );
+        Ok(())
+    }
+}
+
+/// One registered tool as the shell of a model child sees it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShellTool {
+    pub kind: String,
+    pub version: u32,
+    pub command: Option<ShellCommand>,
+    pub input_schema: serde_json::Value,
+}
+
 /// The shared native runtime as seen by a finite model child. A child may
 /// only call handlers that are actually registered: the runtime owns their
 /// authority and their durable effects.
@@ -114,6 +170,9 @@ pub trait ChildToolRuntime: Send + Sync + 'static {
         &self,
         allowed: &[shenko_types::output::ModelChildTool],
     ) -> Vec<(String, u32, String)>;
+
+    /// The same tools with their input schema and shell command.
+    fn shell_tools(&self, allowed: &[shenko_types::output::ModelChildTool]) -> Vec<ShellTool>;
 
     async fn call_tool(
         &self,
@@ -178,6 +237,10 @@ pub trait NativeTaskHandler: Send + Sync + 'static {
     fn input_schema(&self) -> serde_json::Value {
         serde_json::json!({"type":"object", "additionalProperties":true})
     }
+
+    /// The command this tool gets in a model child's shell. Without one it is
+    /// still called as `tool <kind> '<json>'`.
+    fn shell_command(&self) -> Option<ShellCommand> { None }
 
     /// An executor owning work outside its async future (blocking guests,
     /// threads, resident sessions), or nested executors, must opt in. It
@@ -780,5 +843,14 @@ mod tests {
         let operation = execute_native_handler(&handler, invocation()).await.unwrap();
         assert_eq!(operation.input_schema_version, 1);
         assert_eq!(operation.output_schema_version, 2);
+    }
+
+    #[test]
+    fn a_tool_command_cannot_replace_a_shell_command() {
+        let valid = |name: &str| ShellCommand { name: name.into(), positional: vec![] }.validate();
+        valid("search").unwrap();
+        for name in ["grep", "if", "tool", "browser", "", "two words", "../x"] {
+            assert!(valid(name).is_err(), "{name:?}");
+        }
     }
 }

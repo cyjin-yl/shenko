@@ -129,8 +129,11 @@ fn freeze_tmux_seat(
         Some(requested) if requested == invocation.task.task_id => requested,
         Some(requested) => {
             ensure!(
-                invocation.task.owner == TaskOwner::Task { id: requested },
-                "tmux.seat owning_task_id must be this task or its direct owning parent task"
+                invocation.task.owner == TaskOwner::Task { id: requested }
+                    || store
+                        .model_child_above(invocation.task.task_id)?
+                        .is_some_and(|child| child.task_id == requested),
+                "tmux.seat owning_task_id must be this task, its direct owning parent task or the model child that called it"
             );
             let owner_task = store
                 .get_task(requested)?
