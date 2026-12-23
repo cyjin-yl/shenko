@@ -103,7 +103,45 @@ function sameSelection(left: ReadingSelection, right: ReadingSelection | undefin
     && left.prefix_hash === right.prefix_hash;
 }
 
-export function applyDisplayIntent(state: UiState, kind: string, payload: Record<string, unknown>, emit: () => void): boolean {
+const PLACE_SETTLE_MS = 200;
+
+/** The reader's moving place. Scrolling only records it; storage and listeners
+ * see it once, when scrolling pauses. */
+export class ReadingPlace {
+  private pending: ReadingAnchor | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(private readonly moved: () => void, private readonly settled: () => void) {}
+
+  move(anchor: ReadingAnchor): void {
+    this.pending = anchor;
+    this.moved();
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => this.settle(), PLACE_SETTLE_MS);
+  }
+
+  settle(): void {
+    if (this.flush()) this.settled();
+  }
+
+  /** Writes a pending place now. Returns whether there was one. */
+  flush(): boolean {
+    clearTimeout(this.timer);
+    if (!this.pending) return false;
+    saveReadingAnchor(displayStorage(), this.pending);
+    this.pending = undefined;
+    return true;
+  }
+
+  /** Following the tail has no place, so a pending one is dropped. */
+  clear(): void {
+    clearTimeout(this.timer);
+    this.pending = undefined;
+    saveReadingAnchor(displayStorage(), null);
+  }
+}
+
+export function applyDisplayIntent(state: UiState, kind: string, payload: Record<string, unknown>, emit: () => void, place: ReadingPlace): boolean {
   switch (kind) {
       case 'panel.toggle':
         state.display.panel_open = !state.display.panel_open;
@@ -150,16 +188,16 @@ export function applyDisplayIntent(state: UiState, kind: string, payload: Record
           state.display.new_count = 0;
           if (previousAnchor) {
             state.display.anchor = undefined;
-            saveReadingAnchor(displayStorage(), null);
+            place.clear();
             changed = true;
           }
         } else if (anchor && !sameAnchor(anchor, previousAnchor)) {
           // A place is only restorable when the reader is actually in history;
           // a transient selection is not a place.
           state.display.anchor = anchor;
-          saveReadingAnchor(displayStorage(), anchor);
-          changed = true;
+          place.move(anchor);
         }
+        if (payload.settled === true) place.settle();
         if (changed) {
           emit();
         }
@@ -169,7 +207,7 @@ export function applyDisplayIntent(state: UiState, kind: string, payload: Record
         state.display.reading = 'following_latest';
         state.display.new_count = 0;
         state.display.anchor = undefined;
-        saveReadingAnchor(displayStorage(), null);
+        place.clear();
         state.display.scroll_request += 1;
         emit();
         break;

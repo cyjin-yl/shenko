@@ -966,6 +966,68 @@ impl Store {
         }, storage_failure)
     }
 
+    /// A fork never transfers pending execution, so an unfinished task of an
+    /// ancestor branch can neither run nor answer any more. Those which never
+    /// armed an operation are cancelled in the ordinary form, which the subject
+    /// and the UI read as a definite answer. A task with an operation keeps its
+    /// record: what that operation did is a separate, possibly unknown fact. So
+    /// does a task whose revision an unreconciled control action already decided.
+    pub fn cancel_abandoned_native_tasks(&self) -> Result<usize> {
+        const BATCH: usize = 64;
+        let subjects: Vec<String> = {
+            let conn = self.ledger.conn.lock();
+            conn.prepare("SELECT agent_id FROM subject_branch_heads")?
+                .query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
+        };
+        let mut held = HashSet::new();
+        for subject in subjects { held.extend(self.reconciling_positions(subject.parse()?)?); }
+        let mut changed = 0;
+        loop {
+            let (head, abandoned) = {
+                let conn = self.ledger.conn.lock();
+                abandoned_tasks(&conn, &held, BATCH)?
+            };
+            let Some(head) = head else { return Ok(changed); };
+            let positions = abandoned.iter().map(|task| (head.clone(), crate::authority::AdmissionPosition {
+                aliases: vec![crate::authority::task_revision_position(task),
+                    crate::authority::task_authority_position(task)],
+                expected_tasks: vec![task.clone()],
+                ..Default::default()
+            })).collect();
+            let frozen = serde_json::json!({"kind":"native.cancel_abandoned",
+                "branch_id":head.branch_id, "selected":abandoned});
+            let key = format!("native-abandoned/{}", Digest::blake3(&serde_json::to_vec(&frozen)?));
+            let authority = self.reserve_task_batch_admission(positions, key, &frozen)?;
+            changed += authority.with_mutation(&self.ledger, || -> Result<usize> {
+                let mut conn = self.ledger.conn.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
+                self.check_dispatch_owner(&tx)?;
+                let commit = CommitRef::new(self.ledger.ledger_id(), self.ledger.allocate_seq(&tx)?);
+                for mut task in abandoned.clone() {
+                    ensure!(!task_has_operation(&tx, task.task_id)?, "abandoned task armed an operation");
+                    task.state = TaskState::Pending { checkpoint_ref: pending_checkpoint(&task.state) };
+                    task.task_revision = task.task_revision.next();
+                    task.record_revision = task.record_revision.next();
+                    task.abort_request = Some(AbortRequest {
+                        cancel_id: EntityId::new(), decision_ref: EntityId(head.branch_id.0),
+                        requested_commit: commit, reason: "branch_superseded".into(),
+                        scope: AbortScope::Task,
+                    });
+                    task.memos.insert(NATIVE_PARK.into(), "cancel_requested".into());
+                    task.dispatch_eligibility = parked(task.task_id, "cancel_requested", None);
+                    task.updated_commit = commit;
+                    write_task(&tx, &task)?;
+                }
+                authority.record_admission(&tx, commit)?;
+                child_log(&tx, self, commit, abandoned.len() as i64)?;
+                tx.commit()?;
+                authority.materialized();
+                Ok(abandoned.len())
+            }, storage_failure)?;
+        }
+    }
+
     fn native_recovery_plan(&self, tx: &Transaction<'_>) -> Result<NativeRecoveryPlan> {
         let mut snapshot = NativeRecoverySnapshot {
             candidates: Vec::new(), heads: BTreeMap::new(), authority_tasks: BTreeMap::new(),
@@ -2551,6 +2613,43 @@ fn read_recovery_candidates_tx(conn: &rusqlite::Connection, after: &str) -> Resu
     }).collect()
 }
 
+fn task_has_operation(conn: &rusqlite::Connection, id: EntityId) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE json_extract(data,'$.task_id')=?1)",
+        [id.to_string()], |row| row.get(0))?)
+}
+
+/// One subject's unfinished delegated tasks outside its current branch which
+/// never armed an operation, with that subject's head. `held` names decision
+/// positions which belong to an unreconciled action.
+fn abandoned_tasks(conn: &rusqlite::Connection, held: &HashSet<String>, limit: usize)
+    -> Result<(Option<SubjectBranchHead>, Vec<TaskRecord>)>
+{
+    let mut query = conn.prepare(
+        "SELECT data FROM tasks
+         WHERE json_extract(data,'$.kind') NOT IN ('subject_publication','subject_root')
+           AND json_extract(data,'$.memos.cognition_imported') IS NULL
+           AND json_extract(data,'$.abort_request') IS NULL
+           AND (json_extract(data,'$.state.status')='pending'
+                OR (json_extract(data,'$.state.status')='running'
+                    AND json_extract(data,'$.memos.native_child')=1))
+         ORDER BY task_id",
+    )?;
+    let mut rows = query.query([])?;
+    let mut subject: Option<SubjectBranchHead> = None;
+    let mut found = Vec::new();
+    while let Some(row) = rows.next()? {
+        let task: TaskRecord = serde_json::from_str(&row.get::<_, String>(0)?)?;
+        if subject.as_ref().is_some_and(|head| head.agent_id != task.agent_id)
+            || held.contains(&crate::authority::task_revision_position(&task)) { continue; }
+        let head = read_head(conn, task.agent_id)?;
+        if task_in_current_branch(conn, &task, &head)? || task_has_operation(conn, task.task_id)? { continue; }
+        subject = Some(head);
+        found.push(task);
+        if found.len() == limit { break; }
+    }
+    Ok((subject, found))
+}
+
 fn read_all_tasks(conn: &rusqlite::Connection) -> Result<Vec<TaskRecord>> {
     let mut query = conn.prepare("SELECT data FROM tasks")?;
     let rows = query
@@ -2565,7 +2664,7 @@ pub(crate) fn read_task(conn: &rusqlite::Connection, id: EntityId) -> Result<Opt
     read_json(conn, "SELECT data FROM tasks WHERE task_id=?1", id)
 }
 
-fn read_head(conn: &rusqlite::Connection, agent: EntityId) -> Result<SubjectBranchHead> {
+pub(crate) fn read_head(conn: &rusqlite::Connection, agent: EntityId) -> Result<SubjectBranchHead> {
     read_json(
         conn,
         "SELECT data FROM subject_branch_heads WHERE agent_id=?1",

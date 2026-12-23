@@ -785,6 +785,13 @@ fn legacy_entries_migrate_once_with_their_retirement() -> Result<()> {
     let documents = failure.documents.list(failure.agent, false)?;
     assert!(documents.is_empty(), "a failed migration must create no document");
 
+    // The resident worker waits before it tries the entry again: every
+    // attempt leaves a durable intent.
+    let now = chrono::Utc::now().timestamp_millis();
+    let page = |due| failure.store.pending_memory_document_migration_page(failure.agent, Some(due), 64);
+    assert!(page(now)?.is_empty());
+    assert_eq!(page(now + 11_000)?.len(), 1);
+
     // Once the obstruction is gone, the retry completes.
     std::fs::remove_file(failure.repo().join("UNMANAGED.md"))?;
     let retried = failure.documents.migrate_legacy_entries(failure.agent, failure.branch, 64)?;
@@ -1096,10 +1103,12 @@ fn unattested_changes_are_retained_and_deletions_publish() -> Result<()> {
 
     fixture.write_worktree("notes/external.md", "# 外部写法\n\n没人归属的正文\n".as_bytes())?;
     assert_eq!(fixture.documents.candidate_worktree(fixture.agent, fixture.branch)?, 1);
-    let candidates = fixture.store.pending_memory_document_candidates(fixture.agent, None, 10)?;
+    let candidates = fixture.store.memory_document_candidate_ids(fixture.agent, None, 10)?;
     assert_eq!(candidates.len(), 1, "the change is retained and observable");
-    assert_eq!(candidates[0].state, MemoryDocumentIntentState::Candidate);
-    assert!(candidates[0].provenance.is_none());
+    let candidate = fixture.store.memory_document_intent(candidates[0])?
+        .context("the retained candidate has a record")?;
+    assert_eq!(candidate.state, MemoryDocumentIntentState::Candidate);
+    assert!(candidate.provenance.is_none());
     assert!(
         fixture.documents.read_current(fixture.agent, "notes/external.md")?.is_none(),
         "a candidate is not current memory"
@@ -1110,12 +1119,12 @@ fn unattested_changes_are_retained_and_deletions_publish() -> Result<()> {
     assert_eq!(
         fixture
             .store
-            .pending_memory_document_candidates(fixture.agent, None, 10)?
+            .memory_document_candidate_ids(fixture.agent, None, 10)?
             .len(),
         1
     );
     assert_eq!(fixture.documents.publish_pending(fixture.agent)?, 0);
-    let outcome = fixture.documents.publish(candidates[0].operation_id)?;
+    let outcome = fixture.documents.publish(candidates[0])?;
     assert!(
         matches!(outcome, MemoryDocumentPublishOutcome::Rejected { .. }),
         "publishing a candidate directly must be refused, got {outcome:?}"

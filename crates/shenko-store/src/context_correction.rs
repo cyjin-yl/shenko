@@ -109,12 +109,24 @@ impl Store {
     /// in the correction chain.
     pub(crate) fn rejected_correction_limit(&self, previous: &SubjectStep) -> Result<u32, ShenkoError> {
         let plan = previous.input_plan_ref.as_ref().ok_or_else(|| invalid("rejected input missing"))?;
-        let mut current = self.correction_parent(plan)?.context;
-        if current.correction_observation.is_none() {
+        if self.correction_parent(plan)?.context.correction_observation.is_none() {
             return Err(invalid("rejected input is not a correction"));
         }
-        let mut smallest = current.estimated_input_tokens
-            .ok_or_else(|| invalid("rejected input estimate missing"))?;
+        self.smallest_sealed_estimate(plan)?.ok_or_else(|| invalid("rejected input estimate missing"))?
+            .checked_sub(1).filter(|limit| *limit > 0)
+            .ok_or_else(|| invalid("cannot establish a smaller correction budget"))
+    }
+
+    /// The size a refused input should stay below when it is planned again.
+    /// Without a sealed estimate nothing bounds it.
+    pub(crate) fn rejected_input_target(&self, previous: &SubjectStep) -> Result<u32, ShenkoError> {
+        let plan = previous.input_plan_ref.as_ref().ok_or_else(|| invalid("rejected input missing"))?;
+        Ok(self.smallest_sealed_estimate(plan)?.map_or(u32::MAX, |estimate| estimate.saturating_sub(1).max(1)))
+    }
+
+    fn smallest_sealed_estimate(&self, plan: &ObjectRef) -> Result<Option<u32>, ShenkoError> {
+        let mut current = self.correction_parent(plan)?.context;
+        let Some(mut smallest) = current.estimated_input_tokens else { return Ok(None) };
         // Follow the bounded chain to the original request: every complete
         // seal in the chain constrains the next projection. A direct parent
         // alone would let a later larger seal mask an earlier smaller one,
@@ -122,15 +134,40 @@ impl Store {
         let mut depth = 0;
         while let Some(origin) = current.correction_observation {
             current = self.correction_parent(&origin.parent_input_ref)?.context;
-            smallest = smallest.min(current.estimated_input_tokens
-                .ok_or_else(|| invalid("chain input estimate missing"))?);
+            let Some(estimate) = current.estimated_input_tokens else { return Ok(None) };
+            smallest = smallest.min(estimate);
             depth += 1;
             if depth > MAX_PINNED_CONTROL_CORRECTIONS {
                 return Err(invalid("correction chain exceeds bounded depth"));
             }
         }
-        smallest.checked_sub(1).filter(|limit| *limit > 0)
-            .ok_or_else(|| invalid("cannot establish a smaller correction budget"))
+        Ok(Some(smallest))
+    }
+
+    /// Whether selectable interactive input arrived after the last reselection
+    /// at this position. Each reselection moves the mark, so one arrival
+    /// allows one more.
+    pub fn refused_input_has_news(&self, agent: EntityId, step: &SubjectStep) -> Result<bool, ShenkoError> {
+        #[derive(serde::Deserialize)]
+        struct Mark { #[serde(default)] inbox_mark: i64 }
+        let reference: Option<String> = self.ledger.conn.lock().query_row(
+            "SELECT json_extract(data,'$.retry_reason_ref') FROM subject_steps
+             WHERE branch_id=?1 AND step_no=?2 AND state='retired'
+             AND json_extract(data,'$.retry_reason_ref.codec.name') IN ('SubjectInferenceReselection','SubjectContextReselection')
+             ORDER BY updated_commit_seq DESC LIMIT 1",
+            params![step.branch_id.0.to_string(), step.step_no], |row| row.get(0)).optional().map_err(storage_error)?;
+        let Some(reference) = reference else { return Ok(false) };
+        let mark: Mark = serde_json::from_slice(
+            &self.obligation_object_bytes(&serde_json::from_str(&reference)?).map_err(storage_error)?)?;
+        let plan = step.input_plan_ref.as_ref().ok_or_else(|| invalid("rejected input missing"))?;
+        let selected: Vec<_> = self.correction_parent(plan)?.events.iter().map(|event| event.event_id).collect();
+        self.ledger.conn.lock().prepare_cached(&format!("{}
+            SELECT EXISTS(SELECT 1 FROM eligible e JOIN inbox_events i ON i.rowid=e.queued
+                WHERE e.queued>?4 AND e.priority<=1 AND i.kind IN ('message','media_priority')
+                AND e.event_id NOT IN (SELECT value FROM json_each(?5)))", crate::raw_session::PENDING_INBOX_ELIGIBLE))
+            .map_err(storage_error)?
+            .query_row(params![agent.to_string(), chrono::Utc::now().to_rfc3339(), "[]", mark.inbox_mark,
+                serde_json::to_string(&selected)?], |row| row.get(0)).map_err(storage_error)
     }
 
     /// Plan R0 using durable input and exact parent-seal provenance. The

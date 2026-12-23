@@ -92,6 +92,9 @@ a future Sealed descriptor would be a new delivery and would not silently
 erase or resolve the earlier Gap. A later reconciliation protocol is required
 to close that historical debt explicitly.
 
+Each process verifies an Applied delivery in full once. Later passes of that
+process count it as already applied and fetch or verify no object again.
+
 In one Immediate transaction the receiver rechecks its own canonical chain,
 requires the exact original Armed operation/attempt and an unoccupied receipt
 identity, writes the original E1/fold, and records a separate local physical

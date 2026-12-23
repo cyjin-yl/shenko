@@ -270,7 +270,7 @@ impl Store {
         )
     }
 
-    /// Read the subject-readable channel facts.
+    /// Read the newest `limit` subject-readable channel facts, oldest first.
     pub fn channel_facts(
         &self,
         channel: Option<&str>,
@@ -282,7 +282,7 @@ impl Store {
             "SELECT fact_id,channel,account,kind,state,subject_ref,detail,revision,created_seq,updated_seq
              FROM channel_runtime_facts
              WHERE (?1 IS NULL OR channel=?1) AND (?2 IS NULL OR kind=?2)
-             ORDER BY created_seq,fact_id LIMIT ?3",
+             ORDER BY created_seq DESC,fact_id DESC LIMIT ?3",
         )?;
         let rows = statement
             .query_map(params![channel, kind, limit as i64], |row| {
@@ -301,6 +301,7 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
+            .rev()
             .map(
                 |(
                     fact_id,

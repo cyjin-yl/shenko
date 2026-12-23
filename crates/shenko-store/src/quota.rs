@@ -1784,6 +1784,47 @@ impl Store {
         )
     }
 
+    /// Release an armed send whose request ended before it reached the
+    /// provider. The proof is the request's own recorded terminal; without
+    /// it the send keeps its charge. Returns whether a charge was released.
+    pub fn release_unsent_quota_send(
+        &self,
+        request_id: EntityId,
+        send_id: EntityId,
+    ) -> Result<bool, ShenkoError> {
+        self.ledger.with_mutation(
+            || {
+                let mut conn = self.ledger.conn.lock();
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(storage_error)?;
+                let unsent = self.read_subject_request_tx(&tx, request_id)?.is_some_and(|attempt|
+                    attempt.send_id == Some(send_id)
+                        && attempt.latest_terminal().is_some_and(|terminal|
+                            terminal.outcome.pointer("/termination/kind").and_then(serde_json::Value::as_str)
+                                == Some("never_dispatched")));
+                if !unsent {
+                    return Err(conflict("quota send has no evidence that it was never dispatched"));
+                }
+                let mut pacer = read_pacer(&tx)?;
+                if !shenko_quota::admission::release_unsent(&mut pacer, send_id)
+                    .map_err(|error| conflict(&format!("quota release rejected: {error}")))?
+                {
+                    return Ok(false);
+                }
+                let seq = self.ledger.allocate_seq(&tx)?;
+                let commit = CommitRef::new(self.ledger.ledger_id(), seq);
+                tx.execute("DELETE FROM quota_attempts WHERE request_id=?1", [send_id.to_string()])
+                    .map_err(storage_error)?;
+                write_pacer(&tx, &pacer, seq)?;
+                self.record_subject_commit(&tx, commit, 1)?;
+                tx.commit().map_err(storage_error)?;
+                Ok(true)
+            },
+            |e| matches!(e, ShenkoError::Storage(_)),
+        )
+    }
+
     /// Record provider-terminal evidence for every armed attempt row of one
     /// wire send in one transaction: each row gets its end `{ended_by, commit}`
     /// and, for a window in `measured`, the provider-reported cost with

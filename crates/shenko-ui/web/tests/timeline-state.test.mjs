@@ -21,7 +21,9 @@ const compiled = await build({
       readSelection,
       selectionApplies,
       selectionHash,
-    } from './src/reading-state.ts';`,
+    } from './src/reading-state.ts';
+    export { windowStart } from './src/transcript-window.ts';
+    export { saveTimelineHistory } from './src/timeline-history.ts';`,
     resolveDir: fileURLToPath(new URL('../', import.meta.url)),
     sourcefile: 'reading-state-consumer.mjs',
   },
@@ -162,4 +164,55 @@ test('selection storage is separate from the reading place and rejects junk', ()
       junk,
     );
   }
+});
+
+test('the mounted window keeps the newest entries and widens for a saved place or selection', () => {
+  const keys = (from, to) => Array.from({ length: to - from }, (_, index) => `part.${from + index}`);
+  const place = (entry_key, prev_entry_key) => ({ entry_key, prev_entry_key, entry_index: 0, offset: 0, scroll_top: 0 });
+  const fresh = { count: 0, whole: false };
+  assert.equal(state.windowStart(keys(0, 80), fresh, false), 0);
+  assert.equal(state.windowStart(keys(0, 300), fresh, false), 200);
+  assert.equal(state.windowStart(keys(0, 300), fresh, false, place('part.40')), 40);
+  assert.equal(state.windowStart(keys(0, 300), fresh, false, place('gone', 'part.30')), 30);
+  assert.equal(state.windowStart(keys(0, 300), fresh, false, undefined, 'part.12'), 12);
+  const at200 = { first: 'part.200', count: 100, whole: false };
+  assert.equal(state.windowStart(keys(0, 312), at200, false), 212, 'as many leave as arrive');
+  assert.equal(state.windowStart(keys(0, 900), at200, false), 800);
+  const wide = { first: 'part.100', count: 200, whole: false };
+  assert.equal(state.windowStart(keys(0, 300), wide, false), 100, 'typing removes no rows');
+  assert.equal(state.windowStart(keys(0, 303), wide, false), 106, 'a wide window shrinks as entries arrive');
+  assert.equal(state.windowStart(keys(0, 900), at200, true), 200, 'nothing leaves while the reader holds a place');
+  // Owner history arrives above the entries already shown.
+  const whole = { first: 'part.0', count: 60, whole: true };
+  assert.equal(state.windowStart(keys(-30, 60), whole, false), 0);
+  assert.equal(state.windowStart(keys(-200, 60), whole, true), 0);
+});
+
+test('a history snapshot over the limit drops the same oldest rows and stays under it', (t) => {
+  const storage = memoryStorage();
+  Object.defineProperty(globalThis, 'sessionStorage', { value: storage, configurable: true });
+  t.after(() => { delete globalThis.sessionStorage; });
+  const part = (seq) => ({ role: 'subject', committed: true, terminal: true, content: `"${seq}"`.padEnd(14_000, '字\n'),
+    step: seq, step_id: `s${seq}`, message_id: `s${seq}`, part_id: 'text/0', part_revision: 'r', commit_ref: `l/${seq}`,
+    commit_seq: seq, next_chunk_seq: 1 });
+  const input = (seq) => ({ payload: { subject_id: 'a', submission_id: `i${seq}`, content: 'q'.repeat(3_000), attachment_refs: [] },
+    created_at: '', receipt: 'committed', event_id: 'e', accepted_commit: 'c', accepted_seq: seq });
+  const save = (count) => {
+    const rows = Array.from({ length: count }, (_, index) => index + 1);
+    state.saveTimelineHistory('a/b', { steps_inspect: {}, timeline: rows.map((row) => part(row * 2)),
+      submissions: rows.map((row) => input(row * 2 - 1)) });
+    return storage.values.get('shenko.timeline.history.v1');
+  };
+  const text = save(90);
+  const saved = JSON.parse(text);
+  assert.equal(JSON.stringify(saved), text);
+  assert.ok(text.length <= 1_000_000);
+  assert.equal(saved.parts.at(-1).commit_seq, 180);
+  // The oldest remaining rows are neighbours, so one more row would not fit.
+  const oldest = Math.min(saved.parts[0].commit_seq, saved.inputs[0].accepted_seq);
+  assert.equal(saved.parts.length + saved.inputs.length, 180 - oldest + 1);
+  const dropped = oldest - 1;
+  const row = JSON.stringify(dropped % 2 ? input(dropped) : { ...part(dropped), web_content: undefined, gap: false, observed_at: '' });
+  assert.ok(text.length + row.length + 1 > 1_000_000);
+  assert.equal(JSON.parse(save(3)).parts.length, 3);
 });

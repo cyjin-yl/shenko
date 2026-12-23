@@ -448,6 +448,9 @@ CREATE TABLE IF NOT EXISTS memory_document_intents (
 CREATE INDEX IF NOT EXISTS idx_memory_document_intents_pending
     ON memory_document_intents(agent_id, created_at_ms, operation_id)
     WHERE state = 'accepted';
+CREATE INDEX IF NOT EXISTS idx_memory_document_intents_candidate
+    ON memory_document_intents(agent_id, operation_id)
+    WHERE state = 'candidate';
 
 CREATE TABLE IF NOT EXISTS memory_document_tree (
     singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
@@ -1197,46 +1200,37 @@ impl Store {
             .collect()
     }
 
-    /// Retained candidates of one subject, oldest first. They are durable and
-    /// observable, and no publication ever picks them up by itself. `after`
-    /// pages past an identity, so a caller looking for the first observation
-    /// whose admission does not exist yet can walk the whole retained set
-    /// instead of only its first page.
-    pub fn pending_memory_document_candidates(
+    /// Identities of one subject's retained candidates, in identity order. They
+    /// are durable and observable, and no publication ever picks them up by
+    /// itself. `after` seeks past an identity, so a caller can walk the whole
+    /// retained set in pages.
+    pub fn memory_document_candidate_ids(
         &self,
         agent_id: EntityId,
         after: Option<EntityId>,
         limit: usize,
-    ) -> Result<Vec<MemoryDocumentIntentRecord>, ShenkoError> {
-        let ids = {
-            let conn = self.ledger.conn.lock();
-            let mut stmt = conn
-                .prepare(
-                    "SELECT operation_id FROM memory_document_intents
-                      WHERE agent_id=?1 AND state='candidate'
-                        AND (?2 IS NULL OR operation_id>?2)
-                      ORDER BY operation_id LIMIT ?3",
-                )
-                .map_err(db)?;
-            stmt.query_map(
+    ) -> Result<Vec<EntityId>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT operation_id FROM memory_document_intents
+                  WHERE agent_id=?1 AND state='candidate' AND operation_id>?2
+                  ORDER BY operation_id LIMIT ?3",
+            )
+            .map_err(db)?;
+        let ids = stmt
+            .query_map(
                 params![
                     agent_id.to_string(),
-                    after.map(|id| id.to_string()),
+                    after.map_or_else(String::new, |id| id.to_string()),
                     limit.clamp(1, 4096) as i64
                 ],
                 |row| row.get::<_, String>(0),
             )
             .map_err(db)?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db)?
-        };
-        ids.into_iter()
-            .map(|id| {
-                let id = parse_id(&id, "operation")?;
-                self.memory_document_intent(id)?
-                    .ok_or_else(|| ShenkoError::not_found("memory document candidate"))
-            })
-            .collect()
+            .map_err(db)?;
+        ids.iter().map(|id| parse_id(id, "operation")).collect()
     }
 
     /// One current document row, including a retired one.
@@ -1639,9 +1633,14 @@ impl Store {
     /// migration keeps failing moves to the back of the queue on every
     /// attempt, so one permanently broken entry cannot hold the whole page
     /// and starve every entry behind it, while still staying retryable.
+    ///
+    /// With `due_at_ms`, a failed entry waits after each attempt: 10 seconds,
+    /// doubled per attempt, at most one hour. Every attempt leaves a durable
+    /// intent, so a resident loop must not repeat them at its own rate.
     pub fn pending_memory_document_migration_page(
         &self,
         agent_id: EntityId,
+        due_at_ms: Option<i64>,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>, ShenkoError> {
         let ids = {
@@ -1651,7 +1650,8 @@ impl Store {
                     "SELECT m.entry_id FROM memory_entries m
                       LEFT JOIN memory_document_migrations j ON j.entry_id = m.entry_id
                       WHERE m.agent_id=?1
-                        AND (j.entry_id IS NULL OR j.state='failed')
+                        AND (j.entry_id IS NULL OR (j.state='failed' AND (?3 IS NULL
+                          OR j.updated_at_ms + MIN(3600000, 5000 << MIN(j.attempts, 10)) <= ?3)))
                       ORDER BY (j.entry_id IS NOT NULL),
                         COALESCE(j.updated_at_ms, 0), m.entry_id
                       LIMIT ?2",
@@ -1661,6 +1661,7 @@ impl Store {
                 params![
                     agent_id.to_string(),
                     limit.clamp(1, 4096) as i64,
+                    due_at_ms,
                 ],
                 |row| row.get::<_, String>(0),
             )
@@ -1675,6 +1676,20 @@ impl Store {
                     .ok_or_else(|| ShenkoError::not_found("memory entry"))
             })
             .collect()
+    }
+
+    /// How many legacy entries of one subject still have no document.
+    pub fn unmigrated_memory_entry_count(&self, agent_id: EntityId) -> Result<usize, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        conn.query_row(
+            "SELECT COUNT(*) FROM memory_entries m
+              LEFT JOIN memory_document_migrations j ON j.entry_id = m.entry_id
+              WHERE m.agent_id=?1 AND (j.entry_id IS NULL OR j.state='failed')",
+            [agent_id.to_string()],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|count| count as usize)
+        .map_err(db)
     }
 
     /// How many entries of one subject already migrated. Migration progress

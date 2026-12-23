@@ -40,6 +40,8 @@ impl Plugin for Installations {
             let mut ready = Some(ready_tx);
             let mut resident: Option<(String, FiberHandle)> = None;
             let mut rejected: Option<String> = None;
+            // The Node change token of the last pass that left nothing to do.
+            let mut settled_at = None;
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let result: Result<()> = async {
@@ -49,8 +51,15 @@ impl Plugin for Installations {
                         _ = host.shutdown.cancelled() => return Ok(()),
                         _ = tick.tick() => {},
                     }
-                    let wanted = match DocumentParseHandler::installed_identity(&host.node.lock()) {
-                        Ok(wanted) => wanted,
+                    let observed = {
+                        let node = host.node.lock();
+                        node.change_token().and_then(|token| if settled_at == Some(token) { Ok(None) } else {
+                            Ok(Some((token, DocumentParseHandler::installed_identity(&node)?)))
+                        })
+                    };
+                    let (token, wanted) = match observed {
+                        Ok(Some(observed)) => observed,
+                        Ok(None) => continue,
                         // After the first pass, a local writer holding the Node
                         // file past the busy timeout only delays this tick. The
                         // resident generation stays; the first pass still fails
@@ -82,11 +91,13 @@ impl Plugin for Installations {
                                             step_no: None, task_id: None, extra: serde_json::json!({"unit_id":DOCUMENT_OXR_UNIT}),
                                         });
                                     } else { tracing::error!(%error, "OXR installation unavailable before subject initialization"); }
-                                    rejected = wanted;
+                                    rejected = wanted.clone();
                                 }
                             }
                         }
                     }
+                    settled_at = (resident.as_ref().map(|(identity, _)| identity) == wanted.as_ref()
+                        || rejected == wanted).then_some(token);
                     if let Some(ready) = ready.take() { let _ = ready.send(Ok(())); }
                 }
             }.await;

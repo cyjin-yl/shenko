@@ -18,6 +18,9 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_commit_sequence ON commit_log(seq);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_committed_step
             ON subject_steps(branch_id, step_no) WHERE state='committed';
+        -- The live timeline and the step list read one branch in commit order.
+        CREATE INDEX IF NOT EXISTS idx_subject_steps_branch_commit
+            ON subject_steps(branch_id, updated_commit_seq, step_no, step_id);
         CREATE TABLE IF NOT EXISTS subject_event_dispositions (
             branch_id TEXT NOT NULL,
             event_id TEXT NOT NULL,
@@ -983,7 +986,9 @@ CREATE TABLE IF NOT EXISTS evidence_receipts (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
-CREATE INDEX IF NOT EXISTS idx_evidence_operation ON evidence_receipts(operation_id);
+-- The live reader polls the newest evidence revision per publication.
+CREATE INDEX IF NOT EXISTS idx_evidence_operation_revision ON evidence_receipts(operation_id, updated_commit_seq);
+DROP INDEX IF EXISTS idx_evidence_operation;
 CREATE INDEX IF NOT EXISTS idx_operations_name ON operations(json_extract(data,'$.operation_name'));
 
 CREATE TABLE IF NOT EXISTS agent_profiles (
@@ -1037,6 +1042,8 @@ CREATE INDEX IF NOT EXISTS idx_operations_task_key ON operations(
 CREATE INDEX IF NOT EXISTS idx_attempts_operation ON attempts(operation_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_agent_revision ON tasks(
     json_extract(data,'$.agent_id'), updated_commit_seq);
+CREATE INDEX IF NOT EXISTS idx_tasks_agent_created ON tasks(
+    json_extract(data,'$.agent_id'), created_at, task_id);
 CREATE INDEX IF NOT EXISTS idx_raw_sessions_agent ON raw_sessions(agent_id, session_id);
 CREATE INDEX IF NOT EXISTS idx_session_events_user ON session_events(session_id)
     WHERE event_type='user';
