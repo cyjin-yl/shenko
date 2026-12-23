@@ -16,6 +16,7 @@
 //! never a hit: an uncertain state recomputes.
 
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension};
@@ -109,6 +110,7 @@ fn update_path(hasher: &mut blake3::Hasher, path: &Path) {
 /// Captured before the closure re-read so the recorded memo names exactly
 /// the state the fingerprint was verified against: a commit that lands
 /// between capture and re-read only makes the next pass recompute.
+#[derive(Clone)]
 pub(crate) struct DurableState {
     option_key: String,
     row_counter: i64,
@@ -199,24 +201,57 @@ pub(crate) fn record(
     fingerprint: &Digest,
     high_water: LedgerSeq,
 ) {
-    if let Err(error) = try_record(store, state, fingerprint, high_water) {
+    // The shared writer connection is the single mutation line: every step,
+    // probe and ack commit queues on it, and one non-blocking attempt almost
+    // never won that queue under production load — the durable memo table
+    // stayed empty across production runs. Never block the caller on it: a
+    // contended record defers to a detached writer instead. A memo naming a
+    // state that has since moved only makes the next pass recompute, so
+    // deferring is always safe.
+    let Some(conn) = store.ledger.conn.try_lock() else {
+        defer_record(store, state, fingerprint, high_water);
+        return;
+    };
+    if let Err(error) = write_memo(&conn, state, fingerprint, high_water) {
         tracing::warn!(%error, "durable fingerprint memo write failed; the next pass recomputes");
     }
 }
 
-fn try_record(
-    store: &Store,
+/// How long a deferred memo write waits for the writer connection. Every
+/// commit frees the connection between transactions, so the budget only
+/// expires behind a writer stuck for half a minute — the case every other
+/// commit already fails closed on.
+const RECORD_WRITER_WAIT: Duration = Duration::from_secs(30);
+
+/// Park a detached writer on the connection's wait queue with a bounded
+/// budget. The queue frees between every commit, so under production load
+/// the memo lands without the fingerprint pass ever waiting on the writer.
+fn defer_record(store: &Store, state: &DurableState, fingerprint: &Digest, high_water: LedgerSeq) {
+    let conn = std::sync::Arc::clone(&store.ledger.conn);
+    let state = state.clone();
+    let fingerprint = fingerprint.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("shenko-fingerprint-memo".into())
+        .spawn(move || {
+            let written = conn
+                .try_lock_for(RECORD_WRITER_WAIT)
+                .context("durable fingerprint memo: writer connection stayed busy")
+                .and_then(|conn| write_memo(&conn, &state, &fingerprint, high_water));
+            if let Err(error) = written {
+                tracing::warn!(%error, "durable fingerprint memo write failed; the next pass recomputes");
+            }
+        })
+    {
+        tracing::warn!(%error, "durable fingerprint memo writer could not start; the next pass recomputes");
+    }
+}
+
+fn write_memo(
+    conn: &Connection,
     state: &DurableState,
     fingerprint: &Digest,
     high_water: LedgerSeq,
 ) -> Result<()> {
-    // The fingerprint path never waits on the shared writer connection: a
-    // contended record simply defers to the next pass (the in-process memo
-    // still covers this one).
-    let Some(conn) = store.ledger.conn.try_lock() else {
-        tracing::debug!("durable fingerprint memo write deferred: writer connection busy");
-        return Ok(());
-    };
     conn.execute(
         "INSERT INTO cognition_fingerprint_memos
             (option_key, row_counter, high_water, cas_stamp, files_stamp, fingerprint, computed_at)
@@ -357,6 +392,76 @@ mod tests {
         let (third, _) = fresh.cognition_fingerprint(&options)?;
         assert_eq!(first, third, "the unreferenced object stays outside the closure");
         assert!(fresh.cas.payload_read_bytes() > 0, "the structural CAS change forced a recompute");
+        Ok(())
+    }
+
+    /// Production keeps the shared writer connection busy almost constantly:
+    /// every step, ingress, probe and ack commit queues on it. The pre-fix
+    /// record made one non-blocking attempt and almost never won that queue —
+    /// the memo table stayed empty across production runs. This test holds
+    /// the real writer connection across the whole cold pass (which reads
+    /// through the WAL snapshot reader and never needs it), frees it only
+    /// after the single attempt has certainly missed and the contended record
+    /// has deferred to its detached writer, then waits for that writer to
+    /// land the memo and asserts the next incarnation reuses it without
+    /// reading any CAS payload.
+    #[test]
+    fn durable_record_lands_while_the_writer_connection_is_busy() -> Result<()> {
+        let (store, db, cas) = fingerprint_store("contention")?;
+        seed_referenced_objects(&store, 2, 64)?;
+        let options = CognitionSnapshotOptions::default();
+
+        let conn = std::sync::Arc::clone(&store.ledger.conn);
+        let (holding_tx, holding_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (freed_tx, freed_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let guard = conn.lock();
+            holding_tx.send(()).expect("holding signal");
+            release_rx.recv().expect("release signal");
+            drop(guard);
+            freed_tx.send(()).expect("freed signal");
+        });
+        holding_rx.recv()?;
+
+        let outcome = std::thread::scope(|scope| {
+            let pass = scope.spawn(|| store.cognition_fingerprint(&options));
+            // The cold pass needs no writer mutex; wait until it has certainly
+            // deferred its record to the detached writer, then free the
+            // connection so that writer can wake and land the memo.
+            std::thread::sleep(Duration::from_millis(500));
+            release_tx.send(()).expect("release signal");
+            freed_rx.recv().expect("freed signal");
+            pass.join()
+        });
+        let (fingerprint, high_water) = outcome.expect("fingerprint pass panicked")?;
+        holder.join().expect("holder thread");
+
+        // The deferred writer parked on the held connection; give it a bounded
+        // deadline to wake on the freed connection and land the memo.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let memos = loop {
+            let count: i64 = {
+                let conn = store.ledger.conn.lock();
+                conn.query_row("SELECT COUNT(*) FROM cognition_fingerprint_memos", [], |row| row.get(0))?
+            };
+            if count >= 1 {
+                break count;
+            }
+            anyhow::ensure!(
+                std::time::Instant::now() < deadline,
+                "the memo never landed after the writer connection was freed"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(memos, 1, "the memo landed despite the held writer connection");
+
+        drop(store);
+        let reopened = Store::open(db, cas)?;
+        let (second, second_high_water) = reopened.cognition_fingerprint(&options)?;
+        assert_eq!(second, fingerprint, "the next incarnation reuses the landed memo");
+        assert_eq!(second_high_water, high_water);
+        assert_eq!(reopened.cas.payload_read_bytes(), 0, "a durable hit reads no CAS payload");
         Ok(())
     }
 

@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use axum::{
     extract::{
-        Extension,
+        Extension, Query,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     response::{IntoResponse, Response},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode, Uri, header},
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -211,6 +211,9 @@ struct TasksChangedMessage {
     schema_version: u32,
     #[serde(rename = "type")]
     kind: &'static str,
+    /// Moves when a work's record moves, so a reader lists works only then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    works_revision: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,12 +404,41 @@ pub struct WsState {
     pub stream: Option<Arc<StreamSink>>,
     /// Live physical resource-domain diagnostics; absent means unprobed.
     pub capacity: Option<shenko_broker::BrokerHandle>,
+    /// Identifies this process to its clients. The replay fills the document
+    /// cache that validates actions, so a cursor is valid in one process only.
+    pub replay_epoch: EntityId,
+}
+
+/// The last committed step a reconnecting browser holds, from the `/ws` query.
+#[derive(Debug, Clone, Deserialize)]
+struct ResumeCursor {
+    branch: EntityId,
+    epoch: EntityId,
+    after_seq: u64,
+    after_step: EntityId,
 }
 
 impl WsState {
     pub(crate) fn timeline_head(&self) -> Option<(EntityId, EntityId)> {
         let (head, _) = self.store.as_ref()?.load_subject(self.subject_id?).ok()?;
         Some((EntityId(head.branch_id.0), head.next_step_id))
+    }
+
+    /// Where the committed lane starts: at the client's cursor when this
+    /// process issued it for the current branch and the Store holds that exact
+    /// position, otherwise at the beginning.
+    fn replay_start(&self, resume: Option<ResumeCursor>, branch: Option<EntityId>) -> (u64, Option<EntityId>) {
+        match resume {
+            Some(resume) if Some(resume.branch) == branch && resume.epoch == self.replay_epoch
+                && self.store.as_ref().zip(self.subject_id).is_some_and(|(store, subject)| store
+                    .is_committed_replay_position(subject, resume.after_seq, resume.after_step)
+                    .unwrap_or_else(|error| {
+                        warn!(%error, "replay position unavailable; replaying from the beginning");
+                        false
+                    })) =>
+                (resume.after_seq, Some(resume.after_step)),
+            _ => (0, None),
+        }
     }
 
     pub fn new() -> Self {
@@ -421,6 +453,7 @@ impl WsState {
             presentation: None,
             stream: None,
             capacity: None,
+            replay_epoch: EntityId::new(),
         }
     }
 
@@ -464,11 +497,13 @@ pub async fn ws_handler(
     ws: WebSocketUpgrade,
     Extension(state): Extension<WsState>,
     headers: HeaderMap,
+    uri: Uri,
 ) -> Response {
     if !browser_origin_matches_host(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
+    let resume = Query::<ResumeCursor>::try_from_uri(&uri).ok().map(|Query(resume)| resume);
+    ws.on_upgrade(move |socket| handle_socket(socket, state, resume))
 }
 
 fn browser_origin_matches_host(headers: &HeaderMap) -> bool {
@@ -520,7 +555,7 @@ struct InspectSubscription {
     enabled: bool,
 }
 
-async fn handle_socket(mut socket: WebSocket, state: WsState) {
+async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<ResumeCursor>) {
     info!("ws client connected");
     let _connection = state.live.connection_added();
     let mut rx = state.subject_tx.subscribe();
@@ -547,6 +582,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
         "subject_id": state.subject_id,
         "branch_id": head.map(|(branch, _)| branch),
         "active_step_id": head.map(|(_, step)| step),
+        "replay_epoch": state.replay_epoch,
         "server_version": env!("CARGO_PKG_VERSION"),
         "capabilities": {
             "append": state.input.is_some(),
@@ -566,9 +602,13 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
     }
 
     let mut identity_revision: Option<u64> = None;
-    let mut committed_cursor = (0u64, None);
-    let mut committed_history = std::collections::VecDeque::new();
-    let mut committed_caught_up = false;
+    let mut committed = CommittedLane {
+        cursor: state.replay_start(resume, head.map(|(branch, _)| branch)),
+        history: std::collections::VecDeque::new(),
+        caught_up: false,
+        poll_at: tokio::time::Instant::now(),
+        page: None,
+    };
     // Newest committed output observed by this connection. A later
     // `client_hello` re-degrades its documents for the renegotiated surface,
     // so a richer client is not left holding the baseline fallback.
@@ -591,7 +631,6 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
     // The receivers below are rebuilt on every loop wakeup. Their idle poll
     // deadlines live here, so a wakeup from another branch does not re-run
     // the ledger reads before the poll interval has passed.
-    let mut committed_poll_at = tokio::time::Instant::now();
     let mut stream_poll_at = tokio::time::Instant::now();
     loop {
         tokio::select! {
@@ -611,15 +650,15 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                     Err(_) => break,
                 }
             }
-            out = recv_committed(&state, &mut committed_cursor, &mut committed_history, &mut committed_caught_up, &mut committed_poll_at, &mut outbox_rx) => {
+            out = recv_committed(&state, &mut committed, &mut outbox_rx) => {
                 match out {
                     // The durable replay drained for this connection: tell the
                     // client so it may show counts that sum the whole history.
-                    Some(CommittedLane::CaughtUp) => {
+                    Some(CommittedReplay::CaughtUp) => {
                         let note = serde_json::json!({ "schema_version": 2, "type": "replay_caught_up" });
                         if socket.send(Message::Text(note.to_string().into())).await.is_err() { break; }
                     }
-                    Some(CommittedLane::Message(boxed, replayed)) => {
+                    Some(CommittedReplay::Message(boxed, replayed)) => {
                         let out = *boxed;
                         active_stream_messages.retain(|origin| origin.message != out.step_id);
                         if out.identity_revision.is_some() && out.identity_revision != identity_revision {
@@ -769,6 +808,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState) {
                         let notice = TasksChangedMessage {
                             schema_version: 2,
                             kind: "tasks_changed",
+                            works_revision: store.artifact_records_revision().ok(),
                         };
                         if !send_json(&mut socket, &notice).await { break; }
                     }
@@ -938,50 +978,73 @@ async fn recv_outbox(rx: &mut Option<broadcast::Receiver<OutboxMessage>>) -> Opt
     }
 }
 
+/// One connection's position in the committed timeline.
+struct CommittedLane {
+    cursor: (u64, Option<EntityId>),
+    history: std::collections::VecDeque<OutboxMessage>,
+    caught_up: bool,
+    poll_at: tokio::time::Instant,
+    /// The receiver future is dropped whenever another branch of the socket
+    /// loop is ready. The running read is kept, so frequent stream chunks
+    /// can neither starve it nor start it again.
+    page: Option<tokio::task::JoinHandle<anyhow::Result<Vec<OutboxMessage>>>>,
+}
+
 /// One event of the committed replay lane: a durable message (with whether it
 /// belongs to the connection's initial replay), or the moment the initial
 /// replay drained for this connection.
 /// The message is boxed to keep the caught-up variant from dragging the
 /// whole envelope into every lane size (clippy::large_enum_variant).
-enum CommittedLane {
+enum CommittedReplay {
     Message(Box<OutboxMessage>, bool),
     CaughtUp,
 }
 
 async fn recv_committed(
     state: &WsState,
-    cursor: &mut (u64, Option<EntityId>),
-    history: &mut std::collections::VecDeque<OutboxMessage>,
-    caught_up: &mut bool,
-    poll_at: &mut tokio::time::Instant,
+    lane: &mut CommittedLane,
     wake: &mut Option<broadcast::Receiver<OutboxMessage>>,
-) -> Option<CommittedLane> {
+) -> Option<CommittedReplay> {
     let Some(store) = &state.store else {
-        return recv_outbox(wake).await.map(|m| CommittedLane::Message(Box::new(m), false));
+        return recv_outbox(wake).await.map(|m| CommittedReplay::Message(Box::new(m), false));
     };
     let Some(subject_id) = state.subject_id else {
         // Missing or ambiguous local identity never selects another subject.
         return std::future::pending().await;
     };
     loop {
-        if let Some(out) = history.pop_front() {
-            *cursor = (out.replay_seq, Some(out.step_id));
-            return Some(CommittedLane::Message(Box::new(out), !*caught_up));
+        if let Some(out) = lane.history.pop_front() {
+            lane.cursor = (out.replay_seq, Some(out.step_id));
+            return Some(CommittedReplay::Message(Box::new(out), !lane.caught_up));
         }
-        tokio::time::sleep_until(*poll_at).await;
-        match shenko_subject::outbox::committed_after(store, subject_id, cursor.0, cursor.1, 64) {
-            Ok(messages) => history.extend(messages),
+        // The outbox only shortens the wait: a step imported from another Node
+        // is committed without one, so the ledger is also read at the deadline.
+        if lane.page.is_none() && tokio::time::Instant::now() < lane.poll_at {
+            tokio::select! {
+                _ = recv_wake(wake) => {}
+                _ = tokio::time::sleep_until(lane.poll_at) => {}
+            }
+        }
+        let page = lane.page.get_or_insert_with(|| {
+            let (reader, (seq, step)) = (std::sync::Arc::clone(store), lane.cursor);
+            tokio::task::spawn_blocking(move ||
+                shenko_subject::outbox::committed_after(&reader, subject_id, seq, step, 64))
+        });
+        let read = page.await.map_err(anyhow::Error::from).and_then(|page| page);
+        lane.page = None;
+        match read {
+            Ok(messages) => lane.history.extend(messages),
             Err(e) => {
                 tracing::error!(err=%e,"committed timeline read failed; no guessed replay");
                 return None;
             }
         }
-        if history.is_empty() {
-            let just_caught_up = !*caught_up;
-            *caught_up = true;
-            *poll_at = tokio::time::Instant::now() + std::time::Duration::from_millis(250);
+        if lane.history.is_empty() {
+            let just_caught_up = !lane.caught_up;
+            lane.caught_up = true;
+            lane.poll_at = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
             if just_caught_up {
-                return Some(CommittedLane::CaughtUp);
+                return Some(CommittedReplay::CaughtUp);
             }
         }
     }
@@ -1029,14 +1092,13 @@ async fn recv_stream(
 }
 
 /// One broadcast wake. `None` = channel closed; `Some(())` = message or lag,
-/// in both cases the durable cursor re-read is the source of truth.
-async fn recv_wake(rx: &mut Option<broadcast::Receiver<crate::stream::StreamChunkDto>>) -> Option<()> {
-    match rx {
-        Some(rx) => match rx.recv().await {
-            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => Some(()),
-            Err(broadcast::error::RecvError::Closed) => None,
-        },
-        None => std::future::pending().await,
+/// in both cases the durable cursor re-read is the source of truth. A closed
+/// channel is dropped, so later waits last until their own deadline.
+async fn recv_wake<T: Clone>(rx: &mut Option<broadcast::Receiver<T>>) -> Option<()> {
+    let Some(receiver) = rx else { return std::future::pending().await };
+    match receiver.recv().await {
+        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => Some(()),
+        Err(broadcast::error::RecvError::Closed) => { *rx = None; None }
     }
 }
 
@@ -1651,6 +1713,20 @@ mod tests {
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].step, 1);
         assert_eq!(committed[0].text, "第一轮已提交");
+        // A cursor continues only in the process and on the branch it came from.
+        let state = server.ws_state();
+        let uri: Uri = format!("/ws?branch={}&epoch={}&after_seq={}&after_step={step1_id}",
+            branch.0, state.replay_epoch, committed[0].commit_ref.seq.0).parse()?;
+        let Query(resume) = Query::<ResumeCursor>::try_from_uri(&uri)?;
+        let current = state.timeline_head().map(|(branch, _)| branch);
+        let (seq, step) = state.replay_start(Some(resume.clone()), current);
+        assert_eq!((seq, step), (50, Some(step1_id)));
+        assert!(shenko_subject::outbox::committed_after(&reopened, agent, seq, step, 10)?.is_empty());
+        assert_eq!(state.replay_start(Some(resume.clone()), Some(EntityId::new())), (0, None));
+        assert_eq!(state.replay_start(Some(ResumeCursor { epoch: EntityId::new(), ..resume.clone() }), current), (0, None));
+        // An unknown step at a real sequence, and a real step at another one.
+        assert_eq!(state.replay_start(Some(ResumeCursor { after_step: EntityId::new(), ..resume.clone() }), current), (0, None));
+        assert_eq!(state.replay_start(Some(ResumeCursor { after_seq: 51, ..resume }), current), (0, None));
         assert!(reopened.trajectory_revision(agent).is_ok());
         std::fs::remove_dir_all(&dir).ok();
         Ok(())

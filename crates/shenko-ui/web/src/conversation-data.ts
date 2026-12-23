@@ -1,8 +1,15 @@
 import { text as t } from './messages';
 import * as React from 'react';
+import { singleFlight } from './single-flight';
 import type { ConversationRow } from './threads';
 
 const UNSETTLED_PUBLICATION_STATES = new Set(['ready', 'claimed', 'acknowledged']);
+
+const readConversations = singleFlight(async () => {
+  const response = await fetch('/api/conversations', { cache: 'no-cache' });
+  if (!response.ok) throw new Error(t('conversation.httpError', { status: response.status }));
+  return response.json();
+});
 
 /// Channel conversations, re-read on committed steps, WS task/publication
 /// notifications, new channel arrivals and each successful WS reconnection.
@@ -18,11 +25,7 @@ export function useConversations(
     let current = true;
     let pollTimer: number | undefined;
     const load = () => {
-      fetch('/api/conversations', { cache: 'no-store' })
-        .then((response) => {
-          if (!response.ok) throw new Error(t('conversation.httpError', { status: response.status }));
-          return response.json();
-        })
+      readConversations()
         .then((data) => {
           if (!current) return;
           if (!data || data.available !== true || !Array.isArray(data.messages)) {

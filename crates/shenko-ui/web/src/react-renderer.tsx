@@ -65,6 +65,17 @@ export function createReactProjectionRenderer(host: HTMLElement, demoData?: Demo
 /** The stream's lens: whichever contribution is open beside it. */
 type OpenLens = { kind: 'view'; view: ViewName } | { kind: 'work'; artifact_id: string } | null;
 
+// A closed panel stays mounted so its search text and open rows survive, and
+// it renders again when it opens.
+const closedPanel = (previous: { node?: UiNode }, next: { node?: UiNode }) =>
+  previous.node?.props.hidden === true && next.node?.props.hidden === true;
+const TasksPanel = React.memo(TasksSurface, closedPanel);
+const MemoryPanel = React.memo(MemorySurface, closedPanel);
+const ConfigPanel = React.memo(ConfigSurface, closedPanel);
+const PlaygroundPanel = React.memo(PlaygroundSurface, closedPanel);
+
+const NO_TASKS: TaskSummary[] = [];
+
 function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { projection: UiProjection; dispatch: Dispatch; demoData?: DemoThreadData; inspectReasoning?: (enabled: boolean) => void }) {
   const nodes = Object.fromEntries(projection.nodes.map((item) => [item.kind, item]));
   const navigation = nodes.navigation as UiNode;
@@ -72,9 +83,13 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
   const composer = nodes.composer as UiNode;
   const panel = nodes.context_panel as UiNode;
   const notice = nodes.status_notice as UiNode;
+  // Memoised rows keep one emit, so it reads the action revision from the
+  // projection on screen when it is called.
+  const shown = React.useRef(projection);
+  shown.current = projection;
   const emit: Emit = React.useCallback((nodeId, actionId, payload = {}) => {
-    dispatch(intentFor(projection, nodeId, actionId, payload));
-  }, [projection, dispatch]);
+    dispatch(intentFor(shown.current, nodeId, actionId, payload));
+  }, [dispatch]);
 
   const theme = navigation.props.theme === 'light' ? 'light' : 'dark';
   React.useEffect(() => {
@@ -137,7 +152,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
     return () => window.removeEventListener('keydown', onKey);
   });
 
-  const tasks = (nodes.tasks_surface?.props.data?.items ?? []) as TaskSummary[];
+  const tasks = (nodes.tasks_surface?.props.data?.items ?? NO_TASKS) as TaskSummary[];
 
   // Two views of the same subject: 对话 is where the owner talks with it and
   // watches the groups it is in; Inspect is its raw stream of thought. The
@@ -209,7 +224,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
     openThread: (id: string) => { setThreadId(id); setTab('im'); },
     subject: subjectParticipant(projection),
     demo: demoData,
-  }), [tasks, projection, demoData]);
+  }), [tasks, projection.identity?.display_name, demoData]);
   // Phones get one tab bar of real destinations; every lens moves into the
   // 更多 sheet. Desktop keeps the top tabs and the lens bar.
   const [moreOpen, setMoreOpen] = React.useState(false);
@@ -380,16 +395,16 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
             />;
           })()
           : <>
-            <TasksSurface
+            <TasksPanel
               node={nodes.tasks_surface}
               ownerKey={JSON.stringify([projection.surface_id, projection.source, projection.subject_id])}
               onOpenThread={inspect.openThread}
               pendingDecision={pendingDecision}
               loadTrajectory={loadDemoTrajectory}
             />
-            <MemorySurface node={nodes.memory_surface} onOpenFileLink={openFileLink} />
-            <ConfigSurface node={nodes.config_surface} projection={projection} emit={emit} />
-            <PlaygroundSurface
+            <MemoryPanel node={nodes.memory_surface} onOpenFileLink={openFileLink} />
+            <ConfigPanel node={nodes.config_surface} projection={projection} emit={emit} />
+            <PlaygroundPanel
               node={nodes.playground_surface}
               ownerKey={JSON.stringify([projection.surface_id, projection.source, projection.subject_id])}
               demo={demo}

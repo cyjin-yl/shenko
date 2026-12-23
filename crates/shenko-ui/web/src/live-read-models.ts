@@ -2,6 +2,7 @@ import { message as m, resolveMessage, type LocalizedText } from './messages';
 import { compareSubmissionOrder, type BuildManifest, type ConfigEntryView, type IdentityView, type OwnerState, type StepInspectDto, type Submission, type SubmissionCursor, type SubmissionPayload, type TaskSummary, type UiState } from './projection';
 import { isAttentionTask } from './threads';
 import { isObject, validRevision } from './live-validation';
+import { singleFlight } from './single-flight';
 import { UiApi } from './ui-api';
 
 interface ReadModelEffects {
@@ -18,22 +19,32 @@ class HistoryReadError extends Error {
   }
 }
 
-/** Loads service read models; sequence, cursor and revision guards survive late responses. */
+/** Loads service read models, one request at a time per view; cursor and revision guards survive late responses. */
 export class LiveReadModels {
   private disposed = false;
-  private selfSeq = 0;
-  private selfApplied = 0;
   private identityTimer: number | null = null;
   private identityRetryDelay = 1000;
   private submissionHistoryLoading = false;
   private committedPartsSeen = 0;
   private historySnapshotAt = 0;
   private newestHistoryPending = false;
+  private worksRevision: number | undefined;
+
+  readonly loadConfig = singleFlight(() => this.readConfig());
+  readonly loadConfigEntries = singleFlight(() => this.readConfigEntries());
+  readonly loadSelf = singleFlight(() => this.readSelf());
+  readonly loadTasks = singleFlight(() => this.readTasks());
+  readonly loadStepsInspect = singleFlight(() => this.readStepsInspect());
+  readonly loadMemory = singleFlight(() => this.readMemory());
+  readonly loadOwnerState = singleFlight(() => this.readOwnerState());
+  readonly loadPlayground = singleFlight(() => this.readPlayground());
+  readonly loadHealth = singleFlight(() => this.readHealth());
+  readonly loadManifest = singleFlight(() => this.readManifest());
 
   constructor(private readonly state: UiState, private readonly api: UiApi, private readonly emit: () => void,
     private readonly effects: ReadModelEffects) {}
 
-  async loadConfig(): Promise<void> {
+  private async readConfig(): Promise<void> {
     try {
       const data = await this.api.get('/api/config');
       if (!isObject(data)) throw new Error('invalid config');
@@ -47,7 +58,7 @@ export class LiveReadModels {
     if (!this.disposed) this.emit();
   }
 
-  async loadConfigEntries(): Promise<void> {
+  private async readConfigEntries(): Promise<void> {
     try {
       const data = await this.api.get('/api/config/entries');
       if (!isObject(data) || data.available !== true) throw new Error('config entries unavailable');
@@ -220,13 +231,11 @@ export class LiveReadModels {
     this.state.identity = identity;
   }
 
-  async loadSelf(): Promise<void> {
-    const seq = ++this.selfSeq;
+  private async readSelf(): Promise<void> {
     try {
       const data = await this.api.get('/api/self');
       if (!isObject(data)) throw new Error('invalid self');
-      if (seq < this.selfApplied || this.disposed) return;
-      this.selfApplied = seq;
+      if (this.disposed) return;
       const self = data as UiState['self'];
       this.state.self = self;
       this.state.self_error = false;
@@ -244,7 +253,6 @@ export class LiveReadModels {
       void this.loadOwnerState();
     } catch (error) {
       if (this.disposed || (error instanceof DOMException && error.name === 'AbortError')) return;
-      if (seq < this.selfApplied) return;
       this.state.self_error = !this.state.self;
       this.ensureIdentityLoaded();
     }
@@ -279,11 +287,17 @@ export class LiveReadModels {
       this.taskRefresh = undefined;
       if (!this.disposed) {
         void this.loadTasks();
-        void this.loadPlayground();
         void this.loadSubmissionHistory();
         void this.loadStepsInspect();
       }
     }, 600);
+  }
+
+  /** The works list is read again only when an artifact record has moved. */
+  noteWorksRevision(revision: unknown): void {
+    if (!validRevision(revision) || revision === this.worksRevision) return;
+    this.worksRevision = revision;
+    void this.loadPlayground();
   }
 
   private scheduleActiveTaskPoll(items: readonly TaskSummary[]): void {
@@ -300,7 +314,7 @@ export class LiveReadModels {
     }, 2500) as unknown as number;
   }
 
-  async loadTasks(): Promise<void> {
+  private async readTasks(): Promise<void> {
     try {
       const data = await this.api.get('/api/tasks');
       if (!isObject(data)) throw new Error('invalid tasks');
@@ -324,7 +338,7 @@ export class LiveReadModels {
 
   /** Opportunistic read of per-step Inspect metadata (reasoning, inputs, errors).
    *  Silently degrades when the server does not expose `/api/steps` yet. */
-  async loadStepsInspect(): Promise<void> {
+  private async readStepsInspect(): Promise<void> {
     try {
       const data = await this.api.get('/api/steps?limit=50&summary=true');
       if (!isObject(data) || data.available !== true || !Array.isArray(data.items)) return;
@@ -344,7 +358,7 @@ export class LiveReadModels {
     }
   }
 
-  async loadMemory(): Promise<void> {
+  private async readMemory(): Promise<void> {
     try {
       const data = await this.api.get('/api/memory');
       if (!isObject(data)) throw new Error('invalid memory');
@@ -401,7 +415,7 @@ export class LiveReadModels {
   }
 
   /// The ownership facts, as the installation reports them.
-  async loadOwnerState(): Promise<void> {
+  private async readOwnerState(): Promise<void> {
     try {
       const data = await this.api.get('/api/owner/state');
       if (!isObject(data)) throw new Error('invalid owner state');
@@ -413,16 +427,10 @@ export class LiveReadModels {
     }
   }
 
-  async loadPlayground(): Promise<void> {
+  private async readPlayground(): Promise<void> {
     try {
-      const [surface, namespaces] = await Promise.all([
-        this.api.get('/api/playground'),
-        this.api.get('/api/config/namespaces').catch(() => undefined),
-      ]);
+      const surface = await this.api.get('/api/playground');
       if (!isObject(surface) || surface.available !== true) throw new Error('invalid playground surface');
-      const namespaceList = isObject(namespaces) && 'namespaces' in namespaces && Array.isArray(namespaces.namespaces)
-        ? namespaces.namespaces
-        : undefined;
       const roots: NonNullable<NonNullable<UiState['playground']>['roots']> = [];
       if (Array.isArray(surface.roots)) {
         for (const entry of surface.roots) {
@@ -448,18 +456,18 @@ export class LiveReadModels {
         ...(surface as Record<string, unknown>),
         roots,
         artifacts,
-        namespaces: namespaceList,
       } as UiState['playground'];
       this.state.playground_error = false;
     } catch (error) {
       if (this.disposed || (error instanceof DOMException && error.name === 'AbortError')) return;
+      this.worksRevision = undefined;
       this.state.playground = undefined;
       this.state.playground_error = true;
     }
     if (!this.disposed) this.emit();
   }
 
-  async loadHealth(): Promise<void> {
+  private async readHealth(): Promise<void> {
     try {
       const data = await this.api.get('/health');
       if (isObject(data) && typeof data.version === 'string') this.state.server_version = data.version;
@@ -469,7 +477,7 @@ export class LiveReadModels {
     if (!this.disposed) this.emit();
   }
 
-  async loadManifest(): Promise<void> {
+  private async readManifest(): Promise<void> {
     try {
       const data = await this.api.get('/assets/build-manifest.json');
       if (isObject(data) && isObject(data.upstream) && typeof data.upstream.commit === 'string') {

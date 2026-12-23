@@ -2564,6 +2564,56 @@ fn structural_task_roles_survive_reopen_and_archive_without_kind_inference() -> 
     Ok(())
 }
 
+/// A task delegated on a branch which was forked before it started can never
+/// answer. It becomes a definite cancellation; one that armed an operation
+/// keeps its record, because that operation's effect is a separate fact.
+#[test]
+fn unstarted_tasks_of_a_superseded_branch_are_cancelled_once() -> Result<()> {
+    use shenko_types::{ids::{BranchId, EntityId}, subject::*, task::*};
+
+    let (dir, store, agent) = initialized_subject();
+    let (head, first) = store.load_subject(agent)?;
+    let next = EntityId::new();
+    let result = recorded_result(&store, &head, first)?;
+    let mut step = committed_candidate(&store, result, next);
+    let decision_ref = step.decision_ref.as_ref().context("sealed decision")?;
+    let mut decision: StepDecision = serde_json::from_slice(&store.cas.read_object(&decision_ref.digest)?)?;
+    let [unstarted, armed] = [EntityId::new(), EntityId::new()];
+    for intent_id in [unstarted, armed] {
+        decision.delegated_task_intents.push(DelegationIntent {
+            intent_id, goal: "Observe".into(), system_prompt: String::new(), model: None,
+            capabilities: vec![], budget_hint: None, reply_grant: None,
+            definition: Some(NativeTaskDefinition {
+                kind: "future.plugin.observe".into(), definition_version: 7, input: serde_json::json!({}),
+            }),
+        });
+    }
+    step.decision_ref = Some(store.cas.seal_object(
+        &serde_json::to_vec(&decision)?, "application/json", "test", "StepDecision", 8,
+    )?.object);
+    store.commit_step_and_advance_head(&step, &head, next)?;
+    store.start_subject_dispatcher().unwrap();
+    rusqlite::Connection::open(dir.join("head.db"))?.execute(
+        "INSERT INTO operations(operation_id,data,updated_commit_seq) VALUES(?1,json_object('task_id',?2),0)",
+        [EntityId::new().to_string(), armed.to_string()])?;
+
+    assert_eq!(store.cancel_abandoned_native_tasks()?, 0, "the current branch still owns both");
+    let (head, _) = store.load_subject(agent)?;
+    store.fork_subject_branch(&head, BranchId(EntityId::new().0), "test fork")?;
+    let armed_before = serde_json::to_value(store.external_task(armed)?)?;
+    assert_eq!(store.cancel_abandoned_native_tasks()?, 1);
+    assert_eq!(store.cancel_abandoned_native_tasks()?, 0);
+
+    let cancelled = store.external_task(unstarted)?;
+    assert_eq!(cancelled.abort_request.as_ref().map(|abort| abort.reason.as_str()), Some("branch_superseded"));
+    assert_eq!(serde_json::to_value(store.external_task(armed)?)?, armed_before);
+    let states = store.list_task_summaries(agent, 10)?.into_iter()
+        .map(|task| (task.task_id, task.state)).collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(states[&unstarted.to_string()], "cancelled");
+    assert_eq!(states[&armed.to_string()], "superseded");
+    Ok(())
+}
+
 fn publication_state(store: &Store, intent_id: shenko_types::ids::EntityId) -> String {
     store
         .committed_intents(Some("publication"), None, 16)
@@ -5869,7 +5919,7 @@ fn live_replay_skips_previous_step_parts_until_the_current_step_has_output() -> 
     use shenko_store::output_parts::{OutputPart, OutputPartKind};
     use shenko_types::ids::EntityId;
 
-    let (_dir, store, agent) = initialized_subject();
+    let (dir, store, agent) = initialized_subject();
     let (head, _step) = store.load_subject(agent)?;
     let request = EntityId::new();
     let attempt = EntityId::new();
@@ -5901,6 +5951,20 @@ fn live_replay_skips_previous_step_parts_until_the_current_step_has_output() -> 
     assert_eq!(parts[0].part.message_id, head.next_step_id);
     assert_eq!(parts[0].part.content, "current step");
     assert!(store.output_parts_after(agent, Some(&(&parts[0]).into()), 10)?.is_empty());
+
+    // An imported row may spell its id with any mix of letter cases.
+    append(EntityId::new(), "later output", 1)?;
+    let id = head.next_step_id.to_string();
+    let mixed = |first: usize| -> String {
+        id.chars().enumerate().map(|(i, c)| if i % 2 == first { c.to_ascii_uppercase() } else { c }).collect()
+    };
+    let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+    assert_eq!(conn.execute("UPDATE subject_output_parts SET message_id=?1 WHERE message_id=?2", [mixed(0), id.clone()])?, 1);
+    assert_eq!(conn.execute("UPDATE subject_branch_heads SET next_step_id=?1 WHERE next_step_id=?2", [mixed(1), id.clone()])?, 1);
+    let again = store.live_output_replay_start(agent)?.expect("replay cursor");
+    let contents: Vec<_> = store.output_parts_after(agent, Some(&again), 10)?
+        .into_iter().map(|part| part.part.content).collect();
+    assert_eq!(contents, ["current step", "later output"]);
     Ok(())
 }
 
@@ -6561,15 +6625,20 @@ fn history_lookups_by_agent_and_task_use_indexes() {
         ("SELECT COALESCE(MAX((SELECT MAX(e.rowid) FROM session_events e WHERE e.session_id=r.session_id AND e.event_type='user')),0) FROM raw_sessions r WHERE r.agent_id='a'",
             &["idx_raw_sessions_agent", "idx_session_events_user"][..]),
         ("SELECT COALESCE(MAX(e.updated_commit_seq),0) FROM evidence_receipts e JOIN subject_intents i ON i.intent_id=e.operation_id WHERE i.agent_id='a' AND i.kind='publication'",
-            &["subject_intents_publication", "idx_evidence_operation"][..]),
+            &["subject_intents_publication", "COVERING INDEX idx_evidence_operation_revision"][..]),
         ("SELECT COALESCE(MAX(updated_commit_seq),0) FROM subject_branch_heads WHERE agent_id='a'",
             &["sqlite_autoindex_subject_branch_heads_1"][..]),
+        ("SELECT updated_commit_seq,step_no,step_id,data FROM subject_steps WHERE branch_id='b' AND state='committed' AND updated_commit_seq>7 AND step_no<=9 ORDER BY updated_commit_seq,step_no,step_id LIMIT 64",
+            &["idx_subject_steps_branch_commit (branch_id=? AND updated_commit_seq>?)"][..]),
+        ("SELECT data FROM subject_steps s WHERE s.branch_id='b' AND (s.state<>'committed' OR s.step_no<=9) ORDER BY s.updated_commit_seq DESC,s.step_no DESC,s.step_id DESC LIMIT 50",
+            &["idx_subject_steps_branch_commit (branch_id=?)"][..]),
     ] {
         let plan = plan(sql);
         for index in expected {
             assert!(plan.contains(index), "{sql}\n  missing {index} in plan: {plan}");
         }
         assert!(!plan.contains("SCAN"), "{sql}\n  unexpected SCAN in plan: {plan}");
+        assert!(!plan.contains("TEMP B-TREE"), "{sql}\n  unexpected sort in plan: {plan}");
     }
     let _ = std::fs::remove_dir_all(dir);
 }

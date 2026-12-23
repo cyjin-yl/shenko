@@ -1,6 +1,8 @@
 import type { ConnectionState } from './projection';
 
 interface SocketEvents {
+  /** The query that asks the server to continue the committed replay. */
+  resume(): string;
   connection(state: ConnectionState, seconds: number): void;
   countdown(seconds: number): void;
   opened(): void;
@@ -38,7 +40,7 @@ export class SocketTransport {
     if (!location.host) { this.events.connection('offline', 0); return; }
     const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     let socket: WebSocket;
-    try { socket = new WebSocket(protocol + '//' + location.host + '/ws'); }
+    try { socket = new WebSocket(protocol + '//' + location.host + '/ws' + this.events.resume()); }
     catch { this.scheduleReconnect(); return; }
     this.socket = socket;
     this.events.connection('connecting', 0);

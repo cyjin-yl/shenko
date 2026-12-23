@@ -647,16 +647,12 @@ async fn playground_surface_handler(State(state): State<ApiState>) -> Json<Value
     let artifacts = versions.into_iter().map(|version| -> anyhow::Result<Value> {
         let durable = playground.durable_record(version.artifact_id)?;
         // the default projection of a revision chain is a fact
-        // pair — how many committed versions exist and when the newest was
-        // written. How many *older* versions the default view shows is the
+        // pair — the newest revision and when it was written. How many *older* versions the default view shows is the
         // installed taste macro's decision, so this surface does not derive
         // it: the projection is reported as omitted until a taste disclosure
         // (`Disclosure::project_json`) is supplied by its owner. The bytes of
         // every version stay behind the explicit `/playground/{id}/versions`
         // read.
-        let committed_version_count = playground
-            .revisions(version.artifact_id)
-            .map(|revisions| revisions.len())?;
         Ok(json!({
             "artifact_id": version.artifact_id,
             "title": version.title,
@@ -665,7 +661,6 @@ async fn playground_surface_handler(State(state): State<ApiState>) -> Json<Value
             "parent_revision": version.parent_revision,
             "updated_at": version.updated_at,
             "latest_committed_at": version.updated_at,
-            "committed_version_count": committed_version_count,
             "revision_projection": {
                 "state": "omitted",
                 "reason": "no installed taste disclosure projection was applied to this surface",
@@ -768,8 +763,10 @@ async fn tasks_handler(
         .limit
         .unwrap_or_else(|| crate::config_namespaces::page_limit(state.config.as_ref()))
         .clamp(1, crate::config_namespaces::MAX_PAGE_LIMIT);
-    match state.store.as_ref() {
-        Some(store) => match local_subject_id(store).and_then(|agent| store.list_task_summaries(agent, limit)) {
+    match state.store.clone() {
+        Some(store) => match tokio::task::spawn_blocking(move || {
+            local_subject_id(&store).and_then(|agent| store.list_task_summaries(agent, limit))
+        }).await.unwrap_or_else(|error| Err(anyhow::anyhow!("task read did not complete: {error}"))) {
             Ok(items) => Json(json!({ "available": true, "items": items })),
             Err(e) => Json(json!({
                 "available": false,
@@ -807,15 +804,31 @@ async fn task_trajectory_handler(
 }
 
 /// `GET /api/conversations` — channel conversations (groups and direct chats)
-/// in both directions from the subject's own records.
-async fn conversations_handler(State(state): State<ApiState>) -> Json<Value> {
-    let Some(store) = state.store.as_ref() else {
-        return Json(json!({ "available": false, "messages": [], "note": "store 尚未接入 UI server" }));
+/// in both directions from the subject's own records. An unchanged view answers
+/// `304` before any message is read.
+async fn conversations_handler(
+    State(state): State<ApiState>,
+    request: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::{http::{StatusCode, header}, response::IntoResponse};
+    let Some(store) = state.store.clone() else {
+        return Json(json!({ "available": false, "messages": [], "note": "store 尚未接入 UI server" })).into_response();
     };
-    match local_subject_id(store).and_then(|agent| store.channel_conversation_messages(agent, 600)) {
-        Ok(messages) => Json(json!({ "available": true, "messages": messages })),
-        Err(error) => Json(json!({ "available": false, "messages": [], "note": format!("会话读取失败: {error}") })),
-    }
+    tokio::task::spawn_blocking(move || -> anyhow::Result<axum::response::Response> {
+        let agent = local_subject_id(&store)?;
+        let tag = format!("\"{}\"", store.conversation_validator(agent)?);
+        let validator = [(header::ETAG, tag.as_str()), (header::CACHE_CONTROL, "no-cache")];
+        if crate::routes::holds_validator(&request, &tag) {
+            return Ok((StatusCode::NOT_MODIFIED, validator).into_response());
+        }
+        let messages = store.channel_conversation_messages(agent, 600)?;
+        // Absent attachment bytes can return without a new revision.
+        let bytes_absent = messages.iter().flat_map(|message| &message.parts).any(|part| matches!(part,
+            shenko_store::trajectory::ConversationPart::Unavailable { bytes_absent: true, .. }));
+        let view = Json(json!({ "available": true, "messages": messages }));
+        Ok(if bytes_absent { view.into_response() } else { (validator, view).into_response() })
+    }).await.unwrap_or_else(|error| Err(error.into())).unwrap_or_else(|error|
+        Json(json!({ "available": false, "messages": [], "note": format!("会话读取失败: {error}") })).into_response())
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1786,6 +1799,57 @@ mod file_boundary_tests {
         let root_task = TaskRecord::subject_root(root_task_id, agent, genesis.seed_manifest_ref.clone(), zero);
         store.initialize_genesis(&genesis, &head, &step, &root_task)?;
         Ok(agent)
+    }
+
+    #[tokio::test]
+    async fn an_unchanged_conversation_view_answers_304_until_a_message_arrives() -> anyhow::Result<()> {
+        use axum::{body::Body, http::{Request, StatusCode, header}};
+        use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}};
+        use tower::ServiceExt as _;
+        let dir = std::env::temp_dir().join(format!("shenko-conversation-tag-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("head.db"), dir.join("cas"))?);
+        let agent = init_test_subject(&store)?;
+        let app = router(ApiState::new().with_store(Arc::clone(&store)));
+        let read = async |tag: &str| -> anyhow::Result<(StatusCode, String, Vec<u8>)> {
+            let reply = app.clone().oneshot(Request::builder().uri("/api/conversations")
+                .header(header::IF_NONE_MATCH, tag).body(Body::empty())?).await?;
+            let status = reply.status();
+            let tag = reply.headers()[header::ETAG].to_str()?.to_owned();
+            Ok((status, tag, axum::body::to_bytes(reply.into_body(), usize::MAX).await?.to_vec()))
+        };
+        let (status, tag, _) = read("\"other\"").await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(read(&tag).await?, (StatusCode::NOT_MODIFIED, tag.clone(), Vec::new()));
+
+        let at = chrono::Utc::now();
+        store.retain_inbox_event(agent, &InboxEvent {
+            event_id: EntityId::new(), kind: InboxEventKind::Message, created_at: at, source: "channel/qq".into(),
+            payload: json!({
+                "schema_version": 1, "provider": "qq", "account": "qq:1", "transport_identity_domain": "test:qq",
+                "conversation": "group:2", "message_id": "3", "received_at": at, "occurred_at": at,
+                "actor": {"platform_id": "member"}, "content": {"text": "来信"},
+                "reply_target": {"kind": "group", "id": "2", "label": "群聊", "account": "qq:1"}
+            }),
+        })?;
+        let (status, moved, body) = read(&tag).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(moved, tag);
+        assert_eq!(serde_json::from_slice::<Value>(&body)?["messages"][0]["text"], "来信");
+
+        // An imported publication keeps a far higher sequence of its source.
+        // A local change below it still moves the tag.
+        let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+        for (id, seq) in [("imported", 1_000_000), ("local", 1)] {
+            conn.execute("INSERT INTO subject_intents(intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,created_seq,updated_seq)
+                VALUES(?1,'step',?2,'reply','fixture','{}','decision','claimed',?3,?3)",
+                rusqlite::params![id, agent.to_string(), seq])?;
+        }
+        let (_, before, _) = read(&moved).await?;
+        conn.execute("UPDATE subject_intents SET state='unknown',updated_seq=2 WHERE intent_id='local'", [])?;
+        assert_eq!(read(&before).await?.0, StatusCode::OK);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

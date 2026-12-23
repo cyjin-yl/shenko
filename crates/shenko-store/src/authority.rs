@@ -688,39 +688,39 @@ impl Store {
         self.admission_objects_excluding(root, &std::collections::HashSet::new())
     }
 
-    /// The objects of one admission closure the receiver does not hold.
-    ///
-    /// A receiver answers "which of these do you already have" with one point
-    /// lookup per object, so no admission scans the receiver's whole object
-    /// table to decide what must travel, and the closure itself spans only
-    /// this action's read scope.
-    pub fn admission_missing_objects(
+    /// The verified objects of one admission closure. The walk reads and
+    /// checks every object, so a sender does it once: it asks the receiver
+    /// which of these it holds, and passes the rest to
+    /// [`Self::read_admission_objects`].
+    pub fn admission_closure(
         &self, root: &shenko_types::object::ObjectRef,
-    ) -> anyhow::Result<Vec<shenko_types::object::Digest>> {
+    ) -> anyhow::Result<Vec<shenko_types::object::ObjectRef>> {
         let (references, missing) = self.collect_closure_references(std::slice::from_ref(root))?;
         anyhow::ensure!(missing.is_empty(), "admission CAS closure is incomplete");
-        Ok(references.into_iter().map(|reference| reference.digest).collect())
+        Ok(references)
     }
 
-    /// The verified closure, streamed one object at a time.
-    ///
-    /// Every shipped object is read and length/digest verified at the moment
-    /// it is produced, and nothing retains a second copy of the closure in
-    /// memory: an admission's transport cost follows its own read scope, not
-    /// the size of the object library.
+    /// Objects of a closure, read one at a time. Every object is length and
+    /// digest verified at the moment it is produced, and nothing retains a
+    /// second copy of the closure in memory.
+    pub fn read_admission_objects(
+        &self, objects: Vec<shenko_types::object::ObjectRef>,
+    ) -> impl Iterator<Item = anyhow::Result<shenko_types::authority::CommitAdmissionObject>> + '_ {
+        objects.into_iter().map(|reference| read_admission_object(&self.cas, reference))
+    }
+
+    /// One admission closure, verified and then streamed without the objects
+    /// the receiver holds.
     pub fn stream_admission_objects<'a>(
         &'a self,
-        root: &'a shenko_types::object::ObjectRef,
-        held: &'a std::collections::HashSet<shenko_types::object::Digest>,
+        root: &shenko_types::object::ObjectRef,
+        held: &std::collections::HashSet<shenko_types::object::Digest>,
     ) -> anyhow::Result<
         impl Iterator<Item = anyhow::Result<shenko_types::authority::CommitAdmissionObject>> + 'a,
     > {
-        let (references, missing) = self.collect_closure_references(std::slice::from_ref(root))?;
-        anyhow::ensure!(missing.is_empty(), "admission CAS closure is incomplete");
-        Ok(references.into_iter().filter_map(move |reference| {
-            if held.contains(&reference.digest) { return None; }
-            Some(read_admission_object(&self.cas, reference))
-        }))
+        let mut objects = self.admission_closure(root)?;
+        objects.retain(|reference| !held.contains(&reference.digest));
+        Ok(self.read_admission_objects(objects))
     }
 
     /// The same verified closure, without the objects whose bytes the

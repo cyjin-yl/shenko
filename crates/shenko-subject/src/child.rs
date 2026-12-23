@@ -269,6 +269,10 @@ impl NativeChildService {
     }
 
     pub fn recover(&self) -> Result<usize> {
+        let abandoned = self.store.cancel_abandoned_native_tasks()?;
+        if abandoned > 0 {
+            tracing::info!(abandoned, "cancelled never-started tasks of superseded branches");
+        }
         self.store.recover_native_tasks()
     }
 

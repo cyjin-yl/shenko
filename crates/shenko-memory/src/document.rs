@@ -32,6 +32,7 @@
 //! supersession chains and original bytes are untouched here; migration is
 //! one-way and journaled in the store, and a forgotten entry migrates as a
 //! retired version of itself.
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -153,6 +154,9 @@ pub struct MemoryDocumentMigrationOutcome {
 pub struct MemoryDocumentStore {
     store: Arc<Store>,
     knowledge: Arc<GitKnowledgeStore>,
+    /// Observations whose admission row this process has seen. The row is
+    /// never deleted, so they need no further lookup.
+    admitted: parking_lot::Mutex<HashSet<EntityId>>,
 }
 
 impl MemoryDocumentStore {
@@ -160,7 +164,7 @@ impl MemoryDocumentStore {
     /// ledger. The repository itself is owned by [`GitKnowledgeStore`]; this
     /// surface publishes into it under the same whole-repository lock.
     pub fn open(store: Arc<Store>, knowledge: Arc<GitKnowledgeStore>) -> Result<Self> {
-        Ok(Self { store, knowledge })
+        Ok(Self { store, knowledge, admitted: Default::default() })
     }
 
     pub fn root(&self) -> &Path {
@@ -1050,37 +1054,35 @@ impl MemoryDocumentStore {
             !provenance.trim().is_empty(),
             "an admission must name the operation that performs it"
         );
-        // Observations are admitted oldest first, and an observation whose
-        // admission already exists is evidence rather than new work: without
-        // that check the same published observation would be replayed forever
-        // and a later one would never be admitted. The retained set is walked
-        // to its end, so a first page of already-admitted observations cannot
-        // starve the observation behind it.
-        const ADMISSION_PAGE: usize = 64;
+        // An observation whose admission already exists is evidence rather
+        // than new work: without that check the same published observation
+        // would be replayed forever and a later one would never be admitted.
+        // The retained set is walked to its end, so a first page of
+        // already-admitted observations cannot starve the observation behind
+        // it. The first walk of a process looks up every admission; later
+        // walks look up only the observations not yet seen as admitted.
+        const ADMISSION_PAGE: usize = 1024;
+        let mut admitted = self.admitted.lock();
         let mut after = None;
-        let mut admissible = None;
-        loop {
-            let candidates =
-                self.store
-                    .pending_memory_document_candidates(agent_id, after, ADMISSION_PAGE)?;
-            if candidates.is_empty() {
-                break;
-            }
-            for candidate in &candidates {
-                let admitted =
-                    self.store
-                        .memory_document_intent(admission_operation(candidate.operation_id))?;
-                if admitted.is_none() {
-                    admissible = Some(candidate.clone());
-                    break;
+        let admissible = 'walk: loop {
+            let page = self.store.memory_document_candidate_ids(agent_id, after, ADMISSION_PAGE)?;
+            let Some(last) = page.last().copied() else { return Ok(None) };
+            for id in page {
+                if admitted.contains(&id) {
+                    continue;
                 }
+                if self.store.memory_document_intent(admission_operation(id))?.is_none() {
+                    break 'walk id;
+                }
+                admitted.insert(id);
             }
-            if admissible.is_some() {
-                break;
-            }
-            after = candidates.last().map(|candidate| candidate.operation_id);
-        }
-        let Some(candidate) = admissible else { return Ok(None) };
+            after = Some(last);
+        };
+        drop(admitted);
+        let candidate = self
+            .store
+            .memory_document_intent(admissible)?
+            .context("the retained observation has no record")?;
         let mut request = self.request_from_intent(&candidate)?;
         let operation_id = admission_operation(candidate.operation_id);
         request.operation_id = operation_id;
@@ -1319,9 +1321,30 @@ impl MemoryDocumentStore {
         branch_id: EntityId,
         limit: usize,
     ) -> Result<MemoryDocumentMigrationOutcome> {
+        self.migrate_entries(agent_id, branch_id, None, limit)
+    }
+
+    /// The same page for the resident worker: an entry which failed waits
+    /// for its delay before the next attempt.
+    pub(crate) fn migrate_due_legacy_entries(
+        &self,
+        agent_id: EntityId,
+        branch_id: EntityId,
+        limit: usize,
+    ) -> Result<MemoryDocumentMigrationOutcome> {
+        self.migrate_entries(agent_id, branch_id, Some(chrono::Utc::now().timestamp_millis()), limit)
+    }
+
+    fn migrate_entries(
+        &self,
+        agent_id: EntityId,
+        branch_id: EntityId,
+        due_at_ms: Option<i64>,
+        limit: usize,
+    ) -> Result<MemoryDocumentMigrationOutcome> {
         let pending = self
             .store
-            .pending_memory_document_migration_page(agent_id, limit)?;
+            .pending_memory_document_migration_page(agent_id, due_at_ms, limit)?;
         let mut outcome = MemoryDocumentMigrationOutcome::default();
         for entry in pending {
             let path = format!("legacy/entries/{}.md", entry.entry_id);
@@ -1415,10 +1438,7 @@ impl MemoryDocumentStore {
                 }
             }
         }
-        outcome.remaining = self
-            .store
-            .pending_memory_document_migration_page(agent_id, usize::MAX)?
-            .len();
+        outcome.remaining = self.store.unmigrated_memory_entry_count(agent_id)?;
         Ok(outcome)
     }
 

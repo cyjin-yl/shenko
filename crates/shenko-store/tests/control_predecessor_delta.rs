@@ -107,7 +107,7 @@ fn scoped_predecessor_proof_does_not_grow_with_the_object_library() -> Result<()
         "a predecessor root's size must not grow with unrelated history");
     assert!(!large_objects.iter().any(|object| others.contains(&object.reference.digest)),
         "an unrelated object must never enter an admission closure");
-    assert!(!large.admission_missing_objects(&large_ref)?.contains(&others[0]),
+    assert!(!large.admission_closure(&large_ref)?.iter().any(|object| object.digest == others[0]),
         "an unrelated object is never something a receiver must be asked for");
     Ok(())
 }
@@ -121,7 +121,8 @@ fn admission_transport_probes_by_digest_and_streams_only_unheld_bytes() -> Resul
     let (head, task) = subject(&store, "transport")?;
     let predecessor = store.prepare_control_predecessor_for_admission(&head, &[task], &[])?;
 
-    let missing = store.admission_missing_objects(&predecessor)?;
+    let missing: Vec<Digest> = store.admission_closure(&predecessor)?.into_iter()
+        .map(|object| object.digest).collect();
     assert!(!missing.is_empty(), "the action's own objects are still discovered");
     // Hold a proper subset: the streamed digests are exactly the unheld ones.
     let split = missing.len() / 2;

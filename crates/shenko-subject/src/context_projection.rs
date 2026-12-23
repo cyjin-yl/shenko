@@ -91,6 +91,8 @@ struct StepInputCaps {
     /// correction chain. Bounds the complete estimate; `None` when no
     /// rejection narrowed this step for the current physical model endpoint.
     persistent_limit: Option<u32>,
+    /// The limit is dropped when the input cannot be made smaller.
+    best_effort: bool,
 }
 
 fn step_input_caps(
@@ -104,11 +106,15 @@ fn step_input_caps(
         &state.step,
         capabilities.map(|provider| &provider.binding),
     )? else {
-        return Ok(StepInputCaps { caps: budget.clone(), budget, persistent_limit: None });
+        return Ok(StepInputCaps { caps: budget.clone(), budget, persistent_limit: None, best_effort: false });
     };
+    let best_effort = state.store.rejected_input_constraint(&state.step)?.is_some_and(|constraint| constraint.best_effort);
+    if best_effort && budget.is_none() {
+        return Ok(StepInputCaps { caps: None, budget, persistent_limit: None, best_effort });
+    }
     let mut caps = budget.clone().ok_or_else(|| ShenkoError::conflict("replanning needs a known context limit"))?;
     caps.max_context = caps.max_context.min(limit);
-    Ok(StepInputCaps { caps: Some(caps), budget, persistent_limit: Some(limit) })
+    Ok(StepInputCaps { caps: Some(caps), budget, persistent_limit: Some(limit), best_effort })
 }
 
 /// The admitted caps of the currently selected binding, when it is the same
@@ -2230,8 +2236,13 @@ pub(super) fn prepare_corrected_context(
             "correction output reservation differs from its frozen payload; no dispatch",
         ));
     }
-    let StepInputCaps { caps, budget: budget_caps, persistent_limit } = {
+    let StepInputCaps { caps, budget: budget_caps, persistent_limit, .. } = {
         let mut step = step_input_caps(state, parent_context.capabilities.as_deref(), parent_context.reserved_output_tokens)?;
+        // The provider accepted the parent of this correction.
+        if step.best_effort {
+            step.caps.clone_from(&step.budget);
+            step.persistent_limit = None;
+        }
         // The correction keeps its parent's frozen binding; when the
         // currently selected binding is that same receiver, its current
         // admitted budget also bounds the write.
@@ -2630,7 +2641,7 @@ fn prepare_context_inner(
         max_tokens,
         state.context_model_capabilities().as_deref(),
     )?;
-    let StepInputCaps { caps, budget: budget_caps, persistent_limit } =
+    let StepInputCaps { mut caps, budget: budget_caps, mut persistent_limit, mut best_effort } =
         step_input_caps(state, state.context_model_capabilities().as_deref(), reserved_output_tokens)?;
     let frontier_tokens = caps.as_ref()
         .map(|caps| caps.max_context.saturating_sub(estimate_tokens(&stable.text)).saturating_sub(estimate_tokens(&prompt.text)) / 4);
@@ -2783,6 +2794,17 @@ fn prepare_context_inner(
             .is_some_and(|(_, limit)| budget > limit);
         let estimate_exceeds = persistent_limit.is_some_and(|limit| final_estimate > limit);
         let oversized = charge_exceeds || estimate_exceeds;
+        // An input that cannot shrink below a target is prepared without it.
+        macro_rules! drop_target { () => {
+            if best_effort && persistent_limit.is_some() {
+                best_effort = false;
+                persistent_limit = None;
+                caps.clone_from(&budget_caps);
+                max_fresh_input_tokens = None;
+                immutable_stall = None;
+                continue;
+            }
+        } }
         if !adopted || oversized {
             // The policy window is the only compressible part of this
             // request, so the capacity offered to a strategy is the admitted
@@ -2812,6 +2834,7 @@ fn prepare_context_inner(
                         immutable_stall = Some(immutable);
                         continue;
                     }
+                    drop_target!();
                     return Err(ShenkoError::conflict(format!("immutable input budget {immutable} exhausts available context {limit}; no dispatch")));
                 }
                 // The first attempt gets the room itself: the mandatory
@@ -2827,9 +2850,12 @@ fn prepare_context_inner(
                 Some(tighter)
             } else { None };
             let additional = preparation_caps.is_some() && (adopted || recompactions > 0);
-            let selected = select_context_window(state, &history, &mut window, WindowRequest {
+            let selected = match select_context_window(state, &history, &mut window, WindowRequest {
                 native_history_reasoning, boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, input_limit: limit, additional,
-            }, recompactions)?;
+            }, recompactions) {
+                Err(error @ (ShenkoError::ContextPoliciesMissing { .. } | ShenkoError::Conflict(_))) => { drop_target!(); return Err(error); }
+                selected => selected?,
+            };
             selection = selected.selection;
             recompactions = selected.recompactions;
             if matches!(selection, ContextSelection::Compacted { .. }) {
@@ -2838,6 +2864,7 @@ fn prepare_context_inner(
             }
             if oversized {
                 if matches!(selection, ContextSelection::Preparing { .. }) { return Ok(None); }
+                drop_target!();
                 return Err(selected.preparation_error.unwrap_or_else(|| ShenkoError::conflict(format!(
                     "projected input budget {budget} exceeds available context {limit:?}; no dispatch"))));
             }

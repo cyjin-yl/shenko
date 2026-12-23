@@ -590,8 +590,15 @@ impl Store {
         agent_id: EntityId,
         event_id: EntityId,
     ) -> Result<Option<EntityId>, ShenkoError> {
-        self.web_input_selection(agent_id, event_id)
-            .map(|selection| selection.map(|step| step.step_id))
+        self.selected_step(agent_id, event_id, |key, step, original| {
+            let bytes = self.sealed_plan_bytes(key)?;
+            // The bytes were just verified against the sealed digest, so a
+            // reading recorded under that digest is a reading of these bytes.
+            match sealed_selection(key) {
+                Some(selected) => Ok(selected),
+                None => read_selection_plan(&bytes)?.selects(step, &key.raw_id, original),
+            }
+        })
     }
 
     /// Durable wire facts about the selected step, for a receipt reader that
@@ -603,7 +610,19 @@ impl Store {
         agent_id: EntityId,
         event_id: EntityId,
     ) -> Result<Option<WebInputSelectionFacts>, ShenkoError> {
-        let Some(step) = self.web_input_selection(agent_id, event_id)? else {
+        let mut selected: Option<SubjectStep> = None;
+        self.selected_step(agent_id, event_id, |key, step, original| {
+            let bytes = self.sealed_plan_bytes(key)?;
+            let chosen = match sealed_selection(key) {
+                Some(chosen) => chosen,
+                None => read_selection_plan(&bytes)?.selects(step, &key.raw_id, original)?,
+            };
+            if chosen {
+                selected = Some(step.clone());
+            }
+            Ok(chosen)
+        })?;
+        let Some(step) = selected else {
             return Ok(None);
         };
         let step_id = step.step_id.to_string();
@@ -667,16 +686,46 @@ impl Store {
         Ok(Some(facts))
     }
 
-    /// The first sealed step, newest commit first, that selected this input
-    /// event on any branch of the agent. The agent scope comes from the inbox
-    /// event itself: a fork re-stages inherited inputs, and an ancestor's
-    /// committed selection is still the fact a receipt reader renders an old
-    /// reply from, so the scan is not limited to the current branch head.
-    fn web_input_selection(
+    /// The same reading for one history page. Each plan is read and verified
+    /// once per page, and only its small selection proof stays in memory. A
+    /// `committed` input can also use a reading that this process already made
+    /// from verified bytes, so a settled page reads no plan again.
+    pub fn web_history_selected_step(
         &self,
         agent_id: EntityId,
         event_id: EntityId,
-    ) -> Result<Option<SubjectStep>, ShenkoError> {
+        committed: bool,
+        plans: &mut SelectionPlans,
+    ) -> Result<Option<EntityId>, ShenkoError> {
+        self.selected_step(agent_id, event_id, |key, step, original| {
+            if committed && let Some(selected) = sealed_selection(key) {
+                return Ok(selected);
+            }
+            let plan = match plans.0.entry((key.plan.clone(), key.bytes)) {
+                std::collections::hash_map::Entry::Occupied(plan) => plan.into_mut(),
+                std::collections::hash_map::Entry::Vacant(slot) =>
+                    slot.insert(read_selection_plan(&self.sealed_plan_bytes(key)?)?),
+            };
+            plan.selects(step, &key.raw_id, original)
+        })
+    }
+
+    fn sealed_plan_bytes(&self, key: &SealedSelectionKey) -> Result<Vec<u8>, ShenkoError> {
+        let bytes = self.cas.read_object(&key.plan)?;
+        if bytes.len() as u64 != key.bytes || shenko_types::object::Digest::blake3(&bytes) != key.plan {
+            return Err(ShenkoError::ObjectClosureIncomplete { missing_count: 1 });
+        }
+        Ok(bytes)
+    }
+
+    /// Walk the sealed steps that staged this input, newest first, until
+    /// `selected` finds the one whose plan contains it.
+    fn selected_step(
+        &self,
+        agent_id: EntityId,
+        event_id: EntityId,
+        mut selected: impl FnMut(&SealedSelectionKey, &SubjectStep, &str) -> Result<bool, ShenkoError>,
+    ) -> Result<Option<EntityId>, ShenkoError> {
         // The browser polls this for every unsettled submission. Collect the
         // candidate rows and release the ledger lock before reading sealed
         // plans: a plan can be megabytes, and verifying it must not block the
@@ -706,32 +755,21 @@ impl Store {
             }
             let object = step.input_plan_ref.as_ref()
                 .ok_or_else(|| ShenkoError::conflict("sealed web-input step has no input plan"))?;
-            let bytes = self.cas.read_object(&object.digest)?;
-            if object.locator.is_empty()
-                || bytes.len() as u64 != object.bytes
-                || shenko_types::object::Digest::blake3(&bytes) != object.digest
-            {
+            if object.locator.is_empty() {
                 return Err(ShenkoError::ObjectClosureIncomplete { missing_count: 1 });
             }
-            // The bytes were just verified against the sealed digest, so a
-            // reading recorded under that digest is a reading of these bytes.
             let key = SealedSelectionKey {
                 plan: object.digest.clone(),
+                bytes: object.bytes,
                 step_id: step.step_id,
                 step_no: step.step_no,
                 raw_id,
                 original: shenko_types::object::Digest::blake3(original.as_bytes()),
             };
-            let selected = match sealed_selection(&key) {
-                Some(selected) => selected,
-                None => {
-                    let selected = read_sealed_selection(&bytes, &step, &key.raw_id, &original)?;
-                    remember_sealed_selection(key, selected);
-                    selected
-                }
-            };
-            if selected {
-                return Ok(Some(step));
+            let found = selected(&key, &step, &original)?;
+            remember_sealed_selection(key, found);
+            if found {
+                return Ok(Some(step.step_id));
             }
         }
         Ok(None)
@@ -774,6 +812,7 @@ fn remember_web_input_facts(step_id: String, facts: WebInputSelectionFacts) {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct SealedSelectionKey {
     plan: shenko_types::object::Digest,
+    bytes: u64,
     step_id: EntityId,
     step_no: u64,
     raw_id: String,
@@ -781,9 +820,10 @@ struct SealedSelectionKey {
 }
 
 /// Readings already made by this process. Sealed plans are content-addressed
-/// and never rewritten, so a reading stays true for the same digest; only the
-/// JSON parse is skipped, never the byte verification above. Bounded: when
-/// full it starts over rather than growing with history.
+/// and never rewritten, so a reading stays true for the same digest. A receipt
+/// query skips only the JSON parse, never the byte verification; the history
+/// page of committed inputs skips both. Bounded: when full it starts over
+/// rather than growing with history.
 static SEALED_SELECTIONS: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<SealedSelectionKey, bool>>,
 > = std::sync::LazyLock::new(Default::default);
@@ -795,27 +835,33 @@ fn sealed_selection(key: &SealedSelectionKey) -> Option<bool> {
 
 fn remember_sealed_selection(key: SealedSelectionKey, selected: bool) {
     let mut readings = SEALED_SELECTIONS.lock();
-    if readings.len() >= SEALED_SELECTIONS_CAPACITY {
+    if readings.len() >= SEALED_SELECTIONS_CAPACITY && !readings.contains_key(&key) {
         readings.clear();
     }
     readings.insert(key, selected);
 }
 
-fn read_sealed_selection(
-    bytes: &[u8],
-    step: &SubjectStep,
-    raw_id: &str,
-    original: &str,
-) -> Result<bool, ShenkoError> {
-    let original: serde_json::Value = serde_json::from_str(original)?;
-    let plan: WebSelectionPlan = serde_json::from_slice(bytes)?;
-    if !crate::store::admitted_input_plan_schema(Some(plan.schema_version))
-        || plan.step_id != step.step_id || plan.step_no != step.step_no
-    {
-        return Err(ShenkoError::conflict("sealed web-input plan identity mismatch"));
+/// The selection proofs of the plans that one history page has verified.
+#[derive(Default)]
+pub struct SelectionPlans(
+    std::collections::HashMap<(shenko_types::object::Digest, u64), WebSelectionPlan>,
+);
+
+fn read_selection_plan(bytes: &[u8]) -> Result<WebSelectionPlan, ShenkoError> {
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+impl WebSelectionPlan {
+    fn selects(&self, step: &SubjectStep, raw_id: &str, original: &str) -> Result<bool, ShenkoError> {
+        let original: serde_json::Value = serde_json::from_str(original)?;
+        if !crate::store::admitted_input_plan_schema(Some(self.schema_version))
+            || self.step_id != step.step_id || self.step_no != step.step_no
+        {
+            return Err(ShenkoError::conflict("sealed web-input plan identity mismatch"));
+        }
+        Ok(self.context.source.input_raw_event_ids.iter().any(|id| id == raw_id)
+            && self.events.contains(&original))
     }
-    Ok(plan.context.source.input_raw_event_ids.iter().any(|id| id == raw_id)
-        && plan.events.contains(&original))
 }
 
 /// Connection-scoped form shared with the staging transaction. Do not acquire

@@ -115,8 +115,7 @@ pub(super) async fn install(
         let health_store = Arc::clone(store);
         let health_cancel = adapter_cancel.clone();
         tokio::spawn(async move {
-            let mut seen: Vec<Option<(String, Option<String>, Option<chrono::DateTime<chrono::Utc>>)>> =
-                vec![None; health_observations.len()];
+            let mut seen: Vec<Option<(String, Option<String>)>> = vec![None; health_observations.len()];
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
             loop {
                 tokio::select! { biased;
@@ -125,8 +124,9 @@ pub(super) async fn install(
                 }
                 for (index, observation) in health_observations.iter().enumerate() {
                     let health = observation.health.snapshot().await;
-                    let signature =
-                        (health.state.clone(), health.detail.clone(), health.last_event_at);
+                    // Only what the fact stores: the time of the last event
+                    // used to add an identical row for every busy interval.
+                    let signature = (health.state.clone(), health.detail.clone());
                     if seen[index].as_ref() == Some(&signature) {
                         continue;
                     }

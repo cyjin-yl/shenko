@@ -5,12 +5,12 @@
     "commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "previous_reviewed_commit": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
     "lock_sha256": "783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1",
-    "source_checkout": "/home/ezra/orca/workspaces/shenko/lobster/.ci/web363/proto-ui",
+    "source_checkout": "/tmp/claude-0/s/786924580509/scratchpad/render-work/base/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/tmp/upstream-build.json",
-      "receipt_sha256": "7a7e928ddee7faa3866b2c0ef10e1fbff11d6cda230093f29cee8c56246fb8f0"
+      "receipt_path": "/tmp/claude-0/s/786924580509/scratchpad/render-work/base/upstream-build.json",
+      "receipt_sha256": "2ad603b08b95034b5eb76fd3dcbd5e0021f757e2889c0672a8560ab7ba9881b9"
     }
   },
   "packages": [
@@ -157,28 +157,28 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/home/ezra/orca/workspaces/shenko/lobster/crates/shenko-ui/web",
-  "built_at": "2026-12-23T00:24:09.897Z",
+  "web_root": "/tmp/claude-0/s/786924580509/scratchpad/render-work/live/source/web",
+  "built_at": "2026-12-22T23:23:48.841Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1432689,
-      "sha256": "48b19109698ab9ceae072fdd8897856ae2f7b1601431a5db2638066f14ae8248"
+      "bytes": 1438750,
+      "sha256": "bdccbe6ce2cd093072c1c2fd80821bf6f034d0740e6dbadde95d2bfa161fe599"
     },
-    "chunks/chunk-OOR5JJCG.js": {
-      "bytes": 87377,
-      "sha256": "2a5876e3a8a198e1e1e649784f8e6900d15e370e07c4a579234a2d00ae5d93ce"
+    "chunks/chunk-7V5OCNZJ.js": {
+      "bytes": 87353,
+      "sha256": "6292894006dfa0b673591dd38cec4fc17172ca76026251f25de05e0c6849a586"
     },
-    "chunks/demo-controller-FGKWGCVG.js": {
-      "bytes": 30642,
-      "sha256": "56fda0e5ceeec69b503711abff2866f120d20df98e6db926a09241867f2a7c67"
+    "chunks/demo-controller-EA26HKG4.js": {
+      "bytes": 30612,
+      "sha256": "147c3b06d36b84ed519c551ae3c6896e5dc732022cf53704f98faf7a919286b1"
     },
     "app.css": {
-      "bytes": 113730,
-      "sha256": "55bf0c349d7cc946d2a581267e34ea779209a3875617f328de8d3f7b3cfa7f55"
+      "bytes": 114203,
+      "sha256": "638ab681a3b4a2912294b790cf727bdbc0b080cea7f93a21b1524e57ddc053e3"
     },
     "proto-ui-style.css": {
       "bytes": 294,
