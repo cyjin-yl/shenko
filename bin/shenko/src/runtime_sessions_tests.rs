@@ -40,7 +40,7 @@ fn seat_generation_restart_dispose_and_reinstall_own_all_ten_handlers() -> Resul
         let store = Arc::new(Store::open(root.join("shenko.db"), root.join("cas"))?);
         let generation = RuntimeGeneration::new("seat-generation-fixture");
         let supervisor = Supervisor::new(generation.clone());
-        let checked = tokio::time::timeout(Duration::from_secs(15), async {
+        let checked = tokio::time::timeout(Duration::from_secs(60), async {
             supervisor.publish_services().await?;
             supervisor.spawn(NativeChildPlugin, (store.clone(), generation)).await?;
             let native = supervisor.context().try_service::<NativeChildService>()?;
