@@ -3,12 +3,13 @@ import {
   UI_INTENT_SCHEMA,
   UI_PROJECTION_SCHEMA,
   buildProjection,
+  inTimelineWindow,
   semanticHash,
   type ProjectionController,
-  type DocumentErrorView,
   type ServerCapabilities,
   type Submission,
   type SubmissionPayload,
+  type TimelinePosition,
   type PendingAttachment,
   type WebAttachmentRef,
   type UiIntent,
@@ -38,6 +39,11 @@ function uid(): string {
     return globalThis.crypto.randomUUID();
   }
   return `id-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function timelinePosition(value: unknown): TimelinePosition | undefined {
+  return isObject(value) && validRevision(value.seq) && validRevision(value.step_no) && typeof value.step_id === 'string'
+    ? { seq: value.seq, step_no: value.step_no, step_id: value.step_id } : undefined;
 }
 
 export function createLiveController(): ProjectionController {
@@ -335,6 +341,9 @@ class LiveController implements ProjectionController {
         }
         break;
       }
+      case 'timeline.load_older':
+        this.loadOlderTimeline();
+        break;
       case 'submissions.load_older':
         void this.readModels.loadSubmissionHistory(this.state.submission_history?.next_before);
         break;
@@ -776,6 +785,40 @@ class LiveController implements ProjectionController {
     this.transport.send(JSON.stringify({ schema_version: 2, type: 'inspect_subscription', enabled: this.inspectActive }));
   }
 
+  private loadOlderTimeline(): void {
+    const window = this.state.timeline_window;
+    if (!window?.floor || window.loading) return;
+    this.transport.send(JSON.stringify({ schema_version: 2, type: 'timeline_before', before: window.floor }));
+    this.state.timeline_window = { floor: window.floor, loading: true };
+    this.emit();
+  }
+
+  private handleTimelinePage(data: Record<string, unknown>): void {
+    const window = this.state.timeline_window;
+    // A page that this window did not ask for would leave a gap above it.
+    if (!window?.loading || !window.floor || (isObject(data.before) && data.before.step_id !== window.floor.step_id)) return;
+    if (typeof data.error === 'string' || !Array.isArray(data.items)) {
+      this.state.timeline_window = { floor: window.floor, loading: false, error: String(data.error ?? t('common.unknown')) };
+    } else {
+      this.timeline.mergeOlder(data.items);
+      this.state.timeline_window = { floor: timelinePosition(data.floor), loading: false };
+      void this.coverWindowInputs();
+    }
+    this.emit();
+  }
+
+  /** Reads input pages until they reach as far back as the steps do. */
+  private async coverWindowInputs(): Promise<void> {
+    for (;;) {
+      const [history, window] = [this.state.submission_history, this.state.timeline_window];
+      const next = history?.next_before;
+      if (this.disposed || !window || !next || history.loading || history.error
+        || !inTimelineWindow({ seq: next.seq }, window)) return;
+      await this.readModels.loadSubmissionHistory(next);
+      if (this.state.submission_history?.next_before?.submission_id === next.submission_id) return;
+    }
+  }
+
   private forgetReplayPosition(): void {
     this.newestCommitted = undefined;
     this.resumeAfter = undefined;
@@ -821,6 +864,7 @@ class LiveController implements ProjectionController {
   private onClose(): void {
       this.state.append_available = false;
       this.state.durable_receipts = false;
+      if (this.state.timeline_window?.loading) this.state.timeline_window = { ...this.state.timeline_window, loading: false };
       for (const key of Object.keys(this.state.capabilities) as (keyof ServerCapabilities)[]) this.state.capabilities[key] = false;
       if (this.receiptTimer !== null) window.clearTimeout(this.receiptTimer);
       this.receiptTimer = null;
@@ -878,6 +922,7 @@ class LiveController implements ProjectionController {
             this.timeline.dispose();
             this.state.timeline = [];
             this.state.steps_inspect = {};
+            this.state.timeline_window = undefined;
             this.state.documents = [];
             this.state.document_errors = [];
             this.state.submission_history = undefined;
@@ -888,6 +933,9 @@ class LiveController implements ProjectionController {
           if (typeof data.active_step_id === 'string') {
             this.state.timeline = this.state.timeline.filter(part => part.committed || part.step_id === data.active_step_id);
           }
+        }
+        if (isObject(data.timeline) && (data.timeline.resumed !== true || !this.state.timeline_window)) {
+          this.state.timeline_window = { floor: timelinePosition(data.timeline.floor), loading: false };
         }
         this.state.capabilities = caps;
         if (isObject(data.surface)) this.state.surface = data.surface;
@@ -904,7 +952,7 @@ class LiveController implements ProjectionController {
         this.state.streaming = caps.streaming;
         this.state.conversations_revision += 1;
         this.refreshSubmissions();
-        void this.readModels.loadSubmissionHistory();
+        void this.readModels.loadSubmissionHistory().then(() => this.coverWindowInputs());
         this.scheduleReceiptRefresh();
         this.emit();
         return;
@@ -924,21 +972,9 @@ class LiveController implements ProjectionController {
         return;
       }
       if (data.type === 'document_error') {
-        if (typeof data.reason === 'string') {
-          const view: DocumentErrorView = {
-            source_step_id: String(data.source_step_id ?? ''),
-            source_commit: String(data.source_commit ?? ''),
-            reason: data.reason,
-          };
-          // Replay repeats every committed error; the reason is a fact about
-          // that step, so an identical observation is not a second failure.
-          const known = this.state.document_errors.some(
-            (row) => row.source_step_id === view.source_step_id && row.reason === view.reason,
-          );
-          if (!known) {
-            this.state.document_errors = [...this.state.document_errors, view].slice(-16);
-          }
-          this.state.display.notice = m('error.document', { detail: data.reason });
+        const reason = this.timeline.noteDocumentError(data);
+        if (reason !== undefined) {
+          this.state.display.notice = m('error.document', { detail: reason });
           this.emit();
         }
         return;
@@ -966,6 +1002,10 @@ class LiveController implements ProjectionController {
       if (data.type === 'timeline_part') {
         this.timeline.handleTimelinePart(data);
         this.noteReplayPosition(data);
+        return;
+      }
+      if (data.type === 'timeline_page') {
+        this.handleTimelinePage(data);
         return;
       }
       if (data.type === 'replay_caught_up') {

@@ -5,12 +5,12 @@
     "commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "previous_reviewed_commit": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
     "lock_sha256": "783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1",
-    "source_checkout": "/home/ezra/orca/workspaces/shenko/lobster/.ci/web635/proto-ui",
+    "source_checkout": "/tmp/claude-0/s/786924580509/scratchpad/webbase/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/home/ezra/orca/workspaces/shenko/lobster/.ci/web635/upstream-build.json",
-      "receipt_sha256": "9f1990d52b9cdae9df13cd78f548253470e029aa499b17be483178d1f879c23c"
+      "receipt_path": "/tmp/claude-0/s/786924580509/scratchpad/webbase/upstream-build.json",
+      "receipt_sha256": "e70886dbec4c802785a929f30ebde76c620d2febed3a67d5c3fb83348413b419"
     }
   },
   "packages": [
@@ -157,24 +157,24 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/home/ezra/orca/workspaces/shenko/lobster/.ci/web635/source/web",
-  "built_at": "2026-12-23T01:46:58.960Z",
+  "web_root": "/tmp/claude-0/s/786924580509/scratchpad/webwork/source/web",
+  "built_at": "2026-12-23T10:57:19.708Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1439621,
-      "sha256": "d6b50ae4fdb092d02a03e830d5ca2bc3a4ff4fda4122a8f21dda3220980ec969"
+      "bytes": 1443466,
+      "sha256": "4ec5645851e584a28a56e42c6e4e88e63433c843e4e0e499bb4d54770f25fdd4"
     },
-    "chunks/chunk-4JMWA7AO.js": {
-      "bytes": 87600,
-      "sha256": "e028350c2bfa86f727052d7b6c5af4711268250a8bb9f01bc8d6503495546f0d"
+    "chunks/chunk-HZO2HI3R.js": {
+      "bytes": 89037,
+      "sha256": "f3a529e4a0a8cbbaf92787bc6de01da5fc86587af681649b39a45ae37f7ccf21"
     },
-    "chunks/demo-controller-FXBIFSQO.js": {
+    "chunks/demo-controller-6XB2BIUA.js": {
       "bytes": 30642,
-      "sha256": "c6326254160e2068eb9444846d72413af12fa6fc8e7e40cbd2a9b47fbf633f87"
+      "sha256": "b1f49a205bf2aa3a49463cb0ba763ec1f235e97b8e11be2d2550b5b758048364"
     },
     "app.css": {
       "bytes": 114203,

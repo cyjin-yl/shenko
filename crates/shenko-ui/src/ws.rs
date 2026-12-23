@@ -19,6 +19,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use shenko_store::intents::CommittedPosition;
 use shenko_store::output_parts::InspectStreamIdentity;
 use shenko_subject::outbox::OutboxMessage;
 use shenko_types::ids::EntityId;
@@ -162,11 +163,11 @@ struct DocumentMessage {
 fn degraded_document_messages(
     documents: Vec<crate::presentation::ExtractedDocument>,
     caps: &SurfaceCapabilities,
-) -> Vec<String> {
+) -> Vec<serde_json::Value> {
     documents
         .into_iter()
         .map(|extracted| {
-            serde_json::to_string(&DocumentMessage {
+            serde_json::to_value(DocumentMessage {
                 schema_version: 1,
                 kind: "document",
                 source_step_id: extracted.source_step_id.to_string(),
@@ -176,6 +177,24 @@ fn degraded_document_messages(
         })
         .filter_map(Result::ok)
         .collect()
+}
+
+/// The failures and then the documents of one committed output.
+fn document_messages(
+    (documents, errors): (Vec<crate::presentation::ExtractedDocument>, Vec<crate::presentation::DocumentExtractionError>),
+    caps: Option<&SurfaceCapabilities>,
+) -> Vec<serde_json::Value> {
+    let mut messages: Vec<_> = errors.into_iter().filter_map(|error| serde_json::to_value(DocumentErrorMessage {
+        schema_version: 1,
+        kind: "document_error",
+        source_step_id: error.source_step_id.to_string(),
+        source_commit: error.source_commit.to_string(),
+        reason: error.reason,
+    }).ok()).collect();
+    if let Some(caps) = caps {
+        messages.extend(degraded_document_messages(documents, caps));
+    }
+    messages
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -409,6 +428,21 @@ pub struct WsState {
     pub replay_epoch: EntityId,
 }
 
+/// Committed steps in the first replay and in each older page.
+const TIMELINE_PAGE: usize = 64;
+/// A browser that missed more steps than this starts again from the newest page.
+const RESUME_STEPS: usize = 256;
+
+/// The start of one connection's committed lane.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LaneStart {
+    cursor: (u64, Option<EntityId>),
+    /// The browser keeps what it holds and the lane continues it.
+    resumed: bool,
+    /// The oldest step that the lane sends, when the ledger holds older ones.
+    floor: Option<CommittedPosition>,
+}
+
 /// The last committed step a reconnecting browser holds, from the `/ws` query.
 #[derive(Debug, Clone, Deserialize)]
 struct ResumeCursor {
@@ -424,21 +458,51 @@ impl WsState {
         Some((EntityId(head.branch_id.0), head.next_step_id))
     }
 
-    /// Where the committed lane starts: at the client's cursor when this
-    /// process issued it for the current branch and the Store holds that exact
-    /// position, otherwise at the beginning.
-    fn replay_start(&self, resume: Option<ResumeCursor>, branch: Option<EntityId>) -> (u64, Option<EntityId>) {
-        match resume {
-            Some(resume) if Some(resume.branch) == branch && resume.epoch == self.replay_epoch
-                && self.store.as_ref().zip(self.subject_id).is_some_and(|(store, subject)| store
-                    .is_committed_replay_position(subject, resume.after_seq, resume.after_step)
-                    .unwrap_or_else(|error| {
-                        warn!(%error, "replay position unavailable; replaying from the beginning");
-                        false
-                    })) =>
-                (resume.after_seq, Some(resume.after_step)),
-            _ => (0, None),
+    /// Where the committed lane starts: after the client's last step when this
+    /// process issued that position for the current branch and few steps followed
+    /// it, otherwise at the newest page. A page never starts at the first step
+    /// because the ledger holds thousands of them.
+    fn replay_start(&self, resume: Option<ResumeCursor>, branch: Option<EntityId>) -> LaneStart {
+        let newest = self.store.as_ref().zip(self.subject_id).map_or_else(Vec::new, |(store, subject)|
+            store.committed_positions_before(subject, None, RESUME_STEPS).unwrap_or_else(|error| {
+                warn!(%error, "newest committed steps unavailable");
+                Vec::new()
+            }));
+        if let Some(resume) = resume
+            && Some(resume.branch) == branch && resume.epoch == self.replay_epoch
+            && newest.iter().any(|at| at.step_id == resume.after_step && at.seq == resume.after_seq) {
+            return LaneStart { cursor: (resume.after_seq, Some(resume.after_step)), resumed: true, floor: None };
         }
+        match newest.get(TIMELINE_PAGE) {
+            Some(before) => LaneStart { cursor: (before.seq, Some(before.step_id)), resumed: false,
+                floor: newest.get(TIMELINE_PAGE - 1).copied() },
+            None => LaneStart::default(),
+        }
+    }
+
+    /// The committed steps just before a position, oldest first, as the same
+    /// messages the live lane sends.
+    fn timeline_page(&self, caps: Option<&SurfaceCapabilities>, before: CommittedPosition) -> anyhow::Result<serde_json::Value> {
+        let (Some(store), Some(subject)) = (&self.store, self.subject_id) else {
+            anyhow::bail!("no committed timeline on this connection");
+        };
+        let mut positions = store.committed_positions_before(subject, Some(before), TIMELINE_PAGE + 1)?;
+        let more = positions.len() > TIMELINE_PAGE;
+        positions.truncate(TIMELINE_PAGE);
+        let floor = if more { positions.last().copied() } else { None };
+        positions.reverse();
+        let mut items = Vec::new();
+        for out in shenko_subject::outbox::committed_at(store, subject, &positions)? {
+            let documents = self.presentation.as_ref()
+                .map(|presentation| presentation.project_older(&out.text, out.step_id, out.commit_ref));
+            for message in committed_timeline_messages(self, out, true) {
+                items.push(serde_json::to_value(message)?);
+            }
+            if let Some(extracted) = documents {
+                items.extend(document_messages(extracted, caps));
+            }
+        }
+        Ok(serde_json::json!({ "floor": floor, "items": items }))
     }
 
     pub fn new() -> Self {
@@ -555,6 +619,14 @@ struct InspectSubscription {
     enabled: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct TimelineBefore {
+    schema_version: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    before: CommittedPosition,
+}
+
 async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<ResumeCursor>) {
     info!("ws client connected");
     let _connection = state.live.connection_added();
@@ -576,9 +648,11 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
     let subject_store = state.store.as_ref().zip(state.subject_id);
     let mut inbox_revision = subject_store.and_then(|(store, id)| store.conversation_inbox_revision(id).ok());
     let mut last_read_model_fp = subject_store.and_then(|(store, id)| store.trajectory_revision(id).ok());
+    let start = state.replay_start(resume, head.map(|(branch, _)| branch));
     let hello = serde_json::json!({
         "schema_version": 2,
         "type": "hello",
+        "timeline": { "resumed": start.resumed, "floor": start.floor },
         "subject_id": state.subject_id,
         "branch_id": head.map(|(branch, _)| branch),
         "active_step_id": head.map(|(_, step)| step),
@@ -603,7 +677,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
 
     let mut identity_revision: Option<u64> = None;
     let mut committed = CommittedLane {
-        cursor: state.replay_start(resume, head.map(|(branch, _)| branch)),
+        cursor: start.cursor,
         history: std::collections::VecDeque::new(),
         caught_up: false,
         poll_at: tokio::time::Instant::now(),
@@ -620,6 +694,8 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
         }),
         _ => None,
     };
+    let mut older: Option<tokio::task::JoinHandle<serde_json::Value>> = None;
+    let mut loaded = None;
     let mut inspect_enabled = false;
     let mut inspect_cursor = 0;
     let mut inspect_ready = false;
@@ -675,29 +751,8 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                         // follow the part message; degradation uses this
                         // connection's current capability facts.
                         last_committed = Some(out.clone());
-                        let text = out.text.clone();
-                        let step_id = out.step_id;
-                        let commit_ref = out.commit_ref;
-                        let document_payloads = match &state.presentation {
-                            Some(presentation) => {
-                                let (documents, errors) = presentation.project(&text, step_id, commit_ref);
-                                let mut payloads = Vec::with_capacity(documents.len() + errors.len());
-                                for error in errors {
-                                    payloads.push(serde_json::to_string(&DocumentErrorMessage {
-                                        schema_version: 1,
-                                        kind: "document_error",
-                                        source_step_id: error.source_step_id.to_string(),
-                                        source_commit: error.source_commit.to_string(),
-                                        reason: error.reason,
-                                    }).expect("document error serialization"));
-                                }
-                                if let Some(caps) = &caps {
-                                    payloads.extend(degraded_document_messages(documents, caps));
-                                }
-                                payloads
-                            }
-                            None => Vec::new(),
-                        };
+                        let documents = state.presentation.as_ref()
+                            .map(|presentation| presentation.project(&out.text, out.step_id, out.commit_ref));
                         for message in committed_timeline_messages(&state, out, replayed) {
                             if let Ok(json) = serde_json::to_string(&message)
                                 && socket.send(Message::Text(json.into())).await.is_err()
@@ -705,8 +760,8 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                                 break;
                             }
                         }
-                        for payload in document_payloads {
-                            if socket.send(Message::Text(payload.into())).await.is_err() { break; }
+                        for payload in documents.map(|extracted| document_messages(extracted, caps.as_ref())).unwrap_or_default() {
+                            if !send_json(&mut socket, &payload).await { break; }
                         }
                     }
                     None => break,
@@ -737,6 +792,18 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                     }
                     None => break,
                 }
+            }
+            _ = async {
+                match &mut older {
+                    Some(page) => loaded = Some(page.await),
+                    None => std::future::pending().await,
+                }
+            } => {
+                older = None;
+                let Some(page) = loaded.take() else { continue };
+                let page = page.unwrap_or_else(|error| serde_json::json!({
+                    "schema_version": 2, "type": "timeline_page", "error": error.to_string() }));
+                if !send_json(&mut socket, &page).await { break; }
             }
             _ = async {
                 if !inspect_ready {
@@ -891,6 +958,19 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                             inspect_enabled = query.enabled && state.store.is_some() && state.stream.is_some();
                             inspect_cursor = 0;
                             inspect_ready = inspect_enabled;
+                        } else if let Ok(request) = serde_json::from_str::<TimelineBefore>(&text)
+                            && request.schema_version == 2 && request.kind == "timeline_before" {
+                            let (reader, caps) = (state.clone(), caps.clone());
+                            older = Some(tokio::task::spawn_blocking(move || {
+                                let mut page = reader.timeline_page(caps.as_ref(), request.before).unwrap_or_else(|error| {
+                                    warn!(%error, "older timeline page unavailable");
+                                    serde_json::json!({ "error": error.to_string() })
+                                });
+                                page["schema_version"] = 2.into();
+                                page["type"] = "timeline_page".into();
+                                page["before"] = serde_json::json!(request.before);
+                                page
+                            }));
                         } else if let Ok(hello) = serde_json::from_str::<ClientHello>(&text) {
                             if hello.schema_version == 2 && hello.kind == "client_hello" {
                                 if let Some(presentation) = &state.presentation {
@@ -919,7 +999,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                                             out.commit_ref,
                                         );
                                         for payload in degraded_document_messages(documents, &next) {
-                                            if socket.send(Message::Text(payload.into())).await.is_err() {
+                                            if !send_json(&mut socket, &payload).await {
                                                 break;
                                             }
                                         }
@@ -1719,14 +1799,18 @@ mod tests {
             branch.0, state.replay_epoch, committed[0].commit_ref.seq.0).parse()?;
         let Query(resume) = Query::<ResumeCursor>::try_from_uri(&uri)?;
         let current = state.timeline_head().map(|(branch, _)| branch);
-        let (seq, step) = state.replay_start(Some(resume.clone()), current);
-        assert_eq!((seq, step), (50, Some(step1_id)));
-        assert!(shenko_subject::outbox::committed_after(&reopened, agent, seq, step, 10)?.is_empty());
-        assert_eq!(state.replay_start(Some(resume.clone()), Some(EntityId::new())), (0, None));
-        assert_eq!(state.replay_start(Some(ResumeCursor { epoch: EntityId::new(), ..resume.clone() }), current), (0, None));
-        // An unknown step at a real sequence, and a real step at another one.
-        assert_eq!(state.replay_start(Some(ResumeCursor { after_step: EntityId::new(), ..resume.clone() }), current), (0, None));
-        assert_eq!(state.replay_start(Some(ResumeCursor { after_seq: 51, ..resume }), current), (0, None));
+        let start = state.replay_start(Some(resume.clone()), current);
+        assert_eq!(start, LaneStart { cursor: (50, Some(step1_id)), resumed: true, floor: None });
+        assert!(shenko_subject::outbox::committed_after(&reopened, agent, 50, Some(step1_id), 10)?.is_empty());
+        for stale in [
+            state.replay_start(Some(resume.clone()), Some(EntityId::new())),
+            state.replay_start(Some(ResumeCursor { epoch: EntityId::new(), ..resume.clone() }), current),
+            // An unknown step at a real sequence, and a real step at another one.
+            state.replay_start(Some(ResumeCursor { after_step: EntityId::new(), ..resume.clone() }), current),
+            state.replay_start(Some(ResumeCursor { after_seq: 51, ..resume }), current),
+        ] {
+            assert_eq!(stale, LaneStart::default());
+        }
         assert!(reopened.trajectory_revision(agent).is_ok());
         std::fs::remove_dir_all(&dir).ok();
         Ok(())

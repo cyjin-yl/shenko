@@ -1,4 +1,4 @@
-import type { Submission, TimelinePart, UiState } from './projection';
+import { inTimelineWindow, type Submission, type TimelinePart, type UiState } from './projection';
 import { isObject, validRevision } from './live-validation';
 
 // Only this tab can read its snapshot. The served shell supplies the real subject and branch.
@@ -30,7 +30,9 @@ export function readTimelineHistory(scope: string | undefined): History | undefi
 export function saveTimelineHistory(scope: string, state: UiState): void {
   try {
     const subject = scope.split('/')[0];
-    const parts = state.timeline.filter(p => p.committed && p.terminal).slice(-100).map(p => ({
+    // The next page shows this before the server answers, so it holds one unbroken run.
+    const parts = state.timeline.filter(p => p.committed && p.terminal && inTimelineWindow({ seq: p.commit_seq, step: p.step }, state.timeline_window))
+      .sort((a, b) => (a.commit_seq ?? 0) - (b.commit_seq ?? 0) || a.step - b.step).slice(-100).map(p => ({
       role: p.role, web_content: p.web_content, committed: true, terminal: true, gap: false, step: p.step, step_id: p.step_id,
       message_id: p.message_id, part_id: p.part_id, part_revision: p.part_revision, commit_ref: p.commit_ref,
       commit_seq: p.commit_seq, recorded_at: p.recorded_at ?? state.steps_inspect[p.step_id]?.committed_at ?? undefined,

@@ -1,6 +1,6 @@
 import { text as t } from './messages';
 import * as React from 'react';
-import { partState, type ReadingAnchor, type ReadingSelection, type TimelinePart, type UiNode, type UiProjection } from './projection';
+import { partState, type ReadingAnchor, type ReadingSelection, type TimelinePart, type TimelineWindow, type UiNode, type UiProjection } from './projection';
 import { resolveAnchor, selectionApplies } from './reading-state';
 import { Icon } from './icons';
 import { Button, MessageRoot, ReadingViewport, ScrollScrollbar, ScrollThumb, type Emit, type ReadingViewportHandle } from './ui-kit';
@@ -120,6 +120,12 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
     this.announceCommitted();
   }
 
+  /** The unbroken run of steps. An older reply that only the chat shows is left out. */
+  private entries(): UiNode[] {
+    const { entries, window_start = 0 } = this.props.node.props;
+    return window_start ? (entries as UiNode[]).slice(window_start) : entries;
+  }
+
   private windowStart(entries: UiNode[]): number {
     const following = this.props.node.props.reading === 'following_latest';
     const restoring = this.restoreOnMaterialization && !following;
@@ -129,7 +135,7 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
   }
 
   private rememberWindow() {
-    const entries = this.props.node.props.entries as UiNode[];
+    const entries = this.entries();
     this.start = this.windowStart(entries);
     this.mounted = { first: entries[this.start]?.node_id, count: entries.length - this.start, whole: this.start === 0 };
   }
@@ -140,14 +146,24 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
     this.heldAnchor = null;
   };
 
-  private showEarlier = () => {
-    const entries = this.props.node.props.entries as UiNode[];
-    const start = Math.max(0, this.start - WINDOW_ENTRIES);
+  /** Entries are about to be added above this place. */
+  private holdPlace() {
     this.readerMoved();
     this.heldAnchor = this.captureAnchor();
     this.placedAt = this.scrollElement?.scrollTop ?? 0;
     this.viewport?.getExposes().pauseFollowing();
     this.props.emit('timeline', 'timeline.reading', { state: 'selecting_or_interacting' });
+  }
+
+  private loadOlder = () => {
+    this.holdPlace();
+    this.props.emit('timeline', 'timeline.load_older');
+  };
+
+  private showEarlier = () => {
+    const entries = this.entries();
+    const start = Math.max(0, this.start - WINDOW_ENTRIES);
+    this.holdPlace();
     this.mounted = { first: entries[start]?.node_id, count: entries.length - start, whole: start === 0 };
     this.forceUpdate(() => {
       // The button is gone with the last entries. Keep the keyboard in the transcript.
@@ -159,7 +175,7 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
 
   /// Announce newly committed content once, in bounded words.
   private announceCommitted() {
-    const entries = (this.props.node.props.entries ?? []) as UiNode[];
+    const entries = this.entries();
     let newest: { key: string; label: string } | undefined;
     for (let index = entries.length - 1; index >= 0 && !newest; index -= 1) {
       const entry = entries[index];
@@ -212,7 +228,7 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
       scrollTop: scroller.scrollTop,
       index,
       previousKey: index > 0 ? entries[index - 1].dataset.entryKey
-        : (this.props.node.props.entries as UiNode[])[this.start - 1]?.node_id,
+        : this.entries()[this.start - 1]?.node_id,
     };
   }
 
@@ -455,7 +471,8 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
 
   render() {
     const { node, projection, emit } = this.props;
-    const entries = node.props.entries as UiNode[];
+    const entries = this.entries();
+    const history = node.props.window as TimelineWindow | undefined;
     const name = projection.identity?.display_name || undefined;
     const start = this.windowStart(entries);
     return (
@@ -482,8 +499,13 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
           <MessageRoot className="timeline-root" a11yLabel={t('timeline.label')} newContentCount={node.props.new_count}>
             <ReadingViewport className="timeline-viewport" ref={this.bindViewport}>
               <div className="timeline-column" ref={this.bindContent} onFocusCapture={this.onContentFocus}>
-                {start === 0
-                  ? <SubmissionHistory node={node} emit={emit} />
+                {start === 0 ? history?.floor
+                  ? <div className="im-system">
+                    {history.error && <span role="status">{t('history.error', { detail: history.error })} </span>}
+                    <Button variant="ghost" size="sm" disabled={history.loading} onClick={this.loadOlder}>
+                      {t(history.loading ? 'history.loading' : 'timeline.loadOlder')}
+                    </Button></div>
+                  : <SubmissionHistory node={node} emit={emit} />
                   : <div className="im-system"><Button variant="ghost" size="sm" onClick={this.showEarlier}>
                     {t('timeline.earlier', { count: Math.min(start, WINDOW_ENTRIES) })}
                   </Button></div>}
