@@ -352,9 +352,12 @@ impl RowTransition {
         let _writes = crate::timing::Phase::new("materialize.writes");
         tx.execute_batch("PRAGMA defer_foreign_keys=ON")
             .map_err(storage_error)?;
+        let physical = physical::Observer::start(tx, BTreeMap::new(), BTreeSet::new(), false);
         for table in &self.tables {
             apply_table(tx, table, sequence)?;
         }
+        let mut physical = physical.finish();
+        if let Some(error) = physical.refusal.take() { return Err(error); }
         drop(_writes);
         let _postconditions = crate::timing::Phase::new("materialize.postconditions");
         for table in &self.tables {
@@ -372,8 +375,13 @@ impl RowTransition {
                     expected.rows.remove(&change.key);
                 }
             }
-            if current_image(tx, table, self.schema_version)? != expected
-                || match &table.read_range { Some(range) => read_range_digest(tx, &expected.table, range.scope.as_ref())? != range.after, None => false } {
+            // The precondition proved the range of an untouched table already.
+            let range_differs = match &table.read_range {
+                Some(range) if !physical.tables.contains(&expected.table.name) => range.after != range.before,
+                Some(range) => read_range_digest(tx, &expected.table, range.scope.as_ref())? != range.after,
+                None => false,
+            };
+            if current_image(tx, table, self.schema_version)? != expected || range_differs {
                 return Err(invalid(format!("applied writes differ from frozen result for {}", expected.table.name)));
             }
         }
@@ -1478,7 +1486,9 @@ impl Store {
                     }
                     image
                 } else if !full_witness {
-                    if summarize_reads && accesses.reads.contains(name) {
+                    // A range that no row write touched is the same before and
+                    // after, so it is hashed once, with the preimages.
+                    if summarize_reads && accesses.reads.contains(name) && physical.tables.contains(name) {
                         range_after.insert(name.clone(), read_range_digest(tx, table, scopes.get(name))?);
                     }
                     image_for_keys_with_budget(tx, table,
@@ -1492,7 +1502,7 @@ impl Store {
         // Even a refused/failed evaluation is rolled back before returning.
         tx.execute_batch("ROLLBACK TO canonical_row_evaluation; RELEASE canonical_row_evaluation")
             .map_err(storage_error)?;
-        let (updated, result, after, range_after, accesses, mut remaining) = captured?;
+        let (updated, result, after, mut range_after, accesses, mut remaining) = captured?;
         // FTS rollback closes its own incremental reader. An application-owned
         // cursor must not escape the one captured evaluation either.
         if tx.is_busy() { return Err(conflict("capture ended with an active SQLite statement")); }
@@ -1523,9 +1533,15 @@ impl Store {
             }
             let read_range = if summarize_reads && complete_read {
                 let scope = scopes.get(&name);
+                let before = read_range_digest(tx, &tables[&name], scope)?;
+                let after = match range_after.remove(&name) {
+                    Some(after) => after,
+                    None if !physical.tables.contains(&name) => before.clone(),
+                    None => return Err(invalid("missing captured post-range")),
+                };
                 Some(RangeImage {
-                    before: read_range_digest(tx, &tables[&name], scope)?,
-                    after: range_after.get(&name).cloned().ok_or_else(|| invalid("missing captured post-range"))?,
+                    before,
+                    after,
                     scope: scope.cloned(),
                 })
             } else { None };
