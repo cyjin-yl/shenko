@@ -776,7 +776,9 @@ real native registry/subject task + recorded explicit node choice
 ```
 
 The JSON schema is `shenko.ssh.file-installation.v1`, with a `targets` list.
-Each entry explicitly provides `node_id`, `target_id`, `revision`, `host`, `port`,
+`node_id` is optional: a target without it is a plain machine and needs no node
+selection ([current contract](../specs/remote-seats.md#explicit-file-backed-installation)).
+Each entry explicitly provides `target_id`, `revision`, `host`, `port`,
 `account`, `private_key_file`, `public_key_openssh`, `known_hosts_file`, and
 `receipt_root`. Locations must be absolute. Do not put private key contents,
 passphrases or tokens in this file. Startup seals the selected public trust;

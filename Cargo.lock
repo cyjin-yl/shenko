@@ -4603,6 +4603,7 @@ dependencies = [
  "libc",
  "rusqlite",
  "russh",
+ "schemars",
  "serde",
  "serde_json",
  "shenko-kernel",

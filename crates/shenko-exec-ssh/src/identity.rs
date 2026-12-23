@@ -302,11 +302,12 @@ mod tests {
         });
         std::fs::write(&cfg, serde_json::to_vec(&envelope).unwrap()).unwrap();
 
-        let targets = crate::NativeSshFileTargetConfig::read_installation_file(&cfg).unwrap();
+        let targets = crate::NativeSshFileTargetConfig::read_installation_file(&cfg).unwrap()
+            .into_iter().collect::<Result<Vec<_>, _>>().unwrap();
         assert_eq!(targets.len(), 1);
         let t = &targets[0];
         assert_eq!(t.target_id, "t1");
-        assert_eq!(t.node_id, node_id);
+        assert_eq!(t.node_id, Some(node_id));
         assert!(t.public_key_openssh.starts_with("ssh-ed25519 "));
         assert_eq!(t.private_key_file, id_dir.join("id_ed25519"));
 

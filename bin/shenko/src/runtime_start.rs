@@ -224,9 +224,10 @@ pub(crate) async fn start(
     )
     .await?;
     let (installed_plugins, installed_wasi_watcher) = {
-        let node = Arc::new(parking_lot::Mutex::new(node_sync::open_node(
-            &data_dir, &store,
-        )?));
+        let mut node = node_sync::open_node(&data_dir, &store)?;
+        // A child can choose this Node only from a published profile.
+        node.capability_profile()?;
+        let node = Arc::new(parking_lot::Mutex::new(node));
         crate::plugin_root::watch_installed_wasi_plugins(
             supervisor,
             Arc::clone(&store),
@@ -243,8 +244,7 @@ pub(crate) async fn start(
     installed.playground_state.with_inbox(subject_inbox.sender());
     if let Some(path) = ssh_targets {
         let ssh_node = node_sync::open_node(&data_dir, &store)?;
-        install_native_ssh(supervisor, Arc::clone(&store), ssh_node, &path).await?;
-        info!("native SSH explicit installation ready; credentials are loaded only after task admission");
+        install_native_ssh(supervisor, Arc::clone(&store), ssh_node, agent_id, &path).await?;
     }
     // The runtime's own changes become hook events from now on: the
     // installation above and every later registration are observed

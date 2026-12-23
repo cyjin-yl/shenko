@@ -119,7 +119,7 @@ pub enum Command {
         #[arg(long, env = "SHENKO_CHANNELS_CONFIG")]
         channels_config: Option<PathBuf>,
         /// Explicit native SSH target installation; no ambient identity discovery.
-        #[arg(long)]
+        #[arg(long, env = "SHENKO_SSH_TARGETS")]
         ssh_targets: Option<PathBuf>,
         /// Listen for signed Shenko cards on the LAN multicast group on this
         /// port, or `off`. Listen-only: this runtime sends no card; joining

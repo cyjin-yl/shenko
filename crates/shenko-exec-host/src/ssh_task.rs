@@ -16,13 +16,19 @@ use shenko_types::{ids::EntityId, operation::OperationRecord,
 use std::{collections::BTreeMap, path::Path, sync::{Arc, Mutex}, time::Duration};
 
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SshInput {
+    /// One of the target_ids listed in the ssh.native description.
     target_id: String,
-    decision_id: EntityId,
+    /// decision_id returned by node.selection.record. Required only for a
+    /// target listed with a node; leave it out for a plain machine.
+    #[serde(default)]
+    decision_id: Option<EntityId>,
     action: SshAction,
+    /// Limit for connecting, running and reading the result.
     #[serde(default = "default_timeout")]
+    #[schemars(range(min = 1, max = 3600))]
     timeout_secs: u64,
 }
 fn default_timeout() -> u64 { 30 }
@@ -32,6 +38,8 @@ pub struct NativeSshTaskHandler {
     store: Arc<Store>,
     node: Mutex<Node>,
     targets: BTreeMap<String, NativeSshInstallation>,
+    /// Configured targets that cannot be used, with the reason for each.
+    unavailable: BTreeMap<String, String>,
     // Local transport capacity only, never a remote-effect/resource lease.
     slots: tokio::sync::Semaphore,
 }
@@ -44,16 +52,48 @@ impl NativeSshTaskHandler {
             ensure!(target.seal().ledger_id == store.ledger.ledger_id(), "ssh_installation_ledger_mismatch");
             ensure!(installed.insert(target.target_id().to_owned(), target).is_none(), "ssh_installation_duplicate_target");
         }
-        Ok(Self { store, node: Mutex::new(node), targets: installed, slots: tokio::sync::Semaphore::new(4) })
+        Ok(Self::with_targets(store, node, installed, BTreeMap::new()))
     }
+
+    fn with_targets(store: Arc<Store>, node: Node, targets: BTreeMap<String, NativeSshInstallation>,
+        unavailable: BTreeMap<String, String>) -> Self
+    {
+        Self { store, node: Mutex::new(node), targets, unavailable, slots: tokio::sync::Semaphore::new(4) }
+    }
+
+    pub fn unavailable(&self) -> &BTreeMap<String, String> { &self.unavailable }
 
     /// Runtime-owner-selected file only: no HOME/env/key enumeration. Config
     /// contains public identities and explicit local file locations, not keys.
     /// Loading it does not authenticate, connect, or certify a remote Node ID.
+    /// A target that cannot be installed is kept with its reason; a target_id
+    /// configured twice is used for neither entry.
     pub fn from_file(store: Arc<Store>, node: Node, path: &Path) -> Result<Self> {
-        let configs = NativeSshFileTargetConfig::read_installation_file(path)?;
-        let targets = configs.into_iter().map(|target| target.install(&store)).collect::<Result<Vec<_>>>()?;
-        Self::new(store, node, targets)
+        let mut targets = BTreeMap::new();
+        let mut unavailable = BTreeMap::new();
+        for config in NativeSshFileTargetConfig::read_installation_file(path)? {
+            let (id, installed) = match config {
+                Ok(config) => (config.target_id.clone(), config.install(&store).map_err(|error| format!("{error:#}"))),
+                Err(entry) => (entry.target_id, Err(entry.reason)),
+            };
+            if targets.remove(&id).is_some() || unavailable.contains_key(&id) {
+                unavailable.insert(id, "target_id is configured more than once".into());
+                continue;
+            }
+            match installed {
+                Ok(target) => { targets.insert(id, target); }
+                Err(reason) => { unavailable.insert(id, reason); }
+            }
+        }
+        Ok(Self::with_targets(store, node, targets, unavailable))
+    }
+
+    fn installed(&self, target_id: &str) -> Result<&NativeSshInstallation> {
+        self.targets.get(target_id).with_context(|| match self.unavailable.get(target_id) {
+            Some(reason) => format!("ssh_target_unavailable: {target_id}: {reason}"),
+            None => format!("ssh_target_not_installed: installed target_ids: {}",
+                self.targets.keys().map(String::as_str).collect::<Vec<_>>().join(", ")),
+        })
     }
 
     fn plugin_id() -> EntityId {
@@ -83,13 +123,23 @@ impl NativeSshTaskHandler {
 #[async_trait]
 impl NativeTaskHandler for NativeSshTaskHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
-        let names = self.targets.iter().map(|(id, target)| format!("{id} → node {}", target.seal().registered_node_id)).collect::<Vec<_>>().join(", ");
+        let mut names = self.targets.iter().map(|(id, target)| match target.seal().registered_node_id {
+            Some(node) => format!("{id}（node {node}，需要 decision_id）"),
+            None => format!("{id}（普通机器，不传 decision_id）"),
+        }).collect::<Vec<_>>().join("、");
+        if names.is_empty() { names = "无".into(); }
+        let unavailable = self.unavailable.iter().map(|(id, reason)| format!("{id}（{reason}）")).collect::<Vec<_>>().join("、");
+        if !unavailable.is_empty() { names = format!("{names}。已配置但不可用: {unavailable}"); }
         Ok(NativeTaskDescriptor { kind: "ssh.native".into(), definition_version: 1,
             implementation_ref: ImplementationRef { plugin_id: Self::plugin_id(), artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?, registry_revision: 0 },
             role_revision: "native-russh-installer/1".into(),
             // Existing task/delegation evidence, not a synthetic policy grant.
             authority_refs: vec!["ssh.native.installed_capability/v1".into()],
-            prompt_section: Some(format!("ssh.native/v1 已安装目标: {names}。使用 [delegate:ssh.native:1] {{\"target_id\":\"已安装目标\",\"decision_id\":\"node.selection.record 的真实 decision_id\",\"action\":{{\"kind\":\"exec\",\"argv\":[\"命令\"],\"stdin_b64\":\"\"}},\"timeout_secs\":30}}。action 也支持 upload(path,data_b64) 或 download(path)。执行前自行评估风险和收益，不传 host、account、私钥、路径授权或 provider。真实 OS/账号能力决定结果；选择记录不是授权或资源预约。超时/断线/未知结果只查询原操作，不盲目重复效果。传输结束或退出码不能证明任意命令业务成功。")) })
+            prompt_section: Some(format!("在已配置的机器上执行一个 SSH 动作。target_id: {names}。action 是 exec(argv,stdin_b64)、upload(path,data_b64) 或 download(path)；argv 不经过 shell，需要 shell 语法时用 [\"sh\",\"-c\",\"...\"]。标明 node 的目标需要 node.selection.record 返回的 decision_id，它只是选择记录，不是授权。不传 host、account 或私钥。执行前自行评估风险和收益。结果带 exit_code、输出和 reason：退出码只说明命令已运行到结束，不证明任意命令业务成功；effect_status 为 none 且失败表示动作没有开始，可以重新调用；超时或断线后结果未知时系统会查询原操作，不要重复同一动作。")) })
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<SshInput>()
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
@@ -107,15 +157,25 @@ impl NativeTaskHandler for NativeSshTaskHandler {
             && invocation.context.software_generation == ctx.software_generation,
             "ssh_trusted_invocation_mismatch");
         let input: SshInput = serde_json::from_value(invocation.input)
-            .map_err(|_| anyhow::anyhow!("ssh_task_input_invalid"))?;
-        let installation = self.targets.get(&input.target_id).context("ssh_target_not_installed")?;
+            .map_err(|error| anyhow::anyhow!("ssh_task_input_invalid: {error}"))?;
+        let installation = self.installed(&input.target_id)?;
         let limits = Self::limits(input.timeout_secs)?;
         // No queue extends the operation deadline and no hidden fallback target.
         let _slot = self.slots.try_acquire().map_err(|_| anyhow::anyhow!("ssh_local_transport_capacity_unavailable"))?;
         let runner = SshTaskRunner { store: &self.store };
-        match runner.execute_selected_installed(&self.node, &invocation.task_invocation,
-            invocation.operation_id, "native-task", invocation.authority, input.decision_id,
-            installation, input.action, limits).await? {
+        let outcome = match (installation.seal().registered_node_id, input.decision_id) {
+            (Some(_), Some(decision_id)) => runner.execute_selected_installed(&self.node,
+                &invocation.task_invocation, invocation.operation_id, "native-task",
+                invocation.authority, decision_id, installation, input.action, limits).await?,
+            (None, None) => runner.execute_plain_installed(&invocation.task_invocation,
+                invocation.operation_id, invocation.authority,
+                installation, input.action, limits).await?,
+            (Some(node), None) => anyhow::bail!(
+                "ssh_decision_id_required: this target is node {node}; record the choice with node.selection.record and pass its decision_id"),
+            (None, Some(_)) => anyhow::bail!(
+                "ssh_decision_id_unexpected: this target is a plain machine; call it without decision_id"),
+        };
+        match outcome {
             SelectedSshOutcome::Observed(observed) => Ok(observed.operation),
             SelectedSshOutcome::Unavailable(reason) => anyhow::bail!("ssh_selected_target_unavailable:{reason:?}"),
         }
@@ -130,7 +190,7 @@ impl NativeTaskHandler for NativeSshTaskHandler {
             return Ok(operation);
         }
         let target = runner.original_target_id(operation_id)?;
-        let installation = self.targets.get(&target).context("ssh_original_target_not_installed")?;
+        let installation = self.installed(&target)?;
         let _slot = self.slots.try_acquire().map_err(|_| anyhow::anyhow!("ssh_local_transport_capacity_unavailable"))?;
         Ok(runner.query_installed(operation_id, installation, Self::limits(default_timeout())?).await?.operation)
     }

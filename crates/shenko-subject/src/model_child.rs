@@ -2877,7 +2877,11 @@ impl ModelChildHandler {
             return Ok(missing());
         };
         let Some(operation) = self.store.get_operation(operation_id)? else {
-            return Ok(missing());
+            // The handler gave its answer without arming an operation.
+            return Ok(task.memos.get("native_diagnostic")
+                .filter(|_| shenko_store::child::park_reason(&task) == Some("handler_failed"))
+                .and_then(|diagnostic| diagnostic["detail"].as_str())
+                .map_or_else(missing, |detail| format!("failed: {detail}")));
         };
         let observation = crate::child::NativeChildService::unsettled_tool_outcome(
             &self.store,
