@@ -6404,7 +6404,7 @@ fn commit_step_selecting_event(
     step.model_outcome_ref = Some(outcome_ref);
     store.upsert_step(&step, head, RecordRevision(initial_rev + 2))?;
     let next = EntityId::new();
-    let committed = committed_candidate(&store, step, next);
+    let committed = committed_candidate(store, step, next);
     store.commit_step_and_advance_head(&committed, head, next)?;
     Ok(())
 }
