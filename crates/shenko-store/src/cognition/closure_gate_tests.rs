@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use anyhow::Result;
 use shenko_types::ids::EntityId;
-use shenko_types::object::ObjectRef;
+use shenko_types::object::{Digest, ObjectRef};
 use shenko_types::store::{RawSession, RawSessionEvent, WriteBatch};
 use crate::roots::{CasWriteFence, ClosureGate};
 use crate::store::Store;
@@ -187,5 +187,33 @@ fn closure_streams_nested_reference_discovery_and_length_check() -> Result<()> {
     fs::write(store.cas.verified_object_path(&child)?, b"{}")?;
     let (_, missing) = store.collect_closure(&[parent, history.clone()])?;
     assert!(missing.contains(&history.digest) && missing.contains(&child.digest));
+    Ok(())
+}
+
+#[test]
+fn repeated_closure_reads_and_checks_every_object_again() -> Result<()> {
+    let store = fixture("repeated")?;
+    let child = store.cas.seal_object(b"{\"n\":1}", "application/json", "test", "json", 1)?.object;
+    let hint = store.cas.seal_object(b"optional", "text/plain", "test", "raw", 1)?.object;
+    let invalid = ObjectRef { digest: Digest("blake3:short".into()), ..child.clone() };
+    let bytes = serde_json::to_vec(&serde_json::json!({"objects": [child, child], "checksum": hint.digest}))?;
+    let parent = store.cas.seal_object(&bytes, "application/json", "test", "json", 1)?.object;
+    let roots = std::slice::from_ref(&parent);
+    let walk = || -> Result<_> {
+        let before = store.cas.payload_read_bytes();
+        let (objects, missing) = store.collect_closure(roots)?;
+        Ok((objects, missing, store.cas.payload_read_bytes() - before))
+    };
+    let first = walk()?;
+    assert_eq!((first.0.len(), first.1.len(), first.2), (3, 0, parent.bytes + child.bytes + hint.bytes));
+    // The second walk knows the references and still reads every byte.
+    assert_eq!(walk()?, first);
+    assert_eq!(store.missing_from_closure(&[parent.clone(), invalid.clone()]), BTreeSet::from([invalid.digest]));
+    fs::remove_file(store.cas.verified_object_path(&child)?)?;
+    assert_eq!(walk()?.1, vec![child.digest.clone()]);
+    let mut damaged = bytes.clone();
+    damaged[0] = b'[';
+    fs::write(store.cas.verified_object_path(&parent)?, damaged)?;
+    assert_eq!(walk()?.1, vec![parent.digest.clone()]);
     Ok(())
 }

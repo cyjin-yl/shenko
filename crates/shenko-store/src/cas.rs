@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
+use crate::object_references::ReferenceMemo;
 use shenko_types::object::{Digest, ObjectRef, SchemaRef, SealedObjectRef};
 use shenko_types::error::ShenkoError;
 
@@ -48,6 +49,8 @@ pub struct ContentStore {
     payload_read_bytes: AtomicU64,
     /// Where the next compact object of each family finds its base.
     chains: Mutex<Chains>,
+    /// References of recently walked JSON objects.
+    pub(crate) reference_memo: Mutex<ReferenceMemo>,
     /// Directory links whose ancestor directories THIS `ContentStore` already
     /// durably synced (`sync_directory`). Keyed by exact `(dev, ino, ctime)`
     /// so any unlink, replacement, or in-place mutation invalidates the entry;
@@ -163,6 +166,7 @@ impl ContentStore {
             base,
             payload_read_bytes: AtomicU64::new(0),
             chains: Mutex::new(Chains::new()),
+            reference_memo: Mutex::default(),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
             dedup,
@@ -183,6 +187,7 @@ impl ContentStore {
             base,
             payload_read_bytes: AtomicU64::new(0),
             chains: Mutex::new(Chains::new()),
+            reference_memo: Mutex::default(),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
             dedup,

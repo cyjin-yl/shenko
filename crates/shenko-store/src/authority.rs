@@ -739,7 +739,7 @@ impl Store {
     pub(crate) fn verify_admission_objects(
         &self, root: &shenko_types::object::ObjectRef,
     ) -> anyhow::Result<()> {
-        let (_, missing) = self.collect_closure(std::slice::from_ref(root))?;
+        let missing = self.missing_from_closure(std::slice::from_ref(root));
         anyhow::ensure!(missing.is_empty(), "admission CAS closure is incomplete");
         Ok(())
     }
