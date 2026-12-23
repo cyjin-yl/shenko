@@ -59,6 +59,19 @@ pub fn provider_tool_name(prefix: &str, kind: &str, version: u32) -> String {
     format!("{prefix}_{slug}_{version}_{}", &digest.hex()[..10])
 }
 
+/// The canonical offered-tool name of one channel's send surface.
+pub fn channel_send_tool_name(channel_id: &str, account: &str) -> String {
+    provider_tool_name("send", &format!("{channel_id}_{account}"), 1)
+}
+
+/// The canonical offered-tool name of one channel's management surface.
+///
+/// The catalog and the decode agree on this name, so a provider call is
+/// routed to the management parser by its name alone.
+pub fn channel_op_tool_name(channel_id: &str, account: &str) -> String {
+    provider_tool_name("op", &format!("{channel_id}_{account}"), 1)
+}
+
 pub fn parameters_for<T: schemars::JsonSchema>() -> Value {
     let mut settings = schemars::generate::SchemaSettings::draft2020_12();
     settings.inline_subschemas = true;

@@ -922,6 +922,13 @@ pub enum OutputAction {
         target: PublicationTarget,
         text: String,
     },
+    /// 一次渠道管理操作：插件对目标会话调用平台管理端点。它改变群状态
+    /// 或读取平台数据，不产生消息和附件。
+    ChannelOp {
+        target: PublicationTarget,
+        operation: String,
+        params: serde_json::Value,
+    },
     Remember {
         text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

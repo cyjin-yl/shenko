@@ -3583,6 +3583,18 @@ async fn execute_step_with_hooks(
                     reply_grant_id: None,
                 });
             }
+            OutputAction::ChannelOp { target, operation, params } => {
+                // A management operation rides the publication ledger: the
+                // intent carries the canonical operation document, the common
+                // consumer describes and dispatches it, and the receipt
+                // settles exactly this effect.
+                publication_intents.push(shenko_types::subject::PublicationIntent {
+                    intent_id: control.action_id,
+                    target: target.clone(),
+                    content: shenko_types::channel::channel_operation_content(operation, params),
+                    reply_grant_id: None,
+                });
+            }
             OutputAction::Identity { change } => {
                 identity_changes.push(change.clone());
                 identity_action_ids.push(control.action_id);
