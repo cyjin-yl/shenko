@@ -75,6 +75,15 @@ the initial separate Node cache fill can copy large objects locally. This
 change removes repeated bulk from the bounded E1 delivery payload; it does not
 prove a startup, snapshot, lock-wait or model-response latency improvement.
 
+One settlement asks for the same predecessors several times. After a complete
+successful check, a process keeps the inventory of the last few predecessor
+lists with the device, inode and change time of every stored file it read,
+including the bases of compact objects, and with the bare digests that named
+no object. A later request compares only these. A changed, replaced or missing
+file, or an object that appeared under such a digest, makes it check everything
+again. Nothing is kept when a file changed during the check, across a restart,
+or on a platform without this file identity.
+
 ## Node cache and Store intake
 
 Node may already retain a closed graph from a prepared/accepted control value.
