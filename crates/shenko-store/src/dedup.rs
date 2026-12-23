@@ -63,67 +63,73 @@ struct DedupRecord {
 ///
 /// `content_digest` is already `blake3(data)`; codecs without a canonicalizer
 /// reuse it so the common path does no extra hashing or parsing.
+/// When a canonicalizer applies, the identity is a length-delimited tuple hash
+/// of (namespace, codec_name, codec_major, media_type, canonical bytes): the
+/// seal metadata is domain-separated into the key, so two canonicalizers
+/// emitting byte-identical canonical payloads, or one codec sealed under a
+/// different major or media type, can never collide onto one representative.
 pub(crate) fn logical_identity(
     content_digest: &Digest,
     namespace: &str,
     codec_name: &str,
+    codec_major: u32,
+    media_type: &str,
     data: &[u8],
 ) -> Digest {
-    match (namespace, codec_name) {
-        ("commit-authority", "store-control-predecessor") => {
-            canonical_predecessor(data).unwrap_or_else(|| content_digest.clone())
-        }
+    let canonical = match (namespace, codec_name) {
+        ("commit-authority", "store-control-predecessor") => canonical_predecessor(data),
         // A metadata probe re-sealed every renewal interval proves the same
         // binding capability; only its wall-clock receipt moves. The
         // authoritative time/expiry live in the eligibility state and chain
         // snapshot, so these leaf records collapse onto one canonical object.
-        ("model-health", "model-health-observation") => {
-            canonical_health_observation(data).unwrap_or_else(|| content_digest.clone())
-        }
-        ("model-health", "model-usability-evidence") => {
-            canonical_health_evidence(data).unwrap_or_else(|| content_digest.clone())
-        }
-        _ => content_digest.clone(),
-    }
+        ("model-health", "model-health-observation") => canonical_health_observation(data),
+        _ => None,
+    };
+    let Some(canonical) = canonical else {
+        return content_digest.clone();
+    };
+    let mut preimage = Vec::new();
+    push_len_prefixed(&mut preimage, namespace.as_bytes());
+    push_len_prefixed(&mut preimage, codec_name.as_bytes());
+    push_len_prefixed(&mut preimage, &codec_major.to_le_bytes());
+    push_len_prefixed(&mut preimage, media_type.as_bytes());
+    push_len_prefixed(&mut preimage, &canonical);
+    Digest::blake3(&preimage)
+}
+
+/// Append one identity field as an 8-byte little-endian length followed by its
+/// bytes, so field boundaries stay unambiguous whatever the field contains.
+fn push_len_prefixed(preimage: &mut Vec<u8>, field: &[u8]) {
+    preimage.extend_from_slice(&(field.len() as u64).to_le_bytes());
+    preimage.extend_from_slice(field);
 }
 
 /// Canonical form of a control-predecessor root: the root JSON with the volatile
 /// manifest transfer fields removed. Returns `None` when the bytes are not a
 /// root-shaped JSON object, so the caller falls back to the content digest.
-fn canonical_predecessor(data: &[u8]) -> Option<Digest> {
+fn canonical_predecessor(data: &[u8]) -> Option<Vec<u8>> {
     let mut value: serde_json::Value = serde_json::from_slice(data).ok()?;
     let manifest = value.get_mut("manifest")?.as_object_mut()?;
     for field in PREDECESSOR_VOLATILE_MANIFEST_FIELDS {
         manifest.remove(*field);
     }
-    let canonical = serde_json::to_vec(&value).ok()?;
-    Some(Digest::blake3(&canonical))
+    serde_json::to_vec(&value).ok()
 }
 
 /// Canonical form of a model-health observation (a `BindingProbe`): the JSON
 /// with the volatile wall-clock `observed_at` removed. Mirrors the timeless
 /// probe signature computed in `runtime_model_health::retain_probe`. Returns
 /// `None` for non-object JSON so the caller falls back to the content digest.
-fn canonical_health_observation(data: &[u8]) -> Option<Digest> {
-    canonical_health(data, &["observed_at"])
-}
-
-/// Canonical form of a model-usability-evidence record: the JSON with the
-/// volatile `observed_at` and derived `valid_until` removed. Its `original_ref`
-/// already points at the canonical observation, so repeated evidence for one
-/// binding capability collapses onto one object.
-fn canonical_health_evidence(data: &[u8]) -> Option<Digest> {
-    canonical_health(data, &["observed_at", "valid_until"])
-}
-
-fn canonical_health(data: &[u8], volatile: &[&str]) -> Option<Digest> {
+///
+/// A `model-usability-evidence` record is deliberately NOT canonicalized: its
+/// `observed_at` and `valid_until` are the authoritative freshness window read
+/// back through `ModelUsabilityEvidence::is_fresh_at`, so each evidence record
+/// keeps its own content address. Only the observation it references collapses.
+fn canonical_health_observation(data: &[u8]) -> Option<Vec<u8>> {
     let mut value: serde_json::Value = serde_json::from_slice(data).ok()?;
     let object = value.as_object_mut()?;
-    for field in volatile {
-        object.remove(*field);
-    }
-    let canonical = serde_json::to_vec(&value).ok()?;
-    Some(Digest::blake3(&canonical))
+    object.remove("observed_at");
+    serde_json::to_vec(&value).ok()
 }
 
 /// In-memory logical-identity index backed by a durable JSONL sidecar.
@@ -220,7 +226,10 @@ mod tests {
     fn unknown_codec_keeps_the_content_digest() {
         let data = b"some opaque bytes";
         let content = Digest::blake3(data);
-        assert_eq!(logical_identity(&content, "test", "raw", data), content);
+        assert_eq!(
+            logical_identity(&content, "test", "raw", 1, "application/octet-stream", data),
+            content
+        );
     }
 
     #[test]
@@ -246,8 +255,8 @@ mod tests {
         };
         let canonical = |v: &serde_json::Value| {
             let bytes = serde_json::to_vec(v).unwrap();
-            logical_identity(&Digest::blake3(&bytes),
-                "commit-authority", "store-control-predecessor", &bytes)
+            logical_identity(&Digest::blake3(&bytes), "commit-authority",
+                "store-control-predecessor", 4, "application/json", &bytes)
         };
         let first = scope_capture("incarnation-a", 11, "2026-12-22T00:00:00Z", 900);
         let second = scope_capture("incarnation-b", 11, "2026-12-22T09:30:00Z", 900);
@@ -281,8 +290,11 @@ mod tests {
     fn non_root_json_falls_back_to_the_content_digest() {
         let data = br#"{"not": "a predecessor"}"#;
         let content = Digest::blake3(data);
-        assert_eq!(logical_identity(&content, "commit-authority", "store-control-predecessor", data),
-            content);
+        assert_eq!(
+            logical_identity(&content, "commit-authority", "store-control-predecessor", 4,
+                "application/json", data),
+            content
+        );
     }
 
     /// Synthetic write-path measurement: N captures of the same frozen read
@@ -625,5 +637,79 @@ mod tests {
         // The corrupted original remains on disk beside the repaired
         // representative; no third object was written.
         assert_eq!(count_object_files(dir.path()), 2);
+    }
+
+    /// Review-fix regression: the logical identity carries the seal metadata
+    /// (namespace, codec, major, media type), so sealing identical canonical
+    /// content under a different media type must not hit the earlier
+    /// representative and hand back its media type.
+    #[test]
+    fn identical_content_sealed_under_another_media_type_is_not_a_hit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = crate::cas::ContentStore::new(dir.path().to_path_buf()).unwrap();
+        let root = serde_json::to_vec(&serde_json::json!({
+            "schema_version": 4,
+            "head": {"agent_id": "agent-1"},
+            "manifest": {
+                "source_incarnation": "inc-0",
+                "source_snapshot_seq": 7,
+                "created_at": "2026-12-22T00:00:00Z",
+                "high_water": 1000,
+                "fingerprint": "blake3:stable-fingerprint",
+                "source_ledger_id": "ledger-1",
+            },
+            "row_count": 1,
+            "rows": {"digest": "blake3:tree-root"},
+        }))
+        .unwrap();
+        cas.seal_object(&root, "application/json", "commit-authority",
+            "store-control-predecessor", 4).unwrap();
+        let second = cas
+            .seal_object(&root, "application/octet-stream", "commit-authority",
+                "store-control-predecessor", 4)
+            .unwrap()
+            .object;
+        assert_eq!(second.media_type, "application/octet-stream",
+            "a logical hit must not reuse the representative's media type");
+    }
+
+    /// Review-fix regression: a model-usability-evidence record's
+    /// `observed_at` and `valid_until` are the authoritative freshness window,
+    /// so time-distinct evidence must not collapse onto one stale
+    /// representative. Each evidence window keeps its own object.
+    #[test]
+    fn time_distinct_evidence_records_keep_their_own_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = crate::cas::ContentStore::new(dir.path().to_path_buf()).unwrap();
+        let evidence = |observed_at: &str, valid_until: &str| {
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "profile_digest": "blake3:profile",
+                "binding": {"endpoint": "https://provider.example/v1"},
+                "source": "capability_probe",
+                "outcome": "available",
+                "observed_at": observed_at,
+                "valid_until": valid_until,
+                "original_ref": "blake3:fixed-canonical-observation",
+                "generation_success_claimed": false,
+            }))
+            .unwrap()
+        };
+        let first = cas
+            .seal_object(&evidence("2026-12-22T00:00:00Z", "2026-12-22T01:00:00Z"),
+                "application/json", "model-health", "model-usability-evidence", 1)
+            .unwrap()
+            .object
+            .digest;
+        let second = cas
+            .seal_object(&evidence("2026-12-22T02:00:00Z", "2026-12-22T03:00:00Z"),
+                "application/json", "model-health", "model-usability-evidence", 1)
+            .unwrap()
+            .object
+            .digest;
+        assert_ne!(first, second,
+            "a fresh evidence window must not merge onto the earlier representative");
+        assert_eq!(count_object_files(dir.path()), 2,
+            "one object per distinct evidence window");
     }
 }

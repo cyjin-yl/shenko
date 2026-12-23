@@ -100,7 +100,8 @@ impl PendingObjectGraph<'_> {
         // graph build merge into an already-sealed logical representative. Only
         // when a canonicalizer changed the identity; a logical hit must not skip
         // the digest/size verification the content-addressed path performs.
-        let logical = crate::dedup::logical_identity(&digest, namespace, codec_name, data);
+        let logical = crate::dedup::logical_identity(&digest, namespace, codec_name, codec_major,
+            media_type, data);
         let dedup_applies = logical != digest;
         if dedup_applies
             && let Some(existing) = cas.dedup_lookup(&logical)
@@ -243,7 +244,8 @@ impl ContentStore {
         // byte-distinct duplicate that only volatile transfer fields separate.
         // Only when a canonicalizer changed the identity; a logical hit must not
         // skip the digest/size verification the content-addressed path performs.
-        let logical = crate::dedup::logical_identity(&digest, namespace, codec_name, data);
+        let logical = crate::dedup::logical_identity(&digest, namespace, codec_name, codec_major,
+            media_type, data);
         let dedup_applies = logical != digest;
         if dedup_applies
             && let Some(existing) = self.dedup_lookup(&logical)
