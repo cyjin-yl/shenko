@@ -397,10 +397,49 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     assert!(store.arm_external_operation(&first_claim.invocation, &mut operation, &mut attempt)?.is_some());
     assert_eq!(store.current_commit_seq()?, before_duplicate);
     assert_eq!(store.external_operation_attempts(operation.operation_id)?.len(), 1);
-    assert_eq!(store.commit_native_dispatch(&first_claim.invocation,
-        operation.operation_id, attempt.attempt_id)?, NativeDispatchTransition::Won);
+    // A step commits after the Node chose the dispatch, and another after it
+    // chose the completion. Neither chosen child action may be lost to it.
+    let step_during = |act: &(dyn Fn() -> Result<()> + Sync)| -> Result<()> {
+        let (entered, release) = pausing(&store, authority.clone(), PausePoint::AfterOrder)?;
+        std::thread::scope(|scope| {
+            let acting = scope.spawn(act);
+            let interleaved = entered.recv_timeout(Duration::from_secs(30)).map_err(anyhow::Error::from)
+                .and_then(|()| prepared_fixture_step(&store, agent))
+                .and_then(|(head, step, next)| Ok(store.commit_step_and_advance_head(&step, &head, next)?));
+            let released = release.send(());
+            acting.join().map_err(|_| anyhow::anyhow!("child action panicked"))??;
+            interleaved?;
+            Ok(released?)
+        })
+    };
+    step_during(&|| {
+        assert_eq!(store.commit_native_dispatch(&first_claim.invocation,
+            operation.operation_id, attempt.attempt_id)?, NativeDispatchTransition::Won);
+        Ok(())
+    })?;
     assert_eq!(store.commit_native_dispatch(&first_claim.invocation,
         operation.operation_id, attempt.attempt_id)?, NativeDispatchTransition::AlreadyCommitted);
+    let raw = store.cas.seal_object(b"{\"done\":true}", "application/json", "test", "result", 1)?.object;
+    let resolved = store.record_external_evidence(operation.operation_id, attempt.attempt_id,
+        shenko_types::evidence::EvidenceReceipt {
+            record_schema_version: 1, receipt_id: EntityId::new(),
+            operation_id: Some(operation.operation_id), attempt_id: Some(attempt.attempt_id),
+            source_id: "boundary.fixture".into(), source_instance_id: attempt.node_id.to_string(),
+            source_event_key: Some("result".into()), producer_epoch: Some(attempt.epoch.0),
+            producer_schema_version: Some("1".into()), raw_ref: raw,
+            decoder_ref: Some(operation.contract_ref.receipt_reader_ref.clone()),
+            decode_status: shenko_types::evidence::DecodeStatus::Decoded,
+            observation_level: Some(shenko_types::evidence::ObservationLevel::PostconditionVerified),
+            normalized_ref: None, observed_at: Some(chrono::Utc::now()),
+            received_commit: operation.prepared_commit,
+        }, Some(shenko_types::operation::OperationOutcome::Succeeded),
+        shenko_types::operation::EffectStatus::Complete)?;
+    step_during(&|| {
+        store.complete_native_task(&first_claim, &resolved)?.context("chosen completion was lost")?;
+        Ok(())
+    })?;
+    assert!(store.external_task(first)?.is_terminal());
+    assert!(authority.recovery_required().is_none());
 
     // A changed target remains a real dependency. Cancellation while the
     // second arm is frozen must not overwrite that task or create its T1.

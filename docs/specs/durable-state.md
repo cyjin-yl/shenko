@@ -160,6 +160,12 @@ the childless direct-E1 proof. Direct T2 codec 6 retains the original subject
 head and creator as authenticated source facts. At application it accepts a
 later S1 on the same branch and controller after verifying the original
 committed step, current successor structure, and unchanged task and E1.
+Generic dispatch codec 2 and ordinary T2 codec 5 accept that later S1 on the
+same terms: a child action never consumes the subject's step position, and
+once the Node has chosen it, its local application must not depend on whether a
+step landed first. An S1 that lands while such an action is still being prepared
+makes the source read its current facts and prepare it again; nothing has been
+chosen at that point.
 Application leaves the current subject head intact. Earlier T2 codecs keep
 their exact original head conditions. These formats preserve the original subject,
 ownership, admission and execution-permit boundaries. They do not eliminate the
