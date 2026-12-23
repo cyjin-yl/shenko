@@ -93,7 +93,7 @@ Git/SSH 端到端认证）。
 
 | 目标 | 状态 | 真实原因 |
 | --- | --- | --- |
-| toybox | **已有真实工件**（91 个 applet，逐个安装；不含 `sh`） | 上游无已发布 WASI 工件；清单与 landley/toybox 0.8.15 源码移植配方在 `crates/shenko-wasm/ports/toybox-wasi/`（miniconfig + build.sh + patches + ACQUISITION），工件由 wasi-sdk-34 构建得到，每个安装仍需逐 applet 安装 |
+| toybox | **已有真实工件**（91 个 applet，逐个安装；不含 `sh`） | 上游无已发布 WASI 工件；清单与 landley/toybox 0.8.15 源码移植配方在 `crates/shenko-wasm/ports/toybox-wasi/`（miniconfig + build.sh + patches + ACQUISITION），工件由 wasi-sdk-34 构建得到，保存在构建目录、不在仓库里；仍需逐 applet 安装，安装后验收（`SMOKE.md`）尚未执行 |
 | gcc-wasm | unresolved | 未核验 WASM 编译器成品；hosted-vs-target 含义未定（[§8.2](../specs/wasm-tools.md#spec-8-2)） |
 | git | unresolved | 运行时已有准入 socket；缺移植本身，状态见 `crates/shenko-wasm/ports/git-wasi/PORT-STATUS.json` |
 | gh | unresolved | 运行时已有准入 socket；缺一个真正使用它的 wasip1 构建，状态见 `crates/shenko-wasm/ports/gh-wasi/PORT-STATUS.json` |
