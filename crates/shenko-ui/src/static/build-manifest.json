@@ -5,12 +5,12 @@
     "commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "previous_reviewed_commit": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
     "lock_sha256": "783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1",
-    "source_checkout": "/tmp/claude-0/s/786924580509/scratchpad/render-work/base/proto-ui",
+    "source_checkout": "/home/ezra/orca/workspaces/shenko/lobster/.ci/web635/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/tmp/claude-0/s/786924580509/scratchpad/render-work/base/upstream-build.json",
-      "receipt_sha256": "2ad603b08b95034b5eb76fd3dcbd5e0021f757e2889c0672a8560ab7ba9881b9"
+      "receipt_path": "/home/ezra/orca/workspaces/shenko/lobster/.ci/web635/upstream-build.json",
+      "receipt_sha256": "9f1990d52b9cdae9df13cd78f548253470e029aa499b17be483178d1f879c23c"
     }
   },
   "packages": [
@@ -157,24 +157,24 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/tmp/claude-0/s/786924580509/scratchpad/render-work/live/source/web",
-  "built_at": "2026-12-22T23:23:48.841Z",
+  "web_root": "/home/ezra/orca/workspaces/shenko/lobster/.ci/web635/source/web",
+  "built_at": "2026-12-23T01:46:58.960Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1438750,
-      "sha256": "bdccbe6ce2cd093072c1c2fd80821bf6f034d0740e6dbadde95d2bfa161fe599"
+      "bytes": 1439621,
+      "sha256": "d6b50ae4fdb092d02a03e830d5ca2bc3a4ff4fda4122a8f21dda3220980ec969"
     },
-    "chunks/chunk-7V5OCNZJ.js": {
-      "bytes": 87353,
-      "sha256": "6292894006dfa0b673591dd38cec4fc17172ca76026251f25de05e0c6849a586"
+    "chunks/chunk-4JMWA7AO.js": {
+      "bytes": 87600,
+      "sha256": "e028350c2bfa86f727052d7b6c5af4711268250a8bb9f01bc8d6503495546f0d"
     },
-    "chunks/demo-controller-EA26HKG4.js": {
-      "bytes": 30612,
-      "sha256": "147c3b06d36b84ed519c551ae3c6896e5dc732022cf53704f98faf7a919286b1"
+    "chunks/demo-controller-FXBIFSQO.js": {
+      "bytes": 30642,
+      "sha256": "c6326254160e2068eb9444846d72413af12fa6fc8e7e40cbd2a9b47fbf633f87"
     },
     "app.css": {
       "bytes": 114203,
