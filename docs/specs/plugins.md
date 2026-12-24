@@ -411,6 +411,8 @@ Shenko 自己的工具或另一个插件相同，命令名也不能与另一个�
 `SHENKO_PLUGIN_DATA/browser-engine.json`：
 `{"schema":"shenko.browser-engine.v1","family":"firefox","program":"/abs/path","version":"...","env":{}}`。
 `package::browser_engine_files` 列出启用插件的这个文件，内建 `browser.*` 每次打开会话时重新读取。
+`browser-camoucat` 还读取数据目录里可选的 `browser-env.json`（`{"变量名": "值"}`，由机器的主人写），
+浏览器的试启动和正式启动都带上这些变量；没有管理员权限、只能把 GTK 等库放在用户目录时，用它给出 `LD_LIBRARY_PATH`。
 只有这样的插件可以声明 `browser` 名下的工具 `browser.engine`。工具的 `command` 经 `NativeTaskHandler::shell_command`
 成为 [WASM shell](wasm-tools.md#bash-child) 里的命令。两者都不授予任何权限：子代理仍然只能用授予它的工具，主体仍然没有 shell 和直接工具
 （[§5.2](subject-runtime.md#spec-5-2)）。

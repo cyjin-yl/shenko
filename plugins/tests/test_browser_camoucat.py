@@ -217,6 +217,18 @@ class Camoucat(unittest.TestCase):
             self.assertIn("the download stopped", self.daily(engines)["last_error"])
         self.assertEqual(len(self.archives_asked()), count + engine.ATTEMPTS)
 
+    def test_the_browser_starts_with_the_variables_of_this_machine(self):
+        self.release("159.0", archive(BROWSER.replace(b"assert", b"import os\nassert os.environ['LIBRARIES'] and", 1)))
+        engines = self.engines()
+        engines.update()
+        status = self.settle(engines)
+        self.assertIsNone(status["current"])
+        self.assertIn("LIBRARIES", status["last_error"])
+        (self.data / "browser-env.json").write_text('{"LIBRARIES": "/opt/lib"}')
+        engines.update()
+        self.assertEqual(self.settle(engines)["current"], "159.0")
+        self.assertEqual(self.published()["env"], {"LIBRARIES": "/opt/lib"})
+
     def test_two_processes_download_once(self):
         self.release("1.0-beta.1", archive())
         both = [self.engines(), self.engines()]
