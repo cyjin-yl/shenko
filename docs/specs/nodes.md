@@ -382,6 +382,10 @@ Existing preparations, preactivation recovery and learned materialization
 never return a new permit, including when consensus first chooses that old
 preparation with `replayed=false`. The typed projection excludes model-child
 quota and subject publication T1, and cannot overwrite imported parking.
+A task without a direct claim proof, such as a tool call of a model child,
+arms with codec 10: its read set is its owner chain, the authoring steps of
+that chain and the exact operation, attempt and publication predicates. Codec 1
+read whole tables; a long history then exceeded the 64 MiB admission budget.
 See [canonical native arming](../development/canonical-native-arming.md).
 
 The first claim of an exact non-model native delegation born in a locally

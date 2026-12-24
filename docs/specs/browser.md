@@ -56,7 +56,7 @@
 2. **浏览器崩溃**：活会话协议调用失败即出据 `Unavailable` + 明确错误文本；旧 session/run/epoch/回执关联保留在 Store。`reconcile` 读取冻结输入（CAS 中的原始 `ActionRequest`），按 session_id/profile_id 找到（或重开）会话，**重新观察当前页面**，效果记 `Unknown`——绝不因重开页面自动重发提交/发送/付款。重开产生新 run_id；新观察不抹去原先未知结果。
 3. **对账完成的副作用**：`EffectStatus` 与证据（截图、前后 digest、错误文本）一起封存，恢复后由主体基于事实判断，代码不内置自动重试。
 
-Store 记录沿用既有外部操作原语：`arm_external_operation` → 执行 → `seal` 证据 → `record_external_evidence`；handler 失败置 `handler_failed` 不自动重跑（[§41.4](durable-state.md#spec-41-4)）。
+Store 记录沿用既有外部操作原语：`arm_external_operation` → 执行 → `seal` 证据 → `record_external_evidence`；handler 在 arm 之前失败时，以 `native.not_executed` 记为 `failed`、无效果并把原因交给委派者，不自动重跑（[§41.4](durable-state.md#spec-41-4)）。
 
 ## 7 注册与调用路径
 

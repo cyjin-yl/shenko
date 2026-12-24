@@ -155,23 +155,20 @@ impl Sandbox {
         Ok(payload)
     }
 
-    /// Drive one call to whichever terminal disposition it reaches: a settled
-    /// durable result, or a park with no result at all. Returns the park
-    /// reason when the handler refused the input.
+    /// Drive one call to its settled result. Returns the reason when the
+    /// handler refused the input before it armed anything.
     async fn settle(&self, input: &Value) -> Result<Option<String>> {
         let task = admit_person_task(&self.store, self.agent, self.implementation.clone(), input)?;
         let started = Instant::now();
         loop {
-            if self.store.native_task_result(task)?.is_some() {
-                return Ok(None);
+            if let Some(result) = self.store.native_task_result(task)? {
+                let result = result.result.context("a settled call keeps its observation")?;
+                return Ok((result["executed"] == json!(false)).then(|| result["error"].to_string()));
             }
             let current = self.store.external_task(task)?;
-            if let Some(reason) = shenko_store::child::park_reason(&current) {
-                return Ok(Some(reason.to_owned()));
-            }
             if started.elapsed() > Duration::from_secs(60) {
                 bail!(
-                    "the call never settled or parked: state={:?}",
+                    "the call never settled: state={:?}",
                     current.state
                 );
             }
@@ -185,12 +182,11 @@ impl Sandbox {
         }
     }
 
-    /// One call the handler refuses before arming anything: the task parks and
-    /// settles no result at all.
+    /// One call the handler refuses before arming anything.
     async fn refused(&self, input: &Value) -> Result<String> {
         self.settle(input)
             .await?
-            .context("the refused call parked instead of settling")
+            .context("the refused call has a failed result that says so")
     }
 
     async fn close(self) -> Result<()> {
@@ -1174,7 +1170,7 @@ async fn admin_facts_are_owner_only_and_read_only_on_the_native_surface() -> Res
         }))
         .await?;
     ensure!(
-        unknown_op == "handler_failed",
+        unknown_op.contains("unknown"),
         "an unknown op is refused: {unknown_op}"
     );
     let unknown_kind = sandbox
@@ -1185,7 +1181,7 @@ async fn admin_facts_are_owner_only_and_read_only_on_the_native_surface() -> Res
         }))
         .await?;
     ensure!(
-        unknown_kind == "handler_failed",
+        unknown_kind.contains("unknown"),
         "an admin-shaped claim kind is refused: {unknown_kind}"
     );
     // Extra admin-shaped fields on an ordinary claim are not honoured either:
