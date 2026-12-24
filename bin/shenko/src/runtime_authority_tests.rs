@@ -834,7 +834,6 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     // it, so even a damaged Node copy cannot stop them.
     assert_eq!(store.settled_control_recovery(&grant)?,
         Some(shenko_store::ControlRecoveryOutcome::ReconciliationRequired));
-    drop(node);
     let raw = rusqlite::Connection::open(fixture.0.join("node").join("node.sqlite3"))?;
     let digest = &grant.admission.payload_ref.digest.0;
     let original: Vec<u8> = raw.query_row("SELECT bytes FROM objects WHERE digest=?1", [digest], |row| row.get(0))?;
@@ -842,12 +841,18 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     assert!(!runtime.recover_before_consumers()?);
     raw.execute("UPDATE objects SET bytes=?1 WHERE digest=?2", rusqlite::params![original, digest])?;
     assert!(store.pending_inbox_events(agent, 100)?.iter().any(|(id, _)| *id == debts[0].event_id));
+    // Its outcome is final, so the next start continues after it.
+    let (through, last) = store.control_recovery_progress()?.context("recovery progress")?;
+    assert_eq!(node.committed_grant_id(through)?, Some(last));
     // Without that debt the historical action still has only one outcome.
     // Evidence that no longer verifies is retained with its actual error
     // instead of stopping this and every later start.
     rusqlite::Connection::open(fixture.0.join("shenko.db"))?
         .execute("DELETE FROM inbox_events WHERE event_id=?1", [debts[0].event_id.to_string()])?;
     assert_eq!(store.settled_control_recovery(&grant)?, None);
+    assert!(!runtime.recover_before_consumers()?);
+    assert!(store.pending_control_reconciliations(agent)?.is_empty(), "a recorded outcome was examined again");
+    store.record_control_recovery_progress(through, "control:of another log")?;
     raw.execute("UPDATE objects SET bytes=x'00' WHERE digest=?1", [digest])?;
     assert!(!runtime.recover_before_consumers()?);
     raw.execute("UPDATE objects SET bytes=?1 WHERE digest=?2", rusqlite::params![original, digest])?;

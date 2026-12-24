@@ -1230,6 +1230,13 @@ impl Node {
         Ok(grants)
     }
 
+    /// The grant identity of the admission committed at `index`.
+    pub fn committed_grant_id(&self, index: u64) -> Result<Option<String>> {
+        Self::control_entry(&self.conn, index)?
+            .map(|entry| Ok(format!("control:{}:{}", index, control_value_digest(&entry)?.0)))
+            .transpose()
+    }
+
     pub fn visit_committed_admissions(
         &self,
         after_index: u64,
