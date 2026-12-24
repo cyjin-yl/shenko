@@ -843,6 +843,17 @@ mod tests {
     }
 
     #[test]
+    fn the_packages_of_this_repository_install_beside_each_other() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(&root.path().join("node")).unwrap();
+        let sources = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins")).unwrap();
+        for source in sources.map(|entry| entry.unwrap().path()).filter(|path| path.join("plugin.json").is_file()) {
+            install(&mut node, root.path(), &source, true).unwrap();
+        }
+        assert!(installed_packages(&node).unwrap().0.len() >= 3);
+    }
+
+    #[test]
     fn a_published_tool_and_its_names_stay_what_they_were() {
         let root = tempfile::tempdir().unwrap();
         let mut node = Node::open(&root.path().join("node")).unwrap();
