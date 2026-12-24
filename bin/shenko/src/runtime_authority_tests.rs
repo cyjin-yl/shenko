@@ -1391,7 +1391,8 @@ fn prepared_transition_with_consumed_predecessor_becomes_reconciliation_debt() -
     let store = fixture.open()?;
     let authority = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
 
-    let forked = authority.recover_before_consumers()?;
+    let forked = authority.recover_before_consumers()
+        .map_err(|e| anyhow::anyhow!("AT-RECOVER: {e:#}"))?;
     assert!(forked, "the blocked plan must retire onto an availability branch");
     let debts = store.pending_control_reconciliations(agent)?;
     assert_eq!(debts.len(), 1, "exactly the frozen plan becomes reconciliation debt");
@@ -1400,10 +1401,11 @@ fn prepared_transition_with_consumed_predecessor_becomes_reconciliation_debt() -
     assert!(matches!(store.external_task(second)?.state, TaskState::Pending { .. }),
         "the queued prepared transition must still apply");
     assert!(authority.recovery_required().is_none(), "no reconstruction latch may survive");
-    authority.activate()?;
+    authority.activate().map_err(|e| anyhow::anyhow!("AT-ACTIVATE: {e:#}"))?;
     // A normal admission still commits on the recovered runtime.
     let (mut task, event) = pending(&store, agent, None)?;
     task.abort_request = None;
-    store.admit_native_task(&task, &event)?;
+    store.admit_native_task(&task, &event)
+        .map_err(|e| anyhow::anyhow!("AT-ADMIT: {e:#}"))?;
     Ok(())
 }
