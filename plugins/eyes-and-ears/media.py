@@ -1,6 +1,7 @@
 """Opens a video, an animated picture or a sound, looks at it and listens to it."""
 
 import base64
+import contextlib
 import hashlib
 import http.client
 import ipaddress
@@ -22,6 +23,7 @@ from parts import Parts, Trouble
 
 MAX_BYTES = 400 << 20
 KEEP_SECONDS = 3600
+NOTES_SECONDS = 60
 LISTEN_SECONDS = 600
 # Kinds of file ffmpeg may open here. A playlist can name other files and
 # addresses, so none of those kinds is in the list.
@@ -216,7 +218,9 @@ class Media:
 
     # Listening ---------------------------------------------------------------
 
-    def listen(self, source, start=0.0, end=None):
+    @contextlib.contextmanager
+    def _sound(self, source, start, end, most, rate):
+        """A part of the sound as plain samples, and what is known about it."""
         file, about = self._open(source)
         with tempfile.TemporaryDirectory(dir=self.kept) as work:
             with open(file, "rb") as opened:
@@ -229,20 +233,30 @@ class Media:
             last = facts["seconds"]
             if last and start >= last:
                 raise Trouble(f"it is only {last} seconds long")
-            until = min(end if end is not None else last or LISTEN_SECONDS, start + LISTEN_SECONDS)
+            until = min(end if end is not None else last or most, start + most)
             sound = Path(work, "sound")
             self._ffmpeg(["-ss", str(start), "-t", str(max(until - start, 0.1))], file,
-                         ["-vn", "-ac", "1", "-ar", "16000", "-f", "s16le", str(sound)])
+                         ["-vn", "-ac", "1", "-ar", str(rate), "-f", "s16le", str(sound)])
             if not sound.is_file() or not sound.stat().st_size:
                 raise Trouble("no sound could be read from it")
+            yield sound, {
+                "seconds": last, "from": round(start, 1), "to": round(min(until, last or until), 1),
+                "next_from": round(until, 1) if last and until < min(last, end or last) else None,
+                **({"page_says": about} if about else {})}
+
+    def listen(self, source, start=0.0, end=None):
+        with self._sound(source, start, end, LISTEN_SECONDS, 16000) as (sound, told):
             # Singing and noise are no voices to the finder; then all of it is written down.
             lines = self._write_down(sound, "no") or self._write_down(sound, "yes")
         for line in lines:
             line["at"] = clock(line["at"] + start)
-        told = {"seconds": last, "from": round(start, 1), "to": round(min(until, last or until), 1),
-                "heard": lines, "next_from": round(until, 1) if last and until < last and end is None else None,
-                **({"page_says": about} if about else {})}
-        return [{"type": "text", "text": json.dumps(told, ensure_ascii=False)}]
+        return [{"type": "text", "text": json.dumps({**told, "heard": lines}, ensure_ascii=False)}]
+
+    def notes(self, source, start=0.0, end=None):
+        with self._sound(source, start, end, NOTES_SECONDS, 22050) as (sound, told):
+            heard = json.loads(self._engine("notes.py", *self.parts.notes(), sound) or '[]')
+        lines = [f"{chord['at'] + start:.2f} {'+'.join(chord['notes'])} {chord['for']:.2f}" for chord in heard]
+        return [{"type": "text", "text": json.dumps({**told, "notes": lines}, ensure_ascii=False)}]
 
     def _voice_message(self, file, target):
         sys.path.insert(0, str(self.parts.project("pysilk-mod")))
@@ -253,9 +267,12 @@ class Media:
 
     def _write_down(self, sound, everything):
         engine, model, finder = self.parts.speech()
-        done = subprocess.run(
-            [sys.executable, "-I", str(Path(__file__).with_name("hear.py")), str(engine), str(model), str(finder), str(sound), everything],
-            capture_output=True, text=True, timeout=480)
+        told = self._engine("hear.py", engine, model, finder, sound, everything)
+        return [json.loads(line) for line in told.splitlines() if line.startswith("{")]
+
+    def _engine(self, program, *arguments):
+        done = subprocess.run([sys.executable, "-I", str(Path(__file__).with_name(program)), *map(str, arguments)],
+                              capture_output=True, text=True, timeout=480)
         if done.returncode:
-            raise Trouble(f"the speech engine stopped: {done.stderr.strip()[-300:] or done.returncode}")
-        return [json.loads(line) for line in done.stdout.splitlines() if line.startswith("{")]
+            raise Trouble(f"the engine for sound stopped: {done.stderr.strip()[-300:] or done.returncode}")
+        return done.stdout
