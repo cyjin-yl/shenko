@@ -2506,6 +2506,7 @@ pub fn discord_capabilities() -> ChannelCapabilities {
         guild_channel: true,
         rich_text: true,
         message_reference: false,
+        send_image: false,
         attachments: true,
         edit: true,
         retract: true,

@@ -9,6 +9,7 @@ pub(crate) fn spawn(
     channel_registry: &shenko_types::channel::ChannelRegistry,
     store: &Arc<shenko_store::Store>,
     agent_id: shenko_types::ids::EntityId,
+    home: std::path::PathBuf,
     consumer_cancel: &tokio_util::sync::CancellationToken,
     cancel: &tokio_util::sync::CancellationToken,
     gate: &crate::runtime_subject::ModelGate,
@@ -72,7 +73,7 @@ pub(crate) fn spawn(
                         continue;
                     }
                 }
-                let dispatch = match plugin.describe(target, &publication.content) {
+                let mut dispatch = match plugin.describe(target, &publication.content) {
                     Ok(dispatch) => dispatch,
                     Err(error @ shenko_types::channel::ChannelError::ValidationUnavailable { .. }) => {
                         // Still ready, with no operation. Revalidate on a later
@@ -88,6 +89,24 @@ pub(crate) fn spawn(
                             tracing::warn!(err=%refusal_error, %intent_id, "publication refusal not committed");
                         }
                         continue;
+                    }
+                };
+                let image = {
+                    let (store, home) = (Arc::clone(&reply_store), home.clone());
+                    let mut described = dispatch;
+                    let (described, image) = tokio::task::spawn_blocking(move || {
+                        let image = crate::outbound_image::load(&store, &home, intent_id, &mut described);
+                        (described, image)
+                    }).await.map_err(|error| anyhow::anyhow!("outbound image task failed: {error}"))?;
+                    dispatch = described;
+                    match image {
+                        Ok(image) => image,
+                        Err(reason) => {
+                            if let Err(error) = reply_store.refuse_publication(intent_id, &reason) {
+                                tracing::warn!(err=%error, %intent_id, "publication refusal not committed");
+                            }
+                            continue;
+                        }
                     }
                 };
                 // T1: claim + arm before the network. None means
@@ -119,8 +138,10 @@ pub(crate) fn spawn(
                     );
                     continue;
                 };
-                let mut dispatch = dispatch;
                 dispatch.echo = Some(armed.operation_id.to_string());
+                if let Some(image) = &image {
+                    image.attach(&mut dispatch);
+                }
                 let outcome = match plugin.dispatch(&dispatch, &publication.content).await {
                     Ok(receipt) => {
                         reply_store.record_publication_receipt(&armed, &receipt)?;

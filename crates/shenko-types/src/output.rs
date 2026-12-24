@@ -234,6 +234,9 @@ pub struct PublicationTarget {
     /// 原消息的平台 ID，与会话及新发消息的回执 ID 各自独立。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_message_id: Option<String>,
+    /// 随消息发送的一张图片，按主体写下的原样保存：本会话消息的 ID、https 地址或 `/home` 下的路径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 impl PublicationTarget {
@@ -253,6 +256,7 @@ impl PublicationTarget {
             tenant: None,
             conversation: None,
             reply_to_message_id: None,
+            image: None,
         }
     }
 
@@ -271,6 +275,12 @@ impl PublicationTarget {
     pub fn with_message_reference(mut self, message_id: Option<String>) -> Self {
         self.schema_version = STRUCTURED_PUBLICATION_TARGET_VERSION;
         self.reply_to_message_id = message_id;
+        self
+    }
+
+    /// 附带一张图片。只用于结构化目标。
+    pub fn with_image(mut self, image: Option<String>) -> Self {
+        self.image = image;
         self
     }
 
@@ -311,6 +321,7 @@ impl PublicationTarget {
             tenant: None,
             conversation: None,
             reply_to_message_id: None,
+            image: None,
                 })
     }
 }
@@ -334,6 +345,8 @@ impl<'de> Deserialize<'de> for PublicationTarget {
             conversation: Option<String>,
             #[serde(default)]
             reply_to_message_id: Option<String>,
+            #[serde(default)]
+            image: Option<String>,
         }
         let repr = Repr::deserialize(deserializer)?;
         if !matches!(repr.schema_version, PUBLICATION_TARGET_SCHEMA_VERSION | STRUCTURED_PUBLICATION_TARGET_VERSION) {
@@ -347,7 +360,7 @@ impl<'de> Deserialize<'de> for PublicationTarget {
                 "publication target needs channel, kind and id",
             ));
         }
-        if repr.reply_to_message_id.as_ref().is_some_and(|id| id.trim().is_empty()
+        if repr.reply_to_message_id.iter().chain(&repr.image).any(|id| id.trim().is_empty()
             || repr.schema_version != STRUCTURED_PUBLICATION_TARGET_VERSION || repr.account.is_empty()) {
             return Err(serde::de::Error::custom("invalid scoped message reference"));
         }
@@ -360,6 +373,7 @@ impl<'de> Deserialize<'de> for PublicationTarget {
             tenant: repr.tenant,
             conversation: repr.conversation,
             reply_to_message_id: repr.reply_to_message_id,
+            image: repr.image,
         })
     }
 }

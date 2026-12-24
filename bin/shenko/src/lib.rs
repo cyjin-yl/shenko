@@ -41,6 +41,7 @@ mod runtime_owner;
 mod runtime_plugins;
 pub mod plugin_root;
 mod capability_growth;
+mod outbound_image;
 mod runtime_publications;
 mod runtime_sessions;
 mod runtime_start;

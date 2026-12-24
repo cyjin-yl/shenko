@@ -43,6 +43,9 @@ struct Reply {
     /// 回复哪条原消息。爬楼或回应特定发言时，复制同一会话内那条消息的 message_id。主动发言可省略。
     #[serde(default)]
     reply_to_message_id: Option<String>,
+    /// 附带一张图片，不发图就省略。可写三种来源：本会话中带图消息的 message_id（转发那张图）、https 图片地址、/home 下的图片路径。只发图时 text 留空。
+    #[serde(default)]
+    image: Option<String>,
 }
 
 /// 一次渠道管理操作调用的参数。各操作的参数要求由插件的操作表声明，
@@ -194,6 +197,9 @@ pub fn catalog_for(
             if !capabilities.message_reference {
                 parameters["properties"].as_object_mut().ok_or_else(|| ShenkoError::conflict("Reply 缺少对象参数声明"))?.remove("reply_to_message_id");
             }
+            if !capabilities.send_image {
+                parameters["properties"].as_object_mut().ok_or_else(|| ShenkoError::conflict("Reply 缺少对象参数声明"))?.remove("image");
+            }
             tools.push(OfferedTool { name: channel_send_tool_name(channel_id, &account),
                 description: format!("通过 {channel_id} 账号 {account} 发送消息。id 为目标会话的原始标识，audience 为受众类型。"),
                 parameters, executor: executor.clone() });
@@ -257,7 +263,7 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                 Ok(OutputAction::ChannelOp { target, operation: op.operation, params: op.params })
             } else {
                 let reply: Reply = argument(value)?;
-                if reply.text.trim().is_empty() || reply.id.trim().is_empty() { return Err("消息和会话标识必须非空".into()); }
+                if (reply.text.trim().is_empty() && reply.image.is_none()) || reply.id.trim().is_empty() { return Err("消息和会话标识必须非空".into()); }
                 let target = handle.resolve_reply(&reply.audience, &reply.id).map_err(|e| e.to_string())?.ok_or("渠道无法解析此目标")?;
                 if target.channel != *channel || target.account != *account { return Err("渠道返回了另一个账号或通道".into()); }
                 if target.kind != reply.audience || target.id != reply.id {
@@ -265,7 +271,8 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                 }
                 let target = if tool.parameters["properties"].get("reply_to_message_id").is_some() {
                     if reply.reply_to_message_id.as_ref().is_some_and(|id| id.trim().is_empty()) { return Err("原消息 ID 不能为空".into()); }
-                    target.with_message_reference(reply.reply_to_message_id)
+                    if reply.image.as_ref().is_some_and(|image| image.trim().is_empty()) { return Err("图片来源不能为空，不发图就省略 image".into()); }
+                    target.with_message_reference(reply.reply_to_message_id).with_image(reply.image)
                 } else { target };
                 Ok(OutputAction::Reply { target, text: reply.text })
             }

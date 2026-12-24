@@ -95,6 +95,7 @@ impl Store {
                     if target.channel == *channel && target.account == *account && args["text"].as_str() == Some(text)
                     && args["audience"].as_str() == Some(target.kind.as_str()) && args["id"].as_str() == Some(target.id.as_str())
                     && args["reply_to_message_id"].as_str() == target.reply_to_message_id.as_deref()
+                    && args["image"].as_str() == target.image.as_deref()
                     && (target.schema_version == shenko_types::output::STRUCTURED_PUBLICATION_TARGET_VERSION)
                         == tool.parameters["properties"].get("reply_to_message_id").is_some()
                     && decision.publication_intents.iter().any(|i| i.intent_id == id && i.target == *target && i.content == *text && i.reply_grant_id.is_none()) => { publications.insert(id); }

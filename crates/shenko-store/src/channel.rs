@@ -355,6 +355,16 @@ impl Store {
         rows.into_iter().map(|data| Ok(serde_json::from_str(&data)?)).collect()
     }
 
+    /// The sealed bytes of one attachment of an admitted channel message.
+    pub fn admitted_attachment(&self, event_id: EntityId, attachment_id: &str) -> Result<Option<shenko_types::object::ObjectRef>> {
+        let payload: Option<String> = self.ledger.conn.lock().query_row(
+            "SELECT json_extract(data,'$.payload') FROM inbox_events WHERE event_id=?1",
+            [event_id.to_string()], |row| row.get(0)).optional()?.flatten();
+        let Some(payload) = payload else { return Ok(None) };
+        let envelope: shenko_types::channel::ChannelEnvelope = serde_json::from_str(&payload)?;
+        Ok(envelope.attachments.into_iter().find(|item| item.attachment_id == attachment_id).and_then(|item| item.object))
+    }
+
     /// T1: claim the publication intent and arm its operation and attempt.
     ///
     /// The intent claim, the armed operation/attempt and the task projection

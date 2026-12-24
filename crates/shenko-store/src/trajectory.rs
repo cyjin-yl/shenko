@@ -1572,7 +1572,10 @@ impl Store {
                 sender_id: None,
                 sender_name: None,
                 sender_admin: false,
-                text: publication.content.clone(),
+                text: match &target.image {
+                    Some(image) => format!("{}\n[图片 {image}]", publication.content).trim_start().to_owned(),
+                    None => publication.content.clone(),
+                },
                 parts: Vec::new(),
                 at,
                 state: Some(row.state),
