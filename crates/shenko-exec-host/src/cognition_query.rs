@@ -57,7 +57,7 @@ pub enum CatalogQuery {
     Evidence { unit_id: String },
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ListInput {
     #[serde(default)]
@@ -70,7 +70,7 @@ struct ListInput {
     provides: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct EvidenceInput {
     unit_id: String,
@@ -395,6 +395,14 @@ impl CognitionQueryHandler {
 
 #[async_trait]
 impl NativeTaskHandler for CognitionQueryHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        if self.kind == "cognition.unit.list" {
+            shenko_types::tool::parameters_for::<ListInput>()
+        } else {
+            shenko_types::tool::parameters_for::<EvidenceInput>()
+        }
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         let prompt = if self.kind == "cognition.unit.list" {
             "cognition.unit.list/v1 分页读取已安装认知单元的能力卡目录：[delegate:cognition.unit.list:1] {\"start\":0,\"count\":16}。按声明查找提供者可加 provides 字符串，例如 cap.subject-frame 或 cap.forgetting/1。该查询也列出已停用的声明者，enabled 表示当前启用状态。查询种类由任务名确定，参数不接受 op。目录里的卡片是入口，不是命令；正文仍要按需用 cognition.unit.read 读确切版本。若返回了 next_start，就从它继续读，不要跳过任何单元；若目录修订与你手上的一致性不符，就重新读目录。"

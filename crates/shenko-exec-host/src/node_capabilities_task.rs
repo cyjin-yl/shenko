@@ -25,7 +25,7 @@ const CONTRACT: &[u8] = b"shenko.node.capabilities.query/v1: bounded retained-ad
 const MAX_LIMIT: usize = 32;
 const MAX_NORMALIZED_BYTES: usize = 480 * 1024;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct QueryInput {
     after: Option<EntityId>,
@@ -321,6 +321,10 @@ impl NodeCapabilitiesHandler {
 
 #[async_trait]
 impl NativeTaskHandler for NodeCapabilitiesHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<QueryInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "node.capabilities.query".into(),

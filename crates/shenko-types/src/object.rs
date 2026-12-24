@@ -7,7 +7,7 @@ use crate::ids::RecordRevision;
 
 /// 内容摘要，含算法名。
 /// 格式: "algo:hexdigest"
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct Digest(pub String);
 
 impl Digest {
@@ -48,7 +48,7 @@ pub struct ArtifactRef {
 }
 
 /// schema 引用：名称、主版本、digest。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct SchemaRef {
     pub name: String,
     pub major: u32,
@@ -66,7 +66,7 @@ pub struct VersionedRef {
 pub type VersionRef = VersionedRef;
 
 /// 持久对象引用 — 带内容 digest、字节数、media/schema 类型和 store namespace。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ObjectRef {
     pub digest: Digest,
     pub bytes: u64,

@@ -46,7 +46,7 @@ pub trait CapabilityGrowthBackend: Send + Sync {
     ) -> Result<serde_json::Value>;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityGrowthBuildRequest {
     pub repo_root: PathBuf,
@@ -69,7 +69,7 @@ pub struct CapabilityGrowthBuildRequest {
     pub description: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum GrowthInput {
     Record {
@@ -397,6 +397,10 @@ impl CapabilityGrowthHandler {
 
 #[async_trait]
 impl NativeTaskHandler for CapabilityGrowthHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<GrowthInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "capability.growth".into(),

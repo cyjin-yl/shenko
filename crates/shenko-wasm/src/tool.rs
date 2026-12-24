@@ -46,7 +46,7 @@ pub const TOOL_ARTIFACT_MAX_BYTES: u64 = shenko_node::MAX_ARTIFACT_BYTES as u64;
 /// An explicit invocation choice, never inferred from a tool name. ReadOnly
 /// preserves the admitted mount sources/guest paths but withdraws every guest
 /// write permission; it does not change the persistent home declaration.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolMountProfile {
     #[default]

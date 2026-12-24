@@ -36,7 +36,7 @@ const NOTICE_KIND: &str = "awareness.notice";
 const MAX_NORMALIZED_BYTES: usize = 480 * 1024;
 
 /// One request for the notice projection.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NoticeInput {
     /// How many notices to read at most. Absent means the host's own bound.
@@ -301,6 +301,10 @@ impl AwarenessNoticeHandler {
 
 #[async_trait]
 impl NativeTaskHandler for AwarenessNoticeHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<NoticeInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: NOTICE_KIND.into(),
