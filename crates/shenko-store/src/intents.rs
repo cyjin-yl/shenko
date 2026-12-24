@@ -247,7 +247,7 @@ impl Store {
         let visible = if step_branch_id == scope_id {
             true
         } else {
-            crate::subject_branches::branch_lineage(&conn, scope_id)?
+            self.branch_lineage(&conn, scope_id)?
                 .into_iter()
                 .any(|segment| {
                     segment.branch_id == step_branch_id

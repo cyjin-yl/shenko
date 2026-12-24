@@ -136,6 +136,23 @@ pub(crate) fn read_fork(conn: &Connection, branch: EntityId)
     data.map(|data| serde_json::from_str(&data).map_err(Into::into)).transpose()
 }
 
+/// The bounds that a fork receipt freezes for its branch. The receipt is
+/// written once with the branch and never changes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ForkBounds {
+    parent: EntityId,
+    parent_step_no: u64,
+    parent_leaf: Option<i64>,
+}
+
+fn read_fork_bounds(conn: &Connection, branch: EntityId) -> Result<Option<ForkBounds>, ShenkoError> {
+    Ok(read_fork(conn, branch)?.map(|fork| ForkBounds {
+        parent: EntityId(fork.parent_head.branch_id.0),
+        parent_step_no: fork.parent_head.committed_step_no,
+        parent_leaf: fork.parent_history_leaf,
+    }))
+}
+
 /// One branch in the active head's ancestry, oldest first.
 ///
 /// `max_step_no` bounds ancestor branches to the exact committed step count
@@ -153,6 +170,12 @@ pub(crate) struct BranchLineageSegment {
 pub(crate) fn branch_lineage(conn: &Connection, branch: EntityId)
     -> Result<Vec<BranchLineageSegment>, ShenkoError>
 {
+    lineage_by(branch, |branch| read_fork_bounds(conn, branch))
+}
+
+fn lineage_by(branch: EntityId, read: impl Fn(EntityId) -> Result<Option<ForkBounds>, ShenkoError>)
+    -> Result<Vec<BranchLineageSegment>, ShenkoError>
+{
     let mut chain: Vec<(EntityId, Option<u64>)> = Vec::new();
     let mut visited = HashSet::new();
     let mut current = branch;
@@ -162,10 +185,10 @@ pub(crate) fn branch_lineage(conn: &Connection, branch: EntityId)
             return Err(ShenkoError::conflict("cyclic subject branch ancestry"));
         }
         chain.push((current, max_step_no));
-        match read_fork(conn, current)? {
+        match read(current)? {
             Some(fork) => {
-                max_step_no = Some(fork.parent_head.committed_step_no);
-                current = EntityId(fork.parent_head.branch_id.0);
+                max_step_no = Some(fork.parent_step_no);
+                current = fork.parent;
             }
             None => break,
         }
@@ -240,6 +263,13 @@ pub(crate) fn history_digest(events: &[StoredSessionEvent]) -> Result<Digest, Sh
 pub(crate) fn history_segments(conn: &Connection, branch: EntityId, from: i64, to: i64)
     -> Result<Vec<(EntityId, i64, i64)>, ShenkoError>
 {
+    segments_by(branch, from, to, |branch| read_fork_bounds(conn, branch))
+}
+
+fn segments_by(branch: EntityId, from: i64, to: i64,
+    read: impl Fn(EntityId) -> Result<Option<ForkBounds>, ShenkoError>)
+    -> Result<Vec<(EntityId, i64, i64)>, ShenkoError>
+{
     let mut segments = Vec::new();
     let mut visited = HashSet::new();
     let mut current = branch;
@@ -248,17 +278,17 @@ pub(crate) fn history_segments(conn: &Connection, branch: EntityId, from: i64, t
         if !visited.insert(current) {
             return Err(ShenkoError::conflict("cyclic subject branch ancestry"));
         }
-        let fork = read_fork(conn, current)?;
-        let lower = fork.as_ref().and_then(|fork| fork.parent_history_leaf)
+        let fork = read(current)?;
+        let lower = fork.and_then(|fork| fork.parent_leaf)
             .map(|leaf| leaf.checked_add(1).ok_or_else(||
                 ShenkoError::conflict("subject history sequence exhausted")))
             .transpose()?.unwrap_or(0).max(from);
         if lower <= upper { segments.push((current, lower, upper)); }
         match fork {
-            Some(fork) => match fork.parent_history_leaf {
+            Some(fork) => match fork.parent_leaf {
                 Some(leaf) => {
                     upper = upper.min(leaf);
-                    current = EntityId(fork.parent_head.branch_id.0);
+                    current = fork.parent;
                 }
                 None => break,
             },
@@ -299,6 +329,27 @@ pub(crate) fn history_leaf_conn(conn: &Connection, branch: EntityId)
 }
 
 impl Store {
+    /// Every item of a history projection asks for the ancestry of its branch.
+    /// Each receipt on that path is therefore read and decoded once only.
+    fn fork_bounds(&self, conn: &Connection, branch: EntityId) -> Result<Option<ForkBounds>, ShenkoError> {
+        if let Some(bounds) = self.fork_bounds.lock().get(&branch) { return Ok(Some(*bounds)); }
+        let bounds = read_fork_bounds(conn, branch)?;
+        if let Some(bounds) = bounds { self.fork_bounds.lock().insert(branch, bounds); }
+        Ok(bounds)
+    }
+
+    pub(crate) fn branch_lineage(&self, conn: &Connection, branch: EntityId)
+        -> Result<Vec<BranchLineageSegment>, ShenkoError>
+    {
+        lineage_by(branch, |branch| self.fork_bounds(conn, branch))
+    }
+
+    fn history_segments(&self, conn: &Connection, branch: EntityId, from: i64, to: i64)
+        -> Result<Vec<(EntityId, i64, i64)>, ShenkoError>
+    {
+        segments_by(branch, from, to, |branch| self.fork_bounds(conn, branch))
+    }
+
     pub fn subject_branch_fork(&self, branch: BranchId)
         -> Result<Option<SubjectBranchFork>, ShenkoError>
     {
@@ -599,7 +650,7 @@ impl Store {
             .optional().map_err(storage_error)?.map(crate::session_events::parse_row).transpose()?;
         let event = match event {
             Some(event) => {
-                let visible = history_segments(&tx, branch, event.seq, event.seq)?.iter()
+                let visible = self.history_segments(&tx, branch, event.seq, event.seq)?.iter()
                     .any(|(scope, _, _)| *scope == event.session_id);
                 visible.then_some(event)
             }
