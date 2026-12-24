@@ -2647,7 +2647,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     // own prompt: this test is about a fresh batch surviving a reopen, not
     // about a particular amount of history. The count is a fixture
     // parameter; the assertions below are the contract.
-    for index in 0..7 {
+    for index in 0..6 {
         store
             .append_subject_raw_fact(
                 &subject.head,
@@ -5658,7 +5658,7 @@ fn native_call(
             })?;
             Some((tool.name.clone(), serde_json::to_value(spec.as_ref()).ok()?))
         }
-        shenko_types::output::OutputAction::SemanticWait { change } => {
+        shenko_types::output::OutputAction::SemanticWait { change, .. } => {
             let mut arguments = serde_json::to_value(change).ok()?;
             arguments.as_object_mut()?.remove("wait_id");
             Some(("semantic_wait".to_owned(), arguments))
@@ -6588,6 +6588,42 @@ async fn semantic_wait_is_durable_and_never_renewed_by_polling() -> anyhow::Resu
     assert_eq!(subject.head.committed_step_no, 8);
     assert_eq!(subject.step.step_no, 9);
     // Keep the fixture on container disk for independent inspection.
+    Ok(())
+}
+
+/// The subject may choose to be quiet while a wait is open. Nothing happening
+/// keeps it quiet; what it already saw does not wake it, anything new does.
+#[tokio::test]
+async fn a_chosen_quiet_lasts_until_something_happens() -> anyhow::Result<()> {
+    use crate::own_time::stay_quiet;
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new("http://127.0.0.1:1".into(), "quiet-fixture".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let start = serde_json::json!({"action":"start","condition":"有人说话","max_wait_secs":600});
+    let quiet = |action: &str| serde_json::json!({"action":action,"quiet":true});
+    commit_tools(&store, &mut subject, 1, &[], "先看看。", &[("semantic_wait", start)]).await;
+    assert!(!stay_quiet(&mut subject).await?, "an open wait alone keeps thinking");
+
+    // Rounds that only wait are read back as the newest one and a count.
+    let plain = serde_json::json!({"action":"continue"});
+    for seq in 2..=4 {
+        commit_tools(&store, &mut subject, seq, &[], "继续等。", &[("semantic_wait", plain.clone())]).await;
+    }
+    let seen = message("先放着，晚点再看");
+    store.retain_inbox_event(agent, &seen)?;
+    let deferred = serde_json::json!({"event_id":seen.event_id,"disposition":"deferred","reason":"晚点"});
+    commit_tools(&store, &mut subject, 5, &[seen], "歇一会儿。",
+        &[("dispose", deferred), ("semantic_wait", quiet("continue"))]).await;
+    let last = store.get_step(&subject.head.branch_id, subject.head.committed_step_id.unwrap())?.unwrap();
+    let read = serde_json::to_string(&super::frozen_input(&store, &last)?.payload.messages)?;
+    assert_eq!(read.matches("继续等。").count(), 1);
+    assert!(read.contains("这里还有 2 轮，你都只写了继续等待"));
+    assert!(stay_quiet(&mut subject).await?, "an input it put off is not news");
+
+    store.retain_inbox_event(agent, &message("噗噗在吗"))?;
+    assert!(!stay_quiet(&mut subject).await?, "a new message is news");
+    assert!(subject.quiet.is_none());
     Ok(())
 }
 

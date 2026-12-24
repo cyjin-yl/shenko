@@ -188,8 +188,9 @@ fn parse_wait_replace(value: &str, line_no: u64, wait_id: EntityId) -> Result<Se
 
 /// Native definitions the continuous subject may delegate directly. This is
 /// a host-enforced allowlist, not prompt advice. Execution, filesystem,
-/// network, desktop and arbitrary-code definitions stay available to finite
-/// children but never enter the subject's direct delegation surface.
+/// desktop and arbitrary-code definitions stay available to finite children
+/// but never enter the subject's direct delegation surface. Looking something
+/// up on the web only reads, and the subject does it for itself.
 pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     "memory.query",
     "history.query",
@@ -207,6 +208,9 @@ pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     // created by a step on the current subject branch; leaving it out made
     // that reminder point at a tool the subject was refused.
     "context.notebook",
+    "web.search",
+    "web.news",
+    "web.read",
 ];
 
 pub(crate) fn subject_delegable_kind(kind: &str) -> bool {
@@ -315,7 +319,7 @@ pub(super) fn parse_turn_output(
                 result.controls.push(OutputControl { tool_call: None,
                     action_id: EntityId::new(),
                     spans: vec![span],
-                    action: OutputAction::SemanticWait { change },
+                    action: OutputAction::SemanticWait { change, quiet: false },
                 });
                 continue;
             }

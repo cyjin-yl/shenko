@@ -1085,6 +1085,9 @@ pub struct SubjectLoopState {
     /// backoff an expiry applies before the step is re-run.
     pub(super) context_preparer_watchdog: crate::observability::ContextPreparerWatchdog,
     pub(super) context_preparer_backoff: std::time::Duration,
+    pub(super) recent_rounds: crate::own_time::RecentRounds,
+    /// Set by a committed step that chose to be quiet, for that wait only.
+    pub(super) quiet: Option<crate::own_time::Quiet>,
 }
 
 impl SubjectLoopState {
@@ -1188,6 +1191,8 @@ impl SubjectLoopState {
             log_throttle: crate::observability::SubjectLogThrottle::from_env(),
             context_preparer_watchdog: crate::observability::ContextPreparerWatchdog::from_env(),
             context_preparer_backoff: std::time::Duration::ZERO,
+            recent_rounds: crate::own_time::RecentRounds::default(),
+            quiet: None,
         };
         state.refresh_contributions()?;
         Ok(state)
@@ -1522,6 +1527,13 @@ async fn run_subject_loop_owned(
                     continue;
                 }
                 Ok(None) => {}
+                Err(error) => break Err(error),
+            }
+            match crate::own_time::stay_quiet(&mut state).await {
+                // Every tick passes the checks above again, so a pause, a
+                // shutdown or a model change is never held up by the quiet.
+                Ok(true) => continue,
+                Ok(false) => {}
                 Err(error) => break Err(error),
             }
         }
@@ -2132,8 +2144,9 @@ pub(super) fn append_step_context(
 
     prompt.finish_section("未绑定意图", "Store · unbound_subject_intents");
 
-    if let Some(broker) = &state.broker {
-        let snapshot = broker.kv_allocation_snapshot();
+    if let Some(snapshot) = state.broker.as_ref().map(|broker| broker.kv_allocation_snapshot())
+        .filter(|snapshot| snapshot.applicable)
+    {
         prompt.text.push_str("\n\n当前 KV 自动分配偏好（权重是相对重建成本，不是固定比例或硬上限）：\n");
         prompt.text.push_str(&format!(
             "revision={} domain={} subject_rebuild_weight={} children_rebuild_weight={} applicable={}\n",
@@ -2199,22 +2212,7 @@ pub(super) fn append_step_context(
     prompt.finish_section("身份回执", "Store · identity_receipt");
 
     if let Some(wait) = &state.semantic_wait {
-        prompt.text.push_str("\n\n语义等待的持久事实（不是条件已经成立或尚未成立的判断）：\n");
-        // Only the decision-relevant facts belong in the prompt. The sealed
-        // S0 keeps the full record (context ref/commit) for Store admission;
-        // CAS locators and digests are not useful model context.
-        prompt.text.push_str(&serde_json::to_string(&serde_json::json!({
-            "condition": wait.condition,
-            "started_at": wait.started_at,
-            "deadline_at": wait.deadline_at,
-            "status": wait.status,
-            "last_observed_at": wait.last_observed_at,
-        })).expect("semantic wait view serializes"));
-        if wait.is_active() {
-            prompt.text.push_str("\n你仍沿同一思考流接续。结合前文与本轮上下文判断条件是否成立或关注是否改变；收到消息不会自动结束，但若满足条件就用 semantic_wait 的 end 动作结束。需要关注新的等待条件时可用 semantic_wait 的 replace 动作明确改变判断，切换不延长原截止时间。操作自动绑定当前等待，不需要复制 ID；继续也不会改变原始截止时间。\n");
-        } else {
-            prompt.text.push_str("\n这个等待已结束或失效，按正常思考接续。不要重开同一条件或换 ID 续期；新的等待只能是基于当下上下文的新判断。\n");
-        }
+        prompt.text.push_str(&crate::own_time::wait_text(wait, chrono::Utc::now()));
     }
     prompt.finish_section("语义等待", "Store · semantic_wait");
 
@@ -2231,6 +2229,10 @@ pub(super) fn append_step_context(
     }
 
     prompt.finish_section("等待回执", "Store · semantic_wait_receipt");
+    if let Some(text) = state.recent_rounds.text(chrono::Utc::now()) {
+        prompt.text.push_str(&text);
+    }
+    prompt.finish_section("最近的时间", "SubjectLoopState · recent_rounds");
 
     // Once per committed window, when the observed pressure crosses the
     // installed notes strategy's own threshold. This is a capability
@@ -3599,7 +3601,7 @@ async fn execute_step_with_hooks(
                 identity_changes.push(change.clone());
                 identity_action_ids.push(control.action_id);
             }
-            OutputAction::SemanticWait { change } => {
+            OutputAction::SemanticWait { change, .. } => {
                 policy_intents.push(PolicyIntent {
                     intent_id: control.action_id,
                     kind: PolicyKind::SemanticWait { change: change.clone() },
@@ -4005,6 +4007,11 @@ async fn execute_step_with_hooks(
             state.previous_window_id = Some(input.context.source.window_id);
             state.semantic_wait = store.semantic_wait(state.agent_id)?;
             state.semantic_wait_receipt = store.semantic_wait_receipt(step_id)?;
+            let now = chrono::Utc::now();
+            state.recent_rounds.record(now, input.events.is_empty() && crate::own_time::only_waited(&decision.output));
+            state.quiet = state.semantic_wait.as_ref()
+                .filter(|wait| wait.is_active() && crate::own_time::chose_quiet(&decision.output))
+                .map(|wait| crate::own_time::Quiet::until(wait, input.context.source.leaf_seq, now));
 
             // Read our committed receipt, not latest profile. Its revision and
             // typed conflict were settled atomically with this exact S1.

@@ -403,7 +403,7 @@ impl Store {
     ) -> Result<Option<WaitRequest>, ShenkoError> {
         let mut control: Option<(EntityId, SemanticWaitChange)> = None;
         for parsed in &decision.output.controls {
-            if let OutputAction::SemanticWait { change } = &parsed.action {
+            if let OutputAction::SemanticWait { change, .. } = &parsed.action {
                 if control.is_some() {
                     return Err(ShenkoError::conflict(
                         "more than one semantic wait control in one result",
