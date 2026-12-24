@@ -9,7 +9,7 @@
 //! bot, and the adapter never pretends otherwise: the model sees the OpenID
 //! the platform reported.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::common::{ADAPTER_ENVELOPE_SCHEMA_VERSION, integer_field, text_field};
 use shenko_types::channel::{
@@ -173,8 +173,16 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
     };
     let mut segments: Vec<_> = quoted_text(&data).map(|quote| segment("quote", quote)).into_iter().collect();
     segments.extend(names.into_iter().map(|name| segment("mention", name)));
+    let mut attachments = parse_attachments(&data);
+    attachments.extend(forwarded_images(&data, &mut text));
     segments.push(segment("text", text.clone()));
-    let attachments = parse_attachments(&data);
+    if let Some(quoted) = data.get("msg_elements").and_then(|elements| elements.get(0)) {
+        attachments.extend(parse_attachments(quoted).into_iter().filter(|item| item.kind == "image").map(|mut item| {
+            item.attachment_id = format!("quote-{}", item.attachment_id);
+            item.name = Some(format!("引用的图片 {}", item.name.unwrap_or_default()).trim_end().to_owned());
+            item
+        }));
+    }
     for attachment in &attachments {
         segments.push(ChannelSegment {
             kind: attachment.kind.clone(),
@@ -249,6 +257,39 @@ fn mentioned(config: &QqOfficialConfig, mention: &Value, text: &mut String) -> O
     }
     let own = mention.get("is_you").and_then(Value::as_bool) == Some(true);
     Some((if own { config.app_id.clone() } else { id }, name))
+}
+
+/// The platform's CDN for message media.
+const MEDIA_CDN: &str = "https://multimedia.nt.qq.com.cn/";
+
+/// The images of a merged forward (`message_type` 102).
+///
+/// The platform delivers a merged forward as one text in which every file is
+/// a line `[附件1] 类型:图片 文件名:x.jpg … URL:https://…`. The signed
+/// addresses leave the text, and the images become ordinary attachments.
+/// Anybody can type such a line, so only the platform's own CDN counts.
+fn forwarded_images(data: &Value, text: &mut String) -> Vec<ChannelAttachment> {
+    if integer_field(data, "message_type") != Some(102) {
+        return vec![];
+    }
+    let mut images = Vec::new();
+    let lines: Vec<_> = text.lines().map(|line| {
+        let Some((shown, url)) = line.split_once(" URL:").filter(|(shown, url)| {
+            shown.trim_start().starts_with("[附件") && url.starts_with(MEDIA_CDN)
+        }) else { return line.to_owned() };
+        if shown.contains("类型:图片") {
+            let name = shown.split_once("文件名:").and_then(|(_, rest)| rest.split_whitespace().next());
+            images.push(json!({"content_type": "image", "filename": name, "url": url.trim()}));
+        }
+        shown.to_owned()
+    }).collect();
+    *text = lines.join("\n");
+    parse_attachments(&json!({"attachments": images})).into_iter().map(|mut item| {
+        item.attachment_id = format!("forward-{}", item.attachment_id);
+        item.kind = "image".into();
+        item.mime = None;
+        item
+    }).collect()
 }
 
 /// The longest quoted text shown with a message, in characters.

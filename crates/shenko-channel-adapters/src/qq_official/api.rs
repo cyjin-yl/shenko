@@ -798,6 +798,15 @@ impl QqOfficialApi {
                 body["file_data"] = Value::String(base64_encode(bytes));
             }
         }
+        self.finish_upload(scope, body, upload_id).await
+    }
+
+    /// Let the platform fetch a public image itself.
+    pub async fn upload_image_url(&self, scope: &MediaScope, url: &str) -> Result<UploadedMedia, QqApiError> {
+        self.finish_upload(scope, json!({"file_type": 1, "url": url, "srv_send_msg": false}), None).await
+    }
+
+    async fn finish_upload(&self, scope: &MediaScope, body: Value, upload_id: Option<String>) -> Result<UploadedMedia, QqApiError> {
         let url = scope.files_url(self.config.api_base());
         let answer = self.post_upload(&url, &body).await?;
         let file_info = text_field(&answer, "file_info").ok_or_else(|| {
