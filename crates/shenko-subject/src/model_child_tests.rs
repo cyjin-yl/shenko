@@ -4189,7 +4189,7 @@ async fn tool_refused_before_arming_is_a_failure_the_child_reads_and_outlives() 
     .await;
     let wires = server.await??;
     let feedback = wires[1]["messages"].to_string();
-    assert!(feedback.contains("field session_id is missing; nothing was executed"), "{feedback}");
+    assert!(feedback.contains(r#"field session_id is missing\",\"executed\":false"#), "{feedback}");
     let result = store.native_task_result(task.task_id)?.context("the child settled")?;
     assert!(matches!(result.outcome, shenko_types::task::TaskOutcome::Succeeded), "{:?}", result.outcome);
     native.close_and_join(0).await;
