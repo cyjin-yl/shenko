@@ -193,6 +193,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // Durable ordered public-text output parts. Append-only;
     // no row is ever updated or deleted by a migration.
     conn.execute_batch(crate::output_parts::OUTPUT_PARTS_SCHEMA)?;
+    conn.execute_batch(crate::stream_packs::SCHEMA)?;
     // Refused receipt facts and the source-event scope lookup (SPEC X04,
     //). Additive, own table only: the index over the existing
     // receipts is not unique, because a store written before the admission

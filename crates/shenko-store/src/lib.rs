@@ -84,6 +84,7 @@ pub use reconcile::{ReconciliationDocketEntry, REASON_EFFECT_UNKNOWN};pub use su
     RejectedInputConstraint, SubjectRequestAttempt, SubjectRequestState, SubjectRequestTerminal,
 };
 pub mod output_parts;
+mod stream_packs;
 pub mod config;
 pub mod artifacts;
 

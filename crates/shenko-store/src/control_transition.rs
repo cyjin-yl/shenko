@@ -597,6 +597,8 @@ pub(crate) fn local_table(name: &str) -> bool {
             | "local_installation_provisioning"
             | "local_model_health"
             | "local_ended_inferences"
+            | "stream_packs"
+            | "stream_pack_messages"
             | "cognition_stamp_counter"
             | "cognition_fingerprint_memos"
     )

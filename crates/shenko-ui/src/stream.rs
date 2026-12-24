@@ -256,6 +256,11 @@ impl shenko_broker::stream::PublicStreamSink for UiPublicStreamSink {
         // The terminal evidence belongs to the durable journal; the reader
         // surface learns that the step was committed from the committed lane,
         // which is the only place a terminal claim is true.
+        // The stream is complete either way, so a failure here only leaves
+        // earlier fragments unpacked until the next one ends.
+        if let Err(error) = self.sink.store.pack_settled_fragments(self.sink.subject_id) {
+            tracing::warn!(%error, "stream fragments were not packed");
+        }
         Ok(())
     }
 }
