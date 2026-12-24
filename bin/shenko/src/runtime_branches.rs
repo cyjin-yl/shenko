@@ -604,6 +604,7 @@ mod tests {
             .context("inherited clearing note missing")?;
         assert!(!inherited_note.visible && inherited_note.body.is_empty());
         assert_eq!(inherited_note.source, "fork");
+        assert_eq!(inherited_note.revision, 2, "the inherited history names this revision");
         let next_branch = BranchId::new();
         let (right_head, _) = right.load_subject(agent)?;
         right.fork_subject_branch(
