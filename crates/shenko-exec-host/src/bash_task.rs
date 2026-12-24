@@ -502,12 +502,16 @@ impl Bridge<'_> {
                 return Ok(());
             }
             ensure!(line.ends_with(b"\n"), "a tool call line was cut or is longer than {MAX_CALL_BYTES} bytes");
-            let call: GuestCall = serde_json::from_slice(&line)?;
-            ensure!(call.id == sequence, "the shell sent call {} as number {sequence}", call.id);
-            // The store failed; nothing says whether the tool ran. The shell
-            // reads that and goes on.
-            let (outcome, result) = self.answer(call).await
-                .unwrap_or_else(|error| ("unknown".into(), json!({"reason": format!("{error:#}")})));
+            let (outcome, result) = match serde_json::from_slice::<GuestCall>(&line) {
+                Ok(call) if call.id == sequence => self.answer(call).await
+                    // The store failed; nothing says whether the tool ran. The
+                    // shell reads that and goes on.
+                    .unwrap_or_else(|error| ("unknown".into(), json!({"reason": format!("{error:#}")}))),
+                Ok(call) => ("failed".into(),
+                    json!({"reason": format!("the shell sent call {} as number {sequence}", call.id)})),
+                Err(error) => ("failed".into(),
+                    json!({"reason": format!("this line is not a tool call: {error}")})),
+            };
             let mut answer =
                 serde_json::to_vec(&json!({"id": sequence, "outcome": outcome, "result": result}))?;
             answer.push(b'\n');
