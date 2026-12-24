@@ -4098,6 +4098,63 @@ async fn a_child_reads_that_its_granted_tool_version_was_replaced() -> anyhow::R
     Ok(())
 }
 
+/// An update ends the runs of the program it replaces. The owner of a model
+/// child gets that as a result, as the owner of any other action does.
+#[tokio::test]
+async fn a_model_child_ended_by_an_update_answers_its_owner() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    use shenko_types::operation::OperationRecord;
+    struct Updated(ModelChildHandler);
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for Updated {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
+            let mut descriptor = self.0.descriptor()?;
+            descriptor.implementation_ref.artifact_digest = shenko_types::object::Digest::blake3(b"updated program");
+            Ok(descriptor)
+        }
+        async fn execute(&self, invocation: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+            self.0.execute(invocation).await
+        }
+        async fn reconcile(&self, task: &TaskRecord, operation: EntityId) -> anyhow::Result<OperationRecord> {
+            self.0.reconcile(task, operation).await
+        }
+    }
+    let (dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:9".into(), "subject-model".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let generation = subject.head.software_generation.clone();
+    let before = service(&store, handle.clone(), generation.clone());
+    let _publication = publish_service(&mut subject, &before);
+    commit_output(&store, &mut subject, 1, &[], &delegation("child", "Report.", "Finish.", 64)).await;
+    let task = store.native_task_candidates_after(None, 8)?.pop().context("child task")?.1;
+    // Its first step is open when the old program stops.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while store.external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION).unwrap().is_empty() {
+            before.run_once().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await?;
+    before.close_and_join(0).await;
+    drop((before, _publication, subject, store));
+
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    store.start_subject_dispatcher()?;
+    let after = Arc::new(NativeChildService::new(store.clone(), generation));
+    after.install(Arc::new(Updated(ModelChildHandler::new(store.clone(), handle, cordis_core::Context::new())?)))?;
+    after.recover()?;
+    drive_until(&after, || store.native_task_result(task.task_id).unwrap().is_some(),
+        || "the replaced child has no result".into()).await;
+    let ended = store.native_task_result(task.task_id)?.context("result")?;
+    assert!(matches!(ended.outcome, TaskOutcome::Failed { .. }));
+    let result = ended.result.context("reason")?;
+    assert_eq!(result["executed"], true, "it had sent a step of its own");
+    assert!(result["error"].as_str().is_some_and(|error| error.contains("an update replaced the program")), "{result}");
+    after.close_and_join(0).await;
+    Ok(())
+}
+
 /// A tool that refuses its input before it armed an operation did nothing.
 /// The child reads the reason, and its own result is not held back.
 #[tokio::test]
