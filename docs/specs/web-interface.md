@@ -354,7 +354,7 @@ adapter 的焦点范围只认识 adapter 控件，所以编译控件不放进 ad
 模态面板用浏览器原生 `<dialog>`（`ui-kit.tsx` 的 `Sheet`）：焦点留在面板内、页面不可操作、
 Esc 关闭、焦点归还，都由浏览器负责。
 
-**实测（2026-12-24，Proto-UI `1d91810f`，React 19.3.1 production，headless Chromium）。**
+**实测（2026-12-24，Proto-UI `61b006cf`，React 19.3.1 production，headless Chromium）。**
 一行含一个气泡、一组折叠行和一个按钮，共 40 行：
 
 | | 挂载 | 更新 | 卸载 |
