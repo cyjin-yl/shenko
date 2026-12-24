@@ -157,6 +157,13 @@ impl ChildToolRuntime for NativeToolRuntime {
         self.service.offered_tools(Some(allowed))
     }
 
+    fn subject_tools(&self) -> Vec<shenko_types::output::ModelChildTool> {
+        self.service.registry.read().current.keys()
+            .filter(|(kind, _)| subject_calls_directly(kind))
+            .map(|(kind, version)| shenko_types::output::ModelChildTool { kind: kind.clone(), definition_version: *version })
+            .collect()
+    }
+
     fn shell_tools(
         &self,
         allowed: &[shenko_types::output::ModelChildTool],
@@ -218,7 +225,8 @@ impl RegistryState {
     fn grantable_tools(&self) -> String {
         let mut list = String::new();
         for ((kind, version), digest) in &self.current {
-            if subject_calls_directly(kind) { continue; }
+            // The subject has the shell itself, and a child needs it as well.
+            if subject_calls_directly(kind) && kind != crate::output::SHELL_KIND { continue; }
             let Some(registered) = self.handlers.get(&(kind.clone(), *version, digest.clone())) else { continue; };
             let usage = registered.descriptor.prompt_section.as_deref().unwrap_or_default();
             let usage = usage.strip_prefix(kind.as_str()).unwrap_or(usage);
@@ -231,8 +239,8 @@ impl RegistryState {
     }
 }
 
-/// What the subject calls itself. Every other installed kind is reached by
-/// granting it to a model child.
+/// What the subject calls itself, also from its own shell. Every other
+/// installed kind is reached by granting it to a model child.
 fn subject_calls_directly(kind: &str) -> bool {
     kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind)
 }

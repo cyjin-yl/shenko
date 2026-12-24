@@ -132,9 +132,9 @@ toybox 端口在 `crates/shenko-wasm/ports/toybox-wasi/`：上游归档与 wasi-
 - 依赖的外部事实：`shenko_store::ContentStore::new` 返回 `Result`；本切片的代码不自己构造 `ContentStore`，只接收已打开的 `Store` 的 `cas`。
 
 <a id="bash-child"></a>
-## 模型 child 的 shell：`bash`
+## 主体与模型 child 的 shell：`bash`
 
-`bash` 第 1 版是 native child kind（`crates/shenko-exec-host/src/bash_task.rs`），输入 `{"command":"…","timeout_secs"?}`。它在 WASM 沙箱里对受管工作区执行一行命令或一段脚本；授给同一个 model child 的其他工具在这个 shell 里也是命令。它是下面 §8.2 表里“sh 与基本 userland”一行的当前实现。主体自己没有这个能力，[主体的工具边界](subject-runtime.md)不变；没有 model child 祖先的 `bash` 任务在执行前拒绝。
+`bash` 第 1 版是 native child kind（`crates/shenko-exec-host/src/bash_task.rs`），输入 `{"command":"…","timeout_secs"?}`。它在 WASM 沙箱里对受管工作区执行一行命令或一段脚本；授给同一个 model child 的其他工具在这个 shell 里也是命令。它是下面 §8.2 表里“sh 与基本 userland”一行的当前实现。主体也可以直接用它（2026-12-25 用户裁决，见[主体的工具边界](subject-runtime.md)）：这时 shell 里的命令是主体自己能直接调用的那些工具，没有子代理预算。既不来自主体的步骤、也没有 model child 祖先的 `bash` 任务在执行前拒绝。
 
 ### 引擎的选择与依据
 
@@ -152,7 +152,7 @@ toybox 端口在 `crates/shenko-wasm/ports/toybox-wasi/`：上游归档与 wasi-
 
 宿主为每次执行建立一条已连接的本地流，把一端作为已打开的描述符交给 guest（环境变量 `SHENKO_HOST_STREAM`）。guest 不能自己打开连接。每次工具调用是一行 JSON `{id, kind, version, input}`，回答是一行 `{id, outcome, result}`，一次只有一个调用。
 
-- 宿主从任务的所有者链找到最近的 model child，自己核对它的授权；guest 说什么都不能扩大授权。`bash` 与 `model.child` 不能从 shell 里调用。
+- 宿主从任务的所有者链找到最近的 model child，自己核对它的授权；没有 child 时用主体的直接工具表；guest 说什么都不能扩大授权。`bash` 与 `model.child` 不能从 shell 里调用。
 - 每次调用是 `bash` 任务下一个普通的持久子任务，走同样的 T1、E1、T2。预算在创建子任务的同一事务里从最近的 model child 扣除，见[工具预算](model-children.md)。
 - 子任务身份由 `bash` 的 operation 身份和调用序号推出，同一个调用不会执行两次。
 - 取消、期限和 child 结束都会停止 shell，并等正在进行的调用收束。等工具的时间也算在期限内；期限到了，宿主先取消正在进行的调用，再让 shell 交回已经打印的内容。
