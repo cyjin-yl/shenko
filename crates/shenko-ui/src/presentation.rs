@@ -704,7 +704,7 @@ mod tests {
         let mut node = json!({"node_id": "a", "kind": "text", "props": {"text": "x"}});
         assert_eq!(plugin_page(json!({"nodes": [node]})).map(|nodes| nodes.len()), Ok(1));
         node["action"] = json!({"action_id": "go", "revision": "1", "nonce": "n", "payload": {}, "payload_hash": super::payload_digest(&json!({}))});
-        let error = plugin_page(json!({"nodes": [{"node_id": "b", "kind": "section", "children": [node]}]})).map(|_| ());
+        let error = plugin_page(json!({"nodes": [{"node_id": "b", "kind": "section", "props": {}, "children": [node]}]})).map(|_| ());
         assert_eq!(error, Err("/nodes/0: a plugin page cannot carry an action".into()));
     }
 }
