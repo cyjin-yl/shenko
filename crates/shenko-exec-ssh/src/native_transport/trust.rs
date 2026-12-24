@@ -60,29 +60,31 @@ impl NativeSshTarget {
     fn parse(host: &str, port: u16, account: String, digest: Digest, binding_digest: Digest, bytes: &[u8])
         -> Result<Self, NativeSshError>
     {
-        let text = std::str::from_utf8(bytes).map_err(|_| NativeSshError::TrustUnsupported)?;
         let target = if port == 22 { host.to_owned() } else { format!("[{host}]:{port}") };
         let mut this = Self { account, pins: vec![], revoked: vec![], public_trust_digest: digest, binding_digest };
-        for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        for (index, bytes) in bytes.split(|byte| *byte == b'\n').enumerate() {
+            let unsupported = |cause| NativeSshError::TrustUnsupported { line: index + 1, cause };
+            let line = std::str::from_utf8(bytes).map_err(|_| unsupported("the line is not UTF-8"))?.trim();
+            if line.is_empty() || line.starts_with('#') { continue; }
             let mut fields = line.split_whitespace();
-            let mut hosts = fields.next().ok_or(NativeSshError::TrustUnsupported)?;
+            let mut hosts = fields.next().unwrap_or_default();
             let revoked = hosts == "@revoked";
-            if revoked { hosts = fields.next().ok_or(NativeSshError::TrustUnsupported)?; }
+            if revoked { hosts = fields.next().ok_or_else(|| unsupported("the host field is missing"))?; }
             // Explicit fail-closed subset, not a claim of full OpenSSH parsing.
             // Includes unrelated unsupported lines: never miss a revocation/CA
             // rule because a loose parser silently skipped its host expression.
-            if hosts.starts_with('@') || hosts.contains(['*', '?', '!', '|']) {
-                return Err(NativeSshError::TrustUnsupported);
-            }
-            let algorithm = fields.next().ok_or(NativeSshError::TrustUnsupported)?;
-            let encoded = fields.next().ok_or(NativeSshError::TrustUnsupported)?;
+            if hosts.starts_with('@') { return Err(unsupported("only the @revoked marker is supported")); }
+            if hosts.contains('|') { return Err(unsupported("hashed host names are not supported; write the host name in clear")); }
+            if hosts.contains(['*', '?', '!']) { return Err(unsupported("host patterns are not supported; write the exact host name")); }
+            let algorithm = fields.next().ok_or_else(|| unsupported("the key type is missing"))?;
+            let encoded = fields.next().ok_or_else(|| unsupported("the key data is missing"))?;
             let key = PublicKey::from_openssh(&format!("{algorithm} {encoded}"))
-                .map_err(|_| NativeSshError::TrustUnsupported)?;
+                .map_err(|_| unsupported("the public key cannot be read"))?;
             if hosts.split(',').any(|h| h == target) {
                 if revoked { this.revoked.push(key); } else { this.pins.push(key); }
             }
         }
-        if this.pins.is_empty() { return Err(NativeSshError::TrustUnavailable); }
+        if this.pins.is_empty() { return Err(NativeSshError::TrustMissingHost); }
         Ok(this)
     }
 

@@ -3730,6 +3730,78 @@ async fn team_members_talk_directly_and_share_one_prompt_prefix() {
     let _ = server.await;
 }
 
+/// A tool that refuses a call before it arms any operation has answered. The
+/// child reads that refusal and still delivers its own result.
+#[tokio::test]
+async fn a_refused_tool_call_does_not_hold_back_the_childs_result() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    use shenko_types::operation::OperationRecord;
+
+    struct RefusingTool(EntityId);
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for RefusingTool {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
+            Ok(NativeTaskDescriptor {
+                kind: "fixture.refusing".into(),
+                definition_version: 1,
+                implementation_ref: ImplementationRef {
+                    plugin_id: self.0,
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                    registry_revision: 0,
+                },
+                role_revision: "native-child/1".into(),
+                authority_refs: vec!["fixture.refusing/1".into()],
+                prompt_section: Some("Refuse every call.".into()),
+            })
+        }
+        async fn execute(&self, _: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+            Err(anyhow::anyhow!("fixture target is not installed"))
+        }
+        async fn reconcile(&self, _: &TaskRecord, _: EntityId) -> anyhow::Result<OperationRecord> {
+            Err(anyhow::anyhow!("no operation was armed"))
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let (mut first, _) = read_wire(&listener).await;
+        reply_calls(&mut first, "", &[(tool_name("fixture.refusing"), serde_json::json!({}))]).await;
+        let (mut second, wire) = read_wire(&listener).await;
+        reply_text(&mut second, "The target is not installed.").await;
+        wire
+    });
+    let (broker, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle, subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
+        "goal":"Call the tool once.","system_prompt":"Report what the tool said.",
+        "model":"refused-child","max_tokens":64,
+        "budget":{"max_steps":3,"max_total_tokens":192,"max_tool_calls":3},
+        "tools":[{"kind":"fixture.refusing","definition_version":1}]
+    }))).await;
+    let task = store.native_task_candidates_after(None, 8)?.pop()
+        .context("the subject admitted the finite child")?.1.task_id;
+    native.install(Arc::new(RefusingTool(EntityId::new())))?;
+    let run = tokio::spawn(broker.run());
+    drive_until(
+        &native,
+        || store.native_task_result(task).unwrap().is_some(),
+        || format!("child={:?}", store.external_task(task).map(|task| task.state)),
+    )
+    .await;
+    let wire = server.await?["messages"].to_string();
+    assert!(wire.contains("fixture target is not installed"), "{wire}");
+    native.close_and_join(0).await;
+    run.abort();
+    let _ = run.await;
+    Ok(())
+}
+
 /// An unresolved native observation is still evidence the next model step
 /// must read. The scripted provider exercises the real parser, native T1/E1
 /// and next HTTP payload without claiming a real-model behavior result.

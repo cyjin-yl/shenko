@@ -13,6 +13,15 @@ LIMIT = 1024 * 1024
 root, operation, seal, mode = sys.argv[1:]
 assert str(uuid.UUID(operation)) == operation
 assert os.path.isabs(root)
+folder = os.path.join(root, operation)
+
+def reply(value):
+    print(json.dumps(value, separators=(",", ":")))
+    sys.exit(0)
+
+def refusal(state, reason):
+    return {"schema": 1, "operation_id": operation, "seal": seal, "state": state,
+            "exit_code": None, "sha256": None, "error": reason}
 
 def write_atomic(path, value):
     tmp = path + ".new"
@@ -33,44 +42,65 @@ def bounded(path, limit=LIMIT):
     return base64.b64encode(data[:limit]).decode(), len(data) > limit
 
 def inspect():
-    directory = os.path.join(root, operation)
     try:
-        with open(os.path.join(directory, "intent.json"), encoding="utf-8") as f:
+        with open(os.path.join(folder, "intent.json"), encoding="utf-8") as f:
             intent = json.load(f)
         if intent["seal"] != seal:
             return {"state": "conflict", "operation_id": operation, "seal": seal}
-        with open(os.path.join(directory, "receipt.json"), encoding="utf-8") as f:
+        with open(os.path.join(folder, "receipt.json"), encoding="utf-8") as f:
             return json.load(f)
     except FileNotFoundError:
         return {"state": "unknown", "operation_id": operation, "seal": seal}
 
+def claim():
+    """Whether this process created the operation directory, which happens once."""
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    st = os.lstat(root)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise PermissionError("receipt_root must be a directory owned by the SSH account with mode 0700")
+    try:
+        os.mkdir(folder, mode=0o700)
+    except FileExistsError:
+        return False
+    # Persist the new operation directory entry before recording intent or effects.
+    # Syncing files inside folder does not persist its name in the receipt root.
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return True
+
 if mode == "query":
-    # Missing state is NOT permission to execute, recreate, or retry.
-    print(json.dumps(inspect(), separators=(",", ":")))
-    sys.exit(0)
+    # Missing state is NOT permission to execute, recreate, or retry. Creating
+    # the missing directory makes a late dispatch stop at its own claim, so the
+    # answer is final. It proves the missing record, not that nothing ever ran.
+    try:
+        claimed = not os.path.lexists(folder) and claim()
+    except OSError:
+        claimed = False
+    if claimed:
+        write_atomic(os.path.join(folder, "receipt.json"), refusal("no_record",
+            "receipt_root holds no record that this action started and a later start is now refused; "
+            "if receipt_root was cleared in between, the action may have run"))
+        write_atomic(os.path.join(folder, "intent.json"), {"seal": seal, "action": None})
+    reply(inspect())
 
 payload = json.load(sys.stdin)
-os.makedirs(root, mode=0o700, exist_ok=True)
-st = os.lstat(root)
-assert stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid() and st.st_mode & 0o077 == 0
-folder = os.path.join(root, operation)
 try:
-    os.mkdir(folder, mode=0o700)
-except FileExistsError:
-    print(json.dumps(inspect(), separators=(",", ":")))
-    sys.exit(0)
-# Persist the new operation directory entry before recording intent or effects.
-# Syncing files inside folder does not persist its name in the receipt root.
-fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-try:
-    os.fsync(fd)
-finally:
-    os.close(fd)
+    claimed = claim()
+except OSError as e:
+    if os.path.lexists(folder):
+        raise
+    reply(refusal("not_started", type(e).__name__ + ": " + str(e)))
+if not claimed:
+    reply(inspect())
 write_atomic(os.path.join(folder, "intent.json"), {"seal": seal, "action": payload})
 stdout = os.path.join(folder, "stdout")
 stderr = os.path.join(folder, "stderr")
 code = 0
 verification = None
+failure = None
 with open(stdout, "xb") as out, open(stderr, "xb") as err:
     try:
         if payload["kind"] == "exec":
@@ -104,8 +134,11 @@ with open(stdout, "xb") as out, open(stderr, "xb") as err:
         else:
             raise ValueError("unsupported action")
     except Exception as e:
+        # For an exec this is a program that could not be started: a started
+        # program reports only an exit code.
         code = 1
-        err.write((type(e).__name__ + ": " + str(e)).encode())
+        failure = type(e).__name__ + ": " + str(e)
+        err.write(failure.encode())
     out.flush()
     err.flush()
     os.fsync(out.fileno())
@@ -113,7 +146,8 @@ with open(stdout, "xb") as out, open(stderr, "xb") as err:
 out, out_cut = bounded(stdout)
 err, err_cut = bounded(stderr, LIMIT // 4)
 receipt = {"schema": 1, "operation_id": operation, "seal": seal, "state": "completed", "exit_code": code,
-           "stdout_b64": out, "stderr_b64": err, "stdout_truncated": out_cut, "stderr_truncated": err_cut, "sha256": verification}
+           "stdout_b64": out, "stderr_b64": err, "stdout_truncated": out_cut, "stderr_truncated": err_cut, "sha256": verification,
+           "error": failure}
 write_atomic(os.path.join(folder, "receipt.json"), receipt)
 # A broken connection here does not erase the already sealed receipt.
 print(json.dumps(receipt, separators=(",", ":")))

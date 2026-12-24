@@ -22,10 +22,17 @@ const MAX_KEY_BYTES: u64 = 1024 * 1024;
 pub struct NativeInstallationSeal {
     pub schema: String,
     pub ledger_id: EntityId,
-    pub registered_node_id: EntityId,
+    /// The Node this target reaches. None is a plain machine without Shenko.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registered_node_id: Option<EntityId>,
     pub revision: String,
     pub binding_digest: Digest,
     pub public_key_digest: Digest,
+}
+
+fn valid_target_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
 }
 
 /// Trusted native plugin seam, actually consumed by the installed handler.
@@ -46,14 +53,12 @@ pub struct NativeSshInstallation {
 }
 
 impl NativeSshInstallation {
-    pub fn new(store: &Store, registered_node_id: EntityId, binding: SshBinding, revision: String,
+    pub fn new(store: &Store, registered_node_id: Option<EntityId>, binding: SshBinding, revision: String,
         public_key_openssh: &str, opener: Arc<dyn NativeSessionOpener>) -> Result<Self>
     {
         ensure!(!revision.is_empty() && revision.len() <= 128 && !revision.contains('\0'),
             "invalid SSH installation revision");
-        ensure!(!binding.target_id.is_empty() && binding.target_id.len() <= 128
-            && binding.target_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b)),
-            "invalid installed SSH target identifier");
+        ensure!(valid_target_id(&binding.target_id), "invalid installed SSH target identifier");
         NativeSshTarget::from_binding(store, &binding)?;
         let public_key = PublicKey::from_openssh(public_key_openssh)
             .map_err(|_| anyhow::anyhow!("invalid installed SSH public identity"))?;
@@ -100,7 +105,9 @@ impl NativeSshInstallation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NativeSshFileTargetConfig {
-    pub node_id: EntityId,
+    /// Set only for a target that runs a Shenko Node.
+    #[serde(default)]
+    pub node_id: Option<EntityId>,
     pub target_id: String,
     pub revision: String,
     pub host: String,
@@ -110,6 +117,14 @@ pub struct NativeSshFileTargetConfig {
     pub public_key_openssh: String,
     pub known_hosts_file: PathBuf,
     pub receipt_root: String,
+}
+
+/// One configured target that cannot be used, with a reason that names neither
+/// its host nor any local path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnavailableSshTarget {
+    pub target_id: String,
+    pub reason: String,
 }
 
 /// Public configuration observation only. This does not attest possession of
@@ -131,13 +146,15 @@ impl NativeSshFileTargetConfig {
     /// a Store/CAS object, authenticates or connects. Do not infer that any
     /// unselected entry, remote endpoint or private signer has been verified.
     pub fn inspect_public_identity(path: &Path, target_id: &str) -> Result<ConfiguredSshPublicIdentity> {
-        ensure!(!target_id.is_empty() && target_id.len() <= 128
-            && target_id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b)),
-            "ssh_public_identity_target_invalid");
+        ensure!(valid_target_id(target_id), "ssh_public_identity_target_invalid");
         let configs = Self::read_installation_file(path)?;
-        let mut matching = configs.into_iter().filter(|config| config.target_id == target_id);
+        let mut matching = configs.into_iter().filter(|config| match config {
+            Ok(config) => config.target_id == target_id,
+            Err(unavailable) => unavailable.target_id == target_id,
+        });
         let selected = matching.next().ok_or_else(|| anyhow::anyhow!("ssh_public_identity_target_not_found"))?;
         ensure!(matching.next().is_none(), "ssh_public_identity_target_ambiguous");
+        let selected = selected.map_err(|unavailable| anyhow::anyhow!(unavailable.reason))?;
         let mut key = PublicKey::from_openssh(&selected.public_key_openssh)
             .map_err(|_| anyhow::anyhow!("ssh_public_identity_invalid"))?;
         // A public-key comment may contain arbitrary private notes. Only the
@@ -154,10 +171,11 @@ impl NativeSshFileTargetConfig {
 
     /// Parse only an explicitly selected, bounded regular configuration file.
     /// This does not read private material or install a network connection.
-    pub fn read_installation_file(path: &Path) -> Result<Vec<Self>> {
+    /// Each entry is read on its own, so one bad entry leaves the rest usable.
+    pub fn read_installation_file(path: &Path) -> Result<Vec<std::result::Result<Self, UnavailableSshTarget>>> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
-        struct FileInstallation { schema: String, targets: Vec<NativeSshFileTargetConfig> }
+        struct FileInstallation { schema: String, targets: Vec<serde_json::Value> }
         let bytes = read_public_installation_file(path)
             .map_err(|_| anyhow::anyhow!("ssh_installation_file_unavailable"))?;
         let config: FileInstallation = serde_json::from_slice(&bytes)
@@ -165,7 +183,21 @@ impl NativeSshFileTargetConfig {
         ensure!(config.schema == "shenko.ssh.file-installation.v1", "ssh_installation_schema_unsupported");
         ensure!(!config.targets.is_empty() && config.targets.len() <= 128,
             "ssh_installation_target_count_invalid");
-        Ok(config.targets)
+        Ok(config.targets.into_iter().enumerate().map(|(index, entry)| {
+            let target_id = entry["target_id"].as_str().filter(|id| valid_target_id(id))
+                .map_or_else(|| format!("entry {}", index + 1), str::to_owned);
+            serde_json::from_value(entry).map_err(|error| {
+                // Field names are the format's own; a type error would repeat
+                // the configured value.
+                let error = error.to_string();
+                let reason = if ["missing field", "unknown field"].iter().any(|kind| error.starts_with(kind)) {
+                    format!("invalid configuration entry: {error}")
+                } else {
+                    "invalid configuration entry: a field has the wrong type".into()
+                };
+                UnavailableSshTarget { target_id, reason }
+            })
+        }).collect())
     }
 
     /// Startup reads only explicitly configured public trust. Missing or
@@ -226,7 +258,7 @@ impl NativeSessionOpener for ExplicitFileOpener {
             let key = self.read_selected_key().await?;
             let target = NativeSshTarget::from_binding(store, binding)?;
             let io = tokio::net::TcpStream::connect((binding.target.host.as_str(), binding.target.port)).await
-                .map_err(|_| NativeSshError::Connect)?;
+                .map_err(|_| NativeSshError::Unreachable)?;
             let connection = NativeSshConnection::connect_stream(target, io,
                 end.saturating_duration_since(tokio::time::Instant::now())).await?;
             connection.authenticate_private_key(key).await

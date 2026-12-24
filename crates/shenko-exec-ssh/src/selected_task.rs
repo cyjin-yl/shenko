@@ -6,7 +6,7 @@
 //! grant permissions, select a replacement node, or expose administrative RPC.
 
 use crate::{SshAction, SshBinding, SshObservation, SshTaskRunner, task_runner::FrozenInput};
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use shenko_node::{CapabilityKnowledge, Node, NodeSelectionOutcome, NodeSelectionReceipt};
 use shenko_store::child::{COGNITION_IMPORTED, NATIVE_ASSIGNMENT, NATIVE_OPERATION_ID, NATIVE_SETTLEMENT_ONLY};
@@ -166,10 +166,33 @@ impl SshTaskRunner<'_> {
         decision_id: EntityId, installation: &crate::NativeSshInstallation,
         action: SshAction, limits: crate::native_transport::NativeCommandLimits,
     ) -> Result<SelectedSshOutcome> {
+        let registered_node_id = installation.seal().registered_node_id
+            .context("installed SSH target names no Node")?;
         self.execute_selected_with(node, ctx, operation_id, logical_key, authority,
-            decision_id, installation.seal().registered_node_id,
+            decision_id, registered_node_id,
             installation.binding().clone(), action, limits.deadline.as_secs().max(1),
             Some((installation, limits))).await
+    }
+
+    /// The same dispatch for a target that names no Node, so there is no Node
+    /// to choose or observe. Every task and invocation check stays.
+    pub async fn execute_plain_installed(
+        &self, ctx: &TaskInvocation, operation_id: EntityId,
+        authority: AuthorityRef, installation: &crate::NativeSshInstallation,
+        action: SshAction, limits: crate::native_transport::NativeCommandLimits,
+    ) -> Result<SelectedSshOutcome> {
+        ensure!(installation.seal().registered_node_id.is_none(), "installed SSH target names a Node");
+        let task = self.store.external_task(ctx.task_id)?;
+        // An already armed operation is matched and queried by T1 itself.
+        if !task.memos.contains_key("external:last_operation")
+            && let Some(reason) = check_task(&task, ctx, &authority, operation_id)?
+        {
+            return Ok(SelectedSshOutcome::Unavailable(reason));
+        }
+        let frozen = FrozenInput { binding: installation.binding().clone(), action,
+            selection: None, installation: None };
+        Ok(SelectedSshOutcome::Observed(self.execute_frozen_installed(ctx, operation_id,
+            "native-task", authority, frozen, installation, limits).await?))
     }
 
     async fn execute_selected_with(

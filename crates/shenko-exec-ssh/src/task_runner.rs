@@ -1,6 +1,6 @@
 //! Task-bound native SSH effects. One armed admission, never blind replay.
 use crate::{ExecOutcome, ExecResult, SshExecutor, SshTarget};
-use crate::native_transport::{NativeCommandLimits, NativeCommandObservation, NativeExit, NativeSshSession};
+use crate::native_transport::{NativeCommandLimits, NativeCommandObservation, NativeExit, NativeInterruption, NativeSshSession};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde::{Deserialize, Serialize};
@@ -16,20 +16,33 @@ const LEGACY_RECEIPT_V1: &str =
 // Preserve the exact PR127 helper artifact as data for query-only recovery.
 // It is never dispatched; new effects use HELPER and its new contract digest.
 const PR127_RECEIPT_V1: &str = include_str!("remote_helper_pr127_v1.py");
+// Helper artifact whose query never claimed a missing operation directory.
+// Its receipts have the same v1 shape; accepted for query only.
+const PASSIVE_QUERY_RECEIPT_V1: &str =
+    "blake3:27bf93c0d5e493ecddd2cf4aca008f9bfc013a201da6e15d71949edc24858a65";
 const MAX_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SshAction {
+    /// Run one program on the target without a shell.
     Exec {
+        /// Program and arguments. Use ["sh","-c","..."] for shell syntax.
         argv: Vec<String>,
+        /// Base64 standard input, at most 1 MiB decoded. Empty for none.
+        #[serde(default)]
         stdin_b64: String,
     },
+    /// Write one file, replacing the destination atomically.
     Upload {
+        /// Absolute path on the target.
         path: String,
+        /// Base64 file content, at most 1 MiB decoded.
         data_b64: String,
     },
+    /// Read one file of at most 1 MiB.
     Download {
+        /// Absolute path on the target.
         path: String,
     },
 }
@@ -174,6 +187,9 @@ pub struct SshReceipt {
     #[serde(default)]
     pub stderr_truncated: bool,
     pub sha256: Option<String>,
+    /// Why the helper refused the action or could not carry it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -190,7 +206,34 @@ pub struct SshObservation {
 
 enum ObservedTransport {
     OpenSsh(Result<ExecResult, String>),
-    Native(Result<NativeCommandObservation, String>),
+    /// `dispatch` is true only for the single send that follows a fresh T1. A
+    /// query that fails says nothing about that earlier send.
+    Native { result: Result<NativeCommandObservation, String>, dispatch: bool },
+}
+
+/// Why this dispatch cannot have started the remote action, when the local
+/// observation proves it. Anything after a sent exec request proves nothing
+/// unless the target refused it or its shell could not start the helper.
+fn never_started(observed: &ObservedTransport) -> Option<String> {
+    let ObservedTransport::Native { result, dispatch: true } = observed else { return None };
+    let native = match result {
+        Ok(native) => native,
+        Err(error) => return Some(error.clone()),
+    };
+    if !native.exec_request_queued {
+        return Some("the SSH session ended before the exec request was sent".into());
+    }
+    if native.interruption == Some(NativeInterruption::Rejected)
+        && !native.exec_accepted && !native.channel_closed
+    {
+        return Some("the target refused the exec request".into());
+    }
+    match native.exit {
+        Some(NativeExit::Status { code: code @ (126 | 127) })
+            if native.interruption.is_none() && native.stdout.is_empty() =>
+            Some(format!("the target could not start python3, which ssh.native needs (exit {code})")),
+        _ => None,
+    }
 }
 
 /// Trusted child-side API. This is not a model-facing authority/registry API.
@@ -384,7 +427,8 @@ impl SshTaskRunner<'_> {
         mut limits: NativeCommandLimits, fresh: Option<&TaskInvocation>,
     ) -> Result<SshObservation> {
         use crate::native_transport::NativeSshError;
-        let mode = if fresh.is_some() { "dispatch" } else { "query" };
+        let dispatch = fresh.is_some();
+        let mode = if dispatch { "dispatch" } else { "query" };
         let command = Self::helper_command(&op, &frozen.binding, mode);
         let payload = if fresh.is_some() { serde_json::to_vec(&frozen.action)? } else { Vec::new() };
         let end = tokio::time::Instant::now().checked_add(limits.deadline)
@@ -410,9 +454,11 @@ impl SshTaskRunner<'_> {
             limits.deadline = end.saturating_duration_since(tokio::time::Instant::now());
             session.execute(command.as_bytes(), &payload, limits).await
         }.await.map_err(|error: NativeSshError| error.to_string());
-        // Failed connection/credential/fencing after T1 is armed/unknown.
-        // No false NeverDispatched and no implicit retry or alternate identity.
-        self.record_observation(op, att, frozen, ObservedTransport::Native(observed))
+        // Every error above precedes the exec request. For the original
+        // dispatch it settles the operation; for a query it stays unknown.
+        // No implicit retry or alternate identity in either case.
+        self.record_observation(op, att, frozen,
+            ObservedTransport::Native { result: observed, dispatch })
     }
 
     pub async fn query(&self, id: EntityId, timeout_secs: u64) -> Result<SshObservation> {
@@ -433,7 +479,8 @@ impl SshTaskRunner<'_> {
         // Native errors contain fixed, non-secret diagnostics only.
         let observed = session.execute(command.as_bytes(), &[], limits).await
             .map_err(|error| error.to_string());
-        self.record_observation(op, att, frozen, ObservedTransport::Native(observed))
+        self.record_observation(op, att, frozen,
+            ObservedTransport::Native { result: observed, dispatch: false })
     }
 
     fn query_input(&self, id: EntityId) -> Result<(OperationRecord, AttemptRecord, FrozenInput)> {
@@ -443,6 +490,7 @@ impl SshTaskRunner<'_> {
             op.operation_name == "ssh.native.v1"
                 && (op.contract_ref.contract_digest == Digest::blake3(HELPER.as_bytes())
                     || op.contract_ref.contract_digest.0 == LEGACY_RECEIPT_V1
+                    || op.contract_ref.contract_digest.0 == PASSIVE_QUERY_RECEIPT_V1
                     || op.contract_ref.contract_digest == Digest::blake3(PR127_RECEIPT_V1.as_bytes())),
             "unsupported receipt reader version"
         );
@@ -494,11 +542,12 @@ impl SshTaskRunner<'_> {
         &self, op: OperationRecord, att: AttemptRecord, frozen: FrozenInput,
         observed: ObservedTransport,
     ) -> Result<SshObservation> {
+        let never_started = never_started(&observed);
         let (transport, native_transport, dispatch_error, is_native) = match observed {
             ObservedTransport::OpenSsh(Ok(value)) => (Some(value), None, None, false),
             ObservedTransport::OpenSsh(Err(error)) => (None, None, Some(error), false),
-            ObservedTransport::Native(Ok(value)) => (None, Some(value), None, true),
-            ObservedTransport::Native(Err(error)) => (None, None, Some(error), true),
+            ObservedTransport::Native { result: Ok(value), .. } => (None, Some(value), None, true),
+            ObservedTransport::Native { result: Err(error), .. } => (None, None, Some(error), true),
         };
         let receipt = if let Some(native) = native_transport.as_ref() {
             // Drain reaches the ordered channel Close, not necessarily EOF:
@@ -519,21 +568,39 @@ impl SshTaskRunner<'_> {
         let completed = receipt
             .as_ref()
             .filter(|r| r.schema == Some(1) && r.state == "completed" && r.exit_code.is_some());
+        let refused = receipt.as_ref().filter(|r| r.schema == Some(1));
+        let not_started = never_started.filter(|_| receipt.is_none()).or_else(|| refused
+            .filter(|r| r.state == "not_started")
+            .map(|r| r.error.clone().unwrap_or_else(|| "the helper did not start the action".into())));
+        let no_record = refused.filter(|r| r.state == "no_record");
         let outcome = completed.map(|r| {
             if r.exit_code == Some(0) {
                 OperationOutcome::Succeeded
             } else {
                 OperationOutcome::Failed
             }
-        });
-        // Arbitrary exec/nonzero effects are not proven by process exit. Read-only
-        // downloads have no external mutation; successful uploads have sealed receipt.
-        let effect = match (&frozen.action, completed) {
-            (SshAction::Download { .. }, Some(_)) => EffectStatus::None,
-            (SshAction::Upload { .. }, Some(r)) if r.exit_code == Some(0) && r.sha256.is_some() => {
-                EffectStatus::Complete
-            }
-            _ => EffectStatus::Unknown,
+        }).or_else(|| (not_started.is_some() || no_record.is_some()).then_some(OperationOutcome::Failed));
+        // The effect of an exec is that the command ran to its recorded exit,
+        // which a completed receipt proves. What the command achieved is not
+        // part of it, and the reason says so. Downloads mutate nothing.
+        let (effect, reason) = match (&frozen.action, completed) {
+            (SshAction::Download { .. }, Some(_)) => (EffectStatus::None, None),
+            (SshAction::Upload { .. }, Some(r)) if r.exit_code == Some(0) && r.sha256.is_some() =>
+                (EffectStatus::Complete, None),
+            (SshAction::Upload { .. }, Some(_)) => (EffectStatus::Partial, Some(
+                "the upload reported a failure; whether the destination changed is not proven".to_owned())),
+            (SshAction::Exec { .. }, Some(SshReceipt { error: Some(error), .. })) => (EffectStatus::None,
+                Some(format!("the program could not be started: {error}"))),
+            (SshAction::Exec { .. }, Some(_)) => (EffectStatus::Complete, Some(
+                "the command ran to its exit; the exit code does not prove that its purpose was achieved".to_owned())),
+            (_, None) => match (not_started, no_record) {
+                (Some(reason), _) => (EffectStatus::None, Some(format!("the action did not start: {reason}"))),
+                (None, Some(r)) => (EffectStatus::Partial, r.error.clone()),
+                (None, None) => (EffectStatus::Unknown, Some(match &dispatch_error {
+                    Some(error) => format!("no receipt was read: {error}"),
+                    None => "no matching completed receipt was read".into(),
+                })),
+            },
         };
         let raw = if is_native {
             self.seal(&(receipt.as_ref(), native_transport.as_ref(), dispatch_error.as_ref()),
@@ -544,14 +611,15 @@ impl SshTaskRunner<'_> {
                 "ssh-observation")?
         };
         // The installed child exposes a bounded result plus a CAS reference to
-        // the complete receipt. It does not recast an arbitrary exec as known
-        // effects. Historical codecs/frozen inputs retain their old shape.
+        // the complete receipt. Historical codecs/frozen inputs retain their
+        // old shape.
         let normalized = if frozen.installation.is_some() {
             let receipt_ref = receipt.as_ref().map(|receipt|
                 self.seal(receipt, "ssh-native-helper-receipt-v1")).transpose()?;
             Some(self.seal(&serde_json::json!({
                 "schema": "ssh.native-task-result.v1", "operation_id": op.operation_id,
                 "receipt_ref": receipt_ref, "effect_status": effect,
+                "reason": reason,
                 "state": receipt.as_ref().map(|r| &r.state),
                 "exit_code": receipt.as_ref().and_then(|r| r.exit_code),
                 "stdout_preview_b64": receipt.as_ref().map(|r| r.stdout_b64.chars().take(8192).collect::<String>()),
@@ -560,6 +628,22 @@ impl SshTaskRunner<'_> {
                 "stderr_preview_truncated": receipt.as_ref().map(|r| r.stderr_truncated || r.stderr_b64.len() > 8192),
             }), "ssh-native-task-result-v1")?)
         } else { None };
+        // Asking again and learning nothing new is not a new fact.
+        if outcome.is_none() && let Some(last) = self.store
+            .external_operation_attempt(op.operation_id)?.final_receipt_id
+        {
+            let last = self.store.external_evidence(last)?;
+            let repeated = match (&last.normalized_ref, &normalized) {
+                (Some(last), Some(now)) => last.digest == now.digest,
+                _ => last.raw_ref.digest == raw.digest,
+            };
+            if repeated {
+                return Ok(SshObservation {
+                    operation: self.store.external_operation(op.operation_id)?,
+                    receipt, transport, native_transport, diagnostic: dispatch_error,
+                });
+            }
+        }
         let ev = EvidenceReceipt {
             record_schema_version: 1,
             receipt_id: EntityId::new(),
