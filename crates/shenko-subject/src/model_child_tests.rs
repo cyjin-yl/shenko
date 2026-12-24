@@ -3755,10 +3755,10 @@ async fn a_refused_tool_call_does_not_hold_back_the_childs_result() -> anyhow::R
             })
         }
         async fn execute(&self, _: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
-            anyhow::bail!("fixture target is not installed")
+            Err(anyhow::anyhow!("fixture target is not installed"))
         }
         async fn reconcile(&self, _: &TaskRecord, _: EntityId) -> anyhow::Result<OperationRecord> {
-            anyhow::bail!("no operation was armed")
+            Err(anyhow::anyhow!("no operation was armed"))
         }
     }
 
