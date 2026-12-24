@@ -924,6 +924,16 @@ mod qq_unknown_reconcile_tests {
             [qq_400_id.to_string()],
             |row| row.get(0),
         )?;
+        // The subject reads the outcome and the platform's own words.
+        let fact: String = conn.query_row(
+            "SELECT json_extract(data,'$.evidence') FROM session_events
+             WHERE event_type='tool_result' AND json_extract(data,'$.intent_id')=?1",
+            [qq_400_id.to_string()],
+            |row| row.get(0),
+        )?;
+        let fact: serde_json::Value = serde_json::from_str(&fact)?;
+        assert_eq!(fact["outcome"], "failed");
+        assert_eq!(fact["answer"]["raw"], legacy_400_body);
         drop(conn);
         assert_eq!(receipt_tool_results, 1);
 

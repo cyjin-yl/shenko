@@ -1771,7 +1771,7 @@ impl Store {
             for field in ["native_exchange", "call_id", "tool"] { data[field] = call[field].clone(); }
             data["is_error"] = serde_json::json!(match evidence["kind"].as_str() {
                 Some("memory_receipt") => evidence["outcome"] != "committed",
-                Some("publication_receipt") => evidence.pointer("/operation/outcome").and_then(|v| v.as_str()) != Some("succeeded"),
+                Some("publication_receipt") => evidence["outcome"] != "succeeded",
                 _ => true,
             });
         }

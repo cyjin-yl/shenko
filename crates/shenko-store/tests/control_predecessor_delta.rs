@@ -88,26 +88,26 @@ fn install(receiver: &Store, shipped: &[CommitAdmissionObject]) -> Result<()> {
 /// byte counts unchanged, and none of them can enter the closure.
 #[test]
 fn scoped_predecessor_proof_does_not_grow_with_the_object_library() -> Result<()> {
-    let (_dir, base) = tmp_dir("small library")?;
-    let (head, task) = subject(&base, "small")?;
-    let small = base.prepare_control_predecessor_for_admission(&head, &[task], &[])?;
-    let small_objects = base.admission_objects(&small)?;
-    let small_root_bytes = base.cas.read_object(&small.digest)?.len();
+    // One store before and after: two subjects would differ in the printed
+    // length of their timestamps.
+    let (_dir, store) = tmp_dir("library")?;
+    let (head, task) = subject(&store, "library")?;
+    let small = store.prepare_control_predecessor_for_admission(&head, std::slice::from_ref(&task), &[])?;
+    let small_objects = store.admission_objects(&small)?;
+    let small_root = store.cas.read_object(&small.digest)?;
     assert!(!small_objects.is_empty(), "the action's own objects still travel");
 
-    let (_dir2, large) = tmp_dir("large library")?;
-    let (head2, task2) = subject(&large, "large")?;
-    let others = unrelated_objects(&large, 400)?;
-    let large_ref = large.prepare_control_predecessor_for_admission(&head2, &[task2], &[])?;
-    let large_objects = large.admission_objects(&large_ref)?;
+    let others = unrelated_objects(&store, 400)?;
+    let large_ref = store.prepare_control_predecessor_for_admission(&head, &[task], &[])?;
+    let large_objects = store.admission_objects(&large_ref)?;
 
     assert_eq!(small_objects.len(), large_objects.len(),
         "an admission's shipped closure must follow its read scope, not the library");
-    assert_eq!(small_root_bytes, large.cas.read_object(&large_ref.digest)?.len(),
+    assert_eq!(small_root.len(), store.cas.read_object(&large_ref.digest)?.len(),
         "a predecessor root's size must not grow with unrelated history");
     assert!(!large_objects.iter().any(|object| others.contains(&object.reference.digest)),
         "an unrelated object must never enter an admission closure");
-    assert!(!large.admission_closure(&large_ref)?.iter().any(|object| object.digest == others[0]),
+    assert!(!store.admission_closure(&large_ref)?.iter().any(|object| object.digest == others[0]),
         "an unrelated object is never something a receiver must be asked for");
     Ok(())
 }
