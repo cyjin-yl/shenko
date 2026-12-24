@@ -177,7 +177,8 @@ fn with_guest_paths(command: &str, cas: &Path) -> String {
     let mut command = command.to_owned();
     for hash in object_numbers(&command.clone()) {
         let path = cas.join(&hash[..2]).join(&hash[2..4]).join(hash);
-        command = command.replace(&*path.to_string_lossy(), &format!("{OBJECTS_GUEST_PATH}/{hash}"));
+        let (path, guest) = (path.to_string_lossy(), format!("{OBJECTS_GUEST_PATH}/{hash}"));
+        command = command.replace(&format!("file://{path}"), &guest).replace(&*path, &guest);
     }
     command
 }
@@ -1136,9 +1137,9 @@ mod tests {
         let number = object.digest.0.trim_start_matches("blake3:").to_owned();
         let sent = fixture.store.cas.base().join(&number[..2]).join(&number[2..4]).join(&number);
         let (result, ..) = run(
-            &format!("cat {}; echo x > /objects/{number} || echo kept; ls /objects | wc -l", sent.display()), 30,
+            &format!("cat {0} file://{0}; echo x > /objects/{number} || echo kept; ls /objects | wc -l", sent.display()), 30,
         ).await?;
-        assert_eq!(result["stdout"], "sent filekept\n1\n", "{result}");
+        assert_eq!(result["stdout"], "sent filesent filekept\n1\n", "{result}");
         assert_eq!(std::fs::read_dir(&fixture.handler.objects)?.count(), 0);
 
         let (result, outcome, _) = run("nosuch", 30).await?;

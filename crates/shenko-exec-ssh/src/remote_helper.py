@@ -92,7 +92,8 @@ try:
 except OSError as e:
     if os.path.lexists(folder):
         raise
-    reply(refusal("not_started", type(e).__name__ + ": " + str(e)))
+    # The system's own text would name the receipt path.
+    reply(refusal("not_started", type(e).__name__ + ": " + (e.strerror or str(e))))
 if not claimed:
     reply(inspect())
 write_atomic(os.path.join(folder, "intent.json"), {"seal": seal, "action": payload})

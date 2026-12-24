@@ -1296,7 +1296,6 @@ export function message<K extends MessageId>(message_id: K, ...[values]: Message
   return { message_id, values: values ?? {} };
 }
 
-/** Missing translations fall back per ID to zh-CN, in a fixed order. */
 export function resolveMessage(value: LocalizedText | null = null, locale: UiLocale = preferredLocale()): string {
   if (value == null) return '';
   if (typeof value === 'string') return value;
