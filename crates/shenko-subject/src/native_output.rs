@@ -363,8 +363,9 @@ pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &she
     }
     // The sealed output-end contract is protocol-independent: the same
     // standalone `[end]` line closes a native-tool result, so a provider that
-    // stops mid-identifier cannot pass a truncated turn off as complete.
-    let visible = if require_end { shenko_types::output::require_turn_end(content)? } else { content.to_owned() };
+    // stops mid-identifier cannot pass a truncated turn off as complete. A call
+    // that arrived after the text proves the same.
+    let visible = if require_end { shenko_types::output::require_turn_end(content, !outcome.tool_calls.is_empty())? } else { content.to_owned() };
     let mut seen = HashSet::new();
     let mut controls = Vec::new();
     let mut conversations = HashSet::new();
