@@ -15,9 +15,10 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shenko_types::{
+    evidence::EvidenceReceipt,
     ids::EntityId,
     object::{Digest, ObjectRef},
-    operation::OperationRecord,
+    operation::{AttemptRecord, EffectStatus, OperationOutcome, OperationRecord, OperationState},
     subject::StepDecision,
     task::{TaskOwner, TaskRole},
 };
@@ -503,8 +504,10 @@ fn summary_with_extras(
 /// an unfinished task of an ancestor branch again. Its record stays immutable;
 /// the view must not present it as work in progress. A cancelled task without
 /// an open operation, or one refused by its handler before it armed any, is
-/// over too, although its record stays `pending`.
-fn mark_ended(conn: &rusqlite::Connection, summary: &mut TaskSummary, data: &str) {
+/// over too, although its record stays `pending`. A task whose operation
+/// conclusively settled (for example `native.not_executed`, or any settled tool
+/// operation) is also over even when a fenced T2 left its row running.
+fn mark_ended(store: &Store, conn: &rusqlite::Connection, summary: &mut TaskSummary, data: &str) {
     if summary.state == "terminal" || !matches!(summary.role, TaskRole::Delegation | TaskRole::Tool) {
         return;
     }
@@ -523,12 +526,113 @@ fn mark_ended(conn: &rusqlite::Connection, summary: &mut TaskSummary, data: &str
             .and_then(|diagnostic| diagnostic.get("detail")).and_then(Value::as_str).map(str::to_owned);
         return;
     }
+    if let Some(ended) = settled_task_end(store, conn, summary, &task) {
+        summary.state = ended.state.into();
+        summary.outcome = Some(ended.outcome.into());
+        if ended.outcome_reason.is_some() {
+            summary.outcome_reason = ended.outcome_reason;
+        }
+        if ended.result_preview.is_some() {
+            summary.result_preview = ended.result_preview;
+        }
+        return;
+    }
     let current = crate::child::read_head(conn, task.agent_id)
         .and_then(|head| crate::child::task_in_current_branch(conn, &task, &head));
     if matches!(current, Ok(false)) {
         summary.superseded = true;
         summary.state = "superseded".into();
     }
+}
+
+struct SettledTaskEnd {
+    state: &'static str,
+    outcome: &'static str,
+    outcome_reason: Option<String>,
+    result_preview: Option<String>,
+}
+
+/// The sealed normalized result of a resolved operation, read without taking
+/// the ledger lock the caller already holds.
+fn settled_operation_record(
+    store: &Store,
+    conn: &rusqlite::Connection,
+    operation: &OperationRecord,
+) -> Option<Value> {
+    let attempt_data: Option<String> = conn.query_row(
+        "SELECT data FROM attempts WHERE operation_id=?1 ORDER BY rowid DESC LIMIT 1",
+        [operation.operation_id.to_string()],
+        |row| row.get(0),
+    ).optional().ok().flatten();
+    let attempt = serde_json::from_str::<AttemptRecord>(&attempt_data?).ok()?;
+    let receipt_id = attempt.final_receipt_id?;
+    let receipt_data: String = conn.query_row(
+        "SELECT data FROM evidence_receipts WHERE receipt_id=?1",
+        [receipt_id.to_string()],
+        |row| row.get(0),
+    ).ok()?;
+    let receipt = serde_json::from_str::<EvidenceReceipt>(&receipt_data).ok()?;
+    let object = receipt.normalized_ref.as_ref().unwrap_or(&receipt.raw_ref);
+    let bytes = store.read_cas_verified(object, TRAJECTORY_RECORD_LIMIT)?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn settled_reason_text(record: &Value) -> Option<String> {
+    match record {
+        Value::Object(map) => ["error", "reason", "message", "detail"].into_iter()
+            .find_map(|key| map.get(key).and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|text| text.to_string()))
+            .or_else(|| compact_json_preview(record, 400)),
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        _ => None,
+    }
+}
+
+/// What a task's resolved operation proves, when the ledger still names the
+/// task as running/pending because its completion never committed. Only an
+/// operation that conclusively settled (not an open one) can end it, and for
+/// a delegation only `native.not_executed` is definite: a model child between
+/// steps also has resolved prior operations and is still working.
+fn settled_task_end(
+    store: &Store,
+    conn: &rusqlite::Connection,
+    summary: &TaskSummary,
+    task: &shenko_types::task::TaskRecord,
+) -> Option<SettledTaskEnd> {
+    let mut stmt = conn.prepare(
+        "SELECT data FROM operations WHERE json_extract(data,'$.task_id')=?1 ORDER BY rowid",
+    ).ok()?;
+    let rows = stmt.query_map([task.task_id.to_string()], |row| row.get::<_, String>(0)).ok()?;
+    let mut operations = Vec::new();
+    for row in rows {
+        let data = row.ok()?;
+        operations.push(serde_json::from_str::<OperationRecord>(&data).ok()?);
+    }
+    if operations.is_empty() || operations.iter().any(|operation| operation.state != OperationState::Resolved) {
+        return None;
+    }
+    let operation = operations.last()?;
+    if operation.outcome_conflict || operation.effect_status == EffectStatus::Unknown {
+        return None;
+    }
+    let outcome = operation.outcome?;
+    if operation.operation_name != "native.not_executed" && summary.role != TaskRole::Tool {
+        return None;
+    }
+    let record = settled_operation_record(store, conn, operation);
+    let reason = record.as_ref().and_then(settled_reason_text);
+    let (state, outcome_name) = match outcome {
+        OperationOutcome::Succeeded => ("succeeded", "succeeded"),
+        OperationOutcome::Failed => ("failed", "failed"),
+        OperationOutcome::Cancelled => ("cancelled", "cancelled"),
+        OperationOutcome::Interrupted => ("interrupted", "interrupted"),
+    };
+    let outcome_reason = if matches!(outcome, OperationOutcome::Succeeded) { None } else { reason.clone() };
+    let result_preview = outcome_reason.as_deref().map(|text| truncate_chars(text, 220))
+        .or_else(|| record.as_ref().and_then(|value| compact_json_preview(value, 220)));
+    Some(SettledTaskEnd { state, outcome: outcome_name, outcome_reason, result_preview })
 }
 
 impl Store {
@@ -653,21 +757,43 @@ impl Store {
 
     /// Recent tasks with their parent and creating step, newest first.
     pub fn list_task_summaries(&self, agent_id: EntityId, limit: usize) -> Result<Vec<TaskSummary>> {
+        self.task_summaries(agent_id, limit, false)
+    }
+
+    /// The newest page plus every delegation task, for views such as Inspect
+    /// whose delegation branches must not disappear past the page bound.
+    pub fn list_task_summaries_with_delegations(&self, agent_id: EntityId, limit: usize) -> Result<Vec<TaskSummary>> {
+        self.task_summaries(agent_id, limit, true)
+    }
+
+    fn task_summaries(
+        &self,
+        agent_id: EntityId,
+        limit: usize,
+        include_delegations: bool,
+    ) -> Result<Vec<TaskSummary>> {
+        let limit = limit.clamp(1, 500);
         let rows = {
             let conn = self.ledger.conn.lock();
             let mut stmt = conn.prepare(
                 "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
                         i.kind, t.title, i.payload, i.state, i.result_ref, tr.data, \
                         (SELECT COUNT(*) FROM operations o WHERE json_extract(o.data,'$.task_id')=+t.task_id) \
-                 FROM (SELECT task_id FROM tasks WHERE json_extract(data,'$.agent_id')=?1 \
-                       ORDER BY created_at DESC, task_id DESC LIMIT ?2) page \
-                 JOIN tasks t ON t.task_id=page.task_id \
+                 FROM tasks t \
                  LEFT JOIN subject_branch_heads h ON h.agent_id=json_extract(t.data,'$.agent_id') \
                  LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
                  LEFT JOIN task_results tr ON tr.task_id=t.task_id \
+                 WHERE json_extract(t.data,'$.agent_id')=?1 \
+                   AND (t.task_id IN (SELECT task_id FROM tasks WHERE json_extract(data,'$.agent_id')=?1 \
+                         ORDER BY created_at DESC, task_id DESC LIMIT ?2) \
+                        OR (?3<>0 AND i.kind='delegation' AND json_extract(t.data,'$.owner') IS NOT NULL \
+                            AND json_extract(t.data,'$.record_schema_version')=1 \
+                            AND json_extract(t.data,'$.task_id')=t.task_id)) \
                  ORDER BY t.created_at DESC, t.task_id DESC",
             )?;
-            let mapped = stmt.query_map(rusqlite::params![agent_id.to_string(), limit.clamp(1, 500) as i64], |r| {
+            let mapped = stmt.query_map(
+                rusqlite::params![agent_id.to_string(), limit as i64, i64::from(include_delegations)],
+                |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -687,14 +813,17 @@ impl Store {
             mapped.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut out = Vec::with_capacity(rows.len());
-        for (id, data, created_at, root, intent, extras) in rows {
+        for (index, (id, data, created_at, root, intent, extras)) in rows.into_iter().enumerate() {
             let mut row = summary_with_extras(id, &data, created_at, root, intent, Some(extras))?;
             self.delegate_labels(&mut row, &data);
+            if index >= limit && row.role != TaskRole::Delegation {
+                continue;
+            }
             out.push((row, data));
         }
         let conn = self.ledger.conn.lock();
         Ok(out.into_iter().map(|(mut row, data)| {
-            mark_ended(&conn, &mut row, &data);
+            mark_ended(self, &conn, &mut row, &data);
             row
         }).collect())
     }
@@ -746,7 +875,7 @@ impl Store {
             let mut task_summary =
                 summary_with_extras(task.0, &task.1, task.2, task.3, task.4, Some(task.7))?;
             self.delegate_labels(&mut task_summary, &task.1);
-            mark_ended(&conn, &mut task_summary, &task.1);
+            mark_ended(self, &conn, &mut task_summary, &task.1);
             let source = input_source(&task_summary, &record, input_ref.as_ref(), task.5.as_deref(), task.6.as_deref());
             let task = (task_summary, input_ref, source, record);
             let mut stmt = conn.prepare(
@@ -787,7 +916,7 @@ impl Store {
                     .and_then(|result| result.result);
                 let mut child = summary_with_extras(id, &data, at, root, intent, Some(extras))?;
                 self.delegate_labels(&mut child, &data);
-                mark_ended(&conn, &mut child, &data);
+                mark_ended(self, &conn, &mut child, &data);
                 children.push((child, result));
             }
             let mut stmt = conn.prepare(

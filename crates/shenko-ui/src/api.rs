@@ -802,7 +802,7 @@ async fn tasks_handler(
         .clamp(1, crate::config_namespaces::MAX_PAGE_LIMIT);
     match state.reads.clone() {
         Some(store) => match tokio::task::spawn_blocking(move || {
-            local_subject_id(&store).and_then(|agent| store.list_task_summaries(agent, limit))
+            local_subject_id(&store).and_then(|agent| store.list_task_summaries_with_delegations(agent, limit))
         }).await.unwrap_or_else(|error| Err(anyhow::anyhow!("task read did not complete: {error}"))) {
             Ok(items) => Json(json!({ "available": true, "items": items })),
             Err(e) => Json(json!({
@@ -1857,6 +1857,72 @@ mod file_boundary_tests {
         let root_task = TaskRecord::subject_root(root_task_id, agent, genesis.seed_manifest_ref.clone(), zero);
         store.initialize_genesis(&genesis, &head, &step, &root_task)?;
         Ok(agent)
+    }
+
+    #[tokio::test]
+    async fn tasks_endpoint_keeps_delegations_older_than_the_page_bound() -> anyhow::Result<()> {
+        use anyhow::Context as _;
+        use shenko_types::{
+            commit::CommitRef,
+            ids::{EntityId, LedgerSeq},
+            store::WriteBatch,
+            task::{TaskOwner, TaskRecord},
+        };
+        let dir = std::env::temp_dir().join(format!("shenko-task-page-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("head.db"), dir.join("cas"))?);
+        let agent = init_test_subject(&store)?;
+        let (head, step) = store.load_subject(agent)?;
+        let input = store.cas.seal_object(b"{}", "application/json", "test", "input", 1)?.object;
+        let zero = CommitRef::new(store.ledger.ledger_id(), LedgerSeq::ZERO);
+        let delegation_id = EntityId::new();
+        let mut batch = WriteBatch::new();
+        let mut delegation = TaskRecord::subject_root(delegation_id, agent, input.clone(), zero);
+        delegation.kind = "model.child".into();
+        delegation.owner = TaskOwner::Task { id: head.subject_root_task_id };
+        delegation.created_by_step_id = Some(step.step_id);
+        delegation.memos.insert("intent_id".into(), json!(delegation_id));
+        batch.task_upserts.push(delegation);
+        let mut fillers = Vec::new();
+        for _ in 0..60u32 {
+            let id = EntityId::new();
+            let mut task = TaskRecord::subject_root(id, agent, input.clone(), zero);
+            task.kind = "fixture.task".into();
+            task.created_by_step_id = Some(step.step_id);
+            batch.task_upserts.push(task);
+            fillers.push(id);
+        }
+        store.commit(batch)?;
+        {
+            let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+            conn.execute("UPDATE tasks SET created_at=?2 WHERE task_id=?1",
+                rusqlite::params![head.subject_root_task_id.to_string(), "2026-12-24 00:00:00"])?;
+            conn.execute("UPDATE tasks SET created_at=?2 WHERE task_id=?1",
+                rusqlite::params![delegation_id.to_string(), "2026-12-24 00:00:01"])?;
+            for (index, id) in fillers.iter().enumerate() {
+                conn.execute("UPDATE tasks SET created_at=?2 WHERE task_id=?1",
+                    rusqlite::params![id.to_string(), format!("2026-12-24 00:01:{index:02}")])?;
+            }
+            conn.execute(
+                "INSERT INTO subject_intents
+                    (intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,created_seq,updated_seq)
+                 VALUES(?1,?2,?3,'delegation','fixture','{}','\"decision\"','claimed',0,0)",
+                rusqlite::params![delegation_id.to_string(), step.step_id.to_string(), agent.to_string()],
+            )?;
+        }
+        let state = ApiState::new().with_store(Arc::clone(&store));
+        let Json(page) = tasks_handler(State(state), Query(TasksQuery { limit: None })).await;
+        assert_eq!(page["available"], true);
+        let items = page["items"].as_array().context("items array")?;
+        assert_eq!(items.len(), 51, "newest page keeps 50 and the older delegation is still attached");
+        let branch = items.iter().find(|task| task["task_id"] == delegation_id.to_string())
+            .context("older delegation branch must survive the page bound")?;
+        assert_eq!(branch["role"], "delegation");
+        assert_eq!(branch["created_by_step_id"], step.step_id.to_string());
+        assert!(!items.iter().any(|task| task["task_id"] == head.subject_root_task_id.to_string()),
+            "a non-delegation task older than the page stays excluded");
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[tokio::test]
