@@ -31,14 +31,17 @@ pub(crate) async fn install(
     let cognition_root = shenko_awareness_core::cognition_package_root(data_dir);
     // A shipped seed is bootstrap material, not authority over this
     // installation. A unit that is already installed keeps its own
-    // version, its enable state and its observations.
-    let installed_units: std::collections::HashSet<String> = cognition
+    // version, its enable state and its observations. Only a shipped text
+    // that describes a call form the program no longer has is replaced.
+    let installed_units: std::collections::HashMap<String, String> = cognition
         .units()?
         .into_iter()
-        .map(|unit| unit.unit_id)
+        .map(|unit| (unit.unit_id, unit.revision))
         .collect();
     for package in shenko_awareness_core::seed_packages()? {
-        if installed_units.contains(&package.unit_id) {
+        if installed_units.get(&package.unit_id).is_some_and(|revision| {
+            !shenko_awareness_core::RETIRED_SEEDS.contains(&(package.unit_id.as_str(), revision.as_str()))
+        }) {
             info!(unit = %package.unit_id, revision = %package.revision, "cognition seed already installed; keeping the installation's own version");
             continue;
         }

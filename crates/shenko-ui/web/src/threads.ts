@@ -43,6 +43,18 @@ export interface ThreadMessage {
   /** Files the sender attached, as the server sealed them. */
   attachments?: WebAttachmentRef[];
   parts?: ConversationPart[];
+  /** What the sender did between two messages: a thought or a tool call. */
+  work?: ThreadWork;
+}
+
+export interface ThreadWork {
+  kind: 'thinking' | 'tool';
+  title: string;
+  /** What the call was about, from its own arguments. */
+  hint?: string;
+  state?: string;
+  failed?: boolean;
+  blocks: Array<{ label?: string; text: string }>;
 }
 
 export type ThreadKind = 'direct' | 'delegation' | 'channel';
@@ -250,6 +262,10 @@ export interface TrajectoryResponse {
   /** The Store's text projection for this task, separate from its sealed input. */
   brief: string | null;
   children: TaskSummary[];
+  /** What each tool call returned, by its call identity. */
+  tool_results: Record<string, {
+    task_id: string | null; state: string; outcome: string | null; text: string | null; truncated: boolean;
+  }>;
   operations: Array<{
     operation_id: string; operation_name: string; logical_key: string; state: unknown;
     outcome: unknown; attempts: number; record: Record<string, unknown> | null; record_status: string;
@@ -258,8 +274,11 @@ export interface TrajectoryResponse {
   }>;
 }
 
-export function isDelegation(task: { role?: unknown }): boolean {
-  return task.role === 'delegation';
+/// A child the subject talks to. The subject's own tool calls are tasks it
+/// started too, but nobody is on the other side of them.
+export function isDelegation(task: { role?: unknown; kind?: unknown; goal?: unknown }): boolean {
+  return task.role === 'delegation'
+    && (task.kind === 'model.child' || task.kind === 'delegation' || Boolean(task.goal));
 }
 
 export function isSubjectRootTask(task: { role?: unknown; kind?: unknown }): boolean {
@@ -358,7 +377,7 @@ export function trajectoryMessages(trajectory: TrajectoryResponse, subject: Part
   for (const operation of trajectory.operations) {
     const view = recordViews.get(operation.operation_name);
     if (view) {
-      messages.push(...view({ operation, subject, child, tools }));
+      messages.push(...view({ operation, subject, child, tools, results: trajectory.tool_results }));
     } else {
       messages.push({
         key: operation.operation_id, from: child, kind: 'system',
@@ -392,6 +411,7 @@ type RecordView = (input: {
   child: Participant;
   /** Tool tasks not yet placed; a view consumes the ones its step started. */
   tools: TrajectoryResponse['children'];
+  results: TrajectoryResponse['tool_results'];
 }) => ThreadMessage[];
 
 /// Record views are a keyed slot: one renderer per operation name. The shell
@@ -402,11 +422,47 @@ export function registerRecordView(operationName: string, view: RecordView): () 
   return () => { if (recordViews.get(operationName) === view) recordViews.delete(operationName); };
 }
 
-/// A child step reads from its sealed record's structured fields: the parsed
-/// text, tool calls, messages it told team peers and a wait; nothing is
+interface ChildCall { name: string; arguments: unknown; action: { type: string; index?: number; reason?: string } }
+
+/// The calls of a step in the order they were made. A sealed record that wrote
+/// them as text lines keeps them only in its other fields.
+function childCalls(record: Record<string, unknown>): ChildCall[] {
+  if (Array.isArray(record.calls)) return record.calls as ChildCall[];
+  const list = (value: unknown) => (value as Array<Record<string, unknown>> | undefined) ?? [];
+  const reports = list(record.subject_turns).filter((turn) => turn.kind === 'message');
+  return [
+    ...list(record.tells).map((tell, index) => ({ name: 'tell', arguments: tell, action: { type: 'tell', index } })),
+    ...reports.map((turn) => ({ name: 'report', arguments: turn, action: { type: 'report' } })),
+    ...(record.reply ? [{ name: 'reply', arguments: { text: (record.reply as Record<string, unknown>).body }, action: { type: 'reply' } }] : []),
+    ...(record.question ? [{ name: 'ask', arguments: { question: record.question }, action: { type: 'ask' } }] : []),
+    ...list(record.tool_calls).map((call, index) => ({ name: String(call.kind ?? ''), arguments: call.input, action: { type: 'tool', index } })),
+    ...(typeof record.wait === 'string' ? [{ name: 'wait', arguments: { waiting_for: record.wait }, action: { type: 'wait' } }] : []),
+  ];
+}
+
+/// JSON is laid out for reading; anything else stays as it was written.
+function readable(value: unknown): string {
+  let data = value;
+  if (typeof value === 'string') {
+    if (!/^\s*[[{]/.test(value)) return value;
+    try { data = JSON.parse(value); } catch { return value; }
+  }
+  return JSON.stringify(data, null, 2) ?? '';
+}
+
+/// The first words of a call's own arguments, so a row says what it was about.
+function callHint(value: unknown): string | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const first = Object.values(value).find((item) => typeof item === 'string' && item.trim()) as string | undefined;
+  const line = first?.trim().replace(/\s+/g, ' ');
+  return line && line.length > 60 ? `${line.slice(0, 59)}…` : line;
+}
+
+/// A child step reads from its sealed record's structured fields: its
+/// thinking, its text and every call with what came back; nothing is
 /// re-parsed here. Steps carry their evidence time so a team's members can
 /// be read in the order things happened.
-registerRecordView('model.child.generate.v1', ({ operation, subject, child, tools }) => {
+registerRecordView('model.child.generate.v1', ({ operation, subject, child, tools, results }) => {
   const record = operation.record;
   const at = operation.observed_at ?? undefined;
   if (!record) {
@@ -428,24 +484,51 @@ registerRecordView('model.child.generate.v1', ({ operation, subject, child, tool
   const usage = record.usage as Record<string, unknown> | undefined;
   const meta = [t('delegation.step', { step: Number(record.step_index ?? 0) + 1 }), usage?.output_tokens != null ? `${usage.output_tokens} tokens` : null, record.text_truncated ? t('delegation.truncated') : null]
     .filter(Boolean).join(' · ');
+  const say = (key: string, body: unknown, tag: string) => {
+    out.push({ key: `${operation.operation_id}-${key}`, from: child, kind: 'message', text: String(body ?? ''), tag, at });
+  };
+  const work = (key: string, from: Participant, row: ThreadWork) => {
+    const label = row.kind === 'tool' ? t('delegation.call', { child: child.name, tool: row.title, state: row.state ? ` · ${row.state}` : '' }) : row.title;
+    out.push({ key: `${operation.operation_id}-${key}`, from, kind: 'system', text: label, at, work: row });
+  };
+  const thinking = typeof record.reasoning === 'string' ? record.reasoning.trim() : '';
+  if (thinking) {
+    work('thinking', child, { kind: 'thinking', title: t('delegation.thinking'), hint: callHint({ thinking }), blocks: [{ text: thinking }] });
+  }
   if (text) out.push({ key: `${operation.operation_id}-text`, from: child, kind: 'message', text, meta, at });
-  for (const [index, tell] of ((record.tells as Array<Record<string, unknown>> | undefined) ?? []).entries()) {
-    out.push({ key: `${operation.operation_id}-tell-${index}`, from: child, kind: 'message', text: String(tell.message ?? ''), tag: t('delegation.tellTo', { name: String(tell.to ?? '') }), at });
-  }
-  if (typeof record.question === 'string' && record.question) {
-    out.push({ key: `${operation.operation_id}-question`, from: child, kind: 'message', text: record.question, tag: t('delegation.question'), at });
-  }
-  if (typeof record.wait === 'string') {
-    out.push({ key: `${operation.operation_id}-wait`, from: child, kind: 'system', text: t('delegation.waiting', { child: child.name, reason: record.wait ? `${t('common.colon')}${record.wait}` : '' }), at });
-  }
-  const calls = (record.tool_calls as Array<Record<string, unknown>> | undefined) ?? [];
-  for (const [index, call] of calls.entries()) {
-    const tool = tools.shift();
-    const name = String(call.kind ?? call.tool ?? tool?.kind ?? t('delegation.tool'));
-    out.push({
-      key: `${operation.operation_id}-tool-${index}`, from: toolParticipant(name), kind: 'system',
-      text: t('delegation.call', { child: child.name, tool: name, state: tool ? ` · ${tool.state}` : '' }), at,
-    });
+  for (const [index, call] of childCalls(record).entries()) {
+    const input = (call.arguments ?? {}) as Record<string, unknown>;
+    switch (call.action.type) {
+      case 'ask': say('question', record.question, t('delegation.question')); break;
+      case 'report': say(`report-${index}`, input.message, t('delegation.report')); break;
+      case 'reply': say('reply', input.text, t('delegation.reply')); break;
+      case 'tell': say(`tell-${call.action.index}`, input.message, t('delegation.tellTo', { name: String(input.to ?? '') })); break;
+      case 'wait': {
+        const reason = input.waiting_for ? `${t('common.colon')}${input.waiting_for}` : '';
+        out.push({ key: `${operation.operation_id}-wait`, from: child, kind: 'system', text: t('delegation.waiting', { child: child.name, reason }), at });
+        break;
+      }
+      case 'tool': {
+        const made = ((record.tool_calls as Array<Record<string, unknown>> | undefined) ?? [])[call.action.index ?? 0] ?? {};
+        const result = results[String(made.call_id ?? '')];
+        const placed = tools.findIndex((task) => task.task_id === result?.task_id);
+        const task = placed < 0 ? undefined : tools.splice(placed, 1)[0];
+        const state = result?.outcome ?? task?.state ?? result?.state;
+        const blocks = [{ label: t('delegation.arguments'), text: readable(call.arguments ?? {}) }];
+        if (result?.text) blocks.push({ label: t(result.truncated ? 'delegation.resultStart' : 'delegation.result'), text: readable(result.text) });
+        const name = String(made.kind ?? call.name) || t('delegation.tool');
+        work(`tool-${call.action.index}`, toolParticipant(name), {
+          kind: 'tool', title: name, hint: callHint(call.arguments), blocks,
+          state: result?.state === 'refused' ? t('delegation.notExecuted') : state ? taskStateLabel(state) : t('delegation.noResult'), failed: state === 'failed' || result?.state === 'refused',
+        });
+        break;
+      }
+      default:
+        work(`refused-${index}`, toolParticipant(call.name), {
+          kind: 'tool', title: call.name, hint: callHint(call.arguments), state: t('delegation.notExecuted'), failed: true,
+          blocks: [{ label: t('delegation.arguments'), text: readable(call.arguments ?? {}) }, { label: t('delegation.result'), text: String(call.action.reason ?? '') }],
+        });
+    }
   }
   if (out.length === 0) {
     out.push({ key: `${operation.operation_id}-empty`, from: child, kind: 'system', text: t('delegation.noOutput', { meta }), at });
@@ -453,12 +536,16 @@ registerRecordView('model.child.generate.v1', ({ operation, subject, child, tool
   return out;
 });
 
-registerRecordView('model.child.result.v1', ({ operation, child }) => {
+registerRecordView('model.child.result.v1', ({ operation, subject, child }) => {
   const record = operation.record;
   const termination = record ? String(record.termination ?? record.outcome ?? '') : '';
+  const names = { child: child.name, subject: subject.name };
   return [{
-    key: operation.operation_id, from: child, kind: 'system',
-    text: record ? t('delegation.ended', { child: child.name, termination: termination ? ` · ${termination}` : '' }) : t('delegation.unsealedResult', { child: child.name }),
+    key: operation.operation_id, from: child, kind: 'system', at: operation.observed_at ?? undefined,
+    text: !record ? t('delegation.unsealedResult', names)
+      : termination === 'completed' ? t('delegation.returned', names)
+        : termination === 'needs_decision' ? t('delegation.returnedQuestion', names)
+          : t('delegation.ended', { ...names, termination: termination ? ` · ${termination}` : '' }),
   }];
 });
 

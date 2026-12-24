@@ -158,27 +158,27 @@
     "react_dom": "19.3.1"
   },
   "web_root": "/tmp/claude-0/s/786924580509/scratchpad/webwork/source/web",
-  "built_at": "2026-12-23T10:57:19.708Z",
+  "built_at": "2026-12-24T09:32:06.616Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1443466,
-      "sha256": "4ec5645851e584a28a56e42c6e4e88e63433c843e4e0e499bb4d54770f25fdd4"
+      "bytes": 1446794,
+      "sha256": "6ea03fbf82d1bc822baf53ff9a26b6e2c7150f8870f39d7442ea03cc13114510"
     },
-    "chunks/chunk-HZO2HI3R.js": {
-      "bytes": 89037,
-      "sha256": "f3a529e4a0a8cbbaf92787bc6de01da5fc86587af681649b39a45ae37f7ccf21"
+    "chunks/chunk-BOXORGND.js": {
+      "bytes": 90073,
+      "sha256": "eef6d89b379962391d1617f3b49077ff03dfde154d431aff0aa75e07c6a49dfb"
     },
-    "chunks/demo-controller-6XB2BIUA.js": {
-      "bytes": 30642,
-      "sha256": "b1f49a205bf2aa3a49463cb0ba763ec1f235e97b8e11be2d2550b5b758048364"
+    "chunks/demo-controller-ESS63FU2.js": {
+      "bytes": 31244,
+      "sha256": "ba0712f338ab93fd67408ebd196ab9968610ac548348f61e266c6f8fac117fb7"
     },
     "app.css": {
-      "bytes": 114203,
-      "sha256": "638ab681a3b4a2912294b790cf727bdbc0b080cea7f93a21b1524e57ddc053e3"
+      "bytes": 115502,
+      "sha256": "cfb25d075a7d1739f621c85573f8daaca47b1ff13725ad26389623b436e2720e"
     },
     "proto-ui-style.css": {
       "bytes": 294,

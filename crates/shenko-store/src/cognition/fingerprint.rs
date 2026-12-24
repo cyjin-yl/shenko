@@ -59,7 +59,7 @@ pub(crate) fn install_stamp_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(STAMP_SCHEMA)?;
     let mut tables: Vec<&str> = TABLES.iter().map(|spec| spec.name).collect();
     tables.push("cognition_retirements");
-    tables.push("commit_log");
+    tables.push("commit_lines");
     // Read by the fingerprint path but not replicated: a write that changes
     // only this table must still advance the counter.
     tables.push("context_window_derivatives");

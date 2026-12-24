@@ -512,10 +512,10 @@ mod tests {
 
     #[async_trait]
     impl ChildToolRuntime for FakeTools {
-        fn describe_tools(
+        fn offered_tools(
             &self,
             _allowed: &[shenko_types::output::ModelChildTool],
-        ) -> Vec<(String, u32, String)> {
+        ) -> Vec<shenko_types::tool::OfferedTool> {
             Vec::new()
         }
 

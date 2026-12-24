@@ -534,7 +534,7 @@ impl Bridge<'_> {
         // operation and the position name one call for good.
         let operation = self.invocation.operation_id.to_string();
         let task_id =
-            shenko_subject::derived_id("shenko.bash.tool", &[&operation, &call.id.to_string()]);
+            shenko_store::derived_id("shenko.bash.tool", &[&operation, &call.id.to_string()]);
         let parent = self.store.external_task(self.invocation.task.task_id)?;
         let answer = self
             .runtime

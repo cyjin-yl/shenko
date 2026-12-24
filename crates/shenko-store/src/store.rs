@@ -203,12 +203,14 @@ impl Store {
         if let Some(domain) = &domain {
             permit.ok_or_else(|| anyhow::anyhow!("installed Store open requires a physical permit"))?.validate(domain)?;
         }
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
         configure_sqlite(&conn)?;
         crate::contacts::register_profile_slot(&conn)?;
 
         // Run migrations
         initialize_schema(&conn)?;
+        crate::stream_packs::pack_backlog(&mut conn)?;
+        return_free_space(&conn)?;
 
         let sqlite_version: String = conn.query_row("SELECT sqlite_version()", [], |r| r.get(0))?;
         let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
@@ -2297,6 +2299,21 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(crate::native_evidence_delivery::SCHEMA)?;
     conn.execute_batch(crate::local_installation::SCHEMA)?;
     conn.execute_batch(crate::local_model_health::SCHEMA)?;
+    Ok(())
+}
+
+/// Give the file back once most of it is empty. Free pages are reused, so
+/// this only runs after a history was rewritten into a smaller form.
+fn return_free_space(conn: &Connection) -> Result<()> {
+    let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0));
+    let (free, pages, size) = (pragma("freelist_count")?, pragma("page_count")?, pragma("page_size")?);
+    if free * size < 256 * 1024 * 1024 || free * 2 < pages { return Ok(()); }
+    let started = std::time::Instant::now();
+    // It needs room for a second copy. The database is complete without it.
+    match conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);") {
+        Ok(()) => info!(freed_bytes = free * size, elapsed_ms = started.elapsed().as_millis() as u64, "returned free database space"),
+        Err(error) => tracing::warn!(%error, free_bytes = free * size, "the database keeps its free space"),
+    }
     Ok(())
 }
 

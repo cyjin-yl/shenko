@@ -3,6 +3,7 @@ use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {
+    crate::ledger::initialize_commit_log(conn)?;
     // Step 1 (v1): base schema, incl. the legacy `memory_entries` table.
     conn.execute_batch(SCHEMA_V1)?;
     // Rebuildable call enumeration index; no raw fact or archive schema changes.
@@ -15,7 +16,6 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         CREATE TABLE IF NOT EXISTS ledger_identity (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), ledger_id TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_commit_sequence ON commit_log(seq);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_committed_step
             ON subject_steps(branch_id, step_no) WHERE state='committed';
         -- The live timeline and the step list read one branch in commit order.
@@ -193,6 +193,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // Durable ordered public-text output parts. Append-only;
     // no row is ever updated or deleted by a migration.
     conn.execute_batch(crate::output_parts::OUTPUT_PARTS_SCHEMA)?;
+    conn.execute_batch(crate::stream_packs::SCHEMA)?;
     // Refused receipt facts and the source-event scope lookup (SPEC X04,
     //). Additive, own table only: the index over the existing
     // receipts is not unique, because a store written before the admission
@@ -946,16 +947,6 @@ CREATE TABLE IF NOT EXISTS schema_version (
 
 INSERT INTO schema_version (version)
     SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_version WHERE version = 1);
-
-CREATE TABLE IF NOT EXISTS commit_log (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    ledger_id TEXT NOT NULL,
-    seq INTEGER NOT NULL,
-    incarnation TEXT NOT NULL,
-    entity_count INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now')),
-    UNIQUE (ledger_id, seq)
-);
 
 CREATE TABLE IF NOT EXISTS tasks (
     task_id TEXT PRIMARY KEY,

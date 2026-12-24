@@ -164,13 +164,13 @@ pub struct ShellTool {
 /// authority and their durable effects.
 #[async_trait]
 pub trait ChildToolRuntime: Send + Sync + 'static {
-    /// The installed description of every allowed tool that is actually
+    /// The declaration of every allowed tool that is actually
     /// registered. An allowed tool the registry does not have is not
     /// offered: the child's catalog is the runtime's truth, not a wish.
-    fn describe_tools(
+    fn offered_tools(
         &self,
         allowed: &[shenko_types::output::ModelChildTool],
-    ) -> Vec<(String, u32, String)>;
+    ) -> Vec<shenko_types::tool::OfferedTool>;
 
     /// The same tools with their input schema and shell command.
     fn shell_tools(&self, allowed: &[shenko_types::output::ModelChildTool]) -> Vec<ShellTool>;

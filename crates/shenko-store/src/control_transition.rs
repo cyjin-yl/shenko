@@ -585,6 +585,8 @@ pub(crate) fn local_table(name: &str) -> bool {
         name,
         "schema_version"
             | "commit_log"
+            | "commit_lines"
+            | "commit_writers"
             | "ledger_identity"
             | "commit_authority_policy"
             | "subject_authority_bindings"
@@ -597,6 +599,8 @@ pub(crate) fn local_table(name: &str) -> bool {
             | "local_installation_provisioning"
             | "local_model_health"
             | "local_ended_inferences"
+            | "stream_packs"
+            | "stream_pack_messages"
             | "cognition_stamp_counter"
             | "cognition_fingerprint_memos"
     )
