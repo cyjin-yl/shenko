@@ -52,7 +52,7 @@ const MAX_NORMALIZED_BYTES: usize = 64 * 1024;
 
 /// What the caller asked to observe. The URL is frozen into S0 and every later
 /// read compares against these bytes, so a probe cannot silently retarget.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProbeInput {
     pub url: String,
@@ -575,6 +575,10 @@ impl NetProbeHandler {
 
 #[async_trait]
 impl NativeTaskHandler for NetProbeHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<ProbeInput>()
+    }
+
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {

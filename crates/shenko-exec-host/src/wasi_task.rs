@@ -56,7 +56,7 @@ const CONTRACT: &[u8] =
       deadline outcomes, freeze explicit network grants before T1 and open their sockets only \
       after arming, and retain unknown file or network effects without replay or false settlement";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WasiExecInput {
     /// Tool name, or name@version when several versions are installed.
@@ -1019,6 +1019,10 @@ impl WasiExecHandler {
 
 #[async_trait]
 impl NativeTaskHandler for WasiExecHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<WasiExecInput>()
+    }
+
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {

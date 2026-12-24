@@ -43,7 +43,7 @@ const MAX_DRAFT_BYTES: usize =
 // errors.read — read-only journal queries over runtime_error facts.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ErrorsOp {
     Search,
@@ -51,7 +51,7 @@ enum ErrorsOp {
     Read,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ErrorsInput {
     op: ErrorsOp,
@@ -395,6 +395,10 @@ impl ErrorsReadHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ErrorsReadHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<ErrorsInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "errors.read".into(),

@@ -42,7 +42,7 @@ const MAX_BODY_BYTES: usize = 16 * 1024;
 const MAX_LIST: usize = 32;
 
 /// One unit version the subject wants to read.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ReadInput {
     unit_id: String,
@@ -50,7 +50,7 @@ struct ReadInput {
 }
 
 /// The source a learned unit was derived from.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DerivedFrom {
     /// The kind of the observation: `inbox_event`, `session_event`,
@@ -64,7 +64,7 @@ struct DerivedFrom {
 }
 
 /// How the subject judged the version it wrote.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(default)]
 struct Judgement {
     /// `adopt`, `reject` or `retire`.
@@ -87,7 +87,7 @@ struct Judgement {
 }
 
 /// One piece of evidence a judgement cites.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(crate) enum JudgementEvidence {
     /// A trial attempt of this installation, bound to this unit version.
@@ -199,7 +199,7 @@ pub(crate) fn evidence_refusal_code(error: &anyhow::Error) -> &'static str {
 }
 
 /// One unit the subject wants to write down.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WriteInput {
     unit_id: String,
@@ -241,7 +241,7 @@ struct WriteInput {
     judgement: Option<Judgement>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SupersedesInput {
     revision: String,
@@ -600,6 +600,10 @@ impl CognitionReadHandler {
 
 #[async_trait]
 impl NativeTaskHandler for CognitionReadHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<ReadInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "cognition.unit.read".into(),
@@ -1242,6 +1246,10 @@ impl CognitionWriteHandler {
 
 #[async_trait]
 impl NativeTaskHandler for CognitionWriteHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<WriteInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "cognition.unit.write".into(),
