@@ -9,7 +9,6 @@ import { formatBytes } from './composer';
 import {
   ToggleGroupItem, ToggleGroupRoot, MessageRoot, ReadingViewport, ScopeTabs,
   ScrollBox, ScrollScrollbar, ScrollThumb, Button, MessageBubble, dayLabel, formatTime,
-  CollapsibleRoot, CollapsibleTrigger, CollapsibleContent,
   type Emit, type ReadingViewportHandle,
 } from './ui-kit';
 

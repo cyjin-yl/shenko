@@ -147,7 +147,7 @@ export function Composer({ node, emit, variant = 'stream' }: { node: UiNode; emi
           <Button
             variant="default"
             size="icon"
-            className="send"
+            place="send"
             label={t('composer.append')}
             disabled={!canSend}
             onClick={submit}

@@ -15,7 +15,7 @@ import {
 } from './projection';
 import { Icon } from './icons';
 import {
-  Button, DrawerContent, DrawerHeader, DrawerMask, DrawerRoot, DrawerTitle, ScrollBox,
+  Button, ScrollBox, Sheet,
   ToggleGroupItem, ToggleGroupRoot, Toggle, TransportBadge, connectionAnnouncement, type Emit,
 } from './ui-kit';
 import { ConfigSurface, ContextPanel, MemorySurface, PlaygroundSurface, TasksSurface } from './surfaces';
@@ -502,22 +502,15 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
           <span>{t('shell.more')}</span>
         </button>
       </nav>
-      <DrawerRoot
-        className="sheet-root"
-        open={moreOpen}
-        a11yLabel={t('shell.more')}
-        onOpenChange={(detail: { open: boolean }) => setMoreOpen(detail.open)}
-      >
-        <DrawerMask className="sheet-mask" />
-        <DrawerContent side="bottom" className="sheet more-sheet">
-          <DrawerHeader className="sheet-head">
+      <Sheet open={moreOpen} side="bottom" label={t('shell.more')} className="more-sheet" onClose={() => setMoreOpen(false)}>
+          <header className="sheet-head">
             <div className="sheet-title">
-              <DrawerTitle className="sheet-name">{t('shell.more')}</DrawerTitle>
+              <h2 className="sheet-name">{t('shell.more')}</h2>
             </div>
             <Button variant="ghost" size="icon" label={t('shell.closeMore')} onClick={() => setMoreOpen(false)}>
               <Icon name="close" />
             </Button>
-          </DrawerHeader>
+          </header>
           <ScrollBox className="more-scroll" viewportClassName="more-viewport">
             <ul className="more-list">
               {lenses.map((lens) => (
@@ -536,8 +529,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
               ))}
             </ul>
           </ScrollBox>
-        </DrawerContent>
-      </DrawerRoot>
+      </Sheet>
 
       <ContextPanel node={panel} projection={projection} emit={emit} onMessage={() => {
         // The card's one action: talk to the subject. Close the card, open the

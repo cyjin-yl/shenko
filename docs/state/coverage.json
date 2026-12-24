@@ -1379,7 +1379,7 @@
         "crates/shenko-ui/web/src/projection.ts:11 UI_PROJECTION_SCHEMA = shenko.ui-projection/v2 - renderer-independent semantic nodes, actions, assets and capabilities",
         "crates/shenko-ui/src/presentation.rs:197 validate_document, :479 degrade, :372 capabilities_for - capability-driven degradation for weak surfaces",
         "crates/shenko-ui/web/src/ui-kit.tsx is the only module importing @proto.ui/* (plus one type import in inspector-sizing.ts) - the boundary layer §21.2 requires",
-        "crates/shenko-ui/web/upstream-pin.json compiler.status = not_used with the explicit migration threshold; docs/evidence/ui-compiler-seam-20261106/receipt.json"
+        "crates/shenko-ui/web/upstream-pin.json compiler.status = compiled for Shenko's own Prototypes; adopted families run through the adapter; docs/evidence/ui-compiler-seam-20261106/receipt.json"
       ],
       "evidence_refs": [],
       "blockers": [],

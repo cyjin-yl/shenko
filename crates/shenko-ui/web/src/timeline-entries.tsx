@@ -4,7 +4,7 @@ import { RichDocument, type DocumentNodeView } from './document-view';
 import { partState, timelinePartTime, type ActionReceiptView, type ConnectionState, type DegradedDocument, type DocumentErrorView, type StepInspectDto, type Submission, type TimelinePart, type UiNode, type WorkView } from './projection';
 import { Icon } from './icons';
 import { Markdown } from './markdown';
-import { Button, CollapsibleRoot, CollapsibleTrigger, CollapsibleContent, Separator, dayLabel, formatTime, type Emit } from './ui-kit';
+import { Button, DisclosureRoot, DisclosureTrigger, DisclosureContent, dayLabel, formatTime, type Emit } from './ui-kit';
 import { isPage } from './slots';
 import { resolveInspectFacets, splitRuntimeToolBlocks } from './inspect-facets';
 
@@ -56,7 +56,7 @@ export function TimelineEntries({ entries, start = 0, emit, name, onOpenWork, st
     const value = entryTime(entry, stepsInspect);
     const day = value ? dayLabel(value) : '';
     const separator = day && day !== lastDay
-      ? <div className="day" key={`day-${entry.node_id}`}><Separator className="day-rule" /><span>{day}</span><Separator className="day-rule" /></div>
+      ? <div className="day" key={`day-${entry.node_id}`}><span className="day-rule" /><span>{day}</span><span className="day-rule" /></div>
       : null;
     if (separator) previous = undefined;
     if (day) lastDay = day;
@@ -230,11 +230,11 @@ function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: 
           <Button variant="ghost" size="sm" label={t('timeline.copyRound')} onClick={() => emit(node.node_id, node.action_refs[0])}>
             <Icon name="copy" size={15} /><span>{t('common.copy')}</span>
           </Button>
-          <CollapsibleRoot className="identity">
-            <CollapsibleTrigger className="identity-trigger">
+          <DisclosureRoot kind="identity">
+            <DisclosureTrigger kind="identity">
               <Icon name="info" size={15} /><span>{t('common.source')}</span>
-            </CollapsibleTrigger>
-            <CollapsibleContent className="identity-body"><dl>
+            </DisclosureTrigger>
+            <DisclosureContent kind="identity"><dl>
               <div><dt>message</dt><dd>{part.message_id}</dd></div>
               <div><dt>part</dt><dd>{part.part_id}</dd></div>
               <div><dt>revision</dt><dd>{part.part_revision}</dd></div>
@@ -242,8 +242,8 @@ function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: 
               <div><dt>request / attempt</dt><dd>{part.request_id ?? t('common.unknown')} / {part.attempt_id ?? t('common.unknown')}</dd></div>
               {usageSummary && <div><dt>usage</dt><dd>{usageSummary}</dd></div>}
               <div><dt>{t('common.state')}</dt><dd>{state.committed ? t('timeline.committed') : t('timeline.durableUncommitted')}</dd></div>
-            </dl></CollapsibleContent>
-          </CollapsibleRoot>
+            </dl></DisclosureContent>
+          </DisclosureRoot>
         </>}</footer>
       </div>
     </article>

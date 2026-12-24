@@ -1,38 +1,36 @@
-/**
- * Shenko's own Prototypes run through the upstream React adapter (decision
- * 0010): upstream retired the compiler they were built with, and they return
- * to compiled output only when the new compiler compiles these same files
- * unchanged. These checks read the real source; they do not render.
- */
+/** Shenko's own controls are compiled from prototypes/*.proto.ts (decision 0010). */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, readdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { build } from 'esbuild';
 
-const webRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const pin = JSON.parse(readFileSync(join(webRoot, 'upstream-pin.json'), 'utf8'));
-const read = (relative) => readFileSync(join(webRoot, relative), 'utf8');
+const webRoot = fileURLToPath(new URL('../', import.meta.url));
+const output = await build({
+  stdin: {
+    contents: `import { createElement as h } from 'react';
+      import { renderToStaticMarkup } from 'react-dom/server';
+      import { Button, Toggle, DisclosureRoot, DisclosureTrigger, DisclosureContent, MessageBubble } from './src/ui-kit.tsx';
+      export const html = (...args) => renderToStaticMarkup(h(...args));
+      export { h, Button, Toggle, DisclosureRoot, DisclosureTrigger, DisclosureContent, MessageBubble };`,
+    resolveDir: webRoot, sourcefile: 'prototypes-consumer.tsx', loader: 'tsx',
+  },
+  bundle: true, write: false, format: 'cjs', platform: 'node', jsx: 'automatic', tsconfig: `${webRoot}/tsconfig.json`,
+  alias: { react: `${webRoot}/node_modules/react`, 'react-dom': `${webRoot}/node_modules/react-dom` },
+  define: { 'process.env.NODE_ENV': '"production"' },
+});
+const module = { exports: {} };
+new Function('module', 'exports', 'require', output.outputFiles[0].text)(module, module.exports, process.getBuiltinModule('node:module').createRequire(import.meta.url));
+const { html, h, Button, Toggle, DisclosureRoot, DisclosureTrigger, DisclosureContent, MessageBubble } = module.exports;
 
-test('every pinned Shenko Prototype is authored source adapted at runtime', () => {
-  assert.deepEqual(pin.own_prototypes, ['transport-badge', 'message-bubble']);
-  assert.equal(pin.compiler.status, 'not_used');
-  const kit = read('src/ui-kit.tsx');
-  for (const name of pin.own_prototypes) {
-    const source = `prototypes/${name}.proto.ts`;
-    assert.ok(existsSync(join(webRoot, source)), source);
-    assert.match(read(source), /export default definePrototype\(/, source);
-    const local = kit.match(new RegExp(`^import (\\w+) from '\\.\\./prototypes/${name}\\.proto';$`, 'm'));
-    assert.ok(local, `ui-kit imports ${source}`);
-    assert.match(kit, new RegExp(`= adapt\\(${local[1]}\\);`), `${name} goes through the adapter`);
-  }
+test('the controls render their roles, states and Shenko styles', () => {
+  const send = html(Button, { size: 'icon', place: 'send', label: 'Send', disabled: true }, 'x');
+  for (const part of ['role="button"', 'aria-disabled="true"', 'tabindex="-1"', 'sk-button-icon', ' send"', '>Send</span>']) assert.ok(send.includes(part), part);
+  assert.match(html(Toggle, { active: true, label: 'Wrap', onChange() {} }, 'x'), /sk-toggle is-active/);
+  assert.match(html(MessageBubble, { side: 'self', tail: true, tone: 'steer' }, 'hi'), /class="shenko-bubble shenko-bubble-self shenko-bubble-tail shenko-bubble-steer"[^>]*>hi</);
 });
 
-test('no UI source imports compiled Prototype output or a compiler', () => {
-  for (const name of readdirSync(join(webRoot, 'src'))) {
-    if (!/\.tsx?$/.test(name)) continue;
-    const source = read(`src/${name}`);
-    assert.doesNotMatch(source, /generated\/prototypes|\/compiler['/]/, name);
-  }
-  assert.ok(!existsSync(join(webRoot, 'compiler.mjs')));
+test('a disclosure keeps its body off the page until it is open', () => {
+  const row = (open) => html(DisclosureRoot, { open }, h(DisclosureTrigger, null, 'line'), h(DisclosureContent, null, 'body'));
+  assert.match(row(false), /aria-expanded="false"/);
+  assert.ok(!row(false).includes('body<'));
 });

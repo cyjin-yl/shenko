@@ -226,21 +226,21 @@ def differences(expected, actual, path='manifest'):
 
 
 def own_prototypes(web, pin, manifest):
-    """Shenko's own Prototypes run through the adapter, not a compiler.
+    """Shenko's own Prototypes are compiled; adopted families use the adapter.
 
-    The manifest must say so for exactly the pinned set, and the build must
-    not have produced any compiler or compiled-Prototype output.
+    The manifest must say so for exactly the pinned sets, and name the source
+    bytes that were compiled.
     """
     if manifest['compiler'] != {'status': pin['compiler']['status'], 'runtime_imported': False,
                                 'note': pin['compiler']['note']}:
         raise ValueError('The rebuilt manifest misstates the compiler facts')
-    realised = [entry['prototype'] for entry in manifest['realisation']['adapter'] if 'prototype' in entry]
-    if manifest['realisation']['compiled'] or realised != pin['own_prototypes']:
-        raise ValueError('Shenko Prototypes must all be realised through the adapter')
-    for leftover in ('generated/compiler', 'generated/prototypes'):
-        if (web / leftover).exists():
-            raise ValueError(f'The build produced compiler output: {leftover}')
-    return {name: record(inside(web, f'prototypes/{name}.proto.ts')) for name in realised}
+    sources = {name: record(inside(web, f'prototypes/{name}.proto.ts')) for name in pin['own_prototypes']}
+    compiled = {entry['prototype']: entry['source_sha256'] for entry in manifest['realisation']['compiled']}
+    if compiled != {name: value['sha256'] for name, value in sources.items()}:
+        raise ValueError('The compiled Prototypes differ from the pinned sources')
+    if [entry['family'] for entry in manifest['realisation']['adapter']] != pin['adopted_families']:
+        raise ValueError('The adapted families differ from the pin')
+    return sources
 
 
 def check(output):

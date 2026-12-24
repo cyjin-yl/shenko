@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { text as t } from './messages';
 import { Icon } from './icons';
-import { CollapsibleContent, CollapsibleRoot, CollapsibleTrigger } from './ui-kit';
+import { DisclosureContent, DisclosureRoot, DisclosureTrigger } from './ui-kit';
 import { WorkRow } from './work-row';
 import { StepCalls } from './step-calls';
 import { callHint } from './threads';
@@ -141,13 +141,13 @@ function StepInputsFacet({ step }: { step?: StepInspectDto }) {
   const total = inputs.length + prompts.length;
   if (total === 0) return null;
   return (
-    <CollapsibleRoot className="work-row">
-      <CollapsibleTrigger className="work-row-trigger">
+    <div className="work-row"><DisclosureRoot>
+      <DisclosureTrigger>
         <Icon name="chevron" size={12} />
         <span className="work-row-title">{t('inspect.inputs')}</span>
         <span className="work-row-hint">{t('inspect.inputsCount', { count: total })}</span>
-      </CollapsibleTrigger>
-      <CollapsibleContent className="work-row-body">
+      </DisclosureTrigger>
+      <DisclosureContent>
         {inputs.length > 0 && (
           <div className="inspect-subblock">
             <div className="inspect-subhead">{t('inspect.perturbations')}</div>
@@ -187,8 +187,8 @@ function StepInputsFacet({ step }: { step?: StepInspectDto }) {
             </ul>
           </div>
         )}
-      </CollapsibleContent>
-    </CollapsibleRoot>
+      </DisclosureContent>
+    </DisclosureRoot></div>
   );
 }
 

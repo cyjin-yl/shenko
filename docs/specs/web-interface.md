@@ -310,291 +310,53 @@ Inspect 显示每一个已提交轮次，没有正文的也显示。一轮里的
 | `registerRecordView` | keyed，按 `operation_name` | 轨迹中一种封存记录的呈现；未登记的记录显示为名称与状态，不丢失 |
 
 **仍用 Proto-UI。** 会话列表、视图切换与镜头栏是上游 toggle-group（列表为 vertical
-方向，单选、方向键与 roving focus 由上游提供）；委派展开用上游 collapsible；气泡是
-Shenko 自己写的 `prototypes/message-bubble.proto.ts`，经上游 React adapter 运行
-（[决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)：
-上游已退役原先编译它的 compiler），`side/tail/tone` 由 Prototype 规则决定外观，消息内容走匿名 slot，
-因此正文更新是普通 React 内容。注意 Proto-UI 规格 C-PROPS-0014：props 变化本身不触发重绘；模板直接读取 prop 的 Prototype 要 `def.props.watch([...], (run) => run.update())`（transport-badge 即如此），运行时 React adapter 默认 `autoUpdateOnPropsChange` 会掩盖这一点；将来换回编译产物时，缺少它就不会重绘。
+方向，单选、方向键与 roving focus 由上游提供）；折叠行与气泡是 Shenko 自己的 Prototype，
+在构建期编译（[§6](#6-compiler-mode)），内容走匿名 slot，因此正文更新是普通 React 内容。
 Proto-UI 的 slot 优势在于：Prototype 与宿主无关（React/Vue/Web Component/编译产物），
 anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界面交付 Prototype，外壳
 用 adapter 放进上表的 slot，同一份界面可被不同宿主渲染。
 
-## 6. Proto-UI pin
-
-`web/upstream-pin.json` 当前固定到 Proto-UI 主线
-`206da75b4772e676dde10ac4f171ce66b628afcf`（#2179 合入后的 main，2026-12-02），
-上一主线消费版本是 `710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057`，相隔 926 个上游提交。
-`@proto.ui/adapter-react`、`@proto.ui/prototypes-shadcn`、`@proto.ui/cli`
-三个公开入口均为 `0.3.0-rc.1`。上游 `pnpm-lock.yaml` 摘要为
-`783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1`。
-
-两个 pin 之间：
-- 上游 [#1915](https://github.com/Proto-UI/Proto-UI/pull/1915) 退役了原先编译
-  Shenko 自有 Prototype 的 compiler，换成新的 0.4 compiler。按
-  [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)，
-  `transport-badge` 与 `message-bubble` 改经运行时 adapter；Shenko 不再打包或运行任何
-  compiler，`web/compiler.mjs` 已删除，构建清单记 `compiler.status: not_used`。
-- 已采用的 16 个 family 中有 7 个的上游源码有改动：card、context-menu、collapsible、
-  toggle-group、resizable、tabs、dropdown。
-
-本次在 Node `24.22.1`、pnpm `10.32.1` 上重新完成：
-- 42 个包的公开依赖闭包构建；
-- `pnpm check`；
-- 78/78 项 Web 测试；
-- 正常静态构建，源码输入前后不变；
-- 在 demo 数据上用 Chromium 查看桌面与手机布局：气泡与连接状态都按 `data-pui-style` 规则正确着色，没有页面错误。
-
-四个浏览器观察器旅程本次仍**未运行**，提交字节以 CI 的独立重建为准。
-新 compiler 是否能原样编译这些文件，本次没有测量。见
-[本次主线升级记录](../evidence/proto-ui-mainline-206da75-20261202.md)。
-
-### 此前 pin：`710a90df`（2026-11-25）
-
-此前 `web/upstream-pin.json` 固定到 Proto-UI 主线
-`710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057`（#1859 合入后的 main，2026-11-25），
-上一主线消费版本是 `6ca8f262a074ed19cb24b35d5cc199b5b0e23e08`。
-`@proto.ui/adapter-react`、`@proto.ui/prototypes-shadcn`、`@proto.ui/cli`
-三个公开入口均为 `0.3.0`，与构建期 compiler 来自同一提交；
-这是精确源码消费版本，不是 compiler 的 registry 发行。
-
-两个 pin 之间：
-- compiler 源码树不变，只有 README 把 props 更新调度改绑到草案
-  C-LIFECYCLE-0003 / C-LIFECYCLE-0002；`spec/contracts` 没有变化。
-- 已采用的 16 个 family 中有 10 个的上游源码有修正。
-- 上游 lock 字节不变。
-
-本次在 Node `24.22.1`、pnpm `10.32.1` 上重新完成：
-- 42 个包的公开依赖闭包构建；
-- `pnpm check`；
-- 69/69 项 Web 测试；
-- 正常静态构建，源码输入前后不变。
-
-App 浏览器观察器本次**未运行**：它要求非 root 用户启用 Chromium sandbox，
-这台容器没有获准创建这样的用户。所以本 pin 不声明浏览器场景通过；
-提交字节以 CI 的独立重建为准。
-
-同一证据另附一次只编译不挂载的探测，覆盖已采用 family：
-- 48 个部件中 29 个能编译；
-- 7 个 family 全部部件可编译：button、card、input、message-scroller、
-  scroll-area、separator、toggle；
-- 其余 9 个 family 各自的首处诊断，逐部件记录在证据里。
-
-探测不改变下文“16 个 family 均经运行时 adapter”的事实。见
-[本次主线升级记录](../evidence/proto-ui-mainline-710a90d-20261125.md)。
-
-### 此前 pin：`6ca8f262`（2026-11-25）
-
-此前 `web/upstream-pin.json` 固定到 `6ca8f262a074ed19cb24b35d5cc199b5b0e23e08`
-（PR #411 审查更新），上一主线消费版本是 `b939afe35d30a1a436766d80beea7093a46e4fb2`。
-
-PR #411 原候选 `178349813eecbf0edfda79d8f7ef185b0831d500` 已由本次 pin
-替代；原候选的构建与浏览器声明仍只属于当时的源码和环境，不转记为当前版本通过。
-首次应用验证绑定 Shenko 源码 `cf0d0b63` 与上游 `bdc564c0`，原始回执保留。
-最终 R3 在 Shenko 生产源码 `cb425ba8` 与上游 `6ca8f262` 上重新执行，
-使用 Node `24.22.1`、pnpm `10.32.1` 完成 42 个包的公开依赖闭包构建、
-`pnpm check`、69/69 项 Web 测试和正常静态构建，产出 12 个带摘要的资源。
-Files、IM、Inspector、Tree 与阅读共 16 个实际 App 浏览器场景通过。
-这些结果证明本次消费路径；完整 compiler 的结果与其保持独立绑定。
-
-完整 compiler 测试已在 `bdc564c0` 实际运行并失败：314 个文件中
-307 通过、5 失败、2 跳过；测试为 4,939 通过、4 失败、98 跳过。
-失败包括 target-alignment 的 root-space-observer 依赖闭包、
-nativeTransition 的严格 channel 类型，以及 Drawer 有界拒绝的诊断/span
-预期不一致。`bdc564c0` 与 `6ca8f262` 的 compiler 源码树相同；
-这项源码比较不等于在新 pin 上重新执行完整测试，也不把原失败改为通过。
-两次 pin 之间的公开 CLI 样式生成器及已采用 family 变化，
-由当前 R3 应用重建、浏览器结果与独立增量检查记录说明。
-
-`6ca8f262` 的增量检查中，四个 Shadcn Button 编译 profile 通过；
-四个未采用的 Brutalist profile 因新增 `new Set` 触发 `PUI1008`，
-另四个全族样式闭包扫描触发原 120 秒超时。这些失败保持原始结果，
-不能将本次消费路径通过表述为整个上游通过。
-
-原始失败、各轮产物摘要与增量检查结果见
-[PR #411 审查记录](../evidence/pr411-review-20261125.md)。
-本次 App 通过不代表完整 compiler、全部 family 编译迁移或真实主体验收通过。
-
-此前 `b939afe35d30a1a436766d80beea7093a46e4fb2` 从
-`f24720f870cd76f86c81ee8343359486afd3f0de` 升级的源码、资源与验证绑定，
-保留在[当时的主线升级记录](../evidence/proto-ui-mainline-b939afe-20261124.md)。
-
-此前 Sprint 2 整合候选 `5cb80eb937f20982dd7dc8cbc93a90e91d665c31`
-及其前代 `6a9b575fbe744ccb2f54d1e45336ccc195f401f1` 的消费证据，
-保留在[当时的集成记录](../evidence/sprint2-consumer-integration-5cb80eb9/README.md)。
-
-此前 `ad39435aeb3589d3bc52de3cbd1f4cdd375cec68` 整合 main
-`39ca4f7729cde9a3ebb3abfd4fd987d9db57e4de` 与共享 follow-tail pause，
-并保留 `8fcde0e1e522762969e89c0343a78179edb8c89e` 的全部祖先改动。
-那次 [Proto-UI PR #1723](https://github.com/Proto-UI/Proto-UI/pull/1723) 候选
-的迁移与真实运行边界仍见[共享 follow-tail 验证记录](../evidence/proto-follow-tail-20261122.md)，
-不能把旧候选的回执重新标成当前版本的验收。
-
-此前 main 的 `web/upstream-pin.json` 从 `795b1b4958333cf904547e484acb4de9d4b3ee80`
-固定到其直接子提交 `8fcde0e1e522762969e89c0343a78179edb8c89e`，采用
-[上游 #1682](https://github.com/Proto-UI/Proto-UI/pull/1682) 的 compiler 测试挂载时序补正。
-原 [#1671](https://github.com/Proto-UI/Proto-UI/pull/1671) 已合入；其帧队列排空仍可能早于
-Happy DOM 的挂载 mutation 投递。新夹具在原 RAF 接管期内等待公开的
-`happyDOM.waitUntilComplete()`，再判断帧队列是否为空；原八轮预算、测试期限、
-四项拒绝、50/70 位置断言、29 个断言及全部 28 项测试保持。新提交只改测试和
-诊断记录，上游运行代码与 lock 字节不变；不同时引入上游 main 的其他改动。
-原 c931 Nightly 失败、受控红绿对照及未插桩的 28 项回执见
-[运行证据](../evidence/nightly-environment-20261122.md#c931526c-compiler-failure-and-mutation-delivery-fix)。
-pin 更新本身不代表生成资源已更新或完整新 Nightly 已通过；这两项分别需要真实
-producer、独立重建和新候选完整回执，原失败记录保持不变。
-上述 `8fcde0e1` 候选的三个公开入口使用 `0.3.0-alpha.2`，
-上游 `pnpm-lock.yaml` 摘要为
-`6e21c4b8444ca5e4a2e427287a76a346137b65d76403579942269bfea1fc7fe8`，
-与它的上一消费候选锁字节相同；这些旧版本事实保持原有绑定。
-
-`710a90df` 的上游 `pnpm-lock.yaml` 摘要（与 `6ca8f262` 相同）为
-`eae18430bd967c94def36809b6d3305fa156a96548b08215a18dfe8a43923c07`。
-界面实际采用的 **16 个上游 shadcn family 均经运行时 adapter**：
-button、textarea、scroll-area、message-scroller、collapsible、drawer（主体详情）、
-toggle-group（视图与会话切换）、toggle（代码软换行）、input（认领、配置）、
-separator（日期分隔）、resizable（Inspector）、tree（Tasks 与 Playground）、
-card、tabs、context-menu、dropdown（DropdownMenu；后四项用于 Playground）。
-Shenko 自有的 **2 个 Prototype**（transport-badge、message-bubble）自 pin
-`206da75b` 起也经运行时 adapter（此前由 `710a90df` 的 compiler 在构建期编译）；
-新增 adapter family 不计入编译迁移完成数。
-本次实际生成的两个 React DOM Prototype 未引入 `nativeSupport`；
-16 个上游 family 仍由运行时 adapter 执行，不能据此推断未消费的 native
-生成路径或完整 compiler 测试已经通过。
-tooltip 未采用：其 trigger 自身可聚焦，包住按钮会产生
-双重 Tab 停靠。
-
-构建时由该提交的 `scripts/build/public-packages.mjs` 解析 pin 中
-`adapter-react`、`prototypes-shadcn`、`cli` 三个入口的依赖闭包，而不是调用
-另一份源码或使用旧提交的 `dist`。本 pin 的闭包为 42 个包；这不代表全部
-上游适配器均已构建或运行。`PROTO_UI_SOURCE` 必须通过真实 Git HEAD 和 lock
-摘要校验，完整静态构建必须提供 `PROTO_UI_BUILD_RECEIPT` 绑定这次上游构建。
-缺失凭据时在写入静态产物之前失败；`--prototypes-only` 保持独立的类型检查准备路径。
-使用规范版本 Node `24.22.1`、pnpm `10.32.1` 与锁定的
-依赖运行类型检查和 `web/build.mjs`，由真实 adapter、esbuild 和官方 CLI
-生成资源、样式、许可及带资源摘要的 manifest。Rust 将这些资源嵌入二进制，
-因此资源重建之后还必须重新编译并启动 UI；修改 manifest 或只打开旧二进制
-不能证明升级生效。
-
-浏览器构建对整个依赖图显式使用 Shenko 的 tsconfig，并拒绝直接进入上游
-`packages/**/src` 的浏览器依赖。这样公共包只通过审定的 `dist` exports 消费，
-不会因上游开发用 `paths` 把 `core/src` 与 `core/dist` 混入同一页面。自 pin
-`206da75b` 起构建不再运行任何 compiler。
-
-### compiler：构建期编译 Shenko 自己的 Prototype（到 pin `710a90df` 为止）
-
-**现状（pin `206da75b` 起）：** 上游 #1915 退役了下面描述的 compiler，按
-[决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)，
-两个自有 Prototype 改经运行时 adapter。`web/compiler.mjs`、`generated/compiler/`、
-`generated/prototypes/` 都已不存在；`pnpm check` = `node build.mjs --link-only && tsc --noEmit`；
-`build-manifest.json` 的 `compiler` 只记 `status: not_used`、`runtime_imported: false` 与原因。
-`web_assets.py` 改为核对这三项事实与两个 Prototype 的源文件，不再核对 compiler 字节。
-以下是此前的做法，保留作历史。
-
-该 pin 的 `@proto.ui/compiler` 是私有源码包：默认导出指向
-`./src/index.ts`，另有源码 `./browser` 入口；没有 `dist`，也不在 42 个公开包的构建选择里。
-上游另外提供独立的 source-pinned artifact 构建路线；那不代表 registry 发行。
-Shenko 本次保留已审计的**构建期源码编译**路径（`web/compiler.mjs`），浏览器不导入 compiler：
-
-- 用同一份审查过的源码，审计 `packages/compiler/package.json` 的包身份、私有标记
-  与 `exports` 入口，再对其 `src/` 计算确定性目录摘要；
-- 用工作区锁定的 esbuild 把该 TypeScript 模块图打成一份 Node ESM
-  （`generated/compiler/`），`typescript` 保持外部依赖（compiler 声明 `^5.0.0`，
-  由 web 锁定的 devDependency 满足）；`@floating-ui/dom` 由声明它的
-  `packages/modules/positioning` 安装副本解析并记录版本与摘要；
-- 用 `compileFile` 编译 `web/prototypes/*.proto.ts`（Shenko 自己写的
-  Prototype），profile 为 `react-dom-source-v1`，输出 create-only 写入
-  `web/generated/prototypes/<name>/`，含 compiler 自己的 `provenance.json`；
-- 浏览器 bundle 只导入生成的 React DOM 源码，因此 manifest 记
-  `runtime_imported: false`；compiler 源码摘要、bundle 摘要、每个 Prototype
-  的源字节摘要与生成摘要都写进 `build-manifest.json` 的 `compiler` 事实里。
-
-`web/generated/` 是构建产物、不入库；`tsc` 需要先有这次编译，因此
-`pnpm check` = `node build.mjs --prototypes-only && tsc --noEmit`。
-
-当时界面上的 transport 状态徽标就是这个编译产物（现经 adapter）：Prototype 只负责呈现（props
-`label`/`tone` 与 token 样式），连接事实、文案与推理仍留在
-`react-renderer.tsx`，没有搬进 compiler 或 Prototype。
-
 <a id="6-compiler-mode"></a>
-### compiler 模式是目标（owner 决定，2026-11-13）
+## 6. Proto-UI：自己的控件编译，上游 family 经 adapter
 
-owner 决定：Shenko 的界面以 compiler 模式交付。运行时 adapter 是上游 family
-在当前 pin 上完成源码编译与行为验收前的过渡桥，不是终点。
+`web/upstream-pin.json` 记录当前采用的 Proto-UI 提交、锁文件摘要、三个公开入口
+（`adapter-react`、`prototypes-shadcn`、`cli`）的版本，以及每一部分怎样实现。
+这里只写规则；历次升级的事实在 Git 历史与 `docs/evidence/`。
 
-**Why（实测，候选 `c0497fb`，Proto-UI `35195a6`，React 19.3.1 production，
-headless Chromium）：**
+**自己的控件。** `web/prototypes/*.proto.ts` 用 0.4 author API 编写：按钮、开关、
+折叠行（root/trigger/content）、消息气泡、连接状态。规则：
 
-- **体积。** `app.js` 压缩后 1092.5 KiB（gzip 312 KiB）。其中 Proto-UI 的
-  runtime、adapter、modules、prototypes 及其依赖约 680 KiB；react-dom 是 205 KiB，
-  Shenko 自己的源码是 152 KiB。
-- **同一个 Prototype，两种宿主。** `message-bubble` 挂载 150 个：
-  - 编译产物和纯 DOM 在误差之内；
-  - 经 adapter 多 83 ms。
-- **上游 shadcn family 经 adapter 的开销。**
-  - button：每个实例挂载约 2 ms。
-  - toggle-group：挂载是超线性的（150 项要 6.0 s）。根因在上游，见下文。
-- **真实界面（demo 数据）。** 对话与 Inspect 来回切换，每次 50–138 ms。十次切换里，
-  Proto-UI 的 JS 时间是 693 ms，React 是 130 ms，Shenko 是 71 ms。
+- 行为来自上游 base（`asButton`、`asToggle`、`asCollapsible*`）：按压、焦点、键盘、
+  无障碍名称与展开状态都由它负责。Shenko 的文件只声明用哪些样式，不重写行为。
+- 样式是 `web/src/app.css` 里的类名。位置不同的外观用枚举 prop 表达（按钮的 `place`、
+  折叠行的 `kind`）；编译产物不接受任意 `className`。
+- `web/build.mjs` 在类型检查和打包之前，用 pin 里的 compiler 把它们编译成 React 源码，
+  写到不入库的 `web/generated/prototypes/`。浏览器不导入 compiler；编译产物只带
+  上游的小段支持代码（`packages/compiler/src/support`）。
+- `build-manifest.json` 的 `realisation.compiled` 记下每个原型源文件的摘要，
+  CI 用独立重建核对。
 
-**2026-11-13 的历史迁移阻塞。** 以下 0/216 与诊断表来自上述 Proto-UI
-`35195a6` / Shenko 候选 `c0497fb`，不代表之后任何 pin 的编译准入范围。
-当时 compiler 能编译的 shadcn 文件是 0/216；每个已采用 family 的首处诊断如下
-（`react-dom-source-v1`）。当时 shadcn 层全部卡在
-`PUI1003 Unsupported source package @proto.ui/prototypes-base/*`；
-解决这一层后，base 层还有：
+**上游 family。** 其余已采用的 shadcn family 经运行时 adapter，直到上游 compiler 能编译
+它们的全部部件。同一个 family 的部件不能一半编译、一半走 adapter，因为它们共享上下文。
+adapter 的焦点范围只认识 adapter 控件，所以编译控件不放进 adapter 的抽屉或对话框；
+模态面板用浏览器原生 `<dialog>`（`ui-kit.tsx` 的 `Sheet`）：焦点留在面板内、页面不可操作、
+Esc 关闭、焦点归还，都由浏览器负责。
 
-| family | base 层阻塞 |
-| --- | --- |
-| button | 无，base 可编译；shadcn 层只差包解析 |
-| toggle | `PUI1004` 子节点里的三元表达式 |
-| toggle-group | `PUI1004` 模块级运行时绑定；context 嵌套崩溃（#295 F1） |
-| collapsible | `PUI1003 defineHook`；context 嵌套崩溃 |
-| scroll-area | `PUI1006` context 值类型、非原始 prop、语义句柄进入数组 |
-| input、textarea | `PUI1003 asControlLabel` |
-| separator | `PUI1006` 只准入已声明的原始 prop |
-| drawer | `defineHook`、`asAxisInput`、数据类型、模板插值 |
+**实测（2026-12-24，Proto-UI `61b006cf`，React 19.3.1 production，headless Chromium）。**
+一行含一个气泡、一组折叠行和一个按钮，共 40 行：
 
-当前实际交付仍由 `build-manifest.json.realisation` 说明：transport-badge 与
-message-bubble 经 compiler 生成，已采用的上游 family 仍经 adapter。
-后续切换需要在当前精确 pin 上逐 family 重验编译、事件、焦点与生命周期；
-这次版本升级不把历史阻塞表换成未经本轮验收的通过率。
+| | 挂载 | 更新 | 卸载 |
+| --- | --- | --- | --- |
+| adapter | 386 ms | 9.3 ms | 154 ms |
+| 编译产物 | 23 ms | 7.5 ms | 12 ms |
 
-**禁止的捷径。** 在 Shenko 里用 compiler 可编译的子集重写这些 family，或者构建前把
-shadcn/base「拍平」成本地文件再编译，都不允许。那样焦点、无障碍和 collection 行为就和
-上游分叉了，也正是 #295 审计列出的禁止做法。
+真实界面（demo 数据）从对话切到 Inspect：220 ms 降到 114 ms。`app.js` 从 1.45 MB 变为
+1.51 MB，因为 0.4 的 adapter 本身变大；体积要等 adapter 上的 family 迁走才会下降。
 
-**迁移规则。**
-
-- **切换条件。** 某个 family 同时满足下面两点时，才在 `ui-kit.tsx` 这一处边界换成
-  编译产物：
-  - pin 的 compiler 能编译上游的 shadcn 版本；
-  - 差分一致性注册表覆盖了它的行为，包括焦点与 disabled（F7）、props 更新（F5）、
-    context（F1、F4）。
-- **记录。** 切换时记录前后的实测数字。
-- **顺序。** 按实测成本排：
-  1. toggle-group（会话列表、视图切换、镜头栏）；
-  2. button；
-  3. collapsible；
-  4. scroll-area；
-  5. input、textarea；
-  6. toggle、separator、drawer。
-- **体积。** 上述历史候选的编译产物每个组件各带一份辅助运行时：当时两个小组件就是 40 KiB（#295 F6）。
-  所以体积要等 F6 解决后再比较，不能假设 compiler 一定更小（§21.2）。
-- **插件界面。** 插件界面以 Prototype 交付。目标是在安装时编译；在此之前，插件界面
-  经 adapter 渲染。
-
-**过渡期的上游修复。** toggle-group 超线性的根因在上游：
-- anatomy 每次查询都按 `compareDocumentPosition` 重排整个域；
-- collection item 的 meta 通道又会算自己的位置；
-- 一次结构变化时，域里每个监听实例都各自重排一遍。
-
-修复让一轮通知内每个域只排一次序，并且只返回 meta。150 项从 6.0 s 降到 0.42 s，
-300 项是 1.34 s。这是会话分支 `5db86b49` 的历史数据。新 pin 包含上游主线的
-通知内比较与逻辑域查询复用（`dd69435b`、`805766c2`）以及按 family 枚举 claim
-（Proto-UI #1523）。这些提交的耗时需要独立测量。
-
-界面验收需实际切换页面并对照当前接口与嵌入 manifest；壳层可见、HTTP 200
-或构建成功均不足以证明页面可用。独立 UiServer 的只读页面验证不替代真实
-主体、provider、持久输入和流式接线验收。
+**构建。** `PROTO_UI_SOURCE` 指向 pin 的真实检出，`PROTO_UI_BUILD_RECEIPT` 指向该提交
+`scripts/build/public-packages.mjs` 的完整回执；缺任何一个都在写入静态产物之前失败。
+公共包只经 `dist` 导出进入浏览器，唯一的例外是上面的支持代码。Rust 把静态资源嵌入
+二进制，因此重建资源之后还要重新编译并启动，才能说界面已经升级。
 
 ## 7. 依赖与集成注记
 
@@ -604,7 +366,7 @@ shadcn/base「拍平」成本地文件再编译，都不允许。那样焦点、
   未接线时 `streaming:false`，全部测试不依赖流。
 - server.rs 中的 `media_runtime` 字段/`with_media_runtime()` 归 **ArchMedia**。
 - 父代执行：cargo check/test（shenko-store + shenko-ui）、
-  `node build.mjs --prototypes-only` + `tsc --noEmit`、`node build.mjs`、
+  `pnpm check`、`node build.mjs`、
   原生浏览器验证、发布前 pin 新鲜度。构建产物（`src/static/*`）与 Rust 嵌入
   由父代重建；未重建时不得声称界面已升级。
 
@@ -1083,12 +845,6 @@ Committed replay also requires an explicit subject through the Store and outbox 
 
 Rendered subject parts and their copy actions use the original `(message_id, part_id)` pair, so different rounds' `text/0` parts retain independent identities. Work lenses observe the durable active manifest digest as well as the authored revision; adoption can therefore refresh a page without another content write. The adopted revision label comes from the actual adopted response header, and an unchanged page retains its frame.
 
-## Pending-mount compiler pin
-
-The November 13 build advanced from `35195a6e6f1ba6a7d800da0029f2683013abd18b` to `41282cb0ddc39283826e52e9932be123fc83eb47`. The lock digest and package versions stayed fixed for that build, and the three public entry points built a 42-package dependency closure. [Proto-UI PR #1459](https://github.com/Proto-UI/Proto-UI/pull/1459)
-
-The compiler preserves an explicit `run.update()` issued after the first mount frame is rendered and before that frame is acknowledged. Mount acknowledgement credits the pending dirty intent so the next frame can present the current value. Shenko retains its authored Props watcher and regenerates both Prototypes through the pinned compiler. This update does not settle the wider Adapter defaults, update-ownership and diagnostic questions in [Proto-UI issue #1453](https://github.com/Proto-UI/Proto-UI/issues/1453).
-
 ## Task roles and canonical display implementation
 
 `TaskSummary.role` is a typed read-model field shared by `/api/tasks` and
@@ -1318,59 +1074,6 @@ inline-script source references; no Rust build/tests ran), and
 `pr293-conversation-app-r1/runtime.json` (failed before HTTP readiness).
 The later successful receipts do not rewrite those outcomes or the historical
 acceptance ledger.
-
-## Proto-UI mainline pin 2026-11-18
-
-The build pin advances from `7521cd501f454b4e013ec6e9656fb4b6e4951514` to the
-Proto-UI mainline head `3a537056b14bc8fd143d67ff63a55b2334981690` (247 commits
-later). Changes at this pin:
-
-- **Packages.** The three public entries move from `0.3.0-alpha.1` to
-  `0.3.0-alpha.2`.
-- **Lock.** The upstream `pnpm-lock.yaml` digest is now
-  `e374ba03f76079fd191d63c2da1f62861b7e90bbeba64a0b310027fc2c15b7f8`.
-- **Closure.** The 42-package public closure was rebuilt at this commit.
-- **Anatomy ordering.** The upstream mainline now carries its own fix for
-  anatomy ordering cost during notifications (#1487). Within one notification
-  pass it reuses logical domain reads and host comparisons, and it notifies
-  only the current family's subscribers. The local Proto-UI patch `5db86b49`
-  recorded in §6 is therefore not proposed upstream.
-
-Checked on this pin:
-
-- The Shenko bundle was regenerated through `web/build.mjs`, with both Shenko
-  Prototypes compiled by the pinned compiler.
-- `tsc` passes, and the web tests pass (36).
-- The demo IM and its team thread load in Chromium with no page errors.
-- Not yet measured at this pin: the adapter cost figures in §6 and the
-  toggle-group mount numbers.
-
-## Proto-UI mainline pin 2026-11-19
-
-The build pin advances from `3a537056b14bc8fd143d67ff63a55b2334981690` to the
-Proto-UI mainline head `af43d613171fe18a8acf61fe3fbffec5610f67a1` (97 commits
-later). The public entries stay at `0.3.0-alpha.2` and the upstream lock
-digest is unchanged. Upstream changes in this range are mostly anatomy
-dispatch performance (stable subscriber cursors and a retained live
-subscriber list), adapter regressions, website density repairs and release
-documentation. The public closure was rebuilt at this commit and the bundle
-regenerated through `web/build.mjs`; `tsc` and the web tests pass, and the
-demo IM loads in Chromium with no page errors.
-
-## Compiled and adapter parts, 2026-11-19
-
-The build manifest's `realisation` field says how each part of the UI is realised:
-
-- **Compiled at build time.** Shenko's own Prototypes (`message-bubble`, `transport-badge`).
-- **Runtime adapter.** Each adopted upstream family, until the pinned compiler accepts it.
-
-At pin `af43d613` the compiler accepts none of the nine adopted families. It stops at three layers:
-
-1. the base package declares no `proto` source exports;
-2. the shadcn style-scope context and per-family constant tables are rejected as top-level runtime bindings (PUI1004);
-3. drawer needs Axis Input lowering, which the compiler does not implement.
-
-[shenko#335](https://github.com/cyjin-yl/shenko/issues/335) records the exact locations. Shenko does not force a compile with `sourceImports` overrides or edits to the upstream checkout, because that would hide the gap rather than close it. New Shenko-owned surfaces are authored as compiled Prototypes where the compiler accepts them.
 
 ## Attachments, 2026-11-19
 

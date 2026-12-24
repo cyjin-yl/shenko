@@ -28,18 +28,13 @@ import {
 import { Icon } from './icons';
 import {
   Button,
-  CollapsibleContent,
-  CollapsibleRoot,
-  CollapsibleTrigger,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerMask,
-  DrawerRoot,
-  DrawerTitle,
+  DisclosureContent,
+  DisclosureRoot,
+  DisclosureTrigger,
   Note,
   ProtoInput,
   ScrollBox,
+  Sheet,
   connectionAnnouncement,
   firstLine,
   formatCompactAge,
@@ -511,16 +506,16 @@ export function ConfigSurface({ node, projection, emit }: { node?: UiNode; proje
       </Group>
 
       <div className="inspector-disclosures">
-        <CollapsibleRoot className="inspector-disclosure">
-          <CollapsibleTrigger className="inspector-disclosure-trigger">
+        <DisclosureRoot kind="facts">
+          <DisclosureTrigger kind="facts">
             <Icon name="chevron" size={13} />
             <span>{t('inspector.capabilities')}</span>
             <span className="inspector-disclosure-meta">
               {caps.append ? t('composer.append') : t('common.unavailable')}
               {caps.steer ? ` · ${t('composer.steer')}` : ''}
             </span>
-          </CollapsibleTrigger>
-          <CollapsibleContent className="inspector-disclosure-body">
+          </DisclosureTrigger>
+          <DisclosureContent kind="facts">
             <dl className="facts is-compact">
               <Fact label={t('composer.append')} value={caps.append ? caps.durable_input_receipts ? t('config.durableAvailable') : t('config.transportAvailable') : t('common.unavailable')} />
               <Fact label={t('config.steer')} value={caps.steer ? t('config.boundaryAvailable') : t('config.notOffered')} />
@@ -528,18 +523,18 @@ export function ConfigSurface({ node, projection, emit }: { node?: UiNode; proje
               <Fact label={t('config.streaming')} value={caps.streaming ? t('config.streamingAvailable') : t('config.committedOnly')} />
               <Fact label={t('config.replay')} value={caps.committed_replay ? t('config.connected') : t('common.unknown')} />
             </dl>
-          </CollapsibleContent>
-        </CollapsibleRoot>
+          </DisclosureContent>
+        </DisclosureRoot>
 
-        <CollapsibleRoot className="inspector-disclosure">
-          <CollapsibleTrigger className="inspector-disclosure-trigger">
+        <DisclosureRoot kind="facts">
+          <DisclosureTrigger kind="facts">
             <Icon name="chevron" size={13} />
             <span>{t('inspector.runtimeBuild')}</span>
             <span className="inspector-disclosure-meta">
               {manifest ? manifest.upstream.commit.slice(0, 8) : unknown(node.props.server_version)}
             </span>
-          </CollapsibleTrigger>
-          <CollapsibleContent className="inspector-disclosure-body">
+          </DisclosureTrigger>
+          <DisclosureContent kind="facts">
             <dl className="facts is-compact">
               <Fact label={t('config.transport')} value={projection.source === 'demo' ? t('transport.demo') : connectionAnnouncement(node.props.connection)} />
               <Fact label="Runtime generation" value={unknown(config?.generation)} mono />
@@ -559,8 +554,8 @@ export function ConfigSurface({ node, projection, emit }: { node?: UiNode; proje
               <a href="/assets/licenses/SHADCN-NOTICES.md" target="_blank" rel="noreferrer">{t('config.shadcnLicense')}</a>
               <a href="/assets/licenses/REACT-LICENSE" target="_blank" rel="noreferrer">{t('config.reactLicense')}</a>
             </p>
-          </CollapsibleContent>
-        </CollapsibleRoot>
+          </DisclosureContent>
+        </DisclosureRoot>
       </div>
     </Page>
   );
@@ -640,8 +635,7 @@ const NAMING_KEYS = {
 } as const;
 
 /**
- * The subject's card, opened from its name in the top bar (the upstream shadcn
- * drawer family owns focus containment, Escape and the mask).
+ * The subject's card, opened from its name in the top bar .
  *
  * It reads like a contact card: who the subject is, where its name came from,
  * and one way to talk to it. The name is shown, not edited here: the subject
@@ -662,31 +656,23 @@ export function ContextPanel({ node, projection, emit, onMessage }: {
     : undefined;
   const revision = identity?.revision ? t('identity.revision', { revision: identity.revision }) : t('identity.unknownRevision');
   return (
-    <DrawerRoot
-      className="sheet-root"
-      open={open}
-      a11yLabel={t('subject.details')}
-      onOpenChange={(detail: { open: boolean }) => {
-        if (detail.open !== open) emit('context', 'panel.toggle');
-      }}
-    >
-      <DrawerMask className="sheet-mask" />
-      <DrawerContent side={compact ? 'bottom' : 'left'} className={`sheet subject-card${compact ? ' is-bottom' : ''}`}>
-        <DrawerHeader className="card-head">
-          <Button variant="ghost" size="icon" className="card-close" label={t('identity.close')} onClick={() => emit('context', 'panel.toggle')}>
+    <Sheet open={open} side={compact ? 'bottom' : 'left'} label={t('subject.details')} className="subject-card"
+      onClose={() => emit('context', 'panel.toggle')}>
+        <header className="card-head">
+          <Button variant="ghost" size="icon" place="card-close" label={t('identity.close')} onClick={() => emit('context', 'panel.toggle')}>
             <Icon name="close" />
           </Button>
           <span className="avatar card-avatar" aria-hidden="true">
             <span className="monogram role-subject">{name ? Array.from(name.trim())[0] : '·'}</span>
           </span>
-          <DrawerTitle className="card-name">{name || t('subject.unnamed')}</DrawerTitle>
-          <DrawerDescription className="card-sub">{naming ? `${naming} · ${revision}` : revision}</DrawerDescription>
+          <h2 className="card-name">{name || t('subject.unnamed')}</h2>
+          <p className="card-sub">{naming ? `${naming} · ${revision}` : revision}</p>
           <button type="button" className="card-action" onClick={onMessage}>
             <Icon name="chat" size={20} />
             <span>{t('subject.message')}</span>
           </button>
           <p className="card-hint">{t('identity.renameHint')}</p>
-        </DrawerHeader>
+        </header>
         <ScrollBox className="sheet-scroll" viewportClassName="sheet-body">
           <OpenedWorkPanel node={node} emit={emit} />
           <div className="card-group">
@@ -696,8 +682,7 @@ export function ContextPanel({ node, projection, emit, onMessage }: {
           </div>
           <OwnershipSection node={node} emit={emit} />
         </ScrollBox>
-      </DrawerContent>
-    </DrawerRoot>
+    </Sheet>
   );
 }
 
@@ -772,19 +757,19 @@ function PanelSection({ section, node, emit }: { section: UiNode; node: UiNode; 
   const name = section.props.section as string;
   const open = Boolean(section.props.open);
   return (
-    <CollapsibleRoot
+    <DisclosureRoot
+      kind="section"
       open={open}
-      className="disclosure"
       onOpenChange={(detail: { open: boolean }) => {
         if (detail.open !== open) emit(section.node_id, section.action_refs[0], { section: name });
       }}
     >
-      <CollapsibleTrigger className="disclosure-trigger">
+      <DisclosureTrigger kind="section">
         <Icon name="chevron" size={15} />
         <span>{SECTION_LABELS[name]}</span>
-      </CollapsibleTrigger>
-      <CollapsibleContent className="disclosure-body"><PanelSectionBody name={name} node={node} /></CollapsibleContent>
-    </CollapsibleRoot>
+      </DisclosureTrigger>
+      <DisclosureContent kind="section"><PanelSectionBody name={name} node={node} /></DisclosureContent>
+    </DisclosureRoot>
   );
 }
 
