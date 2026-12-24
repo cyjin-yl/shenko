@@ -7397,6 +7397,55 @@ impl shenko_kernel::task::NativeTaskHandler for UpdatedHandler {
     }
 }
 
+/// The dispatcher settles an earlier action between the preparation of a step
+/// commit and its apply. Both commits are valid, and the receipt comes after
+/// the facts of the step.
+#[tokio::test]
+async fn a_step_commits_while_an_earlier_action_is_settled() -> anyhow::Result<()> {
+    use shenko_types::authority::*;
+    use std::sync::{Weak, atomic::{AtomicUsize, Ordering}};
+    struct Between(CommitAuthorityStamp, Weak<Store>, AtomicUsize);
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    impl CommitAuthorityProvider for Between {
+        fn source_id(&self) -> &str { &self.0.source_id }
+        fn prepare(&self, _: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+            if let Some(store) = self.1.upgrade() {
+                let settled = store.settle_subject_memory().map_err(|error| ShenkoError::conflict(format!("{error:#}")))?;
+                self.2.fetch_add(settled, Ordering::SeqCst);
+            }
+            Ok(None)
+        }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(Guard(self.0.clone())))
+        }
+    }
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let head = store.load_subject(agent)?.0;
+    let provider = Arc::new(Between(CommitAuthorityStamp { source_id: "local".into(), holder_id: EntityId::new(),
+        subject_id: agent, branch_id: head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"local") },
+        Arc::downgrade(&store), AtomicUsize::new(0)));
+    store.attach_commit_authority(provider.clone())?;
+    store.activate_runtime_authority(&head)?;
+    (subject.head, subject.step) = store.load_subject(agent)?;
+    store.start_subject_dispatcher()?;
+    commit_output(&store, &mut subject, 1, &[], "[remember] the first fact\n记下。").await;
+    assert_eq!(provider.2.load(Ordering::SeqCst), 0);
+    let second = commit_output(&store, &mut subject, 2, &[], "[remember] the second fact\n再记一条。").await;
+    assert_eq!(provider.2.load(Ordering::SeqCst), 1, "the first action was settled during the second commit");
+
+    let history = store.branch_history_range(EntityId(head.branch_id.0), 1, i64::MAX)?;
+    let place = |found: &dyn Fn(&serde_json::Value) -> bool| history.iter()
+        .filter(|event| found(&serde_json::from_str(&event.data).unwrap())).map(|event| event.seq).collect::<Vec<_>>();
+    let step = place(&|data| data["source"] == "subject_step" && data["step_id"] == second.to_string());
+    let receipt = place(&|data| data["source"] == "subject_intent_receipt");
+    assert!(!step.is_empty() && receipt.len() == 1 && step.iter().all(|seq| *seq < receipt[0]), "{step:?} {receipt:?}");
+    Ok(())
+}
+
 /// C04 restart: a fresh Store/runtime registry starts its own epoch counter. A
 /// task offered by the previous artifact and never claimed is parked while the
 /// plugin is absent, then started by the artifact an update installed.
