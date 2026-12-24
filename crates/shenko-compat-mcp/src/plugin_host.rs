@@ -858,17 +858,19 @@ impl NativeTaskHandler for ToolHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> { Ok(descriptor(&self.active.process.installed, &self.tool)) }
     fn input_schema(&self) -> Value { self.tool.input_schema.clone() }
     fn shell_command(&self) -> Option<ShellCommand> { self.tool.command.clone() }
+    fn subject_calls_directly(&self) -> bool { self.tool.effect == Effect::None }
     fn effect_contracts(&self) -> Result<Vec<EffectContract>> { Ok(effect_contracts(&self.active.process.installed, &self.tool)) }
     fn capabilities(&self) -> Vec<NativeCapabilityDeclaration> {
         vec![NativeCapabilityDeclaration {
             capability_id: self.tool.kind.clone(), version: self.tool.version.to_string(), description: self.tool.description.clone(),
-            usage: Some(format!("Grant it to a model child: \"tools\":[{{\"kind\":\"{}\",\"definition_version\":{}}}]", self.tool.kind, self.tool.version)),
+            usage: Some(format!("{} a model child: \"tools\":[{{\"kind\":\"{}\",\"definition_version\":{}}}]",
+                if self.subject_calls_directly() { "Call it yourself, or grant it to" } else { "Grant it to" }, self.tool.kind, self.tool.version)),
         }]
     }
     fn capability_usability(&self, _capability_id: &str) -> Option<CapabilityUsability> {
         Some(CapabilityUsability {
             applies_when: vec![format!("the plugin {} is enabled", self.active.process.id())],
-            does_not_apply_when: vec!["you want to call it yourself; only a model child can use it".into()],
+            does_not_apply_when: if self.subject_calls_directly() { vec![] } else { vec!["you want to call it yourself; only a model child can use it".into()] },
             limitations: vec![format!("one call takes at most {} seconds", self.tool.timeout_secs)],
             recovery: None,
         })

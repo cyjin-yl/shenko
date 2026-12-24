@@ -186,13 +186,14 @@ fn parse_wait_replace(value: &str, line_no: u64, wait_id: EntityId) -> Result<Se
     })
 }
 
-/// Native definitions the continuous subject may delegate directly. This is
+/// Built-in definitions the continuous subject may delegate directly. This is
 /// a host-enforced allowlist, not prompt advice. Host execution, SSH, desktop
 /// and capability-building definitions stay available to finite children but
-/// never enter the subject's direct delegation surface. Looking something up on
-/// the web, watching and listening only read, and the subject does them for
-/// itself. The sandboxed shell reaches the managed workspace and these same
-/// definitions, nothing more.
+/// never enter the subject's direct delegation surface. A plugin's tool is not
+/// named here: it answers for itself through
+/// [`shenko_kernel::task::NativeTaskHandler::subject_calls_directly`]. The
+/// sandboxed shell reaches the managed workspace and these same definitions,
+/// nothing more.
 pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     "memory.query",
     "history.query",
@@ -210,11 +211,6 @@ pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     // created by a step on the current subject branch; leaving it out made
     // that reminder point at a tool the subject was refused.
     "context.notebook",
-    "web.search",
-    "web.news",
-    "web.read",
-    "video.look",
-    "audio.listen",
     SHELL_KIND,
 ];
 

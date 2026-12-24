@@ -3439,7 +3439,15 @@ async fn execute_step_with_hooks(
                             "reason": "native delegation is missing its typed definition",
                         }))
                     ))?;
-                    if !crate::output::subject_delegable_kind(&definition.kind) {
+                    // The tools sealed into this step are what the subject was
+                    // given. Only an older step without them has the list alone.
+                    let given = match &input.offered_tools {
+                        Some(tools) => tools.iter().any(|tool| matches!(&tool.executor,
+                            shenko_types::tool::ToolExecutor::Native { kind, definition_version, .. }
+                                if *kind == definition.kind && *definition_version == definition.definition_version)),
+                        None => crate::output::subject_delegable_kind(&definition.kind),
+                    };
+                    if !given {
                         return Err(ShenkoError::Protocol(
                             ProtocolError::new(
                                 "CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision,
