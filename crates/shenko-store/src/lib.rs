@@ -119,6 +119,7 @@ pub mod child;
 pub use child::{NativeResultCursor, NativeResultPage, NativeTaskClaim, TaskCancellation};
 pub mod message_filter;
 pub mod inbox_archive;
+pub mod ended_inferences;
 pub use inbox_archive::{
     ARCHIVED_UNWIRED_CHANNEL_REASON, ArchivedUnwiredInboxEvent, ArchivedUnwiredSourceSummary,
     DEFAULT_ARCHIVE_BATCH_SIZE, RESERVED_INTERNAL_INBOX_SOURCES, UnwiredChannelArchiveReport,
