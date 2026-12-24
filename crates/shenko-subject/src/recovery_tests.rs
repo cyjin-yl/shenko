@@ -7288,7 +7288,9 @@ async fn an_unresolved_reconciliation_wave_cannot_starve_a_later_ready_child() {
             .iter()
             .filter(|id| {
                 let task = store.external_task(**id).unwrap();
+                // Each unanswered query is followed by a longer wait.
                 shenko_store::child::park_reason(&task) == Some("reconciling") && !task.is_running()
+                    && task.memos["native_diagnostic"]["retry_after_secs"].as_i64() >= Some(2)
             })
             .count()
             < 8

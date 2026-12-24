@@ -176,7 +176,7 @@ async fn native_protocol_duplex_and_unambiguous_exit_255() {
 #[tokio::test]
 async fn native_protocol_wrong_pin_stops_before_authentication() {
     let (connection, running) = connect(target(key(33).public_key(), false), Mode::Duplex).await;
-    assert!(matches!(connection, Err(NativeSshError::Connect)));
+    assert!(matches!(connection, Err(NativeSshError::HostKey)));
     assert_eq!(running.auths.load(Ordering::SeqCst), 0);
     running.finish().await;
 }
@@ -184,7 +184,7 @@ async fn native_protocol_wrong_pin_stops_before_authentication() {
 #[tokio::test]
 async fn native_protocol_revocation_overrides_matching_pin() {
     let (connection, running) = connect(target(key(11).public_key(), true), Mode::Duplex).await;
-    assert!(matches!(connection, Err(NativeSshError::Connect)));
+    assert!(matches!(connection, Err(NativeSshError::HostKey)));
     assert_eq!(running.auths.load(Ordering::SeqCst), 0);
     running.finish().await;
 }

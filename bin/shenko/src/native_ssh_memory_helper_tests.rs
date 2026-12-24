@@ -260,8 +260,8 @@ mod native_ssh_memory_helper {
             assert_eq!(std::fs::read(&config).unwrap(), before_config); assert!(!cli_data.exists());
             let public = identity["public_key_openssh"].as_str().unwrap().to_owned();
             let mut selected = NativeSshFileTargetConfig::read_installation_file(&config).unwrap();
-            assert_eq!(selected.len(), 1); let selected = selected.pop().unwrap();
-            assert_eq!(selected.node_id, profile.node_id);
+            assert_eq!(selected.len(), 1); let selected = selected.pop().unwrap().unwrap();
+            assert_eq!(selected.node_id, Some(profile.node_id));
             assert_eq!(selected.target_id, identity["target_id"].as_str().unwrap());
             // Only the public configuration projection feeds this owned native
             // test installer. Do not call install(): its private TCP opener is
@@ -281,7 +281,7 @@ mod native_ssh_memory_helper {
         }
         async fn install(&self, store: Arc<shenko_store::Store>) -> (shenko_kernel::Supervisor, Arc<shenko_subject::NativeChildService>) {
             let node = node_sync::open_node(&self.root, &store).unwrap();
-            let installation = NativeSshInstallation::new(&store, self.node_id, self.binding.clone(),
+            let installation = NativeSshInstallation::new(&store, Some(self.node_id), self.binding.clone(),
                 self.revision.clone(), &self.public, self.opener.clone()).unwrap();
             let handler = shenko_exec_host::NativeSshTaskHandler::new(store.clone(), node, vec![installation]).unwrap();
             let supervisor = shenko_kernel::Supervisor::new(RuntimeGeneration::default());
@@ -353,14 +353,15 @@ mod native_ssh_memory_helper {
     async fn configured_identity_does_not_authorize_wrong_host_pin_or_helper() {
         let f = Fixture::new(true).await; let (supervisor, service) = f.install(f.store.clone()).await;
         f.submit(); let id = f.first_observation(&service).await;
-        assert_eq!(f.store.external_operation(id).unwrap().effect_status, EffectStatus::Unknown);
+        let operation = f.store.external_operation(id).unwrap();
+        assert_eq!(operation.outcome, Some(shenko_types::operation::OperationOutcome::Failed));
+        assert_eq!(operation.effect_status, EffectStatus::None);
         assert_eq!(f.store.external_operation_attempts(id).unwrap().len(), 1);
-        assert!(f.store.native_task_result(f.task).unwrap().is_none());
         assert_eq!(f.opener.opens.load(Ordering::SeqCst), 1);
         let evidence = f.store.external_operation_evidence(id).unwrap();
         assert_eq!(evidence.len(), 1);
         let raw: serde_json::Value = serde_json::from_slice(&f.store.cas.read_object(&evidence[0].raw_ref.digest).unwrap()).unwrap();
-        assert_eq!(raw[2], "native SSH connection or host verification failed");
+        assert_eq!(raw[2], "SSH host key does not match the pinned known_hosts key");
         assert_eq!(f.seen.authenticated.load(Ordering::SeqCst), 0);
         assert!(f.seen.calls.lock().unwrap().is_empty());
         assert_eq!(f.seen.helper_completions.load(Ordering::SeqCst), 0);

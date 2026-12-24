@@ -64,6 +64,9 @@ pub const NATIVE_OPERATION_ID: &str = "native_operation_id";
 pub const NATIVE_RESULT_ID: &str = "native_result_id";
 pub const NATIVE_RECOVERY: &str = "native_recovery";
 pub const NATIVE_PARK: &str = "native_park";
+/// Longest wait between two queries of one unresolved original operation.
+const MAX_RECONCILE_DELAY_SECS: i64 = 60;
+const RECONCILING: &str = "reconciling";
 pub const NATIVE_COMPLETION: &str = "native_completion";
 pub const NATIVE_ASSIGNMENT: &str = "native_execution_assignment";
 pub const NATIVE_IMPLEMENTATION_ARTIFACT: &str = "native_implementation_artifact";
@@ -1109,9 +1112,7 @@ impl Store {
             if task.kind == "subject_root" || task.is_terminal()
                 || matches!(task.state, TaskState::Completing { .. })
                 || task.record_revision != expected_revision || !task_owner_active(&conn, &task, &head)?
-                || (park_reason(&task) == Some(reason)
-                    && matches!(task.dispatch_eligibility, DispatchEligibility::Parked { .. })
-                    && matches!(task.state, TaskState::Pending { .. }))
+                || already_parked(&task, reason, retryable)
             { return Ok(false); }
         }
         let authority = self.reserve_task_control(task_id, "park", &serde_json::json!({
@@ -1136,15 +1137,14 @@ impl Store {
                 {
                     return Ok(false);
                 }
-                if park_reason(&task) == Some(reason)
-                    && matches!(
-                        task.dispatch_eligibility,
-                        DispatchEligibility::Parked { .. }
-                    )
-                    && matches!(task.state, TaskState::Pending { .. })
-                {
+                if already_parked(&task, reason, retryable) {
                     return Ok(false);
                 }
+                let delay = if reason == RECONCILING && park_reason(&task) == Some(reason) {
+                    next_reconcile_delay(&task)
+                } else {
+                    1
+                };
                 task.state = TaskState::Pending {
                     checkpoint_ref: pending_checkpoint(&task.state),
                 };
@@ -1154,12 +1154,12 @@ impl Store {
                 let detail: String = detail.chars().take(600).collect();
                 task.memos.insert(
                     "native_diagnostic".into(),
-                    serde_json::json!({"reason":reason,"detail":detail}),
+                    serde_json::json!({"reason":reason,"detail":detail,"retry_after_secs":retryable.then_some(delay)}),
                 );
                 if memo_uuid(&task, NATIVE_OPERATION_ID).is_some() {
                     task.memos.insert(NATIVE_RECOVERY.into(), true.into());
                 }
-                let until = retryable.then(|| chrono::Utc::now() + chrono::Duration::seconds(1));
+                let until = retryable.then(|| chrono::Utc::now() + chrono::Duration::seconds(delay));
                 task.dispatch_eligibility = parked(task_id, reason, until);
                 let seq = self.ledger.allocate_seq(&tx)?;
                 let commit = CommitRef::new(self.ledger.ledger_id(), seq);
@@ -2552,6 +2552,26 @@ fn pending_checkpoint(state: &TaskState) -> Option<ObjectRef> {
     }
 }
 
+/// Whether another park would only repeat the current one. A reconciling park
+/// whose wait has elapsed was queried again without an answer, so it is due a
+/// new, longer wait.
+fn already_parked(task: &TaskRecord, reason: &str, retryable: bool) -> bool {
+    park_reason(task) == Some(reason)
+        && matches!(task.state, TaskState::Pending { .. })
+        && matches!(&task.dispatch_eligibility, DispatchEligibility::Parked { until_utc, .. }
+            if !(retryable && reason == RECONCILING
+                && until_utc.is_some_and(|until| until <= chrono::Utc::now())))
+}
+
+/// Twice the previous wait of this unresolved operation, up to the ceiling.
+/// A new claim removes the memo, so a fresh invocation starts at one second.
+fn next_reconcile_delay(task: &TaskRecord) -> i64 {
+    let previous = task.memos.get("native_diagnostic")
+        .and_then(|memo| memo["retry_after_secs"].as_i64())
+        .unwrap_or(1);
+    previous.saturating_mul(2).clamp(1, MAX_RECONCILE_DELAY_SECS)
+}
+
 fn parked(
     task_id: EntityId,
     _reason: &str,
@@ -2781,12 +2801,7 @@ impl Store {
     }
 }
 
-/// Whether a task still waits for work it owns. A handler that failed before
-/// it armed an operation is over: nothing was sent, and its park is never
-/// claimed again. Work such a child owned itself still counts.
-pub(crate) fn unfinished_children(conn: &rusqlite::Connection, task_id: EntityId) -> Result<bool> {
-    let mut open = conn.prepare_cached(
-        "SELECT task_id,
+const UNFINISHED_CHILDREN_SQL: &str = "SELECT task_id,
                 json_extract(data,'$.state.status')='pending'
                 AND json_extract(data,'$.memos.native_park') IS 'handler_failed'
                 AND NOT EXISTS(SELECT 1 FROM operations
@@ -2795,8 +2810,13 @@ pub(crate) fn unfinished_children(conn: &rusqlite::Connection, task_id: EntityId
          WHERE json_extract(data,'$.owner.kind')='task'
            AND json_extract(data,'$.owner.id')=?1
            AND json_extract(data,'$.background')=0
-           AND json_extract(data,'$.state.status')!='terminal'",
-    )?;
+           AND json_extract(data,'$.state.status')!='terminal'";
+
+/// Whether a task still waits for work it owns. A handler that failed before
+/// it armed an operation is over: nothing was sent, and its park is never
+/// claimed again. Work such a child owned itself still counts.
+pub(crate) fn unfinished_children(conn: &rusqlite::Connection, task_id: EntityId) -> Result<bool> {
+    let mut open = conn.prepare_cached(UNFINISHED_CHILDREN_SQL)?;
     let mut owners = vec![task_id.to_string()];
     while let Some(owner) = owners.pop() {
         let mut rows = open.query([owner])?;
@@ -2919,11 +2939,7 @@ mod dispatch_index_tests {
             assert!(plan.iter().any(|detail| detail.contains("tasks_dispatchable")), "{plan:?}");
             assert!(!plan.iter().any(|detail| detail.contains("TEMP B-TREE")), "{plan:?}");
         }
-        let child = plan(&conn, "SELECT 1 FROM tasks
-             WHERE json_extract(data,'$.owner.kind')='task'
-               AND json_extract(data,'$.owner.id')=?1
-               AND json_extract(data,'$.background')=0
-               AND json_extract(data,'$.state.status')!='terminal' LIMIT 1", params!["t"]);
+        let child = plan(&conn, super::UNFINISHED_CHILDREN_SQL, params!["t"]);
         assert!(child.iter().any(|detail| detail.contains("tasks_owner_task")), "{child:?}");
         // The ready-result page seeks native results from its floor in rowid
         // order instead of walking every inbox row of the agent. (Its only

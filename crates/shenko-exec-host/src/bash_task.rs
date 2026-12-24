@@ -55,7 +55,8 @@ pub const BASH_TOOL: &str = "bash";
 const OPERATION: &str = "bash.v1";
 const CONTRACT: &[u8] = b"shenko.bash/v1: run one command line in the digest-verified shell module \
     over the managed workspace mounts; every tool call it makes is a separate recorded subtask \
-    under the grant and budget of the nearest model child; an interrupted run is never repeated";
+    under the grant and budget of the nearest model child, or the subject's own tools; an \
+    interrupted run is never repeated";
 
 const MAX_COMMAND_BYTES: usize = 64 * 1024;
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -87,8 +88,9 @@ struct FrozenInput {
     timeout_secs: u64,
     shell: Digest,
     mounts: Vec<MountSpec>,
-    /// The model child whose grant and budget the tool calls use.
-    child_task_id: EntityId,
+    /// The model child whose grant and budget the tool calls use. None: the
+    /// subject started the shell and calls its own tools.
+    child_task_id: Option<EntityId>,
     tools: Vec<ModelChildTool>,
 }
 
@@ -182,12 +184,14 @@ impl BashHandler {
         if !(1..=MAX_TIMEOUT_SECS).contains(&timeout_secs) {
             return Err(refuse(format!("timeout_secs must be 1..={MAX_TIMEOUT_SECS}")));
         }
-        let Some((child_task_id, granted)) = self
+        let (child_task_id, granted) = match self
             .store
             .granting_model_child(invocation.task.task_id)
             .map_err(PrepareError::Fault)?
-        else {
-            return Err(refuse("bash runs only for a model child".into()));
+        {
+            Some((child, granted)) => (Some(child), granted),
+            None if invocation.task.created_by_step_id.is_some() => (None, runtime.subject_tools()),
+            None => return Err(refuse("bash runs only for the subject or a model child".into())),
         };
         // A nested child or a second shell is not a shell command.
         let tools: Vec<_> = granted
@@ -200,7 +204,7 @@ impl BashHandler {
             &self.mounts,
             &runtime.shell_tools(&tools),
             timeout_secs,
-            child_task_id,
+            child_task_id.unwrap_or(invocation.task.agent_id),
         );
         Ok(Prepared {
             frozen: FrozenInput {
@@ -347,7 +351,7 @@ fn guest_request(
     mounts: &[MountSpec],
     tools: &[ShellTool],
     timeout_secs: u64,
-    child: EntityId,
+    caller: EntityId,
 ) -> Value {
     let kinds: serde_json::Map<String, Value> =
         tools.iter().map(|tool| (tool.kind.clone(), tool.version.into())).collect();
@@ -368,7 +372,7 @@ fn guest_request(
         "kinds": kinds,
         "commands": commands,
         "timeout_ms": timeout_secs * 1000,
-        "child": child,
+        "child": caller,
     })
 }
 
@@ -674,13 +678,13 @@ output is cut in the middle, so write it to a file and read parts of it. Pipes, 
 variables, quoting, loops, functions, globs and $(...) work, with ls cat head tail grep rg sed awk \
 sort uniq wc cut tr find xargs diff jq tee paste seq date base64 gzip sha256sum and similar. There \
 is no python, tar, trap or background job, and no network except through your tools. Your other \
-granted tools are commands here too: `tool` alone lists them, `tool <kind> '<json input>'` calls \
+tools are commands here too: `tool` alone lists them, `tool <kind> '<json input>'` calls \
 one, and some have a short name of their own with --help. A tool that takes one text also reads it \
-from a pipe. Each tool call counts against your tool budget, as does each bash call. With the \
+from a pipe. If you have a tool budget, each tool call and each bash call counts against it. With the \
 browser tools: browser open <url> (3 tool calls), browser read, browser click <selector>, browser \
 type <selector> <text>, browser screenshot (1 each, and 1 more for the first click or type of a \
 bash call), browser close (2). You have your own browser tab, but cookies and logins are shared \
-with the other children. An unknown command exits with 127. Files under /home stay between calls; \
+with others. An unknown command exits with 127. Files under /home stay between calls; \
 variables, cd, functions and /tmp do not.";
 
 #[cfg(test)]
@@ -894,6 +898,31 @@ mod tests {
         fixture.finish().await
     }
 
+    /// The subject's own shell calls the subject's own tools, no others.
+    #[tokio::test]
+    async fn the_subjects_shell_has_the_subjects_tools() -> Result<()> {
+        let fixture = fixture("bash-subject", 3).await?;
+        let mut invocation = fixture.invocation();
+        let runtime = invocation.child_tools.clone().unwrap();
+        assert!(runtime.subject_tools().is_empty(), "test.echo is not a tool of the subject");
+        invocation.task = fixture.store.external_task(fixture.child)?;
+        invocation.task.kind = BASH_KIND.into();
+        invocation.task_invocation.software_generation = RuntimeGeneration::default();
+        // Without a creating step there is neither a subject nor a grant.
+        invocation.task.created_by_step_id = None;
+        let refused = |prepared: std::result::Result<Prepared, PrepareError>| match prepared {
+            Err(PrepareError::Refusal(reason)) => reason,
+            _ => panic!("the shell must be refused"),
+        };
+        let reason = refused(fixture.handler.prepare(&invocation, runtime.as_ref()).await);
+        assert!(reason.contains("only for the subject or a model child"), "{reason}");
+        // The fixture has no shell module, so an accepted caller stops there.
+        invocation.task.created_by_step_id = Some(EntityId::new());
+        let reason = refused(fixture.handler.prepare(&invocation, runtime.as_ref()).await);
+        assert!(!reason.contains("only for"), "{reason}");
+        fixture.finish().await
+    }
+
     #[tokio::test]
     async fn a_command_lost_with_the_host_is_settled_and_not_run_again() -> Result<()> {
         let fixture = fixture("bash-lost", 3).await?;
@@ -967,7 +996,7 @@ mod tests {
                 guest_request(command, &mounts, &runtime.shell_tools(&tools), timeout_secs, fixture.child);
             let frozen = FrozenInput {
                 command: command.into(), timeout_secs, shell: Digest::blake3(b""), mounts,
-                child_task_id: fixture.child, tools,
+                child_task_id: Some(fixture.child), tools,
             };
             let prepared = Prepared {
                 frozen, module: Arc::clone(&module), request: serde_json::to_vec(&request)?,

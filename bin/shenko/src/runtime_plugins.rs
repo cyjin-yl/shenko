@@ -2,6 +2,8 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+use shenko_types::ids::EntityId;
+use tracing::warn;
 
 use crate::{document, node_sync, runtime_sessions, update_control, update_runtime};
 
@@ -401,14 +403,34 @@ pub(crate) async fn install_node_selection_recorder(
 
 // The selected SSH helper handler shares the current native registry and
 // generation lifetime; absence of explicit configuration leaves it uninstalled.
+// A configuration fault is reported to the subject and never stops the service.
 pub(crate) async fn install_native_ssh(
     supervisor: &shenko_kernel::Supervisor,
     store: Arc<shenko_store::Store>,
     node: shenko_node::Node,
+    agent_id: EntityId,
     path: &std::path::Path,
 ) -> Result<()> {
-    let handler: Arc<dyn shenko_kernel::task::NativeTaskHandler> =
-        Arc::new(shenko_exec_host::NativeSshTaskHandler::from_file(store, node, path)?);
+    let report = |message: String, extra| {
+        warn!("{message}");
+        store.journal_runtime_error(agent_id, shenko_store::RuntimeErrorContext {
+            kind: "ssh_target_unavailable".into(), source_module: module_path!().into(),
+            message, step_no: None, task_id: None, extra,
+        });
+    };
+    let handler = match shenko_exec_host::NativeSshTaskHandler::from_file(Arc::clone(&store), node, path) {
+        Ok(handler) => handler,
+        Err(error) => {
+            report(format!("ssh.native is not installed, the SSH targets file cannot be used: {error:#}"),
+                serde_json::json!({}));
+            return Ok(());
+        }
+    };
+    for (target_id, reason) in handler.unavailable() {
+        report(format!("SSH target {target_id} is unavailable: {reason}"),
+            serde_json::json!({"target_id": target_id}));
+    }
+    let handler: Arc<dyn shenko_kernel::task::NativeTaskHandler> = Arc::new(handler);
     supervisor.spawn(shenko_subject::NativeTaskHandlerPlugin, handler).await?;
     Ok(())
 }

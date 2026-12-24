@@ -187,11 +187,12 @@ fn parse_wait_replace(value: &str, line_no: u64, wait_id: EntityId) -> Result<Se
 }
 
 /// Native definitions the continuous subject may delegate directly. This is
-/// a host-enforced allowlist, not prompt advice. Execution, filesystem,
-/// desktop and arbitrary-code definitions stay available to finite children
-/// but never enter the subject's direct delegation surface. Looking something
-/// up on the web, watching and listening only read, and the subject does them
-/// for itself.
+/// a host-enforced allowlist, not prompt advice. Host execution, SSH, desktop
+/// and capability-building definitions stay available to finite children but
+/// never enter the subject's direct delegation surface. Looking something up on
+/// the web, watching and listening only read, and the subject does them for
+/// itself. The sandboxed shell reaches the managed workspace and these same
+/// definitions, nothing more.
 pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     "memory.query",
     "history.query",
@@ -214,7 +215,11 @@ pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     "web.read",
     "video.look",
     "audio.listen",
+    SHELL_KIND,
 ];
+
+/// The sandboxed shell over the managed workspace.
+pub(crate) const SHELL_KIND: &str = "bash";
 
 pub(crate) fn subject_delegable_kind(kind: &str) -> bool {
     SUBJECT_DELEGABLE_KINDS.contains(&kind)
@@ -592,7 +597,7 @@ mod delegation_boundary_tests {
 
     #[test]
     fn subject_can_directly_delegate_only_named_reads_and_policies() {
-        for kind in ["history.query", "memory.query", "errors.read", "cognition.unit.read", "message.filter", "config.manage", "context.notebook"] {
+        for kind in ["history.query", "memory.query", "errors.read", "cognition.unit.read", "message.filter", "config.manage", "context.notebook", "bash"] {
             let parsed = parse(&format!("[delegate:{kind}:1] {{}}\n")).unwrap();
             let shenko_types::output::OutputAction::Delegate { definition: Some(definition), .. } = &parsed.controls[0].action else {
                 panic!("expected native delegation");
@@ -600,6 +605,7 @@ mod delegation_boundary_tests {
             assert_eq!(definition.kind, kind);
         }
         assert!(!subject_delegable_kind("document.parse"));
+        assert!(!subject_delegable_kind("wasi.exec"));
         assert!(!subject_delegable_kind("net.probe"));
         assert!(!subject_delegable_kind("playground.manage"));
     }

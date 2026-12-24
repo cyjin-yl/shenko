@@ -13,7 +13,7 @@ mod native_ssh_installation {
 
     fn key(seed: u8) -> PrivateKey { Ed25519Keypair::from_seed(&[seed; 32]).into() }
     #[derive(Clone, Copy)]
-    enum Mode { Complete, LoseFirstReply, CancelAfterAuth, WrongSigner }
+    enum Mode { Complete, PlainExecFails, LoseFirstReply, CancelAfterAuth, WrongSigner }
     struct MemoryOpener {
         task_id: EntityId, mode: Mode, opens: AtomicUsize,
         commands: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
@@ -21,7 +21,7 @@ mod native_ssh_installation {
     }
     struct Peer {
         operation: shenko_types::operation::OperationRecord,
-        lose_reply: bool, channel: Option<Channel<server::Msg>>,
+        plain_exec: bool, lose_reply: bool, channel: Option<Channel<server::Msg>>,
         commands: Arc<Mutex<Vec<(String, Vec<u8>)>>>,
         workers: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     }
@@ -52,9 +52,14 @@ mod native_ssh_installation {
             session.channel_success(id)?;
             let channel = self.channel.take().unwrap();
             let commands = self.commands.clone(); let lose = self.lose_reply;
+            let (expected, exit_code) = if self.plain_exec {
+                (serde_json::json!({"kind":"exec","argv":["owned-fixture"],"stdin_b64":""}), 3)
+            } else {
+                (serde_json::json!({"kind":"download","path":"/owned-fixture"}), 0)
+            };
             let receipt = serde_json::to_vec(&serde_json::json!({
                 "schema":1, "operation_id":self.operation.operation_id,
-                "seal":self.operation.input_digest.0, "state":"completed", "exit_code":0,
+                "seal":self.operation.input_digest.0, "state":"completed", "exit_code":exit_code,
                 "stdout_b64":"b3duZWQtZml4dHVyZS1kYXRh", "stderr_b64":"",
                 "stdout_truncated":false, "stderr_truncated":false, "sha256":null,
             })).unwrap();
@@ -68,8 +73,7 @@ mod native_ssh_installation {
                 }
                 assert!(eof);
                 if mode == "query" { assert!(input.is_empty(), "recovery replayed action"); }
-                else { assert_eq!(serde_json::from_slice::<serde_json::Value>(&input).unwrap(),
-                    serde_json::json!({"kind":"download","path":"/owned-fixture"})); }
+                else { assert_eq!(serde_json::from_slice::<serde_json::Value>(&input).unwrap(), expected); }
                 commands.lock().unwrap().push((mode, input));
                 if !lose { write.data(&receipt[..]).await.unwrap(); write.exit_status(0).await.unwrap(); }
                 write.eof().await.unwrap(); write.close().await.unwrap();
@@ -91,7 +95,7 @@ mod native_ssh_installation {
             assert_eq!(store.external_operation_attempts(id).unwrap().len(), 1);
             let n = self.opens.fetch_add(1, Ordering::SeqCst);
             let workers = Arc::new(Mutex::new(Vec::new()));
-            let peer = Peer { operation, lose_reply: matches!(self.mode, Mode::LoseFirstReply) && n == 0,
+            let peer = Peer { operation, plain_exec: matches!(self.mode, Mode::PlainExecFails), lose_reply: matches!(self.mode, Mode::LoseFirstReply) && n == 0,
                 channel: None, commands: self.commands.clone(), workers: workers.clone() };
             let config = Arc::new(server::Config { keys: vec![key(81)], window_size: 64 * 1024,
                 maximum_packet_size: 32 * 1024, channel_buffer_size: 4, event_buffer_size: 4,
@@ -153,7 +157,8 @@ mod native_ssh_installation {
         let task_id = EntityId::new();
         let opener = Arc::new(MemoryOpener { task_id, mode, opens: AtomicUsize::new(0),
             commands: Arc::new(Mutex::new(vec![])), jobs: Mutex::new(vec![]) });
-        let installation = NativeSshInstallation::new(&store, profile.node_id, binding.clone(),
+        let installation = NativeSshInstallation::new(&store,
+            (!matches!(mode, Mode::PlainExecFails)).then_some(profile.node_id), binding.clone(),
             "owned-fixture-revision-1".into(), &key(82).public_key().to_openssh().unwrap(), opener.clone()).unwrap();
         let handler = Arc::new(shenko_exec_host::NativeSshTaskHandler::new(store.clone(), node, vec![installation]).unwrap());
         let supervisor = shenko_kernel::Supervisor::new(RuntimeGeneration::default());
@@ -200,6 +205,24 @@ mod native_ssh_installation {
     }
 
     #[tokio::test]
+    async fn plain_target_exec_settles_with_its_exit_code_and_needs_no_node_choice() {
+        let f = fixture(Mode::PlainExecFails).await;
+        let input = serde_json::json!({"target_id":"owned-native-target",
+            "action":{"kind":"exec","argv":["owned-fixture"]}});
+        commit_native_fixture_step(&f.store, &format!("[delegate:ssh.native:1] {input}"), &[f.task_id], vec![]);
+        drive_native_until(&f.service, || Ok(f.store.native_task_result(f.task_id)?.is_some())).await.unwrap();
+        let result = f.store.native_task_result(f.task_id).unwrap().unwrap();
+        assert!(matches!(result.outcome, shenko_types::task::TaskOutcome::Failed { .. }));
+        let value = result.result.unwrap();
+        assert_eq!(value["exit_code"], 3);
+        assert_eq!(value["effect_status"], "complete");
+        assert_eq!(value["stdout_preview_b64"], "b3duZWQtZml4dHVyZS1kYXRh");
+        assert!(value["reason"].as_str().unwrap().contains("does not prove"));
+        assert_eq!(f.opener.opens.load(Ordering::SeqCst), 1);
+        f.supervisor.stop().await.unwrap(); f.opener.finish().await;
+    }
+
+    #[tokio::test]
     async fn lost_receipt_reopen_queries_original_without_dispatch_replay() {
         let f = fixture(Mode::LoseFirstReply).await; submit(&f);
         let id = first_evidence(&f).await;
@@ -209,7 +232,7 @@ mod native_ssh_installation {
         f.supervisor.stop().await.unwrap(); f.opener.finish().await;
         let reopened = Arc::new(open_native_fixture(&f.root)); reopened.start_subject_dispatcher().unwrap();
         let node = node_sync::open_node(&f.root, &reopened).unwrap();
-        let installation = NativeSshInstallation::new(&reopened, f.node_id, f.binding.clone(),
+        let installation = NativeSshInstallation::new(&reopened, Some(f.node_id), f.binding.clone(),
             "owned-fixture-revision-1".into(), &key(82).public_key().to_openssh().unwrap(), f.opener.clone()).unwrap();
         let handler = shenko_exec_host::NativeSshTaskHandler::new(reopened.clone(), node, vec![installation]).unwrap();
         let task = reopened.external_task(f.task_id).unwrap();
@@ -227,7 +250,9 @@ mod native_ssh_installation {
     async fn cancellation_while_opening_authenticated_session_never_sends_exec() {
         let f = fixture(Mode::CancelAfterAuth).await; submit(&f);
         let id = first_evidence(&f).await;
-        assert_eq!(f.store.external_operation(id).unwrap().effect_status, EffectStatus::Unknown);
+        let operation = f.store.external_operation(id).unwrap();
+        assert_eq!(operation.outcome, Some(shenko_types::operation::OperationOutcome::Failed));
+        assert_eq!(operation.effect_status, EffectStatus::None);
         assert!(f.store.external_task(f.task_id).unwrap().abort_request.is_some());
         assert_eq!(f.opener.opens.load(Ordering::SeqCst), 1);
         assert!(f.opener.commands.lock().unwrap().is_empty());
@@ -238,7 +263,9 @@ mod native_ssh_installation {
     async fn authenticated_other_identity_is_not_installed_signer() {
         let f = fixture(Mode::WrongSigner).await; submit(&f);
         let id = first_evidence(&f).await;
-        assert_eq!(f.store.external_operation(id).unwrap().effect_status, EffectStatus::Unknown);
+        let operation = f.store.external_operation(id).unwrap();
+        assert_eq!(operation.outcome, Some(shenko_types::operation::OperationOutcome::Failed));
+        assert_eq!(operation.effect_status, EffectStatus::None);
         assert_eq!(f.opener.opens.load(Ordering::SeqCst), 1);
         assert!(f.opener.commands.lock().unwrap().is_empty());
         let evidence = f.store.external_operation_evidence(id).unwrap();
@@ -254,6 +281,8 @@ mod native_ssh_installation {
         f.supervisor.stop().await.unwrap();
         let trust = f.root.join("owned-public-trust");
         std::fs::write(&trust, format!("fixture.invalid {}\n", key(81).public_key().to_openssh().unwrap())).unwrap();
+        let hashed = f.root.join("owned-hashed-trust");
+        std::fs::write(&hashed, "# comment\n|1|c2FsdA==|aGFzaA== ssh-ed25519 AAAA\n").unwrap();
         let config_path = f.root.join("owned-installation.json");
         let selected_key = f.root.join("never-created-private-key");
         std::fs::write(&config_path, serde_json::to_vec(&serde_json::json!({
@@ -263,14 +292,28 @@ mod native_ssh_installation {
                 "private_key_file":selected_key,
                 "public_key_openssh":key(82).public_key().to_openssh().unwrap(),
                 "known_hosts_file":trust,"receipt_root":"/owned-fixture-receipts"
-            }]})).unwrap()).unwrap();
+            }, {
+                "target_id":"hashed-trust","revision":"owned-file-1","host":"fixture.invalid","port":22,
+                "account":"fixture","private_key_file":selected_key,
+                "public_key_openssh":key(82).public_key().to_openssh().unwrap(),
+                "known_hosts_file":hashed,"receipt_root":"/owned-fixture-receipts"
+            }, {"target_id":"no-port"}]})).unwrap()).unwrap();
         let supervisor = shenko_kernel::Supervisor::new(RuntimeGeneration::default());
         supervisor.spawn(shenko_subject::NativeChildPlugin, (f.store.clone(), RuntimeGeneration::default())).await.unwrap();
         let service = supervisor.context().try_service::<shenko_subject::NativeChildService>().unwrap();
         assert!(service.installed_prompt_sections().is_empty());
-        install_native_ssh(&supervisor, f.store.clone(), node_sync::open_node(&f.root, &f.store).unwrap(), &config_path).await.unwrap();
+        let agent = f.store.installation_binding().unwrap().subject.unwrap().agent_id;
+        // A file nobody can read is reported and leaves the runtime usable.
+        install_native_ssh(&supervisor, f.store.clone(), node_sync::open_node(&f.root, &f.store).unwrap(),
+            agent, &f.root.join("absent.json")).await.unwrap();
+        assert!(service.installed_prompt_sections().is_empty());
+        install_native_ssh(&supervisor, f.store.clone(), node_sync::open_node(&f.root, &f.store).unwrap(),
+            agent, &config_path).await.unwrap();
         let prompt = service.installed_prompt_sections().join("\n");
         assert!(prompt.contains("owned-native-target"));
+        // The unusable entries are named with their causes beside the good one.
+        assert!(prompt.contains("hashed-trust（unsupported known_hosts syntax on line 2: hashed host names"), "{prompt}");
+        assert!(prompt.contains("no-port（invalid configuration entry: missing field"), "{prompt}");
         assert!(!prompt.contains("fixture.invalid")); assert!(!prompt.contains("never-created-private-key"));
         assert!(!selected_key.exists());
         // The real startup installer has frozen this exact file reference.
@@ -294,12 +337,12 @@ mod native_ssh_installation {
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }}).await.unwrap();
-        let op = f.store.external_operation(id).unwrap(); assert_eq!(op.effect_status, EffectStatus::Unknown);
+        let op = f.store.external_operation(id).unwrap(); assert_eq!(op.effect_status, EffectStatus::None);
+        assert_eq!(op.outcome, Some(shenko_types::operation::OperationOutcome::Failed));
         let evidence = f.store.external_operation_evidence(id).unwrap();
         let raw: serde_json::Value = serde_json::from_slice(&f.store.cas.read_object(&evidence[0].raw_ref.digest).unwrap()).unwrap();
         assert_eq!(raw[2], "selected native SSH credential unavailable");
         assert_eq!(f.opener.opens.load(Ordering::SeqCst), 0);
-        assert!(f.store.native_task_result(f.task_id).unwrap().is_none());
         assert_eq!(f.store.external_operation_attempts(id).unwrap().len(), 1);
         assert_eq!(f.store.external_operation_attempt(id).unwrap().attempt_no, 1);
         if !fifo { assert!(!selected_key.exists()); }
@@ -366,7 +409,7 @@ mod native_ssh_installation {
         other.record_node_selection(shenko_node::NodeSelection { decision_id: f.decision_id,
             node_id: f.node_id, observed_profile_digest: Digest::blake3(&serde_json::to_vec(&profile).unwrap()),
             reason: "owned detached branch otherwise has valid choice evidence".into() }).unwrap();
-        let installation = NativeSshInstallation::new(&f.store, f.node_id, f.binding.clone(),
+        let installation = NativeSshInstallation::new(&f.store, Some(f.node_id), f.binding.clone(),
             "owned-fixture-revision-1".into(), &key(82).public_key().to_openssh().unwrap(), f.opener.clone()).unwrap();
         let detached = shenko_exec_host::NativeSshTaskHandler::new(f.store.clone(), other, vec![installation]).unwrap();
         assert_eq!(detached.execute(invocation).await.unwrap_err().to_string(), "ssh_node_subject_binding_stale");

@@ -27,9 +27,13 @@ pub enum NativeSshError {
     #[error("selected native SSH credential unavailable")] CredentialUnavailable,
     #[error("native SSH task invocation changed before exec")] InvocationChanged,
     #[error("sealed public trust unavailable")] TrustUnavailable,
-    #[error("unsupported sealed public trust syntax")] TrustUnsupported,
+    #[error("sealed public trust has no key for this host and port")] TrustMissingHost,
+    #[error("unsupported known_hosts syntax on line {line}: {cause}")]
+    TrustUnsupported { line: usize, cause: &'static str },
     #[error("invalid native SSH limits")] InvalidLimits,
-    #[error("native SSH connection or host verification failed")] Connect,
+    #[error("SSH endpoint unreachable: name lookup or TCP connection failed")] Unreachable,
+    #[error("SSH host key does not match the pinned known_hosts key")] HostKey,
+    #[error("SSH handshake failed")] Connect,
     #[error("native SSH authentication failed")] Authentication,
     #[error("native SSH deadline elapsed")] Deadline,
     #[error("native SSH channel transport failed")] Transport,
@@ -74,7 +78,10 @@ impl NativeSshConnection {
         let peer = StrictPeer { target, initial_host_algorithm: initial_host_algorithm.clone() };
         let handle = timeout_at(auth_deadline, client::connect_stream(config, io, peer))
             .await.map_err(|_| NativeSshError::Deadline)?
-            .map_err(|_| NativeSshError::Connect)?;
+            .map_err(|error| match error {
+                russh::Error::UnknownKey => NativeSshError::HostKey,
+                _ => NativeSshError::Connect,
+            })?;
         // A raw RSA public-key blob is not its negotiated signature algorithm.
         // Check the initial KEX's actual signature before user authentication;
         // this retained initial binding does not attest later rekey signatures.

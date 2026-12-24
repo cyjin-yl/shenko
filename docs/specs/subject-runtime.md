@@ -668,7 +668,11 @@ U55 明确允许主体自己选择**基于语义条件的等待**：例如等到
 
 <!-- /migrated-contract: SPEC:5.2 -->
 
-WASM 空间里的 [shell](../decisions/0015-unified-wasm-space-2026-12-23.md#shell) 和文件树由主体委派的有限 child 使用，不构成主体自己的执行、文件或网络通道。child 写入 `/memory` 只是候选，发布仍是主体自己的操作。
+WASM 空间里的 [shell](../decisions/0015-unified-wasm-space-2026-12-23.md#shell) 和文件树由主体和它委派的有限 child 使用。
+
+2026-12-25 用户裁决：主体自己可以直接用沙箱里的 `bash`（[wasm-tools](wasm-tools.md#bash-child)）。这取代上文 §5.2 里“主体不暴露 file read/write/list、shell”对沙箱 shell 的适用。Why：噗噗被要求“自己来”，却只有子代理有 shell；它把子代理的失败当成自己的工具时好时坏，2026-12-24 被驳回 13 次并一直等待。边界不变的部分：shell 只到受管工作区，没有主机、SSH、git、包安装和网络通道；在 shell 里能调用的只有主体本来就能直接调用的工具；它是异步任务，不占住思考。
+
+child 写入 `/memory` 只是候选，发布仍是主体自己的操作。
 
 <a id="spec-5-6"></a>
 <!-- migrated-contract: SPEC:5.6 -->

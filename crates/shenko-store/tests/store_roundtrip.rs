@@ -6632,6 +6632,112 @@ fn task_summary_projects_title_publication_role_and_superseded_root() -> Result<
     Ok(())
 }
 
+#[test]
+fn trajectory_reports_settled_not_executed_tool_and_keeps_other_states() -> Result<()> {
+    use shenko_types::{
+        evidence::{DecodeStatus, EvidenceReceipt, ObservationLevel},
+        ids::EntityId,
+        operation::{EffectStatus, OperationOutcome},
+    };
+    let (_dir, store, agent) = initialized_subject();
+    let parent = claimed_native_task(&store, agent);
+    let tool_id = EntityId::new();
+    let implementation = parent.task.implementation_ref.clone();
+    let claim = store.claim_child_tool_task(
+        &parent.task, tool_id, "fixture.bash", 1,
+        parent.task.input_ref.clone(), implementation.clone(),
+    )?.context("tool claim")?;
+    let (current, mut operation, mut attempt) = draft_dispatch_operation(
+        &store, &claim.invocation, "native-not-executed", claim.operation_id,
+    )?;
+    operation.operation_name = "native.not_executed".into();
+    assert!(store.arm_external_operation(&current, &mut operation, &mut attempt)?.is_none());
+    let attempt = store.external_attempt(attempt.attempt_id)?;
+    let reason = "tool handler failed: installation database changed during inspection";
+    let raw = store.cas.seal_object(
+        &serde_json::to_vec(&serde_json::json!({"error": reason, "executed": false}))?,
+        "application/json", "native-not-executed", "native-not-executed-result", 1,
+    )?.object;
+    let receipt = EvidenceReceipt {
+        record_schema_version: 1, receipt_id: EntityId::new(),
+        operation_id: Some(operation.operation_id), attempt_id: Some(attempt.attempt_id),
+        source_id: "native.not_executed".into(), source_instance_id: attempt.node_id.to_string(),
+        source_event_key: None, producer_epoch: Some(attempt.epoch.0),
+        producer_schema_version: Some("1".into()), raw_ref: raw.clone(),
+        decoder_ref: Some(operation.contract_ref.receipt_reader_ref.clone()),
+        decode_status: DecodeStatus::Decoded,
+        observation_level: Some(ObservationLevel::RemoteCompleted),
+        normalized_ref: Some(raw), observed_at: Some(chrono::Utc::now()),
+        received_commit: operation.prepared_commit,
+    };
+    store.record_external_evidence(operation.operation_id, attempt.attempt_id, receipt,
+        Some(OperationOutcome::Failed), EffectStatus::None)?;
+    // The task row still names a running invocation because its T2 never
+    // committed; the settled operation is still the durable truth.
+    let trajectory = store.task_trajectory(agent, tool_id)?.context("tool trajectory")?;
+    assert_eq!(trajectory.task.state, "failed");
+    assert_eq!(trajectory.task.outcome.as_deref(), Some("failed"));
+    assert_eq!(trajectory.task.outcome_reason.as_deref(), Some(reason));
+    assert!(trajectory.task.result_preview.as_deref().is_some_and(|preview| preview.contains(reason)));
+    assert!(trajectory.operations.iter().any(|operation| operation.operation_name == "native.not_executed"
+        && operation.record.as_ref().is_some_and(|record| record["error"] == reason)));
+    let parent_trajectory = store.task_trajectory(agent, parent.task.task_id)?.context("parent trajectory")?;
+    let child = parent_trajectory.children.iter()
+        .find(|task| task.task_id == tool_id.to_string()).context("tool child summary")?;
+    assert_eq!(child.state, "failed");
+    assert_eq!(child.outcome_reason.as_deref(), Some(reason));
+
+    // A pending task with no operation stays pending.
+    let mut pending = recovery_task(&store, agent, 0x2a, false);
+    pending.kind = "fixture.pending".into();
+    pending.owner = shenko_types::task::TaskOwner::Task { id: parent.task.task_id };
+    pending.memos.insert("child_tool_parent".into(), serde_json::json!(parent.task.task_id.to_string()));
+    let mut batch = WriteBatch::new();
+    batch.task_upserts.push(pending.clone());
+    store.commit(batch)?;
+    let pending_trajectory = store.task_trajectory(agent, pending.task_id)?.context("pending trajectory")?;
+    assert_eq!(pending_trajectory.task.state, "pending");
+    assert_eq!(pending_trajectory.task.outcome, None);
+
+    // A running tool task without a settled operation stays running, and the
+    // same task becomes a normal terminal succeeded task once T2 commits.
+    let completed_id = EntityId::new();
+    let completed = store.claim_child_tool_task(
+        &parent.task, completed_id, "fixture.bash", 1,
+        parent.task.input_ref.clone(), implementation,
+    )?.context("second tool claim")?;
+    let running = store.task_trajectory(agent, completed_id)?.context("running trajectory")?;
+    assert_eq!(running.task.state, "running");
+    assert_eq!(running.task.outcome, None);
+    let (current, mut operation, mut attempt) = draft_dispatch_operation(
+        &store, &completed.invocation, "completed", completed.operation_id,
+    )?;
+    assert!(store.arm_external_operation(&current, &mut operation, &mut attempt)?.is_none());
+    let attempt = store.external_attempt(attempt.attempt_id)?;
+    let raw = store.cas.seal_object(
+        br#"{"output":"completed"}"#, "application/json", "fixture", "result", 1,
+    )?.object;
+    let receipt = EvidenceReceipt {
+        record_schema_version: 1, receipt_id: EntityId::new(),
+        operation_id: Some(operation.operation_id), attempt_id: Some(attempt.attempt_id),
+        source_id: "fixture".into(), source_instance_id: attempt.node_id.to_string(),
+        source_event_key: Some(format!("ended:{}", attempt.attempt_id)),
+        producer_epoch: Some(attempt.epoch.0), producer_schema_version: Some("1".into()),
+        raw_ref: raw.clone(), decoder_ref: Some(operation.contract_ref.receipt_reader_ref.clone()),
+        decode_status: DecodeStatus::Decoded,
+        observation_level: Some(ObservationLevel::PostconditionVerified),
+        normalized_ref: Some(raw), observed_at: Some(chrono::Utc::now()),
+        received_commit: operation.prepared_commit,
+    };
+    let operation = store.record_external_evidence(operation.operation_id, attempt.attempt_id, receipt,
+        Some(OperationOutcome::Succeeded), EffectStatus::Complete)?;
+    assert!(store.complete_native_task(&completed, &operation)?.is_some());
+    let ended = store.task_trajectory(agent, completed_id)?.context("completed trajectory")?;
+    assert_eq!(ended.task.state, "terminal");
+    assert_eq!(ended.task.outcome.as_deref(), Some("succeeded"));
+    Ok(())
+}
+
 /// Ready native results follow the head's lineage like the durable inbox
 /// drain: a result disposed before a fork stays settled on the child branch.
 /// The page cursor skips settled history and is discarded on a branch change.
