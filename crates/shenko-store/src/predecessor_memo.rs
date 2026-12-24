@@ -124,4 +124,24 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(!walk().0);
     }
+
+    #[test]
+    fn a_large_object_is_read_again_only_when_a_file_that_stores_it_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let cas = ContentStore::new(temp.path().join("cas")).unwrap();
+        let text: String = (0..40_000).map(|n| format!("{n:x}")).collect();
+        let root = cas.seal_object(&serde_json::to_vec(&serde_json::json!({"plan": text})).unwrap(),
+            "application/json", "test", "generic", 1).unwrap().object;
+        let walk = |root: &ObjectRef| {
+            let before = cas.payload_read_bytes();
+            let missing = crate::roots::object_closure_with(&cas, std::slice::from_ref(root), |_, _| {}).missing.len();
+            (missing, cas.payload_read_bytes() - before)
+        };
+        assert_eq!(walk(&root), (0, root.bytes));
+        assert_eq!(walk(&root), (0, 0));
+        assert_eq!(walk(&ObjectRef { bytes: root.bytes + 1, ..root.clone() }).0, 1);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(cas.verified_object_path(&root).unwrap(), b"other").unwrap();
+        assert_eq!(walk(&root).0, 1);
+    }
 }
