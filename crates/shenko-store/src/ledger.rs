@@ -62,6 +62,19 @@ impl Ledger {
         })
     }
 
+    /// The same ledger over a connection that can only read. It admits no mutation.
+    pub(crate) fn read_view(&self, conn: Connection) -> Self {
+        Self {
+            conn: Arc::new(Mutex::new(conn)),
+            cas_base: self.cas_base.clone(),
+            incarnation: self.incarnation,
+            ledger_id: self.ledger_id,
+            mutation_open: Mutex::new(false),
+            authority: crate::authority::AuthorityRuntime::default(),
+            installation: None,
+        }
+    }
+
     // 必须在同一 IMMEDIATE 写事务内调用，不能先分配再等待写锁。
     pub(crate) fn allocate_seq(
         &self,

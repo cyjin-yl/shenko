@@ -200,15 +200,20 @@ impl AuthorityReservation {
         self.guard.as_ref().and_then(|guard| guard.installation_permit()).or(self.permit.as_ref())
     }
 
-    pub(crate) fn with_mutation<T, E: From<ShenkoError>>(
+    pub(crate) fn with_mutation<T, E: From<ShenkoError> + std::fmt::Debug>(
         &self, ledger: &crate::ledger::Ledger, write: impl FnOnce() -> Result<T, E>,
         storage_failure: impl FnOnce(&E) -> bool,
     ) -> Result<T, E> {
-        if self.recovery || self.grant.as_ref().is_some_and(|grant| grant.replayed) {
+        let result = if self.recovery || self.grant.as_ref().is_some_and(|grant| grant.replayed) {
             ledger.with_maintenance_mutation_owned_under(&self._publication, self.installation_permit(), write, storage_failure)
         } else {
             ledger.with_owned_installation_mutation(&self._publication, self.installation_permit(), true, write, storage_failure)
+        };
+        // A chosen action that does not land stops the runtime; keep its cause.
+        if let (Err(error), Some(grant)) = (&result, &self.grant) && !self.recorded.load(Ordering::Acquire) {
+            tracing::warn!(grant_id = %grant.grant_id, ?error, "chosen action was not applied");
         }
+        result
     }
     pub(crate) fn admission(&self) -> Option<&CommitAdmission> {
         self.admission.as_ref()

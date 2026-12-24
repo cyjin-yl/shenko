@@ -69,8 +69,11 @@ impl InferenceStatus {
 /// stays usable in tests and in early deployments with no store attached.
 #[derive(Clone, Default)]
 pub struct ApiState {
-    /// Persistent store; `None` means the task list cannot be read yet.
+    /// Persistent store for the routes that change it.
     pub store: Option<Arc<Store>>,
+    /// The same store for display reads, which must not wait for the subject's
+    /// writes; `None` means the task list cannot be read yet.
+    pub reads: Option<Arc<Store>>,
     /// Resolved data directory for `/api/config`. Never includes credentials.
     pub data_dir: Option<PathBuf>,
     /// Live Playground registry (shared Arc), so `/api/self` can list the real
@@ -108,6 +111,7 @@ impl ApiState {
     }
 
     pub fn with_store(mut self, store: Arc<Store>) -> Self {
+        self.reads = Some(store.read_view());
         self.store = Some(store);
         self
     }
@@ -733,7 +737,7 @@ async fn submissions_handler(
         _ => return Err((axum::http::StatusCode::BAD_REQUEST,
             Json(json!({"available": false, "note": "历史游标需要完整的序号和提交 ID"})))),
     };
-    let Some(store) = state.store.clone() else {
+    let Some(store) = state.reads.clone() else {
         return Ok(Json(json!({"available": false, "items": [], "note": "持久输入服务尚未接入"})));
     };
     let limit = query.limit
@@ -763,7 +767,7 @@ async fn tasks_handler(
         .limit
         .unwrap_or_else(|| crate::config_namespaces::page_limit(state.config.as_ref()))
         .clamp(1, crate::config_namespaces::MAX_PAGE_LIMIT);
-    match state.store.clone() {
+    match state.reads.clone() {
         Some(store) => match tokio::task::spawn_blocking(move || {
             local_subject_id(&store).and_then(|agent| store.list_task_summaries(agent, limit))
         }).await.unwrap_or_else(|error| Err(anyhow::anyhow!("task read did not complete: {error}"))) {
@@ -790,7 +794,7 @@ async fn task_trajectory_handler(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.reads.as_ref() else {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "store 尚未接入 UI server" }))).into_response();
     };
     let Ok(task_id) = id.parse::<shenko_types::ids::EntityId>() else {
@@ -811,7 +815,7 @@ async fn conversations_handler(
     request: axum::http::HeaderMap,
 ) -> axum::response::Response {
     use axum::{http::{StatusCode, header}, response::IntoResponse};
-    let Some(store) = state.store.clone() else {
+    let Some(store) = state.reads.clone() else {
         return Json(json!({ "available": false, "messages": [], "note": "store 尚未接入 UI server" })).into_response();
     };
     tokio::task::spawn_blocking(move || -> anyhow::Result<axum::response::Response> {
@@ -871,7 +875,7 @@ async fn memory_handler(
     State(state): State<ApiState>,
     Query(query): Query<MemoryQuery>,
 ) -> Json<Value> {
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.reads.as_ref() else {
         return Json(json!({
             "available": false,
             "provider": Value::Null,
@@ -1013,7 +1017,7 @@ async fn steps_handler(
 }
 
 fn steps_view(state: &ApiState, query: StepsQuery) -> Json<Value> {
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.reads.as_ref() else {
         return Json(json!({
             "available": false,
             "items": [],
@@ -1069,7 +1073,7 @@ async fn step_detail_handler(
     AxumPath(id): AxumPath<String>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.reads.as_ref() else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "available": false, "error": "store 尚未接入 UI server" })),
@@ -1225,15 +1229,15 @@ async fn self_status_handler(State(state): State<ApiState>) -> Json<Value> {
 
     // Instance identity: the name is the instance's, not the brand.
     let subject_id = state
-        .store
+        .reads
         .as_ref()
         .and_then(|store| store.get_existing_agent_id().ok().flatten());
-    let identity = state.store.as_ref().and_then(|store| {
+    let identity = state.reads.as_ref().and_then(|store| {
         let agent_id = subject_id?;
         store.latest_identity(agent_id).ok()?
     });
 
-    let (control_reconciliations, control_reconciliations_error) = match (&state.store, subject_id) {
+    let (control_reconciliations, control_reconciliations_error) = match (&state.reads, subject_id) {
         (Some(store), Some(agent_id)) => match store.pending_control_reconciliations(agent_id) {
             // The records hold whole grants, and a reader of this view only needs their number.
             Ok(facts) => (Some(facts.len()), None),
@@ -1241,7 +1245,7 @@ async fn self_status_handler(State(state): State<ApiState>) -> Json<Value> {
         },
         _ => (None, None),
     };
-    let persisted_step = match (&state.store, subject_id) {
+    let persisted_step = match (&state.reads, subject_id) {
         (Some(store), Some(agent_id)) => store
             .cumulative_committed_step_no(agent_id)
             .ok()
@@ -1254,7 +1258,7 @@ async fn self_status_handler(State(state): State<ApiState>) -> Json<Value> {
         (None, Some(db_step)) => Some(db_step),
         (None, None) => None,
     };
-    let recent_runtime_errors = match (&state.store, subject_id) {
+    let recent_runtime_errors = match (&state.reads, subject_id) {
         (Some(store), Some(agent_id)) => store.recent_runtime_errors(agent_id, 5).unwrap_or_default(),
         _ => Vec::new(),
     };
@@ -1453,7 +1457,7 @@ async fn context_handler(
             };
         }
     }
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.reads.as_ref() else {
         report["available"] = json!(false);
         report["note"] = json!("store 尚未接入 UI server");
         return Json(report);
@@ -1650,7 +1654,7 @@ async fn attachment_bytes_handler(
 ) -> axum::response::Response {
     use axum::http::{StatusCode, header};
     use axum::response::IntoResponse;
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.reads.as_ref() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "no store").into_response();
     };
     let digest = shenko_types::object::Digest(digest);

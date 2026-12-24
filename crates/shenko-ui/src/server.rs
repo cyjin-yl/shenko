@@ -303,6 +303,8 @@ impl UiServer {
                 ));
             }
         }
+        // The connection loop only reads; input goes through the service above.
+        state.store = state.store.map(|store| store.read_view());
         state.stream = state.stream.or_else(|| self.stream_sink.clone());
 
         // Observe the subject outbox independently of any browser client, so
@@ -327,7 +329,7 @@ impl UiServer {
         }
         let mut media_state = MediaRouteState::default();
         if let Some(store) = self.store.clone() {
-            media_state.store = Some(store);
+            media_state.store = Some(store.read_view());
         }
         media_state.ingress = self.media_ingress.clone();
         media_state.runtime = self.media_runtime.clone();
