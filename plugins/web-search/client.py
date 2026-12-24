@@ -10,6 +10,7 @@ import hashlib
 import ipaddress
 import os
 import platform
+import random
 import re
 import shutil
 import socket
@@ -188,7 +189,9 @@ class Browser:
     def __enter__(self):
         self.gate = Gate().__enter__()
         self.client = self.primp.Client(
-            impersonate="random", timeout=TIMEOUT, proxy=self.gate.url, max_redirects=5
+            # Sites answer a phone with another page, which the readers here do not know.
+            impersonate="random", impersonate_os=random.choice(("windows", "macos", "linux")),
+            timeout=TIMEOUT, proxy=self.gate.url, max_redirects=5,
         )
         return self
 

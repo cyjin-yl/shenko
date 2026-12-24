@@ -48,7 +48,8 @@ def yahoo_results(root):
 
 def baidu_results(root):
     for box in root.all("div", mu=""):
-        if box.first("h3"):
+        # Baidu's own widgets carry an address that leads nowhere.
+        if box.first("h3") and "//nourl." not in box.get("mu"):
             yield {"title": _text(box.first("h3")), "url": box.get("mu"), "snippet": box.text(without=("h3",))}
 
 
