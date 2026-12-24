@@ -102,6 +102,7 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
         .or_else(|| text_field(&author, "id"))
         .unwrap_or_default();
     let display_name = text_field(&author, "username");
+    let alias = text_field(&author, "member_nickname").filter(|card| Some(card) != display_name.as_ref());
     let group_role = text_field(&author, "member_role");
 
     let account = config.account_scope();
@@ -154,13 +155,25 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
         _ => (None, None),
     };
 
-    let text = text_field(&data, "content").unwrap_or_default();
-    let mut segments = vec![ChannelSegment {
-        kind: "text".to_string(),
-        text: Some(text.clone()),
+    let mut text = text_field(&data, "content").unwrap_or_default();
+    let mut mentions = Vec::new();
+    let mut names = Vec::new();
+    for mention in data.get("mentions").and_then(Value::as_array).into_iter().flatten() {
+        let Some((target, name)) = mentioned(config, mention, &mut text) else { continue };
+        if !mentions.contains(&target) {
+            mentions.push(target);
+            names.push(name);
+        }
+    }
+    let segment = |kind: &str, text: String| ChannelSegment {
+        kind: kind.to_string(),
+        text: Some(text),
         attachment_id: None,
         url: None,
-    }];
+    };
+    let mut segments: Vec<_> = quoted_text(&data).map(|quote| segment("quote", quote)).into_iter().collect();
+    segments.extend(names.into_iter().map(|name| segment("mention", name)));
+    segments.push(segment("text", text.clone()));
     let attachments = parse_attachments(&data);
     for attachment in &attachments {
         segments.push(ChannelSegment {
@@ -170,20 +183,6 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
             url: attachment.locator.url.clone(),
         });
     }
-    let mentions = data
-        .get("mentions")
-        .and_then(Value::as_array)
-        .map(|mentions| {
-            mentions
-                .iter()
-                .filter_map(|mention| {
-                    text_field(mention, "user_openid")
-                        .or_else(|| text_field(mention, "member_openid"))
-                        .or_else(|| text_field(mention, "id"))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     let scene = data.get("message_scene").cloned().unwrap_or(Value::Null);
     let reply_to = scene_ext(&scene, "ref_msg_idx");
 
@@ -208,7 +207,7 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
         actor: ChannelActor {
             platform_id: platform_id.clone(),
             display_name,
-            alias: None,
+            alias,
             person_ref: None,
             role_grant_ref: config
                 .is_admin(&platform_id)
@@ -227,6 +226,47 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
         attachments,
         raw_ref: None,
     })
+}
+
+/// Whom one platform mention addresses, and the name to show. Its markup in
+/// the text becomes that name.
+///
+/// The platform gives the bot another opaque id in every group and says with
+/// `is_you` that the bot is meant. Such a mention is recorded under the
+/// account the envelope names, so no reader has to guess whose id it is.
+fn mentioned(config: &QqOfficialConfig, mention: &Value, text: &mut String) -> Option<(String, String)> {
+    if mention.get("scope").and_then(Value::as_str) == Some("all") {
+        return Some(("all".to_string(), "全体成员".to_string()));
+    }
+    let id = text_field(mention, "user_openid")
+        .or_else(|| text_field(mention, "member_openid"))
+        .or_else(|| text_field(mention, "id"))?;
+    let name = text_field(mention, "username")
+        .or_else(|| text_field(mention, "member_nickname"))
+        .unwrap_or_else(|| id.clone());
+    for markup in [format!("<@{id}>"), format!("<@!{id}>")] {
+        *text = text.replace(&markup, &format!("@{name}"));
+    }
+    let own = mention.get("is_you").and_then(Value::as_bool) == Some(true);
+    Some((if own { config.app_id.clone() } else { id }, name))
+}
+
+/// The longest quoted text shown with a message, in characters.
+const QUOTE_CHARS: usize = 300;
+
+/// What the message quotes, as the platform delivered it with the message.
+fn quoted_text(data: &Value) -> Option<String> {
+    let quoted = data.get("msg_elements")?.get(0)?;
+    let text = text_field(quoted, "content").or_else(|| {
+        let names: Vec<_> = parse_attachments(quoted).into_iter()
+            .map(|attachment| attachment.name.unwrap_or(attachment.kind)).collect();
+        (!names.is_empty()).then(|| format!("附 {}", names.join("、")))
+    })?;
+    let mut shown: String = text.chars().take(QUOTE_CHARS).collect();
+    if shown.len() < text.len() {
+        shown.push_str("…（后文省略）");
+    }
+    Some(shown)
 }
 
 /// Read one `key=value` entry of the platform's message scene extensions.

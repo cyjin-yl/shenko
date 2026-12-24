@@ -1417,11 +1417,16 @@ fn conversation_parts(store: &Store, envelope: &shenko_types::channel::ChannelEn
     let mut parts = Vec::new();
     let mut referenced = std::collections::HashSet::new();
     for segment in &envelope.content.segments {
+        // These only describe the message; its text already shows the mention.
+        if matches!(segment.kind.as_str(), "mention" | "quote_reference") {
+            continue;
+        }
         if let Some(id) = segment.attachment_id.as_deref() {
             referenced.insert(id);
             parts.push(attachment_part(id, envelope.attachments.iter().find(|item| item.attachment_id == id)));
         } else if let Some(text) = segment.text.as_ref().filter(|text| !text.is_empty()) {
-            parts.push(ConversationPart::Text { text: text.clone() });
+            let text = if segment.kind == "quote" { format!("引用「{text}」") } else { text.clone() };
+            parts.push(ConversationPart::Text { text });
         }
     }
     if envelope.content.segments.is_empty() && !envelope.content.text.is_empty() {
