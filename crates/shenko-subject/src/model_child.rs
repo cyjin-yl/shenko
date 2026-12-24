@@ -74,6 +74,7 @@ use crate::quota_gate::{
     FrozenQuotaSelection, QuotaGate, QuotaRouteOwner, observe_quota_response, quota_dispatch_gate,
     select_quota_route, settle_quota_terminal,
 };
+use crate::context_projection::subject_attachment::tool_images;
 use crate::child_receipt_verdicts::{dispatch_fence, generation_complete};
 use crate::model_child_calls::{
     ModelChildAction, ModelChildCall, ModelChildReply, ModelChildSubjectTurn, ModelChildTell,
@@ -2675,6 +2676,7 @@ impl ModelChildHandler {
                 let subtask = child_tool_task_id(&call.call_id);
                 let outcome = self.store.native_task_result(subtask)?;
                 let succeeded = outcome.as_ref().is_some_and(|result| matches!(result.outcome, TaskOutcome::Succeeded));
+                let pictures = tool_images(outcome.as_ref().and_then(|result| result.result.as_ref())).len();
                 let body = match outcome {
                     Some(result) => {
                         let payload = result
@@ -2697,6 +2699,9 @@ impl ModelChildHandler {
                 let body = match bounded(&body, MAX_TOOL_RESULT_BYTES) {
                     (head, true) => format!("{head}…[truncated]"),
                     (whole, false) => whole,
+                };
+                let body = if pictures == 0 { body } else {
+                    format!("{body}\n（结果带有 {pictures} 张图片。子代理收不到画面，不要描述它们；只有主体自己调用这个工具时才看得到。）")
                 };
                 step_results.push((body, !succeeded));
             }

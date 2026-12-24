@@ -466,7 +466,7 @@ fn cross_provider_message_normalization_and_protocol_families() {
             .unwrap()
             .parts
             .iter()
-            .any(NormalizedPart::is_image)
+            .any(NormalizedPart::is_visual)
     );
 
     let projected_oai = project_transcript(

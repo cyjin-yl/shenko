@@ -49,6 +49,7 @@ struct ModelMetadata {
     max_image_context: Option<u32>,
     patch_px: Option<u32>,
     max_images_per_request: Option<u32>,
+    video_clip_frames: Option<u32>,
     meta: Option<ServedModelMetadata>,
 }
 
@@ -100,6 +101,7 @@ impl ProviderCapabilities {
                 max_image_context,
                 patch_px,
                 max_images_per_request: metadata.max_images_per_request,
+                video_clip_frames: metadata.video_clip_frames.filter(|frames| *frames > 0),
             }),
             _ => None,
         };
@@ -1796,8 +1798,19 @@ fn apply_local_limits(caps: &mut ProviderCapabilities, get: impl Fn(&str) -> Opt
                 max_images.as_deref(), caps.max_context_tokens,
             )?;
         }
+        if let Some(vision) = caps.vision.as_mut() && vision.video_clip_frames.is_none() {
+            vision.video_clip_frames = parse_local_video_clip_frames(get("SHENKO_LOCAL_MODEL_VIDEO_CLIP_FRAMES").as_deref())?;
+        }
     }
     Ok(())
+}
+
+/// Declares that the local engine takes `video` parts, and the most frames one
+/// part may hold. Without it frames are sent as single images.
+fn parse_local_video_clip_frames(raw: Option<&str>) -> Result<Option<u32>> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else { return Ok(None) };
+    let frames: u32 = raw.parse().map_err(|_| anyhow!("SHENKO_LOCAL_MODEL_VIDEO_CLIP_FRAMES must be a non-negative integer"))?;
+    Ok((frames > 0).then_some(frames))
 }
 
 /// Conservative default per-request image ceiling for local OpenAI-compatible
@@ -1874,6 +1887,7 @@ fn parse_local_vision_caps_from(
         max_image_context,
         patch_px,
         max_images_per_request,
+        video_clip_frames: None,
     }))
 }
 
@@ -3502,6 +3516,7 @@ mod tests {
                 max_image_context: 409600,
                 patch_px: 28,
                 max_images_per_request: Some(5),
+                video_clip_frames: None,
             }
         );
         let explicit = parse_local_vision_caps_from(Some("28"), Some("65536"), Some("3"), Some(409600))
@@ -3513,6 +3528,7 @@ mod tests {
                 max_image_context: 65536,
                 patch_px: 28,
                 max_images_per_request: Some(3),
+                video_clip_frames: None,
             }
         );
         let unlimited = parse_local_vision_caps_from(Some("28"), Some("65536"), Some("0"), Some(409600))
@@ -3614,6 +3630,7 @@ mod tests {
                 max_image_context: 32_768,
                 patch_px: 28,
                 max_images_per_request: None,
+                video_clip_frames: None,
             }),
         };
         apply_local_limits(&mut caps, |key| match key {

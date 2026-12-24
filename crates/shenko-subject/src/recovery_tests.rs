@@ -2128,6 +2128,7 @@ fn contribution_final_budget_keeps_image_estimate() -> anyhow::Result<()> {
             max_image_context: 4096,
             patch_px: 1,
             max_images_per_request: None,
+            video_clip_frames: None,
         }),
     };
     let mut subject = state(store.clone(), agent)
@@ -2199,7 +2200,7 @@ fn contribution_final_budget_keeps_image_estimate() -> anyhow::Result<()> {
             .messages
             .iter()
             .flat_map(|message| &message.parts)
-            .any(shenko_broker::request::InferencePart::is_image)
+            .any(shenko_broker::request::InferencePart::is_visual)
     );
     prepared_contribution(&mut subject);
     let prepared = crate::context_projection::prepare_context(&mut subject, &[])
@@ -3247,6 +3248,7 @@ async fn immutable_fresh_image_overrun_recovers_by_omitting_oldest_images() -> a
             max_image_context: max_context_tokens,
             patch_px: 14,
             max_images_per_request: Some(5),
+            video_clip_frames: None,
         }),
     };
     let mut subject = state(store.clone(), agent)
@@ -3276,7 +3278,7 @@ async fn immutable_fresh_image_overrun_recovers_by_omitting_oldest_images() -> a
         .messages
         .iter()
         .flat_map(|message| &message.parts)
-        .filter(|part| part.is_image())
+        .filter(|part| part.is_visual())
         .count();
     assert!(
         (1..6).contains(&image_count),
@@ -3295,11 +3297,11 @@ async fn immutable_fresh_image_overrun_recovers_by_omitting_oldest_images() -> a
             .unwrap_or_else(move || panic!("event text {needle} must be presented"))
     };
     assert!(
-        !message_with("图片事件 0").parts.iter().any(|part| part.is_image()),
+        !message_with("图片事件 0").parts.iter().any(|part| part.is_visual()),
         "the oldest fresh image must be omitted"
     );
     assert!(
-        message_with("图片事件 5").parts.iter().any(|part| part.is_image()),
+        message_with("图片事件 5").parts.iter().any(|part| part.is_visual()),
         "the newest fresh image must be retained"
     );
     assert!(
@@ -3338,6 +3340,7 @@ async fn image_budget_recomputes_when_new_inputs_change_the_store() -> anyhow::R
             max_image_context: max_context_tokens,
             patch_px: 14,
             max_images_per_request: Some(5),
+            video_clip_frames: None,
         }),
     };
     let mut subject = state(store.clone(), agent)
@@ -3385,11 +3388,11 @@ async fn image_budget_recomputes_when_new_inputs_change_the_store() -> anyhow::R
     // 重算证明：首批的“最新”（图片事件 5）在扩大的批次中不再保留，而
     // 新的最新（图片事件 11）被保留——决策来自当前 store，不是缓存。
     assert!(
-        !message_with("图片事件 5").parts.iter().any(|part| part.is_image()),
+        !message_with("图片事件 5").parts.iter().any(|part| part.is_visual()),
         "the first batch's newest image must be recomputed out"
     );
     assert!(
-        message_with("图片事件 11").parts.iter().any(|part| part.is_image()),
+        message_with("图片事件 11").parts.iter().any(|part| part.is_visual()),
         "the new newest image must be retained"
     );
     assert!(
@@ -3428,6 +3431,7 @@ async fn correction_window_reproject_reuses_parent_fresh_image_omission() -> any
             max_image_context: max_context_tokens,
             patch_px: 14,
             max_images_per_request: Some(5),
+            video_clip_frames: None,
         }),
     };
     let mut subject = state(store.clone(), agent)
@@ -3465,7 +3469,7 @@ async fn correction_window_reproject_reuses_parent_fresh_image_omission() -> any
         .messages
         .iter()
         .flat_map(|message| &message.parts)
-        .filter(|part| part.is_image())
+        .filter(|part| part.is_visual())
         .count();
     assert!(
         (1..6).contains(&parent_image_count),
@@ -3546,7 +3550,7 @@ async fn correction_window_reproject_reuses_parent_fresh_image_omission() -> any
         .messages
         .iter()
         .flat_map(|message| &message.parts)
-        .filter(|part| part.is_image())
+        .filter(|part| part.is_visual())
         .count();
     assert_eq!(
         corrected_image_count, parent_image_count,

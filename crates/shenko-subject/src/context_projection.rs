@@ -21,7 +21,7 @@ use crate::loop_runner::{
 use crate::observability::LogSite;
 
 #[path = "subject_attachment.rs"]
-mod subject_attachment;
+pub(crate) mod subject_attachment;
 pub(crate) use subject_attachment::revalidated_image_dimensions;
 #[path = "native_history.rs"]
 mod native_history;
@@ -66,6 +66,7 @@ pub fn input_model_caps(
                 max_image_context: vision.max_image_context.saturating_sub(reserved_output_tokens),
                 patch_px: vision.patch_px,
                 max_images_per_request: vision.max_images_per_request,
+                video_clip_frames: vision.video_clip_frames,
             }),
         }
     })
@@ -247,7 +248,7 @@ impl FrozenPayloadLayout {
         let has_image = payload.messages[..history]
             .iter()
             .flat_map(|message| &message.parts)
-            .any(InferencePart::is_image);
+            .any(InferencePart::is_visual);
         if has_image != (self.vision_tokens > 0) {
             return Err(ShenkoError::conflict(
                 "frozen payload vision charge differs from its image partition",
@@ -1273,7 +1274,7 @@ pub(super) fn estimate_payload_tokens(payload: &InferencePayload, vision_tokens:
     for part in payload.messages.iter().flat_map(|message| &message.parts) {
         match part {
             InferencePart::Text { text } | InferencePart::Thinking { text } => estimate = estimate.saturating_add(estimate_tokens(text)),
-            InferencePart::Image { .. } => has_image = true,
+            InferencePart::Image { .. } | InferencePart::Video { .. } => has_image = true,
             InferencePart::ToolCall { .. } | InferencePart::ToolResult { .. }
             | InferencePart::Document { .. } | InferencePart::Citation { .. } | InferencePart::SearchResult { .. } => {
                 estimate = estimate.saturating_add(json_tokens(part));
@@ -1348,6 +1349,7 @@ fn project_payload(
     let mut attachment_tokens = 0_u32;
     let mut frame_tokens = 0_u32;
     let mut emitted_images: Vec<(usize, usize, bool, bool, u32)> = Vec::new();
+    let mut turn_pictures: Vec<(InferencePart, bool, u32)> = Vec::new();
     // Policy derivatives may summarize old experience, but never constitute
     // first presentation of a pending input. Keep the derivative's provenance
     // and follow it with the pending raw bodies in their original order.
@@ -1388,12 +1390,13 @@ fn project_payload(
         match projected {
             Projected::Event(item) => {
                 let fresh = fresh_items.get(&item.at.seq).is_some_and(|fresh| fresh.at.event_id == item.at.event_id);
-                let original = if matches!(&item.kind, ItemKind::User) {
+                let original = if matches!(&item.kind, ItemKind::User | ItemKind::ToolResult { .. }) {
                     attachments.original_input(item.at)?
                 } else { None };
-                let (attachment_parts, image_charges) = match &original {
-                    Some(event) => attachments.project(event)?,
-                    None => (Vec::new(), Vec::new()),
+                let (attachment_parts, image_charges) = match (&item.kind, &original) {
+                    (ItemKind::User, Some(event)) => attachments.project(event)?,
+                    (_, Some(event)) => attachments.project_tool_images(event.payload.get("result"))?,
+                    (_, None) => (Vec::new(), Vec::new()),
                 };
                 let image_tokens = image_charges
                     .iter()
@@ -1411,7 +1414,23 @@ fn project_payload(
                     _ => {}
                 }
                 if let Some(batch) = native_messages.take(index) {
-                    messages.extend(batch);
+                    // A tool message holds text. The pictures of a turn follow
+                    // its last answer, where the calls and answers are complete.
+                    turn_pictures.extend(attachment_parts.into_iter().scan(image_charges.into_iter(), |charges, part| {
+                        let charge = if part.is_visual() { charges.next().unwrap_or(0) } else { 0 };
+                        Some((part, fresh, charge))
+                    }));
+                    if !batch.is_empty() {
+                        messages.extend(batch);
+                        if !turn_pictures.is_empty() {
+                            let mut parts = Vec::with_capacity(turn_pictures.len());
+                            for (part, fresh, charge) in turn_pictures.drain(..) {
+                                if part.is_visual() { emitted_images.push((messages.len(), parts.len(), false, fresh, charge)); }
+                                parts.push(part);
+                            }
+                            messages.push(InferenceMessage { role: "user".into(), parts });
+                        }
+                    }
                     continue;
                 }
                 let (role, text) = match item.kind {
@@ -1454,7 +1473,7 @@ fn project_payload(
                 let mut charge_iter = image_charges.into_iter();
                 for part in attachment_parts {
                     let part_idx = message.parts.len();
-                    if part.is_image() {
+                    if part.is_visual() {
                         let charge = charge_iter.next().unwrap_or(0);
                         emitted_images.push((msg_idx, part_idx, false, fresh, charge));
                     }
@@ -1551,7 +1570,7 @@ fn project_payload(
     let image_charge = frame_tokens.checked_add(attachment_tokens)
         .ok_or_else(|| ShenkoError::conflict("combined image charge overflow"))?;
     let vision_tokens = if payload.messages.iter().flat_map(|message| &message.parts)
-        .any(InferencePart::is_image) { image_charge } else { 0 };
+        .any(InferencePart::is_visual) { image_charge } else { 0 };
     Ok(ProjectedPayload {
         payload,
         unfinished_call_ids: unfinished.into_iter().collect(),
@@ -1611,7 +1630,7 @@ fn enforce_fresh_input_token_budget(
         if let Some(part) = messages
             .get_mut(msg_idx)
             .and_then(|message| message.parts.get_mut(part_idx))
-            && part.is_image()
+            && part.is_visual()
         {
             *part = InferencePart::Text { text: notice.to_string() };
             fresh_vision_tokens = fresh_vision_tokens
@@ -1653,7 +1672,7 @@ fn enforce_max_images_per_request(
         if let Some(part) = messages
             .get_mut(msg_idx)
             .and_then(|message| message.parts.get_mut(part_idx))
-            && part.is_image()
+            && part.is_visual()
         {
             *part = InferencePart::Text { text: notice.clone() };
             if fresh { fresh_vision_tokens = fresh_vision_tokens.saturating_add(estimate_tokens(&notice)); }
@@ -1680,11 +1699,11 @@ pub(super) fn enforce_max_images_on_messages(
     messages: &mut [InferenceMessage],
     max_images: u32,
 ) {
-    let count = messages.iter().flat_map(|message| &message.parts).filter(|part| part.is_image()).count();
+    let count = messages.iter().flat_map(|message| &message.parts).filter(|part| part.is_visual()).count();
     let omitted = count.saturating_sub(max_images as usize);
     if omitted == 0 { return; }
     let notice = omitted_image_notice(max_images, omitted);
-    for part in messages.iter_mut().flat_map(|message| &mut message.parts).filter(|part| part.is_image()).take(omitted) {
+    for part in messages.iter_mut().flat_map(|message| &mut message.parts).filter(|part| part.is_visual()).take(omitted) {
         *part = InferencePart::Text { text: notice.clone() };
     }
 }
@@ -2090,7 +2109,7 @@ fn text_message_tokens(messages: &[InferenceMessage]) -> u32 {
         .flat_map(|message| &message.parts)
         .fold(0_u32, |tokens, part| match part {
             InferencePart::Text { text } | InferencePart::Thinking { text } => tokens.saturating_add(estimate_tokens(text)),
-            InferencePart::Image { .. } => tokens,
+            InferencePart::Image { .. } | InferencePart::Video { .. } => tokens,
             _ => tokens.saturating_add(json_tokens(part)),
         })
 }
@@ -2101,7 +2120,7 @@ fn correction_limit(caps: Option<&ModelCaps>, payload: &InferencePayload) -> Opt
             .messages
             .iter()
             .flat_map(|message| &message.parts)
-            .any(InferencePart::is_image)
+            .any(InferencePart::is_visual)
         {
             caps.image_request_context()
         } else {

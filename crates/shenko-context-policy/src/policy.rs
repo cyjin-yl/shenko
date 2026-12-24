@@ -76,6 +76,9 @@ pub struct VisionCaps {
     /// Optional per-request image count ceiling enforced by the inference engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_images_per_request: Option<u32>,
+    /// The most frames of one video part, when the engine watches video itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_clip_frames: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
