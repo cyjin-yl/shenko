@@ -15,6 +15,7 @@ import page
 # A child is shown 16 KiB of a tool result.
 ANSWER_BYTES = 14000
 PAGE_SECONDS = 600
+READ_SECONDS = 20
 DATA = Path(os.environ.get("SHENKO_PLUGIN_DATA", ""))
 _pages = {}
 _pages_lock = threading.Lock()
@@ -39,8 +40,35 @@ def _find(kind, arguments, argument):
     return found
 
 
+def _look_into(result, query, limit):
+    try:
+        _, _, text = _read(result["url"])
+        result["passages"] = page.passages(text, query, limit) or "nothing on the page matches the query"
+    except Exception as error:  # the other results are still of use
+        result["not_read"] = f"{error}"[:160] or type(error).__name__
+
+
 def web_search(arguments):
-    return _find(engines.SEARCH, arguments, max(1, int(arguments.get("page", 1))))
+    found = _find(engines.SEARCH, arguments, max(1, int(arguments.get("page", 1))))
+    reading = found["results"][: max(0, min(int(arguments.get("read", 0)), 3))]
+    if reading:
+        looks = [threading.Thread(target=_look_into, args=(result, str(arguments["query"]), 1500), daemon=True) for result in reading]
+        for look in looks:
+            look.start()
+        until = time.monotonic() + READ_SECONDS
+        for look in looks:
+            look.join(max(0, until - time.monotonic()))
+        found = json.loads(json.dumps(found))
+        for result in found["results"][: len(reading)]:
+            if "passages" not in result and "not_read" not in result:
+                result["not_read"] = "the site had not answered in time"
+        while _size(found) > ANSWER_BYTES:
+            longest = max(found["results"], key=lambda result: len(result.get("passages", "")))
+            if len(longest.get("passages", "")) > 300:
+                longest["passages"] = longest["passages"][: len(longest["passages"]) * 3 // 4]
+            else:
+                found["results"].pop()
+    return found
 
 
 def web_news(arguments):

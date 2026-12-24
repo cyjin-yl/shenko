@@ -218,7 +218,7 @@ impl RegistryState {
     fn grantable_tools(&self) -> String {
         let mut list = String::new();
         for ((kind, version), digest) in &self.current {
-            if kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind) { continue; }
+            if subject_calls_directly(kind) { continue; }
             let Some(registered) = self.handlers.get(&(kind.clone(), *version, digest.clone())) else { continue; };
             let usage = registered.descriptor.prompt_section.as_deref().unwrap_or_default();
             let usage = usage.strip_prefix(kind.as_str()).unwrap_or(usage);
@@ -229,6 +229,12 @@ impl RegistryState {
             format!("\n现在已安装、可以写进 tools 的能力（kind、definition_version：用途；child 会看到完整用法）：{list}")
         }
     }
+}
+
+/// What the subject calls itself. Every other installed kind is reached by
+/// granting it to a model child.
+fn subject_calls_directly(kind: &str) -> bool {
+    kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind)
 }
 
 /// The first sentence of a tool's usage text, without the JSON of its input,
@@ -1162,7 +1168,7 @@ impl NativeChildService {
         registry.current.iter().filter_map(|((kind, version), digest)| {
             let offered = match allowed {
                 Some(grants) => grants.iter().any(|grant| grant.kind == *kind && grant.definition_version == *version),
-                None => kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind),
+                None => subject_calls_directly(kind),
             };
             if !offered { return None; }
             let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;

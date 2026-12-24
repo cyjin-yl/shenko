@@ -1,12 +1,14 @@
-"""Search engines, in the order they are asked.
+"""Search engines. All of them are asked at the same time and their lists are merged.
 
-The order of SEARCH was measured on 2026-12-23 with Chinese and English queries.
 Bing is left out on purpose: for Chinese queries it returned poisoned results.
 """
 
+import queue
 import re
+import threading
+import time
 from datetime import datetime, timedelta, timezone
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 from page import parse, title
 
@@ -46,7 +48,8 @@ def yahoo_results(root):
 
 def baidu_results(root):
     for box in root.all("div", mu=""):
-        if box.first("h3"):
+        # Baidu's own widgets carry an address that leads nowhere.
+        if box.first("h3") and "//nourl." not in box.get("mu"):
             yield {"title": _text(box.first("h3")), "url": box.get("mu"), "snippet": box.text(without=("h3",))}
 
 
@@ -142,22 +145,70 @@ SEARCH = {"yahoo": yahoo, "baidu": baidu, "startpage": startpage, "mojeek": moje
 NEWS = {"yahoo-news": yahoo_news, "baidu-news": baidu_news}
 
 
+# How long the other engines still have once one has answered, and all of them together.
+MORE_SECONDS = 4
+ALL_SECONDS = 40
+# A result far down one list still counts when others name it too.
+RANK_OFFSET = 10
+
+
+def same_page(url):
+    """What two engines' addresses of one page have in common."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").removeprefix("www.")
+    query = [pair for pair in parse_qsl(parts.query, keep_blank_values=True) if not re.match("utm_|guc|fbclid|gclid|spm$", pair[0])]
+    return host, parts.path.rstrip("/"), urlencode(sorted(query))
+
+
+def _asked(name, engine, open_web, query, argument, answers):
+    web = None
+    try:
+        with open_web() as web:
+            found = [
+                item | {"title": item["title"][:200], "snippet": item["snippet"][:300]}
+                for item in engine(web, query, argument)
+                if re.match("https?://", item["url"]) and item["title"] and len(item["url"]) <= 1000
+            ]
+        answers.put((name, found, None if found else f"its answer held no results (page title: {web.title})"))
+    except Exception as error:  # one engine refusing is normal; the others are asked too
+        answers.put((name, [], f"{error}"[:160] or type(error).__name__))
+
+
 def ask(engines, open_web, query, argument, count):
-    """The results of the first engine that has any, or why none had."""
-    failed = {}
+    """One list from every engine that answers in time, best first, or why none did."""
+    answers, waiting = queue.Queue(), dict.fromkeys(engines)
     for name, engine in engines.items():
+        threading.Thread(target=_asked, args=(name, engine, open_web, query, argument, answers), daemon=True).start()
+    lists, failed = {}, {}
+    until = time.monotonic() + ALL_SECONDS
+    while waiting:
         try:
-            with open_web() as web:
-                found = list(engine(web, query, argument))
-        except Exception as error:  # one engine refusing is normal; the next one is asked
-            failed[name] = f"{error}"[:160] or type(error).__name__
+            name, found, why = answers.get(timeout=max(0, until - time.monotonic()))
+        except queue.Empty:
+            break
+        del waiting[name]
+        if why:
+            failed[name] = why
             continue
-        kept = {}
-        for item in found:
-            if re.match("https?://", item["url"]) and item["title"] and len(item["url"]) <= 1000:
-                item["title"], item["snippet"] = item["title"][:200], item["snippet"][:300]
-                kept.setdefault(item["url"], item)
-        if kept:
-            return {"engine": name, "results": list(kept.values())[:count], "engines_that_failed": failed}
-        failed[name] = f"its answer held no results (page title: {web.title})"
-    raise NoAnswer("no search engine answered. " + "; ".join(f"{name}: {why}" for name, why in failed.items()))
+        if not lists:
+            until = min(until, time.monotonic() + MORE_SECONDS)
+        lists[name] = found
+    failed |= dict.fromkeys(waiting, "it had not answered in time")
+    if not lists:
+        raise NoAnswer(
+            "; ".join(f"{name}: {why}" for name, why in failed.items())
+            + ". No search engine answered this tool. A browser can often still open their search pages, as a person would."
+        )
+    merged = {}
+    for name in engines:
+        ranked = {}
+        for item in lists.get(name, []):
+            ranked.setdefault(same_page(item["url"]), item)
+        for rank, (page, item) in enumerate(ranked.items()):
+            kept = merged.setdefault(page, item | {"engines": [], "score": 0})
+            kept["engines"].append(name)
+            kept["score"] += 1 / (RANK_OFFSET + rank)
+            if len(item["snippet"]) > len(kept["snippet"]):
+                kept["snippet"] = item["snippet"]
+    best = sorted(merged.values(), key=lambda item: -item.pop("score"))
+    return {"results": best[:count], "engines_that_failed": failed}
