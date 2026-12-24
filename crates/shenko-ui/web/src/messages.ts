@@ -647,7 +647,7 @@ export interface UiMessage {
 /** Plain strings carry authored/server text; only catalog messages are translated. */
 export type LocalizedText = string | UiMessage;
 
-const en: Partial<Record<MessageId, string>> = {
+const en: Record<MessageId, string> = {
   "tree.invalid": "This hierarchy is invalid and cannot be operated. The original records are unchanged.",
   "tree.details": "Task details",
   "tree.taskIdentity": "Task ID",
@@ -1061,6 +1061,7 @@ const en: Partial<Record<MessageId, string>> = {
   "delegation.returnedQuestion": "{child} returned a question to {subject} and waits for the answer",
   "delegation.labelNamed": "Delegation · {name}",
   "delegation.waiting": "{child} is waiting for a peer{reason}",
+  "delegation.tellTo": "→ {name}",
   "delegation.teamSubtitle": "Team · {count} children{running}",
   "delegation.teamRunning": " · {count} running",
   "delegation.teamReadonly": "Observing · team members talk to each other directly, not through the subject",
@@ -1299,7 +1300,7 @@ export function message<K extends MessageId>(message_id: K, ...[values]: Message
 export function resolveMessage(value: LocalizedText | null = null, locale: UiLocale = preferredLocale()): string {
   if (value == null) return '';
   if (typeof value === 'string') return value;
-  const template = (locale === 'en' ? en[value.message_id] : undefined) ?? zhCN[value.message_id];
+  const template = (locale === 'en' ? en : zhCN)[value.message_id];
   return template.replace(/\{([^{}]+)\}/g, (placeholder, key: string) => Object.hasOwn(value.values, key)
     ? String(value.values[key]) : placeholder);
 }

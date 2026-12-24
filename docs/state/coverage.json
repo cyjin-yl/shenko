@@ -5142,7 +5142,7 @@
         "docs/specs/web-interface.md:714 §21.10 requires a per-adoption-point record (source view, product scenario, adopt/change reason, real implementation screen or interaction evidence)",
         "docs/requirements/design-provenance.md REF-MAGPIE row registers yetone/magpie 398803e and the three observed screenshots; no comparison artifact exists in docs/evidence",
         "crates/shenko-ui/web/src/ui-kit.tsx:75,166,313 real Shenko Prototypes/token system and persisted reading anchors exist in production UI",
-        "crates/shenko-ui/web/tests/ui-hig-regressions.test.mjs:28,44,160,167 real UI regressions (no hardcoded CJK, en locale completeness, inspector neutrality, composed scroll projection)",
+        "crates/shenko-ui/web/tests/ui-hig-regressions.test.mjs no hardcoded CJK outside the message catalog; the catalog's type requires every English text",
         "docs/decisions/0012-subject-card-rename-in-conversation-2026-11-29.md records Playwright screenshot checks at 1440px dark/light and iPhone 13 for the subject card only",
         "grep for 'Magpie' across docs/evidence and docs/decisions returns only docs/decisions/0004 and two pr315 inventory tool responses; no source-view comparison record"
       ],

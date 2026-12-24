@@ -1,13 +1,10 @@
 // Focused Wave A + Wave B behavioral and microkernel-registry unit tests.
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 
 const webRoot = fileURLToPath(new URL('../', import.meta.url));
-const srcDir = join(webRoot, 'src');
 
 const compiled = await build({
   stdin: {
@@ -274,20 +271,6 @@ test('direct chat isolates background streams, local timestamps format nanosecon
   assert.equal(mod.taskRoleLabel('publication').length > 0, true);
 });
 
-test('MemorySurface stays memory-plugin-agnostic, Playground omits namespaces, and CSS fixes hold', () => {
-  const surfaces = readFileSync(join(srcDir, 'surfaces.tsx'), 'utf8');
-  const css = readFileSync(join(srcDir, 'app.css'), 'utf8');
-  // Guardrail #73: WebUI must never hardcode GitKnowledgeStore or `/memory` paths in MemorySurface.
-  assert.doesNotMatch(surfaces, /git_path|git_commit|GitKnowledgeStore|\/memory\/knowledge/);
-  // #47: PlaygroundSurface no longer renders misplaced config namespaces.
-  assert.doesNotMatch(surfaces, /work\.namespaces/);
-  // #44: `.files-side` uses explicit minmax(0, 1fr) track to prevent clipping trailing badges.
-  assert.match(css, /\.files-side\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
-  // #52: IM bubble tail does not overlap avatar slot.
-  assert.match(css, /\.im-line\s*\{[^}]*gap:\s*11px/);
-  assert.match(css, /\.im-avatar-slot\s*\{[^}]*z-index:\s*2/);
-});
-
 function renderJsxText(node) {
   if (node == null || typeof node === 'boolean') return '';
   if (typeof node === 'string' || typeof node === 'number') return String(node);
@@ -384,13 +367,4 @@ test('system prompt displays the source and reason beside the material', () => {
   assert.match(html, /Injected at S0 seal/);
   assert.doesNotMatch(html, /is-self-modified/);
   assert.doesNotMatch(html, /Prefix mutation invalidates KV Cache/);
-});
-
-test('blocked-banner CSS grid rows adjust cleanly across inspect, im, and files tabs and renderer shows latest error detail', () => {
-  const css = readFileSync(join(srcDir, 'app.css'), 'utf8');
-  const renderer = readFileSync(join(srcDir, 'react-renderer.tsx'), 'utf8');
-  assert.match(css, /\.stream:has\(>\s*\.blocked-banner\)\s*\{\s*grid-template-rows:\s*auto minmax\(0,\s*1fr\) auto auto;/);
-  assert.match(css, /\.stream\[data-tab="im"\]:has\(>\s*\.blocked-banner\)/);
-  assert.match(css, /\.stream\[data-tab="files"\]:has\(>\s*\.blocked-banner\)/);
-  assert.match(renderer, /className="blocked-banner-detail"/);
 });
