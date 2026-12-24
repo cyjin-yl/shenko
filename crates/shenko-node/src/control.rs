@@ -1202,6 +1202,14 @@ impl Node {
             replayed: true,
         };
         if grant.admission != *admission {
+            eprintln!(
+                "MARK-EXISTING: index={index} proposed_action={} proposed_key={:?} proposed_aliases={:?} | original_action={} original_key={:?}",
+                admission.action_id,
+                admission.conflict_key,
+                admission.conflict_aliases,
+                grant.admission.action_id,
+                grant.admission.conflict_key,
+            );
             return Err(ControlAdmissionError::ExistingAdmission {
                 original: Box::new(grant),
             }
