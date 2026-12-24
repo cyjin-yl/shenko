@@ -346,14 +346,10 @@ impl RuntimeAuthority {
     }
 
     fn failure(&self, error: anyhow::Error, term: u64) -> ShenkoError {
-        let predecessor_consumed = error
-            .downcast_ref::<ControlAdmissionError>()
-            .is_some_and(ControlAdmissionError::is_predecessor_consumed);
         let recover = match error.downcast_ref::<ControlAdmissionError>() {
             Some(
                 ControlAdmissionError::AuthorityUnavailable(_)
                 | ControlAdmissionError::QuorumUnavailable(_)
-                | ControlAdmissionError::PredecessorConsumed { .. }
                 | ControlAdmissionError::RecoveryRequired { .. },
             ) => true,
             Some(ControlAdmissionError::ExistingAdmission { original }) => {
@@ -367,18 +363,11 @@ impl RuntimeAuthority {
         };
         if recover {
             let reason = error.to_string();
-            if !self.active.load(Ordering::Acquire) && !predecessor_consumed {
+            if !self.active.load(Ordering::Acquire) {
                 self.recovery.lock().get_or_insert_with(|| reason.clone());
             }
             self.request_recovery(reason.clone());
-            if predecessor_consumed {
-                // A deterministic terminal fact about one frozen plan: the
-                // Store-side prepared-step reconciliation owns it as debt,
-                // so an inactive recovery must not latch into reconstruction.
-                shenko_types::authority::predecessor_consumed_fenced(reason)
-            } else {
-                authority_fenced(reason)
-            }
+            authority_fenced(reason)
         } else {
             ShenkoError::other(format!(
                 "commit authority refused the immutable action: {error:#}"

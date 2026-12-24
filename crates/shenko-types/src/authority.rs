@@ -154,21 +154,6 @@ pub fn authority_fenced(reason: impl Into<String>) -> ShenkoError {
         .with_details(serde_json::json!({"reason": reason.into()})).into()
 }
 
-/// A frozen control plan's read predecessor was consumed by a later
-/// committed admission: the plan can never commit as written. The code stays
-/// `runtime_authority_fenced` because Store's storage-failure, prepared-step
-/// debt and external dedup predicates all match on code; the detail key
-/// lets prepared-step reconciliation classify this deterministic terminal
-/// fact machine-readably instead of text-matching the reason.
-pub fn predecessor_consumed_fenced(reason: impl Into<String>) -> ShenkoError {
-    ProtocolError::new("runtime_authority_fenced", ErrorScope::Writer,
-        RetryStrategy::AfterReconcile)
-        .with_details(serde_json::json!({
-            "reason": reason.into(),
-            "predecessor_consumed": true,
-        })).into()
-}
-
 /// A refusal raised by the model-evidence gate: the configured binding lost
 /// fresh usability evidence, so new work is not admitted. The code stays
 /// `runtime_authority_fenced` because Store's storage-failure, prepared-step
@@ -195,14 +180,4 @@ pub fn is_model_evidence_fenced(error: &ShenkoError) -> bool {
 
 pub fn is_authority_fenced(error: &ShenkoError) -> bool {
     matches!(error, ShenkoError::Protocol(error) if error.code == "runtime_authority_fenced")
-}
-
-/// True when a fenced error carries the deterministic "read predecessor
-/// already consumed" classification. Never match on the reason text: other
-/// authority fences carry no such guarantee.
-pub fn is_predecessor_consumed(error: &ShenkoError) -> bool {
-    matches!(error, ShenkoError::Protocol(error)
-        if error.code == "runtime_authority_fenced"
-        && error.details.get("predecessor_consumed")
-            .and_then(serde_json::Value::as_bool) == Some(true))
 }

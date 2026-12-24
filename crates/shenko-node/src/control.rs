@@ -1098,10 +1098,9 @@ impl Node {
             if let Some(index) = consumed
                 && prior_to.is_none_or(|frontier| index < frontier)
             {
-                return Err(ControlAdmissionError::PredecessorConsumed {
-                    key: key.clone(),
-                    control_index: index,
-                }
+                return Err(ControlAdmissionError::AuthorityUnavailable(format!(
+                    "read predecessor {key} was consumed at control index {index}"
+                ))
                 .into());
             }
         }
@@ -1130,10 +1129,9 @@ impl Node {
             if let Some(consumed) = consumed
                 && consumed != index
             {
-                return Err(ControlAdmissionError::PredecessorConsumed {
-                    key: key.clone(),
-                    control_index: consumed,
-                }
+                return Err(ControlAdmissionError::AuthorityUnavailable(format!(
+                    "read predecessor {key} was consumed at control index {consumed}"
+                ))
                 .into());
             }
         }
@@ -1362,23 +1360,6 @@ pub enum ControlAdmissionError {
     RecoveryRequired {
         value: ControlEntry,
     },
-    /// A frozen plan's required-unconsumed read predecessor was consumed by
-    /// a different committed control admission. That plan can never commit
-    /// as written: a durable terminal fact about the plan, never a transient
-    /// authority outage.
-    PredecessorConsumed {
-        key: String,
-        control_index: u64,
-    },
-}
-
-impl ControlAdmissionError {
-    /// True when this refusal is the deterministic terminal fact that a
-    /// frozen plan's read predecessor was consumed by a later committed
-    /// admission.
-    pub fn is_predecessor_consumed(&self) -> bool {
-        matches!(self, Self::PredecessorConsumed { .. })
-    }
 }
 
 impl std::fmt::Display for ControlAdmissionError {
@@ -1399,10 +1380,6 @@ impl std::fmt::Display for ControlAdmissionError {
                 formatter,
                 "recover accepted control value at index {} before proposing another action",
                 value.index
-            ),
-            Self::PredecessorConsumed { key, control_index } => write!(
-                formatter,
-                "read predecessor {key} was consumed at control index {control_index}"
             ),
         }
     }
