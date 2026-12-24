@@ -896,13 +896,26 @@ impl NativeTaskHandler for IssueSubmitHandler {
             role_revision: "native-issue-submit/1".into(),
             authority_refs: vec!["outbox.issue_drafts.write/v1".into()],
             prompt_section: Some(
-                "issue.submit/v1 是已安装的本地问题草案 child。提交：\
-                 [delegate:issue.submit:1] {\"title\":\"……\",\"summary\":\"……\",\"error_refs\":[\"<errors.read 的 event_ref 或自由文本>\"]}。\
-                 title≤200 字符、summary≤8000 字符、error_refs≤32 条每条≤512 字符。\
-                 效果是把一份有界草案 JSON 写入本地 issues outbox（digest 去重，同一内容不会产生第二份文件），不做网络提交；\
-                 回执的 normalized_ref 指向该草案字节并给出路径。是否提交以及内容是你的自主决定。"
+                "issue.submit/v1 写下这套系统自身的一个毛病，或你希望它变成什么样。\
+                 title 一句话说清；summary 写你想做什么、实际发生了什么、怎么绕过去的、你猜原因在哪里；\
+                 error_refs 可以放 errors.read 给出的 event_ref。\
+                 它存进本机的问题目录，维护这套系统的人能在那里读到，不会发到网上；内容相同的只存一份。写不写、写什么由你决定。"
                     .into(),
             ),
+        })
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": MAX_TITLE_CHARS},
+                "summary": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_CHARS},
+                "error_refs": {"type": "array", "maxItems": MAX_ERROR_REFS,
+                    "items": {"type": "string", "minLength": 1, "maxLength": MAX_ERROR_REF_CHARS}}
+            },
+            "required": ["title", "summary"],
+            "additionalProperties": false
         })
     }
 

@@ -194,6 +194,7 @@ pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     "memory.query",
     "history.query",
     "errors.read",
+    "issue.submit",
     "self.knowledge.query",
     "cognition.unit.read",
     "cognition.unit.list",

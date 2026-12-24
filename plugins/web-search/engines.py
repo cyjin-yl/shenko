@@ -195,7 +195,10 @@ def ask(engines, open_web, query, argument, count):
         lists[name] = found
     failed |= dict.fromkeys(waiting, "it had not answered in time")
     if not lists:
-        raise NoAnswer("no search engine answered. " + "; ".join(f"{name}: {why}" for name, why in failed.items()))
+        raise NoAnswer(
+            "; ".join(f"{name}: {why}" for name, why in failed.items())
+            + ". No search engine answered this tool. A browser can often still open their search pages, as a person would."
+        )
     merged = {}
     for name in engines:
         ranked = {}
