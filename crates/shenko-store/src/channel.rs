@@ -43,6 +43,8 @@ pub const PUBLICATION_TARGET_VERSION: u32 = 2;
 /// simply could not carry an acknowledgement, and their meaning does not
 /// change (old bytes are not rewritten, old readings stay).
 pub const DECISION_SCHEMA_VERSION: u32 = 9;
+/// The longest platform answer that a receipt in the history repeats.
+const MAX_PLATFORM_ANSWER_BYTES: usize = 4096;
 
 /// Every committed decision schema this build still admits as a decision.
 pub const ADMITTED_DECISION_SCHEMA_VERSIONS: [u32; 2] = [8, DECISION_SCHEMA_VERSION];
@@ -1103,6 +1105,20 @@ impl Store {
         })
     }
 
+    /// What the subject reads after its action: the outcome and the answer of
+    /// the platform in its own words. The records keep the digests.
+    fn publication_receipt_fact(&self, operation: &OperationRecord, evidence: &shenko_types::evidence::EvidenceReceipt)
+        -> Result<serde_json::Value>
+    {
+        let mut answer: serde_json::Value = serde_json::from_slice(&self.cas.read_object(&evidence.raw_ref.digest)?)?;
+        if let Some(raw) = answer.get_mut("raw") && raw.to_string().len() > MAX_PLATFORM_ANSWER_BYTES {
+            *raw = serde_json::json!({"omitted": "longer than this fact shows", "raw_ref": evidence.raw_ref.digest});
+        }
+        Ok(serde_json::json!({"kind":"publication_receipt", "operation_id":operation.operation_id,
+            "operation_name":operation.operation_name, "outcome":operation.outcome,
+            "effect_status":operation.effect_status, "receipt_id":evidence.receipt_id, "answer":answer}))
+    }
+
     fn record_publication_evidence(
         &self,
         armed: &ArmedPublication,
@@ -1720,8 +1736,7 @@ impl Store {
                                 &tx,
                                 operation.operation_id,
                                 receipt_id.parse()?,
-                                &serde_json::json!({"kind":"publication_receipt", "operation":operation,
-                                    "receipt":serde_json::from_str::<serde_json::Value>(&receipt)?}),
+                                &self.publication_receipt_fact(&operation, &serde_json::from_str(&receipt)?)?,
                             )?;
                         }
                     }

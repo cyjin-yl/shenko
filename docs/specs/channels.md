@@ -71,6 +71,10 @@ ready publication through one pipeline, for every registered channel:
 6. Every outcome is mirrored as a subject-readable `channel_runtime_facts`
    row (`kind = publication_outcome`, states `accepted | rejected | unknown
    | refused`).
+7. The settlement appends one `tool_result` to the subject's history. It
+   carries the operation, its outcome and effect, and the platform's answer in
+   its own words (an answer above 4 KiB is named by its digest). The operation
+   and evidence records keep the contracts, digests and locators.
 
 `Store::reconcile_subject_publications` (moved from `intents.rs`, unchanged
 semantics) settles `claimed`/`unknown` publications after a restart: an armed
