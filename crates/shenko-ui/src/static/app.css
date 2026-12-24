@@ -1309,6 +1309,7 @@ code.row-sub, code.row-title { font-size: 12px; }
 .im-system { margin: 10px 0; text-align: center; font-size: 12px; color: var(--muted); }
 .im-system.is-error { color: var(--danger); }
 .im-messages > .work-row { margin: 4px 0 4px 37px; max-width: min(82%, 640px); }
+.work-row { min-width: 0; }
 .work-row-trigger {
   display: flex; align-items: center; gap: 6px; max-width: 100%; min-height: 28px; padding: 2px 8px;
   border: 0; border-radius: var(--r-3); box-shadow: none; background: transparent; font-size: 12.5px; color: var(--muted);
@@ -1880,7 +1881,7 @@ code.row-sub, code.row-title { font-size: 12px; }
 /* ── Inspect Facets (Inputs, Reasoning, Tool Calls, Runtime Errors) ────── */
 /* Rows align with the prose: the chevron hangs into the space before it. */
 .entry .entry-main > .work-row, .step-calls { margin: 2px 0 2px -8px; }
-.step-calls { display: grid; }
+.step-calls { display: grid; grid-template-columns: minmax(0, 1fr); }
 .work-row-body .muted { margin: 0; font-size: 12.5px; }
 .work-row-body > .text-action { justify-self: start; margin-left: -6px; }
 .work-row[data-live] .work-row-text { max-height: 220px; }
