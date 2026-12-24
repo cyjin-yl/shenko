@@ -14,7 +14,7 @@ use std::{
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 use shenko_node::{ControlAdmissionError, ControlEntry, Node, NodeAuthorityGuard};
-use shenko_store::Store;
+use shenko_store::{Store, timing::measure};
 use shenko_types::{
     authority::{
         CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard, CommitAuthorityProvider,
@@ -429,11 +429,10 @@ impl CommitAuthorityProvider for RuntimeAuthority {
         if self.active.load(Ordering::Acquire) && self.cancel.is_cancelled() {
             return Err(self.admission_cancelled());
         }
-        let node =
-            Node::open(&self.data_dir.join("node")).map_err(|error| self.failure(error, 0))?;
-        let reservation = node
-            .reserve_authority()
-            .map_err(|error| self.failure(error, 0))?;
+        let reservation = measure("authority.snapshot", || {
+            Node::open(&self.data_dir.join("node")).and_then(Node::reserve_authority)
+        })
+        .map_err(|error| self.failure(error, 0))?;
         let snapshot = reservation.snapshot();
         let term = snapshot.term;
         let isolated = is_availability(snapshot);
@@ -459,25 +458,27 @@ impl CommitAuthorityProvider for RuntimeAuthority {
         // is bounded by that scope. Carry only the bytes this Node does not
         // hold yet, learned by one point lookup per object instead of scanning
         // the Node's whole object table; it verifies the closure itself.
-        let mut objects = store
-            .admission_closure(&admission.payload_ref)
+        let mut objects = measure("authority.closure", || store.admission_closure(&admission.payload_ref))
             .map_err(|error| self.failure(error, term))?;
         let digests: Vec<_> = objects.iter().map(|object| object.digest.clone()).collect();
-        let held = Node::open(&self.data_dir.join("node"))
-            .and_then(|mut node| {
+        let held = measure("authority.held", || {
+            Node::open(&self.data_dir.join("node")).and_then(|mut node| {
                 node.share_object_memory(self.seen_objects.clone());
                 node.held_object_digests(&digests)
             })
-            .map_err(|error| self.failure(error, term))?;
+        })
+        .map_err(|error| self.failure(error, term))?;
         objects.retain(|object| !held.contains(&object.digest));
-        let grant = crate::node_sync::commit_admission(
-            &self.data_dir,
-            &store,
-            admission,
-            store.read_admission_objects(objects),
-            self.seen_objects.clone(),
-            &self.cancel,
-        )
+        let grant = measure("authority.propose", || {
+            crate::node_sync::commit_admission(
+                &self.data_dir,
+                &store,
+                admission,
+                store.read_admission_objects(objects),
+                self.seen_objects.clone(),
+                &self.cancel,
+            )
+        })
         .map_err(|error| self.failure(error, term))?;
         if grant.replayed && self.active.load(Ordering::Acquire) {
             self.request_recovery(

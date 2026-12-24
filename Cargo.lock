@@ -4749,6 +4749,7 @@ dependencies = [
  "serde_json",
  "shenko-types",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]

@@ -1281,7 +1281,9 @@ impl Node {
         objects: impl IntoIterator<Item = Result<T>>,
     ) -> Result<ControlAdmissionOutcome> {
         let seen = self.seen.clone();
+        let started = std::time::Instant::now();
         let tx = crate::installation::begin_write(&mut self.conn, self.installation.as_ref())?;
+        let begun = started.elapsed();
         if let Some(grant) = Self::committed_admission_conn(&tx, admission)? {
             tx.commit()?;
             return Ok(ControlAdmissionOutcome {
@@ -1308,10 +1310,13 @@ impl Node {
             objects: Vec::new(),
         };
         payload.verify()?;
+        let checked = started.elapsed();
         for object in objects {
             Self::store_admission_objects_tx(&tx, std::slice::from_ref(object?.borrow()))?;
         }
+        let stored = started.elapsed();
         let verified = Self::verify_unseen_closure_tx(&tx, &payload.admission.payload_ref, &seen)?;
+        let closed = started.elapsed();
         let entry = ControlEntry {
             schema: ELECTION_WIRE_SCHEMA,
             index: state_number(&tx, "commit_index")?
@@ -1345,7 +1350,11 @@ impl Node {
         if let Some(grant) = &mut grant {
             grant.replayed = !freshly_prepared;
         }
+        let decided = started.elapsed();
         tx.commit()?;
+        // Every durable step of the subject waits for this one transaction.
+        tracing::debug!(target: "shenko_timing", index = outcome.index, ?begun, ?checked, ?stored,
+            ?closed, ?decided, committed = ?started.elapsed(), "control admission, times since its start");
         seen.remember_closures(verified);
         Ok(ControlAdmissionOutcome {
             grant,

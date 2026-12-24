@@ -15,3 +15,4 @@ tempfile = "3"
 blake3 = "1"
 libc = "0.2"
 shenko-types = { path = "../shenko-types" }
+tracing = { workspace = true }

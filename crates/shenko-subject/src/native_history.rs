@@ -1,7 +1,7 @@
 //! 把同一请求的原生调用和已观察到的回执投影为连续的 assistant/tool 消息。
 use std::collections::{BTreeMap, HashMap, HashSet};
 use shenko_broker::request::{InferenceMessage, InferencePart};
-use shenko_context_policy::{HistoryItem, HistorySource, ItemKind, NativeToolFact, Projected};
+use shenko_context_policy::{CallStatus, HistoryItem, HistorySource, ItemKind, NativeToolFact, Projected};
 use shenko_types::{error::ShenkoError, ids::EntityId};
 
 #[derive(Default)]
@@ -16,6 +16,21 @@ pub(super) struct NativeMessages {
     consumed: HashSet<usize>,
     ready: BTreeMap<usize, Vec<InferenceMessage>>,
     fresh_tokens: u32,
+}
+
+/// What the subject reads in the place of a call whose result is not in its
+/// history. Without it the model takes the call for lost and sends it again.
+fn unanswered(call: &HistoryItem, fact: &NativeToolFact) -> String {
+    let status = match &call.kind { ItemKind::ToolCall { status, .. } => *status, _ => CallStatus::Unknown };
+    let (title, state) = match status {
+        CallStatus::Pending => ("结果还没回来", "它在后台进行，结果到了会接在这次调用后面给你；再调用一次就会再做一遍。"),
+        CallStatus::Executed { ok: true } => ("已经执行完", "结果正文还没有出现在这里；再调用一次就会再做一遍。"),
+        CallStatus::Executed { ok: false } => ("没有成功", "详细的结果没有出现在这里。"),
+        CallStatus::Cancelled => ("已经取消", "它没有做完，也不会再有结果。"),
+        CallStatus::Unknown | CallStatus::AcknowledgedUnknown => ("没有等到结果",
+            "当时运行中断了，它做到了哪一步不清楚，多半不会再有结果。仍然需要的话，先看看现在的情况再决定要不要重做。"),
+    };
+    format!("[你自己的工具调用，{title}] {}（{}），参数是 {}。{state}", fact.name, fact.provider_id, call.text)
 }
 
 impl NativeMessages {
@@ -68,9 +83,7 @@ impl NativeMessages {
                 let fact = call.native_tool.as_ref().ok_or_else(|| ShenkoError::conflict("missing original tool identity"))?;
                 let Some((index, result)) = turn.results.remove(&fact.exchange.action_id) else {
                     // 暂无回执的动作不能作为未配对的 toolCall 发给 SDK，SDK 会为它补造错误结果。
-                    let text = serde_json::json!({"tool":fact.name,"tool_call_id":fact.provider_id,
-                        "request_id":fact.exchange.request_id,"arguments":call.text,"receipt_observed":false});
-                    pending.push((call.at.seq, InferenceMessage::text("user", text.to_string())));
+                    pending.push((call.at.seq, InferenceMessage::text("user", unanswered(&call, fact))));
                     continue;
                 };
                 let Some(NativeToolFact { exchange, provider_id, name, is_error: Some(is_error) }) = result.native_tool.as_deref() else {

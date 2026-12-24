@@ -479,6 +479,16 @@ fn runtime_error_projection(data: &str) -> String {
 }
 
 fn subject_status(id: EntityId, facts: &shenko_store::intents::SubjectCallEvidence) -> CallStatus {
+    match recorded_status(id, facts) {
+        // A fork never transfers pending execution: a delegated call of an
+        // ancestor branch gets no answer any more. As Pending it would stay
+        // verbatim in every later window and be waited for.
+        CallStatus::Pending if facts.kind == "delegation" && !facts.in_active_branch => CallStatus::Unknown,
+        status => status,
+    }
+}
+
+fn recorded_status(id: EntityId, facts: &shenko_store::intents::SubjectCallEvidence) -> CallStatus {
     // A refused publication was blocked while still `ready`: it never armed,
     // so nothing was sent. Calling that Unknown told the subject "maybe sent"
     // about a reply that certainly was not.
@@ -1716,6 +1726,9 @@ mod projection_index_tests {
         assert_eq!(status(facts(false, Some("handler_failed"), false)), CallStatus::Executed { ok: false });
         assert_eq!(status(facts(false, Some("handler_failed"), true)), CallStatus::Pending);
         assert_eq!(status(facts(false, Some("reconciling"), false)), CallStatus::Pending);
+        let left_behind = shenko_store::intents::SubjectCallEvidence { in_active_branch: false,
+            ..facts(false, Some("reconciling"), true) };
+        assert_eq!(status(left_behind), CallStatus::Unknown, "nothing answers a call of an ancestor branch");
     }
 
     #[test]
