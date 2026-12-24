@@ -1336,4 +1336,4 @@ mod tests {
         assert!(normalize_provides((0..=MAX_LIST).map(|_| "topic.x".into()).collect()).is_err());
         Ok(())
     }
-}#[cfg(test)] mod zz_readinput { #[test] fn dump(){ println!("ReadInput {}", shenko_types::tool::parameters_for::<super::ReadInput>()); } }
+}
