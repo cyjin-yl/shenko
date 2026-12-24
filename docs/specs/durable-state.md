@@ -465,6 +465,14 @@ recovered node replays the same units instead of re-streaming.
   dispatcher preserves as failure even if its cause is preparation drift or
   ordinary admission closure. The same guard covers a fresh claim refused
   before a managed worker takes ownership; managed-worker teardown is unchanged.
+- A native task parked `reconciling` is queried again when its wait ends. Each
+  query without a settlement doubles the wait, from 1 second up to 60; a claim
+  starts the count again. The current wait is `retry_after_secs` in the task's
+  `native_diagnostic`.
+- A native tool subtask that its handler refused before any operation was
+  armed (`handler_failed`) holds no unknown effect. It does not keep its
+  parent task in `completing`, and the calling child reads `failed` with the
+  handler's reason. An armed operation still holds the parent.
 - A power loss can leave half a write in the Node database with its rollback
   journal. Read-only openers refuse such a file, so a start opens the Node for
   writing first, which rolls the half write back, before anything inspects it.

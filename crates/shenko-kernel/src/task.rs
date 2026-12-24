@@ -172,6 +172,9 @@ pub trait ChildToolRuntime: Send + Sync + 'static {
         allowed: &[shenko_types::output::ModelChildTool],
     ) -> Vec<shenko_types::tool::OfferedTool>;
 
+    /// What the subject itself can call, for a shell it started itself.
+    fn subject_tools(&self) -> Vec<shenko_types::output::ModelChildTool>;
+
     /// The same tools with their input schema and shell command.
     fn shell_tools(&self, allowed: &[shenko_types::output::ModelChildTool]) -> Vec<ShellTool>;
 

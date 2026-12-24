@@ -82,7 +82,7 @@ fn fixture_with_contract(digest: Digest) -> Fixture {
 }
 
 #[derive(Clone, Copy)]
-enum ReplyMode { Complete, CompleteNoEof, Silent, Overflow, Partial, WrongOperation, WrongSeal }
+enum ReplyMode { Complete, NotSpawned, CompleteNoEof, Silent, Overflow, Partial, WrongOperation, WrongSeal }
 
 struct Peer {
     expected_command: Vec<u8>, reply: Option<(Vec<u8>, bool)>, calls: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -143,13 +143,16 @@ fn completed_receipt(op: &OperationRecord) -> SshReceipt {
     SshReceipt { operation_id: op.operation_id, schema: Some(1),
         seal: op.input_digest.0.clone(), state: "completed".into(), exit_code: Some(0),
         stdout_b64: String::new(), stderr_b64: String::new(), stdout_truncated: false,
-        stderr_truncated: false, sha256: None }
+        stderr_truncated: false, sha256: None, error: None }
 }
 async fn session(store: &Store, binding: &SshBinding, op: &OperationRecord, mode: ReplyMode)
     -> (NativeSshSession, Running) {
     let mut payload = completed_receipt(op);
     if matches!(mode, ReplyMode::WrongOperation) { payload.operation_id = EntityId::new(); }
     if matches!(mode, ReplyMode::WrongSeal) { payload.seal = Digest::blake3(b"different-input").0; }
+    if matches!(mode, ReplyMode::NotSpawned) {
+        payload.exit_code = Some(1); payload.error = Some("FileNotFoundError: absent".into());
+    }
     let mut bytes = serde_json::to_vec(&payload).unwrap();
     if matches!(mode, ReplyMode::Overflow) { bytes.extend_from_slice(b"UNRETAINED-EXTRA-BYTES"); }
     if matches!(mode, ReplyMode::Partial) { assert_eq!(bytes.pop(), Some(b'}')); }
@@ -180,11 +183,22 @@ async fn native_query_records_receipt_on_original_operation_without_dispatch() {
     assert_eq!(result.operation.operation_id, before.operation_id);
     assert_eq!(result.operation.input_digest, before.input_digest);
     assert_eq!(result.operation.outcome, Some(OperationOutcome::Succeeded));
-    assert_eq!(result.operation.effect_status, EffectStatus::Unknown); // arbitrary exec effects not proven
+    // The recorded exit settles the transport operation; it is not a claim
+    // that the command achieved its purpose.
+    assert_eq!(result.operation.effect_status, EffectStatus::Complete);
+    assert_eq!(result.operation.state, OperationState::Resolved);
     assert!(result.receipt.is_some() && result.transport.is_none());
     assert_eq!(result.native_transport.unwrap().exit, Some(NativeExit::Status { code: 0 }));
     assert_eq!(f.store.external_operation_attempt(f.operation_id).unwrap().attempt_id, attempt.attempt_id);
     assert_eq!(f.store.external_operations_after("ssh.native.v1", None, 10).unwrap().len(), 1);
+    running.finish(1).await;
+    // A program that could not be started has no effect to report.
+    let f = fixture(); let before = f.store.external_operation(f.operation_id).unwrap();
+    let (native, running) = session(&f.store, &f.binding, &before, ReplyMode::NotSpawned).await;
+    let result = SshTaskRunner { store: &f.store }.query_native(f.operation_id, native, limits()).await.unwrap();
+    assert_eq!(result.operation.outcome, Some(OperationOutcome::Failed));
+    assert_eq!(result.operation.effect_status, EffectStatus::None);
+    assert_eq!(result.operation.state, OperationState::Resolved);
     running.finish(1).await;
 }
 
@@ -210,6 +224,13 @@ async fn native_query_deadline_survives_reopen_and_requeries_original_without_re
     assert_eq!(result.operation.outcome, None); assert!(result.receipt.is_none());
     assert_eq!(result.operation.effect_status, EffectStatus::Unknown);
     assert_eq!(result.native_transport.unwrap().interruption, Some(NativeInterruption::Deadline));
+    running.finish(1).await;
+    // The same answer again is not a new fact.
+    let (native, running) = session(&f.store, &f.binding, &before, ReplyMode::Silent).await;
+    let repeated = SshTaskRunner { store: &f.store }.query_native(f.operation_id, native,
+        NativeCommandLimits { deadline: Duration::from_millis(100), ..limits() }).await.unwrap();
+    assert_eq!(repeated.operation.state, OperationState::Reconciling);
+    assert_eq!(f.store.external_operation_evidence(f.operation_id).unwrap().len(), 1);
     running.finish(1).await; drop(f.store);
     let reopened = Store::open(f.root.join("ledger.db"), f.root.join("cas")).unwrap();
     let original = reopened.external_operation(f.operation_id).unwrap();
@@ -324,7 +345,11 @@ async fn native_query_error_keeps_native_codec_without_changing_legacy_encoding(
 
 #[test]
 fn previous_helper_contract_remains_queryable_after_store_reopen() {
-    let old_digest = Digest::blake3(PR127_RECEIPT_V1.as_bytes());
+    for digest in [Digest::blake3(PR127_RECEIPT_V1.as_bytes()), Digest(PASSIVE_QUERY_RECEIPT_V1.into())] {
+        previous_contract_remains_queryable(digest);
+    }
+}
+fn previous_contract_remains_queryable(old_digest: Digest) {
     assert_ne!(old_digest, Digest::blake3(HELPER.as_bytes()));
     let f = fixture_with_contract(old_digest.clone());
     let before = f.store.external_operation(f.operation_id).unwrap();
