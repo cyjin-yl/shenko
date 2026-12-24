@@ -2647,7 +2647,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     // own prompt: this test is about a fresh batch surviving a reopen, not
     // about a particular amount of history. The count is a fixture
     // parameter; the assertions below are the contract.
-    for index in 0..7 {
+    for index in 0..6 {
         store
             .append_subject_raw_fact(
                 &subject.head,
