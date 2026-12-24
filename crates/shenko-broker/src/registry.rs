@@ -122,8 +122,8 @@ pub trait ProviderRuntime: Send + Sync + 'static {
     async fn probe_scope(&self, _scope: crate::ProbeScope) -> Result<BackendCapabilitySnapshot> {
         self.probe().await
     }
-    /// 重新观察本次请求的物理占用。缺少可信的运行状态时继续保留占用。
-    async fn idle_compute_evidence(&self, _model: &str) -> Option<Vec<String>> { None }
+    /// 引擎此刻自报的在途请求数。缺少可信的运行状态时返回 `None`，继续保留占用。
+    async fn engine_load(&self, _model: &str) -> Option<crate::capability::EngineLoad> { None }
 
     /// Whether this runtime can serve requests at all. An offline binding
     /// reports `false` and the broker answers with a typed unavailable

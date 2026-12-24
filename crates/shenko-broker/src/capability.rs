@@ -974,7 +974,19 @@ fn select_request_metric_family(document: &serde_json::Value) -> Option<RequestM
     has_onecat.then_some(ONECAT_REQUEST_METRICS)
 }
 
-fn parse_metric_zero_sample(tail: &str) -> Option<f64> {
+/// What an engine reports about its own running and waiting requests.
+/// A request whose outcome is unknown can only still run as one of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineLoad {
+    /// Requests that can include one of the asked model.
+    pub in_flight: u64,
+    /// Requests of every model on the engine.
+    pub engine_in_flight: u64,
+    /// The verbatim lines the figures come from.
+    pub samples: Vec<String>,
+}
+
+fn parse_request_count(tail: &str) -> Option<u64> {
     let mut fields = tail.split_whitespace();
     let sample = fields.next()?.parse::<f64>().ok()?;
     if let Some(timestamp) = fields.next() {
@@ -983,17 +995,16 @@ fn parse_metric_zero_sample(tail: &str) -> Option<f64> {
     if fields.next().is_some() {
         return None;
     }
-    Some(sample)
+    (sample >= 0.0 && sample.fract() == 0.0 && sample <= f64::from(u32::MAX)).then_some(sample as u64)
 }
 
-/// 只接受同一次采样里成对的 running/waiting 零值。带 `model_name`（或 1Cat 的 `model`）
+/// 只接受同一次采样里成对的 running/waiting 计数。带 `model_name`（或 1Cat 的 `model`）
 /// 标签的计量只描述它自己那个模型，没有该标签的计量计的是整个 engine
-/// 副本——那是引擎自报的在途计算，同样是本 adapter 的闲置证据。
-/// 缺项、重复项、无效值、非零值或别的模型的数据都不能解除本请求的占用。
-fn idle_request_samples(document: &serde_json::Value, model: &str) -> Option<Vec<String>> {
+/// 副本——那是引擎自报的在途计算。缺项、重复项、无效值或只有别的模型的数据时没有结论。
+fn model_load(document: &serde_json::Value, model: &str) -> Option<EngineLoad> {
     let family = select_request_metric_family(document)?;
     let mut engines = std::collections::BTreeMap::new();
-    let mut samples = Vec::new();
+    let mut load = EngineLoad { in_flight: 0, engine_in_flight: 0, samples: Vec::new() };
     for line in probe_body_lines(document) {
         let line = line.trim();
         if is_kv_metric_line(line) {
@@ -1007,29 +1018,29 @@ fn idle_request_samples(document: &serde_json::Value, model: &str) -> Option<Vec
         } else {
             continue;
         };
-        let sample = parse_metric_zero_sample(tail)?;
+        let count = parse_request_count(tail)?;
+        load.engine_in_flight += count;
         let label = |key: &str| labels.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
         if let Some(labeled) = label(family.model_label) && labeled != model { continue; }
         let seen = engines.entry(label("engine").unwrap_or("")).or_insert(0u8);
-        if *seen & bit != 0 || sample != 0.0 { return None; }
+        if *seen & bit != 0 { return None; }
         *seen |= bit;
-        samples.push(line.to_owned());
+        load.in_flight += count;
+        load.samples.push(line.to_owned());
     }
-    (!engines.is_empty() && engines.values().all(|bits| *bits == 3)).then_some(samples)
+    (!engines.is_empty() && engines.values().all(|bits| *bits == 3)).then_some(load)
 }
 
 /// 当物理引擎已切换到其他模型、原模型不再出现在 `/metrics` 的模型标签中时，
 /// 要求本次 `/metrics` 至少包含一对有效的 running/waiting 样本，且**全部**在服
-/// `(model, engine)` 对均严格成对为 0（无任何在途/排队请求、无缺项/重复项）。
+/// `(model, engine)` 对均严格成对、无重复项。原模型可能只是换了名字，所以整个引擎的
+/// 在途与排队请求都算作可能属于它。
 /// 若原模型仍出现在 `/metrics` 中，则不适用跨模型分支（返回 `None`）。
 /// 本函数只是双重证据的第一步，调用方仍须读取 `/v1/models` 证实原模型已卸载。
-fn engine_wide_idle_request_samples(
-    document: &serde_json::Value,
-    original_model: &str,
-) -> Option<Vec<String>> {
+fn engine_wide_load(document: &serde_json::Value, original_model: &str) -> Option<EngineLoad> {
     let family = select_request_metric_family(document)?;
     let mut pairs = std::collections::BTreeMap::new();
-    let mut samples = Vec::new();
+    let mut load = EngineLoad { in_flight: 0, engine_in_flight: 0, samples: Vec::new() };
     for line in probe_body_lines(document) {
         let line = line.trim();
         if is_kv_metric_line(line) {
@@ -1043,7 +1054,7 @@ fn engine_wide_idle_request_samples(
         } else {
             continue;
         };
-        let sample = parse_metric_zero_sample(tail)?;
+        let count = parse_request_count(tail)?;
         let label = |key: &str| labels.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
         let labeled_model = label(family.model_label);
         if labeled_model == Some(original_model) {
@@ -1052,13 +1063,15 @@ fn engine_wide_idle_request_samples(
         let seen = pairs
             .entry((labeled_model, label("engine").unwrap_or("")))
             .or_insert(0u8);
-        if *seen & bit != 0 || sample != 0.0 {
+        if *seen & bit != 0 {
             return None;
         }
         *seen |= bit;
-        samples.push(line.to_owned());
+        load.in_flight += count;
+        load.engine_in_flight += count;
+        load.samples.push(line.to_owned());
     }
-    (!pairs.is_empty() && pairs.values().all(|bits| *bits == 3)).then_some(samples)
+    (!pairs.is_empty() && pairs.values().all(|bits| *bits == 3)).then_some(load)
 }
 
 /// 校验 `/v1/models` 返回的非空完整模型列表，证实 `original_model` 当前未加载。
@@ -1148,22 +1161,22 @@ async fn fetch_models_document(
     Some((models_path, normalized))
 }
 
-pub(crate) async fn idle_compute_evidence(client: &reqwest::Client, profile: &ProviderProfile,
-    base_url: &str, api_key: Option<&str>, model: &str) -> Option<Vec<String>> {
+pub(crate) async fn engine_load(client: &reqwest::Client, profile: &ProviderProfile,
+    base_url: &str, api_key: Option<&str>, model: &str) -> Option<EngineLoad> {
     if matches!(profile.backend_family, BackendFamily::Anthropic) {
         return None;
     }
     let document = metrics_evidence(client, base_url, |builder| {
         crate::compat::apply_profile_auth(builder, profile, api_key)
     }).await;
-    if let Some(samples) = idle_request_samples(&document, model) {
-        return Some(samples);
+    if let Some(load) = model_load(&document, model) {
+        return Some(load);
     }
-    let mut samples = engine_wide_idle_request_samples(&document, model)?;
+    let mut load = engine_wide_load(&document, model)?;
     let (models_path, models_doc) = fetch_models_document(client, profile, base_url, api_key).await?;
     let loaded_models = model_absent_from_models_list(&models_doc, model)?;
-    samples.push(format_unloaded_model_evidence(models_path, model, &loaded_models));
-    Some(samples)
+    load.samples.push(format_unloaded_model_evidence(models_path, model, &loaded_models));
+    Some(load)
 }
 
 /// One residency-affecting native option of the sealed wire, and the operation
@@ -1862,19 +1875,19 @@ mod tests {
             &gauge(Some("other"), Some("0"), "0.0"),
             &waiting(Some("other"), Some("0"), "0"),
         ]);
-        assert!(idle_request_samples(&document, "fixture").is_some());
+        assert!(model_load(&document, "fixture").is_some());
         // Optional Prometheus sample timestamps and `}` inside quoted labels
         // must parse cleanly without stranding unknown compute occupancy.
         let timestamped_and_braced = self::document(&[
             &gauge(Some("fixture}v2"), Some("0"), "0.0 1734567890123"),
             &waiting(Some("fixture}v2"), Some("0"), "0 1734567890123"),
         ]);
-        assert!(idle_request_samples(&timestamped_and_braced, "fixture}v2").is_some());
+        assert!(model_load(&timestamped_and_braced, "fixture}v2").is_some());
         let malformed_tail = self::document(&[
             &gauge(Some("fixture"), Some("0"), "0.0 1734567890123 extra"),
             &waiting(Some("fixture"), Some("0"), "0"),
         ]);
-        assert!(idle_request_samples(&malformed_tail, "fixture").is_none());
+        assert!(model_load(&malformed_tail, "fixture").is_none());
     }
 
     /// An engine-scoped gauge counts the whole engine replica: its paired
@@ -1888,46 +1901,47 @@ mod tests {
         ]);
         // An unlabelled gauge is one engine-wide figure as well.
         let unlabelled = document(&[&gauge(None, None, "0"), &waiting(None, None, "0")]);
-        assert!(idle_request_samples(&engine_scoped, "fixture").is_some());
-        assert!(idle_request_samples(&unlabelled, "fixture").is_some());
+        assert!(model_load(&engine_scoped, "fixture").is_some());
+        assert!(model_load(&unlabelled, "fixture").is_some());
     }
 
-    /// Every strictness that made the evidence trustworthy stays: a non-zero
-    /// in-flight figure, a missing pair, a repeated sample, an unparseable
-    /// value and another model's data never release the charge.
+    /// A busy engine is counted, per model and in total. A missing pair, a
+    /// repeated sample, an unparseable value and another model's data alone
+    /// give no figure.
     #[test]
-    fn busy_incomplete_duplicated_or_foreign_samples_never_release() {
+    fn busy_engines_are_counted_and_incomplete_samples_give_no_figure() {
         let busy = document(&[
             &gauge(Some("fixture"), Some("0"), "1"),
             &waiting(Some("fixture"), Some("0"), "0"),
         ]);
-        assert!(idle_request_samples(&busy, "fixture").is_none());
+        assert_eq!(model_load(&busy, "fixture").unwrap().in_flight, 1);
         let missing_pair = document(&[&gauge(Some("fixture"), Some("0"), "0.0")]);
-        assert!(idle_request_samples(&missing_pair, "fixture").is_none());
+        assert!(model_load(&missing_pair, "fixture").is_none());
         let duplicated = document(&[
             &gauge(Some("fixture"), Some("0"), "0"),
             &gauge(Some("fixture"), Some("0"), "0"),
             &waiting(Some("fixture"), Some("0"), "0"),
         ]);
-        assert!(idle_request_samples(&duplicated, "fixture").is_none());
+        assert!(model_load(&duplicated, "fixture").is_none());
         let unparseable = document(&[
             &gauge(Some("fixture"), Some("0"), "NaN"),
             &waiting(Some("fixture"), Some("0"), "0"),
         ]);
-        assert!(idle_request_samples(&unparseable, "fixture").is_none());
+        assert!(model_load(&unparseable, "fixture").is_none());
         let foreign = document(&[
             &gauge(Some("other"), Some("0"), "0"),
             &waiting(Some("other"), Some("0"), "0"),
         ]);
-        assert!(idle_request_samples(&foreign, "fixture").is_none());
-        // One engine replica still busy holds its own replica's debt.
+        assert!(model_load(&foreign, "fixture").is_none());
         let mixed = document(&[
             &gauge(Some("fixture"), Some("0"), "0"),
             &waiting(Some("fixture"), Some("0"), "0"),
             &gauge(Some("fixture"), Some("1"), "0"),
             &waiting(Some("fixture"), Some("1"), "2"),
+            &gauge(Some("other"), Some("0"), "3"),
         ]);
-        assert!(idle_request_samples(&mixed, "fixture").is_none());
+        let load = model_load(&mixed, "fixture").unwrap();
+        assert_eq!((load.in_flight, load.engine_in_flight), (2, 5));
     }
 
     /// Cross-model switch idle checks require every served model/engine pair to
@@ -1943,44 +1957,44 @@ mod tests {
             &gauge(Some("model-c"), Some("0"), "0.0"),
             &waiting(Some("model-c"), Some("0"), "0.0"),
         ]);
-        assert!(idle_request_samples(&switched_idle, "model-a").is_none());
-        let samples = engine_wide_idle_request_samples(&switched_idle, "model-a")
+        assert!(model_load(&switched_idle, "model-a").is_none());
+        let samples = engine_wide_load(&switched_idle, "model-a")
             .expect("all active models paired at zero should pass step 1");
-        assert_eq!(samples.len(), 4);
+        assert_eq!((samples.in_flight, samples.samples.len()), (0, 4));
 
         let switched_busy = document(&[
             &gauge(Some("model-b"), Some("0"), "1.0"),
             &waiting(Some("model-b"), Some("0"), "0.0"),
         ]);
-        assert!(engine_wide_idle_request_samples(&switched_busy, "model-a").is_none());
+        assert_eq!(engine_wide_load(&switched_busy, "model-a").unwrap().in_flight, 1);
 
         let switched_missing_pair = document(&[
             &gauge(Some("model-b"), Some("0"), "0.0"),
             &waiting(Some("model-b"), Some("0"), "0.0"),
             &gauge(Some("model-c"), Some("0"), "0.0"),
         ]);
-        assert!(engine_wide_idle_request_samples(&switched_missing_pair, "model-a").is_none());
+        assert!(engine_wide_load(&switched_missing_pair, "model-a").is_none());
 
         let original_still_in_metrics = document(&[
             &gauge(Some("model-a"), Some("0"), "0.0"),
             &gauge(Some("model-b"), Some("0"), "0.0"),
             &waiting(Some("model-b"), Some("0"), "0.0"),
         ]);
-        assert!(engine_wide_idle_request_samples(&original_still_in_metrics, "model-a").is_none());
+        assert!(engine_wide_load(&original_still_in_metrics, "model-a").is_none());
 
         // Duplicate Prometheus label keys are malformed and must fail closed.
         let duplicate_model_label = document(&[
             "vllm:num_requests_running{model_name=\"model-b\",model_name=\"model-a\",engine=\"0\"} 0.0",
             "vllm:num_requests_waiting{model_name=\"model-b\",engine=\"0\"} 0.0",
         ]);
-        assert!(idle_request_samples(&duplicate_model_label, "model-b").is_none());
-        assert!(engine_wide_idle_request_samples(&duplicate_model_label, "model-a").is_none());
+        assert!(model_load(&duplicate_model_label, "model-b").is_none());
+        assert!(engine_wide_load(&duplicate_model_label, "model-a").is_none());
         let duplicate_engine_label = document(&[
             "vllm:num_requests_running{model_name=\"model-b\",engine=\"0\",engine=\"1\"} 0.0",
             "vllm:num_requests_waiting{model_name=\"model-b\",engine=\"0\"} 0.0",
         ]);
-        assert!(idle_request_samples(&duplicate_engine_label, "model-b").is_none());
-        assert!(engine_wide_idle_request_samples(&duplicate_engine_label, "model-a").is_none());
+        assert!(model_load(&duplicate_engine_label, "model-b").is_none());
+        assert!(engine_wide_load(&duplicate_engine_label, "model-a").is_none());
 
         // `/v1/models` validation: fail closed on empty, truncated, malformed, or still loaded.
         assert_eq!(
@@ -2045,8 +2059,8 @@ mod tests {
             "onecat_requests_running{model=\"model-b\"} 0",
             "onecat_requests_waiting{model=\"model-b\"} 0",
         ]);
-        assert!(idle_request_samples(&onecat_only, "model-b").is_some());
-        assert!(engine_wide_idle_request_samples(&onecat_only, "model-a").is_some());
+        assert!(model_load(&onecat_only, "model-b").is_some());
+        assert!(engine_wide_load(&onecat_only, "model-a").is_some());
 
         let vllm_busy_with_onecat_zero = document(&[
             &gauge(Some("model-b"), Some("0"), "1"),
@@ -2054,12 +2068,12 @@ mod tests {
             "onecat_requests_running{model=\"model-b\"} 0",
             "onecat_requests_waiting{model=\"model-b\"} 0",
         ]);
-        assert!(idle_request_samples(&vllm_busy_with_onecat_zero, "model-b").is_none());
-        assert!(engine_wide_idle_request_samples(&vllm_busy_with_onecat_zero, "model-a").is_none());
+        assert_eq!(model_load(&vllm_busy_with_onecat_zero, "model-b").unwrap().in_flight, 1);
+        assert_eq!(engine_wide_load(&vllm_busy_with_onecat_zero, "model-a").unwrap().in_flight, 1);
     }
 
     #[tokio::test]
-    async fn idle_compute_evidence_over_http_handles_model_switch_and_native_provider() {
+    async fn engine_load_over_http_handles_model_switch_and_native_provider() {
         use std::sync::{Arc, Mutex};
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         use crate::registry::ProviderRuntime as _;
@@ -2118,23 +2132,23 @@ mod tests {
         .unwrap();
 
         // 1. Model B idle 0/0 and /v1/models excludes model-a -> releases with dual evidence on both providers.
-        for samples in [
-            local.idle_compute_evidence("model-a").await.expect("local provider should confirm switched idle"),
-            native.idle_compute_evidence("model-a").await.expect("native provider should confirm switched idle"),
+        for load in [
+            local.engine_load("model-a").await.expect("local provider should confirm switched idle"),
+            native.engine_load("model-a").await.expect("native provider should confirm switched idle"),
         ] {
-            assert!(samples.iter().any(|s| s.contains("vllm:num_requests_running")));
-            assert!(samples.iter().any(|s| s.contains("vllm:num_requests_waiting")));
-            assert!(samples.iter().any(|s| s.contains("/v1/models") && s.contains("model-a") && s.contains("model-b")));
+            assert!(load.samples.iter().any(|s| s.contains("vllm:num_requests_running")));
+            assert!(load.samples.iter().any(|s| s.contains("vllm:num_requests_waiting")));
+            assert!(load.samples.iter().any(|s| s.contains("/v1/models") && s.contains("model-a") && s.contains("model-b")));
         }
 
-        // 2. Model B busy (running=1) -> must NOT release.
+        // 2. Model B busy (running=1) -> one request may still be the old one.
         state.lock().unwrap().metrics = concat!(
             "vllm:num_requests_running{model_name=\"model-b\",engine=\"0\"} 1.0\n",
             "vllm:num_requests_waiting{model_name=\"model-b\",engine=\"0\"} 0.0\n",
         )
         .to_owned();
-        assert!(local.idle_compute_evidence("model-a").await.is_none());
-        assert!(native.idle_compute_evidence("model-a").await.is_none());
+        assert_eq!(local.engine_load("model-a").await.unwrap().in_flight, 1);
+        assert_eq!(native.engine_load("model-a").await.unwrap().in_flight, 1);
 
         // 3. Model B idle 0/0, but /v1/models still lists model-a -> must NOT release.
         {
@@ -2146,11 +2160,11 @@ mod tests {
             .to_owned();
             st.models_body = r#"{"object":"list","data":[{"id":"model-a"},{"id":"model-b"}]}"#.to_owned();
         }
-        assert!(local.idle_compute_evidence("model-a").await.is_none());
+        assert!(local.engine_load("model-a").await.is_none());
 
         // 4. /v1/models empty list -> must NOT release.
         state.lock().unwrap().models_body = r#"{"object":"list","data":[]}"#.to_owned();
-        assert!(local.idle_compute_evidence("model-a").await.is_none());
+        assert!(local.engine_load("model-a").await.is_none());
 
         // 5. /v1/models HTTP 500 -> must NOT release.
         {
@@ -2158,7 +2172,7 @@ mod tests {
             st.models_status = "500 Internal Server Error";
             st.models_body = "boom".to_owned();
         }
-        assert!(local.idle_compute_evidence("model-a").await.is_none());
+        assert!(local.engine_load("model-a").await.is_none());
 
         server.abort();
     }
@@ -2260,8 +2274,8 @@ mod tests {
             "vllm:num_requests_running{model_name=\"model-b\",engine=\"0\"} 0.0",
             "vllm:num_requests_waiting{model_name=\"model-b\",engine=\"0\"} 0.0",
         ]);
-        assert!(idle_request_samples(&malformed_kv_with_idle_req, "model-b").is_some());
-        assert!(engine_wide_idle_request_samples(&malformed_kv_with_idle_req, "model-a").is_some());
+        assert!(model_load(&malformed_kv_with_idle_req, "model-b").is_some());
+        assert!(engine_wide_load(&malformed_kv_with_idle_req, "model-a").is_some());
 
         // Conflicting or duplicate-label block metrics fail closed.
         let conflicting = document(&[
