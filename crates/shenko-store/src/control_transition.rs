@@ -2000,7 +2000,8 @@ pub(crate) fn prepared_transition_at(
 }
 
 /// A child action does not consume the subject's step position, so a step that
-/// commits between its preparation and its local apply does not refute it. The
+/// commits, or an open step that is replaced, between its preparation and its
+/// local apply does not refute it. The
 /// recorded head still authenticates the original preparation, and the same
 /// owner, branch, epoch, generation and mode are required; the action's other
 /// reads and writes remain exact.
@@ -2019,9 +2020,15 @@ fn follows_prepared_head(
         return Ok(false);
     }
     if current.committed_step_no == original.committed_step_no {
-        return Ok(current.committed_at == original.committed_at
-            && current.committed_step_id == original.committed_step_id
-            && current.next_step_id == original.next_step_id);
+        if current.committed_at != original.committed_at || current.committed_step_id != original.committed_step_id {
+            return Ok(false);
+        }
+        // An unusable model result retires the open step and puts another one
+        // at the same position. The committed step the action read is the same.
+        return Ok(current.next_step_id == original.next_step_id
+            || current.record_revision.0 > original.record_revision.0
+                && crate::store::read_step(conn, &original.branch_id, original.next_step_id)?.is_some_and(|step|
+                    step.state == SubjectStepState::Retired && step.step_no == original.committed_step_no + 1));
     }
     if current.record_revision.0 - original.record_revision.0 < current.committed_step_no - original.committed_step_no {
         return Ok(false);

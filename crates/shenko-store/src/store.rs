@@ -274,6 +274,43 @@ impl Store {
         Ok(store)
     }
 
+    /// A handle for display reads with a connection of its own. Every writer
+    /// shares `ledger.conn` and can hold it for seconds; in WAL mode a second
+    /// connection reads the last committed state meanwhile. The view refuses
+    /// every mutation. A database that no second connection can share is
+    /// returned unchanged.
+    pub fn read_view(self: &Arc<Self>) -> Arc<Self> {
+        let path = self.db_path.as_os_str();
+        if path.is_empty() || path == ":memory:" || !self.capabilities.wal_mode { return Arc::clone(self); }
+        let open = || -> Result<Self> {
+            Ok(Self {
+                ledger: Arc::new(self.ledger.read_view(self.open_reader()?)),
+                cas: Arc::clone(&self.cas),
+                capabilities: self.capabilities.clone(),
+                cognition_import_gate: Mutex::new(Connection::open_in_memory()?),
+                semantic_wait_clock: Mutex::new(WaitClock::new()),
+                error_journal_dropped: AtomicU64::new(0),
+                cognition_fingerprint_memo: Mutex::new(Vec::new()),
+                db_path: self.db_path.clone(),
+                snapshot_reader: Mutex::new(None),
+                reasoning_memo: Mutex::new(Default::default()),
+            })
+        };
+        open().map_or_else(|error| {
+            tracing::warn!(%error, "no separate read connection; display reads share the writer's");
+            Arc::clone(self)
+        }, Arc::new)
+    }
+
+    /// Open another read-only connection to this database.
+    pub(crate) fn open_reader(&self) -> Result<Connection> {
+        let conn = Connection::open_with_flags(&self.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        crate::contacts::register_profile_slot(&conn)?;
+        Ok(conn)
+    }
+
     /// Physical exclusion only. The caller must still perform the original
     /// invocation/T1 checks before moving it into a writer; this value itself
     /// grants no effect or primary authority.
@@ -3090,6 +3127,37 @@ mod staged_inspection_tests {
             copy_member(&extra, &staged2, admitted).is_err(),
             "swapped inode must not pass as the admitted member"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod read_view_tests {
+    use super::*;
+
+    #[test]
+    fn display_reads_do_not_wait_for_the_writer_and_cannot_write() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-read-view-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let view = store.read_view();
+        let write = "INSERT INTO subject_dispatch_owner(singleton,owner) VALUES(1,'x')";
+        let count = |store: &Store| store.ledger.conn.lock()
+            .query_row("SELECT count(*) FROM subject_dispatch_owner", [], |row| row.get::<_, i64>(0));
+
+        // The writer holds its connection inside an open transaction.
+        let mut conn = store.ledger.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(write, [])?;
+        assert_eq!(count(&view)?, 0);
+        tx.commit()?;
+        drop(conn);
+        assert_eq!(count(&view)?, 1);
+
+        assert!(!view.ledger.writer_is_open());
+        assert!(view.ledger.conn.lock().execute(write, []).is_err());
+        drop((view, store));
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }
