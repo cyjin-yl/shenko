@@ -1,7 +1,7 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "browser-camoucat",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Supplies the Camoucat browser (formerly Camoufox) to the browser tools. The browser is not in this package: the plugin downloads the latest stable release from its GitHub page (1.3 GB, 2.5 GB unpacked), checks it, updates it once a day and keeps one older version.",
   "run": {
     "program": "/usr/bin/python3",

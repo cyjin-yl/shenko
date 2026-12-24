@@ -8,6 +8,9 @@ Everything lives in the plugin's data directory:
   engines/<version>/    one unpacked browser; never changed once it is published
   download/<sha256>     a partly downloaded archive, continued by the next attempt
   worker.lock           held by the one process that downloads
+  browser-env.json      optional, written by the owner of this machine: variables
+                        the browser starts with, such as LD_LIBRARY_PATH when the
+                        libraries it needs are not installed system-wide
 """
 
 import atexit
@@ -132,10 +135,15 @@ class Engines:
             "family": "firefox",
             "program": str(self._program(current["version"])),
             "version": current["version"],
-            "env": {},
+            "env": self._browser_env(),
         }
         if read_json(target) != engine:
             write_json(target, engine)
+
+    def _browser_env(self):
+        """The variables of browser-env.json. An unreadable file is no reason to stop."""
+        env = read_json(self.data / "browser-env.json")
+        return {name: value for name, value in env.items() if isinstance(value, str)} if isinstance(env, dict) else {}
 
     def _activate(self, state, engine):
         old = state.get("current")
@@ -441,7 +449,7 @@ class Engines:
     def _probe(self, program):
         """Start the browser with an empty profile until its remote control answers."""
         with tempfile.TemporaryDirectory(prefix="camoucat-probe-", ignore_cleanup_errors=True) as home, open(Path(home, "log"), "w+") as log:
-            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home}
+            env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": home} | self._browser_env()
             profile = Path(home, "profile")
             profile.mkdir()
             command = [program, "--headless", "--no-remote", "--profile", profile, "--remote-debugging-port", "0"]
