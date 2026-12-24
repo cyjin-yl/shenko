@@ -443,15 +443,16 @@ fn summary_with_extras(
 
 /// A fork never transfers pending execution, so the dispatcher will not touch
 /// an unfinished task of an ancestor branch again. Its record stays immutable;
-/// the view must not present it as work in progress. A task cancelled before
-/// it armed an operation, or refused by its handler before that, is over too,
-/// although its record stays `pending`.
+/// the view must not present it as work in progress. A cancelled task without
+/// an open operation, or one refused by its handler before it armed any, is
+/// over too, although its record stays `pending`.
 fn mark_ended(conn: &rusqlite::Connection, summary: &mut TaskSummary, data: &str) {
     if summary.state == "terminal" || !matches!(summary.role, TaskRole::Delegation | TaskRole::Tool) {
         return;
     }
     let Ok(task) = serde_json::from_str::<shenko_types::task::TaskRecord>(data) else { return };
-    if let Some(abort) = task.abort_request.as_ref().filter(|_| summary.operation_count == 0) {
+    if let Some(abort) = task.abort_request.as_ref().filter(|_| summary.operation_count == 0
+        || matches!(crate::child::task_has_open_operation(conn, task.task_id), Ok(false))) {
         summary.state = "cancelled".into();
         summary.outcome = Some("cancelled".into());
         summary.outcome_reason = Some(abort.reason.clone());

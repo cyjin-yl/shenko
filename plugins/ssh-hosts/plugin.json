@@ -1,0 +1,39 @@
+{
+  "schema": "shenko.plugin.v1",
+  "id": "ssh-hosts",
+  "version": "1.0.0",
+  "description": "Commands on the SSH hosts which the owner of this machine configured.",
+  "run": {"program": "/usr/bin/python3", "args": ["-I", "server.py"], "env": ["PATH", "HOME"]},
+  "tools": [
+    {
+      "kind": "remote.hosts",
+      "version": 1,
+      "mcp_tool": "remote_hosts",
+      "description": "remote.hosts/v1 lists the other computers you can run commands on over SSH. Input {}. Answer {\"hosts\":[{\"host\":\"name for remote.run\",\"about\":\"the owner's note\"}]}. A listed host is configured; it can still be off or out of reach.",
+      "input_schema": {"type": "object", "properties": {}, "additionalProperties": false},
+      "effect": "none",
+      "timeout_secs": 20,
+      "command": {"name": "ssh-hosts"}
+    },
+    {
+      "kind": "remote.run",
+      "version": 1,
+      "mcp_tool": "remote_run",
+      "description": "remote.run/v1 runs one command on another computer over SSH, using a host name from remote.hosts. Input {\"host\":\"name\",\"command\":\"what the login shell there runs\",\"stdin\":\"text\" (optional),\"timeout_seconds\":1-540 (default 60)}. Answer {\"host\",\"ended\":\"exited\"|\"not_connected\"|\"connection_lost\"|\"timed_out\",\"exit_code\",\"stdout\",\"stderr\",\"note\"}. Addresses, keys and logins are already configured: give the name only. not_connected means nothing ran. After connection_lost or timed_out the command may have run or may still be running there: look at its effect before you repeat it. Every call is a new shell without a terminal, so directories and variables do not carry over, and programs that ask questions get no answer. Of long output you see the beginning and the end: write it to a file there and read parts, or filter it. To start long work, detach it (nohup ... > log 2>&1 &) and read the log later. In your shell this tool is `ssh NAME 'command'`.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "host": {"type": "string", "minLength": 1},
+          "command": {"type": "string", "minLength": 1},
+          "stdin": {"type": "string"},
+          "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 540}
+        },
+        "required": ["host", "command"],
+        "additionalProperties": false
+      },
+      "effect": "external",
+      "timeout_secs": 600,
+      "command": {"name": "ssh", "positional": ["host", "command"]}
+    }
+  ]
+}
