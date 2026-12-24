@@ -459,6 +459,31 @@ fn store_checkpoint_pending_absent(root: &Path) -> Result<bool> {
 }
 
 #[test]
+fn a_start_after_a_power_loss_rolls_the_half_write_back() -> Result<()> {
+    let root = fixture_root("power-loss")?;
+    let node = root.join("node");
+    drop(shenko_node::Node::open(&node)?);
+    fs::create_dir(root.join("tools"))?;
+    fs::write(root.join("shenko.db"), b"")?;
+    // The files as they are while a large write is under way.
+    let (db, journal) = (node.join("node.sqlite3"), node.join("node.sqlite3-journal"));
+    let writer = rusqlite::Connection::open(&db)?;
+    writer.execute_batch("PRAGMA cache_size=2; BEGIN IMMEDIATE;")?;
+    for index in 0..40 {
+        writer.execute("INSERT INTO objects(digest,bytes) VALUES(?1,zeroblob(8192))", [format!("half-{index}")])?;
+    }
+    let cut = (fs::read(&db)?, fs::read(&journal)?);
+    drop(writer);
+    fs::write(&db, cut.0)?;
+    fs::write(&journal, cut.1)?;
+    Bootstrap::new(SeedConfig { data_dir: root, ..Default::default() }).validate_target()?;
+    ensure!(!journal.exists(), "the half write is still there");
+    let kept: i64 = rusqlite::Connection::open(&db)?.query_row("SELECT count(*) FROM objects", [], |row| row.get(0))?;
+    ensure!(kept == 0, "{kept} objects of the half write were kept");
+    Ok(())
+}
+
+#[test]
 fn recovery_attempt_bounds_are_rejected_outside_the_supported_range() {
     for value in [0, shenko_seed::MAX_RECOVERY_CLOSURE_ATTEMPTS + 1] {
         let config = SeedConfig { recovery_max_closure_attempts: value, ..Default::default() };

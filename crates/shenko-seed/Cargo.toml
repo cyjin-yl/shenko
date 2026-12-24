@@ -20,5 +20,7 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 async-trait = { workspace = true }
 dirs-next = "2"
+[dev-dependencies]
+rusqlite = { workspace = true }
 [lints.rust]
 edition_2024_expr_fragment_specifier = "allow"

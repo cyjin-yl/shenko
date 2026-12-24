@@ -465,6 +465,9 @@ recovered node replays the same units instead of re-streaming.
   dispatcher preserves as failure even if its cause is preparation drift or
   ordinary admission closure. The same guard covers a fresh claim refused
   before a managed worker takes ownership; managed-worker teardown is unchanged.
+- A power loss can leave half a write in the Node database with its rollback
+  journal. Read-only openers refuse such a file, so a start opens the Node for
+  writing first, which rolls the half write back, before anything inspects it.
 - Staged installation inspection is Linux-only: its confined snapshot path
   uses Linux `pipe2`, errno and fork behavior. Other targets return an
   unsupported error rather than substituting an unconfined copy.
