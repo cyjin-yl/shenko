@@ -1346,13 +1346,13 @@ fn prepared_transition_with_consumed_predecessor_becomes_reconciliation_debt() -
     step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&decision)?,
         "application/json", "test", "StepDecision", 8)?.object);
     store.commit_step_and_advance_head(&step, &head, next)?;
-    eprintln!("MARK: S1#1 committed");
-    let root_before = store.get_task(head.subject_root_task_id)?
-        .context("fixture root missing")?.record_revision;
+    let first_before = store.get_task(first)?
+        .context("fixture task missing")?.record_revision;
 
     // Freeze the sealed claim admission before ordering, then consume its
-    // required-unconsumed root read predecessor with a real committed
-    // admission: the frozen plan can never commit as written.
+    // required-unconsumed read predecessor (the claim's own task revision
+    // fence) with a real committed admission: the frozen plan can never
+    // commit as written.
     pausing(&store, authority.clone(), PausePoint::FreezePrepareOnce(
         format!("task/{first}/claim/0")))?;
     assert!(store.claim_native_task(first, ImplementationRef {
@@ -1360,12 +1360,10 @@ fn prepared_transition_with_consumed_predecessor_becomes_reconciliation_debt() -
         artifact_digest: Digest::blake3(b"runtime-authority predecessor fixture"),
         registry_revision: 1,
     }, false).is_err(), "the frozen claim must fail before ordering");
-    eprintln!("MARK: claim frozen");
-    store.request_native_cancellation(head.subject_root_task_id, EntityId::new(),
+    store.request_native_cancellation(first, EntityId::new(),
         EntityId::new(), "fixture consumed the predecessor", AbortScope::Task)?;
-    eprintln!("MARK: cancel committed");
-    assert!(store.get_task(head.subject_root_task_id)?.context("fixture root missing")?
-        .record_revision > root_before);
+    assert!(store.get_task(first)?.context("fixture task missing")?
+        .record_revision > first_before);
 
     // Queue a second prepared transition behind the frozen one. Its own
     // reserve is frozen too, so it stays unapplied for the reopen.
@@ -1387,16 +1385,13 @@ fn prepared_transition_with_consumed_predecessor_becomes_reconciliation_debt() -
         head.branch_id.0, head.committed_at.ledger_id, head.committed_at.seq.0)))?;
     assert!(store.commit_step_and_advance_head(&step, &head, next).is_err(),
         "the frozen step must fail before ordering");
-    eprintln!("MARK: Q frozen");
 
     drop(store);
     drop(authority);
     let store = fixture.open()?;
     let authority = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
 
-    eprintln!("MARK: reopened");
     let forked = authority.recover_before_consumers()?;
-    eprintln!("MARK: recovered forked={forked}");
     assert!(forked, "the blocked plan must retire onto an availability branch");
     let debts = store.pending_control_reconciliations(agent)?;
     assert_eq!(debts.len(), 1, "exactly the frozen plan becomes reconciliation debt");
