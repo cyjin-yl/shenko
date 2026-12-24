@@ -316,9 +316,11 @@ fn a_custom_perception_unit_is_unknown_until_a_source_observes() -> Result<()> {
     // says unknown, and the index line says so instead of reading as healthy.
     let unknown = sandbox.card_perception(CUSTOM_UNIT)?.context("perception card")?;
     ensure!(unknown.state() == "unknown", "an unbound unit is unknown: {unknown:?}");
-    let index = sandbox.catalog.render_index(Some(
+    let position = sandbox.catalog.discovery(0, 32)?.cards.iter()
+        .position(|card| card.unit_id == CUSTOM_UNIT).context("discovered unit")?;
+    let index = sandbox.catalog.render_index_at(Some(
         shenko_types::cognition::CognitionCall::Tool { read: true, list: true },
-    ))?;
+    ), position as u64)?;
     ensure!(
         index.lines().any(|line| line.starts_with(&format!("- {CUSTOM_UNIT}@0.1.0 "))
             && line_contains(&index, "未知")),
