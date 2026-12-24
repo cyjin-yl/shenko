@@ -127,6 +127,8 @@ def remote_run(arguments):
         ended, note = "connection_lost", "The command was sent; how it ended is unknown. " + own
     else:
         ended, note = "exited", ""
+        if any("rtype exit-signal" in line for line in said):
+            note = "A signal ended the command."
     length = KEPT * 2
     while True:
         answer = {

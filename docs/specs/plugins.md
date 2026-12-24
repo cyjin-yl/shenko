@@ -1037,3 +1037,13 @@ Seed 可带 [§44.2](plugins.md#spec-44-2) 所列的若干小 awareness。其说
 - **HTTP 客户端。** 搜索站点会按 TLS 握手拒绝非浏览器客户端，所以页面请求使用 primp。它是一个无依赖的 wheel，不在插件包里：首次使用时从 PyPI 取固定版本，核对固定的 sha256 后放入 `SHENKO_PLUGIN_DATA/client/`。其余只用 Python 标准库。
 
 `plugins/tests/pages/` 中的样页按已知结构手写，不是真实页面的存档；解析器对真实站点是否有效，须在目标机器上验证。
+
+<a id="ssh-hosts-plugin-20261224"></a>
+## SSH 主机插件（2026-12-24）
+
+[`plugins/ssh-hosts`](../../plugins/ssh-hosts/plugin.json) 用本机的 OpenSSH 在另一台电脑上执行一条命令，提供 `remote.hosts`（命令 `ssh-hosts`）和 `remote.run`（命令 `ssh`）。模型只写主机名和命令；它替代不了 [`ssh.exec` / `ssh.pty`](remote-seats.md) 的持久回执与远程 seat。
+
+- **主机由机器的主人配置**：`SHENKO_PLUGIN_DATA/ssh_config`，标准 OpenSSH 格式，`Host` 上方的注释就是给模型看的说明。改动下次调用即生效。不读取 `~/.ssh/config`；没有列出的主机、通配条目和以 `-` 开头的名字都拒绝。
+- **信任不由模型决定**：主机密钥必须已在 known_hosts 里，不询问、不自动接受；不转发 agent、X11 或端口，也不会输入密码。
+- **答案写明命令有没有执行**：`not_connected` 表示什么也没执行；`connection_lost` 和 `timed_out` 表示可能执行过或仍在执行，不自动重试。ssh 自己的消息与命令的 stderr 分开。
+- 长输出保留开头和结尾，写明省略的字节数。
