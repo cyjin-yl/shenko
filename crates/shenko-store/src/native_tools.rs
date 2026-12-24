@@ -64,7 +64,7 @@ impl Store {
         let raw = self.obligation_object_bytes(&output.raw_ref).map_err(|error| ShenkoError::storage(error.to_string()))?;
         let raw = String::from_utf8(raw).map_err(|_| invalid())?;
         let visible = if plan.context.payload_layout.as_ref().is_some_and(|layout| layout.require_output_end) {
-            shenko_types::output::require_turn_end(&raw).map_err(|_| invalid())?
+            shenko_types::output::require_turn_end(&raw, !outcome.tool_calls.is_empty()).map_err(|_| invalid())?
         } else { raw };
         if output.text != visible { return Err(invalid()); }
         let mut seen = HashSet::new();
