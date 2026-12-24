@@ -532,7 +532,8 @@ impl Node {
             .optional()?;
         if bytes.is_none() {
             let last: String = conn.query_row(
-                "SELECT v FROM meta WHERE k=?1", [LAST_OBJECT_MARKED_BY_DIGEST], |row| row.get(0))?;
+                "SELECT v FROM meta WHERE k=?1", [LAST_OBJECT_MARKED_BY_DIGEST], |row| row.get(0))
+                .context("node storage lacks the position of its last object marked by digest")?;
             if object <= serde_json::from_str::<i64>(&last)? {
                 bytes = conn
                     .query_row(

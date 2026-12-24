@@ -388,7 +388,31 @@ impl Node {
         Self::open_inspect_with_timeout(dir, std::time::Duration::from_secs(5))
     }
 
+    /// The directories this installation ever wrote units into. Unlike every
+    /// other read it accepts an older storage schema: a start has to recognize
+    /// its own data before it may take the installation and upgrade it.
+    pub fn recorded_materialization_roots(dir: &Path) -> Result<Option<Vec<String>>> {
+        Ok(match Self::open_reader(dir, std::time::Duration::from_secs(5))? {
+            Some((node, version)) if version >= 3 => Some(node.materialization_roots()?),
+            Some(_) => Some(Vec::new()),
+            None => None,
+        })
+    }
+
     fn open_inspect_with_timeout(dir: &Path, timeout: std::time::Duration) -> Result<Option<Self>> {
+        // Inspection still requires a validated, current installation: an
+        // older schema reports as such instead of silently reading past a
+        // needed migration.
+        Self::open_reader(dir, timeout)?.map(|(node, version)| {
+            ensure!(
+                version == STORAGE_SCHEMA,
+                "node installation predates the current storage schema; open it through Node::open"
+            );
+            Ok(node)
+        }).transpose()
+    }
+
+    fn open_reader(dir: &Path, timeout: std::time::Duration) -> Result<Option<(Self, u32)>> {
         use std::os::unix::fs::MetadataExt;
         let db = dir.join("node.sqlite3");
         if !db.try_exists()? {
@@ -412,27 +436,43 @@ impl Node {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(timeout)?;
-        // Inspection still requires a validated, current installation: an
-        // older schema reports as such instead of silently reading past a
-        // needed migration.
-        ensure!(
-            validate_installation(&conn)? == STORAGE_SCHEMA,
-            "node installation predates the current storage schema; open it through Node::open"
-        );
-        Ok(Some(Self {
+        let version = validate_installation(&conn)?;
+        Ok(Some((Self {
             conn,
             failed: false,
             installation: shenko_types::installation::InstallationDomain::for_node(dir)?,
             seen: Default::default(),
-        }))
+        }, version)))
     }
 
     /// Roll back a write that a power loss or a crash cut short. Every
     /// read-only opener refuses such a database, so a start does this before
-    /// anything reads it. Without an interrupted write it opens nothing.
+    /// anything reads it. Without an interrupted write it opens nothing. The
+    /// journal may also belong to a running program, so the storage schema
+    /// stays what it is.
     pub fn roll_back_interrupted_write(dir: &Path) -> Result<()> {
-        if dir.join("node.sqlite3-journal").try_exists()? {
-            Self::open(dir).context("roll back the interrupted node write")?;
+        let db = dir.join("node.sqlite3");
+        if !dir.join("node.sqlite3-journal").try_exists()? || !db.try_exists()? {
+            return Ok(());
+        }
+        let domain = shenko_types::installation::InstallationDomain::for_node(dir)?;
+        let _permit = domain.as_ref().map(|domain| domain.acquire()).transpose()?;
+        let _initialization = admission::lock_initialization(dir)?;
+        admission::validate_existing(&db).context("roll back the interrupted node write")?;
+        let conn = Connection::open_with_flags(
+            &db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        // SQLite rolls the write back before its first read.
+        validate_installation(&conn).context("roll back the interrupted node write")?;
+        Ok(())
+    }
+
+    /// Bring an existing node to the current storage schema. Only the owner of
+    /// the installation may call this: a process which still runs an older
+    /// program can no longer read the node afterwards.
+    pub fn upgrade_storage(dir: &Path) -> Result<()> {
+        if dir.join("node.sqlite3").try_exists()? {
+            Self::open(dir).context("bring the node storage to the current schema")?;
         }
         Ok(())
     }

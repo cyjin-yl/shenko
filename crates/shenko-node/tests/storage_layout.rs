@@ -23,6 +23,11 @@ fn slot_acknowledgements_are_looked_up_by_index_after_an_upgrade() {
     open().execute_batch(
         "DROP INDEX node_control_acknowledgement_slot; DROP TABLE node_control_closures; PRAGMA user_version=10;").unwrap();
     assert!(plan().starts_with("SCAN"), "{}", plan());
-    assert_eq!(Node::open(&dir).unwrap().role_status().unwrap(), status);
+    // A start recognizes its own older node, then takes it and upgrades it.
+    assert!(Node::open_inspect(&dir).is_err());
+    assert_eq!(Node::recorded_materialization_roots(&dir).unwrap(), Some(Vec::new()));
+    assert!(plan().starts_with("SCAN"), "{}", plan());
+    Node::upgrade_storage(&dir).unwrap();
+    assert_eq!(Node::open_inspect(&dir).unwrap().unwrap().role_status().unwrap(), status);
     assert!(plan().starts_with("SEARCH"), "{}", plan());
 }

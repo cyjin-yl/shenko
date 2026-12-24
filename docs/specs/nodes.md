@@ -60,7 +60,10 @@ No OS, named model or local-LLM requirement is introduced.
 
 ## Durable prepare, acceptance and recovery
 
-The current additive Node storage schema is 11 and election wire schema is 3.
+The current additive Node storage schema is 12 and election wire schema is 3.
+A start upgrades an older node once it owns the installation and before anything
+reads it; the check before ownership recognizes any supported schema read-only,
+so a second program cannot upgrade the node under a running one.
 `crates/shenko-node/src/control.rs` owns the following sequence:
 
 1. The proposer names the exact committed prefix and its governing
@@ -141,7 +144,8 @@ ACK; opaque bytes are not guessed to be JSON graphs. Immutable closure markers
 let later transfers skip already verified subtrees. A marker is stored at its
 object's arrival position, so marking new objects appends instead of touching one
 random page per object; markers written before storage schema 12 stay in their
-older table and still count. Cached prefix digests and
+older table and still count. A future object collector must drop the markers of
+whatever it removes. Cached prefix digests and
 ballot-run indexes avoid rereading the full control history for each admission.
 
 The JSON request protocol includes prepare/vote, accept/record/commit,

@@ -1275,7 +1275,9 @@ mod tests {
             "recovery stage directory must be cleaned up"
         );
 
-        // (c) Full Node::open completes real in-place rollback and restores committed state.
+        // (c) The start's rollback restores the committed state; Node::open accepts it.
+        super::super::Node::roll_back_interrupted_write(&crashed_dir)?;
+        assert!(!crashed_journal.exists() && validate_immutable(&crashed_db).is_ok());
         let node = super::super::Node::open(&crashed_dir)?;
         drop(node);
         assert!(!crashed_journal.exists(), "in-place rollback should remove DELETE journal");

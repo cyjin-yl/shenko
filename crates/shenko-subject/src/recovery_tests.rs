@@ -6143,6 +6143,7 @@ async fn unselected_obligation_origin_preserves_evidence_and_reopens_correction(
     assert_eq!(rejection.error.code, "CONTROL_PROTOCOL_INVALID");
     assert_eq!(rejection.request_id, rejected.active_request_id.unwrap());
     assert_eq!(rejection.replacement_step_id, subject.step.step_id);
+    assert!(rejection.error.details["reason"].as_str().unwrap().contains("not selected into this step"));
     drop(subject);
     drop(store);
 
