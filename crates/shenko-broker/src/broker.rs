@@ -193,6 +193,8 @@ struct AccountedRequest {
 enum RequestCharge {
     Worker,
     Unknown(Option<AdmissionGuard>),
+    /// The outcome stays unknown, but the engine's own figures show that the
+    /// request no longer runs there.
     EngineIdle(Vec<String>),
 }
 
@@ -208,13 +210,27 @@ struct IdleObservation {
 type Accounting = Arc<Mutex<HashMap<EntityId, AccountedRequest>>>;
 type RecoverySources = Arc<Mutex<HashMap<EntityId, Arc<dyn InferenceRecoverySource>>>>;
 
-/// The pending probe groups of one check: the runtime(s) that answer a distinct
-/// endpoint set / model, and the debts whose observation they carry back.
-type IdleProbeGroup = (
-    Vec<Arc<dyn crate::registry::ProviderRuntime>>,
-    Vec<(EntityId, Arc<dyn InferenceRecoverySource>)>,
-);
-type IdleProbeGroups = HashMap<(String, String), IdleProbeGroup>;
+type Debts = Vec<(EntityId, Arc<dyn InferenceRecoverySource>)>;
+
+/// The pending load probes of one check: the runtime(s) that answer a distinct
+/// endpoint set, and the debts there by model.
+type LoadProbeGroups = HashMap<String, (Vec<Arc<dyn crate::registry::ProviderRuntime>>, HashMap<String, Debts>)>;
+
+/// The debts that ended for certain. An engine that runs N requests can run at
+/// most N of these; which ones does not matter, only how many stay charged.
+/// Each model is bounded by its own requests, and all together by the engine's.
+fn ended_debts(observed: Vec<(crate::capability::EngineLoad, Debts)>) -> Vec<IdleObservation> {
+    let mut may_run = observed.iter().map(|(load, _)| load.engine_in_flight).max().unwrap_or(0);
+    let mut ended = Vec::new();
+    for (load, debts) in observed {
+        let kept = may_run.min(load.in_flight).min(debts.len() as u64);
+        may_run -= kept;
+        ended.extend(debts.into_iter().skip(kept as usize).map(|(request_id, source)| {
+            IdleObservation { request_id, source, samples: load.samples.clone() }
+        }));
+    }
+    ended
+}
 type DomainKvAllocators = Arc<Mutex<HashMap<String, Arc<KvAllocator>>>>;
 
 fn lock_broker_state<'a, T>(state: &'a Mutex<T>, name: &str) -> Result<MutexGuard<'a, T>> {
@@ -1361,11 +1377,11 @@ impl Broker {
     async fn observe_blocked_compute(
         &self,
         workers: &tokio_util::task::TaskTracker,
-        in_flight: &Arc<Mutex<std::collections::HashSet<(String, String)>>>,
+        in_flight: &Arc<Mutex<std::collections::HashSet<String>>>,
     ) {
         struct IdleProbeFlight {
-            in_flight: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
-            key: (String, String),
+            in_flight: Arc<Mutex<std::collections::HashSet<String>>>,
+            key: String,
         }
         impl Drop for IdleProbeFlight {
             fn drop(&mut self) {
@@ -1387,62 +1403,68 @@ impl Broker {
                 })
                 .collect::<Vec<_>>()
         };
-        // One probe per distinct endpoint set / model, so a shared engine
-        // behind many debts is read once per check, never once per debt, and a
+        // One group per distinct endpoint set, so a shared engine behind many
+        // debts is read once per model and check, never once per debt, and a
         // slow probe does not overlap with the next periodic check.
-        let mut groups: IdleProbeGroups = HashMap::new();
+        let mut groups: LoadProbeGroups = HashMap::new();
         for (id, domain_id, source) in pending {
             let original = source.binding();
             let runtimes = self.probe_runtimes_for_debt(original, &domain_id);
             if runtimes.is_empty() {
                 continue;
             }
-            let endpoint_key = runtimes
+            let endpoints = runtimes
                 .iter()
                 .map(|runtime| normalize_legacy_endpoint(&runtime.profile().endpoint_origin))
                 .collect::<Vec<_>>()
                 .join("\0");
-            let key = (endpoint_key, original.model().to_owned());
+            let model = original.model().to_owned();
             groups
-                .entry(key)
-                .or_insert_with(|| (runtimes, Vec::new()))
+                .entry(endpoints)
+                .or_insert_with(|| (runtimes, HashMap::new()))
                 .1
+                .entry(model)
+                .or_default()
                 .push((id, source));
         }
-        for (key, (runtimes, debts)) in groups {
+        for (key, (runtimes, models)) in groups {
             let flight = {
                 let Ok(mut active) = in_flight.lock() else { return };
                 if !active.insert(key.clone()) {
                     continue;
                 }
-                IdleProbeFlight {
-                    in_flight: Arc::clone(in_flight),
-                    key: key.clone(),
-                }
+                IdleProbeFlight { in_flight: Arc::clone(in_flight), key }
             };
-            let (_, model) = key;
             let sample_tx = self.idle_samples.clone();
             let stop = self.stop.clone();
             workers.spawn(async move {
                 let _flight = flight;
-                let observed = tokio::select! {
-                    _ = stop.cancelled() => None,
-                    _outcome = tokio::time::timeout(
-                        std::time::Duration::from_secs(3),
-                        async move {
-                            let mut combined = Vec::new();
+                let probe = futures::future::join_all(models.into_iter().map(|(model, debts)| {
+                    let runtimes = &runtimes;
+                    async move {
+                        let combined = async {
+                            let mut total: Option<crate::capability::EngineLoad> = None;
                             for runtime in runtimes {
-                                let samples = runtime.idle_compute_evidence(&model).await?;
-                                combined.extend(samples);
+                                let load = runtime.engine_load(&model).await?;
+                                total = Some(match total {
+                                    None => load,
+                                    Some(mut sum) => {
+                                        sum.in_flight += load.in_flight;
+                                        sum.engine_in_flight += load.engine_in_flight;
+                                        sum.samples.extend(load.samples);
+                                        sum
+                                    }
+                                });
                             }
-                            (!combined.is_empty()).then_some(combined)
-                        },
-                    ) => _outcome.ok().flatten(),
-                };
-                if let Some(samples) = observed {
-                    for (request_id, source) in debts {
-                        let _ = sample_tx.send(IdleObservation { request_id, source, samples: samples.clone() });
+                            total
+                        };
+                        let load = tokio::time::timeout(std::time::Duration::from_secs(3), combined).await.ok()??;
+                        Some((load, debts))
                     }
+                }));
+                let Some(observed) = stop.run_until_cancelled(probe).await else { return };
+                for observation in ended_debts(observed.into_iter().flatten().collect()) {
+                    let _ = sample_tx.send(observation);
                 }
             });
         }
@@ -3713,8 +3735,27 @@ mod tests {
         Ok(())
     }
 
+    /// Two models share an engine that runs three requests, one of them of
+    /// model `a`: of five debts only three can still run, and one of `a`.
+    #[test]
+    fn debts_of_all_models_together_are_bounded_by_the_engines_requests() {
+        let binding = crate::local_provider::LocalModelProvider::new("http://127.0.0.1:9".into(), "a".into()).binding();
+        let debts = |count: usize| (0..count).map(|_| {
+            let request_id = EntityId::new();
+            let payload = InferencePayload {
+                system_prompt: String::new(), messages: vec![], max_tokens: None, tools: vec![], native_options: BTreeMap::new(),
+            };
+            let source = RecordingReceipt { request_id, binding: binding.clone(), payload, results: Mutex::new(Vec::new()) };
+            (request_id, Arc::new(source) as Arc<dyn InferenceRecoverySource>)
+        }).collect::<Debts>();
+        let load = |in_flight| crate::capability::EngineLoad { in_flight, engine_in_flight: 3, samples: vec![] };
+        assert_eq!(ended_debts(vec![(load(1), debts(2)), (load(3), debts(3))]).len(), 2);
+        assert_eq!(ended_debts(vec![(load(0), debts(2))]).len(), 2);
+        assert!(ended_debts(vec![(load(3), debts(3))]).is_empty());
+    }
+
     #[tokio::test]
-    async fn same_domain_multi_endpoint_idle_probe_fails_closed_when_one_endpoint_is_busy() -> Result<()> {
+    async fn unknown_debt_is_bounded_by_what_every_endpoint_of_the_domain_runs() -> Result<()> {
         use std::sync::atomic::AtomicBool;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -3806,7 +3847,7 @@ mod tests {
 
         let run = tokio::spawn(broker.run());
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(domain.quarantined_debt().len(), 2, "one busy endpoint in domain must hold both alias and exact debts");
+        assert_eq!(domain.quarantined_debt().len(), 1, "one running request can be only one of the two debts");
 
         // Flip second endpoint to idle; the next periodic check (2s) must release it.
         busy_b.store(false, Ordering::Release);
