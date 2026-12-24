@@ -444,7 +444,7 @@ impl WasiExecHandler {
     fn expected_node_identity(&self) -> Result<Option<shenko_node::Identity>> {
         let live = self.store.installation_binding()?;
         let active_db = resolve_live_slot_db(&self.data_dir)?;
-        let current = Store::inspect_installation_binding(&active_db)?;
+        let current = self.store.installation_binding_at(&active_db)?;
         ensure!(live == current,
             "INSTALLATION_IDENTITY_MISMATCH: managed home database no longer matches the live Store");
         Ok(live.subject.map(|subject| shenko_node::Identity {

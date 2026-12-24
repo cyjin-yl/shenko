@@ -183,6 +183,22 @@ impl Store {
         Ok(binding)
     }
 
+    /// The identity recorded in the database file that is at `db_path` now.
+    /// This handle already owns the WAL files of its own database, so another
+    /// read-only connection there changes nothing on disk and sees committed
+    /// state, however large or busy the database is. Only the database of
+    /// another slot needs the private copy.
+    pub fn installation_binding_at(&self, db_path: &Path) -> Result<InstallationBinding> {
+        if !self.capabilities.wal_mode || self.db_path.canonicalize()? != db_path.canonicalize()? {
+            return Self::inspect_installation_binding(db_path);
+        }
+        let mut conn = self.open_reader()?;
+        let tx = conn.transaction()?;
+        let binding = read_installation_binding(&tx)?;
+        tx.commit()?;
+        Ok(binding)
+    }
+
     pub fn open(db_path: PathBuf, cas_dir: PathBuf) -> Result<Self> {
         let publication = StorePublication::acquire(cas_dir)?;
         let cas_dir = publication.cas.base().to_owned();
@@ -3085,6 +3101,35 @@ mod staged_inspection_tests {
             3 => Ok(true),
             other => anyhow::bail!("lock probe failed to open ({other})"),
         }
+    }
+
+    /// A subject at work writes all the time, and its own identity must still
+    /// be readable: every shell and tool call asks for it.
+    #[test]
+    fn the_identity_of_the_open_database_is_readable_while_it_is_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("shenko.db");
+        let store = Store::open(db.clone(), dir.path().join("cas"))?;
+        let writer = Connection::open(&db)?;
+        writer.busy_timeout(std::time::Duration::from_secs(5))?;
+        writer.execute_batch("CREATE TABLE busy(v)")?;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| -> Result<()> {
+            let done = &done;
+            let writing = scope.spawn(move || -> Result<()> {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    writer.execute("INSERT INTO busy VALUES(1)", [])?;
+                }
+                Ok(())
+            });
+            let read = (0..50).try_for_each(|_| {
+                ensure!(store.installation_binding_at(&db)?.ledger_id == store.ledger.ledger_id(), "wrong identity");
+                Ok(())
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            writing.join().map_err(|_| anyhow::anyhow!("writer panicked"))??;
+            read
+        })
     }
 
     #[test]

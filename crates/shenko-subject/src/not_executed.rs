@@ -14,7 +14,8 @@ use shenko_types::{
     task::{TaskRecord, TaskResult},
 };
 
-const OPERATION: &str = "native.not_executed";
+use shenko_store::external::NATIVE_NOT_EXECUTED_OPERATION as OPERATION;
+
 /// The owner reads this text; the full error stays in the runtime journal.
 const MAX_REASON_CHARS: usize = 2000;
 
@@ -35,7 +36,9 @@ pub(crate) fn settle(
 ) -> Result<Option<TaskResult>> {
     let invocation = &claim.invocation;
     let reason: String = reason.chars().take(MAX_REASON_CHARS).collect();
-    let result = seal(store, &serde_json::json!({"error": reason, "executed": false}), "native-not-executed-result")?;
+    // A model child sends steps of its own before its result operation.
+    let executed = claim.task.memos.contains_key("external:last_operation");
+    let result = seal(store, &serde_json::json!({"error": reason, "executed": executed}), "native-not-executed-result")?;
     let rule = seal(store, &serde_json::json!("nothing ran; a new request is a new action"), "native-not-executed-rule")?;
     let digest = claim.task.implementation_ref.artifact_digest.clone();
     let version = VersionRef {
