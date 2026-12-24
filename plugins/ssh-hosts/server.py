@@ -96,7 +96,7 @@ def remote_run(arguments):
         raise Refused(f"{host!r} is not a configured host; there are: {', '.join(known) or 'none'}")
     if not command.strip():
         raise Refused("command is empty")
-    limit = max(1, min(int(arguments.get("timeout_seconds", 60)), 600))
+    limit = max(1, min(int(arguments.get("timeout_seconds", 60)), 540))
     options = [word for option in OPTIONS for word in ("-o", option)]
     # What ssh itself says goes to its own file, so it is never mistaken for the command's stderr.
     with tempfile.NamedTemporaryFile("r", encoding="utf-8", errors="replace") as log:
