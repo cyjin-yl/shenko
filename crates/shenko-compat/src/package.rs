@@ -13,6 +13,7 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use shenko_kernel::task::ShellCommand;
 use shenko_node::{
     InstalledUnitFact, Node, UNIT_SCHEMA, UnitDescriptor, UnitExport, UnitKind, UnitPackage,
     UnitRequest,
@@ -74,7 +75,7 @@ pub struct Tool {
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<CommandName>,
+    pub command: Option<ShellCommand>,
 }
 
 fn default_timeout() -> u64 {
@@ -84,7 +85,7 @@ fn default_timeout() -> u64 {
 impl Tool {
     /// What a child was told about this tool. Two packages may only publish the
     /// same kind and version when all of this is the same.
-    fn published(&self) -> (&str, &Value, Effect, Option<&CommandName>) {
+    fn published(&self) -> (&str, &Value, Effect, Option<&ShellCommand>) {
         (&self.description, &self.input_schema, self.effect, self.command.as_ref())
     }
 
@@ -106,15 +107,6 @@ pub enum Effect {
     None,
     /// The call can change something outside, so a lost answer stays unknown.
     External,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CommandName {
-    pub name: String,
-    /// Input properties filled from arguments without a flag, in this order.
-    #[serde(default)]
-    pub positional: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,17 +153,6 @@ pub struct UnreadablePackage {
     pub digest: Digest,
     pub enabled: bool,
     pub error: String,
-}
-
-/// One shell command of an enabled plugin tool.
-#[derive(Debug, Clone, Serialize)]
-pub struct ShellCommand {
-    pub name: String,
-    pub positional: Vec<String>,
-    pub kind: String,
-    pub definition_version: u32,
-    pub description: String,
-    pub input_schema: Value,
 }
 
 /// Where one enabled plugin announces its browser. The file is absent until the
@@ -272,7 +253,8 @@ impl Manifest {
                 "tool kind {kind:?} must look like web.search"
             );
             ensure!(
-                !RESERVED.contains(&kind.split('.').next().unwrap_or_default()),
+                !RESERVED.contains(&kind.split('.').next().unwrap_or_default())
+                    || (kind == "browser.engine" && self.provides.browser_engine),
                 "tool kind {kind} uses a name that belongs to Shenko"
             );
             ensure!(kinds.insert(kind), "tool kind {kind} is declared twice");
@@ -293,11 +275,7 @@ impl Manifest {
                 );
             }
             if let Some(command) = &tool.command {
-                ensure!(
-                    word(&command.name, &['-', '_']) && command.name != "tool",
-                    "{kind}: invalid command name {:?}",
-                    command.name
-                );
+                command.validate().with_context(|| kind.clone())?;
                 ensure!(commands.insert(&command.name), "command {} is declared twice", command.name);
                 for field in &command.positional {
                     ensure!(tool.property(field), "{kind}: positional {field} is not an input property");
@@ -538,18 +516,6 @@ pub fn retained_packages(node: &Node) -> Result<(Vec<InstalledPackage>, Vec<Unre
 pub fn installed_package(node: &Node, id: &str) -> Result<InstalledPackage> {
     let fact = node.installed_unit_fact(&unit_id(id))?.with_context(|| format!("plugin {id} is not installed"))?;
     decode_fact(node, &fact)
-}
-
-/// Shell commands of every enabled plugin tool. The caller still offers only
-/// those whose kind and version were granted to the child.
-pub fn shell_commands(node: &Node) -> Result<Vec<ShellCommand>> {
-    Ok(installed_packages(node)?.0.into_iter().filter(|installed| installed.enabled)
-        .flat_map(|installed| installed.package.manifest.tools)
-        .filter_map(|tool| tool.command.map(|command| ShellCommand {
-            name: command.name, positional: command.positional, kind: tool.kind,
-            definition_version: tool.version, description: tool.description, input_schema: tool.input_schema,
-        }))
-        .collect())
 }
 
 /// The announcement file of every enabled plugin that provides a browser.
@@ -873,7 +839,6 @@ mod tests {
         let installed = install(&mut node, root.path(), &archive(root.path(), "good", |_| {}), true).unwrap();
         assert!(installed.verify(root.path()).unwrap().join("plugin.json").is_file());
         assert!(stale.iter().all(|file| !file.exists()), "files of an interrupted install stayed");
-        assert_eq!(shell_commands(&node).unwrap()[0].name, "fixture-read");
         assert_eq!(browser_engine_files(&node, root.path()).unwrap()[0].path, root.path().join("plugins/fixture/data/browser-engine.json"));
     }
 

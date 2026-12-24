@@ -410,8 +410,9 @@ Shenko 自己的工具或另一个插件相同，命令名也不能与另一个�
 `provides.browser_engine` 的插件把浏览器装在自己的数据目录里，再以原子替换写出
 `SHENKO_PLUGIN_DATA/browser-engine.json`：
 `{"schema":"shenko.browser-engine.v1","family":"firefox","program":"/abs/path","version":"...","env":{}}`。
-`package::browser_engine_files` 列出启用插件的这个文件；`package::shell_commands` 列出启用工具的
-命令。两者都不授予任何权限：子代理仍然只能用授予它的工具，主体仍然没有 shell 和直接工具
+`package::browser_engine_files` 列出启用插件的这个文件，内建 `browser.*` 每次打开会话时重新读取。
+只有这样的插件可以声明 `browser` 名下的工具 `browser.engine`。工具的 `command` 经 `NativeTaskHandler::shell_command`
+成为 [WASM shell](wasm-tools.md#bash-child) 里的命令。两者都不授予任何权限：子代理仍然只能用授予它的工具，主体仍然没有 shell 和直接工具
 （[§5.2](subject-runtime.md#spec-5-2)）。
 
 ## 内核边界失败进入同一个 Store 日志（[§45.14](cognition-units.md#spec-45-14)）
@@ -498,7 +499,7 @@ Skill 文档作为按需加载的任务指导，不因此获得高于用户/宿�
 
 <!-- /migrated-contract: SPEC:18.1 -->
 
-2026-12-23 用户决定：[可安装插件是二进制之外的目录](../decisions/0015-unified-wasm-space-2026-12-23.md#plugins)，不需要重新构建 Shenko；它依赖的大型外部程序（如浏览器引擎）由插件自己下载、校验、更新和回滚。安装不等于授予；授予后的工具是有限 child 在 WASM shell 里的命令，说明在 `/tools` 下，做法在 `/skills` 下。目标，尚未实现。
+2026-12-23 用户决定：[可安装插件是二进制之外的目录](../decisions/0015-unified-wasm-space-2026-12-23.md#plugins)，不需要重新构建 Shenko；它依赖的大型外部程序（如浏览器引擎）由插件自己下载、校验、更新和回滚。安装不等于授予；授予后的工具是有限 child 在 WASM shell 里的命令，说明在 `/tools` 下，做法在 `/skills` 下。插件包、自带更新的浏览器引擎与 shell 命令已实现；`/tools` 与 `/skills` 尚未实现。
 
 <a id="spec-18-2"></a>
 <!-- migrated-contract: SPEC:18.2 -->

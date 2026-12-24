@@ -80,7 +80,7 @@ impl Run {
         let request = IdentityRequest {
             op, profile_id: None, engine: None, session_id: Some(session_id), tab_id: None, state,
         };
-        Ok(serde_json::to_value(self.provider.identity_op(request, self.caller, "test").await?.storage_state)?)
+        Ok(serde_json::to_value(self.provider.identity_op(request).await?.storage_state)?)
     }
 }
 

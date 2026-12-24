@@ -42,7 +42,8 @@ pub(super) async fn install_device_sessions(
     let browser_provider = Arc::new(shenko_exec_host::BrowserProvider::new(
         Arc::clone(store),
         data_dir.join("browser"),
-    ));
+    )
+    .with_engine_files(browser_engine_files(data_dir)));
     computer_use_backend.register_human_input_observer(browser_provider.clone());
     #[cfg(feature = "compat-poppy")]
     let _poppy_browser = supervisor.spawn(crate::poppy::BrowserAccessPlugin, browser_provider.clone()).await?;
@@ -256,3 +257,13 @@ impl shenko_kernel::Plugin for SeatSessionsPlugin {
 #[cfg(test)]
 #[path = "runtime_sessions_tests.rs"]
 mod tests;
+
+/// Where the plugins that are enabled now announce their browsers.
+pub(crate) fn browser_engine_files(data_dir: &std::path::Path) -> shenko_exec_host::browser::EngineFiles {
+    let data_dir = data_dir.to_path_buf();
+    Box::new(move || {
+        let Some(node) = shenko_node::Node::open_inspect(&data_dir.join("node"))? else { return Ok(vec![]) };
+        let files = shenko_compat::package::browser_engine_files(&node, &data_dir)?;
+        Ok(files.into_iter().map(|file| file.path).collect())
+    })
+}

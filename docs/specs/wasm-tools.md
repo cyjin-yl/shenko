@@ -61,7 +61,7 @@
 5. 写入单元：`unit_id = tool.<name>`，版本即请求的版本，工件是模块字节（内联）或指针文档（分块）。
 6. 同名同版本：字节完全相同则已存在（集合安装记为 `already_present`，不重复安装）；字节不同则是 `TOOL_INSTALL_CONFLICT`，绝不原地覆盖。
 
-执行（`shenko tool exec` 与 `wasi.exec`）永远重新解析本安装的单元清单、重新校验工件身份、重新判定真实 ABI，从不信任物化出来的副本。从 shell 调用授予的工具（目标，尚未实现）使用同样的授权、身份校验和回执。`shenko_wasm::tool_module_with_store(&node, &record, &content_store)` 按记录里的存储类取字节：内联的从节点对象库取，分块的从 CAS 分块重组（逐块校验摘要，再校验整体身份）。`tool_module` 只处理内联工件，遇到分块工件以 `TOOL_ARTIFACT_OUT_OF_LINE` 拒绝——那是调用方用错解析器的信号，不是用户可读的拒绝理由。
+执行（`shenko tool exec` 与 `wasi.exec`）永远重新解析本安装的单元清单、重新校验工件身份、重新判定真实 ABI，从不信任物化出来的副本。从 [shell](#bash-child) 调用授予的工具使用同样的授权、身份校验和回执。`shenko_wasm::tool_module_with_store(&node, &record, &content_store)` 按记录里的存储类取字节：内联的从节点对象库取，分块的从 CAS 分块重组（逐块校验摘要，再校验整体身份）。`tool_module` 只处理内联工件，遇到分块工件以 `TOOL_ARTIFACT_OUT_OF_LINE` 拒绝——那是调用方用错解析器的信号，不是用户可读的拒绝理由。
 
 ## 具名目标的真实状态
 
@@ -70,7 +70,7 @@
 | 目标 | 上游 | 许可证 | 真实兼容类别 | 当前状态与理由 |
 | --- | --- | --- | --- | --- |
 | toybox | landley/toybox 0.8.15 | BSD-3-Clause | W0（标准组件） | 已有真实工件：91 个 WASI preview1 applet，保存在构建目录、不在仓库里，按 applet 逐个安装，安装后验收尚未执行；含 `grep`、`find`、`cat`、`ls`、`sed`，不含 `sh`；未被移植的 applet 不在其列（`uptime` 需要 `sysinfo()`/utmp，preview1 下无诚实实现，已从 `miniconfig.wasi` 移除而不是伪造） |
-| shell | 待选定 | 待选定 | 待选定 | 未实现，`NAMED_TARGETS` 也没有这一项。preview1 没有进程创建，管线与命令调用需要运行时把命令分派给已安装的 WASM 工具和本次授予的工具；宿主 `bash` 不能冒充 |
+| shell | just-bash 3.6.5 + QuickJS-NG，`ports/bash-wasi` | Apache-2.0 与 MIT | W0 | 已实现，见[模型 child 的 shell](#bash-child)；`NAMED_TARGETS` 没有这一项 |
 | gcc-wasm | wasi-sdk 34（clang/lld）与 GCC hosted/target 构建 | Apache-2.0 WITH LLVM-exception（clang）、GPL-3.0-or-later（gcc） | W0 | 待验证。保留的 wasi-sdk 是**宿主侧**工具链，它产出 wasm32-wasip1 模块；它是 [§8.2](wasm-tools.md#spec-8-2) 里“输出目标”那一侧，不是“编译器自身运行在 WASM 里”那一侧，两种含义不能互相顶替 |
 | git | git/git | GPL-2.0-only | W2 | 未解决。运行时已提供按目标准入的 socket（`shenko_wasm::NetworkAdmission`，客体垫片在 `crates/shenko-wasm/ports/wasi-net/`），传输不再是缺口；缺的是移植本身：credential helper 与内建命令分派须在模块内实现，https 需要编译进 WASM 的加密后端。取得与构建说明在 `crates/shenko-wasm/ports/git-wasi/`，状态为 `unported` |
 | gh | cli/cli | MIT | W2 | 未解决。Go 的 `GOOS=wasip1` 构建不带 socket，按原样构建无法调用 API；运行时的准入 socket 已存在，需要一个真正使用它的 wasip1 构建，并替代浏览器、钥匙串与编辑器等辅助功能。说明在 `crates/shenko-wasm/ports/gh-wasi/`，状态为 `unported` |
@@ -79,7 +79,7 @@
 
 每个未解决目标都保留了移植路线与独立验收条件，不写成“已支持”。执行位置也如实标注：真实 WASM、WASM + host imports、native/remote 三者不混用标签。
 
-shell 与 ssh、git、gh、tea、gcc-wasm 这五个具名目标都仍然是**未完成的产品目标**。shell 不是具名目标，它在上表单独列出，尚未选定上游。上表里的条目只记录当前真实状态，不是交付本身：ssh 已有配方、真实工件与一次真实 OpenSSH 旅程，仍缺安装后验收与未覆盖功能；git、gh、tea 只有取得说明与 `PORT-STATUS.json`，尚无移植与工件；gcc-wasm 尚无在 WASM 内运行的编译器工件。没有用目录条目、宿主同名命令或标签去替代它们。
+ssh、git、gh、tea、gcc-wasm 这五个具名目标都仍然是**未完成的产品目标**。shell 不是具名目标，它在上表单独列出。上表里的条目只记录当前真实状态，不是交付本身：ssh 已有配方、真实工件与一次真实 OpenSSH 旅程，仍缺安装后验收与未覆盖功能；git、gh、tea 只有取得说明与 `PORT-STATUS.json`，尚无移植与工件；gcc-wasm 尚无在 WASM 内运行的编译器工件。没有用目录条目、宿主同名命令或标签去替代它们。
 
 ### 已经查清的移植前提（来自保留的源码与工具链，不是转述）
 
@@ -214,7 +214,7 @@ toybox 端口在 `crates/shenko-wasm/ports/toybox-wasi/`：上游归档与 wasi-
 
 <!-- /migrated-contract: SPEC:8.2 -->
 
-2026-12-23 补充：shell 的验收还包括：授予的工具可作为命令调用并各自留下回执，未授予的被拒绝；`grep -r` 可直接查 `/memory`、`/skills`、`/tools`、`/history`（[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md)）。用 WASIX 移植还是由本运行时分派命令，尚未选定。
+2026-12-23 补充：shell 的验收还包括：授予的工具可作为命令调用并各自留下回执，未授予的被拒绝；`grep -r` 可直接查 `/memory`、`/skills`、`/tools`、`/history`（[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md)）。命令由 [`bash` 模块](#bash-child)自己分派；`/skills`、`/tools`、`/history` 尚未实现。
 
 <a id="spec-18-8"></a>
 <!-- migrated-contract: SPEC:18.8 -->

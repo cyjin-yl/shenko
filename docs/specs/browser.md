@@ -8,7 +8,7 @@
 
 ## 1 能力定位
 
-浏览器是原生可发现、可解释的受委派能力：worker 通过类型化原生任务（native task kind）打开/复用标签页、导航、观察、交互并取得结构化结果；目标上，授予的 `browser.*` 同时是 [WASM shell](../decisions/0015-unified-wasm-space-2026-12-23.md#shell) 里的命令，授权与回执不变（尚未实现）；本包不新增第二条 agent 循环，不内置自主策略。`shenko browser` CLI 子命令是同一 `BrowserProvider` 的直接驱动面，仅用于原生验证与诊断。
+浏览器是原生可发现、可解释的受委派能力：worker 通过类型化原生任务（native task kind）打开/复用标签页、导航、观察、交互并取得结构化结果；授予的 `browser.*` 同时是 [WASM shell](../decisions/0015-unified-wasm-space-2026-12-23.md#shell) 里的命令，授权与回执不变；本包不新增第二条 agent 循环，不内置自主策略。`shenko browser` CLI 子命令是同一 `BrowserProvider` 的直接驱动面，仅用于原生验证与诊断。
 
 内建 provider 只启动节点上已有的引擎，并实测 `--version`。选择顺序：请求中点名的引擎 → `SHENKO_BROWSER_ENGINE` → [已启用插件供给的引擎](#browser-engine-plugin) → 已安装的浏览器（`chromium`/`chrome`、`firefox`/`camoucat`/`camoufox` 的系统与 PATH 候选）。`engine` 可以是 `auto`（无偏好）、`chromium` 或 `firefox`（只选该家族）、程序名，或绝对路径；路径可以直接指向程序，也可以指向 Playwright 式的安装目录（其中含 `chrome-linux/chrome`、`chrome-linux64/chrome` 或 `firefox/firefox`）。指名的程序不存在是错误，不改用别的引擎。没有偏好时，已被浏览器使用过的 profile 保持它的引擎族（族记录在盘上，进程重启后仍有效）；该族当前没有可用引擎时，打开会话返回错误并写明原因，不改用另一族，因为另一族读不到其中的登录态。点名引擎可以用另一族打开它，但不改变记录的族。新 profile 用顺序中的第一个。内建 provider 从不自己下载浏览器；下载只由已安装的引擎插件完成。无可用引擎时打开会话返回明确错误，写明插件尚未就绪的原因。默认虚拟显示（Xvfb）+ 有头引擎 = virtual-headed；`SHENKO_BROWSER_DISPLAY` 可指向人类显示域；`mode: headless` 显式真无头。节点无任何显示能力时，`auto` 模式如实降级为 headless 并在 `mode_degradation` 记录原因。私有 Xvfb 用 SIGTERM 停止，由它自己删除锁文件与 socket；选择显示号时，持有者已死的残留文件被清除，仍有服务应答的显示号不动。
 
@@ -118,9 +118,9 @@ Firefox 族以 `--allow-downgrade` 启动，因为回退后的旧引擎要打开
 <!-- migrated-contract: SPEC:24.6 -->
 ## 24.6 原生浏览器能力、持久身份与人类接管
 
-2026-10-26 用户要求浏览器像 OMP 自带能力一样自然，支持多个持久状态及有头/无头运行，人类可以接管有头会话。本节与 [§19.1](repl.md#spec-19-1) 是**设计补充**；浏览器部分已有实现（见上文 1–7 节），尚未完成真实引擎验收，引擎插件与 shell 命令尚未实现；沿用统一 Node、最小核心、Cordis 插件、能力目录和主委派合同，关联 [#71](https://github.com/cyjin-yl/shenko/issues/71) 及既有 REPL/OS 工作包。
+2026-10-26 用户要求浏览器像 OMP 自带能力一样自然，支持多个持久状态及有头/无头运行，人类可以接管有头会话。本节与 [§19.1](repl.md#spec-19-1) 是**设计补充**；浏览器部分已有实现（见上文 1–7 节），尚未完成真实引擎验收，引擎插件与 shell 命令已实现；沿用统一 Node、最小核心、Cordis 插件、能力目录和主委派合同，关联 [#71](https://github.com/cyjin-yl/shenko/issues/71) 及既有 REPL/OS 工作包。
 
-浏览器是原生可发现、可解释的能力：worker 可通过类型化工具、Eval/REPL facade 或（目标）WASM shell 里的同名命令打开/复用标签页、导航、观察、交互和取得结构化结果，三者是同一组操作，无需临时拼驱动脚本。facade 与底层 adapter 分离；Camofox/Camoufox 是拟适配路线，不固定在核心，也不把反检测特征当作通用访问成功保证。Browser 能力与可替换 kernel 可以组合，但不要求所有 kernel 都执行相同浏览器脚本或具备完整 Node API。
+浏览器是原生可发现、可解释的能力：worker 可通过类型化工具、Eval/REPL facade 或 WASM shell 里的同名命令打开/复用标签页、导航、观察、交互和取得结构化结果，三者是同一组操作，无需临时拼驱动脚本。facade 与底层 adapter 分离；Camofox/Camoufox 是拟适配路线，不固定在核心，也不把反检测特征当作通用访问成功保证。Browser 能力与可替换 kernel 可以组合，但不要求所有 kernel 都执行相同浏览器脚本或具备完整 Node API。
 
 参考 [OMP 固定 browser 文档](https://github.com/can1357/oh-my-pi/blob/9519abfe7d5068868555ef6d9cbe00beccddf519/docs/tools/browser.md)：其 browser 默认在启用 Eval 时提供 facade，并非独立 AgentTool；managed 后端为 Chromium，不是 Camoufox。采用的是自然发现、具名句柄、结构化观察与会话复用的交互思路，不原样移植其工具权限制度或宣称后端已经兼容。
 

@@ -18,7 +18,7 @@ use rmcp::{model::*, service::{ClientLifecycleMode, Peer, PeerRequestOptions, Ro
 use serde_json::{Value, json};
 use shenko_compat::{package::{self, Effect, InstalledPackage, ProcessStatus, Tool},
     recorded::{RecordedCall, Workers, joined, reconcile_original, seal}};
-use shenko_kernel::{Supervisor, plugin::PluginRegistry, task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation}};
+use shenko_kernel::{Supervisor, plugin::PluginRegistry, task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation, ShellCommand}};
 use shenko_node::Node;
 use shenko_store::Store;
 use shenko_subject::{NativeChildService, NativeTaskHandlerPlugin};
@@ -701,6 +701,7 @@ impl NativeTaskHandler for ToolHandler {
     fn joins_execution_on_cancel(&self) -> bool { true }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> { Ok(descriptor(&self.active.process.installed, &self.tool)) }
     fn input_schema(&self) -> Value { self.tool.input_schema.clone() }
+    fn shell_command(&self) -> Option<ShellCommand> { self.tool.command.clone() }
     fn effect_contracts(&self) -> Result<Vec<EffectContract>> { Ok(effect_contracts(&self.active.process.installed, &self.tool)) }
     fn capabilities(&self) -> Vec<NativeCapabilityDeclaration> {
         vec![NativeCapabilityDeclaration {
