@@ -844,13 +844,15 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     // Its outcome is final, so the next start continues after it.
     let (through, last) = store.control_recovery_progress()?.context("recovery progress")?;
     assert_eq!(node.committed_grant_id(through)?, Some(last));
-    store.record_control_recovery_progress(through, "control:of another log")?;
     // Without that debt the historical action still has only one outcome.
     // Evidence that no longer verifies is retained with its actual error
     // instead of stopping this and every later start.
     rusqlite::Connection::open(fixture.0.join("shenko.db"))?
         .execute("DELETE FROM inbox_events WHERE event_id=?1", [debts[0].event_id.to_string()])?;
     assert_eq!(store.settled_control_recovery(&grant)?, None);
+    assert!(!runtime.recover_before_consumers()?);
+    assert!(store.pending_control_reconciliations(agent)?.is_empty(), "a recorded outcome was examined again");
+    store.record_control_recovery_progress(through, "control:of another log")?;
     raw.execute("UPDATE objects SET bytes=x'00' WHERE digest=?1", [digest])?;
     assert!(!runtime.recover_before_consumers()?);
     raw.execute("UPDATE objects SET bytes=?1 WHERE digest=?2", rusqlite::params![original, digest])?;

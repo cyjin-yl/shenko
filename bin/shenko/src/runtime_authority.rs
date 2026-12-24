@@ -198,8 +198,12 @@ impl RuntimeAuthority {
             _ => 0,
         };
         let mut settled = None;
+        // An action of another subject is not examined here, so the record
+        // stops before it.
+        let mut skipped = false;
         node.visit_committed_admissions(after, |index, grant| {
             if grant.admission.subject_id != snapshot.identity.agent_id {
+                skipped = true;
                 return Ok(());
             }
             let current_branch = grant.admission.branch_id.0 == snapshot.identity.branch_id.0;
@@ -215,7 +219,7 @@ impl RuntimeAuthority {
             };
             if outcome == shenko_store::ControlRecoveryOutcome::ReconciliationRequired && current_branch {
                 unresolved.get_or_insert(grant.grant_id);
-            } else if unresolved.is_none() {
+            } else if unresolved.is_none() && !skipped {
                 settled = Some((index, grant.grant_id));
             }
             Ok(())
