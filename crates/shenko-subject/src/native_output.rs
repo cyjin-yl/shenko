@@ -170,7 +170,7 @@ pub fn catalog_for(
     let artifact = shenko_kernel::native_artifact::native_artifact_digest().map_err(|e| ShenkoError::storage(e.to_string()))?;
     let mut tools = vec![
         subject_tool::<Remember>("remember", "保存一条个人记忆。可用 knowledge_kind、applicability、sources 标明它的类型、适用范围和出处；supersedes_entry_id 指向被替换的旧条目。", &artifact),
-        subject_tool::<DispositionSpec>("dispose", "按本轮 event_id 处置输入。deferred、delegated、ignored 必须给 reason；设置 priority 时须给 review_after。", &artifact),
+        subject_tool::<DispositionSpec>("dispose", "按本轮 event_id 处置输入。deferred、delegated、ignored 必须给 reason。", &artifact),
         subject_tool::<ObligationSpec>("obligation", "记下要持续跟进的义务，可绑定本轮输入。", &artifact),
         subject_tool::<ObligationTerminalChange>("obligation_terminal", "完成或取消本轮展示的义务，并说明原因。", &artifact),
         subject_tool::<DialogueSpec>("dialogue", "向正在运行的子任务发送消息。", &artifact),

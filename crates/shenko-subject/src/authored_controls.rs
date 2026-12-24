@@ -86,12 +86,6 @@ pub(super) fn parse_disposition(value: &str, line_no: impl ControlLocation) -> R
             "dispose requires a reason unless the event is acknowledged",
         ));
     }
-    if spec.priority.is_some() && spec.review_after.is_none() {
-        return Err(invalid(
-            line_no,
-            "priority disposition requires a review time",
-        ));
-    }
     Ok(spec)
 }
 
