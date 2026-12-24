@@ -655,3 +655,31 @@ async fn a_close_that_forbids_resume_starts_a_new_session() {
         std::fs::remove_dir_all(dir).unwrap();
     }).await.unwrap();
 }
+
+/// The platform says whom a mention means. The subject reads that, not an
+/// opaque id it could take for its own.
+#[tokio::test]
+async fn a_mention_says_whether_it_means_the_bot() {
+    let adapters = installed(&listener().await, &listener().await).await;
+    let plugin = adapters.qq.as_ref().unwrap();
+    let staged = |content: &str, mentions: Value, quoted: Value| {
+        let raw = json!({"t":"GROUP_MESSAGE_CREATE", "d":{"id":"in", "group_openid":"room", "content":content,
+            "author":{"member_openid":"SPEAKER", "username":"三鲜", "member_nickname":"焖子"},
+            "mentions":mentions, "msg_elements":quoted}});
+        let envelope = plugin.classify(QQ_OFFICIAL_SOURCE, &raw).unwrap();
+        plugin.staged_text(&envelope)
+    };
+    let person = |id: &str, name: &str, you: bool| json!({"member_openid":id, "username":name, "is_you":you, "scope":"single"});
+
+    let other = staged("<@OTHER>", json!([person("OTHER", "拉康", false)]), json!(null));
+    assert!(other.contains("三鲜（群名片 焖子） · @ 了拉康（成员 OTHER），没有 @ 你") && other.ends_with("] @拉康"), "{other}");
+
+    let own = staged("<@BOT> 在吗", json!([person("BOT", "噗噗", true)]), json!([{"content":"原话"}]));
+    assert!(own.contains(" · @ 了你 ·") && !own.contains("BOT") && own.ends_with("（引用的原话：「原话」）@噗噗 在吗"), "{own}");
+
+    let all = staged("开会", json!([{"scope":"all", "is_you":true, "username":"全体成员"}]), json!(null));
+    assert!(all.contains("@ 了全体成员 ·"), "{all}");
+
+    // Typing a name is not a mention.
+    assert!(!staged("@噗噗 在吗", json!(null), json!(null)).contains("@ 了"));
+}
