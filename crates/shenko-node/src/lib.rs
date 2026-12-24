@@ -447,11 +447,23 @@ impl Node {
 
     /// Roll back a write that a power loss or a crash cut short. Every
     /// read-only opener refuses such a database, so a start does this before
-    /// anything reads it. Without an interrupted write it opens nothing.
+    /// anything reads it. Without an interrupted write it opens nothing. The
+    /// journal may also belong to a running program, so the storage schema
+    /// stays what it is.
     pub fn roll_back_interrupted_write(dir: &Path) -> Result<()> {
-        if dir.join("node.sqlite3-journal").try_exists()? {
-            Self::open(dir).context("roll back the interrupted node write")?;
+        let db = dir.join("node.sqlite3");
+        if !dir.join("node.sqlite3-journal").try_exists()? || !db.try_exists()? {
+            return Ok(());
         }
+        let domain = shenko_types::installation::InstallationDomain::for_node(dir)?;
+        let _permit = domain.as_ref().map(|domain| domain.acquire()).transpose()?;
+        let _initialization = admission::lock_initialization(dir)?;
+        admission::validate_existing(&db).context("roll back the interrupted node write")?;
+        let conn = Connection::open_with_flags(
+            &db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        // SQLite rolls the write back before its first read.
+        validate_installation(&conn).context("roll back the interrupted node write")?;
         Ok(())
     }
 

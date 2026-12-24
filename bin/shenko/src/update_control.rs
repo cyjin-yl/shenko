@@ -302,10 +302,10 @@ pub fn acquire_launch_owner(data_dir: &Path) -> Result<crate::runtime_owner::Run
     };
     #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
     let owner = crate::runtime_owner::RuntimeOwner::try_acquire(data_dir)?;
-    let slot = shenko_update::slots::resolve_live_slot(data_dir)?.unwrap_or_else(|| data_dir.to_owned());
     // No other process runs this installation now, and nothing below or later
-    // in the start can read an older node.
-    shenko_node::Node::upgrade_storage(&slot.join("node"))?;
+    // in the start can read an older node. All slots share this one node.
+    shenko_node::Node::upgrade_storage(&data_dir.join("node"))?;
+    let slot = shenko_update::slots::resolve_live_slot(data_dir)?.unwrap_or_else(|| data_dir.to_owned());
     if slot.join(shenko_update::SLOT_DB_FILENAME).is_file() {
         let store = Arc::new(crate::runtime_bootstrap::open_installation_store(data_dir)?);
         if let Some(agent) = store.get_existing_agent_id()? {
@@ -363,5 +363,32 @@ pub async fn run_cli(command: UpdateCommand, data_dir: PathBuf) -> Result<()> {
             Ok(())
         }
         Err(error) => Err(error).context("cannot establish installation control ownership"),
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use shenko_node::Node;
+
+    /// An installation that already runs from a slot, last used by a program
+    /// with an older node: taking it makes the shared node readable.
+    #[test]
+    fn taking_a_slotted_installation_upgrades_its_shared_node() -> Result<()> {
+        let data = std::env::temp_dir().join(format!("shenko-launch-{}", shenko_types::ids::EntityId::new()));
+        let slot = data.join("versions/first");
+        std::fs::create_dir_all(&slot)?;
+        drop(shenko_store::Store::open(slot.join("shenko.db"), data.join("cas"))?);
+        shenko_update::slots::publish_current_slot(&data, &slot)?;
+        let node = data.join("node");
+        drop(Node::open(&node)?);
+        rusqlite::Connection::open(node.join("node.sqlite3"))?.execute_batch(
+            "DROP TABLE node_control_closures; DELETE FROM meta WHERE k='last_object_marked_by_digest'; PRAGMA user_version=11;")?;
+        assert!(Node::open_inspect(&node).is_err());
+
+        let _owner = acquire_launch_owner(&data)?;
+        assert!(Node::open_inspect(&node)?.is_some());
+        std::fs::remove_dir_all(&data)?;
+        Ok(())
     }
 }
