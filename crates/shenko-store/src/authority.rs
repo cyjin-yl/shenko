@@ -631,7 +631,12 @@ impl Store {
             }
             position.reads.push(task_revision_position(&parent));
             owner = parent.owner.clone();
-            position.expected_tasks.push(parent);
+            // The target task is already the first retained record: a
+            // self-owning subject root must not add its own record a second
+            // time, or its frozen read scope holds duplicate identities.
+            if parent.task_id != task.task_id {
+                position.expected_tasks.push(parent);
+            }
             // The current subject root is the owner-chain boundary. Its
             // genesis representation may own itself; retain its read fence
             // without interpreting that terminal link as a task cycle.
