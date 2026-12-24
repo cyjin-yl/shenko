@@ -2,12 +2,13 @@ import { text as t } from './messages';
 import * as React from 'react';
 import { Icon } from './icons';
 import { Markdown } from './markdown';
-import type { Thread, ThreadMessage, Participant } from './threads';
+import type { Thread, ThreadMessage, ThreadWork, Participant } from './threads';
 import type { WebAttachmentRef } from './projection';
 import { formatBytes } from './composer';
 import {
   ToggleGroupItem, ToggleGroupRoot, MessageRoot, ReadingViewport, ScopeTabs,
   ScrollBox, ScrollScrollbar, ScrollThumb, Button, MessageBubble, dayLabel, formatTime,
+  CollapsibleRoot, CollapsibleTrigger, CollapsibleContent,
   type Emit, type ReadingViewportHandle,
 } from './ui-kit';
 
@@ -341,6 +342,9 @@ function shortWhen(value: string | undefined): string {
   return `${date.getMonth() + 1}/${date.getDate()}`;
 }
 
+/// How often an open thread reads a child that is still working.
+const RUNNING_THREAD_MS = 4000;
+
 function ThreadView({ thread, revealRequest, onRevealComplete, composer, renderAttachment, emit, onOpenInspect, historyControl, demo, onBack }: {
   onBack: () => void;
   thread: Thread;
@@ -358,10 +362,16 @@ function ThreadView({ thread, revealRequest, onRevealComplete, composer, renderA
   React.useEffect(() => {
     if (!thread.load || demo) return;
     let live = true;
-    thread.load().then((messages) => { if (live) { setLoaded(messages); setError(null); } })
-      .catch((reason) => { if (live) setError(String(reason?.message ?? reason)); });
-    return () => { live = false; };
-  }, [thread.id, thread.state, thread.loadRevision, demo]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Steps of a running child do not change the task list, so an open thread
+    // reads them itself until the child is done.
+    const read = () => thread.load!()
+      .then((messages) => { if (live) { setLoaded(messages); setError(null); } })
+      .catch((reason) => { if (live) setError(String(reason?.message ?? reason)); })
+      .finally(() => { if (live && thread.active) timer = setTimeout(read, RUNNING_THREAD_MS); });
+    void read();
+    return () => { live = false; clearTimeout(timer); };
+  }, [thread.id, thread.state, thread.loadRevision, thread.active, demo]);
   const messages = loaded ?? thread.messages;
   const viewport = React.useRef<MessageViewport>(null);
   React.useEffect(() => {
@@ -641,6 +651,10 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
       if (day !== lastDay) out.push(<p className="im-time" key={`day-${message.key}`}>{day}</p>);
       lastDay = day;
     }
+    if (message.work) {
+      out.push(<WorkRow key={message.key} message={message} work={message.work} />);
+      return;
+    }
     if (message.kind === 'system') {
       out.push(
         <p className="im-system" key={message.key} data-message-key={message.key}>
@@ -665,6 +679,30 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
   });
   return <>{out}</>;
 }
+
+/// A thought or a tool call between two messages. It stays one line until it
+/// is opened, and only then puts its text on the page.
+const WorkRow = React.memo(function WorkRow({ message, work }: { message: ThreadMessage; work: ThreadWork }) {
+  const [open, setOpen] = React.useState(false);
+  return (
+    <CollapsibleRoot className="im-work" data-message-key={message.key} open={open} onOpenChange={(detail: { open: boolean }) => setOpen(detail.open)}>
+      <CollapsibleTrigger className="im-work-trigger">
+        <Icon name="chevron" size={12} />
+        <span className="im-work-title">{work.title}</span>
+        {work.hint && <span className="im-work-hint">{work.hint}</span>}
+        {work.state && <span className={`im-work-state${work.failed ? ' is-error' : ''}`}>{work.state}</span>}
+      </CollapsibleTrigger>
+      <CollapsibleContent className="im-work-body">
+        {open && work.blocks.map((block, index) => (
+          <div key={index}>
+            {block.label && <div className="im-work-label">{block.label}</div>}
+            <pre className="im-work-text">{block.text}</pre>
+          </div>
+        ))}
+      </CollapsibleContent>
+    </CollapsibleRoot>
+  );
+}, (previous, next) => JSON.stringify(previous.work) === JSON.stringify(next.work));
 
 const localTimestamp = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 
