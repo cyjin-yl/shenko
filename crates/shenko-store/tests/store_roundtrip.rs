@@ -6211,7 +6211,11 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     child_ledger.rebind_model(1, &child_profile.0).map_err(anyhow::Error::msg)?;
     let child_window = child_ledger.current().map_err(anyhow::Error::msg)?;
     let child_staged = store.stage_subject_inputs(&child_head, &child_step1, &[])?;
-    let child_leaf = store.branch_history_range(child_scope, 0, i64::MAX)?.last().map(|e| e.seq);
+    let child_history = store.branch_history_range(child_scope, 0, i64::MAX)?;
+    let listed = store.list_branch_history(child_scope, &shenko_store::SessionEventFilter { limit: 50, ..Default::default() })?;
+    assert_eq!(listed, child_history, "a history query after a fork reaches the events before it");
+    assert!(listed.iter().any(|event| event.session_id != child_scope));
+    let child_leaf = child_history.last().map(|e| e.seq);
     let child_s0 = serde_json::json!({
         "schema_version": 12,
         "reconciliation_docket": [],

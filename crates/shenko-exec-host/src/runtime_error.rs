@@ -282,33 +282,28 @@ impl ErrorsReadHandler {
         match &frozen.query {
             FrozenErrorsQuery::Search { query, filter } => {
                 let events =
-                    self.store.search_session_events(frozen.session_id, query, filter)?;
+                    self.store.search_branch_history(frozen.session_id, query, filter)?;
                 Ok((
                     collection_result("search", frozen.session_id, filter, events, Some(query)),
                     OperationOutcome::Succeeded,
                 ))
             }
             FrozenErrorsQuery::List { filter } => {
-                let events = self.store.list_session_events(frozen.session_id, filter)?;
+                let events = self.store.list_branch_history(frozen.session_id, filter)?;
                 Ok((
                     collection_result("list", frozen.session_id, filter, events, None),
                     OperationOutcome::Succeeded,
                 ))
             }
             FrozenErrorsQuery::ReadEvent { event_id } => {
-                let event = self
-                    .store
-                    .session_event(*event_id)?
-                    .filter(|event| {
-                        event.session_id == frozen.session_id
-                            && event.event_type == RUNTIME_ERROR_EVENT_TYPE
-                    });
+                let event = self.store.branch_history_event(frozen.session_id, *event_id)?
+                    .filter(|event| event.event_type == RUNTIME_ERROR_EVENT_TYPE);
                 Ok(read_result(frozen.session_id, *event_id, None, event))
             }
             FrozenErrorsQuery::ReadSeq { seq } => {
                 let event = self
                     .store
-                    .session_events_range(frozen.session_id, *seq, *seq)?
+                    .branch_history_range(frozen.session_id, *seq, *seq)?
                     .into_iter()
                     .find(|event| event.event_type == RUNTIME_ERROR_EVENT_TYPE);
                 Ok(read_result(frozen.session_id, EntityId::nil(), Some(*seq), event))

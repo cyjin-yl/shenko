@@ -114,6 +114,11 @@ fn stream_state(tx: &Transaction<'_>, stream_id: &str) -> Result<Option<(String,
     .map_err(storage_error)
 }
 
+/// The journal stream of the model results of one branch.
+pub(crate) fn model_result_stream(agent_id: EntityId, branch_id: &str) -> String {
+    format!("model/{agent_id}/{branch_id}")
+}
+
 impl Store {
     /// Register a stream against the durable identity of the work that
     /// produces it (`request_id`/`attempt_id`/`task_id`/`step_no` in the
@@ -432,7 +437,7 @@ impl Store {
         data: &str,
         commit_seq: LedgerSeq,
     ) -> Result<(), ShenkoError> {
-        let stream_id = format!("model/{agent_id}/{branch_id}");
+        let stream_id = model_result_stream(agent_id, branch_id);
         if stream_state(tx, &stream_id)?.is_none() {
             tx.execute(
                 "INSERT INTO content_streams
