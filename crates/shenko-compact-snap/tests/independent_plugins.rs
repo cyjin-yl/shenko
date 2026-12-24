@@ -40,6 +40,7 @@ const VISION: ModelCaps = ModelCaps {
         max_image_context: 32768,
         patch_px: 28,
         max_images_per_request: None,
+        video_clip_frames: None,
     }),
 };
 

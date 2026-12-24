@@ -3872,7 +3872,7 @@ async fn a_refused_image_input_is_selected_again_for_another_provider() -> anyho
         let subject = state(store.clone(), agent)?.with_broker(handle.clone()).with_output_end_required(true)
             .with_model_capabilities(Some(ProviderCapabilities {
                 binding: handle.binding().clone(), max_context_tokens: Some(262_000),
-                vision: Some(ProviderVisionCaps { max_image_context: 262_000, patch_px: 14, max_images_per_request: None }),
+                vision: Some(ProviderVisionCaps { max_image_context: 262_000, patch_px: 14, max_images_per_request: None, video_clip_frames: None }),
             }));
         let task = tokio::spawn(super::super::run_subject_loop(subject, cancel.clone()));
         if let Some(original) = original {
@@ -3987,6 +3987,7 @@ async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under
             max_image_context: 262_144,
             patch_px: 14,
             max_images_per_request: None,
+            video_clip_frames: None,
         }),
     };
     let (broker1, handle1) = Broker::with_local_provider(provider.clone(), 1).unwrap();
@@ -4049,6 +4050,7 @@ async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under
             max_image_context: 131_072,
             patch_px: 14,
             max_images_per_request: Some(5),
+            video_clip_frames: None,
         }),
     };
     let (broker2, handle2) = Broker::with_local_provider(provider, 1).unwrap();
@@ -4205,6 +4207,7 @@ async fn frozen_image_rebind_rejects_serializer_revision_and_prepared_generation
             max_image_context: 131_072,
             patch_px: 14,
             max_images_per_request: Some(5),
+            video_clip_frames: None,
         }),
     };
     let (_broker, handle) = Broker::with_local_provider(local_provider, 1).unwrap();
@@ -4224,7 +4227,7 @@ async fn frozen_image_rebind_rejects_serializer_revision_and_prepared_generation
             .messages
             .iter()
             .flat_map(|m| &m.parts)
-            .any(|p| p.is_image()),
+            .any(|p| p.is_visual()),
         "sealed step input must contain the frozen image"
     );
 
