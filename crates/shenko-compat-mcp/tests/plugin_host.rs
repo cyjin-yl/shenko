@@ -34,6 +34,9 @@ def call(id, args):
     if do == "spawn": text = str(subprocess.Popen(["/bin/sleep", "600"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL).pid)
     if do == "huge": text = "[" * (5 << 20)
     result = {"content": [{"type": "text", "text": text}]}
+    if do == "film":
+        with open(args["source"], "rb") as file: result["content"][0]["text"] = file.read().decode()
+        result["content"] += [{"type": "image", "mimeType": "image/png", "data": "AAEC", "_meta": {"shenko/seconds": at}} for at in (0.5, 1.5)]
     if do == "structured": result["structuredContent"] = {"rows": [1, 2]}
     send({"result": result, "id": id})
 for line in sys.stdin:
@@ -53,7 +56,7 @@ fn write_package(root: &Path, version: &str, tool_version: u32) -> Result<PathBu
     std::fs::write(source.join("server.py"), format!("VERSION = {version:?}\n{SERVER}"))?;
     let tool = |kind: &str, effect: &str, limit: u32| json!({"kind": kind, "version": tool_version, "mcp_tool": "act",
         "description": "Input {\"do\":\"...\"}.", "effect": effect, "timeout_secs": limit,
-        "input_schema": {"type": "object", "properties": {"do": {"type": "string"}}, "required": ["do"]}});
+        "input_schema": {"type": "object", "properties": {"do": {"type": "string"}, "source": {"type": "string", "format": "shenko-object"}}, "required": ["do"]}});
     std::fs::write(source.join("plugin.json"), serde_json::to_vec(&json!({
         "schema": "shenko.plugin.v1", "id": "fixture", "version": version, "description": "test plugin",
         "run": {"program": "/usr/bin/python3", "args": ["-I", "server.py"], "env": ["PATH"]},
@@ -183,6 +186,15 @@ async fn one_lost_answer_ends_only_its_own_call() -> Result<()> {
     let huge = host.call("fixture.read", 1, "huge").await?;
     ensure!(huge.outcome == "failed" && text(&huge).contains("more than 4 MiB") && started.elapsed() < Duration::from_secs(4), "{huge:?}");
     ensure!(text(&host.call("fixture.read", 1, "structured").await?).contains("rows"), "structured content was lost");
+    // A stored object reaches the plugin as a file, only for that call.
+    let film = host.store.cas.seal_object(b"the original", "video/mp4", "fixture", "bytes", 1)?.object;
+    let mut look = host.request("fixture.read", 1, "film");
+    look.input["source"] = json!(film.digest);
+    let seen = host.send(&look).await?;
+    let observed = &seen.result.as_ref().context("no result")?["observation"];
+    ensure!(observed["text"] == "the original\n[picture 1]\n[picture 2]" && observed["moments"] == json!([0.5, 1.5]), "{seen:?}");
+    ensure!(host.store.cas.read_object(&serde_json::from_value(observed["images"][1]["digest"].clone())?)? == [0, 1, 2]);
+    ensure!(std::fs::read_dir(package::plugin_data_dir(host.root.path(), "fixture").join("input"))?.next().is_none(), "the file stays behind");
     let missing = host.call("fixture.read", 1, "silent").await?;
     ensure!(missing.outcome == "failed", "a lost answer without effects is a failure: {missing:?}");
     let settled = host.store.external_operation(missing.operation_id)?;

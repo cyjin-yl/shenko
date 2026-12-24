@@ -50,6 +50,10 @@ pub enum NormalizedPart {
         media_type: String,
         bytes: Arc<[u8]>,
     },
+    Video {
+        media_type: String,
+        frames: Vec<Arc<[u8]>>,
+    },
     Document {
         source: String,
         #[serde(default)]
@@ -117,8 +121,8 @@ impl NormalizedPart {
         }
     }
 
-    pub fn is_image(&self) -> bool {
-        matches!(self, Self::Image { .. })
+    pub fn is_visual(&self) -> bool {
+        matches!(self, Self::Image { .. } | Self::Video { .. })
     }
 
     pub fn from_inference_part(part: &InferencePart) -> Self {
@@ -138,6 +142,7 @@ impl NormalizedPart {
                 media_type: media_type.clone(),
                 bytes: Arc::clone(bytes),
             },
+            InferencePart::Video { media_type, frames } => Self::Video { media_type: media_type.clone(), frames: frames.clone() },
             InferencePart::Document {
                 source,
                 media_type,
@@ -665,7 +670,7 @@ fn downgrade_parts_images(parts: &[NormalizedPart], placeholder: &str) -> Vec<No
     let mut prev_placeholder = false;
     for part in parts {
         match part {
-            NormalizedPart::Image { .. } => {
+            NormalizedPart::Image { .. } | NormalizedPart::Video { .. } => {
                 if !prev_placeholder {
                     out.push(NormalizedPart::text(placeholder));
                 }

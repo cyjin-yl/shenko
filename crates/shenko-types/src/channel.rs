@@ -313,7 +313,7 @@ pub struct AttachmentLocator {
 /// The bound belongs to the channel boundary, not to one provider: a locator
 /// that names more bytes than this is refused while it is being read, instead
 /// of being buffered first and rejected afterwards.
-pub const MAX_ATTACHMENT_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Why a channel could not deliver an attachment's bytes.
 ///
@@ -1771,11 +1771,6 @@ mod tests {
         acc.push(&[]).unwrap();
         acc.push(&[]).unwrap();
         assert!(acc.is_empty());
-    }
-
-    #[test]
-    fn max_attachment_bytes_is_eight_mib() {
-        assert_eq!(MAX_ATTACHMENT_BYTES, 8 * 1024 * 1024);
     }
 
     // ----- installed-generation binding -----------------------------------

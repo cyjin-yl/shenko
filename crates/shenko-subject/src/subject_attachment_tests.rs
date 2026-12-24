@@ -27,6 +27,7 @@ fn caps(binding: ProviderBinding) -> ProviderCapabilities {
             max_image_context: 32768,
             patch_px: 14,
             max_images_per_request: None,
+            video_clip_frames: None,
         }),
     }
 }
@@ -36,7 +37,7 @@ fn image_count(payload: &InferencePayload) -> usize {
         .messages
         .iter()
         .flat_map(|message| &message.parts)
-        .filter(|part| part.is_image())
+        .filter(|part| part.is_visual())
         .count()
 }
 
@@ -262,6 +263,7 @@ fn subject_attachment_unknown_nonvision_unvalidated_and_other_ingress_stay_text(
                 patch_px: 0,
                 max_image_context: 32768,
                 max_images_per_request: None,
+                video_clip_frames: None,
             }),
             ..caps(binding.clone())
         }),
@@ -388,6 +390,7 @@ fn subject_attachment_image_budget_and_exact_provider_binding_reject_before_seal
             max_image_context: charge + 63,
             patch_px: 14,
             max_images_per_request: None,
+            video_clip_frames: None,
         }),
         ..caps(binding)
     }));

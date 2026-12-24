@@ -190,7 +190,8 @@ fn parse_wait_replace(value: &str, line_no: u64, wait_id: EntityId) -> Result<Se
 /// a host-enforced allowlist, not prompt advice. Execution, filesystem,
 /// desktop and arbitrary-code definitions stay available to finite children
 /// but never enter the subject's direct delegation surface. Looking something
-/// up on the web only reads, and the subject does it for itself.
+/// up on the web, watching and listening only read, and the subject does them
+/// for itself.
 pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     "memory.query",
     "history.query",
@@ -211,6 +212,8 @@ pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     "web.search",
     "web.news",
     "web.read",
+    "video.look",
+    "audio.listen",
 ];
 
 pub(crate) fn subject_delegable_kind(kind: &str) -> bool {

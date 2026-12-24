@@ -511,6 +511,9 @@ impl Bootstrap {
         // conflict reported here, never absorbed by later bootstrap writes.
         let tools_dir = root.join(TOOL_DIR_NAME);
         if tools_dir.is_dir() {
+            // The first read of the node in a start. After a power loss it can
+            // hold half a write, which no read-only opener may undo.
+            Node::roll_back_interrupted_write(&root.join("node"))?;
             let owned = match Node::open_inspect(&root.join("node"))? {
                 Some(node) => {
                     let roots = node.materialization_roots()?;

@@ -4790,6 +4790,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "dirs-next",
+ "rusqlite",
  "serde",
  "serde_json",
  "shenko-node",

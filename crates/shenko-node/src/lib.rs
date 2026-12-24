@@ -427,6 +427,16 @@ impl Node {
         }))
     }
 
+    /// Roll back a write that a power loss or a crash cut short. Every
+    /// read-only opener refuses such a database, so a start does this before
+    /// anything reads it. Without an interrupted write it opens nothing.
+    pub fn roll_back_interrupted_write(dir: &Path) -> Result<()> {
+        if dir.join("node.sqlite3-journal").try_exists()? {
+            Self::open(dir).context("roll back the interrupted node write")?;
+        }
+        Ok(())
+    }
+
     pub fn open(dir: &Path) -> Result<Self> {
         if !dir.exists() {
             use std::os::unix::fs::DirBuilderExt;

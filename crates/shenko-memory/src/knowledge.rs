@@ -107,8 +107,35 @@ impl GitKnowledgeStore {
                 let _ = std::fs::remove_file(&pointer);
             }
         }
+        store.repair_interrupted()?;
         store.run_git(&["rev-parse", "--show-toplevel"])?;
         Ok(store)
+    }
+
+    /// Clear what a Git command leaves when a power loss or a kill ends it: its
+    /// lock files, which stop every later command, and a half written index.
+    /// Only the runtime that owns the installation opens this repository, and
+    /// none of its commands runs yet, so no lock here has a holder.
+    fn repair_interrupted(&self) -> Result<()> {
+        let mut directories = vec![self.git_dir.join("refs")];
+        let mut locks = vec![self.git_dir.join("index.lock"), self.git_dir.join("HEAD.lock"), self.git_dir.join("packed-refs.lock")];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(&directory).into_iter().flatten() {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() { directories.push(entry.path()); }
+                else if entry.path().extension().is_some_and(|extension| extension == "lock") { locks.push(entry.path()); }
+            }
+        }
+        for lock in locks.iter().filter(|lock| lock.is_file()) {
+            std::fs::remove_file(lock).with_context(|| format!("remove the interrupted {}", lock.display()))?;
+            tracing::warn!(lock = %lock.display(), "removed the lock of an interrupted Git command");
+        }
+        if let Err(error) = self.run_git(&["ls-files", "--stage"]) {
+            tracing::warn!(%error, "the memory index is not readable; building it again from the last commit");
+            std::fs::remove_file(self.git_dir.join("index"))?;
+            self.run_git(&["read-tree", "HEAD"])?;
+        }
+        Ok(())
     }
 
     /// Create the repository when neither metadata directory exists. The
@@ -683,6 +710,22 @@ mod tests {
     /// template is disabled, and those samples arrive executable. The
     /// installation then holds programs it never selected, which the matched
     /// A/B rebuild refuses in the B slot (AB-07).
+    #[test]
+    fn open_repairs_what_an_interrupted_git_command_left() {
+        let root = native_root("interrupted");
+        let git = GitKnowledgeStore::open(root.join("knowledge")).unwrap();
+        let entry = MemoryEntry::new(EntityId::new(), "before");
+        git.sync_entry(&entry).unwrap();
+        let head = std::fs::read_to_string(git.git_dir().join("refs/heads/main")).unwrap();
+        for lock in ["index.lock", "refs/heads/main.lock"] { std::fs::write(git.git_dir().join(lock), b"").unwrap(); }
+        std::fs::write(git.git_dir().join("index"), b"half").unwrap();
+        let git = GitKnowledgeStore::open(root.join("knowledge")).unwrap();
+        assert_eq!(std::fs::read_to_string(git.git_dir().join("refs/heads/main")).unwrap(), head);
+        assert!(git.run_git(&["status", "--porcelain"]).unwrap().is_empty(), "the index differs from the last commit");
+        git.sync_entry(&MemoryEntry::new(EntityId::new(), "after")).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn open_leaves_no_executable_hook_samples() {
         let root = native_root("hooks");
