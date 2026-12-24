@@ -24,6 +24,7 @@ import { FilesView, liveFiles, type FileOpenRequest, type RecentFileHint } from 
 import { collectThreads, isAttentionTask, subjectParticipant, type DemoThreadData, type ThreadMessage } from './threads';
 import { lensSnapshot, subscribeLenses, syncWorkLenses, type LensContribution } from './slots';
 import { WorkFrame } from './work-frame';
+import { PluginLens, usePluginLenses } from './plugin-lens';
 import { isLiveArtifact } from './playground-widgets';
 import { InspectContext } from './step-calls';
 import { TimelineSurface } from './timeline-surface';
@@ -63,7 +64,7 @@ export function createReactProjectionRenderer(host: HTMLElement, demoData?: Demo
 }
 
 /** The stream's lens: whichever contribution is open beside it. */
-type OpenLens = { kind: 'view'; view: ViewName } | { kind: 'work'; artifact_id: string } | null;
+type OpenLens = { kind: 'view'; view: ViewName } | { kind: 'work'; artifact_id: string } | { kind: 'plugin'; plugin: string } | null;
 
 // A closed panel stays mounted so its search text and open rows survive, and
 // it renders again when it opens.
@@ -114,8 +115,13 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
   // A work lens is this page's reading state; the projection only knows that
   // the Playground view is the one beside the stream.
   const [workLens, setWorkLens] = React.useState<string | null>(null);
+  // A plugin's page belongs to no view of the projection either.
+  const [pluginLens, setPluginLens] = React.useState<string | null>(null);
+  usePluginLenses(projection.source === 'live');
   const open: OpenLens = workLens && current === 'playground'
     ? { kind: 'work', artifact_id: workLens }
+    : pluginLens && current === 'timeline' && lenses.some((lens) => lens.plugin === pluginLens)
+      ? { kind: 'plugin', plugin: pluginLens }
     : current === 'timeline' ? null : { kind: 'view', view: current };
   const navRef = (view: ViewName) => items.find((item) => item.props.view === view);
   const selectView = (view: ViewName) => {
@@ -123,9 +129,10 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
     if (item) emit(item.node_id, item.action_refs[0], { view });
   };
   const openLens = (lens: LensContribution | undefined) => {
-    if (!lens) {
+    setPluginLens(lens?.plugin ?? null);
+    if (!lens || lens.plugin) {
       setWorkLens(null);
-      selectView('timeline');
+      if (current !== 'timeline') selectView('timeline');
     } else if (lens.source === 'work' && lens.artifact_id) {
       setWorkLens(lens.artifact_id);
       if (current !== 'playground') selectView('playground');
@@ -134,7 +141,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
       selectView(lens.view);
     }
   };
-  const openId = open === null ? null : open.kind === 'work' ? `work:${open.artifact_id}` : open.view;
+  const openId = open === null ? null : open.kind === 'work' ? `work:${open.artifact_id}` : open.kind === 'plugin' ? `plugin:${open.plugin}` : open.view;
 
   React.useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -276,8 +283,11 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
     return hints;
   }, [timelineEntries]);
   const liveWorkCount = (works ?? []).filter(isLiveArtifact).length;
+  const openTitle = String(lenses.find((lens) => lens.id === openId)?.title ?? openWork?.title ?? '');
   const lensSubtitle = open?.kind === 'work'
     ? t('shell.workLens')
+    : open?.kind === 'plugin'
+    ? t('shell.pluginLens', { plugin: open.plugin })
     : openId === 'tasks'
       ? [
         timeline.props.step ? `R·${timeline.props.step}` : null,
@@ -377,10 +387,12 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
 
       <InspectorLayout
         openId={openId}
-        title={String(lenses.find((lens) => lens.id === openId)?.title ?? openWork?.title ?? '')}
+        title={openTitle}
         subtitle={lensSubtitle}
         onClose={() => openLens(undefined)}
-        inspector={open?.kind === 'work'
+        inspector={open?.kind === 'plugin'
+          ? <PluginLens key={open.plugin} plugin={open.plugin} title={openTitle} />
+          : open?.kind === 'work'
           ? (() => {
             const demoPreview = demo ? demoData?.widgetPreview?.(open.artifact_id, theme) : undefined;
             return <WorkFrame

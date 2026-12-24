@@ -7,12 +7,12 @@ use anyhow::{Context as _, Result, ensure};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use shenko_compat::package;
-use shenko_compat_mcp::plugin_host::{PluginSenses, watch_plugins};
+use shenko_compat_mcp::plugin_host::{RunningPlugins, watch_plugins};
 use shenko_kernel::{Supervisor, task::{ChildToolCall, ChildToolOutcome}};
 use shenko_node::Node;
 use shenko_store::Store;
 use shenko_subject::{NativeChildPlugin, NativeChildService};
-use shenko_types::{channel::Senses, commit::CommitRef, ids::*, operation::{AuthorityRef, EffectStatus}, subject::*, task::TaskRecord};
+use shenko_types::{lens::PluginLenses as _, channel::Senses, commit::CommitRef, ids::*, operation::{AuthorityRef, EffectStatus}, subject::*, task::TaskRecord};
 use tokio_util::sync::CancellationToken;
 
 /// An MCP server with one thread per call.
@@ -26,6 +26,7 @@ def send(message):
     with lock:
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n"); sys.stdout.flush()
 def call(id, args):
+    if "locale" in args: return send({"id": id, "result": {"content": [], "structuredContent": {"nodes": [args["locale"]]}}})
     do = args.get("do", "film")
     if do == "crash": os._exit(3)
     if do == "silent": return
@@ -45,7 +46,7 @@ for line in sys.stdin:
     if method == "initialize":
         send({"id": id, "result": {"protocolVersion": message["params"]["protocolVersion"], "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": VERSION}}})
     elif method == "tools/list":
-        send({"id": id, "result": {"tools": [{"name": "act", "inputSchema": {"type": "object"}}]}})
+        send({"id": id, "result": {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in ("act", "page")]}})
     elif method == "tools/call":
         threading.Thread(target=call, args=(id, message["params"]["arguments"]), daemon=True).start()
 "#;
@@ -61,7 +62,7 @@ fn write_package(root: &Path, version: &str, tool_version: u32) -> Result<PathBu
         "schema": "shenko.plugin.v1", "id": "fixture", "version": version, "description": "test plugin",
         "run": {"program": "/usr/bin/python3", "args": ["-I", "server.py"], "env": ["PATH"]},
         "tools": [tool("fixture.read", "none", 4), tool("fixture.write", "external", 2), tool("fixture.look", "none", 4)],
-        "provides": {"senses": [{"tool": "fixture.look", "media": ["video/*", "image/gif"]}]},
+        "provides": {"senses": [{"tool": "fixture.look", "media": ["video/*", "image/gif"]}], "lens": {"title": "Fixture", "mcp_tool": "page"}},
     }))?)?;
     Ok(source)
 }
@@ -92,6 +93,7 @@ fn initialize(store: &Store) -> Result<(EntityId, AuthorityRef)> {
 struct Fixture {
     root: tempfile::TempDir,
     senses: Senses,
+    plugins: Arc<RunningPlugins>,
     store: Arc<Store>,
     children: Arc<NativeChildService>,
     parent: EntityId,
@@ -114,11 +116,11 @@ impl Fixture {
         supervisor.spawn(NativeChildPlugin, (store.clone(), RuntimeGeneration::new("plugin-host"))).await?;
         let children = supervisor.context().try_service::<NativeChildService>()?;
         let cancel = CancellationToken::new();
-        let (senses, plugin_senses) = (Senses::default(), Arc::new(PluginSenses::default()));
+        let (senses, plugin_senses) = (Senses::default(), Arc::new(RunningPlugins::default()));
         senses.connect(plugin_senses.clone());
         let node = Arc::new(Mutex::new(Node::open(&root.path().join("node"))?));
         let watcher = watch_plugins(&supervisor, store.clone(), node, root.path(), cancel.clone(), plugin_senses.clone(), || {}).await?;
-        Ok(Self { root, store, senses, children, parent, authority, cancel, watcher, _supervisor: supervisor })
+        Ok(Self { root, store, senses, plugins: plugin_senses, children, parent, authority, cancel, watcher, _supervisor: supervisor })
     }
 
     /// A second connection, as the command line uses.
@@ -204,6 +206,11 @@ async fn one_lost_answer_ends_only_its_own_call() -> Result<()> {
         && perceived[0].images.len() == 2 && perceived[0].text.is_empty(), "{perceived:?}");
     ensure!(host.senses.perceive(&film, "image/png").await.is_empty(), "a still picture is not its business");
     ensure!(std::fs::read_dir(package::plugin_data_dir(host.root.path(), "fixture").join("input"))?.next().is_none(), "the file stays behind");
+    // Its page is for the owner and leaves no task behind.
+    let listed = host.plugins.list();
+    ensure!(listed.len() == 1 && listed[0].plugin == "fixture" && listed[0].title == "Fixture" && !host.children.has_handler("page", 1), "{listed:?}");
+    ensure!(host.plugins.open("fixture", "zh-CN").await == Ok(json!({"nodes": ["zh-CN"]})));
+    ensure!(host.plugins.open("other", "zh-CN").await.is_err());
     let missing = host.call("fixture.read", 1, "silent").await?;
     ensure!(missing.outcome == "failed", "a lost answer without effects is a failure: {missing:?}");
     let settled = host.store.external_operation(missing.operation_id)?;

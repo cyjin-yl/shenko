@@ -103,6 +103,8 @@ pub struct ApiState {
     /// plugin (if any). `None` falls back to `config.memory_view()`, and if
     /// still absent reports `provider: null` honestly.
     pub memory_view: Option<Arc<dyn MemoryViewProvider>>,
+    /// Pages of the running plugins; `None` when this host runs no plugins.
+    pub lenses: Option<Arc<dyn shenko_types::lens::PluginLenses>>,
 }
 
 impl ApiState {
@@ -188,6 +190,8 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/self", get(self_status_handler))
         .route("/api/subject/reconcile", post(subject_reconcile_handler))
         .route("/api/context", get(context_handler))
+        .route("/api/lenses", get(lenses_handler))
+        .route("/api/lenses/{plugin}", get(lens_handler))
         .route("/api/config/namespaces", get(config_namespaces_handler))
         .route("/api/config/entries", get(config_entries_handler))
         .route("/api/config/entries/{namespace}/{key}", get(config_entry_handler))
@@ -1417,6 +1421,29 @@ fn context_window_json(meta: &shenko_context_policy::CommittedWindowMeta) -> Val
 /// pages strictly below that generation. `window_total` counts every committed
 /// window under the scope; `has_older`/`next_before` carry the cursor while
 /// older windows remain. Derivative payloads are never read or returned.
+async fn lenses_handler(State(state): State<ApiState>) -> Json<Value> {
+    Json(json!({"items": state.lenses.map(|lenses| lenses.list()).unwrap_or_default()}))
+}
+
+#[derive(Deserialize)]
+struct LensQuery {
+    #[serde(default)]
+    locale: String,
+}
+
+/// One plugin's page as it is now. Its nodes are shown, never executed: a
+/// node with an action is refused, because nothing here would admit it.
+async fn lens_handler(State(state): State<ApiState>, axum::extract::Path(plugin): axum::extract::Path<String>, Query(query): Query<LensQuery>) -> (axum::http::StatusCode, Json<Value>) {
+    let page = match state.lenses {
+        Some(lenses) => lenses.open(&plugin, &query.locale).await.and_then(crate::presentation::plugin_page),
+        None => Err("this host runs no plugins".to_owned()),
+    };
+    match page {
+        Ok(nodes) => (axum::http::StatusCode::OK, Json(json!({"nodes": nodes}))),
+        Err(error) => (axum::http::StatusCode::BAD_GATEWAY, Json(json!({"error": error}))),
+    }
+}
+
 async fn context_handler(state: State<ApiState>, query: Query<ContextQuery>) -> Json<Value> {
     blocking(move || context_view(state, query)).await
 }

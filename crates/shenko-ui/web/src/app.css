@@ -871,6 +871,11 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 /* Rich semantic document vocabulary (document-view.tsx) */
 .rich-document { display: grid; gap: 10px; margin-top: 12px; font-size: 14px; }
 .document-children { display: grid; gap: 8px; padding-left: 12px; }
+/* A section's own title already sets its content apart. */
+.document-section + .document-children { margin-left: 0; padding-left: 0; border-left: 0; }
+.plugin-page .rich-document { gap: 8px; margin-top: 0; }
+.plugin-page .document-children + .document-section { margin-top: 20px; }
+.document-code > figcaption { padding: 8px 14px 0; font-size: 12px; color: var(--muted); }
 .document-section-title { margin: 0; font-size: 14px; font-weight: 600; }
 .document-section-subtitle { margin: 2px 0 0; font-size: 13px; color: var(--muted); }
 .document-text { margin: 0; line-height: 1.65; }
@@ -878,7 +883,9 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 .document-table-scroll { height: auto; }
 .document-table { border-collapse: collapse; width: 100%; font-size: 13px; font-variant-numeric: tabular-nums; }
 .document-table th, .document-table td { padding: 7px 10px; text-align: left; border-bottom: 1px solid var(--line); }
-.document-table th { font-weight: 560; color: var(--muted); background: var(--sunken); }
+/* A short word such as a status stays in one line on a phone. */
+.document-table td { min-width: 4.5em; overflow-wrap: break-word; }
+.document-table th { white-space: nowrap; font-weight: 560; color: var(--muted); background: var(--sunken); }
 .document-table tr:last-child td { border-bottom: 0; }
 .document-compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
 .document-compare-side { padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }

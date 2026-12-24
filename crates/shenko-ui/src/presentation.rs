@@ -227,6 +227,22 @@ pub fn validate_document(
     })?))
 }
 
+/// The nodes of a page a plugin sent.
+pub fn plugin_page(mut page: serde_json::Value) -> Result<Vec<DocumentNode>, String> {
+    fn acts(node: &DocumentNode) -> bool {
+        node.action.is_some() || node.children.iter().any(acts)
+    }
+    let nodes: Vec<DocumentNode> = serde_json::from_value(page["nodes"].take()).map_err(|error| format!("nodes: {error}"))?;
+    let mut seen = std::collections::HashSet::new();
+    for (index, node) in nodes.iter().enumerate() {
+        validate_node(node, &mut seen, &format!("/nodes/{index}")).map_err(|error| error.reason)?;
+        if acts(node) {
+            return Err(format!("/nodes/{index}: a plugin page cannot carry an action"));
+        }
+    }
+    Ok(nodes)
+}
+
 /// A document extracted from one committed output, bound to its source facts.
 #[derive(Debug, Clone)]
 pub struct ExtractedDocument {

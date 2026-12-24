@@ -120,6 +120,19 @@ pub struct Provides {
     /// package paths of their Markdown files.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cognition: Vec<String>,
+    /// A page beside the conversation, for the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lens: Option<LensPage>,
+}
+
+/// The host calls the MCP tool with `{"locale": "zh-CN"}` while the page is
+/// open. The structured answer is `{"nodes": [...]}` in the vocabulary of a
+/// semantic document. No child and no subject is offered this tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LensPage {
+    pub title: String,
+    pub mcp_tool: String,
 }
 
 /// A tool that perceives received media before the message reaches the subject.
@@ -314,6 +327,11 @@ impl Manifest {
                 "{}: a sense has no effect and takes a stored object as \"source\"", sense.tool);
             ensure!(!sense.media.is_empty() && sense.media.iter().all(|media| media.split('/').count() == 2 && !media.starts_with('*')),
                 "{}: media must be types such as image/gif or video/*", sense.tool);
+        }
+        if let Some(lens) = &self.provides.lens {
+            ensure!(!lens.title.trim().is_empty() && lens.title.chars().count() <= 24, "the title of a lens must be 1 to 24 characters");
+            ensure!(!lens.mcp_tool.is_empty() && self.tools.iter().all(|tool| tool.mcp_tool != lens.mcp_tool),
+                "a lens needs an MCP tool of its own");
         }
         for path in &self.provides.cognition {
             ensure!(path.ends_with(".md") && files.contains_key(path), "{path} is not a Markdown file of the package");

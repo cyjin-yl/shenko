@@ -207,6 +207,7 @@ loop：每个已提交轮次是线上的一个实心点，未提交的流式内�
 | --- | --- | --- |
 | `shell` | 本 bundle 的组件 | 外壳自身 |
 | `work` | Playground 作品**已采纳**的页面（`GET /playground/{id}/adopted`：活动 manifest 的前端所指的那个版本），同源 iframe；作者写下的较新 head 是草稿，只能由读者明确选择“草稿预览”打开；没有已采纳版本时镜头说明这一点 | 与外壳相同；安全绳是命名修订与回退，以及安全模式 |
+| `plugin` | 运行中插件的页面：插件给出语义文档节点，外壳用自己的组件绘制（[插件的界面](plugins.md#senses-20261224)） | 只读；页面里没有插件的代码 |
 
 Why：主体会在没有人盯着的情况下自己编写、在沙箱里自测并改进这些扩展，任何改变都是
 可指认、可回退的新修订（[内核 8](kernel.md#kernel-8)）；不加人类审批门、产品白名单
@@ -220,14 +221,14 @@ Why：主体会在没有人盯着的情况下自己编写、在沙箱里自测�
 [§21.3](#spec-21-3) 的服务协议、能力检查和数据可见范围，或
 [§21.6](#spec-21-6) 对任意代码组件声明运行环境与能力的要求。作品页面经所有者的
 Web 会话调用服务；页面和第三方 slot 贡献都不直接读写 SQLite，业务副作用仍由任务与
-operation ledger 证明。能力目录中的插件贡献接线属于下方明确列出的后续实现。
+operation ledger 证明。
 
 DeepSeek Harness 的 Web 客户端以 Cordis 插件向类型化 slot（`ctx.slots.register/inject`，
 list/keyed/chain/hoc 与 priority 覆盖）注册同源 React 组件，安装即信任。Shenko 采用
-同样的“外壳也是贡献者”结构；插件的界面贡献按 [内核 7](kernel.md#kernel-7) 只经能力
-目录登记，外壳从能力目录发现，不另开扩展路径。
+同样的“外壳也是贡献者”结构；插件的界面贡献写在它的清单里，与工具由同一个安装权威启用、
+更新和停用（[内核 7](kernel.md#kernel-7)），外壳经 `/api/lenses` 发现，不另开扩展路径。
 
-尚未实现，按顺序推进：插件经能力目录声明镜头、会话来源与记录视图（见 5.2 的 slot）；
+尚未实现，按顺序推进：插件声明会话来源与记录视图（见 5.2 的 slot），以及镜头里的动作；
 插件界面以 Proto-UI Prototype 交付，由外壳经 adapter 渲染；仅主题 token 的皮肤贡献。
 
 HTML 作品在时间线中同时提供页面入口与“详情与操作”；动作绑定正文响应的 `x-artifact-revision`，不混用记录修订。
@@ -353,7 +354,7 @@ adapter 的焦点范围只认识 adapter 控件，所以编译控件不放进 ad
 模态面板用浏览器原生 `<dialog>`（`ui-kit.tsx` 的 `Sheet`）：焦点留在面板内、页面不可操作、
 Esc 关闭、焦点归还，都由浏览器负责。
 
-**实测（2026-12-24，Proto-UI `61b006cf`，React 19.3.1 production，headless Chromium）。**
+**实测（2026-12-24，Proto-UI `1d91810f`，React 19.3.1 production，headless Chromium）。**
 一行含一个气泡、一组折叠行和一个按钮，共 40 行：
 
 | | 挂载 | 更新 | 卸载 |
