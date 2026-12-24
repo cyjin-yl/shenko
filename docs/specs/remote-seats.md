@@ -301,11 +301,29 @@ interruption). The single-command `execute()` path is unchanged.
 ### Explicit file-backed installation
 
 `shenko start --ssh-targets <installation.json>` installs the `ssh.native`
-task handler before native-child recovery. The
+task handler before native-child recovery. `SHENKO_SSH_TARGETS` names the same
+file, so a successor started without flags keeps the installation. The
 `shenko.ssh.file-installation.v1` document names explicit targets, their
 selected private-key file, configured public key, known-hosts file and
 remote receipt root. It does not discover credentials or select a different
 node in place of the durable node-selection decision.
+
+Each target is read on its own. A target that cannot be installed, or whose
+`target_id` appears twice, is unavailable: its reason stands in the tool
+description, in the refusal of a call that names it, and in the subject's
+runtime error journal. The other targets are installed. A file that cannot be
+read as a whole is reported the same way and leaves `ssh.native` uninstalled;
+the service still starts. Unsupported `known_hosts` syntax names its line and
+cause. No reason names a host, an account or a local path.
+
+`node_id` is optional. A target with a `node_id` reaches a Shenko Node: the
+call needs the `decision_id` of a recorded node selection whose observed
+profile is still current. The runtime publishes the local Node's capability
+profile at start, so the local Node can be chosen at once. A target without a
+`node_id` is a plain machine: the call names only the `target_id` and must not
+carry a `decision_id`. Task, invocation, authority and T1 checks are the same
+for both. The description lists every `target_id` with the kind of call it
+needs, and the input has a typed schema.
 
 `shenko ssh-public-identity --installation <installation.json> --target <id>`
 prints the configured public key and fingerprint with status
@@ -319,6 +337,38 @@ If the first reply is lost after the remote helper records its receipt,
 recovery queries that original operation and input digest. It does not
 upload again or create another attempt merely because local completion is
 unknown. A wrong pinned host key must not reach authentication or the helper.
+
+### What settles an `ssh.native` operation
+
+| Observation | Outcome | `effect_status` |
+| --- | --- | --- |
+| Completed `exec` receipt | by exit code | `complete`: the command ran to its recorded exit |
+| Completed `exec` receipt whose program could not be started | failed | `none` |
+| Completed `download` receipt | by exit code | `none` |
+| Completed `upload` receipt with a content digest | succeeded | `complete` |
+| Completed `upload` receipt that reports a failure | failed | `partial`: a changed destination is not excluded |
+| The first dispatch failed before the exec request, was refused by the target, or found no `python3` | failed | `none` |
+| The helper could not claim its operation directory (`not_started`) | failed | `none` |
+| A query found no record of the operation (`no_record`) | failed | `partial` |
+| Anything else: a lost connection, a deadline, an unreadable reply | open | `unknown` |
+
+The result carries `reason`. For an `exec` it states that the exit code does
+not prove that the command achieved its purpose; for the rows without a
+completed receipt it states what is known instead.
+
+A query that finds no operation directory creates it before it answers
+`no_record`. The directory is the helper's single claim, so a dispatch that
+arrives later cannot start. A `receipt_root` that was cleared after a real
+start looks the same, which is why `no_record` does not claim that nothing
+ran; keep `receipt_root` on storage that survives a reboot. A directory
+without a receipt stays `unknown`: the action may be running or may have been
+interrupted.
+
+A failure to reach the target settles only the dispatch that observed it. The
+same failure during a later query says nothing about the earlier send and the
+operation stays open. An open operation is queried again after 1, 2, 4 …
+seconds, at most 60 seconds apart; an answer identical to the last recorded
+one adds no evidence record.
 
 ## Schema cutover (one explicit step)
 

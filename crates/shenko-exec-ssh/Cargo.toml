@@ -21,6 +21,7 @@ uuid = { workspace = true }
 chrono = { workspace = true }
 async-trait = { workspace = true }
 russh = { workspace = true }
+schemars = { workspace = true }
 # Existing locked package, for bounded transient key-buffer cleanup.
 zeroize = "=1.9.1"
 

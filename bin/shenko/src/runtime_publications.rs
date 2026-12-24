@@ -1054,6 +1054,11 @@ mod qq_unknown_reconcile_tests {
         // to be present during plain `check` and `check --reconcile-qq-unknown`.
         {
             use clap::Parser as _;
+            // A successor starts without flags and reads the same targets file.
+            let command = <crate::cli::Cli as clap::CommandFactory>::command();
+            let start = command.find_subcommand("start").unwrap();
+            let targets = start.get_arguments().find(|arg| arg.get_id() == "ssh_targets").unwrap();
+            assert_eq!(targets.get_env(), Some(std::ffi::OsStr::new("SHENKO_SSH_TARGETS")));
             let plain = crate::cli::Cli::try_parse_from([
                 "shenko",
                 "check",
