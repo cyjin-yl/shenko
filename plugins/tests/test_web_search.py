@@ -112,7 +112,19 @@ class WebSearch(unittest.TestCase):
             self.assertFalse(client.is_public(address), address)
 
     def test_the_server_answers_mcp_and_names_every_engine_that_failed(self):
-        self.assertEqual(engines.ask({"a": lambda *_: [], "b": lambda *_: [{"title": "t", "url": "https://x/", "snippet": ""}]}, lambda: mock.MagicMock(), "q", 1, 5)["engine"], "b")
+        def one(*urls):
+            return lambda *_: [{"title": url, "url": url, "snippet": ""} for url in urls]
+
+        merged = engines.ask(
+            {"a": one("https://one/", "https://www.two/x/?utm_source=a"), "b": one("https://two/x", "https://three/"), "c": one()},
+            lambda: mock.MagicMock(title="empty"), "q", 1, 5,
+        )
+        self.assertEqual([(item["url"], item["engines"]) for item in merged["results"]], [
+            ("https://www.two/x/?utm_source=a", ["a", "b"]), ("https://one/", ["a"]), ("https://three/", ["b"]),
+        ])
+        self.assertEqual(list(merged["engines_that_failed"]), ["c"])
+        text = "关于我们\n\n" + "无关的话。" * 200 + "\n\n噗噗的生日是十二月一日。\n\n" + "别的内容。" * 200
+        self.assertEqual(page.passages(text, "噗噗 生日", 300), "噗噗的生日是十二月一日。")
         with self.assertRaisesRegex(engines.NoAnswer, "yahoo: .*baidu: .*startpage: .*mojeek: "):
             engines.ask(engines.SEARCH, mock.Mock(side_effect=client.Refused("refused")), "q", 1, 5)
         with tempfile.TemporaryDirectory() as data:

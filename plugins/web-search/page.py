@@ -139,3 +139,33 @@ def markdown(root: Node, base: str) -> str:
     text = re.sub(r" +", " ", "".join(parts))
     text = re.sub(r"\n{3,}", "\n\n", re.sub(r" ?\n ?", "\n", text)).strip()
     return re.sub(r"\0(\d+)\0", lambda found: code[int(found[1])], text)
+
+
+def _terms(text):
+    """Words, and pairs of characters where a script writes no spaces."""
+    found = set(re.findall(r"[a-z0-9][a-z0-9_.+#-]*[a-z0-9+#]|[a-z0-9]", text.lower()))
+    for run in re.findall(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+", text):
+        found |= {run[at : at + 2] for at in range(max(1, len(run) - 1))}
+    return found
+
+
+def passages(text, query, limit):
+    """The parts of a page that say most about the query, in page order, within `limit` characters."""
+    wanted = _terms(query)
+    pieces, piece = [], ""
+    for line in re.sub(r"\]\(https?://[^)\s]*\)", "]", text).split("\n"):
+        for start in range(0, len(line), 400):
+            if len(piece) + len(line[start : start + 400]) > 400:
+                pieces.append(piece)
+                piece = ""
+            piece += line[start : start + 400] + "\n"
+    pieces = [piece.strip() for piece in [*pieces, piece] if piece.strip()]
+    held = [wanted & _terms(piece) for piece in pieces]
+    rarity = {term: 1 / sum(term in terms for terms in held) for term in wanted if any(term in terms for terms in held)}
+    chosen, used = [], 0
+    for at in sorted(range(len(pieces)), key=lambda at: -sum(rarity[term] for term in held[at])):
+        if not held[at] or used + len(pieces[at]) > limit:
+            break
+        chosen.append(at)
+        used += len(pieces[at])
+    return "\n…\n".join(pieces[at] for at in sorted(chosen))
