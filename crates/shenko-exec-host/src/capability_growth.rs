@@ -523,6 +523,10 @@ mod tests {
             Vec::new()
         }
 
+        fn subject_tools(&self) -> Vec<shenko_types::output::ModelChildTool> {
+            Vec::new()
+        }
+
         fn shell_tools(
             &self,
             _allowed: &[shenko_types::output::ModelChildTool],
