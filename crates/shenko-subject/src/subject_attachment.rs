@@ -185,7 +185,7 @@ impl<'a> AttachmentProjection<'a> {
             if !is_image {
                 parts.push(InferencePart::Text {
                     text: format!(
-                        "[本轮频道附件 {}] {}（{declared_mime}）：内容没有随消息给你，但原件已保存，编号 {}。视频、动图和声音要用工具打开：把这个编号作为 source 交给 video.look（看画面）或 audio.listen（听声音）。没有这些工具时就是看不到。",
+                        "[本轮频道附件 {}] {}（{declared_mime}，编号 {}）：内容没有随消息给你，原件已保存；能打开它的工具可以用这个编号看它或听它。",
                         attachment.attachment_id,
                         label(attachment),
                         object.digest.0
