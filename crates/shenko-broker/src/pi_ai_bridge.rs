@@ -809,9 +809,9 @@ impl ProviderRuntime for PiAiBridgeProvider {
         self.probe_scope(crate::ProbeScope::Full).await
     }
 
-    async fn idle_compute_evidence(&self, model: &str) -> Option<Vec<String>> {
+    async fn engine_load(&self, model: &str) -> Option<crate::capability::EngineLoad> {
         let client = build_http_client(self.config.timeout_ms, self.config.allow_invalid_certs).ok()?;
-        crate::capability::idle_compute_evidence(&client, &self.profile, &self.profile.endpoint_origin, self.api_key.as_deref(), model).await
+        crate::capability::engine_load(&client, &self.profile, &self.profile.endpoint_origin, self.api_key.as_deref(), model).await
     }
 
     async fn probe_scope(&self, scope: crate::ProbeScope) -> Result<BackendCapabilitySnapshot> {
