@@ -164,6 +164,64 @@ pub struct TaskTrajectory {
     pub brief: Option<String>,
     pub children: Vec<TaskSummary>,
     pub operations: Vec<TrajectoryOperation>,
+    /// What each tool call of a model child returned, by its call identity.
+    pub tool_results: std::collections::BTreeMap<String, TrajectoryToolResult>,
+}
+
+/// The durable answer to one tool call of a model child.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TrajectoryToolResult {
+    /// The subtask that ran the call; absent when nothing was executed.
+    pub task_id: Option<String>,
+    pub state: String,
+    pub outcome: Option<String>,
+    /// The result as text, cut at [`TOOL_RESULT_CHARS`].
+    pub text: Option<String>,
+    pub truncated: bool,
+}
+
+/// How much of one tool result a trajectory carries. The whole result stays in
+/// the subtask's own record.
+const TOOL_RESULT_CHARS: usize = 20_000;
+
+impl TrajectoryToolResult {
+    fn new(task_id: Option<String>, state: &str, outcome: Option<String>, result: Option<&Value>) -> Self {
+        let whole = result.filter(|value| !value.is_null())
+            .map(|value| value.as_str().map_or_else(|| value.to_string(), str::to_owned));
+        let end = whole.as_deref().and_then(|text| text.char_indices().nth(TOOL_RESULT_CHARS)).map(|(index, _)| index);
+        let text = whole.map(|text| end.map_or_else(|| text.clone(), |end| text[..end].to_owned()));
+        Self { task_id, state: state.into(), outcome, text, truncated: end.is_some() }
+    }
+}
+
+/// Joins every tool call of the sealed steps to its subtask, or to the answer
+/// its parent kept when the call never became one.
+fn tool_results(
+    operations: &[TrajectoryOperation],
+    children: &[(TaskSummary, Option<Value>)],
+    parent: &Value,
+) -> std::collections::BTreeMap<String, TrajectoryToolResult> {
+    let memo = |name: &str, id: &str| parent.get("memos").and_then(|memos| memos.get(name)).and_then(|kept| kept.get(id));
+    operations.iter()
+        .filter(|operation| operation.operation_name == crate::external::MODEL_CHILD_STEP_OPERATION)
+        .filter_map(|operation| operation.record.as_ref()?.get("tool_calls")?.as_array())
+        .flatten()
+        .filter_map(|call| call.get("call_id")?.as_str())
+        .filter_map(|call_id| {
+            let id = crate::child_tool_task_id(call_id).to_string();
+            let result = if let Some((task, result)) = children.iter().find(|(task, _)| task.task_id == id) {
+                let reason = task.outcome_reason.clone().map(Value::String);
+                TrajectoryToolResult::new(Some(id), &task.state, task.outcome.clone(), result.as_ref().or(reason.as_ref()))
+            } else if let Some(answer) = memo(crate::model_child_budget::UNEXECUTED_TOOLS, &id) {
+                let outcome = answer.get("outcome").and_then(Value::as_str).map(str::to_owned);
+                TrajectoryToolResult::new(None, "refused", outcome, answer.get("result"))
+            } else {
+                let refusal = memo(crate::model_child_budget::TOOL_REFUSALS, &id)?;
+                TrajectoryToolResult::new(None, "refused", Some("failed".into()), Some(refusal))
+            };
+            Some((call_id.to_owned(), result))
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -690,7 +748,7 @@ impl Store {
             self.delegate_labels(&mut task_summary, &task.1);
             mark_ended(&conn, &mut task_summary, &task.1);
             let source = input_source(&task_summary, &record, input_ref.as_ref(), task.5.as_deref(), task.6.as_deref());
-            let task = (task_summary, input_ref, source);
+            let task = (task_summary, input_ref, source, record);
             let mut stmt = conn.prepare(
                 "SELECT t.task_id, t.data, t.created_at, json_extract(h.data,'$.subject_root_task_id'), \
                         i.kind, t.title, i.payload, i.state, i.result_ref, tr.data, \
@@ -724,10 +782,13 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             let mut children = Vec::with_capacity(children_raw.len());
             for (id, data, at, root, intent, extras) in children_raw {
+                let result = extras.task_result_data.as_deref()
+                    .and_then(|data| serde_json::from_str::<shenko_types::task::TaskResult>(data).ok())
+                    .and_then(|result| result.result);
                 let mut child = summary_with_extras(id, &data, at, root, intent, Some(extras))?;
                 self.delegate_labels(&mut child, &data);
                 mark_ended(&conn, &mut child, &data);
-                children.push(child);
+                children.push((child, result));
             }
             let mut stmt = conn.prepare(
                 "SELECT data FROM operations WHERE json_extract(data,'$.task_id')=?1 ORDER BY rowid",
@@ -737,7 +798,7 @@ impl Store {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             (task, children, operations)
         };
-        let (task, input_ref, source) = task;
+        let (task, input_ref, source, record) = task;
         let input = input_ref
             .filter(|object| object.bytes <= TRAJECTORY_RECORD_LIMIT)
             .and_then(|object| self.cas.read_object(&object.digest).ok().filter(|bytes| {
@@ -750,8 +811,10 @@ impl Store {
             .iter()
             .filter_map(|data| serde_json::from_str::<OperationRecord>(data).ok())
             .map(|operation| self.trajectory_operation(operation))
-            .collect();
-        Ok(Some(TaskTrajectory { task, input, brief, children, operations }))
+            .collect::<Vec<_>>();
+        let tool_results = tool_results(&operations, &children, &record);
+        let children = children.into_iter().map(|(child, _)| child).collect();
+        Ok(Some(TaskTrajectory { task, input, brief, children, operations, tool_results }))
     }
 
     /// Real persisted `(created_at, committed_at)` RFC3339 timestamps for a step,

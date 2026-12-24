@@ -130,24 +130,36 @@ operation 的 `final_input_ref` 指向它，`input_digest == final_input_ref.dig
 
 ## 4. 工具调用协议
 
-共享 provider wire 目前**不承载** provider 原生 tool block，因此 child 的工具协议是
-产品自己的控制行：
+child 与主体用同一种方式调用工具：provider 自己的工具通道。每个模型步的请求带上 child
+本步能用的工具声明（名称、说明、参数 schema），模型返回的 `tool_calls` 就是调用；下一步
+把每次调用的结果作为 `tool` 消息按同一个调用身份交回。写在正文里的调用只是文字，不会执行。
+声明随这一步一起封存（`FrozenModelChildStep.offered_tools`），重启后按封存的那一份解释输出。
 
-```
-[tool:<kind>:<version>] {json}
-```
+**Why。** 旧协议要求 child 在正文里写 `[tool:<kind>:<version>] {json}` 这样的控制行。真实模型
+在有工具通道时学的是工具通道：主体也会照自己的经验，在委派里要求 child 发真正的 tool_call。
+程序却告诉 child “本轮没有任何已注册工具”，于是 child 什么都做不了，只能交回一段说明
+（owner 在 2026-12-24 看到的就是一排没有回应的委派）。
 
-一次输出可以有多行工具调用，按出现顺序执行。解析失败（版本不是正整数、JSON 不合法、
-kind 为空）保留原文与结构诊断；当次不执行任何控制，并在原有限预算内请求修复。
-修复预算耗尽为 `protocol_invalid`，不能把控制错误当作纯文本任务成功。
+一次输出可以有多个调用，按出现顺序执行。每个调用单独解析：名字不在本步声明里，或参数不是
+JSON 对象时，只有那一个调用被拒绝，原因作为它的结果交回，其余照常执行。被拒绝的调用在原有
+限预算内可以改正；预算耗尽时如果最后一步只剩被拒绝的调用，终止原因是 `protocol_invalid`，
+不能当作任务成功。
+
+**没有任何调用的一步就是最终回答**，运行随之结束。带调用的一步总会先读到结果，再决定下一步。
+
+除了被授予的工具，child 还有几个自己的动作，同样声明在工具表里：`ask`（问 owner 一个问题，
+结束本次运行）、`report`（途中告诉 owner 一件事，不结束）、`reply`（只在有 `reply_grant` 时出现，
+每次运行一次）、`tell` 和 `wait`（只在团队里出现，见 [§5.1](#team)）。
+
+旧记录（角色修订 `model-child/tool-agent@2`）仍按它封存的控制行字段读取和显示。
 
 * 主体可以授予的能力直接列在 `model.child` 工具说明里：来自当前注册表的 kind、版本和一句
   用途，安装或撤下插件后随之变化；
 * 只有 `spec.tools` 里列出的 `(kind, definition_version)` 才被允许；
 * 目标（尚未实现）：授予 child 的工具同时是它在 [WASM shell](../decisions/0015-unified-wasm-space-2026-12-23.md#shell) 里的命令，授权、预算与回执不变；
 * 只有 **registry 里真实注册**的 handler 才会出现在给 child 的工具目录里
-  （`NativeChildService::describe_tools`：作者写下的工具名不等于能力）；
-* 未授权的工具 → 结果 `not_allowed`；未注册的工具 → 结果 `unavailable`；
+  （`ChildToolRuntime::offered_tools`：作者写下的工具名不等于能力）；授权了但没有安装的，在 system prompt 里如实说明；
+* 请求发出后才被卸载的工具 → 结果 `unavailable`，换成另一版本的 → `failed`；嵌套委派超出授权 → `not_allowed`；
   handler 失败 → 结果 `failed`；结果尚未落地 → `unknown`。
   这些都以事实形式回灌给模型，不伪装成成功。
 
@@ -161,7 +173,7 @@ attempt、evidence 与 T2，走的是主体委派时完全相同的 handler、au
 
 **没有 T2 不等于没有观察。** 原生子任务的原尝试可能已经保存 E1，却仍没有可接受的
 任务结果。下一模型步按原工具子任务绑定的 operation / attempt 读取并核验这份回执，
-把 normalized 诊断和原始 `evidence_ref` 一起放进 `[tool_result:…]`，外层结果保持
+把 normalized 诊断和原始 `evidence_ref` 一起放进这次调用的结果，外层结果保持
 `unknown`。这样，模型能看到已有错误与不确定性细节，避免因泛化的“没有结果”而误判
 原调用从未发生。该投影只读 Store / CAS，不要求 handler 仍安装，不调用 `execute`
 或 `reconcile`，不创建 T2、不重放效果。原始引用先于有界诊断正文；正文超限仍按工具
@@ -190,9 +202,8 @@ operation 的任务不适用本条：效果未决时外层 child 继续等待对
   每次调用同样从所有者链上最近的 model child 扣一次工具额度，不能用中间任务绕开预算。
 * 工具预算在**每次调用准入**时检查，一次模型输出中的批量调用不能越界；拒绝原因
   与调用身份持久保存。零工具余额仍允许在剩余 token/step 额度内生成纯文本或最终总结。
-* provider 的终止成功与控制语法有效性分别记录。无效控制保留原输出及结构诊断，
-  当次不执行控制，允许使用同一有限预算修复；修复额度耗尽为 `protocol_invalid`，
-  不能由空工具列表推导为 `completed`。
+* provider 的终止成功与调用是否有效分别记录。被拒绝的调用保留原名称、参数和原因，不执行，
+  允许使用同一有限预算修复；修复额度耗尽为 `protocol_invalid`，不能推导为 `completed`。
 * 嵌套 child **没有**自己的外发授权：外层 child 持有被授予的 `reply_grant`，
   一个逻辑回复只有一个负责发布者。
 * 嵌套 child 的每步输出预算不因 transport 默认值而缩小，仍受自己的总预算和实际资源约束。
@@ -201,7 +212,7 @@ operation 的任务不适用本条：效果未决时外层 child 继续等待对
 
 ## 5. 双向对话
 
-* **child → owner（问题）**：child 的输出可以带 `[ask] <问题>`。该步结束时运行以
+* **child → owner（问题）**：child 可以调用 `ask`。该步结束时运行以
   `termination = needs_decision` 收束（这是一个**结论性**的生成边界，运行本身成功），
   问题、答案正文与 transcript 一起写进 child 的持久结果。owner 在下一步的 context
   里看到该 child 的 T2 结果。
@@ -231,25 +242,25 @@ swarm 的公开拓扑图，其中 sub agent 之间互相交流。
 
 **谁是同伴。**
 - 同一个决定里、`team` 相同的 child 互为同伴，按 `name` 寻址（[§53](#spec-53)）。
-- 有 `team` 就必须有 `name`；两者都是能放进控制行的短标签。
+- 有 `team` 就必须有 `name`；两者都是短标签。
 - 名册由同伴的冻结合同决定，一次运行内不变。
 - 同一个名字对应两个同伴时，哪一个都不投递，绝不猜收件人。
 
 **怎么说。**
-- 写一行 `[tell:名字] 消息`，可以有多行。
+- 调用 `tell`，写明同伴的名字和消息；一步里可以调用多次。
 - 消息在发出它的那一步封存为结构化字段（`tells`）。这一步结束后，消息投进同伴的持久对话收件箱，
   链路与主体发给 child 的消息相同（[§5](#5-双向对话)）。
 - 投递和发送方的发件箱记录在同一事务里完成，按消息 id 去重。崩溃后重试不会重复投递，
   即使对方已经读完并移走了那条消息。
-- 发送方在下一步读到 `[投递回执]`。对方已结束、已取消、不存在或名字不对，都如实记为未送达，
+- 发送方在下一步读到这次调用的投递回执。对方已结束、已取消、不存在或名字不对，都如实记为未送达，
   未送达原因存为原因码。
 - 同伴的消息以 `[来自 名字 的消息 …]` 出现在接收方讨论的末尾。它不是 owner 的指令，
   不扩大工具或外发授权，外发仍只走 `reply_grant`。
 
 **怎么等。**
-- 写一行 `[wait] 在等什么` 后，child 在运行内等同伴的消息，期间不持有推理许可。
+- 调用 `wait`、写明在等什么后，child 在运行内等同伴的消息，期间不持有推理许可。
 - 收到消息、到期（最多 600 秒）、被取消、或同伴都已结束时，提前继续下一步。没收到消息时，
-  下一步读到一条 `[等待结束]` 的事实。
+  这次调用的结果会如实写明没有等到。
 - 等待起点封存在 step 记录里（`wait_from`），重启后只等剩下的时间。
 - 每条消息、每次等待都在 child 自己的步数和预算之内。预算有限，所以不会出现互相等待或
   自动回复的无限链。
@@ -272,13 +283,12 @@ swarm 的公开拓扑图，其中 sub agent 之间互相交流。
 - 两人的 system prompt 除最后一行外逐字节相同。
 
 尚未验证的部分：
-- **真实模型。** 本地模型会不会恰当地使用 `[tell]`/`[wait]` 还没有测：这次会话连不上本地模型
+- **真实模型。** 本地模型会不会恰当地使用 `tell`/`wait` 还没有测：这次会话连不上本地模型
   端点。
 - **前缀缓存命中。** 前缀相同是缓存命中的结构前提，不等于已观测到命中。
 
 **尚未具备。**
 - 嵌套 child 组建的团队还没有专门验证。
-- 运行中的成员给主体发非终止消息（目前仍走 `[ask]` 和最终结果）。
 - broker 按共享前缀把同队请求排在一起：需要实测收益后再决定，公平性规则优先。
 - 长讨论的前缀稳定性：讨论超过 256 KiB 后，会从最早的往来开始丢弃（`MAX_TRANSCRIPT_BYTES`）。
   一旦触发，每一步的前缀都会变化。长讨论应该换成只追加的窗口或显式换窗（[推理 §13.5](inference.md#spec-13-5)）。
@@ -288,14 +298,14 @@ swarm 的公开拓扑图，其中 sub agent 之间互相交流。
 
 ## 6. 外发：回复授权走通用渠道服务
 
-child 的 `[reply] 正文` 只有在它**确实被授予** `reply_grant` 时才会外发：
+child 的 `reply` 只有在它**确实被授予** `reply_grant` 时才会外发：
 
 * 授权未过期；
 * 正文非空。
 
 **目标由授权固定**：child 不能选择、收窄或改投目标 —— 冻结合同里存的是授权解析出的
-那一个 `PublicationTarget`（`reply_target`），发布时原样使用。child 的回复行里没有
-目标字段，因此 child 与渠道侧的 `PublicationTarget` 结构演进解耦。
+那一个 `PublicationTarget`（`reply_target`），发布时原样使用。`reply` 没有
+目标参数，因此 child 与渠道侧的 `PublicationTarget` 结构演进解耦。
 
 没有授权就不发布（不降级、不改投其它目标）。
 
@@ -399,7 +409,7 @@ OneBot 双工，provider 仍是脚本；不是实际 QQ、真实模型或掉电�
 **失败传播**：沿用 generation 已有的接受条件：状态为成功、存在 provider 响应、
 终止类型为 `provider_terminal` 且 stop reason 为 `stop`/`end_turn`/`stop_sequence`。
 不满足时 `ModelChildStepRecord.complete = false`；正文空字符串本身不是新增拒绝条件。
-运行循环不执行该步输出的工具行或 `[reply]`，也不把它当空答案：run 以
+运行循环不执行该步输出的任何调用，也不把它当空答案：run 以
 `termination = generation_failed` 收束，run-result operation 记 `Failed`，原 step 的
 outcome 与其原始 E1 保持不变。修复前 run 可能会被误记为 `Completed`/成功；
 真实试验 `child-channel-live-r3` 中主体使用 Coder390，但 child 请求了未服务的模型，
@@ -483,7 +493,7 @@ Store 在 T1 准入时复核这份计划：计划里的每一项都必须属于�
   attempt 的发送边界）、`Store::admit_child_publication(...)`（child 发布准入）。
 * `shenko_kernel::task`：`ChildToolRuntime` / `ChildToolCall` / `ChildToolOutcome` /
   `NativeTaskInvocation.child_tools`；
-* `shenko_subject`：`NativeChildService::tool_runtime()` / `describe_tools()` /
+* `shenko_subject`：`NativeChildService::tool_runtime()` / `offered_tools()` /
   `call_tool()`。
 * `ModelChildHandler` 的 `descriptor().prompt_section` 现在描述多步 + 工具能力。
 
@@ -492,7 +502,7 @@ Store 在 T1 准入时复核这份计划：计划里的每一项都必须属于�
 ## 9. 验证范围与未通过的边界
 
 2026-11-17 的 `unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay`
-通过真实 Store / subject S1、broker HTTP、控制行 parser 与 native T1/E1，验证下一轮
+通过真实 Store / subject S1、broker HTTP、工具调用解码与 native T1/E1，验证下一轮
 provider 输入和封存 payload 都保留未决观察的诊断，wire 同时保留原始证据引用。
 修复前同一场景只得到泛化的“尚无持久结果”；修复后工具仍为 `Reconciling` / `Unknown`，
 工具与等待它的父任务均无 T2，只有一次执行和一个 attempt。该单条机制测试在项目
@@ -587,7 +597,7 @@ native input 绑定而失败，修正的是测试初始化，未放宽产品准�
 父代理集成后的验证建议（同一套 native consumer / loopback 装置）：
 
 1. 编译 + `cargo test -p shenko-subject`（含已迁移的 `model_child_tests.rs`）；
-2. loopback provider 依次返回：一句含 `[tool:<kind>:<v>] {...}` 的输出 → 一句结果 →
+2. loopback provider 依次返回：一次带 `tool_calls` 的输出 → 一句结果 →
    一句最终答案，断言产生了 **两个** step operation、**一个** 工具子任务、工具结果
    出现在第二个 step 的 payload 里；
 3. 断言有限的作者预算可超过主体单步预算、transport 默认输出值及 32 步/工具次数；

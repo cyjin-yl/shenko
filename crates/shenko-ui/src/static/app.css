@@ -1323,6 +1323,24 @@ code.row-sub, code.row-title { font-size: 12px; }
 .im-time { margin: 14px 0 6px; text-align: center; font-size: 11.5px; color: var(--muted); font-weight: 500; }
 .im-system { margin: 10px 0; text-align: center; font-size: 12px; color: var(--muted); }
 .im-system.is-error { color: var(--danger); }
+.im-work { margin: 4px 0 4px 37px; max-width: min(82%, 640px); border: 0; background: transparent; gap: 0; }
+.im-work-trigger {
+  display: flex; align-items: center; gap: 6px; max-width: 100%; min-height: 28px; padding: 2px 8px;
+  border: 0; border-radius: 8px; box-shadow: none; background: transparent; font-size: 12.5px; color: var(--muted);
+}
+.im-work-trigger:hover { background: var(--hover); }
+.im-work-trigger svg { flex: none; transition: transform 120ms ease; }
+.im-work-trigger[aria-expanded="true"] svg { transform: rotate(90deg); }
+.im-work-title { flex: none; font-weight: 560; color: var(--ink-2); }
+.im-work-hint { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.im-work-state { flex: none; }
+.im-work-state.is-error { color: var(--danger); }
+.im-work .im-work-body.im-work-body { border: 0; box-shadow: none; background: transparent; padding: 2px 8px 8px 26px; display: grid; gap: 8px; }
+.im-work-label { margin-bottom: 3px; font-size: 11px; font-weight: 600; color: var(--muted); }
+.im-work-text {
+  margin: 0; padding: 8px 10px; max-height: 420px; overflow: auto; border-radius: 8px; background: var(--sunken);
+  font-family: var(--font-mono); font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text;
+}
 .im-link { appearance: none; border: 0; background: transparent; padding: 0 0 0 6px; font-size: 12px; color: var(--im-blue); }
 .im-link:hover { text-decoration: underline; }
 

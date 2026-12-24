@@ -40,7 +40,7 @@ function demoTeamTrajectory(member: (typeof DEMO_TEAM.members)[number]): Traject
   return {
     task: { task_id: member.task_id, kind: 'model.child', role: 'delegation', state: 'terminal', created_at: ago(330),
       created_by_step_id: DEMO_TEAM.step, name: member.name, team: DEMO_TEAM.team },
-    input: null, brief: member.goal, children: [], operations,
+    input: null, brief: member.goal, children: [], tool_results: {}, operations,
   };
 }
 
@@ -88,6 +88,7 @@ export function demoTrajectory(taskId: string): TrajectoryResponse {
       input: { goal: archived.goal },
       brief: archived.goal,
       children: [],
+      tool_results: {},
       operations: archived.steps.map((entry, index) => ({
         operation_id: `${taskId}-step-${index}`,
         operation_name: 'model.child.generate.v1',
@@ -112,8 +113,9 @@ export function demoTrajectory(taskId: string): TrajectoryResponse {
     task: { task_id: taskId, kind: 'model.child', role: 'delegation', state: 'running', created_at: at, name: taskId.startsWith('3f2a') ? '整理员' : null },
     input: { goal }, brief: goal,
     children: [{ task_id: `${taskId}-tool`, kind: 'memory.recall', role: 'tool', state: 'succeeded', created_at: at }],
+    tool_results: { recall: { task_id: `${taskId}-tool`, state: 'terminal', outcome: 'succeeded', truncated: false, text: '[{"id":"obs-1","text":"目录解析提前后重试降为 0"},{"id":"obs-2","text":"第二次冷启动仍多 300 ms"}]' } },
     operations: [
-      step(0, { text: '先找出两条观察的原文和来源。', tool_calls: [{ kind: 'memory.recall' }], usage: { output_tokens: 42 } }),
+      step(0, { text: '先找出两条观察的原文和来源。', reasoning: '用户要一条更小的记忆，但两条观察的来源不能丢。先把原文读出来再合并。', tool_calls: [{ kind: 'memory.recall', call_id: 'recall', input: { query: '启动时序 冷缓存' } }], usage: { output_tokens: 42 } }),
       step(1, { text: '两条都来自 11 月 12 日的部署日志。合并后保留两个来源引用；冷缓存那条仍标为暂定。', question: '要把“暂定”这条也并进去吗？', usage: { output_tokens: 88 } }),
     ],
   };

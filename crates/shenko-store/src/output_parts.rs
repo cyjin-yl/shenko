@@ -11,7 +11,8 @@
 //!   `(agent_id, stream_id, message_id, part_id, chunk_seq)`: same key and
 //!   content is an idempotent no-op returning the original commit; same key
 //!   with different content is a conflict and never overwrites.
-//! - No update or delete path exists. A corrected tail is a NEW chunk_seq
+//! - No update or delete path exists for a fact. Once a step is over its rows
+//!   are stored packed (`stream_packs`); readers receive the same rows. A corrected tail is a NEW chunk_seq
 //!   (higher revision), never a rewrite — history stays intact.
 //! - Recovery is an agent-filtered cursor re-read by commit and part key; a gap at the
 //!   terminal boundary is surfaced by the reader, never silently patched.
@@ -26,6 +27,8 @@ use shenko_types::error::ShenkoError;
 use shenko_types::ids::{EntityId, LedgerSeq};
 
 use crate::store::{Store, storage_error};
+
+use crate::stream_packs::{self, Fragment, Source};
 
 pub(crate) const OUTPUT_PARTS_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS subject_output_parts (
@@ -209,25 +212,13 @@ impl Store {
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(storage_error)?;
-        let existing: Option<(String, i64, String, String, String, String, bool)> = tx
-            .query_row(
-                "SELECT content, commit_seq, content_kind, request_id, attempt_id, part_revision, terminal FROM subject_output_parts
-                 WHERE agent_id=?1 AND stream_id=?2 AND message_id=?3
-                   AND part_id=?4 AND chunk_seq=?5",
-                params![
-                    agent_id.to_string(),
-                    part.stream_id.to_string(),
-                    part.message_id.to_string(),
-                    part.part_id,
-                    part.chunk_seq as i64,
-                ],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
-            )
-            .optional()
-            .map_err(storage_error)?;
-        if let Some((content, seq, kind, request, attempt, revision, terminal)) = existing {
-            if content == part.content && kind == part.kind.as_str() && request == part.request_id.to_string()
-                && attempt == part.attempt_id.to_string() && revision == part.part_revision && terminal == part.terminal {
+        let existing = stream_packs::text_fragment(&tx, &agent_id.to_string(), (&part.stream_id.to_string(),
+            &part.message_id.to_string(), &part.part_id, part.chunk_seq as i64))?;
+        if let Some(stored) = existing {
+            if stored.content == part.content && stored.kind == part.kind.as_str() && stored.request == part.request_id.to_string()
+                && stored.attempt == part.attempt_id.to_string() && stored.revision == part.part_revision
+                && (stored.terminal != 0) == part.terminal {
+                let seq = stored.commit_seq;
                 tx.commit().map_err(storage_error)?;
                 return Ok(OutputPartAdmission::Replayed(CommitRef::new(
                     self.ledger.ledger_id(),
@@ -292,8 +283,8 @@ impl Store {
             Some(seq) => seq,
             None => conn.query_row(
                 "SELECT COALESCE(MAX(commit_seq),0) FROM subject_output_parts WHERE agent_id=?1",
-                [agent_id.to_string()], |row| row.get(0),
-            ).map_err(storage_error)?,
+                [agent_id.to_string()], |row| row.get::<_, i64>(0),
+            ).map_err(storage_error)?.max(stream_packs::last_commit(&conn, Source::Text, &agent_id.to_string())?),
         };
         Ok(Some(OutputPartCursor {
             commit_seq: u64::try_from(seq).map_err(|_| ShenkoError::storage("negative stream commit"))?,
@@ -335,102 +326,61 @@ impl Store {
         let limit = i64::try_from(limit)
             .map_err(|_| ShenkoError::conflict("output part replay limit is too large"))?;
         let conn = self.ledger.conn.lock();
+        let agent = agent_id.to_string();
+        // Packed fragments all precede the rows.
+        let mut found: Vec<Fragment> = Vec::new();
+        if limit > 0 {
+            let cursor = (after_commit_seq, stream_key, message_key, part_id, after_chunk_seq);
+            stream_packs::since(&conn, Source::Text, &agent, after_commit_seq, |fragment| {
+                let later = if after_commit { fragment.commit_seq > after_commit_seq } else { fragment.position() > cursor };
+                if later { found.push(fragment); }
+                (found.len() as i64) < limit
+            })?;
+        }
         let mut stmt = conn
-            .prepare_cached(
-                "SELECT stream_id, request_id, attempt_id, message_id, part_id,
-                        part_revision, chunk_seq, terminal, content, content_kind, commit_seq,
-                        created_at
+            .prepare_cached(&format!(
+                "SELECT {}
                  FROM subject_output_parts
                  WHERE agent_id=?1 AND commit_seq>=?2
                    AND ((?7=1 AND commit_seq>?2)
                         OR (?7=0 AND (commit_seq, stream_id, message_id, part_id, chunk_seq)
                             > (?2, ?3, ?4, ?5, ?6)))
-                 ORDER BY commit_seq, stream_id, message_id, part_id, chunk_seq LIMIT ?8",
-            )
+                 ORDER BY commit_seq, stream_id, message_id, part_id, chunk_seq LIMIT ?8", Source::Text.columns(),
+            ))
             .map_err(storage_error)?;
         let rows = stmt
-            .query_map(
-                params![
-                    agent_id.to_string(), after_commit_seq,
-                    stream_key, message_key, part_id, after_chunk_seq,
-                    after_commit as i64, limit,
-                ],
-                |row| {
-                    // Column order must mirror the SELECT list exactly.
-                    let stream_id: String = row.get(0)?;
-                    let request_id: String = row.get(1)?;
-                    let attempt_id: String = row.get(2)?;
-                    let message_id: String = row.get(3)?;
-                    let part_id: String = row.get(4)?;
-                    let part_revision: String = row.get(5)?;
-                    let chunk_seq: i64 = row.get(6)?;
-                    let terminal: i64 = row.get(7)?;
-                    let content: String = row.get(8)?;
-                    let kind: String = row.get(9)?;
-                    let commit_seq: i64 = row.get(10)?;
-                    let created_at: String = row.get(11)?;
-                    Ok((
-                        stream_id, request_id, attempt_id, message_id, part_id, part_revision,
-                        chunk_seq, terminal, content, kind, commit_seq, created_at,
-                    ))
-                },
-            )
-            .map_err(storage_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
+            .query_map(params![agent, after_commit_seq, stream_key, message_key, part_id, after_chunk_seq,
+                after_commit as i64, limit - found.len() as i64], Fragment::read)
             .map_err(storage_error)?;
-        rows.into_iter()
-            .map(
-                |(
-                    stream_id,
-                    request_id,
-                    attempt_id,
-                    message_id,
-                    part_id,
-                    part_revision,
-                    chunk_seq,
-                    terminal,
-                    content,
-                    kind,
-                    commit_seq,
-                    created_at,
-                )| {
-                    let seq = u64::try_from(commit_seq).map_err(|error| {
-                        ShenkoError::storage(format!("bad commit seq {commit_seq}: {error}"))
-                    })?;
-                    let created_at = crate::trajectory::utc_timestamp(&created_at)
-                        .unwrap_or(created_at);
-                    Ok(StoredOutputPart {
-                        part: OutputPart {
-                            stream_id: stream_id.parse().map_err(|e| {
-                                ShenkoError::storage(format!("bad stream id: {e}"))
-                            })?,
-                            request_id: request_id.parse().map_err(|e| {
-                                ShenkoError::storage(format!("bad request id: {e}"))
-                            })?,
-                            attempt_id: attempt_id.parse().map_err(|e| {
-                                ShenkoError::storage(format!("bad attempt id: {e}"))
-                            })?,
-                            message_id: message_id.parse().map_err(|e| {
-                                ShenkoError::storage(format!("bad message id: {e}"))
-                            })?,
-                            part_id,
-                            part_revision,
-                            chunk_seq: u64::try_from(chunk_seq).map_err(|error| {
-                                ShenkoError::storage(format!("bad chunk seq {chunk_seq}: {error}"))
-                            })?,
-                            content,
-                            kind: OutputPartKind::parse(&kind)?,
-                            terminal: terminal != 0,
-                        },
-                        commit_seq: seq,
-                        commit: CommitRef::new(self.ledger.ledger_id(), LedgerSeq(seq)),
-                        created_at,
-                        stream_key: stream_id,
-                        message_key: message_id,
-                    })
-                },
-            )
-            .collect()
+        for row in rows { found.push(row.map_err(storage_error)?); }
+        found.into_iter().map(|fragment| self.stored_output_part(fragment)).collect()
+    }
+
+    fn stored_output_part(&self, fragment: Fragment) -> Result<StoredOutputPart, ShenkoError> {
+        let id = |name: &str, value: &str| value.parse::<EntityId>()
+            .map_err(|error| ShenkoError::storage(format!("bad {name} id: {error}")));
+        let number = |name: &str, value: i64| u64::try_from(value)
+            .map_err(|error| ShenkoError::storage(format!("bad {name} seq {value}: {error}")));
+        let seq = number("commit", fragment.commit_seq)?;
+        Ok(StoredOutputPart {
+            part: OutputPart {
+                stream_id: id("stream", &fragment.stream)?,
+                request_id: id("request", &fragment.request)?,
+                attempt_id: id("attempt", &fragment.attempt)?,
+                message_id: id("message", &fragment.message)?,
+                part_id: fragment.part,
+                part_revision: fragment.revision,
+                chunk_seq: number("chunk", fragment.chunk_seq)?,
+                content: fragment.content,
+                kind: OutputPartKind::parse(&fragment.kind)?,
+                terminal: fragment.terminal != 0,
+            },
+            commit_seq: seq,
+            commit: CommitRef::new(self.ledger.ledger_id(), LedgerSeq(seq)),
+            created_at: crate::trajectory::utc_timestamp(&fragment.created_at).unwrap_or(fragment.created_at),
+            stream_key: fragment.stream,
+            message_key: fragment.message,
+        })
     }
 }
 
@@ -461,12 +411,16 @@ impl Store {
                 WHERE agent_id=?1 AND message_id=?2 AND request_id=?3 AND attempt_id=?4
                 UNION SELECT stream_id FROM inspect_reasoning_parts
                 WHERE agent_id=?1 AND message_id=?2 AND request_id=?3 AND attempt_id=?4 LIMIT 2").map_err(storage_error)?;
-            let mut rows = query.query(params![agent.to_string(), step.step_id.to_string(), request.to_string(), attempt.to_string()]).map_err(storage_error)?;
-            if let Some(row) = rows.next().map_err(storage_error)? {
-                let stream: String = row.get(0).map_err(storage_error)?;
-                if rows.next().map_err(storage_error)?.is_none() {
-                    origin.stream_id = Some(stream.parse().map_err(|e| ShenkoError::storage(format!("invalid stream id: {e}")))?);
-                }
+            let (agent, message) = (agent.to_string(), step.step_id.to_string());
+            let (request, attempt) = (request.to_string(), attempt.to_string());
+            let mut streams = query.query_map(params![agent, message, request, attempt], |row| row.get(0)).map_err(storage_error)?
+                .collect::<rusqlite::Result<std::collections::BTreeSet<String>>>().map_err(storage_error)?;
+            for source in [Source::Text, Source::Reasoning] {
+                streams.extend(stream_packs::message(&conn, source, &agent, &message)?.into_iter()
+                    .filter(|f| f.request == request && f.attempt == attempt).map(|f| f.stream));
+            }
+            if streams.len() == 1 && let Some(stream) = streams.pop_first() {
+                origin.stream_id = Some(stream.parse().map_err(|e| ShenkoError::storage(format!("invalid stream id: {e}")))?);
             }
         }
         Ok(origin)
@@ -482,21 +436,19 @@ impl Store {
     ) -> Result<Option<OutputPartState>, ShenkoError> {
         let (Some(request), Some(attempt), Some(stream)) = (origin.request_id, origin.attempt_id, origin.stream_id) else { return Ok(None) };
         let conn = self.ledger.conn.lock();
-        let mut stmt = conn
-            .prepare_cached(
-                "SELECT chunk_seq, content FROM subject_output_parts
-                 WHERE agent_id=?1 AND message_id=?2 AND part_id=?3 AND request_id=?4 AND attempt_id=?5 AND stream_id=?6
-                 ORDER BY chunk_seq",
-            )
-            .map_err(storage_error)?;
-        let rows = stmt
-            .query_map(
-                params![agent_id.to_string(), message_id.to_string(), part_id, request.to_string(), attempt.to_string(), stream.to_string()],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-            )
+        let (agent, message) = (agent_id.to_string(), message_id.to_string());
+        let (request, attempt, stream) = (request.to_string(), attempt.to_string(), stream.to_string());
+        let mut rows: Vec<(i64, String)> = stream_packs::message(&conn, Source::Text, &agent, &message)?.into_iter()
+            .filter(|f| f.part == part_id && f.request == request && f.attempt == attempt && f.stream == stream)
+            .map(|f| (f.chunk_seq, f.content)).collect();
+        rows.extend(conn.prepare_cached("SELECT chunk_seq, content FROM subject_output_parts
+                 WHERE agent_id=?1 AND message_id=?2 AND part_id=?3 AND request_id=?4 AND attempt_id=?5 AND stream_id=?6")
+            .map_err(storage_error)?
+            .query_map(params![agent, message, part_id, request, attempt, stream], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(storage_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage_error)?;
+            .map_err(storage_error)?);
+        rows.sort_by_key(|(chunk, _)| *chunk);
         if rows.is_empty() {
             return Ok(None);
         }
@@ -557,6 +509,12 @@ impl Store {
             let existing: Option<String> = tx.query_row("SELECT content FROM inspect_reasoning_parts
                 WHERE (agent_id,message_id,request_id,attempt_id,stream_id,chunk_seq)=(?1,?2,?3,?4,?5,?6)",
                 key, |r| r.get(0)).optional().map_err(storage_error)?;
+            let existing = match existing {
+                Some(text) => Some(text),
+                None => stream_packs::message(&tx, Source::Reasoning, &agent.to_string(), &message.to_string())?.into_iter()
+                    .find(|f| f.request == request.to_string() && f.attempt == attempt.to_string()
+                        && f.stream == stream.to_string() && f.chunk_seq == seq).map(|f| f.content),
+            };
             if let Some(existing) = existing {
                 return if existing == text { Ok(()) } else { Err(ShenkoError::conflict("inspect reasoning chunk conflict")) };
             }

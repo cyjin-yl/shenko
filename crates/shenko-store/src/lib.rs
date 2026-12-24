@@ -84,6 +84,7 @@ pub use reconcile::{ReconciliationDocketEntry, REASON_EFFECT_UNKNOWN};pub use su
     RejectedInputConstraint, SubjectRequestAttempt, SubjectRequestState, SubjectRequestTerminal,
 };
 pub mod output_parts;
+mod stream_packs;
 pub mod config;
 pub mod artifacts;
 
@@ -125,7 +126,7 @@ pub use inbox_archive::{
     DEFAULT_ARCHIVE_BATCH_SIZE, RESERVED_INTERNAL_INBOX_SOURCES, UnwiredChannelArchiveReport,
 };
 mod model_child_budget;
-pub use model_child_budget::{ModelChildBudgetExceeded, ModelChildBudgetUsage};
+pub use model_child_budget::{ModelChildBudgetExceeded, ModelChildBudgetUsage, child_tool_task_id, derived_id};
 
 mod input_disposition;
 pub mod intents;

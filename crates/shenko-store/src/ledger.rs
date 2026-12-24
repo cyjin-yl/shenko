@@ -23,6 +23,53 @@ pub struct Ledger {
     pub(crate) installation: Option<(InstallationDomain, PathBuf, PathBuf)>,
 }
 
+/// One line per commit, and there are millions of them. The ledger and the
+/// writer are named once in `commit_writers`; `commit_log` is the same facts
+/// with their full names, for reading and for writing.
+const COMMIT_LOG_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS commit_writers (
+    writer INTEGER PRIMARY KEY, ledger_id TEXT NOT NULL, incarnation TEXT NOT NULL, UNIQUE (ledger_id, incarnation)
+);
+CREATE TABLE IF NOT EXISTS commit_lines (
+    seq INTEGER PRIMARY KEY, writer INTEGER NOT NULL, entity_count INTEGER NOT NULL, at INTEGER NOT NULL
+);
+CREATE VIEW IF NOT EXISTS commit_log(id, ledger_id, seq, incarnation, entity_count, created_at) AS
+    SELECT l.seq, (SELECT ledger_id FROM commit_writers w WHERE w.writer=l.writer), l.seq,
+        (SELECT incarnation FROM commit_writers w WHERE w.writer=l.writer), l.entity_count, datetime(l.at,'unixepoch')
+    FROM commit_lines l;
+CREATE TRIGGER IF NOT EXISTS commit_log_insert INSTEAD OF INSERT ON commit_log BEGIN
+    INSERT INTO commit_writers(ledger_id, incarnation) SELECT NEW.ledger_id, NEW.incarnation
+        WHERE NOT EXISTS (SELECT 1 FROM commit_writers WHERE ledger_id=NEW.ledger_id AND incarnation=NEW.incarnation);
+    INSERT INTO commit_lines(seq, writer, entity_count, at)
+        SELECT NEW.seq, writer, COALESCE(NEW.entity_count, 0), CAST(strftime('%s', COALESCE(NEW.created_at, 'now')) AS INTEGER)
+        FROM commit_writers WHERE ledger_id=NEW.ledger_id AND incarnation=NEW.incarnation;
+END;
+";
+
+/// Create the commit log, moving a table that spelled both ids on every line.
+pub(crate) fn initialize_commit_log(conn: &Connection) -> Result<()> {
+    let spelled: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='commit_log')", [], |row| row.get(0))?;
+    if !spelled { return Ok(conn.execute_batch(COMMIT_LOG_SCHEMA)?); }
+    let started = std::time::Instant::now();
+    let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    tx.execute_batch("ALTER TABLE commit_log RENAME TO spelled_commit_log;")?;
+    tx.execute_batch(COMMIT_LOG_SCHEMA)?;
+    tx.execute_batch("INSERT INTO commit_writers(ledger_id, incarnation)
+            SELECT ledger_id, incarnation FROM spelled_commit_log GROUP BY ledger_id, incarnation ORDER BY MIN(id);
+        INSERT INTO commit_lines(seq, writer, entity_count, at)
+            SELECT c.seq, (SELECT writer FROM commit_writers w WHERE w.ledger_id=c.ledger_id AND w.incarnation=c.incarnation),
+                c.entity_count, CAST(strftime('%s', c.created_at) AS INTEGER)
+            FROM spelled_commit_log c ORDER BY c.id;")?;
+    let (before, after): (i64, i64) = tx.query_row(
+        "SELECT (SELECT count(*) FROM spelled_commit_log), (SELECT count(*) FROM commit_lines)", [], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    anyhow::ensure!(before == after, "commit log move kept {after} of {before} lines");
+    tx.execute_batch("DROP TABLE spelled_commit_log;")?;
+    tx.commit()?;
+    tracing::info!(lines = after, elapsed_ms = started.elapsed().as_millis() as u64, "commit log names each writer once");
+    Ok(())
+}
+
 impl Ledger {
     pub(crate) fn new(conn: Arc<Mutex<Connection>>, incarnation: EntityId, cas_base: PathBuf,
         installation: Option<(InstallationDomain, PathBuf, PathBuf)>) -> Result<Self> {
@@ -745,5 +792,32 @@ impl Ledger {
 
     pub fn ledger_id(&self) -> EntityId {
         self.ledger_id
+    }
+}
+
+#[cfg(test)]
+mod commit_log_tests {
+    use super::*;
+
+    #[test]
+    fn a_spelled_commit_log_reads_the_same_after_the_move() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE commit_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ledger_id TEXT NOT NULL, seq INTEGER NOT NULL,
+                incarnation TEXT NOT NULL, entity_count INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE (ledger_id, seq));
+            CREATE INDEX idx_commit_sequence ON commit_log(seq);
+            INSERT INTO commit_log(ledger_id,seq,incarnation,entity_count,created_at) VALUES
+                ('L',1,'a',1,'2026-12-01 10:00:00'),('L',2,'a',4,'2026-12-01 10:00:01'),('L',3,'b',0,'2026-12-24 08:03:20');").unwrap();
+        let read = || conn.prepare("SELECT ledger_id||' '||seq||' '||incarnation||' '||entity_count||' '||created_at FROM commit_log ORDER BY id").unwrap()
+            .query_map([], |row| row.get::<_, String>(0)).unwrap().collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        let before = read();
+        initialize_commit_log(&conn).unwrap();
+        initialize_commit_log(&conn).unwrap();
+        assert_eq!(read(), before);
+        conn.execute("INSERT INTO commit_log (ledger_id, seq, incarnation, entity_count) VALUES ('L',4,'c',2)", []).unwrap();
+        assert!(conn.execute("INSERT INTO commit_log (ledger_id, seq, incarnation, entity_count) VALUES ('L',4,'c',2)", []).is_err());
+        // The next sequence is read before every write: it must stay one seek.
+        let plan: Vec<String> = conn.prepare("EXPLAIN QUERY PLAN SELECT COALESCE(MAX(seq),0)+1 FROM commit_log").unwrap()
+            .query_map([], |row| row.get(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert!(plan.iter().all(|step| step.starts_with("SEARCH")), "{plan:?}");
     }
 }

@@ -23,10 +23,12 @@ pub(crate) fn generation_complete(
     status: InferenceStatus,
     termination: TerminationKind,
     stop_reason: Option<&str>,
+    called_tools: bool,
 ) -> bool {
     status == InferenceStatus::Success
         && termination == TerminationKind::ProviderTerminal
-        && stop_reason.is_some_and(|reason| matches!(reason, "stop" | "end_turn" | "stop_sequence"))
+        && stop_reason.is_some_and(|reason| matches!(reason, "stop" | "end_turn" | "stop_sequence")
+            || (called_tools && matches!(reason, "tool_calls" | "tool_use" | "function_call")))
 }
 
 #[cfg(test)]
@@ -56,6 +58,7 @@ mod tests {
                 InferenceStatus::Success,
                 TerminationKind::ProviderTerminal,
                 Some(stop_reason),
+                false,
             ));
         }
         for (status, termination, stop_reason) in [
@@ -80,7 +83,7 @@ mod tests {
                 Some("length"),
             ),
         ] {
-            assert!(!generation_complete(status, termination, stop_reason));
+            assert!(!generation_complete(status, termination, stop_reason, false));
         }
     }
 }
