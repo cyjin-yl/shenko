@@ -245,7 +245,7 @@ impl Drop for Span {
     }
 }
 
-pub(crate) fn measure<T>(phase: &'static str, work: impl FnOnce() -> T) -> T {
+pub fn measure<T>(phase: &'static str, work: impl FnOnce() -> T) -> T {
     let _phase = Phase::new(phase);
     work()
 }
