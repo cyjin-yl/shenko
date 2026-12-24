@@ -106,6 +106,11 @@ struct FrozenInput {
     stdin_digest: Digest,
     timeout_secs: u64,
     resolved_tool: ResolvedTool,
+    /// What the records mounts of this run show.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    records: Option<crate::RecordScope>,
+    #[serde(skip)]
+    record_trees: shenko_wasm::RecordTrees,
 }
 
 /// The exact artifact identity the operation bound to, sealed into the
@@ -330,6 +335,10 @@ impl WasiExecHandler {
         self.enforce_plugin_root_lifecycle(&record, &invocation.task_invocation.software_generation)?;
         // The frozen mount closure this run will actually hand the guest.
         let mounts = input.mount_profile.resolve(&self.mounts);
+        let (records, record_trees) =
+            crate::open_record_mounts(&self.store, &self.data_dir, &mounts, &invocation.task,
+                invocation.child_tools.as_deref())
+                .map_err(PrepareError::Fault)?;
         // A package's declared requirements are admitted against that real
         // grant plus the explicit environment — never against its own claims.
         // An unrecorded declaration produces no problems: the run keeps exactly
@@ -402,6 +411,8 @@ impl WasiExecHandler {
             stdin_digest: Digest::blake3(&stdin),
             timeout_secs: input.timeout_secs.unwrap_or(60),
             resolved_tool,
+            records,
+            record_trees,
         };
         Ok((frozen, bytes, stdin))
     }
@@ -533,6 +544,7 @@ impl WasiExecHandler {
                 .iter()
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect();
+            command.records = frozen.record_trees;
             command.network = shenko_wasm::NetworkAdmission::from_granted_targets(&frozen.network)?;
             command.control = WasiRunControl {
                 deadline: Some(Duration::from_secs(frozen.timeout_secs)),
@@ -656,7 +668,9 @@ impl WasiExecHandler {
         let resolved_tool = frozen.resolved_tool.clone();
         let mount_profile = frozen.mount_profile;
         let no_writable_reach = frozen.network.is_empty()
-            && frozen.mounts.iter().all(|mount| mount.mode == MountMode::ReadOnly);
+            && frozen.mounts.iter().all(|mount| {
+                matches!(mount.mode, MountMode::ReadOnly | MountMode::Records)
+            });
 
         let input_ref = self.seal(&frozen, "wasi-exec-frozen-input")?;
         let bindings = ResourceBindings {
@@ -901,6 +915,8 @@ impl WasiExecHandler {
                 capabilities: shenko_node::PackageDeclaration::unrecorded(),
                 locked: None,
             },
+            records: None,
+            record_trees: Default::default(),
         };
         let input_ref = self.seal(&frozen, "wasi-exec-frozen-input")?;
         let bindings = ResourceBindings {
@@ -1019,7 +1035,8 @@ impl NativeTaskHandler for WasiExecHandler {
                  环境变量、宿主能力、网络目标）按本次真实授权逐项核验，未满足时返回 \
                  TOOL_CAPABILITY_UNSUPPORTED/TOOL_MOUNT_*/TOOL_ENV_MISSING 等明确原因，\
                  不会降级运行。截止/取消在 guest epoch \
-                 checkpoint 生效；阻塞 host call 不承诺硬期限，worker 总会 join。"
+                 checkpoint 生效；阻塞 host call 不承诺硬期限，worker 总会 join。\
+                 /memory 旁还有只读的 /skills、/tools、/history，可用 ls、cat、grep -r 查找。"
                     .into(),
             ),
         })

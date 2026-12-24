@@ -295,6 +295,9 @@ pub(crate) async fn install_native_definitions(
     // Real named-WASM-tool execution: wasi.exec resolves this
     // installation's own unit inventory and runs their verified
     // artifact bytes in the real WasmRuntime under the home mounts.
+    // /skills, /tools and /history stand beside the manifest's own mounts.
+    let mut wasi_mounts = wasi_mounts;
+    wasi_mounts.extend(shenko_exec_host::record_mounts());
     let wasi_handler: Arc<dyn shenko_kernel::task::NativeTaskHandler> =
         Arc::new(shenko_exec_host::WasiExecHandler::new(
             Arc::clone(store),

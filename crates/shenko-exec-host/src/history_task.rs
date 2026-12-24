@@ -84,6 +84,16 @@ struct FrozenInput {
     query: FrozenQuery,
 }
 
+/// The one raw session a task may read: that of the subject branch it came from.
+pub(crate) fn own_session(store: &Store, task: &TaskRecord) -> Result<EntityId> {
+    let (head, _) = store.load_subject(task.agent_id)?;
+    let step_id = task.created_by_step_id.context("history_task_has_no_subject_step")?;
+    store
+        .get_step(&head.branch_id, step_id)?
+        .context("history_task_origin_is_outside_current_subject_branch")?;
+    Ok(EntityId(head.branch_id.0))
+}
+
 pub struct HistoryHandler {
     store: Arc<Store>,
 }
@@ -464,18 +474,8 @@ impl HistoryHandler {
             invocation.task.kind == "history.query" && invocation.task.definition_version == 1,
             "history_task_identity_mismatch"
         );
-        let (head, _) = self.store.load_subject(invocation.task.agent_id)?;
-        let step_id = invocation
-            .task
-            .created_by_step_id
-            .context("history_task_has_no_subject_step")?;
-        self.store
-            .get_step(&head.branch_id, step_id)?
-            .context("history_task_origin_is_outside_current_subject_branch")?;
-        let frozen = self.freeze(
-            std::mem::take(&mut invocation.input),
-            EntityId(head.branch_id.0),
-        )?;
+        let session_id = own_session(&self.store, &invocation.task)?;
+        let frozen = self.freeze(std::mem::take(&mut invocation.input), session_id)?;
         let input_ref = self.seal(&frozen, "history-query-frozen-input")?;
         let (mut operation, mut attempt) =
             self.operation_parts(&invocation, frozen.session_id, input_ref)?;

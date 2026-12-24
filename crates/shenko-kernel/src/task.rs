@@ -107,6 +107,9 @@ pub struct ChildToolOutcome {
 /// authority and their durable effects.
 #[async_trait]
 pub trait ChildToolRuntime: Send + Sync + 'static {
+    /// Every registered tool, whoever may call it.
+    fn installed_tools(&self) -> Vec<InstalledTool>;
+
     /// The installed description of every allowed tool that is actually
     /// registered. An allowed tool the registry does not have is not
     /// offered: the child's catalog is the runtime's truth, not a wish.
@@ -122,6 +125,17 @@ pub trait ChildToolRuntime: Send + Sync + 'static {
         authority: &AuthorityRef,
         cancellation: CancellationToken,
     ) -> anyhow::Result<ChildToolOutcome>;
+}
+
+/// One registered tool as its own registration describes it.
+#[derive(Debug, Clone)]
+pub struct InstalledTool {
+    pub kind: String,
+    pub version: u32,
+    pub purpose: String,
+    pub input_schema: serde_json::Value,
+    /// The subject itself may call it without going through a model child.
+    pub subject_may_call: bool,
 }
 
 /// A transient local admission refusal before any external operation was armed.

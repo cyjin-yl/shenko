@@ -22,7 +22,7 @@ required-features = ["compat-mcp"]
 default = ["compat-mcp", "compat-skill"]
 compat-mcp = ["dep:shenko-compat-mcp"]
 compat-poppy = ["compat-mcp", "dep:shenko-compat-poppy", "dep:ring", "dep:url", "dep:reqwest", "dep:zeroize"]
-compat-skill = ["dep:shenko-compat-skill", "dep:cap-std", "dep:cap-fs-ext"]
+compat-skill = ["shenko-exec-host/compat-skill", "dep:shenko-compat-skill", "dep:cap-std", "dep:cap-fs-ext"]
 
 [dependencies]
 async-trait = { workspace = true }

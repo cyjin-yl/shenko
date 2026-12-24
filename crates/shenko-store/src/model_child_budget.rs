@@ -8,7 +8,7 @@ use shenko_types::{
     ids::EntityId,
     object::{Digest, ObjectRef},
     operation::OperationRecord,
-    output::ModelChildBudget,
+    output::{ModelChildBudget, ModelChildTool},
     task::{TaskOwner, TaskRecord},
 };
 
@@ -117,6 +117,27 @@ impl Store {
         )?;
         ensure!(budget.is_finite(), "model child budget is not finite");
         Ok(budget)
+    }
+
+    /// The nearest model child above a task, and the tools its sealed contract
+    /// grants it. `None` when no model child owns the task.
+    pub fn granting_model_child(
+        &self,
+        task_id: EntityId,
+    ) -> Result<Option<(EntityId, Vec<ModelChildTool>)>> {
+        let mut task = self.get_task(task_id)?.context("task missing")?;
+        for _ in 0..64 {
+            let TaskOwner::Task { id } = task.owner else {
+                return Ok(None);
+            };
+            task = self.get_task(id)?.context("task owner missing")?;
+            if task.kind == MODEL_CHILD_KIND {
+                let contract = self.model_child_contract(&task)?;
+                let tools = contract.pointer("/spec/tools").cloned().unwrap_or_else(|| serde_json::json!([]));
+                return Ok(Some((task.task_id, serde_json::from_value(tools)?)));
+            }
+        }
+        Ok(None)
     }
 
     pub fn model_child_budget_usage(&self, task_id: EntityId) -> Result<ModelChildBudgetUsage> {

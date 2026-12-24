@@ -512,6 +512,8 @@ mod tests {
 
     #[async_trait]
     impl ChildToolRuntime for FakeTools {
+        fn installed_tools(&self) -> Vec<shenko_kernel::task::InstalledTool> { Vec::new() }
+
         fn describe_tools(
             &self,
             _allowed: &[shenko_types::output::ModelChildTool],

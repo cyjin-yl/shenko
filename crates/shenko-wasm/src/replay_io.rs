@@ -173,6 +173,7 @@ pub fn abi_identity() -> String {
     let mut hash = blake3::Hasher::new();
     hash.update(include_bytes!("p1.rs"));
     hash.update(include_bytes!("runtime.rs"));
+    hash.update(include_bytes!("records.rs"));
     hash.update(include_bytes!("../Cargo.toml"));
     format!("wasi-preview1:shenko-p1:{}", hash.finalize().to_hex())
 }

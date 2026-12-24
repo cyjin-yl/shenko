@@ -149,6 +149,20 @@ pub struct NativeToolRuntime {
 
 #[async_trait]
 impl ChildToolRuntime for NativeToolRuntime {
+    fn installed_tools(&self) -> Vec<shenko_kernel::task::InstalledTool> {
+        let registry = self.service.registry.read();
+        registry.current.iter().filter_map(|((kind, version), digest)| {
+            let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
+            Some(shenko_kernel::task::InstalledTool {
+                kind: kind.clone(),
+                version: *version,
+                purpose: registered.descriptor.prompt_section.clone().unwrap_or_default(),
+                input_schema: registered.handler.input_schema(),
+                subject_may_call: subject_may_call(kind),
+            })
+        }).collect()
+    }
+
     fn describe_tools(
         &self,
         allowed: &[shenko_types::output::ModelChildTool],
@@ -165,6 +179,11 @@ impl ChildToolRuntime for NativeToolRuntime {
     ) -> anyhow::Result<ChildToolOutcome> {
         self.service.call_tool_cancellable(call, parent, authority, cancellation).await
     }
+}
+
+/// What the subject may call directly.
+fn subject_may_call(kind: &str) -> bool {
+    kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind)
 }
 
 #[derive(Clone)]
@@ -1053,7 +1072,7 @@ impl NativeChildService {
         registry.current.iter().filter_map(|((kind, version), digest)| {
             let offered = match allowed {
                 Some(grants) => grants.iter().any(|grant| grant.kind == *kind && grant.definition_version == *version),
-                None => kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind),
+                None => subject_may_call(kind),
             };
             if !offered { return None; }
             let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;

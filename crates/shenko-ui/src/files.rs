@@ -150,6 +150,7 @@ fn mode_name(mode: &MountMode) -> &'static str {
         MountMode::ReadOnly => "read_only",
         MountMode::ReadWrite => "read_write",
         MountMode::CopyOnWrite => "copy_on_write",
+        MountMode::Records => "records",
     }
 }
 

@@ -77,6 +77,10 @@ pub use awareness_host::*;
 pub mod wasi_task;
 pub use wasi_task::*;
 
+mod record_history;
+pub mod record_mounts;
+pub use record_mounts::*;
+
 pub mod contact_task;
 pub use contact_task::*;
 

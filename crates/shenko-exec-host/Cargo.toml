@@ -5,6 +5,10 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 
+[features]
+# The other files of an installed Agent Skill in the /skills mount.
+compat-skill = ["dep:shenko-compat", "dep:shenko-compat-skill"]
+
 [dependencies]
 schemars.workspace = true
 shenko-exec-ssh = { path = "../shenko-exec-ssh" }
@@ -21,6 +25,8 @@ shenko-kernel = { path = "../shenko-kernel" }
 shenko-identity = { path = "../shenko-identity" }
 shenko-context-policy = { path = "../shenko-context-policy", features = ["store"] }
 shenko-document = { path = "../shenko-document" }
+shenko-compat = { path = "../shenko-compat", optional = true }
+shenko-compat-skill = { path = "../shenko-compat-skill", optional = true }
 cordis-core.workspace = true
 blake3 = { workspace = true }
 base64 = { workspace = true }

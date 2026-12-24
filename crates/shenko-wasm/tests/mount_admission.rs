@@ -183,6 +183,7 @@ fn unenterable_declared_source_is_reported_as_inaccessible() -> Result<()> {
                 MountSpec::new(locked.clone(), "/locked", MountMode::ReadOnly, false, false),
             ],
             &home,
+            &Default::default(),
         )
         .map(|_| ())
         .expect_err("admission of an unenterable mount succeeded");
@@ -295,6 +296,7 @@ fn refused_cow_admission_leaves_no_managed_workspace_state() -> Result<()> {
                 MountSpec::cow(locked.clone(), "/base", "main", "locked", true, true),
             ],
             &locked_home,
+            &Default::default(),
         )
         .map(|_| ())
         .expect_err("admission of an unenterable COW base succeeded");

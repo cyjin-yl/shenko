@@ -295,6 +295,8 @@ pub const HOME_GUEST_PATH: &str = "/home";
 pub struct WasiCommand<I, O, E> {
     pub arguments: Vec<String>,
     pub environment: Vec<(String, String)>,
+    /// What serves the `MountMode::Records` mounts of this run.
+    pub records: crate::RecordTrees,
     /// Total guest instruction fuel and linear-memory ceiling for this store.
     pub limits: WasiResourceLimits,
     pub replay_io: Option<crate::replay_io::ReplayIo>,
@@ -324,6 +326,7 @@ impl<I, O, E> WasiCommand<I, O, E> {
         Self {
             arguments: Vec::new(),
             environment: Vec::new(),
+            records: Default::default(),
             limits: WasiResourceLimits::default(),
             replay_io: None,
             control: WasiRunControl::default(),
@@ -711,7 +714,7 @@ where
     debug!(stage = "compile_finished", compile_secs = compilation_started.elapsed().as_secs_f64(),
         run_elapsed_secs = run_started.elapsed().as_secs_f64(), "WASI run timing");
 
-    let bindings = admit_mounts(mounts, home)?;
+    let bindings = admit_mounts(mounts, home, &command.records)?;
     let stdio = StdioStreams::from_async(command.stdin.async_stream(),
         command.stdout.async_stream(), command.stderr.async_stream());
     let mut host = P1Host::new(bindings, stdio, command.arguments, command.environment)?;
@@ -885,7 +888,7 @@ impl WasmRuntime {
         validate_mounts(&self.mounts, &self.home_dir)?;
         let module = Module::new(&self.engine, wasm_or_wat)
             .map_err(|error| anyhow!("compile stateful WASI module: {error}"))?;
-        let bindings = admit_mounts(&self.mounts, &self.home_dir)?;
+        let bindings = admit_mounts(&self.mounts, &self.home_dir, &Default::default())?;
         let stdio = StdioStreams::from_async(
             command.stdin.async_stream(),
             command.stdout.async_stream(),

@@ -28,6 +28,9 @@ pub enum MountMode {
     ReadOnly,
     ReadWrite,
     CopyOnWrite,
+    /// Read-only files made on demand by the run's [`crate::RecordTree`].
+    /// The mount has no host directory, so `source` is empty.
+    Records,
 }
 
 /// One declared mount. `source` is a host path; for `CopyOnWrite` it is the
@@ -143,6 +146,13 @@ impl MountSpec {
         }
     }
 
+    /// Declare a records mount. The run must supply a tree for it.
+    pub fn records(guest_path: impl Into<String>) -> Self {
+        let mut spec = Self::new(PathBuf::new(), guest_path, MountMode::Records, false, false);
+        spec.writable = false;
+        spec
+    }
+
     /// Effective COW workspace id (defaults to the home default workspace).
     pub fn workspace(&self) -> &str {
         self.workspace.as_deref().unwrap_or(DEFAULT_WORKSPACE)
@@ -180,6 +190,13 @@ impl MountSpec {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.mode == MountMode::Records {
+            if !self.source.as_os_str().is_empty() || self.writable {
+                bail!("WASM_PROFILE_UNAVAILABLE: records mount {} has a host source or write permission",
+                    self.guest_path);
+            }
+            return validate_guest_path(&self.guest_path);
+        }
         if !self.source.is_absolute() {
             bail!(
                 "DATA_PATH_CONFLICT: mount source must be absolute: {}",
@@ -264,6 +281,9 @@ pub fn validate_mounts(mounts: &[MountSpec], home_dir: &Path) -> Result<()> {
                     home_dir.display()
                 );
             }
+        }
+        if mount.mode == MountMode::Records {
+            continue;
         }
         let canonical = mount.source.canonicalize().map_err(|error| {
             anyhow!(
@@ -447,6 +467,8 @@ pub enum MountBacking {
         /// writes.
         writable: bool,
     },
+    /// Read-only files served by the host.
+    Records(Arc<dyn crate::RecordTree>),
 }
 
 impl MountBacking {
@@ -454,6 +476,7 @@ impl MountBacking {
         match self {
             Self::Direct { writable, .. } => *writable,
             Self::CopyOnWrite { writable, .. } => *writable,
+            Self::Records(_) => false,
         }
     }
 }
@@ -477,7 +500,11 @@ pub struct MountBinding {
 /// mounts the readonly base plus the branch overlay under the admitted home
 /// handle — and returns the bindings in declaration order. Guest fds
 /// `3..3+len` correspond to these bindings, matching the preopen contract.
-pub fn admit_mounts(mounts: &[MountSpec], home_dir: &Path) -> Result<Vec<MountBinding>> {
+pub fn admit_mounts(
+    mounts: &[MountSpec],
+    home_dir: &Path,
+    records: &crate::RecordTrees,
+) -> Result<Vec<MountBinding>> {
     validate_mounts(mounts, home_dir)?;
     let home = OwnedDir::admit_absolute(home_dir)
         .with_context(|| format!("admit home {}", home_dir.display()))?;
@@ -487,6 +514,15 @@ pub fn admit_mounts(mounts: &[MountSpec], home_dir: &Path) -> Result<Vec<MountBi
     // one run owning the branch twice is still one writer.
     let mut claims: BTreeMap<(String, String), cow::BranchWriter> = BTreeMap::new();
     for spec in mounts {
+        if spec.mode == MountMode::Records {
+            out.push(MountBinding {
+                spec: spec.clone(),
+                backing: MountBacking::Records(records.at(&spec.guest_path)?),
+                branch: None,
+                writer: None,
+            });
+            continue;
+        }
         // The declared source is admitted before any managed workspace state
         // exists: a mount that cannot be entered must not leave a branch
         // overlay, tombstone set or workspace directory behind in the home.
@@ -514,6 +550,7 @@ pub fn admit_mounts(mounts: &[MountSpec], home_dir: &Path) -> Result<Vec<MountBi
                 None,
                 None,
             ),
+            MountMode::Records => unreachable!("bound above"),
             MountMode::CopyOnWrite => {
                 let branch = Arc::new(
                     cow::BranchStore::open(&home, spec.workspace(), spec.branch())

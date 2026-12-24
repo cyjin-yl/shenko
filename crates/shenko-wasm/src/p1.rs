@@ -17,6 +17,7 @@
 
 use crate::fsx;
 use crate::mount::{MountBacking, MountBinding};
+use crate::records::RecordHandle;
 use crate::revoke::{RevocationState, WriteInFlight, permits_write};
 use crate::net::{AdmittedSocket, NetIoError, NetworkAdmission, NetworkStart};
 use crate::runtime::{RunStop, WasiRunOutcome};
@@ -139,6 +140,11 @@ fn net_err<T>(error: NetIoError) -> Result<T, types::Error> {
     Err(socket_error(error))
 }
 
+fn record_err(error: ::anyhow::Error) -> types::Error {
+    tracing::warn!(error = %format!("{error:#}"), "records mount read failed");
+    types::Errno::Io.into()
+}
+
 fn fault<T>(message: impl std::fmt::Display) -> Result<T, types::Error> {
     Err(types::Error::trap(anyhow!("{message}")))
 }
@@ -259,6 +265,8 @@ enum FdEntry {
     Stderr(Box<dyn Write + Send + Sync>),
     File(FileHandle),
     Dir(DirHandle),
+    /// A file or directory the host serves from its records.
+    Record(RecordHandle),
     /// A target-bound host socket. Preview1 has no socket-creation call, so
     /// the host opened this descriptor from the run's network admission
     /// before the guest existed; the guest can only use it, never create,
@@ -332,6 +340,12 @@ impl P1Host {
         fds.push(Some(FdEntry::Stdout(stdio.stdout)));
         fds.push(Some(FdEntry::Stderr(stdio.stderr)));
         for (index, binding) in mounts.iter().enumerate() {
+            if let MountBacking::Records(tree) = &binding.backing {
+                let root = RecordHandle::open(index, Arc::clone(tree), String::new())?
+                    .context("records mount has no root directory")?;
+                fds.push(Some(FdEntry::Record(root)));
+                continue;
+            }
             let (overlay, base) = match &binding.backing {
                 MountBacking::Direct { root, .. } => (
                     Some(root.dir().try_clone().context("clone mount handle")?),
@@ -346,6 +360,7 @@ impl P1Host {
                     ),
                     Some(base.dir().try_clone().context("clone base handle")?),
                 ),
+                MountBacking::Records(_) => unreachable!("handled above"),
             };
             fds.push(Some(FdEntry::Dir(DirHandle {
                 mount: index,
@@ -495,6 +510,7 @@ impl P1Host {
         let (identity, directory) = match self.fds.get(u32::from(fd) as usize).and_then(Option::as_ref) {
             Some(FdEntry::File(file)) => (format!("{:?}:{:?}", file.mount, file.rel), false),
             Some(FdEntry::Dir(dir)) => (format!("{:?}:{:?}", dir.mount, dir.rel), true),
+            Some(FdEntry::Record(entry)) => (format!("{:?}:{:?}", entry.mount, entry.path), entry.stat.directory),
             _ => return Err(types::Errno::Badf.into()),
         };
         io.input("path_open", request, 64 * 1024,
@@ -508,6 +524,8 @@ impl P1Host {
         let identity = match self.fds.get(u32::from(fd) as usize).and_then(Option::as_ref)
             .ok_or(types::Errno::Badf)? {
             FdEntry::File(file) => format!("{:?}:{:?}:{}", file.mount, file.rel, offset.unwrap_or(file.cursor)),
+            FdEntry::Record(entry) if entry.stat.directory => return Err(types::Errno::Isdir.into()),
+            FdEntry::Record(entry) => format!("{:?}:{:?}:{}", entry.mount, entry.path, offset.unwrap_or(entry.cursor)),
             FdEntry::Recorded { identity, cursor, directory: false } => format!("{identity}:{}", offset.unwrap_or(*cursor)),
             FdEntry::Stdin(_) => "stdin".into(),
             _ => return Err(types::Errno::Badf.into()),
@@ -523,6 +541,11 @@ impl P1Host {
                     if !file.readable { return Err(types::Errno::Perm.into()); }
                     let n = Self::read_file_at(&mut file.file, offset.unwrap_or(file.cursor), &mut bytes).map_err(errno_from_io)?;
                     if offset.is_none() { file.cursor = file.cursor.saturating_add(n as u64); }
+                    n
+                },
+                FdEntry::Record(entry) => {
+                    let n = entry.read_at(offset.unwrap_or(entry.cursor), &mut bytes).map_err(record_err)?;
+                    if offset.is_none() { entry.cursor = entry.cursor.saturating_add(n as u64); }
                     n
                 },
                 _ => return Err(types::Errno::Spipe.into()),
@@ -584,7 +607,7 @@ impl P1Host {
                     .try_clone()
                     .map_err(|e| types::Error::trap(anyhow!("clone direct layer: {e}")))?,
             )),
-            MountBacking::CopyOnWrite { .. } => Ok(None),
+            MountBacking::CopyOnWrite { .. } | MountBacking::Records(_) => Ok(None),
         }
     }
 
@@ -629,8 +652,24 @@ impl P1Host {
         self.replay_guard("unrecorded_path_observation_or_effect")?;
         match self.fd(fd)? {
             FdEntry::Dir(handle) => Ok(handle),
+            // Lookups on a records mount do not come here; every other path
+            // operation would change it.
+            FdEntry::Record(_) => Err(types::Errno::Rofs.into()),
             _ => Err(types::Errno::Notdir.into()),
         }
+    }
+
+    /// The entry `path` names when `dirfd` is on a records mount, else `None`.
+    fn record_at(&self, dirfd: types::Fd, path: &str) -> Result<Option<RecordHandle>, types::Error> {
+        let FdEntry::Record(dir) = self.fd(dirfd)? else { return Ok(None); };
+        self.replay_guard("unrecorded_path_observation_or_effect")?;
+        let MountBacking::Records(tree) = &self.binding(dir.mount)?.backing else {
+            return Err(types::Errno::Badf.into());
+        };
+        let path = Self::normalize(Path::new(&dir.path), path)?;
+        let names: Vec<&str> = path.iter().filter_map(|name| name.to_str()).collect();
+        let entry = RecordHandle::open(dir.mount, Arc::clone(tree), names.join("/")).map_err(record_err)?;
+        Ok(Some(entry.ok_or(types::Errno::Noent)?))
     }
 
     fn file_handle_mut(&mut self, fd: types::Fd) -> Result<&mut FileHandle, types::Error> {
@@ -1346,6 +1385,9 @@ impl P1Host {
                 }
                 Ok(rights)
             }
+            FdEntry::Record(entry) if entry.stat.directory => Ok(READ_DIR),
+            FdEntry::Record(_) => Ok(types::Rights::FD_READ
+                | types::Rights::FD_SEEK | types::Rights::FD_TELL | types::Rights::FD_FILESTAT_GET),
             FdEntry::Dir(handle) => {
                 let mut rights = READ_DIR;
                 if self.mount_writable(handle.mount)? {
@@ -1395,6 +1437,20 @@ impl P1Host {
             atim: Self::nanos(meta.atime(), meta.atime_nsec()),
             mtim: Self::nanos(meta.mtime(), meta.mtime_nsec()),
             ctim: Self::nanos(meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+
+    fn record_stat(entry: &RecordHandle) -> types::Filestat {
+        types::Filestat {
+            // A device number no host file has, one per mount.
+            dev: u64::MAX - entry.mount as u64,
+            ino: pseudo_inode(true, entry.mount, Path::new(&entry.path)),
+            filetype: if entry.stat.directory { types::Filetype::Directory } else { types::Filetype::RegularFile },
+            nlink: 1,
+            size: entry.stat.size,
+            atim: entry.stat.modified,
+            mtim: entry.stat.modified,
+            ctim: entry.stat.modified,
         }
     }
 
@@ -1481,6 +1537,7 @@ fn layer_roots(binding: &MountBinding) -> (Option<&cap_std::fs::Dir>, Option<&ca
         MountBacking::CopyOnWrite { base, store, .. } => {
             (Some(store.overlay_dir()), Some(base.dir()))
         }
+        MountBacking::Records(_) => (None, None),
     }
 }
 
@@ -1488,8 +1545,16 @@ fn layer_roots(binding: &MountBinding) -> (Option<&cap_std::fs::Dir>, Option<&ca
 fn mount_tombstones(binding: &MountBinding) -> Option<&crate::cow::Tombstones> {
     match &binding.backing {
         MountBacking::CopyOnWrite { store, .. } => Some(&store.tombstones),
-        MountBacking::Direct { .. } => None,
+        MountBacking::Direct { .. } | MountBacking::Records(_) => None,
     }
+}
+
+/// Stable pseudo-inode of a directory entry.
+fn pseudo_inode(in_overlay: bool, mount: usize, rel: &Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (in_overlay, mount, rel).hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Effective children of a directory handle: overlay ∪ base − tombstones,
@@ -1751,6 +1816,8 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
             FdEntry::File(_) | FdEntry::Recorded { directory: false, .. } => types::Filetype::RegularFile,
             FdEntry::Recorded { directory: true, .. } => types::Filetype::Directory,
             FdEntry::Dir(_) => types::Filetype::Directory,
+            FdEntry::Record(entry) if entry.stat.directory => types::Filetype::Directory,
+            FdEntry::Record(_) => types::Filetype::RegularFile,
             // Preview1 has one byte-stream socket filetype; a listening
             // socket is reported the same way (it is only ever accepted on,
             // which its rights express).
@@ -1784,6 +1851,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
                 handle.append = flags.contains(types::Fdflags::APPEND);
                 Ok(())
             }
+            FdEntry::Record(_) => Ok(()),
             // A socket has no append or synchronised-I/O mode; only NONBLOCK
             // is representable, and it changes whether guest calls block.
             FdEntry::Socket(handle) => {
@@ -1824,6 +1892,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
             // exposes no socket-stat call; refuse instead of inventing a size
             // or inode.
             FdEntry::Socket(_) => Err(types::Errno::Notsup.into()),
+            FdEntry::Record(entry) => Ok(Self::record_stat(entry)),
             FdEntry::File(handle) => {
                 let meta = fsx::file_metadata(&handle.file).map_err(|e| {
                     types::Error::trap(anyhow!("fd_filestat_get: {e}"))
@@ -2125,6 +2194,11 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
                         .map_err(|_| types::Error::trap(anyhow!("preopen name too long")))?,
                 }))
             }
+            FdEntry::Record(entry) if entry.path.is_empty() => {
+                Ok(types::Prestat::Dir(types::PrestatDir {
+                    pr_name_len: self.binding(entry.mount)?.spec.guest_path.len() as u32,
+                }))
+            }
             _ => Err(types::Errno::Badf.into()),
         }
     }
@@ -2138,6 +2212,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
     ) -> Result<(), types::Error> {
         let guest_path = match self.fd(fd)? {
             FdEntry::Dir(handle) => self.binding(handle.mount)?.spec.guest_path.clone(),
+            FdEntry::Record(entry) if entry.path.is_empty() => self.binding(entry.mount)?.spec.guest_path.clone(),
             _ => return Err(types::Errno::Badf.into()),
         };
         if (path_max_len as usize) < guest_path.len() {
@@ -2201,6 +2276,15 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
                     .map_err(|e| types::Error::trap(anyhow!("seek: {e}")))?;
                 Ok(handle.cursor)
             }
+            FdEntry::Record(entry) if !entry.stat.directory => {
+                let base = match whence {
+                    types::Whence::Set => 0,
+                    types::Whence::Cur => entry.cursor as i128,
+                    types::Whence::End => entry.stat.size as i128,
+                };
+                entry.cursor = u64::try_from(base + offset as i128).map_err(|_| types::Errno::Inval)?;
+                Ok(entry.cursor)
+            }
             _ => Err(types::Errno::Spipe.into()),
         }
     }
@@ -2211,7 +2295,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
                 .file
                 .sync_all()
                 .map_err(|e| types::Error::trap(anyhow!("fd_sync: {e}")))?,
-            FdEntry::Dir(_) => {}
+            FdEntry::Dir(_) | FdEntry::Record(_) => {}
             _ => return Err(types::Errno::Badf.into()),
         }
         Ok(())
@@ -2224,6 +2308,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
     ) -> Result<types::Filesize, types::Error> {
         match self.fd(fd)? {
             FdEntry::File(handle) => Ok(handle.cursor),
+            FdEntry::Record(entry) if !entry.stat.directory => Ok(entry.cursor),
             _ => Err(types::Errno::Spipe.into()),
         }
     }
@@ -2236,29 +2321,35 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
         buf_len: types::Size,
         cookie: types::Dircookie,
     ) -> Result<types::Size, types::Error> {
-        let handle = match self.fd(fd)? {
-            FdEntry::Dir(handle) => handle.clone(),
+        // Name, type and inode of every child, in cookie order.
+        let children: Vec<(OsString, types::Filetype, u64)> = match self.fd(fd)? {
+            FdEntry::Dir(handle) => {
+                let tombstones = mount_tombstones(self.binding(handle.mount)?);
+                effective_children(handle, tombstones)?.into_iter()
+                    .map(|(name, meta, in_overlay)| {
+                        let inode = pseudo_inode(in_overlay, handle.mount, &handle.rel.join(&name));
+                        (name, Self::filetype_of(&meta), inode)
+                    })
+                    .collect()
+            }
+            FdEntry::Record(handle) if handle.stat.directory => {
+                self.replay_guard("fd_readdir")?;
+                handle.list().map_err(record_err)?.ok_or(types::Errno::Noent)?.iter()
+                    .map(|entry| {
+                        let filetype = if entry.directory { types::Filetype::Directory } else { types::Filetype::RegularFile };
+                        let inode = pseudo_inode(true, handle.mount, &Path::new(&handle.path).join(&entry.name));
+                        (OsString::from(&entry.name), filetype, inode)
+                    })
+                    .collect()
+            }
             _ => return Err(types::Errno::Notdir.into()),
         };
-        let binding = self.binding(handle.mount)?;
-        let tombstones = match &binding.backing {
-            MountBacking::CopyOnWrite { store, .. } => Some(&store.tombstones),
-            _ => None,
-        };
-        let children = effective_children(&handle, tombstones)?;
         let mut written = 0usize;
         let mut index = cookie as usize;
         let dirent_size = types::Dirent::guest_size() as usize;
         while index < children.len() {
-            let (name, meta, in_overlay) = &children[index];
-            let filetype = Self::filetype_of(meta);
-            // Stable pseudo-inode: hash of (layer, mount, rel path).
-            let identity = {
-                use std::hash::{Hash, Hasher};
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                (in_overlay, handle.mount, handle.rel.join(name)).hash(&mut hasher);
-                hasher.finish()
-            };
+            let (name, filetype, identity) = &children[index];
+            let (filetype, identity) = (*filetype, *identity);
             let name_bytes = name.as_encoded_bytes();
             let entry_len = dirent_size + name_bytes.len();
             let remaining = buf_len as usize - written;
@@ -2355,6 +2446,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
         path: GuestPtr<str>,
     ) -> Result<types::Filestat, types::Error> {
         let path = read_path(memory, path)?;
+        if let Some(entry) = self.record_at(dirfd, &path)? {
+            return Ok(Self::record_stat(&entry));
+        }
         let follow = flags.contains(types::Lookupflags::SYMLINK_FOLLOW);
         let (parent, name) = self.resolve_parent(dirfd, &path, follow)?;
         let rel = parent.rel.join(&name);
@@ -2526,6 +2620,21 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
             }
             return Ok(fd);
         }
+        if matches!(self.fd(dirfd)?, FdEntry::Record(_)) {
+            if fs_rights_base.contains(types::Rights::FD_WRITE)
+                || oflags.intersects(types::Oflags::CREAT | types::Oflags::TRUNC)
+                || fdflags.contains(types::Fdflags::APPEND)
+            {
+                return Err(types::Errno::Rofs.into());
+            }
+            let entry = self.record_at(dirfd, &path)?.expect("a records descriptor");
+            if oflags.contains(types::Oflags::DIRECTORY) && !entry.stat.directory {
+                return Err(types::Errno::Notdir.into());
+            }
+            let fd = self.alloc_fd(FdEntry::Record(entry));
+            self.record_open(open_request.as_bytes(), fd)?;
+            return Ok(fd);
+        }
         if fs_rights_base.contains(types::Rights::FD_WRITE)
             || oflags.contains(types::Oflags::CREAT)
             || oflags.contains(types::Oflags::TRUNC)
@@ -2599,6 +2708,9 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
         buf_len: types::Size,
     ) -> Result<types::Size, types::Error> {
         let path = read_path(memory, path)?;
+        if self.record_at(dirfd, &path)?.is_some() {
+            return Err(types::Errno::Inval.into()); // not a symbolic link
+        }
         let (parent, name) = self.resolve_parent(dirfd, &path, false)?;
         let binding = self.binding(parent.mount)?;
         let (overlay_dir, base_dir) = parent.layer_dirs();
@@ -2970,7 +3082,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
                         // EOF) in bounded slices, so a cancellation or the
                         // deadline ends the poll instead of parking the run.
                         self.socket_readiness(fd, false)?;
-                    } else if !matches!(self.fd(fd)?, FdEntry::Stdin(_) | FdEntry::File(_)) {
+                    } else if !matches!(self.fd(fd)?, FdEntry::Stdin(_) | FdEntry::File(_) | FdEntry::Record(_)) {
                         return Err(types::Errno::Badf.into());
                     }
                     // Stdin adapters and regular files report ready; a
@@ -3345,7 +3457,7 @@ mod tests {
             false,
         );
         let spec = MountSpec::new(source.clone(), "/mnt", MountMode::ReadOnly, true, false);
-        let bindings = admit_mounts(&[home_spec, spec], &home)?;
+        let bindings = admit_mounts(&[home_spec, spec], &home, &Default::default())?;
         let mut host = P1Host::new(
             bindings,
             StdioStreams {

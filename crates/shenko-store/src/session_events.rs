@@ -6,6 +6,7 @@ use shenko_types::error::ShenkoError;
 use shenko_types::ids::EntityId;
 
 use crate::store::Store;
+pub static ZZ_QUERIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0); // ZZ
 
 /// One committed `session_events` row, exactly as stored.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -16,6 +17,18 @@ pub struct StoredSessionEvent {
     pub event_type: String,
     pub role: String,
     pub data: String,
+}
+
+/// One event as [`Store::session_event_index`] lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEventHead {
+    pub seq: i64,
+    pub created_at: String,
+    /// Bytes of the event's data.
+    pub bytes: u64,
+    /// For a received event: a JSON array of the provider, account, tenant,
+    /// conversation, reply target kind and reply target id its channel stated.
+    pub address: Option<String>,
 }
 
 /// One immutable raw-session descriptor. `started_at` is source time when
@@ -157,6 +170,75 @@ impl Store {
         drop(stmt);
         drop(conn);
         rows.into_iter().map(parse_row).collect()
+    }
+
+    /// The next page of a session's index, in seq order: which events there
+    /// are, when, how large and in which conversation, without their bodies.
+    pub fn session_event_index(
+        &self,
+        session_id: EntityId,
+        after: i64,
+        through: i64,
+        limit: usize,
+    ) -> Result<Vec<SessionEventHead>, ShenkoError> {
+        let limit = i64::try_from(limit)
+            .map_err(|_| ShenkoError::other("event limit exceeds SQLite INTEGER"))?;
+        ZZ_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); // ZZ
+        let storage = |e: rusqlite::Error| ShenkoError::storage(e.to_string());
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT seq, created_at, octet_length(data),
+                        CASE WHEN event_type = 'user' AND json_valid(data) THEN json_extract(data,
+                            '$.inbox_event.payload.provider', '$.inbox_event.payload.account',
+                            '$.inbox_event.payload.tenant', '$.inbox_event.payload.conversation',
+                            '$.inbox_event.payload.reply_target.kind',
+                            '$.inbox_event.payload.reply_target.id') END
+                 FROM session_events
+                 WHERE session_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq LIMIT ?4",
+            )
+            .map_err(storage)?;
+        stmt.query_map(params![session_id.to_string(), after, through, limit], |r| {
+            Ok(SessionEventHead {
+                seq: r.get(0)?,
+                created_at: r.get(1)?,
+                bytes: r.get::<_, i64>(2)? as u64,
+                address: r.get(3)?,
+            })
+        })
+        .map_err(storage)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(storage)
+    }
+
+    /// The named events of a session with the time each was recorded, in the
+    /// given order.
+    pub fn session_events_at(
+        &self,
+        session_id: EntityId,
+        seqs: &[i64],
+    ) -> Result<Vec<(StoredSessionEvent, String)>, ShenkoError> {
+        ZZ_QUERIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed); // ZZ
+        let storage = |e: rusqlite::Error| ShenkoError::storage(e.to_string());
+        let seqs = serde_json::to_string(seqs).map_err(|e| ShenkoError::other(e.to_string()))?;
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT {ALIASED_COLUMNS}, e.created_at FROM json_each(?2) j
+                 CROSS JOIN session_events e ON e.session_id = ?1 AND e.seq = j.value
+                 ORDER BY j.key"
+            ))
+            .map_err(storage)?;
+        let rows = stmt
+            .query_map(params![session_id.to_string(), seqs], |r| {
+                Ok((row(r)?, r.get::<_, String>(6)?))
+            })
+            .map_err(storage)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage)?;
+        drop(stmt);
+        drop(conn);
+        rows.into_iter().map(|(event, at)| Ok((parse_row(event)?, at))).collect()
     }
 
     pub fn session_event(
