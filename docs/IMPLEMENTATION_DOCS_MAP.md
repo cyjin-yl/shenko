@@ -170,7 +170,7 @@
 
 - **模型 child 的 WASM shell（shenko-exec-host：BashHandler；端口 `crates/shenko-wasm/ports/bash-wasi`）** — 已接线；安装里有 `bash` 模块时登记 `bash` 第 1 版
   - 授给 child 的工具在 shell 里是命令，每次使用是独立的持久子任务；合同、引擎依据和限制见 [WASM 工具](specs/wasm-tools.md#bash-child)
-  - 真实模块测试 `bash_task::tests::the_real_shell_runs_pipelines_files_and_tools` 需要 `SHENKO_BASH_WASM`，默认跳过
+  - 真实模块测试 `bash_task::tests::the_real_shell_runs_pipelines_files_and_tools` 需要 `SHENKO_BASH_WASM`；CI 现编模块并运行它，缺少时算失败
 
 - **统一的 WASM 空间（决定 0015）** — 目标，尚未实现：版本链、`/versions`、`/skills`、`/tools`、`/history` 都不在主干。今天的起点是 `crates/shenko-wasm/src/checkpoint.rs`、`cow.rs`、`state.rs`、`crates/shenko-repl` 各自的历史，`crates/shenko-store/src/cognitive_root.rs` 中引用家园的根节点，以及 `crates/shenko-memory` 的文档提交；`crates/shenko-memory/src/worker.rs` 的 `flush_documents` 仍会自动发布观察到的改动，待修。
   - [决定 0015](decisions/0015-unified-wasm-space-2026-12-23.md)、[WASM 家园](specs/wasm-home.md)、[记忆](specs/memory.md#document-first-memory-20261214)、[插件](specs/plugins.md#spec-18-1)、[浏览器](specs/browser.md)

@@ -1,7 +1,7 @@
-//! One browser session on a real engine that a plugin announces.
+//! Drive one browser session on a real engine that a plugin announces, and check every step.
 //!
 //! SHENKO_TEST_BROWSER_ENGINE_FILE=/path/browser-engine.json \
-//!   cargo test -p shenko-exec-host --test browser_engine_plugin -- --ignored --nocapture
+//!   cargo run -p shenko-exec-host --example browser_engine
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -92,9 +92,8 @@ fn evaluate(script: &str) -> PageAction {
     PageAction::Evaluate { script: script.into() }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a browser: SHENKO_TEST_BROWSER_ENGINE_FILE names the engine file of a plugin"]
-async fn an_announced_engine_drives_a_page() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
     let engine_file = PathBuf::from(std::env::var("SHENKO_TEST_BROWSER_ENGINE_FILE")?);
     let root = std::env::temp_dir().join(format!("shenko-browser-engine-{}", EntityId::new()));
     std::fs::create_dir_all(&root)?;

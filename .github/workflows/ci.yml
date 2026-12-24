@@ -80,6 +80,17 @@ jobs:
             --target-dir .ci/target/ssh-wasi \
             --output-dir .ci/evidence/ssh-wasi/build
       - uses: ./.github/actions/native-fixtures
+      - name: Build the pinned shell module
+        run: |
+          git init --quiet .ci/quickjs
+          git -C .ci/quickjs fetch --quiet --depth 1 \
+            https://github.com/quickjs-ng/quickjs.git d7215b0ad3fc2c562e8317fd9bca058fd4863804
+          git -C .ci/quickjs checkout --quiet FETCH_HEAD
+          QUICKJS_SOURCE="$PWD/.ci/quickjs" \
+            WASI_SDK_PATH="$PWD/.ci/toolchains/wasi-sdk-34.0-x86_64-linux" \
+            OUTPUT="$PWD/.ci/bash-wasi" \
+            crates/shenko-wasm/ports/bash-wasi/build.sh
+          echo "SHENKO_BASH_WASM=$PWD/.ci/bash-wasi/bash.wasm" >> "$GITHUB_ENV"
       - name: Test the workspace, including real SSH, integration tests and doctests
         # Retain every failing target in one run; pipefail keeps any failure.
         run: |

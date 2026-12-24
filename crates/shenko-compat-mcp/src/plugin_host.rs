@@ -299,22 +299,24 @@ impl PluginProcess {
             let started = Instant::now();
             let error = match self.start(failures, last_error.as_deref()).await {
                 Ok(None) => return,
-                Ok(Some(mut running)) => {
-                    let peer = running.service.as_ref().expect("a started plugin has a session").peer().clone();
+                Ok(Some((mut running, peer))) => {
                     self.calls.send_modify(|calls| { calls.unanswered = 0; calls.restart = false; calls.answered = false; });
                     let mut calls = self.calls.subscribe();
                     self.phase.send_replace(Phase::Running(peer.clone()));
                     self.report("running", running.child.id(), failures, last_error.as_deref());
-                    let ended = tokio::select! { biased;
-                        _ = self.stop.cancelled() => None,
-                        status = running.child.wait() => Some(match status {
-                            Ok(status) => format!("the plugin process ended ({status})"),
-                            Err(error) => format!("the plugin process was lost: {error}"),
-                        }),
-                        _ = calls.wait_for(|calls| calls.restart) => Some(format!("{RESTART_AFTER_TIMEOUTS} calls in a row got no answer")),
-                        _ = async { while !peer.is_transport_closed() { tokio::time::sleep(Duration::from_millis(250)).await } } =>
-                            Some("the plugin closed its protocol stream".into()),
+                    let exited = async { match running.child.wait().await {
+                        Ok(status) => format!("the plugin process ended ({status})"),
+                        Err(error) => format!("the plugin process was lost: {error}"),
+                    } };
+                    let mute = async {
+                        let _ = calls.wait_for(|calls| calls.restart).await;
+                        format!("{RESTART_AFTER_TIMEOUTS} calls in a row got no answer")
                     };
+                    let closed = async {
+                        while !peer.is_transport_closed() { tokio::time::sleep(Duration::from_millis(250)).await }
+                        "the plugin closed its protocol stream".into()
+                    };
+                    let ended = self.stop.run_until_cancelled(first(exited, first(mute, closed))).await;
                     if ended.is_some() {
                         self.phase.send_replace(Phase::Starting);
                     }
@@ -342,7 +344,7 @@ impl PluginProcess {
 
     /// Verify the files, start the process and finish the MCP handshake.
     /// `None` means the plugin was stopped meanwhile.
-    async fn start(&self, failures: u32, last_error: Option<&str>) -> Result<Option<RunningChild>> {
+    async fn start(&self, failures: u32, last_error: Option<&str>) -> Result<Option<(RunningChild, Peer<RoleClient>)>> {
         let (installed, data_dir) = (self.installed.clone(), self.data_dir.clone());
         let root = tokio::task::spawn_blocking(move || installed.verify(&data_dir)).await??;
         let id = self.id();
@@ -389,12 +391,13 @@ impl PluginProcess {
             }
             Ok(service)
         };
-        let result = tokio::select! { biased;
-            _ = self.stop.cancelled() => None,
-            result = tokio::time::timeout(START_LIMIT, handshake) => Some(result),
-        };
+        let result = self.stop.run_until_cancelled(tokio::time::timeout(START_LIMIT, handshake)).await;
         match result {
-            Some(Ok(Ok(service))) => { running.service = Some(service); Ok(Some(running)) }
+            Some(Ok(Ok(service))) => {
+                let peer = service.peer().clone();
+                running.service = Some(service);
+                Ok(Some((running, peer)))
+            }
             Some(Ok(Err(error))) => { running.end().await; Err(error) }
             Some(Err(_)) => { running.end().await; anyhow::bail!("the plugin did not start within {} seconds", START_LIMIT.as_secs()) }
             None => { running.end().await; Ok(None) }
@@ -439,12 +442,10 @@ impl PluginProcess {
 
     async fn exchange(&self, tool: &Tool, arguments: JsonObject, cancelled: impl Future<Output = String>) -> Ending {
         enum Stop { Cancelled(String), Timeout }
-        let interrupted = async {
-            tokio::select! {
-                reason = cancelled => Stop::Cancelled(reason),
-                _ = tokio::time::sleep(Duration::from_secs(tool.timeout_secs)) => Stop::Timeout,
-            }
-        };
+        let interrupted = first(async { Stop::Cancelled(cancelled.await) }, async {
+            tokio::time::sleep(Duration::from_secs(tool.timeout_secs)).await;
+            Stop::Timeout
+        });
         tokio::pin!(interrupted);
         let unsent = |stop| match stop {
             Stop::Cancelled(reason) => Ending::Cancelled(reason),
@@ -457,27 +458,24 @@ impl PluginProcess {
             Stop::Cancelled(reason) => reason,
             Stop::Timeout => format!("the plugin did not answer within {} seconds", tool.timeout_secs),
         } };
-        let peer = tokio::select! { biased;
-            stop = &mut interrupted => return unsent(stop),
-            peer = self.ready() => match peer {
-                Ok(peer) => peer,
-                Err(reason) => return Ending::NoAnswer { sent: false, mute: false, reason },
-            },
+        let peer = match first(async { Err(interrupted.as_mut().await) }, async { Ok(self.ready().await) }).await {
+            Ok(Ok(peer)) => peer,
+            Ok(Err(reason)) => return Ending::NoAnswer { sent: false, mute: false, reason },
+            Err(stop) => return unsent(stop),
         };
         let lost = |sent| Ending::NoAnswer { sent, mute: false, reason: "the plugin process ended before it answered".into() };
         let mark = SendMark(Arc::new(Mutex::new(Sending::Waiting)));
         let mut request = CallToolRequest::new(CallToolRequestParams::new(tool.mcp_tool.clone()).with_arguments(arguments));
         request.extensions.insert(mark.clone());
-        let mut handle = tokio::select! { biased;
-            stop = &mut interrupted => return if mark.give_up() { unanswered(stop) } else { unsent(stop) },
-            handle = peer.send_cancellable_request(ClientRequest::CallToolRequest(request), PeerRequestOptions::no_options()) => match handle {
-                Ok(handle) => handle,
-                Err(_) => return lost(mark.give_up()),
-            },
+        let sending = peer.send_cancellable_request(ClientRequest::CallToolRequest(request), PeerRequestOptions::no_options());
+        let mut handle = match first(async { Err(interrupted.as_mut().await) }, async { Ok(sending.await) }).await {
+            Ok(Ok(handle)) => handle,
+            Ok(Err(_)) => return lost(mark.give_up()),
+            Err(stop) => return if mark.give_up() { unanswered(stop) } else { unsent(stop) },
         };
-        let answer = tokio::select! { biased;
-            answer = &mut handle.rx => answer,
-            stop = &mut interrupted => {
+        let answer = match first(async { Ok((&mut handle.rx).await) }, async { Err(interrupted.as_mut().await) }).await {
+            Ok(answer) => answer,
+            Err(stop) => {
                 if !mark.give_up() { return unsent(stop); }
                 // A plugin that reads nothing must not hold this result back.
                 let _ = tokio::time::timeout(Duration::from_secs(1), handle.cancel(Some("the caller stopped waiting".into()))).await;
@@ -491,6 +489,15 @@ impl PluginProcess {
             Ok(Err(_)) | Err(_) => lost(mark.give_up()),
         }
     }
+}
+
+/// The result of whichever future ends first; `a` is asked before `b`.
+async fn first<T>(a: impl Future<Output = T>, b: impl Future<Output = T>) -> T {
+    tokio::pin!(a, b);
+    std::future::poll_fn(|context| match a.as_mut().poll(context) {
+        std::task::Poll::Pending => b.as_mut().poll(context),
+        ready => ready,
+    }).await
 }
 
 impl RunningChild {
@@ -757,7 +764,7 @@ impl NativeTaskHandler for InactiveTool {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> { Ok(descriptor(&self.installed, &self.tool)) }
     fn effect_contracts(&self) -> Result<Vec<EffectContract>> { Ok(effect_contracts(&self.installed, &self.tool)) }
     async fn execute(&self, _invocation: NativeTaskInvocation) -> Result<OperationRecord> {
-        anyhow::bail!("this plugin version is not active")
+        Err(anyhow::anyhow!("this plugin version is not active"))
     }
     async fn reconcile(&self, task: &TaskRecord, operation_id: EntityId) -> Result<OperationRecord> {
         settle_interrupted(&self.store, &self.tool, task, operation_id)

@@ -139,7 +139,7 @@ impl BashHandler {
     }
 
     fn plugin_id() -> EntityId {
-        "5c1f0c0e-6f0b-4a0f-9d3d-6f2f6c1f7b52".parse().expect("fixed built-in plugin UUID")
+        EntityId::derived("shenko.builtin-plugin", BASH_TOOL.as_bytes())
     }
 
     async fn shell(
@@ -491,11 +491,11 @@ impl Bridge<'_> {
         for sequence in 1.. {
             let mut line = Vec::new();
             let mut bounded = (&mut stream).take(MAX_CALL_BYTES);
-            tokio::select! {
-                biased;
-                () = self.cancellation.cancelled() => return Ok(()),
-                read = bounded.read_until(b'\n', &mut line) => { read?; }
-            }
+            let reading = bounded.read_until(b'\n', &mut line);
+            let Some(read) = self.cancellation.run_until_cancelled(reading).await else {
+                return Ok(());
+            };
+            read?;
             if line.is_empty() {
                 return Ok(());
             }
@@ -948,10 +948,9 @@ mod tests {
         assert_eq!(shorten("short\n", SHOWN_STDOUT_BYTES), "short\n");
     }
 
-    /// Runs the real shell module: build it with
-    /// `crates/shenko-wasm/ports/bash-wasi/build.sh`.
+    /// Runs the real shell module, which CI builds: build it with
+    /// `crates/shenko-wasm/ports/bash-wasi/build.sh`. A missing one is a failure.
     #[tokio::test]
-    #[ignore = "needs SHENKO_BASH_WASM=<path to bash.wasm>"]
     async fn the_real_shell_runs_pipelines_files_and_tools() -> Result<()> {
         let path = std::env::var("SHENKO_BASH_WASM").context("SHENKO_BASH_WASM is not set")?;
         let fixture = fixture("bash-real", 20).await?;

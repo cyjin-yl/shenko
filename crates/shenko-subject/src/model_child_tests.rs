@@ -4068,10 +4068,10 @@ async fn a_child_reads_that_its_granted_tool_version_was_replaced() -> anyhow::R
             })
         }
         async fn execute(&self, _: NativeTaskInvocation) -> anyhow::Result<shenko_types::operation::OperationRecord> {
-            anyhow::bail!("another version was executed")
+            Err(anyhow::anyhow!("another version was executed"))
         }
         async fn reconcile(&self, _: &TaskRecord, _: EntityId) -> anyhow::Result<shenko_types::operation::OperationRecord> {
-            anyhow::bail!("nothing to reconcile")
+            Err(anyhow::anyhow!("nothing to reconcile"))
         }
     }
     let (_dir, store, agent) = fixture();
@@ -4137,10 +4137,10 @@ async fn tool_refused_before_arming_is_a_failure_the_child_reads_and_outlives() 
             })
         }
         async fn execute(&self, _: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
-            anyhow::bail!("field session_id is missing")
+            Err(anyhow::anyhow!("field session_id is missing"))
         }
         async fn reconcile(&self, _: &TaskRecord, _: EntityId) -> anyhow::Result<OperationRecord> {
-            anyhow::bail!("nothing to reconcile")
+            Err(anyhow::anyhow!("nothing to reconcile"))
         }
     }
 

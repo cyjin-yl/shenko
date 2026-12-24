@@ -37,7 +37,7 @@ yourself, install it once and restart:
 shenko tool install --name bash --version 1 --abi wasi_preview1 \
   --file /path/to/new-directory/bash.wasm --license "Apache-2.0 AND MIT"
 SHENKO_BASH_WASM=/path/to/new-directory/bash.wasm \
-  cargo test -p shenko-exec-host --lib bash_task -- --ignored
+  cargo test -p shenko-exec-host --lib bash_task
 ```
 
 ## Sources
