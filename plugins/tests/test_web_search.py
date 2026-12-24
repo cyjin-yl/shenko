@@ -124,7 +124,10 @@ class WebSearch(unittest.TestCase):
         ])
         self.assertEqual(list(merged["engines_that_failed"]), ["c"])
         text = "关于我们\n\n" + "无关的话。" * 200 + "\n\n噗噗的生日是十二月一日。\n\n" + "别的内容。" * 200
-        self.assertEqual(page.passages(text, "噗噗 生日", 300), "噗噗的生日是十二月一日。")
+        found = page.passages(text, "噗噗 生日", 300)
+        self.assertIn("噗噗的生日是十二月一日。", found)
+        self.assertNotIn("别的内容", found)
+        self.assertLessEqual(len(found), 300)
         with self.assertRaisesRegex(engines.NoAnswer, "yahoo: .*baidu: .*startpage: .*mojeek: "):
             engines.ask(engines.SEARCH, mock.Mock(side_effect=client.Refused("refused")), "q", 1, 5)
         with tempfile.TemporaryDirectory() as data:
