@@ -160,6 +160,12 @@ toybox 端口在 `crates/shenko-wasm/ports/toybox-wasi/`：上游归档与 wasi-
 - 认父任务的工具要认所有者链上最近的 model child（`Store::model_child_above`），因为经 shell 发起时直接父任务是 `bash`。`napcat.conversations` 与 `tmux.seat` 按此核对。
 - 宿主崩溃后，中断的命令记为 `Interrupted`、作用 `Partial`，不再执行。它发起过的调用各自保留结果。
 
+### 收到的文件与其他已存对象
+
+命令里写到一个完整的 blake3 编号（64 位十六进制），且本安装的对象库有这个对象时，这条命令的沙盒里就有只读文件 `/objects/<编号>`。别人发来的附件就是这样的对象，编号写在消息里；插件工具的 `shenko-object` 参数用同一个编号。宿主自己的对象路径（消息里的 `file://` 路径去掉协议头）在命令里会换成 `/objects/<编号>`，所以照抄消息里的路径也能打开。没有写到的对象不出现；一条命令写到的对象合计上限 256 MB，超过时拒绝并说明大小。文件是 `shell-objects/` 下的副本，命令结束即删；宿主中途停止留下的副本由之后的命令清掉。
+
+错误信息写出沙盒里的真实路径：那是调用者自己的路径，它需要知道是哪个文件。
+
 ### 工具怎样成为命令
 
 表的类型是 `shenko_kernel::task::ShellTool`，由 `ChildToolRuntime::shell_tools` 从活动的 handler 投影，不另建登记。一个 `NativeTaskHandler`（内置或插件）用 `shell_command()` 给出 `ShellCommand { name, positional }`，用 `input_schema()` 给出字段。
