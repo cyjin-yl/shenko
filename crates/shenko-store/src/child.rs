@@ -2801,12 +2801,7 @@ impl Store {
     }
 }
 
-/// Whether a task still waits for work it owns. A handler that failed before
-/// it armed an operation is over: nothing was sent, and its park is never
-/// claimed again. Work such a child owned itself still counts.
-pub(crate) fn unfinished_children(conn: &rusqlite::Connection, task_id: EntityId) -> Result<bool> {
-    let mut open = conn.prepare_cached(
-        "SELECT task_id,
+const UNFINISHED_CHILDREN_SQL: &str = "SELECT task_id,
                 json_extract(data,'$.state.status')='pending'
                 AND json_extract(data,'$.memos.native_park') IS 'handler_failed'
                 AND NOT EXISTS(SELECT 1 FROM operations
@@ -2815,8 +2810,13 @@ pub(crate) fn unfinished_children(conn: &rusqlite::Connection, task_id: EntityId
          WHERE json_extract(data,'$.owner.kind')='task'
            AND json_extract(data,'$.owner.id')=?1
            AND json_extract(data,'$.background')=0
-           AND json_extract(data,'$.state.status')!='terminal'",
-    )?;
+           AND json_extract(data,'$.state.status')!='terminal'";
+
+/// Whether a task still waits for work it owns. A handler that failed before
+/// it armed an operation is over: nothing was sent, and its park is never
+/// claimed again. Work such a child owned itself still counts.
+pub(crate) fn unfinished_children(conn: &rusqlite::Connection, task_id: EntityId) -> Result<bool> {
+    let mut open = conn.prepare_cached(UNFINISHED_CHILDREN_SQL)?;
     let mut owners = vec![task_id.to_string()];
     while let Some(owner) = owners.pop() {
         let mut rows = open.query([owner])?;
