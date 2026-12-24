@@ -18,6 +18,8 @@ pub const MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA: u32 = 4;
 pub const MODEL_CHILD_RESULT_OPERATION: &str = "model.child.result.v1";
 /// The native definition kind of a model child task.
 pub const MODEL_CHILD_KIND: &str = "model.child";
+/// The definite end of a claimed action that never armed its own operation.
+pub const NATIVE_NOT_EXECUTED_OPERATION: &str = "native.not_executed";
 /// The native definition and durable inference operation of memory intervention.
 pub const PMA_EVALUATE_KIND: &str = "pma.evaluate";
 pub const PMA_OPERATION: &str = "pma.evaluate.v1";
@@ -718,6 +720,13 @@ impl Store {
                     ensure!(op.input_digest == op.final_input_ref.digest
                         && op.final_input_ref.digest == sealed_digest,
                         "model child run operation does not bind the sealed delegation contract");
+                }
+                // An update or a failed start ended the run before its result
+                // operation. This records that ending and sends nothing.
+                NATIVE_NOT_EXECUTED_OPERATION => {
+                    ensure!(inference.is_none(), "an ended model child run is not a provider send");
+                    ensure!(op.input_digest == op.final_input_ref.digest && att.transport_ref.is_none(),
+                        "an ended model child run does not bind its own reason");
                 }
                 other => {
                     anyhow::bail!("unsupported model child operation: {other}");
