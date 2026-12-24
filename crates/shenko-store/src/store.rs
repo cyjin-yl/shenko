@@ -1672,7 +1672,7 @@ impl Store {
 
     /// Validate the authored S1 controls before the decision is durable:
     /// dispositions carry an audit reason unless they merely acknowledge,
-    /// priority dispositions name a review time, attention switches are
+    /// attention switches are
     /// bounded, and every applied steering record binds to a real admitted
     /// steer submission whose event was actually selected into this step's
     /// sealed S0.
@@ -1692,11 +1692,6 @@ impl Store {
             {
                 return Err(ShenkoError::conflict(
                     "disposition requires a reason unless acknowledged",
-                ));
-            }
-            if disposition.priority.is_some() && disposition.review_after.is_none() {
-                return Err(ShenkoError::conflict(
-                    "priority disposition requires a review time",
                 ));
             }
         }
