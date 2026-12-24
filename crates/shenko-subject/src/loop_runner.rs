@@ -3575,7 +3575,7 @@ async fn execute_step_with_hooks(
                     text.clone(),
                 ));
             }
-            OutputAction::Reply { target, text } if !text.trim().is_empty() => {
+            OutputAction::Reply { target, text } if !text.trim().is_empty() || target.image.is_some() => {
                 publication_intents.push(shenko_types::subject::PublicationIntent {
                     intent_id: control.action_id,
                     target: target.clone(),

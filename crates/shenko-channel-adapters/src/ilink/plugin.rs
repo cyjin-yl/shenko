@@ -127,6 +127,7 @@ impl ChannelPlugin for ILinkChannel {
             guild_channel: false,
             rich_text: false,
             message_reference: false,
+            send_image: false,
             attachments: true,
             edit: false,
             retract: false,

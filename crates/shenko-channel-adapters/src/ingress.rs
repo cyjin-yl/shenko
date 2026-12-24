@@ -673,6 +673,28 @@ impl AdapterIngress {
         Ok(None)
     }
 
+    /// The one message of a conversation whose event id starts with `short`.
+    ///
+    /// Platform message ids can be over a hundred characters long, so the
+    /// subject is shown the start of the event id instead.
+    pub(crate) fn message_by_short_id(&self, conversation: &str, short: &str) -> Result<Option<StoredAdapterEvent>, String> {
+        if short.len() < SHORT_ID_LEN || !short.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-') {
+            return Ok(None);
+        }
+        let short = short.to_ascii_lowercase();
+        let ids: Vec<String> = {
+            let backend = self.backend()?;
+            let mut statement = backend.connection.prepare_cached(
+                "SELECT event_id FROM adapter_ingress WHERE event_id>=?1 AND event_id<?1||'g'
+                   AND json_extract(body, '$.envelope.reply_target.id')=?2 LIMIT 2",
+            ).map_err(sql)?;
+            statement.query_map(params![short, conversation], |row| row.get(0)).map_err(sql)?
+                .collect::<Result<_, _>>().map_err(sql)?
+        };
+        let [id] = ids.as_slice() else { return Ok(None) };
+        self.event(id.parse().map_err(|error| format!("adapter ingress event id: {error}"))?)
+    }
+
     /// One event, by identity.
     pub fn event(&self, event_id: EntityId) -> Result<Option<StoredAdapterEvent>, String> {
         let connection = self.backend()?;
@@ -731,6 +753,9 @@ impl AdapterIngress {
 
 /// One ledger shared by a monitor and the runtime's delivery loop.
 pub type SharedAdapterIngress = Arc<AdapterIngress>;
+
+/// How many characters of an event id name a message to the subject.
+pub(crate) const SHORT_ID_LEN: usize = 8;
 
 fn sql(error: rusqlite::Error) -> String {
     format!("adapter ingress sqlite error: {error}")

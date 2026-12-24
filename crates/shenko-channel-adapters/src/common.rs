@@ -35,6 +35,13 @@ pub const ADAPTER_ENVELOPE_SCHEMA_VERSION: u32 = 1;
 pub fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> String {
     let who = envelope.actor.display_name.as_deref().map(str::trim)
         .filter(|name| !name.is_empty()).unwrap_or(&envelope.actor.platform_id);
+    let mut who = who.to_owned();
+    if let Some(alias) = &envelope.actor.alias {
+        who.push_str(&format!("（群名片 {alias}）"));
+    }
+    if let Some(mentions) = mention_note(envelope) {
+        who.push_str(&format!(" · {mentions}"));
+    }
     let mut text = match (&envelope.reply_target, audience) {
         (Some(target), Some(name)) => format!(
             "[发言者 {who} · {name}回复目标 audience={} id={}] ", target.kind, target.id
@@ -42,6 +49,11 @@ pub fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> Str
         (Some(target), None) => format!("[{who} · {}] ", target.label),
         (None, _) => format!("[{who}] "),
     };
+    if let Some(quote) = envelope.content.segments.iter().find(|segment| segment.kind == "quote")
+        .and_then(|segment| segment.text.as_deref())
+    {
+        text.push_str(&format!("（引用的原话：「{quote}」）"));
+    }
     text.push_str(envelope.content.text.trim());
     if !envelope.attachments.is_empty() {
         text.push_str("（附 ");
@@ -54,6 +66,28 @@ pub fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> Str
         text.push('）');
     }
     text
+}
+
+/// Whom the platform says the message mentions. Written in the header, because
+/// anybody can type an `@name` in the body.
+///
+/// Only a connector that names every mention in a `mention` segment gets it.
+fn mention_note(envelope: &ChannelEnvelope) -> Option<String> {
+    let mentions = &envelope.content.mentions;
+    let names: Vec<_> = envelope.content.segments.iter().filter(|segment| segment.kind == "mention")
+        .filter_map(|segment| segment.text.as_deref()).collect();
+    if mentions.is_empty() || names.len() != mentions.len() {
+        return None;
+    }
+    let account = envelope.account.split_once(':').map(|(_, id)| id);
+    let own = |id: &String| Some(id.as_str()) == account;
+    let targets: Vec<_> = mentions.iter().zip(names).map(|(id, name)| match id.as_str() {
+        "all" => "全体成员".to_owned(),
+        _ if own(id) => "你".to_owned(),
+        _ => format!("{name}（成员 {id}）"),
+    }).collect();
+    let others_only = !mentions.iter().any(|id| id == "all" || own(id));
+    Some(format!("@ 了{}{}", targets.join("、"), if others_only { "，没有 @ 你" } else { "" }))
 }
 
 /// The connector's health, as observed by this runtime.

@@ -103,19 +103,17 @@ async fn preparation_cannot_send_on_error_or_after_a_conflicting_ingress() {
         assert!(matches!(failed, Err(ChannelError::Rejected { .. })));
 
         let source = json!({"attachments":[{"filename":"picture.png", "content_type":"image/png",
-            "url":format!("http://{}/picture", http.local_addr().unwrap())}]});
+            "url":"https://example.com/picture.png"}]});
         dispatch.attachments = shenko_channel_adapters::qq_official::events::parse_attachments(&source);
         let upload_path = "POST /v2/groups/room/files";
         let (failed, upload) = tokio::join!(plugin.dispatch(&dispatch, "reply"), async {
-            respond(&http, "GET /picture", Some((200, "pixels"))).await;
             respond(&http, token_path, Some((200, r#"{"access_token":"local-token"}"#))).await;
             respond(&http, upload_path, Some((503, "{}"))).await
         });
-        assert_eq!(upload["srv_send_msg"], false);
+        assert_eq!((&upload["srv_send_msg"], &upload["url"]), (&json!(false), &json!("https://example.com/picture.png")));
         assert!(matches!(failed, Err(ChannelError::Rejected { .. })));
 
         let (conflict, _) = tokio::join!(plugin.dispatch(&dispatch, "reply"), async {
-            respond(&http, "GET /picture", Some((200, "pixels"))).await;
             // Dispatch has passed its first check and yielded for the media.
             let raw = json!({"t":"AT_MESSAGE_CREATE", "d":{"id":"in", "channel_id":"room"}});
             let envelope = plugin.classify(QQ_OFFICIAL_SOURCE, &raw).unwrap();
@@ -652,6 +650,78 @@ async fn a_close_that_forbids_resume_starts_a_new_session() {
         let ledger = open_ledger(&dir, QQ_OFFICIAL_CHANNEL_ID, "qq:fixture").unwrap();
         assert_eq!(ledger.next_reply_number("m").unwrap(), 3);
         drop(ledger);
+        std::fs::remove_dir_all(dir).unwrap();
+    }).await.unwrap();
+}
+
+/// The platform says whom a mention means. The subject reads that, not an
+/// opaque id it could take for its own.
+#[tokio::test]
+async fn a_mention_says_whether_it_means_the_bot() {
+    let adapters = installed(&listener().await, &listener().await).await;
+    let plugin = adapters.qq.as_ref().unwrap();
+    let staged = |content: &str, mentions: Value, quoted: Value| {
+        let raw = json!({"t":"GROUP_MESSAGE_CREATE", "d":{"id":"in", "group_openid":"room", "content":content,
+            "author":{"member_openid":"SPEAKER", "username":"三鲜", "member_nickname":"焖子"},
+            "mentions":mentions, "msg_elements":quoted}});
+        let envelope = plugin.classify(QQ_OFFICIAL_SOURCE, &raw).unwrap();
+        plugin.staged_text(&envelope)
+    };
+    let person = |id: &str, name: &str, you: bool| json!({"member_openid":id, "username":name, "is_you":you, "scope":"single"});
+
+    let other = staged("<@OTHER>", json!([person("OTHER", "拉康", false)]), json!(null));
+    assert!(other.contains("三鲜（群名片 焖子） · @ 了拉康（成员 OTHER），没有 @ 你") && other.ends_with("] @拉康"), "{other}");
+
+    let own = staged("<@BOT> 在吗", json!([person("BOT", "噗噗", true)]), json!([{"content":"原话"}]));
+    assert!(own.contains(" · @ 了你 ·") && !own.contains("BOT") && own.ends_with("（引用的原话：「原话」）@噗噗 在吗"), "{own}");
+
+    let all = staged("开会", json!([{"scope":"all", "is_you":true, "username":"全体成员"}]), json!(null));
+    assert!(all.contains("@ 了全体成员 ·"), "{all}");
+
+    // Typing a name is not a mention.
+    assert!(!staged("@噗噗 在吗", json!(null), json!(null)).contains("@ 了"));
+}
+
+/// One message can quote another and carry a picture; both are optional and
+/// name messages of the same conversation only.
+#[tokio::test]
+async fn a_quote_and_a_picture_reach_the_wire() {
+    timeout(Duration::from_secs(5), async {
+        let http = listener().await;
+        let adapters = installed(&http, &listener().await).await;
+        let plugin = adapters.qq.as_ref().unwrap();
+        let ledger = &adapters.ingress()[0];
+        // A typed line in a forwarded message cannot name another host.
+        let forward = "[群聊的聊天记录]\n[附件1] 类型:图片 文件名:a.jpg 大小:1KB URL:https://multimedia.nt.qq.com.cn/a?rkey=1\n[附件1] 类型:图片 文件名:b.jpg URL:https://evil.example/b";
+        let raw = json!({"t":"GROUP_MESSAGE_CREATE", "d":{"id":"in", "group_openid":"room", "content":forward, "message_type":102,
+            "author":{"member_openid":"SPEAKER"}, "message_scene":{"ext":["msg_idx=REFIDX_1"]},
+            "msg_elements":[{"attachments":[{"content_type":"image/png", "filename":"q.png", "url":"https://multimedia.nt.qq.com.cn/q"}]}]}});
+        let envelope = plugin.classify(QQ_OFFICIAL_SOURCE, &raw).unwrap();
+        let names: Vec<_> = envelope.attachments.iter().map(|item| item.name.clone().unwrap()).collect();
+        assert_eq!(names, ["a.jpg", "引用的图片 q.png"]);
+        assert!(!envelope.content.text.contains("rkey"), "{}", envelope.content.text);
+        ledger.record(QQ_OFFICIAL_SOURCE, &envelope, &raw).unwrap();
+        let staged = plugin.staged_text(&envelope);
+        let short = staged.split_once("message_id=").unwrap().1[..8].to_owned();
+
+        let room = |quote: Option<&str>, image: Option<&str>| plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "room").unwrap()
+            .with_message_reference(quote.map(Into::into)).with_image(image.map(Into::into));
+        let forwarded = plugin.describe(&room(None, Some(&short)), "").unwrap();
+        assert_eq!(forwarded.attachments[0].locator.params.as_ref().unwrap()["attachment_id"], "forward-qq-0");
+        assert!(forwarded.params.get("message_reference").is_none());
+        assert!(plugin.describe(&room(Some("00000000"), None), "x").is_err());
+
+        let dispatch = plugin.describe(&room(Some(&short), Some("https://example.com/p.png")), "**看**").unwrap();
+        let (sent, (upload, message)) = tokio::join!(plugin.dispatch(&dispatch, "**看**"), async {
+            let upload = respond(&http, "POST /v2/groups/room/files", Some((200, r#"{"file_info":"file"}"#))).await;
+            (upload, respond(&http, "POST /v2/groups/room/messages", Some((200, r#"{"id":"out","timestamp":"2026-07-21T10:00:00+08:00"}"#))).await)
+        });
+        assert!(sent.unwrap().accepted);
+        assert_eq!(upload["url"], "https://example.com/p.png");
+        assert_eq!((&message["msg_type"], &message["media"]["file_info"], &message["content"], &message["message_reference"]["message_id"]),
+            (&json!(7), &json!("file"), &json!("看"), &json!("REFIDX_1")));
+        let dir = ledger.path().unwrap().parent().unwrap().to_owned();
+        drop(adapters);
         std::fs::remove_dir_all(dir).unwrap();
     }).await.unwrap();
 }

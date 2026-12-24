@@ -271,6 +271,12 @@ pub struct ChannelAttachment {
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// Locator kind: `path` is a file of the subject's own space, under `/home`.
+pub const SUBJECT_FILE_LOCATOR: &str = "subject_file";
+/// Locator kind: `params` names an attachment of an admitted message by
+/// `event_id` and `attachment_id`.
+pub const ADMITTED_ATTACHMENT_LOCATOR: &str = "admitted_attachment";
+
 /// Where attachment bytes live.
 ///
 /// `host` is the machine or container that owns the bytes. It is not the
@@ -1039,6 +1045,9 @@ impl InstalledChannel {
             })?;
         if target.reply_to_message_id.is_some() && !self.plugin.capabilities().message_reference {
             return Err(ChannelError::Rejected { channel: target.channel.clone(), detail: "此渠道不能引用指定消息".into() });
+        }
+        if target.image.is_some() && !self.plugin.capabilities().send_image {
+            return Err(ChannelError::Rejected { channel: target.channel.clone(), detail: "此渠道不能发送图片".into() });
         }
         self.plugin.describe(target, content)
     }
@@ -1827,6 +1836,7 @@ mod tests {
                 guild_channel: false,
                 rich_text: false,
                 message_reference: false,
+                send_image: false,
                 attachments: false,
                 edit: false,
                 retract: false,

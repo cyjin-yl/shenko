@@ -486,7 +486,7 @@ pub(crate) async fn start(
         return Ok(());
     };
     runtime_publications::spawn(
-        &channel_services.registry, &store, agent_id, consumer_cancel, &cancel, &gate,
+        &channel_services.registry, &store, agent_id, data_dir.join("home"), consumer_cancel, &cancel, &gate,
     );
     let subject_live = Arc::clone(&live);
     let cancel_subject = cancel.clone();

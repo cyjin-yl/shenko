@@ -96,6 +96,16 @@ impl OfficialOutbound {
     }
 }
 
+/// The plain text sent along with an image. A media message carries no
+/// Markdown body.
+pub fn caption(body: &str, scope: OutboundScope) -> String {
+    let message = build_outbound(body, scope);
+    match message.markdown {
+        Some(markdown) => downgrade_markdown(&markdown),
+        None => message.content,
+    }
+}
+
 /// Build the official message for one body.
 ///
 /// The markers are the plugin's own syntax: they are removed from the text
