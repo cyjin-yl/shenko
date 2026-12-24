@@ -6586,6 +6586,13 @@ async fn semantic_wait_is_durable_and_never_renewed_by_polling() -> anyhow::Resu
             .outcome,
         SemanticWaitOutcome::Rejected { .. }
     ));
+    // The subject reads a refusal as a failed call, with its reason.
+    let refused = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?.into_iter()
+        .filter(|event| event.event_type == "tool_result")
+        .map(|event| serde_json::from_str::<serde_json::Value>(&event.data).unwrap())
+        .find(|data| data["step_id"] == serde_json::json!(renewal)).expect("the renewal has a result");
+    assert_eq!(refused["is_error"], true);
+    assert!(refused["text"].as_str().unwrap().contains("would renew the existing wait"));
     let after_renewal = store.semantic_wait(agent).unwrap().unwrap();
     assert_eq!(after_renewal.wait_id, new.wait_id);
     assert_eq!(after_renewal.deadline_at, new.deadline_at);
