@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS control_materializations (
  conflict_key TEXT PRIMARY KEY, action_id TEXT NOT NULL UNIQUE, data TEXT NOT NULL,
  updated_commit_seq INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS control_recovery_progress (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), through_index INTEGER NOT NULL, grant_id TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS control_materializations_subject_seq ON control_materializations(
  json_extract(data,'$.admission.subject_id'), updated_commit_seq DESC
 );

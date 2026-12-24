@@ -189,7 +189,16 @@ impl RuntimeAuthority {
         drop(guard);
         let mut node = crate::node_sync::open_node(&self.data_dir, &store)?;
         let mut unresolved = None;
-        node.visit_committed_admissions(0, |_, grant| {
+        // Continue after the actions whose final outcome is recorded. If this
+        // Node's log holds another entry there, one of the two databases was
+        // replaced: compare everything.
+        let known = store.control_recovery_progress()?;
+        let after = match &known {
+            Some((index, grant_id)) if node.committed_grant_id(*index)?.as_ref() == Some(grant_id) => *index,
+            _ => 0,
+        };
+        let mut settled = None;
+        node.visit_committed_admissions(after, |index, grant| {
             if grant.admission.subject_id != snapshot.identity.agent_id {
                 return Ok(());
             }
@@ -206,9 +215,14 @@ impl RuntimeAuthority {
             };
             if outcome == shenko_store::ControlRecoveryOutcome::ReconciliationRequired && current_branch {
                 unresolved.get_or_insert(grant.grant_id);
+            } else if unresolved.is_none() {
+                settled = Some((index, grant.grant_id));
             }
             Ok(())
         })?;
+        if let Some((index, grant_id)) = settled {
+            store.record_control_recovery_progress(index, &grant_id)?;
+        }
         let owns_current_branch = allow_preparation && (selected_here || is_availability(&snapshot));
         let mut local_preparation = false;
         if unresolved.is_none() && owns_current_branch && !self.active.load(Ordering::Acquire) {
