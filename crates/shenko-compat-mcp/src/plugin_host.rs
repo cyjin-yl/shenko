@@ -10,6 +10,7 @@ use std::{borrow::Cow, collections::{BTreeMap, BTreeSet}, convert::Infallible, i
 
 use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
+use base64::Engine as _;
 use cordis_core::{Context, FiberHandle, InjectSpec, Plugin, Service};
 use parking_lot::Mutex;
 use process_wrap::tokio::{ChildWrapper, CommandWrap, KillOnDrop};
@@ -22,7 +23,7 @@ use shenko_kernel::{Supervisor, plugin::PluginRegistry, task::{NativeTaskDescrip
 use shenko_node::Node;
 use shenko_store::Store;
 use shenko_subject::{NativeChildService, NativeTaskHandlerPlugin};
-use shenko_types::{effect::*, evidence::ObservationLevel, ids::EntityId, operation::*,
+use shenko_types::{effect::*, evidence::ObservationLevel, ids::EntityId, object::Digest, operation::*,
     plugin_runtime::{CapabilityUsability, NativeCapabilityDeclaration}, task::{ImplementationRef, TaskRecord}};
 use tokio::{io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream}, process::{ChildStdin, ChildStdout},
     sync::{Notify, watch}, task::JoinSet};
@@ -36,6 +37,7 @@ const BACKOFF_LIMIT: Duration = Duration::from_secs(60);
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LOG_BYTES: u64 = 256 * 1024;
 const MAX_RESULT_BYTES: usize = 200 * 1024;
+const MAX_IMAGES: usize = 48;
 /// Failed starts in a row after which calls stop waiting for the next one.
 const GIVE_UP_AFTER: u32 = 3;
 /// Unanswered calls in a row after which an otherwise unused process restarts.
@@ -404,6 +406,10 @@ impl PluginProcess {
         }
     }
 
+    fn input_directory(&self) -> PathBuf {
+        package::plugin_data_dir(&self.data_dir, self.id()).join("input")
+    }
+
     async fn ready(&self) -> Result<Peer<RoleClient>, String> {
         self.wanted.notify_one();
         let mut phase = self.phase.subscribe();
@@ -623,12 +629,23 @@ fn effect_contracts(installed: &InstalledPackage, tool: &Tool) -> Vec<EffectCont
     vec![contract.build()]
 }
 
-/// The part of the answer a child reads. Media is named, not embedded.
+/// The part of the answer its caller reads. Pictures are sealed and named by
+/// their number; other media is only named.
 fn readable(store: &Store, result: &CallToolResult) -> Result<Value> {
     let mut parts = Vec::new();
+    let mut images = Vec::new();
+    let mut moments: Vec<f64> = Vec::new();
     for part in serde_json::to_value(&result.content)?.as_array().into_iter().flatten() {
         match (part["text"].as_str(), part["resource"]["text"].as_str()) {
             (Some(text), _) | (None, Some(text)) => parts.push(text.to_owned()),
+            _ if part["type"] == "image" && images.len() < MAX_IMAGES => {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(part["data"].as_str().unwrap_or_default())
+                    .context("the plugin sent a picture that is not base64")?;
+                let media_type = part["mimeType"].as_str().unwrap_or("application/octet-stream");
+                images.push(store.cas.seal_object(&bytes, media_type, "plugin-picture", "bytes", 1)?.object);
+                parts.push(format!("[picture {}]", images.len()));
+                moments.extend(part["_meta"]["shenko/seconds"].as_f64());
+            }
             _ => parts.push(format!("[{} {} is not shown]", part["type"].as_str().unwrap_or("content"), part["mimeType"].as_str().unwrap_or(""))),
         }
     }
@@ -639,15 +656,53 @@ fn readable(store: &Store, result: &CallToolResult) -> Result<Value> {
         parts.push(serde_json::to_string(structured)?);
     }
     let mut text = parts.join("\n");
+    let mut value = json!({});
+    // Pictures that all name their second are frames of one film.
+    if !images.is_empty() && moments.len() == images.len() { value["moments"] = serde_json::to_value(moments)?; }
+    if !images.is_empty() { value["images"] = serde_json::to_value(images)?; }
     if serde_json::to_vec(&text)?.len() <= MAX_RESULT_BYTES {
-        return Ok(json!({ "text": text }));
+        value["text"] = text.into();
+        return Ok(value);
     }
     let full = seal(store, result, "plugin-full-answer")?;
     let bytes = text.len();
     while serde_json::to_vec(&text)?.len() > MAX_RESULT_BYTES {
         text.truncate(text.floor_char_boundary(text.len() / 4 * 3));
     }
-    Ok(json!({ "text": text, "truncated": true, "text_bytes": bytes, "full_answer": full.digest }))
+    for (key, part) in [("text", text.into()), ("truncated", true.into()), ("text_bytes", bytes.into()), ("full_answer", serde_json::to_value(full.digest)?)] {
+        value[key] = part;
+    }
+    Ok(value)
+}
+
+/// Files made for one call; they go when the call ends.
+struct Opened(Vec<PathBuf>);
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            if let Err(error) = std::fs::remove_file(path) { tracing::warn!(path = %path.display(), %error, "a plugin's input file stays behind"); }
+        }
+    }
+}
+
+/// Gives the plugin a file for every argument that names a stored object. The
+/// schema marks such an argument with `"format": "shenko-object"`; any other
+/// value of it, such as a web address, goes to the plugin as it is.
+fn open_objects(store: &Store, tool: &Tool, input: &mut JsonObject, directory: &Path) -> Result<Opened> {
+    let mut opened = Opened(Vec::new());
+    for (name, value) in input.iter_mut() {
+        if tool.input_schema["properties"][name.as_str()]["format"] != "shenko-object" { continue; }
+        let Some(hash) = value.as_str().and_then(|text| text.strip_prefix("blake3:")) else { continue };
+        ensure!(hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()), "{name} is not a complete object number");
+        let bytes = store.cas.read_object(&Digest(format!("blake3:{hash}"))).with_context(|| format!("{name}: there is no stored object with this number"))?;
+        std::fs::create_dir_all(directory)?;
+        let path = directory.join(EntityId::new().to_string());
+        opened.0.push(path.clone());
+        std::fs::write(&path, bytes)?;
+        *value = path.to_str().context("the plugin directory has no text name")?.into();
+    }
+    Ok(opened)
 }
 
 impl ToolHandler {
@@ -664,7 +719,10 @@ impl ToolHandler {
         if let Some(existing) = call.arm(store, &invocation)? { return Ok(existing); }
         let ending = match tool.check_input(&invocation.input) {
             Err(error) => Ending::NoAnswer { sent: false, mute: false, reason: format!("{error:#}") },
-            Ok(input) => active.process.call(tool, input, handler.cancelled(&invocation)).await,
+            Ok(mut input) => match open_objects(store, tool, &mut input, &active.process.input_directory()) {
+                Err(error) => Ending::NoAnswer { sent: false, mute: false, reason: format!("{error:#}") },
+                Ok(_opened) => active.process.call(tool, input, handler.cancelled(&invocation)).await,
+            },
         };
         let changed = if tool.effect == Effect::External { EffectStatus::Complete } else { EffectStatus::None };
         let answered = Some(ObservationLevel::RemoteCompleted);

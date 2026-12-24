@@ -96,6 +96,7 @@ fn s0_seal_and_web_selection_stay_linear_in_an_image_bearing_plan() {
                 max_image_context: 180_000,
                 patch_px: 28,
                 max_images_per_request: Some(5),
+                video_clip_frames: None,
             }),
         }));
     subject.max_tokens = Some(8192);

@@ -37,7 +37,6 @@ use crate::compat::schema::{
     SessionAffinityFormat, ThinkingBudgets, ThinkingFormat, ThinkingLevel, resolve_provider_compat,
 };
 use crate::profile::ProviderProfile;
-#[cfg(test)]
 use crate::request::InferencePart;
 use crate::request::{
     InferencePayload, ProviderWireError, base64_image_bytes, validate_image_part,
@@ -152,6 +151,12 @@ pub fn project_request_with_options(
             })?;
     }
 
+    // Of these protocols only OpenAI completions engines take frames as video.
+    if compat.protocol() != ApiProtocol::OpenAiCompletions
+        && payload.messages.iter().flat_map(|message| &message.parts).any(|part| matches!(part, InferencePart::Video { .. }))
+    {
+        return Err(ProviderWireError::InvalidImagePart("this protocol has no video part".into()).into());
+    }
     let transcript = NormalizedTranscript::from_inference_payload(payload);
     let transform_opts = TranscriptTransformOptions {
         target_origin: None,
@@ -945,7 +950,7 @@ fn project_openai_responses(
 }
 
 fn render_responses_tool_output(parts: &[NormalizedPart]) -> Result<serde_json::Value> {
-    if !parts.iter().any(NormalizedPart::is_image) {
+    if !parts.iter().any(NormalizedPart::is_visual) {
         let joined: String = parts
             .iter()
             .filter_map(normalized_part_text)
@@ -1248,7 +1253,7 @@ pub(crate) fn openai_content(parts: &[InferencePart]) -> Result<serde_json::Valu
 }
 
 fn render_openai_parts(parts: &[&NormalizedPart]) -> Result<serde_json::Value> {
-    if !parts.iter().any(|p| p.is_image()) {
+    if !parts.iter().any(|p| p.is_visual()) {
         let mut text = String::new();
         for part in parts {
             if let Some(projected) = normalized_part_text(part) {
@@ -1263,18 +1268,26 @@ fn render_openai_parts(parts: &[&NormalizedPart]) -> Result<serde_json::Value> {
             blocks.push(serde_json::json!({ "type": "text", "text": text }));
         } else if let NormalizedPart::Image { media_type, bytes } = part {
             blocks.push(openai_image_url_block(media_type, bytes)?);
+        } else if let NormalizedPart::Video { media_type, frames } = part {
+            let frames = frames.iter().map(|frame| image_data_url(media_type, frame)).collect::<Result<Vec<_>>>()?;
+            blocks.push(serde_json::json!({ "type": "video_url", "video_url": { "frames": frames } }));
         }
     }
     Ok(serde_json::Value::Array(blocks))
 }
 
-fn openai_image_url_block(media_type: &str, bytes: &[u8]) -> Result<serde_json::Value> {
+fn image_data_url(media_type: &str, bytes: &[u8]) -> Result<String> {
     validate_image_part(media_type, bytes)?;
     let mut url = String::with_capacity(13 + media_type.len() + bytes.len().div_ceil(3) * 4);
     url.push_str("data:");
     url.push_str(media_type);
     url.push_str(";base64,");
     base64::engine::general_purpose::STANDARD.encode_string(bytes, &mut url);
+    Ok(url)
+}
+
+fn openai_image_url_block(media_type: &str, bytes: &[u8]) -> Result<serde_json::Value> {
+    let url = image_data_url(media_type, bytes)?;
     let mut block = serde_json::json!({
         "type": "image_url",
         "image_url": {},
@@ -1308,6 +1321,7 @@ fn normalized_part_text(part: &NormalizedPart) -> Option<Cow<'_, str>> {
             title.as_deref().unwrap_or_default()
         ))),
         NormalizedPart::Image { .. }
+        | NormalizedPart::Video { .. }
         | NormalizedPart::Thinking { .. }
         | NormalizedPart::ToolCall { .. }
         | NormalizedPart::ToolResult { .. } => None,
@@ -1349,6 +1363,9 @@ fn anthropic_normalized_content(
                 });
                 block["source"]["data"] = serde_json::Value::String(base64_image_bytes(bytes));
                 blocks.push(block);
+            }
+            NormalizedPart::Video { .. } => {
+                return Err(ProviderWireError::InvalidImagePart("this protocol has no video part".into()).into());
             }
             NormalizedPart::Document {
                 source,
@@ -1657,6 +1674,16 @@ mod responses_hardening_tests {
                 .as_str()
                 .is_some_and(|u| u.starts_with("data:image/png;base64,"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn frames_of_a_film_go_out_as_one_video_block_in_their_order() -> Result<()> {
+        let frame = |byte: u8| -> std::sync::Arc<[u8]> { std::sync::Arc::from([byte]) };
+        let content = openai_content(&[InferencePart::text("see"),
+            InferencePart::Video { media_type: "image/jpeg".into(), frames: vec![frame(1), frame(2)] }])?;
+        assert_eq!(content[1], serde_json::json!({"type": "video_url", "video_url": {"frames":
+            ["data:image/jpeg;base64,AQ==", "data:image/jpeg;base64,Ag=="]}}));
         Ok(())
     }
 

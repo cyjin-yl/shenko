@@ -369,8 +369,7 @@ fn reconciled_needs_capability_reseal(
     if let Some(live) = live_same_endpoint {
         let caps_changed = input.context.capabilities.as_deref().is_none_or(|sealed| {
             sealed.max_context_tokens != live.max_context_tokens
-                || sealed.vision.map(|v| (v.max_image_context, v.patch_px, v.max_images_per_request))
-                    != live.vision.map(|v| (v.max_image_context, v.patch_px, v.max_images_per_request))
+                || sealed.vision != live.vision
         });
         if caps_changed {
             return true;
@@ -387,7 +386,7 @@ fn reconciled_needs_capability_reseal(
             .messages
             .iter()
             .flat_map(|message| &message.parts)
-            .filter(|part| part.is_image())
+            .filter(|part| part.is_visual())
             .count();
         if image_count > limit as usize {
             return true;
@@ -403,7 +402,7 @@ fn rebind_reconciled_input(
     live_capabilities: Option<&shenko_broker::request::ProviderCapabilities>,
     persistent_limit: Option<u32>,
 ) -> Result<(), ShenkoError> {
-    let has_images = input.payload.messages.iter().flat_map(|m| &m.parts).any(|p| p.is_image());
+    let has_images = input.payload.messages.iter().flat_map(|m| &m.parts).any(|p| p.is_visual());
     if has_images && !input.provider_binding.as_ref().is_some_and(|old| same_physical_model_endpoint(old, new_binding)) {
         return Err(ShenkoError::conflict("frozen images cannot be rebound to another endpoint or model"));
     }
@@ -411,7 +410,7 @@ fn rebind_reconciled_input(
     // vision_tokens total was computed against, captured before live
     // capabilities overwrite the sealed declaration.
     let sealed_image_count = input.payload.messages.iter().flat_map(|m| &m.parts)
-        .filter(|p| p.is_image()).count();
+        .filter(|p| p.is_visual()).count();
     let sealed_patch_px = input.context.capabilities.as_deref()
         .and_then(|caps| caps.vision)
         .map(|vision| vision.patch_px);
@@ -483,25 +482,30 @@ fn rebind_reconciled_input(
         .and_then(|caps| caps.vision)
         .map(|vision| vision.patch_px);
     let retained_image_count = input.payload.messages.iter().flat_map(|m| &m.parts)
-        .filter(|p| p.is_image()).count();
+        .filter(|p| p.is_visual()).count();
     let vision_tokens = if has_images
         && (current_patch_px != sealed_patch_px || retained_image_count != sealed_image_count)
     {
         let patch_px = current_patch_px
             .ok_or_else(|| ShenkoError::conflict("rebound model lacks an image budget"))?;
         let mut charge: u64 = 0;
-        for part in input.payload.messages.iter().flat_map(|m| &m.parts).filter(|p| p.is_image()) {
-            let shenko_broker::request::InferencePart::Image { bytes, .. } = part else {
-                unreachable!("image part filtered by is_image")
+        for part in input.payload.messages.iter().flat_map(|m| &m.parts).filter(|p| p.is_visual()) {
+            use shenko_broker::request::InferencePart;
+            let pictures = match part {
+                InferencePart::Image { bytes, .. } => vec![bytes],
+                InferencePart::Video { frames, .. } => frames.iter().step_by(2).collect(),
+                _ => vec![],
             };
-            let (width, height) = crate::context_projection::revalidated_image_dimensions(bytes)
-                .ok_or_else(|| ShenkoError::conflict("rebound image failed bounded revalidation"))?;
-            charge = charge
-                .checked_add(
-                    u64::from(width).div_ceil(u64::from(patch_px))
-                        * u64::from(height).div_ceil(u64::from(patch_px)),
-                )
-                .ok_or_else(|| ShenkoError::conflict("rebound image charge overflow"))?;
+            for bytes in pictures {
+                let (width, height) = crate::context_projection::revalidated_image_dimensions(bytes)
+                    .ok_or_else(|| ShenkoError::conflict("rebound image failed bounded revalidation"))?;
+                charge = charge
+                    .checked_add(
+                        u64::from(width).div_ceil(u64::from(patch_px))
+                            * u64::from(height).div_ceil(u64::from(patch_px)),
+                    )
+                    .ok_or_else(|| ShenkoError::conflict("rebound image charge overflow"))?;
+            }
         }
         u32::try_from(charge)
             .map_err(|_| ShenkoError::conflict("rebound image charge overflow"))?
