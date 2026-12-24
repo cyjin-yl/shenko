@@ -303,13 +303,10 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
             ? (timeline.props.step ? `R·${timeline.props.step}` : undefined)
             : undefined;
 
-  return (
-    <div className="shell" data-source={projection.source} data-lens={openId ?? 'none'}>
-      <a className="skip-link" href="#composer-editor" onClick={(event) => {
-        event.preventDefault();
-        document.querySelector<HTMLTextAreaElement>('#composer-editor textarea')?.focus();
-      }}>{t('shell.skipComposer')}</a>
-
+  // Text streams in many times a second and changes nothing up here.
+  const { step, subject_status: subjectStatus, wrap } = timeline.props;
+  const pending = Boolean(pendingDecision);
+  const topbar = React.useMemo(() => (
       <header className="topbar">
         <div className="topbar-left">
           <button
@@ -323,10 +320,10 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
               {demo && <span className="tag">{t('shell.demo')}</span>}
             </span>
             <Attention
-              step={timeline.props.step}
-              status={timeline.props.subject_status}
+              step={step as number | null}
+              status={subjectStatus as string}
               tasks={tasks}
-              hasPendingDecision={Boolean(pendingDecision)}
+              hasPendingDecision={pending}
             />
           </button>
         </div>
@@ -368,7 +365,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
           <div className="topbar-actions">
             <TransportBadge connection={projection.connection} demo={demo} />
             <Toggle
-              active={timeline.props.wrap === true}
+              active={wrap === true}
               label={t('shell.wrap')}
               onChange={() => emit('timeline', 'timeline.code_wrap')}
             ><Icon name="wrap" /></Toggle>
@@ -384,6 +381,16 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
           </div>
         </div>
       </header>
+  ), [name, demo, step, subjectStatus, tasks, pending, tab, openId, current, lenses, projection.connection, wrap, theme, emit]);
+
+  return (
+    <div className="shell" data-source={projection.source} data-lens={openId ?? 'none'}>
+      <a className="skip-link" href="#composer-editor" onClick={(event) => {
+        event.preventDefault();
+        document.querySelector<HTMLTextAreaElement>('#composer-editor textarea')?.focus();
+      }}>{t('shell.skipComposer')}</a>
+
+      {topbar}
 
       <InspectorLayout
         openId={openId}

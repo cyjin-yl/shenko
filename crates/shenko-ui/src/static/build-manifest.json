@@ -143,15 +143,15 @@
     "react_dom": "19.3.1"
   },
   "web_root": "/tmp/claude-0/s/786924580509/scratchpad/webnew/source/web",
-  "built_at": "2026-12-24T18:05:03.600Z",
+  "built_at": "2026-12-24T18:10:43.893Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1507764,
-      "sha256": "e2ab3de5744b2e35220339f593ab06b10216616a08ebdfe0cbd0703c07b52ced"
+      "bytes": 1508033,
+      "sha256": "92f8e27ddd91fab1df1aca160172bfaabf3b000bd2d3a1757f47f73cc525e1c5"
     },
     "chunks/chunk-ZNZNBVFD.js": {
       "bytes": 84563,

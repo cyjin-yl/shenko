@@ -14,7 +14,15 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-export function Composer({ node, emit, variant = 'stream' }: { node: UiNode; emit: Emit; variant?: 'stream' | 'im' }) {
+interface ComposerProps { node: UiNode; emit: Emit; variant?: 'stream' | 'im' }
+
+/** Every projection carries a new node. Text that streams in elsewhere leaves
+ * this one the same, and the editor is among the most expensive controls. */
+export const Composer = React.memo(ComposerView, (previous: ComposerProps, next: ComposerProps) =>
+  previous.emit === next.emit && previous.variant === next.variant
+  && JSON.stringify([previous.node.action_refs, previous.node.props]) === JSON.stringify([next.node.action_refs, next.node.props]));
+
+function ComposerView({ node, emit, variant = 'stream' }: ComposerProps) {
   const draftAction = node.action_refs[0];
   const appendAction = node.action_refs[1];
   const append = node.props.append_action as string;
