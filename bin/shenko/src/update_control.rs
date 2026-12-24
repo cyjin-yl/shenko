@@ -303,6 +303,9 @@ pub fn acquire_launch_owner(data_dir: &Path) -> Result<crate::runtime_owner::Run
     #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
     let owner = crate::runtime_owner::RuntimeOwner::try_acquire(data_dir)?;
     let slot = shenko_update::slots::resolve_live_slot(data_dir)?.unwrap_or_else(|| data_dir.to_owned());
+    // No other process runs this installation now, and nothing below or later
+    // in the start can read an older node.
+    shenko_node::Node::upgrade_storage(&slot.join("node"))?;
     if slot.join(shenko_update::SLOT_DB_FILENAME).is_file() {
         let store = Arc::new(crate::runtime_bootstrap::open_installation_store(data_dir)?);
         if let Some(agent) = store.get_existing_agent_id()? {

@@ -514,9 +514,8 @@ impl Bootstrap {
             // The first read of the node in a start. After a power loss it can
             // hold half a write, which no read-only opener may undo.
             Node::roll_back_interrupted_write(&root.join("node"))?;
-            let owned = match Node::open_inspect(&root.join("node"))? {
-                Some(node) => {
-                    let roots = node.materialization_roots()?;
+            let owned = match Node::recorded_materialization_roots(&root.join("node"))? {
+                Some(roots) => {
                     let tools = absolute(&tools_dir)
                         .ok()
                         .and_then(|p| p.canonicalize().ok());
