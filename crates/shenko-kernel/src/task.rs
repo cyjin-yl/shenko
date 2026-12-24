@@ -78,7 +78,7 @@ pub struct NativeTaskInvocation {
 /// One tool call a finite model child asks the shared native runtime for.
 /// The call names a registered native definition; the runtime owns the
 /// authority, the execution and the receipts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ChildToolCall {
     /// The child's own call identity, stable across a restart.
     pub call_id: String,

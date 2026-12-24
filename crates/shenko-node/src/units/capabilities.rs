@@ -21,7 +21,7 @@ pub struct FileRequirement {
 }
 
 /// One socket operation a package needs.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, schemars::JsonSchema)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum NetworkOperation {
     Connect {},
@@ -42,7 +42,7 @@ impl NetworkOperation {
 /// One network target a package declares it needs, in the same typed shape the
 /// network transport admits. A requirement is matched against an admitted
 /// target; the transport never invents one.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NetworkTarget {
     pub host: String,

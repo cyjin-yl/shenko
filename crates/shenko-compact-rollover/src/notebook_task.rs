@@ -46,7 +46,7 @@ pub const DEFINITION_KIND: &str = "context.notebook";
 pub const DEFINITION_VERSION: u32 = 1;
 const OPERATION_NAME: &str = "context.notebook.v1";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum NotebookOp {
     Read,
@@ -55,7 +55,7 @@ enum NotebookOp {
     Rollover,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct NotebookInput {
     op: NotebookOp,
@@ -539,6 +539,10 @@ fn json_number(revision: u64) -> serde_json::Value {
 
 #[async_trait]
 impl NativeTaskHandler for ContextNotebookHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<NotebookInput>()
+    }
+
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: DEFINITION_KIND.into(),

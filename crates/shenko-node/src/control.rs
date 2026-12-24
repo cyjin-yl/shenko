@@ -1098,7 +1098,7 @@ impl Node {
             if let Some(index) = consumed
                 && prior_to.is_none_or(|frontier| index < frontier)
             {
-                return Err(ControlAdmissionError::AuthorityUnavailable(format!(
+                return Err(ControlAdmissionError::Superseded(format!(
                     "read predecessor {key} was consumed at control index {index}"
                 ))
                 .into());
@@ -1353,6 +1353,9 @@ impl Node {
 /// not hide an invalid descriptor or corrupt database behind a quorum retry.
 pub enum ControlAdmissionError {
     AuthorityUnavailable(String),
+    /// A record revision this action read was already consumed by a chosen
+    /// one. Final for this action; the authority itself is unaffected.
+    Superseded(String),
     QuorumUnavailable(String),
     ExistingAdmission {
         original: Box<shenko_types::authority::CommitAuthorityGrant>,
@@ -1368,6 +1371,7 @@ impl std::fmt::Display for ControlAdmissionError {
             Self::AuthorityUnavailable(reason) => {
                 write!(formatter, "control authority unavailable: {reason}")
             }
+            Self::Superseded(reason) => write!(formatter, "action superseded: {reason}"),
             Self::QuorumUnavailable(reason) => {
                 write!(formatter, "durable control quorum unavailable: {reason}")
             }

@@ -1290,6 +1290,14 @@ fn recover_ordered_request(point: PausePoint) -> Result<()> {
             let mut conflict = grant.admission.clone();
             conflict.attempt_id = Some(EntityId::new());
             assert!(matches!(authority.prepare(&conflict), Err(ShenkoError::Other(_))));
+            // A plan that read an already consumed record lost a race. It is
+            // final for the plan and must not ask for a runtime rebuild.
+            let mut late = conflict.clone();
+            late.action_id = EntityId::new();
+            late.conflict_key = format!("late/{}", late.action_id);
+            late.conflict_aliases = Vec::new();
+            late.required_unconsumed = vec![grant.admission.conflict_key.clone()];
+            assert!(authority.prepare(&late).err().is_some_and(|error| shenko_types::authority::is_admission_superseded(&error)));
             let envelope: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&grant.admission.payload_ref.digest)?)?;
             let action = &envelope["action"]["attempt"];
             assert_eq!(action["payload_digest"], serde_json::to_value(&attempts[0].payload_digest)?);

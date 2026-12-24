@@ -214,7 +214,7 @@ impl RuntimeAuthority {
         if unresolved.is_none() && owns_current_branch && !self.active.load(Ordering::Acquire) {
             tracing::debug!("control recovery resuming prepared step commits");
             let prepared = store.resume_prepared_step_commits(snapshot.identity.agent_id)?;
-            tracing::debug!(applied = prepared.applied, unresolved = prepared.unresolved.len(),
+            tracing::debug!(applied = prepared.applied, superseded = prepared.superseded, unresolved = prepared.unresolved.len(),
                 "control recovery prepared step commits processed");
             if let Some(debt) = prepared.unresolved.into_iter().next() {
                 local_preparation = debt.grant_id.is_none();
@@ -347,6 +347,9 @@ impl RuntimeAuthority {
 
     fn failure(&self, error: anyhow::Error, term: u64) -> ShenkoError {
         let recover = match error.downcast_ref::<ControlAdmissionError>() {
+            Some(ControlAdmissionError::Superseded(reason)) => {
+                return shenko_types::authority::admission_superseded(reason.clone());
+            }
             Some(
                 ControlAdmissionError::AuthorityUnavailable(_)
                 | ControlAdmissionError::QuorumUnavailable(_)

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use shenko_types::{
     authority::{CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard,
         CommitAuthorityProvider, CommitAuthorityStamp, authority_fenced,
-        is_model_evidence_fenced},
+        is_admission_superseded, is_model_evidence_fenced},
     commit::CommitRef,
     error::ShenkoError,
     ids::{ControllerEpoch, EntityId, RuntimeGeneration},
@@ -174,6 +174,10 @@ impl AuthorityRuntime {
         if deferred.is_some() { self.deferred_arm.write().take(); }
         Ok(AuthorityReservation { guard: Some(guard), provider: Some(provider), recorded: AtomicBool::new(false), admission: Some(admission), grant, expected_tasks: Vec::new(), expected_steps: Vec::new(), recovery: false, permit: None, _publication: publication })
     }
+}
+
+fn superseded_plan() -> ShenkoError {
+    ShenkoError::conflict("task or ancestor changed before its authority plan was ordered")
 }
 
 /// A failed acquisition never constructs a reservation, so Drop cannot
@@ -525,7 +529,8 @@ impl Store {
             expected_head_revision: position.bind_parent.then_some(head.record_revision),
             controller_epoch: head.controller_epoch, software_generation: head.software_generation.clone(),
             operation_id: position.operation_id, attempt_id: position.attempt_id, payload_ref,
-        }, publication, position.arm_request_id.map(|id| (id, predecessor_ref)), deferred)?;
+        }, publication, position.arm_request_id.map(|id| (id, predecessor_ref)), deferred)
+            .map_err(|error| if is_admission_superseded(&error) { superseded_plan() } else { error })?;
         reservation.expected_tasks = position.expected_tasks;
         reservation.expected_steps = position.expected_steps;
         Ok(reservation)
@@ -538,6 +543,15 @@ impl Store {
     pub(crate) fn reserve_sealed_admission(
         &self, admission: CommitAdmission, expected_tasks: Vec<TaskRecord>, expected_steps: Vec<SubjectStep>,
     ) -> Result<AuthorityReservation, ShenkoError> {
+        self.order_sealed_admission(admission, expected_tasks, expected_steps)?.ok_or_else(superseded_plan)
+    }
+
+    /// `None` means the ordered log can never choose this action: a record it
+    /// was planned from has moved on. Its preparation is removed here, once
+    /// for every action kind.
+    pub(crate) fn order_sealed_admission(
+        &self, admission: CommitAdmission, expected_tasks: Vec<TaskRecord>, expected_steps: Vec<SubjectStep>,
+    ) -> Result<Option<AuthorityReservation>, ShenkoError> {
         let _phase = crate::timing::Phase::bound("canonical.admission", crate::timing::Binding {
             subject_id: Some(admission.subject_id), action_id: Some(admission.action_id),
             operation_id: admission.operation_id, attempt_id: admission.attempt_id,
@@ -546,10 +560,18 @@ impl Store {
         // Earlier external sealing must already hold its own publication
         // owner through this transfer; this lease cannot protect a prior seal.
         let publication = self.ledger.acquire_cas_publication()?;
-        let mut reservation = self.ledger.authority.prepare(&self.ledger, admission, publication, None, None)?;
+        let mut reservation = match self.ledger.authority.prepare(&self.ledger, admission.clone(), publication, None, None) {
+            Err(error) if is_admission_superseded(&error) => {
+                tracing::info!(action_id = %admission.action_id, conflict_key = %admission.conflict_key, %error,
+                    "prepared action superseded; planning again from current records");
+                self.discard_superseded_preparation(&admission)?;
+                return Ok(None);
+            }
+            reservation => reservation?,
+        };
         reservation.expected_tasks = expected_tasks;
         reservation.expected_steps = expected_steps;
-        Ok(reservation)
+        Ok(Some(reservation))
     }
 
     /// One task write consumes its prior record revision. Ancestors are reads:

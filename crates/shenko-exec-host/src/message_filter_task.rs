@@ -24,7 +24,7 @@ use crate::research_task::{record_outcome, run_recorded};
 const KIND: &str = "message.filter";
 const CONTRACT: &[u8] = b"shenko.host.message-filter/v1: plugin-owned durable rules over the subject's own external inbox; dry-run before promotion; quarantined originals remain replayable; health evidence uses an internal control lane";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum FilterOp {
     Preview,
@@ -34,7 +34,7 @@ enum FilterOp {
     Health,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct FilterInput {
     op: FilterOp,
@@ -188,6 +188,10 @@ impl MessageFilterHandler {
 
 #[async_trait]
 impl NativeTaskHandler for MessageFilterHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<FilterInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: KIND.into(),

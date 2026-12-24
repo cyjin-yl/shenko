@@ -98,6 +98,8 @@ pub struct NativeT2AuthorityState {
     pub last: String,
     pub lose_reply: bool,
     pub fail_before_choose: bool,
+    /// The log already consumed a record this action was planned from.
+    pub supersede: bool,
     /// Interleave after the retained choice, immediately before materializing
     /// it. Release the fixture lock before entering the real Store or SQLite.
     pub before_materialize: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
@@ -126,6 +128,9 @@ impl shenko_types::authority::CommitAuthorityProvider for NativeT2Authority {
             return Err(shenko_types::error::ShenkoError::conflict(
                 "fixture failed before choosing dispatch",
             ));
+        }
+        if std::mem::take(&mut state.supersede) {
+            return Err(shenko_types::authority::admission_superseded("fixture predecessor consumed"));
         }
         let grant = if let Some(original) = state.grants.get(&admission.conflict_key) {
             if original.admission != *admission {
