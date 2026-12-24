@@ -143,6 +143,12 @@ fn decode(data: &[u8]) -> Result<Vec<Fragment>, ShenkoError> {
     Ok(out)
 }
 
+/// The text of every fragment in one pack, for readers that look for
+/// references in stored text.
+pub(crate) fn texts(data: &[u8]) -> Result<Vec<String>, ShenkoError> {
+    Ok(decode(data)?.into_iter().map(|fragment| fragment.content).collect())
+}
+
 /// The packed fragments of one message.
 pub(crate) fn message(conn: &Connection, source: Source, agent: &str, message: &str) -> Result<Vec<Fragment>, ShenkoError> {
     let mut query = conn.prepare_cached("SELECT p.data FROM stream_pack_messages m JOIN stream_packs p ON p.pack_id=m.pack_id

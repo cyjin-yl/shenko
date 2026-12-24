@@ -381,6 +381,12 @@ fn read_table(conn: &Connection, name: &str, layout: &TableLayout, reader: &mut 
                                 .context("derivative media type missing")?;
                             let media: String = row.get(media + 1)?;
                             if closure::is_json(&media) { reader.json(bytes, &origin, true, 0, None); }
+                        } else if name == "stream_packs" && column == "data" {
+                            // The same text the rows held before they were packed.
+                            for text in crate::stream_packs::texts(bytes)? {
+                                if !reader.charge(text.len() as u64, &origin) { complete = false; break; }
+                                reader.json(text.as_bytes(), &origin, false, 0, None);
+                            }
                         } else {
                             reader.gap("unsupported_blob_carrier", origin, None);
                         }

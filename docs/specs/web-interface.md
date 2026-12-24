@@ -115,7 +115,8 @@ Inspect 持有的已提交步骤始终是一段连续的历史：从 `floor` 到
 
 - 表 `subject_output_parts`（PK `(agent_id, stream_id, message_id, part_id, chunk_seq)`，
   索引 `(agent_id, commit_seq)`）。Append-only：同键同内容=幂等重放（返回原 commit），
-  同键异内容=conflict（不改写）。无 update/delete 路径。
+  同键异内容=conflict（不改写）。事实无 update/delete 路径；说完的轮次打包存放，见
+  [持久状态](durable-state.md#compact-by-default-20261224)。
 - `content_kind` 恒为 `public_text`：脱敏是生产者责任，本表不再过滤。
 - **生产者契约（依赖 ArchBroker/ArchSubject）**：`message_id`=arm 时预分配的
   step_id；`part_id="text/0"`；`part_revision`=attempt 级 revision；chunk_seq 从 0

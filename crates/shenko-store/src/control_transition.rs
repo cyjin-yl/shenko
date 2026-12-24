@@ -585,6 +585,8 @@ pub(crate) fn local_table(name: &str) -> bool {
         name,
         "schema_version"
             | "commit_log"
+            | "commit_lines"
+            | "commit_writers"
             | "ledger_identity"
             | "commit_authority_policy"
             | "subject_authority_bindings"
