@@ -1836,9 +1836,23 @@ impl Store {
             };
             if !current { continue; }
             self.verify_admission_objects(&admission.payload_ref)?;
-            let reservation = self
-                .reserve_sealed_admission(admission.clone(), Vec::new(), Vec::new())?
-                .prepared_recovery();
+            let reservation = match self.reserve_sealed_admission(admission.clone(), Vec::new(), Vec::new()) {
+                Ok(reservation) => reservation.prepared_recovery(),
+                Err(error) if shenko_types::authority::is_predecessor_consumed(&error) => {
+                    // The frozen plan's read predecessor was consumed by a
+                    // later committed admission: it can never commit as
+                    // written. Retain it as grantless reconciliation debt
+                    // and keep processing the remaining descriptors instead
+                    // of fencing this whole recovery.
+                    self.retain_prepared_step_debt(&admission, None, &error.to_string())?;
+                    recovery.unresolved.push(crate::PreparedStepDebt {
+                        action_id: admission.action_id,
+                        grant_id: None,
+                    });
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let grant = reservation.grant().cloned();
             let result = match kind {
                 Some("native.claim") => self

@@ -152,8 +152,8 @@ fn pending(store: &Store, agent: EntityId, owner: Option<EntityId>) -> Result<(T
 /// Pauses the real provider around its chosen-value/Node reservation boundary;
 /// it does not replace authority with a mock. BeforeNativeArmOrder reproduces
 /// a sibling claim after the arm's Store preparation but before its choice.
-#[derive(Clone, Copy)]
-enum PausePoint { BeforeNativeArmOrder(EntityId), AfterSubjectArmOrder, AfterDispatchOrder, AfterOrder, AfterAcquire }
+#[derive(Clone)]
+enum PausePoint { BeforeNativeArmOrder(EntityId), AfterSubjectArmOrder, AfterDispatchOrder, AfterOrder, AfterAcquire, FreezePrepareOnce(String) }
 struct PauseAuthority {
     inner: Arc<RuntimeAuthority>,
     point: PausePoint,
@@ -173,6 +173,12 @@ impl PauseAuthority {
 impl CommitAuthorityProvider for PauseAuthority {
     fn source_id(&self) -> &str { self.inner.source_id() }
     fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+        if let PausePoint::FreezePrepareOnce(key) = self.point
+            && admission.conflict_key == *key
+            && self.once.swap(false, Ordering::AcqRel)
+        {
+            return Err(ShenkoError::conflict("fixture froze this admission before ordering"));
+        }
         if let PausePoint::BeforeNativeArmOrder(task) = self.point
             && admission.conflict_key.starts_with(&format!("task/{task}/operation/"))
         {
@@ -1309,4 +1315,94 @@ fn recover_ordered_request(point: PausePoint) -> Result<()> {
         assert!(authority.recovery_required().is_none() && !authority.cancel.is_cancelled());
         Ok(())
     })
+}
+
+/// A frozen prepared plan whose read predecessor was consumed by a later
+/// committed admission is a durable terminal fact: recovery retains it as
+/// grantless reconciliation debt, keeps processing the queued descriptors
+/// and lets the runtime select an availability branch instead of looping
+/// forever on a plan that can never commit as written.
+#[test]
+fn prepared_transition_with_consumed_predecessor_becomes_reconciliation_debt() -> Result<()> {
+    use shenko_types::{subject::DelegationIntent,
+        task::{ImplementationRef, NativeTaskDefinition}};
+
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let authority = runtime(&fixture.0, &store)?;
+
+    // A root-owned delegated task, born through a real canonical S1 commit,
+    // so its claim takes the canonical path and reads the root record fence.
+    let (head, mut step, next) = prepared_fixture_step(&store, agent)?;
+    let mut decision: StepDecision = serde_json::from_slice(&store.cas.read_object(
+        &step.decision_ref.as_ref().context("fixture decision missing")?.digest)?)?;
+    let first = EntityId::new();
+    decision.delegated_task_intents.push(DelegationIntent {
+        intent_id: first, goal: "Freeze a canonical claim".into(),
+        system_prompt: String::new(), model: None, capabilities: vec![],
+        budget_hint: None, reply_grant: None,
+        definition: Some(NativeTaskDefinition { kind: "fixture.native.arm".into(),
+            definition_version: 1, input: serde_json::json!({"task":first}) }),
+    });
+    step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&decision)?,
+        "application/json", "test", "StepDecision", 8)?.object);
+    store.commit_step_and_advance_head(&step, &head, next)?;
+    let root_before = store.get_task(head.subject_root_task_id)?
+        .context("fixture root missing")?.record_revision;
+
+    // Freeze the sealed claim admission before ordering, then consume its
+    // required-unconsumed root read predecessor with a real committed
+    // admission: the frozen plan can never commit as written.
+    pausing(&store, authority.clone(), PausePoint::FreezePrepareOnce(
+        format!("task/{first}/claim/0")))?;
+    assert!(store.claim_native_task(first, ImplementationRef {
+        plugin_id: EntityId::new(),
+        artifact_digest: Digest::blake3(b"runtime-authority predecessor fixture"),
+        registry_revision: 1,
+    }, false).is_err(), "the frozen claim must fail before ordering");
+    store.request_native_cancellation(head.subject_root_task_id, EntityId::new(),
+        EntityId::new(), "fixture consumed the predecessor", AbortScope::Task)?;
+    assert!(store.get_task(head.subject_root_task_id)?.context("fixture root missing")
+        .record_revision > root_before);
+
+    // Queue a second prepared transition behind the frozen one. Its own
+    // reserve is frozen too, so it stays unapplied for the reopen.
+    let (head, mut step, next) = prepared_fixture_step(&store, agent)?;
+    let mut decision: StepDecision = serde_json::from_slice(&store.cas.read_object(
+        &step.decision_ref.as_ref().context("fixture decision missing")?.digest)?)?;
+    let second = EntityId::new();
+    decision.delegated_task_intents.push(DelegationIntent {
+        intent_id: second, goal: "Queue a recoverable step behind the frozen plan".into(),
+        system_prompt: String::new(), model: None, capabilities: vec![],
+        budget_hint: None, reply_grant: None,
+        definition: Some(NativeTaskDefinition { kind: "fixture.native.arm".into(),
+            definition_version: 1, input: serde_json::json!({"task":second}) }),
+    });
+    step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&decision)?,
+        "application/json", "test", "StepDecision", 8)?.object);
+    pausing(&store, authority.clone(), PausePoint::FreezePrepareOnce(format!(
+        "branch/{}/successor/{}:{}",
+        head.branch_id.0, head.committed_at.ledger_id, head.committed_at.seq.0)))?;
+    assert!(store.commit_step_and_advance_head(&step, &head, next).is_err(),
+        "the frozen step must fail before ordering");
+
+    drop(store);
+    drop(authority);
+    let store = fixture.open()?;
+    let authority = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
+
+    let forked = authority.recover_before_consumers()?;
+    assert!(forked, "the blocked plan must retire onto an availability branch");
+    let debts = store.pending_control_reconciliations(agent)?;
+    assert_eq!(debts.len(), 1, "exactly the frozen plan becomes reconciliation debt");
+    assert_eq!(debts[0].payload["kind"], "authority.prepared_transition_blocked");
+    assert!(debts[0].payload["chosen_grant"].is_null(), "a frozen plan never received a grant");
+    assert!(matches!(store.external_task(second)?.state, TaskState::Pending { .. }),
+        "the queued prepared transition must still apply");
+    assert!(authority.recovery_required().is_none(), "no reconstruction latch may survive");
+    authority.activate()?;
+    // A normal admission still commits on the recovered runtime.
+    let (mut task, event) = pending(&store, agent, None)?;
+    task.abort_request = None;
+    store.admit_native_task(&task, &event)?;
+    Ok(())
 }
