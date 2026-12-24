@@ -1359,11 +1359,11 @@ fn prepared_transition_with_consumed_predecessor_becomes_reconciliation_debt() -
         artifact_digest: Digest::blake3(b"runtime-authority predecessor fixture"),
         registry_revision: 1,
     }, false).is_err(), "the frozen claim must fail before ordering");
-    let root = store.load_subject(agent)?.subject_root_task_id;
+    let root = head.subject_root_task_id;
     store.request_native_cancellation(root, EntityId::new(),
         EntityId::new(), "fixture consumed the predecessor", AbortScope::Task)?;
     assert!(store.get_task(root)?.context("fixture root missing")?
-        .record_revision > 0);
+        .record_revision > RecordRevision(0));
 
     // Queue a second prepared transition behind the frozen one. Its own
     // reserve is frozen too, so it stays unapplied for the reopen.
