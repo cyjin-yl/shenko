@@ -85,7 +85,7 @@ def snapshot(data_dir):
         # advancing. A sequence of independent SELECT snapshots can combine
         # facts that were never present together.
         connection.execute("BEGIN")
-        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
         for table in TABLES:
             if table not in tables:
                 continue
