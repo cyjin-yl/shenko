@@ -1379,7 +1379,7 @@
         "crates/shenko-ui/web/src/projection.ts:11 UI_PROJECTION_SCHEMA = shenko.ui-projection/v2 - renderer-independent semantic nodes, actions, assets and capabilities",
         "crates/shenko-ui/src/presentation.rs:197 validate_document, :479 degrade, :372 capabilities_for - capability-driven degradation for weak surfaces",
         "crates/shenko-ui/web/src/ui-kit.tsx is the only module importing @proto.ui/* (plus one type import in inspector-sizing.ts) - the boundary layer §21.2 requires",
-        "crates/shenko-ui/web/upstream-pin.json compiler.status = not_used with the explicit migration threshold; docs/evidence/ui-compiler-seam-20261106/receipt.json"
+        "crates/shenko-ui/web/upstream-pin.json compiler.status = compiled for Shenko's own Prototypes; adopted families run through the adapter; docs/evidence/ui-compiler-seam-20261106/receipt.json"
       ],
       "evidence_refs": [],
       "blockers": [],
@@ -5142,7 +5142,7 @@
         "docs/specs/web-interface.md:714 §21.10 requires a per-adoption-point record (source view, product scenario, adopt/change reason, real implementation screen or interaction evidence)",
         "docs/requirements/design-provenance.md REF-MAGPIE row registers yetone/magpie 398803e and the three observed screenshots; no comparison artifact exists in docs/evidence",
         "crates/shenko-ui/web/src/ui-kit.tsx:75,166,313 real Shenko Prototypes/token system and persisted reading anchors exist in production UI",
-        "crates/shenko-ui/web/tests/ui-hig-regressions.test.mjs:28,44,160,167 real UI regressions (no hardcoded CJK, en locale completeness, inspector neutrality, composed scroll projection)",
+        "crates/shenko-ui/web/tests/ui-hig-regressions.test.mjs no hardcoded CJK outside the message catalog; the catalog's type requires every English text",
         "docs/decisions/0012-subject-card-rename-in-conversation-2026-11-29.md records Playwright screenshot checks at 1440px dark/light and iPhone 13 for the subject card only",
         "grep for 'Magpie' across docs/evidence and docs/decisions returns only docs/decisions/0004 and two pr315 inventory tool responses; no source-view comparison record"
       ],
@@ -16652,7 +16652,7 @@
       "crates/shenko-ui/web/src/threads.ts#ParticipantRole": [
         "docs/specs/web-interface.md#5-2"
       ],
-      "crates/shenko-ui/web/src/threads.ts#RECEIPT_WORDS": [
+      "crates/shenko-ui/web/src/submission-status.ts#submissionStatus": [
         "docs/specs/web-interface.md#5-2",
         "docs/specs/web-interface.md#spec-41-18"
       ],
@@ -16748,9 +16748,6 @@
       ],
       "crates/shenko-ui/web/src/timeline-entries.tsx#ACTION_STAGE_LABELS": [
         "docs/specs/web-interface.md#spec-21-8"
-      ],
-      "crates/shenko-ui/web/src/timeline-entries.tsx#RECEIPT": [
-        "docs/specs/web-interface.md#spec-41-18"
       ],
       "crates/shenko-ui/web/src/timeline-entries.tsx#SubjectPartView::stepLabel": [
         "docs/specs/web-interface.md#spec-21-11"
@@ -39536,7 +39533,7 @@
           "crates/shenko-ui/web/src/threads.ts#PUBLICATION_WORDS",
           "crates/shenko-ui/web/src/threads.ts#Participant",
           "crates/shenko-ui/web/src/threads.ts#ParticipantRole",
-          "crates/shenko-ui/web/src/threads.ts#RECEIPT_WORDS",
+          "crates/shenko-ui/web/src/submission-status.ts#submissionStatus",
           "crates/shenko-ui/web/src/threads.ts#RecordView",
           "crates/shenko-ui/web/src/threads.ts#Thread",
           "crates/shenko-ui/web/src/threads.ts#ThreadAudience",
@@ -40124,12 +40121,10 @@
       },
       "5ca563d31f83058c5369c0e0b56f7994531c91af2dba39aa06f7d2f9edd54a34": {
         "symbol_refs": [
-          "crates/shenko-ui/web/src/threads.ts#RECEIPT_WORDS"
+          "crates/shenko-ui/web/src/submission-status.ts#submissionStatus"
         ],
         "binding_scope": "documented_declaration",
-        "citation_locations": {
-          "crates/shenko-ui/web/src/threads.ts": 1
-        }
+        "citation_locations": {}
       },
       "5ce348169f91a5c5534b2e59859622937970843eb61120c7b80fd3c4c569f58c": {
         "symbol_refs": [
@@ -45556,12 +45551,10 @@
       },
       "cb8341e55942259f4d438a222d29b81cac213f4b94decef3f7b5081e25cb8e2e": {
         "symbol_refs": [
-          "crates/shenko-ui/web/src/timeline-entries.tsx#RECEIPT"
+          "crates/shenko-ui/web/src/submission-status.ts#submissionStatus"
         ],
         "binding_scope": "documented_declaration",
-        "citation_locations": {
-          "crates/shenko-ui/web/src/timeline-entries.tsx": 1
-        }
+        "citation_locations": {}
       },
       "cbaf6b566e4da7c4b60867c8f65f1caf75a970107e4a04321006171ffeb7f72f": {
         "symbol_refs": [

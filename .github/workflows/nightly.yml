@@ -113,14 +113,11 @@ jobs:
   # restructured the upstream compiler tests into test/*.node-test.mjs run by
   # `node --test`, so this job's vitest entry matches no test files
   # ("No test files found, exiting with code 1") and every scheduled run has
-  # failed since. Decision 0010 (crates/shenko-ui/web/upstream-pin.json)
-  # marks the compiler `not_used`: shenko consumes the adapter-react path,
-  # and the PR-level `web` job (scripts/ci/web_assets.py check) already
-  # builds, typechecks and tests the web code actually in use. The Nightly
-  # is not a required check, so this blocks no PR.
+  # failed since. The PR-level `web` job (scripts/ci/web_assets.py check)
+  # compiles, typechecks and tests the Prototypes actually in use. The
+  # Nightly is not a required check, so this blocks no PR.
   #
-  # Resume only when compiler output is first consumed or a pin upgrade needs
-  # compiler evaluation, and then restore verification matching the actual
+  # Before resuming, restore verification matching the actual
   # target (upstream-verified at pin 206da75b): `corepack pnpm@10.32.1
   # test:compiler-analysis` at the upstream checkout root, or
   # `node --test test/*.node-test.mjs` under packages/compiler, on Node 24

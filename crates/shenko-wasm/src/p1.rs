@@ -739,8 +739,10 @@ impl P1Host {
         path: &str,
         follow: bool,
     ) -> Result<(DirHandle, OsString), types::Error> {
-        let mut handle = self.dir_handle(dirfd)?.clone();
-        let full = Self::normalize(&handle.rel, path)?;
+        let start = self.dir_handle(dirfd)?;
+        let full = Self::normalize(&start.rel, path)?;
+        // `full` counts from the mount root, wherever `dirfd` is.
+        let mut handle = self.dir_handle_at(start.mount, Path::new(""))?;
         let mut queue: std::collections::VecDeque<OsString> = full
             .components()
             .filter_map(|c| match c {
@@ -2545,6 +2547,17 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
         }
         let follow = dirflags.contains(types::Lookupflags::SYMLINK_FOLLOW)
             && !oflags.contains(types::Oflags::DIRECTORY);
+        if oflags.contains(types::Oflags::DIRECTORY) {
+            // The mount root has no parent to resolve. A guest opens it as
+            // "." to list it.
+            let start = self.dir_handle(dirfd)?;
+            if Self::normalize(&start.rel, &path)?.as_os_str().is_empty() {
+                let root = self.dir_handle_at(start.mount, Path::new(""))?;
+                let fd = self.alloc_fd(FdEntry::Dir(root));
+                self.record_open(open_request.as_bytes(), fd)?;
+                return Ok(fd);
+            }
+        }
         let (parent, name) = self.resolve_parent(dirfd, &path, follow)?;
 
         if oflags.contains(types::Oflags::DIRECTORY) {
@@ -3326,6 +3339,44 @@ mod tests {
         (0..ENTRY_COUNT)
             .map(|i| format!("entry-{i:04}.txt").into_bytes())
             .collect()
+    }
+
+    /// A guest opens a mount root as ".", and paths count from the directory
+    /// that they are opened in.
+    #[test]
+    fn path_open_starts_at_the_given_directory() -> Result<()> {
+        let home = temp_dir("open-home")?;
+        fs::create_dir(home.join("sub"))?;
+        fs::write(home.join("sub/inner.txt"), b"x")?;
+        let spec = MountSpec::new(home.clone(), crate::HOME_GUEST_PATH, MountMode::ReadOnly, true, false);
+        let mut host = P1Host::new(
+            admit_mounts(&[spec], &home)?,
+            StdioStreams {
+                stdin: Box::new(std::io::empty()),
+                stdout: Box::new(std::io::sink()),
+                stderr: Box::new(std::io::sink()),
+            },
+            Vec::new(),
+            Vec::new(),
+        )?;
+        let mut open = |dir: types::Fd, path: &str, flags: types::Oflags| {
+            let mut backing = [0u8; 64];
+            backing[..path.len()].copy_from_slice(path.as_bytes());
+            host.path_open(
+                &mut GuestMemory::Unshared(&mut backing[..]), dir, types::Lookupflags::empty(),
+                GuestPtr::<str>::new((0, path.len() as u32)), flags,
+                types::Rights::FD_READ, types::Rights::empty(), types::Fdflags::empty(),
+            )
+            .map_err(|error| ::anyhow::anyhow!("{path}: {error:?}"))
+        };
+        let directory = types::Oflags::DIRECTORY;
+        let root = open(types::Fd::from(3), ".", directory)?;
+        let sub = open(root, "sub", directory)?;
+        open(sub, "inner.txt", types::Oflags::empty())?;
+        open(sub, "..", directory)?;
+        assert!(open(root, "..", directory).is_err(), "nothing is above the mount");
+        fs::remove_dir_all(&home).ok();
+        Ok(())
     }
 
     /// A guest-style directory scan over `fd_readdir`: read pages until a

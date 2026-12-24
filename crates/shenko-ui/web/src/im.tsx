@@ -1,14 +1,15 @@
 import { text as t } from './messages';
 import * as React from 'react';
 import { Icon } from './icons';
+import { WorkRow } from './work-row';
 import { Markdown } from './markdown';
+import { submissionActions } from './submission-status';
 import type { Thread, ThreadMessage, ThreadWork, Participant } from './threads';
 import type { WebAttachmentRef } from './projection';
 import { formatBytes } from './composer';
 import {
   ToggleGroupItem, ToggleGroupRoot, MessageRoot, ReadingViewport, ScopeTabs,
   ScrollBox, ScrollScrollbar, ScrollThumb, Button, MessageBubble, dayLabel, formatTime,
-  CollapsibleRoot, CollapsibleTrigger, CollapsibleContent,
   type Emit, type ReadingViewportHandle,
 } from './ui-kit';
 
@@ -399,7 +400,7 @@ function ThreadView({ thread, revealRequest, onRevealComplete, composer, renderA
           </span>
         </span>
       </header>
-      <MessageViewport key={thread.id} ref={viewport}>
+      <MessageViewport key={thread.id} ref={viewport} sent={messages.findLast((row) => row.kind === 'message' && row.from.id === thread.viewer)?.key}>
         <div className="im-messages">
           {thread.kind === 'direct' && historyControl?.(() => viewport.current?.beginBackfill())}
           {thread.note && <p className="im-note">{thread.note}</p>}
@@ -429,7 +430,7 @@ interface MessageAnchor {
 
 // Adapted bubbles publish their hosts after the parent React commit. Keep
 // the reading anchor through those content resizes, until the reader moves.
-class MessageViewport extends React.Component<{ children: React.ReactNode }, { paused: boolean; jumpFocused: boolean }> {
+class MessageViewport extends React.Component<{ children: React.ReactNode; sent?: string }, { paused: boolean; jumpFocused: boolean }> {
   state = { paused: false, jumpFocused: false };
   private element = React.createRef<HTMLDivElement>();
   private viewport: ReadingViewportHandle | null = null;
@@ -469,6 +470,12 @@ class MessageViewport extends React.Component<{ children: React.ReactNode }, { p
   beginBackfill = () => {
     this.viewport?.getExposes().pauseFollowing();
     this.readingAnchor = this.captureAnchor();
+  };
+
+  /** Touching a message holds the text still, if there is any text to move. */
+  private hold = () => {
+    const surface = this.surface();
+    if (surface && surface.scrollHeight > surface.clientHeight + 1) this.beginBackfill();
   };
 
   /** Proto-UI slots can mount after the React parent. Observe their real
@@ -556,7 +563,13 @@ class MessageViewport extends React.Component<{ children: React.ReactNode }, { p
     return this.isFollowing() ? null : this.readingAnchor ?? this.captureAnchor();
   }
 
-  componentDidUpdate(_previous: unknown, _state: unknown, snapshot: MessageAnchor | null) {
+  componentDidUpdate(previous: { sent?: string }, _state: unknown, snapshot: MessageAnchor | null) {
+    // Sending a message ends whatever the reader was looking at further up.
+    if (previous.sent && this.props.sent !== previous.sent && !this.isFollowing()) {
+      this.readingAnchor = null;
+      this.viewport?.getExposes().jumpToEnd();
+      return;
+    }
     this.readingAnchor = snapshot;
     this.restore(snapshot);
   }
@@ -612,13 +625,13 @@ class MessageViewport extends React.Component<{ children: React.ReactNode }, { p
   render() {
     return <div className="im-scroll-frame" ref={this.element} onScrollCapture={this.onScroll}
       onPointerDown={(event) => {
-        if ((event.target as Element).closest('pre,button,details,input,textarea,select,[role="button"]')) this.beginBackfill();
+        if ((event.target as Element).closest('pre,button,details,input,textarea,select,[role="button"]')) this.hold();
       }}>
       <MessageRoot className="im-message-root" a11yLabel={t('conversation.label')}>
         <ReadingViewport className="im-scroll" ref={this.bindViewport}>
           {/* Focused message actions are reader interaction, including Tab's
               native scroll. Composer and resume controls own separate focus. */}
-          <div ref={this.bindContent} onFocusCapture={this.beginBackfill}>{this.props.children}</div>
+          <div ref={this.bindContent} onFocusCapture={this.hold}>{this.props.children}</div>
         </ReadingViewport>
         <ScrollScrollbar orientation="vertical" className="sk-scrollbar sk-scrollbar-y">
           <ScrollThumb className="sk-scroll-thumb" />
@@ -652,7 +665,7 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
       lastDay = day;
     }
     if (message.work) {
-      out.push(<WorkRow key={message.key} message={message} work={message.work} />);
+      out.push(<WorkRow key={message.key} rowKey={message.key} work={message.work} />);
       return;
     }
     if (message.kind === 'system') {
@@ -680,30 +693,6 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
   return <>{out}</>;
 }
 
-/// A thought or a tool call between two messages. It stays one line until it
-/// is opened, and only then puts its text on the page.
-const WorkRow = React.memo(function WorkRow({ message, work }: { message: ThreadMessage; work: ThreadWork }) {
-  const [open, setOpen] = React.useState(false);
-  return (
-    <CollapsibleRoot className="im-work" data-message-key={message.key} open={open} onOpenChange={(detail: { open: boolean }) => setOpen(detail.open)}>
-      <CollapsibleTrigger className="im-work-trigger">
-        <Icon name="chevron" size={12} />
-        <span className="im-work-title">{work.title}</span>
-        {work.hint && <span className="im-work-hint">{work.hint}</span>}
-        {work.state && <span className={`im-work-state${work.failed ? ' is-error' : ''}`}>{work.state}</span>}
-      </CollapsibleTrigger>
-      <CollapsibleContent className="im-work-body">
-        {open && work.blocks.map((block, index) => (
-          <div key={index}>
-            {block.label && <div className="im-work-label">{block.label}</div>}
-            <pre className="im-work-text">{block.text}</pre>
-          </div>
-        ))}
-      </CollapsibleContent>
-    </CollapsibleRoot>
-  );
-}, (previous, next) => JSON.stringify(previous.work) === JSON.stringify(next.work));
-
 const localTimestamp = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 
 interface MessageRowProps {
@@ -726,7 +715,7 @@ function sameMessageRow(previous: MessageRowProps, next: MessageRowProps): boole
   const a = previous.message;
   const b = next.message;
   return !isNodeOnly(a) && !isNodeOnly(b)
-    && a.text === b.text && a.tone === b.tone && a.meta === b.meta && a.tag === b.tag && a.at === b.at
+    && a.text === b.text && a.tone === b.tone && a.meta === b.meta && a.status?.label === b.status?.label && a.status?.detail === b.status?.detail && a.tag === b.tag && a.at === b.at
     && a.from.id === b.from.id && a.from.name === b.from.name && a.from.role === b.from.role
     && a.attachments === b.attachments && a.parts === b.parts && a.node?.node_id === b.node?.node_id
     && previous.self === next.self && previous.group === next.group
@@ -758,7 +747,7 @@ const MessageRow = React.memo(function MessageRow({
         {!self && group && <span className="im-avatar-slot">{tail && <span className={`monogram role-${message.from.role}`}>{initials(message.from.name)}</span>}</span>}
         {attachment ?? (
           <MessageBubble side={self ? 'self' : 'other'} tail={tail} tone={message.tone ?? 'plain'}>
-            {message.tag && <span className="bubble-tag">{message.tone === 'steer' && <Icon name="steer" size={12} />}{message.tag}</span>}
+            {message.tag && <span className="bubble-tag">{message.tag}</span>}
             {message.parts?.length ? message.parts.map((part, index) => {
               if (part.kind === 'text') return <span key={index} className="bubble-text">{part.text}</span>;
               if (part.kind === 'attachment') return <AttachmentView key={index} file={part.file} />;
@@ -771,10 +760,13 @@ const MessageRow = React.memo(function MessageRow({
           </MessageBubble>
         )}
       </div>}
-      {(timestamp || message.meta || actions.length > 0) && (
+      {(timestamp || message.meta || message.status || actions.length > 0) && (
         <div className="im-meta">
           {timestamp && <time dateTime={message.at} title={timestamp}>{formatTime(message.at)}</time>}
           {message.meta && <span>{message.meta}</span>}
+          {message.status && <span className={`im-status tone-${message.status.tone}`} title={message.status.detail}>
+            {message.status.label}{message.status.tone === 'error' && message.status.detail && `${t('common.colon')}${message.status.detail}`}
+          </span>}
           {actions.map((action) => (
             <button key={action.id} type="button" className="im-link" data-action-id={action.id} onClick={() => message.node && emit(message.node.node_id, action.id)}>
               {action.label}
@@ -806,13 +798,5 @@ function AttachmentView({ file }: { file: WebAttachmentRef }) {
 }
 
 function messageActions(message: ThreadMessage): Array<{ id: string; label: string }> {
-  const node = message.node;
-  if (!node || node.kind !== 'user_submission') return [];
-  const actions: Array<{ id: string; label: string }> = [];
-  if (typeof node.props.retry_action === 'string') actions.push({ id: node.props.retry_action, label: t('common.retry') });
-  if (typeof node.props.edit_action === 'string') actions.push({ id: node.props.edit_action, label: t('common.edit') });
-  if (typeof node.props.withdraw_action === 'string' && !node.props.submission?.withdrawal) {
-    actions.push({ id: node.props.withdraw_action, label: t('common.withdraw') });
-  }
-  return actions;
+  return message.node?.kind === 'user_submission' ? submissionActions(message.node) : [];
 }

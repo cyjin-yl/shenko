@@ -52,6 +52,7 @@ pub struct UiServer {
     endpoints: Option<Arc<crate::endpoints::Endpoints>>,
     file_mounts: Option<Arc<crate::files::FileMounts>>,
     file_peers: Option<Vec<crate::files::FilePeer>>,
+    lenses: Option<Arc<dyn shenko_types::lens::PluginLenses>>,
     /// Launcher/owner of long-lived artifact backend services. The runtime
     /// reconciles it before admitting work; the UI and handoff seam share
     /// that already-owned controller, never repeat boot recovery here.
@@ -80,6 +81,7 @@ impl UiServer {
             endpoints: None,
             file_mounts: None,
             file_peers: None,
+            lenses: None,
             artifact_services: None,
         }
     }
@@ -226,6 +228,12 @@ impl UiServer {
         self
     }
 
+    /// The pages of the running plugins.
+    pub fn with_lenses(mut self, lenses: Option<Arc<dyn shenko_types::lens::PluginLenses>>) -> Self {
+        self.lenses = lenses;
+        self
+    }
+
     pub fn with_file_mounts(mut self, mounts: Arc<crate::files::FileMounts>) -> Self {
         self.file_mounts = Some(mounts);
         self
@@ -352,6 +360,7 @@ impl UiServer {
         if let Some(peers) = self.file_peers.clone() {
             api_state = api_state.with_file_peers(peers);
         }
+        api_state.lenses = self.lenses.clone();
         if let Some(mounts) = self.file_mounts.clone() {
             api_state = api_state.with_file_mounts(mounts);
         }

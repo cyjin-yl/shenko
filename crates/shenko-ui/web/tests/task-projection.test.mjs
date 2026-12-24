@@ -72,7 +72,7 @@ test('canonical child display is rendered verbatim and controls use their struct
   assert.deepEqual(works.map((work) => work.kind), ['thinking', 'tool'], 'thinking comes before the call, and the call is shown once');
   assert.equal(works[0].blocks[0].text, record.reasoning);
   assert.equal(works[1].title, 'future.plugin.read');
-  assert.match(works[1].blocks[0].text, /"path": "original"/);
+  assert.equal(works[1].blocks[0].text, 'original');
   assert.match(works[1].blocks[1].text, /"found": "original text"/);
   const refused = trajectoryMessages(trajectory({ schema_version: 1, step_index: 0, text: '', tool_calls: [],
     calls: [{ id: 'c', name: 'nothing', arguments: { a: 1 }, action: { type: 'rejected', reason: 'no such tool' } }] }), subject)

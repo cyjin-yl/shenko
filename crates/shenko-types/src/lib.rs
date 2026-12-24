@@ -20,6 +20,7 @@ pub mod identity;
 pub mod ids;
 pub mod generation;
 pub mod inbox;
+pub mod lens;
 pub mod media;
 pub mod object;
 pub mod operation;

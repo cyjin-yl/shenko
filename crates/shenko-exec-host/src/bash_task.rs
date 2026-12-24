@@ -32,11 +32,12 @@ use shenko_types::{
     task::{ImplementationRef, TaskRecord},
 };
 use shenko_wasm::{
-    BoundedOutputPipe, MemoryInputPipe, MountSpec, PreparedModule, WasiCancellation, WasiCommand,
+    BoundedOutputPipe, MemoryInputPipe, MountMode, MountSpec, PreparedModule, WasiCancellation, WasiCommand,
     WasiResourceLimits, WasiRunControl, WasiRunOutcome, WasmRuntime,
 };
 use std::{
-    path::PathBuf,
+    collections::BTreeSet,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -71,6 +72,10 @@ const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 /// below the 16 KiB at which a child's tool result is cut.
 const SHOWN_STDOUT_BYTES: usize = 11 * 1024;
 const SHOWN_STDERR_BYTES: usize = 3 * 1024;
+/// Where a command finds the stored objects that it names.
+const OBJECTS_GUEST_PATH: &str = "/objects";
+/// What the named objects of one command may hold together.
+const MAX_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
 /// The longest line the shell may send for one tool call.
 const MAX_CALL_BYTES: u64 = 1024 * 1024;
 
@@ -108,6 +113,82 @@ struct Prepared {
     frozen: FrozenInput,
     module: Arc<PreparedModule>,
     request: Vec<u8>,
+    objects: Option<OpenObjects>,
+}
+
+/// Copies of the stored objects that one command names, such as a file that
+/// someone sent. They go when the command ends.
+struct OpenObjects(PathBuf);
+
+impl OpenObjects {
+    /// `None` when the command names no object of this store.
+    fn open(store: &Store, command: &str, base: &Path) -> std::result::Result<Option<Self>, PrepareError> {
+        let fault = |error: anyhow::Error| PrepareError::Fault(error);
+        let mut named = Vec::new();
+        let mut bytes = 0;
+        for hash in object_numbers(command) {
+            let digest = Digest(format!("blake3:{hash}"));
+            if let Some(length) = store.cas.object_len(&digest).map_err(|error| fault(error.into()))? {
+                bytes += length;
+                named.push((hash, digest));
+            }
+        }
+        if named.is_empty() {
+            return Ok(None);
+        }
+        if bytes > MAX_OBJECT_BYTES {
+            return Err(PrepareError::Refusal(format!(
+                "the stored objects in this command have {} MB together; {} MB fit in one command",
+                bytes >> 20, MAX_OBJECT_BYTES >> 20,
+            )));
+        }
+        // A host that stopped during a command left its copies behind.
+        for left in std::fs::read_dir(base).into_iter().flatten().flatten() {
+            let age = left.metadata().and_then(|about| about.modified()).ok().and_then(|at| at.elapsed().ok());
+            if age.is_some_and(|age| age > Duration::from_secs(2 * MAX_TIMEOUT_SECS)) {
+                let _ = std::fs::remove_dir_all(left.path());
+            }
+        }
+        let opened = Self(base.join(EntityId::new().to_string()));
+        std::fs::create_dir_all(&opened.0).map_err(|error| fault(error.into()))?;
+        for (hash, digest) in named {
+            let bytes = store.cas.read_object(&digest).map_err(|error| fault(error.into()))?;
+            std::fs::write(opened.0.join(hash), bytes).map_err(|error| fault(error.into()))?;
+        }
+        Ok(Some(opened))
+    }
+
+    fn mount(&self) -> MountSpec {
+        MountSpec::new(self.0.clone(), OBJECTS_GUEST_PATH, MountMode::ReadOnly, false, false)
+    }
+}
+
+impl Drop for OpenObjects {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            tracing::warn!(path = %self.0.display(), %error, "the objects of a finished command stay behind");
+        }
+    }
+}
+
+/// The command with the store's own path of an object replaced by its path in
+/// the shell. A message about a received file names the first one.
+fn with_guest_paths(command: &str, cas: &Path) -> String {
+    let mut command = command.to_owned();
+    for hash in object_numbers(&command.clone()) {
+        let path = cas.join(&hash[..2]).join(&hash[2..4]).join(hash);
+        let (path, guest) = (path.to_string_lossy(), format!("{OBJECTS_GUEST_PATH}/{hash}"));
+        command = command.replace(&format!("file://{path}"), &guest).replace(&*path, &guest);
+    }
+    command
+}
+
+/// The complete object numbers in a command, each one once.
+fn object_numbers(command: &str) -> BTreeSet<&str> {
+    command
+        .split(|letter: char| !letter.is_ascii_alphanumeric())
+        .filter(|word| word.len() == 64 && word.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        .collect()
 }
 
 struct GuestRun {
@@ -121,13 +202,16 @@ pub struct BashHandler {
     store: Arc<Store>,
     mounts: Vec<MountSpec>,
     tools: WasiExecHandler,
+    objects: PathBuf,
     /// The compiled shell. Compiling takes longer than most commands.
     module: Mutex<Option<(Digest, Arc<PreparedModule>)>>,
 }
 
 impl BashHandler {
     pub fn new(store: Arc<Store>, mounts: Vec<MountSpec>, data_dir: PathBuf) -> Self {
+        let objects = data_dir.join("shell-objects");
         Self {
+            objects,
             tools: WasiExecHandler::new(Arc::clone(&store), mounts.clone(), data_dir),
             store,
             mounts,
@@ -199,9 +283,15 @@ impl BashHandler {
             .filter(|tool| tool.kind != MODEL_CHILD_KIND && tool.kind != BASH_KIND)
             .collect();
         let (shell, module) = self.shell(invocation).await?;
+        let (store, command, base) = (Arc::clone(&self.store), input.command.clone(), self.objects.clone());
+        let objects = tokio::task::spawn_blocking(move || OpenObjects::open(&store, &command, &base))
+            .await
+            .map_err(|error| PrepareError::Fault(error.into()))??;
+        let mut mounts = self.mounts.clone();
+        mounts.extend(objects.as_ref().map(OpenObjects::mount));
         let request = guest_request(
-            &input.command,
-            &self.mounts,
+            &with_guest_paths(&input.command, self.store.cas.base()),
+            &mounts,
             &runtime.shell_tools(&tools),
             timeout_secs,
             child_task_id.unwrap_or(invocation.task.agent_id),
@@ -211,12 +301,13 @@ impl BashHandler {
                 command: input.command,
                 timeout_secs,
                 shell,
-                mounts: self.mounts.clone(),
+                mounts,
                 child_task_id,
                 tools,
             },
             module,
             request: serde_json::to_vec(&request).map_err(|error| PrepareError::Fault(error.into()))?,
+            objects,
         })
     }
 
@@ -274,7 +365,7 @@ impl BashHandler {
         runtime: Arc<dyn ChildToolRuntime>,
         prepared: Prepared,
     ) -> Result<(Value, OperationOutcome, EffectStatus)> {
-        let Prepared { frozen, module, request } = prepared;
+        let Prepared { frozen, module, request, objects } = prepared;
         let (host, guest) = shenko_wasm::host_stream_pair().context("connect the shell stream")?;
         let stop = WasiCancellation::default();
         // The guest thread also stops when this future is dropped.
@@ -282,8 +373,11 @@ impl BashHandler {
         let started = tokio::time::Instant::now();
         let timeout = Duration::from_secs(frozen.timeout_secs);
         let mut shell = tokio::task::spawn_blocking({
-            let (mounts, stop) = (self.mounts.clone(), stop.clone());
-            move || run_guest(&module, mounts, request, guest, timeout + WIND_DOWN, stop)
+            let (mounts, stop) = (frozen.mounts.clone(), stop.clone());
+            move || {
+                let _objects = objects;
+                run_guest(&module, mounts, request, guest, timeout + WIND_DOWN, stop)
+            }
         });
         let calls = invocation.cancellation.child_token();
         let bridge = Bridge {
@@ -685,7 +779,9 @@ browser tools: browser open <url> (3 tool calls), browser read, browser click <s
 type <selector> <text>, browser screenshot (1 each, and 1 more for the first click or type of a \
 bash call), browser close (2). You have your own browser tab, but cookies and logins are shared \
 with others. An unknown command exits with 127. Files under /home stay between calls; \
-variables, cd, functions and /tmp do not.";
+variables, cd, functions and /tmp do not. A stored object, such as a file that someone sent you, is \
+the read-only file /objects/<the 64 digits of its blake3 number> in a command that writes this path. \
+Other files of this computer are not here.";
 
 #[cfg(test)]
 mod tests {
@@ -991,15 +1087,21 @@ mod tests {
         let run = async |command: &str, timeout_secs: u64| {
             let runtime = fixture.invocation.child_tools.clone().unwrap();
             let tools = vec![ModelChildTool { kind: "test.echo".into(), definition_version: 1 }];
-            let mounts = fixture.handler.mounts.clone();
+            let objects = match OpenObjects::open(&fixture.store, command, &fixture.handler.objects) {
+                Ok(objects) => objects,
+                Err(_) => anyhow::bail!("the objects did not open"),
+            };
+            let mut mounts = fixture.handler.mounts.clone();
+            mounts.extend(objects.as_ref().map(OpenObjects::mount));
             let request =
-                guest_request(command, &mounts, &runtime.shell_tools(&tools), timeout_secs, fixture.child);
+                guest_request(&with_guest_paths(command, fixture.store.cas.base()), &mounts,
+                    &runtime.shell_tools(&tools), timeout_secs, fixture.child);
             let frozen = FrozenInput {
                 command: command.into(), timeout_secs, shell: Digest::blake3(b""), mounts,
                 child_task_id: Some(fixture.child), tools,
             };
             let prepared = Prepared {
-                frozen, module: Arc::clone(&module), request: serde_json::to_vec(&request)?,
+                frozen, module: Arc::clone(&module), request: serde_json::to_vec(&request)?, objects,
             };
             // Each command line is its own operation in real use.
             let mut invocation = fixture.invocation();
@@ -1024,6 +1126,21 @@ mod tests {
             result["stdout"], "{\"text\":\"line 1\",\"times\":2}\n{\"text\":\"raw\"}\n2\n", "{result}"
         );
         assert_eq!(fixture.runs.load(Ordering::SeqCst), 2);
+
+        // The workspace itself lists its files, and an error names its file.
+        let (result, ..) = run("mkdir sub; ls /home; echo /home/*.txt; grep -rc line .; ls /home/none | cat", 30).await?;
+        assert_eq!(result["stdout"], "notes.txt\nsub\n/home/notes.txt\nnotes.txt:3\n", "{result}");
+        assert_eq!(result["stderr"], "ls: /home/none: No such file or directory\n");
+
+        // A stored object is a read-only file for the command that names it.
+        let object = fixture.store.cas.seal_object(b"sent file", "text/plain", "test", "sent", 1)?.object;
+        let number = object.digest.0.trim_start_matches("blake3:").to_owned();
+        let sent = fixture.store.cas.base().join(&number[..2]).join(&number[2..4]).join(&number);
+        let (result, ..) = run(
+            &format!("cat {0} file://{0}; echo x > /objects/{number} || echo kept; ls /objects | wc -l", sent.display()), 30,
+        ).await?;
+        assert_eq!(result["stdout"], "sent filesent filekept\n1\n", "{result}");
+        assert_eq!(std::fs::read_dir(&fixture.handler.objects)?.count(), 0);
 
         let (result, outcome, _) = run("nosuch", 30).await?;
         assert_eq!((result["exit_code"].as_i64(), outcome), (Some(127), OperationOutcome::Failed));

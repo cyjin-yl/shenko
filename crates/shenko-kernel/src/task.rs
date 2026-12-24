@@ -246,6 +246,10 @@ pub trait NativeTaskHandler: Send + Sync + 'static {
     /// still called as `tool <kind> '<json>'`.
     fn shell_command(&self) -> Option<ShellCommand> { None }
 
+    /// Whether the subject calls this tool itself, without a model child in
+    /// between. A tool that changes something outside answers no.
+    fn subject_calls_directly(&self) -> bool { false }
+
     /// An executor owning work outside its async future (blocking guests,
     /// threads, resident sessions), or nested executors, must opt in. It
     /// propagates `invocation.cancellation` to that work and joins it before

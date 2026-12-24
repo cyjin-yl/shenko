@@ -227,6 +227,23 @@ pub fn validate_document(
     })?))
 }
 
+/// The nodes of a page a plugin sent.
+pub fn plugin_page(mut page: serde_json::Value) -> Result<Vec<DocumentNode>, String> {
+    fn acts(node: &DocumentNode) -> bool {
+        node.action.is_some() || node.children.iter().any(acts)
+    }
+    let nodes = page.as_object_mut().and_then(|page| page.remove("nodes")).ok_or("the page is not an object with nodes")?;
+    let nodes: Vec<DocumentNode> = serde_json::from_value(nodes).map_err(|error| format!("nodes: {error}"))?;
+    let mut seen = std::collections::HashSet::new();
+    for (index, node) in nodes.iter().enumerate() {
+        validate_node(node, &mut seen, &format!("/nodes/{index}")).map_err(|error| error.reason)?;
+        if acts(node) {
+            return Err(format!("/nodes/{index}: a plugin page cannot carry an action"));
+        }
+    }
+    Ok(nodes)
+}
+
 /// A document extracted from one committed output, bound to its source facts.
 #[derive(Debug, Clone)]
 pub struct ExtractedDocument {
@@ -671,5 +688,23 @@ impl PresentationService {
             .iter()
             .find(|entry| entry.key == key)
             .map(|entry| entry.document.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plugin_page;
+    use serde_json::json;
+
+    #[test]
+    fn a_plugin_page_that_is_not_one_is_refused() {
+        for page in [json!(null), json!([]), json!("page"), json!(1), json!({}), json!({"nodes": 1})] {
+            assert!(plugin_page(page.clone()).is_err(), "{page}");
+        }
+        let mut node = json!({"node_id": "a", "kind": "text", "props": {"text": "x"}});
+        assert_eq!(plugin_page(json!({"nodes": [node]})).map(|nodes| nodes.len()), Ok(1));
+        node["action"] = json!({"action_id": "go", "revision": "1", "nonce": "n", "payload": {}, "payload_hash": super::payload_digest(&json!({}))});
+        let error = plugin_page(json!({"nodes": [{"node_id": "b", "kind": "section", "props": {}, "children": [node]}]})).map(|_| ());
+        assert_eq!(error, Err("/nodes/0: a plugin page cannot carry an action".into()));
     }
 }

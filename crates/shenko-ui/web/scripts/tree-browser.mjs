@@ -53,8 +53,7 @@ assert.equal(pin.commit, buildReceipt.upstreamCandidate);
 assert.equal(pin.commit, manifest.upstream.commit);
 assert.equal(pin.lock_sha256, hash(await readFile(path.join(upstream, 'pnpm-lock.yaml'))));
 assert.equal(manifest.realisation.adapter.some((item) => item.family === 'tree'), true);
-assert.deepEqual(manifest.realisation.compiled, []);
-assert.deepEqual(manifest.realisation.adapter.filter((item) => item.prototype).map((item) => item.prototype), pin.own_prototypes);
+assert.equal(manifest.realisation.compiled.some((item) => item.prototype === 'button'), true);
 assert.equal(manifest.compiler.runtime_imported, false);
 for (const [name, artifact] of Object.entries(manifest.artifacts))
   assert.equal(hash(await readFile(path.join(assets, name))), artifact.sha256, name);

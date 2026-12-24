@@ -1,6 +1,6 @@
 # 0010 继续使用 Adapter；上游 compiler 须原样编译这些源文件
 
-状态：owner 决定，2026-11-25。本文补充 [0008 §1](0008-files-encounters-attachments-2026-11-19.md#1-界面proto-ui-compiler-与-imessage-质感) 与 [web-interface §6](../specs/web-interface.md)，不减损既有义务。
+状态：owner 决定，2026-11-25；§1 对自有 Prototype 的部分已被 2026-12-24 的决定取代，见文末。本文补充 [0008 §1](0008-files-encounters-attachments-2026-11-19.md#1-界面proto-ui-compiler-与-imessage-质感) 与 [web-interface §6](../specs/web-interface.md)，不减损既有义务。
 
 ## 来源（逐字）
 
@@ -43,3 +43,4 @@
 - 本文写成时，Shenko 的 pin 是 `710a90df`，早于旧 compiler 的删除，两个自有 Prototype 仍由旧 compiler 编译。
 - 要求已提交到上游 [#1915 的评论](https://github.com/Proto-UI/Proto-UI/pull/1915#issuecomment-7170144913)，附 `proto-lint/v1` 规则草案、19 处首处阻塞的分类，以及建议写进合同的三项。上游尚未答复。
 - 2026-12-02：pin 前移到 `206da75b`（#2179 合入后的 main），越过了旧 compiler 的删除点。按 §1，两个自有 Prototype 改经 Adapter 运行；`web/compiler.mjs` 已删除，构建清单记 `compiler.status: not_used`，CI 的独立重建核对这一点。78 项 Web 测试通过，桌面与手机布局在 Chromium 中查看过。新 compiler 是否能原样编译这些文件，尚未测量。见 [升级记录](../evidence/proto-ui-mainline-206da75-20261202.md)。
+- 2026-12-24：owner 新的决定取代 §1 中自有 Prototype 经 adapter 的部分。原话：“宝宝我们的组件也应该改写成0.4 author api的proto ts形式并且走proto compiler了”，“如果我们是react写的就react吧”。Shenko 自有控件改用 0.4 author API 编写，并由 pin 里的 compiler 编译成 React；已采用而上游尚不能完整编译的 family 仍经 adapter。§2 对上游的要求不变。现行规则与实测见 [web-interface §6](../specs/web-interface.md#6-compiler-mode)。

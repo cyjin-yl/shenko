@@ -4,11 +4,11 @@ import {
   UI_PROJECTION_SCHEMA,
   buildProjection,
   inTimelineWindow,
+  isLocalOnly,
   semanticHash,
   type ProjectionController,
   type ServerCapabilities,
   type Submission,
-  type SubmissionPayload,
   type TimelinePosition,
   type PendingAttachment,
   type WebAttachmentRef,
@@ -17,7 +17,7 @@ import {
   type ViewName,
 } from './projection';
 import { applyDisplayIntent, DRAFT_KEY, ReadingPlace, storageSet } from './ui-preferences';
-import { saveSubmission, saveAction, storedActions, type PendingAction } from './pending-inputs';
+import { retireSubmission, saveSubmission, saveAction, storedActions, type PendingAction } from './pending-inputs';
 import { initialState } from './live-state';
 import { isObject, validRevision } from './live-validation';
 import { SocketTransport } from './socket-transport';
@@ -28,6 +28,8 @@ import { UiApi } from './ui-api';
 import { readTimelineHistory, saveTimelineHistory } from './timeline-history';
 
 const RECEIPT_REFRESH_MS = 2000;
+/** Sends of one input before a proven absence is the owner's to decide. */
+const MAX_SENDS = 3;
 const PAINT_MS = 50;
 const MAX_PAINT_GAP_MS = 500;
 /** Longer than a scheduler hop, so the timer runs after the renderer's own task. */
@@ -93,7 +95,8 @@ class LiveController implements ProjectionController {
   /// ID the Store knows. Restored before the socket connects so a reopen
   /// reconciles the original decision instead of admitting a second one.
   private pendingActions = storedActions();
-  private editing: Submission | undefined;
+  /** Inputs this page sent. An older page's input waits for the owner's word instead. */
+  private sentHere = new Set<string>();
 
   constructor() {
     const history = readTimelineHistory(this.historyScope);
@@ -104,7 +107,7 @@ class LiveController implements ProjectionController {
         const id = row.payload.submission_id;
         const pending = rows.get(id);
         if (!pending) rows.set(id, row);
-        else if (pending.receipt === 'unknown' && pending.payload.subject_id === row.payload.subject_id
+        else if (pending.receipt === 'sending' && pending.payload.subject_id === row.payload.subject_id
           && pending.payload.message_id === row.payload.message_id && pending.payload.content === row.payload.content
           && pending.payload.mode === row.payload.mode) {
           Object.assign(pending, row, { send_epoch: Math.max(row.send_epoch, pending.send_epoch) });
@@ -113,7 +116,11 @@ class LiveController implements ProjectionController {
       this.state.submissions = [...rows.values()];
     }
     this.inputs = new InputReducer(this.state, this.localOutbox, this.pendingActions,
-      () => this.emit(), () => this.scheduleReceiptRefresh(), (submission) => this.restoreEdit(submission));
+      () => this.emit(), () => this.scheduleReceiptRefresh(), (submission) => {
+        if (!this.sentHere.has(submission.payload.submission_id) || submission.send_epoch >= MAX_SENDS) return false;
+        this.transmit(submission);
+        return true;
+      });
     this.readModels = new LiveReadModels(this.state, this.api, () => this.emit(), {
       applySubmissionView: (submission, data, persist) => this.inputs.applySubmissionView(submission, data, persist),
       refreshSubmissions: () => this.refreshSubmissions(),
@@ -233,8 +240,9 @@ class LiveController implements ProjectionController {
       return;
     }
     if (!action.enabled) return;
-    if (action.kind === 'composer.draft' && this.editing && typeof intent.payload.value === 'string') {
-      if (this.saveEditDraft(intent.payload.value)) this.state.draft = intent.payload.value;
+    if (action.kind === 'composer.draft' && this.state.editing && typeof intent.payload.value === 'string') {
+      // The saved draft stays what it was before the edit.
+      this.state.draft = intent.payload.value;
       this.emit();
       return;
     }
@@ -268,11 +276,8 @@ class LiveController implements ProjectionController {
       case 'composer.detach': {
         const id = intent.payload.local_id;
         const removed = this.state.attachments.find((item) => item.local_id === id);
-        const attachments = this.state.attachments.filter((item) => item.local_id !== id);
-        if (this.saveEditDraft(this.state.draft, attachments)) {
-          this.state.attachments = attachments;
-          if (removed?.preview) URL.revokeObjectURL(removed.preview);
-        }
+        this.state.attachments = this.state.attachments.filter((item) => item.local_id !== id);
+        if (removed?.preview) URL.revokeObjectURL(removed.preview);
         this.emit();
         break;
       }
@@ -314,21 +319,27 @@ class LiveController implements ProjectionController {
         // One send, as in Claude Code: with steering available the server
         // binds the message to the request in flight, if there is one, and
         // otherwise places it at the next boundary like any message.
-        this.sendWithMode(this.state.capabilities.steer ? 'steer' : 'append');
+        this.send();
         break;
-      case 'submission.edit': {
-        const id = action.payload?.submission_id;
-        const submission = this.state.submissions.find((item) => item.payload.submission_id === id);
-        if (submission) this.editSubmission(submission);
+      case 'composer.cancel_edit':
+        this.endEdit();
+        this.emit();
         break;
-      }
-      case 'composer.steer':
-        this.sendSteer();
-        break;
-      case 'submission.withdraw': {
+      case 'submission.edit':
+      case 'submission.withdraw':
+      case 'submission.discard':
+      case 'submission.retry': {
         const id = action.payload?.submission_id;
         const submission = this.state.submissions.find((row) => row.payload.submission_id === id);
-        if (submission && !submission.withdrawal) this.sendWithdraw(submission);
+        if (!submission) break;
+        if (action.kind === 'submission.edit') this.beginEdit(submission);
+        else if (action.kind === 'submission.withdraw') this.withdraw(submission.payload.submission_id, uid());
+        else if (action.kind === 'submission.discard') this.discard(submission);
+        else {
+          this.sentHere.add(submission.payload.submission_id);
+          this.transmit(submission);
+        }
+        this.emit();
         break;
       }
       case 'document.action': {
@@ -347,16 +358,6 @@ class LiveController implements ProjectionController {
       case 'submissions.load_older':
         void this.readModels.loadSubmissionHistory(this.state.submission_history?.next_before);
         break;
-      case 'submission.retry': {
-        const id = action.payload?.submission_id;
-        const submission = this.state.submissions.find((row) => row.payload.submission_id === id);
-        // A rejected or unknown-receipt row resends the SAME submission ID:
-        // the server replays the original receipt instead of double-input.
-        if (submission && (submission.receipt === 'rejected' || submission.receipt === 'unknown')) {
-          this.sendSubmission(submission, true);
-        }
-        break;
-      }
     }
   }
 
@@ -372,21 +373,10 @@ class LiveController implements ProjectionController {
     }];
     this.emit();
     const settle = (patch: Partial<PendingAttachment>) => {
-      const pending = this.state.attachments.find((item) => item.local_id === local_id);
-      if (!pending || this.disposed) return;
-      const attachments = this.state.attachments.map((item) => item.local_id === local_id ? { ...item, ...patch } : item);
-      if (this.saveEditDraft(this.state.draft, attachments)) {
-        this.state.attachments = attachments;
-      } else {
-        // The sealed object exists, but it was never attached to the durable
-        // edit. Keep an explicit failure locally rather than a false Ready.
-        const error = patch.status === 'ready'
-          ? 'Upload completed, but the edit could not be saved. Remove this file and attach it again.'
-          : patch.error ?? 'The attachment could not be saved. Remove it and attach it again.';
-        this.state.attachments = this.state.attachments.map((item) => item.local_id === local_id
-          ? { ...pending, status: 'failed', error } : item);
-        this.state.display.notice = error;
-      }
+      if (this.disposed) return;
+      const patched = (items: PendingAttachment[]) => items.map((item) => item.local_id === local_id ? { ...item, ...patch } : item);
+      this.state.attachments = patched(this.state.attachments);
+      if (this.state.editing) this.state.editing.attachments = patched(this.state.editing.attachments);
       this.emit();
     };
     try {
@@ -434,140 +424,54 @@ class LiveController implements ProjectionController {
     }
   }
 
-  // Steer is admitted exactly like append; without a verified in-request
-  // control capability the server's placement is next_boundary (UI02). The
-  // client does not promise live injection.
-  private sendSteer(): void {
-    this.sendWithMode('steer');
-  }
-
-  private saveEditDraft(content = this.state.draft, attachments = this.state.attachments): boolean {
-    if (!this.editing?.edit) return true;
-    const source = this.editing;
-    const edit = source.edit!;
-    const previous = edit.draft;
-    const previousState = edit.state;
-    edit.draft = {
-      content,
-      attachment_refs: attachments.flatMap((item) => item.ref ? [{ ...item.ref }] : []),
-    };
-    const cleared = !content.trim() && attachments.length === 0;
-    if (cleared) edit.state = 'closed';
-    if (saveSubmission(source)) {
-      if (cleared) {
-        this.editing = undefined;
-        storageSet(DRAFT_KEY, '');
-      }
-      return true;
-    }
-    edit.draft = previous;
-    edit.state = previousState;
-    this.state.display.notice = m('error.saveOriginal');
-    return false;
-  }
-
-  private editSubmission(submission: Submission): void {
-    if (submission.edit && this.state.submissions.some(
-      (row) => row.payload.submission_id === submission.edit?.submission_id)) return;
-    if (submission.edit?.state === 'ready') {
-      this.restoreEdit(submission);
-      this.emit();
-      return;
-    }
-    if (!this.transport.isOpen || !this.state.capabilities.withdraw) return;
-    if (!submission.edit) {
-      if (submission.withdrawal) return;
-      submission.edit = {
-        cancel_id: uid(), state: 'pending', submission_id: uid(), message_id: uid(),
-        draft: { content: submission.payload.content,
-          attachment_refs: submission.payload.attachment_refs.map((ref) => ({ ...ref })) },
-      };
-      if (!saveSubmission(submission)) {
-        delete submission.edit;
-        this.state.display.notice = m('error.saveOriginal');
-        this.emit();
-        return;
-      }
-      this.localOutbox.add(submission.payload.submission_id);
-    }
-    if (submission.edit.state !== 'pending') return;
-    this.state.display.notice = 'Edit is awaiting a durable withdrawal result; the original message is retained.';
-    // Retrying Edit reuses this exact cancel identity, including after reopen.
-    this.sendWithdraw(submission, submission.edit.cancel_id);
-    this.scheduleReceiptRefresh();
-    this.emit();
-  }
-
-  private restoreEdit(submission: Submission): void {
-    const edit = submission.edit;
-    if (!edit || edit.state !== 'ready') return;
-    if (!edit.draft.content.trim() && edit.draft.attachment_refs.length === 0) {
-      edit.state = 'closed';
-      if (!saveSubmission(submission)) {
-        edit.state = 'ready';
-        this.state.display.notice = m('error.saveOriginal');
-      }
-      return;
-    }
-    if (this.state.submissions.some((row) => row.payload.submission_id === edit.submission_id)) {
-      this.state.display.notice = 'The replacement is already saved with its attachments. Use Retry on that message; the original edit cannot create another copy.';
-      return;
-    }
-    if (this.editing || this.state.draft.length > 0 || this.state.attachments.length > 0) {
-      this.state.display.notice = 'The withdrawn edit is saved with its attachments. Finish or clear the current draft, then choose Edit on the original message.';
-      return;
-    }
-    edit.state = 'editing';
-    if (!saveSubmission(submission)) {
-      edit.state = 'ready';
-      this.state.display.notice = m('error.saveOriginal');
-      return;
-    }
-    this.editing = submission;
-    this.state.draft = edit.draft.content;
-    this.state.attachments = edit.draft.attachment_refs.map((ref, index) => ({
-      local_id: `edit-${edit.cancel_id}-${index}`, name: ref.name, media_type: ref.media_type,
+  /// Puts a message back into the composer. The sent message stays as it is
+  /// until the edited one goes out, so leaving the edit changes nothing.
+  private beginEdit(submission: Submission): void {
+    this.endEdit();
+    this.state.editing = { submission_id: submission.payload.submission_id,
+      draft: this.state.draft, attachments: this.state.attachments };
+    this.state.draft = submission.payload.content;
+    this.state.attachments = submission.payload.attachment_refs.map((ref, index) => ({
+      local_id: `edit-${index}-${ref.digest}`, name: ref.name, media_type: ref.media_type,
       bytes: ref.bytes, status: 'ready', ref: { ...ref },
     }));
-    // The complete edit draft lives atomically beside its original identity,
-    // including files. The text-only preference must not strand its files.
-    this.state.display.notice = 'Withdrawal confirmed. The saved edit and attachments are in the composer; Send submits it once.';
   }
 
-  private sendWithMode(mode: 'append' | 'steer'): void {
-    if (this.editing && !this.transport.isOpen) return;
+  /// Leaves the edit and gives the composer back what it held before.
+  private endEdit(): void {
+    const { editing } = this.state;
+    if (!editing) return;
+    this.state.editing = undefined;
+    this.state.draft = editing.draft;
+    this.state.attachments = editing.attachments;
+  }
+
+  private send(): void {
+    const { subject_id: subjectId, attachments, editing } = this.state;
     const content = this.state.draft.trim();
-    const subjectId = this.state.subject_id;
-    const attachments = this.state.attachments;
-    if (attachments.some((item) => item.status !== 'ready')) return;
-    const refs = attachments.map((item) => item.ref).filter((ref): ref is WebAttachmentRef => Boolean(ref));
-    if ((!content && refs.length === 0) || !subjectId || this.state.connection !== 'online') return;
-    if (!this.saveEditDraft()) {
-      this.emit();
-      return;
-    }
-    if (mode === 'steer' && !this.state.capabilities.steer) {
-      this.state.display.notice = m('error.steerUnavailable');
-      this.emit();
-      return;
-    }
-    const latestStep = [...this.state.timeline].reverse().find((part) => part.step_id);
-    const payload: SubmissionPayload = {
-      schema_version: 2,
-      type: 'submit',
-      submission_id: this.editing?.edit?.submission_id ?? uid(),
-      message_id: this.editing?.edit?.message_id ?? uid(),
-      subject_id: subjectId,
-      mode,
-      content,
-      attachment_refs: refs,
-      ...(latestStep ? { observed_step_id: latestStep.step_id } : {}),
-    };
+    const refs = attachments.flatMap((item) => item.ref ? [item.ref] : []);
+    if (!subjectId || !content && !refs.length || attachments.some((item) => item.status !== 'ready')) return;
+    const source = editing && this.state.submissions.find((row) => row.payload.submission_id === editing.submission_id);
+    const latestStep = this.state.timeline.findLast((part) => part.step_id);
     const submission: Submission = {
-      payload,
+      payload: {
+        schema_version: 2,
+        type: 'submit',
+        submission_id: uid(),
+        message_id: uid(),
+        subject_id: subjectId,
+        // With steering the server binds the message to the request in flight,
+        // if there is one, and otherwise places it at the next boundary.
+        mode: this.state.capabilities.steer ? 'steer' : 'append',
+        content,
+        attachment_refs: refs,
+        ...(latestStep ? { observed_step_id: latestStep.step_id } : {}),
+      },
       created_at: new Date().toISOString(),
       receipt: 'sending',
       send_epoch: 0,
+      ...(source && !isLocalOnly(source)
+        ? { replaces: { submission_id: source.payload.submission_id, cancel_id: uid() } } : {}),
     };
     // Save the immutable ID and exact payload BEFORE the transport can send.
     // A page reopen after a lost ACK must recover this ID, not mint another.
@@ -576,101 +480,62 @@ class LiveController implements ProjectionController {
       this.emit();
       return;
     }
-    this.localOutbox.add(payload.submission_id);
-    if (this.editing?.edit) {
-      // This exact payload now belongs to its retry row, even if finishing
-      // the original recovery record fails. Never keep a mutable composer
-      // capable of overwriting this already-persisted replacement identity.
-      this.editing = undefined;
+    this.sentHere.add(submission.payload.submission_id);
+    for (const item of attachments) if (item.preview) URL.revokeObjectURL(item.preview);
+    if (source && isLocalOnly(source)) this.discard(source);
+    if (editing) this.endEdit();
+    else {
       this.state.draft = '';
       storageSet(DRAFT_KEY, '');
+      this.state.attachments = [];
     }
-    // The files now belong to this saved submission; a retry resends them.
-    for (const item of attachments) if (item.preview) URL.revokeObjectURL(item.preview);
-    this.state.attachments = [];
     this.state.submissions = [...this.state.submissions, submission];
     this.state.display.reading = 'following_latest';
     this.state.display.new_count = 0;
     this.state.display.scroll_request += 1;
-    this.sendSubmission(submission, false);
+    this.state.display.notice = undefined;
+    this.transmit(submission);
+    this.emit();
   }
 
-  private sendSubmission(submission: Submission, retry: boolean): void {
-    const socket = this.transport;
-    if (!socket.isOpen) return;
-    const editSource = this.state.submissions.find(
-      (source) => source.edit?.submission_id === submission.payload.submission_id);
-    if (editSource?.edit) {
-      const previous = editSource.edit.state;
-      editSource.edit.state = 'finished';
-      // Every send/retry must durably finish the original recovery first.
-      // A reopened in-memory phase alone never authorizes this transition.
-      if (!saveSubmission(editSource)) {
-        editSource.edit.state = previous;
-        submission.receipt = 'unknown';
-        submission.detail = m('error.saveOriginal');
-        saveSubmission(submission);
-        this.scheduleReceiptRefresh();
-        this.emit();
-        return;
-      }
-    }
-    submission.send_epoch += 1;
+  /// Hands a saved input to the socket. Without one it stays `sending`, and
+  /// the next connection sends or queries it under the same ID.
+  private transmit(submission: Submission): void {
+    const connected = this.transport.isOpen && this.state.durable_receipts;
     submission.receipt = 'sending';
     submission.detail = undefined;
-    if (!saveSubmission(submission)) {
-      submission.receipt = 'unknown';
-      submission.detail = m('error.saveOriginal');
-      this.emit();
-      return;
-    }
+    if (connected) submission.send_epoch += 1;
     this.localOutbox.add(submission.payload.submission_id);
-    this.emit();
-    try {
-      socket.send(JSON.stringify(submission.payload));
-      submission.receipt = 'sent';
-      if (!editSource && this.state.draft.trim() === submission.payload.content) {
-        this.state.draft = '';
-        storageSet(DRAFT_KEY, '');
-      }
-      this.state.display.notice = undefined;
-      this.emit();
-    } catch {
-      submission.receipt = 'unknown';
-      submission.detail = retry ? m('error.retryTransport') : m('error.submissionTransport');
-      if (!editSource && !this.state.draft.trim()) {
-        this.state.draft = submission.payload.content;
-        storageSet(DRAFT_KEY, this.state.draft);
-      }
-      this.emit();
-    }
     saveSubmission(submission);
+    if (connected) {
+      const { replaces } = submission;
+      if (replaces) this.withdraw(replaces.submission_id, replaces.cancel_id);
+      try {
+        this.transport.send(JSON.stringify(submission.payload));
+      } catch {
+        // onclose schedules the reconnect, which asks what became of this ID.
+      }
+    }
     this.scheduleReceiptRefresh();
   }
 
+  private discard(submission: Submission): void {
+    const id = submission.payload.submission_id;
+    if (this.state.editing?.submission_id === id) this.endEdit();
+    retireSubmission(submission);
+    this.localOutbox.delete(id);
+    this.state.submissions = this.state.submissions.filter((row) => row !== submission);
+  }
+
   // Withdrawal is a durable control record, not a delete: the admitted input
-  // stays in the ledger and the server reports withdrawal_queued vs
-  // withdrawn_before_presentation through the next submission_view.
-  private sendWithdraw(submission: Submission, cancelId = uid()): void {
-    const socket = this.transport;
-    if (!socket.isOpen) return;
-    if (!this.state.capabilities.withdraw) {
-      this.state.display.notice = m('error.withdrawUnavailable');
-      this.emit();
-      return;
-    }
+  // stays in the ledger, and the next submission_view says whether the
+  // subject had already read it. The same cancel ID never withdraws twice.
+  private withdraw(submissionId: string, cancelId: string): void {
     try {
-      socket.send(
-        JSON.stringify({
-          schema_version: 2,
-          type: 'withdraw',
-          submission_id: submission.payload.submission_id,
-          subject_id: submission.payload.subject_id,
-          cancel_id: cancelId,
-        }),
-      );
+      this.transport.send(JSON.stringify({ schema_version: 2, type: 'withdraw',
+        submission_id: submissionId, subject_id: this.state.subject_id, cancel_id: cancelId }));
     } catch {
-      // onclose schedules the reconnect; the pending record stays durable.
+      // onclose schedules the reconnect; the message is unchanged.
     }
   }
 
@@ -868,13 +733,6 @@ class LiveController implements ProjectionController {
       for (const key of Object.keys(this.state.capabilities) as (keyof ServerCapabilities)[]) this.state.capabilities[key] = false;
       if (this.receiptTimer !== null) window.clearTimeout(this.receiptTimer);
       this.receiptTimer = null;
-      for (const submission of this.state.submissions) {
-        if (submission.receipt === 'sending' || submission.receipt === 'sent') {
-          submission.receipt = 'unknown';
-          submission.detail = m('error.submissionDisconnected');
-          saveSubmission(submission);
-        }
-      }
       // The action's admission result is unknown too, but its ID and payload
       // stay durable so the reconnect query settles the same decision.
       for (const row of this.state.action_receipts) {
@@ -1019,6 +877,10 @@ class LiveController implements ProjectionController {
         if (this.inspectActive) this.timeline.handleReasoning(data);
         return;
       }
+      if (data.type === 'inspect_tool_call') {
+        if (this.inspectActive) this.timeline.handleToolCall(data);
+        return;
+      }
       if (data.type === 'stream_part') {
         this.timeline.handleStreamPart(data);
         return;
@@ -1049,12 +911,11 @@ class LiveController implements ProjectionController {
   // Poll only while unresolved receipts exist and the real socket advertises
   // durable queries. Timeline traffic is not evidence of this input's S0/S1.
   private needsReceiptRefresh(submission: Submission): boolean {
-    if (submission.payload.subject_id !== this.state.subject_id || submission.edit?.state === 'retired') return false;
-    if (submission.edit?.state === 'pending') return true;
+    if (submission.payload.subject_id !== this.state.subject_id) return false;
     // Withdrawal is its own durable outcome. The original can remain accepted
     // forever; it must never be painted as committed to stop local polling.
     if (submission.withdrawal?.result === 'withdrawn_before_presentation') return false;
-    return ['sending', 'sent', 'unknown', 'accepted', 'selected'].includes(submission.receipt);
+    return ['sending', 'accepted', 'selected'].includes(submission.receipt);
   }
 
   private scheduleReceiptRefresh(): void {
@@ -1077,6 +938,10 @@ class LiveController implements ProjectionController {
     if (!subjectId) return;
     for (const submission of this.state.submissions) {
       if (!this.needsReceiptRefresh(submission)) {
+        continue;
+      }
+      if (submission.send_epoch === 0 && this.sentHere.has(submission.payload.submission_id)) {
+        this.transmit(submission);
         continue;
       }
       try {

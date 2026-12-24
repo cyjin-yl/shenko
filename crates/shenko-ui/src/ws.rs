@@ -700,6 +700,8 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
     let mut inspect_cursor = 0;
     let mut inspect_ready = false;
     let mut inspect_wake = state.stream.as_ref().map(|sink| sink.subscribe_reasoning());
+    let mut live_tools = state.stream.as_ref().map(|sink| sink.subscribe_tool_calls());
+    let mut tool_cursor = crate::stream::LiveToolCursor::default();
     let mut stream_history = std::collections::VecDeque::new();
     let mut active_stream_messages = std::collections::HashSet::<InspectStreamIdentity>::new();
     let mut state_poll = tokio::time::interval(std::time::Duration::from_millis(1000));
@@ -834,6 +836,28 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                     }
                 }
             }
+            _ = async {
+                match &mut live_tools {
+                    Some(rx) => { let _ = rx.changed().await; }
+                    None => std::future::pending::<()>().await,
+                }
+            }, if inspect_enabled => {
+                let frames = live_tools.as_mut().map(|rx| {
+                    let live = rx.borrow_and_update();
+                    (live.origin, tool_cursor.frames(&live))
+                });
+                if let Some((Some(origin), frames)) = frames && !frames.is_empty() {
+                    // A step that already committed or was superseded shows its own record.
+                    let live = matches!((&state.store, state.subject_id), (Some(store), Some(subject))
+                        if stream_part_disposition(store, subject, origin) == StreamStepDisposition::EmitLive);
+                    if live {
+                        active_stream_messages.insert(origin);
+                        for frame in frames {
+                            if !send_json(&mut socket, &frame).await { return; }
+                        }
+                    }
+                }
+            }
             _ = state_poll.tick(), if state.store.is_some() && state.subject_id.is_some() => {
                 if let (Some(store), Some(subject_id)) = (&state.store, state.subject_id) {
                     if !active_stream_messages.is_empty() {
@@ -958,6 +982,8 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                             inspect_enabled = query.enabled && state.store.is_some() && state.stream.is_some();
                             inspect_cursor = 0;
                             inspect_ready = inspect_enabled;
+                            tool_cursor = Default::default();
+                            if let Some(rx) = &mut live_tools { rx.mark_changed(); }
                         } else if let Ok(request) = serde_json::from_str::<TimelineBefore>(&text)
                             && request.schema_version == 2 && request.kind == "timeline_before" {
                             let (reader, caps) = (state.clone(), caps.clone());

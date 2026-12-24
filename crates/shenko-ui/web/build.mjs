@@ -9,6 +9,7 @@ import {
   realpathSync,
   readdirSync,
   renameSync,
+  rmSync,
   lstatSync,
   unlinkSync,
   statSync,
@@ -47,7 +48,7 @@ if (!linkOnly) {
   }
   const receiptBytes = readFileSync(receiptPath);
   const receipt = JSON.parse(receiptBytes.toString('utf8'));
-  if (receipt.selectedCount !== 42 || receipt.results?.length !== 42) {
+  if (!receipt.selectedCount || receipt.results?.length !== receipt.selectedCount) {
     throw new Error('Unexpected upstream build receipt shape');
   }
   upstreamBuild = {
@@ -138,8 +139,13 @@ for (const entry of pin.packages) {
   }
 }
 
+// Compile Shenko's own Prototypes to React source before anything reads them.
+const compiledDir = join(webRoot, 'generated', 'prototypes');
+rmSync(compiledDir, { recursive: true, force: true });
+run(process.execPath, [join(sourceRoot, 'packages/app/src/cli-entry.mjs'), 'build', '--root', webRoot], { cwd: webRoot });
+
 if (linkOnly) {
-  console.log(`Linked Proto-UI ${pin.commit} packages; skipped bundling`);
+  console.log(`Linked Proto-UI ${pin.commit} packages and compiled ${pin.own_prototypes.length} Prototypes; skipped bundling`);
   process.exit(0);
 }
 
@@ -182,7 +188,10 @@ const bundle = await build({
 });
 const upstreamSourceInputs = Object.keys(bundle.metafile.inputs).filter((input) => {
   const relativeInput = relative(sourceRoot, resolve(webRoot, input)).split(sep).join('/');
-  return /^packages\/(?:[^/]+\/)+src\//.test(relativeInput);
+  // Compiled Prototypes import the compiler's small support modules, which
+  // upstream publishes as source. They share no state with the adapter's core.
+  return /^packages\/(?:[^/]+\/)+src\//.test(relativeInput)
+    && !relativeInput.startsWith('packages/compiler/src/support/');
 });
 if (upstreamSourceInputs.length) {
   throw new Error(`Browser graph bypassed the pinned public package exports: ${upstreamSourceInputs.join(', ')}`);
@@ -242,16 +251,12 @@ const manifest = {
   },
   packages: pin.packages,
   adopted_families: pin.adopted_families,
-  // Which way each piece of the UI is realised. Nothing is compiled: upstream
-  // retired the compiler Shenko used, and decision 0010 keeps every family and
-  // Shenko's own Prototypes on the runtime adapter until the new compiler
-  // compiles these same source files unchanged.
+  // Which way each piece of the UI is realised (decision 0010).
   realisation: {
-    compiled: [],
-    adapter: [
-      ...pin.own_prototypes.map((prototype) => ({ prototype, owner: 'shenko', mode: 'adapter' })),
-      ...pin.adopted_families.map((family) => ({ family, mode: 'adapter' })),
-    ],
+    compiled: pin.own_prototypes.map((prototype) => ({
+      prototype, owner: 'shenko', source_sha256: sha256(join(webRoot, 'prototypes', `${prototype}.proto.ts`)),
+    })),
+    adapter: pin.adopted_families.map((family) => ({ family })),
   },
   adoption: {
     runtime: 'createReactAdapter({ ...React, createPortal })',

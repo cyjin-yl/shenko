@@ -4,7 +4,6 @@ import { createPortal } from 'react-dom';
 import { createReactAdapter, type ReactAdapterHandle } from '@proto.ui/adapter-react';
 import { defineAsHook, definePrototype } from '@proto.ui/core';
 import { asScrollSurface } from '@proto.ui/hooks';
-import { shadcnButton } from '@proto.ui/prototypes-shadcn/button';
 import { shadcnTextareaRoot } from '@proto.ui/prototypes-shadcn/textarea';
 import {
   shadcnScrollAreaRoot,
@@ -18,28 +17,13 @@ import {
   type ShadcnMessageScrollerViewportProps,
   type MessageScrollerViewportExposes,
 } from '@proto.ui/prototypes-shadcn/message-scroller';
-import {
-  shadcnCollapsibleRoot,
-  shadcnCollapsibleTrigger,
-  shadcnCollapsibleContent,
-} from '@proto.ui/prototypes-shadcn/collapsible';
-import {
-  drawerRoot,
-  drawerContent,
-  drawerMask,
-  drawerHeader,
-  drawerTitle,
-  drawerDescription,
-} from '@proto.ui/prototypes-shadcn/drawer';
 import { shadcnToggleGroupRoot, shadcnToggleGroupItem } from '@proto.ui/prototypes-shadcn/toggle-group';
 import { shadcnInputRoot } from '@proto.ui/prototypes-shadcn/input';
-import { shadcnSeparatorRoot } from '@proto.ui/prototypes-shadcn/separator';
 import {
   shadcnResizableRoot,
   shadcnResizablePanel,
   shadcnResizableHandle,
 } from '@proto.ui/prototypes-shadcn/resizable';
-import { shadcnToggle } from '@proto.ui/prototypes-shadcn/toggle';
 import { shadcnTreeRoot, shadcnTreeItem, shadcnTreeGroup } from '@proto.ui/prototypes-shadcn/tree';
 import {
   shadcnCardRoot,
@@ -68,18 +52,19 @@ import {
   dropdownSeparator,
 } from '@proto.ui/prototypes-shadcn/dropdown';
 import type { ConnectionState } from './projection';
-import shenkoTransportStatus from '../prototypes/transport-badge.proto';
-import shenkoMessageBubble from '../prototypes/message-bubble.proto';
+import { Button as ShenkoButton, type ButtonProps as ShenkoButtonProps } from '../generated/prototypes/Button';
+import { Toggle as ShenkoToggle } from '../generated/prototypes/Toggle';
+import { TransportBadge as TransportStatus } from '../generated/prototypes/TransportBadge';
 
-// The actual upstream prototypes and official runtime adapter, not local
-// lookalikes. Shenko's own Prototypes (prototypes/*.proto.ts) run through the
-// same adapter (decision 0010): upstream retired the compiler they were built
-// with, and they switch back to compiled output only when the new compiler
-// compiles these same files unchanged.
+// Shenko's own controls are Prototypes in ../prototypes, compiled to React by
+// the pinned upstream compiler (decision 0010). They carry no runtime.
+export { MessageBubble } from '../generated/prototypes/MessageBubble';
+export { DisclosureRoot } from '../generated/prototypes/DisclosureRoot';
+export { DisclosureTrigger } from '../generated/prototypes/DisclosureTrigger';
+export { DisclosureContent } from '../generated/prototypes/DisclosureContent';
+
+// The adopted upstream families run through the official runtime adapter.
 const adapt = createReactAdapter({ ...React, createPortal });
-const TransportStatus = adapt(shenkoTransportStatus);
-export const MessageBubble = adapt(shenkoMessageBubble);
-export const ProtoButton = adapt(shadcnButton);
 export const ProtoTextarea = adapt(shadcnTextareaRoot);
 export const ScrollRoot = adapt(shadcnScrollAreaRoot);
 export const ScrollScrollbar = adapt(shadcnScrollAreaScrollbar);
@@ -187,20 +172,9 @@ export const ReadingViewport = React.forwardRef<ReadingViewportHandle, React.Com
     return <AdaptedReadingViewport {...props} ref={child} />;
   },
 );
-export const CollapsibleRoot = adapt(shadcnCollapsibleRoot);
-export const CollapsibleTrigger = adapt(shadcnCollapsibleTrigger);
-export const CollapsibleContent = adapt(shadcnCollapsibleContent);
-export const DrawerRoot = adapt(drawerRoot);
-export const DrawerMask = adapt(drawerMask);
-export const DrawerContent = adapt(drawerContent);
-export const DrawerHeader = adapt(drawerHeader);
-export const DrawerTitle = adapt(drawerTitle);
-export const DrawerDescription = adapt(drawerDescription);
 export const ToggleGroupRoot = adapt(shadcnToggleGroupRoot);
 export const ToggleGroupItem = adapt(shadcnToggleGroupItem);
 export const ProtoInput = adapt(shadcnInputRoot);
-export const Separator = adapt(shadcnSeparatorRoot);
-export const ProtoToggle = adapt(shadcnToggle);
 export const ResizableRoot = adapt(shadcnResizableRoot);
 export const ResizablePanel = adapt(shadcnResizablePanel);
 export const ResizableHandle = adapt(shadcnResizableHandle);
@@ -272,67 +246,71 @@ export function ScopeTabs<T extends string>({
 
 export type Emit = (nodeId: string, actionId: string, payload?: Record<string, unknown>) => void;
 
-type ButtonVariant = 'default' | 'secondary' | 'outline' | 'ghost';
-type ButtonSize = 'default' | 'sm' | 'icon';
-
-/** One button vocabulary for the whole shell, always the upstream shadcn family. */
-export function Button({
-  variant = 'ghost',
-  size = 'sm',
-  className,
-  disabled,
-  onClick,
-  label,
-  children,
-}: {
-  variant?: ButtonVariant;
-  size?: ButtonSize;
-  className?: string;
-  disabled?: boolean;
-  onClick?: () => void;
-  /** Accessible name for icon-only buttons, read as visually hidden text. */
-  label?: string;
-  children: React.ReactNode;
-}) {
+/** The one button of the shell. */
+export function Button({ disabled = false, onClick, label, children, ...look }:
+  Pick<ShenkoButtonProps, 'variant' | 'size' | 'place' | 'disabled' | 'children'> & {
+    onClick?: () => void;
+    /** Accessible name for icon-only buttons, read as visually hidden text. */
+    label?: string;
+  }) {
   return (
-    <ProtoButton
-      styleProfile="rhea"
-      variant={variant}
-      size={size}
-      className={['sk-button', `sk-button-${variant}`, `sk-button-${size}`, className].filter(Boolean).join(' ')}
-      disabled={disabled}
-      onClick={onClick}
-    >
+    <ShenkoButton {...look} disabled={disabled} onClick={() => onClick?.()}>
       {children}
       {label && <span className="sr-only">{label}</span>}
-    </ProtoButton>
+    </ShenkoButton>
   );
 }
 
-// The chip is Shenko's own Prototype, compiled at build time into React DOM
-// source by the pinned Proto-UI compiler. This caller keeps the transport facts
-// and decides only the label and tone; the Prototype renders markup and tokens.
 export function TransportBadge({ connection, demo }: { connection: ConnectionState; demo: boolean }) {
-  if (demo) return <TransportStatus label={t('transport.demo')} tone="local" />;
-  return <TransportStatus label={connectionLabel(connection)} tone={connection} />;
+  if (demo) return <TransportStatus tone="local">{t('transport.demo')}</TransportStatus>;
+  return <TransportStatus tone={connection}>{connectionLabel(connection)}</TransportStatus>;
 }
 
-/** A two-state control is the upstream toggle family, which owns aria-pressed. */
+/**
+ * A panel that covers the page until it is dismissed. The native modal dialog
+ * keeps focus inside, makes the page inert, closes on Escape and gives focus
+ * back; `onClose` also runs for a press on the dimmed page.
+ */
+export function Sheet({ open, onClose, side, label, className, children }: {
+  open: boolean;
+  onClose: () => void;
+  side: 'left' | 'bottom';
+  label: string;
+  className: string;
+  children: React.ReactNode;
+}) {
+  const dialog = React.useRef<HTMLDialogElement>(null);
+  // The content stays while the sheet slides away.
+  const [present, setPresent] = React.useState(open);
+  if (open && !present) setPresent(true);
+  React.useLayoutEffect(() => {
+    const element = dialog.current!;
+    if (open) { if (!element.open) element.showModal(); return; }
+    if (element.open) element.close();
+    const timer = setTimeout(() => setPresent(false), 300);
+    return () => clearTimeout(timer);
+  }, [open]);
+  return (
+    <dialog ref={dialog} className={`sheet is-${side} ${className}`} aria-label={label}
+      onCancel={(event) => { event.preventDefault(); onClose(); }}
+      onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}>
+      {present && children}
+    </dialog>
+  );
+}
+
+/** A two-state icon control. */
 export function Toggle({ active, onChange, label, children }: {
   active: boolean; onChange: () => void; label: string; children: React.ReactNode;
 }) {
   return (
-    <ProtoToggle
-      styleProfile="rhea"
-      variant="default"
-      size="sm"
-      className="sk-toggle"
+    <ShenkoToggle
       active={active}
-      onActiveChange={(detail: { active: boolean }) => { if (detail.active !== active) onChange(); }}
+      onActiveChange={(detail) => { if (detail.active !== active) onChange(); }}
     >
       {children}
       <span className="sr-only">{label}</span>
-    </ProtoToggle>
+    </ShenkoToggle>
   );
 }
 

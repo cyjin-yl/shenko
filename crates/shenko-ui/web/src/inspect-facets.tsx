@@ -1,7 +1,10 @@
 import * as React from 'react';
 import { text as t } from './messages';
 import { Icon } from './icons';
-import { CollapsibleContent, CollapsibleRoot, CollapsibleTrigger } from './ui-kit';
+import { DisclosureContent, DisclosureRoot, DisclosureTrigger } from './ui-kit';
+import { WorkRow } from './work-row';
+import { StepCalls } from './step-calls';
+import { callHint } from './threads';
 import type { StepInspectDto, StepInspectItemDto, TimelinePart } from './projection';
 
 /**
@@ -138,13 +141,13 @@ function StepInputsFacet({ step }: { step?: StepInspectDto }) {
   const total = inputs.length + prompts.length;
   if (total === 0) return null;
   return (
-    <CollapsibleRoot className="inspect-facet inspect-inputs">
-      <CollapsibleTrigger className="inspect-facet-trigger">
+    <div className="work-row"><DisclosureRoot>
+      <DisclosureTrigger>
         <Icon name="chevron" size={12} />
-        <span>{t('inspect.inputs')}</span>
-        <span className="inspect-facet-meta">{t('inspect.inputsCount', { count: total })}</span>
-      </CollapsibleTrigger>
-      <CollapsibleContent className="inspect-facet-body">
+        <span className="work-row-title">{t('inspect.inputs')}</span>
+        <span className="work-row-hint">{t('inspect.inputsCount', { count: total })}</span>
+      </DisclosureTrigger>
+      <DisclosureContent>
         {inputs.length > 0 && (
           <div className="inspect-subblock">
             <div className="inspect-subhead">{t('inspect.perturbations')}</div>
@@ -152,12 +155,12 @@ function StepInputsFacet({ step }: { step?: StepInspectDto }) {
               {inputs.map((item, idx) => (
                 <li key={item.event_id ?? `in-${idx}`} className="inspect-item">
                   <div className="inspect-item-head">
-                    <span className="inspect-pill">{item.kind ?? item.role ?? 'input'}</span>
+                    <span className="inspect-kind">{item.kind ?? item.role ?? 'input'}</span>
                     {item.source && <span className="muted">{item.source}</span>}
                     {item.label && <span className="muted">{item.label}</span>}
                     {(item.timestamp ?? item.at) && <span className="muted is-mono">{String(item.timestamp ?? item.at)}</span>}
                   </div>
-                  <pre className="inspect-item-text">{itemText(item)}</pre>
+                  <pre className="work-row-text">{itemText(item)}</pre>
                 </li>
               ))}
             </ul>
@@ -178,54 +181,34 @@ function StepInputsFacet({ step }: { step?: StepInspectDto }) {
                     )}
                   </div>
                   {item.reason && <p className="inspect-prompt-reason">{item.reason}</p>}
-                  <pre className="inspect-item-text">{itemText(item)}</pre>
+                  <pre className="work-row-text">{itemText(item)}</pre>
                 </li>
               ))}
             </ul>
           </div>
         )}
-      </CollapsibleContent>
-    </CollapsibleRoot>
+      </DisclosureContent>
+    </DisclosureRoot></div>
   );
 }
 
 function ReasoningFacet({ part, step }: { part: TimelinePart; step?: StepInspectDto }) {
-  const reasoning = part.committed && step?.reasoning?.trim() ? step.reasoning : part.reasoning;
+  const reasoning = (part.committed && step?.reasoning?.trim() ? step.reasoning : part.reasoning)?.trim();
   if (!reasoning) return null;
-  return (
-    <CollapsibleRoot className="inspect-facet inspect-reasoning">
-      <CollapsibleTrigger className="inspect-facet-trigger">
-        <Icon name="chevron" size={12} />
-        <span>{t('inspect.reasoning')}</span>
-        <span className="inspect-facet-meta">{t('inspect.reasoningChars', { count: reasoning.length })}</span>
-      </CollapsibleTrigger>
-      <CollapsibleContent className="inspect-facet-body">
-        <pre className="inspect-reasoning-text">{reasoning}</pre>
-      </CollapsibleContent>
-    </CollapsibleRoot>
-  );
+  return <WorkRow rowKey={`reasoning-${part.message_id}`} work={{
+    kind: 'thinking', title: t('inspect.reasoning'), hint: callHint({ reasoning }), blocks: [{ text: reasoning }],
+  }} />;
 }
 
+/** Calls and results an older step wrote into its text. */
 function ToolRecordsFacet({ records }: { records: RuntimeToolRecord[] }) {
   if (records.length === 0) return null;
   return (
-    <div className="inspect-tool-list" aria-label={t('inspect.toolCalls')}>
-      {records.map((rec, index) => (
-        <CollapsibleRoot key={`${rec.kind}-${rec.callId ?? index}-${index}`} className="inspect-facet inspect-tool-card">
-          <CollapsibleTrigger className="inspect-facet-trigger">
-            <Icon name="chevron" size={12} />
-            <span className={`inspect-pill is-${rec.kind}`}>
-              {rec.kind === 'tool_call' ? t('inspect.toolCallBadge') : t('inspect.toolResultBadge')}
-            </span>
-            <span className="inspect-tool-name">{rec.tool ?? rec.callId ?? rec.header}</span>
-            {rec.status && <span className="inspect-facet-meta">{rec.status}</span>}
-          </CollapsibleTrigger>
-          <CollapsibleContent className="inspect-facet-body">
-            {rec.callId && <div className="inspect-tool-id">call_id: <code>{rec.callId}</code></div>}
-            <pre className="inspect-item-text">{rec.body || rec.header}</pre>
-          </CollapsibleContent>
-        </CollapsibleRoot>
-      ))}
+    <div className="step-calls" role="group" aria-label={t('inspect.toolCalls')}>
+      {records.map((rec, index) => <WorkRow key={`${rec.kind}-${rec.callId ?? index}-${index}`} rowKey={`${rec.kind}-${rec.callId ?? index}`} work={{
+        kind: 'tool', title: rec.tool ?? rec.callId ?? rec.header, hint: callHint(rec.body), state: rec.status,
+        blocks: [{ label: t(rec.kind === 'tool_call' ? 'delegation.arguments' : 'delegation.result'), text: rec.body || rec.header }],
+      }} />)}
     </div>
   );
 }
@@ -350,6 +333,13 @@ registerInspectFacet({
   placement: 'before_body',
   priority: 100,
   render: ({ part, step }) => <ReasoningFacet part={part} step={step} />,
+});
+
+registerInspectFacet({
+  id: 'builtin.step_calls',
+  placement: 'after_body',
+  priority: 90,
+  render: ({ part, step }) => <StepCalls part={part} step={step} />,
 });
 
 registerInspectFacet({
