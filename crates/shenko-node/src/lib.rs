@@ -48,7 +48,7 @@ pub const MAX_NODE_REQUEST: usize = 16 * 1024 * 1024;
 const INSPECT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 const SCHEMA: u32 = 1; // Record/wire schema; storage migrations are separate.
-const STORAGE_SCHEMA: u32 = 11;
+const STORAGE_SCHEMA: u32 = 12;
 const APPLICATION_ID: u32 = 0x53484e4b; // SHNK, not a filename-based adoption rule.
 const NODE_TABLES: &str = "
 CREATE TABLE meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
@@ -604,6 +604,12 @@ impl Node {
             }
             if locked <= 10 {
                 tx.execute_batch(control::CONTROL_ACKNOWLEDGEMENT_INDEX)?;
+            }
+            if locked <= 11 {
+                // Markers of the objects held so far stay where they are.
+                tx.execute_batch(control_transport::CONTROL_CLOSURE_ORDER_SCHEMA)?;
+                let last: i64 = tx.query_row("SELECT coalesce(max(rowid),0) FROM objects", [], |row| row.get(0))?;
+                set(&tx, control_transport::LAST_OBJECT_MARKED_BY_DIGEST, &last)?;
             }
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", STORAGE_SCHEMA)?;
@@ -1402,6 +1408,9 @@ fn expected_schema(version: u32) -> Result<&'static SchemaObjects> {
     }
     if version >= 11 {
         expected.execute_batch(control::CONTROL_ACKNOWLEDGEMENT_INDEX)?;
+    }
+    if version >= 12 {
+        expected.execute_batch(control_transport::CONTROL_CLOSURE_ORDER_SCHEMA)?;
     }
     let objects = schema_objects(&expected)?;
     Ok(known.get_or_init(|| objects))
