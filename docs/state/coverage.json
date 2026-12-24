@@ -16683,7 +16683,7 @@
       "crates/shenko-ui/web/src/threads.ts#briefOf": [
         "docs/specs/web-interface.md#5-2"
       ],
-      "crates/shenko-ui/web/src/threads.ts#calls": [
+      "crates/shenko-ui/web/src/threads.ts#childCalls": [
         "docs/specs/web-interface.md#5-2"
       ],
       "crates/shenko-ui/web/src/threads.ts#childParticipant": [
@@ -16734,7 +16734,7 @@
       "crates/shenko-ui/web/src/threads.ts#text": [
         "docs/specs/web-interface.md#5-2"
       ],
-      "crates/shenko-ui/web/src/threads.ts#tool": [
+      "crates/shenko-ui/web/src/threads.ts#ThreadWork": [
         "docs/specs/web-interface.md#5-2"
       ],
       "crates/shenko-ui/web/src/threads.ts#toolParticipant": [
@@ -39544,9 +39544,10 @@
           "crates/shenko-ui/web/src/threads.ts#ThreadKind",
           "crates/shenko-ui/web/src/threads.ts#ThreadMessage",
           "crates/shenko-ui/web/src/threads.ts#ThreadSource",
+          "crates/shenko-ui/web/src/threads.ts#ThreadWork",
           "crates/shenko-ui/web/src/threads.ts#TrajectoryResponse",
           "crates/shenko-ui/web/src/threads.ts#briefOf",
-          "crates/shenko-ui/web/src/threads.ts#calls",
+          "crates/shenko-ui/web/src/threads.ts#childCalls",
           "crates/shenko-ui/web/src/threads.ts#childParticipant",
           "crates/shenko-ui/web/src/threads.ts#collectThreads",
           "crates/shenko-ui/web/src/threads.ts#isAttentionTask",
@@ -39563,7 +39564,6 @@
           "crates/shenko-ui/web/src/threads.ts#subjectParticipant",
           "crates/shenko-ui/web/src/threads.ts#termination",
           "crates/shenko-ui/web/src/threads.ts#text",
-          "crates/shenko-ui/web/src/threads.ts#tool",
           "crates/shenko-ui/web/src/threads.ts#toolParticipant",
           "crates/shenko-ui/web/src/threads.ts#trajectoryMessages",
           "crates/shenko-ui/web/src/threads.ts#usage"

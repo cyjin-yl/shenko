@@ -126,7 +126,7 @@ pub use inbox_archive::{
     DEFAULT_ARCHIVE_BATCH_SIZE, RESERVED_INTERNAL_INBOX_SOURCES, UnwiredChannelArchiveReport,
 };
 mod model_child_budget;
-pub use model_child_budget::{ModelChildBudgetExceeded, ModelChildBudgetUsage};
+pub use model_child_budget::{ModelChildBudgetExceeded, ModelChildBudgetUsage, child_tool_task_id, derived_id};
 
 mod input_disposition;
 pub mod intents;

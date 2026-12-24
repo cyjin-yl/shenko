@@ -150,11 +150,11 @@ pub struct NativeToolRuntime {
 
 #[async_trait]
 impl ChildToolRuntime for NativeToolRuntime {
-    fn describe_tools(
+    fn offered_tools(
         &self,
         allowed: &[shenko_types::output::ModelChildTool],
-    ) -> Vec<(String, u32, String)> {
-        self.service.describe_tools(allowed)
+    ) -> Vec<shenko_types::tool::OfferedTool> {
+        self.service.offered_tools(Some(allowed))
     }
 
     fn shell_tools(
@@ -608,7 +608,7 @@ impl NativeChildService {
         Ok((key, epoch))
     }
 
-    fn uninstall(&self, key: &(String, u32, Digest), epoch: u64) {
+    pub(crate) fn uninstall(&self, key: &(String, u32, Digest), epoch: u64) {
         let mut registry = self.registry.write();
         if registry
             .handlers
@@ -1193,28 +1193,6 @@ impl NativeChildService {
         Arc::new(NativeToolRuntime {
             service: self.clone(),
         })
-    }
-
-    /// The installed description of every allowed tool that is actually
-    /// registered. An allowed tool the registry does not have is not
-    /// offered: the child's catalog is the runtime's truth.
-    pub fn describe_tools(
-        &self,
-        allowed: &[shenko_types::output::ModelChildTool],
-    ) -> Vec<(String, u32, String)> {
-        allowed
-            .iter()
-            .filter_map(|tool| {
-                self.handler(&tool.kind, tool.definition_version)
-                    .map(|registered| {
-                        (
-                            tool.kind.clone(),
-                            tool.definition_version,
-                            registered.descriptor.prompt_section.unwrap_or_default(),
-                        )
-                    })
-            })
-            .collect()
     }
 
     /// Execute one tool call of a finite model child as a durable native

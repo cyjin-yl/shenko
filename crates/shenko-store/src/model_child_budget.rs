@@ -21,6 +21,31 @@ pub(crate) const BUDGET_USAGE: &str = "model_child_budget_usage";
 pub(crate) const TOOL_REFUSALS: &str = "model_child_tool_refusals";
 /// Answers to tool calls that had no installed tool, keyed by subtask identity.
 pub(crate) const UNEXECUTED_TOOLS: &str = "model_child_unexecuted_tools";
+
+/// A deterministic identity derived from stable facts. The same facts always
+/// produce the same identity, so a restarted child reuses its own steps and
+/// tool calls instead of creating a second run.
+pub fn derived_id(namespace: &str, parts: &[&str]) -> EntityId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(namespace.as_bytes());
+    for part in parts {
+        hasher.update(&[0_u8]);
+        hasher.update(part.as_bytes());
+    }
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    // Shape the derived bytes like a UUIDv5 so the id stays a normal id.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    EntityId(uuid::Uuid::from_bytes(bytes))
+}
+
+/// The durable subtask identity of one tool call. It is derived from the
+/// call identity alone, so a restarted run and a continued discussion read
+/// the very same subtask instead of executing the tool twice.
+pub fn child_tool_task_id(call_id: &str) -> EntityId {
+    derived_id("shenko.model-child.tool", &[call_id])
+}
 pub(crate) const CONTINUATION_RESERVATIONS: &str = "model_child_continuation_reservations";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
