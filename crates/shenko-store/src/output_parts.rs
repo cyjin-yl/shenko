@@ -419,8 +419,7 @@ impl Store {
                 streams.extend(stream_packs::message(&conn, source, &agent, &message)?.into_iter()
                     .filter(|f| f.request == request && f.attempt == attempt).map(|f| f.stream));
             }
-            if streams.len() == 1 {
-                let stream = streams.pop_first().expect("one stream");
+            if streams.len() == 1 && let Some(stream) = streams.pop_first() {
                 origin.stream_id = Some(stream.parse().map_err(|e| ShenkoError::storage(format!("invalid stream id: {e}")))?);
             }
         }

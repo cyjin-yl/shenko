@@ -90,24 +90,32 @@ struct Run {
     text: Vec<String>,
 }
 
+fn append(mut run: Run, f: &Fragment, chunk: &mut i64, commit: &mut i64) -> Run {
+    run.chunks.push(f.chunk_seq - *chunk);
+    run.commits.push(f.commit_seq - *commit);
+    (*chunk, *commit) = (f.chunk_seq, f.commit_seq);
+    match run.times.last_mut() {
+        Some((at, count)) if *at == f.created_at => *count += 1,
+        _ => run.times.push((f.created_at.clone(), 1)),
+    }
+    run.text.push(f.content.clone());
+    run
+}
+
 fn encode(fragments: &[Fragment]) -> Result<Vec<u8>, ShenkoError> {
     let mut runs: Vec<Run> = Vec::new();
     let (mut chunk, mut commit) = (0, 0);
     for f in fragments {
         let ids = [&f.stream, &f.request, &f.attempt, &f.message, &f.part, &f.revision, &f.kind];
-        if runs.last().is_none_or(|run| run.terminal != f.terminal || run.ids.iter().ne(ids)) {
-            runs.push(Run { ids: ids.map(Clone::clone), terminal: f.terminal, chunks: vec![], commits: vec![], times: vec![], text: vec![] });
-            (chunk, commit) = (0, 0);
-        }
-        let run = runs.last_mut().expect("a run was just made");
-        run.chunks.push(f.chunk_seq - chunk);
-        run.commits.push(f.commit_seq - commit);
-        (chunk, commit) = (f.chunk_seq, f.commit_seq);
-        match run.times.last_mut() {
-            Some((at, count)) if *at == f.created_at => *count += 1,
-            _ => run.times.push((f.created_at.clone(), 1)),
-        }
-        run.text.push(f.content.clone());
+        let run = match runs.pop() {
+            Some(run) if run.terminal == f.terminal && run.ids.iter().eq(ids) => run,
+            earlier => {
+                runs.extend(earlier);
+                (chunk, commit) = (0, 0);
+                Run { ids: ids.map(Clone::clone), terminal: f.terminal, chunks: vec![], commits: vec![], times: vec![], text: vec![] }
+            }
+        };
+        runs.push(append(run, f, &mut chunk, &mut commit));
     }
     let plain = serde_json::to_vec(&runs).map_err(storage_error)?;
     let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), LEVEL).map_err(storage_error)?;
@@ -273,7 +281,7 @@ pub(crate) fn pack_backlog(conn: &mut Connection) -> anyhow::Result<bool> {
 }
 
 fn rewrite(tx: &Transaction<'_>, source: Source) -> anyhow::Result<Option<(usize, usize)>> {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, btree_map::Entry};
     struct Pending { boundary: i64, last: i64, rows: Vec<Fragment> }
     let mut agents: BTreeMap<String, Pending> = BTreeMap::new();
     let mut packs = 0;
@@ -283,11 +291,11 @@ fn rewrite(tx: &Transaction<'_>, source: Source) -> anyhow::Result<Option<(usize
         while let Some(row) = rows.next()? {
             let agent: String = row.get(12)?;
             let fragment = Fragment::read(row)?;
-            if !agents.contains_key(&agent) {
-                let boundary = current_step_commit(tx, source, &agent)?;
-                agents.insert(agent.clone(), Pending { boundary, last: last_commit(tx, source, &agent)?, rows: Vec::new() });
-            }
-            let pending = agents.get_mut(&agent).expect("just inserted");
+            let pending = match agents.entry(agent.clone()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(Pending { boundary: current_step_commit(tx, source, &agent)?,
+                    last: last_commit(tx, source, &agent)?, rows: Vec::new() }),
+            };
             // Rows are appended in commit order. Anything else is left to the
             // block-by-block path, which sorts.
             if fragment.commit_seq < pending.last { return Ok(None); }
