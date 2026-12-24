@@ -131,6 +131,10 @@ function demoState(): UiState {
         2,
         '验证结果符合预期，重试次数归零。仍然有一个未解释的细节：第二次启动比第一次慢 300ms。可能只是冷缓存，不值得现在就追。\n\n接下来回到昨天未完成的记忆合并：保留两次观察的来源，合成一条更小的条目。',
       ),
+      // A round in flight: its thinking and a call whose arguments are still arriving.
+      { ...demoPart(45, 0, ''), committed: false, terminal: false, reasoning: '合并之前先看看原文件的长度。',
+        tool_calls: [{ index: 0, id: 'demo-call-live', name: 'bash', written: false, received: 0,
+          arguments: '{"command":"wc -c /memory/startup/*.md && sed -n 1,40p /memory/st' }] },
     ],
     submissions: [
       demoSubmission('demo-sub-1', 12, '部署那边的重试，是不是和昨天说的配置顺序有关？', 'committed', 'append', 'demo-step-43'),
@@ -162,7 +166,7 @@ function demoState(): UiState {
     conversations_revision: 0,
     steps_inspect: {
       'demo-step-44': {
-        step_id: 'demo-step-44',
+        step_id: 'demo-step-44', request_id: 'demo-request-44', attempt_id: 'demo-attempt-1',
         step_no: 44,
         cumulative_step_no: 44,
         state: 'committed',
@@ -171,6 +175,10 @@ function demoState(): UiState {
         reasoning: '先核对两次启动耗时的差异，确认重试次数归零后再决定是否写入长期记忆。',
         inputs: [{ kind: 'web_input', source: 'owner', content: '昨天留下的那条线索值得继续，先查配置同步的时序。' }],
         system_prompts: [{ kind: 'subject_frame', label: 'subject.frame@0.1.0', content: '持续思考循环边界与诚实报告约定。' }],
+        controls: [
+          { action_id: 'demo-call-bash', action: { kind: 'delegate' }, tool_call: { id: 'demo-call-1', name: 'bash', arguments: JSON.stringify({ command: "grep -rn 'retry' /history/startup | tail -5" }) } },
+          { action_id: 'demo-call-mail', action: { kind: 'tool_error', reason: '没有启用名为 mail.send 的工具。' }, tool_call: { id: 'demo-call-2', name: 'mail.send', arguments: JSON.stringify({ to: '林以', text: '周五分享' }) } },
+        ],
       },
     },
     memory: {

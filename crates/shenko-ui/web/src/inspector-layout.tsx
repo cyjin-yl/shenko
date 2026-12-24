@@ -220,10 +220,10 @@ export function InspectorLayout({ openId, title, subtitle, inspector, onClose, c
                 {subtitle && <span className="lens-sub">{subtitle}</span>}
               </div>
               <div className="lens-head-actions">
-                <Button className="inspector-collapse" variant="ghost" size="icon"
+                <Button place="pane-collapse" variant="ghost" size="icon"
                   label={t('shell.collapseLens')} disabled={!enabled}
                   onClick={() => request(CLOSED_SIZES)}><Icon name="panel" /></Button>
-                <Button className="inspector-close" variant="ghost" size="icon"
+                <Button place="pane-close" variant="ghost" size="icon"
                   label={t('shell.closeLens')} onClick={close}><Icon name="close" /></Button>
               </div>
             </div>
@@ -232,7 +232,7 @@ export function InspectorLayout({ openId, title, subtitle, inspector, onClose, c
         </ResizablePanel>
       </ResizableRoot>
       {collapsed && (
-        <Button className="inspector-restore" variant="outline" size="sm"
+        <Button place="pane-restore" variant="outline" size="sm"
           onClick={() => { if (layout) request(layout.sizes); }}>
           <Icon name="panel" />{t('shell.restoreLens')}
         </Button>

@@ -15,7 +15,7 @@ import {
 } from './projection';
 import { Icon } from './icons';
 import {
-  Button, DrawerContent, DrawerHeader, DrawerMask, DrawerRoot, DrawerTitle, ScrollBox,
+  Button, ScrollBox, Sheet,
   ToggleGroupItem, ToggleGroupRoot, Toggle, TransportBadge, connectionAnnouncement, type Emit,
 } from './ui-kit';
 import { ConfigSurface, ContextPanel, MemorySurface, PlaygroundSurface, TasksSurface } from './surfaces';
@@ -24,8 +24,9 @@ import { FilesView, liveFiles, type FileOpenRequest, type RecentFileHint } from 
 import { collectThreads, isAttentionTask, subjectParticipant, type DemoThreadData, type ThreadMessage } from './threads';
 import { lensSnapshot, subscribeLenses, syncWorkLenses, type LensContribution } from './slots';
 import { WorkFrame } from './work-frame';
+import { PluginLens, usePluginLenses } from './plugin-lens';
 import { isLiveArtifact } from './playground-widgets';
-import { InspectContext } from './delegation-branches';
+import { InspectContext } from './step-calls';
 import { TimelineSurface } from './timeline-surface';
 import { SemanticDocumentView } from './timeline-entries';
 import { Composer } from './composer';
@@ -63,7 +64,7 @@ export function createReactProjectionRenderer(host: HTMLElement, demoData?: Demo
 }
 
 /** The stream's lens: whichever contribution is open beside it. */
-type OpenLens = { kind: 'view'; view: ViewName } | { kind: 'work'; artifact_id: string } | null;
+type OpenLens = { kind: 'view'; view: ViewName } | { kind: 'work'; artifact_id: string } | { kind: 'plugin'; plugin: string } | null;
 
 // A closed panel stays mounted so its search text and open rows survive, and
 // it renders again when it opens.
@@ -114,8 +115,13 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
   // A work lens is this page's reading state; the projection only knows that
   // the Playground view is the one beside the stream.
   const [workLens, setWorkLens] = React.useState<string | null>(null);
+  // A plugin's page belongs to no view of the projection either.
+  const [pluginLens, setPluginLens] = React.useState<string | null>(null);
+  usePluginLenses(projection.source === 'live');
   const open: OpenLens = workLens && current === 'playground'
     ? { kind: 'work', artifact_id: workLens }
+    : pluginLens && current === 'timeline' && lenses.some((lens) => lens.plugin === pluginLens)
+      ? { kind: 'plugin', plugin: pluginLens }
     : current === 'timeline' ? null : { kind: 'view', view: current };
   const navRef = (view: ViewName) => items.find((item) => item.props.view === view);
   const selectView = (view: ViewName) => {
@@ -123,9 +129,10 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
     if (item) emit(item.node_id, item.action_refs[0], { view });
   };
   const openLens = (lens: LensContribution | undefined) => {
-    if (!lens) {
+    setPluginLens(lens?.plugin ?? null);
+    if (!lens || lens.plugin) {
       setWorkLens(null);
-      selectView('timeline');
+      if (current !== 'timeline') selectView('timeline');
     } else if (lens.source === 'work' && lens.artifact_id) {
       setWorkLens(lens.artifact_id);
       if (current !== 'playground') selectView('playground');
@@ -134,7 +141,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
       selectView(lens.view);
     }
   };
-  const openId = open === null ? null : open.kind === 'work' ? `work:${open.artifact_id}` : open.view;
+  const openId = open === null ? null : open.kind === 'work' ? `work:${open.artifact_id}` : open.kind === 'plugin' ? `plugin:${open.plugin}` : open.view;
 
   React.useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -276,8 +283,11 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
     return hints;
   }, [timelineEntries]);
   const liveWorkCount = (works ?? []).filter(isLiveArtifact).length;
+  const openTitle = String(lenses.find((lens) => lens.id === openId)?.title ?? openWork?.title ?? '');
   const lensSubtitle = open?.kind === 'work'
     ? t('shell.workLens')
+    : open?.kind === 'plugin'
+    ? t('shell.pluginLens', { plugin: open.plugin })
     : openId === 'tasks'
       ? [
         timeline.props.step ? `R·${timeline.props.step}` : null,
@@ -293,13 +303,10 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
             ? (timeline.props.step ? `R·${timeline.props.step}` : undefined)
             : undefined;
 
-  return (
-    <div className="shell" data-source={projection.source} data-lens={openId ?? 'none'}>
-      <a className="skip-link" href="#composer-editor" onClick={(event) => {
-        event.preventDefault();
-        document.querySelector<HTMLTextAreaElement>('#composer-editor textarea')?.focus();
-      }}>{t('shell.skipComposer')}</a>
-
+  // Text streams in many times a second and changes nothing up here.
+  const { step, subject_status: subjectStatus, wrap } = timeline.props;
+  const pending = Boolean(pendingDecision);
+  const topbar = React.useMemo(() => (
       <header className="topbar">
         <div className="topbar-left">
           <button
@@ -313,10 +320,10 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
               {demo && <span className="tag">{t('shell.demo')}</span>}
             </span>
             <Attention
-              step={timeline.props.step}
-              status={timeline.props.subject_status}
+              step={step as number | null}
+              status={subjectStatus as string}
               tasks={tasks}
-              hasPendingDecision={Boolean(pendingDecision)}
+              hasPendingDecision={pending}
             />
           </button>
         </div>
@@ -358,7 +365,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
           <div className="topbar-actions">
             <TransportBadge connection={projection.connection} demo={demo} />
             <Toggle
-              active={timeline.props.wrap === true}
+              active={wrap === true}
               label={t('shell.wrap')}
               onChange={() => emit('timeline', 'timeline.code_wrap')}
             ><Icon name="wrap" /></Toggle>
@@ -374,13 +381,25 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
           </div>
         </div>
       </header>
+  ), [name, demo, step, subjectStatus, tasks, pending, tab, openId, current, lenses, projection.connection, wrap, theme, emit]);
+
+  return (
+    <div className="shell" data-source={projection.source} data-lens={openId ?? 'none'}>
+      <a className="skip-link" href="#composer-editor" onClick={(event) => {
+        event.preventDefault();
+        document.querySelector<HTMLTextAreaElement>('#composer-editor textarea')?.focus();
+      }}>{t('shell.skipComposer')}</a>
+
+      {topbar}
 
       <InspectorLayout
         openId={openId}
-        title={String(lenses.find((lens) => lens.id === openId)?.title ?? openWork?.title ?? '')}
+        title={openTitle}
         subtitle={lensSubtitle}
         onClose={() => openLens(undefined)}
-        inspector={open?.kind === 'work'
+        inspector={open?.kind === 'plugin'
+          ? <PluginLens key={open.plugin} plugin={open.plugin} title={openTitle} />
+          : open?.kind === 'work'
           ? (() => {
             const demoPreview = demo ? demoData?.widgetPreview?.(open.artifact_id, theme) : undefined;
             return <WorkFrame
@@ -502,22 +521,15 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
           <span>{t('shell.more')}</span>
         </button>
       </nav>
-      <DrawerRoot
-        className="sheet-root"
-        open={moreOpen}
-        a11yLabel={t('shell.more')}
-        onOpenChange={(detail: { open: boolean }) => setMoreOpen(detail.open)}
-      >
-        <DrawerMask className="sheet-mask" />
-        <DrawerContent side="bottom" className="sheet more-sheet">
-          <DrawerHeader className="sheet-head">
+      <Sheet open={moreOpen} side="bottom" label={t('shell.more')} className="more-sheet" onClose={() => setMoreOpen(false)}>
+          <header className="sheet-head">
             <div className="sheet-title">
-              <DrawerTitle className="sheet-name">{t('shell.more')}</DrawerTitle>
+              <h2 className="sheet-name">{t('shell.more')}</h2>
             </div>
             <Button variant="ghost" size="icon" label={t('shell.closeMore')} onClick={() => setMoreOpen(false)}>
               <Icon name="close" />
             </Button>
-          </DrawerHeader>
+          </header>
           <ScrollBox className="more-scroll" viewportClassName="more-viewport">
             <ul className="more-list">
               {lenses.map((lens) => (
@@ -536,8 +548,7 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
               ))}
             </ul>
           </ScrollBox>
-        </DrawerContent>
-      </DrawerRoot>
+      </Sheet>
 
       <ContextPanel node={panel} projection={projection} emit={emit} onMessage={() => {
         // The card's one action: talk to the subject. Close the card, open the

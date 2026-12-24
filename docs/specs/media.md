@@ -51,7 +51,7 @@ FunASR 结果的 `spk_name`/`spk_score` 逐字映射为 `MediaSpeakerClaim{speak
 
 ## 读取面
 
-- 原生 child `media.read` v1（kind `media.read`）：frozen+sealed 输入、op=`transcript|recording|priority`、只读本主体、观察封口为证据、重放经原 armed attempt 调和；永不返回音频字节。
+- 原生 child `media.read` v1（kind `media.read`）：frozen+sealed 输入、op=`transcript|recording|priority`、只读本主体、观察封口为证据、重放经原 armed attempt 调和；永不返回音频字节。它只管实时语音流；聊天附件不在这里，用[已存对象](wasm-tools.md#收到的文件与其他已存对象)的编号打开。
 - UI：`/api/media/ingress/*`（既有外部提供方入口）、`/api/media/session*`（开关会话、推音频、状态）、`/api/media/recording`（控制+查询）、`/api/media/priority`、`/api/media/speech?play=`、`/api/media/playback/stop`。未接线时返回 `available:false`，不伪造 admission。
 
 ## 配置

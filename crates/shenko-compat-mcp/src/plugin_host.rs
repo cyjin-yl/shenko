@@ -23,7 +23,7 @@ use shenko_kernel::{Supervisor, plugin::PluginRegistry, task::{NativeTaskDescrip
 use shenko_node::Node;
 use shenko_store::Store;
 use shenko_subject::{NativeChildService, NativeTaskHandlerPlugin};
-use shenko_types::{channel::{Perceived, Sense}, effect::*, evidence::ObservationLevel, ids::EntityId, object::{Digest, ObjectRef}, operation::*,
+use shenko_types::{lens::{PluginLens, PluginLenses}, channel::{Perceived, Sense}, effect::*, evidence::ObservationLevel, ids::EntityId, object::{Digest, ObjectRef}, operation::*,
     plugin_runtime::{CapabilityUsability, NativeCapabilityDeclaration}, task::{ImplementationRef, TaskRecord}};
 use tokio::{io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream}, process::{ChildStdin, ChildStdout},
     sync::{Notify, watch}, task::JoinSet};
@@ -383,12 +383,13 @@ impl PluginProcess {
             let client = ClientConfig::new(ClientCapabilities::default(), Implementation::new("shenko-plugin-host", env!("CARGO_PKG_VERSION")));
             let service = serve_client_with_lifecycle_and_ct(client, transport, ClientLifecycleMode::Initialize, CancellationToken::new())
                 .await.context("the plugin did not complete the MCP handshake")?;
-            let tools = &self.installed.package.manifest.tools;
-            if !tools.is_empty() {
+            let manifest = &self.installed.package.manifest;
+            let declared = manifest.tools.iter().map(|tool| &tool.mcp_tool).chain(manifest.provides.lens.iter().map(|lens| &lens.mcp_tool)).collect::<Vec<_>>();
+            if !declared.is_empty() {
                 let offered = service.peer().list_all_tools().await.context("the plugin did not list its tools")?;
-                for tool in tools {
-                    ensure!(offered.iter().any(|offered| offered.name == tool.mcp_tool),
-                        "the plugin process does not offer the tool {} from its plugin.json", tool.mcp_tool);
+                for tool in declared {
+                    ensure!(offered.iter().any(|offered| offered.name == tool.as_str()),
+                        "the plugin process does not offer the tool {tool} from its plugin.json");
                 }
             }
             Ok(service)
@@ -426,9 +427,9 @@ impl PluginProcess {
     }
 
     /// One tool call. Only this call ends when it times out or is cancelled.
-    async fn call(&self, tool: &Tool, arguments: JsonObject, cancelled: impl Future<Output = String>) -> Ending {
+    async fn call(&self, tool: &str, limit: Duration, arguments: JsonObject, cancelled: impl Future<Output = String>) -> Ending {
         self.calls.send_modify(|calls| calls.active += 1);
-        let ending = self.exchange(tool, arguments, cancelled).await;
+        let ending = self.exchange(tool, limit, arguments, cancelled).await;
         self.calls.send_modify(|calls| {
             match &ending {
                 Ending::Answer(_) | Ending::Rejected(_) => { calls.unanswered = 0; calls.answered = true; }
@@ -446,23 +447,23 @@ impl PluginProcess {
         ending
     }
 
-    async fn exchange(&self, tool: &Tool, arguments: JsonObject, cancelled: impl Future<Output = String>) -> Ending {
+    async fn exchange(&self, tool: &str, limit: Duration, arguments: JsonObject, cancelled: impl Future<Output = String>) -> Ending {
         enum Stop { Cancelled(String), Timeout }
         let interrupted = first(async { Stop::Cancelled(cancelled.await) }, async {
-            tokio::time::sleep(Duration::from_secs(tool.timeout_secs)).await;
+            tokio::time::sleep(limit).await;
             Stop::Timeout
         });
         tokio::pin!(interrupted);
         let unsent = |stop| match stop {
             Stop::Cancelled(reason) => Ending::Cancelled(reason),
             Stop::Timeout => Ending::NoAnswer { sent: false, mute: false, reason: match &*self.phase.borrow() {
-                Phase::Down { error, .. } => format!("the plugin did not start within {} seconds: {error}", tool.timeout_secs),
-                _ => format!("the plugin was not ready within {} seconds", tool.timeout_secs),
+                Phase::Down { error, .. } => format!("the plugin did not start within {} seconds: {error}", limit.as_secs()),
+                _ => format!("the plugin was not ready within {} seconds", limit.as_secs()),
             } },
         };
         let unanswered = |stop| Ending::NoAnswer { sent: true, mute: true, reason: match stop {
             Stop::Cancelled(reason) => reason,
-            Stop::Timeout => format!("the plugin did not answer within {} seconds", tool.timeout_secs),
+            Stop::Timeout => format!("the plugin did not answer within {} seconds", limit.as_secs()),
         } };
         let peer = match first(async { Err(interrupted.as_mut().await) }, async { Ok(self.ready().await) }).await {
             Ok(Ok(peer)) => peer,
@@ -471,7 +472,7 @@ impl PluginProcess {
         };
         let lost = |sent| Ending::NoAnswer { sent, mute: false, reason: "the plugin process ended before it answered".into() };
         let mark = SendMark(Arc::new(Mutex::new(Sending::Waiting)));
-        let mut request = CallToolRequest::new(CallToolRequestParams::new(tool.mcp_tool.clone()).with_arguments(arguments));
+        let mut request = CallToolRequest::new(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments));
         request.extensions.insert(mark.clone());
         let sending = peer.send_cancellable_request(ClientRequest::CallToolRequest(request), PeerRequestOptions::no_options());
         let mut handle = match first(async { Err(interrupted.as_mut().await) }, async { Ok(sending.await) }).await {
@@ -592,12 +593,15 @@ impl Active {
 /// How long a message waits for the senses. What takes longer the subject can
 /// still open itself.
 const SENSE_LIMIT: Duration = Duration::from_secs(20);
+/// How long an opened page waits for its plugin, which may have to start first.
+const LENS_LIMIT: Duration = Duration::from_secs(20);
 
-/// The tools of the running plugins that perceive received media.
+/// The running plugins, for those who reach them without a task: messages that
+/// wait for the senses, and the owner's page.
 #[derive(Default)]
-pub struct PluginSenses(Mutex<Vec<Arc<Active>>>);
+pub struct RunningPlugins(Mutex<Vec<Arc<Active>>>);
 
-impl Sense for PluginSenses {
+impl Sense for RunningPlugins {
     fn perceive(&self, object: ObjectRef, media_type: String) -> shenko_types::channel::BoxFuture<'static, Vec<Perceived>> {
         let looks = self.0.lock().iter().flat_map(|active| {
             let manifest = &active.process.installed.package.manifest;
@@ -624,11 +628,37 @@ impl Sense for PluginSenses {
     }
 }
 
+impl PluginLenses for RunningPlugins {
+    fn list(&self) -> Vec<PluginLens> {
+        self.0.lock().iter().filter_map(|active| {
+            let manifest = &active.process.installed.package.manifest;
+            Some(PluginLens { plugin: manifest.id.clone(), title: manifest.provides.lens.as_ref()?.title.clone() })
+        }).collect()
+    }
+
+    fn open(&self, plugin: &str, locale: &str) -> shenko_types::channel::BoxFuture<'static, Result<Value, String>> {
+        let active = self.0.lock().iter().find(|active| active.process.id() == plugin).cloned();
+        let locale = locale.to_owned();
+        Box::pin(async move {
+            let active = active.ok_or("this plugin is not running")?;
+            let lens = active.process.installed.package.manifest.provides.lens.clone().ok_or("this plugin has no page")?;
+            let page = JsonObject::from_iter([("locale".to_owned(), Value::String(locale))]);
+            let stopped = async { active.workers.stop.cancelled().await; "the plugin stops".to_owned() };
+            match active.process.call(&lens.mcp_tool, LENS_LIMIT, page, stopped).await {
+                Ending::Answer(CallToolResult { is_error: Some(true), content, .. }) =>
+                    Err(content.iter().filter_map(|part| part.as_text()).map(|part| part.text.as_str()).collect::<Vec<_>>().join("\n")),
+                Ending::Answer(result) => result.structured_content.ok_or_else(|| "the plugin sent no page".to_owned()),
+                Ending::Rejected(reason) | Ending::Cancelled(reason) | Ending::NoAnswer { reason, .. } => Err(reason),
+            }
+        })
+    }
+}
+
 async fn look(active: Arc<Active>, tool: Tool, object: ObjectRef) -> Result<Perceived> {
     let mut input = tool.check_input(&json!({"source": object.digest}))?;
     let _opened = open_objects(&active.store, &tool, &mut input, &active.process.input_directory())?;
     let stopped = async { active.workers.stop.cancelled().await; "the plugin stops".to_owned() };
-    let mut result = match active.process.call(&tool, input, stopped).await {
+    let mut result = match active.process.call(&tool.mcp_tool, Duration::from_secs(tool.timeout_secs), input, stopped).await {
         Ending::Answer(result) => result,
         Ending::Rejected(reason) | Ending::Cancelled(reason) | Ending::NoAnswer { reason, .. } => anyhow::bail!(reason),
     };
@@ -782,7 +812,7 @@ impl ToolHandler {
             Err(error) => Ending::NoAnswer { sent: false, mute: false, reason: format!("{error:#}") },
             Ok(mut input) => match open_objects(store, tool, &mut input, &active.process.input_directory()) {
                 Err(error) => Ending::NoAnswer { sent: false, mute: false, reason: format!("{error:#}") },
-                Ok(_opened) => active.process.call(tool, input, handler.cancelled(&invocation)).await,
+                Ok(_opened) => active.process.call(&tool.mcp_tool, Duration::from_secs(tool.timeout_secs), input, handler.cancelled(&invocation)).await,
             },
         };
         let changed = if tool.effect == Effect::External { EffectStatus::Complete } else { EffectStatus::None };
@@ -828,17 +858,19 @@ impl NativeTaskHandler for ToolHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> { Ok(descriptor(&self.active.process.installed, &self.tool)) }
     fn input_schema(&self) -> Value { self.tool.input_schema.clone() }
     fn shell_command(&self) -> Option<ShellCommand> { self.tool.command.clone() }
+    fn subject_calls_directly(&self) -> bool { self.tool.effect == Effect::None }
     fn effect_contracts(&self) -> Result<Vec<EffectContract>> { Ok(effect_contracts(&self.active.process.installed, &self.tool)) }
     fn capabilities(&self) -> Vec<NativeCapabilityDeclaration> {
         vec![NativeCapabilityDeclaration {
             capability_id: self.tool.kind.clone(), version: self.tool.version.to_string(), description: self.tool.description.clone(),
-            usage: Some(format!("Grant it to a model child: \"tools\":[{{\"kind\":\"{}\",\"definition_version\":{}}}]", self.tool.kind, self.tool.version)),
+            usage: Some(format!("{} a model child: \"tools\":[{{\"kind\":\"{}\",\"definition_version\":{}}}]",
+                if self.subject_calls_directly() { "Call it yourself, or grant it to" } else { "Grant it to" }, self.tool.kind, self.tool.version)),
         }]
     }
     fn capability_usability(&self, _capability_id: &str) -> Option<CapabilityUsability> {
         Some(CapabilityUsability {
             applies_when: vec![format!("the plugin {} is enabled", self.active.process.id())],
-            does_not_apply_when: vec!["you want to call it yourself; only a model child can use it".into()],
+            does_not_apply_when: if self.subject_calls_directly() { vec![] } else { vec!["you want to call it yourself; only a model child can use it".into()] },
             limitations: vec![format!("one call takes at most {} seconds", self.tool.timeout_secs)],
             recovery: None,
         })
@@ -956,7 +988,7 @@ struct Host<F> {
     gone: BTreeMap<String, CancellationToken>,
     retiring: JoinSet<()>,
     stop: CancellationToken,
-    senses: Arc<PluginSenses>,
+    senses: Arc<RunningPlugins>,
     changed: F,
 }
 
@@ -1074,7 +1106,7 @@ async fn withdraw(definitions: FiberHandle) {
 /// finished when this returns. The returned task ends after every plugin
 /// process has ended.
 pub async fn watch_plugins(supervisor: &Supervisor, store: Arc<Store>, node: Arc<Mutex<Node>>, data_dir: &Path,
-    cancel: CancellationToken, senses: Arc<PluginSenses>, changed: impl Fn() + Send + Sync + 'static) -> Result<tokio::task::JoinHandle<()>> {
+    cancel: CancellationToken, senses: Arc<RunningPlugins>, changed: impl Fn() + Send + Sync + 'static) -> Result<tokio::task::JoinHandle<()>> {
     let shutdown = supervisor.lifecycle.shutdown_token();
     let mut host = Host { registry: supervisor.plugins.clone(), children: supervisor.context().try_service::<NativeChildService>()?, store, node,
         // A plugin runs in its own directory, so its data path must be absolute.

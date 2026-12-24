@@ -881,7 +881,7 @@ export function TaskHierarchy({ tasks, onOpenThread, pendingDecision, loadTrajec
           )}
         </div>
         {openDelegation && (
-          <Button variant="outline" size="sm" className="inspector-open-thread" onClick={openDelegation}>
+          <Button variant="outline" size="sm" place="open-thread" onClick={openDelegation}>
             <Icon name="chat" size={13} />{t('inspector.openThread')}
           </Button>
         )}

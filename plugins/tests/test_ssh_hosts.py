@@ -55,6 +55,10 @@ class Hosts(unittest.TestCase):
                 long = run("long")["stdout"]
                 self.assertTrue(long.startswith("begin") and long.endswith("end\n") and "bytes left out" in long)
                 self.assertLess(len(json.dumps(long)), server.ANSWER_BYTES)
+                shown = server._call("page", {"locale": "zh-CN"})["structuredContent"]["nodes"]
+                self.assertEqual(shown[0]["children"][0]["props"]["rows"], [["box", "the owner's machine"]])
+                self.assertEqual([row[2:] for row in shown[1]["children"][0]["props"]["rows"]],
+                                 [["long", "退出码 3"], ["do", "退出码 3"], ["lost", "连接中断"], ["refused", "没连上"]])
                 for name in ("other", "*", "-oProxyCommand=id"):
                     with self.assertRaises(server.Refused):
                         server.remote_run({"host": name, "command": "do"})

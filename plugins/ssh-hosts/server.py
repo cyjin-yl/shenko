@@ -10,12 +10,16 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from collections import deque
 from pathlib import Path
 
 CONFIG = Path(os.environ.get("SHENKO_PLUGIN_DATA", "")) / "ssh_config"
 # A child is shown 16 KiB of a tool result.
 ANSWER_BYTES = 14000
 KEPT = 6000
+# What this process ran, for the owner's page.
+RECENT = deque(maxlen=20)
 # Options on the command line win over the file.
 OPTIONS = [
     "BatchMode=yes", "StrictHostKeyChecking=yes", "ConnectTimeout=15", "ServerAliveInterval=15",
@@ -90,6 +94,13 @@ def _size(value) -> int:
 
 
 def remote_run(arguments):
+    started = time.time()
+    answer = _run(arguments)
+    RECENT.appendleft((started, answer["host"], str(arguments["command"]), answer["ended"], answer["exit_code"]))
+    return answer
+
+
+def _run(arguments):
     host, command = str(arguments.get("host") or ""), str(arguments.get("command") or "")
     known = hosts()
     if host not in known:
@@ -144,7 +155,48 @@ def remote_run(arguments):
         length = length * 3 // 4
 
 
-TOOLS = {"remote_hosts": remote_hosts, "remote_run": remote_run}
+WORDS = {
+    "zh": {
+        "hosts": "电脑", "recent": "最近的命令", "host": "名称", "about": "说明", "time": "时间", "command": "命令",
+        "ended": "结果", "none": "这次启动后还没有运行过命令。", "missing": "还没有配置电脑。把它们写进这个文件，一台一段：",
+        "exited": "完成", "code": "退出码 {}", "not_connected": "没连上", "connection_lost": "连接中断", "timed_out": "超时",
+    },
+    "en": {
+        "hosts": "Computers", "recent": "Recent commands", "host": "Name", "about": "About", "time": "Time", "command": "Command",
+        "ended": "Result", "none": "No command since the plugin started.", "missing": "No computer yet. Write one block for each in this file:",
+        "exited": "Done", "code": "Exit code {}", "not_connected": "Not connected", "connection_lost": "Connection lost", "timed_out": "Timed out",
+    },
+}
+
+
+def page(arguments):
+    """What the owner sees: the computers, and what was run on them."""
+    word = WORDS["en" if str(arguments.get("locale", "")).startswith("en") else "zh"]
+
+    def node(name, kind, children=(), **props):
+        return {"node_id": name, "kind": kind, "props": props, "children": list(children)}
+
+    try:
+        known = hosts()
+    except Refused:
+        known = {}
+    if known:
+        table = node("host-table", "table", columns=[word["host"], word["about"]], rows=[list(row) for row in known.items()])
+    else:
+        example = f"# {word['about']}\nHost my-server\n  HostName 192.0.2.1\n  User me\n  IdentityFile ~/.ssh/id_ed25519"
+        table = node("host-help", "text", [node("host-example", "code", language=str(CONFIG), code=example)], text=word["missing"])
+    rows = []
+    for started, host, command, ended, code in list(RECENT):
+        result = word["code"].format(code) if ended == "exited" and code else word[ended]
+        at = time.localtime(started)
+        today = at[:3] == time.localtime()[:3]
+        rows.append([time.strftime("%H:%M" if today else "%m-%d %H:%M", at), host, command[:200], result])
+    recent = (node("recent-table", "table", columns=[word[key] for key in ("time", "host", "command", "ended")], rows=rows)
+              if rows else node("recent-none", "text", text=word["none"]))
+    return {"nodes": [node("hosts", "section", [table], title=word["hosts"]), node("recent", "section", [recent], title=word["recent"])]}
+
+
+TOOLS = {"remote_hosts": remote_hosts, "remote_run": remote_run, "page": page}
 
 
 def _call(name, arguments):
@@ -152,7 +204,8 @@ def _call(name, arguments):
         answer, failed = TOOLS[name](arguments), False
     except Exception as error:
         answer, failed = {"error": (f"{error}" or type(error).__name__)[:900]}, True
-    return {"content": [{"type": "text", "text": json.dumps(answer, ensure_ascii=False)}], "isError": failed}
+    result = {"content": [{"type": "text", "text": json.dumps(answer, ensure_ascii=False)}], "isError": failed}
+    return {**result, "structuredContent": answer} if name == "page" else result
 
 
 def serve(package: Path):
@@ -161,6 +214,7 @@ def serve(package: Path):
         {"name": tool["mcp_tool"], "description": tool["description"], "inputSchema": tool["input_schema"]}
         for tool in manifest["tools"]
     ]
+    tools.append({"name": "page", "description": "The owner's page.", "inputSchema": {"type": "object"}})
     writing = threading.Lock()
 
     def answer(request, **reply):

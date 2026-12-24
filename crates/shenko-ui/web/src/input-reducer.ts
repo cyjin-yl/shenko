@@ -1,6 +1,5 @@
 import { message as m } from './messages';
 import type { ActionReceiptView, Submission, UiState } from './projection';
-import { DRAFT_KEY, storageSet } from './ui-preferences';
 import { saveSubmission, retireSubmission, retireAction, type PendingAction } from './pending-inputs';
 import { admissionSequence, isObject, validRevision } from './live-validation';
 
@@ -11,12 +10,8 @@ export class InputReducer {
   constructor(private readonly state: UiState, private readonly localOutbox: Set<string>,
     private readonly pendingActions: Map<string, PendingAction>, private readonly emit: () => void,
     private readonly scheduleRefresh: () => void,
-    private readonly editReady: (submission: Submission) => void) {}
-
-  private editSource(submission: Submission): Submission | undefined {
-    return this.state.submissions.find(
-      (source) => source.edit?.submission_id === submission.payload.submission_id);
-  }
+    /** Sends an input the server proved absent once more; false when only the owner may. */
+    private readonly resend: (submission: Submission) => boolean) {}
 
   pushActionReceipt(receipt: ActionReceiptView): void {
     const rest = this.state.action_receipts.filter(
@@ -47,6 +42,12 @@ export class InputReducer {
     if (!action) return;
     this.pendingActions.delete(submissionId);
     retireAction(action);
+  }
+
+
+  private retire(submission: Submission): void {
+    retireSubmission(submission);
+    this.localOutbox.delete(submission.payload.submission_id);
   }
 
 
@@ -81,29 +82,15 @@ export class InputReducer {
       // Replaying an acceptance must not erase a later, observed disposition.
       if (submission.receipt !== 'selected' && submission.receipt !== 'committed') {
         submission.receipt = 'accepted';
+        submission.detail = undefined;
       }
-      submission.event_id = typeof data.event_id === 'string' ? data.event_id : submission.event_id;
-      submission.accepted_commit =
-        typeof data.accepted_commit === 'string' ? data.accepted_commit : submission.accepted_commit;
+      submission.event_id = data.event_id;
+      submission.accepted_commit = data.accepted_commit;
       submission.accepted_seq = admissionSequence(data.accepted_commit) ?? submission.accepted_seq;
-      if (submission.receipt === 'accepted') submission.detail = detail;
-    } else if (data.stage === 'unavailable') {
-      if (!submission.accepted_commit) submission.receipt = 'unknown';
-      submission.detail = detail ?? m('error.receiptUnavailable');
-    } else if (data.stage === 'conflict') {
-      submission.receipt = 'conflict';
-      submission.detail = detail ?? m('error.submissionConflict');
-      if (!submission.edit && !this.editSource(submission) && !this.state.draft.trim()) {
-        this.state.draft = submission.payload.content;
-        storageSet(DRAFT_KEY, this.state.draft);
-      }
-    } else if (data.stage === 'rejected') {
-      submission.receipt = 'rejected';
-      submission.detail = detail ?? m('error.submissionRejected');
-      if (!submission.edit && !this.editSource(submission) && !this.state.draft.trim()) {
-        this.state.draft = submission.payload.content;
-        storageSet(DRAFT_KEY, this.state.draft);
-      }
+    } else if (data.stage === 'conflict' || data.stage === 'rejected') {
+      submission.receipt = 'failed';
+      submission.conflict = data.stage === 'conflict';
+      submission.detail = detail ?? m(submission.conflict ? 'error.submissionConflict' : 'error.submissionRejected');
     }
     // Non-committed outcomes stay persisted: they are the only copy of this
     // input's identity and payload until the user retries or the Store holds
@@ -180,7 +167,7 @@ export class InputReducer {
     if (validRevision(data.send_epoch) && data.send_epoch < submission.send_epoch) {
       return;
     }
-    if (submission.receipt === 'conflict') return;
+    if (submission.conflict) return;
     this.applySubmissionView(submission, data, this.localOutbox.has(submission.payload.submission_id));
     this.scheduleRefresh();
     this.emit();
@@ -202,70 +189,38 @@ export class InputReducer {
           commit_ref: withdrawal.commit_ref,
           result: withdrawal.result,
         };
-        if (submission.payload.subject_id === this.state.subject_id
-          && submission.edit?.state === 'pending' && withdrawal.cancel_id === submission.edit.cancel_id
-          && withdrawal.result === 'withdrawn_before_presentation') {
-          submission.edit.state = 'ready';
-          if (saveSubmission(submission)) this.editReady(submission);
-          else {
-            submission.edit.state = 'pending';
-            this.state.display.notice = m('error.saveOriginal');
-          }
-        }
-        if (submission.edit?.state === 'pending' && withdrawal.cancel_id === submission.edit.cancel_id
-          && withdrawal.result === 'withdrawal_queued') {
-          submission.edit.state = 'closed';
-          if (!saveSubmission(submission)) {
-            submission.edit.state = 'pending';
-            this.state.display.notice = m('error.saveOriginal');
-          } else {
-            this.state.display.notice = 'Withdrawal was queued after selection. The original message and attachments remain saved; no edit was put in the composer.';
-          }
+        if (withdrawal.result === 'withdrawn_before_presentation') {
+          // Nothing follows this fact, and the Store keeps the input.
+          this.retire(submission);
+          persist = false;
         }
       }
-      submission.event_id = typeof data.event_id === 'string' ? data.event_id : submission.event_id;
-      submission.accepted_commit =
-        typeof data.accepted_commit === 'string' ? data.accepted_commit : submission.accepted_commit;
+      submission.event_id = data.event_id;
+      submission.accepted_commit = data.accepted_commit;
       submission.accepted_seq = admissionSequence(data.accepted_commit) ?? submission.accepted_seq;
       if (typeof data.selected_step_id === 'string') submission.selected_step_id = data.selected_step_id;
       if (data.stage === 'committed' && typeof data.committed_at === 'string') {
         submission.receipt = 'committed';
-        submission.committed_at =
-          typeof data.committed_at === 'string' ? data.committed_at : submission.committed_at;
+        submission.committed_at = data.committed_at;
         submission.detail = undefined;
-        const source = this.editSource(submission);
-        retireSubmission(submission, source);
-        if (!submission.edit || ['closed', 'retired'].includes(submission.edit.state)) {
-          this.localOutbox.delete(submission.payload.submission_id);
-        }
-        if (source?.edit?.state === 'retired') this.localOutbox.delete(source.payload.submission_id);
+        this.retire(submission);
         return;
       } else if (data.stage === 'selected' && typeof data.selected_step_id === 'string') {
         if (submission.receipt !== 'committed') submission.receipt = 'selected';
-        submission.selected_step_id =
-          typeof data.selected_step_id === 'string' ? data.selected_step_id : submission.selected_step_id;
-        if (submission.receipt === 'selected') submission.detail = m('receipt.sealed');
+        submission.detail = undefined;
       } else if (data.stage === 'accepted') {
         if (submission.receipt !== 'selected' && submission.receipt !== 'committed') {
           submission.receipt = 'accepted';
           submission.detail = undefined;
         }
       }
-    } else if (data.result === 'not_admitted') {
-      // A durable query proves the input was never admitted; the stable ID is
-      // free to retry with identical content. The pending record is kept —
-      // it is the only copy of this attempt until the user acts.
-      submission.receipt = 'rejected';
+    } else if (data.result === 'not_admitted' && submission.receipt !== 'failed') {
+      // The Store proved this input never arrived, so the same ID may go again.
+      if (this.resend(submission)) return;
+      submission.receipt = 'failed';
       submission.detail = m('error.submissionAbsent');
-      if (persist && !submission.edit && !this.editSource(submission) && !this.state.draft.trim()) {
-        this.state.draft = submission.payload.content;
-        storageSet(DRAFT_KEY, this.state.draft);
-      }
-    } else if (data.result === 'temporarily_unavailable') {
-      if (!submission.accepted_commit) submission.receipt = 'unknown';
-      submission.detail = m('error.queryUnavailable');
     }
-    // Query failure is not not_admitted and never restores an accepted draft.
+    // A query that could not be answered changes nothing; the next one asks again.
     if (persist && this.localOutbox.has(submission.payload.submission_id)) saveSubmission(submission);
   }
 

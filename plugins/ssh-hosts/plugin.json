@@ -1,7 +1,7 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "ssh-hosts",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Commands on the SSH hosts which the owner of this machine configured.",
   "run": {"program": "/usr/bin/python3", "args": ["-I", "server.py"], "env": ["PATH", "HOME"]},
   "tools": [
@@ -35,5 +35,6 @@
       "timeout_secs": 600,
       "command": {"name": "ssh", "positional": ["host", "command"]}
     }
-  ]
+  ],
+  "provides": {"lens": {"title": "SSH", "mcp_tool": "page"}}
 }

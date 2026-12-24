@@ -1,24 +1,19 @@
 {
   "repository": "https://github.com/Proto-UI/Proto-UI.git",
-  "commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
-  "migrated_from": "710a90df2ea57d9f93d7d09e43ebfb2b7b8e5057",
-  "lock_sha256": "783eb0b2bf6ce16702aa10158825ae663902e8ff6a6d81ca6938a328cb6ef4e1",
+  "commit": "1d91810ffce90fd19795992ca34b0c5dd6d28833",
+  "migrated_from": "206da75b4772e676dde10ac4f171ce66b628afcf",
+  "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
   "packages": [
-    "@proto.ui/adapter-react@0.3.0-rc.1",
-    "@proto.ui/prototypes-shadcn@0.3.0-rc.1",
-    "@proto.ui/cli@0.3.0-rc.1"
+    "@proto.ui/adapter-react@0.4.0-alpha.0",
+    "@proto.ui/prototypes-shadcn@0.4.0-alpha.0",
+    "@proto.ui/cli@0.4.0-alpha.0"
   ],
   "adopted_families": [
-    "button",
     "textarea",
     "scroll-area",
     "message-scroller",
-    "collapsible",
-    "drawer",
     "toggle-group",
     "input",
-    "separator",
-    "toggle",
     "resizable",
     "tree",
     "card",
@@ -27,11 +22,16 @@
     "dropdown"
   ],
   "own_prototypes": [
-    "transport-badge",
-    "message-bubble"
+    "button",
+    "toggle",
+    "disclosure-root",
+    "disclosure-trigger",
+    "disclosure-content",
+    "message-bubble",
+    "transport-badge"
   ],
   "compiler": {
-    "status": "not_used",
-    "note": "Upstream #1915 retired the compiler Shenko compiled its own Prototypes with. Per decision 0010 every adopted family and Shenko's own Prototypes (web/prototypes) run through adapter-react; they switch to compiled output only when the new compiler compiles these same source files unchanged and its output matches the adapter's behavior."
+    "status": "compiled",
+    "note": "Shenko's own Prototypes (web/prototypes) are written with the 0.4 author API and compiled to React by the pinned upstream compiler before every check and build. The adopted families still run through adapter-react, because the upstream compiler does not compile all their parts yet."
   }
 }

@@ -158,9 +158,10 @@ impl ChildToolRuntime for NativeToolRuntime {
     }
 
     fn subject_tools(&self) -> Vec<shenko_types::output::ModelChildTool> {
-        self.service.registry.read().current.keys()
-            .filter(|(kind, _)| subject_calls_directly(kind))
-            .map(|(kind, version)| shenko_types::output::ModelChildTool { kind: kind.clone(), definition_version: *version })
+        let registry = self.service.registry.read();
+        registry.current.iter()
+            .filter(|(definition, digest)| registry.subject_calls_directly(definition, digest))
+            .map(|((kind, version), _)| shenko_types::output::ModelChildTool { kind: kind.clone(), definition_version: *version })
             .collect()
     }
 
@@ -224,9 +225,9 @@ impl RegistryState {
     /// and a plugin can add one at any time.
     fn grantable_tools(&self) -> String {
         let mut list = String::new();
-        for ((kind, version), digest) in &self.current {
+        for (definition @ (kind, version), digest) in &self.current {
             // The subject has the shell itself, and a child needs it as well.
-            if subject_calls_directly(kind) && kind != crate::output::SHELL_KIND { continue; }
+            if self.subject_calls_directly(definition, digest) && kind != crate::output::SHELL_KIND { continue; }
             let Some(registered) = self.handlers.get(&(kind.clone(), *version, digest.clone())) else { continue; };
             let usage = registered.descriptor.prompt_section.as_deref().unwrap_or_default();
             let usage = usage.strip_prefix(kind.as_str()).unwrap_or(usage);
@@ -237,12 +238,15 @@ impl RegistryState {
             format!("\n现在已安装、可以写进 tools 的能力（kind、definition_version：用途；child 会看到完整用法）：{list}")
         }
     }
-}
 
-/// What the subject calls itself, also from its own shell. Every other
-/// installed kind is reached by granting it to a model child.
-fn subject_calls_directly(kind: &str) -> bool {
-    kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind)
+    /// What the subject calls itself, also from its own shell. Every other
+    /// installed kind is reached by granting it to a model child.
+    fn subject_calls_directly(&self, definition: &(String, u32), digest: &Digest) -> bool {
+        let kind = definition.0.as_str();
+        kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind)
+            || self.handlers.get(&(definition.0.clone(), definition.1, digest.clone()))
+                .is_some_and(|registered| registered.handler.subject_calls_directly())
+    }
 }
 
 /// The first sentence of a tool's usage text, without the JSON of its input,
@@ -1173,10 +1177,10 @@ impl NativeChildService {
     pub(crate) fn offered_tools(&self, allowed: Option<&[shenko_types::output::ModelChildTool]>) -> Vec<shenko_types::tool::OfferedTool> {
         use shenko_types::tool::{OfferedTool, ToolExecutor, provider_tool_name};
         let registry = self.registry.read();
-        registry.current.iter().filter_map(|((kind, version), digest)| {
+        registry.current.iter().filter_map(|(definition @ (kind, version), digest)| {
             let offered = match allowed {
                 Some(grants) => grants.iter().any(|grant| grant.kind == *kind && grant.definition_version == *version),
-                None => subject_calls_directly(kind),
+                None => registry.subject_calls_directly(definition, digest),
             };
             if !offered { return None; }
             let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
@@ -2563,6 +2567,8 @@ mod subject_prompt_tests {
             })
         }
 
+        fn subject_calls_directly(&self) -> bool { self.kind == "plugin.look" }
+
         fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
             let descriptor = self.descriptor()?;
             Ok(vec![EffectContractBuilder::new(
@@ -2595,11 +2601,14 @@ mod subject_prompt_tests {
         service.install(Arc::new(FakeHandler { kind: "history.query" }))?;
         service.install(Arc::new(FakeHandler { kind: "wasi.exec" }))?;
         service.install(Arc::new(FakeHandler { kind: "model.child" }))?;
+        service.install(Arc::new(FakeHandler { kind: "plugin.look" }))?;
         use shenko_types::tool::provider_tool_name;
         let subject = service.offered_tools(None);
         let names: Vec<_> = subject.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(names, [provider_tool_name("task", "history.query", 1),
-                           provider_tool_name("task", "model.child", 1)]);
+                           provider_tool_name("task", "model.child", 1),
+                           provider_tool_name("task", "plugin.look", 1)]);
+        assert!(!subject[1].description.contains("plugin.look"), "what it calls itself is not in the grant list");
         assert!(subject[1].description.contains("- wasi.exec 1"), "the subject reads what it can grant");
         let grants = [shenko_types::output::ModelChildTool { kind: "wasi.exec".into(), definition_version: 1 }];
         let child = service.offered_tools(Some(&grants));

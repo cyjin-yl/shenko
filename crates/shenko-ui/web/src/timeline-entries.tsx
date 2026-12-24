@@ -4,9 +4,9 @@ import { RichDocument, type DocumentNodeView } from './document-view';
 import { partState, timelinePartTime, type ActionReceiptView, type ConnectionState, type DegradedDocument, type DocumentErrorView, type StepInspectDto, type Submission, type TimelinePart, type UiNode, type WorkView } from './projection';
 import { Icon } from './icons';
 import { Markdown } from './markdown';
-import { Button, CollapsibleRoot, CollapsibleTrigger, CollapsibleContent, Separator, dayLabel, formatTime, type Emit } from './ui-kit';
+import { submissionActions, submissionStatus } from './submission-status';
+import { Button, DisclosureRoot, DisclosureTrigger, DisclosureContent, dayLabel, formatTime, type Emit } from './ui-kit';
 import { isPage } from './slots';
-import { DelegationBranches } from './delegation-branches';
 import { resolveInspectFacets, splitRuntimeToolBlocks } from './inspect-facets';
 
 export function EmptyTimeline({ connection, demo }: { connection: ConnectionState; demo: boolean; name?: string }) {
@@ -57,7 +57,7 @@ export function TimelineEntries({ entries, start = 0, emit, name, onOpenWork, st
     const value = entryTime(entry, stepsInspect);
     const day = value ? dayLabel(value) : '';
     const separator = day && day !== lastDay
-      ? <div className="day" key={`day-${entry.node_id}`}><Separator className="day-rule" /><span>{day}</span><Separator className="day-rule" /></div>
+      ? <div className="day" key={`day-${entry.node_id}`}><span className="day-rule" /><span>{day}</span><span className="day-rule" /></div>
       : null;
     if (separator) previous = undefined;
     if (day) lastDay = day;
@@ -165,7 +165,8 @@ function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: 
   const displayTime = timelinePartTime(part, effectiveStep);
   const canonicalText = state.committed && (part.part_id === 'text/0' || part.part_id === `text/0@${part.commit_ref}`);
   const content = canonicalText ? effectiveStep?.visible_output ?? part.content : part.content;
-  const reasoningOnly = canonicalText && effectiveStep?.visible_output === '' && effectiveStep.has_reasoning;
+  const reasoningOnly = canonicalText && effectiveStep?.visible_output === '' && effectiveStep.has_reasoning
+    && !effectiveStep.controls?.some((control) => control.tool_call);
   const { prose, records } = React.useMemo(() => splitRuntimeToolBlocks(content), [content]);
   const facetCtx = { part, step: effectiveStep, toolRecords: records };
   const beforeFacets = resolveInspectFacets('before_body');
@@ -214,7 +215,6 @@ function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: 
           {displayTime && <time dateTime={displayTime} title={displayTime}>{formatTime(displayTime)}</time>}
           {!state.committed && <span className="tag tag-quiet">{t('timeline.uncommitted')}</span>}
           {part.gap && <span className="tag tag-warn">{t('timeline.gap')}</span>}
-          {usageSummary && <span className="tag tag-quiet">{usageSummary}</span>}
         </header>
         {detailError && !effectiveStep?.inputs?.length && <p className="entry-meta" role="status">{detailError}
           <button type="button" className="im-link" onClick={() => setReload(value => value + 1)}>{t('common.retry')}</button>
@@ -227,24 +227,24 @@ function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: 
           </div>
         )}
         {afterFacets.map((facet) => <React.Fragment key={facet.id}>{facet.render(facetCtx)}</React.Fragment>)}
-        {state.committed && <DelegationBranches stepId={part.step_id} />}
         <footer className="entry-tools">{seen && <>
           <Button variant="ghost" size="sm" label={t('timeline.copyRound')} onClick={() => emit(node.node_id, node.action_refs[0])}>
             <Icon name="copy" size={15} /><span>{t('common.copy')}</span>
           </Button>
-          <CollapsibleRoot className="identity">
-            <CollapsibleTrigger className="identity-trigger">
+          <DisclosureRoot kind="identity">
+            <DisclosureTrigger kind="identity">
               <Icon name="info" size={15} /><span>{t('common.source')}</span>
-            </CollapsibleTrigger>
-            <CollapsibleContent className="identity-body"><dl>
+            </DisclosureTrigger>
+            <DisclosureContent kind="identity"><dl>
               <div><dt>message</dt><dd>{part.message_id}</dd></div>
               <div><dt>part</dt><dd>{part.part_id}</dd></div>
               <div><dt>revision</dt><dd>{part.part_revision}</dd></div>
               <div><dt>commit</dt><dd>{part.commit_ref}</dd></div>
               <div><dt>request / attempt</dt><dd>{part.request_id ?? t('common.unknown')} / {part.attempt_id ?? t('common.unknown')}</dd></div>
+              {usageSummary && <div><dt>usage</dt><dd>{usageSummary}</dd></div>}
               <div><dt>{t('common.state')}</dt><dd>{state.committed ? t('timeline.committed') : t('timeline.durableUncommitted')}</dd></div>
-            </dl></CollapsibleContent>
-          </CollapsibleRoot>
+            </dl></DisclosureContent>
+          </DisclosureRoot>
         </>}</footer>
       </div>
     </article>
@@ -268,76 +268,24 @@ class PartErrorBoundary extends React.Component<{ text: string; children: React.
 
 // Durable admission stages are distinct facts
 // each label names one stage; none is drawn as a progress bar.
-const RECEIPT: Record<string, { short: string; long: string; tone: string }> = {
-  sending: { short: t('receipt.sending'), long: t('receipt.writing'), tone: 'pending' },
-  sent: { short: t('receipt.sent'), long: t('receipt.awaiting'), tone: 'pending' },
-  accepted: { short: t('receipt.accepted'), long: t('receipt.acceptedDetail'), tone: 'accepted' },
-  selected: { short: t('receipt.selected'), long: t('receipt.selectedDetail'), tone: 'accepted' },
-  committed: { short: t('receipt.committed'), long: t('receipt.committedDetail'), tone: 'done' },
-  conflict: { short: t('receipt.conflict'), long: t('receipt.conflictDetail'), tone: 'error' },
-  rejected: { short: t('receipt.rejected'), long: t('receipt.rejectedDetail'), tone: 'error' },
-  unknown: { short: t('receipt.unknown'), long: t('receipt.unknownDetail'), tone: 'warn' },
-};
-
-function placementText(submission: Submission): string | null {
-  const placement = submission.placement;
-  if (!placement) return null;
-  switch (placement.actual) {
-    case 'next_boundary': return t('receipt.nextBoundary');
-    case 'live_steer': return t('receipt.liveSteer');
-    case 'cancel_reseal': return t('receipt.reseal');
-    default: return t('receipt.pendingPlacement');
-  }
-}
-
 function UserSubmission({ node, emit, continued }: { node: UiNode; emit: Emit; continued: boolean }) {
   const submission = node.props.submission as Submission;
-  const receipt = RECEIPT[submission.receipt] ?? RECEIPT.unknown;
-  const withdrawal = submission.withdrawal;
-  const withdrawAction = node.props.withdraw_action as string | undefined;
-  const retryAction = node.props.retry_action as string | undefined;
-  const editAction = node.props.edit_action as string | undefined;
-  const placement = placementText(submission);
-  const steer = Boolean(submission.placement?.target_request_id);
-  const detail = [receipt.long, resolveMessage(submission.detail), placement].filter(Boolean).join(' · ');
+  const status = submissionStatus(submission, node.props.online as boolean);
   return (
     <article
-      className={`entry user${continued ? ' is-continued' : ''}${withdrawal ? ' is-withdrawn' : ''}`}
+      className={`entry user${continued ? ' is-continued' : ''}${submission.withdrawal ? ' is-withdrawn' : ''}`}
       data-entry-key={node.node_id}
       data-submission-id={submission.payload.submission_id}
     >
       <div className="entry-main">
-        <div className="bubble">
-          {steer && <span className="bubble-mode"><Icon name="steer" size={13} />{t('composer.steer')}</span>}
-          <div className="entry-body">{submission.payload.content}</div>
-        </div>
-        <footer className={`receipt tone-${receipt.tone}`} data-receipt={submission.receipt} title={detail}>
-          <span className="receipt-dot" aria-hidden="true" />
-          <span className="receipt-label">{receipt.short}</span>
-          <span className="sr-only">{t('common.colon')}{detail}</span>
-          {submission.detail && <span className="receipt-detail">{resolveMessage(submission.detail)}</span>}
-          {placement && <span className="receipt-detail">{placement}</span>}
-          {withdrawal && (
-            <span className="receipt-detail is-withdrawal">
-              {withdrawal.result === 'withdrawal_queued' ? t('receipt.withdrawalQueued') : t('receipt.withdrawnBefore')}
-            </span>
-          )}
+        <div className="bubble"><div className="entry-body">{submission.payload.content}</div></div>
+        <footer className={`receipt tone-${status.tone}`} data-receipt={submission.receipt}>
+          <span className="receipt-label">{status.label}</span>
+          <span className="receipt-detail">{status.detail}</span>
           <time dateTime={submission.created_at}>{formatTime(submission.created_at)}</time>
-          {(submission.receipt === 'rejected' || submission.receipt === 'unknown') && typeof retryAction === 'string' && (
-            <button type="button" className="text-action" onClick={() => emit(node.node_id, retryAction)}>
-              <Icon name="retry" size={14} />{t('receipt.retrySame')}
-            </button>
-          )}
-          {!withdrawal && typeof withdrawAction === 'string' && (
-            <button type="button" className="text-action" onClick={() => emit(node.node_id, withdrawAction)}>
-              <Icon name="undo" size={14} />{t('common.withdraw')}
-            </button>
-          )}
-          {typeof editAction === 'string' && (
-            <button type="button" className="text-action" onClick={() => emit(node.node_id, editAction)}>
-              {t('common.edit')}
-            </button>
-          )}
+          {submissionActions(node).map((action) => (
+            <button key={action.id} type="button" className="text-action" onClick={() => emit(node.node_id, action.id)}>{action.label}</button>
+          ))}
         </footer>
       </div>
     </article>
@@ -365,7 +313,7 @@ function WorkEntry({ node, emit, onOpenWork }: { node: UiNode; emit: Emit; onOpe
             </span>
           </span>
           <Button
-            variant="outline"
+            variant="ghost"
             size="sm"
             onClick={() => page ? onOpenWork(work.artifact_id) : emit(node.node_id, node.action_refs[0])}
           >
@@ -434,12 +382,6 @@ export function SemanticDocumentView({ node, emit }: { node: UiNode; emit: Emit 
     <article className="entry attachment" data-entry-key={node.node_id} data-document-id={document.document_id}>
       <div className="entry-main">
         <div className={`doc is-${document.mode}`}>
-          <header className="doc-head">
-            <span className="doc-kind"><Icon name="spark" size={15} />{t('document.ui')}</span>
-            <span className="doc-mode" data-mode={document.mode}>
-              {document.mode === 'rich' ? t('document.rich') : document.mode === 'card' ? t('document.card') : t('document.text')}
-            </span>
-          </header>
           <p className="doc-summary">{document.summary}</p>
           {document.mode === 'rich' && Array.isArray(document.nodes) && document.nodes.length > 0 && (
             <RichDocument
@@ -463,7 +405,6 @@ export function SemanticDocumentView({ node, emit }: { node: UiNode; emit: Emit 
                       disabled={pending || !node.action_refs[index]}
                       onClick={() => emit(node.node_id, node.action_refs[index])}
                     >
-                      <span className="doc-option-index">{index + 1}</span>
                       <span className="doc-option-label">{option.label}</span>
                       {receipt && (
                         <span className={`doc-option-receipt is-${receipt.stage}`} data-stage={receipt.stage}>

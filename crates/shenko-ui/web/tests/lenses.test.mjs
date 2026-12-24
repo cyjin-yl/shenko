@@ -69,3 +69,13 @@ test('an unavailable work listing preserves lenses while a confirmed empty listi
   lenses.syncWorkLenses([{ ...page, title: 'A revised page' }]);
   assert.equal(workLens(lenses)?.title, 'A revised page');
 });
+
+test('a plugin lens follows the running plugins', async (context) => {
+  const lenses = await registry(memoryStorage(), context);
+  const shown = () => lenses.lensSnapshot().filter((lens) => lens.source === 'plugin').map((lens) => [lens.id, lens.title]);
+  lenses.syncPluginLenses([{ plugin: 'ssh-hosts', title: 'SSH' }]);
+  lenses.syncPluginLenses([{ plugin: 'ssh-hosts', title: 'Computers' }, { plugin: 'machine', title: 'Machine' }]);
+  assert.deepEqual(shown(), [['plugin:machine', 'Machine'], ['plugin:ssh-hosts', 'Computers']]);
+  lenses.syncPluginLenses([]);
+  assert.deepEqual(shown(), []);
+});

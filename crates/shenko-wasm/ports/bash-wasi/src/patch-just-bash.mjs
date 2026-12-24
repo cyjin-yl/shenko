@@ -1,4 +1,4 @@
-// Changes the pinned just-bash bundle in seven places. Each text must occur
+// Changes the pinned just-bash bundle in ten places. Each text must occur
 // exactly once, so a version change fails the build instead of losing a fix.
 import { readFileSync, writeFileSync } from "node:fs";
 
@@ -20,6 +20,12 @@ const fixes = [
     'new x(`${e} ran out of time`,"time")'],
   ['new _e("",`bash: ${r} exceeded its execution deadline\n`)',
     'new x(`${r} ran out of time`,"time")'],
+  // Error texts named no file: every path became "<path>". The paths here are
+  // the sandbox's own, and the caller has to know which file was meant.
+  ["function uI(t,e,n){if(!t)return t;", "function uI(t,e,n){return t;"],
+  ["function al(t,e){if(!t)return t;", "function al(t,e){return t;"],
+  // A stream that became shorter after it was counted ended the script.
+  ["(!Number.isSafeInteger(s)||s<0||s>o)&&", "s=Math.min(s,o),(!Number.isSafeInteger(s)||s<0)&&"],
 ];
 let text = readFileSync(file, "utf8");
 for (const [from, to] of fixes) {

@@ -16,9 +16,12 @@ import type { ViewName } from './projection';
  * - `work` lenses render a Playground work's published page inside a
  *   sandboxed frame. The server also sends a CSP `sandbox` for that page,
  *   so it runs in an opaque origin either way and holds none of the shell's
- *   authority; what it may change goes through the work's declared actions.
+ *   authority; what it may change goes through the work's declared actions;
+ * - `plugin` lenses are pages of installed plugins. The plugin sends document
+ *   nodes and the shell draws them with its own components, so the shell has
+ *   no code about what a plugin is for.
  */
-export type LensSource = 'shell' | 'work';
+export type LensSource = 'shell' | 'work' | 'plugin';
 
 export interface LensContribution {
   id: string;
@@ -30,6 +33,8 @@ export interface LensContribution {
   view?: ViewName;
   /** Work lenses name the artifact and the revision they were pinned at. */
   artifact_id?: string;
+  /** Plugin lenses name the plugin that answers for the page. */
+  plugin?: string;
 }
 
 const registry = new Map<string, LensContribution>();
@@ -130,4 +135,21 @@ export function syncWorkLenses(works: Array<{ artifact_id: string; title?: strin
 
 export function isPage(mime: string | undefined): boolean {
   return mime === 'text/html';
+}
+
+const pluginDisposers = new Map<string, () => void>();
+
+/** Make the registered plugin lenses those of the plugins that run now. */
+export function syncPluginLenses(items: Array<{ plugin: string; title: string }>): void {
+  const wanted = new Map(items.map((item) => [`plugin:${item.plugin}`, item]));
+  for (const [id, dispose] of pluginDisposers) {
+    if (wanted.get(id)?.title === registry.get(id)?.title) continue;
+    dispose();
+    pluginDisposers.delete(id);
+  }
+  for (const [id, { plugin, title }] of wanted) {
+    if (!pluginDisposers.has(id)) {
+      pluginDisposers.set(id, registerLens({ id, title, icon: 'plugin', order: 80, source: 'plugin', plugin }));
+    }
+  }
 }

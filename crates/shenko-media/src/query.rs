@@ -367,12 +367,28 @@ impl NativeTaskHandler for MediaReadHandler {
             role_revision: "native-media-reader/1".into(),
             authority_refs: vec!["store.media.read.own_subject/v1".into()],
             prompt_section: Some(
-                "media.read/v1 是已安装的只读媒体事实 child。读取你自己主体已提交的媒体事实：\
+                "media.read/v1 读取你自己的实时语音流（例如通话）已提交的事实。聊天里别人发来的语音、视频和文件不在这里。\
                  [delegate:media.read:1] {\"op\":\"transcript\",\"provider\":\"…\",\"account\":\"…\",\"stream_id\":\"…\"} 给出流的有效转写与缺口；\
                  op=recording 需 recording_id，给出录音状态与已封存音频用量；op=priority 给出该流的优先输入（打断/停止播放/插话）。\
                  结果只含元数据与文本，不含音频字节；原始音频是 CAS 对象，按摘要取用。说话人是提供方声纹 claim（未知保持未知，confidence 是模型信号）。"
                     .into(),
             ),
+        })
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        let id = |description: &str| serde_json::json!({"type": "string", "minLength": 1, "maxLength": MAX_ID_CHARS, "description": description});
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "op": {"type": "string", "enum": ["transcript", "recording", "priority"]},
+                "provider": id("The provider of the live stream."),
+                "account": id("The account of the live stream."),
+                "stream_id": id("The live stream."),
+                "recording_id": id("Only for recording, which needs it."),
+            },
+            "required": ["op", "provider", "account", "stream_id"],
+            "additionalProperties": false,
         })
     }
 

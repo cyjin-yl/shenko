@@ -12,9 +12,6 @@ function submissionKey(submissionId: string): string {
 // overwrite one another's unconfirmed IDs — the UI outbox is a per-submission
 // recovery record, never an authoritative whole-array ledger.
 export function saveSubmission(submission: Submission): boolean {
-  // A replacement disposition retired this source's recovery identity. Late
-  // source receipts still update the ledger row, but cannot recreate its key.
-  if (submission.edit?.state === 'retired') return true;
   try {
     localStorage.setItem(submissionKey(submission.payload.submission_id), JSON.stringify({
       payload: submission.payload,
@@ -23,7 +20,8 @@ export function saveSubmission(submission: Submission): boolean {
       event_id: submission.event_id, accepted_commit: submission.accepted_commit,
       accepted_seq: submission.accepted_seq, selected_step_id: submission.selected_step_id, committed_at: submission.committed_at,
       send_epoch: submission.send_epoch,
-      ...(submission.edit ? { edit: submission.edit } : {}),
+      ...(submission.conflict ? { conflict: true } : {}),
+      ...(submission.replaces ? { replaces: submission.replaces } : {}),
     }));
     return true;
   } catch {
@@ -31,35 +29,10 @@ export function saveSubmission(submission: Submission): boolean {
   }
 }
 
-export function retireSubmission(submission: Submission, editSource?: Submission): void {
-  // Keep the source/replacement link until replacement disposition. Otherwise
-  // a reopen could forget the recovery gate or restore a text-only copy.
-  if (submission.edit && ['pending', 'ready', 'editing'].includes(submission.edit.state)) {
-    saveSubmission(submission);
-    return;
-  }
-  if (submission.edit?.state === 'finished') {
-    try {
-      if (localStorage.getItem(submissionKey(submission.edit.submission_id)) !== null) {
-        saveSubmission(submission);
-        return;
-      }
-    } catch {
-      // Unreadable storage cannot prove the replacement recovery is retired.
-      return;
-    }
-  }
-  // Only a committed disposition retires the persisted pending payload: it is
-  // the sole fact whose truth is already durable in the Store ledger. Every
-  // non-committed row keeps ID+payload until an explicit retry (same-key
-  // overwrite) or a real durable admission — an unrelated newer draft must
-  // never strand the only copy of a rejected/conflicting/absent input.
+/** Forgets this browser's copy. Only two facts allow it: the Store holds the
+ * input's final disposition, or the owner deleted a message that never arrived. */
+export function retireSubmission(submission: Submission): void {
   try {
-    if (editSource?.edit && ['finished', 'retired'].includes(editSource.edit.state)
-      && editSource.edit.submission_id === submission.payload.submission_id) {
-      localStorage.removeItem(submissionKey(editSource.payload.submission_id));
-      editSource.edit.state = 'retired';
-    }
     localStorage.removeItem(submissionKey(submission.payload.submission_id));
   } catch {
     // Storage is optional; the in-memory row retires regardless.
@@ -92,28 +65,15 @@ export function storedSubmissions(): Submission[] {
         (!payload.content.trim() && payload.attachment_refs.length === 0) ||
         typeof saved.created_at !== 'string' || !Number.isFinite(Date.parse(saved.created_at))
       ) continue;
-      const edit = saved.edit;
-      const restoredEdit: Submission['edit'] = isObject(edit)
-        && typeof edit.cancel_id === 'string' && Boolean(edit.cancel_id)
-        && typeof edit.submission_id === 'string' && Boolean(edit.submission_id)
-        && edit.submission_id !== payload.submission_id
-        && typeof edit.message_id === 'string' && Boolean(edit.message_id)
-        && ['pending', 'ready', 'editing', 'finished', 'closed', 'retired'].includes(String(edit.state))
-        && isObject(edit.draft) && typeof edit.draft.content === 'string'
-        && Array.isArray(edit.draft.attachment_refs) && edit.draft.attachment_refs.every(isAttachmentRef)
-        ? {
-          cancel_id: edit.cancel_id, submission_id: edit.submission_id, message_id: edit.message_id,
-          // A reopen must query authenticated Store facts before restoring.
-          state: edit.state === 'finished' || edit.state === 'closed' || edit.state === 'retired'
-            ? edit.state : 'pending',
-          draft: { content: edit.draft.content, attachment_refs: edit.draft.attachment_refs },
-        } : undefined;
+      const replaces = isObject(saved.replaces) && typeof saved.replaces.submission_id === 'string'
+        && typeof saved.replaces.cancel_id === 'string'
+        ? { submission_id: saved.replaces.submission_id, cancel_id: saved.replaces.cancel_id } : undefined;
       const accepted = typeof saved.event_id === 'string' && saved.event_id.length > 0
         && typeof saved.accepted_commit === 'string' && saved.accepted_commit.length > 0;
-      const receipt = saved.receipt === 'conflict' || saved.receipt === 'rejected' ? saved.receipt
+      const receipt = saved.receipt === 'failed' ? 'failed'
         : accepted && saved.receipt === 'committed' && typeof saved.committed_at === 'string' ? 'committed'
         : accepted && saved.receipt === 'selected' && typeof saved.selected_step_id === 'string' ? 'selected'
-        : accepted ? 'accepted' : 'unknown';
+        : accepted ? 'accepted' : 'sending';
       restored.push({
         payload: {
           schema_version: 2, type: 'submit', mode: payload.mode,
@@ -129,10 +89,11 @@ export function storedSubmissions(): Submission[] {
         ...(accepted && validRevision(saved.accepted_seq) ? { accepted_seq: saved.accepted_seq } : {}),
         ...(accepted && typeof saved.selected_step_id === 'string' ? { selected_step_id: saved.selected_step_id } : {}),
         ...(receipt === 'committed' ? { committed_at: String(saved.committed_at) } : {}),
-        detail: receipt === 'conflict' ? m('restore.conflict') : receipt === 'rejected' ? m('restore.rejected')
-          : receipt === 'unknown' ? m('restore.submission') : undefined,
+        ...(saved.conflict === true ? { conflict: true } : {}),
+        detail: receipt !== 'failed' ? undefined
+          : saved.conflict === true ? m('error.submissionConflict') : m('error.submissionAbsent'),
         send_epoch: validRevision(saved.send_epoch) ? saved.send_epoch : 0,
-        ...(restoredEdit ? { edit: restoredEdit } : {}),
+        ...(replaces ? { replaces } : {}),
       });
     }
   } catch {

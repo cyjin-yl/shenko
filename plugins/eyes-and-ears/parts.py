@@ -4,6 +4,7 @@
   yt-dlp       finds the video behind a page of a video site
   sherpa-onnx  runs the speech model
   pysilk       opens the voice messages of QQ and WeChat
+  basic-pitch  has the model that hears notes; numpy and onnxruntime run it
 
 They come from PyPI, which publishes the digest of every file. The first use
 downloads a part. Later a newer version is fetched in the background and used by
@@ -37,6 +38,9 @@ PROJECTS = {
     "sherpa-onnx": (r"2\.", 30 * DAY),
     "sherpa-onnx-core": (r"2\.", 30 * DAY),
     "pysilk-mod": (r"1\.", 30 * DAY),
+    "basic-pitch": (r"0\.4\.", 30 * DAY),
+    "numpy": (r"2\.", 30 * DAY),
+    "onnxruntime": (r"1\.", 30 * DAY),
 }
 MODELS = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/"
 MODEL = ("sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17", "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e")
@@ -83,7 +87,7 @@ def _wheel(project):
             if file["packagetype"] != "bdist_wheel" or file["yanked"] or len(tags) != 3:
                 continue
             fits = tags[2] == "any" or ("manylinux" in tags[2] and tags[2].endswith(platform.machine()))
-            if fits and (tags[0] in (python, "py3") or tags[1] == "abi3"):
+            if fits and ({python, "py3"} & set(tags[0].split(".")) or tags[1] == "abi3"):
                 return version, file["url"], file["digests"]["sha256"]
     raise Trouble(f"{project} has no version for {python} on {platform.machine()}")
 
@@ -156,6 +160,11 @@ class Parts:
                 link.symlink_to(library)
         with self._alone("model"):
             return engine, self._model(), self._voice_finder()
+
+    def notes(self):
+        """Directories to import the engine from, and the note model."""
+        model = self.project("basic-pitch") / "basic_pitch" / "saved_models" / "icassp_2022" / "nmp.onnx"
+        return self.project("numpy"), self.project("onnxruntime"), model
 
     def _model(self):
         name, digest = MODEL

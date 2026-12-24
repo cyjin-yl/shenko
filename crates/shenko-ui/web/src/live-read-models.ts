@@ -139,7 +139,8 @@ export class LiveReadModels {
         if (submission && (submission.payload.subject_id !== subject
           || submission.payload.message_id !== row.payload.message_id
           || submission.payload.content !== row.payload.content || submission.payload.mode !== row.payload.mode)) {
-          submission.receipt = 'conflict';
+          submission.receipt = 'failed';
+          submission.conflict = true;
           submission.detail = m('history.conflict');
           continue;
         }
@@ -148,7 +149,7 @@ export class LiveReadModels {
           this.state.submissions.push(submission);
           known.set(row.payload.submission_id, submission);
         }
-        if (submission.receipt === 'conflict') continue;
+        if (submission.conflict) continue;
         submission.created_at = row.created_at;
         submission.accepted_seq = row.seq;
         this.effects.applySubmissionView(submission, row.view, false);

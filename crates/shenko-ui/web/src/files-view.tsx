@@ -689,7 +689,7 @@ export function FilesView({ source, recentHints = [], openRequest }: {
                     <strong>{selectedEntry.name}</strong>
                     <span>{selectedEntry.kind === 'file' ? formatBytes(selectedEntry.bytes) : kindLabel(selectedEntry)}</span>
                     {selectedEntry.kind === 'dir' && (
-                      <Button variant="ghost" size="sm" className="files-open-dir" onClick={() => enterFolder(selectedEntry)}>
+                      <Button variant="ghost" size="sm" place="open-dir" onClick={() => enterFolder(selectedEntry)}>
                         {t('files.openFolder')}
                       </Button>
                     )}
