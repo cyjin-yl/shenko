@@ -37,6 +37,7 @@ use shenko_types::{
     output::TaskCancelSpec,
     task::*,
 };
+use crate::not_executed;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -573,6 +574,20 @@ impl NativeChildService {
             task.implementation_ref.artifact_digest.clone())).filter(|registered|
                 !registered.recovery_only
                 && registered.descriptor.implementation_ref.same_implementation(&task.implementation_ref)).cloned()
+    }
+
+    /// Why a claimed task without an operation can never run: its handler
+    /// failed before it armed one, or an update replaced the executable that
+    /// had claimed it. A missing handler alone may still be registered later.
+    fn never_runs(&self, task: &TaskRecord) -> Option<String> {
+        if !memo_flag(task, NATIVE_CHILD) { return None; }
+        if park_reason(task) == Some("handler_failed") {
+            return Some(task.memos.get("native_diagnostic")
+                .and_then(|diagnostic| diagnostic["detail"].as_str())
+                .unwrap_or("the handler failed before the action started").to_owned());
+        }
+        (self.frozen_handler(task).is_none() && self.handler(&task.kind, task.definition_version).is_some())
+            .then(|| "an update replaced the program while this was waiting or running; send the request again if it is still needed".to_owned())
     }
 
     /// A historical reader can only query a genuine durable original attempt.
@@ -1300,10 +1315,15 @@ impl NativeChildService {
         ).await {
             Ok(operation) => operation,
             Err(error) => {
-                if error.is::<NativeTaskDeferred>()
-                    && self.store.get_operation(claim.operation_id)?.is_none()
-                {
-                    let current = self.store.external_task(claim.task.task_id)?;
+                let current = self.store.external_task(claim.task.task_id)?;
+                if self.store.get_operation(claim.operation_id)?.is_some() {
+                    park_managed(&self.store, &current, "reconciling",
+                        &format!("tool handler did not produce a settled result: {error}"), true);
+                    return Ok(unavailable("unknown".into(), serde_json::json!({
+                        "reason": format!("tool handler failed after it started: {error}"), "kind": call.kind,
+                    })));
+                }
+                if retry_unarmed(&error, current.agent_id) {
                     park_managed(&self.store, &current, "reconciling", &error.to_string(), true);
                     // This is local scheduling information, not an invented
                     // Failed/Unknown operation or a terminal tool result.
@@ -1311,20 +1331,12 @@ impl NativeChildService {
                         "reason": error.to_string(), "kind": call.kind, "retry_pending": true,
                     })));
                 }
-                park_managed(
-                    &self.store,
-                    &claim.task,
-                    "handler_failed",
-                    &format!("tool handler did not produce a settled result: {error:#}"),
-                    true,
-                );
-                return Ok(unavailable(
-                    "failed".into(),
-                    serde_json::json!({
-                        "reason": format!("tool handler failed: {error}"),
-                        "kind": call.kind,
-                    }),
-                ));
+                let reason = format!("tool handler failed: {error:#}");
+                let settled = settle_not_executed(&self.store, &claim, authority.clone(), &reason);
+                return Ok(ChildToolOutcome {
+                    evidence_ref: settled.map(|result| result.evidence_ref),
+                    ..unavailable("failed".into(), serde_json::json!({"reason": reason, "kind": call.kind}))
+                });
             }
         };
         ensure!(operation.operation_id == claim.operation_id && operation.task_id == claim.task.task_id,
@@ -1488,6 +1500,18 @@ impl NativeChildService {
                     return Ok(Visit::Skipped);
                 };
                 return self.settle_without_worker(&claim, operation);
+        }
+        if let Some(operation) = &existing
+            && not_executed::record(&self.store, operation)?.is_some()
+        {
+            return Ok(Visit::Progressed);
+        }
+        if existing.is_none() && let Some(reason) = self.never_runs(task) {
+            let Some(claim) = self.store.claim_native_task(task.task_id, task.implementation_ref.clone(), false)? else {
+                return Ok(Visit::Skipped);
+            };
+            settle_not_executed(&self.store, &claim, not_executed::delegation(task, &claim), &reason);
+            return Ok(Visit::Progressed);
         }
         let registered = match self.frozen_handler(task) {
             Some(registered) => Some(registered),
@@ -1836,6 +1860,7 @@ async fn drive_execution(
             owned.get_or_init(|| (&claim).into());
             let task_id = invocation.task.task_id;
             let agent_id = invocation.task.agent_id;
+            let authority = invocation.authority.clone();
             let operation = match execute_native_handler_with_contracts(
                 registered.handler.as_ref(),
                 invocation,
@@ -1852,25 +1877,23 @@ async fn drive_execution(
                 }) {
                 Ok(operation) => operation,
                 Err(error) => {
-                    if error.is::<NativeTaskDeferred>() {
-                        match store.get_operation(claim.operation_id) {
-                            Ok(None) => {
-                                if let Some(current) = fetch_task(&store, task_id) {
-                                    // The existing durable retry timer and scan
-                                    // cursor release this worker without T1/T2.
-                                    // A retry reclaims the same operation ID;
-                                    // an actual operation always uses Settle.
-                                    park_managed(&store, &current, "reconciling", &error.to_string(), true);
-                                }
-                                return;
-                            }
-                            Ok(Some(_)) => {} // An armed operation is never a fresh retry.
-                            Err(read_error) => {
-                                tracing::warn!(task_id=%task_id, %read_error,
-                                    "cannot prove pre-T1 deferral; retaining the durable claim for recovery");
-                                return;
-                            }
+                    let has_operation = match store.get_operation(claim.operation_id) {
+                        Ok(operation) => operation.is_some(),
+                        Err(read_error) => {
+                            tracing::warn!(task_id=%task_id, %read_error,
+                                "cannot prove that nothing was armed; retaining the durable claim for recovery");
+                            return;
                         }
+                    };
+                    if !has_operation && (cancellation.is_cancelled() || retry_unarmed(&error, agent_id)) {
+                        if let Some(current) = fetch_task(&store, task_id) {
+                            // The existing durable retry timer and scan
+                            // cursor release this worker without T1/T2.
+                            // A retry reclaims the same operation ID;
+                            // an actual operation always uses Settle.
+                            park_managed(&store, &current, "reconciling", &error.to_string(), true);
+                        }
+                        return;
                     }
                     // the handler failure is also a runtime fact
                     // the owning subject can read; journaling is fail-soft.
@@ -1892,21 +1915,12 @@ async fn drive_execution(
                             return;
                         }
                     };
-                    let has_operation =
-                        store
-                            .get_operation(claim.operation_id)
-                            .is_ok_and(|op| op.is_some());
-                    park_managed(
-                        &store,
-                        &current,
-                        if has_operation {
-                            "reconciling"
-                        } else {
-                            "handler_failed"
-                        },
-                        &format!("native handler did not produce a settled result: {error}"),
-                        has_operation,
-                    );
+                    let detail = format!("native handler did not produce a settled result: {error}");
+                    if has_operation {
+                        park_managed(&store, &current, "reconciling", &detail, true);
+                    } else {
+                        settle_not_executed(&store, &claim, authority, &error.to_string());
+                    }
                     return;
                 }
             };
@@ -2053,6 +2067,30 @@ async fn drive_execution(
             }
         }
     }
+}
+
+/// An ordinary change of the subject head, or a handler that has to wait, says
+/// nothing about the action: with no operation it starts again later.
+fn retry_unarmed(error: &anyhow::Error, agent_id: EntityId) -> bool {
+    error.is::<NativeTaskDeferred>()
+        || error.downcast_ref::<shenko_types::error::ShenkoError>()
+            .is_some_and(|error| error.is_control_preparation_changed_for(agent_id))
+}
+
+/// Give the owner a definite failure for a claim that armed no operation.
+/// When the result itself cannot be recorded, the task is tried again.
+pub(crate) fn settle_not_executed(
+    store: &Store, claim: &NativeTaskClaim, authority: AuthorityRef, reason: &str,
+) -> Option<TaskResult> {
+    let error = match not_executed::settle(store, claim, authority, reason) {
+        Ok(result) => return result,
+        Err(error) => error,
+    };
+    tracing::warn!(task_id=%claim.task.task_id, %error, "the result of an action that did not run was not recorded; it will be retried");
+    if let Some(current) = fetch_task(store, claim.task.task_id) {
+        park_managed(store, &current, "reconciling", &format!("{reason}; its result was not recorded: {error}"), true);
+    }
+    None
 }
 
 /// Settle the stable claim of a fresh execution. `complete_native_task`

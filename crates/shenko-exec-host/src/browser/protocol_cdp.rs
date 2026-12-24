@@ -316,7 +316,6 @@ impl BrowserProtocol for CdpClient {
                             "the server did not answer within {}s and loading was stopped; the request may have reached it",
                             NAVIGATE_TIMEOUT.as_secs()
                         )),
-                        stopped: true,
                         ready_state: None,
                     });
                 }
@@ -330,7 +329,6 @@ impl BrowserProtocol for CdpClient {
             url: url.to_string(),
             loader: text("loaderId"),
             error_text: text("errorText"),
-            stopped: false,
             ready_state: None,
         })
     }

@@ -30,12 +30,13 @@ use crate::{
         NATIVE_SETTLEMENT_ONLY, memo_flag, memo_uuid,
     },
     control_transition::{
-        Cell, MAX_IMAGE_BYTES, NATIVE_DIRECT_COMPLETION_READ_SCHEMA, NATIVE_OPERATION_READ_SCHEMA,
-        NATIVE_SUBJECT_READ_SCHEMA,
+        Cell, MAX_IMAGE_BYTES, NATIVE_ANCESTRY_READ_SCHEMA, NATIVE_DIRECT_COMPLETION_READ_SCHEMA, NATIVE_OPERATION_READ_SCHEMA,
+        NATIVE_SUBJECT_READ_SCHEMA, NativeAncestry,
         NativeReadSelector, PreparedTransition, RowTransition, RowTransitionInput, TableTransition,
     },
     native_facts::{
         CanonicalFact, NativeErrorDomain, column, narrow_task_read, same, source_error,
+        validate_native_ancestry, validate_native_ancestry_envelope, validate_native_ancestry_fences,
         validate_task_read,
     },
     store::storage_error,
@@ -48,10 +49,10 @@ pub(crate) fn uses_publication_predicate(codec: &shenko_types::object::SchemaRef
     codec.name == CODEC && matches!(codec.major, 8 | 9)
 }
 
-/// Only new direct T1 codecs may follow ordinary S1 progress. Retained plans
+/// Only new T1 codecs may follow ordinary S1 progress. Retained plans
 /// keep the predecessor semantics they had when the action was prepared.
 pub(crate) fn allows_head_progress(reference: &ObjectRef) -> bool {
-    reference.codec.name == CODEC && matches!(reference.codec.major, 6..=9)
+    reference.codec.name == CODEC && matches!(reference.codec.major, 6..=ANCESTRY_CODEC_MAJOR)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -93,6 +94,14 @@ pub(crate) struct ArmedMaterialization {
     fresh: bool,
 }
 
+/// T1 of a task that no direct claim proves, with its owner chain as the read set.
+const ANCESTRY_CODEC_MAJOR: u32 = 10;
+
+/// Codec 1 (whole tables) and the ancestry codec carry no direct claim proof.
+pub(crate) fn has_direct_claim(reference: &ObjectRef) -> bool {
+    !matches!(reference.codec.major, 1 | ANCESTRY_CODEC_MAJOR)
+}
+
 fn invalid(reason: impl std::fmt::Display) -> ShenkoError {
     ShenkoError::other(format!("invalid canonical native arm: {reason}"))
 }
@@ -122,6 +131,19 @@ impl ArmPlan {
         if scoped_publication {
             selectors.push(NativeReadSelector::ArmPublication { task_id: self.task.task_id });
         }
+        selectors
+    }
+
+    /// A task without a direct claim proof, such as a tool call of a model
+    /// child, depends on its owner chain, not on every step and intent.
+    fn ancestry_read_selectors(&self, head: &SubjectBranchHead) -> Vec<NativeReadSelector> {
+        let ancestry = NativeAncestry::new(&self.task, head);
+        let mut selectors = self.read_selectors().to_vec();
+        selectors.extend([
+            NativeReadSelector::ArmPublication { task_id: self.task.task_id },
+            NativeReadSelector::TaskAncestry { ancestry: ancestry.clone(), ordinary_children: false },
+            NativeReadSelector::AuthoringSteps { ancestry },
+        ]);
         selectors
     }
 
@@ -257,6 +279,8 @@ impl ArmTransition {
     fn read_selectors(&self, reference: &ObjectRef) -> Vec<NativeReadSelector> {
         if self.rows.schema_version == NATIVE_DIRECT_COMPLETION_READ_SCHEMA {
             self.plan.direct_read_selectors(&self.rows.original_head, uses_publication_predicate(&reference.codec))
+        } else if self.rows.schema_version == NATIVE_ANCESTRY_READ_SCHEMA {
+            self.plan.ancestry_read_selectors(&self.rows.original_head)
         } else {
             self.plan.read_selectors().to_vec()
         }
@@ -310,7 +334,7 @@ impl ArmTransition {
     fn validate_absence(&self) -> Result<(), ShenkoError> {
         let plan = &self.plan;
         let operations = self.read_table("operations")?;
-        if matches!(self.rows.schema_version, NATIVE_OPERATION_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
+        if matches!(self.rows.schema_version, NATIVE_OPERATION_READ_SCHEMA | NATIVE_ANCESTRY_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
             && !operations.before.rows.is_empty() {
             return Err(invalid("T1 original operation predicate is not absent"));
         }
@@ -328,7 +352,7 @@ impl ArmTransition {
             }
         }
         let attempts = self.read_table("attempts")?;
-        if matches!(self.rows.schema_version, NATIVE_OPERATION_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
+        if matches!(self.rows.schema_version, NATIVE_OPERATION_READ_SCHEMA | NATIVE_ANCESTRY_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
             && !attempts.before.rows.is_empty() {
             return Err(invalid("T1 original attempt predicate is not absent"));
         }
@@ -371,9 +395,15 @@ impl ArmTransition {
                 "direct claim continuation must arm its original operation",
             ));
         }
+        if rows.schema_version == NATIVE_ANCESTRY_READ_SCHEMA {
+            let ancestry = validate_native_ancestry(rows, &plan.task, false)?;
+            validate_native_ancestry_fences(admission, &ancestry)?;
+        }
         let position = plan.position();
-        if !matches!(rows.schema_version, 1 | NATIVE_SUBJECT_READ_SCHEMA | NATIVE_OPERATION_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
-            || (rows.schema_version != 1 && self.canonical_claim.is_none())
+        if !matches!(rows.schema_version, 1 | NATIVE_SUBJECT_READ_SCHEMA | NATIVE_OPERATION_READ_SCHEMA
+            | NATIVE_ANCESTRY_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA)
+            || (rows.schema_version != 1
+                && (rows.schema_version == NATIVE_ANCESTRY_READ_SCHEMA) == self.canonical_claim.is_some())
             || rows.action_id != admission.action_id
             || rows.action_id
                 != EntityId::derived("commit-admission-action-v1", position.as_bytes())
@@ -548,6 +578,13 @@ impl Store {
         attempt: &mut AttemptRecord,
         native_dispatch: bool,
     ) -> Result<Option<OperationRecord>, ShenkoError> {
+        crate::native_transition::with_current_head(|| self.arm_at_current_head(invocation, operation, attempt, native_dispatch))
+    }
+
+    fn arm_at_current_head(
+        &self, invocation: &TaskInvocation, operation: &mut OperationRecord,
+        attempt: &mut AttemptRecord, native_dispatch: bool,
+    ) -> Result<Option<OperationRecord>, ShenkoError> {
         let _phase = crate::timing::Phase::bound("native.arm", crate::timing::Binding {
             task_id: Some(invocation.task_id), operation_id: Some(operation.operation_id),
             attempt_id: Some(attempt.attempt_id), ..Default::default()
@@ -653,7 +690,7 @@ impl Store {
                 };
                 self.capture_direct_native_transition(&tx, input, &plan.task, creator, &plan.direct_read_selectors(head, true), evaluate)?
             } else {
-                self.capture_row_transition(&tx, input, None, evaluate)?
+                self.capture_native_ancestry_transition(&tx, input, &plan.ancestry_read_selectors(head), evaluate)?
             };
             if canonical_claim.is_some() { narrow_task_read(&mut rows, &plan.task)?; }
             let transition = ArmTransition { rows, plan: plan.clone(), canonical_claim: canonical_claim.clone() };
@@ -663,7 +700,7 @@ impl Store {
             let transition_ref = self.cas.seal_object(&bytes, "application/json", "commit-authority", CODEC,
                 if canonical_claim.is_some() {
                     if plan.native_dispatch { 8 } else { 9 }
-                } else { 1 })?.object;
+                } else { ANCESTRY_CODEC_MAJOR })?.object;
             let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
                 "schema_version":1,"kind":"store.control_admission","head":head,
                 "source_ledger_id":self.ledger.ledger_id(),"predecessor_ref":predecessor_ref,
@@ -753,7 +790,7 @@ impl Store {
     }
 
     fn read_arm_transition(&self, reference: &ObjectRef) -> Result<ArmTransition, ShenkoError> {
-        if !matches!(reference.codec.major, 1..=9) {
+        if !matches!(reference.codec.major, 1..=ANCESTRY_CODEC_MAJOR) {
             return Err(invalid("unsupported transition type or size"));
         }
         crate::native_facts::typed_json(reference, CODEC, reference.codec.major)?;
@@ -765,10 +802,11 @@ impl Store {
         // Codecs 6/7 add ordinary S1 progress to paired/arm-only direct T1.
         // Retained codecs 1–5 keep their exact head and permission semantics;
         // neither preparation recovery nor a new reader upgrades old facts.
-        if (reference.codec.major >= 2) != transition.canonical_claim.is_some()
+        if has_direct_claim(reference) != transition.canonical_claim.is_some()
             || (matches!(reference.codec.major, 2..=4 | 6 | 8) && !transition.plan.native_dispatch)
             || (matches!(reference.codec.major, 5 | 7 | 9) && transition.plan.native_dispatch)
             || transition.rows.schema_version != match reference.codec.major {
+                ANCESTRY_CODEC_MAJOR => NATIVE_ANCESTRY_READ_SCHEMA,
                 6..=9 => NATIVE_DIRECT_COMPLETION_READ_SCHEMA,
                 4 | 5 => NATIVE_OPERATION_READ_SCHEMA,
                 3 => NATIVE_SUBJECT_READ_SCHEMA,
@@ -864,6 +902,10 @@ impl Store {
         {
             return Err(invalid("T1 action differs from its admitted envelope"));
         }
+        if transition.rows.schema_version == NATIVE_ANCESTRY_READ_SCHEMA {
+            let ancestry = validate_native_ancestry(&transition.rows, &transition.plan.task, false)?;
+            validate_native_ancestry_envelope(&envelope, &ancestry)?;
+        }
         authority.with_mutation(&self.ledger,
             || {
                 let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
@@ -936,6 +978,11 @@ impl Store {
                             return Err(conflict("current T1 invocation was fenced"));
                         }
                     }
+                }
+                if transition.rows.schema_version == NATIVE_ANCESTRY_READ_SCHEMA {
+                    let (head, _) = crate::store::read_subject(&tx, admission.subject_id)?;
+                    crate::child::ensure_owner_active(&tx, &transition.plan.task, &head)
+                        .map_err(|error| source_error(error, NativeErrorDomain::Arm))?;
                 }
                 self.verify_arm_claim(
                     &tx,

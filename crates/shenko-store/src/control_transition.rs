@@ -1244,31 +1244,6 @@ struct CaptureMode<'a> {
 }
 
 impl Store {
-    /// Native v1 retains full read witnesses used by its typed validators.
-    /// A direct action may supply the same independently proven target that
-    /// its native validator already permits it to narrow after capture. The
-    /// physical observer still retains every changed row, and the exact target
-    /// shape is checked before this capture can become an admission.
-    pub(crate) fn capture_row_transition<T>(
-        &self, tx: &Transaction<'_>, input: RowTransitionInput<'_>,
-        direct_task: Option<&TaskRecord>,
-        evaluate: impl FnOnce(CommitRef, chrono::DateTime<chrono::Utc>)
-            -> Result<(Vec<UpdatedEntity>, T), ShenkoError>,
-    ) -> Result<(RowTransition, T), ShenkoError> {
-        let empty = BTreeMap::new();
-        self.capture_row_transition_inner(
-            tx,
-            input,
-            CaptureMode {
-                summarize_reads: false,
-                scopes: &empty,
-                direct_task,
-                native_reads: None,
-            },
-            evaluate,
-        )
-    }
-
     /// Only the direct-root native readers with an independently verified S1
     /// birth/claim/E1 proof may use this witness. The callback still checks the
     /// full subject binding; the typed reader must verify the creator exactly.
@@ -2552,7 +2527,10 @@ mod tests {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let projection_before: u64 = tx.query_row(
                 "SELECT revision FROM context_execution_clock WHERE singleton=1", [], |row| row.get(0))?;
-            let (transition, ()) = store.capture_row_transition(&tx, input(), Some(&target_task), |commit, _| {
+            let bounded = CaptureMode {
+                summarize_reads: false, scopes: &BTreeMap::new(), direct_task: Some(&target_task), native_reads: None,
+            };
+            let (transition, ()) = store.capture_row_transition_inner(&tx, input(), bounded, |commit, _| {
                 let current = crate::child::read_task(&tx, target_task.task_id)
                     .map_err(|error| invalid(error.to_string()))?.ok_or_else(|| invalid("target absent"))?;
                 let mut updated = current;

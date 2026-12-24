@@ -817,7 +817,6 @@ mod tests {
                 url: url.into(),
                 loader: None,
                 error_text: None,
-                stopped: false,
                 ready_state: Some("complete".into()),
             })
         }

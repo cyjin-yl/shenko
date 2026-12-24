@@ -155,7 +155,7 @@ impl BrowserProtocol for BidiClient {
             )
             .await;
         let mut outcome =
-            NavOutcome { url: url.into(), loader: None, error_text: None, stopped: false, ready_state: None };
+            NavOutcome { url: url.into(), loader: None, error_text: None, ready_state: None };
         match sent {
             Ok(result) => {
                 if let Some(url) = result["url"].as_str() {
@@ -175,7 +175,6 @@ impl BrowserProtocol for BidiClient {
                 {
                     return Err(error.context("BiDi browsingContext.navigate failed"));
                 }
-                outcome.stopped = true;
                 outcome.error_text = Some(format!(
                     "the page did not appear within {}s and loading was stopped; the request may have reached the server",
                     NAVIGATE_TIMEOUT.as_secs()

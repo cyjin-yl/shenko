@@ -1198,7 +1198,7 @@ impl Store {
             } else if (memo_flag(&task, NATIVE_RECOVERY) && exists)
                 || !(matches!(task.dispatch_eligibility, DispatchEligibility::Ready)
                     || (matches!(task.dispatch_eligibility, DispatchEligibility::Parked { .. })
-                        && matches!(park_reason(&task), Some("handler_unavailable" | "reconciling"))))
+                        && matches!(park_reason(&task), Some("handler_unavailable" | "implementation_unavailable" | "handler_failed" | "reconciling"))))
             { return Ok(None); }
             if !memo_flag(&task, NATIVE_CHILD) {
                 ensure!(task.implementation_ref.may_start_with(&implementation), "native_implementation_changed_since_offer");
@@ -1287,7 +1287,7 @@ impl Store {
                 DispatchEligibility::Ready => true,
                 DispatchEligibility::Parked { .. } => matches!(
                     park_reason(&task),
-                    Some("handler_unavailable" | "reconciling")
+                    Some("handler_unavailable" | "implementation_unavailable" | "handler_failed" | "reconciling")
                 ),
                 DispatchEligibility::Blocked { .. } => false,
             };

@@ -183,7 +183,7 @@ impl Store {
             }
             return Ok(());
         };
-        if arm.transition_ref.codec.major == 1 {
+        if !crate::arming_transition::has_direct_claim(&arm.transition_ref) {
             if fold.source_operation_revision.is_some() {
                 return Err(conflict("dependent successor has no supported original paired T1; retain debt"));
             }

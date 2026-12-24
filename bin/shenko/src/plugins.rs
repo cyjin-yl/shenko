@@ -13,7 +13,8 @@ const STDERR_LINES: usize = 20;
 
 pub(crate) fn command(data_dir: &Path, command: PluginCommand) -> Result<()> {
     // Status files compare absolute paths, and the running host uses them too.
-    let data_dir = &std::path::absolute(data_dir)?;
+    // It resolves symbolic links; a directory that does not exist yet has none.
+    let data_dir = &data_dir.canonicalize().or_else(|_| std::path::absolute(data_dir))?;
     let report = match command {
         PluginCommand::Install { source, enabled } => {
             // `shenko start` refuses a directory that holds other files but no instance yet.

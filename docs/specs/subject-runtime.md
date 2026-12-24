@@ -129,6 +129,15 @@ Both the candidate page and its scan upper bound exclude that root; native
 parking refuses it as well. Scanning for a missing child handler must never
 park or mutate the subject's own root task.
 
+Every delegated action ends with a `TaskResult`, also when it never started.
+A handler that fails before it arms an operation had no effect: the child
+runtime records the operation `native.not_executed` with outcome `failed`,
+effect `none` and the reason, and the owner receives the result like any other
+(`crates/shenko-subject/src/not_executed.rs`). The same holds for a claimed
+task without an operation whose executable an update replaced. A moved subject
+head, a deferral and a stopped worker are not failures: such a task is claimed
+again later. A definition that is not registered at all still waits for it.
+
 | Phase | What commits | What may still fail |
 | --- | --- | --- |
 | S0 (`planned → preparing`) | the sealed input plan (schemas 12–18; new seals emit 17, or 18 when quota `max_output_tokens` is active) | the plan CAS may reject a moved source; the step stays `planned` and is re-projected |

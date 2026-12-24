@@ -118,9 +118,6 @@ pub struct NavOutcome {
     pub url: String,
     pub loader: Option<String>,
     pub error_text: Option<String>,
-    /// The server had not answered in time and loading was stopped: the
-    /// request may have reached it.
-    pub stopped: bool,
     pub ready_state: Option<String>,
 }
 

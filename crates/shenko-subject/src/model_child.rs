@@ -2746,17 +2746,14 @@ impl ModelChildHandler {
         let operation = match run.or_else(|error| self.finish_stopped(nested_invocation, &nested, error)) {
             Ok(operation) => operation,
             Err(error) => {
-                self.store.park_native_task(
-                    claim.task.task_id,
-                    claim.task.record_revision,
-                    "handler_failed",
-                    &format!("nested model child did not produce a settled result: {error}"),
-                    false,
-                )?;
+                let reason = format!("nested model child failed: {error}");
+                if self.store.get_operation(claim.operation_id)?.is_none() {
+                    crate::child::settle_not_executed(&self.store, &claim, invocation.authority.clone(), &reason);
+                }
                 return Ok(unavailable(
                     "failed",
                     serde_json::json!({
-                        "reason": format!("nested model child failed: {error}"),
+                        "reason": reason,
                     }),
                 ));
             }

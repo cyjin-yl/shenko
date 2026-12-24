@@ -293,9 +293,11 @@ impl BashHandler {
         let serve = bridge.serve(host);
         tokio::pin!(serve);
         let mut serving = true;
+        let mut expired = None;
         let mut poll = tokio::time::interval(Duration::from_millis(100));
         let guest = loop {
             tokio::select! {
+                biased;
                 run = &mut shell => break run,
                 served = &mut serve, if serving => {
                     serving = false;
@@ -305,6 +307,7 @@ impl BashHandler {
                 }
                 // A tool call must not hold the shell past its limit.
                 () = tokio::time::sleep_until(started + timeout), if !calls.is_cancelled() => {
+                    expired = Some(frozen.timeout_secs);
                     calls.cancel();
                 }
                 _ = poll.tick() => {
@@ -326,7 +329,6 @@ impl BashHandler {
             let _ = serve.await;
         }
         let guest = guest.context("shell thread failed")?;
-        let expired = (started.elapsed() >= timeout).then_some(frozen.timeout_secs);
         Ok(settle(guest, expired, bridge.answered.load(Ordering::Relaxed)))
     }
 }
@@ -395,8 +397,8 @@ fn run_guest(
 
 /// The child's result. A shell that exits by itself has done all its file
 /// writes, so the effect is known even when the command failed. `expired` is
-/// the time limit in seconds when it has passed: then the shell ended because
-/// of it, whatever status the cut script left.
+/// the time limit in seconds when it passed while the shell still ran: then the
+/// shell ended because of it, whatever status the cut script left.
 fn settle(
     run: GuestRun,
     expired: Option<u64>,
@@ -502,7 +504,10 @@ impl Bridge<'_> {
             ensure!(line.ends_with(b"\n"), "a tool call line was cut or is longer than {MAX_CALL_BYTES} bytes");
             let call: GuestCall = serde_json::from_slice(&line)?;
             ensure!(call.id == sequence, "the shell sent call {} as number {sequence}", call.id);
-            let (outcome, result) = self.answer(call).await?;
+            // The store failed; nothing says whether the tool ran. The shell
+            // reads that and goes on.
+            let (outcome, result) = self.answer(call).await
+                .unwrap_or_else(|error| ("unknown".into(), json!({"reason": format!("{error:#}")})));
             let mut answer =
                 serde_json::to_vec(&json!({"id": sequence, "outcome": outcome, "result": result}))?;
             answer.push(b'\n');
@@ -542,12 +547,7 @@ impl Bridge<'_> {
                 self.cancellation.clone(),
             )
             .await;
-        Ok(match answer {
-            Ok(answer) => (answer.outcome, answer.result.unwrap_or(Value::Null)),
-            // The store refused the call or lost its result; nothing says
-            // whether the tool ran.
-            Err(error) => ("unknown".into(), json!({"reason": format!("{error:#}")})),
-        })
+        answer.map(|answer| (answer.outcome, answer.result.unwrap_or(Value::Null)))
     }
 }
 

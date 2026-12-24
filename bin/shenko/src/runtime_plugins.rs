@@ -305,7 +305,11 @@ pub(crate) async fn install_native_definitions(
         .spawn(shenko_subject::NativeTaskHandlerPlugin, wasi_handler)
         .await?;
     // The shell of a model child. Without its module there is nothing to offer.
-    if let Err(error) = crate::tool_install::install_packaged_shell(data_dir, store) {
+    let shell = tokio::task::spawn_blocking({
+        let (data_dir, store) = (data_dir.to_path_buf(), Arc::clone(store));
+        move || crate::tool_install::install_packaged_shell(&data_dir, &store)
+    });
+    if let Err(error) = shell.await? {
         tracing::warn!(%error, "the packaged shell module was not installed");
     }
     let bash_handler = shenko_exec_host::BashHandler::new(

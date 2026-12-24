@@ -9,6 +9,7 @@ mod child_receipt_verdicts;
 mod cognition_hooks;
 mod context_projection;
 mod interrupt_policy;
+mod not_executed;
 mod observability;
 pub mod loop_runner;
 pub mod outbox;
