@@ -1021,7 +1021,7 @@ pub struct UpdateStateNamespace {
 impl UpdateStateNamespace {
     pub fn new(store: Arc<Store>, data_dir: impl Into<PathBuf>) -> Self {
         Self {
-            store,
+            store: store.read_view(),
             data_dir: data_dir.into(),
         }
     }
@@ -1261,7 +1261,7 @@ pub fn register_runtime_namespaces(
         Arc::clone(store),
         data_dir,
     )));
-    config.register(Arc::new(ChannelsRuntimeNamespace(Arc::clone(store))));
+    config.register(Arc::new(ChannelsRuntimeNamespace(store.read_view())));
     config.register_memory_view(Arc::new(StoreGitMemoryViewProvider(Arc::clone(store))));
 }
 

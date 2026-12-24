@@ -373,8 +373,21 @@ async fn owner_local_seat_attach_handler(
     }
 }
 
+/// Work that reads a database or a file. It may wait for seconds on a busy
+/// disk and must not hold a thread that serves connections meanwhile.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
 /// `GET /api/config/namespaces` → the installed namespaces and their keys.
-async fn config_namespaces_handler(State(state): State<ApiState>) -> Json<Value> {
+async fn config_namespaces_handler(state: State<ApiState>) -> Json<Value> {
+    blocking(move || config_namespaces_view(state)).await
+}
+
+fn config_namespaces_view(State(state): State<ApiState>) -> Json<Value> {
     match state.config.as_ref() {
         Some(config) => Json(json!({
             "available": true,
@@ -468,14 +481,22 @@ fn build_config_entries(config: &ConfigService) -> Vec<Value> {
 /// The panel reads this projection; it holds the same facts the conversation
 /// path gets from `config.manage`, not a second configuration source. A
 /// consumer that cannot report its value is `null`, never the requested value.
-async fn config_entries_handler(State(state): State<ApiState>) -> Json<Value> {
+async fn config_entries_handler(state: State<ApiState>) -> Json<Value> {
+    blocking(move || config_entries_view(state)).await
+}
+
+fn config_entries_view(State(state): State<ApiState>) -> Json<Value> {
     let Some(config) = state.config.as_ref() else {
         return Json(json!({ "available": false, "entries": [] }));
     };
     Json(json!({ "available": true, "entries": build_config_entries(config) }))
 }
 
-async fn config_entry_handler(
+async fn config_entry_handler(state: State<ApiState>, path: AxumPath<(String, String)>) -> Json<Value> {
+    blocking(move || config_entry_view(state, path)).await
+}
+
+fn config_entry_view(
     State(state): State<ApiState>,
     AxumPath((namespace, key)): AxumPath<(String, String)>,
 ) -> Json<Value> {
@@ -578,7 +599,11 @@ async fn config_apply_handler(
     }
 }
 
-async fn config_adoptions_handler(
+async fn config_adoptions_handler(state: State<ApiState>, path: AxumPath<(String, String)>) -> Json<Value> {
+    blocking(move || config_adoptions_view(state, path)).await
+}
+
+fn config_adoptions_view(
     State(state): State<ApiState>,
     AxumPath((namespace, key)): AxumPath<(String, String)>,
 ) -> Json<Value> {
@@ -594,7 +619,11 @@ async fn config_adoptions_handler(
 /// `GET /api/owner/state` → whether the installation has an owner and
 /// whether a claim capability is still pending. No credential material is
 /// ever included.
-async fn owner_state_handler(State(state): State<ApiState>) -> Json<Value> {
+async fn owner_state_handler(state: State<ApiState>) -> Json<Value> {
+    blocking(move || owner_state_view(state)).await
+}
+
+fn owner_state_view(State(state): State<ApiState>) -> Json<Value> {
     let Some(owner) = state.owner.as_ref() else {
         return Json(json!({ "available": false }));
     };
@@ -640,7 +669,11 @@ async fn owner_claim_handler(State(state): State<ApiState>, Json(request): Json<
 /// `GET /api/playground` → the Proto-UI playground surface projection: the
 /// enumerable roots, every artifact with its durable record and its committed
 /// head. The frontend renders this as a Proto-UI view, not a second page.
-async fn playground_surface_handler(State(state): State<ApiState>) -> Json<Value> {
+async fn playground_surface_handler(state: State<ApiState>) -> Json<Value> {
+    blocking(move || playground_surface_view(state)).await
+}
+
+fn playground_surface_view(State(state): State<ApiState>) -> Json<Value> {
     let Some(playground) = state.playground.as_ref() else {
         return Json(json!({ "available": false }));
     };
@@ -789,7 +822,11 @@ async fn tasks_handler(
 /// `GET /api/tasks/{id}/trajectory` — one task's trajectory from ledger facts
 /// only: its row, the tasks it owns, and each operation with the normalized
 /// record its final evidence sealed.
-async fn task_trajectory_handler(
+async fn task_trajectory_handler(state: State<ApiState>, path: axum::extract::Path<String>) -> axum::response::Response {
+    blocking(move || task_trajectory_view(state, path)).await
+}
+
+fn task_trajectory_view(
     State(state): State<ApiState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> axum::response::Response {
@@ -871,7 +908,11 @@ fn split_csv(input: Option<&str>) -> Vec<String> {
 /// (never hardcoding Git or any concrete memory backend inside `shenko-ui`),
 /// alongside the subject ledger's durable `memory_intents`. When no memory
 /// plugin is installed, `provider` is `null` and `note` says so honestly.
-async fn memory_handler(
+async fn memory_handler(state: State<ApiState>, query: Query<MemoryQuery>) -> Json<Value> {
+    blocking(move || memory_view(state, query)).await
+}
+
+fn memory_view(
     State(state): State<ApiState>,
     Query(query): Query<MemoryQuery>,
 ) -> Json<Value> {
@@ -1171,7 +1212,11 @@ fn config_values(state: &ApiState) -> ConfigValues {
 /// `GET /api/config` reports the actual binding, plugin-declared namespaces
 /// with typed JSON Schemas, and current/desired/adopted entries. Secrets are
 /// reduced to a boolean and `auth_mode`.
-async fn config_handler(State(state): State<ApiState>) -> Json<Value> {
+async fn config_handler(state: State<ApiState>) -> Json<Value> {
+    blocking(move || config_view(state)).await
+}
+
+fn config_view(State(state): State<ApiState>) -> Json<Value> {
     let values = config_values(&state);
     let (available, namespaces, entries) = match state.config.as_ref() {
         Some(config) => (true, config.discover(), build_config_entries(config)),
@@ -1204,7 +1249,11 @@ async fn config_handler(State(state): State<ApiState>) -> Json<Value> {
 /// Unknown values are `null`, never invented. The local host is the only
 /// device this node actually knows about; scheduled/interval activities do not
 /// exist yet, so `activities` is empty.
-async fn self_status_handler(State(state): State<ApiState>) -> Json<Value> {
+async fn self_status_handler(state: State<ApiState>) -> Json<Value> {
+    blocking(move || self_status_view(state)).await
+}
+
+fn self_status_view(State(state): State<ApiState>) -> Json<Value> {
     let values = config_values(&state);
     // Recent output is not evidence of current thinking or idleness.
     let blocked_reason = state.live.as_ref().and_then(|live| live.subject_blocked());
@@ -1368,7 +1417,11 @@ fn context_window_json(meta: &shenko_context_policy::CommittedWindowMeta) -> Val
 /// pages strictly below that generation. `window_total` counts every committed
 /// window under the scope; `has_older`/`next_before` carry the cursor while
 /// older windows remain. Derivative payloads are never read or returned.
-async fn context_handler(
+async fn context_handler(state: State<ApiState>, query: Query<ContextQuery>) -> Json<Value> {
+    blocking(move || context_view(state, query)).await
+}
+
+fn context_view(
     State(state): State<ApiState>,
     Query(query): Query<ContextQuery>,
 ) -> Json<Value> {
