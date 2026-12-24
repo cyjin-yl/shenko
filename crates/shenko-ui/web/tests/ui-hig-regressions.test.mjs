@@ -48,7 +48,6 @@ test('English locale resolves all shell, inspector, timeline, and files labels w
     message('common.colon'),
     message('common.listSep'),
     message('work.details'),
-    message('receipt.retrySame'),
     message('shell.shortcut', { key: 1 }),
     message('inspector.attentionTitle'),
     message('inspector.attentionTasks', { count: 2 }),

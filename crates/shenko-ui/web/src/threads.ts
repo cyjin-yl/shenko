@@ -1,5 +1,6 @@
 import { text as t } from './messages';
 import { timelinePartTime } from './projection';
+import { submissionStatus, type SubmissionStatus } from './submission-status';
 import type { Submission, TaskSummary, TimelinePart, UiNode, UiProjection, WebAttachmentRef } from './projection';
 
 /**
@@ -31,9 +32,11 @@ export interface ThreadMessage {
   at?: string;
   /** `system` rows are facts about the thread (a tool ran, rounds passed). */
   kind: 'message' | 'system';
-  tone?: 'plain' | 'steer' | 'pending';
+  tone?: 'plain' | 'pending';
   /** A short factual label under the bubble (receipt, publication state). */
   meta?: string;
+  /** How far the owner's own message got. */
+  status?: SubmissionStatus;
   /** The UI node behind the message, for actions such as withdraw/retry. */
   node?: UiNode;
   /** A system row that leads somewhere else in the shell. */
@@ -144,19 +147,6 @@ export function subjectParticipant(projection: UiProjection): Participant {
   return { id: 'subject', name: projection.identity?.display_name || t('subject.name'), role: 'subject' };
 }
 
-// Durable admission stages, in IM words; each is a distinct fact
-// never a progress bar.
-const RECEIPT_WORDS: Record<string, string> = {
-  sending: t('im.sending'),
-  sent: t('im.sent'),
-  accepted: t('im.accepted'),
-  selected: t('receipt.selected'),
-  committed: t('im.committed'),
-  conflict: t('receipt.conflict'),
-  rejected: t('im.rejected'),
-  unknown: t('im.unknown'),
-};
-
 /// The owner's direct chat with the subject. A subject message here is the
 /// committed step that took one of the owner's messages (the receipt names
 /// it); rounds the subject spent on its own are a system row that leads to
@@ -174,8 +164,12 @@ registerThreadSource({
       .filter((id): id is string => typeof id === 'string'));
     const hasPendingDirectSubmission = submissions.some((entry) => {
       const sub = entry.props.submission as Submission;
-      return !sub.withdrawal && ['sending', 'sent', 'accepted', 'selected'].includes(sub.receipt);
+      return !sub.withdrawal && ['sending', 'accepted', 'selected'].includes(sub.receipt);
     });
+    // As in Messages, the newest message says how far it got. An older one
+    // speaks up only while something about it is still open.
+    const newest = submissions.findLast((entry) => !(entry.props.submission as Submission).withdrawal);
+    const replaced = new Set(submissions.map((entry) => (entry.props.submission as Submission).replaces?.submission_id));
     const history = timeline?.props.submission_history;
     const historyIncomplete = projection.source === 'live'
       && (!history || history.loading || history.error || history.has_older || history.stale === true);
@@ -209,16 +203,22 @@ registerThreadSource({
       if (entry.kind === 'user_submission') {
         const submission = entry.props.submission as Submission;
         flushQuiet();
+        if (submission.withdrawal?.result === 'withdrawn_before_presentation') {
+          // The edited message stands in its own place further down.
+          if (!replaced.has(submission.payload.submission_id)) {
+            messages.push({ key: entry.node_id, from: OWNER, kind: 'system', at: submission.created_at, text: t('im.withdrawn') });
+          }
+          continue;
+        }
+        const status = submissionStatus(submission, entry.props.online as boolean);
+        const settled = submission.receipt === 'committed' && !submission.withdrawal;
         messages.push({
           key: entry.node_id, from: OWNER, kind: 'message', at: submission.created_at,
           text: submission.payload.content,
           attachments: submission.payload.attachment_refs,
-          // In the chat a message mid-thought is still just what the owner
-          // said, as in Claude Code; Inspect keeps where it was placed.
           tone: 'plain',
-          meta: submission.withdrawal
-            ? (submission.withdrawal.result === 'withdrawal_queued' ? t('receipt.withdrawalQueued') : t('receipt.withdrawn'))
-            : RECEIPT_WORDS[submission.receipt] ?? submission.receipt,
+          ...(entry === newest || !settled ? { status } : {}),
+          ...(submission.replaces ? { meta: t('im.edited') } : {}),
           node: entry,
         });
       } else if (entry.kind === 'subject_part') {

@@ -94,6 +94,17 @@ Inspect 持有的已提交步骤始终是一段连续的历史：从 `floor` 到
   未 stage 进 Planned 步）→ `withdrawn_before_presentation`（S0 消费时排除）；
   否则 `withdrawal_queued`，由 S-折入注解。行永不删除；`commit_seq` 提供全序；
   重启后按 ledger 重放。原始事件与接纳事实保留。
+- **浏览器里的一条消息**只有五个状态：`sending`（还没有持久回执，断线重连期间也是它）、
+  `accepted`、`selected`、`committed`、`failed`（服务端确认没有这条）。对话里显示为
+  “发送中／等待连接”“已送达”“已读”“已读”“未送达”；`selected` 与 `committed` 仍是两个
+  事实，悬停可见，Inspect 直接写出。只有最新一条和还没了结的消息显示状态。
+- **离线也能写。** 消息先存在本浏览器，连上后以原 `submission_id` 发出。服务端证明没有
+  收到时，本页发出的消息自动再发，同一条最多三次；重新打开的页面只查询，不替用户重发，
+  由用户点“重试”或“删除”。
+- **编辑**在按下发送之前不改动任何东西：输入框换成原消息的文字与附件，取消就还原先前的
+  草稿。发送时依次发出原消息的 `withdraw` 和一条新消息；新消息在本地记录 `replaces`，
+  重试时用同一个 `cancel_id`。原消息若已被看过，界面写明这条会作为更正发出。
+  主体读到之前可以编辑和撤回，读到之后不再提供。
 - `submission_view.result`：`found`/`not_admitted`（持久证据）/
   `temporarily_unavailable`（永不冒充 not_admitted）/`invalid`。
 
@@ -136,7 +147,7 @@ Inspect 持有的已提交步骤始终是一段连续的历史：从 `floor` 到
   `capabilities`/`document`/`document_error`/`stream_part`；`applyChunk` 统一
   committed/stream 合并——committed 全量正文 seq 0 被吸收为 S1 绑定（两种到达
   顺序幂等），流 chunk 落在 committed 基 part 只补 identity 不补文本；空洞进
-  pending buffer，绝不拼接；`sendWithMode`/`sendWithdraw`/`sendAction`。
+  pending buffer，绝不拼接；`send`/`transmit`/`withdraw`/`sendAction`。
 - 视觉层（2026-11-12 重做）：`ui-kit.tsx` 适配全部上游 family 并给出统一按钮/
   toggle；`react-renderer.tsx` 是外壳、时间线与输入区；`surfaces.tsx` 是按需
   页面与主体详情 drawer；`markdown.tsx` 按块渲染已提交正文（未闭合代码围栏从

@@ -61,7 +61,7 @@
       {
         "prototype": "message-bubble",
         "owner": "shenko",
-        "source_sha256": "f4f41961153cf5f5eeef970b8d1e1b792d6e660cbf6b5a3f30c52128142c5c9d"
+        "source_sha256": "42f1ec683dac1dc75dcc3677288fff8eaf79245c21563b884db5f27c70243625"
       },
       {
         "prototype": "transport-badge",
@@ -143,27 +143,27 @@
     "react_dom": "19.3.1"
   },
   "web_root": "/tmp/claude-0/s/786924580509/scratchpad/webnew/source/web",
-  "built_at": "2026-12-24T17:45:53.090Z",
+  "built_at": "2026-12-24T17:56:29.309Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1511683,
-      "sha256": "5fe0cca1da5e5f27619e9f9a131a90ee08edec132b10f27ad30beebda145288a"
+      "bytes": 1505565,
+      "sha256": "de236a4b38c817f07343dbb7fb745549b29a8055dfe903a37be0d813e3eef0e1"
     },
-    "chunks/chunk-RAOQLOFA.js": {
-      "bytes": 89638,
-      "sha256": "54cd3c09ed92600fbe63fe96a2d29dacd4c208d77e02d423c60ce87110dd0676"
+    "chunks/chunk-A7CC76WE.js": {
+      "bytes": 84195,
+      "sha256": "c923c255992cd01437ed56e6ee2baea1c1c629d925f4b9ae97a7aa4581faaaa5"
     },
-    "chunks/demo-controller-HZ7XQ3OA.js": {
+    "chunks/demo-controller-WVFFV4XS.js": {
       "bytes": 32043,
-      "sha256": "a25bf77f016f07a553e1e94c6509dfdddc6bd6d22d361eab5c33ecc94efea45b"
+      "sha256": "c4474a89f8137c44a1f246d53189285c66ce3ebe9078ace66c3ad8a696cfcd7e"
     },
     "app.css": {
-      "bytes": 110556,
-      "sha256": "5e968668f7ba849d42eb80bec59f390b212f036d43eec57418d8367e3f958bce"
+      "bytes": 110144,
+      "sha256": "23c24fb373f81b855ada743d7bd9593f9b647145ff2d57dd28f1b2d8fee98245"
     },
     "proto-ui-style.css": {
       "bytes": 294,

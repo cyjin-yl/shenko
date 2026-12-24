@@ -19,10 +19,18 @@ export function Composer({ node, emit, variant = 'stream' }: { node: UiNode; emi
   const appendAction = node.action_refs[1];
   const append = node.props.append_action as string;
   const canSend = Boolean(node.props.append_enabled) && appendAction === append;
-  // One send, as in Claude Code: no mode to choose. While the subject is
-  // mid-request the server binds the message to that request; otherwise it
-  // is read at the next boundary. A message not taken yet can be edited.
-  const steerOffered = node.props.steer_available === true;
+  // One send, with no mode to choose. The subject reads the message as soon
+  // as it can, and until then the message can still be changed.
+  const editing = node.props.editing as { late: boolean } | undefined;
+  const cancelEdit = () => emit('composer', node.props.cancel_edit_action as string);
+  const latest = node.props.edit_latest as { node_id: string; action: string } | undefined;
+  const editor = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (!editing) return;
+    const input = editor.current?.querySelector('textarea');
+    input?.focus();
+    input?.setSelectionRange(input.value.length, input.value.length);
+  }, [Boolean(editing)]);
   const submit = () => {
     if (canSend) emit('composer', appendAction);
   };
@@ -54,6 +62,12 @@ export function Composer({ node, emit, variant = 'stream' }: { node: UiNode; emi
         attach(Array.from(event.dataTransfer.files));
       }}
     >
+      {editing && (
+        <div className="composer-editing" role="status">
+          <span>{t(editing.late ? 'composer.editingLate' : 'composer.editing')}</span>
+          <button type="button" className="text-action" onClick={cancelEdit}>{t('common.cancel')}</button>
+        </div>
+      )}
       {variant === 'im' ? (
         <>
           <button
@@ -103,6 +117,7 @@ export function Composer({ node, emit, variant = 'stream' }: { node: UiNode; emi
         )}
         <div
           className="composer-editor"
+          ref={editor}
           id="composer-editor"
           onPasteCapture={(event) => {
             if (!canAttach) return;
@@ -125,8 +140,12 @@ export function Composer({ node, emit, variant = 'stream' }: { node: UiNode; emi
               submit();
             } else if (event.key === 'Escape') {
               event.stopPropagation();
-              if (node.props.draft) emit('composer', draftAction, { value: '' });
+              if (editing) cancelEdit();
+              else if (node.props.draft) emit('composer', draftAction, { value: '' });
               else (event.target as HTMLElement).blur();
+            } else if (event.key === 'ArrowUp' && latest) {
+              event.preventDefault();
+              emit(latest.node_id, latest.action);
             }
           }}
         >
@@ -142,13 +161,13 @@ export function Composer({ node, emit, variant = 'stream' }: { node: UiNode; emi
         </div>
         <div className="composer-bar">
           <span className="composer-hint">
-            {reason ?? (steerOffered ? t('composer.liveHint') : t('composer.hint'))}
+            {reason ?? t('composer.hint')}
           </span>
           <Button
             variant="default"
             size="icon"
             place="send"
-            label={t('composer.append')}
+            label={t('composer.send')}
             disabled={!canSend}
             onClick={submit}
           ><Icon name="send" /></Button>

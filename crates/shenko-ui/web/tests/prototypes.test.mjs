@@ -26,7 +26,7 @@ test('the controls render their roles, states and Shenko styles', () => {
   const send = html(Button, { size: 'icon', place: 'send', label: 'Send', disabled: true }, 'x');
   for (const part of ['role="button"', 'aria-disabled="true"', 'tabindex="-1"', 'sk-button-icon', ' send"', '>Send</span>']) assert.ok(send.includes(part), part);
   assert.match(html(Toggle, { active: true, label: 'Wrap', onChange() {} }, 'x'), /sk-toggle is-active/);
-  assert.match(html(MessageBubble, { side: 'self', tail: true, tone: 'steer' }, 'hi'), /class="shenko-bubble shenko-bubble-self shenko-bubble-tail shenko-bubble-steer"[^>]*>hi</);
+  assert.match(html(MessageBubble, { side: 'self', tail: true, tone: 'pending' }, 'hi'), /class="shenko-bubble shenko-bubble-self shenko-bubble-tail shenko-bubble-pending"[^>]*>hi</);
 });
 
 test('a disclosure keeps its body off the page until it is open', () => {

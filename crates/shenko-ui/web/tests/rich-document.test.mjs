@@ -61,7 +61,7 @@ test('a revised decision remains actionable while earlier admitted receipts reta
 
 const markdown = (text) => createElement('div', { className: 'markdown-body' }, text);
 
-test('grouped IM owner rows each retain their saved edit recovery action', (context) => {
+test('each open message offers its own actions, and only the newest settled one keeps a status', (context) => {
   const previousLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
   Object.defineProperty(globalThis, 'location', { value: { search: '' }, configurable: true });
   context.after(() => {
@@ -69,38 +69,24 @@ test('grouped IM owner rows each retain their saved edit recovery action', (cont
     else delete globalThis.location;
   });
   const state = initialState();
-  state.source = 'live';
-  state.connection = 'online';
-  state.subject_id = 'fixture-subject';
-  state.submissions = [1, 2, 3].map((id) => ({
+  Object.assign(state, { source: 'live', connection: 'online', subject_id: 'fixture-subject' });
+  state.capabilities.withdraw = true;
+  const withdrawal = { cancel_id: 'cancel', commit_ref: 'ledger/9', result: 'withdrawn_before_presentation' };
+  const row = (id, receipt, extra = {}) => ({
     payload: { schema_version: 2, type: 'submit', mode: 'append', subject_id: 'fixture-subject',
-      submission_id: `saved-${id}`, message_id: `message-${id}`, content: `Original ${id}`, attachment_refs: [] },
-    created_at: `2026-11-19T00:00:0${id}Z`, receipt: 'accepted', send_epoch: 1,
-    withdrawal: { cancel_id: `cancel-${id}`, commit_ref: `ledger/${id}`, result: 'withdrawn_before_presentation' },
-    edit: { cancel_id: `cancel-${id}`, state: id === 3 ? 'closed' : 'ready',
-      submission_id: `replacement-${id}`, message_id: `replacement-message-${id}`,
-      draft: { content: `Saved edit ${id}`, attachment_refs: [] } },
-  }));
-  const projection = buildProjection(state, 1);
-  const threads = collectThreads({ projection, tasks: [], conversations: [] });
-  const direct = threads[0];
-  // Test the actual row renderer's action ownership. MessageScroller now
-  // materializes the outer viewport after mount; its live App journey is
-  // scripts/web_reading_journey.mjs, not server static markup.
+      submission_id: `m${id}`, message_id: `message-${id}`, content: `Original ${id}`, attachment_refs: [] },
+    created_at: `2026-11-19T00:00:0${id}Z`, receipt, send_epoch: 1, ...extra,
+  });
+  state.submissions = [row(1, 'committed'), row(2, 'accepted', { withdrawal }), row(3, 'failed'), row(4, 'accepted'), row(5, 'committed')];
+  const [direct] = collectThreads({ projection: buildProjection(state, 1), tasks: [], conversations: [] });
   const markup = renderToStaticMarkup(createElement(Messages, {
     messages: direct.messages, viewer: direct.viewer, group: false,
     renderAttachment: () => null, emit: () => {}, onOpenInspect: () => {},
   }));
-  for (const id of [1, 2]) {
-    const start = markup.indexOf(`data-entry-key="submission.saved-${id}"`);
-    const end = markup.indexOf(`data-entry-key="submission.saved-${id + 1}"`, start + 1);
-    assert.ok(start >= 0 && end > start, 'the earlier grouped owner row exists');
-    assert.ok(markup.slice(start, end).includes(`data-action-id="submission.edit.saved-${id}"`),
-      'each non-tail row exposes its own legitimate recovery action');
-    assert.equal(projection.actions[`submission.edit.saved-${id}`].enabled, true);
-  }
-  assert.equal(markup.includes('data-action-id="submission.edit.saved-3"'), false,
-    'a closed edit does not acquire a recovery action from grouping');
+  const actions = [...markup.matchAll(/data-action-id="submission\.(\w+)\.(\w+)"/g)].map((match) => `${match[2]} ${match[1]}`);
+  assert.deepEqual(actions, ['m3 retry', 'm3 edit', 'm3 discard', 'm4 edit', 'm4 withdraw']);
+  assert.deepEqual([...markup.matchAll(/im-status tone-(\w+)/g)].map((match) => match[1]), ['error', 'delivered', 'read']);
+  assert.doesNotMatch(markup, /Original 2/, 'an unsent message leaves only a line saying so');
 });
 
 function render(nodes, options = [], actionRefs = []) {

@@ -4,6 +4,7 @@ import { RichDocument, type DocumentNodeView } from './document-view';
 import { partState, timelinePartTime, type ActionReceiptView, type ConnectionState, type DegradedDocument, type DocumentErrorView, type StepInspectDto, type Submission, type TimelinePart, type UiNode, type WorkView } from './projection';
 import { Icon } from './icons';
 import { Markdown } from './markdown';
+import { submissionActions, submissionStatus } from './submission-status';
 import { Button, DisclosureRoot, DisclosureTrigger, DisclosureContent, dayLabel, formatTime, type Emit } from './ui-kit';
 import { isPage } from './slots';
 import { resolveInspectFacets, splitRuntimeToolBlocks } from './inspect-facets';
@@ -267,76 +268,24 @@ class PartErrorBoundary extends React.Component<{ text: string; children: React.
 
 // Durable admission stages are distinct facts
 // each label names one stage; none is drawn as a progress bar.
-const RECEIPT: Record<string, { short: string; long: string; tone: string }> = {
-  sending: { short: t('receipt.sending'), long: t('receipt.writing'), tone: 'pending' },
-  sent: { short: t('receipt.sent'), long: t('receipt.awaiting'), tone: 'pending' },
-  accepted: { short: t('receipt.accepted'), long: t('receipt.acceptedDetail'), tone: 'accepted' },
-  selected: { short: t('receipt.selected'), long: t('receipt.selectedDetail'), tone: 'accepted' },
-  committed: { short: t('receipt.committed'), long: t('receipt.committedDetail'), tone: 'done' },
-  conflict: { short: t('receipt.conflict'), long: t('receipt.conflictDetail'), tone: 'error' },
-  rejected: { short: t('receipt.rejected'), long: t('receipt.rejectedDetail'), tone: 'error' },
-  unknown: { short: t('receipt.unknown'), long: t('receipt.unknownDetail'), tone: 'warn' },
-};
-
-function placementText(submission: Submission): string | null {
-  const placement = submission.placement;
-  if (!placement) return null;
-  switch (placement.actual) {
-    case 'next_boundary': return t('receipt.nextBoundary');
-    case 'live_steer': return t('receipt.liveSteer');
-    case 'cancel_reseal': return t('receipt.reseal');
-    default: return t('receipt.pendingPlacement');
-  }
-}
-
 function UserSubmission({ node, emit, continued }: { node: UiNode; emit: Emit; continued: boolean }) {
   const submission = node.props.submission as Submission;
-  const receipt = RECEIPT[submission.receipt] ?? RECEIPT.unknown;
-  const withdrawal = submission.withdrawal;
-  const withdrawAction = node.props.withdraw_action as string | undefined;
-  const retryAction = node.props.retry_action as string | undefined;
-  const editAction = node.props.edit_action as string | undefined;
-  const placement = placementText(submission);
-  const steer = Boolean(submission.placement?.target_request_id);
-  const detail = [receipt.long, resolveMessage(submission.detail), placement].filter(Boolean).join(' · ');
+  const status = submissionStatus(submission, node.props.online as boolean);
   return (
     <article
-      className={`entry user${continued ? ' is-continued' : ''}${withdrawal ? ' is-withdrawn' : ''}`}
+      className={`entry user${continued ? ' is-continued' : ''}${submission.withdrawal ? ' is-withdrawn' : ''}`}
       data-entry-key={node.node_id}
       data-submission-id={submission.payload.submission_id}
     >
       <div className="entry-main">
-        <div className="bubble">
-          {steer && <span className="bubble-mode"><Icon name="steer" size={13} />{t('composer.steer')}</span>}
-          <div className="entry-body">{submission.payload.content}</div>
-        </div>
-        <footer className={`receipt tone-${receipt.tone}`} data-receipt={submission.receipt} title={detail}>
-          <span className="receipt-dot" aria-hidden="true" />
-          <span className="receipt-label">{receipt.short}</span>
-          <span className="sr-only">{t('common.colon')}{detail}</span>
-          {submission.detail && <span className="receipt-detail">{resolveMessage(submission.detail)}</span>}
-          {placement && <span className="receipt-detail">{placement}</span>}
-          {withdrawal && (
-            <span className="receipt-detail is-withdrawal">
-              {withdrawal.result === 'withdrawal_queued' ? t('receipt.withdrawalQueued') : t('receipt.withdrawnBefore')}
-            </span>
-          )}
+        <div className="bubble"><div className="entry-body">{submission.payload.content}</div></div>
+        <footer className={`receipt tone-${status.tone}`} data-receipt={submission.receipt}>
+          <span className="receipt-label">{status.label}</span>
+          <span className="receipt-detail">{status.detail}</span>
           <time dateTime={submission.created_at}>{formatTime(submission.created_at)}</time>
-          {(submission.receipt === 'rejected' || submission.receipt === 'unknown') && typeof retryAction === 'string' && (
-            <button type="button" className="text-action" onClick={() => emit(node.node_id, retryAction)}>
-              <Icon name="retry" size={14} />{t('receipt.retrySame')}
-            </button>
-          )}
-          {!withdrawal && typeof withdrawAction === 'string' && (
-            <button type="button" className="text-action" onClick={() => emit(node.node_id, withdrawAction)}>
-              <Icon name="undo" size={14} />{t('common.withdraw')}
-            </button>
-          )}
-          {typeof editAction === 'string' && (
-            <button type="button" className="text-action" onClick={() => emit(node.node_id, editAction)}>
-              {t('common.edit')}
-            </button>
-          )}
+          {submissionActions(node).map((action) => (
+            <button key={action.id} type="button" className="text-action" onClick={() => emit(node.node_id, action.id)}>{action.label}</button>
+          ))}
         </footer>
       </div>
     </article>

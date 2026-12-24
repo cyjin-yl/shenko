@@ -4,7 +4,7 @@
  */
 export type IconName =
   | 'timeline' | 'tasks' | 'memory' | 'config' | 'playground'
-  | 'panel' | 'sun' | 'moon' | 'copy' | 'check' | 'send' | 'steer'
+  | 'panel' | 'sun' | 'moon' | 'copy' | 'check' | 'send'
   | 'down' | 'close' | 'chevron' | 'more' | 'undo' | 'retry'
   | 'file' | 'open' | 'spark' | 'wrap' | 'info' | 'warning' | 'empty' | 'chat'
   | 'plus' | 'image' | 'folder' | 'files' | 'sandbox' | 'drive' | 'network' | 'node' | 'share'
@@ -35,7 +35,6 @@ export function Icon({ name, size = 18 }: { name: IconName | string; size?: numb
     case 'copy': return <svg {...common}><rect x="7" y="7" width="9.5" height="9.5" rx="2.5" /><path d="M13 7V5.5a2 2 0 0 0-2-2H5.5a2 2 0 0 0-2 2V11a2 2 0 0 0 2 2H7" /></svg>;
     case 'check': return <svg {...common}><path d="m5 10.5 3 3 7-7.5" /></svg>;
     case 'send': return <svg {...common}><path d="M10 16V4.5M5 9l5-5 5 5" /></svg>;
-    case 'steer': return <svg {...common}><path d="M4 15c0-5 3-8 8-8h4" /><path d="m13 4 3 3-3 3" /></svg>;
     case 'down': return <svg {...common}><path d="M10 4v11.5M5 11l5 5 5-5" /></svg>;
     case 'close': return <svg {...common}><path d="m5.5 5.5 9 9M14.5 5.5l-9 9" /></svg>;
     case 'chevron': return <svg {...common}><path d="m7.5 5 5 5-5 5" /></svg>;

@@ -16652,7 +16652,7 @@
       "crates/shenko-ui/web/src/threads.ts#ParticipantRole": [
         "docs/specs/web-interface.md#5-2"
       ],
-      "crates/shenko-ui/web/src/threads.ts#RECEIPT_WORDS": [
+      "crates/shenko-ui/web/src/submission-status.ts#submissionStatus": [
         "docs/specs/web-interface.md#5-2",
         "docs/specs/web-interface.md#spec-41-18"
       ],
@@ -16749,7 +16749,7 @@
       "crates/shenko-ui/web/src/timeline-entries.tsx#ACTION_STAGE_LABELS": [
         "docs/specs/web-interface.md#spec-21-8"
       ],
-      "crates/shenko-ui/web/src/timeline-entries.tsx#RECEIPT": [
+      "crates/shenko-ui/web/src/submission-status.ts#submissionStatus": [
         "docs/specs/web-interface.md#spec-41-18"
       ],
       "crates/shenko-ui/web/src/timeline-entries.tsx#SubjectPartView::stepLabel": [
@@ -34603,7 +34603,7 @@
         "comment_sha256": "8e7cf0a1fcee63a4e0de66e894066592dad3b9eae72413a401ff073f512015d5",
         "binding_scope": "documented_declaration",
         "symbol_refs": [
-          "crates/shenko-ui/web/src/threads.ts#RECEIPT_WORDS"
+          "crates/shenko-ui/web/src/submission-status.ts#submissionStatus"
         ],
         "literal_refs": [
           "docs/specs/web-interface.md#spec-41-18"
@@ -34621,7 +34621,7 @@
           "crates/shenko-ui/web/src/threads.ts#PUBLICATION_WORDS",
           "crates/shenko-ui/web/src/threads.ts#Participant",
           "crates/shenko-ui/web/src/threads.ts#ParticipantRole",
-          "crates/shenko-ui/web/src/threads.ts#RECEIPT_WORDS",
+          "crates/shenko-ui/web/src/submission-status.ts#submissionStatus",
           "crates/shenko-ui/web/src/threads.ts#RecordView",
           "crates/shenko-ui/web/src/threads.ts#Thread",
           "crates/shenko-ui/web/src/threads.ts#ThreadAudience",
@@ -39536,7 +39536,7 @@
           "crates/shenko-ui/web/src/threads.ts#PUBLICATION_WORDS",
           "crates/shenko-ui/web/src/threads.ts#Participant",
           "crates/shenko-ui/web/src/threads.ts#ParticipantRole",
-          "crates/shenko-ui/web/src/threads.ts#RECEIPT_WORDS",
+          "crates/shenko-ui/web/src/submission-status.ts#submissionStatus",
           "crates/shenko-ui/web/src/threads.ts#RecordView",
           "crates/shenko-ui/web/src/threads.ts#Thread",
           "crates/shenko-ui/web/src/threads.ts#ThreadAudience",
@@ -40124,7 +40124,7 @@
       },
       "5ca563d31f83058c5369c0e0b56f7994531c91af2dba39aa06f7d2f9edd54a34": {
         "symbol_refs": [
-          "crates/shenko-ui/web/src/threads.ts#RECEIPT_WORDS"
+          "crates/shenko-ui/web/src/submission-status.ts#submissionStatus"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -45556,7 +45556,7 @@
       },
       "cb8341e55942259f4d438a222d29b81cac213f4b94decef3f7b5081e25cb8e2e": {
         "symbol_refs": [
-          "crates/shenko-ui/web/src/timeline-entries.tsx#RECEIPT"
+          "crates/shenko-ui/web/src/submission-status.ts#submissionStatus"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {

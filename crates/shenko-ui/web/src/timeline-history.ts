@@ -39,8 +39,7 @@ export function saveTimelineHistory(scope: string, state: UiState): void {
       content: p.content, next_chunk_seq: p.next_chunk_seq, observed_at: '',
     }));
     const inputs = state.submissions.filter(row => row.payload.subject_id === subject && row.accepted_commit && row.event_id
-      && ['accepted', 'selected', 'committed'].includes(row.receipt)).sort((a, b) => (a.accepted_seq ?? 0) - (b.accepted_seq ?? 0))
-      .slice(-100).map(({ edit: _edit, ...row }) => row);
+      && ['accepted', 'selected', 'committed'].includes(row.receipt)).sort((a, b) => (a.accepted_seq ?? 0) - (b.accepted_seq ?? 0)).slice(-100);
     // Each row is encoded once. A row costs its text and the comma after it;
     // the last row of a list has no comma.
     const partRows = parts.map(row => JSON.stringify(row));

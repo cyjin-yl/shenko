@@ -111,17 +111,10 @@ export type TaskSummary = {
   superseded?: boolean;
 };
 
-// Durable admission stages: accepted/selected/committed are
-// separate fact receipts, never a single progress bar.
-export type ReceiptState =
-  | 'sending'
-  | 'sent'
-  | 'accepted'
-  | 'selected'
-  | 'committed'
-  | 'conflict'
-  | 'rejected'
-  | 'unknown';
+// `sending` lasts until the Store answers, through any reconnect. `accepted`,
+// `selected` and `committed` are separate durable facts, never one progress
+// bar. `failed` means the Store does not hold the input.
+export type ReceiptState = 'sending' | 'accepted' | 'selected' | 'committed' | 'failed';
 
 /** One tool call as the model writes it. `written` does not say it ran. */
 export interface LiveToolCall { index: number; id: string; name: string; arguments: string; written: boolean;
@@ -327,18 +320,18 @@ export interface Submission {
   committed_at?: string;
   placement?: SubmissionPlacement;
   withdrawal?: WithdrawalView;
-  /** Browser recovery only; never included in the submit/withdraw wire. */
-  edit?: {
-    cancel_id: string;
-    /** closed: queued cancellation or cleared draft; retired: replacement disposed. */
-    state: 'pending' | 'ready' | 'editing' | 'finished' | 'closed' | 'retired';
-    submission_id: string;
-    message_id: string;
-    draft: { content: string; attachment_refs: WebAttachmentRef[] };
-  };
+  /** This ID already names other content; sending it again cannot succeed. */
+  conflict?: boolean;
+  /** The message this one was edited from. Its withdrawal goes out first. */
+  replaces?: { submission_id: string; cancel_id: string };
   // Correlation between this client's send attempts and the query_replies:
   // a view for an older attempt must not undo a newer send's restored ACK.
   send_epoch: number;
+}
+
+/** The Store does not hold this input, so only this browser has to forget it. */
+export function isLocalOnly(submission: Submission): boolean {
+  return submission.receipt === 'failed' || submission.receipt === 'sending' && submission.send_epoch === 0;
 }
 
 /** The place of one committed step in the ledger that this page reads. */
@@ -641,6 +634,8 @@ export interface UiState {
   submissions: Submission[];
   submission_history?: SubmissionHistoryState;
   draft: string;
+  /** The message being edited, and what the composer held before. */
+  editing?: { submission_id: string; draft: string; attachments: PendingAttachment[] };
   /** Files in the composer, in the order the owner added them. */
   attachments: PendingAttachment[];
   config?: ConfigView;
@@ -840,58 +835,26 @@ function entryNodes(state: UiState, actions: Record<string, UiAction>): UiNode[]
     });
   });
   const submissionRows = state.submissions.map((submission) => {
+    const id = submission.payload.submission_id;
     const refs: string[] = [];
-    let retryAction: string | undefined;
-    let withdrawAction: string | undefined;
-    const hasReplacement = submission.edit && state.submissions.some(
-      (row) => row.payload.submission_id === submission.edit?.submission_id);
-    if ((!submission.edit || !hasReplacement && submission.edit.state === 'pending' && !submission.withdrawal)
-      && (submission.receipt === 'rejected' || submission.receipt === 'unknown')) {
-      retryAction = addAction(
-        actions,
-        `submission.retry.${submission.payload.submission_id}`,
-        'submission.retry',
-        `retry:${submission.payload.submission_id}:${semanticHash(submission.payload.content)}:append`,
-        state.connection === 'online',
-        { submission_id: submission.payload.submission_id },
-      );
-      refs.push(retryAction);
-    }
-    const withdrawable = ['sent', 'unknown', 'accepted', 'selected'].includes(submission.receipt)
-      && !submission.withdrawal && !submission.edit;
-    if (withdrawable && state.capabilities.withdraw) {
-      withdrawAction = addAction(
-        actions,
-        `submission.withdraw.${submission.payload.submission_id}`,
-        'submission.withdraw',
-        `withdraw:${submission.payload.submission_id}:${semanticHash(submission.payload.content)}`,
-        state.connection === 'online',
-        { submission_id: submission.payload.submission_id },
-      );
-      refs.push(withdrawAction);
-    }
-    // Pending edits retry the same cancel, never the original submit. Ready
-    // edits remain recoverable when another draft occupies the composer.
-    let editAction: string | undefined;
-    const recoverableEdit = submission.edit && !hasReplacement && ['pending', 'ready'].includes(submission.edit.state)
-      && (!submission.withdrawal || submission.withdrawal.cancel_id === submission.edit.cancel_id
-        && submission.withdrawal.result === 'withdrawn_before_presentation');
-    if (recoverableEdit || !submission.edit && ['sent', 'accepted'].includes(submission.receipt)
-      && !submission.withdrawal && state.capabilities.withdraw) {
-      editAction = addAction(
-        actions,
-        `submission.edit.${submission.payload.submission_id}`,
-        'submission.edit',
-        `edit:${submission.payload.submission_id}:${submission.edit?.state ?? 'new'}:${semanticHash(submission.payload.content)}`,
-        submission.edit?.state === 'ready' || state.connection === 'online' && state.capabilities.withdraw,
-        { submission_id: submission.payload.submission_id },
-      );
-      refs.push(editAction);
-    }
+    const offer = (kind: string): string => {
+      const action = addAction(actions, `${kind}.${id}`, kind,
+        `${kind}:${id}:${submission.receipt}`, true, { submission_id: id });
+      refs.push(action);
+      return action;
+    };
+    // A message can be changed or taken back until the subject has read it.
+    const local = isLocalOnly(submission);
+    const unread = submission.receipt === 'accepted' && !submission.withdrawal
+      && state.connection === 'online' && state.capabilities.withdraw;
+    const retryAction = submission.receipt === 'failed' && !submission.conflict ? offer('submission.retry') : undefined;
+    const editAction = (local || unread) && state.editing?.submission_id !== id ? offer('submission.edit') : undefined;
+    const withdrawAction = unread ? offer('submission.withdraw') : undefined;
+    const discardAction = local ? offer('submission.discard') : undefined;
     return node(
       `submission.${submission.payload.submission_id}`,
       'user_submission',
-      { submission, retry_action: retryAction, withdraw_action: withdrawAction, edit_action: editAction },
+      { submission, online: state.source !== 'live' || state.connection === 'online', retry_action: retryAction, edit_action: editAction, withdraw_action: withdrawAction, discard_action: discardAction },
       [],
       { action_refs: refs, a11y: { label: t('composer.appendLabel') }, fallback: 'raw_text' },
     );
@@ -1147,10 +1110,9 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
   const draft = state.draft;
   const canAppend =
     state.source === 'live' &&
-    state.connection === 'online' &&
-    state.append_available &&
-    state.durable_receipts &&
     Boolean(state.subject_id) &&
+    // Offline, the message waits in this browser and goes out on reconnect.
+    (state.connection !== 'online' || state.append_available && state.durable_receipts) &&
     // Every file must be sealed before the message can name it; a failed
     // upload stays until the owner removes or retries it.
     state.attachments.every((item) => item.status === 'ready') &&
@@ -1166,14 +1128,11 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
   const canAttach = state.source === 'live' && state.connection === 'online' && state.capabilities.attachments;
   const attachAction = addAction(actions, 'composer.attach', 'composer.attach', 'display-v1', canAttach);
   const detachAction = addAction(actions, 'composer.detach', 'composer.detach', 'display-v1', true);
-  const canSteer = canAppend && state.capabilities.steer;
-  const steerAction = addAction(
-    actions,
-    'composer.steer',
-    'composer.steer',
-    `steer:${state.subject_id ?? 'unbound'}:${semanticHash(draft.trim())}`,
-    canSteer,
-  );
+  const editTarget = state.editing
+    && state.submissions.find((row) => row.payload.submission_id === state.editing?.submission_id);
+  const cancelEditAction = addAction(actions, 'composer.cancel_edit', 'composer.cancel_edit', 'display-v1', Boolean(state.editing));
+  const latestEditable = draft || state.attachments.length || state.editing ? undefined
+    : timelineChildren.findLast((row) => row.props.edit_action);
   const draftAction = addAction(actions, 'composer.draft', 'composer.draft', 'display-v1', state.source === 'live');
   const composer = node(
     'composer',
@@ -1186,9 +1145,9 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
       subject_bound: Boolean(state.subject_id),
       append_action: appendAction,
       append_enabled: canAppend,
-      steer_action: steerAction,
-      steer_enabled: canSteer,
-      steer_available: state.source === 'live' && state.capabilities.steer,
+      editing: editTarget ? { late: !isLocalOnly(editTarget) && editTarget.receipt !== 'accepted' } : undefined,
+      cancel_edit_action: cancelEditAction,
+      edit_latest: latestEditable && { node_id: latestEditable.node_id, action: latestEditable.props.edit_action },
       attachments: state.attachments,
       attach_action: attachAction,
       attach_enabled: canAttach,
@@ -1198,7 +1157,7 @@ export function buildProjection(state: UiState, revision: number): UiProjection 
     },
     [],
     {
-      action_refs: [draftAction, appendAction, steerAction, attachAction, detachAction],
+      action_refs: [draftAction, appendAction, cancelEditAction, attachAction, detachAction],
       a11y: { label: m('composer.appendLabel') },
       layout: { hidden: false },
     },

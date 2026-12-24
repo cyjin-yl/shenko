@@ -511,13 +511,13 @@ export function ConfigSurface({ node, projection, emit }: { node?: UiNode; proje
             <Icon name="chevron" size={13} />
             <span>{t('inspector.capabilities')}</span>
             <span className="inspector-disclosure-meta">
-              {caps.append ? t('composer.append') : t('common.unavailable')}
-              {caps.steer ? ` · ${t('composer.steer')}` : ''}
+              {caps.append ? t('composer.send') : t('common.unavailable')}
+              {caps.steer ? ` · ${t('config.steer')}` : ''}
             </span>
           </DisclosureTrigger>
           <DisclosureContent kind="facts">
             <dl className="facts is-compact">
-              <Fact label={t('composer.append')} value={caps.append ? caps.durable_input_receipts ? t('config.durableAvailable') : t('config.transportAvailable') : t('common.unavailable')} />
+              <Fact label={t('composer.send')} value={caps.append ? caps.durable_input_receipts ? t('config.durableAvailable') : t('config.transportAvailable') : t('common.unavailable')} />
               <Fact label={t('config.steer')} value={caps.steer ? t('config.boundaryAvailable') : t('config.notOffered')} />
               <Fact label={t('config.selectionReceipt')} value={caps.durable_input_receipts ? t('config.storeReceipt') : t('common.unavailable')} />
               <Fact label={t('config.streaming')} value={caps.streaming ? t('config.streamingAvailable') : t('config.committedOnly')} />
