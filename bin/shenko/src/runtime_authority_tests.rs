@@ -1323,3 +1323,21 @@ fn recover_ordered_request(point: PausePoint) -> Result<()> {
         Ok(())
     })
 }
+
+/// A self-owning subject root is the owner-chain boundary: its admission
+/// position retains the root record exactly once. Pushing the root a second
+/// time would freeze duplicate task identities in the admission's read
+/// scope, so cancelling the root itself must commit cleanly.
+#[test]
+fn self_owned_subject_root_admission_commits_without_duplicate_identity() -> Result<()> {
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let authority = runtime(&fixture.0, &store)?;
+    let (head, _) = store.load_subject(agent)?;
+    let root = head.subject_root_task_id;
+    store.request_native_cancellation(root, EntityId::new(),
+        EntityId::new(), "fixture self-owned root admission", AbortScope::Task)?;
+    assert!(store.get_task(root)?.context("fixture root missing")?
+        .record_revision > RecordRevision(0));
+    assert!(authority.recovery_required().is_none());
+    Ok(())
+}
