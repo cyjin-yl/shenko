@@ -5631,6 +5631,40 @@ fn canonical_native_t2_keeps_original_e1_through_settlement_restart_and_foreign_
 }
 
 #[test]
+fn a_superseded_plan_is_dropped_and_never_blocks_its_action_or_the_next_start() -> Result<()> {
+    use shenko_store::child::NativeDispatchTransition::Won;
+    let fixture = NativeT2Fixture::with_tasks(true, false)?;
+    let ctx = &fixture.child.as_ref().context("dispatch claim")?.invocation;
+    let connection = rusqlite::Connection::open(fixture.dir.join("head.db"))?;
+    let prepared = |action: &str| -> Result<i64> {
+        let action = shenko_types::ids::EntityId::derived("commit-admission-action-v1", action.as_bytes());
+        Ok(connection.query_row("SELECT count(*) FROM control_prepared_transitions WHERE action_id=?1",
+            [action.to_string()], |row| row.get(0))?)
+    };
+
+    let live = arm_dispatch_probe(&fixture.store, ctx, "superseded-while-running");
+    let position = format!("attempt/{}/dispatch", live.1);
+    fixture.state.lock().supersede = true;
+    let refused = fixture.store.commit_native_dispatch(ctx, live.0, live.1);
+    assert!(matches!(&refused, Err(error) if error.to_string().contains("changed before its authority plan was ordered")), "{refused:#?}");
+    assert_eq!(prepared(&position)?, 0);
+    assert_eq!(fixture.store.commit_native_dispatch(ctx, live.0, live.1)?, Won, "a new plan is a first send");
+
+    let stopped = arm_dispatch_probe(&fixture.store, ctx, "superseded-across-restart");
+    let position = format!("attempt/{}/dispatch", stopped.1);
+    fixture.state.lock().fail_before_choose = true;
+    assert!(fixture.store.commit_native_dispatch(ctx, stopped.0, stopped.1).is_err());
+    assert_eq!(prepared(&position)?, 1);
+    let reopened = fixture.reopen()?;
+    fixture.state.lock().supersede = true;
+    let recovery = reopened.resume_prepared_step_commits(fixture.agent)?;
+    assert_eq!((recovery.applied, recovery.superseded, recovery.unresolved.len()), (0, 1, 0));
+    assert_eq!(prepared(&position)?, 0);
+    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.superseded, 0);
+    Ok(())
+}
+
+#[test]
 fn canonical_native_t2_completing_and_finish_recover_as_separate_atomic_results() -> Result<()> {
     use shenko_store::ControlRecoveryOutcome;
     use shenko_types::{evidence::EvidenceReceipt, ids::EntityId,
