@@ -52,7 +52,7 @@ use shenko_types::{
     object::*,
     operation::*,
     output::{
-        ModelChildBudget, ModelChildReplyGrant, ModelChildSpec, ModelChildTool, PublicationTarget,
+        ModelChildBudget, ModelChildSpec, ModelChildTool, PublicationTarget,
     },
     subject::{BudgetHint, DelegationIntent, PublicationIntent, ReplyGrant},
     task::*,
@@ -62,7 +62,6 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
-use uuid::Uuid;
 
 use shenko_kernel::task::{
     ChildToolCall, ChildToolOutcome, ChildToolRuntime, NativeTaskDescriptor, NativeTaskHandler,
@@ -3469,6 +3468,7 @@ fn cognition_grant(
 #[cfg(test)]
 mod grant_account_tests {
     use super::*;
+    use shenko_types::output::ModelChildReplyGrant;
 
     fn binding() -> ProviderBinding {
         ProviderBinding::Local {
