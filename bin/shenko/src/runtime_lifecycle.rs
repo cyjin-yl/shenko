@@ -15,6 +15,7 @@ pub(crate) struct RuntimeState {
     pub(crate) model_health_monitor: Option<tokio::task::JoinHandle<()>>,
     pub(crate) hook_pump: Option<tokio::task::JoinHandle<()>>,
     pub(crate) installed_wasi_watcher: Option<tokio::task::JoinHandle<Result<()>>>,
+    pub(crate) plugin_watcher: Option<tokio::task::JoinHandle<()>>,
     pub(crate) inference: Option<crate::runtime_inference::InferenceTask>,
     pub(crate) native_child: Option<Arc<shenko_subject::NativeChildService>>,
     pub(crate) startup_pause_applied: bool,
@@ -86,6 +87,7 @@ pub(crate) async fn run(
     for (name, worker) in [
         ("model health monitor", state.model_health_monitor.take()),
         ("runtime hook pump", state.hook_pump.take()),
+        ("plugin host", state.plugin_watcher.take()),
     ] {
         if let Some(worker) = worker
             && let Err(cleanup) = worker.await

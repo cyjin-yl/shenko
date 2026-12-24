@@ -7397,6 +7397,144 @@ impl shenko_kernel::task::NativeTaskHandler for UpdatedHandler {
     }
 }
 
+/// An action that ends before it arms an operation had no effect. Its owner
+/// gets that as a result, not a silent parked task.
+#[tokio::test]
+async fn an_action_that_never_started_answers_its_owner() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    use shenko_types::{authority::*, error::ControlPreparationRecord};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Local(CommitAuthorityStamp);
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    impl CommitAuthorityProvider for Local {
+        fn source_id(&self) -> &str { &self.0.source_id }
+        fn prepare(&self, _: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> { Ok(None) }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(Guard(self.0.clone())))
+        }
+    }
+    struct Scripted(GatedHandler, AtomicBool);
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for Scripted {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> { self.0.descriptor() }
+        async fn execute(&self, invocation: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+            let case = invocation.input["case"].as_str().unwrap_or_default().to_owned();
+            anyhow::ensure!(case != "invalid", "search requires query");
+            if case == "replaced" || (case == "moved" && !self.1.swap(true, Ordering::SeqCst)) {
+                let id = invocation.task.agent_id;
+                return Err(ShenkoError::ControlPreparationChanged { subject_id: id,
+                    record: ControlPreparationRecord::SubjectHead, record_id: id, expected_revision: 1, actual_revision: 2 }.into());
+            }
+            self.0.execute(invocation).await
+        }
+        async fn reconcile(&self, task: &TaskRecord, operation: EntityId) -> anyhow::Result<OperationRecord> {
+            self.0.reconcile(task, operation).await
+        }
+    }
+    let gated = |store: &Arc<Store>| GatedHandler { store: store.clone(), started: Default::default(),
+        release: Default::default(), hold_reconcile: false };
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let head = store.load_subject(agent)?.0;
+    store.attach_commit_authority(Arc::new(Local(CommitAuthorityStamp { source_id: "local".into(),
+        holder_id: EntityId::new(), subject_id: agent, branch_id: head.branch_id.clone(),
+        revision: shenko_types::object::Digest::blake3(b"local") })))?;
+    store.activate_runtime_authority(&head)?;
+    (subject.head, subject.step) = store.load_subject(agent)?;
+    store.start_subject_dispatcher()?;
+    let generation = subject.head.software_generation.clone();
+    let service = Arc::new(crate::NativeChildService::new(store.clone(), generation.clone()));
+    service.install(Arc::new(Scripted(gated(&store), AtomicBool::new(false))))?;
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    commit_output(&store, &mut subject, 1, &[], concat!(
+        "[delegate:cognition.unit.read:1] {\"case\":\"invalid\"}\n",
+        "[delegate:cognition.unit.read:1] {\"case\":\"moved\"}\n",
+        "[delegate:cognition.unit.read:1] {\"case\":\"replaced\"}\n委派。",
+    )).await;
+    let mut tasks = std::collections::BTreeMap::new();
+    for (_, task) in store.native_task_candidates_after(None, 8)? {
+        tasks.insert(store.native_task_input(&task)?["case"].as_str().unwrap().to_owned(), task.task_id);
+    }
+    let answer = async |service: &Arc<crate::NativeChildService>, case: &str| {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                service.run_once().await?;
+                if let Some(result) = store.native_task_result(tasks[case])? { break anyhow::Ok(result) }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await?
+    };
+    let refused = answer(&service, "invalid").await?;
+    assert!(matches!(refused.outcome, TaskOutcome::Failed { .. }));
+    assert_eq!(refused.result, Some(serde_json::json!({"error": "search requires query", "executed": false})));
+    assert_eq!(store.external_operation(refused.operation_id)?.effect_status, shenko_types::operation::EffectStatus::None);
+    assert!(matches!(answer(&service, "moved").await?.outcome, TaskOutcome::Succeeded),
+        "a step of the subject does not end the actions it is waiting for");
+    assert!(store.native_task_result(tasks["replaced"])?.is_none());
+
+    // After an update only the new executable is installed.
+    let updated = Arc::new(crate::NativeChildService::new(store.clone(), generation));
+    assert!(updated.run_once().await.is_ok());
+    assert!(store.native_task_result(tasks["replaced"])?.is_none(), "its handler may still be registered");
+    updated.install(Arc::new(UpdatedHandler(gated(&store))))?;
+    let replaced = answer(&updated, "replaced").await?;
+    assert!(matches!(replaced.outcome, TaskOutcome::Failed { .. }));
+    assert!(replaced.result.unwrap()["error"].as_str().unwrap().contains("an update replaced the program"));
+    Ok(())
+}
+
+/// The dispatcher settles an earlier action between the preparation of a step
+/// commit and its apply. Both commits are valid, and the receipt comes after
+/// the facts of the step.
+#[tokio::test]
+async fn a_step_commits_while_an_earlier_action_is_settled() -> anyhow::Result<()> {
+    use shenko_types::authority::*;
+    use std::sync::{Weak, atomic::{AtomicUsize, Ordering}};
+    struct Between(CommitAuthorityStamp, Weak<Store>, AtomicUsize);
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    impl CommitAuthorityProvider for Between {
+        fn source_id(&self) -> &str { &self.0.source_id }
+        fn prepare(&self, _: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+            if let Some(store) = self.1.upgrade() {
+                let settled = store.settle_subject_memory().map_err(|error| ShenkoError::conflict(format!("{error:#}")))?;
+                self.2.fetch_add(settled, Ordering::SeqCst);
+            }
+            Ok(None)
+        }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(Guard(self.0.clone())))
+        }
+    }
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let head = store.load_subject(agent)?.0;
+    let provider = Arc::new(Between(CommitAuthorityStamp { source_id: "local".into(), holder_id: EntityId::new(),
+        subject_id: agent, branch_id: head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"local") },
+        Arc::downgrade(&store), AtomicUsize::new(0)));
+    store.attach_commit_authority(provider.clone())?;
+    store.activate_runtime_authority(&head)?;
+    (subject.head, subject.step) = store.load_subject(agent)?;
+    store.start_subject_dispatcher()?;
+    commit_output(&store, &mut subject, 1, &[], "[remember] the first fact\n记下。").await;
+    assert_eq!(provider.2.load(Ordering::SeqCst), 0);
+    let second = commit_output(&store, &mut subject, 2, &[], "[remember] the second fact\n再记一条。").await;
+    assert_eq!(provider.2.load(Ordering::SeqCst), 1, "the first action was settled during the second commit");
+
+    let history = store.branch_history_range(EntityId(head.branch_id.0), 1, i64::MAX)?;
+    let place = |found: &dyn Fn(&serde_json::Value) -> bool| history.iter()
+        .filter(|event| found(&serde_json::from_str(&event.data).unwrap())).map(|event| event.seq).collect::<Vec<_>>();
+    let step = place(&|data| data["source"] == "subject_step" && data["step_id"] == second.to_string());
+    let receipt = place(&|data| data["source"] == "subject_intent_receipt");
+    assert!(!step.is_empty() && receipt.len() == 1 && step.iter().all(|seq| *seq < receipt[0]), "{step:?} {receipt:?}");
+    Ok(())
+}
+
 /// C04 restart: a fresh Store/runtime registry starts its own epoch counter. A
 /// task offered by the previous artifact and never claimed is parked while the
 /// plugin is absent, then started by the artifact an update installed.

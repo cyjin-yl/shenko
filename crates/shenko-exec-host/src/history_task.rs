@@ -119,6 +119,15 @@ impl HistoryHandler {
         self.seal_bytes(&serde_json::to_vec(value)?, schema)
     }
 
+    /// A range that starts behind the last event finds nothing. The caller
+    /// then used another number, such as the `seq` of a commit.
+    fn ensure_within_history(&self, session_id: EntityId, filter: &SessionEventFilter) -> Result<()> {
+        let last = self.store.branch_history_leaf_seq(session_id)?.unwrap_or(0);
+        ensure!(filter.from_seq <= last, "from_seq {} is behind the last history event, which has seq {last}; \
+            the seq in a commit_ref counts commits, not history events", filter.from_seq);
+        Ok(())
+    }
+
     fn freeze(&self, value: serde_json::Value, session_id: EntityId) -> Result<FrozenInput> {
         let HistoryInput {
             op,
@@ -160,6 +169,7 @@ impl HistoryHandler {
             event_types,
             roles,
         };
+        self.ensure_within_history(session_id, &filter)?;
         if !matches!(op, HistoryOp::Obligations | HistoryOp::ReadObligation) {
             ensure!(obligation_id.is_none() && after.is_none(), "raw history queries do not accept obligation coordinates");
         }
@@ -370,30 +380,27 @@ impl HistoryHandler {
             FrozenQuery::Search { query, filter } => {
                 let events = self
                     .store
-                    .search_session_events(frozen.session_id, query, filter)?;
+                    .search_branch_history(frozen.session_id, query, filter)?;
                 Ok((
                     collection_result("search", frozen.session_id, filter, events, Some(query)),
                     OperationOutcome::Succeeded,
                 ))
             }
             FrozenQuery::List { filter } => {
-                let events = self.store.list_session_events(frozen.session_id, filter)?;
+                let events = self.store.list_branch_history(frozen.session_id, filter)?;
                 Ok((
                     collection_result("list", frozen.session_id, filter, events, None),
                     OperationOutcome::Succeeded,
                 ))
             }
             FrozenQuery::ReadEvent { event_id } => {
-                let event = self
-                    .store
-                    .session_event(*event_id)?
-                    .filter(|event| event.session_id == frozen.session_id);
+                let event = self.store.branch_history_event(frozen.session_id, *event_id)?;
                 Ok(read_result(frozen.session_id, *event_id, None, event))
             }
             FrozenQuery::ReadSeq { seq } => {
                 let event = self
                     .store
-                    .session_events_range(frozen.session_id, *seq, *seq)?
+                    .branch_history_range(frozen.session_id, *seq, *seq)?
                     .into_iter()
                     .next();
                 Ok(read_result(
@@ -776,6 +783,8 @@ mod tests {
         assert_eq!(long["events"][0]["seq"], 4);
         assert_eq!(long["events"][0]["data_preview_match_visible"], false);
         assert_eq!(long["events"][0]["data_preview"].as_str().unwrap().chars().count(), MAX_PREVIEW_CHARS);
+        let commit_number = handler.freeze(serde_json::json!({"op":"search", "query":"needle", "from_seq":2_493_700}), session_id);
+        assert!(commit_number.unwrap_err().to_string().contains("which has seq 4"));
         let obligations = query(serde_json::json!({"op":"obligations","limit":1}));
         assert_eq!(obligations["page"]["total_open"], 0);
         assert_eq!(obligations["page"]["obligations"], serde_json::json!([]));

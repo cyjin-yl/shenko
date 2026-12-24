@@ -1272,8 +1272,7 @@ impl Store {
         &self,
         expected_head: &SubjectBranchHead,
     ) -> Result<bool, ShenkoError> {
-        let key = step_successor_position_key(expected_head);
-        let action_id = EntityId::derived("commit-admission-action-v1", key.as_bytes());
+        let action_id = step_commit_action(expected_head);
         let conn = self.ledger.conn.lock();
         let exists: bool = conn
             .query_row(
@@ -1672,7 +1671,7 @@ impl Store {
 
     /// Validate the authored S1 controls before the decision is durable:
     /// dispositions carry an audit reason unless they merely acknowledge,
-    /// priority dispositions name a review time, attention switches are
+    /// attention switches are
     /// bounded, and every applied steering record binds to a real admitted
     /// steer submission whose event was actually selected into this step's
     /// sealed S0.
@@ -1692,11 +1691,6 @@ impl Store {
             {
                 return Err(ShenkoError::conflict(
                     "disposition requires a reason unless acknowledged",
-                ));
-            }
-            if disposition.priority.is_some() && disposition.review_after.is_none() {
-                return Err(ShenkoError::conflict(
-                    "priority disposition requires a review time",
                 ));
             }
         }
@@ -2326,6 +2320,11 @@ pub fn configure_sqlite(conn: &Connection) -> Result<()> {
 /// semantics and continue only through their original provider binding.
 pub(crate) fn admitted_input_plan_schema(version: Option<u64>) -> bool {
     matches!(version, Some(12..=18))
+}
+
+/// The admitted action that commits the step after `head`.
+pub(crate) fn step_commit_action(head: &SubjectBranchHead) -> EntityId {
+    EntityId::derived("commit-admission-action-v1", step_successor_position_key(head).as_bytes())
 }
 
 fn step_successor_position_key(head: &SubjectBranchHead) -> String {

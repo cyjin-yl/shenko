@@ -165,6 +165,13 @@ attempt、evidence 与 T2，走的是主体委派时完全相同的 handler、au
 或 `reconcile`，不创建 T2、不重放效果。原始引用先于有界诊断正文；正文超限仍按工具
 结果预算裁剪，完整证据由引用指认。没有 E1 时才保留“尚无持久结果”的未知提示。
 
+**没有 operation 的失败是确定的失败。** handler 在登记 operation 之前报错（输入不合
+schema、缺字段）时，什么都没有发出：任务停在 `handler_failed`，不再被认领。下一模型步
+读到 `failed: <原因>; nothing was executed`，可以改正后重新调用。这样的子任务不算未完成的
+工作，不阻止外层 child 收束；它自己名下若还有未决子任务，仍按那些子任务计算。已登记
+operation 的任务不适用本条：效果未决时外层 child 继续等待对账。这条规则对所有 handler
+成立，因为任何效果都必须先登记 operation。
+
 ### 4.1 嵌套的模型 child
 
 `kind = "model.child"` 的工具调用是一个**真实的嵌套 child 运行**：它有自己的冻结合同、
@@ -177,6 +184,8 @@ attempt、evidence 与 T2，走的是主体委派时完全相同的 handler、au
   T1 同样扣减本任务 token/step 额度。成功、取消、Unknown 和重启均不退款，未使用
   的子额度不会自动转授给下一兄弟或继续链。原有安装从原 T1 和已冻结子任务重建余额，
   缺失或损坏的原件不能按零消费计算。
+* 一个工具任务自己再发起工具调用时（例如 [`bash`](wasm-tools.md#bash-child) 里的命令），
+  每次调用同样从所有者链上最近的 model child 扣一次工具额度，不能用中间任务绕开预算。
 * 工具预算在**每次调用准入**时检查，一次模型输出中的批量调用不能越界；拒绝原因
   与调用身份持久保存。零工具余额仍允许在剩余 token/step 额度内生成纯文本或最终总结。
 * provider 的终止成功与控制语法有效性分别记录。无效控制保留原输出及结构诊断，
@@ -394,6 +403,9 @@ outcome 与其原始 E1 保持不变。修复前 run 可能会被误记为 `Comp
 的配对，见 `child-provider-terminal-facts-20261104.json`。旧记录不改写，新代码按
 原样读取。E1 已落盘但 run-result 尚未生成时，恢复按已有失败步收束，不发送下一步。
 完整 SPEC 验收、真实模型行为与所有恢复组合仍需分别验证。
+
+嵌套 child 的运行在生成之外出错时，以 `termination = run_stopped` 和 `Failed` 收束，`answer` 带原因，
+外层 child 不再等待它。仍有结果未知的 step 时不收束，保留原来的未知状态。
 
 有限验证（2026-11-04）：`subject-controls-verification-r6` 的 65 项主体库回归通过，
 包括真实 broker 已落 E1、handler 不再被 poll、run-result 尚不存在时替换服务与

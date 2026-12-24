@@ -61,7 +61,7 @@
 5. 写入单元：`unit_id = tool.<name>`，版本即请求的版本，工件是模块字节（内联）或指针文档（分块）。
 6. 同名同版本：字节完全相同则已存在（集合安装记为 `already_present`，不重复安装）；字节不同则是 `TOOL_INSTALL_CONFLICT`，绝不原地覆盖。
 
-执行（`shenko tool exec` 与 `wasi.exec`）永远重新解析本安装的单元清单、重新校验工件身份、重新判定真实 ABI，从不信任物化出来的副本。从 shell 调用授予的工具（目标，尚未实现）使用同样的授权、身份校验和回执。`shenko_wasm::tool_module_with_store(&node, &record, &content_store)` 按记录里的存储类取字节：内联的从节点对象库取，分块的从 CAS 分块重组（逐块校验摘要，再校验整体身份）。`tool_module` 只处理内联工件，遇到分块工件以 `TOOL_ARTIFACT_OUT_OF_LINE` 拒绝——那是调用方用错解析器的信号，不是用户可读的拒绝理由。
+执行（`shenko tool exec` 与 `wasi.exec`）永远重新解析本安装的单元清单、重新校验工件身份、重新判定真实 ABI，从不信任物化出来的副本。从 [shell](#bash-child) 调用授予的工具使用同样的授权、身份校验和回执。`shenko_wasm::tool_module_with_store(&node, &record, &content_store)` 按记录里的存储类取字节：内联的从节点对象库取，分块的从 CAS 分块重组（逐块校验摘要，再校验整体身份）。`tool_module` 只处理内联工件，遇到分块工件以 `TOOL_ARTIFACT_OUT_OF_LINE` 拒绝——那是调用方用错解析器的信号，不是用户可读的拒绝理由。
 
 ## 具名目标的真实状态
 
@@ -70,7 +70,7 @@
 | 目标 | 上游 | 许可证 | 真实兼容类别 | 当前状态与理由 |
 | --- | --- | --- | --- | --- |
 | toybox | landley/toybox 0.8.15 | BSD-3-Clause | W0（标准组件） | 已有真实工件：91 个 WASI preview1 applet，保存在构建目录、不在仓库里，按 applet 逐个安装，安装后验收尚未执行；含 `grep`、`find`、`cat`、`ls`、`sed`，不含 `sh`；未被移植的 applet 不在其列（`uptime` 需要 `sysinfo()`/utmp，preview1 下无诚实实现，已从 `miniconfig.wasi` 移除而不是伪造） |
-| shell | 待选定 | 待选定 | 待选定 | 未实现，`NAMED_TARGETS` 也没有这一项。preview1 没有进程创建，管线与命令调用需要运行时把命令分派给已安装的 WASM 工具和本次授予的工具；宿主 `bash` 不能冒充 |
+| shell | just-bash 3.6.5 + QuickJS-NG，`ports/bash-wasi` | Apache-2.0 与 MIT | W0 | 已实现，见[模型 child 的 shell](#bash-child)；`NAMED_TARGETS` 没有这一项 |
 | gcc-wasm | wasi-sdk 34（clang/lld）与 GCC hosted/target 构建 | Apache-2.0 WITH LLVM-exception（clang）、GPL-3.0-or-later（gcc） | W0 | 待验证。保留的 wasi-sdk 是**宿主侧**工具链，它产出 wasm32-wasip1 模块；它是 [§8.2](wasm-tools.md#spec-8-2) 里“输出目标”那一侧，不是“编译器自身运行在 WASM 里”那一侧，两种含义不能互相顶替 |
 | git | git/git | GPL-2.0-only | W2 | 未解决。运行时已提供按目标准入的 socket（`shenko_wasm::NetworkAdmission`，客体垫片在 `crates/shenko-wasm/ports/wasi-net/`），传输不再是缺口；缺的是移植本身：credential helper 与内建命令分派须在模块内实现，https 需要编译进 WASM 的加密后端。取得与构建说明在 `crates/shenko-wasm/ports/git-wasi/`，状态为 `unported` |
 | gh | cli/cli | MIT | W2 | 未解决。Go 的 `GOOS=wasip1` 构建不带 socket，按原样构建无法调用 API；运行时的准入 socket 已存在，需要一个真正使用它的 wasip1 构建，并替代浏览器、钥匙串与编辑器等辅助功能。说明在 `crates/shenko-wasm/ports/gh-wasi/`，状态为 `unported` |
@@ -79,7 +79,7 @@
 
 每个未解决目标都保留了移植路线与独立验收条件，不写成“已支持”。执行位置也如实标注：真实 WASM、WASM + host imports、native/remote 三者不混用标签。
 
-shell 与 ssh、git、gh、tea、gcc-wasm 这五个具名目标都仍然是**未完成的产品目标**。shell 不是具名目标，它在上表单独列出，尚未选定上游。上表里的条目只记录当前真实状态，不是交付本身：ssh 已有配方、真实工件与一次真实 OpenSSH 旅程，仍缺安装后验收与未覆盖功能；git、gh、tea 只有取得说明与 `PORT-STATUS.json`，尚无移植与工件；gcc-wasm 尚无在 WASM 内运行的编译器工件。没有用目录条目、宿主同名命令或标签去替代它们。
+ssh、git、gh、tea、gcc-wasm 这五个具名目标都仍然是**未完成的产品目标**。shell 不是具名目标，它在上表单独列出。上表里的条目只记录当前真实状态，不是交付本身：ssh 已有配方、真实工件与一次真实 OpenSSH 旅程，仍缺安装后验收与未覆盖功能；git、gh、tea 只有取得说明与 `PORT-STATUS.json`，尚无移植与工件；gcc-wasm 尚无在 WASM 内运行的编译器工件。没有用目录条目、宿主同名命令或标签去替代它们。
 
 ### 已经查清的移植前提（来自保留的源码与工具链，不是转述）
 
@@ -131,6 +131,69 @@ toybox 端口在 `crates/shenko-wasm/ports/toybox-wasi/`：上游归档与 wasi-
 - 身份与来源凭据是字节的纯函数：同一批字节无论被清单、回执还是安装读到，都得到同一个 blake3 身份与同一个 sha256 来源凭据。重新生成清单只会让清单自身的字段与字节不同，不会让任何 applet 的身份“变化”。
 - 依赖的外部事实：`shenko_store::ContentStore::new` 返回 `Result`；本切片的代码不自己构造 `ContentStore`，只接收已打开的 `Store` 的 `cas`。
 
+<a id="bash-child"></a>
+## 模型 child 的 shell：`bash`
+
+`bash` 第 1 版是 native child kind（`crates/shenko-exec-host/src/bash_task.rs`），输入 `{"command":"…","timeout_secs"?}`。它在 WASM 沙箱里对受管工作区执行一行命令或一段脚本；授给同一个 model child 的其他工具在这个 shell 里也是命令。它是下面 §8.2 表里“sh 与基本 userland”一行的当前实现。主体自己没有这个能力，[主体的工具边界](subject-runtime.md)不变；没有 model child 祖先的 `bash` 任务在执行前拒绝。
+
+### 引擎的选择与依据
+
+模块是 just-bash 3.6.5（TypeScript 写的 bash 与常用文本命令）编译成 QuickJS-NG 字节码，和引擎一起用 wasi-sdk 34 链接成一个 WASI preview1 模块。端口在 [`ports/bash-wasi`](../../crates/shenko-wasm/ports/bash-wasi/README.md)。
+
+| 候选 | 看到的事实 | 结论 |
+| --- | --- | --- |
+| just-bash + QuickJS-NG | 2.5 MB 一个模块，跑在现有 preview1 linker 上。管线、重定向、heredoc、循环、函数、数组、通配、`$(…)`，以及 awk、sed、jq、rg、sort、find、xargs、diff、gzip 都实际运行过。编译缓存后启动约 0.17 秒；5 万行的 seq、sort、grep、wc 管线约 1.5 秒；2 万次循环约 2.9 秒 | 采用 |
+| brush（Rust） | 上游把 WASI 标为 experimental，目标是 preview3，说明里写有许多重大缺口；它的 WASM 进程层直接回答不能启动进程，文本命令只是可选附加。只读了源码，没有构建 | 需要另一套 WASI linker，仍缺文本命令 |
+| 自己写解析器与执行器 | 没有尝试 | 新代码最多，语法兼容性最差 |
+
+命令都是 shell 进程内的函数，所以不需要 preview1 没有的进程派生。
+
+### 工具桥
+
+宿主为每次执行建立一条已连接的本地流，把一端作为已打开的描述符交给 guest（环境变量 `SHENKO_HOST_STREAM`）。guest 不能自己打开连接。每次工具调用是一行 JSON `{id, kind, version, input}`，回答是一行 `{id, outcome, result}`，一次只有一个调用。
+
+- 宿主从任务的所有者链找到最近的 model child，自己核对它的授权；guest 说什么都不能扩大授权。`bash` 与 `model.child` 不能从 shell 里调用。
+- 每次调用是 `bash` 任务下一个普通的持久子任务，走同样的 T1、E1、T2。预算在创建子任务的同一事务里从最近的 model child 扣除，见[工具预算](model-children.md)。
+- 子任务身份由 `bash` 的 operation 身份和调用序号推出，同一个调用不会执行两次。
+- 取消、期限和 child 结束都会停止 shell，并等正在进行的调用收束。等工具的时间也算在期限内；期限到了，宿主先取消正在进行的调用，再让 shell 交回已经打印的内容。
+- 工具在登记 operation 之前就拒绝输入时，这次调用是失败，不会挡住 `bash` 任务和 child 的收束。
+- 认父任务的工具要认所有者链上最近的 model child（`Store::model_child_above`），因为经 shell 发起时直接父任务是 `bash`。`napcat.conversations` 与 `tmux.seat` 按此核对。
+- 宿主崩溃后，中断的命令记为 `Interrupted`、作用 `Partial`，不再执行。它发起过的调用各自保留结果。
+
+### 工具怎样成为命令
+
+表的类型是 `shenko_kernel::task::ShellTool`，由 `ChildToolRuntime::shell_tools` 从活动的 handler 投影，不另建登记。一个 `NativeTaskHandler`（内置或插件）用 `shell_command()` 给出 `ShellCommand { name, positional }`，用 `input_schema()` 给出字段。
+
+- 命令名由 `ShellCommand::validate` 检查：小写字母、数字、`-`、`_`，不能是 shell 的关键字、内建命令、文本命令，也不能是 `tool` 或 `browser`。插件宿主在安装时用同一个检查拒绝；投影时不合格或已被同一 child 的前一个工具占用的名字不成为命令，工具仍可用 `tool <kind>` 调用。
+- 位置参数按 `positional` 的顺序填字段；其余标量字段是 `--field 值`，布尔字段是 `--field`；数组与对象字段写 JSON，数组也可以用逗号分隔。
+- 最后一个位置参数没有给出、而标准输入来自管线时，用管线内容。
+- `tool` 列出全部可用工具，`tool <kind> '<json>'` 调用任何一个，没有短名的工具也可以。
+- 成功的结果写到 stdout；失败写到 stderr，退出码非零。参数错误是 2，被拒绝或失败的调用是 1，未知命令是 127 并列出可用的工具命令。
+- `browser open|read|click|type|screenshot|close` 组合内置的 `browser.*` 工具，用 `default` profile。一个 profile 只有一个会话，所以各 child 共用这个浏览器及其 cookie 与登录，但每个 child 有自己的标签页。会话、标签页和最近看到的页面写在 `/home/.shell/browser/<child>.json`（先写临时文件再改名）；文件缺失或损坏时，`open` 找到已经打开的会话并在其中新开标签页。`close` 关闭自己的标签页，没有别的 child 的标签页时关闭会话。输入租约只在一行命令内沿用，child 轮流取得。工具调用次数：open 3，close 2，其余各 1，每行命令的第一次 click 或 type 再加 1。页面字段依照[浏览器](browser.md)的结果形状。click 与 type 还需要授予 `browser.control` 和 `browser.action`。
+
+### 会保留的和不会保留的
+
+| 会保留 | 不会保留 |
+| --- | --- |
+| 受管挂载里的文件，包括 `/home` | 变量、函数、`cd`、`/tmp`、后台作业 |
+
+每次执行都是新的 shell，从 `/home` 开始。
+
+### 限制
+
+- 时间默认 120 秒，最多 600 秒；内存 512 MiB。回给 child 的 stdout 约 11 KiB、stderr 约 3 KiB，过长时保留首尾并说明。
+- 退出码非零时任务记为 `Failed`，结果里有退出码和两个流。期限到了记为 `Interrupted`、作用 `Partial`，结果里有到那时为止打印的内容和已得到回答的工具调用数。shell 卡在单独一个步骤里（例如一次很长的正则匹配）时，期限后 5 秒强行停止；被取消或 shell 自己崩溃时也一样，打印的内容会丢失，结果会说明。崩溃记为 `Failed`、作用 `Partial`。
+- 没有 python、tar、trap、作业控制和网络命令。`chmod` 不起作用，所有文件都可执行。
+- 文件复制、管线、gzip 和 base64 保持原始字节；`printf '\xff'` 这样写出的单个字节会变成 UTF-8。文件会整个读进内存。没有 `/dev/zero`。
+
+### 交付
+
+二进制不进仓库。发布工作流用固定来源构建模块，放进压缩包的 `share/shenko/wasm/bash.wasm`，同时附回执和许可证。程序启动时把它作为普通工具 `bash` 装进单元清单并选入环境；之后它随安装数据保留。手工安装的 `bash` 不会被覆盖。安装里没有这个模块时，不登记 `bash` 这个 kind。
+
+模块与程序是一对：模块里的 `browser` 命令读这个程序的浏览器结果。`ports/bash-wasi/bash.wasm.sha256` 记录程序所对应的模块，编译进程序；构建脚本得到别的摘要就失败，启动时只安装摘要相符的文件。**自更新只替换可执行文件，不带来模块。** 从没有模块的版本自更新上来的安装仍然没有 `bash`；模块改过以后，自更新的安装会继续用旧模块。两种情况启动日志都会警告并写明要做的事：从同版本的发布压缩包取出 `bash.wasm`，用 `shenko tool install --name bash --abi wasi_preview1 --version <release> --file bash.wasm` 安装后重启。
+
+自己构建的程序没有压缩包，可以构建端口后执行 `shenko tool install --name bash …`，见端口说明。
+
 <a id="spec-8-2"></a>
 <!-- migrated-contract: SPEC:8.2 -->
 ## 8.2 工具清单与真实差距
@@ -151,7 +214,7 @@ toybox 端口在 `crates/shenko-wasm/ports/toybox-wasi/`：上游归档与 wasi-
 
 <!-- /migrated-contract: SPEC:8.2 -->
 
-2026-12-23 补充：shell 的验收还包括：授予的工具可作为命令调用并各自留下回执，未授予的被拒绝；`grep -r` 可直接查 `/memory`、`/skills`、`/tools`、`/history`（[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md)）。用 WASIX 移植还是由本运行时分派命令，尚未选定。
+2026-12-23 补充：shell 的验收还包括：授予的工具可作为命令调用并各自留下回执，未授予的被拒绝；`grep -r` 可直接查 `/memory`、`/skills`、`/tools`、`/history`（[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md)）。命令由 [`bash` 模块](#bash-child)自己分派；`/skills`、`/tools`、`/history` 尚未实现。
 
 <a id="spec-18-8"></a>
 <!-- migrated-contract: SPEC:18.8 -->

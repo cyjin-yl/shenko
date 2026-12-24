@@ -107,6 +107,10 @@
 
 ## 能力与插件
 
+- **工具插件包（`shenko plugin`）** — 已接线：安装、更新、回滚与进程管理；工具作为原生任务定义提供给被授予的模型子代理。插件进程是普通主机进程，不受出网策略限制。
+  - [包格式、版本与调用结果](specs/plugins.md#tool-plugin-packages)；源码 `crates/shenko-compat/src/package.rs`、`crates/shenko-compat-mcp/src/plugin_host.rs`。
+  - 已有的证据是本机夹具进程的测试；真实模型使用尚未取证。
+
 - **DSH 工具兼容（`adapters/dsh`）** — 部分已接线：独立 Node 程序使用上游 Cordis、DSH 工具运行时和 native executor，将明确选定的插件导出为 stdio MCP；现有 `compat.mcp` 连接安装与 native handler 承载调用，Rust 主体与内核没有专用 DSH 分支。
   - [DSH v0 合同与 Why](specs/ecosystem-adapters.md#dsh-tool-compat-v0)；[配置、检查、导入与使用说明](../adapters/dsh/README.md)。
   - `check` 真实装载并清理插件；`profile` 仅生成静态连接资料；`serve` 拥有外部 Node 宿主。Node 是唯一安装权威，Store 是调用/未知结果的事实来源。
@@ -157,14 +161,18 @@
 
 - **工作区文件工具与编辑 profile（shenko-exec-host / CLI）** — 本轮新增读取、搜索、创建及 replace / hashline 互斥装配；持久配置复用 Node Code unit `tools.workspace`，`shenko tool profile inspect/configure/enable/disable` 的改变在下次 runtime start 生效。
   - [工作区工具合同](specs/workspace-tools.md)与[默认选择及可运行诊断](development/workspace-tool-defaults.md)。默认 replace 为推理选取；[首次小模型诊断](evidence/workspace-tools-diagnostic-20261117.json)在主体控制协议阶段失败，尚未到达编辑器成效比较。
-  - 工具仍须由 child 作者显式授予；复用既有 WASI、REPL、SSH，不把本轮接线记成新的 code mode tools callback 桥或 patch 实现；授予的工具成为 WASM shell 的命令是[决定 0015](decisions/0015-unified-wasm-space-2026-12-23.md#shell) 的目标，尚未实现。
+  - 工具仍须由 child 作者显式授予；复用既有 WASI、REPL、SSH，不把本轮接线记成新的 code mode tools callback 桥或 patch 实现；授予的工具成为 WASM shell 的命令是[决定 0015](decisions/0015-unified-wasm-space-2026-12-23.md#shell) ，已由 `bash` 实现。
 
 - **WASM 运行时与家园（shenko-wasm：WasmRuntime、MountSpec、BoundedOutputPipe）** — 已接线（`wasi.exec` 处理器在受管 mount 下执行已安装工具；home manifest 由 seed 准备）
   - `bin/shenko/tests/ssh_wasi_client.rs` 保留单一真实 OpenSSH 旅程，经 CLI 无模型 bootstrap、`tool install` 分块工件、具名 `tool exec` 执行；编译不等于该候选已运行，不替代 native `wasi.exec` T1/E1/T2 验收。运行说明见 [SSH WASI 配方](../crates/shenko-wasm/ports/ssh-wasi/README.md#verification)。
   - [§8](specs/wasm-home.md#spec-8)、[§9](specs/self-update.md#spec-9)、[§10](specs/durable-state.md#spec-10)
   - docs/specs/wasm-home.md
 
-- **统一的 WASM 空间（决定 0015）** — 目标，尚未实现：版本链、`/versions`、`/skills`、`/tools`、`/history`、shell、二进制之外的独立插件与引擎下载都不在主干。今天的起点是 `crates/shenko-wasm/src/checkpoint.rs`、`cow.rs`、`state.rs`、`crates/shenko-repl` 各自的历史，`crates/shenko-store/src/cognitive_root.rs` 中引用家园的根节点，以及 `crates/shenko-memory` 的文档提交；`crates/shenko-memory/src/worker.rs` 的 `flush_documents` 仍会自动发布观察到的改动，待修。
+- **模型 child 的 WASM shell（shenko-exec-host：BashHandler；端口 `crates/shenko-wasm/ports/bash-wasi`）** — 已接线；安装里有 `bash` 模块时登记 `bash` 第 1 版
+  - 授给 child 的工具在 shell 里是命令，每次使用是独立的持久子任务；合同、引擎依据和限制见 [WASM 工具](specs/wasm-tools.md#bash-child)
+  - 真实模块测试 `bash_task::tests::the_real_shell_runs_pipelines_files_and_tools` 需要 `SHENKO_BASH_WASM`；CI 现编模块并运行它，缺少时算失败
+
+- **统一的 WASM 空间（决定 0015）** — 目标，尚未实现：版本链、`/versions`、`/skills`、`/tools`、`/history` 都不在主干。今天的起点是 `crates/shenko-wasm/src/checkpoint.rs`、`cow.rs`、`state.rs`、`crates/shenko-repl` 各自的历史，`crates/shenko-store/src/cognitive_root.rs` 中引用家园的根节点，以及 `crates/shenko-memory` 的文档提交；`crates/shenko-memory/src/worker.rs` 的 `flush_documents` 仍会自动发布观察到的改动，待修。
   - [决定 0015](decisions/0015-unified-wasm-space-2026-12-23.md)、[WASM 家园](specs/wasm-home.md)、[记忆](specs/memory.md#document-first-memory-20261214)、[插件](specs/plugins.md#spec-18-1)、[浏览器](specs/browser.md)
 
 - **WASM 家园 COW（copy_on_write mount）** — 已实现（`crates/shenko-wasm/src/cow.rs`：覆盖层、删除标记、封存提交、fork/merge/promote 与追加式回滚）；默认 `/home`、`/memory` 没有使用它，`workspace.version` 因此默认不注册

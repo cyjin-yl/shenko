@@ -3925,7 +3925,7 @@ fn canonical_s1_capacity_is_local_to_captured_rows_and_retains_the_decision() ->
         let grant = chosen.lock().clone().context("actual bounded canonical admission")?;
         let envelope: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&grant.admission.payload_ref.digest)?)?;
         let reference: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-        assert_eq!(reference.codec.major, 2);
+        assert_eq!(reference.codec.major, 8);
         assert!(reference.bytes < 1024 * 1024, "unchanged read history must not fill the admission");
         let transition: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&reference.digest)?)?;
         let range = transition["tables"].as_array().context("tables")?.iter()
@@ -5209,6 +5209,12 @@ fn canonical_native_arming_keeps_original_intent_without_reissuing_execution() -
     assert_eq!(envelope["action"]["kind"], "native.arm");
     let reference: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
     let transition: serde_json::Value = serde_json::from_slice(&fixture.store.cas.read_object(&reference.digest)?)?;
+    // The read set is the owner chain. A growing step or intent table must
+    // not use up the admission budget of a child's tool call.
+    let complete = transition["rows"]["tables"].as_array().context("arm tables")?.iter()
+        .filter(|table| table["complete_read"] == true)
+        .map(|table| table["before"]["table"]["name"].as_str().unwrap_or_default()).collect::<Vec<_>>();
+    assert_eq!(complete, ["subject_branch_heads", "subject_input_retirements"]);
     assert_eq!(transition["plan"]["operation"], serde_json::to_value(&request)?);
     assert_eq!(transition["plan"]["attempt"], serde_json::to_value(original_attempt)?);
     assert_eq!(transition["plan"]["invocation"], serde_json::to_value(&ctx)?);
@@ -5293,7 +5299,7 @@ fn canonical_native_arming_keeps_original_intent_without_reissuing_execution() -
     let mut substituted: serde_json::Value = serde_json::from_str(data.as_str().context("attempt JSON")?)?;
     substituted["invocation_id"] = serde_json::to_value(EntityId::new())?;
     *data = serde_json::to_value(serde_json::to_string(&substituted)?)?;
-    let bad_ref = fixture.store.cas.seal_object(&serde_json::to_vec(&transition)?, "application/json", "commit-authority", "store-native-arm-transition", 1)?.object;
+    let bad_ref = fixture.store.cas.seal_object(&serde_json::to_vec(&transition)?, "application/json", "commit-authority", "store-native-arm-transition", reference.codec.major)?.object;
     envelope["action"]["transition_ref"] = serde_json::to_value(bad_ref)?;
     let mut fault = chosen.clone();
     fault.admission.payload_ref = fixture.store.cas.seal_object(&serde_json::to_vec(&envelope)?, "application/json", "commit-authority", "commit-admission", 1)?.object;
@@ -6205,7 +6211,11 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     child_ledger.rebind_model(1, &child_profile.0).map_err(anyhow::Error::msg)?;
     let child_window = child_ledger.current().map_err(anyhow::Error::msg)?;
     let child_staged = store.stage_subject_inputs(&child_head, &child_step1, &[])?;
-    let child_leaf = store.branch_history_range(child_scope, 0, i64::MAX)?.last().map(|e| e.seq);
+    let child_history = store.branch_history_range(child_scope, 0, i64::MAX)?;
+    let listed = store.list_branch_history(child_scope, &shenko_store::SessionEventFilter { limit: 50, ..Default::default() })?;
+    assert_eq!(listed, child_history, "a history query after a fork reaches the events before it");
+    assert!(listed.iter().any(|event| event.session_id != child_scope));
+    let child_leaf = child_history.last().map(|e| e.seq);
     let child_s0 = serde_json::json!({
         "schema_version": 12,
         "reconciliation_docket": [],

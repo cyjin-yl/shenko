@@ -12,7 +12,8 @@
 use anyhow::Result;
 use shenko_wasm::{
     AdmittedTarget, MemoryOutputPipe, MountMode, MountSpec, NetworkAdmission, NetworkOperation,
-    WasiCancellation, WasiCommand, WasiRunControl, WasiRunOutcome, WasmRuntime, HOME_GUEST_PATH,
+    PreparedModule, WasiCancellation, WasiCommand, WasiRunControl, WasiRunOutcome, WasmRuntime,
+    HOME_GUEST_PATH, host_stream_pair,
 };
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -330,5 +331,30 @@ fn cancellation_ends_a_guest_blocked_in_a_socket_read() -> Result<()> {
         elapsed < Duration::from_secs(5),
         "a blocked socket read must end on cancellation, took {elapsed:?}"
     );
+    Ok(())
+}
+
+#[test]
+fn a_prepared_guest_talks_to_its_host_and_a_silent_host_cannot_hold_it() -> Result<()> {
+    let module = PreparedModule::new(&wat::parse_str(ECHO_WAT)?)?;
+    let mut runtime = runtime("host-stream");
+    let bounded = |limit| WasiRunControl {
+        deadline: Some(Duration::from_millis(limit)), cancel: None, revocation: None,
+    };
+
+    let (mut host, guest) = host_stream_pair()?;
+    host.write_all(b"answer")?;
+    host.shutdown(std::net::Shutdown::Write)?;
+    let (mut command, stdout) = stdout_command();
+    command.host_stream = Some(guest);
+    command.control = bounded(10_000);
+    assert_eq!(exit_code(runtime.run_prepared_module(&module, command)?), 0);
+    assert_eq!(stdout.contents().as_ref(), b"answer");
+
+    let (_silent, guest) = host_stream_pair()?;
+    let (mut command, _) = stdout_command();
+    command.host_stream = Some(guest);
+    command.control = bounded(200);
+    assert_eq!(runtime.run_prepared_module(&module, command)?, WasiRunOutcome::DeadlineExceeded);
     Ok(())
 }

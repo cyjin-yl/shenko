@@ -314,25 +314,7 @@ pub(crate) fn tool_command(data_dir: &Path, command: ToolCommand) -> Result<()> 
                 "no managed installation at {}; run `shenko start` once",
                 data_dir.display()
             );
-            // Admit any existing tools tree BEFORE mutating state: the same
-            // foreign-content check Bootstrap::validate_target enforces. An
-            // unowned nonempty tools/ directory must fail here rather than be
-            // overwritten by write_package after the import is recorded.
-            let tools_dir = data_dir.join(shenko_wasm::TOOL_DIR_NAME);
-            if tools_dir.exists() && std::fs::read_dir(&tools_dir)?.next().is_some() {
-                let node_check = Node::open_inspect(&data_dir.join("node"))?
-                    .ok_or_else(|| anyhow::anyhow!(
-                        "DATA_PATH_CONFLICT: {} exists but no node installation owns it",
-                        tools_dir.display()
-                    ))?;
-                let roots = node_check.materialization_roots()?;
-                let canonical = tools_dir.canonicalize()?;
-                anyhow::ensure!(
-                    roots.iter().any(|r| std::path::Path::new(r).canonicalize().ok() == Some(canonical.clone())),
-                    "DATA_PATH_CONFLICT: {} is not this installation's tool materialization root",
-                    tools_dir.display()
-                );
-            }
+            tool_install::ensure_owned_tools_root(data_dir)?;
             let store = open_installation_store(data_dir)?;
             let mut node = node_sync::open_node(data_dir, &store)?;
             let request = tool_install::InstallRequest {

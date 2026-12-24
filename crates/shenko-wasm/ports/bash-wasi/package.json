@@ -1,0 +1,13 @@
+{
+  "name": "shenko-bash-wasi",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@noble/hashes": "2.0.1",
+    "fflate": "0.8.2",
+    "just-bash": "3.6.5"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

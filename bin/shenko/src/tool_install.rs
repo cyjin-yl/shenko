@@ -134,6 +134,90 @@ pub fn build_manifest(
     ToolSetManifest::from_receipt(&receipt, meta, artifacts)
 }
 
+/// Refuse a nonempty tools directory that this installation did not write. An
+/// import would overwrite it after the record already exists.
+pub fn ensure_owned_tools_root(data_dir: &Path) -> Result<PathBuf> {
+    let tools_root = data_dir.join(shenko_wasm::TOOL_DIR_NAME);
+    if tools_root.exists() && std::fs::read_dir(&tools_root)?.next().is_some() {
+        let node = Node::open_inspect(&data_dir.join("node"))?.with_context(|| {
+            format!(
+                "DATA_PATH_CONFLICT: {} exists but no node installation owns it",
+                tools_root.display()
+            )
+        })?;
+        let canonical = tools_root.canonicalize()?;
+        ensure!(
+            node.materialization_roots()?
+                .iter()
+                .any(|root| Path::new(root).canonicalize().ok().as_ref() == Some(&canonical)),
+            "DATA_PATH_CONFLICT: {} is not this installation's tool materialization root",
+            tools_root.display()
+        );
+    }
+    Ok(tools_root)
+}
+
+/// How a module that came with the program is marked in the inventory.
+const PACKAGED: &str = "shenko-package";
+
+/// The sha256 of the shell module this program was written for. The module's
+/// `browser` command reads the results of this program's browser tools.
+const SHELL_MODULE_SHA256: &str =
+    include_str!("../../../crates/shenko-wasm/ports/bash-wasi/bash.wasm.sha256");
+
+/// Install the shell module that lies next to the program in a release
+/// (`<prefix>/bin/shenko`, `<prefix>/share/shenko/wasm/bash.wasm`). The copy in
+/// the inventory stays when a program without the file replaces this one, and
+/// a `bash` somebody installed by hand is left alone. Both can leave the
+/// installation without the module this program needs, which the log then says.
+pub fn install_packaged_shell(data_dir: &Path, store: &Store) -> Result<()> {
+    let name = shenko_exec_host::BASH_TOOL;
+    let expected = SHELL_MODULE_SHA256.trim();
+    let mut node = crate::node_sync::open_node(data_dir, store)?;
+    let selected = shenko_wasm::resolve_tool(&node.tool_unit_facts()?, name)
+        .ok()
+        .map(|(record, _)| (record.source.provenance, record.artifact.sha256));
+    if selected.as_ref().is_some_and(|(_, sha256)| sha256.as_deref() == Some(expected)) {
+        return Ok(());
+    }
+    let program = std::env::current_exe()?.canonicalize()?;
+    let path = program
+        .parent()
+        .and_then(Path::parent)
+        .map(|prefix| prefix.join("share/shenko/wasm").join(format!("{name}.wasm")))
+        .filter(|path| path.is_file());
+    let replaceable = selected.as_ref().is_none_or(|(provenance, _)| provenance == PACKAGED);
+    let Some(path) = path.filter(|_| replaceable) else {
+        tracing::warn!(
+            installed = ?selected.and_then(|(_, sha256)| sha256),
+            expected,
+            "this installation does not have the shell module of this program; install \
+             share/shenko/wasm/bash.wasm of its release archive with `shenko tool install \
+             --name bash --abi wasi_preview1 --version <release> --file bash.wasm` and restart"
+        );
+        return Ok(());
+    };
+    let request = InstallRequest {
+        name: name.into(),
+        version: format!("packaged-{}", &expected[..16]),
+        abi: ToolAbi::WasiPreview1,
+        entrypoint: format!("/tools/{name}"),
+        source: ToolSource {
+            uri: "crates/shenko-wasm/ports/bash-wasi".into(),
+            release: env!("CARGO_PKG_VERSION").into(),
+            provenance: PACKAGED.into(),
+        },
+        license: Some("Apache-2.0 AND MIT".into()),
+        sha256: Some(expected.into()),
+        path,
+        capabilities: shenko_node::PackageDeclaration::default(),
+    };
+    let tools_root = ensure_owned_tools_root(data_dir)?;
+    let installed = install_one(&mut node, store, &tools_root, &request)?;
+    sync_environment(&mut node, &[(installed.unit_id, installed.version)])?;
+    Ok(())
+}
+
 /// Install one artifact into the installation's unit inventory.
 pub fn install_one(
     node: &mut Node,

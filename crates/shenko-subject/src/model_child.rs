@@ -513,6 +513,8 @@ enum ModelChildTermination {
     GenerationFailed,
     /// Invalid controls remained when the existing finite repair budget ran out.
     ProtocolInvalid,
+    /// The run stopped with an error outside a generation.
+    RunStopped,
     /// Interactive input asked the running generation to yield. The original
     /// provider request finished and its transcript/effects remain in E1.
     Cancelled,
@@ -585,7 +587,7 @@ pub(crate) fn check_continuation_allocations(store: &Store, intents: &[Delegatio
 /// A deterministic identity derived from stable facts. The same facts always
 /// produce the same identity, so a restarted child reuses its own steps and
 /// tool calls instead of creating a second run.
-fn derived_id(namespace: &str, parts: &[&str]) -> EntityId {
+pub fn derived_id(namespace: &str, parts: &[&str]) -> EntityId {
     let mut hasher = blake3::Hasher::new();
     hasher.update(namespace.as_bytes());
     for part in parts {
@@ -637,13 +639,13 @@ fn refused_tool_reason(contract: &FrozenModelChild, call: &ModelChildToolCall) -
         ));
     }
     if call.kind != MODEL_CHILD_KIND {
-        // A granted tool of another kind either ran as a durable subtask or
-        // had no registered definition when it was called. No subtask exists,
-        // so it definitely never executed.
+        // Neither a subtask nor a kept answer exists: the run stopped before
+        // it made this call, or it is older than kept answers. Either way the
+        // tool never executed.
         return Some(format!(
             "unavailable {}",
             serde_json::json!({
-                "reason": "the shared native runtime had no registered definition for this tool, so nothing was executed",
+                "reason": "this call never reached a tool; nothing was executed",
                 "kind": call.kind,
                 "definition_version": call.definition_version,
             })
@@ -2740,20 +2742,18 @@ impl ModelChildHandler {
         };
         // A nested child runs the same finite contract, so the recursive
         // call is boxed: the future's own size cannot be computed otherwise.
-        let operation = match Box::pin(self.run(nested_invocation)).await {
+        let run = Box::pin(self.run(nested_invocation.clone())).await;
+        let operation = match run.or_else(|error| self.finish_stopped(nested_invocation, &nested, error)) {
             Ok(operation) => operation,
             Err(error) => {
-                self.store.park_native_task(
-                    claim.task.task_id,
-                    claim.task.record_revision,
-                    "handler_failed",
-                    &format!("nested model child did not produce a settled result: {error}"),
-                    false,
-                )?;
+                let reason = format!("nested model child failed: {error}");
+                if self.store.get_operation(claim.operation_id)?.is_none() {
+                    crate::child::settle_not_executed(&self.store, &claim, invocation.authority.clone(), &reason);
+                }
                 return Ok(unavailable(
                     "failed",
                     serde_json::json!({
-                        "reason": format!("nested model child failed: {error}"),
+                        "reason": reason,
                     }),
                 ));
             }
@@ -2775,6 +2775,25 @@ impl ModelChildHandler {
             result: settled.as_ref().and_then(|result| result.result.clone()),
             evidence_ref: settled.as_ref().map(|result| result.evidence_ref.clone()),
         })
+    }
+
+    /// The failed result of a nested run that stopped with an error, so that
+    /// its owner does not wait for it. A run with a step whose outcome is not
+    /// known, or that is being cancelled, keeps its original error.
+    fn finish_stopped(
+        &self,
+        mut invocation: NativeTaskInvocation,
+        contract: &FrozenModelChild,
+        error: anyhow::Error,
+    ) -> Result<OperationRecord> {
+        let history = self.history(contract)?;
+        if history.pending.is_some() || invocation.cancellation.is_cancelled() {
+            return Err(error);
+        }
+        let dialogue = self.dialogue_report(contract, &history)?;
+        self.refresh_invocation(&mut invocation)?;
+        self.finish(&invocation, contract, &history, ModelChildTermination::RunStopped,
+            format!("the run stopped: {error:#}"), vec![], &dialogue)
     }
 
     /// The durable outcome of an already existing nested child run.
@@ -2833,8 +2852,8 @@ impl ModelChildHandler {
                     None => {
                         if !record.protocol_errors.is_empty() {
                             "not_executed: the generation contained invalid controls".into()
-                        } else if let Some(refusal) = self.store.model_child_tool_refusal(contract.task_id, subtask)? {
-                            format!("failed: {refusal}")
+                        } else if let Some(answer) = self.unexecuted_tool_text(contract, subtask)? {
+                            answer
                         } else {
                             self.unsettled_tool_text(contract, call)?
                         }
@@ -2860,6 +2879,23 @@ impl ModelChildHandler {
         Ok(results)
     }
 
+    /// The answer kept for a call that never became a subtask. A continued
+    /// discussion keeps the answers of the runs it continues.
+    fn unexecuted_tool_text(&self, contract: &FrozenModelChild, subtask: EntityId) -> Result<Option<String>> {
+        let (mut run, mut previous) = (contract.task_id, contract.continued_from);
+        loop {
+            if let Some(refusal) = self.store.model_child_tool_refusal(run, subtask)? {
+                return Ok(Some(format!("failed: {refusal}")));
+            }
+            if let Some(answer) = self.store.unexecuted_child_tool(run, subtask)? {
+                return Ok(Some(format!("{} {}", answer["outcome"].as_str().unwrap_or("unavailable"), answer["result"])));
+            }
+            let Some(task_id) = previous else { return Ok(None) };
+            let continued: FrozenModelChild = serde_json::from_value(self.store.native_task_input(&self.store.external_task(task_id)?)?)?;
+            (run, previous) = (task_id, continued.continued_from);
+        }
+    }
+
     /// Missing T2 is not missing evidence. Read the original E1 without
     /// dispatching or reconciling the tool, and keep its outcome unknown.
     fn unsettled_tool_text(
@@ -2877,6 +2913,15 @@ impl ModelChildHandler {
             return Ok(missing());
         };
         let Some(operation) = self.store.get_operation(operation_id)? else {
+            // The handler failed before it armed anything: the call is over
+            // and its park holds the reason. A nested child has no operation
+            // under this identity but may have worked under its own.
+            if shenko_store::child::park_reason(&task) == Some("handler_failed")
+                && !self.store.task_owns_work(task_id)?
+            {
+                let detail = task.memos.get("native_diagnostic").and_then(|diagnostic| diagnostic["detail"].as_str());
+                return Ok(format!("failed: {}; nothing was executed", detail.unwrap_or("the tool handler failed")));
+            }
             return Ok(missing());
         };
         let observation = crate::child::NativeChildService::unsettled_tool_outcome(

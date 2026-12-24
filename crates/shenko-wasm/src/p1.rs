@@ -443,6 +443,16 @@ impl P1Host {
         Ok(NetworkStart::Installed)
     }
 
+    /// Give the guest one connected stream to its host and publish the
+    /// descriptor as `SHENKO_HOST_STREAM`.
+    pub fn install_host_stream(&mut self, stream: TcpStream) {
+        let fd = self.fds.len();
+        self.fds.push(Some(FdEntry::Socket(SocketHandle {
+            socket: AdmittedSocket::Stream(stream), nonblocking: false,
+        })));
+        self.env.push((crate::net::HOST_STREAM_ENV.into(), fd.to_string().into_bytes()));
+    }
+
     /// The guest socket entry for `fd`, plus the run stop cell it must honour.
     ///
     /// Socket I/O is refused outright when a replay transcript is bound: a
@@ -452,12 +462,8 @@ impl P1Host {
         if self.replay_io.is_some() {
             return Err(types::Errno::Notsup.into());
         }
-        let stop = match &self.net {
-            Some(_) => self.stop.clone(),
-            None => return Err(types::Errno::Notsock.into()),
-        };
         match self.fd(fd)? {
-            FdEntry::Socket(handle) => Ok((handle, stop)),
+            FdEntry::Socket(handle) => Ok((handle, self.stop.clone())),
             _ => Err(types::Errno::Notsock.into()),
         }
     }

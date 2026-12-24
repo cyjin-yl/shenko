@@ -1,0 +1,1014 @@
+//! `bash` — one command line for a model child, run by the `bash` WASM module
+//! over the managed workspace.
+//!
+//! The guest gets the workspace mounts and one stream to this handler. The
+//! tools granted to the child are commands in the shell: each use is one JSON
+//! line `{id, kind, version, input}` on the stream and one line
+//! `{id, outcome, result}` back. The handler checks the grant and runs the call
+//! as an ordinary recorded subtask of the `bash` task.
+use anyhow::{Context as _, Result, ensure};
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use shenko_kernel::task::{
+    ChildToolCall, ChildToolRuntime, NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation,
+    ShellTool,
+};
+use shenko_store::{Store, external::MODEL_CHILD_KIND};
+use shenko_types::{
+    effect::{
+        CancelContract, CheckpointContract, EffectActionKind, EffectContract, EffectContractBuilder,
+        ExternalEffect, GuaranteeBasis, IdempotencyGuarantee, LifecycleContract, ResourceAccess,
+    },
+    ids::EntityId,
+    object::Digest,
+    operation::{
+        AttemptDispatchStage, EffectStatus, OperationOutcome, OperationRecord, OperationState,
+        ResourceBindings,
+    },
+    output::ModelChildTool,
+    plugin_runtime::NativeCapabilityDeclaration,
+    task::{ImplementationRef, TaskRecord},
+};
+use shenko_wasm::{
+    BoundedOutputPipe, MemoryInputPipe, MountSpec, PreparedModule, WasiCancellation, WasiCommand,
+    WasiResourceLimits, WasiRunControl, WasiRunOutcome, WasmRuntime,
+};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio_util::sync::CancellationToken;
+
+use crate::research_task::{operation_parts, record_outcome, seal};
+use crate::wasi_task::{PrepareError, WasiExecHandler};
+
+pub const BASH_KIND: &str = "bash";
+/// The installed WASM tool that holds the shell.
+pub const BASH_TOOL: &str = "bash";
+const OPERATION: &str = "bash.v1";
+const CONTRACT: &[u8] = b"shenko.bash/v1: run one command line in the digest-verified shell module \
+    over the managed workspace mounts; every tool call it makes is a separate recorded subtask \
+    under the grant and budget of the nearest model child; an interrupted run is never repeated";
+
+const MAX_COMMAND_BYTES: usize = 64 * 1024;
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const MAX_TIMEOUT_SECS: u64 = 600;
+const MAX_MEMORY_BYTES: usize = 512 * 1024 * 1024;
+/// The shell ends itself at the time limit and then has this long to write what
+/// the script printed. A shell that is stuck in one step is stopped after it.
+const WIND_DOWN: Duration = Duration::from_secs(5);
+/// What the guest may write to one stream. The shell itself stops earlier.
+const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
+/// What a child sees of each stream, counted as JSON text. Together they stay
+/// below the 16 KiB at which a child's tool result is cut.
+const SHOWN_STDOUT_BYTES: usize = 11 * 1024;
+const SHOWN_STDERR_BYTES: usize = 3 * 1024;
+/// The longest line the shell may send for one tool call.
+const MAX_CALL_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BashInput {
+    command: String,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct FrozenInput {
+    command: String,
+    timeout_secs: u64,
+    shell: Digest,
+    mounts: Vec<MountSpec>,
+    /// The model child whose grant and budget the tool calls use.
+    child_task_id: EntityId,
+    tools: Vec<ModelChildTool>,
+}
+
+/// One tool call as the shell sends it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestCall {
+    id: u64,
+    kind: String,
+    version: u32,
+    input: Value,
+}
+
+struct Prepared {
+    frozen: FrozenInput,
+    module: Arc<PreparedModule>,
+    request: Vec<u8>,
+}
+
+struct GuestRun {
+    /// How the run ended, or why it trapped or did not start.
+    end: std::result::Result<WasiRunOutcome, String>,
+    stdout: String,
+    stderr: String,
+}
+
+pub struct BashHandler {
+    store: Arc<Store>,
+    mounts: Vec<MountSpec>,
+    tools: WasiExecHandler,
+    /// The compiled shell. Compiling takes longer than most commands.
+    module: Mutex<Option<(Digest, Arc<PreparedModule>)>>,
+}
+
+impl BashHandler {
+    pub fn new(store: Arc<Store>, mounts: Vec<MountSpec>, data_dir: PathBuf) -> Self {
+        Self {
+            tools: WasiExecHandler::new(Arc::clone(&store), mounts.clone(), data_dir),
+            store,
+            mounts,
+            module: Mutex::new(None),
+        }
+    }
+
+    /// Whether this installation has the shell module.
+    pub fn installed(&self) -> bool {
+        self.tools.selects(BASH_TOOL)
+    }
+
+    fn plugin_id() -> EntityId {
+        EntityId::derived("shenko.builtin-plugin", BASH_TOOL.as_bytes())
+    }
+
+    async fn shell(
+        &self,
+        invocation: &NativeTaskInvocation,
+    ) -> std::result::Result<(Digest, Arc<PreparedModule>), PrepareError> {
+        let (digest, bytes) = {
+            let (node, record) =
+                self.tools.open_tool(BASH_TOOL, &invocation.task_invocation.software_generation)?;
+            if let Some((digest, module)) = self.module.lock().as_ref()
+                && *digest == record.digest
+            {
+                return Ok((digest.clone(), Arc::clone(module)));
+            }
+            let (bytes, _) = self.tools.tool_bytes(&node, &record)?;
+            (record.digest, bytes)
+        };
+        // Compiling takes seconds, which an async worker must not spend.
+        let module = tokio::task::spawn_blocking(move || PreparedModule::new(&bytes))
+            .await
+            .map_err(|error| PrepareError::Fault(error.into()))?
+            .map_err(PrepareError::Fault)?;
+        let module = Arc::new(module);
+        *self.module.lock() = Some((digest.clone(), Arc::clone(&module)));
+        Ok((digest, module))
+    }
+
+    async fn prepare(
+        &self,
+        invocation: &NativeTaskInvocation,
+        runtime: &dyn ChildToolRuntime,
+    ) -> std::result::Result<Prepared, PrepareError> {
+        let refuse = |reason: String| PrepareError::Refusal(reason);
+        let input: BashInput = serde_json::from_value(invocation.input.clone())
+            .map_err(|error| refuse(format!("the input is not {{\"command\":\"...\"}}: {error}")))?;
+        if input.command.trim().is_empty() || input.command.len() > MAX_COMMAND_BYTES {
+            return Err(refuse(format!("command must have 1..={MAX_COMMAND_BYTES} bytes")));
+        }
+        let timeout_secs = input.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS);
+        if !(1..=MAX_TIMEOUT_SECS).contains(&timeout_secs) {
+            return Err(refuse(format!("timeout_secs must be 1..={MAX_TIMEOUT_SECS}")));
+        }
+        let Some((child_task_id, granted)) = self
+            .store
+            .granting_model_child(invocation.task.task_id)
+            .map_err(PrepareError::Fault)?
+        else {
+            return Err(refuse("bash runs only for a model child".into()));
+        };
+        // A nested child or a second shell is not a shell command.
+        let tools: Vec<_> = granted
+            .into_iter()
+            .filter(|tool| tool.kind != MODEL_CHILD_KIND && tool.kind != BASH_KIND)
+            .collect();
+        let (shell, module) = self.shell(invocation).await?;
+        let request = guest_request(
+            &input.command,
+            &self.mounts,
+            &runtime.shell_tools(&tools),
+            timeout_secs,
+            child_task_id,
+        );
+        Ok(Prepared {
+            frozen: FrozenInput {
+                command: input.command,
+                timeout_secs,
+                shell,
+                mounts: self.mounts.clone(),
+                child_task_id,
+                tools,
+            },
+            module,
+            request: serde_json::to_vec(&request).map_err(|error| PrepareError::Fault(error.into()))?,
+        })
+    }
+
+    async fn run(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
+        let runtime = invocation.child_tools.clone().context("bash needs the native tool runtime")?;
+        let prepared = match self.prepare(&invocation, runtime.as_ref()).await {
+            Ok(prepared) => Ok(prepared),
+            Err(PrepareError::Refusal(reason)) => Err(reason),
+            Err(PrepareError::Fault(error)) => return Err(error),
+        };
+        let sealed = match &prepared {
+            Ok(prepared) => seal(&self.store, &prepared.frozen, "bash-frozen-input")?,
+            Err(_) => seal(&self.store, &invocation.input, "bash-frozen-input")?,
+        };
+        let (mut operation, mut attempt) = operation_parts(
+            &self.store, &invocation, CONTRACT, Self::plugin_id(), OPERATION, "bash.execute",
+            "bash-result-v1", "managed_workspace", sealed,
+        )?;
+        operation.effect_status = EffectStatus::Unknown;
+        operation.resource_bindings_ref = seal(
+            &self.store,
+            &ResourceBindings {
+                provider: OPERATION.into(),
+                account_identity: String::new(),
+                runtime_node: invocation.task_invocation.node_id.to_string(),
+                mount_generation: 0,
+                capability_level: "managed_workspace".into(),
+                extra: json!({"mounts": self.mounts}),
+            },
+            "bash-binding",
+        )?;
+        operation.acceptance_predicate_ref =
+            seal(&self.store, &"the shell exited and its exit status is known", "bash-acceptance")?;
+        operation.retry_contract_ref = seal(
+            &self.store,
+            &"an interrupted command line is never run again by the host",
+            "bash-retry",
+        )?;
+        if let Some(existing) = self.store.arm_external_operation(
+            &invocation.task_invocation, &mut operation, &mut attempt,
+        )? {
+            return Ok(existing);
+        }
+        let (result, outcome, effect) = match prepared {
+            Err(reason) => (json!({"error": reason}), OperationOutcome::Failed, EffectStatus::None),
+            Ok(prepared) => self.run_shell(&invocation, runtime, prepared).await?,
+        };
+        record_outcome(&self.store, &operation, &attempt, OPERATION, &result, outcome, effect)
+    }
+
+    /// Run the shell on its own thread and serve its tool calls until it ends.
+    async fn run_shell(
+        &self,
+        invocation: &NativeTaskInvocation,
+        runtime: Arc<dyn ChildToolRuntime>,
+        prepared: Prepared,
+    ) -> Result<(Value, OperationOutcome, EffectStatus)> {
+        let Prepared { frozen, module, request } = prepared;
+        let (host, guest) = shenko_wasm::host_stream_pair().context("connect the shell stream")?;
+        let stop = WasiCancellation::default();
+        // The guest thread also stops when this future is dropped.
+        let _stop_on_drop = StopOnDrop(stop.clone());
+        let started = tokio::time::Instant::now();
+        let timeout = Duration::from_secs(frozen.timeout_secs);
+        let mut shell = tokio::task::spawn_blocking({
+            let (mounts, stop) = (self.mounts.clone(), stop.clone());
+            move || run_guest(&module, mounts, request, guest, timeout + WIND_DOWN, stop)
+        });
+        let calls = invocation.cancellation.child_token();
+        let bridge = Bridge {
+            store: &self.store,
+            runtime,
+            invocation,
+            granted: &frozen.tools,
+            cancellation: calls.clone(),
+            answered: AtomicU64::new(0),
+        };
+        let serve = bridge.serve(host);
+        tokio::pin!(serve);
+        let mut serving = true;
+        let mut expired = None;
+        let mut poll = tokio::time::interval(Duration::from_millis(100));
+        let guest = loop {
+            tokio::select! {
+                biased;
+                run = &mut shell => break run,
+                served = &mut serve, if serving => {
+                    serving = false;
+                    if let Err(error) = served {
+                        tracing::warn!(%error, "bash tool stream ended");
+                    }
+                }
+                // A tool call must not hold the shell past its limit.
+                () = tokio::time::sleep_until(started + timeout), if !calls.is_cancelled() => {
+                    expired = Some(frozen.timeout_secs);
+                    calls.cancel();
+                }
+                _ = poll.tick() => {
+                    let aborted = match self.store.external_task(invocation.task.task_id) {
+                        Ok(task) => task.abort_request.is_some(),
+                        // Without the durable record nobody can stop the run.
+                        Err(_) => true,
+                    };
+                    if aborted || invocation.cancellation.is_cancelled() {
+                        stop.cancel();
+                        calls.cancel();
+                    }
+                }
+            }
+        };
+        // A call the shell no longer waits for is stopped and joined.
+        calls.cancel();
+        if serving {
+            let _ = serve.await;
+        }
+        let guest = guest.context("shell thread failed")?;
+        Ok(settle(guest, expired, bridge.answered.load(Ordering::Relaxed)))
+    }
+}
+
+struct StopOnDrop(WasiCancellation);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// What the shell reads from its standard input.
+fn guest_request(
+    command: &str,
+    mounts: &[MountSpec],
+    tools: &[ShellTool],
+    timeout_secs: u64,
+    child: EntityId,
+) -> Value {
+    let kinds: serde_json::Map<String, Value> =
+        tools.iter().map(|tool| (tool.kind.clone(), tool.version.into())).collect();
+    let commands: Vec<Value> = tools
+        .iter()
+        .filter_map(|tool| {
+            let command = tool.command.as_ref()?;
+            Some(json!({
+                "name": command.name, "positional": command.positional,
+                "kind": tool.kind, "version": tool.version, "input_schema": tool.input_schema,
+            }))
+        })
+        .collect();
+    json!({
+        "command": command,
+        "cwd": shenko_wasm::HOME_GUEST_PATH,
+        "roots": mounts.iter().map(|mount| &mount.guest_path).collect::<Vec<_>>(),
+        "kinds": kinds,
+        "commands": commands,
+        "timeout_ms": timeout_secs * 1000,
+        "child": child,
+    })
+}
+
+fn run_guest(
+    module: &PreparedModule,
+    mounts: Vec<MountSpec>,
+    request: Vec<u8>,
+    stream: std::net::TcpStream,
+    limit: Duration,
+    stop: WasiCancellation,
+) -> GuestRun {
+    let stdout = BoundedOutputPipe::new(MAX_STREAM_BYTES);
+    let stderr = BoundedOutputPipe::new(MAX_STREAM_BYTES);
+    let mut command = WasiCommand::new(MemoryInputPipe::new(request), stdout.clone(), stderr.clone());
+    command.arguments = vec![BASH_TOOL.into()];
+    command.host_stream = Some(stream);
+    command.limits = WasiResourceLimits { max_fuel: None, max_memory_bytes: Some(MAX_MEMORY_BYTES) };
+    command.control =
+        WasiRunControl { deadline: Some(limit), cancel: Some(stop), revocation: None };
+    let run = WasmRuntime::with_mounts(mounts)
+        .and_then(|mut runtime| runtime.run_prepared_module(module, command));
+    let text = |pipe: &BoundedOutputPipe| String::from_utf8_lossy(&pipe.contents()).into_owned();
+    let end = run.map_err(|error| format!("{error:#}"));
+    GuestRun { end, stdout: text(&stdout), stderr: text(&stderr) }
+}
+
+/// The child's result. A shell that exits by itself has done all its file
+/// writes, so the effect is known even when the command failed. `expired` is
+/// the time limit in seconds when it passed while the shell still ran: then the
+/// shell ended because of it, whatever status the cut script left.
+fn settle(
+    run: GuestRun,
+    expired: Option<u64>,
+    answered: u64,
+) -> (Value, OperationOutcome, EffectStatus) {
+    let mut result = json!({
+        "stdout": shorten(&run.stdout, SHOWN_STDOUT_BYTES),
+        "stderr": shorten(&run.stderr, SHOWN_STDERR_BYTES),
+    });
+    let mut stopped = |how: String| {
+        result["error"] = format!(
+            "{how}; files may be partly written; {answered} tool calls had been answered"
+        )
+        .into();
+    };
+    let (outcome, effect) = match (run.end, expired) {
+        (Ok(WasiRunOutcome::Exited(_)), Some(secs)) => {
+            stopped(format!("stopped after {secs} s; stdout has what was printed until then"));
+            (OperationOutcome::Interrupted, EffectStatus::Partial)
+        }
+        (Ok(WasiRunOutcome::Exited(code)), None) => {
+            result["exit_code"] = code.into();
+            let outcome =
+                if code == 0 { OperationOutcome::Succeeded } else { OperationOutcome::Failed };
+            (outcome, EffectStatus::Complete)
+        }
+        (Ok(WasiRunOutcome::DeadlineExceeded), _) => {
+            stopped("stopped inside one long step after the time limit; printed output is lost".into());
+            (OperationOutcome::Interrupted, EffectStatus::Partial)
+        }
+        (Ok(WasiRunOutcome::Cancelled), _) => {
+            stopped("cancelled; printed output is lost".into());
+            (OperationOutcome::Cancelled, EffectStatus::Partial)
+        }
+        // For example out of memory.
+        (Err(reason), _) => {
+            stopped(format!("the shell broke down: {reason}; printed output is lost"));
+            (OperationOutcome::Failed, EffectStatus::Partial)
+        }
+    };
+    (result, outcome, effect)
+}
+
+/// Keep the start and the end of a long text. The limit counts JSON bytes,
+/// because the child reads the result as JSON.
+fn shorten(text: &str, limit: usize) -> String {
+    let cost = |letter: char| match letter {
+        '"' | '\\' | '\n' | '\r' | '\t' => 2,
+        letter if (letter as u32) < 0x20 => 6,
+        letter => letter.len_utf8(),
+    };
+    if text.chars().map(cost).sum::<usize>() <= limit {
+        return text.to_owned();
+    }
+    let take = |letters: &mut dyn Iterator<Item = char>, limit: usize| {
+        let mut left = limit;
+        letters
+            .take_while(|letter| {
+                let fits = cost(*letter) <= left;
+                left = left.saturating_sub(cost(*letter));
+                fits
+            })
+            .map(char::len_utf8)
+            .sum::<usize>()
+    };
+    let head = take(&mut text.chars(), limit / 2);
+    let tail = text.len() - take(&mut text.chars().rev(), limit / 2);
+    format!(
+        "{}\n[... {} bytes left out; write the output to a file and read parts of it ...]\n{}",
+        &text[..head],
+        tail - head,
+        &text[tail..],
+    )
+}
+
+/// The host side of the shell's tool stream.
+struct Bridge<'a> {
+    store: &'a Store,
+    runtime: Arc<dyn ChildToolRuntime>,
+    invocation: &'a NativeTaskInvocation,
+    granted: &'a [ModelChildTool],
+    cancellation: CancellationToken,
+    /// How many tool calls the shell got an answer to.
+    answered: AtomicU64,
+}
+
+impl Bridge<'_> {
+    /// Answer calls one after another until the shell closes the stream.
+    async fn serve(&self, stream: std::net::TcpStream) -> Result<()> {
+        stream.set_nonblocking(true)?;
+        let mut stream = BufReader::new(tokio::net::TcpStream::from_std(stream)?);
+        for sequence in 1.. {
+            let mut line = Vec::new();
+            let mut bounded = (&mut stream).take(MAX_CALL_BYTES);
+            let reading = bounded.read_until(b'\n', &mut line);
+            let Some(read) = self.cancellation.run_until_cancelled(reading).await else {
+                return Ok(());
+            };
+            read?;
+            if line.is_empty() {
+                return Ok(());
+            }
+            ensure!(line.ends_with(b"\n"), "a tool call line was cut or is longer than {MAX_CALL_BYTES} bytes");
+            let (outcome, result) = match serde_json::from_slice::<GuestCall>(&line) {
+                Ok(call) if call.id == sequence => self.answer(call).await
+                    // The store failed; nothing says whether the tool ran. The
+                    // shell reads that and goes on.
+                    .unwrap_or_else(|error| ("unknown".into(), json!({"reason": format!("{error:#}")}))),
+                Ok(call) => ("failed".into(),
+                    json!({"reason": format!("the shell sent call {} as number {sequence}", call.id)})),
+                Err(error) => ("failed".into(),
+                    json!({"reason": format!("this line is not a tool call: {error}")})),
+            };
+            let mut answer =
+                serde_json::to_vec(&json!({"id": sequence, "outcome": outcome, "result": result}))?;
+            answer.push(b'\n');
+            stream.get_mut().write_all(&answer).await?;
+            self.answered.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    async fn answer(&self, call: GuestCall) -> Result<(String, Value)> {
+        let granted = self
+            .granted
+            .iter()
+            .any(|tool| tool.kind == call.kind && tool.definition_version == call.version);
+        if !granted {
+            let reason = format!("this child was not granted {}:{}", call.kind, call.version);
+            return Ok(("not_allowed".into(), json!({"reason": reason})));
+        }
+        // The same command line makes the same calls in the same order, so the
+        // operation and the position name one call for good.
+        let operation = self.invocation.operation_id.to_string();
+        let task_id =
+            shenko_subject::derived_id("shenko.bash.tool", &[&operation, &call.id.to_string()]);
+        let parent = self.store.external_task(self.invocation.task.task_id)?;
+        let answer = self
+            .runtime
+            .call_tool(
+                &ChildToolCall {
+                    call_id: format!("bash:{operation}:{}", call.id),
+                    task_id,
+                    kind: call.kind,
+                    definition_version: call.version,
+                    input: call.input,
+                },
+                &parent,
+                &self.invocation.authority,
+                self.cancellation.clone(),
+            )
+            .await;
+        answer.map(|answer| (answer.outcome, answer.result.unwrap_or(Value::Null)))
+    }
+}
+
+#[async_trait]
+impl NativeTaskHandler for BashHandler {
+    fn joins_execution_on_cancel(&self) -> bool { true }
+
+    fn descriptor(&self) -> Result<NativeTaskDescriptor> {
+        Ok(NativeTaskDescriptor {
+            kind: BASH_KIND.into(),
+            definition_version: 1,
+            implementation_ref: ImplementationRef {
+                plugin_id: Self::plugin_id(),
+                artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                registry_revision: 0,
+            },
+            role_revision: "native-bash/1".into(),
+            authority_refs: vec!["wasm.managed_workspace.shell/v1".into()],
+            prompt_section: Some(PROMPT.into()),
+        })
+    }
+
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string", "description": "The command line or script."},
+                "timeout_secs": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT_SECS},
+            },
+            "required": ["command"],
+            "additionalProperties": false,
+        })
+    }
+
+    fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
+        let descriptor = self.descriptor()?;
+        Ok(vec![EffectContractBuilder::new(
+            descriptor.implementation_ref.plugin_id,
+            descriptor.implementation(),
+            OPERATION,
+            descriptor.definition_version,
+        )
+        .resource("managed_home_mounts", "mounts", ResourceAccess::ReadWrite)
+        .action(EffectActionKind::Cancel)
+        .idempotency(IdempotencyGuarantee::None)
+        .external_effect(ExternalEffect {
+            kind: "guest_file_write".into(),
+            description: "the command may change files in the managed workspace; tool calls it makes are separate operations with their own effects".into(),
+            reversible: false,
+            compensation_possible: false,
+        })
+        .cancel(CancelContract {
+            can_cancel_before_start: true,
+            can_cancel_in_flight: true,
+            cancel_confirms_stopped: true,
+            may_have_partial_effect: true,
+        })
+        .checkpoint(CheckpointContract {
+            capturable: vec!["workspace files".into()],
+            excluded: vec!["shell variables, functions, working directory and /tmp".into()],
+            coordinated: false,
+            consistency: "files as the command left them".into(),
+        })
+        .lifecycle(LifecycleContract {
+            on_upgrade: "a running command is not run again; its operation stays readable".into(),
+            on_uninstall: "new commands are refused; a running shell is stopped and joined".into(),
+            on_crash: "files may be partly written; the operation stays unknown and is not run again".into(),
+            receipt_readable_after_removal: true,
+        })
+        .basis(GuaranteeBasis::ClaimOnly)
+        .build()])
+    }
+
+    fn capabilities(&self) -> Vec<NativeCapabilityDeclaration> {
+        vec![NativeCapabilityDeclaration {
+            capability_id: "native.bash".into(),
+            version: "1".into(),
+            description: "Let a model child run bash command lines in a WASM sandbox over the managed workspace, with its granted tools as commands".into(),
+            usage: Some("grant {\"kind\":\"bash\",\"definition_version\":1} in a model child's tools, together with the tools its commands should reach".into()),
+        }]
+    }
+
+    async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
+        self.run(invocation).await
+    }
+
+    /// A lost command line is never run again: it may have changed files and
+    /// called tools. The calls it made keep their own results.
+    async fn reconcile(&self, task: &TaskRecord, operation_id: EntityId) -> Result<OperationRecord> {
+        let operation = self.store.external_operation(operation_id)?;
+        ensure!(
+            operation.task_id == task.task_id && operation.operation_name == OPERATION,
+            "original_operation_contract_mismatch"
+        );
+        let attempt = self.store.external_operation_attempt(operation_id)?;
+        if operation.state != OperationState::InFlight
+            || attempt.dispatch_stage == AttemptDispatchStage::Ended
+        {
+            return Ok(operation);
+        }
+        // The shell lives inside this process, so it ended with the process
+        // that started it. What it had already written is partial.
+        record_outcome(
+            &self.store,
+            &operation,
+            &attempt,
+            OPERATION,
+            &json!({"error": "the host stopped while this command ran; it was not run again. Files may be partly written, so look before you repeat it."}),
+            OperationOutcome::Interrupted,
+            EffectStatus::Partial,
+        )
+    }
+}
+
+const PROMPT: &str = "bash/v1 runs one bash command line or script in a sandbox over your workspace: \
+{\"command\":\"grep -rn TODO notes | sort | head\",\"timeout_secs\":60}. timeout_secs is optional, \
+1..600, default 120, and covers the time your tools take; a run that reaches it is stopped and \
+returns what it had printed. The answer is {\"exit_code\":0,\"stdout\":\"...\",\"stderr\":\"...\"}; long \
+output is cut in the middle, so write it to a file and read parts of it. Pipes, redirection, \
+variables, quoting, loops, functions, globs and $(...) work, with ls cat head tail grep rg sed awk \
+sort uniq wc cut tr find xargs diff jq tee paste seq date base64 gzip sha256sum and similar. There \
+is no python, tar, trap or background job, and no network except through your tools. Your other \
+granted tools are commands here too: `tool` alone lists them, `tool <kind> '<json input>'` calls \
+one, and some have a short name of their own with --help. A tool that takes one text also reads it \
+from a pipe. Each tool call counts against your tool budget, as does each bash call. With the \
+browser tools: browser open <url> (3 tool calls), browser read, browser click <selector>, browser \
+type <selector> <text>, browser screenshot (1 each, and 1 more for the first click or type of a \
+bash call), browser close (2). You have your own browser tab, but cookies and logins are shared \
+with the other children. An unknown command exits with 127. Files under /home stay between calls; \
+variables, cd, functions and /tmp do not.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_fixture::store_with_subject;
+    use shenko_kernel::{Supervisor, task::ShellCommand};
+    use shenko_store::NativeTaskClaim;
+    use shenko_subject::{NativeChildPlugin, NativeChildService, NativeTaskHandlerPlugin};
+    use shenko_types::{agent::CallContext, ids::RuntimeGeneration};
+    use std::sync::atomic::AtomicUsize;
+
+    /// A tool that repeats its text and counts how often it really ran.
+    struct Echo {
+        store: Arc<Store>,
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl NativeTaskHandler for Echo {
+        fn descriptor(&self) -> Result<NativeTaskDescriptor> {
+            Ok(NativeTaskDescriptor {
+                kind: "test.echo".into(),
+                definition_version: 1,
+                implementation_ref: ImplementationRef {
+                    plugin_id: EntityId::nil(),
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                    registry_revision: 0,
+                },
+                role_revision: "test-echo/1".into(),
+                authority_refs: vec![],
+                prompt_section: None,
+            })
+        }
+        fn input_schema(&self) -> Value {
+            json!({"type": "object", "required": ["text"], "properties": {
+                "text": {"type": "string"}, "times": {"type": "integer"}}})
+        }
+        fn shell_command(&self) -> Option<ShellCommand> {
+            Some(ShellCommand { name: "repeat".into(), positional: vec!["text".into()] })
+        }
+        async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
+            let text = invocation.input["text"].as_str().context("text is missing")?;
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            if text == "wait" {
+                invocation.cancellation.cancelled().await;
+                anyhow::bail!("stopped");
+            }
+            let input = seal(&self.store, &invocation.input, "echo-input")?;
+            let (mut operation, mut attempt) = operation_parts(
+                &self.store, &invocation, b"echo", EntityId::nil(), "test.echo", "echo", "echo",
+                "test", input,
+            )?;
+            self.store.arm_external_operation(
+                &invocation.task_invocation, &mut operation, &mut attempt,
+            )?;
+            record_outcome(
+                &self.store, &operation, &attempt, "test.echo", &invocation.input,
+                OperationOutcome::Succeeded, EffectStatus::None,
+            )
+        }
+        async fn reconcile(&self, _: &TaskRecord, id: EntityId) -> Result<OperationRecord> {
+            Ok(self.store.external_operation(id)?)
+        }
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        store: Arc<Store>,
+        supervisor: Supervisor,
+        handler: BashHandler,
+        runs: Arc<AtomicUsize>,
+        child: EntityId,
+        claim: NativeTaskClaim,
+        invocation: NativeTaskInvocation,
+    }
+
+    /// A running model child that was granted `test.echo` and `bash`, with one
+    /// claimed `bash` call.
+    async fn fixture(tag: &str, max_tool_calls: u32) -> Result<Fixture> {
+        let (dir, store, _, authority, root) = store_with_subject(tag)?;
+        let supervisor = Supervisor::new(RuntimeGeneration::default());
+        supervisor.publish_services().await?;
+        supervisor
+            .spawn(NativeChildPlugin, (Arc::clone(&store), RuntimeGeneration::default()))
+            .await?;
+        let runs = Arc::new(AtomicUsize::new(0));
+        let echo: Arc<dyn NativeTaskHandler> =
+            Arc::new(Echo { store: Arc::clone(&store), runs: Arc::clone(&runs) });
+        supervisor.spawn(NativeTaskHandlerPlugin, echo).await?;
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home)?;
+        let mounts = vec![MountSpec::new(
+            home, shenko_wasm::HOME_GUEST_PATH, shenko_wasm::MountMode::ReadWrite, true, false,
+        )];
+        let handler = BashHandler::new(Arc::clone(&store), mounts, dir.clone());
+        let implementation = handler.descriptor()?.implementation_ref;
+        let contract = json!({
+            "spec": {"tools": [
+                {"kind": "test.echo", "definition_version": 1},
+                {"kind": BASH_KIND, "definition_version": 1},
+            ]},
+            "budget": {"max_total_tokens": 1, "max_steps": 1, "max_tool_calls": max_tool_calls},
+        });
+        let child = EntityId::new();
+        let claimed = store
+            .claim_child_tool_task(
+                &store.external_task(root.task_id)?, child, MODEL_CHILD_KIND, 1,
+                seal(&store, &contract, "child")?, implementation.clone(),
+            )?
+            .context("child claim")?;
+        let input = json!({"command": "true"});
+        let claim = store
+            .claim_child_tool_task(
+                &claimed.task, EntityId::new(), BASH_KIND, 1,
+                seal(&store, &input, "bash")?, implementation,
+            )?
+            .context("bash claim")?;
+        let mut context = CallContext::new_system(claim.software_generation.clone());
+        context.task_id = Some(claim.task.task_id);
+        context.invocation_id = Some(claim.invocation.invocation_id);
+        context.controller_epoch = claim.invocation.epoch;
+        let native = supervisor.context().try_service::<NativeChildService>()?;
+        let invocation = NativeTaskInvocation {
+            context,
+            operation_id: claim.operation_id,
+            task_invocation: claim.invocation.clone(),
+            task: claim.task.clone(),
+            authority,
+            input,
+            child_tools: Some(native.tool_runtime()),
+            cancellation: CancellationToken::new(),
+        };
+        Ok(Fixture { dir, store, supervisor, handler, runs, child, claim, invocation })
+    }
+
+    impl Fixture {
+        fn invocation(&self) -> NativeTaskInvocation {
+            let one = &self.invocation;
+            NativeTaskInvocation {
+                context: one.context.clone(),
+                task_invocation: one.task_invocation.clone(),
+                task: one.task.clone(),
+                operation_id: one.operation_id,
+                authority: one.authority.clone(),
+                input: one.input.clone(),
+                child_tools: one.child_tools.clone(),
+                cancellation: one.cancellation.clone(),
+            }
+        }
+
+        async fn finish(self) -> Result<()> {
+            self.supervisor.stop().await?;
+            drop(self.store);
+            let _ = std::fs::remove_dir_all(self.dir);
+            Ok(())
+        }
+
+        /// Send calls as the shell would and return the answers.
+        async fn converse(&self, calls: &[Value]) -> Result<Vec<Value>> {
+            let granted = [ModelChildTool { kind: "test.echo".into(), definition_version: 1 }];
+            let bridge = Bridge {
+                store: &self.store,
+                runtime: self.invocation.child_tools.clone().unwrap(),
+                invocation: &self.invocation,
+                granted: &granted,
+                cancellation: CancellationToken::new(),
+                answered: AtomicU64::new(0),
+            };
+            let (host, shell) = shenko_wasm::host_stream_pair()?;
+            let mut shell = BufReader::new(tokio::net::TcpStream::from_std(shell)?);
+            let talk = async {
+                let mut answers = Vec::new();
+                for (index, call) in calls.iter().enumerate() {
+                    let mut call = call.clone();
+                    call["id"] = (index + 1).into();
+                    shell.get_mut().write_all(format!("{call}\n").as_bytes()).await?;
+                    let mut line = String::new();
+                    shell.read_line(&mut line).await?;
+                    answers.push(serde_json::from_str(&line)?);
+                }
+                drop(shell);
+                Ok(answers)
+            };
+            let (served, answers) = tokio::join!(bridge.serve(host), talk);
+            served?;
+            answers
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_calls_keep_the_childs_grant_budget_and_single_execution() -> Result<()> {
+        // `bash` itself used one of three calls.
+        let fixture = fixture("bash-bridge", 3).await?;
+        let echo = |text: &str| json!({"kind": "test.echo", "version": 1, "input": {"text": text}});
+        let refused = json!({"kind": "wasi.exec", "version": 2, "input": {}});
+        let calls = [echo("a"), refused, echo("b"), echo("c")];
+        let answers = fixture.converse(&calls).await?;
+        let outcomes: Vec<_> = answers.iter().map(|answer| answer["outcome"].clone()).collect();
+        assert_eq!(outcomes, ["succeeded", "not_allowed", "succeeded", "failed"]);
+        assert_eq!(answers[0]["result"]["text"], "a");
+        assert!(answers[3]["result"]["reason"].as_str().unwrap().contains("budget exhausted"));
+        assert_eq!(fixture.runs.load(Ordering::SeqCst), 2);
+        let usage = fixture.store.model_child_budget_usage(fixture.child)?;
+        assert_eq!(usage.reserved_tool_calls, 3);
+
+        // The same calls of the same operation read the recorded answers.
+        assert_eq!(fixture.converse(&calls).await?, answers);
+        assert_eq!(fixture.runs.load(Ordering::SeqCst), 2);
+        assert_eq!(fixture.store.model_child_budget_usage(fixture.child)?, usage);
+        fixture.finish().await
+    }
+
+    #[tokio::test]
+    async fn a_command_lost_with_the_host_is_settled_and_not_run_again() -> Result<()> {
+        let fixture = fixture("bash-lost", 3).await?;
+        // A tool that refused its input is over and does not hold the task.
+        let refused = json!({"kind": "test.echo", "version": 1, "input": {}});
+        let answers = fixture.converse(&[refused]).await?;
+        assert_eq!(answers[0]["outcome"], "failed", "{answers:?}");
+        let invocation = &fixture.invocation;
+        let input = seal(&fixture.store, &invocation.input, "bash-frozen-input")?;
+        let (mut operation, mut attempt) = operation_parts(
+            &fixture.store, invocation, CONTRACT, BashHandler::plugin_id(), OPERATION,
+            "bash.execute", "bash-result-v1", "managed_workspace", input,
+        )?;
+        fixture.store.arm_external_operation(
+            &invocation.task_invocation, &mut operation, &mut attempt,
+        )?;
+        let settled =
+            fixture.handler.reconcile(&invocation.task, invocation.operation_id).await?;
+        assert_eq!(settled.state, OperationState::Resolved);
+        assert_eq!(settled.outcome, Some(OperationOutcome::Interrupted));
+        assert_eq!(settled.effect_status, EffectStatus::Partial);
+        let again = fixture.handler.reconcile(&invocation.task, invocation.operation_id).await?;
+        assert_eq!(serde_json::to_value(again)?, serde_json::to_value(&settled)?);
+        assert!(fixture.store.complete_native_task(&fixture.claim, &settled)?.is_some());
+        fixture.finish().await
+    }
+
+    #[test]
+    fn a_shell_that_broke_down_has_a_partial_effect() -> Result<()> {
+        // A module whose `_start` is `unreachable`.
+        let module = PreparedModule::new(
+            b"\0asm\x01\0\0\0\x01\x04\x01\x60\0\0\x03\x02\x01\0\x07\x0a\x01\x06_start\0\0\x0a\x05\x01\x03\0\0\x0b",
+        )?;
+        let (_host, guest) = shenko_wasm::host_stream_pair()?;
+        let home = std::env::temp_dir().join(format!("shenko-bash-trap-{}", EntityId::new()));
+        std::fs::create_dir_all(&home)?;
+        let mounts = vec![MountSpec::new(
+            home.clone(), shenko_wasm::HOME_GUEST_PATH, shenko_wasm::MountMode::ReadWrite, true, false,
+        )];
+        let limit = Duration::from_secs(10);
+        let run = run_guest(&module, mounts, vec![], guest, limit, WasiCancellation::default());
+        std::fs::remove_dir_all(home)?;
+        let (result, outcome, effect) = settle(run, None, 0);
+        assert_eq!((outcome, effect), (OperationOutcome::Failed, EffectStatus::Partial));
+        assert!(result["error"].as_str().unwrap().contains("unreachable"), "{result}");
+        assert!(result.get("exit_code").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn long_output_keeps_both_ends_within_the_childs_limit() {
+        let text = format!("start {}{} end", "\"\n".repeat(20_000), "中".repeat(20_000));
+        let shown = shorten(&text, SHOWN_STDOUT_BYTES);
+        assert!(shown.starts_with("start ") && shown.ends_with(" end"));
+        assert!(serde_json::to_string(&shown).unwrap().len() < SHOWN_STDOUT_BYTES + 200);
+        assert_eq!(shorten("short\n", SHOWN_STDOUT_BYTES), "short\n");
+    }
+
+    /// Runs the real shell module, which CI builds: build it with
+    /// `crates/shenko-wasm/ports/bash-wasi/build.sh`. A missing one is a failure.
+    #[tokio::test]
+    async fn the_real_shell_runs_pipelines_files_and_tools() -> Result<()> {
+        let path = std::env::var("SHENKO_BASH_WASM").context("SHENKO_BASH_WASM is not set")?;
+        let fixture = fixture("bash-real", 20).await?;
+        let module = Arc::new(PreparedModule::new(&std::fs::read(path)?)?);
+        let run = async |command: &str, timeout_secs: u64| {
+            let runtime = fixture.invocation.child_tools.clone().unwrap();
+            let tools = vec![ModelChildTool { kind: "test.echo".into(), definition_version: 1 }];
+            let mounts = fixture.handler.mounts.clone();
+            let request =
+                guest_request(command, &mounts, &runtime.shell_tools(&tools), timeout_secs, fixture.child);
+            let frozen = FrozenInput {
+                command: command.into(), timeout_secs, shell: Digest::blake3(b""), mounts,
+                child_task_id: fixture.child, tools,
+            };
+            let prepared = Prepared {
+                frozen, module: Arc::clone(&module), request: serde_json::to_vec(&request)?,
+            };
+            // Each command line is its own operation in real use.
+            let mut invocation = fixture.invocation();
+            invocation.operation_id = EntityId::new();
+            fixture.handler.run_shell(&invocation, runtime, prepared).await
+        };
+
+        let (result, outcome, _) = run(
+            "for n in 3 1 2; do echo \"line $n\"; done | sort > notes.txt\n\
+             x=$(grep -c line notes.txt); echo \"$x 行\"; tail -1 notes.txt | awk '{print $2}'",
+            30,
+        ).await?;
+        assert_eq!(result["stdout"], "3 行\n3\n", "{result}");
+        assert_eq!(outcome, OperationOutcome::Succeeded);
+
+        // Files stay; a tool takes arguments, flags and piped input.
+        let (result, ..) = run(
+            "head -1 notes.txt | repeat --times 2 | jq -c .; tool test.echo '{\"text\":\"raw\"}'; repeat; echo $?",
+            30,
+        ).await?;
+        assert_eq!(
+            result["stdout"], "{\"text\":\"line 1\",\"times\":2}\n{\"text\":\"raw\"}\n2\n", "{result}"
+        );
+        assert_eq!(fixture.runs.load(Ordering::SeqCst), 2);
+
+        let (result, outcome, _) = run("nosuch", 30).await?;
+        assert_eq!((result["exit_code"].as_i64(), outcome), (Some(127), OperationOutcome::Failed));
+        assert!(result["stderr"].as_str().unwrap().contains("repeat, tool"), "{result}");
+
+        // The time limit keeps what was printed, in a loop and in a tool call.
+        let stopped = (OperationOutcome::Interrupted, EffectStatus::Partial);
+        let (result, outcome, effect) = run("echo a; while true; do :; done", 2).await?;
+        assert_eq!((result["stdout"].as_str(), outcome, effect), (Some("a\n"), stopped.0, stopped.1));
+        let (result, outcome, effect) =
+            run("for t in one wait never; do repeat $t; done", 2).await?;
+        assert_eq!((outcome, effect), stopped, "{result}");
+        assert_eq!(result["stdout"], "{\n  \"text\": \"one\"\n}\n", "{result}");
+        assert!(result["error"].as_str().unwrap().contains("2 tool calls"), "{result}");
+        fixture.finish().await
+    }
+}

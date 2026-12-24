@@ -519,6 +519,13 @@ mod tests {
             Vec::new()
         }
 
+        fn shell_tools(
+            &self,
+            _allowed: &[shenko_types::output::ModelChildTool],
+        ) -> Vec<shenko_kernel::task::ShellTool> {
+            Vec::new()
+        }
+
         async fn call_tool(
             &self,
             call: &ChildToolCall,

@@ -84,7 +84,8 @@ WASM 空间里有一个真正的 shell，支持管线、重定向、变量、条
 - `/home` 与 `/memory` 是直接读写的挂载。`/memory` 已是带版本的 Markdown 树，每次 `wasi.exec` 都挂入，可以直接 `grep`。
 - `/home` 只有检查点；工作区有独立的 COW 提交；REPL 会话有自己的日志与检查点。
 - 常驻记忆 worker 会把观察到的文件改动当作主体的改动发布，与本决定 §4 不符，是待修缺口。
-- `/skills`、`/tools`、`/history`、`/versions`、shell、独立插件与引擎下载尚未进入主干。
+- `/skills`、`/tools`、`/history`、`/versions` 尚未进入主干。
+- 模型 child 的 [shell](../specs/wasm-tools.md#bash-child)、[独立插件](../specs/plugins.md)、网络搜索与浏览器引擎插件已实现。
 
 ## 实施顺序
 

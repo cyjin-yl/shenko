@@ -13,7 +13,7 @@ use crate::runtime_bootstrap::create_data_directory_async;
 /// surface; the agent-facing surface is the `browser.*` native task kinds.
 pub(crate) async fn browser_batch(data_dir: &std::path::Path, file: Option<&std::path::Path>) -> Result<()> {
     use shenko_exec_host::browser::{
-        ActionRequest, BrowserProvider, ControlRequest, IdentityRequest, ObserveOptions,
+        ActionRequest, BrowserProvider, ControlOp, ControlRequest, IdentityRequest, ObserveOptions,
         PageAction, SessionRequest,
     };
     async fn action_request(
@@ -35,7 +35,7 @@ pub(crate) async fn browser_batch(data_dir: &std::path::Path, file: Option<&std:
                     screenshot: false, accessibility: false,
                 }).await?;
                 let control = provider.control(ControlRequest {
-                    session_id, op: "acquire".into(),
+                    session_id, op: ControlOp::Acquire,
                     role: Some(shenko_exec_host::browser::ControllerRole::Agent), lease_token: None,
                 }, caller).await?;
                 (observation.observation_id, control.lease_token.context("acquire did not return a lease token")?)
@@ -54,7 +54,10 @@ pub(crate) async fn browser_batch(data_dir: &std::path::Path, file: Option<&std:
     let steps: Vec<serde_json::Value> = serde_json::from_str(&input)?;
     create_data_directory_async(data_dir).await?;
     let store = crate::runtime_bootstrap::open_installation_store(data_dir)?;
-    let provider = Arc::new(BrowserProvider::new(Arc::new(store), data_dir.join("browser")));
+    let provider = Arc::new(
+        BrowserProvider::new(Arc::new(store), data_dir.join("browser"))
+            .with_engine_files(crate::runtime_sessions::browser_engine_files(data_dir)),
+    );
     let caller = shenko_types::ids::EntityId::new();
     let node = "browser-cli".to_string();
     for step in &steps {
@@ -65,7 +68,7 @@ pub(crate) async fn browser_batch(data_dir: &std::path::Path, file: Option<&std:
         let result: serde_json::Value = match op {
             "identity" => {
                 let request: IdentityRequest = serde_json::from_value(step.clone())?;
-                serde_json::to_value(provider.identity_op(request, caller, &node).await?)?
+                serde_json::to_value(provider.identity_op(request).await?)?
             }
             "session" => {
                 let action = step
@@ -79,7 +82,7 @@ pub(crate) async fn browser_batch(data_dir: &std::path::Path, file: Option<&std:
                     }
                     "close" => {
                         let session_id = session_id_of(step)?;
-                        serde_json::to_value(provider.close_session(session_id, caller).await?)?
+                        serde_json::to_value(provider.close_session(session_id).await?)?
                     }
                     "list" => serde_json::to_value(provider.list_sessions().await?)?,
                     "facts" => {

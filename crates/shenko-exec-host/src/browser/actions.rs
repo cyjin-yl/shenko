@@ -2,9 +2,10 @@
 //!
 //! an action is bound to one observation and one
 //! live controller epoch. A stale observation, a revoked lease or a page that
-//! changed underneath the agent is rejected before anything is sent. A
-//! delivered action whose application effect cannot be seen is recorded as
-//! unknown — never as a success, and never replayed.
+//! changed underneath the agent is rejected before anything is sent. The
+//! receipt of a delivered action says when its effect on the application is
+//! not verified. Only a command that was sent and never answered is unknown.
+//! Nothing is replayed.
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde_json::Value;
 use shenko_types::ids::EntityId;
@@ -12,11 +13,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use super::protocol::TabHandle;
+use super::protocol::{FaultStage, TabHandle, fault_stage};
 use super::engine::EngineFamily;
 use super::{
-    ActionReceipt, ActionReport, ActionRequest, BrowserProvider, BrowserSession, ControlFacts, ControlRequest,
-    ControllerRole, IdentityFacts, IdentityRequest, ObserveOptions, PageAction, StorageState,
+    ActionReceipt, ActionReport, ActionRequest, BrowserProvider, BrowserSession, ControlFacts, ControlOp, ControlRequest,
+    ControllerRole, IdentityFacts, IdentityOp, IdentityRequest, ObserveOptions, PageAction, StorageState,
     now_rfc3339,
 };
 
@@ -26,6 +27,13 @@ const MAX_WAIT_MS: u64 = 30_000;
 const MAX_TYPED_CHARS: usize = 4096;
 /// Longest accepted action script.
 const MAX_SCRIPT_BYTES: usize = 64 * 1024;
+/// Longest script result kept in a receipt.
+const MAX_SCRIPT_RESULT_BYTES: usize = 64 * 1024;
+/// Longest wait for a page that starts loading because of a batch.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// What an acknowledged input proves, and what it does not.
+const UNVERIFIED: &str =
+    "delivered; how the application reacted is not verified, look at the page";
 
 /// Read the focused element's current value length, so a typed text can be
 /// verified instead of merely assumed.
@@ -78,31 +86,40 @@ impl BrowserProvider {
         // earlier action (for example a wait_for) is still running, and every
         // later action must then be refused instead of reaching the human's
         // session.
-        let mut receipts = Vec::new();
+        let mut receipts: Vec<ActionReceipt> = Vec::new();
         for (index, action) in request.actions.iter().enumerate() {
-            if let Err(error) = self.check_input_lease(&session, &request, caller).await {
-                for (skipped, remaining) in
-                    request.actions.iter().enumerate().skip(receipts.len())
-                {
-                    receipts.push(ActionReceipt {
+            let stop = if receipts.last().is_some_and(|receipt| receipt.effect == "unknown") {
+                Some("the previous action was sent and never answered; look at the page before acting again".into())
+            } else {
+                self.check_input_lease(&session, &request, caller).await.err().map(|error| {
+                    format!("control of this session changed while the batch was running: {error}")
+                })
+            };
+            if let Some(reason) = stop {
+                receipts.extend(request.actions.iter().enumerate().skip(index).map(|(skipped, remaining)| {
+                    ActionReceipt {
                         index: skipped,
                         kind: remaining.kind().to_string(),
                         transport: "refused".into(),
                         effect: "none".into(),
-                        detail: Some(format!(
-                            "control of this session changed while the batch was running; \
-                             the action was never dispatched: {error}"
-                        )),
+                        detail: Some(format!("the action was never dispatched: {reason}")),
                         observed_effect: None,
-                    });
-                }
+                    }
+                }));
                 break;
             }
-            let receipt = self
-                .run_action(&session, &tab.handle, action, index)
-                .await;
-            receipts.push(receipt);
+            receipts.push(self.run_action(&session, &tab.handle, action, index).await);
         }
+        // A click may have started loading another page or opened a tab.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut notices = session.protocol.take_notices();
+        let known: Vec<String> = session.tabs.lock().await.keys().cloned().collect();
+        if self.sync_tabs(&session).await.is_ok() {
+            notices.extend(self.tab_facts(&session).await.into_iter().filter(|tab| !known.contains(&tab.tab_id)).map(
+                |tab| format!("a new tab opened during the batch: tab_id {}, {}", tab.tab_id, tab.url),
+            ));
+        }
+        session.protocol.wait_loaded(&tab.handle, None, SETTLE_TIMEOUT).await;
         let after = self
             .observe_tab(&session, &tab.handle, &ObserveOptions::default())
             .await
@@ -120,6 +137,7 @@ impl BrowserProvider {
             receipts,
             after,
             effect,
+            notices,
         })
     }
 
@@ -170,65 +188,53 @@ impl BrowserProvider {
             index,
             kind: kind.to_string(),
             transport: "acked".into(),
-            effect: "unknown".into(),
+            effect: "none".into(),
             detail: None,
             observed_effect: None,
         };
         match action {
             PageAction::Navigate { url } => {
-                if url.len() > 4096 {
-                    receipt.transport = "rejected".into();
-                    receipt.effect = "none".into();
-                    receipt.detail = Some("url is too long".into());
-                    return receipt;
+                if url.len() > super::MAX_URL {
+                    return rejected(receipt, "url is too long");
                 }
-                match session.protocol.navigate(tab, url).await {
-                    Ok(outcome) => {
-                        if let Some(error) = outcome.error_text {
-                            receipt.effect = "none".into();
-                            receipt.detail = Some(format!("engine refused the navigation: {error}"));
-                        } else {
-                            receipt.effect = "complete".into();
-                            receipt.observed_effect = Some(outcome.url);
+                match self.navigate(session, tab, url).await {
+                    Ok(outcome) => match &outcome.error_text {
+                        Some(error) => {
+                            receipt.effect = if outcome.may_have_arrived() { "partial" } else { "none" }.into();
+                            receipt.detail = Some(format!("the page did not load: {error}"));
                         }
-                    }
-                    Err(error) => {
-                        receipt.transport = "failed".into();
-                        receipt.effect = "unknown".into();
-                        receipt.detail = Some(error.to_string());
-                    }
+                        None => {
+                            receipt.effect = "complete".into();
+                            receipt.observed_effect = Some(format!(
+                                "the tab shows {} ({})",
+                                outcome.url,
+                                outcome.ready_state.as_deref().unwrap_or("load state not reported")
+                            ));
+                        }
+                    },
+                    Err(error) => faulted(&mut receipt, &error, "partial"),
                 }
             }
             PageAction::Click { selector, text } => {
                 if selector.is_none() && text.is_none() {
-                    receipt.transport = "rejected".into();
-                    receipt.effect = "none".into();
-                    receipt.detail = Some("a click needs a selector or a text".into());
-                    return receipt;
+                    return rejected(receipt, "a click needs a selector or a text");
                 }
                 let script = super::scripts::click_script(selector.as_deref(), text.as_deref());
                 match session.protocol.evaluate_json(tab, &script).await {
+                    Ok(result) if !found(&result) => {
+                        return rejected(receipt, "no element matched the requested target");
+                    }
                     Ok(result) => {
-                        let found = result.get("found").and_then(Value::as_bool).unwrap_or(false);
-                        if !found {
-                            receipt.transport = "rejected".into();
-                            receipt.effect = "none".into();
-                            receipt.detail = Some("no element matched the requested target".into());
-                        } else {
-                            // The click was delivered to the page. Whether the
-                            // application acted on it is only visible in the
-                            // page's own state, so the effect stays unknown
-                            // until the next observation shows a change.
-                            receipt.effect = "unknown".into();
-                            receipt.observed_effect = result.get("tag").and_then(Value::as_str).map(
-                                |tag| format!("clicked a <{tag}> element"),
-                            );
-                        }
+                        receipt.effect = "partial".into();
+                        receipt.detail = Some(UNVERIFIED.into());
+                        receipt.observed_effect = result
+                            .get("tag")
+                            .and_then(Value::as_str)
+                            .map(|tag| format!("clicked a <{tag}> element"));
                     }
-                    Err(error) => {
-                        receipt.transport = "failed".into();
-                        receipt.detail = Some(error.to_string());
-                    }
+                    // A handler's exception does not reach the script, so the
+                    // script itself failed before it clicked.
+                    Err(error) => faulted(&mut receipt, &error, "none"),
                 }
             }
             PageAction::Fill {
@@ -237,101 +243,81 @@ impl BrowserProvider {
                 submit,
             } => {
                 if value.len() > 64 * 1024 {
-                    receipt.transport = "rejected".into();
-                    receipt.effect = "none".into();
-                    receipt.detail = Some("value is too long".into());
-                    return receipt;
+                    return rejected(receipt, "value is too long");
                 }
                 let script = super::scripts::fill_script(selector, value, *submit);
                 match session.protocol.evaluate_json(tab, &script).await {
+                    Ok(result) if !found(&result) => {
+                        return rejected(receipt, "no element matched the requested field");
+                    }
+                    Ok(result) if result.get("holdsValue").and_then(Value::as_bool) == Some(false) => {
+                        let tag = result.get("tag").and_then(Value::as_str).unwrap_or("element");
+                        return rejected(receipt, &format!("a <{tag}> holds no value; click it and use type"));
+                    }
                     Ok(result) => {
-                        let found = result.get("found").and_then(Value::as_bool).unwrap_or(false);
-                        if !found {
-                            receipt.transport = "rejected".into();
-                            receipt.effect = "none".into();
-                            receipt.detail = Some("no element matched the requested field".into());
-                        } else {
-                            let submitted = result
-                                .get("submitted")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false);
-                            let length = result.get("valueLen").and_then(Value::as_u64).unwrap_or(0);
-                            receipt.effect = "partial".into();
-                            receipt.observed_effect = Some(format!(
-                                "the field now holds {length} characters{}",
-                                if submitted {
-                                    " and the form was submitted"
-                                } else {
-                                    ""
-                                }
-                            ));
-                        }
+                        let submitted = result
+                            .get("submitted")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let length = result.get("valueLen").and_then(Value::as_u64).unwrap_or(0);
+                        receipt.effect = "partial".into();
+                        receipt.detail = Some(UNVERIFIED.into());
+                        receipt.observed_effect = Some(format!(
+                            "the field now holds {length} characters{}",
+                            if submitted {
+                                " and the form was submitted"
+                            } else {
+                                ""
+                            }
+                        ));
                     }
-                    Err(error) => {
-                        receipt.transport = "failed".into();
-                        receipt.detail = Some(error.to_string());
-                    }
+                    Err(error) => faulted(&mut receipt, &error, "partial"),
                 }
             }
             PageAction::Type { text } => {
                 if text.is_empty() || text.chars().count() > MAX_TYPED_CHARS {
-                    receipt.transport = "rejected".into();
-                    receipt.effect = "none".into();
-                    receipt.detail = Some("text must be 1..=4096 characters".into());
-                    return receipt;
+                    return rejected(receipt, "text must be 1..=4096 characters");
                 }
                 match session.protocol.insert_text(tab, text).await {
-                    Ok(()) => match session.protocol.evaluate_json(tab, ACTIVE_VALUE_SCRIPT).await {
-                        Ok(result) => {
-                            let length = result
-                                .get("length")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0);
-                            receipt.effect = "partial".into();
-                            receipt.observed_effect =
-                                Some(format!("the focused field holds {length} characters"));
-                        }
-                        Err(error) => {
-                            receipt.effect = "unknown".into();
-                            receipt.detail = Some(format!(
-                                "the key events were delivered but the field could not be read back: {error}"
-                            ));
-                        }
-                    },
-                    Err(error) => {
-                        receipt.transport = "failed".into();
-                        receipt.detail = Some(error.to_string());
+                    Ok(()) => {
+                        receipt.effect = "partial".into();
+                        receipt.detail = Some(UNVERIFIED.into());
+                        receipt.observed_effect =
+                            Some(match session.protocol.evaluate_json(tab, ACTIVE_VALUE_SCRIPT).await {
+                                Ok(result) => {
+                                    let length = result
+                                        .get("length")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0);
+                                    format!("the focused field holds {length} characters")
+                                }
+                                Err(error) => format!("the focused field could not be read back: {error:#}"),
+                            });
                     }
+                    Err(error) => faulted(&mut receipt, &error, "partial"),
                 }
             }
             PageAction::Press { key } => {
                 if key.is_empty() || key.len() > 32 {
-                    receipt.transport = "rejected".into();
-                    receipt.effect = "none".into();
-                    receipt.detail = Some("key name must be 1..=32 characters".into());
-                    return receipt;
+                    return rejected(receipt, "key name must be 1..=32 characters");
                 }
                 match session.protocol.press_key(tab, key).await {
                     Ok(()) => {
-                        receipt.effect = "unknown".into();
+                        receipt.effect = "partial".into();
+                        receipt.detail = Some(UNVERIFIED.into());
                         receipt.observed_effect = Some(format!("pressed {key}"));
                     }
-                    Err(error) => {
-                        receipt.transport = "failed".into();
-                        receipt.detail = Some(error.to_string());
-                    }
+                    Err(error) => faulted(&mut receipt, &error, "partial"),
                 }
             }
             PageAction::Scroll { dy } => {
                 match session.protocol.scroll(tab, *dy).await {
                     Ok(()) => {
-                        receipt.effect = "unknown".into();
-                        receipt.observed_effect = Some(format!("scrolled by {dy}"));
+                        receipt.effect = "partial".into();
+                        receipt.detail = Some(UNVERIFIED.into());
+                        receipt.observed_effect = Some(format!("sent a wheel movement of {dy}"));
                     }
-                    Err(error) => {
-                        receipt.transport = "failed".into();
-                        receipt.detail = Some(error.to_string());
-                    }
+                    Err(error) => faulted(&mut receipt, &error, "partial"),
                 }
             }
             PageAction::WaitFor {
@@ -341,73 +327,58 @@ impl BrowserProvider {
                 let timeout = timeout_ms.unwrap_or(5_000).min(MAX_WAIT_MS);
                 let script = super::scripts::exists_script(selector);
                 let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout);
-                let mut found = false;
+                receipt.detail = Some(format!("{selector} did not match within {timeout}ms"));
                 while tokio::time::Instant::now() < deadline {
                     match session.protocol.evaluate_json(tab, &script).await {
-                        Ok(result) => {
-                            if result.get("found").and_then(Value::as_bool).unwrap_or(false) {
-                                found = true;
-                                break;
-                            }
+                        Ok(result) if found(&result) => {
+                            receipt.effect = "complete".into();
+                            receipt.detail = None;
+                            receipt.observed_effect = Some(format!("{selector} matched"));
+                            break;
                         }
-                        Err(error) => {
-                            receipt.transport = "failed".into();
-                            receipt.detail = Some(error.to_string());
-                            return receipt;
-                        }
+                        Ok(_) => {}
+                        // A document being replaced refuses scripts for a moment.
+                        Err(error) if fault_stage(&error) == Some(FaultStage::Answered) => {}
+                        Err(error) => return rejected(receipt, &format!("{error:#}")),
                     }
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                if found {
-                    receipt.effect = "complete".into();
-                    receipt.observed_effect = Some(format!("{selector} matched"));
-                } else {
-                    receipt.effect = "none".into();
-                    receipt.detail = Some(format!("{selector} did not match within {timeout}ms"));
                 }
             }
             PageAction::Evaluate { script } => {
                 if script.len() > MAX_SCRIPT_BYTES {
-                    receipt.transport = "rejected".into();
-                    receipt.effect = "none".into();
-                    receipt.detail = Some("script is too long".into());
-                    return receipt;
+                    return rejected(receipt, "script is too long");
                 }
                 match session.protocol.evaluate_json(tab, script).await {
                     Ok(result) => {
+                        let text = match result {
+                            Value::String(text) => text,
+                            other => other.to_string(),
+                        };
                         receipt.effect = "complete".into();
-                        receipt.observed_effect = Some(truncate_json(&result, 512));
+                        receipt.observed_effect = Some(super::view::clip(&text, MAX_SCRIPT_RESULT_BYTES));
                     }
-                    Err(error) => {
-                        receipt.transport = "failed".into();
-                        receipt.detail = Some(error.to_string());
-                    }
+                    Err(error) => faulted(&mut receipt, &error, "partial"),
                 }
             }
             PageAction::Screenshot => {
-                match session.protocol.screenshot(tab).await {
-                    Ok(bytes) => {
-                        let sealed = self.store.cas.seal_object(
-                            &bytes,
-                            "image/png",
-                            "browser-effects",
-                            "browser-screenshot",
-                            1,
-                        );
-                        match sealed {
-                            Ok(sealed) => {
-                                receipt.effect = "complete".into();
-                                receipt.observed_effect =
-                                    Some(sealed.object.digest.to_string());
-                            }
-                            Err(error) => {
-                                self.store.close_external_writer();
-                                receipt.transport = "failed".into();
-                                receipt.detail = Some(error.to_string());
-                            }
-                        }
+                let bytes = match session.protocol.screenshot(tab).await {
+                    Ok(bytes) => bytes,
+                    Err(error) => return rejected(receipt, &format!("{error:#}")),
+                };
+                let sealed = self.store.cas.seal_object(
+                    &bytes,
+                    "image/png",
+                    "browser-effects",
+                    "browser-screenshot",
+                    1,
+                );
+                match sealed {
+                    Ok(sealed) => {
+                        receipt.effect = "complete".into();
+                        receipt.observed_effect = Some(sealed.object.digest.to_string());
                     }
                     Err(error) => {
+                        self.store.close_external_writer();
                         receipt.transport = "failed".into();
                         receipt.detail = Some(error.to_string());
                     }
@@ -430,8 +401,8 @@ impl BrowserProvider {
     ) -> Result<ControlFacts> {
         let session = self.session(request.session_id)?;
         let mut lease = session.lease.lock().await;
-        match request.op.as_str() {
-            "acquire" => {
+        match request.op {
+            ControlOp::Acquire => {
                 if lease
                     .as_ref()
                     .is_some_and(|lease| lease.role == ControllerRole::Human)
@@ -458,7 +429,7 @@ impl BrowserProvider {
                     note: "the agent holds the input lease at this controller epoch".into(),
                 })
             }
-            "release" => {
+            ControlOp::Release => {
                 if let Some(current) = lease.as_ref() {
                     if let Some(token) = request.lease_token {
                         ensure!(
@@ -484,7 +455,7 @@ impl BrowserProvider {
                         .into(),
                 })
             }
-            "takeover" => {
+            ControlOp::Takeover => {
                 // A human takes over the live session: the epoch moves, so
                 // every input the agent still holds becomes invalid.
                 let epoch = session.epoch.fetch_add(1, Ordering::Relaxed) + 1;
@@ -509,7 +480,7 @@ impl BrowserProvider {
                         .into(),
                 })
             }
-            "hand_back" => {
+            ControlOp::HandBack => {
                 if lease
                     .as_ref()
                     .is_some_and(|lease| lease.role == ControllerRole::Human)
@@ -529,7 +500,7 @@ impl BrowserProvider {
                         .into(),
                 })
             }
-            "status" => Ok(ControlFacts {
+            ControlOp::Status => Ok(ControlFacts {
                 session_id: session.session_id,
                 controller_epoch: session.epoch.load(Ordering::Relaxed),
                 holder: lease.as_ref().map(|_| caller.to_string()),
@@ -539,7 +510,6 @@ impl BrowserProvider {
                 display_domain_id: session.domain_id.clone(),
                 note: "current controller state of this session".into(),
             }),
-            other => bail!("unknown control op {other}; use acquire, release, takeover, hand_back or status"),
         }
     }
 
@@ -548,30 +518,21 @@ impl BrowserProvider {
     // ------------------------------------------------------------------
 
     /// Manage persistent identities and the weaker storageState form.
-    pub async fn identity_op(
-        &self,
-        request: IdentityRequest,
-        caller: EntityId,
-        node: &str,
-    ) -> Result<IdentityFacts> {
-        match request.op.as_str() {
-            "create" => {
+    pub async fn identity_op(&self, request: IdentityRequest) -> Result<IdentityFacts> {
+        match request.op {
+            IdentityOp::Create => {
                 let profile_id = request
                     .profile_id
                     .clone()
                     .ok_or_else(|| anyhow!("create requires a profile_id"))?;
-                let family = match request.engine.as_deref() {
-                    Some(engine) if engine.to_ascii_lowercase().contains("firefox") => {
-                        EngineFamily::Firefox
-                    }
-                    Some(engine) if engine.to_ascii_lowercase().contains("camoufox") => {
-                        EngineFamily::Firefox
-                    }
-                    _ => EngineFamily::Chromium,
-                };
+                let family = request
+                    .engine
+                    .as_deref()
+                    .and_then(super::engine::family_named)
+                    .unwrap_or(EngineFamily::Chromium);
                 self.create_identity(&profile_id, family)
             }
-            "list" => {
+            IdentityOp::List => {
                 let identities = self.list_identities();
                 let mut facts = IdentityFacts {
                     profile_id: String::new(),
@@ -586,7 +547,7 @@ impl BrowserProvider {
                 facts.storage_state = None;
                 Ok(facts)
             }
-            "describe" => {
+            IdentityOp::Describe => {
                 let profile_id = request
                     .profile_id
                     .clone()
@@ -597,7 +558,7 @@ impl BrowserProvider {
                     .find(|identity| identity.profile_id == profile_id)
                     .ok_or_else(|| anyhow!("unknown persistent identity {profile_id}"))
             }
-            "export_state" => {
+            IdentityOp::ExportState => {
                 let session_id = request
                     .session_id
                     .ok_or_else(|| anyhow!("export_state requires a live session_id"))?;
@@ -645,7 +606,7 @@ impl BrowserProvider {
                 facts.storage_state = Some(state);
                 Ok(facts)
             }
-            "import_state" => {
+            IdentityOp::ImportState => {
                 let session_id = request
                     .session_id
                     .ok_or_else(|| anyhow!("import_state requires a live session_id"))?;
@@ -700,9 +661,19 @@ impl BrowserProvider {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
+                // The cookies are already set, so a refused localStorage write
+                // is part of the outcome and not a failed import.
+                let mut stored = format!("{} localStorage entries", items.len());
                 if !items.is_empty() {
                     let script = super::scripts::set_local_storage_script(&items);
-                    session.protocol.evaluate_json(&tab.handle, &script).await?;
+                    let refused = match session.protocol.evaluate_json(&tab.handle, &script).await {
+                        Ok(result) => result.get("error").map(Value::to_string),
+                        Err(error) if fault_stage(&error) == Some(FaultStage::Lost) => return Err(error),
+                        Err(error) => Some(format!("{error:#}")),
+                    };
+                    if let Some(refused) = refused {
+                        stored = format!("no confirmed localStorage entries ({refused})");
+                    }
                 }
                 let profile_id = session.profile_id.clone();
                 let mut facts = self
@@ -720,56 +691,57 @@ impl BrowserProvider {
                         note: String::new(),
                     });
                 facts.note = format!(
-                    "imported {} cookies and {} localStorage entries into the live session",
-                    cookies.len(),
-                    items.len()
+                    "imported {} cookies and {stored} into the live session",
+                    cookies.len()
                 );
                 Ok(facts)
             }
-            other => bail!(
-                "unknown identity op {other}; use create, list, describe, export_state or import_state"
-            ),
         }
     }
 }
 
-/// The strongest effect any receipt in the batch proved.
+fn found(result: &Value) -> bool {
+    result.get("found").and_then(Value::as_bool).unwrap_or(false)
+}
+
+fn rejected(mut receipt: ActionReceipt, reason: &str) -> ActionReceipt {
+    receipt.transport = "rejected".into();
+    receipt.detail = Some(reason.into());
+    receipt
+}
+
+/// Write down how far a failed command got. `raised` is the effect a page
+/// script may have had before it raised an exception.
+fn faulted(receipt: &mut ActionReceipt, error: &anyhow::Error, raised: &str) {
+    let (transport, effect, note) = match fault_stage(error) {
+        Some(FaultStage::Lost) => ("unknown", "unknown", ""),
+        Some(FaultStage::Answered) => {
+            ("acked", "partial", "; what it changed before that is not verified, look at the page")
+        }
+        Some(FaultStage::Raised) if raised == "partial" => {
+            ("acked", "partial", "; what the script changed before that is not verified, look at the page")
+        }
+        Some(FaultStage::NotSent | FaultStage::Refused | FaultStage::Raised) | None => ("rejected", "none", ""),
+    };
+    receipt.transport = transport.into();
+    receipt.effect = effect.into();
+    receipt.detail = Some(format!("{error:#}{note}"));
+}
+
+/// The effect of a whole batch. One unanswered command makes it unknown;
+/// a batch that did only some of its work is partial.
 fn aggregate_effect(receipts: &[ActionReceipt]) -> String {
-    if receipts.is_empty() {
-        return "none".into();
-    }
-    let mut unknown = false;
-    let mut partial = false;
-    let mut failed = false;
-    for receipt in receipts {
-        match receipt.effect.as_str() {
-            "complete" => {}
-            "partial" => partial = true,
-            "unknown" => unknown = true,
-            _ => failed = true,
-        }
-    }
-    if failed {
-        "unknown".into()
-    } else if unknown {
-        "unknown".into()
-    } else if partial {
-        "partial".into()
+    let all = |effect: &str| receipts.iter().all(|receipt| receipt.effect == effect);
+    if receipts.iter().any(|receipt| receipt.effect == "unknown") {
+        "unknown"
+    } else if all("none") {
+        "none"
+    } else if all("complete") {
+        "complete"
     } else {
-        "complete".into()
+        "partial"
     }
-}
-
-fn truncate_json(value: &Value, limit: usize) -> String {
-    let text = value.to_string();
-    if text.len() <= limit {
-        return text;
-    }
-    let mut end = limit;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
+    .into()
 }
 
 #[cfg(test)]
@@ -826,14 +798,16 @@ mod tests {
         fn product(&self) -> String {
             "fixture".into()
         }
-        async fn create_tab(&self, _url: &str) -> Result<TabHandle> {
-            Ok(TabHandle {
-                id: "tab-1".into(),
-                kind: "page".into(),
-            })
+        async fn create_tab(&self) -> Result<TabHandle> {
+            Ok(TabHandle { id: "tab-1".into() })
         }
         async fn list_tabs(&self) -> Result<Vec<TabInfo>> {
-            Ok(vec![])
+            Ok(vec![TabInfo {
+                tab_id: "tab-1".into(),
+                url: "https://example.test/".into(),
+                title: "fixture".into(),
+                group: String::new(),
+            }])
         }
         async fn close_tab(&self, _tab: &TabHandle) -> Result<()> {
             Ok(())
@@ -851,7 +825,7 @@ mod tests {
                 self.wait_started.notify_one();
                 return Ok(serde_json::json!({"found": self.wait_found}));
             }
-            if script.contains("MAX_TARGETS = 256") {
+            if script.contains("MAX_TARGETS = 256") || script == super::super::scripts::PAGE_STATE_SCRIPT {
                 return Ok(self.snapshot());
             }
             if script == ACTIVE_VALUE_SCRIPT {
@@ -882,6 +856,7 @@ mod tests {
         async fn scroll(&self, _tab: &TabHandle, _delta_y: f64) -> Result<()> {
             Ok(())
         }
+        async fn close_browser(&self) {}
         async fn shutdown(&self) {}
     }
 
@@ -900,10 +875,7 @@ mod tests {
             typed: StdMutex::new(vec![]),
         });
         let session_id = EntityId::new();
-        let handle = TabHandle {
-            id: "tab-1".into(),
-            kind: "page".into(),
-        };
+        let handle = TabHandle { id: "tab-1".into() };
         let mut tabs = BTreeMap::new();
         tabs.insert(
             "tab-1".to_string(),
@@ -913,6 +885,7 @@ mod tests {
                 url: "https://example.test/".into(),
                 title: "fixture".into(),
                 revision: 1,
+                opened: 0,
             },
         );
         let session = Arc::new(BrowserSession {
@@ -924,6 +897,7 @@ mod tests {
                 name: "fixture".into(),
                 family: EngineFamily::Chromium,
                 version: "1".into(),
+                env: BTreeMap::new(),
             },
             mode_requested: "headless".into(),
             mode_effective: SessionMode::Headless,
@@ -934,6 +908,7 @@ mod tests {
             product: "fixture".into(),
             protocol: protocol.clone(),
             process: AsyncMutex::new(None),
+            writer: StdMutex::new(None),
             display_handle: AsyncMutex::new(None),
             epoch: AtomicU64::new(1),
             lease: AsyncMutex::new(None),
@@ -981,7 +956,7 @@ mod tests {
             .control(
                 ControlRequest {
                     session_id,
-                    op: "acquire".into(),
+                    op: ControlOp::Acquire,
                     role: None,
                     lease_token: None,
                 },
@@ -1028,7 +1003,8 @@ mod tests {
         assert!(protocol.pressed.lock().unwrap().is_empty());
         assert!(protocol.typed.lock().unwrap().is_empty());
         assert_eq!(report.controller_epoch, 2);
-        assert_eq!(report.effect, "unknown");
+        // The wait missed and the rest was never sent: a known outcome.
+        assert_eq!(report.effect, "none");
     }
 
     /// Without a takeover the batch is unchanged: every action dispatches in
@@ -1041,7 +1017,7 @@ mod tests {
             .control(
                 ControlRequest {
                     session_id,
-                    op: "acquire".into(),
+                    op: ControlOp::Acquire,
                     role: None,
                     lease_token: None,
                 },
@@ -1068,6 +1044,10 @@ mod tests {
                 .all(|receipt| receipt.transport == "acked")
         );
         assert_eq!(report.receipts[0].effect, "complete");
+        // An acknowledged key press settles; its receipt keeps what is unproven.
+        assert_eq!(report.receipts[1].effect, "partial");
+        assert!(report.receipts[1].detail.as_deref().is_some_and(|detail| detail.contains("not verified")));
+        assert_eq!(report.effect, "partial");
         assert_eq!(protocol.pressed.lock().unwrap().clone(), vec!["Enter"]);
         assert_eq!(protocol.typed.lock().unwrap().clone(), vec!["hello"]);
         assert_eq!(report.controller_epoch, 1);
