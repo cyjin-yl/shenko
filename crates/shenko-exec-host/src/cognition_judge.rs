@@ -52,7 +52,7 @@ const MAX_LIST: usize = 32;
 const MAX_NOTES_BYTES: usize = 4096;
 
 /// One judgement the subject states about an installed version.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct JudgeInput {
     unit_id: String,
@@ -655,6 +655,10 @@ fn verdict(
 
 #[async_trait]
 impl NativeTaskHandler for CognitionJudgeHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<JudgeInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "cognition.unit.judge".into(),

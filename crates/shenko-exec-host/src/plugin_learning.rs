@@ -28,7 +28,7 @@ use crate::recorded::{RecordedAsync, run_recorded_async};
 const CONTRACT: &[u8] = b"shenko.plugin.learning/v1: bounded discovery, version-bound guides and native-use audit; no external effects";
 const MAX_LIMIT: usize = 128;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum LearningInput {
     List {
@@ -51,7 +51,7 @@ enum LearningInput {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct TeachInput {
     #[serde(default)]
@@ -337,6 +337,10 @@ impl PluginLearningHandler {
 
 #[async_trait]
 impl NativeTaskHandler for PluginLearningHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<LearningInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "plugin.learning".into(),

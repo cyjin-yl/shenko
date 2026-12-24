@@ -1836,9 +1836,13 @@ impl Store {
             };
             if !current { continue; }
             self.verify_admission_objects(&admission.payload_ref)?;
-            let reservation = self
-                .reserve_sealed_admission(admission.clone(), Vec::new(), Vec::new())?
-                .prepared_recovery();
+            let Some(reservation) = self
+                .order_sealed_admission(admission.clone(), Vec::new(), Vec::new())?
+            else {
+                recovery.superseded += 1;
+                continue;
+            };
+            let reservation = reservation.prepared_recovery();
             let grant = reservation.grant().cloned();
             let result = match kind {
                 Some("native.claim") => self
@@ -2021,6 +2025,29 @@ impl Store {
                 crate::timing::measure("sqlite.commit", || tx.commit()).map_err(commit_error)?;
                 authority.materialized();
                 Ok(self.subject_receipt(local_commit, transition.updated.clone()))
+            },
+            |error| matches!(error, ShenkoError::Storage(_)),
+        )
+    }
+
+    /// Remove the preparation of an action the ordered log has refused for
+    /// good. It was never chosen and nothing was applied or sent under it;
+    /// keeping it would hold its action position against the next plan.
+    pub(crate) fn discard_superseded_preparation(
+        &self,
+        admission: &CommitAdmission,
+    ) -> Result<(), ShenkoError> {
+        self.ledger.with_mutation(
+            || {
+                let mut conn =
+                    crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
+                let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
+                tx.execute(
+                    "DELETE FROM control_prepared_transitions WHERE action_id=?1 AND admission=?2",
+                    params![admission.action_id.to_string(), serde_json::to_string(admission)?],
+                )
+                .map_err(storage_error)?;
+                crate::timing::measure("sqlite.commit", || tx.commit()).map_err(commit_error)
             },
             |error| matches!(error, ShenkoError::Storage(_)),
         )

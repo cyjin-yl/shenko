@@ -178,6 +178,19 @@ pub fn is_model_evidence_fenced(error: &ShenkoError) -> bool {
         && error.details.get("gate").and_then(serde_json::Value::as_str) == Some("model_eligibility"))
 }
 
+/// The ordered log already consumed a record revision this action was planned
+/// from, so the log can never choose the action. This is an ordinary lost
+/// race: the authority itself is healthy and a plan read from the current
+/// records may still be admitted.
+pub fn admission_superseded(reason: impl Into<String>) -> ShenkoError {
+    ProtocolError::new("admission_superseded", ErrorScope::Task, RetryStrategy::AfterReconcile)
+        .with_details(serde_json::json!({"reason": reason.into()})).into()
+}
+
+pub fn is_admission_superseded(error: &ShenkoError) -> bool {
+    matches!(error, ShenkoError::Protocol(error) if error.code == "admission_superseded")
+}
+
 pub fn is_authority_fenced(error: &ShenkoError) -> bool {
     matches!(error, ShenkoError::Protocol(error) if error.code == "runtime_authority_fenced")
 }

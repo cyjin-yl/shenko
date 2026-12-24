@@ -48,7 +48,7 @@ const MAX_MEMORY_PREVIEW_CHARS: usize = 300;
 const MAX_DISPLAY_NAME_CHARS: usize = 64;
 const MAX_NORMALIZED_BYTES: u64 = 480 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum PersonOp {
     /// Resolve one person by id, platform account or alias.
@@ -65,7 +65,7 @@ enum PersonOp {
     AdminStatus,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PersonInput {
     op: PersonOp,
@@ -84,7 +84,7 @@ struct PersonInput {
     limit: Option<usize>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct PlatformAccountInput {
     provider: String,
@@ -1196,6 +1196,10 @@ impl PersonDirectoryHandler {
 
 #[async_trait]
 impl NativeTaskHandler for PersonDirectoryHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<PersonInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "person.directory".into(),

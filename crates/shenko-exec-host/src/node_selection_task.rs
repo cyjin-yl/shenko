@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 const CONTRACT: &[u8] = b"shenko.node.selection.record/v1: explicit node/digest/reason recorded in the bound subject installation command journal under the trusted operation ID; recovery queries only the original receipt, never records again; no target authorization or dispatch";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct SelectionInput {
     node_id: EntityId,
@@ -344,6 +344,10 @@ impl NodeSelectionHandler {
 
 #[async_trait]
 impl NativeTaskHandler for NodeSelectionHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<SelectionInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "node.selection.record".into(),

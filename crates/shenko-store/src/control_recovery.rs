@@ -187,6 +187,9 @@ pub struct PreparedStepDebt {
 #[derive(Debug, Default)]
 pub struct PreparedStepRecovery {
     pub applied: usize,
+    /// Plans the ordered log can no longer choose. Their preparation is gone,
+    /// so the owning task plans again from its current records.
+    pub superseded: usize,
     pub unresolved: Vec<PreparedStepDebt>,
 }
 

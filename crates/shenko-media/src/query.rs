@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use shenko_store::Store;
 use shenko_kernel::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
 use shenko_types::commit::CommitRef;
+use shenko_types::error::ShenkoError;
 use shenko_types::evidence::{DecodeStatus, EvidenceReceipt};
 use shenko_types::ids::*;
 use shenko_types::media::*;
@@ -228,7 +229,7 @@ impl MediaReadHandler {
         Ok((operation, attempt))
     }
 
-    fn query(&self, frozen: &FrozenMediaReadInput) -> Result<(serde_json::Value, OperationOutcome)> {
+    fn query(&self, frozen: &FrozenMediaReadInput) -> Result<serde_json::Value, ShenkoError> {
         let agent_id = frozen.agent_id;
         let result = match &frozen.query {
             FrozenMediaQuery::Transcript { stream } => serde_json::json!({
@@ -254,7 +255,7 @@ impl MediaReadHandler {
                 "inputs": self.store.media_priority_inputs(stream)?,
             }),
         };
-        Ok((result, OperationOutcome::Succeeded))
+        Ok(result)
     }
 
     fn observe(
@@ -263,7 +264,18 @@ impl MediaReadHandler {
         attempt: &AttemptRecord,
         frozen: &FrozenMediaReadInput,
     ) -> Result<OperationRecord> {
-        let (result, mut outcome) = self.query(frozen)?;
+        // The store's own answer that these facts do not exist is the final
+        // result of this read. Asking the same question again cannot change it.
+        let (result, mut outcome) = match self.query(frozen) {
+            Ok(result) => (result, OperationOutcome::Succeeded),
+            Err(ShenkoError::Protocol(error)) => (serde_json::json!({
+                "schema_version": 1,
+                "status": "failed",
+                "agent_id": frozen.agent_id,
+                "error": { "code": error.code, "details": error.details },
+            }), OperationOutcome::Failed),
+            Err(error) => return Err(error.into()),
+        };
         let bytes = serde_json::to_vec(&result)?;
         let raw = self.seal_bytes(&bytes, "media-read-observation")?;
         let normalized = if bytes.len() <= MAX_NORMALIZED_BYTES {
