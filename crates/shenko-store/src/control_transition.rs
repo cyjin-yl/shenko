@@ -596,6 +596,7 @@ pub(crate) fn local_table(name: &str) -> bool {
             | "native_evidence_deliveries"
             | "local_installation_provisioning"
             | "local_model_health"
+            | "local_ended_inferences"
             | "cognition_stamp_counter"
             | "cognition_fingerprint_memos"
     )

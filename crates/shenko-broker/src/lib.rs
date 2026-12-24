@@ -2,6 +2,7 @@ pub mod broker;
 pub mod admission;
 mod execution;
 pub mod error_sink;
+pub mod ended;
 pub mod effort;
 pub mod health;
 pub mod request;

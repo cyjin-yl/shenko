@@ -310,6 +310,7 @@ pub struct BrokerHandle {
     domain_kv: DomainKvAllocators,
     error_sink: ErrorSinkCell,
     health_observer: crate::health::HealthObserverCell,
+    ended_inferences: crate::ended::EndedInferencesCell,
     handoff_closed: Arc<std::sync::atomic::AtomicBool>,
     stop: tokio_util::sync::CancellationToken,
 }
@@ -340,6 +341,11 @@ impl BrokerHandle {
 
     pub fn set_health_observer(&self, observer: Arc<dyn crate::health::InferenceHealthObserver>) {
         *self.health_observer.write() = Some(observer);
+    }
+
+    /// Install this before the old requests are restored.
+    pub fn set_ended_inferences(&self, ended: Arc<dyn crate::ended::EndedInferences>) {
+        *self.ended_inferences.write() = Some(ended);
     }
 
     /// Probe this handle's exact binding, independently of the dispatch loop.
@@ -558,6 +564,11 @@ impl BrokerHandle {
                 None => self.resources_for_binding(source.binding())?,
             })
         } else { None };
+        let ledger = self.ended_inferences.read().clone();
+        let ended = match ledger.filter(|_| result.is_none()) {
+            Some(ledger) => ledger.evidence(request_id)?,
+            None => None,
+        };
         let mut accounting = lock_broker_state(&self.accounting, "accounting")?;
         let mut sources = lock_broker_state(&self.recovery_sources, "recovery_sources")?;
         // Reading the ledger must not hold the broker lock. A real terminal
@@ -571,6 +582,9 @@ impl BrokerHandle {
             let resources = recovered_resources
                 .ok_or_else(|| anyhow!("unknown recovery has no resolved original domain"))?;
             accounting.entry(request_id).or_insert_with(|| {
+                if let Some(samples) = ended {
+                    return AccountedRequest { resources, charge: RequestCharge::EngineIdle(samples) };
+                }
                 let charge = resources.domain.recover_unknown();
                 resources.domain.quarantine(request_id, now_ms(), "recovered without terminal evidence");
                 AccountedRequest { resources, charge: RequestCharge::Unknown(Some(charge)) }
@@ -961,6 +975,7 @@ pub struct Broker {
     kv: Arc<KvAllocator>,
     error_sink: ErrorSinkCell,
     health_observer: crate::health::HealthObserverCell,
+    ended_inferences: crate::ended::EndedInferencesCell,
     explicit_kv_capacity_tokens: bool,
     configured_kv_block_size: Option<u64>,
     stop: tokio_util::sync::CancellationToken,
@@ -1095,6 +1110,7 @@ impl Broker {
         ])));
         let error_sink = new_error_sink_cell();
         let health_observer: crate::health::HealthObserverCell = Arc::new(parking_lot::RwLock::new(None));
+        let ended_inferences: crate::ended::EndedInferencesCell = Arc::new(parking_lot::RwLock::new(None));
         let stop = tokio_util::sync::CancellationToken::new();
         let (idle_samples, idle_observations) = mpsc::unbounded_channel::<IdleObservation>();
         Ok((
@@ -1111,6 +1127,7 @@ impl Broker {
                 kv: Arc::clone(&kv),
                 error_sink: Arc::clone(&error_sink),
                 health_observer: Arc::clone(&health_observer),
+                ended_inferences: Arc::clone(&ended_inferences),
                 explicit_kv_capacity_tokens: false,
                 configured_kv_block_size: None,
                 stop: stop.clone(),
@@ -1129,6 +1146,7 @@ impl Broker {
                 domain_kv,
                 error_sink,
                 health_observer,
+                ended_inferences,
                 handoff_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 stop,
             },
@@ -1437,6 +1455,7 @@ impl Broker {
             };
             let sample_tx = self.idle_samples.clone();
             let stop = self.stop.clone();
+            let ledger = self.ended_inferences.read().clone();
             workers.spawn(async move {
                 let _flight = flight;
                 let probe = futures::future::join_all(models.into_iter().map(|(model, debts)| {
@@ -1463,7 +1482,15 @@ impl Broker {
                     }
                 }));
                 let Some(observed) = stop.run_until_cancelled(probe).await else { return };
-                for observation in ended_debts(observed.into_iter().flatten().collect()) {
+                let ended = ended_debts(observed.into_iter().flatten().collect());
+                if let Some(ledger) = ledger.filter(|_| !ended.is_empty()) {
+                    let rows = ended.iter().map(|end| (end.request_id, end.samples.clone())).collect::<Vec<_>>();
+                    let recorded = tokio::task::spawn_blocking(move || ledger.record(&rows)).await;
+                    if let Err(error) = recorded.map_err(anyhow::Error::from).and_then(|recorded| recorded) {
+                        warn!(error=%format!("{error:#}"), "已结束的旧请求没有写入 Store，重启后会再次占用计算");
+                    }
+                }
+                for observation in ended {
                     let _ = sample_tx.send(observation);
                 }
             });
@@ -3151,6 +3178,19 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct EndedInMemory(Mutex<HashMap<EntityId, Vec<String>>>);
+
+    impl crate::ended::EndedInferences for EndedInMemory {
+        fn record(&self, ended: &[(EntityId, Vec<String>)]) -> anyhow::Result<()> {
+            self.0.lock().unwrap().extend(ended.iter().cloned());
+            Ok(())
+        }
+        fn evidence(&self, request_id: EntityId) -> anyhow::Result<Option<Vec<String>>> {
+            Ok(self.0.lock().unwrap().get(&request_id).cloned())
+        }
+    }
+
     /// A receipt owner that only remembers what it was handed.
     struct RecordingReceipt {
         request_id: EntityId,
@@ -3814,7 +3854,9 @@ mod tests {
         registry.install(rt_a);
         registry.install(rt_b);
 
-        let (broker, handle) = Broker::with_registry(registry, Arc::clone(&domain))?;
+        let (broker, handle) = Broker::with_registry(Arc::clone(&registry), Arc::clone(&domain))?;
+        let ended: Arc<EndedInMemory> = Arc::default();
+        handle.set_ended_inferences(ended.clone());
         handle.domains().bind_recovery_origin("https://old-shared.example:8446", &domain_id)?;
         let shared_payload = InferencePayload {
             system_prompt: String::new(),
@@ -3838,10 +3880,11 @@ mod tests {
             results: Mutex::new(Vec::new()),
         }))?;
         let exact_debt_id = EntityId::new();
+        let exact_binding = handle.binding().with_model("model-a")?;
         handle.register_recovered(Arc::new(RecordingReceipt {
             request_id: exact_debt_id,
-            binding: handle.binding().with_model("model-a")?,
-            payload: shared_payload,
+            binding: exact_binding.clone(),
+            payload: shared_payload.clone(),
             results: Mutex::new(Vec::new()),
         }))?;
 
@@ -3856,6 +3899,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(domain.quarantined_debt().len(), 0, "all endpoints idle must release the domain debt");
+
+        // The next process restores the same request without a result.
+        let next_domain = default_domain(AdmissionController::new(1));
+        let (_next_broker, restarted) = Broker::with_registry(registry, Arc::clone(&next_domain))?;
+        restarted.set_ended_inferences(ended);
+        restarted.register_recovered(Arc::new(RecordingReceipt {
+            request_id: exact_debt_id, binding: exact_binding, payload: shared_payload, results: Mutex::new(Vec::new()),
+        }))?;
+        assert_eq!(next_domain.quarantined_debt().len(), 0, "an ended request must not hold compute after a restart");
 
         handle.request_stop();
         tokio::time::timeout(Duration::from_secs(3), run).await??;

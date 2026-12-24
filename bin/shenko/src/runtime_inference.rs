@@ -181,6 +181,7 @@ pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<Infere
     let (broker, broker_handle) = endpoints.broker()?;
     endpoints.attach(&broker, &broker_handle);
     installed.config_service.register(endpoints.clone());
+    inference_runtime::install_ended_inferences(&broker_handle, Arc::clone(store));
     shenko_subject::loop_runner::restore_inference_accounting(store, agent_id, &broker_handle)?;
     inference_runtime::install_runtime_error_sink(&broker_handle, Arc::clone(store));
     inference_runtime::install_model_health(&broker_handle, model_health)?;

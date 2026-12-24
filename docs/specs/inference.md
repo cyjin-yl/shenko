@@ -100,7 +100,7 @@ NInfer、Strata、vLLM、1Cat-vLLM 各自有 profile 构造器（`profile::nativ
 - 身份由部署给出：`ResourceDomainIdentity { domain_id, engine_identity, engine_incarnation, epoch }`。URL 不是身份：同一 resident engine 的多个 URL、模型别名、Chat/Responses/Anthropic 入口必须绑定同一 `domain_id`（`ResourceDomainRegistry::bind_alias`）。
 - 显式别名优先于 profile 自带的 `resource_domain_id`，所以第二个 URL 拿不到第二份满额预算。
 - `engine_incarnation` 在相同 `engine_identity` 范围内唯一（供应商范围内的字符串，不是全局身份）：同一范围内把它声明给第二个 domain 会在 `register` / `resolve` / `observe_incarnation` 处被拒绝（"engine incarnation … is already bound to resource domain …"），并由 `incarnation_conflicts()` 报告。
-- 未知结果被隔离而不是释放：`ResourceDomain::quarantine` 记录欠账；被隔离的额度仍算在途，`effective_compute_capacity` 从可用预算里扣掉在途额度与可强制的外部预留，而这个数值就是 `ResourceDomain::try_admit` 在真实派发路径上执行的同一预算（`compute_budget()` 给出分解）；原始终止证据通过 `reconcile_recorded` 归还额度。引擎自报的在途请求数也是证据：引擎正在跑 N 个请求时，未知欠账里最多 N 笔还可能在跑，超出的部分归还计算额度，推理结果仍记为未知。引擎读不到或数据不完整时全部保留。
+- 未知结果被隔离而不是释放：`ResourceDomain::quarantine` 记录欠账；被隔离的额度仍算在途，`effective_compute_capacity` 从可用预算里扣掉在途额度与可强制的外部预留，而这个数值就是 `ResourceDomain::try_admit` 在真实派发路径上执行的同一预算（`compute_budget()` 给出分解）；原始终止证据通过 `reconcile_recorded` 归还额度。引擎自报的在途请求数也是证据：引擎正在跑 N 个请求时，未知欠账里最多 N 笔还可能在跑，超出的部分归还计算额度，推理结果仍记为未知。引擎读不到或数据不完整时全部保留。归还时把请求与引擎原始数据写入本地表 `local_ended_inferences`，重启后这些请求不再占用计算额度。
 
 ## 计算与驻留分开
 

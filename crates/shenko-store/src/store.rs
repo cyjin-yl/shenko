@@ -76,6 +76,7 @@ pub struct Store {
     /// provider response) is content-addressed, so its verdict never changes
     /// and need not be re-read and re-parsed.
     pub(crate) reasoning_memo: Mutex<crate::raw_session::ReasoningMemo>,
+    pub(crate) fork_bounds: Mutex<std::collections::HashMap<EntityId, crate::subject_branches::ForkBounds>>,
 }
 
 /// Acquire before any enclosing installation/Node/SQLite reservation, and
@@ -263,6 +264,7 @@ impl Store {
             db_path: db_path.clone(),
             snapshot_reader: Mutex::new(None),
             reasoning_memo: Mutex::new(Default::default()),
+            fork_bounds: Mutex::new(Default::default()),
         };
         // Explicit migration of the sealed publication targets. It never
         // aborts the open: a record that cannot be converted stays
@@ -294,6 +296,7 @@ impl Store {
                 db_path: self.db_path.clone(),
                 snapshot_reader: Mutex::new(None),
                 reasoning_memo: Mutex::new(Default::default()),
+                fork_bounds: Mutex::new(Default::default()),
             })
         };
         open().map_or_else(|error| {
