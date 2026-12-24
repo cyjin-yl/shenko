@@ -1298,21 +1298,8 @@ fn semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1() -> R
     let (head6, _) = reopened.load_subject(agent).unwrap();
     assert_eq!(head6.record_revision, head5.record_revision);
 
-    // A fresh id must not turn the just-expired identical condition into an
-    // automatic renewal, even when it is proposed in a later committed step.
-    let (head, planned) = reopened.load_subject(agent).unwrap();
-    let result = recorded_result_with_wait(&reopened, &head, planned, Some(restored.clone()))?;
-    let next = EntityId::new();
-    let mut repeated = committed_candidate(&reopened, result, next);
-    attach_wait(&mut repeated, &reopened, &SemanticWaitChange::Start {
-        condition: condition.clone(), max_wait_secs: 120,
-    }, EntityId::new());
-    reopened.commit_step_and_advance_head(&repeated, &head, next).unwrap();
-    assert!(matches!(reopened.semantic_wait_receipt(repeated.step_id).unwrap().unwrap().outcome,
-        SemanticWaitOutcome::Rejected { .. }));
-    assert_eq!(reopened.semantic_wait(agent).unwrap().unwrap().wait_id, wait_id);
-
-    // A different new decision may start a distinct wait. A cognition archive
+    // The subject saw that the wait expired: wanting the same again is a new
+    // decision with its own deadline. A cognition archive
     // must carry both wait records and choose the later one on the receiver,
     // even though all imported rows receive the same local import sequence.
     let (head, planned) = reopened.load_subject(agent).unwrap();
@@ -1321,7 +1308,7 @@ fn semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1() -> R
     let mut distinct = committed_candidate(&reopened, result, next);
     let next_wait_id = EntityId::new();
     attach_wait(&mut distinct, &reopened, &SemanticWaitChange::Start {
-        condition: "收到新的独立观察".into(), max_wait_secs: 120,
+        condition: condition.clone(), max_wait_secs: 120,
     }, next_wait_id);
     reopened.commit_step_and_advance_head(&distinct, &head, next).unwrap();
     let before_migration = reopened.semantic_wait(agent).unwrap().unwrap();

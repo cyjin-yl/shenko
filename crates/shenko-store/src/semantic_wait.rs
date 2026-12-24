@@ -373,11 +373,11 @@ impl Store {
             .as_ref()
             .map(|wait| wait.wait_id.to_string())
             .unwrap_or_default();
-        let result_ref = format!(
-            "semantic-wait:{}:{}",
-            outcome_tag(&receipt.outcome),
-            wait_id
-        );
+        // The subject reads this as the result of its call: a refusal says why.
+        let result_ref = match &receipt.outcome {
+            SemanticWaitOutcome::Rejected { .. } => serde_json::json!({"outcome":receipt.outcome}).to_string(),
+            outcome => format!("semantic-wait:{}:{}", outcome_tag(outcome), wait_id),
+        };
         tx.execute(
             "UPDATE subject_intents SET state='settled', result_ref=?2, revision=revision+1, updated_seq=?3
              WHERE intent_id=?1 AND kind='policy' AND contract=?4",
@@ -543,16 +543,8 @@ impl Store {
                         None,
                     ));
                 }
-                if current.as_ref().is_some_and(|wait|
-                    !wait.is_active() && wait.condition == condition.trim())
-                {
-                    return Ok((
-                        SemanticWaitOutcome::Rejected {
-                            reason: "the same completed semantic wait cannot be restarted as a renewal".into(),
-                        },
-                        None,
-                    ));
-                }
+                // From here the subject saw that its last wait was over. A new
+                // one is a new decision, also in the same words.
                 let wait = self.start_semantic_wait(
                     head,
                     step,
