@@ -16749,9 +16749,6 @@
       "crates/shenko-ui/web/src/timeline-entries.tsx#ACTION_STAGE_LABELS": [
         "docs/specs/web-interface.md#spec-21-8"
       ],
-      "crates/shenko-ui/web/src/submission-status.ts#submissionStatus": [
-        "docs/specs/web-interface.md#spec-41-18"
-      ],
       "crates/shenko-ui/web/src/timeline-entries.tsx#SubjectPartView::stepLabel": [
         "docs/specs/web-interface.md#spec-21-11"
       ],
@@ -34603,7 +34600,7 @@
         "comment_sha256": "8e7cf0a1fcee63a4e0de66e894066592dad3b9eae72413a401ff073f512015d5",
         "binding_scope": "documented_declaration",
         "symbol_refs": [
-          "crates/shenko-ui/web/src/submission-status.ts#submissionStatus"
+          "crates/shenko-ui/web/src/threads.ts#RECEIPT_WORDS"
         ],
         "literal_refs": [
           "docs/specs/web-interface.md#spec-41-18"
@@ -34621,7 +34618,7 @@
           "crates/shenko-ui/web/src/threads.ts#PUBLICATION_WORDS",
           "crates/shenko-ui/web/src/threads.ts#Participant",
           "crates/shenko-ui/web/src/threads.ts#ParticipantRole",
-          "crates/shenko-ui/web/src/submission-status.ts#submissionStatus",
+          "crates/shenko-ui/web/src/threads.ts#RECEIPT_WORDS",
           "crates/shenko-ui/web/src/threads.ts#RecordView",
           "crates/shenko-ui/web/src/threads.ts#Thread",
           "crates/shenko-ui/web/src/threads.ts#ThreadAudience",
@@ -40127,9 +40124,7 @@
           "crates/shenko-ui/web/src/submission-status.ts#submissionStatus"
         ],
         "binding_scope": "documented_declaration",
-        "citation_locations": {
-          "crates/shenko-ui/web/src/threads.ts": 1
-        }
+        "citation_locations": {}
       },
       "5ce348169f91a5c5534b2e59859622937970843eb61120c7b80fd3c4c569f58c": {
         "symbol_refs": [
@@ -45559,9 +45554,7 @@
           "crates/shenko-ui/web/src/submission-status.ts#submissionStatus"
         ],
         "binding_scope": "documented_declaration",
-        "citation_locations": {
-          "crates/shenko-ui/web/src/timeline-entries.tsx": 1
-        }
+        "citation_locations": {}
       },
       "cbaf6b566e4da7c4b60867c8f65f1caf75a970107e4a04321006171ffeb7f72f": {
         "symbol_refs": [
