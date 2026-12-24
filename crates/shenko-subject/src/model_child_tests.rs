@@ -3768,7 +3768,7 @@ async fn a_refused_tool_call_does_not_hold_back_the_childs_result() -> anyhow::R
     let endpoint = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move {
         let (mut first, _) = read_wire(&listener).await;
-        reply_text(&mut first, "[tool:fixture.refusing:1] {}").await;
+        reply_calls(&mut first, "", &[(tool_name("fixture.refusing"), serde_json::json!({}))]).await;
         let (mut second, wire) = read_wire(&listener).await;
         reply_text(&mut second, "The target is not installed.").await;
         wire
