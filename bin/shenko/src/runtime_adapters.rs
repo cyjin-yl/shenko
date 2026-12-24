@@ -249,7 +249,7 @@ async fn admit_channel_event(
     // plugin is asked to resolve anything on the platform's behalf.
     plugin.ensure_bound()
         .map_err(|error| anyhow::anyhow!("channel {source} is not the installed generation: {error}"))?;
-    envelope = prepare_channel_envelope(plugin.plugin(), store, event_id, envelope).await?;
+    envelope = prepare_channel_envelope(plugin.plugin(), registry.senses(), store, event_id, envelope).await?;
     let inbox_ev = shenko_types::inbox::InboxEvent {
         event_id,
         kind: shenko_types::inbox::InboxEventKind::Message,

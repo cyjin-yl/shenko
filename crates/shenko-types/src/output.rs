@@ -24,7 +24,11 @@ pub const TURN_END: &str = "[end]";
 /// after it. The line keeps the same whitespace tolerance as every other
 /// control line: up to three leading spaces and trailing whitespace are
 /// accepted, while a four-space indent or a tab keeps the line literal.
-pub fn require_turn_end(raw: &str) -> Result<String, crate::error::ShenkoError> {
+///
+/// The end line shows that a provider did not stop in the middle of the text.
+/// A tool call that follows the text shows the same, so `calls_follow` accepts
+/// the turn without the line.
+pub fn require_turn_end(raw: &str, calls_follow: bool) -> Result<String, crate::error::ShenkoError> {
     use crate::error::{ErrorScope, ProtocolError, RetryStrategy};
 
     let invalid = |line: u64, reason: &str| -> crate::error::ShenkoError {
@@ -54,6 +58,7 @@ pub fn require_turn_end(raw: &str) -> Result<String, crate::error::ShenkoError> 
     }
     match ended_at {
         Some(start) => Ok(raw[..start].to_owned()),
+        None if calls_follow => Ok(raw.to_owned()),
         None => Err(ProtocolError::new(
             "MODEL_RESULT_INCOMPLETE",
             ErrorScope::Request,
@@ -234,6 +239,9 @@ pub struct PublicationTarget {
     /// 原消息的平台 ID，与会话及新发消息的回执 ID 各自独立。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to_message_id: Option<String>,
+    /// 随消息发送的一张图片，按主体写下的原样保存：本会话消息的 ID、https 地址或 `/home` 下的路径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
 }
 
 impl PublicationTarget {
@@ -253,6 +261,7 @@ impl PublicationTarget {
             tenant: None,
             conversation: None,
             reply_to_message_id: None,
+            image: None,
         }
     }
 
@@ -271,6 +280,12 @@ impl PublicationTarget {
     pub fn with_message_reference(mut self, message_id: Option<String>) -> Self {
         self.schema_version = STRUCTURED_PUBLICATION_TARGET_VERSION;
         self.reply_to_message_id = message_id;
+        self
+    }
+
+    /// 附带一张图片。只用于结构化目标。
+    pub fn with_image(mut self, image: Option<String>) -> Self {
+        self.image = image;
         self
     }
 
@@ -311,6 +326,7 @@ impl PublicationTarget {
             tenant: None,
             conversation: None,
             reply_to_message_id: None,
+            image: None,
                 })
     }
 }
@@ -334,6 +350,8 @@ impl<'de> Deserialize<'de> for PublicationTarget {
             conversation: Option<String>,
             #[serde(default)]
             reply_to_message_id: Option<String>,
+            #[serde(default)]
+            image: Option<String>,
         }
         let repr = Repr::deserialize(deserializer)?;
         if !matches!(repr.schema_version, PUBLICATION_TARGET_SCHEMA_VERSION | STRUCTURED_PUBLICATION_TARGET_VERSION) {
@@ -347,7 +365,7 @@ impl<'de> Deserialize<'de> for PublicationTarget {
                 "publication target needs channel, kind and id",
             ));
         }
-        if repr.reply_to_message_id.as_ref().is_some_and(|id| id.trim().is_empty()
+        if repr.reply_to_message_id.iter().chain(&repr.image).any(|id| id.trim().is_empty()
             || repr.schema_version != STRUCTURED_PUBLICATION_TARGET_VERSION || repr.account.is_empty()) {
             return Err(serde::de::Error::custom("invalid scoped message reference"));
         }
@@ -360,6 +378,7 @@ impl<'de> Deserialize<'de> for PublicationTarget {
             tenant: repr.tenant,
             conversation: repr.conversation,
             reply_to_message_id: repr.reply_to_message_id,
+            image: repr.image,
         })
     }
 }
@@ -385,7 +404,7 @@ mod tests {
         ] {
             let raw = format!("结论已写完。\n{padded}");
             assert_eq!(
-                require_turn_end(&raw).expect("an end line with up to three leading or trailing spaces closes the turn"),
+                require_turn_end(&raw, false).expect("an end line with up to three leading or trailing spaces closes the turn"),
                 "结论已写完。\n",
                 "{raw:?}"
             );
@@ -394,7 +413,8 @@ mod tests {
         // stays incomplete rather than closing mid-code-block.
         for literal in ["    [end]", "\t[end]"] {
             let raw = format!("结论已写完。\n{literal}");
-            let error = require_turn_end(&raw).expect_err("an indented end line is not a control line");
+            assert_eq!(require_turn_end(&raw, true).expect("a call that follows closes the text"), raw);
+            let error = require_turn_end(&raw, false).expect_err("an indented end line is not a control line");
             assert!(
                 matches!(&error, crate::error::ShenkoError::Protocol(error) if error.code == "MODEL_RESULT_INCOMPLETE"),
                 "{raw:?}: {error:?}"
@@ -405,7 +425,7 @@ mod tests {
     #[test]
     fn turn_end_refuses_content_after_the_end_line() {
         let raw = "结论已写完。\n[end]\n补充说明";
-        let error = require_turn_end(raw).expect_err("content after the end line is refused");
+        let error = require_turn_end(raw, true).expect_err("content after the end line is refused");
         assert!(
             matches!(&error, crate::error::ShenkoError::Protocol(error) if error.code == "CONTROL_PROTOCOL_INVALID"),
             "{raw:?}: {error:?}"
@@ -958,6 +978,10 @@ pub enum OutputAction {
     /// The subject's own semantic wait decision. One wait control per result.
     SemanticWait {
         change: crate::subject::SemanticWaitChange,
+        /// The subject chose to be quiet until something happens. Without it
+        /// the subject keeps thinking while the wait is open.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        quiet: bool,
     },
     /// Authored disposition of one selected input event.
     Dispose {

@@ -441,6 +441,10 @@ pub fn parse_cognition_entry(content: &str, entry_path: &Path) -> Result<Cogniti
     })
 }
 
+/// Shipped seed versions whose text teaches a call form that no longer exists.
+/// A child told to write its calls as text lines calls nothing.
+pub const RETIRED_SEEDS: [(&str, &str); 1] = [("subject.child-frame", "0.1.0")];
+
 /// The built-in seed units shipped with this installation.
 ///
 /// The seeds are ordinary units: they are installed into the same authority
@@ -459,6 +463,22 @@ pub fn seed_packages() -> Result<Vec<CognitionPackage>> {
         (
             "seed-awareness/participation/AWARENESS.md",
             include_str!("../seed-awareness/participation/AWARENESS.md"),
+        ),
+        (
+            "seed-awareness/another-way/AWARENESS.md",
+            include_str!("../seed-awareness/another-way/AWARENESS.md"),
+        ),
+        (
+            "seed-awareness/own-time/AWARENESS.md",
+            include_str!("../seed-awareness/own-time/AWARENESS.md"),
+        ),
+        (
+            "seed-awareness/rest/AWARENESS.md",
+            include_str!("../seed-awareness/rest/AWARENESS.md"),
+        ),
+        (
+            "seed-awareness/worth-mending/AWARENESS.md",
+            include_str!("../seed-awareness/worth-mending/AWARENESS.md"),
         ),
         (
             "seed-awareness/general-principles/AWARENESS.md",
@@ -1409,6 +1429,13 @@ pub fn read_op(unit_id: &str, revision: &str) -> String {
         .expect("a delegating reader can always read a body at its exact version")
 }
 
+fn address(call: CognitionCall, tool: &str) -> String {
+    match call {
+        CognitionCall::Delegate => format!("[delegate:{tool}:{TOOL_VERSION}]"),
+        CognitionCall::Tool { .. } => format!("工具 {tool} v{TOOL_VERSION}，参数"),
+    }
+}
+
 /// The call that reads one unit's body at one exact version, in the syntax of
 /// the reader that makes it.
 ///
@@ -1418,12 +1445,9 @@ pub fn read_op_for(call: CognitionCall, unit_id: &str, revision: &str) -> Option
     if !call.can_read() {
         return None;
     }
-    let verb = match call {
-        CognitionCall::Delegate => "delegate",
-        CognitionCall::Tool { .. } => "tool",
-    };
+    let address = address(call, READ_TOOL);
     Some(format!(
-        "[{verb}:{READ_TOOL}:{TOOL_VERSION}] {{\"unit_id\":\"{unit_id}\",\"revision\":\"{revision}\"}}"
+        "{address} {{\"unit_id\":\"{unit_id}\",\"revision\":\"{revision}\"}}"
     ))
 }
 
@@ -1448,12 +1472,9 @@ pub fn list_op_for(
     if !call.can_list() {
         return None;
     }
-    let verb = match call {
-        CognitionCall::Delegate => "delegate",
-        CognitionCall::Tool { .. } => "tool",
-    };
+    let address = address(call, LIST_TOOL);
     Some(format!(
-        "[{verb}:{LIST_TOOL}:{TOOL_VERSION}] {{\"start\":{start},\"count\":{count},\"catalog_revision\":{catalog_revision}}}"
+        "{address} {{\"start\":{start},\"count\":{count},\"catalog_revision\":{catalog_revision}}}"
     ))
 }
 
@@ -2047,7 +2068,7 @@ mod tests {
         let delegate = catalog.render_index(Some(CognitionCall::Delegate)).unwrap();
         assert!(delegate.contains("[delegate:cognition.unit.read:1]"), "{delegate}");
         let tool = catalog.render_index(Some(CognitionCall::Tool { read: true, list: false })).unwrap();
-        assert!(tool.contains("[tool:cognition.unit.read:1]"), "{tool}");
+        assert!(tool.contains("工具 cognition.unit.read v1"), "{tool}");
         assert!(!tool.contains("[delegate:"), "{tool}");
         let index_only =
             catalog.render_index(Some(CognitionCall::Tool { read: false, list: true })).unwrap();

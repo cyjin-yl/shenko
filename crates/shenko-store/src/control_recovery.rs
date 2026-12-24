@@ -187,6 +187,9 @@ pub struct PreparedStepDebt {
 #[derive(Debug, Default)]
 pub struct PreparedStepRecovery {
     pub applied: usize,
+    /// Plans the ordered log can no longer choose. Their preparation is gone,
+    /// so the owning task plans again from its current records.
+    pub superseded: usize,
     pub unresolved: Vec<PreparedStepDebt>,
 }
 
@@ -355,6 +358,26 @@ impl Store {
         if self.load_subject(grant.admission.subject_id)?.0.branch_id == grant.admission.branch_id { return Ok(None); }
         let retained = reconciliation_retained(&self.ledger.conn.lock(), grant)?;
         Ok(retained.then_some(ControlRecoveryOutcome::ReconciliationRequired))
+    }
+
+    /// The last control entry up to which every chosen action has its final
+    /// outcome here, with that entry's identity in the Node's log.
+    pub fn control_recovery_progress(&self) -> Result<Option<(u64, String)>> {
+        let row: Option<(i64, String)> = self.ledger.conn.lock().query_row(
+            "SELECT through_index,grant_id FROM control_recovery_progress WHERE singleton=1", [],
+            |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+        row.map(|(index, grant)| Ok((u64::try_from(index)?, grant))).transpose()
+    }
+
+    /// Final outcomes never change, so the next start continues after them.
+    pub fn record_control_recovery_progress(&self, through_index: u64, grant_id: &str) -> Result<()> {
+        let index = i64::try_from(through_index)?;
+        self.ledger.with_mutation(|| -> Result<()> {
+            self.ledger.conn.lock().execute("INSERT INTO control_recovery_progress(singleton,through_index,grant_id)
+                VALUES(1,?1,?2) ON CONFLICT(singleton) DO UPDATE SET through_index=excluded.through_index,
+                grant_id=excluded.grant_id", params![index, grant_id])?;
+            Ok(())
+        }, local_storage_failure)
     }
 
     /// The Node could not supply this admission's closure. A historical-branch

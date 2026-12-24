@@ -58,6 +58,8 @@ pub struct ArtifactVersion {
 pub struct PlaygroundState {
     pub(crate) root: Arc<PathBuf>,
     pub(crate) store: Arc<Store>,
+    /// Reads for display, on a connection the subject's writes do not hold.
+    reads: Arc<Store>,
     pub(crate) agent_id: EntityId,
     /// The live native dispatcher. It is attached after the state is built
     /// (the server and the subject's own `playground.manage` handler share one
@@ -92,7 +94,7 @@ impl PlaygroundState {
         store.load_subject(agent_id)?;
         fs::create_dir_all(&root)?;
         let state = Self {
-            root: Arc::new(root.canonicalize()?), store, agent_id,
+            root: Arc::new(root.canonicalize()?), reads: store.read_view(), store, agent_id,
             native: Arc::new(RwLock::new(None)),
             inbox_tx: Arc::new(RwLock::new(None)),
             records: Arc::new(RwLock::new(HashMap::new())),
@@ -322,7 +324,7 @@ impl PlaygroundState {
 
     pub(crate) fn list_current(&self) -> anyhow::Result<Vec<ArtifactVersion>> {
         let mut records = self
-            .store
+            .reads
             .list_artifact_records()?
             .into_iter()
             .filter(|record| record.subject_id == self.agent_id)
@@ -338,7 +340,7 @@ impl PlaygroundState {
 
     /// The durable business record of one artifact, when it was synced.
     pub fn durable_record(&self, id: EntityId) -> anyhow::Result<Option<ArtifactRecord>> {
-        self.store.artifact_record(id)
+        self.reads.artifact_record(id)
     }
 
     /// The enumerable roots this installation selected for its artifacts —

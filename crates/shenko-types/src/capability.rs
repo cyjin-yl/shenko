@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub const CAPABILITY_GAP_SCHEMA_VERSION: u32 = 1;
 pub const PLUGIN_GUIDE_SCHEMA_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityGapState {
     Open,
@@ -32,7 +32,7 @@ impl CapabilityGapState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityGrowthRoute {
     ReadDocumentation,
@@ -45,7 +45,7 @@ pub enum CapabilityGrowthRoute {
     RemoteRuntime,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilityReference {
     pub kind: String,

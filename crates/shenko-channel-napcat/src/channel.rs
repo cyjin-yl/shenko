@@ -315,6 +315,7 @@ impl ChannelPlugin for NapCatChannel {
             // own segments, which is structure, not styled text.
             rich_text: false,
             message_reference: true,
+            send_image: false,
             attachments: true,
             edit: false,
             retract: false,

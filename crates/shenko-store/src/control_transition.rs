@@ -56,7 +56,10 @@ pub(crate) const NATIVE_DIRECT_COMPLETION_READ_SCHEMA: u32 = 6;
 /// S1 transitions carrying one or more explicitly declared, typed `ReadScope`
 /// predicates on `RangeImage`. Older readers that only recognize S1 v1/v2
 /// fail-closed before materialization, while v2 retains whole-table semantics.
-pub(crate) const SCOPED_READ_RANGE_SCHEMA: u32 = 7;
+///
+/// 7 knew only `InboxAuthorityBound`.
+pub(crate) const INBOX_READ_RANGE_SCHEMA: u32 = 7;
+pub(crate) const SCOPED_READ_RANGE_SCHEMA: u32 = 8;
 // Account all retained before/after rows and duplicated change cells together,
 // before the eventual sealed JSON size is known. Untouched tables are not
 // scanned. S1 complete-read ranges stream borrowed values into fixed digests.
@@ -164,12 +167,47 @@ pub(crate) enum ReadScope {
     /// this scope: S1 authority checks freeze only the bound events, and every
     /// sibling canonical apply writes exactly one admission receipt.
     InboxAuthorityBound { agent_id: EntityId },
+    /// The end of the branch history that S1 appends to. Its facts are
+    /// immutable, so the last one stands for all of them. A fact that another
+    /// writer appends after this preparation takes a position behind the
+    /// prepared rows (`Store::next_free_session_seq`).
+    HistoryEnd { session_id: EntityId, seq: i64 },
+    /// The intents of the committed step. Only a step commit inserts intents,
+    /// and the head row fences those. The dispatchers settle earlier intents
+    /// at any time.
+    StepIntents { step_id: EntityId },
+    /// The journal stream of the branch's model results. Children and seats
+    /// write their own streams.
+    ModelResultStream { stream_id: String },
+    /// The position of the committed step in that stream.
+    ModelResultUnit { stream_id: String, step_no: i64 },
+    /// The child messages whose disposition the step commits.
+    DisposedChildDialogue { message_ids: Vec<EntityId> },
 }
 
 impl ReadScope {
     pub(crate) fn table(&self) -> &'static str {
         match self {
             Self::InboxAuthorityBound { .. } => "inbox_events",
+            Self::HistoryEnd { .. } => "session_events",
+            Self::StepIntents { .. } => "subject_intents",
+            Self::ModelResultStream { .. } => "content_streams",
+            Self::ModelResultUnit { .. } => "content_stream_units",
+            Self::DisposedChildDialogue { .. } => "child_subject_dialogue",
+        }
+    }
+
+    /// Whether this scope names the subject, branch and step of `head`.
+    fn belongs_to(&self, head: &SubjectBranchHead) -> bool {
+        let stream = || crate::content_stream::model_result_stream(head.agent_id, &head.branch_id.0.to_string());
+        match self {
+            Self::InboxAuthorityBound { agent_id } => *agent_id == head.agent_id,
+            Self::HistoryEnd { session_id, .. } => session_id.0 == head.branch_id.0,
+            Self::StepIntents { step_id } => *step_id == head.next_step_id,
+            Self::ModelResultStream { stream_id } => *stream_id == stream(),
+            Self::ModelResultUnit { stream_id, step_no } => *stream_id == stream()
+                && u64::try_from(*step_no).ok() == head.committed_step_no.checked_add(1),
+            Self::DisposedChildDialogue { .. } => true,
         }
     }
 }
@@ -233,8 +271,7 @@ impl RowTransition {
                 if !table.complete_read || scope.table() != table.before.table.name {
                     return Err(invalid("read scope differs from its complete read table"));
                 }
-                let ReadScope::InboxAuthorityBound { agent_id } = scope;
-                if *agent_id != self.original_head.agent_id {
+                if !scope.belongs_to(&self.original_head) {
                     return Err(invalid("read scope subject differs from original branch head"));
                 }
             }
@@ -244,9 +281,12 @@ impl RowTransition {
             2 if self.tables.iter().all(|table| table.complete_read == table.read_range.is_some()
                 && table.read_range.as_ref().is_none_or(|range| range.scope.is_none())
                 && table.before.rows.keys().all(|key| table.changes.iter().any(|change| &change.key == key))) => Ok(()),
-            SCOPED_READ_RANGE_SCHEMA if self.tables.iter().any(|table|
+            INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA if self.tables.iter().any(|table|
                 table.read_range.as_ref().is_some_and(|range| range.scope.is_some()))
                 && self.tables.iter().all(|table| table.complete_read == table.read_range.is_some()
+                    && (self.schema_version == SCOPED_READ_RANGE_SCHEMA || table.read_range.as_ref()
+                        .and_then(|range| range.scope.as_ref())
+                        .is_none_or(|scope| matches!(scope, ReadScope::InboxAuthorityBound { .. })))
                     && table.before.rows.keys().all(|key| table.changes.iter().any(|change| &change.key == key))) => Ok(()),
             NATIVE_SUBJECT_READ_SCHEMA | NATIVE_OPERATION_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA
                 if self.tables.iter().all(|table| table.read_range.is_none()
@@ -545,17 +585,23 @@ pub(crate) fn local_table(name: &str) -> bool {
         name,
         "schema_version"
             | "commit_log"
+            | "commit_lines"
+            | "commit_writers"
             | "ledger_identity"
             | "commit_authority_policy"
             | "subject_authority_bindings"
             | "subject_dispatch_owner"
             | "control_prepared_transitions"
+            | "control_recovery_progress"
             | "control_materializations"
             | "native_evidence_materializations"
             | "native_evidence_seal_debts"
             | "native_evidence_deliveries"
             | "local_installation_provisioning"
             | "local_model_health"
+            | "local_ended_inferences"
+            | "stream_packs"
+            | "stream_pack_messages"
             | "cognition_stamp_counter"
             | "cognition_fingerprint_memos"
     )
@@ -603,6 +649,26 @@ fn verified_projection_triggers(conn: &Connection) -> Result<BTreeMap<String, St
         }
     }
     Ok(verified)
+}
+
+/// Triggers of the scoped tables that name their own table only in their `ON`
+/// clause: they see the changed row through NEW and OLD and no other row.
+fn own_row_triggers(conn: &Connection, scopes: &BTreeMap<String, ReadScope>) -> Result<BTreeMap<String, String>, ShenkoError> {
+    let mut statement = conn.prepare(
+        "SELECT name,sql FROM main.sqlite_master WHERE type='trigger' AND tbl_name=?1 AND sql IS NOT NULL")
+        .map_err(storage_error)?;
+    let mut own = BTreeMap::new();
+    for table in scopes.keys() {
+        let rows = statement.query_map([table], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .map_err(storage_error)?;
+        for row in rows {
+            let (name, sql) = row.map_err(storage_error)?;
+            let names = sql.split(|character: char| !character.is_alphanumeric() && character != '_')
+                .filter(|word| word.eq_ignore_ascii_case(table)).count();
+            if names == 1 { own.insert(name, table.clone()); }
+        }
+    }
+    Ok(own)
 }
 
 fn layouts(conn: &Connection) -> Result<BTreeMap<String, Table>, ShenkoError> {
@@ -909,6 +975,7 @@ fn observe(
     accesses: Arc<Mutex<Accesses>>,
     main_objects: BTreeSet<String>,
     verified_projection_triggers: BTreeMap<String, String>,
+    own_row_triggers: BTreeMap<String, String>,
 ) -> Authorizer<'_> {
     conn.flush_prepared_statement_cache();
     conn.authorizer(Some(move |context: AuthContext<'_>| {
@@ -944,7 +1011,9 @@ fn observe(
                 });
                 if !verified_trigger_own_table {
                     accesses.reads.insert(table_name.to_owned());
-                    if context.accessor.is_some() {
+                    if context.accessor.is_some_and(|accessor|
+                        own_row_triggers.get(accessor).is_none_or(|own| own != table_name))
+                    {
                         accesses.indirect_reads.insert(table_name.to_owned());
                     }
                 }
@@ -1057,6 +1126,24 @@ fn range_digest_scoped(
                 Value::Text("commit-authority".to_owned()),
                 Value::Text("authority.bound".to_owned()),
             ],
+        ))),
+        ReadScope::HistoryEnd { session_id, seq } => stream_range(conn, table, Some((
+            "history-end-v1", "WHERE \"session_id\"=?1 AND \"seq\"=?2",
+            vec![Value::Text(session_id.to_string()), Value::Integer(*seq)],
+        ))),
+        ReadScope::StepIntents { step_id } => stream_range(conn, table, Some((
+            "step-intents-v1", "WHERE \"step_id\"=?1", vec![Value::Text(step_id.to_string())],
+        ))),
+        ReadScope::ModelResultStream { stream_id } => stream_range(conn, table, Some((
+            "model-result-stream-v1", "WHERE \"stream_id\"=?1", vec![Value::Text(stream_id.clone())],
+        ))),
+        ReadScope::ModelResultUnit { stream_id, step_no } => stream_range(conn, table, Some((
+            "model-result-unit-v1", "WHERE \"stream_id\"=?1 AND \"seq\"=?2",
+            vec![Value::Text(stream_id.clone()), Value::Integer(*step_no)],
+        ))),
+        ReadScope::DisposedChildDialogue { message_ids } => stream_range(conn, table, Some((
+            "disposed-child-dialogue-v1", "WHERE \"message_id\" IN (SELECT value FROM json_each(?1))",
+            vec![Value::Text(serde_json::to_string(message_ids)?)],
         ))),
     }
 }
@@ -1244,31 +1331,6 @@ struct CaptureMode<'a> {
 }
 
 impl Store {
-    /// Native v1 retains full read witnesses used by its typed validators.
-    /// A direct action may supply the same independently proven target that
-    /// its native validator already permits it to narrow after capture. The
-    /// physical observer still retains every changed row, and the exact target
-    /// shape is checked before this capture can become an admission.
-    pub(crate) fn capture_row_transition<T>(
-        &self, tx: &Transaction<'_>, input: RowTransitionInput<'_>,
-        direct_task: Option<&TaskRecord>,
-        evaluate: impl FnOnce(CommitRef, chrono::DateTime<chrono::Utc>)
-            -> Result<(Vec<UpdatedEntity>, T), ShenkoError>,
-    ) -> Result<(RowTransition, T), ShenkoError> {
-        let empty = BTreeMap::new();
-        self.capture_row_transition_inner(
-            tx,
-            input,
-            CaptureMode {
-                summarize_reads: false,
-                scopes: &empty,
-                direct_task,
-                native_reads: None,
-            },
-            evaluate,
-        )
-    }
-
     /// Only the direct-root native readers with an independently verified S1
     /// birth/claim/E1 proof may use this witness. The callback still checks the
     /// full subject binding; the typed reader must verify the creator exactly.
@@ -1402,6 +1464,7 @@ impl Store {
         if tx.is_busy() { return Err(conflict("capture began with an active SQLite statement")); }
         require_main_factual_schema(tx)?;
         let verified_projection_triggers = verified_projection_triggers(tx)?;
+        let own_row_triggers = own_row_triggers(tx, scopes)?;
         let tables = layouts(tx)?;
         let projections = projection_tables(tx)?;
         let main_objects = tables.keys().chain(projections.iter()).cloned().collect();
@@ -1417,6 +1480,7 @@ impl Store {
             Arc::clone(&accesses),
             main_objects,
             verified_projection_triggers,
+            own_row_triggers,
         );
         let evaluated = crate::timing::measure("capture.evaluate", || evaluate(result_commit, created_at));
         drop(observation);
@@ -1583,6 +1647,59 @@ impl Store {
         Ok((transition, result))
     }
 
+    /// What S1 reads of the tables that other writers append to meanwhile.
+    fn step_read_scopes(
+        &self, conn: &Connection, step: &SubjectStep, head: &SubjectBranchHead,
+    ) -> Result<BTreeMap<String, ReadScope>, ShenkoError> {
+        let decision = step.decision_ref.as_ref().ok_or_else(|| conflict("missing S1 decision"))?;
+        let decision: shenko_types::subject::StepDecision =
+            serde_json::from_slice(&self.cas.read_object(&decision.digest)?)?;
+        let mut message_ids: Vec<_> = decision.event_dispositions.iter()
+            .filter(|disposed| disposed.disposition != shenko_types::subject::Disposition::Deferred)
+            .map(|disposed| disposed.event_id).collect();
+        message_ids.sort();
+        let session_id = EntityId(head.branch_id.0);
+        let seq = conn.query_row("SELECT COALESCE(MAX(seq),0) FROM session_events WHERE session_id=?1",
+            [session_id.to_string()], |row| row.get(0)).map_err(storage_error)?;
+        let stream_id = crate::content_stream::model_result_stream(head.agent_id, &head.branch_id.0.to_string());
+        let step_no = i64::try_from(step.step_no).map_err(invalid)?;
+        Ok([
+            ReadScope::InboxAuthorityBound { agent_id: head.agent_id },
+            ReadScope::HistoryEnd { session_id, seq },
+            ReadScope::StepIntents { step_id: step.step_id },
+            ReadScope::ModelResultStream { stream_id: stream_id.clone() },
+            ReadScope::ModelResultUnit { stream_id, step_no },
+            ReadScope::DisposedChildDialogue { message_ids },
+        ].into_iter().map(|scope| (scope.table().to_owned(), scope)).collect())
+    }
+
+    /// The next position in a branch history for a writer other than S1.
+    /// A prepared step may already be chosen, and its rows keep their frozen
+    /// positions, so this one comes after them.
+    pub(crate) fn next_free_session_seq(&self, conn: &Connection, session_id: EntityId) -> Result<i64, ShenkoError> {
+        let next = crate::raw_session::next_session_seq(conn, session_id)?;
+        let head: Option<String> = conn.query_row("SELECT data FROM subject_branch_heads WHERE branch_id=?1",
+            [session_id.to_string()], |row| row.get(0)).optional().map_err(storage_error)?;
+        let Some(head) = head else { return Ok(next) };
+        let head: SubjectBranchHead = serde_json::from_str(&head)?;
+        let prepared: Option<String> = conn.query_row(
+            "SELECT transition_ref FROM control_prepared_transitions WHERE action_id=?1",
+            [crate::store::step_commit_action(&head).to_string()], |row| row.get(0)).optional().map_err(storage_error)?;
+        let Some(prepared) = prepared else { return Ok(next) };
+        let transition = self.read_step_transition(&serde_json::from_str(&prepared)?)?;
+        let Some(history) = transition.tables.iter().find(|table| table.before.table.name == "session_events") else {
+            return Ok(next);
+        };
+        let column = history.before.table.columns.iter().position(|name| name == "seq")
+            .ok_or_else(|| invalid("history rows have no position"))?;
+        let reserved = history.changes.iter().filter_map(|change| match change.after.as_ref()?.get(column)? {
+            Cell::Integer(seq) => Some(*seq),
+            _ => None,
+        }).max();
+        reserved.map_or(Ok(next), |last| last.checked_add(1).map(|free| free.max(next))
+            .ok_or_else(|| conflict("raw history sequence exhausted")))
+    }
+
     pub(crate) fn prepare_step_transition(
         &self,
         step: &SubjectStep,
@@ -1617,12 +1734,7 @@ impl Store {
             let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
             authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
             if let Some(prepared) = prepared_transition_at(&tx, action_id, &input_digest)? { return Ok(prepared); }
-            let scopes = BTreeMap::from([(
-                "inbox_events".to_owned(),
-                ReadScope::InboxAuthorityBound {
-                    agent_id: head.agent_id,
-                },
-            )]);
+            let scopes = self.step_read_scopes(&tx, step, head)?;
             let (transition, ()) = self.capture_row_transition_with_scopes(&tx, RowTransitionInput {
                 action_id, input_digest: input_digest.clone(), head,
             }, &scopes, |commit, _| {
@@ -1725,9 +1837,13 @@ impl Store {
             };
             if !current { continue; }
             self.verify_admission_objects(&admission.payload_ref)?;
-            let reservation = self
-                .reserve_sealed_admission(admission.clone(), Vec::new(), Vec::new())?
-                .prepared_recovery();
+            let Some(reservation) = self
+                .order_sealed_admission(admission.clone(), Vec::new(), Vec::new())?
+            else {
+                recovery.superseded += 1;
+                continue;
+            };
+            let reservation = reservation.prepared_recovery();
             let grant = reservation.grant().cloned();
             let result = match kind {
                 Some("native.claim") => self
@@ -1830,7 +1946,7 @@ impl Store {
         reference: &ObjectRef,
     ) -> Result<RowTransition, ShenkoError> {
         if reference.codec.name != CODEC
-            || !matches!(reference.codec.major, 1 | 2 | SCOPED_READ_RANGE_SCHEMA)
+            || !matches!(reference.codec.major, 1 | 2 | INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA)
             || reference.media_type != "application/json"
             || reference.bytes > MAX_IMAGE_BYTES as u64
         {
@@ -1866,7 +1982,7 @@ impl Store {
             ..Default::default()
         });
         let transition = self.read_step_transition(reference)?;
-        if !matches!(transition.schema_version, 1 | 2 | SCOPED_READ_RANGE_SCHEMA)
+        if !matches!(transition.schema_version, 1 | 2 | INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA)
             || transition.action_id != admission.action_id
             || transition.input_digest != input_digest(step, head, next)?
             || serde_json::to_value(&transition.original_head)? != serde_json::to_value(head)?
@@ -1910,6 +2026,29 @@ impl Store {
                 crate::timing::measure("sqlite.commit", || tx.commit()).map_err(commit_error)?;
                 authority.materialized();
                 Ok(self.subject_receipt(local_commit, transition.updated.clone()))
+            },
+            |error| matches!(error, ShenkoError::Storage(_)),
+        )
+    }
+
+    /// Remove the preparation of an action the ordered log has refused for
+    /// good. It was never chosen and nothing was applied or sent under it;
+    /// keeping it would hold its action position against the next plan.
+    pub(crate) fn discard_superseded_preparation(
+        &self,
+        admission: &CommitAdmission,
+    ) -> Result<(), ShenkoError> {
+        self.ledger.with_mutation(
+            || {
+                let mut conn =
+                    crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
+                let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
+                tx.execute(
+                    "DELETE FROM control_prepared_transitions WHERE action_id=?1 AND admission=?2",
+                    params![admission.action_id.to_string(), serde_json::to_string(admission)?],
+                )
+                .map_err(storage_error)?;
+                crate::timing::measure("sqlite.commit", || tx.commit()).map_err(commit_error)
             },
             |error| matches!(error, ShenkoError::Storage(_)),
         )
@@ -2000,7 +2139,8 @@ pub(crate) fn prepared_transition_at(
 }
 
 /// A child action does not consume the subject's step position, so a step that
-/// commits between its preparation and its local apply does not refute it. The
+/// commits, or an open step that is replaced, between its preparation and its
+/// local apply does not refute it. The
 /// recorded head still authenticates the original preparation, and the same
 /// owner, branch, epoch, generation and mode are required; the action's other
 /// reads and writes remain exact.
@@ -2019,9 +2159,15 @@ fn follows_prepared_head(
         return Ok(false);
     }
     if current.committed_step_no == original.committed_step_no {
-        return Ok(current.committed_at == original.committed_at
-            && current.committed_step_id == original.committed_step_id
-            && current.next_step_id == original.next_step_id);
+        if current.committed_at != original.committed_at || current.committed_step_id != original.committed_step_id {
+            return Ok(false);
+        }
+        // An unusable model result retires the open step and puts another one
+        // at the same position. The committed step the action read is the same.
+        return Ok(current.next_step_id == original.next_step_id
+            || current.record_revision.0 > original.record_revision.0
+                && crate::store::read_step(conn, &original.branch_id, original.next_step_id)?.is_some_and(|step|
+                    step.state == SubjectStepState::Retired && step.step_no == original.committed_step_no + 1));
     }
     if current.record_revision.0 - original.record_revision.0 < current.committed_step_no - original.committed_step_no {
         return Ok(false);
@@ -2545,7 +2691,10 @@ mod tests {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let projection_before: u64 = tx.query_row(
                 "SELECT revision FROM context_execution_clock WHERE singleton=1", [], |row| row.get(0))?;
-            let (transition, ()) = store.capture_row_transition(&tx, input(), Some(&target_task), |commit, _| {
+            let bounded = CaptureMode {
+                summarize_reads: false, scopes: &BTreeMap::new(), direct_task: Some(&target_task), native_reads: None,
+            };
+            let (transition, ()) = store.capture_row_transition_inner(&tx, input(), bounded, |commit, _| {
                 let current = crate::child::read_task(&tx, target_task.task_id)
                     .map_err(|error| invalid(error.to_string()))?.ok_or_else(|| invalid("target absent"))?;
                 let mut updated = current;

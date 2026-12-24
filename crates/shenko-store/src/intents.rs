@@ -166,6 +166,8 @@ pub struct SubjectCallEvidence {
     /// Why the native dispatcher parked the task, when it is parked.
     pub task_park: Option<String>,
     pub has_any_operation: bool,
+    /// An operation of this call has not ended yet.
+    pub has_open_operation: bool,
     pub in_active_branch: bool,
     pub latest_reconciliation_state: Option<String>,
     pub memory_state: Option<String>,
@@ -204,7 +206,13 @@ impl Store {
                      WHERE rc.operation_id = o.operation_id
                      ORDER BY rc.created_commit_seq DESC, rc.rowid DESC LIMIT 1),
                     m.state, o.data, r.data,
-                    json_extract(t.data,'$.memos.native_park')
+                    json_extract(t.data,'$.memos.native_park'),
+                    EXISTS(
+                        SELECT 1 FROM operations o3
+                        WHERE (o3.operation_id = i.intent_id
+                           OR json_extract(o3.data,'$.task_id') = +i.intent_id)
+                          AND json_extract(o3.data,'$.state') IS NOT 'resolved'
+                    )
              FROM subject_intents i
              JOIN subject_steps s ON s.step_id=i.step_id
              LEFT JOIN subject_branch_heads h ON h.agent_id=i.agent_id
@@ -232,6 +240,7 @@ impl Store {
                 row.get::<_, Option<String>>(13)?,
                 row.get::<_, Option<String>>(14)?,
                 row.get::<_, Option<String>>(15)?,
+                row.get::<_, bool>(16)?,
             )),
         ).optional().map_err(crate::store::storage_error)?;
         let Some((
@@ -239,6 +248,7 @@ impl Store {
             step_branch_id, step_no, in_active_branch,
             task_state, task_revision, task_aborted, has_any_operation,
             latest_reconciliation_state, memory_state, operation, result, task_park,
+            has_open_operation,
         )) = row else {
             return Ok(None);
         };
@@ -247,7 +257,7 @@ impl Store {
         let visible = if step_branch_id == scope_id {
             true
         } else {
-            crate::subject_branches::branch_lineage(&conn, scope_id)?
+            self.branch_lineage(&conn, scope_id)?
                 .into_iter()
                 .any(|segment| {
                     segment.branch_id == step_branch_id
@@ -267,6 +277,7 @@ impl Store {
             task_aborted: task_aborted.unwrap_or(false),
             task_park,
             has_any_operation,
+            has_open_operation,
             in_active_branch: in_active_branch.unwrap_or(true),
             latest_reconciliation_state,
             memory_state,

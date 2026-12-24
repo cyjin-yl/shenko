@@ -9,7 +9,7 @@
 //! bot, and the adapter never pretends otherwise: the model sees the OpenID
 //! the platform reported.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::common::{ADAPTER_ENVELOPE_SCHEMA_VERSION, integer_field, text_field};
 use shenko_types::channel::{
@@ -102,6 +102,7 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
         .or_else(|| text_field(&author, "id"))
         .unwrap_or_default();
     let display_name = text_field(&author, "username");
+    let alias = text_field(&author, "member_nickname").filter(|card| Some(card) != display_name.as_ref());
     let group_role = text_field(&author, "member_role");
 
     let account = config.account_scope();
@@ -154,14 +155,34 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
         _ => (None, None),
     };
 
-    let text = text_field(&data, "content").unwrap_or_default();
-    let mut segments = vec![ChannelSegment {
-        kind: "text".to_string(),
-        text: Some(text.clone()),
+    let mut text = text_field(&data, "content").unwrap_or_default();
+    let mut mentions = Vec::new();
+    let mut names = Vec::new();
+    for mention in data.get("mentions").and_then(Value::as_array).into_iter().flatten() {
+        let Some((target, name)) = mentioned(config, mention, &mut text) else { continue };
+        if !mentions.contains(&target) {
+            mentions.push(target);
+            names.push(name);
+        }
+    }
+    let segment = |kind: &str, text: String| ChannelSegment {
+        kind: kind.to_string(),
+        text: Some(text),
         attachment_id: None,
         url: None,
-    }];
-    let attachments = parse_attachments(&data);
+    };
+    let mut segments: Vec<_> = quoted_text(&data).map(|quote| segment("quote", quote)).into_iter().collect();
+    segments.extend(names.into_iter().map(|name| segment("mention", name)));
+    let mut attachments = parse_attachments(&data);
+    attachments.extend(forwarded_images(&data, &mut text));
+    segments.push(segment("text", text.clone()));
+    if let Some(quoted) = data.get("msg_elements").and_then(|elements| elements.get(0)) {
+        attachments.extend(parse_attachments(quoted).into_iter().filter(|item| item.kind == "image").map(|mut item| {
+            item.attachment_id = format!("quote-{}", item.attachment_id);
+            item.name = Some(format!("引用的图片 {}", item.name.unwrap_or_default()).trim_end().to_owned());
+            item
+        }));
+    }
     for attachment in &attachments {
         segments.push(ChannelSegment {
             kind: attachment.kind.clone(),
@@ -170,20 +191,6 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
             url: attachment.locator.url.clone(),
         });
     }
-    let mentions = data
-        .get("mentions")
-        .and_then(Value::as_array)
-        .map(|mentions| {
-            mentions
-                .iter()
-                .filter_map(|mention| {
-                    text_field(mention, "user_openid")
-                        .or_else(|| text_field(mention, "member_openid"))
-                        .or_else(|| text_field(mention, "id"))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
     let scene = data.get("message_scene").cloned().unwrap_or(Value::Null);
     let reply_to = scene_ext(&scene, "ref_msg_idx");
 
@@ -208,7 +215,7 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
         actor: ChannelActor {
             platform_id: platform_id.clone(),
             display_name,
-            alias: None,
+            alias,
             person_ref: None,
             role_grant_ref: config
                 .is_admin(&platform_id)
@@ -227,6 +234,80 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
         attachments,
         raw_ref: None,
     })
+}
+
+/// Whom one platform mention addresses, and the name to show. Its markup in
+/// the text becomes that name.
+///
+/// The platform gives the bot another opaque id in every group and says with
+/// `is_you` that the bot is meant. Such a mention is recorded under the
+/// account the envelope names, so no reader has to guess whose id it is.
+fn mentioned(config: &QqOfficialConfig, mention: &Value, text: &mut String) -> Option<(String, String)> {
+    if mention.get("scope").and_then(Value::as_str) == Some("all") {
+        return Some(("all".to_string(), "全体成员".to_string()));
+    }
+    let id = text_field(mention, "user_openid")
+        .or_else(|| text_field(mention, "member_openid"))
+        .or_else(|| text_field(mention, "id"))?;
+    let name = text_field(mention, "username")
+        .or_else(|| text_field(mention, "member_nickname"))
+        .unwrap_or_else(|| id.clone());
+    for markup in [format!("<@{id}>"), format!("<@!{id}>")] {
+        *text = text.replace(&markup, &format!("@{name}"));
+    }
+    let own = mention.get("is_you").and_then(Value::as_bool) == Some(true);
+    Some((if own { config.app_id.clone() } else { id }, name))
+}
+
+/// The platform's CDN for message media.
+const MEDIA_CDN: &str = "https://multimedia.nt.qq.com.cn/";
+
+/// The images of a merged forward (`message_type` 102).
+///
+/// The platform delivers a merged forward as one text in which every file is
+/// a line `[附件1] 类型:图片 文件名:x.jpg … URL:https://…`. The signed
+/// addresses leave the text, and the images become ordinary attachments.
+/// Anybody can type such a line, so only the platform's own CDN counts.
+fn forwarded_images(data: &Value, text: &mut String) -> Vec<ChannelAttachment> {
+    if integer_field(data, "message_type") != Some(102) {
+        return vec![];
+    }
+    let mut images = Vec::new();
+    let lines: Vec<_> = text.lines().map(|line| {
+        let Some((shown, url)) = line.split_once(" URL:").filter(|(shown, url)| {
+            shown.trim_start().starts_with("[附件") && url.starts_with(MEDIA_CDN)
+        }) else { return line.to_owned() };
+        if shown.contains("类型:图片") {
+            let name = shown.split_once("文件名:").and_then(|(_, rest)| rest.split_whitespace().next());
+            images.push(json!({"content_type": "image", "filename": name, "url": url.trim()}));
+        }
+        shown.to_owned()
+    }).collect();
+    *text = lines.join("\n");
+    parse_attachments(&json!({"attachments": images})).into_iter().map(|mut item| {
+        item.attachment_id = format!("forward-{}", item.attachment_id);
+        item.kind = "image".into();
+        item.mime = None;
+        item
+    }).collect()
+}
+
+/// The longest quoted text shown with a message, in characters.
+const QUOTE_CHARS: usize = 300;
+
+/// What the message quotes, as the platform delivered it with the message.
+fn quoted_text(data: &Value) -> Option<String> {
+    let quoted = data.get("msg_elements")?.get(0)?;
+    let text = text_field(quoted, "content").or_else(|| {
+        let names: Vec<_> = parse_attachments(quoted).into_iter()
+            .map(|attachment| attachment.name.unwrap_or(attachment.kind)).collect();
+        (!names.is_empty()).then(|| format!("附 {}", names.join("、")))
+    })?;
+    let mut shown: String = text.chars().take(QUOTE_CHARS).collect();
+    if shown.len() < text.len() {
+        shown.push_str("…（后文省略）");
+    }
+    Some(shown)
 }
 
 /// Read one `key=value` entry of the platform's message scene extensions.
@@ -272,6 +353,7 @@ pub fn parse_attachments(data: &Value) -> Vec<ChannelAttachment> {
                     params: None,
                 },
                 object: None,
+                perceived: Vec::new(),
                 expires_at: None,
             }
         })

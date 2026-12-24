@@ -49,6 +49,7 @@ struct ModelMetadata {
     max_image_context: Option<u32>,
     patch_px: Option<u32>,
     max_images_per_request: Option<u32>,
+    video_clip_frames: Option<u32>,
     meta: Option<ServedModelMetadata>,
 }
 
@@ -100,6 +101,7 @@ impl ProviderCapabilities {
                 max_image_context,
                 patch_px,
                 max_images_per_request: metadata.max_images_per_request,
+                video_clip_frames: metadata.video_clip_frames.filter(|frames| *frames > 0),
             }),
             _ => None,
         };
@@ -193,6 +195,8 @@ struct AccountedRequest {
 enum RequestCharge {
     Worker,
     Unknown(Option<AdmissionGuard>),
+    /// The outcome stays unknown, but the engine's own figures show that the
+    /// request no longer runs there.
     EngineIdle(Vec<String>),
 }
 
@@ -208,13 +212,27 @@ struct IdleObservation {
 type Accounting = Arc<Mutex<HashMap<EntityId, AccountedRequest>>>;
 type RecoverySources = Arc<Mutex<HashMap<EntityId, Arc<dyn InferenceRecoverySource>>>>;
 
-/// The pending probe groups of one check: the runtime(s) that answer a distinct
-/// endpoint set / model, and the debts whose observation they carry back.
-type IdleProbeGroup = (
-    Vec<Arc<dyn crate::registry::ProviderRuntime>>,
-    Vec<(EntityId, Arc<dyn InferenceRecoverySource>)>,
-);
-type IdleProbeGroups = HashMap<(String, String), IdleProbeGroup>;
+type Debts = Vec<(EntityId, Arc<dyn InferenceRecoverySource>)>;
+
+/// The pending load probes of one check: the runtime(s) that answer a distinct
+/// endpoint set, and the debts there by model.
+type LoadProbeGroups = HashMap<String, (Vec<Arc<dyn crate::registry::ProviderRuntime>>, HashMap<String, Debts>)>;
+
+/// The debts that ended for certain. An engine that runs N requests can run at
+/// most N of these; which ones does not matter, only how many stay charged.
+/// Each model is bounded by its own requests, and all together by the engine's.
+fn ended_debts(observed: Vec<(crate::capability::EngineLoad, Debts)>) -> Vec<IdleObservation> {
+    let mut may_run = observed.iter().map(|(load, _)| load.engine_in_flight).max().unwrap_or(0);
+    let mut ended = Vec::new();
+    for (load, debts) in observed {
+        let kept = may_run.min(load.in_flight).min(debts.len() as u64);
+        may_run -= kept;
+        ended.extend(debts.into_iter().skip(kept as usize).map(|(request_id, source)| {
+            IdleObservation { request_id, source, samples: load.samples.clone() }
+        }));
+    }
+    ended
+}
 type DomainKvAllocators = Arc<Mutex<HashMap<String, Arc<KvAllocator>>>>;
 
 fn lock_broker_state<'a, T>(state: &'a Mutex<T>, name: &str) -> Result<MutexGuard<'a, T>> {
@@ -294,6 +312,7 @@ pub struct BrokerHandle {
     domain_kv: DomainKvAllocators,
     error_sink: ErrorSinkCell,
     health_observer: crate::health::HealthObserverCell,
+    ended_inferences: crate::ended::EndedInferencesCell,
     handoff_closed: Arc<std::sync::atomic::AtomicBool>,
     stop: tokio_util::sync::CancellationToken,
 }
@@ -324,6 +343,11 @@ impl BrokerHandle {
 
     pub fn set_health_observer(&self, observer: Arc<dyn crate::health::InferenceHealthObserver>) {
         *self.health_observer.write() = Some(observer);
+    }
+
+    /// Install this before the old requests are restored.
+    pub fn set_ended_inferences(&self, ended: Arc<dyn crate::ended::EndedInferences>) {
+        *self.ended_inferences.write() = Some(ended);
     }
 
     /// Probe this handle's exact binding, independently of the dispatch loop.
@@ -542,6 +566,11 @@ impl BrokerHandle {
                 None => self.resources_for_binding(source.binding())?,
             })
         } else { None };
+        let ledger = self.ended_inferences.read().clone();
+        let ended = match ledger.filter(|_| result.is_none()) {
+            Some(ledger) => ledger.evidence(request_id)?,
+            None => None,
+        };
         let mut accounting = lock_broker_state(&self.accounting, "accounting")?;
         let mut sources = lock_broker_state(&self.recovery_sources, "recovery_sources")?;
         // Reading the ledger must not hold the broker lock. A real terminal
@@ -555,6 +584,9 @@ impl BrokerHandle {
             let resources = recovered_resources
                 .ok_or_else(|| anyhow!("unknown recovery has no resolved original domain"))?;
             accounting.entry(request_id).or_insert_with(|| {
+                if let Some(samples) = ended {
+                    return AccountedRequest { resources, charge: RequestCharge::EngineIdle(samples) };
+                }
                 let charge = resources.domain.recover_unknown();
                 resources.domain.quarantine(request_id, now_ms(), "recovered without terminal evidence");
                 AccountedRequest { resources, charge: RequestCharge::Unknown(Some(charge)) }
@@ -945,6 +977,7 @@ pub struct Broker {
     kv: Arc<KvAllocator>,
     error_sink: ErrorSinkCell,
     health_observer: crate::health::HealthObserverCell,
+    ended_inferences: crate::ended::EndedInferencesCell,
     explicit_kv_capacity_tokens: bool,
     configured_kv_block_size: Option<u64>,
     stop: tokio_util::sync::CancellationToken,
@@ -1079,6 +1112,7 @@ impl Broker {
         ])));
         let error_sink = new_error_sink_cell();
         let health_observer: crate::health::HealthObserverCell = Arc::new(parking_lot::RwLock::new(None));
+        let ended_inferences: crate::ended::EndedInferencesCell = Arc::new(parking_lot::RwLock::new(None));
         let stop = tokio_util::sync::CancellationToken::new();
         let (idle_samples, idle_observations) = mpsc::unbounded_channel::<IdleObservation>();
         Ok((
@@ -1095,6 +1129,7 @@ impl Broker {
                 kv: Arc::clone(&kv),
                 error_sink: Arc::clone(&error_sink),
                 health_observer: Arc::clone(&health_observer),
+                ended_inferences: Arc::clone(&ended_inferences),
                 explicit_kv_capacity_tokens: false,
                 configured_kv_block_size: None,
                 stop: stop.clone(),
@@ -1113,6 +1148,7 @@ impl Broker {
                 domain_kv,
                 error_sink,
                 health_observer,
+                ended_inferences,
                 handoff_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 stop,
             },
@@ -1361,11 +1397,11 @@ impl Broker {
     async fn observe_blocked_compute(
         &self,
         workers: &tokio_util::task::TaskTracker,
-        in_flight: &Arc<Mutex<std::collections::HashSet<(String, String)>>>,
+        in_flight: &Arc<Mutex<std::collections::HashSet<String>>>,
     ) {
         struct IdleProbeFlight {
-            in_flight: Arc<Mutex<std::collections::HashSet<(String, String)>>>,
-            key: (String, String),
+            in_flight: Arc<Mutex<std::collections::HashSet<String>>>,
+            key: String,
         }
         impl Drop for IdleProbeFlight {
             fn drop(&mut self) {
@@ -1387,62 +1423,77 @@ impl Broker {
                 })
                 .collect::<Vec<_>>()
         };
-        // One probe per distinct endpoint set / model, so a shared engine
-        // behind many debts is read once per check, never once per debt, and a
+        // One group per distinct endpoint set, so a shared engine behind many
+        // debts is read once per model and check, never once per debt, and a
         // slow probe does not overlap with the next periodic check.
-        let mut groups: IdleProbeGroups = HashMap::new();
+        let mut groups: LoadProbeGroups = HashMap::new();
         for (id, domain_id, source) in pending {
             let original = source.binding();
             let runtimes = self.probe_runtimes_for_debt(original, &domain_id);
             if runtimes.is_empty() {
                 continue;
             }
-            let endpoint_key = runtimes
+            let endpoints = runtimes
                 .iter()
                 .map(|runtime| normalize_legacy_endpoint(&runtime.profile().endpoint_origin))
                 .collect::<Vec<_>>()
                 .join("\0");
-            let key = (endpoint_key, original.model().to_owned());
+            let model = original.model().to_owned();
             groups
-                .entry(key)
-                .or_insert_with(|| (runtimes, Vec::new()))
+                .entry(endpoints)
+                .or_insert_with(|| (runtimes, HashMap::new()))
                 .1
+                .entry(model)
+                .or_default()
                 .push((id, source));
         }
-        for (key, (runtimes, debts)) in groups {
+        for (key, (runtimes, models)) in groups {
             let flight = {
                 let Ok(mut active) = in_flight.lock() else { return };
                 if !active.insert(key.clone()) {
                     continue;
                 }
-                IdleProbeFlight {
-                    in_flight: Arc::clone(in_flight),
-                    key: key.clone(),
-                }
+                IdleProbeFlight { in_flight: Arc::clone(in_flight), key }
             };
-            let (_, model) = key;
             let sample_tx = self.idle_samples.clone();
             let stop = self.stop.clone();
+            let ledger = self.ended_inferences.read().clone();
             workers.spawn(async move {
                 let _flight = flight;
-                let observed = tokio::select! {
-                    _ = stop.cancelled() => None,
-                    _outcome = tokio::time::timeout(
-                        std::time::Duration::from_secs(3),
-                        async move {
-                            let mut combined = Vec::new();
+                let probe = futures::future::join_all(models.into_iter().map(|(model, debts)| {
+                    let runtimes = &runtimes;
+                    async move {
+                        let combined = async {
+                            let mut total: Option<crate::capability::EngineLoad> = None;
                             for runtime in runtimes {
-                                let samples = runtime.idle_compute_evidence(&model).await?;
-                                combined.extend(samples);
+                                let load = runtime.engine_load(&model).await?;
+                                total = Some(match total {
+                                    None => load,
+                                    Some(mut sum) => {
+                                        sum.in_flight += load.in_flight;
+                                        sum.engine_in_flight += load.engine_in_flight;
+                                        sum.samples.extend(load.samples);
+                                        sum
+                                    }
+                                });
                             }
-                            (!combined.is_empty()).then_some(combined)
-                        },
-                    ) => _outcome.ok().flatten(),
-                };
-                if let Some(samples) = observed {
-                    for (request_id, source) in debts {
-                        let _ = sample_tx.send(IdleObservation { request_id, source, samples: samples.clone() });
+                            total
+                        };
+                        let load = tokio::time::timeout(std::time::Duration::from_secs(3), combined).await.ok()??;
+                        Some((load, debts))
                     }
+                }));
+                let Some(observed) = stop.run_until_cancelled(probe).await else { return };
+                let ended = ended_debts(observed.into_iter().flatten().collect());
+                if let Some(ledger) = ledger.filter(|_| !ended.is_empty()) {
+                    let rows = ended.iter().map(|end| (end.request_id, end.samples.clone())).collect::<Vec<_>>();
+                    let recorded = tokio::task::spawn_blocking(move || ledger.record(&rows)).await;
+                    if let Err(error) = recorded.map_err(anyhow::Error::from).and_then(|recorded| recorded) {
+                        warn!(error=%format!("{error:#}"), "已结束的旧请求没有写入 Store，重启后会再次占用计算");
+                    }
+                }
+                for observation in ended {
+                    let _ = sample_tx.send(observation);
                 }
             });
         }
@@ -1747,8 +1798,19 @@ fn apply_local_limits(caps: &mut ProviderCapabilities, get: impl Fn(&str) -> Opt
                 max_images.as_deref(), caps.max_context_tokens,
             )?;
         }
+        if let Some(vision) = caps.vision.as_mut() && vision.video_clip_frames.is_none() {
+            vision.video_clip_frames = parse_local_video_clip_frames(get("SHENKO_LOCAL_MODEL_VIDEO_CLIP_FRAMES").as_deref())?;
+        }
     }
     Ok(())
+}
+
+/// Declares that the local engine takes `video` parts, and the most frames one
+/// part may hold. Without it frames are sent as single images.
+fn parse_local_video_clip_frames(raw: Option<&str>) -> Result<Option<u32>> {
+    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else { return Ok(None) };
+    let frames: u32 = raw.parse().map_err(|_| anyhow!("SHENKO_LOCAL_MODEL_VIDEO_CLIP_FRAMES must be a non-negative integer"))?;
+    Ok((frames > 0).then_some(frames))
 }
 
 /// Conservative default per-request image ceiling for local OpenAI-compatible
@@ -1825,6 +1887,7 @@ fn parse_local_vision_caps_from(
         max_image_context,
         patch_px,
         max_images_per_request,
+        video_clip_frames: None,
     }))
 }
 
@@ -3129,6 +3192,19 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct EndedInMemory(Mutex<HashMap<EntityId, Vec<String>>>);
+
+    impl crate::ended::EndedInferences for EndedInMemory {
+        fn record(&self, ended: &[(EntityId, Vec<String>)]) -> anyhow::Result<()> {
+            self.0.lock().unwrap().extend(ended.iter().cloned());
+            Ok(())
+        }
+        fn evidence(&self, request_id: EntityId) -> anyhow::Result<Option<Vec<String>>> {
+            Ok(self.0.lock().unwrap().get(&request_id).cloned())
+        }
+    }
+
     /// A receipt owner that only remembers what it was handed.
     struct RecordingReceipt {
         request_id: EntityId,
@@ -3440,6 +3516,7 @@ mod tests {
                 max_image_context: 409600,
                 patch_px: 28,
                 max_images_per_request: Some(5),
+                video_clip_frames: None,
             }
         );
         let explicit = parse_local_vision_caps_from(Some("28"), Some("65536"), Some("3"), Some(409600))
@@ -3451,6 +3528,7 @@ mod tests {
                 max_image_context: 65536,
                 patch_px: 28,
                 max_images_per_request: Some(3),
+                video_clip_frames: None,
             }
         );
         let unlimited = parse_local_vision_caps_from(Some("28"), Some("65536"), Some("0"), Some(409600))
@@ -3552,6 +3630,7 @@ mod tests {
                 max_image_context: 32_768,
                 patch_px: 28,
                 max_images_per_request: None,
+                video_clip_frames: None,
             }),
         };
         apply_local_limits(&mut caps, |key| match key {
@@ -3713,8 +3792,27 @@ mod tests {
         Ok(())
     }
 
+    /// Two models share an engine that runs three requests, one of them of
+    /// model `a`: of five debts only three can still run, and one of `a`.
+    #[test]
+    fn debts_of_all_models_together_are_bounded_by_the_engines_requests() {
+        let binding = crate::local_provider::LocalModelProvider::new("http://127.0.0.1:9".into(), "a".into()).binding();
+        let debts = |count: usize| (0..count).map(|_| {
+            let request_id = EntityId::new();
+            let payload = InferencePayload {
+                system_prompt: String::new(), messages: vec![], max_tokens: None, tools: vec![], native_options: BTreeMap::new(),
+            };
+            let source = RecordingReceipt { request_id, binding: binding.clone(), payload, results: Mutex::new(Vec::new()) };
+            (request_id, Arc::new(source) as Arc<dyn InferenceRecoverySource>)
+        }).collect::<Debts>();
+        let load = |in_flight| crate::capability::EngineLoad { in_flight, engine_in_flight: 3, samples: vec![] };
+        assert_eq!(ended_debts(vec![(load(1), debts(2)), (load(3), debts(3))]).len(), 2);
+        assert_eq!(ended_debts(vec![(load(0), debts(2))]).len(), 2);
+        assert!(ended_debts(vec![(load(3), debts(3))]).is_empty());
+    }
+
     #[tokio::test]
-    async fn same_domain_multi_endpoint_idle_probe_fails_closed_when_one_endpoint_is_busy() -> Result<()> {
+    async fn unknown_debt_is_bounded_by_what_every_endpoint_of_the_domain_runs() -> Result<()> {
         use std::sync::atomic::AtomicBool;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
@@ -3773,7 +3871,9 @@ mod tests {
         registry.install(rt_a);
         registry.install(rt_b);
 
-        let (broker, handle) = Broker::with_registry(registry, Arc::clone(&domain))?;
+        let (broker, handle) = Broker::with_registry(Arc::clone(&registry), Arc::clone(&domain))?;
+        let ended: Arc<EndedInMemory> = Arc::default();
+        handle.set_ended_inferences(ended.clone());
         handle.domains().bind_recovery_origin("https://old-shared.example:8446", &domain_id)?;
         let shared_payload = InferencePayload {
             system_prompt: String::new(),
@@ -3797,16 +3897,17 @@ mod tests {
             results: Mutex::new(Vec::new()),
         }))?;
         let exact_debt_id = EntityId::new();
+        let exact_binding = handle.binding().with_model("model-a")?;
         handle.register_recovered(Arc::new(RecordingReceipt {
             request_id: exact_debt_id,
-            binding: handle.binding().with_model("model-a")?,
-            payload: shared_payload,
+            binding: exact_binding.clone(),
+            payload: shared_payload.clone(),
             results: Mutex::new(Vec::new()),
         }))?;
 
         let run = tokio::spawn(broker.run());
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert_eq!(domain.quarantined_debt().len(), 2, "one busy endpoint in domain must hold both alias and exact debts");
+        assert_eq!(domain.quarantined_debt().len(), 1, "one running request can be only one of the two debts");
 
         // Flip second endpoint to idle; the next periodic check (2s) must release it.
         busy_b.store(false, Ordering::Release);
@@ -3815,6 +3916,15 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(domain.quarantined_debt().len(), 0, "all endpoints idle must release the domain debt");
+
+        // The next process restores the same request without a result.
+        let next_domain = default_domain(AdmissionController::new(1));
+        let (_next_broker, restarted) = Broker::with_registry(registry, Arc::clone(&next_domain))?;
+        restarted.set_ended_inferences(ended);
+        restarted.register_recovered(Arc::new(RecordingReceipt {
+            request_id: exact_debt_id, binding: exact_binding, payload: shared_payload, results: Mutex::new(Vec::new()),
+        }))?;
+        assert_eq!(next_domain.quarantined_debt().len(), 0, "an ended request must not hold compute after a restart");
 
         handle.request_stop();
         tokio::time::timeout(Duration::from_secs(3), run).await??;

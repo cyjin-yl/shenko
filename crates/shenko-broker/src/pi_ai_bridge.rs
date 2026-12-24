@@ -343,6 +343,9 @@ impl PiAiBridgeProvider {
                 if let InferencePart::Image { media_type, bytes } = part {
                     validate_image_part(media_type, bytes)?;
                 }
+                if matches!(part, InferencePart::Video { .. }) {
+                    return Err(ProviderWireError::InvalidImagePart("the bridge has no video part".into()).into());
+                }
             }
         }
         if ApiProtocol::from_profile(&self.profile) == ApiProtocol::AnthropicMessages {
@@ -809,9 +812,9 @@ impl ProviderRuntime for PiAiBridgeProvider {
         self.probe_scope(crate::ProbeScope::Full).await
     }
 
-    async fn idle_compute_evidence(&self, model: &str) -> Option<Vec<String>> {
+    async fn engine_load(&self, model: &str) -> Option<crate::capability::EngineLoad> {
         let client = build_http_client(self.config.timeout_ms, self.config.allow_invalid_certs).ok()?;
-        crate::capability::idle_compute_evidence(&client, &self.profile, &self.profile.endpoint_origin, self.api_key.as_deref(), model).await
+        crate::capability::engine_load(&client, &self.profile, &self.profile.endpoint_origin, self.api_key.as_deref(), model).await
     }
 
     async fn probe_scope(&self, scope: crate::ProbeScope) -> Result<BackendCapabilitySnapshot> {
@@ -885,6 +888,10 @@ enum BridgePart {
         media_type: String,
         data_base64: String,
     },
+    Video {
+        media_type: String,
+        frames_base64: Vec<String>,
+    },
     Document {
         source: String,
         media_type: Option<String>,
@@ -919,6 +926,10 @@ impl BridgePart {
             InferencePart::Image { media_type, bytes } => Self::Image {
                 media_type: media_type.clone(),
                 data_base64: base64_image_bytes(bytes),
+            },
+            InferencePart::Video { media_type, frames } => Self::Video {
+                media_type: media_type.clone(),
+                frames_base64: frames.iter().map(|frame| base64_image_bytes(frame)).collect(),
             },
             InferencePart::Document {
                 source,

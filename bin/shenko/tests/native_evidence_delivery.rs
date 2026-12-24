@@ -1645,7 +1645,7 @@ fn source_bound_original_e1_requires_local_source_custody_and_current_heads() ->
     assert_ne!(source_commit, local_commit);
     let original_marker = marker(original.receipt_id)?.context("learned source marker")?;
     let blocked = receiver.native_evidence_delivery(delivery.delivery_id)?.context("blocked delivery")?;
-    connection.execute_batch(&format!("CREATE TRIGGER fixture_rewrite_applied_delivery AFTER INSERT ON commit_log
+    connection.execute_batch(&format!("CREATE TRIGGER fixture_rewrite_applied_delivery AFTER INSERT ON commit_lines
         BEGIN UPDATE native_evidence_deliveries SET data=json_set(data,'$.reason','rewritten')
         WHERE delivery_id='{}' AND state='applied'; END;", delivery.delivery_id))?;
     assert!(receiver.receive_native_evidence(delivery.delivery_id, &dependent_objects).is_err());

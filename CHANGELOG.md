@@ -27,6 +27,7 @@ Initial S2 developer-milestone release engineering baseline (workspace version `
 
 #### Execution, Coding Seats, WASM Home & A/B Self-Update
 - Wasmtime 45 WASM/WASI home (`shenko-wasm`), managed mounts, `shenko tool install/list/exec`, REPL kernel framework (`shenko-repl`), and separately buildable pinned `ssh-wasi` guest (`crates/shenko-wasm/ports/ssh-wasi/build.py` with `wasi-sdk-34.0`).
+- Shell for model children (`bash` version 1): one bash command line in a WASM sandbox over the managed workspace, with the child's granted tools as recorded shell commands. The module is built from pinned sources (`crates/shenko-wasm/ports/bash-wasi`) and ships in the release archive, not in Git.
 - Native in-process SSH transport via source-pinned `russh 0.65.0` (`[patch.crates-io]` -> [third-party/russh-duplex/SHENKO-PATCH.md](third-party/russh-duplex/SHENKO-PATCH.md)) and writable local/SSH tmux coding seat attachment with v2 writer lease fencing (`shenko-exec-ssh`).
 - Host execution and X11 Computer Use backend (`shenko-exec-host`).
 - A/B software generation slots and append-only root rollback (`shenko-update`, `shenko update status/prepare/activate/rollback/recover/smoke/root-rollback`) with exclusive `.shenko-builds/<build_id>` output trees and configurable bounded `BuildLimits`.
@@ -37,6 +38,7 @@ Initial S2 developer-milestone release engineering baseline (workspace version `
 - Subject card with read-only instance name and in-conversation renaming ([Decision 0012](docs/decisions/0012-subject-card-rename-in-conversation-2026-11-29.md)), Inspector with Resizable/Tree layout, shared `MessageScroller` follow-tail reading anchors, and Encounter subject identity & LAN discovery (`shenko-encounter`).
 
 #### Channels, Media & Optional Ecosystem Adapters
+- Tool plugin packages (`shenko plugin install/enable/disable/rollback/remove/list/status`): a versioned directory or `.tar.gz` whose own MCP process adds named, versioned tools for model children; adopted by a running `shenko start` without a restart. Plugin processes are ordinary host processes that the egress policy does not confine.
 - NapCat OneBot v11 WebSocket ingress/spool/outbound adapter (`shenko-channel-napcat`) with optional `napcat-cli` secondary event feed (`--napcat-cli-url`).
 - Channel adapter implementations (`shenko-channel-adapters`) for QQ Official (`qq_official`), WeChat iLink (`ilink`), and Feishu/Lark (`feishu`) via `--channels-config`, plus media session/recording endpoints (`shenko-media`) and Android shell/APK installer groundwork (`shenko-mobile`, `mobile/rust-shell`).
 - Optional independent ecosystem adapters (`shenko-compat`, `shenko-compat-mcp`, `shenko-compat-skill`, optional `--features compat-poppy`), DSH MCP tool bridge (`adapters/dsh`), and optional Obelisk external history archive queries (`shenko history obelisk`).

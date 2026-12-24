@@ -43,7 +43,7 @@ const MAX_DRAFT_BYTES: usize =
 // errors.read — read-only journal queries over runtime_error facts.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum ErrorsOp {
     Search,
@@ -51,7 +51,7 @@ enum ErrorsOp {
     Read,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ErrorsInput {
     op: ErrorsOp,
@@ -282,33 +282,28 @@ impl ErrorsReadHandler {
         match &frozen.query {
             FrozenErrorsQuery::Search { query, filter } => {
                 let events =
-                    self.store.search_session_events(frozen.session_id, query, filter)?;
+                    self.store.search_branch_history(frozen.session_id, query, filter)?;
                 Ok((
                     collection_result("search", frozen.session_id, filter, events, Some(query)),
                     OperationOutcome::Succeeded,
                 ))
             }
             FrozenErrorsQuery::List { filter } => {
-                let events = self.store.list_session_events(frozen.session_id, filter)?;
+                let events = self.store.list_branch_history(frozen.session_id, filter)?;
                 Ok((
                     collection_result("list", frozen.session_id, filter, events, None),
                     OperationOutcome::Succeeded,
                 ))
             }
             FrozenErrorsQuery::ReadEvent { event_id } => {
-                let event = self
-                    .store
-                    .session_event(*event_id)?
-                    .filter(|event| {
-                        event.session_id == frozen.session_id
-                            && event.event_type == RUNTIME_ERROR_EVENT_TYPE
-                    });
+                let event = self.store.branch_history_event(frozen.session_id, *event_id)?
+                    .filter(|event| event.event_type == RUNTIME_ERROR_EVENT_TYPE);
                 Ok(read_result(frozen.session_id, *event_id, None, event))
             }
             FrozenErrorsQuery::ReadSeq { seq } => {
                 let event = self
                     .store
-                    .session_events_range(frozen.session_id, *seq, *seq)?
+                    .branch_history_range(frozen.session_id, *seq, *seq)?
                     .into_iter()
                     .find(|event| event.event_type == RUNTIME_ERROR_EVENT_TYPE);
                 Ok(read_result(frozen.session_id, EntityId::nil(), Some(*seq), event))
@@ -400,6 +395,10 @@ impl ErrorsReadHandler {
 
 #[async_trait]
 impl NativeTaskHandler for ErrorsReadHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<ErrorsInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "errors.read".into(),
@@ -901,13 +900,26 @@ impl NativeTaskHandler for IssueSubmitHandler {
             role_revision: "native-issue-submit/1".into(),
             authority_refs: vec!["outbox.issue_drafts.write/v1".into()],
             prompt_section: Some(
-                "issue.submit/v1 是已安装的本地问题草案 child。提交：\
-                 [delegate:issue.submit:1] {\"title\":\"……\",\"summary\":\"……\",\"error_refs\":[\"<errors.read 的 event_ref 或自由文本>\"]}。\
-                 title≤200 字符、summary≤8000 字符、error_refs≤32 条每条≤512 字符。\
-                 效果是把一份有界草案 JSON 写入本地 issues outbox（digest 去重，同一内容不会产生第二份文件），不做网络提交；\
-                 回执的 normalized_ref 指向该草案字节并给出路径。是否提交以及内容是你的自主决定。"
+                "issue.submit/v1 写下这套系统自身的一个毛病，或你希望它变成什么样。\
+                 title 一句话说清；summary 写你想做什么、实际发生了什么、怎么绕过去的、你猜原因在哪里；\
+                 error_refs 可以放 errors.read 给出的 event_ref。\
+                 它存进本机的问题目录，维护这套系统的人能在那里读到，不会发到网上；内容相同的只存一份。写不写、写什么由你决定。"
                     .into(),
             ),
+        })
+    }
+
+    fn input_schema(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": MAX_TITLE_CHARS},
+                "summary": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_CHARS},
+                "error_refs": {"type": "array", "maxItems": MAX_ERROR_REFS,
+                    "items": {"type": "string", "minLength": 1, "maxLength": MAX_ERROR_REF_CHARS}}
+            },
+            "required": ["title", "summary"],
+            "additionalProperties": false
         })
     }
 

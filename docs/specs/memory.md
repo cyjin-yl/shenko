@@ -72,6 +72,7 @@ Rust（`shenko-memory`）：
 - 冲突（base_revision/信封不一致/idempotency 重放字段不一致）：持久 `conflicted` 行 + commit_log；无写入发生；双方证据保留供主体裁决。
 - 处理失败：intent 行 `failed` + reason；重放返回 `AlreadyProcessed`，不重复副作用。
 - Git 同步失败：只记日志，永不回滚台账提交、永不伪造 Git ref；下次 `sync_pending` 重试。
+- 断电或被杀后：启动时打开记忆仓库会清除中断的 Git 命令留下的锁文件，读不出的索引从最后一次提交重建。打开仓库的只有拥有该安装的运行时，此时没有正在执行的 Git 命令。
 - 崩溃恢复：`process_intent` 以 `memory_intents` 持久状态为准重建 in-process 队列（`process_all` 同时 drain 队列与 durable pending）。
 - 跨节点归档导入：定位符比较按内容尾段，相同的 bytes 不产生冲突。
 

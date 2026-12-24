@@ -172,6 +172,27 @@ jobs:
           fi
           test -x "$CARGO_TARGET_DIR/release/shenko"
 
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Build the pinned shell module
+        run: |
+          mkdir -p .ci/toolchains
+          curl --fail --location --retry 2 \
+            https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz \
+            --output .ci/toolchains/wasi-sdk.tar.gz
+          echo 'b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4  .ci/toolchains/wasi-sdk.tar.gz' | sha256sum --check --strict
+          tar -xzf .ci/toolchains/wasi-sdk.tar.gz -C .ci/toolchains
+          git init --quiet .ci/quickjs
+          git -C .ci/quickjs fetch --quiet --depth 1 \
+            https://github.com/quickjs-ng/quickjs.git d7215b0ad3fc2c562e8317fd9bca058fd4863804
+          git -C .ci/quickjs checkout --quiet FETCH_HEAD
+          QUICKJS_SOURCE="$PWD/.ci/quickjs" \
+            WASI_SDK_PATH="$PWD/.ci/toolchains/wasi-sdk-34.0-x86_64-linux" \
+            OUTPUT="$PWD/.ci/bash-wasi" \
+            crates/shenko-wasm/ports/bash-wasi/build.sh
+
       - name: Package tarball and run post-extraction artifact smoke
         env:
           PKG_VERSION: ${{ steps.meta.outputs.pkg_version }}
@@ -221,6 +242,14 @@ jobs:
           staged_bin = stage_root / "bin" / "shenko"
           shutil.copy2(built_bin, staged_bin)
           staged_bin.chmod(0o755)
+
+          # The program installs this module into a data directory on start.
+          shell_module = ws / ".ci" / "bash-wasi" / "bash.wasm"
+          shell_dir = stage_root / "share" / "shenko" / "wasm"
+          shell_dir.mkdir(parents=True)
+          shutil.copy2(shell_module, shell_dir / "bash.wasm")
+          shutil.copy2(ws / ".ci" / "bash-wasi" / "BUILD-RECEIPT.txt", shell_dir / "bash.receipt.txt")
+          shutil.copy2(ws / ".ci" / "bash-wasi" / "LICENSES.txt", stage_root / "licenses" / "BASH-WASI-LICENSES.txt")
 
           for root_file in ("LICENSE", "README.md", "CHANGELOG.md"):
               shutil.copy2(ws / root_file, stage_root / root_file)
@@ -290,6 +319,7 @@ jobs:
                   "binary_path_in_archive": f"{archive_stem}/bin/shenko",
                   "binary_sha256": binary_sha256,
                   "binary_bytes": binary_bytes,
+                  "shell_module_sha256": sha256_file(shell_module),
               },
           }
           (stage_root / "build-info.json").write_text(
@@ -343,6 +373,8 @@ jobs:
                   "licenses/REACT-DOM-LICENSE",
                   "licenses/RUSSH-LICENSE.txt",
                   "licenses/RUSSH-SHENKO-PATCH.md",
+                  "licenses/BASH-WASI-LICENSES.txt",
+                  "share/shenko/wasm/bash.wasm",
               ):
                   if not (extracted_root / required).is_file():
                       raise SystemExit(f"Missing expected archive member: {required}")

@@ -474,6 +474,7 @@ fn attach_wait(
         tool_call: None,
         spans: vec![],
         action: OutputAction::SemanticWait {
+            quiet: false,
             change: change.clone(),
         },
     });
@@ -2570,11 +2571,11 @@ fn structural_task_roles_survive_reopen_and_archive_without_kind_inference() -> 
     Ok(())
 }
 
-/// A task delegated on a branch which was forked before it started can never
-/// answer. It becomes a definite cancellation; one that armed an operation
+/// A task delegated on a branch which was forked before it finished can never
+/// answer. It becomes a definite cancellation; one with an open operation
 /// keeps its record, because that operation's effect is a separate fact.
 #[test]
-fn unstarted_tasks_of_a_superseded_branch_are_cancelled_once() -> Result<()> {
+fn unfinished_tasks_of_a_superseded_branch_are_cancelled_once() -> Result<()> {
     use shenko_types::{ids::{BranchId, EntityId}, subject::*, task::*};
 
     let (dir, store, agent) = initialized_subject();
@@ -2584,8 +2585,8 @@ fn unstarted_tasks_of_a_superseded_branch_are_cancelled_once() -> Result<()> {
     let mut step = committed_candidate(&store, result, next);
     let decision_ref = step.decision_ref.as_ref().context("sealed decision")?;
     let mut decision: StepDecision = serde_json::from_slice(&store.cas.read_object(&decision_ref.digest)?)?;
-    let [unstarted, armed] = [EntityId::new(), EntityId::new()];
-    for intent_id in [unstarted, armed] {
+    let [unstarted, armed, ended] = [EntityId::new(), EntityId::new(), EntityId::new()];
+    for intent_id in [unstarted, armed, ended] {
         decision.delegated_task_intents.push(DelegationIntent {
             intent_id, goal: "Observe".into(), system_prompt: String::new(), model: None,
             capabilities: vec![], budget_hint: None, reply_grant: None,
@@ -2600,15 +2601,16 @@ fn unstarted_tasks_of_a_superseded_branch_are_cancelled_once() -> Result<()> {
     store.commit_step_and_advance_head(&step, &head, next)?;
     store.start_subject_dispatcher().unwrap();
     rusqlite::Connection::open(dir.join("head.db"))?.execute(
-        "INSERT INTO operations(operation_id,data,updated_commit_seq) VALUES(?1,json_object('task_id',?2),0)",
-        [EntityId::new().to_string(), armed.to_string()])?;
+        "INSERT INTO operations(operation_id,data,updated_commit_seq)
+         VALUES(?1,json_object('task_id',?2,'state','in_flight'),0),(?3,json_object('task_id',?4,'state','resolved'),0)",
+        [EntityId::new().to_string(), armed.to_string(), EntityId::new().to_string(), ended.to_string()])?;
 
-    assert_eq!(store.cancel_abandoned_native_tasks()?, 0, "the current branch still owns both");
+    assert!(store.cancel_abandoned_native_tasks()?.is_empty(), "the current branch still owns them");
     let (head, _) = store.load_subject(agent)?;
     store.fork_subject_branch(&head, BranchId(EntityId::new().0), "test fork")?;
     let armed_before = serde_json::to_value(store.external_task(armed)?)?;
-    assert_eq!(store.cancel_abandoned_native_tasks()?, 1);
-    assert_eq!(store.cancel_abandoned_native_tasks()?, 0);
+    assert_eq!(store.cancel_abandoned_native_tasks()?.len(), 2);
+    assert!(store.cancel_abandoned_native_tasks()?.is_empty());
 
     let cancelled = store.external_task(unstarted)?;
     assert_eq!(cancelled.abort_request.as_ref().map(|abort| abort.reason.as_str()), Some("branch_superseded"));
@@ -2616,6 +2618,7 @@ fn unstarted_tasks_of_a_superseded_branch_are_cancelled_once() -> Result<()> {
     let states = store.list_task_summaries(agent, 10)?.into_iter()
         .map(|task| (task.task_id, task.state)).collect::<std::collections::BTreeMap<_, _>>();
     assert_eq!(states[&unstarted.to_string()], "cancelled");
+    assert_eq!(states[&ended.to_string()], "cancelled");
     assert_eq!(states[&armed.to_string()], "superseded");
     Ok(())
 }
@@ -3925,7 +3928,7 @@ fn canonical_s1_capacity_is_local_to_captured_rows_and_retains_the_decision() ->
         let grant = chosen.lock().clone().context("actual bounded canonical admission")?;
         let envelope: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&grant.admission.payload_ref.digest)?)?;
         let reference: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-        assert_eq!(reference.codec.major, 2);
+        assert_eq!(reference.codec.major, 8);
         assert!(reference.bytes < 1024 * 1024, "unchanged read history must not fill the admission");
         let transition: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&reference.digest)?)?;
         let range = transition["tables"].as_array().context("tables")?.iter()
@@ -5209,6 +5212,12 @@ fn canonical_native_arming_keeps_original_intent_without_reissuing_execution() -
     assert_eq!(envelope["action"]["kind"], "native.arm");
     let reference: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
     let transition: serde_json::Value = serde_json::from_slice(&fixture.store.cas.read_object(&reference.digest)?)?;
+    // The read set is the owner chain. A growing step or intent table must
+    // not use up the admission budget of a child's tool call.
+    let complete = transition["rows"]["tables"].as_array().context("arm tables")?.iter()
+        .filter(|table| table["complete_read"] == true)
+        .map(|table| table["before"]["table"]["name"].as_str().unwrap_or_default()).collect::<Vec<_>>();
+    assert_eq!(complete, ["subject_branch_heads", "subject_input_retirements"]);
     assert_eq!(transition["plan"]["operation"], serde_json::to_value(&request)?);
     assert_eq!(transition["plan"]["attempt"], serde_json::to_value(original_attempt)?);
     assert_eq!(transition["plan"]["invocation"], serde_json::to_value(&ctx)?);
@@ -5293,7 +5302,7 @@ fn canonical_native_arming_keeps_original_intent_without_reissuing_execution() -
     let mut substituted: serde_json::Value = serde_json::from_str(data.as_str().context("attempt JSON")?)?;
     substituted["invocation_id"] = serde_json::to_value(EntityId::new())?;
     *data = serde_json::to_value(serde_json::to_string(&substituted)?)?;
-    let bad_ref = fixture.store.cas.seal_object(&serde_json::to_vec(&transition)?, "application/json", "commit-authority", "store-native-arm-transition", 1)?.object;
+    let bad_ref = fixture.store.cas.seal_object(&serde_json::to_vec(&transition)?, "application/json", "commit-authority", "store-native-arm-transition", reference.codec.major)?.object;
     envelope["action"]["transition_ref"] = serde_json::to_value(bad_ref)?;
     let mut fault = chosen.clone();
     fault.admission.payload_ref = fixture.store.cas.seal_object(&serde_json::to_vec(&envelope)?, "application/json", "commit-authority", "commit-admission", 1)?.object;
@@ -5618,6 +5627,40 @@ fn canonical_native_t2_keeps_original_e1_through_settlement_restart_and_foreign_
     assert_eq!(physical["logical_result"], serde_json::to_value(result.commit_ref)?);
     assert_eq!(connection.query_row("SELECT count(*) FROM task_results WHERE task_id=?1", [before.task_id.to_string()], |row| row.get::<_, i64>(0))?, 1);
     assert_eq!(connection.query_row("SELECT count(*) FROM inbox_events WHERE event_id=?1 AND kind='task_result'", [result.result_id.to_string()], |row| row.get::<_, i64>(0))?, 1);
+    Ok(())
+}
+
+#[test]
+fn a_superseded_plan_is_dropped_and_never_blocks_its_action_or_the_next_start() -> Result<()> {
+    use shenko_store::child::NativeDispatchTransition::Won;
+    let fixture = NativeT2Fixture::with_tasks(true, false)?;
+    let ctx = &fixture.child.as_ref().context("dispatch claim")?.invocation;
+    let connection = rusqlite::Connection::open(fixture.dir.join("head.db"))?;
+    let prepared = |action: &str| -> Result<i64> {
+        let action = shenko_types::ids::EntityId::derived("commit-admission-action-v1", action.as_bytes());
+        Ok(connection.query_row("SELECT count(*) FROM control_prepared_transitions WHERE action_id=?1",
+            [action.to_string()], |row| row.get(0))?)
+    };
+
+    let live = arm_dispatch_probe(&fixture.store, ctx, "superseded-while-running");
+    let position = format!("attempt/{}/dispatch", live.1);
+    fixture.state.lock().supersede = true;
+    let refused = fixture.store.commit_native_dispatch(ctx, live.0, live.1);
+    assert!(matches!(&refused, Err(error) if error.to_string().contains("changed before its authority plan was ordered")), "{refused:#?}");
+    assert_eq!(prepared(&position)?, 0);
+    assert_eq!(fixture.store.commit_native_dispatch(ctx, live.0, live.1)?, Won, "a new plan is a first send");
+
+    let stopped = arm_dispatch_probe(&fixture.store, ctx, "superseded-across-restart");
+    let position = format!("attempt/{}/dispatch", stopped.1);
+    fixture.state.lock().fail_before_choose = true;
+    assert!(fixture.store.commit_native_dispatch(ctx, stopped.0, stopped.1).is_err());
+    assert_eq!(prepared(&position)?, 1);
+    let reopened = fixture.reopen()?;
+    fixture.state.lock().supersede = true;
+    let recovery = reopened.resume_prepared_step_commits(fixture.agent)?;
+    assert_eq!((recovery.applied, recovery.superseded, recovery.unresolved.len()), (0, 1, 0));
+    assert_eq!(prepared(&position)?, 0);
+    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.superseded, 0);
     Ok(())
 }
 
@@ -6205,7 +6248,11 @@ fn branch_fork_preserves_committed_lineage_monotonic_steps_dispositions_and_insp
     child_ledger.rebind_model(1, &child_profile.0).map_err(anyhow::Error::msg)?;
     let child_window = child_ledger.current().map_err(anyhow::Error::msg)?;
     let child_staged = store.stage_subject_inputs(&child_head, &child_step1, &[])?;
-    let child_leaf = store.branch_history_range(child_scope, 0, i64::MAX)?.last().map(|e| e.seq);
+    let child_history = store.branch_history_range(child_scope, 0, i64::MAX)?;
+    let listed = store.list_branch_history(child_scope, &shenko_store::SessionEventFilter { limit: 50, ..Default::default() })?;
+    assert_eq!(listed, child_history, "a history query after a fork reaches the events before it");
+    assert!(listed.iter().any(|event| event.session_id != child_scope));
+    let child_leaf = child_history.last().map(|e| e.seq);
     let child_s0 = serde_json::json!({
         "schema_version": 12,
         "reconciliation_docket": [],

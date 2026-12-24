@@ -76,6 +76,7 @@ pub struct Store {
     /// provider response) is content-addressed, so its verdict never changes
     /// and need not be re-read and re-parsed.
     pub(crate) reasoning_memo: Mutex<crate::raw_session::ReasoningMemo>,
+    pub(crate) fork_bounds: Mutex<std::collections::HashMap<EntityId, crate::subject_branches::ForkBounds>>,
 }
 
 /// Acquire before any enclosing installation/Node/SQLite reservation, and
@@ -182,6 +183,22 @@ impl Store {
         Ok(binding)
     }
 
+    /// The identity recorded in the database file that is at `db_path` now.
+    /// This handle already owns the WAL files of its own database, so another
+    /// read-only connection there changes nothing on disk and sees committed
+    /// state, however large or busy the database is. Only the database of
+    /// another slot needs the private copy.
+    pub fn installation_binding_at(&self, db_path: &Path) -> Result<InstallationBinding> {
+        if !self.capabilities.wal_mode || self.db_path.canonicalize()? != db_path.canonicalize()? {
+            return Self::inspect_installation_binding(db_path);
+        }
+        let mut conn = self.open_reader()?;
+        let tx = conn.transaction()?;
+        let binding = read_installation_binding(&tx)?;
+        tx.commit()?;
+        Ok(binding)
+    }
+
     pub fn open(db_path: PathBuf, cas_dir: PathBuf) -> Result<Self> {
         let publication = StorePublication::acquire(cas_dir)?;
         let cas_dir = publication.cas.base().to_owned();
@@ -202,12 +219,14 @@ impl Store {
         if let Some(domain) = &domain {
             permit.ok_or_else(|| anyhow::anyhow!("installed Store open requires a physical permit"))?.validate(domain)?;
         }
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
         configure_sqlite(&conn)?;
         crate::contacts::register_profile_slot(&conn)?;
 
         // Run migrations
         initialize_schema(&conn)?;
+        crate::stream_packs::pack_backlog(&mut conn)?;
+        return_free_space(&conn)?;
 
         let sqlite_version: String = conn.query_row("SELECT sqlite_version()", [], |r| r.get(0))?;
         let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
@@ -263,6 +282,7 @@ impl Store {
             db_path: db_path.clone(),
             snapshot_reader: Mutex::new(None),
             reasoning_memo: Mutex::new(Default::default()),
+            fork_bounds: Mutex::new(Default::default()),
         };
         // Explicit migration of the sealed publication targets. It never
         // aborts the open: a record that cannot be converted stays
@@ -272,6 +292,44 @@ impl Store {
         }
         store.recover_legacy_successor_identity_under(publication, permit)?;
         Ok(store)
+    }
+
+    /// A handle for display reads with a connection of its own. Every writer
+    /// shares `ledger.conn` and can hold it for seconds; in WAL mode a second
+    /// connection reads the last committed state meanwhile. The view refuses
+    /// every mutation. A database that no second connection can share is
+    /// returned unchanged.
+    pub fn read_view(self: &Arc<Self>) -> Arc<Self> {
+        let path = self.db_path.as_os_str();
+        if path.is_empty() || path == ":memory:" || !self.capabilities.wal_mode { return Arc::clone(self); }
+        let open = || -> Result<Self> {
+            Ok(Self {
+                ledger: Arc::new(self.ledger.read_view(self.open_reader()?)),
+                cas: Arc::clone(&self.cas),
+                capabilities: self.capabilities.clone(),
+                cognition_import_gate: Mutex::new(Connection::open_in_memory()?),
+                semantic_wait_clock: Mutex::new(WaitClock::new()),
+                error_journal_dropped: AtomicU64::new(0),
+                cognition_fingerprint_memo: Mutex::new(Vec::new()),
+                db_path: self.db_path.clone(),
+                snapshot_reader: Mutex::new(None),
+                reasoning_memo: Mutex::new(Default::default()),
+                fork_bounds: Mutex::new(Default::default()),
+            })
+        };
+        open().map_or_else(|error| {
+            tracing::warn!(%error, "no separate read connection; display reads share the writer's");
+            Arc::clone(self)
+        }, Arc::new)
+    }
+
+    /// Open another read-only connection to this database.
+    pub(crate) fn open_reader(&self) -> Result<Connection> {
+        let conn = Connection::open_with_flags(&self.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        crate::contacts::register_profile_slot(&conn)?;
+        Ok(conn)
     }
 
     /// Physical exclusion only. The caller must still perform the original
@@ -1235,8 +1293,7 @@ impl Store {
         &self,
         expected_head: &SubjectBranchHead,
     ) -> Result<bool, ShenkoError> {
-        let key = step_successor_position_key(expected_head);
-        let action_id = EntityId::derived("commit-admission-action-v1", key.as_bytes());
+        let action_id = step_commit_action(expected_head);
         let conn = self.ledger.conn.lock();
         let exists: bool = conn
             .query_row(
@@ -1635,7 +1692,7 @@ impl Store {
 
     /// Validate the authored S1 controls before the decision is durable:
     /// dispositions carry an audit reason unless they merely acknowledge,
-    /// priority dispositions name a review time, attention switches are
+    /// attention switches are
     /// bounded, and every applied steering record binds to a real admitted
     /// steer submission whose event was actually selected into this step's
     /// sealed S0.
@@ -1655,11 +1712,6 @@ impl Store {
             {
                 return Err(ShenkoError::conflict(
                     "disposition requires a reason unless acknowledged",
-                ));
-            }
-            if disposition.priority.is_some() && disposition.review_after.is_none() {
-                return Err(ShenkoError::conflict(
-                    "priority disposition requires a review time",
                 ));
             }
         }
@@ -2266,6 +2318,21 @@ pub(crate) fn initialize_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Give the file back once most of it is empty. Free pages are reused, so
+/// this only runs after a history was rewritten into a smaller form.
+fn return_free_space(conn: &Connection) -> Result<()> {
+    let pragma = |name: &str| conn.query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0));
+    let (free, pages, size) = (pragma("freelist_count")?, pragma("page_count")?, pragma("page_size")?);
+    if free * size < 256 * 1024 * 1024 || free * 2 < pages { return Ok(()); }
+    let started = std::time::Instant::now();
+    // It needs room for a second copy. The database is complete without it.
+    match conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);") {
+        Ok(()) => info!(freed_bytes = free * size, elapsed_ms = started.elapsed().as_millis() as u64, "returned free database space"),
+        Err(error) => tracing::warn!(%error, free_bytes = free * size, "the database keeps its free space"),
+    }
+    Ok(())
+}
+
 /// Apply required SQLite settings.
 pub fn configure_sqlite(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -2289,6 +2356,11 @@ pub fn configure_sqlite(conn: &Connection) -> Result<()> {
 /// semantics and continue only through their original provider binding.
 pub(crate) fn admitted_input_plan_schema(version: Option<u64>) -> bool {
     matches!(version, Some(12..=18))
+}
+
+/// The admitted action that commits the step after `head`.
+pub(crate) fn step_commit_action(head: &SubjectBranchHead) -> EntityId {
+    EntityId::derived("commit-admission-action-v1", step_successor_position_key(head).as_bytes())
 }
 
 fn step_successor_position_key(head: &SubjectBranchHead) -> String {
@@ -3031,6 +3103,35 @@ mod staged_inspection_tests {
         }
     }
 
+    /// A subject at work writes all the time, and its own identity must still
+    /// be readable: every shell and tool call asks for it.
+    #[test]
+    fn the_identity_of_the_open_database_is_readable_while_it_is_written() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("shenko.db");
+        let store = Store::open(db.clone(), dir.path().join("cas"))?;
+        let writer = Connection::open(&db)?;
+        writer.busy_timeout(std::time::Duration::from_secs(5))?;
+        writer.execute_batch("CREATE TABLE busy(v)")?;
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| -> Result<()> {
+            let done = &done;
+            let writing = scope.spawn(move || -> Result<()> {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    writer.execute("INSERT INTO busy VALUES(1)", [])?;
+                }
+                Ok(())
+            });
+            let read = (0..50).try_for_each(|_| {
+                ensure!(store.installation_binding_at(&db)?.ledger_id == store.ledger.ledger_id(), "wrong identity");
+                Ok(())
+            });
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            writing.join().map_err(|_| anyhow::anyhow!("writer panicked"))??;
+            read
+        })
+    }
+
     #[test]
     fn staged_inspection_preserves_locks_and_rejects_swapped_members() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -3090,6 +3191,37 @@ mod staged_inspection_tests {
             copy_member(&extra, &staged2, admitted).is_err(),
             "swapped inode must not pass as the admitted member"
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod read_view_tests {
+    use super::*;
+
+    #[test]
+    fn display_reads_do_not_wait_for_the_writer_and_cannot_write() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-read-view-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let view = store.read_view();
+        let write = "INSERT INTO subject_dispatch_owner(singleton,owner) VALUES(1,'x')";
+        let count = |store: &Store| store.ledger.conn.lock()
+            .query_row("SELECT count(*) FROM subject_dispatch_owner", [], |row| row.get::<_, i64>(0));
+
+        // The writer holds its connection inside an open transaction.
+        let mut conn = store.ledger.conn.lock();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(write, [])?;
+        assert_eq!(count(&view)?, 0);
+        tx.commit()?;
+        drop(conn);
+        assert_eq!(count(&view)?, 1);
+
+        assert!(!view.ledger.writer_is_open());
+        assert!(view.ledger.conn.lock().execute(write, []).is_err());
+        drop((view, store));
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

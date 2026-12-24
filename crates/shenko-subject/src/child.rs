@@ -37,6 +37,7 @@ use shenko_types::{
     output::TaskCancelSpec,
     task::*,
 };
+use crate::not_executed;
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
@@ -149,11 +150,34 @@ pub struct NativeToolRuntime {
 
 #[async_trait]
 impl ChildToolRuntime for NativeToolRuntime {
-    fn describe_tools(
+    fn offered_tools(
         &self,
         allowed: &[shenko_types::output::ModelChildTool],
-    ) -> Vec<(String, u32, String)> {
-        self.service.describe_tools(allowed)
+    ) -> Vec<shenko_types::tool::OfferedTool> {
+        self.service.offered_tools(Some(allowed))
+    }
+
+    fn shell_tools(
+        &self,
+        allowed: &[shenko_types::output::ModelChildTool],
+    ) -> Vec<shenko_kernel::task::ShellTool> {
+        let mut names = std::collections::HashSet::new();
+        allowed
+            .iter()
+            .filter_map(|tool| {
+                let registered = self.service.handler(&tool.kind, tool.definition_version)?;
+                // A tool whose name is not free is still called by its kind.
+                let command = registered.handler.shell_command().filter(|command| {
+                    command.validate().is_ok() && names.insert(command.name.clone())
+                });
+                Some(shenko_kernel::task::ShellTool {
+                    kind: tool.kind.clone(),
+                    version: tool.definition_version,
+                    command,
+                    input_schema: registered.handler.input_schema(),
+                })
+            })
+            .collect()
     }
 
     async fn call_tool(
@@ -185,6 +209,58 @@ struct RegistryState {
     /// still-installed artifacts remain available for their frozen tasks.
     current: BTreeMap<(String, u32), Digest>,
     retained_artifacts: BTreeSet<Digest>,
+}
+
+impl RegistryState {
+    /// What the subject can put into `tools` of a model child, from the
+    /// registry itself. The subject has no other place to read these names,
+    /// and a plugin can add one at any time.
+    fn grantable_tools(&self) -> String {
+        let mut list = String::new();
+        for ((kind, version), digest) in &self.current {
+            if subject_calls_directly(kind) { continue; }
+            let Some(registered) = self.handlers.get(&(kind.clone(), *version, digest.clone())) else { continue; };
+            let usage = registered.descriptor.prompt_section.as_deref().unwrap_or_default();
+            let usage = usage.strip_prefix(kind.as_str()).unwrap_or(usage);
+            let usage = usage.strip_prefix(&format!("/v{version}")).unwrap_or(usage);
+            list.push_str(&format!("\n- {kind} {version}：{}", first_sentence(usage)));
+        }
+        if list.is_empty() { list } else {
+            format!("\n现在已安装、可以写进 tools 的能力（kind、definition_version：用途；child 会看到完整用法）：{list}")
+        }
+    }
+}
+
+/// What the subject calls itself. Every other installed kind is reached by
+/// granting it to a model child.
+fn subject_calls_directly(kind: &str) -> bool {
+    kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind)
+}
+
+/// The first sentence of a tool's usage text, without the JSON of its input,
+/// cut to a line of a list.
+fn first_sentence(usage: &str) -> String {
+    const MAX_CHARS: usize = 100;
+    let mut line = usage.trim().lines().next().unwrap_or_default();
+    // Some usages put their input before what they do.
+    if line.starts_with('{') {
+        let mut depth = 0_usize;
+        let end = line.char_indices().find(|(_, c)| {
+            match c { '{' => depth += 1, '}' => depth -= 1, _ => {} }
+            depth == 0
+        });
+        line = end.map_or("", |(at, _)| line[at + 1..].trim_start());
+    }
+    let end = line.char_indices().find(|(at, c)| match c {
+        '。' | '；' | '：' | '{' => true,
+        '.' => line[at + 1..].starts_with(' '),
+        _ => false,
+    }).map_or(line.len(), |(at, _)| at);
+    let sentence = line[..end].trim_end();
+    match sentence.char_indices().nth(MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", &sentence[..cut]),
+        None => sentence.to_owned(),
+    }
 }
 
 /// The one native runtime registry. It is published/withdrawn by Cordis, not by
@@ -278,8 +354,24 @@ impl NativeChildService {
 
     pub fn recover(&self) -> Result<usize> {
         let abandoned = self.store.cancel_abandoned_native_tasks()?;
-        if abandoned > 0 {
-            tracing::info!(abandoned, "cancelled never-started tasks of superseded branches");
+        if !abandoned.is_empty() {
+            tracing::info!(abandoned = abandoned.len(), "cancelled unfinished tasks of superseded branches");
+        }
+        // The history shows how a tool call ended. A child's result is awaited
+        // for hours, long after its call left the window, so say it once.
+        for task in abandoned.iter().filter(|task| task.kind == "model.child" && task.created_by_step_id.is_some()) {
+            let input = self.store.native_task_input(task).unwrap_or_default();
+            let name = serde_json::from_value::<shenko_types::output::ModelChildSpec>(input["spec"].clone())
+                .map(|spec| spec.name.clone().unwrap_or_else(|| spec.goal_summary()))
+                .unwrap_or_else(|_| task.task_id.to_string());
+            self.store.journal_runtime_error(task.agent_id, shenko_store::RuntimeErrorContext {
+                kind: "child_abandoned".into(),
+                source_module: module_path!().into(),
+                message: format!("子任务「{name}」没有完成就结束了，不会再有结果；仍然需要的话请重新委派。"),
+                step_no: None,
+                task_id: Some(task.task_id),
+                extra: serde_json::json!({ "started_at": task.first_run_at }),
+            });
         }
         self.store.recover_native_tasks()
     }
@@ -516,7 +608,7 @@ impl NativeChildService {
         Ok((key, epoch))
     }
 
-    fn uninstall(&self, key: &(String, u32, Digest), epoch: u64) {
+    pub(crate) fn uninstall(&self, key: &(String, u32, Digest), epoch: u64) {
         let mut registry = self.registry.write();
         if registry
             .handlers
@@ -550,6 +642,20 @@ impl NativeChildService {
             task.implementation_ref.artifact_digest.clone())).filter(|registered|
                 !registered.recovery_only
                 && registered.descriptor.implementation_ref.same_implementation(&task.implementation_ref)).cloned()
+    }
+
+    /// Why a claimed task without an operation can never run: its handler
+    /// failed before it armed one, or an update replaced the executable that
+    /// had claimed it. A missing handler alone may still be registered later.
+    fn never_runs(&self, task: &TaskRecord) -> Option<String> {
+        if !memo_flag(task, NATIVE_CHILD) { return None; }
+        if park_reason(task) == Some("handler_failed") {
+            return Some(task.memos.get("native_diagnostic")
+                .and_then(|diagnostic| diagnostic["detail"].as_str())
+                .unwrap_or("the handler failed before the action started").to_owned());
+        }
+        (self.frozen_handler(task).is_none() && self.handler(&task.kind, task.definition_version).is_some())
+            .then(|| "an update replaced the program while this was waiting or running; send the request again if it is still needed".to_owned())
     }
 
     /// A historical reader can only query a genuine durable original attempt.
@@ -1062,14 +1168,18 @@ impl NativeChildService {
         registry.current.iter().filter_map(|((kind, version), digest)| {
             let offered = match allowed {
                 Some(grants) => grants.iter().any(|grant| grant.kind == *kind && grant.definition_version == *version),
-                None => kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind),
+                None => subject_calls_directly(kind),
             };
             if !offered { return None; }
             let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
             let descriptor = &registered.descriptor;
+            let mut description = descriptor.prompt_section.as_ref().map_or_else(|| kind.clone(), |section| format!("{kind} v{version}\n{section}"));
+            if allowed.is_none() && kind == crate::model_child::MODEL_CHILD_KIND {
+                description.push_str(&registry.grantable_tools());
+            }
             Some(OfferedTool {
                 name: provider_tool_name("task", kind, *version),
-                description: descriptor.prompt_section.as_ref().map_or_else(|| kind.clone(), |section| format!("{kind} v{version}\n{section}")),
+                description,
                 parameters: registered.handler.input_schema(),
                 executor: ToolExecutor::Native { kind: kind.clone(), definition_version: *version, implementation: descriptor.implementation_ref.clone() },
             })
@@ -1083,28 +1193,6 @@ impl NativeChildService {
         Arc::new(NativeToolRuntime {
             service: self.clone(),
         })
-    }
-
-    /// The installed description of every allowed tool that is actually
-    /// registered. An allowed tool the registry does not have is not
-    /// offered: the child's catalog is the runtime's truth.
-    pub fn describe_tools(
-        &self,
-        allowed: &[shenko_types::output::ModelChildTool],
-    ) -> Vec<(String, u32, String)> {
-        allowed
-            .iter()
-            .filter_map(|tool| {
-                self.handler(&tool.kind, tool.definition_version)
-                    .map(|registered| {
-                        (
-                            tool.kind.clone(),
-                            tool.definition_version,
-                            registered.descriptor.prompt_section.unwrap_or_default(),
-                        )
-                    })
-            })
-            .collect()
     }
 
     /// Execute one tool call of a finite model child as a durable native
@@ -1142,17 +1230,8 @@ impl NativeChildService {
             result: Some(result),
             evidence_ref: None,
         };
-        let Some(registered) = self.handler(&call.kind, call.definition_version) else {
-            return Ok(unavailable(
-                "unavailable".into(),
-                serde_json::json!({
-                    "reason": "no registered native definition for this tool",
-                    "kind": call.kind,
-                    "definition_version": call.definition_version,
-                }),
-            ));
-        };
-        // An existing subtask is read, never re-run.
+        // An existing subtask is read, never re-run, also when its tool was
+        // updated or removed since.
         if let Some(existing) = self.store.get_task(call.task_id)? {
             let result = self.store.native_task_result(call.task_id)?;
             if result.is_none() && existing.abort_request.is_none() {
@@ -1191,6 +1270,33 @@ impl NativeChildService {
                 evidence_ref: result.map(|result| result.evidence_ref),
             });
         }
+        let model_child = parent.kind == crate::model_child::MODEL_CHILD_KIND;
+        if model_child && let Some(answer) = self.store.unexecuted_child_tool(parent.task_id, call.task_id)? {
+            let outcome = answer["outcome"].as_str().unwrap_or("unavailable").to_owned();
+            return Ok(unavailable(outcome, answer["result"].clone()));
+        }
+        let Some(registered) = self.handler(&call.kind, call.definition_version) else {
+            // The child was granted an exact version. Another version may
+            // behave differently, so the call ends here instead.
+            let installed = self.installed_definitions().into_iter()
+                .filter(|(kind, _)| *kind == call.kind).map(|(_, version)| version).collect::<Vec<_>>();
+            let (outcome, reason) = if installed.is_empty() {
+                ("unavailable", "no registered native definition for this tool")
+            } else {
+                ("failed", "this version of the tool was replaced; nothing was executed. A new child can use an installed version")
+            };
+            let result = serde_json::json!({
+                "reason": reason,
+                "kind": call.kind,
+                "definition_version": call.definition_version,
+                "installed_versions": installed,
+            });
+            // A model child reads its results back from the ledger.
+            if model_child {
+                self.store.record_unexecuted_child_tool(parent, call.task_id, &serde_json::json!({"outcome": outcome, "result": result}))?;
+            }
+            return Ok(unavailable(outcome.into(), result));
+        };
         // Freeze the tool input as the subtask's sealed input object.
         let bytes = serde_json::to_vec(&call.input)?;
         let sealed = self
@@ -1259,10 +1365,15 @@ impl NativeChildService {
         ).await {
             Ok(operation) => operation,
             Err(error) => {
-                if error.is::<NativeTaskDeferred>()
-                    && self.store.get_operation(claim.operation_id)?.is_none()
-                {
-                    let current = self.store.external_task(claim.task.task_id)?;
+                let current = self.store.external_task(claim.task.task_id)?;
+                if self.store.get_operation(claim.operation_id)?.is_some() {
+                    park_managed(&self.store, &current, "reconciling",
+                        &format!("tool handler did not produce a settled result: {error}"), true);
+                    return Ok(unavailable("unknown".into(), serde_json::json!({
+                        "reason": format!("tool handler failed after it started: {error}"), "kind": call.kind,
+                    })));
+                }
+                if retry_unarmed(&error, current.agent_id) {
                     park_managed(&self.store, &current, "reconciling", &error.to_string(), true);
                     // This is local scheduling information, not an invented
                     // Failed/Unknown operation or a terminal tool result.
@@ -1270,20 +1381,12 @@ impl NativeChildService {
                         "reason": error.to_string(), "kind": call.kind, "retry_pending": true,
                     })));
                 }
-                park_managed(
-                    &self.store,
-                    &claim.task,
-                    "handler_failed",
-                    &format!("tool handler did not produce a settled result: {error}"),
-                    true,
-                );
-                return Ok(unavailable(
-                    "failed".into(),
-                    serde_json::json!({
-                        "reason": format!("tool handler failed: {error}"),
-                        "kind": call.kind,
-                    }),
-                ));
+                let reason = format!("tool handler failed: {error:#}");
+                let settled = settle_not_executed(&self.store, &claim, authority.clone(), &reason);
+                return Ok(ChildToolOutcome {
+                    evidence_ref: settled.map(|result| result.evidence_ref),
+                    ..unavailable("failed".into(), serde_json::json!({"reason": reason, "kind": call.kind}))
+                });
             }
         };
         ensure!(operation.operation_id == claim.operation_id && operation.task_id == claim.task.task_id,
@@ -1447,6 +1550,18 @@ impl NativeChildService {
                     return Ok(Visit::Skipped);
                 };
                 return self.settle_without_worker(&claim, operation);
+        }
+        if let Some(operation) = &existing
+            && not_executed::record(&self.store, operation)?.is_some()
+        {
+            return Ok(Visit::Progressed);
+        }
+        if existing.is_none() && let Some(reason) = self.never_runs(task) {
+            let Some(claim) = self.store.claim_native_task(task.task_id, task.implementation_ref.clone(), false)? else {
+                return Ok(Visit::Skipped);
+            };
+            settle_not_executed(&self.store, &claim, not_executed::delegation(task, &claim), &reason);
+            return Ok(Visit::Progressed);
         }
         let registered = match self.frozen_handler(task) {
             Some(registered) => Some(registered),
@@ -1795,6 +1910,7 @@ async fn drive_execution(
             owned.get_or_init(|| (&claim).into());
             let task_id = invocation.task.task_id;
             let agent_id = invocation.task.agent_id;
+            let authority = invocation.authority.clone();
             let operation = match execute_native_handler_with_contracts(
                 registered.handler.as_ref(),
                 invocation,
@@ -1811,25 +1927,23 @@ async fn drive_execution(
                 }) {
                 Ok(operation) => operation,
                 Err(error) => {
-                    if error.is::<NativeTaskDeferred>() {
-                        match store.get_operation(claim.operation_id) {
-                            Ok(None) => {
-                                if let Some(current) = fetch_task(&store, task_id) {
-                                    // The existing durable retry timer and scan
-                                    // cursor release this worker without T1/T2.
-                                    // A retry reclaims the same operation ID;
-                                    // an actual operation always uses Settle.
-                                    park_managed(&store, &current, "reconciling", &error.to_string(), true);
-                                }
-                                return;
-                            }
-                            Ok(Some(_)) => {} // An armed operation is never a fresh retry.
-                            Err(read_error) => {
-                                tracing::warn!(task_id=%task_id, %read_error,
-                                    "cannot prove pre-T1 deferral; retaining the durable claim for recovery");
-                                return;
-                            }
+                    let has_operation = match store.get_operation(claim.operation_id) {
+                        Ok(operation) => operation.is_some(),
+                        Err(read_error) => {
+                            tracing::warn!(task_id=%task_id, %read_error,
+                                "cannot prove that nothing was armed; retaining the durable claim for recovery");
+                            return;
                         }
+                    };
+                    if !has_operation && (cancellation.is_cancelled() || retry_unarmed(&error, agent_id)) {
+                        if let Some(current) = fetch_task(&store, task_id) {
+                            // The existing durable retry timer and scan
+                            // cursor release this worker without T1/T2.
+                            // A retry reclaims the same operation ID;
+                            // an actual operation always uses Settle.
+                            park_managed(&store, &current, "reconciling", &error.to_string(), true);
+                        }
+                        return;
                     }
                     // the handler failure is also a runtime fact
                     // the owning subject can read; journaling is fail-soft.
@@ -1851,21 +1965,12 @@ async fn drive_execution(
                             return;
                         }
                     };
-                    let has_operation =
-                        store
-                            .get_operation(claim.operation_id)
-                            .is_ok_and(|op| op.is_some());
-                    park_managed(
-                        &store,
-                        &current,
-                        if has_operation {
-                            "reconciling"
-                        } else {
-                            "handler_failed"
-                        },
-                        &format!("native handler did not produce a settled result: {error}"),
-                        has_operation,
-                    );
+                    let detail = format!("native handler did not produce a settled result: {error}");
+                    if has_operation {
+                        park_managed(&store, &current, "reconciling", &detail, true);
+                    } else {
+                        settle_not_executed(&store, &claim, authority, &error.to_string());
+                    }
                     return;
                 }
             };
@@ -2012,6 +2117,30 @@ async fn drive_execution(
             }
         }
     }
+}
+
+/// An ordinary change of the subject head, or a handler that has to wait, says
+/// nothing about the action: with no operation it starts again later.
+fn retry_unarmed(error: &anyhow::Error, agent_id: EntityId) -> bool {
+    error.is::<NativeTaskDeferred>()
+        || error.downcast_ref::<shenko_types::error::ShenkoError>()
+            .is_some_and(|error| error.is_control_preparation_changed_for(agent_id))
+}
+
+/// Give the owner a definite failure for a claim that armed no operation.
+/// When the result itself cannot be recorded, the task is tried again.
+pub(crate) fn settle_not_executed(
+    store: &Store, claim: &NativeTaskClaim, authority: AuthorityRef, reason: &str,
+) -> Option<TaskResult> {
+    let error = match not_executed::settle(store, claim, authority, reason) {
+        Ok(result) => return result,
+        Err(error) => error,
+    };
+    tracing::warn!(task_id=%claim.task.task_id, %error, "the result of an action that did not run was not recorded; it will be retried");
+    if let Some(current) = fetch_task(store, claim.task.task_id) {
+        park_managed(store, &current, "reconciling", &format!("{reason}; its result was not recorded: {error}"), true);
+    }
+    None
 }
 
 /// Settle the stable claim of a fresh execution. `complete_native_task`
@@ -2463,6 +2592,7 @@ mod subject_prompt_tests {
         let names: Vec<_> = subject.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(names, [provider_tool_name("task", "history.query", 1),
                            provider_tool_name("task", "model.child", 1)]);
+        assert!(subject[1].description.contains("- wasi.exec 1"), "the subject reads what it can grant");
         let grants = [shenko_types::output::ModelChildTool { kind: "wasi.exec".into(), definition_version: 1 }];
         let child = service.offered_tools(Some(&grants));
         assert_eq!(child.len(), 1);

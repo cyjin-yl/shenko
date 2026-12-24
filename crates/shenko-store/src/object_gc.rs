@@ -253,6 +253,9 @@ fn directly_referenced(conn: &Connection, candidates: &[InputCandidate]) -> Resu
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
             found.clear();
+            if table == "stream_packs" {
+                for text in crate::stream_packs::texts(&row.get::<_, Vec<u8>>("data")?)? { wanted.find(text.as_bytes(), &mut found); }
+            }
             for column in 0..columns {
                 if let ValueRef::Text(bytes) | ValueRef::Blob(bytes) = row.get_ref(column)? {
                     wanted.find(bytes, &mut found);

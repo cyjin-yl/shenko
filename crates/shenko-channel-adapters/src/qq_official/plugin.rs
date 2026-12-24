@@ -19,13 +19,13 @@ use shenko_types::capabilities::ChannelCapabilities;
 use shenko_types::channel::{
     AttachmentError, BoxFuture, ChannelAction, ChannelAttachment, ChannelDispatch, ChannelEnvelope,
     ChannelError, ChannelOperation, ChannelPlugin, ChannelReceipt, ChannelRegistry,
-    ChannelRegistryError, ReplyKind, ResolvedAttachment,
+    ChannelRegistryError, ReplyKind, ResolvedAttachment, ADMITTED_ATTACHMENT_LOCATOR, SUBJECT_FILE_LOCATOR,
 };
 use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
 
 use crate::common::{ChannelHealth, HealthState, ReplyContextCache, staged_message};
-use crate::ingress::SharedAdapterIngress;
+use crate::ingress::{SharedAdapterIngress, StoredAdapterEvent};
 
 use super::api::{MediaScope, QqApiError, QqOfficialApi};
 use super::config::QqOfficialConfig;
@@ -515,6 +515,10 @@ pub struct QqOfficialChannel {
     own: Arc<parking_lot::Mutex<std::collections::HashMap<String, OwnMessage>>>,
 }
 
+fn rejected(detail: String) -> ChannelError {
+    ChannelError::Rejected { channel: QQ_OFFICIAL_CHANNEL_ID.into(), detail }
+}
+
 /// The bot's own last message in one conversation.
 #[derive(Clone, Debug)]
 pub(crate) struct OwnMessage {
@@ -545,6 +549,55 @@ impl QqOfficialChannel {
             ledger,
             own: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         }
+    }
+
+    /// The message of this conversation the subject named by its short id.
+    fn named_message(&self, conversation: &str, short: &str) -> Result<StoredAdapterEvent, ChannelError> {
+        self.ledger.message_by_short_id(conversation, short.trim()).map_err(|detail| {
+            ChannelError::ValidationUnavailable { channel: QQ_OFFICIAL_CHANNEL_ID.into(), detail }
+        })?.ok_or_else(|| rejected(format!("这个会话里没有 message_id={short} 的消息，消息未发送")))
+    }
+
+    /// What the platform wants for quoting one message: its own `msg_idx` in
+    /// a group or single chat, the message id in a guild channel.
+    fn quote_id(&self, route: &SendRoute, conversation: &str, short: &str) -> Result<String, ChannelError> {
+        let named = self.named_message(conversation, short)?;
+        if route.scope == OutboundScope::Channel {
+            return Ok(named.envelope.message_id);
+        }
+        super::events::scene_ext(&named.raw["d"]["message_scene"], "msg_idx")
+            .ok_or_else(|| rejected(format!("平台没有给 message_id={short} 的引用编号，消息未发送")))
+    }
+
+    /// The image the subject named. Its bytes stay where they are: a public
+    /// address is fetched by the platform, the rest is loaded by the runtime.
+    fn outbound_image(&self, route: &SendRoute, conversation: &str, image: &str) -> Result<ChannelAttachment, ChannelError> {
+        if route.scope == OutboundScope::Channel {
+            return Err(rejected("频道会话不能发送图片，消息未发送".into()));
+        }
+        let mut attachment = ChannelAttachment {
+            attachment_id: "image".into(), kind: "image".into(), name: None, mime: None, bytes: None, hash: None,
+            locator: shenko_types::channel::AttachmentLocator {
+                kind: "url".into(), host: None, path: None, url: None, params: None,
+            },
+            object: None, expires_at: None,
+            perceived: Vec::new(),
+        };
+        let image = image.trim();
+        if image.starts_with("https://") && !image.contains(char::is_whitespace) {
+            attachment.locator.url = Some(image.into());
+        } else if image.starts_with("/home/") {
+            attachment.locator.kind = SUBJECT_FILE_LOCATOR.into();
+            attachment.locator.path = Some(image.into());
+        } else {
+            let named = self.named_message(conversation, image)?;
+            let original = named.envelope.attachments.iter().find(|item| item.kind == "image")
+                .ok_or_else(|| rejected(format!("message_id={image} 的消息里没有图片，消息未发送")))?;
+            attachment.name = original.name.clone();
+            attachment.locator.kind = ADMITTED_ATTACHMENT_LOCATOR.into();
+            attachment.locator.params = Some(json!({"event_id": named.event_id, "attachment_id": original.attachment_id}));
+        }
+        Ok(attachment)
     }
 
     /// Remember the message this bot just sent, so a later retract
@@ -760,7 +813,8 @@ impl ChannelPlugin for QqOfficialChannel {
             thread: false,
             guild_channel: true,
             rich_text: true,
-            message_reference: false,
+            message_reference: true,
+            send_image: true,
             attachments: true,
             // The official platform has no message-edit endpoint: its API
             // index offers send, retract and media upload for private and
@@ -830,7 +884,11 @@ impl ChannelPlugin for QqOfficialChannel {
             self.kinds().iter().find(|kind| kind.tag == target.kind)
                 .map_or(target.label.as_str(), |kind| kind.audience)
         });
-        staged_message(envelope, audience)
+        // The platform's own id is over a hundred characters long; the start
+        // of the event id names the same message.
+        let id = shenko_types::channel::envelope_event_id(QQ_OFFICIAL_SOURCE, envelope).to_string();
+        let audience = audience.map(|audience| format!("message_id={} · {audience}", &id[..crate::ingress::SHORT_ID_LEN]));
+        staged_message(envelope, audience.as_deref())
     }
 
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget> {
@@ -964,6 +1022,11 @@ impl ChannelPlugin for QqOfficialChannel {
             params["msg_id"] = Value::String(context.message_id);
             params["msg_seq"] = json!(msg_seq);
         }
+        if let Some(short) = &target.reply_to_message_id {
+            params["message_reference"] = json!({"message_id": self.quote_id(route, &target.id, short)?});
+        }
+        let attachments = target.image.iter().map(|image| self.outbound_image(route, &target.id, image))
+            .collect::<Result<_, _>>()?;
         Ok(ChannelDispatch {
             channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
             action: ChannelAction::Send,
@@ -972,7 +1035,7 @@ impl ChannelPlugin for QqOfficialChannel {
             account: scope,
             tenant: None,
             conversation: Some(target.id.clone()),
-            attachments: vec![],
+            attachments,
             contract_digest: Digest::blake3(QQ_OFFICIAL_SEND_CONTRACT),
             acceptance_predicate: "qq_official_message_id_timestamp".to_string(),
             echo: None,
@@ -1023,12 +1086,15 @@ impl ChannelPlugin for QqOfficialChannel {
                     // A dispatch that carries attachments sends media, not
                     // text: the platform needs an uploaded `file_info`
                     // before it accepts the message.
-                    let body = if let Some(attachment) = dispatch.attachments.first() {
+                    let mut body = if let Some(attachment) = dispatch.attachments.first() {
                         let scope = match route.scope {
                             OutboundScope::Group => MediaScope::Group(id.to_string()),
                             OutboundScope::Private => MediaScope::User(id.to_string()),
                             OutboundScope::Channel => return Err(unsupported()),
                         };
+                        let uploaded = if let Some(url) = attachment.locator.url.as_deref() {
+                            api.upload_image_url(&scope, url).await
+                        } else {
                         let bytes = crate::common::read_attachment_bytes(api.http(), attachment)
                             .await
                             .map_err(|detail| ChannelError::Rejected {
@@ -1042,14 +1108,20 @@ impl ChannelPlugin for QqOfficialChannel {
                             "voice" => 3,
                             _ => 4,
                         };
-                        let uploaded = api
-                            .upload_media(&scope, &bytes, file_name, file_type)
-                            .await
-                            .map_err(|error| preparation_failed("media upload", error))?;
-                        json!({"msg_type": 7, "media": {"file_info": uploaded.file_info}})
+                        api.upload_media(&scope, &bytes, file_name, file_type).await
+                        }.map_err(|error| preparation_failed("media upload", error))?;
+                        let mut body = json!({"msg_type": 7, "media": {"file_info": uploaded.file_info}});
+                        let caption = super::outbound::caption(&content, route.scope);
+                        if !caption.is_empty() {
+                            body["content"] = Value::String(caption);
+                        }
+                        body
                     } else {
                         build_outbound(&content, route.scope).wire_body()
                     };
+                    if let Some(reference) = dispatch.params.get("message_reference") {
+                        body["message_reference"] = reference.clone();
+                    }
                     let message = api.prepare_message(route.scope, id, body, reply_to, msg_seq)
                         .await.map_err(|error| preparation_failed("authorization", error))?;
                     // New ingress may have committed during upload or token renewal.

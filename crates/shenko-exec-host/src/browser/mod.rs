@@ -19,9 +19,10 @@
 //! - A reopened profile is NOT live page continuity. Live tabs, in-page
 //!   memory and open WebSockets are never restored; `RestoreCoverage` says
 //!   so in every session receipt.
-//! - A delivery ACK is not an application-level effect. A click that was
-//!   delivered but whose effect cannot be seen is recorded as unknown, and
-//!   the next step observes before it acts.
+//! - A delivery ACK is not an application-level effect. The receipt of a
+//!   delivered click says that its effect is not verified, and the next step
+//!   observes before it acts. Unknown is a command that was sent and never
+//!   answered.
 //! - Nothing is ever replayed after a crash. Recovery re-opens the profile
 //!   (a NEW run identity) and reconciles the original operation as unknown
 //!   unless the live session can still prove the outcome.
@@ -34,6 +35,7 @@ pub mod protocol_bidi;
 pub mod protocol_cdp;
 pub mod scripts;
 mod session;
+mod view;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
@@ -58,8 +60,6 @@ const MAX_PROFILE_ID: usize = 64;
 const MAX_NAME: usize = 64;
 /// Longest accepted URL.
 const MAX_URL: usize = 4096;
-/// Longest accepted action list.
-const MAX_ACTIONS: usize = 32;
 /// How long an observation stays usable for a bound action.
 const OBSERVATION_VALIDITY_MS: i64 = 120_000;
 
@@ -72,8 +72,9 @@ pub struct SessionRequest {
     /// "auto" (default) prefers virtual-headed and degrades to headless only
     /// when the node has no display capability; "virtual_headed" and
     /// "headless" are explicit.
-    pub mode: Option<String>,
-    /// Engine family or binary path/name; "auto" discovers installed engines.
+    pub mode: Option<RequestedMode>,
+    /// "auto" (no preference), an engine family ("chromium", "firefox"), or a
+    /// program name or path.
     pub engine: Option<String>,
     /// The persistent identity to use. A missing identity is created.
     pub profile_id: Option<String>,
@@ -81,6 +82,25 @@ pub struct SessionRequest {
     pub url: Option<String>,
     /// A tab group label inside this session.
     pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestedMode {
+    #[default]
+    Auto,
+    VirtualHeaded,
+    Headless,
+}
+
+impl RequestedMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::VirtualHeaded => "virtual_headed",
+            Self::Headless => "headless",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -110,6 +130,8 @@ pub struct SessionFacts {
     pub restore: RestoreCoverage,
     pub opened_at: String,
     pub writer_owner: WriterFacts,
+    /// What did not go as asked while the session opened or closed.
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,6 +180,7 @@ pub struct Observation {
     pub buttons: Vec<PageTarget>,
     pub ax_nodes: Option<Vec<AxNode>>,
     pub ax_available: bool,
+    pub ax_requested: bool,
     pub ax_note: Option<String>,
     /// Digest over the full observation content.
     pub content_digest: String,
@@ -168,6 +191,10 @@ pub struct Observation {
     pub controller_epoch: u64,
     pub valid_for_ms: i64,
     pub screenshot_digest: Option<String>,
+    /// Why a requested screenshot is missing.
+    pub screenshot_note: Option<String>,
+    /// Page events answered without the caller since the last observation.
+    pub notices: Vec<String>,
     pub restore: RestoreCoverage,
 }
 
@@ -193,35 +220,59 @@ pub struct ActionReport {
     /// a page it actually saw.
     pub after: Option<Observation>,
     pub effect: String,
+    /// Page events answered without the caller during the batch.
+    pub notices: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionReceipt {
     pub index: usize,
     pub kind: String,
-    /// "acked" | "rejected" | "failed" | "unknown" | "refused"
-    /// ("refused": control of the session changed before dispatch, so the
-    /// action was never sent)
+    /// "acked": the page or the engine answered. "rejected": it was not run.
+    /// "refused": the batch ended before it, so it was never sent. "failed":
+    /// the result could not be kept. "unknown": it was sent and not answered.
     pub transport: String,
-    /// "none" | "partial" | "complete" | "unknown"
+    /// "none" | "partial" | "complete" | "unknown". A delivered action whose
+    /// effect on the application is not verified is "partial".
     pub effect: String,
     pub detail: Option<String>,
     /// What was actually observed after the action, when it could be seen.
     pub observed_effect: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ControllerRole {
     Agent,
     Human,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlOp {
+    Acquire,
+    Release,
+    Takeover,
+    HandBack,
+    #[default]
+    Status,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IdentityOp {
+    Create,
+    #[default]
+    List,
+    Describe,
+    ExportState,
+    ImportState,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlRequest {
     pub session_id: EntityId,
-    /// "acquire" | "release" | "takeover" | "hand_back" | "status"
-    pub op: String,
+    pub op: ControlOp,
     pub role: Option<ControllerRole>,
     pub lease_token: Option<EntityId>,
 }
@@ -240,8 +291,7 @@ pub struct ControlFacts {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdentityRequest {
-    /// "create" | "list" | "describe" | "export_state" | "import_state"
-    pub op: String,
+    pub op: IdentityOp,
     pub profile_id: Option<String>,
     pub engine: Option<String>,
     pub session_id: Option<EntityId>,
@@ -274,8 +324,8 @@ pub struct StorageState {
 }
 
 /// One typed page action.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PageAction {
     Navigate {
         url: String,
@@ -330,13 +380,30 @@ impl PageAction {
 // Internal state
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct WriterRecord {
     instance: EntityId,
     node: String,
     pid: u32,
     session_id: EntityId,
     acquired_at: String,
+}
+
+/// The single write ownership of one profile, given back when it is dropped.
+struct WriterLock {
+    path: PathBuf,
+    record: WriterRecord,
+}
+
+impl Drop for WriterLock {
+    fn drop(&mut self) {
+        let recorded = std::fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<WriterRecord>(&bytes).ok());
+        if recorded.is_some_and(|record| record.session_id == self.record.session_id) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 struct Identity {
@@ -362,6 +429,9 @@ struct TabEntry {
     url: String,
     title: String,
     revision: u64,
+    /// The order in which the session learned of its tabs. The oldest one is
+    /// the default tab.
+    opened: u64,
 }
 
 struct BrowserSession {
@@ -378,6 +448,7 @@ struct BrowserSession {
     product: String,
     protocol: Arc<dyn BrowserProtocol>,
     process: AsyncMutex<Option<tokio::process::Child>>,
+    writer: Mutex<Option<WriterLock>>,
     display_handle: AsyncMutex<Option<VirtualDisplay>>,
     epoch: AtomicU64,
     lease: AsyncMutex<Option<Lease>>,
@@ -399,8 +470,13 @@ struct ProviderState {
 pub struct BrowserProvider {
     store: Arc<Store>,
     root: PathBuf,
+    /// Lists the engine files of the plugins that are enabled now.
+    engine_files: Option<EngineFiles>,
     state: Mutex<ProviderState>,
 }
+
+/// Lists the files in which enabled plugins announce the engines they supply.
+pub type EngineFiles = Box<dyn Fn() -> Result<Vec<PathBuf>> + Send + Sync>;
 
 impl BrowserProvider {
     /// `root` holds the identity directories, the identity metadata and the
@@ -409,8 +485,17 @@ impl BrowserProvider {
         Self {
             store,
             root,
+            engine_files: None,
             state: Mutex::new(ProviderState::default()),
         }
+    }
+
+    /// Prefer the engines of enabled plugins. The list is read again for each
+    /// new session, so a plugin that is enabled, disabled or updated while
+    /// this provider runs takes effect with the next session.
+    pub fn with_engine_files(mut self, files: EngineFiles) -> Self {
+        self.engine_files = Some(files);
+        self
     }
 
     pub fn store(&self) -> &Arc<Store> {
@@ -480,6 +565,11 @@ impl BrowserProvider {
     /// here is a stand-in for one.
     pub fn create_identity(&self, profile_id: &str, family: EngineFamily) -> Result<IdentityFacts> {
         Self::validate_profile_id(profile_id)?;
+        // A profile that a browser has used keeps its family.
+        let family = match self.recorded_family(profile_id) {
+            Some(recorded) if self.profile_has_data(profile_id) => recorded,
+            _ => family,
+        };
         std::fs::create_dir_all(self.profiles_dir())?;
         std::fs::create_dir_all(self.identities_dir())?;
         std::fs::create_dir_all(self.locks_dir())?;
@@ -506,6 +596,7 @@ impl BrowserProvider {
         state
             .identities
             .entry(profile_id.to_string())
+            .and_modify(|identity| identity.family = family)
             .or_insert_with(|| Identity {
                 profile_id: profile_id.to_string(),
                 directory: directory.clone(),
@@ -570,7 +661,7 @@ impl BrowserProvider {
         instance: EntityId,
         node: &str,
         session_id: EntityId,
-    ) -> Result<WriterFacts> {
+    ) -> Result<WriterLock> {
         std::fs::create_dir_all(self.locks_dir())?;
         let path = self.lock_path(profile_id);
         let record = WriterRecord {
@@ -589,7 +680,7 @@ impl BrowserProvider {
             Ok(mut file) => {
                 use std::io::Write;
                 file.write_all(&payload)?;
-                return Ok(writer_facts(&record));
+                return Ok(WriterLock { path, record });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => {
@@ -613,23 +704,12 @@ impl BrowserProvider {
         }
         // Stale lock: take it over and record the fact.
         std::fs::write(&path, &payload)?;
-        Ok(writer_facts(&record))
-    }
-
-    fn release_writer(&self, profile_id: &str, instance: EntityId) {
-        let path = self.lock_path(profile_id);
-        let existing = std::fs::read(&path).unwrap_or_default();
-        if let Ok(record) = serde_json::from_slice::<WriterRecord>(&existing) {
-            if record.instance != instance {
-                return;
-            }
-        }
-        let _ = std::fs::remove_file(&path);
+        Ok(WriterLock { path, record })
     }
 }
 
-/// Is a process still alive? Used to tell a live profile writer from a
-/// crashed one.
+/// Is a process still alive? Used to tell the live owner of a lock file from
+/// a crashed one.
 fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;

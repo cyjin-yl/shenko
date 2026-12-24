@@ -6,6 +6,36 @@ use tracing::info;
 
 use crate::{compat, node_sync, obelisk};
 
+/// Install the units that came with the enabled plugins. A unit that is already
+/// installed keeps its own version and state, like the shipped seeds.
+#[cfg(feature = "compat-mcp")]
+pub(crate) fn install_from_plugins(
+    cognition: &shenko_awareness_core::CognitionCatalog,
+    node: &parking_lot::Mutex<shenko_node::Node>,
+    data_dir: &Path,
+) -> Result<()> {
+    let (packages, _) = shenko_compat::package::retained_packages(&node.lock())?;
+    let known: std::collections::HashSet<String> = cognition.units()?.into_iter().map(|unit| unit.unit_id).collect();
+    for plugin in packages.iter().filter(|plugin| plugin.enabled) {
+        let directory = plugin.directory(data_dir)?;
+        for path in &plugin.package.manifest.provides.cognition {
+            let entry = directory.join(path);
+            let unit = std::fs::read_to_string(&entry).map_err(anyhow::Error::from)
+                .and_then(|text| shenko_awareness_core::parse_cognition_entry(&text, &entry));
+            // One unreadable unit must not hide the plugin's tools.
+            match unit {
+                Ok(unit) if known.contains(&unit.unit_id) => {}
+                Ok(unit) => {
+                    cognition.install(&unit, &shenko_awareness_core::cognition_package_root(data_dir))?;
+                    info!(plugin = plugin.package.manifest.id, unit = %unit.unit_id, "cognition unit of a plugin installed");
+                }
+                Err(error) => tracing::error!(plugin = plugin.package.manifest.id, path, error = %format!("{error:#}"), "cognition unit of a plugin was not installed"),
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn install(
     supervisor: &shenko_kernel::Supervisor,
     store: &Arc<shenko_store::Store>,
@@ -31,14 +61,17 @@ pub(crate) async fn install(
     let cognition_root = shenko_awareness_core::cognition_package_root(data_dir);
     // A shipped seed is bootstrap material, not authority over this
     // installation. A unit that is already installed keeps its own
-    // version, its enable state and its observations.
-    let installed_units: std::collections::HashSet<String> = cognition
+    // version, its enable state and its observations. Only a shipped text
+    // that describes a call form the program no longer has is replaced.
+    let installed_units: std::collections::HashMap<String, String> = cognition
         .units()?
         .into_iter()
-        .map(|unit| unit.unit_id)
+        .map(|unit| (unit.unit_id, unit.revision))
         .collect();
     for package in shenko_awareness_core::seed_packages()? {
-        if installed_units.contains(&package.unit_id) {
+        if installed_units.get(&package.unit_id).is_some_and(|revision| {
+            !shenko_awareness_core::RETIRED_SEEDS.contains(&(package.unit_id.as_str(), revision.as_str()))
+        }) {
             info!(unit = %package.unit_id, revision = %package.revision, "cognition seed already installed; keeping the installation's own version");
             continue;
         }

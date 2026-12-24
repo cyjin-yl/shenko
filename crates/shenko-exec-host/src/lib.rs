@@ -77,6 +77,9 @@ pub use awareness_host::*;
 pub mod wasi_task;
 pub use wasi_task::*;
 
+pub mod bash_task;
+pub use bash_task::*;
+
 pub mod contact_task;
 pub use contact_task::*;
 

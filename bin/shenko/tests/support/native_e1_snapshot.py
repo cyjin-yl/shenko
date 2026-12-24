@@ -128,7 +128,7 @@ def snapshot(data_dir):
         connection.execute("BEGIN")
         available = {
             row[0] for row in connection.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'"
+                "SELECT name FROM sqlite_master WHERE type IN ('table','view')"
             )
         }
         result["omitted_tables"] = sorted(available.difference(TABLES))

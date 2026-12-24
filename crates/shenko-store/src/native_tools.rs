@@ -64,7 +64,7 @@ impl Store {
         let raw = self.obligation_object_bytes(&output.raw_ref).map_err(|error| ShenkoError::storage(error.to_string()))?;
         let raw = String::from_utf8(raw).map_err(|_| invalid())?;
         let visible = if plan.context.payload_layout.as_ref().is_some_and(|layout| layout.require_output_end) {
-            shenko_types::output::require_turn_end(&raw).map_err(|_| invalid())?
+            shenko_types::output::require_turn_end(&raw, !outcome.tool_calls.is_empty()).map_err(|_| invalid())?
         } else { raw };
         if output.text != visible { return Err(invalid()); }
         let mut seen = HashSet::new();
@@ -95,6 +95,7 @@ impl Store {
                     if target.channel == *channel && target.account == *account && args["text"].as_str() == Some(text)
                     && args["audience"].as_str() == Some(target.kind.as_str()) && args["id"].as_str() == Some(target.id.as_str())
                     && args["reply_to_message_id"].as_str() == target.reply_to_message_id.as_deref()
+                    && args["image"].as_str() == target.image.as_deref()
                     && (target.schema_version == shenko_types::output::STRUCTURED_PUBLICATION_TARGET_VERSION)
                         == tool.parameters["properties"].get("reply_to_message_id").is_some()
                     && decision.publication_intents.iter().any(|i| i.intent_id == id && i.target == *target && i.content == *text && i.reply_grant_id.is_none()) => { publications.insert(id); }
@@ -137,7 +138,12 @@ impl Store {
                     let encoded = serde_json::to_value(action)?;
                     if encoded["kind"].as_str() != Some(&call.name) || call.name == "remember" { return Err(invalid()); }
                     let mut arguments = args;
+                    let mut candidate = serde_json::json!({ "kind": call.name });
                     if call.name == "semantic_wait" {
+                        // Being quiet belongs to the choice, not to the wait it changes.
+                        if let Some(quiet) = arguments.as_object_mut().and_then(|arguments| arguments.remove("quiet")) {
+                            candidate["quiet"] = quiet;
+                        }
                         let wait = plan.semantic_wait.as_ref().filter(|wait| wait.is_active());
                         match (arguments["action"].as_str(), wait) {
                             (Some("start"), None) => {},
@@ -149,7 +155,6 @@ impl Store {
                     }
                     // 用与执行时相同的类型解码，保留原始调用中的 null、时间表示和参数字节。
                     let field = if encoded.get("spec").is_some() { "spec" } else if encoded.get("change").is_some() { "change" } else { return Err(invalid()); };
-                    let mut candidate = serde_json::json!({ "kind": call.name });
                     candidate[field] = arguments;
                     let decoded: OutputAction = serde_json::from_value(candidate).map_err(|_| invalid())?;
                     if serde_json::to_value(decoded)? != encoded { return Err(invalid()); }

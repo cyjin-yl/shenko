@@ -684,7 +684,8 @@ pub(crate) fn next_session_seq(
         .checked_add(1).ok_or_else(|| ShenkoError::conflict("raw history sequence exhausted"))
 }
 
-/// Append one fact to a raw session at the store-assigned next seq.
+/// Append one fact to a raw session at `seq`: `next_session_seq` inside S1,
+/// `Store::next_free_session_seq` elsewhere.
 ///
 /// This is the internal transaction append helper: it writes inside the
 /// caller's transaction, so a fact and the state change that produced it
@@ -692,10 +693,10 @@ pub(crate) fn next_session_seq(
 pub(crate) fn append_fact(
     conn: &Connection,
     session_id: EntityId,
+    seq: i64,
     event_type: &str,
     data: String,
 ) -> Result<StoredSessionEvent, ShenkoError> {
-    let seq = next_session_seq(conn, session_id)?;
     let event = RawSessionEvent {
         event_id: EntityId::new(),
         session_id,
@@ -718,6 +719,7 @@ pub(crate) fn append_fact(
 fn append_identified_fact(
     conn: &Connection,
     session_id: EntityId,
+    seq: i64,
     fact_id: EntityId,
     event_type: &str,
     data: String,
@@ -732,7 +734,7 @@ fn append_identified_fact(
         return Ok((stored, false));
     }
     let event = RawSessionEvent {
-        event_id: fact_id, session_id, seq: next_session_seq(conn, session_id)?,
+        event_id: fact_id, session_id, seq,
         event_type: event_type.to_owned(), role: role.to_owned(), data,
     };
     write_session_event(conn, &event)?;
@@ -1408,6 +1410,32 @@ impl Store {
             .collect()
     }
 
+    /// Whether anything happened for a subject that chose to be quiet at
+    /// `since`, having read its history up to `after_seq`: input it has not
+    /// been shown, an input or promise whose time came meanwhile, a message
+    /// that failed to go out, or a runtime fact. What it already saw and put
+    /// off without a time does not count.
+    pub fn quiet_subject_has_news(
+        &self, agent_id: EntityId, branch: &BranchId, after_seq: u64, since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, ShenkoError> {
+        self.apply_message_filters(agent_id)?;
+        let conn = self.ledger.conn.lock();
+        let input: bool = conn.prepare_cached(&format!("{PENDING_INBOX_ELIGIBLE}
+            SELECT EXISTS(SELECT 1 FROM eligible e JOIN effective_disp d ON d.event_id=e.event_id
+                WHERE d.commit_seq IS NULL
+                   OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4))"))
+            .and_then(|mut stmt| stmt.query_row(
+                params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]", since.to_rfc3339()], |row| row.get(0)))
+            .map_err(storage_error)?;
+        if input { return Ok(true); }
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id=?1 AND seq>?2
+                AND (event_type='runtime_error' OR (event_type='tool_result'
+                    AND json_extract(data,'$.source')='subject_intent_receipt' AND json_extract(data,'$.is_error')=1)))")
+            .and_then(|mut stmt| stmt.query_row(
+                params![branch.0.to_string(), i64::try_from(after_seq).unwrap_or(i64::MAX)], |row| row.get(0)))
+            .map_err(storage_error)
+    }
+
     /// How much input is waiting for the subject, per source, under exactly
     /// the eligibility the step selector uses (dispositions on this lineage,
     /// filters, withdrawals, review times and attention pauses). A step only
@@ -1611,7 +1639,7 @@ impl Store {
             &raw_session_data(head.agent_id, &head.branch_id),
         )?;
         let (fact, written) = append_identified_fact(
-            &tx, session_id, fact_id, event_type, serde_json::to_string(data)?,
+            &tx, session_id, self.next_free_session_seq(&tx, session_id)?, fact_id, event_type, serde_json::to_string(data)?,
         )?;
         let commit_seq = self.ledger.allocate_seq(&tx)?;
         self.record_subject_commit(&tx, CommitRef::new(self.ledger.ledger_id(), commit_seq), i64::from(written))?;
@@ -1718,6 +1746,7 @@ impl Store {
         let fact = append_fact(
             &tx,
             session_id,
+            self.next_free_session_seq(&tx, session_id)?,
             RUNTIME_ERROR_EVENT_TYPE,
             serde_json::to_string(&data)?,
         )?;
@@ -1768,11 +1797,11 @@ impl Store {
             for field in ["native_exchange", "call_id", "tool"] { data[field] = call[field].clone(); }
             data["is_error"] = serde_json::json!(match evidence["kind"].as_str() {
                 Some("memory_receipt") => evidence["outcome"] != "committed",
-                Some("publication_receipt") => evidence.pointer("/operation/outcome").and_then(|v| v.as_str()) != Some("succeeded"),
+                Some("publication_receipt") => evidence["outcome"] != "succeeded",
                 _ => true,
             });
         }
-        append_identified_fact(tx, scope, fact_id, "tool_result", serde_json::to_string(&data)?)?;
+        append_identified_fact(tx, scope, self.next_free_session_seq(tx, scope)?, fact_id, "tool_result", serde_json::to_string(&data)?)?;
         Ok(())
     }
 
@@ -1850,6 +1879,7 @@ impl Store {
         append_fact(
             tx,
             session_id,
+            next_session_seq(tx, session_id)?,
             "assistant",
             serde_json::to_string(&data)?,
         )?;
@@ -1895,6 +1925,7 @@ impl Store {
         append_fact(
             tx,
             session_id,
+            self.next_free_session_seq(tx, session_id)?,
             "user",
             serde_json::to_string(&data)?,
         )?;
@@ -1932,7 +1963,7 @@ impl Store {
                     "step_id":step.step_id, "intent_id":action, "call_id":call.id, "tool":call.name,
                     "args_ref":step.decision_ref.as_ref().map(|r| r.digest.to_string()), "native_exchange":key});
                 let id = EntityId::derived("shenko.native-call-fact.v1", action.0.as_bytes());
-                append_identified_fact(tx, session_id, id, "tool_call", serde_json::to_string(&row)?)?;
+                append_identified_fact(tx, session_id, next_session_seq(tx, session_id)?, id, "tool_call", serde_json::to_string(&row)?)?;
                 let receipt = match &control.action {
                     OutputAction::Delegate { .. } | OutputAction::DelegateModel { .. } | OutputAction::Reply { .. }
                     | OutputAction::ChannelOp { .. } | OutputAction::Remember { .. } => continue,
@@ -1989,7 +2020,7 @@ impl Store {
                     || row.pointer("/evidence/receipt/outcome/outcome").is_some_and(|v| v == "rejected");
                 row["is_error"] = failed.into();
                 let id = EntityId::derived("shenko.native-decision-result.v1", action.0.as_bytes());
-                append_identified_fact(tx, session_id, id, "tool_result", serde_json::to_string(&row)?)?;
+                append_identified_fact(tx, session_id, next_session_seq(tx, session_id)?, id, "tool_result", serde_json::to_string(&row)?)?;
             }
             return Ok(());
         }
@@ -2014,6 +2045,7 @@ impl Store {
             append_fact(
                 tx,
                 session_id,
+                next_session_seq(tx, session_id)?,
                 "tool_call",
                 serde_json::to_string(&data)?,
             )?;

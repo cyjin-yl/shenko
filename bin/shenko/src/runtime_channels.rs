@@ -239,6 +239,20 @@ fn record_archive_facts(
     }
 }
 
+/// What the bytes are. Platforms often name only a kind, and call an animated
+/// picture an image or even a JPEG.
+fn media_type(attachment: &shenko_types::channel::ChannelAttachment, bytes: &[u8]) -> String {
+    if bytes.starts_with(b"GIF8") {
+        return "image/gif".into();
+    }
+    match (attachment.mime.as_deref().map(str::trim), attachment.kind.as_str()) {
+        (Some(mime), _) if mime.contains('/') => mime.to_ascii_lowercase(),
+        (_, "voice" | "record" | "audio") => "audio/unknown".into(),
+        (_, "video") => "video/unknown".into(),
+        _ => "application/octet-stream".into(),
+    }
+}
+
 /// Resolve one classified envelope's attachment locators through the owning
 /// plugin, then seal the delivered bytes as immutable content.
 ///
@@ -258,6 +272,7 @@ fn record_archive_facts(
 /// admission.
 pub(super) async fn prepare_channel_envelope(
     plugin: &Arc<dyn shenko_types::channel::ChannelPlugin>,
+    senses: &shenko_types::channel::Senses,
     store: &shenko_store::store::Store,
     event_id: shenko_types::ids::EntityId,
     mut envelope: shenko_types::channel::ChannelEnvelope,
@@ -267,14 +282,12 @@ pub(super) async fn prepare_channel_envelope(
         match plugin.resolve_attachment(&attachment).await {
             Ok(resolved) => {
                 let mut attachment = resolved.attachment;
-                let media_type = attachment
-                    .mime
-                    .clone()
-                    .unwrap_or_else(|| "application/octet-stream".to_string());
+                let media_type = media_type(&attachment, &resolved.bytes);
                 let sealed = store
                     .cas
                     .seal_object(&resolved.bytes, &media_type, "channel_attachments", "bytes", 1)
                     .context("seal resolved channel attachment bytes")?;
+                attachment.perceived = senses.perceive(&sealed.object, &media_type).await;
                 attachment.object = Some(sealed.object);
                 envelope.attachments[index] = attachment;
             }

@@ -355,6 +355,28 @@ pub(crate) async fn start(
         .map_err(|error| anyhow::anyhow!("unwired channel inbox archival task failed: {error}"))??;
     }
 
+    // Last among the definitions, so that a plugin cannot take a name that
+    // Shenko registers itself.
+    #[cfg(feature = "compat-mcp")]
+    {
+        let node = Arc::new(parking_lot::Mutex::new(node_sync::open_node(&data_dir, &store)?));
+        let (runtime, children) = (Arc::clone(&supervisor.runtime), Arc::clone(&native_child));
+        let (knowledge, cognition) = (Arc::clone(&self_knowledge), Arc::clone(&cognition));
+        let senses = Arc::new(shenko_compat_mcp::plugin_host::PluginSenses::default());
+        channel_services.registry.senses().connect(senses.clone());
+        let (plugins, plugin_files) = (Arc::clone(&node), data_dir.clone());
+        state.plugin_watcher = Some(shenko_compat_mcp::plugin_host::watch_plugins(
+            supervisor, Arc::clone(&store), node, &data_dir, cancel.clone(), senses,
+            move || match runtime_cognition::install_from_plugins(&cognition, &plugins, &plugin_files).and_then(|()| cognition.units()) {
+                Ok(units) => {
+                    knowledge.install_runtime_capabilities(&children.installed_definitions(), &units);
+                    knowledge.install_agent_capabilities(&runtime.agent_capabilities());
+                }
+                Err(error) => tracing::error!(%error, "could not refresh the capability view after a plugin change"),
+            },
+        ).await?);
+    }
+
     // Built after any connector-scoped handler install so the sealed
     // tool contract advertises exactly the installed definitions.
     // The provider stream: a durable journal for the stream itself
@@ -467,7 +489,7 @@ pub(crate) async fn start(
         return Ok(());
     };
     runtime_publications::spawn(
-        &channel_services.registry, &store, agent_id, consumer_cancel, &cancel, &gate,
+        &channel_services.registry, &store, agent_id, data_dir.join("home"), consumer_cancel, &cancel, &gate,
     );
     let subject_live = Arc::clone(&live);
     let cancel_subject = cancel.clone();

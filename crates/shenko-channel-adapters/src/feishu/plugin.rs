@@ -240,6 +240,7 @@ impl ChannelPlugin for FeishuChannel {
             guild_channel: false,
             rich_text: false,
             message_reference: false,
+            send_image: false,
             attachments: true,
             edit: true,
             retract: true,

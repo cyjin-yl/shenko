@@ -268,6 +268,7 @@ pub(super) async fn install(input: NapCatInstall<'_>) -> Result<Vec<cordis_core:
         let event_store = Arc::clone(store);
         let event_spool = Arc::clone(&spool);
         let admission_plugin = Arc::clone(&qq_plugin);
+        let senses = channel_registry.senses().clone();
         let cancel_events = cancel_napcat.clone();
         tokio::spawn(async move {
             let result: Result<()> = async {
@@ -282,7 +283,7 @@ pub(super) async fn install(input: NapCatInstall<'_>) -> Result<Vec<cordis_core:
                     let plugin: Arc<dyn shenko_types::channel::ChannelPlugin> =
                         admission_plugin.clone();
                     let Some(inbox_ev) = napcat_inbox_event(
-                        &event_store, agent_id, &event_spool, &plugin, ev,
+                        &event_store, agent_id, &event_spool, &plugin, &senses, ev,
                     ).await? else { continue; };
                     let inbox_ev = event_store.retain_inbox_event(agent_id, &inbox_ev)?;
                     let _ = inbox_tx.try_send(inbox_ev);
@@ -371,6 +372,7 @@ pub(crate) async fn napcat_inbox_event(
     agent_id: shenko_types::ids::EntityId,
     spool: &shenko_channel_napcat::IngressSpool,
     plugin: &Arc<dyn shenko_types::channel::ChannelPlugin>,
+    senses: &shenko_types::channel::Senses,
     event: shenko_channel_napcat::client::OneBotEvent,
 ) -> Result<Option<shenko_types::inbox::InboxEvent>> {
     let event_id = event.ingress_id
@@ -419,7 +421,7 @@ pub(crate) async fn napcat_inbox_event(
     };
     if let Some(mut envelope) = plugin.classify(&original.source, &original.payload) {
         envelope.received_at = original.created_at;
-        envelope = prepare_channel_envelope(plugin, store, event_id, envelope).await?;
+        envelope = prepare_channel_envelope(plugin, senses, store, event_id, envelope).await?;
         original.payload = serde_json::to_value(&envelope)?;
     } else if original.payload.get("post_type").and_then(serde_json::Value::as_str) == Some("notice") {
         spool.ack_unclassified_notice(event_id)?;

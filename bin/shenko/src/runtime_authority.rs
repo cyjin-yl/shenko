@@ -189,8 +189,21 @@ impl RuntimeAuthority {
         drop(guard);
         let mut node = crate::node_sync::open_node(&self.data_dir, &store)?;
         let mut unresolved = None;
-        node.visit_committed_admissions(0, |_, grant| {
+        // Continue after the actions whose final outcome is recorded. If this
+        // Node's log holds another entry there, one of the two databases was
+        // replaced: compare everything.
+        let known = store.control_recovery_progress()?;
+        let after = match &known {
+            Some((index, grant_id)) if node.committed_grant_id(*index)?.as_ref() == Some(grant_id) => *index,
+            _ => 0,
+        };
+        let mut settled = None;
+        // An action of another subject is not examined here, so the record
+        // stops before it.
+        let mut skipped = false;
+        node.visit_committed_admissions(after, |index, grant| {
             if grant.admission.subject_id != snapshot.identity.agent_id {
+                skipped = true;
                 return Ok(());
             }
             let current_branch = grant.admission.branch_id.0 == snapshot.identity.branch_id.0;
@@ -206,15 +219,20 @@ impl RuntimeAuthority {
             };
             if outcome == shenko_store::ControlRecoveryOutcome::ReconciliationRequired && current_branch {
                 unresolved.get_or_insert(grant.grant_id);
+            } else if unresolved.is_none() && !skipped {
+                settled = Some((index, grant.grant_id));
             }
             Ok(())
         })?;
+        if let Some((index, grant_id)) = settled {
+            store.record_control_recovery_progress(index, &grant_id)?;
+        }
         let owns_current_branch = allow_preparation && (selected_here || is_availability(&snapshot));
         let mut local_preparation = false;
         if unresolved.is_none() && owns_current_branch && !self.active.load(Ordering::Acquire) {
             tracing::debug!("control recovery resuming prepared step commits");
             let prepared = store.resume_prepared_step_commits(snapshot.identity.agent_id)?;
-            tracing::debug!(applied = prepared.applied, unresolved = prepared.unresolved.len(),
+            tracing::debug!(applied = prepared.applied, superseded = prepared.superseded, unresolved = prepared.unresolved.len(),
                 "control recovery prepared step commits processed");
             if let Some(debt) = prepared.unresolved.into_iter().next() {
                 local_preparation = debt.grant_id.is_none();
@@ -347,6 +365,9 @@ impl RuntimeAuthority {
 
     fn failure(&self, error: anyhow::Error, term: u64) -> ShenkoError {
         let recover = match error.downcast_ref::<ControlAdmissionError>() {
+            Some(ControlAdmissionError::Superseded(reason)) => {
+                return shenko_types::authority::admission_superseded(reason.clone());
+            }
             Some(
                 ControlAdmissionError::AuthorityUnavailable(_)
                 | ControlAdmissionError::QuorumUnavailable(_)

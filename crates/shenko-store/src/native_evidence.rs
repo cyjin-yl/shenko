@@ -448,7 +448,7 @@ impl Store {
         };
         // Version 1 intentionally retains its old whole-table dependency.
         // It cannot supply this new direct claim/paired-dispatch proof.
-        if arm.transition_ref.codec.major == 1 {
+        if !crate::arming_transition::has_direct_claim(&arm.transition_ref) {
             if fold.source_operation_revision.is_some() {
                 return Err(conflict("dependent E1 has no supported original paired T1; retain debt"));
             }
@@ -628,7 +628,7 @@ impl Store {
         else {
             return Ok(None);
         };
-        if arm.transition_ref.codec.major == 1 {
+        if !crate::arming_transition::has_direct_claim(&arm.transition_ref) {
             return Ok(None);
         }
         let original = self.verify_native_arm_fact(conn, &arm)?;

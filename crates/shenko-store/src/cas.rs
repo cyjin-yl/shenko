@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use anyhow::Result;
 use parking_lot::{Mutex, RwLock};
 use crate::object_references::ReferenceMemo;
@@ -66,10 +67,10 @@ pub struct ContentStore {
     /// full disk-byte verification (`verify_file`) ALWAYS runs unconditionally.
     #[cfg(unix)]
     synced_links: RwLock<HashMap<Digest, SyncedLink>>,
-    /// Large artifacts this process already verified, by the stored file it
+    /// Larger objects this process already verified, by the stored files it
     /// read. A replaced or modified file has another identity.
     #[cfg(unix)]
-    verified_artifacts: RwLock<HashMap<Digest, SyncedLink>>,
+    verified_objects: RwLock<HashMap<Digest, Arc<VerifiedFiles>>>,
     /// Eager logical-identity dedup memo. Merges a logically-identical object
     /// into the canonical representative already sealed instead of writing a
     /// byte-distinct duplicate that only volatile transfer fields distinguish.
@@ -91,6 +92,17 @@ fn remember_synced(map: &mut HashMap<Digest, SyncedLink>, digest: Digest, link: 
         map.clear();
     }
     map.insert(digest, link);
+}
+
+/// Objects up to this size are read again at every check.
+#[cfg(unix)]
+const VERIFIED_FROM_BYTES: u64 = 64 * 1024;
+
+/// What a verified object was read from: its own file and each base file.
+#[cfg(unix)]
+struct VerifiedFiles {
+    bytes: u64,
+    files: Vec<(Digest, SyncedLink)>,
 }
 
 /// Provisional child references for one internal graph construction. There is
@@ -184,7 +196,7 @@ impl ContentStore {
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
             #[cfg(unix)]
-            verified_artifacts: RwLock::new(HashMap::new()),
+            verified_objects: RwLock::new(HashMap::new()),
             dedup,
         })
     }
@@ -208,7 +220,7 @@ impl ContentStore {
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
             #[cfg(unix)]
-            verified_artifacts: RwLock::new(HashMap::new()),
+            verified_objects: RwLock::new(HashMap::new()),
             dedup,
         })
     }
@@ -691,35 +703,29 @@ impl ContentStore {
         Ok(())
     }
 
-    /// Run `verify` for an artifact unless this process already did and the
-    /// stored file is still the same one. Every admission walks the installed
-    /// executables; reading an unchanged file again only rereads the page
-    /// cache. Above `MAX_BYTES` a compact object has no base, so one file
-    /// holds all its bytes.
-    pub(crate) fn verify_artifact_once(&self, object: &ObjectRef, verify: impl FnOnce() -> bool) -> bool {
+    /// Run `verify` unless this process already verified these bytes and every
+    /// stored file they come from is still the same one. Every admission walks
+    /// the installed executables and the input plans of earlier steps; reading
+    /// an unchanged file again only decodes the page cache. `reread` asks for
+    /// the bytes in any case. Small objects cost as little as the lookup.
+    pub(crate) fn verify_once(&self, object: &ObjectRef, reread: bool, verify: impl FnOnce() -> bool) -> bool {
         #[cfg(unix)]
-        if object.bytes > cas_delta::MAX_BYTES as u64
-            && let Some(file) = self.stored_file(object)
-        {
-            if self.verified_artifacts.read().get(&object.digest) == Some(&file) { return true; }
+        if object.bytes > VERIFIED_FROM_BYTES {
+            if !reread && let Some(known) = self.verified_objects.read().get(&object.digest).cloned() {
+                let unchanged = known.files.iter()
+                    .all(|(digest, file)| self.stored_identity(digest).as_ref() == Some(file));
+                if known.bytes == object.bytes && unchanged { return true; }
+            }
+            let Some(files) = self.stored_files(&object.digest) else { return verify(); };
             let valid = verify();
-            if valid && self.stored_file(object) == Some(file) {
-                remember_synced(&mut self.verified_artifacts.write(), object.digest.clone(), file);
+            if valid && self.stored_files(&object.digest).as_ref() == Some(&files) {
+                let mut verified = self.verified_objects.write();
+                if verified.len() >= SYNCED_LINKS_CAPACITY { verified.clear(); }
+                verified.insert(object.digest.clone(), Arc::new(VerifiedFiles { bytes: object.bytes, files }));
             }
             return valid;
         }
         verify()
-    }
-
-    #[cfg(unix)]
-    fn stored_file(&self, object: &ObjectRef) -> Option<SyncedLink> {
-        let path = self.object_path(&object.digest).ok()?;
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.len() != object.bytes => return None,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => fs::symlink_metadata(compact_path(&path)).ok()?,
-            metadata => metadata.ok()?,
-        };
-        metadata.is_file().then(|| SyncedLink::from_metadata(&metadata))
     }
 
     /// The files that hold this object now: its own, and for a compact object

@@ -37,7 +37,7 @@ child 是多步有界运行：可用所授 tools 调用已注册能力；有 rep
 关注改变、决定换一个条件时，用 [wait:replace] {\"condition\":\"新退出条件\",\"max_wait_secs\":120,\"reason\":\"为什么改变\"} 同笔切换；切换后的截止时间不超过原等待的截止时间。若要新的独立期限，先结束当前等待，再基于当时上下文另作新决定，不得靠重复条件续期。\n\
 语义等待不是事件阻塞也不是新建任务：仍在同一条思考流里用同一个模型结合前文与新上下文持续轮询，直到条件成立、你的判断改变或期限到达；\n\
 等待最长 600 秒，继续等待不会延长原截止时间；新消息不会被框架自动当成结束，但你应判断它是否满足原条件或使你改变关注；不要用相同条件反复新建等待来绕过上限。\n\
-输入处置用 [dispose] {\"event_id\":\" durable 事件 uuid\",\"disposition\":\"acknowledged|deferred|delegated|ignored\",\"reason\":\"你的理由\",\"priority\":\"low|normal|high\",\"review_after\":\"RFC3339 时间\"}；除 acknowledged 外必须给 reason；带 priority 必须给 review_after。\n\
+输入处置用 [dispose] {\"event_id\":\" durable 事件 uuid\",\"disposition\":\"acknowledged|deferred|delegated|ignored\",\"reason\":\"你的理由\",\"priority\":\"low|normal|high\",\"review_after\":\"RFC3339 时间\"}；除 acknowledged 外必须给 reason。\n\
 本轮已选入却没有显式 dispose 的事件，系统记录为 deferred 并保留待复查，之后会再次呈现（本步发出了 reply 时约 20 秒后），再次呈现时会标明；没有写处置不表示 acknowledged 或 ignored，也不能自行当作已完成、已忽略。\n\
 持久义务用 [obligation] {\"description\":\"要做什么\",\"depends_on_task_id\":\"uuid 可选\",\"resume_condition\":\"恢复条件 可选\",\"origin_event_id\":\"对应的输入事件 uuid 可选\",\"due_at\":\"RFC3339 可选\"}；义务持续保存在账本中直到完成或取消。每轮输入只展示有界的一部分待办，未展示的义务仍然开放。\n\
 通过已安装的 [delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20} 可分页读取完整义务目录：page.total_open 是总数，page.obligations 是摘要，续页把 page.next 原样放入 after。读取一项完整内容用 {\"op\":\"read_obligation\",\"obligation_id\":\"uuid\"}；摘要截断不等于原义务内容丢失。\n\
@@ -188,12 +188,15 @@ fn parse_wait_replace(value: &str, line_no: u64, wait_id: EntityId) -> Result<Se
 
 /// Native definitions the continuous subject may delegate directly. This is
 /// a host-enforced allowlist, not prompt advice. Execution, filesystem,
-/// network, desktop and arbitrary-code definitions stay available to finite
-/// children but never enter the subject's direct delegation surface.
+/// desktop and arbitrary-code definitions stay available to finite children
+/// but never enter the subject's direct delegation surface. Looking something
+/// up on the web, watching and listening only read, and the subject does them
+/// for itself.
 pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     "memory.query",
     "history.query",
     "errors.read",
+    "issue.submit",
     "self.knowledge.query",
     "cognition.unit.read",
     "cognition.unit.list",
@@ -206,6 +209,11 @@ pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     // created by a step on the current subject branch; leaving it out made
     // that reminder point at a tool the subject was refused.
     "context.notebook",
+    "web.search",
+    "web.news",
+    "web.read",
+    "video.look",
+    "audio.listen",
 ];
 
 pub(crate) fn subject_delegable_kind(kind: &str) -> bool {
@@ -314,7 +322,7 @@ pub(super) fn parse_turn_output(
                 result.controls.push(OutputControl { tool_call: None,
                     action_id: EntityId::new(),
                     spans: vec![span],
-                    action: OutputAction::SemanticWait { change },
+                    action: OutputAction::SemanticWait { change, quiet: false },
                 });
                 continue;
             }

@@ -525,6 +525,8 @@ pub trait MemoryViewProvider: Send + Sync {
 /// The one configuration service.
 pub struct ConfigService {
     store: Arc<Store>,
+    /// Reads for display, on a connection the subject's writes do not hold.
+    reads: Arc<Store>,
     namespaces: RwLock<BTreeMap<String, Arc<dyn ConfigNamespaceHandler>>>,
     memory_view: RwLock<Option<Arc<dyn MemoryViewProvider>>>,
 }
@@ -538,6 +540,7 @@ impl ConfigService {
     /// namespace nobody registered is not advertised anywhere.
     pub fn new(store: Arc<Store>) -> Self {
         let service = Self {
+            reads: store.read_view(),
             store,
             namespaces: RwLock::new(BTreeMap::new()),
             memory_view: RwLock::new(None),
@@ -601,8 +604,8 @@ impl ConfigService {
         // report — never by re-running the handler — so the view below is
         // post-reconciliation and the unknown stays explicit.
         let interrupted_change = self.settle_interrupted(namespace, logical_key)?;
-        let entry = self.store.config_entry(namespace, logical_key)?;
-        let adoptions = self.store.config_adoptions(namespace, logical_key)?;
+        let entry = self.reads.config_entry(namespace, logical_key)?;
+        let adoptions = self.reads.config_adoptions(namespace, logical_key)?;
         let desired_value = match entry.as_ref().and_then(|entry| entry.desired_value_ref.as_ref()) {
             Some(reference) => Some(self.read_sealed(reference)?),
             None => None,
@@ -964,7 +967,7 @@ impl ConfigService {
         logical_key: &str,
     ) -> Result<Option<ConfigChange>, ConfigError> {
         let unsettled = self
-            .store
+            .reads
             .unsettled_config_changes(Some(namespace), Some(logical_key))?;
         let Some(change) = unsettled.into_iter().next() else {
             return Ok(None);

@@ -129,6 +129,15 @@ Both the candidate page and its scan upper bound exclude that root; native
 parking refuses it as well. Scanning for a missing child handler must never
 park or mutate the subject's own root task.
 
+Every delegated action ends with a `TaskResult`, also when it never started.
+A handler that fails before it arms an operation had no effect: the child
+runtime records the operation `native.not_executed` with outcome `failed`,
+effect `none` and the reason, and the owner receives the result like any other
+(`crates/shenko-subject/src/not_executed.rs`). The same holds for a claimed
+task without an operation whose executable an update replaced. A moved subject
+head, a deferral and a stopped worker are not failures: such a task is claimed
+again later. A definition that is not registered at all still waits for it.
+
 | Phase | What commits | What may still fail |
 | --- | --- | --- |
 | S0 (`planned → preparing`) | the sealed input plan (schemas 12–18; new seals emit 17, or 18 when quota `max_output_tokens` is active) | the plan CAS may reject a moved source; the step stays `planned` and is re-projected |
@@ -408,7 +417,7 @@ hide the evidence needed for recovery.
 
 消息进入新 S0 时从已持久化的原件读取时间。渠道消息优先显示平台发送时间，网页显示服务接受提交的时间，缺少来源时刻则标明接收时间。Inspect 的输入列表采用相同出处。积压、再次呈现和重启均沿用原时刻。时间标注计入消息预算，纠错继承父请求的 `message_timestamps` 设置；旧 seal 缺省为 `false`。
 
-实例启用 `SHENKO_SUBJECT_REQUIRE_OUTPUT_END=1` 后，新的有输入回合在最终输入边界约定：模型写完可见正文后，在正文最后独占一行写 `[end]`，然后再发起本轮的工具调用——同一次 provider 响应的正文总在 tool_calls 之前，所以结束行也写在调用之前。S0 记录该约定和预算，补写继承父约定。稳定系统提示的输出合同与最终边界消息使用同一措辞：结束行是可见正文的最后一行，不是工具调用之后的一行。正式解析器在 Markdown 引用和代码块之外识别这个结束行（容忍最多三个前导空格和行尾空白），将其从正文和动作中排除；结束行之后仍有可见内容按 `CONTROL_PROTOCOL_INVALID` 拒绝。已收到 provider `stop` 但缺少约定结束行时，保存完整原件，以 `MODEL_RESULT_INCOMPLETE` 进入有界纠错；只有结束行或控制时按 `MODEL_RESULT_EMPTY` 处理。模型仍负责判断正文内容是否完整。旧 seal 和空闲续想沿用原协议。提示文本的这次修订改变 context profile digest 并推进模型代：已封存的 S0 与已发布候选仍按原绑定核验，重绑定后才按新提示投影，历史窗口不因此被改写。PinnedCorrection 复制父 seal 的 payload_layout 与 system_prompt 前缀，所以这条更可实现的措辞对已在补写链上的请求仍沿用旧的冻结合同，直到该链达到上限转为 CorrectionLimit 的重新投影，或主体按新绑定封存新的 S0。
+实例启用 `SHENKO_SUBJECT_REQUIRE_OUTPUT_END=1` 后，新的有输入回合在最终输入边界约定：模型写完可见正文后，在正文最后独占一行写 `[end]`，然后再发起本轮的工具调用——同一次 provider 响应的正文总在 tool_calls 之前，所以结束行也写在调用之前。S0 记录该约定和预算，补写继承父约定。稳定系统提示的输出合同与最终边界消息使用同一措辞：结束行是可见正文的最后一行，不是工具调用之后的一行。正式解析器在 Markdown 引用和代码块之外识别这个结束行（容忍最多三个前导空格和行尾空白），将其从正文和动作中排除；结束行之后仍有可见内容按 `CONTROL_PROTOCOL_INVALID` 拒绝。结果带有原生工具调用时，正文之后的调用已经证明正文没有中途截断，缺少结束行仍按完整结果处理。只有正文、已收到 provider `stop` 但缺少约定结束行时，保存完整原件，以 `MODEL_RESULT_INCOMPLETE` 进入有界纠错；只有结束行或控制时按 `MODEL_RESULT_EMPTY` 处理。模型仍负责判断正文内容是否完整。旧 seal 和空闲续想沿用原协议。提示文本的这次修订改变 context profile digest 并推进模型代：已封存的 S0 与已发布候选仍按原绑定核验，重绑定后才按新提示投影，历史窗口不因此被改写。PinnedCorrection 复制父 seal 的 payload_layout 与 system_prompt 前缀，所以这条更可实现的措辞对已在补写链上的请求仍沿用旧的冻结合同，直到该链达到上限转为 CorrectionLimit 的重新投影，或主体按新绑定封存新的 S0。
 
 对可见正文与原生思考分开记账。交互回合的 provider 终局只有思考时，把原始回执保留在该步，并经已有的有界 correction 让模型补写正文。没有新输入的回合可只思考，思考始终不产生动作。Inspect 按原始回执显示正文。新 Chat 回合及其补写尾部将已核实的纯思考放入独立的 reasoning 字段。选窗策略和模型投影读取同一份思考原文，并按实际回放文本估价。重开已写入回退文本的旧结果时保留原引用，并经 R0 回到正文补写。
 
@@ -622,6 +631,20 @@ U55 明确允许主体自己选择**基于语义条件的等待**：例如等到
 同一时刻允许多个子 Agent 的逻辑任务存在、多个工具 IO 进行，也可在模型容量允许时有多个子 Agent 推理。它们都是有任务边界和终止条件的 worker，不具有第二条无限主动主循环。
 
 <!-- /migrated-contract: SPEC:5.1 -->
+
+<a id="own-time-20261224"></a>
+### 自己的时间（2026-12-24）
+
+**Why。** 噗噗在没有人找它时，几乎每一轮都写同一句“守夜等待仍在有效期内……继续等待”：1500 条记录里有 125 次。用户裁决：没事做应该找点事情，可以自己上网找点乐子，是我们没给它足够的自由；不要让它停下思考，不连续不构成主体；要停下来等待，必须是它自己选择的，不是我们强制的。用真实模型重放当时的上下文，原因是三处：历史里几十条相同的句子会被模型继续写下去；每轮的记录只讲“还在等”“别发送”“无”；想上网必须先替一个子任务写完整的系统提示。
+
+- **思考默认不停。** 等待只是留意一件事，不占用主体。[§5.1](#spec-5-1) 的持续接续不变。
+- **重复的等待轮次合并。** 送给模型的历史中，相连的、只说“继续等待”的轮次合并成最新一轮和一个计数。原始记录不变，仍可读取。正文较长的轮次、做了别的事的轮次不合并。
+- **如实告诉它时间去了哪里。** 最近三小时里至少十轮、且过半轮次除了继续等待没有做别的时，本轮记录写明总轮数和这样的轮数。这是计数，不是要求。
+- **自己上网。** `web.search`、`web.news`、`web.read` 只读公开网页，主体可以直接调用。登录、点击、下载、执行仍由子任务完成。
+- **安静是它的选择。** `semantic_wait` 的 `quiet` 让主体在这次等待期间不再逐轮推理。没有见过的输入、到期的复查或约定、没发出去的消息、运行时事实，或者等待的期限（最长 600 秒），都让它接着想。它已经看过并放下的输入不算新动静。运行时从不替它选择；没有写 `quiet` 的等待照常思考。这是 [§5.1](#spec-5-1) 和 [§41.5](#spec-41-5) 中“没有新输入也不改成事件唤醒”的唯一例外，由主体逐次作出。进程重启后主体是醒着的。
+- `awareness.own-time` 与 `awareness.rest` 是两则可改写、可停用的觉察，不规定做什么，也不规定该不该歇。
+
+2026-12-24 用噗噗当时的真实上下文和真实模型对比：原样 6 次全部是“继续等待”；只加上网能力、只改措辞或只加觉察，各 5 次仍全部是“继续等待”；合并重复轮次并写明计数后，24 次全部转去做自己的事（看新闻、读觉察正文、重派没做完的浏览任务），没有一次向群里发消息。有人在群里点名说话时，前后各 6 次都照常回话。
 
 <a id="spec-5-2"></a>
 <!-- migrated-contract: SPEC:5.2 -->

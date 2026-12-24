@@ -970,12 +970,14 @@ impl Store {
     }
 
     /// A fork never transfers pending execution, so an unfinished task of an
-    /// ancestor branch can neither run nor answer any more. Those which never
-    /// armed an operation are cancelled in the ordinary form, which the subject
-    /// and the UI read as a definite answer. A task with an operation keeps its
-    /// record: what that operation did is a separate, possibly unknown fact. So
-    /// does a task whose revision an unreconciled control action already decided.
-    pub fn cancel_abandoned_native_tasks(&self) -> Result<usize> {
+    /// ancestor branch can neither run nor answer any more. Those without an
+    /// open operation are cancelled in the ordinary form, which the subject and
+    /// the UI read as a definite answer; operations that ended keep their own
+    /// outcome. A task with an open operation keeps its record: what that
+    /// operation did is a separate, possibly unknown fact. So does a task whose
+    /// revision an unreconciled control action already decided. Returns the
+    /// tasks as they were.
+    pub fn cancel_abandoned_native_tasks(&self) -> Result<Vec<TaskRecord>> {
         const BATCH: usize = 64;
         let subjects: Vec<String> = {
             let conn = self.ledger.conn.lock();
@@ -984,13 +986,13 @@ impl Store {
         };
         let mut held = HashSet::new();
         for subject in subjects { held.extend(self.reconciling_positions(subject.parse()?)?); }
-        let mut changed = 0;
+        let mut cancelled = Vec::new();
         loop {
             let (head, abandoned) = {
                 let conn = self.ledger.conn.lock();
                 abandoned_tasks(&conn, &held, BATCH)?
             };
-            let Some(head) = head else { return Ok(changed); };
+            let Some(head) = head else { return Ok(cancelled); };
             let positions = abandoned.iter().map(|task| (head.clone(), crate::authority::AdmissionPosition {
                 aliases: vec![crate::authority::task_revision_position(task),
                     crate::authority::task_authority_position(task)],
@@ -1001,14 +1003,14 @@ impl Store {
                 "branch_id":head.branch_id, "selected":abandoned});
             let key = format!("native-abandoned/{}", Digest::blake3(&serde_json::to_vec(&frozen)?));
             let authority = self.reserve_task_batch_admission(positions, key, &frozen)?;
-            changed += authority.with_mutation(&self.ledger, || -> Result<usize> {
+            authority.with_mutation(&self.ledger, || -> Result<()> {
                 let mut conn = self.ledger.conn.lock();
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
                 self.check_dispatch_owner(&tx)?;
                 let commit = CommitRef::new(self.ledger.ledger_id(), self.ledger.allocate_seq(&tx)?);
                 for mut task in abandoned.clone() {
-                    ensure!(!task_has_operation(&tx, task.task_id)?, "abandoned task armed an operation");
+                    ensure!(!task_has_open_operation(&tx, task.task_id)?, "abandoned task armed an operation");
                     task.state = TaskState::Pending { checkpoint_ref: pending_checkpoint(&task.state) };
                     task.task_revision = task.task_revision.next();
                     task.record_revision = task.record_revision.next();
@@ -1026,8 +1028,9 @@ impl Store {
                 child_log(&tx, self, commit, abandoned.len() as i64)?;
                 tx.commit()?;
                 authority.materialized();
-                Ok(abandoned.len())
+                Ok(())
             }, storage_failure)?;
+            cancelled.extend(abandoned);
         }
     }
 
@@ -1198,7 +1201,7 @@ impl Store {
             } else if (memo_flag(&task, NATIVE_RECOVERY) && exists)
                 || !(matches!(task.dispatch_eligibility, DispatchEligibility::Ready)
                     || (matches!(task.dispatch_eligibility, DispatchEligibility::Parked { .. })
-                        && matches!(park_reason(&task), Some("handler_unavailable" | "reconciling"))))
+                        && matches!(park_reason(&task), Some("handler_unavailable" | "implementation_unavailable" | "handler_failed" | "reconciling"))))
             { return Ok(None); }
             if !memo_flag(&task, NATIVE_CHILD) {
                 ensure!(task.implementation_ref.may_start_with(&implementation), "native_implementation_changed_since_offer");
@@ -1287,7 +1290,7 @@ impl Store {
                 DispatchEligibility::Ready => true,
                 DispatchEligibility::Parked { .. } => matches!(
                     park_reason(&task),
-                    Some("handler_unavailable" | "reconciling")
+                    Some("handler_unavailable" | "implementation_unavailable" | "handler_failed" | "reconciling")
                 ),
                 DispatchEligibility::Blocked { .. } => false,
             };
@@ -1402,22 +1405,28 @@ impl Store {
         implementation: ImplementationRef,
     ) -> Result<Option<NativeTaskClaim>> {
         if self.get_task(tool_task_id)?.is_some() { return Ok(None); }
-        if parent.kind == crate::external::MODEL_CHILD_KIND
-            && let Some(refusal) = self.model_child_tool_refusal(parent.task_id, tool_task_id)?
+        let (head, mut position) = self.task_admission_position(parent.task_id,
+            format!("task/{tool_task_id}/create"))?;
+        // A call spends the balance of the nearest model child above it: the
+        // parent itself, or the child whose shell made the call. The call
+        // consumes that child's revision at the authority source as well as
+        // locally, so siblings cannot both reserve against the same balance.
+        // Every other task in the chain is only read.
+        let payer = position.expected_tasks.iter()
+            .position(|task| task.kind == crate::external::MODEL_CHILD_KIND)
+            .map(|index| (index, position.expected_tasks[index].task_id));
+        if let Some((_, payer)) = payer
+            && let Some(refusal) = self.model_child_tool_refusal(payer, tool_task_id)?
         {
             return Err(refusal.into());
         }
-        let (head, mut position) = self.task_admission_position(parent.task_id,
-            format!("task/{tool_task_id}/create"))?;
         let current_parent = position.expected_tasks.first().context("tool parent missing")?;
         ensure!(current_parent.task_revision == parent.task_revision
             && current_parent.record_revision == parent.record_revision
             && current_parent.abort_request.is_none() && !current_parent.is_terminal(), "stale_child_tool_parent");
-        // Tool admission spends its model parent's balance, so it consumes
-        // that parent's revision at the authority source as well as locally.
-        // Siblings cannot both reserve against the same pre-spend revision.
-        if parent.kind != crate::external::MODEL_CHILD_KIND {
-            position.reads.append(&mut position.aliases);
+        position.reads.splice(0..0, std::mem::take(&mut position.aliases));
+        if let Some((index, _)) = payer {
+            position.aliases.push(position.reads.remove(index));
         }
         let authority = self.reserve_admission(&head, position, &serde_json::json!({
             "kind":"native.child_tool_claim", "parent":parent, "task_id":tool_task_id,
@@ -1430,7 +1439,7 @@ impl Store {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 authority.check(&tx, self.capabilities.incarnation, None)?;
                 self.check_dispatch_owner(&tx)?;
-                let Some(mut current_parent) = read_task(&tx, parent.task_id)? else {
+                let Some(current_parent) = read_task(&tx, parent.task_id)? else {
                     return Ok(None);
                 };
                 ensure!(
@@ -1452,21 +1461,22 @@ impl Store {
                 ensure_owner_active(&tx, &current_parent, &head)?;
                 let seq = self.ledger.allocate_seq(&tx)?;
                 let commit = CommitRef::new(self.ledger.ledger_id(), seq);
-                if current_parent.kind == crate::external::MODEL_CHILD_KIND {
-                    let budget = self.model_child_budget(&current_parent)?;
-                    let mut usage = self.model_child_budget_usage_tx(&tx, &current_parent)?;
+                if let Some((_, payer)) = payer {
+                    let mut child = read_task(&tx, payer)?.context("model child task missing")?;
+                    let budget = self.model_child_budget(&child)?;
+                    let mut usage = self.model_child_budget_usage_tx(&tx, &child)?;
                     let (tokens, calls) = self.model_child_tool_charge(kind, &input_ref)?;
                     let refusal = usage.charge(&budget, tokens, calls).err();
-                    current_parent.record_revision = RecordRevision(current_parent.record_revision.0 + 1);
-                    current_parent.updated_commit = commit;
-                    current_parent.memos.insert(crate::model_child_budget::BUDGET_USAGE.into(), serde_json::to_value(&usage)?);
+                    child.record_revision = RecordRevision(child.record_revision.0 + 1);
+                    child.updated_commit = commit;
+                    child.memos.insert(crate::model_child_budget::BUDGET_USAGE.into(), serde_json::to_value(&usage)?);
                     if let Some(refusal) = &refusal {
-                        let refusals = current_parent.memos.entry(crate::model_child_budget::TOOL_REFUSALS)
+                        let refusals = child.memos.entry(crate::model_child_budget::TOOL_REFUSALS)
                             .or_insert_with(|| serde_json::json!({}));
                         refusals.as_object_mut().context("invalid model child tool refusals")?
                             .insert(tool_task_id.to_string(), serde_json::to_value(refusal)?);
                     }
-                    write_task(&tx, &current_parent)?;
+                    write_task(&tx, &child)?;
                     if let Some(refusal) = refusal {
                         // Refusal is durable feedback for this exact call; a
                         // restart neither dispatches it nor calls it Unknown.
@@ -1526,6 +1536,41 @@ impl Store {
                 tx.commit()?;
                 if claim.is_some() { authority.materialized(); }
                 Ok(if replayed { None } else { claim })
+            },
+            storage_failure,
+        )
+    }
+
+    /// Keep the answer to a tool call that had no installed tool, so no
+    /// subtask exists for it. The child reads this same answer in every later
+    /// step, also when the installed tools change again. The first answer stays.
+    pub fn record_unexecuted_child_tool(&self, parent: &TaskRecord, tool_task_id: EntityId, answer: &serde_json::Value) -> Result<()> {
+        let authority = self.reserve_task_control(parent.task_id, "unexecuted-tool", &serde_json::json!({
+            "kind":"native.unexecuted_tool", "parent_id":parent.task_id, "task_id":tool_task_id, "answer":answer,
+        }))?;
+        authority.with_mutation(&self.ledger,
+            || {
+                let mut conn = self.ledger.conn.lock();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                authority.check(&tx, self.capabilities.incarnation, None)?;
+                self.check_dispatch_owner(&tx)?;
+                let mut task = read_task(&tx, parent.task_id)?.context("tool parent missing")?;
+                ensure!(task.task_revision == parent.task_revision && task.abort_request.is_none() && !task.is_terminal(),
+                    "child_tool_parent_inactive");
+                let answers = task.memos.entry(crate::model_child_budget::UNEXECUTED_TOOLS)
+                    .or_insert_with(|| serde_json::json!({}))
+                    .as_object_mut().context("invalid unexecuted tool answers")?;
+                if answers.contains_key(&tool_task_id.to_string()) { return Ok(()); }
+                answers.insert(tool_task_id.to_string(), answer.clone());
+                task.record_revision = task.record_revision.next();
+                let commit = CommitRef::new(self.ledger.ledger_id(), self.ledger.allocate_seq(&tx)?);
+                task.updated_commit = commit;
+                write_task(&tx, &task)?;
+                authority.record_admission(&tx, commit)?;
+                child_log(&tx, self, commit, 1)?;
+                tx.commit()?;
+                authority.materialized();
+                Ok(())
             },
             storage_failure,
         )
@@ -2633,13 +2678,15 @@ fn read_recovery_candidates_tx(conn: &rusqlite::Connection, after: &str) -> Resu
     }).collect()
 }
 
-fn task_has_operation(conn: &rusqlite::Connection, id: EntityId) -> Result<bool> {
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE json_extract(data,'$.task_id')=?1)",
+/// Whether an operation of this task has not ended yet.
+pub(crate) fn task_has_open_operation(conn: &rusqlite::Connection, id: EntityId) -> Result<bool> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM operations WHERE json_extract(data,'$.task_id')=?1
+                       AND json_extract(data,'$.state') IS NOT 'resolved')",
         [id.to_string()], |row| row.get(0))?)
 }
 
 /// One subject's unfinished delegated tasks outside its current branch which
-/// never armed an operation, with that subject's head. `held` names decision
+/// have no open operation, with that subject's head. `held` names decision
 /// positions which belong to an unreconciled action.
 fn abandoned_tasks(conn: &rusqlite::Connection, held: &HashSet<String>, limit: usize)
     -> Result<(Option<SubjectBranchHead>, Vec<TaskRecord>)>
@@ -2662,7 +2709,7 @@ fn abandoned_tasks(conn: &rusqlite::Connection, held: &HashSet<String>, limit: u
         if subject.as_ref().is_some_and(|head| head.agent_id != task.agent_id)
             || held.contains(&crate::authority::task_revision_position(&task)) { continue; }
         let head = read_head(conn, task.agent_id)?;
-        if task_in_current_branch(conn, &task, &head)? || task_has_operation(conn, task.task_id)? { continue; }
+        if task_in_current_branch(conn, &task, &head)? || task_has_open_operation(conn, task.task_id)? { continue; }
         subject = Some(head);
         found.push(task);
         if found.len() == limit { break; }
@@ -2743,23 +2790,44 @@ fn operation_exists(conn: &rusqlite::Connection, id: EntityId) -> Result<bool> {
         .is_some())
 }
 
-/// A child whose handler failed before it armed an operation has a definite
-/// answer: no claim starts it again and no effect is left to reconcile.
-const UNFINISHED_CHILDREN_SQL: &str = "SELECT 1 FROM tasks
-             WHERE json_extract(data,'$.owner.kind')='task'
-               AND json_extract(data,'$.owner.id')=?1
-               AND json_extract(data,'$.background')=0
-               AND json_extract(data,'$.state.status')!='terminal'
-               AND (json_extract(data,'$.memos.native_park') IS NOT 'handler_failed'
-                    OR EXISTS(SELECT 1 FROM operations AS o
-                              WHERE json_extract(o.data,'$.task_id')=tasks.task_id)) LIMIT 1";
+impl Store {
+    /// Whether any operation or task belongs to this task.
+    pub fn task_owns_work(&self, task_id: EntityId) -> Result<bool> {
+        Ok(self.ledger.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM operations WHERE json_extract(data,'$.task_id')=?1)
+                 OR EXISTS(SELECT 1 FROM tasks WHERE json_extract(data,'$.owner.kind')='task'
+                           AND json_extract(data,'$.owner.id')=?1)",
+            [task_id.to_string()], |row| row.get(0))?)
+    }
+}
 
+/// Whether a task still waits for work it owns. A handler that failed before
+/// it armed an operation is over: nothing was sent, and its park is never
+/// claimed again. Work such a child owned itself still counts.
 pub(crate) fn unfinished_children(conn: &rusqlite::Connection, task_id: EntityId) -> Result<bool> {
-    Ok(conn
-        .prepare_cached(UNFINISHED_CHILDREN_SQL)?
-        .query_row([task_id.to_string()], |_| Ok(()))
-        .optional()?
-        .is_some())
+    let mut open = conn.prepare_cached(
+        "SELECT task_id,
+                json_extract(data,'$.state.status')='pending'
+                AND json_extract(data,'$.memos.native_park') IS 'handler_failed'
+                AND NOT EXISTS(SELECT 1 FROM operations
+                               WHERE json_extract(operations.data,'$.task_id')=tasks.task_id)
+         FROM tasks
+         WHERE json_extract(data,'$.owner.kind')='task'
+           AND json_extract(data,'$.owner.id')=?1
+           AND json_extract(data,'$.background')=0
+           AND json_extract(data,'$.state.status')!='terminal'",
+    )?;
+    let mut owners = vec![task_id.to_string()];
+    while let Some(owner) = owners.pop() {
+        let mut rows = open.query([owner])?;
+        while let Some(row) = rows.next()? {
+            if !row.get::<_, bool>(1)? {
+                return Ok(true);
+            }
+            owners.push(row.get(0)?);
+        }
+    }
+    Ok(false)
 }
 
 fn child_log(tx: &Transaction<'_>, store: &Store, commit: CommitRef, count: i64) -> Result<()> {

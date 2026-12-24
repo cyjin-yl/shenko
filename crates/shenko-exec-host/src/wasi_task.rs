@@ -56,7 +56,7 @@ const CONTRACT: &[u8] =
       deadline outcomes, freeze explicit network grants before T1 and open their sockets only \
       after arming, and retain unknown file or network effects without replay or false settlement";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WasiExecInput {
     /// Tool name, or name@version when several versions are installed.
@@ -89,7 +89,7 @@ struct WasiExecInput {
 /// answer for the model. Distinct from genuine store/IO faults which are
 /// handler errors worth parking for.
 #[derive(Debug)]
-enum PrepareError {
+pub(crate) enum PrepareError {
     Refusal(String),
     Fault(anyhow::Error),
 }
@@ -252,6 +252,80 @@ impl WasiExecHandler {
         }
     }
 
+    /// Whether a plain tool name resolves in this installation's inventory.
+    pub(crate) fn selects(&self, tool: &str) -> bool {
+        Node::open_inspect(&self.data_dir.join("node"))
+            .ok()
+            .flatten()
+            .and_then(|node| node.tool_unit_facts().ok())
+            .is_some_and(|facts| resolve_tool(&facts, tool).is_ok())
+    }
+
+    /// Find an installed tool in this installation's own inventory.
+    pub(crate) fn open_tool(
+        &self,
+        tool: &str,
+        generation: &RuntimeGeneration,
+    ) -> std::result::Result<(Node, shenko_wasm::ToolRecord), PrepareError> {
+        // Resolution errors are explicit and recorded as the task's result,
+        // never a silent fallback to a host binary. Resolution reads only
+        // this installation's own node inventory — a dropped foreign tools/
+        // directory has no effect because the records are unit facts. A
+        // missing inventory resolves against zero installed tools, which
+        // still produces the honest TOOL_UNSUPPORTED/TOOL_UNAVAILABLE answers.
+        let node = Node::open_inspect(&self.data_dir.join("node")).map_err(PrepareError::Fault)?;
+        let facts = match &node {
+            Some(node) => node.tool_unit_facts().map_err(PrepareError::Fault)?,
+            None => Vec::new(),
+        };
+        let (record, _) = resolve_tool(&facts, tool)
+            .map_err(|error| PrepareError::Refusal(error.to_string()))?;
+        let node = node.ok_or_else(|| {
+            PrepareError::Fault(anyhow::anyhow!(
+                "no node installation at {}/node; run `shenko start` once",
+                self.data_dir.display()
+            ))
+        })?;
+        // Installation binding: the node must belong to this subject, the same
+        // check node_sync::open_node enforces on the writable path. A
+        // transplanted sibling installation's node/ cannot lend its tool
+        // records into this home's mounts.
+        let expected = self.expected_node_identity().map_err(PrepareError::Fault)?;
+        let actual = node.local_identity().map_err(PrepareError::Fault)?;
+        if actual != expected {
+            return Err(PrepareError::Refusal(
+                "INSTALLATION_IDENTITY_MISMATCH: node identity does not match \
+                 this installation's subject binding; reconcile before exec"
+                    .into(),
+            ));
+        }
+        // Durable plugin-root lifecycle admission: if this tool version is
+        // governed by a durable PluginRootRecord, only an Attached installation
+        // in the current runtime generation may admit new calls. Retired or
+        // unattached plugins are refused loudly while keeping historical
+        // receipts readable.
+        self.enforce_plugin_root_lifecycle(&record, generation)?;
+        Ok((node, record))
+    }
+
+    /// Read and verify an installed tool's module bytes.
+    pub(crate) fn tool_bytes(
+        &self,
+        node: &Node,
+        record: &shenko_wasm::ToolRecord,
+    ) -> std::result::Result<(Vec<u8>, shenko_wasm::ModuleInspection), PrepareError> {
+        match record.artifact.kind {
+            shenko_wasm::ToolArtifactKind::NodeInline => {
+                tool_module(node, record).map_err(PrepareError::Fault)
+            }
+            shenko_wasm::ToolArtifactKind::ContentStore => {
+                let content = shenko_wasm::CasToolContentStore::new(&self.store.cas);
+                shenko_wasm::tool_module_with_store(node, record, &content)
+                    .map_err(PrepareError::Fault)
+            }
+        }
+    }
+
     /// Validate the invocation input, resolve the tool record and return the
     /// frozen input plus the module bytes. Resolution failures are `Refusal`
     /// (recorded as the task's explicit result); store/IO faults are `Fault`.
@@ -290,44 +364,8 @@ impl WasiExecHandler {
         })();
         let (input, stdin) = parsed.map_err(PrepareError::Fault)?;
 
-        // Resolution errors are explicit and recorded as the task's result,
-        // never a silent fallback to a host binary. Resolution reads only
-        // this installation's own node inventory — a dropped foreign tools/
-        // directory has no effect because the records are unit facts. A
-        // missing inventory resolves against zero installed tools, which
-        // still produces the honest TOOL_UNSUPPORTED/TOOL_UNAVAILABLE answers.
-        let node = Node::open_inspect(&self.data_dir.join("node")).map_err(PrepareError::Fault)?;
-        let facts = match &node {
-            Some(node) => node.tool_unit_facts().map_err(PrepareError::Fault)?,
-            None => Vec::new(),
-        };
-        let (record, _) = resolve_tool(&facts, &input.tool)
-            .map_err(|error| PrepareError::Refusal(error.to_string()))?;
-        let node = node.ok_or_else(|| {
-            PrepareError::Fault(anyhow::anyhow!(
-                "no node installation at {}/node; run `shenko start` once",
-                self.data_dir.display()
-            ))
-        })?;
-        // Installation binding: the node must belong to this subject, the same
-        // check node_sync::open_node enforces on the writable path. A
-        // transplanted sibling installation's node/ cannot lend its tool
-        // records into this home's mounts.
-        let expected = self.expected_node_identity().map_err(PrepareError::Fault)?;
-        let actual = node.local_identity().map_err(PrepareError::Fault)?;
-        if actual != expected {
-            return Err(PrepareError::Refusal(
-                "INSTALLATION_IDENTITY_MISMATCH: node identity does not match \
-                 this installation's subject binding; reconcile before exec"
-                    .into(),
-            ));
-        }
-        // Durable plugin-root lifecycle admission: if this tool version is
-        // governed by a durable PluginRootRecord, only an Attached installation
-        // in the current runtime generation may admit new calls. Retired or
-        // unattached plugins are refused loudly while keeping historical
-        // receipts readable.
-        self.enforce_plugin_root_lifecycle(&record, &invocation.task_invocation.software_generation)?;
+        let (node, record) =
+            self.open_tool(&input.tool, &invocation.task_invocation.software_generation)?;
         // The frozen mount closure this run will actually hand the guest.
         let mounts = input.mount_profile.resolve(&self.mounts);
         // A package's declared requirements are admitted against that real
@@ -369,16 +407,7 @@ impl WasiExecHandler {
         // inline artifact is the unit's own object, and an out-of-line artifact
         // is reassembled from its verified chunk objects in the installation's
         // content store. Neither path is trusted before this re-verification.
-        let (bytes, inspection) = match record.artifact.kind {
-            shenko_wasm::ToolArtifactKind::NodeInline => {
-                tool_module(&node, &record).map_err(PrepareError::Fault)?
-            }
-            shenko_wasm::ToolArtifactKind::ContentStore => {
-                let content = shenko_wasm::CasToolContentStore::new(&self.store.cas);
-                shenko_wasm::tool_module_with_store(&node, &record, &content)
-                    .map_err(PrepareError::Fault)?
-            }
-        };
+        let (bytes, inspection) = self.tool_bytes(&node, &record)?;
         let resolved_tool = ResolvedTool {
             name: record.name,
             version: record.version,
@@ -415,7 +444,7 @@ impl WasiExecHandler {
     fn expected_node_identity(&self) -> Result<Option<shenko_node::Identity>> {
         let live = self.store.installation_binding()?;
         let active_db = resolve_live_slot_db(&self.data_dir)?;
-        let current = Store::inspect_installation_binding(&active_db)?;
+        let current = self.store.installation_binding_at(&active_db)?;
         ensure!(live == current,
             "INSTALLATION_IDENTITY_MISMATCH: managed home database no longer matches the live Store");
         Ok(live.subject.map(|subject| shenko_node::Identity {
@@ -990,6 +1019,10 @@ impl WasiExecHandler {
 
 #[async_trait]
 impl NativeTaskHandler for WasiExecHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<WasiExecInput>()
+    }
+
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {

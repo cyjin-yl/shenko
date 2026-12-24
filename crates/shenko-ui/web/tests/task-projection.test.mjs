@@ -20,7 +20,7 @@ const { collectThreads, isAttentionTask, isDelegation, trajectoryMessages, text 
 );
 const subject = { id: 'subject', name: 'Subject', role: 'subject' };
 const at = '2026-11-13T00:00:00.000Z';
-const task = { task_id: 'future-task', kind: 'future.plugin.research', role: 'delegation', state: 'running', created_at: at };
+const task = { task_id: 'future-task', kind: 'future.plugin.research', role: 'delegation', state: 'running', created_at: at, goal: 'Read the retained source.' };
 
 function trajectory(record) {
   return {
@@ -28,6 +28,7 @@ function trajectory(record) {
     input: { goal: 'Read the retained source.' },
     brief: 'Read the retained source.',
     children: [{ task_id: 'tool-one', kind: 'future.plugin.read', role: 'tool', state: 'succeeded', created_at: at }],
+    tool_results: { 'call-one': { task_id: 'tool-one', state: 'terminal', outcome: 'succeeded', text: '{"found":"original text"}', truncated: false } },
     operations: [{
       operation_id: 'step-one', operation_name: 'model.child.generate.v1', logical_key: 'step/0',
       state: 'resolved', outcome: 'succeeded', attempts: 1, record_status: 'sealed', record,
@@ -55,8 +56,8 @@ test('canonical child display is rendered verbatim and controls use their struct
   const text = '  literal whitespace\r\n```text\n[tool:example:1] {}\n[reply] literal data\n```\n"[delegate] JSON string"\n';
   const record = {
     schema_version: 1, step_index: 0, text, text_truncated: false,
-    tool_calls: [{ kind: 'future.plugin.read', input: { path: 'original' } }],
-    question: 'Which original?', reply: { body: 'PRIVATE_CONTROL_PAYLOAD' },
+    tool_calls: [{ kind: 'future.plugin.read', call_id: 'call-one', input: { path: 'original' } }],
+    question: 'Which original?', reply: { body: 'Sent to the group.' }, reasoning: 'Look at the source first.',
     dialogue: [{ message: 'Keep exact source bytes.' }], usage: { output_tokens: 9 },
     output_ref: { digest: 'raw-reference' },
   };
@@ -66,8 +67,18 @@ test('canonical child display is rendered verbatim and controls use their struct
   assert.equal(messages.find((message) => message.key === 'step-one-text')?.text, text);
   assert.equal(messages.find((message) => message.key === 'step-one-question')?.text, record.question);
   assert.equal(messages.find((message) => message.key === 'step-one-dialogue-0')?.text, record.dialogue[0].message);
-  assert.ok(messages.some((message) => message.from.role === 'tool' && message.text.includes('future.plugin.read')));
-  assert.ok(!messages.some((message) => message.text.includes('PRIVATE_CONTROL_PAYLOAD')));
+  assert.equal(messages.find((message) => message.key === 'step-one-reply')?.text, record.reply.body);
+  const works = messages.filter((message) => message.work).map((message) => message.work);
+  assert.deepEqual(works.map((work) => work.kind), ['thinking', 'tool'], 'thinking comes before the call, and the call is shown once');
+  assert.equal(works[0].blocks[0].text, record.reasoning);
+  assert.equal(works[1].title, 'future.plugin.read');
+  assert.match(works[1].blocks[0].text, /"path": "original"/);
+  assert.match(works[1].blocks[1].text, /"found": "original text"/);
+  const refused = trajectoryMessages(trajectory({ schema_version: 1, step_index: 0, text: '', tool_calls: [],
+    calls: [{ id: 'c', name: 'nothing', arguments: { a: 1 }, action: { type: 'rejected', reason: 'no such tool' } }] }), subject)
+    .find((message) => message.work);
+  assert.equal(refused.work.failed, true);
+  assert.equal(refused.work.blocks[1].text, 'no such tool');
   assert.deepEqual(trace, original, 'rendering never rewrites sealed evidence');
 });
 
@@ -83,7 +94,7 @@ test('delegation threads use only the current task brief and never render sealed
       ],
       input_plan_ref: { digest: 'private-s0-reference' },
     },
-    children: [], operations: [],
+    children: [], operations: [], tool_results: {},
   };
   assert.equal(trajectoryMessages(trace, subject)[0].text, brief);
   const unavailable = trajectoryMessages({ ...trace, brief: null }, subject)[0];
@@ -116,10 +127,12 @@ test('delegation threads are named by their frozen labels and a finished team is
       member('a', 'A', 'terminal'), member('b', 'B', 'terminal'),
       { ...task, task_id: 'named', name: 'Sorter', goal: 'Merge two observations.' },
       { ...task, task_id: 'goal-only', goal: 'Verify the config order.', state: 'waiting' },
-      { ...task, task_id: 'bare', state: 'terminal' },
+      { ...task, task_id: 'bare', kind: 'model.child', goal: undefined, state: 'terminal' },
+      { ...task, task_id: 'own-tool', kind: 'context.notebook', goal: undefined },
     ],
   });
   const byId = Object.fromEntries(threads.map((thread) => [thread.id, thread]));
+  assert.equal(byId['delegation:own-tool'], undefined, 'a tool the subject called itself is nobody to talk to');
   const team = threads.find((thread) => thread.id.startsWith('team:'));
   assert.equal(team.active, false);
   assert.equal(byId['delegation:named'].title, 'Sorter');

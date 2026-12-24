@@ -104,9 +104,28 @@ async fn reply(socket: &mut TcpStream, model: &str) {
 }
 
 async fn reply_text(socket: &mut TcpStream, text: &str) {
+    reply_calls(socket, text, &[]).await;
+}
+
+/// The provider name of a registered tool at version 1.
+fn tool_name(kind: &str) -> String {
+    shenko_types::tool::provider_tool_name("task", kind, 1)
+}
+
+/// One completion that carries its calls in the provider's own tool channel.
+async fn reply_calls(socket: &mut TcpStream, text: &str, calls: &[(String, serde_json::Value)]) {
+    let tool_calls: Vec<_> = calls.iter().enumerate().map(|(index, (name, arguments))| serde_json::json!({
+        "id":format!("call_{index}"), "type":"function",
+        // A string stands for arguments the model wrote badly.
+        "function":{"name":name, "arguments":arguments.as_str().map_or_else(|| arguments.to_string(), str::to_owned)},
+    })).collect();
+    let mut message = serde_json::json!({"role":"assistant", "content":text});
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = tool_calls.into();
+    }
     let raw = serde_json::json!({
-        "id":"scripted-loopback-result", "choices":[{"message":{"role":"assistant",
-            "content":text},"finish_reason":"stop"}],
+        "id":"scripted-loopback-result",
+        "choices":[{"message":message, "finish_reason":if calls.is_empty() { "stop" } else { "tool_calls" }}],
         "usage":{"prompt_tokens":12,"completion_tokens":7},
     })
     .to_string();
@@ -130,13 +149,13 @@ async fn nested_siblings_share_durable_budget_and_leave_room_for_final_text() ->
         "model":"nested-child", "profile_id":"local.openai.chat_completions", "max_tokens":64,
         "budget":{"max_total_tokens":512,"max_steps":1,"max_tool_calls":0},
     });
-    let batch = format!("[tool:model.child:1] {nested}\n[tool:model.child:1] {nested}");
+    let batch = [(tool_name("model.child"), nested.clone()), (tool_name("model.child"), nested)];
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
         // These are the three stages of one parent/nested/parent execution.
         let (mut first, wire) = read_wire(&listener).await;
         wires_tx.send(wire)?;
-        reply_text(&mut first, &batch).await;
+        reply_calls(&mut first, "", &batch).await;
         let (mut child, wire) = read_wire(&listener).await;
         wires_tx.send(wire)?;
         reply_text(&mut child, "The supplied fact was read.").await;
@@ -203,7 +222,7 @@ async fn nested_siblings_share_durable_budget_and_leave_room_for_final_text() ->
     let call_id = result["transcript"][0]["tool_calls"][1]["call_id"]
         .as_str()
         .context("refused call id")?;
-    let refused_id = crate::model_child::tool_task_id(call_id);
+    let refused_id = shenko_store::child_tool_task_id(call_id);
     assert!(store.get_task(refused_id)?.is_none());
     assert!(
         store
@@ -229,20 +248,24 @@ async fn nested_siblings_share_durable_budget_and_leave_room_for_final_text() ->
     Ok(())
 }
 
-/// Terminal transport success with malformed controls permits bounded
-/// repair, including for a zero-tool child; it never becomes Completed.
+/// A call that names no offered tool, or whose arguments are not JSON, runs
+/// nothing. The child reads why and may repair it within the same finite
+/// budget; refused calls never become Completed.
 #[tokio::test]
-async fn invalid_child_controls_exhaust_the_same_finite_repair_budget() -> anyhow::Result<()> {
+async fn refused_child_calls_exhaust_the_same_finite_repair_budget() -> anyhow::Result<()> {
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = format!("http://{}", listener.local_addr()?);
     let server = tokio::spawn(async move {
         let (mut original, _) = read_wire(&listener).await;
-        reply_text(&mut original, "[tool:host.printf:0] {").await;
+        reply_calls(&mut original, "", &[("host_printf".into(), serde_json::json!({}))]).await;
         let (mut repair, wire) = read_wire(&listener).await;
-        assert!(wire["messages"].to_string().contains("control_rejected"));
-        reply_text(&mut repair, "[tool:host.printf:0] {").await;
+        let messages = wire["messages"].as_array().unwrap();
+        let answer = messages.iter().find(|message| message["role"] == "tool").unwrap();
+        assert_eq!(answer["tool_call_id"], "call_0");
+        assert!(answer["content"].as_str().unwrap().contains("没有名为 host_printf 的工具"), "{answer}");
+        reply_calls(&mut repair, "", &[("ask".into(), "{\"question\":".into())]).await;
     });
     let (broker, handle) =
         Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
@@ -290,18 +313,8 @@ async fn invalid_child_controls_exhaust_the_same_finite_repair_budget() -> anyho
     );
     for record in result["transcript"].as_array().unwrap() {
         assert!(record["complete"].as_bool().unwrap());
-        assert!(
-            !record["protocol_errors"]
-                .as_array()
-                .context("structural diagnostics")?
-                .is_empty()
-        );
-        let output: shenko_types::object::ObjectRef =
-            serde_json::from_value(record["output_ref"].clone())?;
-        assert_eq!(
-            store.cas.read_object(&output.digest)?,
-            b"[tool:host.printf:0] {"
-        );
+        assert_eq!(record["calls"][0]["action"]["type"], "rejected", "{record}");
+        assert!(record["question"].is_null() && record["tool_calls"].as_array().unwrap().is_empty());
     }
     native.close_and_join(0).await;
     run.abort();
@@ -373,10 +386,10 @@ fn child_step(store: &Store, task_id: EntityId) -> shenko_types::operation::Oper
         .expect("the child run has at least one model step")
 }
 
-/// The receipt sink decodes the complete response before bounding public
-/// display text. Late reference definitions and real controls both survive.
+/// The visible text is bounded for display and kept whole beside it. Text
+/// that looks like a call stays text; the calls travel in their own channel.
 #[test]
-fn child_step_decodes_late_references_before_bounding_display_text() -> anyhow::Result<()> {
+fn child_step_bounds_display_text_and_keeps_calls_apart() -> anyhow::Result<()> {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -386,19 +399,14 @@ fn child_step_decodes_late_references_before_bounding_display_text() -> anyhow::
             let display_limit = 64 * 1024;
             let leading = "[tool:example.read:1] {}\n\n";
             let padding = "x".repeat(display_limit - 1 - leading.len());
-            // The display bound falls inside this multibyte character. The reference
-            // definition and genuine controls are all beyond the retention bound.
-            let literal = format!("{leading}{padding}界 continued evidence\n\n[tool:example.read:1]: /original\n\n");
-            let raw = format!("{literal}[reply] Retained reply\n[ask] Which source?\n");
+            // The display bound falls inside this multibyte character.
+            let raw = format!("{leading}{padding}界 continued evidence\n");
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let endpoint = format!("http://{}", listener.local_addr()?);
-            let body = serde_json::json!({"choices":[{"message":{"role":"assistant",
-                "content":raw},"finish_reason":"stop"}],
-                "usage":{"prompt_tokens":12,"completion_tokens":7}}).to_string();
+            let text = raw.clone();
             let server = tokio::spawn(async move {
                 let (mut socket, wire) = read_wire(&listener).await;
-                socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await?;
-                socket.shutdown().await?;
+                reply_calls(&mut socket, &text, &[("ask".into(), serde_json::json!({"question":"Which source?"}))]).await;
                 Ok::<_, std::io::Error>(wire)
             });
             let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
@@ -424,11 +432,11 @@ fn child_step_decodes_late_references_before_bounding_display_text() -> anyhow::
             let normalized = receipt.normalized_ref.as_ref().context("the receipt retains its normalized step record")?;
             let record: serde_json::Value = serde_json::from_slice(
                 &store.cas.read_object(&normalized.digest)?)?;
-            assert_eq!(record["text"].as_str(), Some(&literal[..display_limit - 1]));
+            assert_eq!(record["text"].as_str(), Some(&raw[..display_limit - 1]));
             assert_eq!(record["text_truncated"], true);
             assert_eq!(record["complete"], true);
             assert_eq!(record["tool_calls"], serde_json::json!([]));
-            assert_eq!(record["reply"]["body"], "Retained reply");
+            assert_eq!(record["reasoning"], serde_json::Value::Null);
             assert_eq!(record["question"], "Which source?");
             let output_ref: shenko_types::object::ObjectRef = serde_json::from_value(record["output_ref"].clone())?;
             assert_eq!(output_ref.bytes, raw.len() as u64);
@@ -475,7 +483,9 @@ async fn assert_failed_generation(truncated: bool) -> anyhow::Result<()> {
             wires_tx.send(wire).unwrap();
             let (status, body) = if truncated {
                 ("200 OK", serde_json::json!({"choices":[{"message":{"role":"assistant",
-                    "content":"[reply] incomplete answer must not publish"},"finish_reason":"length"}]}).to_string())
+                    "content":"incomplete answer must not publish",
+                    "tool_calls":[{"id":"call_0","type":"function","function":{"name":"reply","arguments":"{\"text\":\"incomplete\"}"}}]},
+                    "finish_reason":"length"}]}).to_string())
             } else {
                 (
                     "404 Not Found",
@@ -551,7 +561,7 @@ async fn assert_failed_generation(truncated: bool) -> anyhow::Result<()> {
     if truncated {
         assert_eq!(
             raw["response"]["content"],
-            "[reply] incomplete answer must not publish"
+            "incomplete answer must not publish"
         );
         assert_eq!(raw["response"]["stop_reason"], "length");
     } else {
@@ -1764,19 +1774,16 @@ async fn child_contributions_survive_registry_replacement_and_reopen_without_reu
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let mut release = Some(release_rx);
-        for text in [
-            "[tool:fixture.missing:1] {}",
-            "finished the finite observation",
+        for (text, calls) in [
+            ("", vec![(tool_name("fixture.missing"), serde_json::json!({}))]),
+            ("finished the finite observation", vec![]),
         ] {
             let (mut socket, wire) = read_wire(&listener).await;
             wires_tx.send(wire).unwrap();
             if let Some(release) = release.take() {
                 release.await.unwrap();
             }
-            let raw = serde_json::json!({"choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
-                "usage":{"prompt_tokens":12,"completion_tokens":7}}).to_string();
-            socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
+            reply_calls(&mut socket, text, &calls).await;
         }
     });
     let (broker, handle) = Broker::with_local_provider(
@@ -1972,7 +1979,7 @@ async fn child_contributions_survive_registry_replacement_and_reopen_without_reu
         .as_ref()
         .context("first step record is sealed")?;
     assert_eq!(
-        first["tool_calls"].as_array().map(Vec::len),
+        first["calls"].as_array().map(Vec::len),
         Some(1),
         "{first}"
     );
@@ -2626,19 +2633,13 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
-        for text in ["[ask] 要观察哪个数据集？", "数据集 alpha 的观察完成"] {
+        for (text, calls) in [
+            ("", vec![("ask".to_owned(), serde_json::json!({"question":"要观察哪个数据集？"}))]),
+            ("数据集 alpha 的观察完成", vec![]),
+        ] {
             let (mut socket, wire) = read_wire(&listener).await;
             wires_tx.send(wire).unwrap();
-            let raw = serde_json::json!({
-                "choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
-                "usage":{"prompt_tokens":12,"completion_tokens":7},
-            })
-            .to_string();
-            socket
-                .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes())
-                .await
-                .unwrap();
-            socket.shutdown().await.unwrap();
+            reply_calls(&mut socket, text, &calls).await;
         }
     });
     let (broker, handle) = Broker::with_local_provider(
@@ -2868,12 +2869,13 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         .as_array()
         .unwrap()
         .iter()
-        .map(|message| message["content"].as_str().unwrap_or_default().to_owned())
+        .map(|message| if message["tool_calls"].is_array() { message["tool_calls"].to_string() }
+            else { message["content"].as_str().unwrap_or_default().to_owned() })
         .collect();
     assert!(
         rendered
             .iter()
-            .any(|content| content.contains("[ask] 要观察哪个数据集？")),
+            .any(|content| content.contains("要观察哪个数据集？")),
         "the continued discussion reads the question it asked: {rendered:?}"
     );
     assert!(
@@ -2888,7 +2890,7 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         .unwrap();
     let question_turn = rendered
         .iter()
-        .position(|content| content.contains("[ask] 要观察哪个数据集？"))
+        .position(|content| content.contains("要观察哪个数据集？"))
         .unwrap();
     assert!(
         question_turn < answer_turn,
@@ -2987,12 +2989,7 @@ async fn a_child_question_is_delivered_to_the_subject_inbox() -> anyhow::Result<
     let server = tokio::spawn(async move {
         let (mut socket, wire) = read_wire(&listener).await;
         wire_tx.send(wire).unwrap();
-        let raw = serde_json::json!({
-            "choices":[{"message":{"role":"assistant","content":"[ask] 要观察哪个数据集？"},"finish_reason":"stop"}],
-            "usage":{"prompt_tokens":12,"completion_tokens":7},
-        }).to_string();
-        socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await.unwrap();
-        socket.shutdown().await.unwrap();
+        reply_calls(&mut socket, "", &[("ask".into(), serde_json::json!({"question":"要观察哪个数据集？"}))]).await;
     });
     let (broker, handle) =
         Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
@@ -3096,18 +3093,14 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
         let (mut socket, wire) = read_wire(&listener).await;
         sent.send(wire)?;
         release_rx.await?;
-        let question = if needs_decision {
-            "[ask] Which source?\n"
+        if needs_decision {
+            reply_calls(&mut socket, "scripted answer for decided-child", &[
+                ("tell".into(), serde_json::json!({"to":"乙","message":"sealed final observation"})),
+                ("ask".into(), serde_json::json!({"question":"Which source?"})),
+            ]).await;
         } else {
-            ""
-        };
-        let raw = serde_json::json!({
-            "choices":[{"message":{"role":"assistant",
-                "content":format!("scripted answer for decided-child\n[tell:乙] sealed final observation\n{question}")},"finish_reason":"stop"}],
-            "usage":{"prompt_tokens":12,"completion_tokens":7},
-        }).to_string();
-        socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await?;
-        socket.shutdown().await?;
+            reply_text(&mut socket, "scripted answer for decided-child").await;
+        }
         // Metadata probes stay separate; only another generation is a resend.
         let (_socket, _) = read_wire(&listener).await;
         sent.send(serde_json::json!({"unexpected":"second send"}))?;
@@ -3300,50 +3293,53 @@ async fn decided_run_reopens_with_its_sealed_tell(needs_decision: bool) -> anyho
     );
     assert_eq!(
         result.result.as_ref().unwrap()["answer"],
-        "scripted answer for decided-child\n"
+        "scripted answer for decided-child"
     );
     if needs_decision {
         assert_eq!(result.result.as_ref().unwrap()["question"], "Which source?");
     }
+    // A step that asks also told its peer; a plain answer carries no calls.
     let outbox = reopened.peer_outbox(task.task_id)?;
     assert_eq!(
         outbox.len(),
-        1,
+        usize::from(needs_decision),
         "the final step's tell is settled before returning"
     );
-    assert_eq!(outbox[0].state, "delivered");
-    assert_eq!(outbox[0].recipient_task_id, Some(peer.task_id));
-    let inbox = reopened.pending_child_dialogue(peer.task_id)?;
-    assert_eq!(inbox.len(), 1);
-    assert_eq!(inbox[0].intent_id, outbox[0].message_id);
-    assert_eq!(inbox[0].message, "sealed final observation");
-    assert_eq!(inbox[0].sender_step_id, original_step.operation_id);
-    assert_eq!(inbox[0].sender_task_id, Some(task.task_id));
-    assert_eq!(
-        inbox[0].target_invocation_id,
-        Some(receiving.invocation.invocation_id)
-    );
-    assert_eq!(
-        reopened.consume_child_dialogue(peer.task_id, &[outbox[0].message_id])?,
-        1
-    );
-    let replay = shenko_store::child::PeerMessage {
-        message_id: outbox[0].message_id,
-        sender_task_id: task.task_id,
-        sender_name: "甲".into(),
-        sender_operation_id: original_step.operation_id,
-        step_index: 0,
-        to: "乙".into(),
-        recipient_task_id: Some(peer.task_id),
-        unresolved_reason: None,
-        message: "sealed final observation".into(),
-    };
-    let before_replay = reopened.current_commit_seq()?;
-    assert_eq!(
-        reopened.deliver_peer_dialogue(&claim.invocation, &replay)?,
-        outbox[0]
-    );
-    assert_eq!(reopened.current_commit_seq()?, before_replay);
+    if needs_decision {
+        assert_eq!(outbox[0].state, "delivered");
+        assert_eq!(outbox[0].recipient_task_id, Some(peer.task_id));
+        let inbox = reopened.pending_child_dialogue(peer.task_id)?;
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].intent_id, outbox[0].message_id);
+        assert_eq!(inbox[0].message, "sealed final observation");
+        assert_eq!(inbox[0].sender_step_id, original_step.operation_id);
+        assert_eq!(inbox[0].sender_task_id, Some(task.task_id));
+        assert_eq!(
+            inbox[0].target_invocation_id,
+            Some(receiving.invocation.invocation_id)
+        );
+        assert_eq!(
+            reopened.consume_child_dialogue(peer.task_id, &[outbox[0].message_id])?,
+            1
+        );
+        let replay = shenko_store::child::PeerMessage {
+            message_id: outbox[0].message_id,
+            sender_task_id: task.task_id,
+            sender_name: "甲".into(),
+            sender_operation_id: original_step.operation_id,
+            step_index: 0,
+            to: "乙".into(),
+            recipient_task_id: Some(peer.task_id),
+            unresolved_reason: None,
+            message: "sealed final observation".into(),
+        };
+        let before_replay = reopened.current_commit_seq()?;
+        assert_eq!(
+            reopened.deliver_peer_dialogue(&claim.invocation, &replay)?,
+            outbox[0]
+        );
+        assert_eq!(reopened.current_commit_seq()?, before_replay);
+    }
     assert!(reopened.pending_child_dialogue(peer.task_id)?.is_empty());
     assert_eq!(
         reopened
@@ -3392,30 +3388,19 @@ async fn a_nested_child_cannot_widen_its_parents_granted_tools() -> anyhow::Resu
     let endpoint = format!("http://{}", listener.local_addr()?);
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
-        for text in [
-            format!(
-                "[tool:model.child:1] {}",
-                serde_json::json!({
-                    "goal": "嵌套观察。",
-                    "system_prompt": "不要扩大能力。",
-                    "model": "nested-child",
-                    "max_tokens": 32,
-                    "tools": [{"kind": "fixture.not_granted", "definition_version": 1}],
-                })
-            ),
-            "没有可执行的嵌套委派，如实交回。".to_string(),
+        for (text, calls) in [
+            ("", vec![(tool_name("model.child"), serde_json::json!({
+                "goal": "嵌套观察。",
+                "system_prompt": "不要扩大能力。",
+                "model": "nested-child",
+                "max_tokens": 32,
+                "tools": [{"kind": "fixture.not_granted", "definition_version": 1}],
+            }))]),
+            ("没有可执行的嵌套委派，如实交回。", vec![]),
         ] {
             let (mut socket, wire) = read_wire(&listener).await;
             wires_tx.send(wire)?;
-            let raw = serde_json::json!({
-                "choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
-                "usage":{"prompt_tokens":12,"completion_tokens":7},
-            })
-            .to_string();
-            socket
-                .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes())
-                .await?;
-            socket.shutdown().await?;
+            reply_calls(&mut socket, text, &calls).await;
         }
         Ok::<(), anyhow::Error>(())
     });
@@ -3486,7 +3471,7 @@ async fn a_nested_child_cannot_widen_its_parents_granted_tools() -> anyhow::Resu
         .collect();
     let refusal = rendered
         .iter()
-        .find(|content| content.starts_with("[tool_result:model.child:1]"))
+        .find(|content| content.starts_with("not_allowed "))
         .with_context(|| format!("the child never read its refusal: {rendered:?}"))?;
     assert!(
         refusal.contains("may not request a tool its own parent was not granted"),
@@ -3552,29 +3537,24 @@ async fn team_members_talk_directly_and_share_one_prompt_prefix() {
         loop {
             let (mut socket, wire) = read_wire(&listener).await;
             let body = wire.to_string();
-            let text = match wire["model"].as_str().unwrap_or_default() {
+            let call = |name: &str, arguments| (name.to_owned(), arguments);
+            let (text, calls) = match wire["model"].as_str().unwrap_or_default() {
                 "team-a" if body.contains("来自 乙 的消息") => {
-                    "完成：第 3 列需要补齐，乙已确认。"
+                    ("完成：第 3 列需要补齐，乙已确认。", vec![])
                 }
-                "team-a" => {
-                    "我先把检查结果告诉乙。\n[tell:乙] alpha 数据集第 3 列有缺失。\n[tell:丙] 你好\n[wait] 乙的复核"
-                }
-                _ if body.contains("来自 甲 的消息") => {
-                    "[tell:甲] 收到，复核一致：第 3 列需要补齐。\n结论：补齐第 3 列。"
-                }
-                _ => "[wait] 甲的检查结果",
+                "team-a" => ("我先把检查结果告诉乙。", vec![
+                    call("tell", serde_json::json!({"to":"乙","message":"alpha 数据集第 3 列有缺失。"})),
+                    call("tell", serde_json::json!({"to":"丙","message":"你好"})),
+                    call("wait", serde_json::json!({"waiting_for":"乙的复核"})),
+                ]),
+                _ if body.contains("给 甲：已送达") => ("结论：补齐第 3 列。", vec![]),
+                _ if body.contains("来自 甲 的消息") => ("", vec![
+                    call("tell", serde_json::json!({"to":"甲","message":"收到，复核一致：第 3 列需要补齐。"})),
+                ]),
+                _ => ("", vec![call("wait", serde_json::json!({"waiting_for":"甲的检查结果"}))]),
             };
             wires_tx.send(wire).unwrap();
-            let raw = serde_json::json!({
-                "choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
-                "usage":{"prompt_tokens":12,"completion_tokens":7},
-            })
-            .to_string();
-            socket
-                .write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes())
-                .await
-                .unwrap();
-            socket.shutdown().await.unwrap();
+            reply_calls(&mut socket, text, &calls).await;
         }
     });
     let (broker, handle) =
@@ -3678,7 +3658,7 @@ async fn team_members_talk_directly_and_share_one_prompt_prefix() {
     };
     let (a, b) = (of("team-a"), of("team-b"));
     assert_eq!(a.len(), 2, "甲: tell and wait, then the answer");
-    assert_eq!(b.len(), 2, "乙: one step to wait or answer, one to finish");
+    assert!((2..=3).contains(&b.len()), "乙: maybe a wait, a tell, then the answer");
 
     // One prefix for the team: the prompts differ only in the last line.
     let (prompt_a, prompt_b) = (system(a[0]), system(b[0]));
@@ -3724,7 +3704,7 @@ async fn team_members_talk_directly_and_share_one_prompt_prefix() {
         "甲 never read 乙's answer"
     );
     assert!(
-        final_a.contains("[投递回执] 给 乙：已送达；给 丙：未送达（团队里没有这个名字）"),
+        final_a.contains("给 乙：已送达") && final_a.contains("给 丙：未送达（团队里没有这个名字）"),
         "甲 never read honest receipts: {final_a}"
     );
     assert!(
@@ -3990,19 +3970,13 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
     let endpoint = format!("http://{}", listener.local_addr()?);
     let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
     let server = tokio::spawn(async move {
-        for text in [
-            "[tool:fixture.unsettled:1] {\"payload\":\"one attempt\"}",
-            "The original effect remains unknown.",
+        for (text, calls) in [
+            ("", vec![(tool_name("fixture.unsettled"), serde_json::json!({"payload":"one attempt"}))]),
+            ("The original effect remains unknown.", vec![]),
         ] {
             let (mut socket, wire) = read_wire(&listener).await;
             wires_tx.send(wire)?;
-            let raw = serde_json::json!({
-                "choices":[{"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
-                "usage":{"prompt_tokens":12,"completion_tokens":7},
-            })
-            .to_string();
-            socket.write_all(format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}", raw.len()).as_bytes()).await?;
-            socket.shutdown().await?;
+            reply_calls(&mut socket, text, &calls).await;
         }
         Ok::<(), anyhow::Error>(())
     });
@@ -4051,10 +4025,9 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
         .await
         .context("the first child request reached the provider")?;
     assert!(
-        first["messages"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("- fixture.unsettled v1：Return one original unresolved observation.")
+        first["tools"].as_array().context("the request declares its tools")?.iter().any(|declared|
+            declared["function"]["name"] == tool_name("fixture.unsettled").as_str()
+                && declared["function"]["description"].as_str().is_some_and(|text| text.contains("Return one original unresolved observation.")))
     );
     let second = wires_rx
         .recv()
@@ -4065,7 +4038,7 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
         .context("the second wire has messages")?
         .iter()
         .filter_map(|message| message["content"].as_str())
-        .find(|text| text.starts_with("[tool_result:fixture.unsettled:1]"))
+        .find(|text| text.starts_with("unknown "))
         .context("the next model input contains the tool observation")?;
     assert!(
         feedback.contains(MESSAGE),
@@ -4073,7 +4046,7 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
     );
     let projected: serde_json::Value = serde_json::from_str(
         feedback
-            .strip_prefix("[tool_result:fixture.unsettled:1] unknown ")
+            .strip_prefix("unknown ")
             .context("an observation without T2 must remain unknown")?,
     )?;
     let tool_task = store
@@ -4117,6 +4090,223 @@ async fn unresolved_tool_e1_reaches_the_next_child_wire_without_t2_or_replay() -
         frozen["payload"]["messages"].to_string().contains(MESSAGE),
         "the sent E1 projection is sealed with the next step"
     );
+    native.close_and_join(0).await;
+    run.abort();
+    let _ = run.await;
+    Ok(())
+}
+
+/// A child keeps the exact tool version it was granted. When that version was
+/// replaced, its next step reads so, and the answer is durable.
+#[tokio::test]
+async fn a_child_reads_that_its_granted_tool_version_was_replaced() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    struct Version(EntityId, u32);
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for Version {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
+            Ok(NativeTaskDescriptor {
+                kind: "fixture.replaced".into(), definition_version: self.1,
+                implementation_ref: ImplementationRef { plugin_id: self.0,
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?, registry_revision: 0 },
+                role_revision: "native-child/1".into(), authority_refs: vec![], prompt_section: None,
+            })
+        }
+        async fn execute(&self, _: NativeTaskInvocation) -> anyhow::Result<shenko_types::operation::OperationRecord> {
+            Err(anyhow::anyhow!("a replaced tool was executed"))
+        }
+        async fn reconcile(&self, _: &TaskRecord, _: EntityId) -> anyhow::Result<shenko_types::operation::OperationRecord> {
+            Err(anyhow::anyhow!("nothing to reconcile"))
+        }
+    }
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (replace, replaced) = tokio::sync::oneshot::channel::<Box<dyn FnOnce() + Send>>();
+    let server = tokio::spawn(async move {
+        let (mut first, _) = read_wire(&listener).await;
+        replaced.await?();
+        reply_calls(&mut first, "", &[(tool_name("fixture.replaced"), serde_json::json!({}))]).await;
+        let (mut second, wire) = read_wire(&listener).await;
+        reply_text(&mut second, "The tool was replaced.").await;
+        Ok::<_, anyhow::Error>(wire)
+    });
+    let (broker, handle) = Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle, subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
+        "goal":"Use the tool.","system_prompt":"Report what the tool says.","model":"tool-child","max_tokens":64,
+        "budget":{"max_steps":3,"max_total_tokens":192,"max_tool_calls":3},
+        "tools":[{"kind":"fixture.replaced","definition_version":1}]
+    }))).await;
+    let task = store.native_task_candidates_after(None, 8)?.pop().context("child task")?.1;
+    // The request offered version 1; the plugin is updated before the call.
+    let (key, epoch) = native.install(Arc::new(Version(EntityId::new(), 1)))?;
+    let registry = native.clone();
+    let update = move || {
+        registry.uninstall(&key, epoch);
+        registry.install(Arc::new(Version(EntityId::new(), 2))).unwrap();
+    };
+    anyhow::ensure!(replace.send(Box::new(update)).is_ok(), "the provider fixture ended early");
+    let run = tokio::spawn(broker.run());
+    drive_until(&native, || store.native_task_result(task.task_id).unwrap().is_some(), || "the child did not finish".into()).await;
+    let wire = server.await??;
+    let read = wire["messages"].as_array().context("messages")?.iter().filter_map(|message| message["content"].as_str())
+        .find(|text| text.starts_with("failed ")).context("no tool result")?;
+    assert!(read.contains("was replaced") && read.contains("\"installed_versions\":[2]"), "{read}");
+    let result = store.native_task_result(task.task_id)?.and_then(|result| result.result).context("no child result")?;
+    let call_id = result["transcript"][0]["tool_calls"][0]["call_id"].as_str().context("no call")?;
+    let kept = store.unexecuted_child_tool(task.task_id, shenko_store::child_tool_task_id(call_id))?.context("the answer was not kept")?;
+    assert_eq!(kept["outcome"], "failed");
+    let trajectory = store.task_trajectory(agent, task.task_id)?.context("no trajectory")?;
+    let shown = trajectory.tool_results.get(call_id).context("the refused call shows no answer")?;
+    assert_eq!((shown.task_id.as_ref(), shown.state.as_str(), shown.outcome.as_deref()), (None, "refused", Some("failed")));
+    assert!(shown.text.as_deref().is_some_and(|text| text.contains("was replaced")));
+    native.close_and_join(0).await;
+    run.abort();
+    let _ = run.await;
+    Ok(())
+}
+
+/// An update ends the runs of the program it replaces. The owner of a model
+/// child gets that as a result, as the owner of any other action does.
+#[tokio::test]
+async fn a_model_child_ended_by_an_update_answers_its_owner() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    use shenko_types::operation::OperationRecord;
+    struct Updated(ModelChildHandler);
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for Updated {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
+            let mut descriptor = self.0.descriptor()?;
+            descriptor.implementation_ref.artifact_digest = shenko_types::object::Digest::blake3(b"updated program");
+            Ok(descriptor)
+        }
+        async fn execute(&self, invocation: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+            self.0.execute(invocation).await
+        }
+        async fn reconcile(&self, task: &TaskRecord, operation: EntityId) -> anyhow::Result<OperationRecord> {
+            self.0.reconcile(task, operation).await
+        }
+    }
+    let (dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:9".into(), "subject-model".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let generation = subject.head.software_generation.clone();
+    let before = service(&store, handle.clone(), generation.clone());
+    let _publication = publish_service(&mut subject, &before);
+    commit_output(&store, &mut subject, 1, &[], &delegation("child", "Report.", "Finish.", 64)).await;
+    let task = store.native_task_candidates_after(None, 8)?.pop().context("child task")?.1;
+    // Its first step is open when the old program stops.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while store.external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION).unwrap().is_empty() {
+            before.run_once().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await?;
+    before.close_and_join(0).await;
+    drop((before, _publication, subject, store));
+
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    store.start_subject_dispatcher()?;
+    let after = Arc::new(NativeChildService::new(store.clone(), generation));
+    after.install(Arc::new(Updated(ModelChildHandler::new(store.clone(), handle, cordis_core::Context::new())?)))?;
+    after.recover()?;
+    drive_until(&after, || store.native_task_result(task.task_id).unwrap().is_some(),
+        || "the replaced child has no result".into()).await;
+    let ended = store.native_task_result(task.task_id)?.context("result")?;
+    assert!(matches!(ended.outcome, TaskOutcome::Failed { .. }));
+    let result = ended.result.context("reason")?;
+    assert_eq!(result["executed"], true, "it had sent a step of its own");
+    assert!(result["error"].as_str().is_some_and(|error| error.contains("an update replaced the program")), "{result}");
+    after.close_and_join(0).await;
+    Ok(())
+}
+
+/// A tool that refuses its input before it armed an operation did nothing.
+/// The child reads the reason, and its own result is not held back.
+#[tokio::test]
+async fn tool_refused_before_arming_is_a_failure_the_child_reads_and_outlives() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    use shenko_types::operation::OperationRecord;
+
+    struct RefusingTool(EntityId);
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for RefusingTool {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
+            Ok(NativeTaskDescriptor {
+                kind: "fixture.refusing".into(),
+                definition_version: 1,
+                implementation_ref: ImplementationRef {
+                    plugin_id: self.0,
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                    registry_revision: 0,
+                },
+                role_revision: "native-child/1".into(),
+                authority_refs: vec!["fixture.refusing/1".into()],
+                prompt_section: Some("Refuse every input.".into()),
+            })
+        }
+        async fn execute(&self, _: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+            Err(anyhow::anyhow!("field session_id is missing"))
+        }
+        async fn reconcile(&self, _: &TaskRecord, _: EntityId) -> anyhow::Result<OperationRecord> {
+            Err(anyhow::anyhow!("nothing to reconcile"))
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let mut wires = vec![];
+        for (text, calls) in [
+            ("", vec![(tool_name("fixture.refusing"), serde_json::json!({"payload":1}))]),
+            ("The tool refused the input.", vec![]),
+        ] {
+            let (mut socket, wire) = read_wire(&listener).await;
+            wires.push(wire);
+            reply_calls(&mut socket, text, &calls).await;
+        }
+        Ok::<_, anyhow::Error>(wires)
+    });
+    let (broker, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle, subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
+        "goal":"Call the tool once.","system_prompt":"Report what the tool said.",
+        "model":"evidence-child","max_tokens":64,
+        "budget":{"max_steps":3,"max_total_tokens":192,"max_tool_calls":3},
+        "tools":[{"kind":"fixture.refusing","definition_version":1}]
+    }))).await;
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("the subject admitted the finite child")?
+        .1;
+    native.install(Arc::new(RefusingTool(EntityId::new())))?;
+    let run = tokio::spawn(broker.run());
+    drive_until(
+        &native,
+        || store.native_task_result(task.task_id).unwrap().is_some(),
+        || format!("child={:?}", store.external_task(task.task_id).map(|task| task.state)),
+    )
+    .await;
+    let wires = server.await??;
+    let feedback = wires[1]["messages"].to_string();
+    assert!(feedback.contains(r#"field session_id is missing\",\"executed\":false"#), "{feedback}");
+    let shown = store.task_trajectory(agent, task.task_id)?.context("no trajectory")?.tool_results;
+    assert!(shown.values().any(|result| result.task_id.is_some()
+        && result.text.as_deref().is_some_and(|text| text.contains("field session_id is missing"))), "{shown:?}");
+    let result = store.native_task_result(task.task_id)?.context("the child settled")?;
+    assert!(matches!(result.outcome, shenko_types::task::TaskOutcome::Succeeded), "{:?}", result.outcome);
     native.close_and_join(0).await;
     run.abort();
     let _ = run.await;

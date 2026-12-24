@@ -320,6 +320,9 @@ pub struct ProviderVisionCaps {
     /// Optional per-request image count ceiling enforced by the inference engine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_images_per_request: Option<u32>,
+    /// The most frames of one video part, when the engine watches video itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_clip_frames: Option<u32>,
 }
 
 pub struct InferenceRequest {
@@ -436,6 +439,12 @@ pub enum InferencePart {
         media_type: String,
         bytes: Arc<[u8]>,
     },
+    /// A stretch of film as frames in order of time, for a model that watches
+    /// video itself. Two frames in a row become one step of its time.
+    Video {
+        media_type: String,
+        frames: Vec<Arc<[u8]>>,
+    },
     /// A document block. Documents carry their source and may enable
     /// citations on the blocks that reference them.
     Document {
@@ -482,8 +491,8 @@ impl InferencePart {
         }
     }
 
-    pub fn is_image(&self) -> bool {
-        matches!(self, Self::Image { .. })
+    pub fn is_visual(&self) -> bool {
+        matches!(self, Self::Image { .. } | Self::Video { .. })
     }
 }
 

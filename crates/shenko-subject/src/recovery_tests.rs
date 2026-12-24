@@ -2128,6 +2128,7 @@ fn contribution_final_budget_keeps_image_estimate() -> anyhow::Result<()> {
             max_image_context: 4096,
             patch_px: 1,
             max_images_per_request: None,
+            video_clip_frames: None,
         }),
     };
     let mut subject = state(store.clone(), agent)
@@ -2199,7 +2200,7 @@ fn contribution_final_budget_keeps_image_estimate() -> anyhow::Result<()> {
             .messages
             .iter()
             .flat_map(|message| &message.parts)
-            .any(shenko_broker::request::InferencePart::is_image)
+            .any(shenko_broker::request::InferencePart::is_visual)
     );
     prepared_contribution(&mut subject);
     let prepared = crate::context_projection::prepare_context(&mut subject, &[])
@@ -2647,7 +2648,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     // own prompt: this test is about a fresh batch surviving a reopen, not
     // about a particular amount of history. The count is a fixture
     // parameter; the assertions below are the contract.
-    for index in 0..7 {
+    for index in 0..6 {
         store
             .append_subject_raw_fact(
                 &subject.head,
@@ -3247,6 +3248,7 @@ async fn immutable_fresh_image_overrun_recovers_by_omitting_oldest_images() -> a
             max_image_context: max_context_tokens,
             patch_px: 14,
             max_images_per_request: Some(5),
+            video_clip_frames: None,
         }),
     };
     let mut subject = state(store.clone(), agent)
@@ -3276,7 +3278,7 @@ async fn immutable_fresh_image_overrun_recovers_by_omitting_oldest_images() -> a
         .messages
         .iter()
         .flat_map(|message| &message.parts)
-        .filter(|part| part.is_image())
+        .filter(|part| part.is_visual())
         .count();
     assert!(
         (1..6).contains(&image_count),
@@ -3295,11 +3297,11 @@ async fn immutable_fresh_image_overrun_recovers_by_omitting_oldest_images() -> a
             .unwrap_or_else(move || panic!("event text {needle} must be presented"))
     };
     assert!(
-        !message_with("图片事件 0").parts.iter().any(|part| part.is_image()),
+        !message_with("图片事件 0").parts.iter().any(|part| part.is_visual()),
         "the oldest fresh image must be omitted"
     );
     assert!(
-        message_with("图片事件 5").parts.iter().any(|part| part.is_image()),
+        message_with("图片事件 5").parts.iter().any(|part| part.is_visual()),
         "the newest fresh image must be retained"
     );
     assert!(
@@ -3338,6 +3340,7 @@ async fn image_budget_recomputes_when_new_inputs_change_the_store() -> anyhow::R
             max_image_context: max_context_tokens,
             patch_px: 14,
             max_images_per_request: Some(5),
+            video_clip_frames: None,
         }),
     };
     let mut subject = state(store.clone(), agent)
@@ -3385,11 +3388,11 @@ async fn image_budget_recomputes_when_new_inputs_change_the_store() -> anyhow::R
     // 重算证明：首批的“最新”（图片事件 5）在扩大的批次中不再保留，而
     // 新的最新（图片事件 11）被保留——决策来自当前 store，不是缓存。
     assert!(
-        !message_with("图片事件 5").parts.iter().any(|part| part.is_image()),
+        !message_with("图片事件 5").parts.iter().any(|part| part.is_visual()),
         "the first batch's newest image must be recomputed out"
     );
     assert!(
-        message_with("图片事件 11").parts.iter().any(|part| part.is_image()),
+        message_with("图片事件 11").parts.iter().any(|part| part.is_visual()),
         "the new newest image must be retained"
     );
     assert!(
@@ -3428,6 +3431,7 @@ async fn correction_window_reproject_reuses_parent_fresh_image_omission() -> any
             max_image_context: max_context_tokens,
             patch_px: 14,
             max_images_per_request: Some(5),
+            video_clip_frames: None,
         }),
     };
     let mut subject = state(store.clone(), agent)
@@ -3465,7 +3469,7 @@ async fn correction_window_reproject_reuses_parent_fresh_image_omission() -> any
         .messages
         .iter()
         .flat_map(|message| &message.parts)
-        .filter(|part| part.is_image())
+        .filter(|part| part.is_visual())
         .count();
     assert!(
         (1..6).contains(&parent_image_count),
@@ -3546,7 +3550,7 @@ async fn correction_window_reproject_reuses_parent_fresh_image_omission() -> any
         .messages
         .iter()
         .flat_map(|message| &message.parts)
-        .filter(|part| part.is_image())
+        .filter(|part| part.is_visual())
         .count();
     assert_eq!(
         corrected_image_count, parent_image_count,
@@ -5658,7 +5662,7 @@ fn native_call(
             })?;
             Some((tool.name.clone(), serde_json::to_value(spec.as_ref()).ok()?))
         }
-        shenko_types::output::OutputAction::SemanticWait { change } => {
+        shenko_types::output::OutputAction::SemanticWait { change, .. } => {
             let mut arguments = serde_json::to_value(change).ok()?;
             arguments.as_object_mut()?.remove("wait_id");
             Some(("semantic_wait".to_owned(), arguments))
@@ -6591,6 +6595,42 @@ async fn semantic_wait_is_durable_and_never_renewed_by_polling() -> anyhow::Resu
     Ok(())
 }
 
+/// The subject may choose to be quiet while a wait is open. Nothing happening
+/// keeps it quiet; what it already saw does not wake it, anything new does.
+#[tokio::test]
+async fn a_chosen_quiet_lasts_until_something_happens() -> anyhow::Result<()> {
+    use crate::own_time::stay_quiet;
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new("http://127.0.0.1:1".into(), "quiet-fixture".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let start = serde_json::json!({"action":"start","condition":"有人说话","max_wait_secs":600});
+    let quiet = |action: &str| serde_json::json!({"action":action,"quiet":true});
+    commit_tools(&store, &mut subject, 1, &[], "先看看。", &[("semantic_wait", start)]).await;
+    assert!(!stay_quiet(&mut subject).await?, "an open wait alone keeps thinking");
+
+    // Rounds that only wait are read back as the newest one and a count.
+    let plain = serde_json::json!({"action":"continue"});
+    for seq in 2..=4 {
+        commit_tools(&store, &mut subject, seq, &[], "继续等。", &[("semantic_wait", plain.clone())]).await;
+    }
+    let seen = message("先放着，晚点再看");
+    store.retain_inbox_event(agent, &seen)?;
+    let deferred = serde_json::json!({"event_id":seen.event_id,"disposition":"deferred","reason":"晚点"});
+    commit_tools(&store, &mut subject, 5, &[seen], "歇一会儿。",
+        &[("dispose", deferred), ("semantic_wait", quiet("continue"))]).await;
+    let last = store.get_step(&subject.head.branch_id, subject.head.committed_step_id.unwrap())?.unwrap();
+    let read = serde_json::to_string(&super::frozen_input(&store, &last)?.payload.messages)?;
+    assert_eq!(read.matches("继续等。").count(), 1);
+    assert!(read.contains("这里还有 2 轮，你都只写了继续等待"));
+    assert!(stay_quiet(&mut subject).await?, "an input it put off is not news");
+
+    store.retain_inbox_event(agent, &message("噗噗在吗"))?;
+    assert!(!stay_quiet(&mut subject).await?, "a new message is news");
+    assert!(subject.quiet.is_none());
+    Ok(())
+}
+
 /// B03: a finite child whose handler waits is driven by a bounded managed
 /// execution, not by the dispatcher pass. One short child must still project
 /// its T2/result while a sibling holds an execution. The fixture seals real
@@ -7397,6 +7437,144 @@ impl shenko_kernel::task::NativeTaskHandler for UpdatedHandler {
     async fn reconcile(&self, task: &TaskRecord, operation_id: EntityId) -> anyhow::Result<OperationRecord> {
         self.0.reconcile(task, operation_id).await
     }
+}
+
+/// An action that ends before it arms an operation had no effect. Its owner
+/// gets that as a result, not a silent parked task.
+#[tokio::test]
+async fn an_action_that_never_started_answers_its_owner() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    use shenko_types::{authority::*, error::ControlPreparationRecord};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Local(CommitAuthorityStamp);
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    impl CommitAuthorityProvider for Local {
+        fn source_id(&self) -> &str { &self.0.source_id }
+        fn prepare(&self, _: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> { Ok(None) }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(Guard(self.0.clone())))
+        }
+    }
+    struct Scripted(GatedHandler, AtomicBool);
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for Scripted {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> { self.0.descriptor() }
+        async fn execute(&self, invocation: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+            let case = invocation.input["case"].as_str().unwrap_or_default().to_owned();
+            anyhow::ensure!(case != "invalid", "search requires query");
+            if case == "replaced" || (case == "moved" && !self.1.swap(true, Ordering::SeqCst)) {
+                let id = invocation.task.agent_id;
+                return Err(ShenkoError::ControlPreparationChanged { subject_id: id,
+                    record: ControlPreparationRecord::SubjectHead, record_id: id, expected_revision: 1, actual_revision: 2 }.into());
+            }
+            self.0.execute(invocation).await
+        }
+        async fn reconcile(&self, task: &TaskRecord, operation: EntityId) -> anyhow::Result<OperationRecord> {
+            self.0.reconcile(task, operation).await
+        }
+    }
+    let gated = |store: &Arc<Store>| GatedHandler { store: store.clone(), started: Default::default(),
+        release: Default::default(), hold_reconcile: false };
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let head = store.load_subject(agent)?.0;
+    store.attach_commit_authority(Arc::new(Local(CommitAuthorityStamp { source_id: "local".into(),
+        holder_id: EntityId::new(), subject_id: agent, branch_id: head.branch_id.clone(),
+        revision: shenko_types::object::Digest::blake3(b"local") })))?;
+    store.activate_runtime_authority(&head)?;
+    (subject.head, subject.step) = store.load_subject(agent)?;
+    store.start_subject_dispatcher()?;
+    let generation = subject.head.software_generation.clone();
+    let service = Arc::new(crate::NativeChildService::new(store.clone(), generation.clone()));
+    service.install(Arc::new(Scripted(gated(&store), AtomicBool::new(false))))?;
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    commit_output(&store, &mut subject, 1, &[], concat!(
+        "[delegate:cognition.unit.read:1] {\"case\":\"invalid\"}\n",
+        "[delegate:cognition.unit.read:1] {\"case\":\"moved\"}\n",
+        "[delegate:cognition.unit.read:1] {\"case\":\"replaced\"}\n委派。",
+    )).await;
+    let mut tasks = std::collections::BTreeMap::new();
+    for (_, task) in store.native_task_candidates_after(None, 8)? {
+        tasks.insert(store.native_task_input(&task)?["case"].as_str().unwrap().to_owned(), task.task_id);
+    }
+    let answer = async |service: &Arc<crate::NativeChildService>, case: &str| {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                service.run_once().await?;
+                if let Some(result) = store.native_task_result(tasks[case])? { break anyhow::Ok(result) }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }).await?
+    };
+    let refused = answer(&service, "invalid").await?;
+    assert!(matches!(refused.outcome, TaskOutcome::Failed { .. }));
+    assert_eq!(refused.result, Some(serde_json::json!({"error": "search requires query", "executed": false})));
+    assert_eq!(store.external_operation(refused.operation_id)?.effect_status, shenko_types::operation::EffectStatus::None);
+    assert!(matches!(answer(&service, "moved").await?.outcome, TaskOutcome::Succeeded),
+        "a step of the subject does not end the actions it is waiting for");
+    assert!(store.native_task_result(tasks["replaced"])?.is_none());
+
+    // After an update only the new executable is installed.
+    let updated = Arc::new(crate::NativeChildService::new(store.clone(), generation));
+    assert!(updated.run_once().await.is_ok());
+    assert!(store.native_task_result(tasks["replaced"])?.is_none(), "its handler may still be registered");
+    updated.install(Arc::new(UpdatedHandler(gated(&store))))?;
+    let replaced = answer(&updated, "replaced").await?;
+    assert!(matches!(replaced.outcome, TaskOutcome::Failed { .. }));
+    assert!(replaced.result.unwrap()["error"].as_str().unwrap().contains("an update replaced the program"));
+    Ok(())
+}
+
+/// The dispatcher settles an earlier action between the preparation of a step
+/// commit and its apply. Both commits are valid, and the receipt comes after
+/// the facts of the step.
+#[tokio::test]
+async fn a_step_commits_while_an_earlier_action_is_settled() -> anyhow::Result<()> {
+    use shenko_types::authority::*;
+    use std::sync::{Weak, atomic::{AtomicUsize, Ordering}};
+    struct Between(CommitAuthorityStamp, Weak<Store>, AtomicUsize);
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    impl CommitAuthorityProvider for Between {
+        fn source_id(&self) -> &str { &self.0.source_id }
+        fn prepare(&self, _: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+            if let Some(store) = self.1.upgrade() {
+                let settled = store.settle_subject_memory().map_err(|error| ShenkoError::conflict(format!("{error:#}")))?;
+                self.2.fetch_add(settled, Ordering::SeqCst);
+            }
+            Ok(None)
+        }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(Guard(self.0.clone())))
+        }
+    }
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let head = store.load_subject(agent)?.0;
+    let provider = Arc::new(Between(CommitAuthorityStamp { source_id: "local".into(), holder_id: EntityId::new(),
+        subject_id: agent, branch_id: head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"local") },
+        Arc::downgrade(&store), AtomicUsize::new(0)));
+    store.attach_commit_authority(provider.clone())?;
+    store.activate_runtime_authority(&head)?;
+    (subject.head, subject.step) = store.load_subject(agent)?;
+    store.start_subject_dispatcher()?;
+    commit_output(&store, &mut subject, 1, &[], "[remember] the first fact\n记下。").await;
+    assert_eq!(provider.2.load(Ordering::SeqCst), 0);
+    let second = commit_output(&store, &mut subject, 2, &[], "[remember] the second fact\n再记一条。").await;
+    assert_eq!(provider.2.load(Ordering::SeqCst), 1, "the first action was settled during the second commit");
+
+    let history = store.branch_history_range(EntityId(head.branch_id.0), 1, i64::MAX)?;
+    let place = |found: &dyn Fn(&serde_json::Value) -> bool| history.iter()
+        .filter(|event| found(&serde_json::from_str(&event.data).unwrap())).map(|event| event.seq).collect::<Vec<_>>();
+    let step = place(&|data| data["source"] == "subject_step" && data["step_id"] == second.to_string());
+    let receipt = place(&|data| data["source"] == "subject_intent_receipt");
+    assert!(!step.is_empty() && receipt.len() == 1 && step.iter().all(|seq| *seq < receipt[0]), "{step:?} {receipt:?}");
+    Ok(())
 }
 
 /// C04 restart: a fresh Store/runtime registry starts its own epoch counter. A

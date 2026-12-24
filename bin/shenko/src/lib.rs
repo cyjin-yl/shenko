@@ -15,6 +15,8 @@ mod cli_dispatch;
 mod cli_root;
 mod cli_tools;
 mod compat;
+#[cfg(feature = "compat-mcp")]
+mod plugins;
 #[cfg(feature = "compat-poppy")]
 mod poppy;
 mod context_policy;
@@ -41,6 +43,7 @@ mod runtime_owner;
 mod runtime_plugins;
 pub mod plugin_root;
 mod capability_growth;
+mod outbound_image;
 mod runtime_publications;
 mod runtime_sessions;
 mod runtime_start;
@@ -169,6 +172,14 @@ pub enum Command {
     /// live registry, so the printed providers, capabilities, effect contracts
     /// and hook contracts are the ones this process would use.
     Capabilities,
+    /// Tool plugins: packages with their own process that add named tools.
+    /// Installing never starts anything; an enabled plugin runs as an ordinary
+    /// host process that the egress policy does not confine.
+    #[cfg(feature = "compat-mcp")]
+    Plugin {
+        #[command(subcommand)]
+        command: cli::PluginCommand,
+    },
     /// Optional third-party ecosystem adapters — MCP and Agent Skills are two
     /// separate plugins. Neither ships a vendor service, Skill, dependency or
     /// account grant, and neither is enabled by installing it.

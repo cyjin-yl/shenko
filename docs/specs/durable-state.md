@@ -163,7 +163,8 @@ committed step, current successor structure, and unchanged task and E1.
 Generic dispatch codec 2 and ordinary T2 codec 5 accept that later S1 on the
 same terms: a child action never consumes the subject's step position, and
 once the Node has chosen it, its local application must not depend on whether a
-step landed first. An S1 that lands while such an action is still being prepared
+step landed first. The same holds when an unusable model result retired the open
+step and put another one at its position. An S1 that lands while such an action is still being prepared
 makes the source read its current facts and prepare it again; nothing has been
 chosen at that point.
 Application leaves the current subject head intact. Earlier T2 codecs keep
@@ -209,6 +210,10 @@ rules, and their earlier execution receipts remain historical evidence.
 Schemas 10–13 share the
 same family-membership gate. This source update is not a new runtime pass claim;
 actual candidate execution is reported with its own source identity.
+
+Display reads use their own read-only connection to the same database and see the
+last committed state. A subject write can hold the write connection for seconds;
+display reads do not wait for it, and nothing can be written through theirs.
 
 ### Schema 14 Root facts and refused receipts
 
@@ -468,6 +473,9 @@ recovered node replays the same units instead of re-streaming.
   armed (`handler_failed`) holds no unknown effect. It does not keep its
   parent task in `completing`, and the calling child reads `failed` with the
   handler's reason. An armed operation still holds the parent.
+- A power loss can leave half a write in the Node database with its rollback
+  journal. Read-only openers refuse such a file, so a start opens the Node for
+  writing first, which rolls the half write back, before anything inspects it.
 - Staged installation inspection is Linux-only: its confined snapshot path
   uses Linux `pipe2`, errno and fork behavior. Other targets return an
   unsupported error rather than substituting an unconfined copy.
@@ -1185,6 +1193,20 @@ tmux send-keys、按回车确认、任意 shell、无端到端幂等承诺的消
 4. **显式版本升级**：新增收窄读见证必须同步升级对应的行 schema / codec / `ARCHIVE_SCHEMA` 版本，旧 reader 在发布前 fail-closed 拒绝，历史 codec 保持原整表见证语义；
 5. **围栏与幂等零削弱**：不削弱 `subject_authority_bindings`、`authority.bound`/epoch/generation 核对、`subject_branch_heads`，以及每项动作自身的确定性 `commit-authority-admission-v1` 幂等键与本地 `control_materializations` 核对。
 
+S1 的行 schema / codec 8 按此收窄六张表（`control_transition.rs` 的 `ReadScope`）：`inbox_events` 只读 `authority.bound`；`session_events` 只读本分支当时的最后一条事实；`subject_intents` 只读本步的意图；`content_streams` 与 `content_stream_units` 只读本分支模型结果流及本步位置；`child_subject_dialogue` 只读本步处置的消息。S1 准备之后、应用之前，子代理、回执结算和运行时错误可以继续写这些表。其他写入者向同一分支历史追加事实时，位置排在已准备的 S1 行之后（`Store::next_free_session_seq`），已选定的 S1 保持原字节。schema 7 只含 `inbox_events` 收窄，schema 2 为整表见证；两者仍可读取。只在 `ON` 子句中提到自己所在表的触发器只见到 NEW/OLD 的变更行，不算间接读取。
+
 ## 实现记录：S0→S1 并发已决对账案例处理（2026-12-20）
 
 遵循 X11，存储层（`Store::commit_step_and_advance_head` 与 `acknowledge_unknown_effect`）继续严格拒绝任何直接携带已决（`resolved` 或 `acknowledged_unknown`）对账案例的 `unknown_acknowledgements` 提交（返回 `conflict: reconciliation case is already decided`），绝不将 `resolved` 降级为 `acknowledged_unknown`。当某案例在 S0 封印时处于未决状态，但在该步 S1 提交前已由确定 E1 证据或先前提交决定时，主体运行时先做协议校验（包括拒绝同一步对同一 `case_id` 的重复 `reconcile` 控制），随后在 S1 组装阶段及一次有界并发冲突重试中跳过该过期确认并保留原 `decision.output` 不可变；原生工具回执明确写入 `status: "already_decided"` 与当前权威状态（非错误、非未完成调用），并在提交后写入 `reconciliation_acknowledgement_superseded` 运行时记录，使同一步其余动作正常推进。这些实现记录不改变上方迁移保存的合同原文。
+
+<a id="compact-by-default-20261224"></a>
+## Compact by default (2026-12-24)
+
+**Why.** The owner's words: 会话db……可能还是有点膨胀倾向 可以压缩这是一定的; 倒是应该让压缩成为默认的事情; 而且可以为我们的用途设计高压缩比的算法. On a real installation the ledger grew from 1.63 GB to 2.91 GB in 35 hours. 1.9 million stream fragments held about 13 MB of text and took 1.5 GB, because each row repeats five ids and four b-trees repeat the row. 2.5 million commit lines took 450 MB, almost all of it two ids that change only on restart.
+
+Compact forms are how the store keeps history, not an option. They change where bytes live and nothing a reader receives.
+
+- **Stream fragments** (`subject_output_parts`, `inspect_reasoning_parts`) are rows while their step is in progress, because each one is durable before it is shown. Once 8192 of them belong to steps that are over, they become one `stream_packs` object: fragments that share their ids name them once, counters are stored as differences, and the block is compressed as a whole, so each message is compressed against its neighbours. A pack is decoded and compared with its rows before the rows are removed. `stream_pack_messages` finds the packs of one message. Replay, origin lookup, replication, retention audit and object collection read packs and rows as one sequence.
+- **The commit log** names each ledger and writer once (`commit_writers`); a line in `commit_lines` is four numbers. `commit_log` is a view with the full names, for reading and for writing.
+- **At open**, a store written before this rewrites its history in one transaction, then returns the free space with `VACUUM` when more than half of the file and at least 256 MB is free. An interrupted rewrite leaves the old form; a failed `VACUUM` leaves a complete database with free pages that later writes reuse.
+- An older program cannot read the compact form. Going back to one needs the database copy taken before the upgrade.

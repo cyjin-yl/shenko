@@ -397,22 +397,39 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     assert!(store.arm_external_operation(&first_claim.invocation, &mut operation, &mut attempt)?.is_some());
     assert_eq!(store.current_commit_seq()?, before_duplicate);
     assert_eq!(store.external_operation_attempts(operation.operation_id)?.len(), 1);
-    // A step commits after the Node chose the dispatch, and another after it
-    // chose the completion. Neither chosen child action may be lost to it.
-    let step_during = |act: &(dyn Fn() -> Result<()> + Sync)| -> Result<()> {
+    // The open step is replaced after the Node chose the dispatch, and a step
+    // commits after it chose the completion. Neither may lose the child action.
+    let replace_step = || -> Result<()> {
+        let (head, mut step) = store.load_subject(agent)?;
+        let prior = step.record_revision;
+        step.input_plan_ref = Some(crate::recovery_integration_tests::prepare_fixture_s0(&store, &head, &step));
+        step.state = SubjectStepState::Preparing;
+        step.record_revision = prior.next();
+        store.upsert_step(&step, &head, prior)?;
+        store.reselect_inference_input(&head, &step, shenko_store::subject_request::InferenceReselection::HookGraphChanged)?;
+        let (replaced, _) = store.load_subject(agent)?;
+        anyhow::ensure!(replaced.committed_step_no == head.committed_step_no && replaced.next_step_id != head.next_step_id,
+            "the open step was not replaced");
+        Ok(())
+    };
+    let commit_step = || -> Result<()> {
+        let (head, step, next) = prepared_fixture_step(&store, agent)?;
+        store.commit_step_and_advance_head(&step, &head, next)?;
+        Ok(())
+    };
+    let step_during = |step: &dyn Fn() -> Result<()>, act: &(dyn Fn() -> Result<()> + Sync)| -> Result<()> {
         let (entered, release) = pausing(&store, authority.clone(), PausePoint::AfterOrder)?;
         std::thread::scope(|scope| {
             let acting = scope.spawn(act);
             let interleaved = entered.recv_timeout(Duration::from_secs(30)).map_err(anyhow::Error::from)
-                .and_then(|()| prepared_fixture_step(&store, agent))
-                .and_then(|(head, step, next)| Ok(store.commit_step_and_advance_head(&step, &head, next)?));
+                .and_then(|()| step());
             let released = release.send(());
             acting.join().map_err(|_| anyhow::anyhow!("child action panicked"))??;
             interleaved?;
             Ok(released?)
         })
     };
-    step_during(&|| {
+    step_during(&replace_step, &|| {
         assert_eq!(store.commit_native_dispatch(&first_claim.invocation,
             operation.operation_id, attempt.attempt_id)?, NativeDispatchTransition::Won);
         Ok(())
@@ -434,7 +451,7 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
             received_commit: operation.prepared_commit,
         }, Some(shenko_types::operation::OperationOutcome::Succeeded),
         shenko_types::operation::EffectStatus::Complete)?;
-    step_during(&|| {
+    step_during(&commit_step, &|| {
         store.complete_native_task(&first_claim, &resolved)?.context("chosen completion was lost")?;
         Ok(())
     })?;
@@ -817,7 +834,6 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     // it, so even a damaged Node copy cannot stop them.
     assert_eq!(store.settled_control_recovery(&grant)?,
         Some(shenko_store::ControlRecoveryOutcome::ReconciliationRequired));
-    drop(node);
     let raw = rusqlite::Connection::open(fixture.0.join("node").join("node.sqlite3"))?;
     let digest = &grant.admission.payload_ref.digest.0;
     let original: Vec<u8> = raw.query_row("SELECT bytes FROM objects WHERE digest=?1", [digest], |row| row.get(0))?;
@@ -825,12 +841,18 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     assert!(!runtime.recover_before_consumers()?);
     raw.execute("UPDATE objects SET bytes=?1 WHERE digest=?2", rusqlite::params![original, digest])?;
     assert!(store.pending_inbox_events(agent, 100)?.iter().any(|(id, _)| *id == debts[0].event_id));
+    // Its outcome is final, so the next start continues after it.
+    let (through, last) = store.control_recovery_progress()?.context("recovery progress")?;
+    assert_eq!(node.committed_grant_id(through)?, Some(last));
     // Without that debt the historical action still has only one outcome.
     // Evidence that no longer verifies is retained with its actual error
     // instead of stopping this and every later start.
     rusqlite::Connection::open(fixture.0.join("shenko.db"))?
         .execute("DELETE FROM inbox_events WHERE event_id=?1", [debts[0].event_id.to_string()])?;
     assert_eq!(store.settled_control_recovery(&grant)?, None);
+    assert!(!runtime.recover_before_consumers()?);
+    assert!(store.pending_control_reconciliations(agent)?.is_empty(), "a recorded outcome was examined again");
+    store.record_control_recovery_progress(through, "control:of another log")?;
     raw.execute("UPDATE objects SET bytes=x'00' WHERE digest=?1", [digest])?;
     assert!(!runtime.recover_before_consumers()?);
     raw.execute("UPDATE objects SET bytes=?1 WHERE digest=?2", rusqlite::params![original, digest])?;
@@ -1273,6 +1295,14 @@ fn recover_ordered_request(point: PausePoint) -> Result<()> {
             let mut conflict = grant.admission.clone();
             conflict.attempt_id = Some(EntityId::new());
             assert!(matches!(authority.prepare(&conflict), Err(ShenkoError::Other(_))));
+            // A plan that read an already consumed record lost a race. It is
+            // final for the plan and must not ask for a runtime rebuild.
+            let mut late = conflict.clone();
+            late.action_id = EntityId::new();
+            late.conflict_key = format!("late/{}", late.action_id);
+            late.conflict_aliases = Vec::new();
+            late.required_unconsumed = vec![grant.admission.conflict_key.clone()];
+            assert!(authority.prepare(&late).err().is_some_and(|error| shenko_types::authority::is_admission_superseded(&error)));
             let envelope: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&grant.admission.payload_ref.digest)?)?;
             let action = &envelope["action"]["attempt"];
             assert_eq!(action["payload_digest"], serde_json::to_value(&attempts[0].payload_digest)?);

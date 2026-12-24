@@ -32,7 +32,7 @@ const RETENTION_CONTRACT: &[u8] = b"shenko.host.retention-apply/v1: one bound id
 const MAX_REASON_BYTES: usize = 4096;
 const MAX_TARGETS: usize = 64;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RetentionInput {
     request_id: EntityId,
@@ -47,7 +47,7 @@ struct RetentionInput {
     verified: Option<ArchiveVerificationInput>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ArchiveTargetInput {
     provider: String,
@@ -55,7 +55,7 @@ struct ArchiveTargetInput {
     locator: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ArchiveVerificationInput {
     hash_verified: bool,
@@ -67,7 +67,7 @@ struct ArchiveVerificationInput {
     local_release_note: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum MechanismInput {
     SemanticForget,
@@ -305,6 +305,10 @@ impl RetentionApplyHandler {
 
 #[async_trait]
 impl NativeTaskHandler for RetentionApplyHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<RetentionInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "retention.apply".into(),

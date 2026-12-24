@@ -43,6 +43,9 @@ struct Reply {
     /// 回复哪条原消息。爬楼或回应特定发言时，复制同一会话内那条消息的 message_id。主动发言可省略。
     #[serde(default)]
     reply_to_message_id: Option<String>,
+    /// 附带一张图片，不发图就省略。可写三种来源：本会话中带图消息的 message_id（转发那张图）、https 图片地址、/home 下的图片路径。只发图时 text 留空。
+    #[serde(default)]
+    image: Option<String>,
 }
 
 /// 一次渠道管理操作调用的参数。各操作的参数要求由插件的操作表声明，
@@ -145,10 +148,10 @@ fn management_tool_description(
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Wait {
-    Start { condition: String, max_wait_secs: u64 },
-    Continue,
+    Start { condition: String, max_wait_secs: u64, #[serde(default)] quiet: bool },
+    Continue { #[serde(default)] quiet: bool },
     End { reason: String },
-    Replace { condition: String, max_wait_secs: u64, reason: String },
+    Replace { condition: String, max_wait_secs: u64, reason: String, #[serde(default)] quiet: bool },
 }
 
 fn subject_tool<T: schemars::JsonSchema>(name: &str, description: &str, artifact: &Digest) -> OfferedTool {
@@ -167,7 +170,7 @@ pub fn catalog_for(
     let artifact = shenko_kernel::native_artifact::native_artifact_digest().map_err(|e| ShenkoError::storage(e.to_string()))?;
     let mut tools = vec![
         subject_tool::<Remember>("remember", "保存一条个人记忆。可用 knowledge_kind、applicability、sources 标明它的类型、适用范围和出处；supersedes_entry_id 指向被替换的旧条目。", &artifact),
-        subject_tool::<DispositionSpec>("dispose", "按本轮 event_id 处置输入。deferred、delegated、ignored 必须给 reason；设置 priority 时须给 review_after。", &artifact),
+        subject_tool::<DispositionSpec>("dispose", "按本轮 event_id 处置输入。deferred、delegated、ignored 必须给 reason。", &artifact),
         subject_tool::<ObligationSpec>("obligation", "记下要持续跟进的义务，可绑定本轮输入。", &artifact),
         subject_tool::<ObligationTerminalChange>("obligation_terminal", "完成或取消本轮展示的义务，并说明原因。", &artifact),
         subject_tool::<DialogueSpec>("dialogue", "向正在运行的子任务发送消息。", &artifact),
@@ -176,7 +179,7 @@ pub fn catalog_for(
         subject_tool::<SteerSpec>("steer", "采用本轮已接纳的实时插入。", &artifact),
         subject_tool::<PolicySpec>("policy", "记录对运行政策的请求。", &artifact),
         subject_tool::<ReconcileSpec>("reconcile", "基于本轮列出的收据接受一项仍未知的外部效果。", &artifact),
-        subject_tool::<Wait>("semantic_wait", "开始、继续、结束或替换语义等待。最长 600 秒，继续和替换都不能延长原截止时间。", &artifact),
+        subject_tool::<Wait>("semantic_wait", "留意一件事，最长 600 秒；也可以继续、结束或换一件。留意不占用你，期间照样想、照样做别的。quiet 为 true 时你先安静下来，不用一轮轮回应：有人说话、后台工作有了结果、约好的时间到了，或者到了时限，你会接着想。安不安静由你选。继续和替换都不能延长原截止时间。", &artifact),
         subject_tool::<TaskCancelSpec>("task_cancel", "取消一个真实子任务。取消只阻止新工作，不撤销已开始的效果，也不删除原始回执。", &artifact),
     ];
     if identity.is_some() {
@@ -193,6 +196,9 @@ pub fn catalog_for(
             let capabilities = channel.capabilities_current().map_err(|e| ShenkoError::conflict(e.to_string()))?;
             if !capabilities.message_reference {
                 parameters["properties"].as_object_mut().ok_or_else(|| ShenkoError::conflict("Reply 缺少对象参数声明"))?.remove("reply_to_message_id");
+            }
+            if !capabilities.send_image {
+                parameters["properties"].as_object_mut().ok_or_else(|| ShenkoError::conflict("Reply 缺少对象参数声明"))?.remove("image");
             }
             tools.push(OfferedTool { name: channel_send_tool_name(channel_id, &account),
                 description: format!("通过 {channel_id} 账号 {account} 发送消息。id 为目标会话的原始标识，audience 为受众类型。"),
@@ -257,7 +263,7 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                 Ok(OutputAction::ChannelOp { target, operation: op.operation, params: op.params })
             } else {
                 let reply: Reply = argument(value)?;
-                if reply.text.trim().is_empty() || reply.id.trim().is_empty() { return Err("消息和会话标识必须非空".into()); }
+                if (reply.text.trim().is_empty() && reply.image.is_none()) || reply.id.trim().is_empty() { return Err("消息和会话标识必须非空".into()); }
                 let target = handle.resolve_reply(&reply.audience, &reply.id).map_err(|e| e.to_string())?.ok_or("渠道无法解析此目标")?;
                 if target.channel != *channel || target.account != *account { return Err("渠道返回了另一个账号或通道".into()); }
                 if target.kind != reply.audience || target.id != reply.id {
@@ -265,7 +271,8 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                 }
                 let target = if tool.parameters["properties"].get("reply_to_message_id").is_some() {
                     if reply.reply_to_message_id.as_ref().is_some_and(|id| id.trim().is_empty()) { return Err("原消息 ID 不能为空".into()); }
-                    target.with_message_reference(reply.reply_to_message_id)
+                    if reply.image.as_ref().is_some_and(|image| image.trim().is_empty()) { return Err("图片来源不能为空，不发图就省略 image".into()); }
+                    target.with_message_reference(reply.reply_to_message_id).with_image(reply.image)
                 } else { target };
                 Ok(OutputAction::Reply { target, text: reply.text })
             }
@@ -334,14 +341,14 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                 "semantic_wait" => {
                     let wait_id = || wait.ok_or_else(|| "本轮没有活动的语义等待".to_owned());
                     let secs = |n: u64| if (1..=SemanticWait::MAX_WAIT_SECS).contains(&n) { Ok(n) } else { Err("等待时长须为 1 至 600 秒".to_owned()) };
-                    let change = match argument(value)? {
-                        Wait::Start { condition, max_wait_secs } if wait.is_none() => SemanticWaitChange::Start { condition:text(condition)?, max_wait_secs:secs(max_wait_secs)? },
+                    let (change, quiet) = match argument(value)? {
+                        Wait::Start { condition, max_wait_secs, quiet } if wait.is_none() => (SemanticWaitChange::Start { condition:text(condition)?, max_wait_secs:secs(max_wait_secs)? }, quiet),
                         Wait::Start { .. } => return Err("已有活动的语义等待".into()),
-                        Wait::Continue => SemanticWaitChange::Continue { wait_id: wait_id()? },
-                        Wait::End { reason } => SemanticWaitChange::End { wait_id:wait_id()?, reason:text(reason)? },
-                        Wait::Replace { condition, max_wait_secs, reason } => SemanticWaitChange::Replace { wait_id:wait_id()?, condition:text(condition)?, max_wait_secs:secs(max_wait_secs)?, reason:text(reason)? },
+                        Wait::Continue { quiet } => (SemanticWaitChange::Continue { wait_id: wait_id()? }, quiet),
+                        Wait::End { reason } => (SemanticWaitChange::End { wait_id:wait_id()?, reason:text(reason)? }, false),
+                        Wait::Replace { condition, max_wait_secs, reason, quiet } => (SemanticWaitChange::Replace { wait_id:wait_id()?, condition:text(condition)?, max_wait_secs:secs(max_wait_secs)?, reason:text(reason)? }, quiet),
                     };
-                    Ok(OutputAction::SemanticWait { change })
+                    Ok(OutputAction::SemanticWait { change, quiet })
                 }
                 _ => Err("无法解释此版本的主体工具".into()),
             }
@@ -356,8 +363,9 @@ pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &she
     }
     // The sealed output-end contract is protocol-independent: the same
     // standalone `[end]` line closes a native-tool result, so a provider that
-    // stops mid-identifier cannot pass a truncated turn off as complete.
-    let visible = if require_end { shenko_types::output::require_turn_end(content)? } else { content.to_owned() };
+    // stops mid-identifier cannot pass a truncated turn off as complete. A call
+    // that arrived after the text proves the same.
+    let visible = if require_end { shenko_types::output::require_turn_end(content, !outcome.tool_calls.is_empty())? } else { content.to_owned() };
     let mut seen = HashSet::new();
     let mut controls = Vec::new();
     let mut conversations = HashSet::new();

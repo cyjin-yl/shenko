@@ -89,7 +89,7 @@ fn semantic_wait_controls_are_typed_and_atomic() {
     )
     .unwrap();
     assert_eq!(started.controls.len(), 2);
-    let OutputAction::SemanticWait { change } = &started.controls[0].action else {
+    let OutputAction::SemanticWait { change, .. } = &started.controls[0].action else {
         panic!("the wait control must be a typed semantic wait action")
     };
     assert_eq!(

@@ -195,27 +195,28 @@ async fn continuation(unknown: bool, defer_first: bool, provider_rejected: bool)
                     .filter(|message| message["role"] == "system")
                     .filter_map(|message| message["content"].as_str())
                     .collect::<Vec<_>>().join("\n");
-                ensure!(system.contains("- compat.mcp.request v1"),
-                    "the finite child was not granted the registered MCP tool");
+                let name = shenko_types::tool::provider_tool_name("task", "compat.mcp.request", 1);
+                ensure!(request["tools"].as_array().is_some_and(|tools| tools.iter()
+                        .any(|tool| tool["function"]["name"] == name.as_str())),
+                    "the finite child was not offered the registered MCP tool");
                 ensure!(!system.contains("[delegate:compat.mcp.request:1]"),
                     "the finite child received a direct-delegation address");
-                let content = if messages.iter().any(|message| {
-                    message["content"].as_str().is_some_and(|text|
-                        text.contains("[tool_result:compat.mcp.request:1]"))
-                }) {
-                    "The MCP tool returned its actual observation.".to_owned()
-                } else if !child_tool_called {
-                    child_tool_called = true;
-                    format!("[tool:compat.mcp.request:1] {delegate_input}")
+                let content = "The MCP tool returned its actual observation.";
+                let (message, finish_reason) = if child_tool_called
+                    || messages.iter().any(|message| message["role"] == "tool")
+                {
+                    (json!({"content":content}), "stop")
                 } else {
-                    "The MCP tool returned its actual observation.".to_owned()
+                    child_tool_called = true;
+                    (json!({"content":null,"tool_calls":[{"id":"call_0","type":"function",
+                        "function":{"name":name,"arguments":delegate_input.to_string()}}]}), "tool_calls")
                 };
                 std::fs::write(observed_root.join("advertised-child-tool.json"),
                     serde_json::to_vec_pretty(&json!({
-                        "provider_request":request,"output":content.clone(),
+                        "provider_request":request,"output":message.clone(),
                     }))?)?;
                 let body = serde_json::to_vec(&json!({
-                    "choices":[{"message":{"content":content},"finish_reason":"stop"}],
+                    "choices":[{"message":message,"finish_reason":finish_reason}],
                     "usage":{"prompt_tokens":1,"completion_tokens":1},
                 }))?;
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).await?;

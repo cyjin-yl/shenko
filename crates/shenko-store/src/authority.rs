@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use shenko_types::{
     authority::{CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard,
         CommitAuthorityProvider, CommitAuthorityStamp, authority_fenced,
-        is_model_evidence_fenced},
+        is_admission_superseded, is_model_evidence_fenced},
     commit::CommitRef,
     error::ShenkoError,
     ids::{ControllerEpoch, EntityId, RuntimeGeneration},
@@ -37,6 +37,9 @@ CREATE TABLE IF NOT EXISTS control_prepared_transitions (
 CREATE TABLE IF NOT EXISTS control_materializations (
  conflict_key TEXT PRIMARY KEY, action_id TEXT NOT NULL UNIQUE, data TEXT NOT NULL,
  updated_commit_seq INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS control_recovery_progress (
+ singleton INTEGER PRIMARY KEY CHECK(singleton=1), through_index INTEGER NOT NULL, grant_id TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS control_materializations_subject_seq ON control_materializations(
  json_extract(data,'$.admission.subject_id'), updated_commit_seq DESC
@@ -176,6 +179,10 @@ impl AuthorityRuntime {
     }
 }
 
+fn superseded_plan() -> ShenkoError {
+    ShenkoError::conflict("task or ancestor changed before its authority plan was ordered")
+}
+
 /// A failed acquisition never constructs a reservation, so Drop cannot
 /// report the same grant again. Once acquired, even a later expiry cannot
 /// excuse dropping a real chosen action without its applied marker.
@@ -200,15 +207,20 @@ impl AuthorityReservation {
         self.guard.as_ref().and_then(|guard| guard.installation_permit()).or(self.permit.as_ref())
     }
 
-    pub(crate) fn with_mutation<T, E: From<ShenkoError>>(
+    pub(crate) fn with_mutation<T, E: From<ShenkoError> + std::fmt::Debug>(
         &self, ledger: &crate::ledger::Ledger, write: impl FnOnce() -> Result<T, E>,
         storage_failure: impl FnOnce(&E) -> bool,
     ) -> Result<T, E> {
-        if self.recovery || self.grant.as_ref().is_some_and(|grant| grant.replayed) {
+        let result = if self.recovery || self.grant.as_ref().is_some_and(|grant| grant.replayed) {
             ledger.with_maintenance_mutation_owned_under(&self._publication, self.installation_permit(), write, storage_failure)
         } else {
             ledger.with_owned_installation_mutation(&self._publication, self.installation_permit(), true, write, storage_failure)
+        };
+        // A chosen action that does not land stops the runtime; keep its cause.
+        if let (Err(error), Some(grant)) = (&result, &self.grant) && !self.recorded.load(Ordering::Acquire) {
+            tracing::warn!(grant_id = %grant.grant_id, ?error, "chosen action was not applied");
         }
+        result
     }
     pub(crate) fn admission(&self) -> Option<&CommitAdmission> {
         self.admission.as_ref()
@@ -520,7 +532,8 @@ impl Store {
             expected_head_revision: position.bind_parent.then_some(head.record_revision),
             controller_epoch: head.controller_epoch, software_generation: head.software_generation.clone(),
             operation_id: position.operation_id, attempt_id: position.attempt_id, payload_ref,
-        }, publication, position.arm_request_id.map(|id| (id, predecessor_ref)), deferred)?;
+        }, publication, position.arm_request_id.map(|id| (id, predecessor_ref)), deferred)
+            .map_err(|error| if is_admission_superseded(&error) { superseded_plan() } else { error })?;
         reservation.expected_tasks = position.expected_tasks;
         reservation.expected_steps = position.expected_steps;
         Ok(reservation)
@@ -533,6 +546,15 @@ impl Store {
     pub(crate) fn reserve_sealed_admission(
         &self, admission: CommitAdmission, expected_tasks: Vec<TaskRecord>, expected_steps: Vec<SubjectStep>,
     ) -> Result<AuthorityReservation, ShenkoError> {
+        self.order_sealed_admission(admission, expected_tasks, expected_steps)?.ok_or_else(superseded_plan)
+    }
+
+    /// `None` means the ordered log can never choose this action: a record it
+    /// was planned from has moved on. Its preparation is removed here, once
+    /// for every action kind.
+    pub(crate) fn order_sealed_admission(
+        &self, admission: CommitAdmission, expected_tasks: Vec<TaskRecord>, expected_steps: Vec<SubjectStep>,
+    ) -> Result<Option<AuthorityReservation>, ShenkoError> {
         let _phase = crate::timing::Phase::bound("canonical.admission", crate::timing::Binding {
             subject_id: Some(admission.subject_id), action_id: Some(admission.action_id),
             operation_id: admission.operation_id, attempt_id: admission.attempt_id,
@@ -541,10 +563,18 @@ impl Store {
         // Earlier external sealing must already hold its own publication
         // owner through this transfer; this lease cannot protect a prior seal.
         let publication = self.ledger.acquire_cas_publication()?;
-        let mut reservation = self.ledger.authority.prepare(&self.ledger, admission, publication, None, None)?;
+        let mut reservation = match self.ledger.authority.prepare(&self.ledger, admission.clone(), publication, None, None) {
+            Err(error) if is_admission_superseded(&error) => {
+                tracing::info!(action_id = %admission.action_id, conflict_key = %admission.conflict_key, %error,
+                    "prepared action superseded; planning again from current records");
+                self.discard_superseded_preparation(&admission)?;
+                return Ok(None);
+            }
+            reservation => reservation?,
+        };
         reservation.expected_tasks = expected_tasks;
         reservation.expected_steps = expected_steps;
-        Ok(reservation)
+        Ok(Some(reservation))
     }
 
     /// One task write consumes its prior record revision. Ancestors are reads:

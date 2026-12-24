@@ -10,6 +10,7 @@ use std::sync::Arc;
 use shenko_broker::broker::BrokerHandle;
 use shenko_broker::error_sink::{RuntimeErrorReport, RuntimeErrorSink};
 use shenko_store::Store;
+use shenko_types::ids::EntityId;
 
 /// The runtime error journal of the owning subject.
 ///
@@ -49,6 +50,23 @@ impl RuntimeErrorSink for StoreRuntimeErrorSink {
 /// Install the runtime error journal of the owning subject on the broker.
 pub fn install_runtime_error_sink(handle: &BrokerHandle, store: Arc<Store>) {
     handle.set_runtime_error_sink(Arc::new(StoreRuntimeErrorSink::new(store)));
+}
+
+struct StoreEndedInferences(Arc<Store>);
+
+impl shenko_broker::ended::EndedInferences for StoreEndedInferences {
+    fn record(&self, ended: &[(EntityId, Vec<String>)]) -> anyhow::Result<()> {
+        Ok(self.0.record_ended_inferences(ended)?)
+    }
+
+    fn evidence(&self, request_id: EntityId) -> anyhow::Result<Option<Vec<String>>> {
+        Ok(self.0.ended_inference(request_id)?)
+    }
+}
+
+/// Old requests that the engine no longer runs hold no compute after a restart.
+pub(crate) fn install_ended_inferences(handle: &BrokerHandle, store: Arc<Store>) {
+    handle.set_ended_inferences(Arc::new(StoreEndedInferences(store)));
 }
 
 /// Connect real terminal receipts to the same binding evidence the authority

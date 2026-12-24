@@ -1388,7 +1388,52 @@ pub(super) fn read_table(conn: &rusqlite::Connection, spec: &TableSpec) -> Resul
     while let Some(row) = cursor.next().map_err(db)? {
         rows.push(row_value(row, spec, &key_indices)?);
     }
+    if spec.name == "subject_output_parts" {
+        use crate::stream_packs::{Source, agents, since};
+        for agent in agents(conn, Source::Text)? {
+            since(conn, Source::Text, &agent, 0, |fragment| {
+                rows.push(packed_output_part(spec, &key_indices, &agent, fragment));
+                true
+            })?;
+        }
+        // The joined key orders a chunk number as text; the table orders it as a number.
+        let chunk = |row: &CognitionRow| row.value("chunk_seq").and_then(|value| value.parse::<i64>().ok());
+        rows.sort_by(|a, b| spec.key[..4].iter().map(|name| a.value(name)).cmp(spec.key[..4].iter().map(|name| b.value(name)))
+            .then_with(|| chunk(a).cmp(&chunk(b))));
+    }
     Ok(rows)
+}
+
+fn packed_by_key(conn: &rusqlite::Connection, spec: &TableSpec, key_indices: &[Option<usize>], key: &[&str]) -> Result<Option<CognitionRow>> {
+    let [agent, stream, message, part, chunk] = key else { return Err(anyhow!("output part key")) };
+    let Ok(chunk) = chunk.parse() else { return Ok(None) };
+    Ok(crate::stream_packs::text_fragment(conn, agent, (stream, message, part, chunk))?
+        .map(|fragment| packed_output_part(spec, key_indices, agent, fragment)))
+}
+
+/// A packed fragment as the replicated row it stands for.
+fn packed_output_part(spec: &TableSpec, key_indices: &[Option<usize>], agent: &str,
+    fragment: crate::stream_packs::Fragment) -> CognitionRow {
+    let values: Vec<(String, Option<String>)> = spec.columns.iter().map(|column| {
+        let value = match *column {
+            "agent_id" => agent.to_owned(),
+            "stream_id" => fragment.stream.clone(),
+            "request_id" => fragment.request.clone(),
+            "attempt_id" => fragment.attempt.clone(),
+            "message_id" => fragment.message.clone(),
+            "part_id" => fragment.part.clone(),
+            "part_revision" => fragment.revision.clone(),
+            "chunk_seq" => fragment.chunk_seq.to_string(),
+            "terminal" => fragment.terminal.to_string(),
+            "content" => fragment.content.clone(),
+            "content_kind" => fragment.kind.clone(),
+            other => unreachable!("unknown output part column {other}"),
+        };
+        ((*column).to_owned(), Some(value))
+    }).collect();
+    let key = key_indices.iter().map(|index| index.and_then(|i| values[i].1.as_deref()).unwrap_or_default())
+        .collect::<Vec<_>>().join("\u{1f}");
+    CognitionRow { table: spec.name.to_string(), key, values }
 }
 
 /// Read only the rows of one replicated table whose primary keys are named,
@@ -1415,9 +1460,13 @@ pub(crate) fn read_table_keys(
         ensure!(parts.len() == spec.key.len(), "cognition primary key mismatch for {}", spec.name);
         let bound: Vec<&dyn rusqlite::ToSql> =
             parts.iter().map(|part| part as &dyn rusqlite::ToSql).collect();
+        let before = rows.len();
         let mut cursor = statement.query(bound.as_slice()).map_err(db)?;
         while let Some(row) = cursor.next().map_err(db)? {
             rows.push(row_value(row, spec, &key_indices)?);
+        }
+        if rows.len() == before && spec.name == "subject_output_parts" {
+            rows.extend(packed_by_key(conn, spec, &key_indices, &parts)?);
         }
     }
     Ok(rows)
@@ -1507,6 +1556,10 @@ pub(super) fn read_existing(
             values.push((spec.columns[index].to_string(), column_text(row, index)?));
         }
         found = Some(values);
+    }
+    if found.is_none() && spec.name == "subject_output_parts" {
+        let key: Vec<&str> = spec.key.iter().map(|name| row.value(name).unwrap_or_default()).collect();
+        found = packed_by_key(conn, spec, &key_indices(spec), &key)?.map(|row| row.values);
     }
     Ok(found)
 }

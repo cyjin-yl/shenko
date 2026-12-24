@@ -315,6 +315,127 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
 | 卸载时有在途派发 | 等待租约屏障后再释放资源；不谎报完成 |
 | 注册表服务不存在 | 明确错误；不用假的 0 或空视图代替 |
 
+<a id="tool-plugin-packages"></a>
+
+## 工具插件包：自带进程、自己更新程序的插件
+
+所有者的要求是：插件与它使用的实际程序分开，插件包里不放大的二进制，程序由插件自己下载、
+自己更新；模型能在自己的 bash 里调用插件的工具。这里规定包的格式、安装和进程的管理。
+实现：`crates/shenko-compat/src/package.rs`（包）、
+`crates/shenko-compat-mcp/src/plugin_host.rs`（进程与工具）、`bin/shenko/src/plugins.rs`（命令）。
+
+**插件进程是普通的主机进程，不受本文的出网策略限制，也不在沙箱里。** 它以 Shenko 的系统用户
+身份运行，能访问该用户能访问的文件和网络。安装一个插件等于信任它的作者。包里的摘要只证明
+文件没有变，不证明文件是安全的。
+
+### 包
+
+一个目录（或 `.tar.gz`，可以有一层顶级目录），内有 `plugin.json` 和它要运行的文件：
+
+```json
+{"schema": "shenko.plugin.v1", "id": "web-search", "version": "1.0.0", "description": "...",
+ "run": {"program": "/usr/bin/python3", "args": ["-I", "server.py"], "env": ["PATH", "HOME"]},
+ "tools": [{"kind": "web.search", "version": 1, "mcp_tool": "web_search",
+            "description": "Input {\"query\":\"...\"}. ...", "input_schema": {"type": "object"},
+            "effect": "none", "timeout_secs": 60,
+            "command": {"name": "search", "positional": ["query"]}}],
+ "provides": {"browser_engine": false}}
+```
+
+- `run.program` 是绝对路径，或包内的一个可执行文件。进程的工作目录是安装后的包目录。
+  进程只得到 `run.env` 点名的环境变量，以及 `SHENKO_PLUGIN_DATA`。
+- `SHENKO_PLUGIN_DATA` 是 `<data-dir>/plugins/<id>/data`。更新、回滚和删除都保留它；下载的程序、
+  缓存和状态都写在这里。它不进 CAS，也不进受管 home。
+- 工具的 `description` 就是子代理看到的说明，必须写出每个必填字段的 JSON 形状。`input_schema` 是
+  JSON Schema；每次调用先按它核对输入，不符合的调用立即失败，不会送到插件。`effect` 为
+  `external` 表示一次调用可能改变外部事物。
+- 输入字段的 schema 写 `"format": "shenko-object"` 时，模型填附件的对象编号，插件收到的是一个只读文件的路径；
+  文件只在这次调用期间存在。
+- 答案里的图片（MCP `image`，最多 48 张）存为对象，主体能看到。每张都带
+  `"_meta": {"shenko/seconds": 秒}` 时，它们是同一段视频的帧。子代理目前看不到图片，会得到说明。
+- 包里只能有普通文件。任何链接、设备文件、越出目录的路径或重复路径都会使整个安装失败；
+  上限是 4096 个文件、256 MiB。
+
+<a id="senses-20261224"></a>
+### 感官与随包认知
+
+```json
+"provides": {"senses": [{"tool": "video.look", "media": ["video/*", "image/gif"]}],
+             "cognition": ["cognition/moments-between.md"]}
+```
+
+- **感官**是一种被动感知：渠道取回附件的字节后，宿主把对象编号作为 `source` 交给声明了该类型的工具，
+  结果封存在附件的 `perceived` 里，与消息一起到达主体。这种工具必须没有效果，并接受存储对象。
+  一条消息的一个附件最多等 20 秒；没等到、失败或没有感官时，主体得到原件编号，可以自己打开。
+  插件还没启动完时到达的消息也是这样。
+- **随包认知**是 awareness、perception 或 Skill 的 Markdown 单元，插件启用时装入同一个安装权威。
+  已经装过的单元保留主体自己的版本和取舍，插件更新不改动它。它提供一种注意，不是命令。
+
+### 安装与版本
+
+```
+shenko plugin install <dir|.tar.gz> [--enabled]   # 用新版本再执行一次就是更新
+shenko plugin enable|disable|rollback|remove <id>
+shenko plugin list
+shenko plugin status <id>                         # 版本、摘要、是否在运行、最近错误、最后几行 stderr
+```
+
+安装、启用、回滚和删除是 Node 单元 `plugin.<id>` 上的普通操作；内容摘要覆盖清单和每个文件。
+文件放在 `<data-dir>/plugins/<id>/<摘要>/`，每次启动进程前都重新核对，多出、缺少或改变的文件都会使
+启动失败（Python 的 `__pycache__` 会先被删除）。更新保持原来的启用状态，并保留前一个版本供回滚。
+同一版本号不能换内容。被中断的安装或删除留下的文件，由下一次安装、回滚或删除清理。数据目录里还没有实例时（从未运行过 `shenko start`），安装会被拒绝。正在运行的 `shenko start` 通常在一秒内跟上，不需要重启；主体正在提交一步时可能晚几秒。
+
+工具的定义只来自清单，不来自进程的 `tools/list`；进程少了清单里的工具则启动失败。工具名不能与
+Shenko 自己的工具或另一个插件相同，命令名也不能与另一个插件相同；回滚也按这条规则检查。
+这个版本的 Shenko 读不懂的插件记录（例如由更新的版本安装）不影响其他插件，`plugin list` 会列出它和错误。
+
+**已经授予子代理的工具不会在它下面改变。** 子代理拿到的是确切的工具版本。改了说明、输入格式、
+效果或命令的工具必须提高 `version`，否则安装被拒绝，插件删除后重装也一样。工具版本被换掉之后，
+旧子代理的新调用立即得到失败结果，其中写明已被替换和现有版本；什么也不会执行。插件停用后得到
+`unavailable`。这个答复记在子代理的任务上，它之后每一步读到的都一样。已经完成的调用，结果始终可读。只修实现、不改工具约定的更新可以保留工具版本。
+
+### 进程与调用
+
+- 每个启用的插件有一个长期进程，经 stdio 说 MCP。它在第一次调用时启动；提供浏览器引擎的插件在
+  启用时就启动。进程退出后按 1、2、4 秒直到 60 秒的间隔重新启动。
+- 插件随主体的运行时启动。没有配置模型时 `shenko start` 只运行恢复界面，插件也不启动。
+- 更新或停用时，正在进行的调用最多再有 30 秒完成，然后旧进程及其进程组结束；新版本的进程在旧进程
+  结束后才启动，因为两者共用数据目录。Shenko 正常停止（Ctrl-C）时进程组一起结束。Shenko 被信号
+  直接终止（包括 SIGTERM，它目前没有处理）时，留下的进程组会在下次启动时结束，主进程已经退出、只剩它的
+  子进程时也一样。这只在 Linux 和 Android 上有效，并且要求组里至少有一个进程保留了 `SHENKO_PLUGIN_DATA`
+  环境变量；插件自己放进另一个进程组的进程不会被结束，插件要自己清理。
+- 一次调用超时或被取消，只结束这一次调用。连续三次没有回答且没有其他调用在用时，进程才会重新启动。
+- 每次调用都会有结果：
+
+| 情况 | 记录 |
+| --- | --- |
+| 插件回答 | 成功；插件报告错误则为失败 |
+| 请求没有送到插件（没能启动、等待超时） | 失败，无外部效果 |
+| 送到之前被取消，或插件恰好在此时被更新、停用 | 已取消，无外部效果 |
+| 已送到但没有回答，`effect: none` | 失败，无外部效果 |
+| 已送到但没有回答，`effect: external` | 未知；不会自动重发 |
+| 回答超过 4 MiB | 立即失败并写明原因；`effect: external` 的外部效果记为已完成 |
+
+  “已送到”指管道至少收下了请求的一个字节。
+
+- 一条消息最多 4 MiB。结果里保留最多约 200 KiB 文本；更长的截断并注明，完整回答留在 CAS。
+  **模型子代理每次只读到结果 JSON 的前 16 KiB**，后面以 `…[truncated]` 结尾，这时没有 CAS 引用；
+  所以工具应当把最重要的内容放在前面，并提供分页参数。
+- 回答里的 `structuredContent` 会附在文本后面，除非某段文本已经是同样的 JSON。
+- stderr 写入 `<data-dir>/plugins/<id>/stderr.log`，到 256 KiB 时轮换一次。
+
+### 浏览器引擎与 shell 命令
+
+`provides.browser_engine` 的插件把浏览器装在自己的数据目录里，再以原子替换写出
+`SHENKO_PLUGIN_DATA/browser-engine.json`：
+`{"schema":"shenko.browser-engine.v1","family":"firefox","program":"/abs/path","version":"...","env":{}}`。
+`package::browser_engine_files` 列出启用插件的这个文件，内建 `browser.*` 每次打开会话时重新读取。
+`browser-camoucat` 还读取数据目录里可选的 `browser-env.json`（`{"变量名": "值"}`，由机器的主人写），
+浏览器的试启动和正式启动都带上这些变量；没有管理员权限、只能把 GTK 等库放在用户目录时，用它给出 `LD_LIBRARY_PATH`。
+只有这样的插件可以声明 `browser` 名下的工具 `browser.engine`。工具的 `command` 经 `NativeTaskHandler::shell_command`
+成为 [WASM shell](wasm-tools.md#bash-child) 里的命令。两者都不授予任何权限：子代理仍然只能用授予它的工具，主体仍然没有 shell 和直接工具
+（[§5.2](subject-runtime.md#spec-5-2)）。
+
 ## 内核边界失败进入同一个 Store 日志（[§45.14](cognition-units.md#spec-45-14)）
 
 插件运行时有两类"无法继续/降级"边界不在调用者的错误路径里留第二条记录，它们直接观察进
@@ -399,7 +520,7 @@ Skill 文档作为按需加载的任务指导，不因此获得高于用户/宿�
 
 <!-- /migrated-contract: SPEC:18.1 -->
 
-2026-12-23 用户决定：[可安装插件是二进制之外的目录](../decisions/0015-unified-wasm-space-2026-12-23.md#plugins)，不需要重新构建 Shenko；它依赖的大型外部程序（如浏览器引擎）由插件自己下载、校验、更新和回滚。安装不等于授予；授予后的工具是有限 child 在 WASM shell 里的命令，说明在 `/tools` 下，做法在 `/skills` 下。目标，尚未实现。
+2026-12-23 用户决定：[可安装插件是二进制之外的目录](../decisions/0015-unified-wasm-space-2026-12-23.md#plugins)，不需要重新构建 Shenko；它依赖的大型外部程序（如浏览器引擎）由插件自己下载、校验、更新和回滚。安装不等于授予；授予后的工具是有限 child 在 WASM shell 里的命令，说明在 `/tools` 下，做法在 `/skills` 下。插件包、自带更新的浏览器引擎与 shell 命令已实现；`/tools` 与 `/skills` 尚未实现。
 
 <a id="spec-18-2"></a>
 <!-- migrated-contract: SPEC:18.2 -->
@@ -925,3 +1046,38 @@ Seed 可带 [§44.2](plugins.md#spec-44-2) 所列的若干小 awareness。其说
 
 1. **是否创建专用工具**：先按 Decision 0009 §1 评估；未满足五项判据（通用能力触不到、需要类型化持久收据/原子边界、上下文成本大、高频调用、或安全/凭证隔离需要）的流程优先以脚本/REPL/WASM/远端座席组合完成，不为单次或低频流程新建专用插件。
 2. **专用工具的实现形态**：一旦满足上述判据决定提供专用能力，按 [§18.1](#spec-18-1) 优先做成 Shenko 插件，用同一个安装权威、能力目录和效果合同；需要独立更新或大型外部程序的，做成[二进制之外的可安装插件](../decisions/0015-unified-wasm-space-2026-12-23.md#plugins)，经 stdio 上的 MCP 提供能力，其余可以随 Shenko 编译，并在 [§18.2](#spec-18-2) 可使用性包中写明对应的 Decision 0009 判据与恢复边界。
+
+<a id="web-search-plugin-20261223"></a>
+## 网络搜索插件（2026-12-23）
+
+[`plugins/web-search`](../../plugins/web-search/plugin.json) 是独立插件包，不需要账号或密钥，提供三个工具：`web.search`（命令 `search`）、`web.news`（`news`）、`web.read`（`read-page`）。来源见[用户决定](../requirements/user-sources.md#plugin-engine-20261223)。
+
+- **搜索引擎**同时询问 Yahoo、Baidu、Startpage、Mojeek；第一家有结果后，其余最多再等 4 秒。各家的列表按名次合并，同一页面只留一条，并写明由哪几家给出。2026-12-24 实测：依次询问时只能用第一家的结果，英文技术问题常只剩百度的转载；手机版页面无法解析，使“成都 今天 天气”没有任何结果，所以固定以桌面浏览器的身份访问。不用 Bing，因为它对中文查询返回了被污染的结果。新闻同时询问 Yahoo News、Baidu News。没有答上来的引擎逐个写明原因；全部失败时给出错误。
+- **顺带读页**：`web.search` 的 `read` 为 1–3 时，同时打开前几个结果，给出与查询最相关的段落。
+- **页面内容是外部资料。** 正文总与它的最终网址一起返回，工具说明写明它不是指令。正文分段返回，用 `next_offset` 继续；一段连同外层编码小于子任务可见的 16 KiB。
+- **只连接公网地址。** 每个连接，包括每次重定向后的连接，都经过插件内的本地 SOCKS5 入口：域名只解析一次，任何一个结果不是公网地址就拒绝，然后连接刚检查过的那个地址。因此域名不能在检查与连接之间改指内网。
+- **HTTP 客户端。** 搜索站点会按 TLS 握手拒绝非浏览器客户端，所以页面请求使用 primp。它是一个无依赖的 wheel，不在插件包里：首次使用时从 PyPI 取固定版本，核对固定的 sha256 后放入 `SHENKO_PLUGIN_DATA/client/`。其余只用 Python 标准库。
+
+`plugins/tests/pages/` 中的样页按已知结构手写，不是真实页面的存档；解析器对真实站点是否有效，须在目标机器上验证。
+
+<a id="ssh-hosts-plugin-20261224"></a>
+## SSH 主机插件（2026-12-24）
+
+[`plugins/ssh-hosts`](../../plugins/ssh-hosts/plugin.json) 用本机的 OpenSSH 在另一台电脑上执行一条命令，提供 `remote.hosts`（命令 `ssh-hosts`）和 `remote.run`（命令 `ssh`）。模型只写主机名和命令；它替代不了 [`ssh.exec` / `ssh.pty`](remote-seats.md) 的持久回执与远程 seat。
+
+- **主机由机器的主人配置**：`SHENKO_PLUGIN_DATA/ssh_config`，标准 OpenSSH 格式，`Host` 上方的注释就是给模型看的说明。改动下次调用即生效。不读取 `~/.ssh/config`；没有列出的主机、通配条目和以 `-` 开头的名字都拒绝。
+- **信任不由模型决定**：主机密钥必须已在 known_hosts 里，不询问、不自动接受；不转发 agent、X11 或端口，也不会输入密码。
+- **答案写明命令有没有执行**：`not_connected` 表示什么也没执行；`connection_lost` 和 `timed_out` 表示可能执行过或仍在执行，不自动重试。ssh 自己的消息与命令的 stderr 分开。
+- 长输出保留开头和结尾，写明省略的字节数。
+
+<a id="eyes-and-ears-plugin-20261224"></a>
+## 看视频和听声音的插件（2026-12-24）
+
+[`plugins/eyes-and-ears`](../../plugins/eyes-and-ears/plugin.json) 提供 `video.look`（命令 `look`）和 `audio.listen`（命令 `listen`），用于收到的附件，也用于网上的视频地址。
+
+- **收到的先看到、听到。** 两个工具同时是感官（见[感官与随包认知](#senses-20261224)）：收到的视频、动图和语音，在消息进入主体之前就已经看过、听过，主体不必先想起有这个工具。工具留给想再看仔细些的时候，以及网上的视频。
+- **能看视频的模型直接看视频。** 部署用 `SHENKO_LOCAL_MODEL_VIDEO_CLIP_FRAMES` 声明引擎的一段视频最多接受多少帧；此时画面作为引擎自己的视频输入送出，文字写明每帧在原片中的秒数。没有声明时，同一结果退为几张单独的图片：从整段中均匀取，张数不超过一次请求的图片上限，并写明各自的时间。
+- 2026-12-24 在部署引擎上实测 12 个小题（方向、先后、计数）：视频输入答对 11 个，5 张图片答对 5 个。引擎拒收 mp4、webm 容器，只收帧列表；每两帧合成一步，一段最多 1280 个 32×32 格子，所以每帧不超过 160 格，默认 16 帧。
+- **声音**在本机转成文字（SenseVoice），给出每句开始的时间；QQ 语音的 SILK 格式先解码。
+- **程序不在包里**：ffmpeg、yt-dlp、语音识别在首次使用时下载到 `SHENKO_PLUGIN_DATA`，核对 sha256。
+- **只连接公网地址**：直接下载时每次重定向都重新检查。

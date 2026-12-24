@@ -369,8 +369,7 @@ fn reconciled_needs_capability_reseal(
     if let Some(live) = live_same_endpoint {
         let caps_changed = input.context.capabilities.as_deref().is_none_or(|sealed| {
             sealed.max_context_tokens != live.max_context_tokens
-                || sealed.vision.map(|v| (v.max_image_context, v.patch_px, v.max_images_per_request))
-                    != live.vision.map(|v| (v.max_image_context, v.patch_px, v.max_images_per_request))
+                || sealed.vision != live.vision
         });
         if caps_changed {
             return true;
@@ -387,7 +386,7 @@ fn reconciled_needs_capability_reseal(
             .messages
             .iter()
             .flat_map(|message| &message.parts)
-            .filter(|part| part.is_image())
+            .filter(|part| part.is_visual())
             .count();
         if image_count > limit as usize {
             return true;
@@ -403,7 +402,7 @@ fn rebind_reconciled_input(
     live_capabilities: Option<&shenko_broker::request::ProviderCapabilities>,
     persistent_limit: Option<u32>,
 ) -> Result<(), ShenkoError> {
-    let has_images = input.payload.messages.iter().flat_map(|m| &m.parts).any(|p| p.is_image());
+    let has_images = input.payload.messages.iter().flat_map(|m| &m.parts).any(|p| p.is_visual());
     if has_images && !input.provider_binding.as_ref().is_some_and(|old| same_physical_model_endpoint(old, new_binding)) {
         return Err(ShenkoError::conflict("frozen images cannot be rebound to another endpoint or model"));
     }
@@ -411,7 +410,7 @@ fn rebind_reconciled_input(
     // vision_tokens total was computed against, captured before live
     // capabilities overwrite the sealed declaration.
     let sealed_image_count = input.payload.messages.iter().flat_map(|m| &m.parts)
-        .filter(|p| p.is_image()).count();
+        .filter(|p| p.is_visual()).count();
     let sealed_patch_px = input.context.capabilities.as_deref()
         .and_then(|caps| caps.vision)
         .map(|vision| vision.patch_px);
@@ -483,25 +482,30 @@ fn rebind_reconciled_input(
         .and_then(|caps| caps.vision)
         .map(|vision| vision.patch_px);
     let retained_image_count = input.payload.messages.iter().flat_map(|m| &m.parts)
-        .filter(|p| p.is_image()).count();
+        .filter(|p| p.is_visual()).count();
     let vision_tokens = if has_images
         && (current_patch_px != sealed_patch_px || retained_image_count != sealed_image_count)
     {
         let patch_px = current_patch_px
             .ok_or_else(|| ShenkoError::conflict("rebound model lacks an image budget"))?;
         let mut charge: u64 = 0;
-        for part in input.payload.messages.iter().flat_map(|m| &m.parts).filter(|p| p.is_image()) {
-            let shenko_broker::request::InferencePart::Image { bytes, .. } = part else {
-                unreachable!("image part filtered by is_image")
+        for part in input.payload.messages.iter().flat_map(|m| &m.parts).filter(|p| p.is_visual()) {
+            use shenko_broker::request::InferencePart;
+            let pictures = match part {
+                InferencePart::Image { bytes, .. } => vec![bytes],
+                InferencePart::Video { frames, .. } => frames.iter().step_by(2).collect(),
+                _ => vec![],
             };
-            let (width, height) = crate::context_projection::revalidated_image_dimensions(bytes)
-                .ok_or_else(|| ShenkoError::conflict("rebound image failed bounded revalidation"))?;
-            charge = charge
-                .checked_add(
-                    u64::from(width).div_ceil(u64::from(patch_px))
-                        * u64::from(height).div_ceil(u64::from(patch_px)),
-                )
-                .ok_or_else(|| ShenkoError::conflict("rebound image charge overflow"))?;
+            for bytes in pictures {
+                let (width, height) = crate::context_projection::revalidated_image_dimensions(bytes)
+                    .ok_or_else(|| ShenkoError::conflict("rebound image failed bounded revalidation"))?;
+                charge = charge
+                    .checked_add(
+                        u64::from(width).div_ceil(u64::from(patch_px))
+                            * u64::from(height).div_ceil(u64::from(patch_px)),
+                    )
+                    .ok_or_else(|| ShenkoError::conflict("rebound image charge overflow"))?;
+            }
         }
         u32::try_from(charge)
             .map_err(|_| ShenkoError::conflict("rebound image charge overflow"))?
@@ -1085,6 +1089,9 @@ pub struct SubjectLoopState {
     /// backoff an expiry applies before the step is re-run.
     pub(super) context_preparer_watchdog: crate::observability::ContextPreparerWatchdog,
     pub(super) context_preparer_backoff: std::time::Duration,
+    pub(super) recent_rounds: crate::own_time::RecentRounds,
+    /// Set by a committed step that chose to be quiet, for that wait only.
+    pub(super) quiet: Option<crate::own_time::Quiet>,
 }
 
 impl SubjectLoopState {
@@ -1188,6 +1195,8 @@ impl SubjectLoopState {
             log_throttle: crate::observability::SubjectLogThrottle::from_env(),
             context_preparer_watchdog: crate::observability::ContextPreparerWatchdog::from_env(),
             context_preparer_backoff: std::time::Duration::ZERO,
+            recent_rounds: crate::own_time::RecentRounds::default(),
+            quiet: None,
         };
         state.refresh_contributions()?;
         Ok(state)
@@ -1522,6 +1531,13 @@ async fn run_subject_loop_owned(
                     continue;
                 }
                 Ok(None) => {}
+                Err(error) => break Err(error),
+            }
+            match crate::own_time::stay_quiet(&mut state).await {
+                // Every tick passes the checks above again, so a pause, a
+                // shutdown or a model change is never held up by the quiet.
+                Ok(true) => continue,
+                Ok(false) => {}
                 Err(error) => break Err(error),
             }
         }
@@ -2132,8 +2148,9 @@ pub(super) fn append_step_context(
 
     prompt.finish_section("未绑定意图", "Store · unbound_subject_intents");
 
-    if let Some(broker) = &state.broker {
-        let snapshot = broker.kv_allocation_snapshot();
+    if let Some(snapshot) = state.broker.as_ref().map(|broker| broker.kv_allocation_snapshot())
+        .filter(|snapshot| snapshot.applicable)
+    {
         prompt.text.push_str("\n\n当前 KV 自动分配偏好（权重是相对重建成本，不是固定比例或硬上限）：\n");
         prompt.text.push_str(&format!(
             "revision={} domain={} subject_rebuild_weight={} children_rebuild_weight={} applicable={}\n",
@@ -2199,22 +2216,7 @@ pub(super) fn append_step_context(
     prompt.finish_section("身份回执", "Store · identity_receipt");
 
     if let Some(wait) = &state.semantic_wait {
-        prompt.text.push_str("\n\n语义等待的持久事实（不是条件已经成立或尚未成立的判断）：\n");
-        // Only the decision-relevant facts belong in the prompt. The sealed
-        // S0 keeps the full record (context ref/commit) for Store admission;
-        // CAS locators and digests are not useful model context.
-        prompt.text.push_str(&serde_json::to_string(&serde_json::json!({
-            "condition": wait.condition,
-            "started_at": wait.started_at,
-            "deadline_at": wait.deadline_at,
-            "status": wait.status,
-            "last_observed_at": wait.last_observed_at,
-        })).expect("semantic wait view serializes"));
-        if wait.is_active() {
-            prompt.text.push_str("\n你仍沿同一思考流接续。结合前文与本轮上下文判断条件是否成立或关注是否改变；收到消息不会自动结束，但若满足条件就用 semantic_wait 的 end 动作结束。需要关注新的等待条件时可用 semantic_wait 的 replace 动作明确改变判断，切换不延长原截止时间。操作自动绑定当前等待，不需要复制 ID；继续也不会改变原始截止时间。\n");
-        } else {
-            prompt.text.push_str("\n这个等待已结束或失效，按正常思考接续。不要重开同一条件或换 ID 续期；新的等待只能是基于当下上下文的新判断。\n");
-        }
+        prompt.text.push_str(&crate::own_time::wait_text(wait, chrono::Utc::now()));
     }
     prompt.finish_section("语义等待", "Store · semantic_wait");
 
@@ -2231,6 +2233,10 @@ pub(super) fn append_step_context(
     }
 
     prompt.finish_section("等待回执", "Store · semantic_wait_receipt");
+    if let Some(text) = state.recent_rounds.text(chrono::Utc::now()) {
+        prompt.text.push_str(&text);
+    }
+    prompt.finish_section("最近的时间", "SubjectLoopState · recent_rounds");
 
     // Once per committed window, when the observed pressure crosses the
     // installed notes strategy's own threshold. This is a capability
@@ -3575,7 +3581,7 @@ async fn execute_step_with_hooks(
                     text.clone(),
                 ));
             }
-            OutputAction::Reply { target, text } if !text.trim().is_empty() => {
+            OutputAction::Reply { target, text } if !text.trim().is_empty() || target.image.is_some() => {
                 publication_intents.push(shenko_types::subject::PublicationIntent {
                     intent_id: control.action_id,
                     target: target.clone(),
@@ -3599,7 +3605,7 @@ async fn execute_step_with_hooks(
                 identity_changes.push(change.clone());
                 identity_action_ids.push(control.action_id);
             }
-            OutputAction::SemanticWait { change } => {
+            OutputAction::SemanticWait { change, .. } => {
                 policy_intents.push(PolicyIntent {
                     intent_id: control.action_id,
                     kind: PolicyKind::SemanticWait { change: change.clone() },
@@ -4005,6 +4011,11 @@ async fn execute_step_with_hooks(
             state.previous_window_id = Some(input.context.source.window_id);
             state.semantic_wait = store.semantic_wait(state.agent_id)?;
             state.semantic_wait_receipt = store.semantic_wait_receipt(step_id)?;
+            let now = chrono::Utc::now();
+            state.recent_rounds.record(now, input.events.is_empty() && crate::own_time::only_waited(&decision.output));
+            state.quiet = state.semantic_wait.as_ref()
+                .filter(|wait| wait.is_active() && crate::own_time::chose_quiet(&decision.output))
+                .map(|wait| crate::own_time::Quiet::until(wait, input.context.source.leaf_seq, now));
 
             // Read our committed receipt, not latest profile. Its revision and
             // typed conflict were settled atomically with this exact S1.

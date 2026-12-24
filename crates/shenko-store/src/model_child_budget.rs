@@ -8,7 +8,7 @@ use shenko_types::{
     ids::EntityId,
     object::{Digest, ObjectRef},
     operation::OperationRecord,
-    output::ModelChildBudget,
+    output::{ModelChildBudget, ModelChildTool},
     task::{TaskOwner, TaskRecord},
 };
 
@@ -19,6 +19,33 @@ use crate::{
 
 pub(crate) const BUDGET_USAGE: &str = "model_child_budget_usage";
 pub(crate) const TOOL_REFUSALS: &str = "model_child_tool_refusals";
+/// Answers to tool calls that had no installed tool, keyed by subtask identity.
+pub(crate) const UNEXECUTED_TOOLS: &str = "model_child_unexecuted_tools";
+
+/// A deterministic identity derived from stable facts. The same facts always
+/// produce the same identity, so a restarted child reuses its own steps and
+/// tool calls instead of creating a second run.
+pub fn derived_id(namespace: &str, parts: &[&str]) -> EntityId {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(namespace.as_bytes());
+    for part in parts {
+        hasher.update(&[0_u8]);
+        hasher.update(part.as_bytes());
+    }
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
+    // Shape the derived bytes like a UUIDv5 so the id stays a normal id.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    EntityId(uuid::Uuid::from_bytes(bytes))
+}
+
+/// The durable subtask identity of one tool call. It is derived from the
+/// call identity alone, so a restarted run and a continued discussion read
+/// the very same subtask instead of executing the tool twice.
+pub fn child_tool_task_id(call_id: &str) -> EntityId {
+    derived_id("shenko.model-child.tool", &[call_id])
+}
 pub(crate) const CONTINUATION_RESERVATIONS: &str = "model_child_continuation_reservations";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +146,37 @@ impl Store {
         Ok(budget)
     }
 
+    /// The nearest model child above a task: the direct owner of a tool call,
+    /// or the child whose shell made it. `None` when no model child owns the
+    /// task.
+    pub fn model_child_above(&self, task_id: EntityId) -> Result<Option<TaskRecord>> {
+        let mut task = self.get_task(task_id)?.context("task missing")?;
+        for _ in 0..64 {
+            let TaskOwner::Task { id } = task.owner else {
+                return Ok(None);
+            };
+            task = self.get_task(id)?.context("task owner missing")?;
+            if task.kind == MODEL_CHILD_KIND {
+                return Ok(Some(task));
+            }
+        }
+        Ok(None)
+    }
+
+    /// The nearest model child above a task, and the tools its sealed contract
+    /// grants it.
+    pub fn granting_model_child(
+        &self,
+        task_id: EntityId,
+    ) -> Result<Option<(EntityId, Vec<ModelChildTool>)>> {
+        let Some(child) = self.model_child_above(task_id)? else {
+            return Ok(None);
+        };
+        let contract = self.model_child_contract(&child)?;
+        let tools = contract.pointer("/spec/tools").cloned().unwrap_or_else(|| serde_json::json!([]));
+        Ok(Some((child.task_id, serde_json::from_value(tools)?)))
+    }
+
     pub fn model_child_budget_usage(&self, task_id: EntityId) -> Result<ModelChildBudgetUsage> {
         let conn = self.ledger.conn.lock();
         let task = crate::child::read_task(&conn, task_id)?.context("model child task missing")?;
@@ -209,6 +267,13 @@ impl Store {
             .map(serde_json::from_value)
             .transpose()
             .map_err(Into::into)
+    }
+
+    /// The answer kept by [`Store::record_unexecuted_child_tool`].
+    pub fn unexecuted_child_tool(&self, parent_id: EntityId, tool_task_id: EntityId) -> Result<Option<serde_json::Value>> {
+        let conn = self.ledger.conn.lock();
+        let task = crate::child::read_task(&conn, parent_id)?.context("model child task missing")?;
+        Ok(task.memos.get(UNEXECUTED_TOOLS).and_then(|answers| answers.get(tool_task_id.to_string())).cloned())
     }
 
     pub(crate) fn model_child_budget_usage_tx(

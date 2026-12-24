@@ -51,7 +51,7 @@ pub struct VersionServiceConfig {
     pub max_diff_entries: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum VersionOp {
     Fork,
@@ -62,7 +62,7 @@ enum VersionOp {
     Discard,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct VersionInput {
     op: VersionOp,
@@ -560,6 +560,10 @@ fn parse_digest(value: &str) -> Result<Digest> {
 
 #[async_trait]
 impl NativeTaskHandler for VersionServiceHandler {
+    fn input_schema(&self) -> serde_json::Value {
+        shenko_types::tool::parameters_for::<VersionInput>()
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "workspace.version".into(),

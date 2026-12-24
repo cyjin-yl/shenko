@@ -728,8 +728,9 @@ impl NapCatContactsHandler {
     }
 
     /// Bind the invocation to the subject decision that created its work. A
-    /// direct subject tool owns its delegation; a finite model child's tool
-    /// subtask inherits the parent's delegation and decision instead.
+    /// direct subject tool owns its delegation; a tool call of a finite model
+    /// child, made directly or from its shell, inherits the child's delegation
+    /// and decision instead.
     fn conversation_origin(&self, invocation: &NativeTaskInvocation) -> Result<EntityId> {
         let task = &invocation.task;
         let claim = &invocation.task_invocation;
@@ -743,12 +744,12 @@ impl NapCatContactsHandler {
                 .parse::<EntityId>()?;
             ensure!(task.owner == shenko_types::task::TaskOwner::Task { id: parent_id },
                 "QQ 历史查询的子任务所有权不符");
-            let parent = self.store.external_task(parent_id)?;
-            ensure!(parent.agent_id == task.agent_id
-                && parent.kind == shenko_store::external::MODEL_CHILD_KIND
-                && parent.created_by_step_id == Some(origin)
-                && invocation.authority.delegation_id == parent.task_id
-                && invocation.authority.delegation_revision == RecordRevision(parent.task_revision.0)
+            let child = self.store.model_child_above(task.task_id)?
+                .context("QQ 历史查询的子任务不属于模型子任务")?;
+            ensure!(child.agent_id == task.agent_id
+                && child.created_by_step_id == Some(origin)
+                && invocation.authority.delegation_id == child.task_id
+                && invocation.authority.delegation_revision == RecordRevision(child.task_revision.0)
                 && invocation.authority.decision_ref == origin,
                 "QQ 历史查询的子任务授权与父任务不符");
         } else {
@@ -1528,7 +1529,8 @@ mod tests {
     }
 
     /// A finite model child's conversation tool keeps the parent's delegation
-    /// and decision; the subtask id is not a new authority source.
+    /// and decision, also when the child's shell made the call; the subtask id
+    /// is not a new authority source.
     #[tokio::test]
     async fn conversation_authority_accepts_inherited_child_delegation() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("shenko-conversation-child-auth-{}", EntityId::new()));
@@ -1548,8 +1550,12 @@ mod tests {
         child.agent_id = parent.agent_id;
         child.kind = "napcat.conversations".into();
         child.created_by_step_id = Some(origin);
-        child.owner = TaskOwner::Task { id: parent.task_id };
-        child.memos.insert("child_tool_parent".into(), json!(parent.task_id.to_string()));
+        let (mut shell, _, _) = make_task(&handler)?;
+        shell.agent_id = parent.agent_id;
+        shell.kind = "bash".into();
+        shell.owner = TaskOwner::Task { id: parent.task_id };
+        child.owner = TaskOwner::Task { id: shell.task_id };
+        child.memos.insert("child_tool_parent".into(), json!(shell.task_id.to_string()));
         let (mut direct, direct_claim, direct_operation) = make_task(&handler)?;
         direct.agent_id = parent.agent_id;
         direct.kind = "napcat.conversations".into();
@@ -1557,7 +1563,7 @@ mod tests {
         direct.owner = TaskOwner::Task { id: EntityId::new() };
         install_subject_head(&store, parent.agent_id, EntityId::new());
         let mut batch = WriteBatch::new();
-        batch.task_upserts.extend([parent.clone(), child.clone(), direct.clone()]);
+        batch.task_upserts.extend([parent.clone(), shell, child.clone(), direct.clone()]);
         store.commit(batch)?;
 
         let mut child_invocation = invocation(

@@ -69,8 +69,11 @@ impl InferenceStatus {
 /// stays usable in tests and in early deployments with no store attached.
 #[derive(Clone, Default)]
 pub struct ApiState {
-    /// Persistent store; `None` means the task list cannot be read yet.
+    /// Persistent store for the routes that change it.
     pub store: Option<Arc<Store>>,
+    /// The same store for display reads, which must not wait for the subject's
+    /// writes; `None` means the task list cannot be read yet.
+    pub reads: Option<Arc<Store>>,
     /// Resolved data directory for `/api/config`. Never includes credentials.
     pub data_dir: Option<PathBuf>,
     /// Live Playground registry (shared Arc), so `/api/self` can list the real
@@ -108,6 +111,7 @@ impl ApiState {
     }
 
     pub fn with_store(mut self, store: Arc<Store>) -> Self {
+        self.reads = Some(store.read_view());
         self.store = Some(store);
         self
     }
@@ -369,8 +373,21 @@ async fn owner_local_seat_attach_handler(
     }
 }
 
+/// Work that reads a database or a file. It may wait for seconds on a busy
+/// disk and must not hold a thread that serves connections meanwhile.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+    match tokio::task::spawn_blocking(work).await {
+        Ok(value) => value,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}
+
 /// `GET /api/config/namespaces` → the installed namespaces and their keys.
-async fn config_namespaces_handler(State(state): State<ApiState>) -> Json<Value> {
+async fn config_namespaces_handler(state: State<ApiState>) -> Json<Value> {
+    blocking(move || config_namespaces_view(state)).await
+}
+
+fn config_namespaces_view(State(state): State<ApiState>) -> Json<Value> {
     match state.config.as_ref() {
         Some(config) => Json(json!({
             "available": true,
@@ -464,14 +481,22 @@ fn build_config_entries(config: &ConfigService) -> Vec<Value> {
 /// The panel reads this projection; it holds the same facts the conversation
 /// path gets from `config.manage`, not a second configuration source. A
 /// consumer that cannot report its value is `null`, never the requested value.
-async fn config_entries_handler(State(state): State<ApiState>) -> Json<Value> {
+async fn config_entries_handler(state: State<ApiState>) -> Json<Value> {
+    blocking(move || config_entries_view(state)).await
+}
+
+fn config_entries_view(State(state): State<ApiState>) -> Json<Value> {
     let Some(config) = state.config.as_ref() else {
         return Json(json!({ "available": false, "entries": [] }));
     };
     Json(json!({ "available": true, "entries": build_config_entries(config) }))
 }
 
-async fn config_entry_handler(
+async fn config_entry_handler(state: State<ApiState>, path: AxumPath<(String, String)>) -> Json<Value> {
+    blocking(move || config_entry_view(state, path)).await
+}
+
+fn config_entry_view(
     State(state): State<ApiState>,
     AxumPath((namespace, key)): AxumPath<(String, String)>,
 ) -> Json<Value> {
@@ -574,7 +599,11 @@ async fn config_apply_handler(
     }
 }
 
-async fn config_adoptions_handler(
+async fn config_adoptions_handler(state: State<ApiState>, path: AxumPath<(String, String)>) -> Json<Value> {
+    blocking(move || config_adoptions_view(state, path)).await
+}
+
+fn config_adoptions_view(
     State(state): State<ApiState>,
     AxumPath((namespace, key)): AxumPath<(String, String)>,
 ) -> Json<Value> {
@@ -590,7 +619,11 @@ async fn config_adoptions_handler(
 /// `GET /api/owner/state` → whether the installation has an owner and
 /// whether a claim capability is still pending. No credential material is
 /// ever included.
-async fn owner_state_handler(State(state): State<ApiState>) -> Json<Value> {
+async fn owner_state_handler(state: State<ApiState>) -> Json<Value> {
+    blocking(move || owner_state_view(state)).await
+}
+
+fn owner_state_view(State(state): State<ApiState>) -> Json<Value> {
     let Some(owner) = state.owner.as_ref() else {
         return Json(json!({ "available": false }));
     };
@@ -636,7 +669,11 @@ async fn owner_claim_handler(State(state): State<ApiState>, Json(request): Json<
 /// `GET /api/playground` → the Proto-UI playground surface projection: the
 /// enumerable roots, every artifact with its durable record and its committed
 /// head. The frontend renders this as a Proto-UI view, not a second page.
-async fn playground_surface_handler(State(state): State<ApiState>) -> Json<Value> {
+async fn playground_surface_handler(state: State<ApiState>) -> Json<Value> {
+    blocking(move || playground_surface_view(state)).await
+}
+
+fn playground_surface_view(State(state): State<ApiState>) -> Json<Value> {
     let Some(playground) = state.playground.as_ref() else {
         return Json(json!({ "available": false }));
     };
@@ -733,7 +770,7 @@ async fn submissions_handler(
         _ => return Err((axum::http::StatusCode::BAD_REQUEST,
             Json(json!({"available": false, "note": "历史游标需要完整的序号和提交 ID"})))),
     };
-    let Some(store) = state.store.clone() else {
+    let Some(store) = state.reads.clone() else {
         return Ok(Json(json!({"available": false, "items": [], "note": "持久输入服务尚未接入"})));
     };
     let limit = query.limit
@@ -763,7 +800,7 @@ async fn tasks_handler(
         .limit
         .unwrap_or_else(|| crate::config_namespaces::page_limit(state.config.as_ref()))
         .clamp(1, crate::config_namespaces::MAX_PAGE_LIMIT);
-    match state.store.clone() {
+    match state.reads.clone() {
         Some(store) => match tokio::task::spawn_blocking(move || {
             local_subject_id(&store).and_then(|agent| store.list_task_summaries(agent, limit))
         }).await.unwrap_or_else(|error| Err(anyhow::anyhow!("task read did not complete: {error}"))) {
@@ -785,12 +822,16 @@ async fn tasks_handler(
 /// `GET /api/tasks/{id}/trajectory` — one task's trajectory from ledger facts
 /// only: its row, the tasks it owns, and each operation with the normalized
 /// record its final evidence sealed.
-async fn task_trajectory_handler(
+async fn task_trajectory_handler(state: State<ApiState>, path: axum::extract::Path<String>) -> axum::response::Response {
+    blocking(move || task_trajectory_view(state, path)).await
+}
+
+fn task_trajectory_view(
     State(state): State<ApiState>,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.reads.as_ref() else {
         return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "store 尚未接入 UI server" }))).into_response();
     };
     let Ok(task_id) = id.parse::<shenko_types::ids::EntityId>() else {
@@ -811,7 +852,7 @@ async fn conversations_handler(
     request: axum::http::HeaderMap,
 ) -> axum::response::Response {
     use axum::{http::{StatusCode, header}, response::IntoResponse};
-    let Some(store) = state.store.clone() else {
+    let Some(store) = state.reads.clone() else {
         return Json(json!({ "available": false, "messages": [], "note": "store 尚未接入 UI server" })).into_response();
     };
     tokio::task::spawn_blocking(move || -> anyhow::Result<axum::response::Response> {
@@ -867,11 +908,15 @@ fn split_csv(input: Option<&str>) -> Vec<String> {
 /// (never hardcoding Git or any concrete memory backend inside `shenko-ui`),
 /// alongside the subject ledger's durable `memory_intents`. When no memory
 /// plugin is installed, `provider` is `null` and `note` says so honestly.
-async fn memory_handler(
+async fn memory_handler(state: State<ApiState>, query: Query<MemoryQuery>) -> Json<Value> {
+    blocking(move || memory_view(state, query)).await
+}
+
+fn memory_view(
     State(state): State<ApiState>,
     Query(query): Query<MemoryQuery>,
 ) -> Json<Value> {
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.reads.as_ref() else {
         return Json(json!({
             "available": false,
             "provider": Value::Null,
@@ -1013,7 +1058,7 @@ async fn steps_handler(
 }
 
 fn steps_view(state: &ApiState, query: StepsQuery) -> Json<Value> {
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.reads.as_ref() else {
         return Json(json!({
             "available": false,
             "items": [],
@@ -1069,7 +1114,7 @@ async fn step_detail_handler(
     AxumPath(id): AxumPath<String>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.reads.as_ref() else {
         return (
             axum::http::StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "available": false, "error": "store 尚未接入 UI server" })),
@@ -1167,7 +1212,11 @@ fn config_values(state: &ApiState) -> ConfigValues {
 /// `GET /api/config` reports the actual binding, plugin-declared namespaces
 /// with typed JSON Schemas, and current/desired/adopted entries. Secrets are
 /// reduced to a boolean and `auth_mode`.
-async fn config_handler(State(state): State<ApiState>) -> Json<Value> {
+async fn config_handler(state: State<ApiState>) -> Json<Value> {
+    blocking(move || config_view(state)).await
+}
+
+fn config_view(State(state): State<ApiState>) -> Json<Value> {
     let values = config_values(&state);
     let (available, namespaces, entries) = match state.config.as_ref() {
         Some(config) => (true, config.discover(), build_config_entries(config)),
@@ -1200,7 +1249,11 @@ async fn config_handler(State(state): State<ApiState>) -> Json<Value> {
 /// Unknown values are `null`, never invented. The local host is the only
 /// device this node actually knows about; scheduled/interval activities do not
 /// exist yet, so `activities` is empty.
-async fn self_status_handler(State(state): State<ApiState>) -> Json<Value> {
+async fn self_status_handler(state: State<ApiState>) -> Json<Value> {
+    blocking(move || self_status_view(state)).await
+}
+
+fn self_status_view(State(state): State<ApiState>) -> Json<Value> {
     let values = config_values(&state);
     // Recent output is not evidence of current thinking or idleness.
     let blocked_reason = state.live.as_ref().and_then(|live| live.subject_blocked());
@@ -1225,15 +1278,15 @@ async fn self_status_handler(State(state): State<ApiState>) -> Json<Value> {
 
     // Instance identity: the name is the instance's, not the brand.
     let subject_id = state
-        .store
+        .reads
         .as_ref()
         .and_then(|store| store.get_existing_agent_id().ok().flatten());
-    let identity = state.store.as_ref().and_then(|store| {
+    let identity = state.reads.as_ref().and_then(|store| {
         let agent_id = subject_id?;
         store.latest_identity(agent_id).ok()?
     });
 
-    let (control_reconciliations, control_reconciliations_error) = match (&state.store, subject_id) {
+    let (control_reconciliations, control_reconciliations_error) = match (&state.reads, subject_id) {
         (Some(store), Some(agent_id)) => match store.pending_control_reconciliations(agent_id) {
             // The records hold whole grants, and a reader of this view only needs their number.
             Ok(facts) => (Some(facts.len()), None),
@@ -1241,7 +1294,7 @@ async fn self_status_handler(State(state): State<ApiState>) -> Json<Value> {
         },
         _ => (None, None),
     };
-    let persisted_step = match (&state.store, subject_id) {
+    let persisted_step = match (&state.reads, subject_id) {
         (Some(store), Some(agent_id)) => store
             .cumulative_committed_step_no(agent_id)
             .ok()
@@ -1254,7 +1307,7 @@ async fn self_status_handler(State(state): State<ApiState>) -> Json<Value> {
         (None, Some(db_step)) => Some(db_step),
         (None, None) => None,
     };
-    let recent_runtime_errors = match (&state.store, subject_id) {
+    let recent_runtime_errors = match (&state.reads, subject_id) {
         (Some(store), Some(agent_id)) => store.recent_runtime_errors(agent_id, 5).unwrap_or_default(),
         _ => Vec::new(),
     };
@@ -1364,7 +1417,11 @@ fn context_window_json(meta: &shenko_context_policy::CommittedWindowMeta) -> Val
 /// pages strictly below that generation. `window_total` counts every committed
 /// window under the scope; `has_older`/`next_before` carry the cursor while
 /// older windows remain. Derivative payloads are never read or returned.
-async fn context_handler(
+async fn context_handler(state: State<ApiState>, query: Query<ContextQuery>) -> Json<Value> {
+    blocking(move || context_view(state, query)).await
+}
+
+fn context_view(
     State(state): State<ApiState>,
     Query(query): Query<ContextQuery>,
 ) -> Json<Value> {
@@ -1453,7 +1510,7 @@ async fn context_handler(
             };
         }
     }
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.reads.as_ref() else {
         report["available"] = json!(false);
         report["note"] = json!("store 尚未接入 UI server");
         return Json(report);
@@ -1650,7 +1707,7 @@ async fn attachment_bytes_handler(
 ) -> axum::response::Response {
     use axum::http::{StatusCode, header};
     use axum::response::IntoResponse;
-    let Some(store) = state.store.as_ref() else {
+    let Some(store) = state.reads.as_ref() else {
         return (StatusCode::SERVICE_UNAVAILABLE, "no store").into_response();
     };
     let digest = shenko_types::object::Digest(digest);

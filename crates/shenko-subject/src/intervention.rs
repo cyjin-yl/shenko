@@ -595,6 +595,7 @@ impl InferenceReceiptSink for InterventionReceiptSink {
             result.status,
             result.termination.kind,
             result.response.as_ref().map(|response| response.stop_reason.as_str()),
+            false,
         );
         let text = result.response.as_ref().map(|response| {
             let end = response

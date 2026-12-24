@@ -216,6 +216,31 @@ impl Store {
         )
     }
 
+    /// List the history that a branch sees: its own events and those of the
+    /// branches it was forked from, up to each fork.
+    pub fn list_branch_history(&self, branch: EntityId, filter: &SessionEventFilter) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
+        self.over_branch_history(branch, filter, |scope, filter| self.list_session_events(scope, filter))
+    }
+
+    /// Search the same history as `list_branch_history`.
+    pub fn search_branch_history(&self, branch: EntityId, query: &str, filter: &SessionEventFilter) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
+        self.over_branch_history(branch, filter, |scope, filter| self.search_session_events(scope, query, filter))
+    }
+
+    fn over_branch_history(
+        &self, branch: EntityId, filter: &SessionEventFilter,
+        read: impl Fn(EntityId, &SessionEventFilter) -> Result<Vec<StoredSessionEvent>, ShenkoError>,
+    ) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
+        let segments = crate::subject_branches::history_segments(&self.ledger.conn.lock(), branch, filter.from_seq, filter.to_seq)?;
+        let mut events = Vec::new();
+        for (scope, from_seq, to_seq) in segments {
+            let limit = filter.limit.saturating_sub(events.len());
+            if limit == 0 { break; }
+            events.extend(read(scope, &SessionEventFilter { from_seq, to_seq, limit, ..filter.clone() })?);
+        }
+        Ok(events)
+    }
+
     /// Search the raw payload without making the derived index a truth source.
     /// CJK and mixed queries use literal substring matching because unicode61
     /// does not segment Han text. Other queries use FTS5, with the same raw
