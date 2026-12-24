@@ -29,6 +29,12 @@ CREATE TABLE node_control_prefixes(idx INTEGER PRIMARY KEY,digest TEXT NOT NULL,
 CREATE INDEX node_control_kind_index ON node_control_log(kind,idx);
 CREATE TABLE node_control_object_closures(digest TEXT NOT NULL REFERENCES objects(digest),media_type TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(digest,media_type));
 CREATE TABLE node_control_object_chunks(digest TEXT NOT NULL,total INTEGER NOT NULL,offset INTEGER NOT NULL,bytes BLOB NOT NULL,PRIMARY KEY(digest,offset));";
+/// Closure markers in the order their objects arrived. The older table is
+/// ordered by digest, so every new marker read and rewrote its own cold page.
+pub(crate) const CONTROL_CLOSURE_ORDER_SCHEMA: &str = "
+CREATE TABLE node_control_closures(object INTEGER NOT NULL,media_type TEXT NOT NULL,digest TEXT NOT NULL,bytes INTEGER NOT NULL,PRIMARY KEY(object,media_type)) WITHOUT ROWID;";
+/// The last object which may have its marker in the older table.
+pub(crate) const LAST_OBJECT_MARKED_BY_DIGEST: &str = "last_object_marked_by_digest";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -513,13 +519,30 @@ impl Node {
     }
 
     fn control_closure_present_conn(conn: &Connection, reference: &ObjectRef) -> Result<bool> {
-        let bytes: Option<u64> = conn
+        let Some(object) = Self::control_object_position(conn, &reference.digest)? else {
+            return Ok(false);
+        };
+        // The digest keeps a renumbered object from borrowing another marker.
+        let mut bytes: Option<u64> = conn
             .query_row(
-                "SELECT bytes FROM node_control_object_closures WHERE digest=?1 AND media_type=?2",
-                params![reference.digest.0, reference.media_type],
+                "SELECT bytes FROM node_control_closures WHERE object=?1 AND media_type=?2 AND digest=?3",
+                params![object, reference.media_type, reference.digest.0],
                 |row| row.get(0),
             )
             .optional()?;
+        if bytes.is_none() {
+            let last: String = conn.query_row(
+                "SELECT v FROM meta WHERE k=?1", [LAST_OBJECT_MARKED_BY_DIGEST], |row| row.get(0))?;
+            if object <= serde_json::from_str::<i64>(&last)? {
+                bytes = conn
+                    .query_row(
+                        "SELECT bytes FROM node_control_object_closures WHERE digest=?1 AND media_type=?2",
+                        params![reference.digest.0, reference.media_type],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+            }
+        }
         if let Some(bytes) = bytes {
             ensure!(
                 bytes == reference.bytes,
@@ -527,6 +550,11 @@ impl Node {
             );
         }
         Ok(bytes.is_some())
+    }
+
+    fn control_object_position(conn: &Connection, digest: &Digest) -> Result<Option<i64>> {
+        Ok(conn.query_row("SELECT rowid FROM objects WHERE digest=?1", [&digest.0], |row| row.get(0))
+            .optional()?)
     }
 
     pub(crate) fn verify_admission_closure_tx(
@@ -549,8 +577,10 @@ impl Node {
         while let Some((reference, finish)) = pending.pop() {
             let key = (reference.digest.clone(), reference.media_type.clone());
             if finish {
-                tx.execute("INSERT OR IGNORE INTO node_control_object_closures(digest,media_type,bytes) VALUES(?1,?2,?3)",
-                    params![reference.digest.0,reference.media_type,i64::try_from(reference.bytes)?])?;
+                let object = Self::control_object_position(tx, &reference.digest)?
+                    .context("verified control object lost its position")?;
+                tx.execute("INSERT OR REPLACE INTO node_control_closures(object,media_type,digest,bytes) VALUES(?1,?2,?3,?4)",
+                    params![object,reference.media_type,reference.digest.0,i64::try_from(reference.bytes)?])?;
                 visiting.remove(&key);
                 verified.push(reference);
                 continue;
@@ -1382,7 +1412,7 @@ mod admission_object_tests {
         node.seen.remember_closures(verified);
 
         // Without its rows, only the memory can still vouch for the leaf.
-        node.conn.execute("DELETE FROM node_control_object_closures WHERE digest=?1", [&leaf.digest.0]).unwrap();
+        node.conn.execute("DELETE FROM node_control_closures WHERE digest=?1", [&leaf.digest.0]).unwrap();
         node.conn.execute("DELETE FROM objects WHERE digest=?1", [&leaf.digest.0]).unwrap();
         let second = parent(&node, "second");
         let seen = node.seen.clone();
@@ -1405,6 +1435,32 @@ mod admission_object_tests {
             let seen = node.seen.seen();
             assert!(seen.held.len() <= MAX_SEEN_OBJECTS && seen.closures.len() <= MAX_SEEN_OBJECTS);
         }
+    }
+
+    #[test]
+    fn a_marker_written_before_the_upgrade_still_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().join("node");
+        let node = Node::open(&dir).unwrap();
+        let old = object_reference(&node.conn, b"old", "text/plain");
+        node.conn.execute("INSERT INTO node_control_object_closures(digest,media_type,bytes) VALUES(?1,'text/plain',3)",
+            [&old.digest.0]).unwrap();
+        node.conn.execute_batch("DROP TABLE node_control_closures; PRAGMA user_version=11;").unwrap();
+        node.conn.execute("DELETE FROM meta WHERE k=?1", [LAST_OBJECT_MARKED_BY_DIGEST]).unwrap();
+        drop(node);
+
+        let mut node = Node::open(&dir).unwrap();
+        assert!(node.control_closure_present(&old).unwrap());
+        let body = serde_json::to_vec(&serde_json::json!({"old": old})).unwrap();
+        let new = object_reference(&node.conn, &body, "application/json");
+        assert!(!node.control_closure_present(&new).unwrap());
+        let tx = node.conn.transaction().unwrap();
+        Node::verify_admission_closure_tx(&tx, &new).unwrap();
+        tx.commit().unwrap();
+        assert!(node.control_closure_present(&new).unwrap());
+        let marked: Vec<String> = node.conn.prepare("SELECT digest FROM node_control_closures").unwrap()
+            .query_map([], |row| row.get(0)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(marked, [new.digest.0]);
     }
 
     #[test]

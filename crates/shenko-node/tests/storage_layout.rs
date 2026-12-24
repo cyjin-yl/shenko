@@ -21,7 +21,7 @@ fn slot_acknowledgements_are_looked_up_by_index_after_an_upgrade() {
     assert!(plan().starts_with("SEARCH"), "{}", plan());
 
     open().execute_batch(
-        "DROP INDEX node_control_acknowledgement_slot; PRAGMA user_version=10;").unwrap();
+        "DROP INDEX node_control_acknowledgement_slot; DROP TABLE node_control_closures; PRAGMA user_version=10;").unwrap();
     assert!(plan().starts_with("SCAN"), "{}", plan());
     assert_eq!(Node::open(&dir).unwrap().role_status().unwrap(), status);
     assert!(plan().starts_with("SEARCH"), "{}", plan());
