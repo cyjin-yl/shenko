@@ -173,7 +173,7 @@ impl PauseAuthority {
 impl CommitAuthorityProvider for PauseAuthority {
     fn source_id(&self) -> &str { self.inner.source_id() }
     fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
-        if let PausePoint::FreezePrepareOnce(key) = self.point
+        if let PausePoint::FreezePrepareOnce(key) = &self.point
             && admission.conflict_key == *key
             && self.once.swap(false, Ordering::AcqRel)
         {
@@ -1127,7 +1127,7 @@ fn model_gate_reconciles_chosen_dispatch_without_resending() -> Result<()> {
 fn recover_ordered_request(point: PausePoint) -> Result<()> {
     let (fixture, store, agent) = Fixture::seeded()?;
     let authority = runtime(&fixture.0, &store)?;
-    let (entered, release) = pausing(&store, authority.clone(), point)?;
+    let (entered, release) = pausing(&store, authority.clone(), point.clone())?;
     let (head, original) = store.load_subject(agent)?;
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?.block_on(async {
         let stub = crate::notice_ingress_tests::StubModel::start(Default::default()).await?;
@@ -1361,7 +1361,7 @@ fn prepared_transition_with_consumed_predecessor_becomes_reconciliation_debt() -
     }, false).is_err(), "the frozen claim must fail before ordering");
     store.request_native_cancellation(head.subject_root_task_id, EntityId::new(),
         EntityId::new(), "fixture consumed the predecessor", AbortScope::Task)?;
-    assert!(store.get_task(head.subject_root_task_id)?.context("fixture root missing")
+    assert!(store.get_task(head.subject_root_task_id)?.context("fixture root missing")?
         .record_revision > root_before);
 
     // Queue a second prepared transition behind the frozen one. Its own
