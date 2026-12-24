@@ -1346,13 +1346,12 @@ fn prepared_transition_with_consumed_predecessor_becomes_reconciliation_debt() -
     step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&decision)?,
         "application/json", "test", "StepDecision", 8)?.object);
     store.commit_step_and_advance_head(&step, &head, next)?;
-    let first_before = store.get_task(first)?
-        .context("fixture task missing")?.record_revision;
-
     // Freeze the sealed claim admission before ordering, then consume its
-    // required-unconsumed read predecessor (the claim's own task revision
-    // fence) with a real committed admission: the frozen plan can never
-    // commit as written.
+    // required-unconsumed read predecessor with a real committed admission:
+    // the canonical claim reads the subject-root record fence (its owner
+    // chain boundary), and cancelling the root commits an admission whose
+    // aliases consume exactly that fence while the claim's own revision
+    // alias stays free. The frozen plan can never commit as written.
     pausing(&store, authority.clone(), PausePoint::FreezePrepareOnce(
         format!("task/{first}/claim/0")))?;
     assert!(store.claim_native_task(first, ImplementationRef {
@@ -1360,10 +1359,11 @@ fn prepared_transition_with_consumed_predecessor_becomes_reconciliation_debt() -
         artifact_digest: Digest::blake3(b"runtime-authority predecessor fixture"),
         registry_revision: 1,
     }, false).is_err(), "the frozen claim must fail before ordering");
-    store.request_native_cancellation(first, EntityId::new(),
+    let root = store.load_subject(agent)?.subject_root_task_id;
+    store.request_native_cancellation(root, EntityId::new(),
         EntityId::new(), "fixture consumed the predecessor", AbortScope::Task)?;
-    assert!(store.get_task(first)?.context("fixture task missing")?
-        .record_revision > first_before);
+    assert!(store.get_task(root)?.context("fixture root missing")?
+        .record_revision > 0);
 
     // Queue a second prepared transition behind the frozen one. Its own
     // reserve is frozen too, so it stays unapplied for the reopen.
