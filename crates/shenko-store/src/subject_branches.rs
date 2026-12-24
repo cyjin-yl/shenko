@@ -507,8 +507,9 @@ impl Store {
             crate::raw_session::ensure_raw_session(&tx, EntityId(branch.0), head.agent_id,
                 &crate::raw_session::raw_session_data(head.agent_id, &branch))?;
             // Retain an explicit fork revision, including a clearing note;
-            // never resurrect an earlier visible note after a reset.
-            tx.execute("INSERT INTO context_notes(scope_id,revision,body,source,written_at_ms,visible) SELECT ?1,1,body,'fork',written_at_ms,visible FROM context_notes WHERE scope_id=?2 ORDER BY revision DESC LIMIT 1",
+            // never resurrect an earlier visible note after a reset. The number
+            // stays the one the inherited history names, so the next edit fits.
+            tx.execute("INSERT INTO context_notes(scope_id,revision,body,source,written_at_ms,visible) SELECT ?1,revision,body,'fork',written_at_ms,visible FROM context_notes WHERE scope_id=?2 ORDER BY revision DESC LIMIT 1",
                 params![branch.0.to_string(), parent.branch_id.0.to_string()]).map_err(storage_error)?;
             self.record_subject_commit(&tx, commit, 7 + inherited as i64 + i64::from(local_selector.is_some()))?;
             tx.commit().map_err(storage_error)?;
@@ -945,11 +946,13 @@ pub(crate) fn validate_branch_rows(rows: &[crate::cognition_archive::CognitionRo
             let parent = rows.iter().find(|row| row.table == "context_notes"
                 && row.value("scope_id") == Some(parent_scope.as_str()) && row.value("revision") == Some(revision.as_str()))
                 .context("fork parent notebook revision missing")?;
+            // Older forks started again at revision 1.
             let child = rows.iter().find(|row| row.table == "context_notes"
-                && row.value("scope_id") == Some(child_scope.as_str()) && row.value("revision") == Some("1"))
+                && row.value("scope_id") == Some(child_scope.as_str()) && row.value("source") == Some("fork")
+                && (row.value("revision") == Some(revision.as_str()) || row.value("revision") == Some("1")))
                 .context("fork inherited notebook revision missing")?;
-            ensure!(["body", "visible", "written_at_ms"].into_iter().all(|column| parent.value(column) == child.value(column))
-                && child.value("source") == Some("fork"), "fork notebook provenance changed");
+            ensure!(["body", "visible", "written_at_ms"].into_iter().all(|column| parent.value(column) == child.value(column)),
+                "fork notebook provenance changed");
         }
     }
     Ok(())
