@@ -581,6 +581,7 @@ impl QqOfficialChannel {
                 kind: "url".into(), host: None, path: None, url: None, params: None,
             },
             object: None, expires_at: None,
+            perceived: Vec::new(),
         };
         let image = image.trim();
         if image.starts_with("https://") && !image.contains(char::is_whitespace) {

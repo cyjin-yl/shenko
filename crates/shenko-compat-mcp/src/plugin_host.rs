@@ -23,7 +23,7 @@ use shenko_kernel::{Supervisor, plugin::PluginRegistry, task::{NativeTaskDescrip
 use shenko_node::Node;
 use shenko_store::Store;
 use shenko_subject::{NativeChildService, NativeTaskHandlerPlugin};
-use shenko_types::{effect::*, evidence::ObservationLevel, ids::EntityId, object::Digest, operation::*,
+use shenko_types::{channel::{Perceived, Sense}, effect::*, evidence::ObservationLevel, ids::EntityId, object::{Digest, ObjectRef}, operation::*,
     plugin_runtime::{CapabilityUsability, NativeCapabilityDeclaration}, task::{ImplementationRef, TaskRecord}};
 use tokio::{io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream}, process::{ChildStdin, ChildStdout},
     sync::{Notify, watch}, task::JoinSet};
@@ -589,6 +589,67 @@ impl Active {
     }
 }
 
+/// How long a message waits for the senses. What takes longer the subject can
+/// still open itself.
+const SENSE_LIMIT: Duration = Duration::from_secs(20);
+
+/// The tools of the running plugins that perceive received media.
+#[derive(Default)]
+pub struct PluginSenses(Mutex<Vec<Arc<Active>>>);
+
+impl Sense for PluginSenses {
+    fn perceive(&self, object: ObjectRef, media_type: String) -> shenko_types::channel::BoxFuture<'static, Vec<Perceived>> {
+        let looks = self.0.lock().iter().flat_map(|active| {
+            let manifest = &active.process.installed.package.manifest;
+            manifest.provides.senses.iter().filter(|sense| sense.takes(&media_type))
+                .filter_map(|sense| manifest.tools.iter().find(|tool| tool.kind == sense.tool))
+                .filter_map(|tool| {
+                    // The call goes on after the limit: it may be downloading what the next one needs.
+                    let look = look(active.clone(), tool.clone(), object.clone());
+                    Some((tool.kind.clone(), active.workers.spawn(look).ok()?))
+                }).collect::<Vec<_>>()
+        }).collect::<Vec<_>>();
+        Box::pin(async move {
+            let limit = tokio::time::Instant::now() + SENSE_LIMIT;
+            let mut perceived = Vec::new();
+            for (tool, look) in looks {
+                match tokio::time::timeout_at(limit, joined(look)).await {
+                    Ok(Ok(found)) => perceived.push(found),
+                    Ok(Err(error)) => tracing::info!(tool, object = %object.digest.0, error = %format!("{error:#}"), "nothing was perceived"),
+                    Err(_) => tracing::info!(tool, object = %object.digest.0, "the message did not wait longer for this sense"),
+                }
+            }
+            perceived
+        })
+    }
+}
+
+async fn look(active: Arc<Active>, tool: Tool, object: ObjectRef) -> Result<Perceived> {
+    let mut input = tool.check_input(&json!({"source": object.digest}))?;
+    let _opened = open_objects(&active.store, &tool, &mut input, &active.process.input_directory())?;
+    let stopped = async { active.workers.stop.cancelled().await; "the plugin stops".to_owned() };
+    let mut result = match active.process.call(&tool, input, stopped).await {
+        Ending::Answer(result) => result,
+        Ending::Rejected(reason) | Ending::Cancelled(reason) | Ending::NoAnswer { reason, .. } => anyhow::bail!(reason),
+    };
+    // The time of each picture is stated where it is shown.
+    let pictured = |part: Option<&ContentBlock>| part.is_some_and(|part| part.as_image().is_some());
+    let captions = (0..result.content.len()).filter(|at| !pictured(result.content.get(*at)) && pictured(result.content.get(at + 1))).collect::<Vec<_>>();
+    if result.is_error != Some(true) {
+        for at in captions.into_iter().rev() { result.content.remove(at); }
+    }
+    let mut value = readable(&active.store, &result)?;
+    let mut text = value["text"].as_str().unwrap_or_default().to_owned();
+    ensure!(result.is_error != Some(true), text);
+    text = text.lines().filter(|line| !line.starts_with("[picture ")).collect::<Vec<_>>().join("\n");
+    let mut take = |key: &str| Some(value[key].take()).filter(|value| !value.is_null());
+    Ok(Perceived {
+        by: tool.kind.clone(), text,
+        images: take("images").map(serde_json::from_value).transpose()?.unwrap_or_default(),
+        moments: take("moments").map(serde_json::from_value).transpose()?.unwrap_or_default(),
+    })
+}
+
 struct ToolHandler {
     active: Arc<Active>,
     tool: Tool,
@@ -895,6 +956,7 @@ struct Host<F> {
     gone: BTreeMap<String, CancellationToken>,
     retiring: JoinSet<()>,
     stop: CancellationToken,
+    senses: Arc<PluginSenses>,
     changed: F,
 }
 
@@ -937,7 +999,10 @@ impl<F: Fn()> Host<F> {
         for package in unreadable.into_iter().filter(|package| package.enabled) {
             self.not_activated(&package.id, &package.version, &package.digest.0, package.error);
         }
-        if changed { (self.changed)(); }
+        if changed {
+            *self.senses.0.lock() = self.active.values().map(|resident| resident.active.clone()).collect();
+            (self.changed)();
+        }
         inactive.retain(|digest, _| !self.inactive.contains_key(digest));
         for (digest, version) in inactive {
             self.keep_package_record(&version)?;
@@ -1009,13 +1074,13 @@ async fn withdraw(definitions: FiberHandle) {
 /// finished when this returns. The returned task ends after every plugin
 /// process has ended.
 pub async fn watch_plugins(supervisor: &Supervisor, store: Arc<Store>, node: Arc<Mutex<Node>>, data_dir: &Path,
-    cancel: CancellationToken, changed: impl Fn() + Send + Sync + 'static) -> Result<tokio::task::JoinHandle<()>> {
+    cancel: CancellationToken, senses: Arc<PluginSenses>, changed: impl Fn() + Send + Sync + 'static) -> Result<tokio::task::JoinHandle<()>> {
     let shutdown = supervisor.lifecycle.shutdown_token();
     let mut host = Host { registry: supervisor.plugins.clone(), children: supervisor.context().try_service::<NativeChildService>()?, store, node,
         // A plugin runs in its own directory, so its data path must be absolute.
         data_dir: std::path::absolute(data_dir)?,
         active: BTreeMap::new(), inactive: BTreeMap::new(), gone: BTreeMap::new(), retiring: JoinSet::new(),
-        stop: CancellationToken::new(), changed };
+        stop: CancellationToken::new(), senses, changed };
     end_leftovers(&host.data_dir);
     let mut seen = None;
     pass(&mut host, &mut seen).await;

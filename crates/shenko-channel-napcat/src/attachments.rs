@@ -399,6 +399,7 @@ fn attachment_for(
         hash: None,
         locator,
         object: None,
+        perceived: Vec::new(),
         expires_at: None,
     })
 }
@@ -877,6 +878,7 @@ mod tests {
                 params: None,
             },
             object: None,
+            perceived: Vec::new(),
             expires_at: None,
         }
     }
@@ -1064,6 +1066,7 @@ mod tests {
                 params: Some(serde_json::json!({ "file": "sample.png", "file_id": null })),
             },
             object: None,
+            perceived: Vec::new(),
             expires_at: None,
         };
 

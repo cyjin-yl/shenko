@@ -392,7 +392,7 @@ async fn reopen_reconciles_spool_from_committed_subject_disposition() -> Result<
 
     let store = Arc::new(open_native_fixture(&dir));
     let (head, mut step) = store.load_subject(agent).unwrap();
-    let admitted = napcat_inbox_event(&store, agent, &client.spool, &plugin, replayed.clone())
+    let admitted = napcat_inbox_event(&store, agent, &client.spool, &plugin, &Default::default(), replayed.clone())
         .await?.context("planned replay did not retain its inbox event")?;
     assert_eq!(serde_json::to_vec(&admitted)?, old_event_bytes);
     assert_eq!(store.first_subject_input(agent, admitted.event_id)?
@@ -416,7 +416,7 @@ async fn reopen_reconciles_spool_from_committed_subject_disposition() -> Result<
 
     let store = Arc::new(open_native_fixture(&dir));
     let (head, mut step) = store.load_subject(agent)?;
-    let sealed_replay = napcat_inbox_event(&store, agent, &client.spool, &plugin, replayed.clone())
+    let sealed_replay = napcat_inbox_event(&store, agent, &client.spool, &plugin, &Default::default(), replayed.clone())
         .await?.context("sealed replay did not retain its inbox event")?;
     assert_eq!(serde_json::to_vec(&sealed_replay)?, old_event_bytes);
     assert_eq!(step.input_plan_ref.as_ref(), Some(&sealed_ref));
@@ -552,7 +552,7 @@ async fn reopen_reconciles_spool_from_committed_subject_disposition() -> Result<
         .unwrap()
         .unwrap();
     assert_eq!(commit, receipt.commit_ref);
-    assert!(napcat_inbox_event(&store, agent, &spool, &plugin, replayed).await?.is_none());
+    assert!(napcat_inbox_event(&store, agent, &spool, &plugin, &Default::default(), replayed).await?.is_none());
     assert_eq!(store.load_subject(agent)?.0.committed_step_no, 1);
     assert_eq!(spool.pending_count().unwrap(), 0);
     assert_eq!(spool.event(received.spool_id).unwrap().raw, received.raw);

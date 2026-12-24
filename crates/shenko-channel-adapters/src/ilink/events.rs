@@ -130,6 +130,7 @@ pub fn classify(config: &ILinkConfig, raw: &Value) -> Option<ChannelEnvelope> {
                         params: (!media.is_null()).then(|| media.clone()),
                     },
                     object: None,
+                    perceived: Vec::new(),
                     expires_at: None,
                 };
                 segments.push(ChannelSegment {

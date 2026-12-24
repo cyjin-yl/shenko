@@ -266,9 +266,53 @@ pub struct ChannelAttachment {
     /// for where the bytes live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object: Option<crate::object::ObjectRef>,
+    /// What the installed senses saw or heard in the bytes before the message
+    /// reached the subject.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub perceived: Vec<Perceived>,
     /// When the locator stops being valid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// What one sense made of one attachment.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Perceived {
+    /// The tool that perceived it. The subject can use the same tool for a closer look.
+    pub by: String,
+    /// The words: what was said, or facts such as the length.
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<crate::object::ObjectRef>,
+    /// The second of each image in the film, when all of them are its frames.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moments: Vec<f64>,
+}
+
+/// Turns stored media into what the subject can take in: a perception
+/// provider, supplied by installed plugins.
+pub trait Sense: Send + Sync {
+    /// Whatever could be perceived in good time; nothing is an ordinary answer.
+    fn perceive(&self, object: crate::object::ObjectRef, media_type: String) -> BoxFuture<'static, Vec<Perceived>>;
+}
+
+/// The senses shared by all channels. They are connected once, after the
+/// channels were installed; until then nothing is perceived in advance.
+#[derive(Clone, Default)]
+pub struct Senses(Arc<std::sync::OnceLock<Arc<dyn Sense>>>);
+
+impl Senses {
+    pub fn connect(&self, sense: Arc<dyn Sense>) {
+        let _ = self.0.set(sense);
+    }
+
+    pub async fn perceive(&self, object: &crate::object::ObjectRef, media_type: &str) -> Vec<Perceived> {
+        match self.0.get() {
+            Some(sense) => sense.perceive(object.clone(), media_type.to_owned()).await,
+            None => Vec::new(),
+        }
+    }
 }
 
 /// Locator kind: `path` is a file of the subject's own space, under `/home`.
@@ -1154,12 +1198,14 @@ struct ChannelRegistryState {
 /// operation then resolve through that one generation.
 pub struct ChannelRegistry {
     state: Arc<ChannelRegistryState>,
+    senses: Senses,
 }
 
 impl Clone for ChannelRegistry {
     fn clone(&self) -> Self {
         Self {
             state: Arc::clone(&self.state),
+            senses: self.senses.clone(),
         }
     }
 }
@@ -1286,7 +1332,13 @@ impl ChannelRegistry {
                 compiled: RwLock::new(Vec::new()),
                 prepared: RwLock::new(None),
             }),
+            senses: Senses::default(),
         }
+    }
+
+    /// The senses every channel of this registry shares.
+    pub fn senses(&self) -> &Senses {
+        &self.senses
     }
 
     /// The compiled plugins this process registered, in registration order.
