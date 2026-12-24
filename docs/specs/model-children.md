@@ -141,6 +141,8 @@ operation 的 `final_input_ref` 指向它，`input_digest == final_input_ref.dig
 kind 为空）保留原文与结构诊断；当次不执行任何控制，并在原有限预算内请求修复。
 修复预算耗尽为 `protocol_invalid`，不能把控制错误当作纯文本任务成功。
 
+* 主体可以授予的能力直接列在 `model.child` 工具说明里：来自当前注册表的 kind、版本和一句
+  用途，安装或撤下插件后随之变化；
 * 只有 `spec.tools` 里列出的 `(kind, definition_version)` 才被允许；
 * 目标（尚未实现）：授予 child 的工具同时是它在 [WASM shell](../decisions/0015-unified-wasm-space-2026-12-23.md#shell) 里的命令，授权、预算与回执不变；
 * 只有 **registry 里真实注册**的 handler 才会出现在给 child 的工具目录里
@@ -386,6 +388,9 @@ OneBot 双工，provider 仍是脚本；不是实际 QQ、真实模型或掉电�
 | 取消 | 取消 child 会 fence 它的工具子任务（owner 链）与其下一次发送（`may_dispatch` 的 durable fence）；**晚到的 E1 仍然被记录**（E1 没有 T2 权限），但不会推进已取消的任务 |
 | 配额 | 每一步都走共享 quota gate；step 的配额预留只属于那一步 |
 | 重复身份 | 同一 `(task_id, step_index)` 的 operation 与同一 `call_id` 的工具子任务都是幂等读取，不是第二次执行 |
+
+**主体换分支时**：未完成的 child 不随主体转移。它名下没有未决 operation 时就此取消，主体收到一条
+`child_abandoned` 说明，不再等待；已结束的 operation 保留各自结果，未决的仍是未知。
 
 **成功的含义**：child 的成功只证明"该定义的 generation 到达了终态边界"，不证明自然
 语言目标已达成。截断、拒绝、Unknown 分开记录（`ModelChildStepRecord.complete` 与

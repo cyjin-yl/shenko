@@ -211,6 +211,52 @@ struct RegistryState {
     retained_artifacts: BTreeSet<Digest>,
 }
 
+impl RegistryState {
+    /// What the subject can put into `tools` of a model child, from the
+    /// registry itself. The subject has no other place to read these names,
+    /// and a plugin can add one at any time.
+    fn grantable_tools(&self) -> String {
+        let mut list = String::new();
+        for ((kind, version), digest) in &self.current {
+            if kind == crate::model_child::MODEL_CHILD_KIND || crate::output::subject_delegable_kind(kind) { continue; }
+            let Some(registered) = self.handlers.get(&(kind.clone(), *version, digest.clone())) else { continue; };
+            let usage = registered.descriptor.prompt_section.as_deref().unwrap_or_default();
+            let usage = usage.strip_prefix(kind.as_str()).unwrap_or(usage);
+            let usage = usage.strip_prefix(&format!("/v{version}")).unwrap_or(usage);
+            list.push_str(&format!("\n- {kind} {version}：{}", first_sentence(usage)));
+        }
+        if list.is_empty() { list } else {
+            format!("\n现在已安装、可以写进 tools 的能力（kind、definition_version：用途；child 会看到完整用法）：{list}")
+        }
+    }
+}
+
+/// The first sentence of a tool's usage text, without the JSON of its input,
+/// cut to a line of a list.
+fn first_sentence(usage: &str) -> String {
+    const MAX_CHARS: usize = 100;
+    let mut line = usage.trim().lines().next().unwrap_or_default();
+    // Some usages put their input before what they do.
+    if line.starts_with('{') {
+        let mut depth = 0_usize;
+        let end = line.char_indices().find(|(_, c)| {
+            match c { '{' => depth += 1, '}' => depth -= 1, _ => {} }
+            depth == 0
+        });
+        line = end.map_or("", |(at, _)| line[at + 1..].trim_start());
+    }
+    let end = line.char_indices().find(|(at, c)| match c {
+        '。' | '；' | '：' | '{' => true,
+        '.' => line[at + 1..].starts_with(' '),
+        _ => false,
+    }).map_or(line.len(), |(at, _)| at);
+    let sentence = line[..end].trim_end();
+    match sentence.char_indices().nth(MAX_CHARS) {
+        Some((cut, _)) => format!("{}…", &sentence[..cut]),
+        None => sentence.to_owned(),
+    }
+}
+
 /// The one native runtime registry. It is published/withdrawn by Cordis, not by
 /// a model-facing tool schema or a second in-memory service locator.
 pub struct NativeChildService {
@@ -302,8 +348,24 @@ impl NativeChildService {
 
     pub fn recover(&self) -> Result<usize> {
         let abandoned = self.store.cancel_abandoned_native_tasks()?;
-        if abandoned > 0 {
-            tracing::info!(abandoned, "cancelled never-started tasks of superseded branches");
+        if !abandoned.is_empty() {
+            tracing::info!(abandoned = abandoned.len(), "cancelled unfinished tasks of superseded branches");
+        }
+        // The history shows how a tool call ended. A child's result is awaited
+        // for hours, long after its call left the window, so say it once.
+        for task in abandoned.iter().filter(|task| task.kind == "model.child" && task.created_by_step_id.is_some()) {
+            let input = self.store.native_task_input(task).unwrap_or_default();
+            let name = serde_json::from_value::<shenko_types::output::ModelChildSpec>(input["spec"].clone())
+                .map(|spec| spec.name.clone().unwrap_or_else(|| spec.goal_summary()))
+                .unwrap_or_else(|_| task.task_id.to_string());
+            self.store.journal_runtime_error(task.agent_id, shenko_store::RuntimeErrorContext {
+                kind: "child_abandoned".into(),
+                source_module: module_path!().into(),
+                message: format!("子任务「{name}」没有完成就结束了，不会再有结果；仍然需要的话请重新委派。"),
+                step_no: None,
+                task_id: Some(task.task_id),
+                extra: serde_json::json!({ "started_at": task.first_run_at }),
+            });
         }
         self.store.recover_native_tasks()
     }
@@ -1105,9 +1167,13 @@ impl NativeChildService {
             if !offered { return None; }
             let registered = registry.handlers.get(&(kind.clone(), *version, digest.clone()))?;
             let descriptor = &registered.descriptor;
+            let mut description = descriptor.prompt_section.as_ref().map_or_else(|| kind.clone(), |section| format!("{kind} v{version}\n{section}"));
+            if allowed.is_none() && kind == crate::model_child::MODEL_CHILD_KIND {
+                description.push_str(&registry.grantable_tools());
+            }
             Some(OfferedTool {
                 name: provider_tool_name("task", kind, *version),
-                description: descriptor.prompt_section.as_ref().map_or_else(|| kind.clone(), |section| format!("{kind} v{version}\n{section}")),
+                description,
                 parameters: registered.handler.input_schema(),
                 executor: ToolExecutor::Native { kind: kind.clone(), definition_version: *version, implementation: descriptor.implementation_ref.clone() },
             })
@@ -2542,6 +2608,7 @@ mod subject_prompt_tests {
         let names: Vec<_> = subject.iter().map(|tool| tool.name.as_str()).collect();
         assert_eq!(names, [provider_tool_name("task", "history.query", 1),
                            provider_tool_name("task", "model.child", 1)]);
+        assert!(subject[1].description.contains("- wasi.exec 1"), "the subject reads what it can grant");
         let grants = [shenko_types::output::ModelChildTool { kind: "wasi.exec".into(), definition_version: 1 }];
         let child = service.offered_tools(Some(&grants));
         assert_eq!(child.len(), 1);

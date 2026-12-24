@@ -551,10 +551,10 @@ fn subject_status(id: EntityId, facts: &shenko_store::intents::SubjectCallEviden
             return CallStatus::Unknown;
         }
     }
-    // Ancestor-branch publications stay immutable after a fork; when their
-    // armed operation already reached a resolved E1 outcome, project that
-    // terminal status directly instead of leaving them Pending or Unknown.
-    if facts.kind == "publication"
+    // Ancestor-branch calls never settle after a fork; when their armed
+    // operation already reached a resolved E1 outcome, project that terminal
+    // status directly instead of leaving them Pending or Unknown.
+    if matches!(facts.kind.as_str(), "publication" | "delegation")
         && !facts.in_active_branch
         && let Some(operation) = &facts.operation
         && operation.task_id == id
@@ -573,9 +573,9 @@ fn subject_status(id: EntityId, facts: &shenko_store::intents::SubjectCallEviden
         return CallStatus::Unknown;
     }
     let Some(operation) = &facts.operation else {
-        // Cancelled before arming: `abort_request` is committed and no
-        // operation was ever armed, so the task is deterministically cancelled.
-        if facts.task_aborted && !facts.has_any_operation {
+        // `abort_request` is committed and nothing this task armed is still
+        // open, so the task is deterministically cancelled.
+        if facts.task_aborted && !facts.has_open_operation {
             return CallStatus::Cancelled;
         }
         // The handler refused before arming anything and is not retried: the
@@ -1704,13 +1704,15 @@ mod projection_index_tests {
         let facts = |aborted, park: Option<&str>, operation| shenko_store::intents::SubjectCallEvidence {
             kind: "delegation".into(), contract: "native".into(), dispatch_state: "ready".into(),
             result_ref: None, task_state: Some("pending".into()), task_revision: Some(1),
-            task_aborted: aborted, task_park: park.map(str::to_owned), has_any_operation: operation,
+            task_aborted: aborted, task_park: park.map(str::to_owned), has_any_operation: operation, has_open_operation: false,
             in_active_branch: true, latest_reconciliation_state: None, memory_state: None,
             operation: None, task_result: None,
         };
         let status = |facts| subject_status(EntityId::new(), &facts);
         assert_eq!(status(facts(false, None, false)), CallStatus::Pending);
         assert_eq!(status(facts(true, Some("cancel_requested"), false)), CallStatus::Cancelled);
+        assert_eq!(status(facts(true, Some("cancel_requested"), true)), CallStatus::Cancelled,
+            "operations that ended do not keep a cancelled child pending");
         assert_eq!(status(facts(false, Some("handler_failed"), false)), CallStatus::Executed { ok: false });
         assert_eq!(status(facts(false, Some("handler_failed"), true)), CallStatus::Pending);
         assert_eq!(status(facts(false, Some("reconciling"), false)), CallStatus::Pending);
