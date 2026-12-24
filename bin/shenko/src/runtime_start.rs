@@ -357,8 +357,11 @@ pub(crate) async fn start(
 
     // Last among the definitions, so that a plugin cannot take a name that
     // Shenko registers itself.
-    #[cfg_attr(not(feature = "compat-mcp"), allow(unused_mut))]
-    let mut lenses: Option<Arc<dyn shenko_types::lens::PluginLenses>> = None;
+    let lenses: Option<Arc<dyn shenko_types::lens::PluginLenses>>;
+    #[cfg(not(feature = "compat-mcp"))]
+    {
+        lenses = None;
+    }
     #[cfg(feature = "compat-mcp")]
     {
         let node = Arc::new(parking_lot::Mutex::new(node_sync::open_node(&data_dir, &store)?));
