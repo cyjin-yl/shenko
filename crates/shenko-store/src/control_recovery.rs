@@ -360,6 +360,26 @@ impl Store {
         Ok(retained.then_some(ControlRecoveryOutcome::ReconciliationRequired))
     }
 
+    /// The last control entry up to which every chosen action has its final
+    /// outcome here, with that entry's identity in the Node's log.
+    pub fn control_recovery_progress(&self) -> Result<Option<(u64, String)>> {
+        let row: Option<(i64, String)> = self.ledger.conn.lock().query_row(
+            "SELECT through_index,grant_id FROM control_recovery_progress WHERE singleton=1", [],
+            |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+        row.map(|(index, grant)| Ok((u64::try_from(index)?, grant))).transpose()
+    }
+
+    /// Final outcomes never change, so the next start continues after them.
+    pub fn record_control_recovery_progress(&self, through_index: u64, grant_id: &str) -> Result<()> {
+        let index = i64::try_from(through_index)?;
+        self.ledger.with_mutation(|| -> Result<()> {
+            self.ledger.conn.lock().execute("INSERT INTO control_recovery_progress(singleton,through_index,grant_id)
+                VALUES(1,?1,?2) ON CONFLICT(singleton) DO UPDATE SET through_index=excluded.through_index,
+                grant_id=excluded.grant_id", params![index, grant_id])?;
+            Ok(())
+        }, local_storage_failure)
+    }
+
     /// The Node could not supply this admission's closure. A historical-branch
     /// action keeps its single outcome as retained debt with that error; any
     /// other action, and a local storage failure, returns the error.

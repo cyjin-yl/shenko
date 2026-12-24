@@ -592,6 +592,7 @@ pub(crate) fn local_table(name: &str) -> bool {
             | "subject_authority_bindings"
             | "subject_dispatch_owner"
             | "control_prepared_transitions"
+            | "control_recovery_progress"
             | "control_materializations"
             | "native_evidence_materializations"
             | "native_evidence_seal_debts"
