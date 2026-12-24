@@ -143,15 +143,15 @@
     "react_dom": "19.3.1"
   },
   "web_root": "/tmp/claude-0/s/786924580509/scratchpad/webnew/source/web",
-  "built_at": "2026-12-24T18:15:22.951Z",
+  "built_at": "2026-12-24T18:43:46.795Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1508033,
-      "sha256": "92f8e27ddd91fab1df1aca160172bfaabf3b000bd2d3a1757f47f73cc525e1c5"
+      "bytes": 1507995,
+      "sha256": "6c40dd29b9e4d061b2a642f8a91725249320c5cf6297e188e1f916d110d2f29b"
     },
     "chunks/chunk-ZNZNBVFD.js": {
       "bytes": 84563,
@@ -162,8 +162,8 @@
       "sha256": "a3ec3494c0bddd4dd051436575e00f59b25a73e0ac41745bb055c927e8938cd1"
     },
     "app.css": {
-      "bytes": 110673,
-      "sha256": "b3667f6006ad24f55c785cc9c685842916bdecd9ba0c67a078c1dc64d8887e49"
+      "bytes": 111915,
+      "sha256": "ec7476f022aba5c0fa202747e8c6a8c232f1003aecab26b37ce2620d00af88d2"
     },
     "proto-ui-style.css": {
       "bytes": 294,

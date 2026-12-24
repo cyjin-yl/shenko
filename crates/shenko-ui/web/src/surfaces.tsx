@@ -265,11 +265,9 @@ export function MemorySurface({ node, onOpenFileLink }: {
                   </button>
                 )}
               </div>
-              <span className="inspector-section-stat">
-                {needle
-                  ? t('files.filteredCount', { shown: visibleItems.length, total: items.length })
-                  : t('files.itemsCount', { count: items.length })}
-              </span>
+              {needle && <span className="inspector-section-stat">
+                {t('files.filteredCount', { shown: visibleItems.length, total: items.length })}
+              </span>}
             </div>
           )}
 
