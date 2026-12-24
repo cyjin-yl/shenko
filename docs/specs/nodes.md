@@ -61,6 +61,9 @@ No OS, named model or local-LLM requirement is introduced.
 ## Durable prepare, acceptance and recovery
 
 The current additive Node storage schema is 12 and election wire schema is 3.
+A start upgrades an older node once it owns the installation and before anything
+reads it; the check before ownership recognizes any supported schema read-only,
+so a second program cannot upgrade the node under a running one.
 `crates/shenko-node/src/control.rs` owns the following sequence:
 
 1. The proposer names the exact committed prefix and its governing
