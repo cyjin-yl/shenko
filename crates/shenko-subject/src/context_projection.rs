@@ -1373,7 +1373,7 @@ fn project_payload(
             projection.extend(fresh_items.range(from..=to).map(|(_, item)| Projected::Event(item.clone())));
         }
     }
-    let projection = fold_runtime_error_facts(projection);
+    let projection = crate::own_time::fold_repeated_waiting(fold_runtime_error_facts(projection), fresh_ids);
     let fresh_set: std::collections::HashSet<_> = fresh_ids.iter().copied().collect();
     let mut missing = fresh_set.clone();
     for item in &projection {

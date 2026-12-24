@@ -1410,6 +1410,32 @@ impl Store {
             .collect()
     }
 
+    /// Whether anything happened for a subject that chose to be quiet at
+    /// `since`, having read its history up to `after_seq`: input it has not
+    /// been shown, an input or promise whose time came meanwhile, a message
+    /// that failed to go out, or a runtime fact. What it already saw and put
+    /// off without a time does not count.
+    pub fn quiet_subject_has_news(
+        &self, agent_id: EntityId, branch: &BranchId, after_seq: u64, since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, ShenkoError> {
+        self.apply_message_filters(agent_id)?;
+        let conn = self.ledger.conn.lock();
+        let input: bool = conn.prepare_cached(&format!("{PENDING_INBOX_ELIGIBLE}
+            SELECT EXISTS(SELECT 1 FROM eligible e JOIN effective_disp d ON d.event_id=e.event_id
+                WHERE d.commit_seq IS NULL
+                   OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4))"))
+            .and_then(|mut stmt| stmt.query_row(
+                params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]", since.to_rfc3339()], |row| row.get(0)))
+            .map_err(storage_error)?;
+        if input { return Ok(true); }
+        conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id=?1 AND seq>?2
+                AND (event_type='runtime_error' OR (event_type='tool_result'
+                    AND json_extract(data,'$.source')='subject_intent_receipt' AND json_extract(data,'$.is_error')=1)))")
+            .and_then(|mut stmt| stmt.query_row(
+                params![branch.0.to_string(), i64::try_from(after_seq).unwrap_or(i64::MAX)], |row| row.get(0)))
+            .map_err(storage_error)
+    }
+
     /// How much input is waiting for the subject, per source, under exactly
     /// the eligibility the step selector uses (dispositions on this lineage,
     /// filters, withdrawals, review times and attention pauses). A step only

@@ -474,6 +474,7 @@ fn attach_wait(
         tool_call: None,
         spans: vec![],
         action: OutputAction::SemanticWait {
+            quiet: false,
             change: change.clone(),
         },
     });

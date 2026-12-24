@@ -24,6 +24,8 @@ impl Inbox {
         self.rx.lock().await.close();
     }
 
+    pub(crate) fn is_closing(&self) -> bool { self.closing.is_cancelled() }
+
     pub fn sender(&self) -> mpsc::Sender<InboxEvent> { self.tx.clone() }
 
     pub async fn recv_batch(&self, max: usize, timeout_ms: u64) -> Vec<InboxEvent> {

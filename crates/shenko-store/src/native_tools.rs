@@ -138,7 +138,12 @@ impl Store {
                     let encoded = serde_json::to_value(action)?;
                     if encoded["kind"].as_str() != Some(&call.name) || call.name == "remember" { return Err(invalid()); }
                     let mut arguments = args;
+                    let mut candidate = serde_json::json!({ "kind": call.name });
                     if call.name == "semantic_wait" {
+                        // Being quiet belongs to the choice, not to the wait it changes.
+                        if let Some(quiet) = arguments.as_object_mut().and_then(|arguments| arguments.remove("quiet")) {
+                            candidate["quiet"] = quiet;
+                        }
                         let wait = plan.semantic_wait.as_ref().filter(|wait| wait.is_active());
                         match (arguments["action"].as_str(), wait) {
                             (Some("start"), None) => {},
@@ -150,7 +155,6 @@ impl Store {
                     }
                     // 用与执行时相同的类型解码，保留原始调用中的 null、时间表示和参数字节。
                     let field = if encoded.get("spec").is_some() { "spec" } else if encoded.get("change").is_some() { "change" } else { return Err(invalid()); };
-                    let mut candidate = serde_json::json!({ "kind": call.name });
                     candidate[field] = arguments;
                     let decoded: OutputAction = serde_json::from_value(candidate).map_err(|_| invalid())?;
                     if serde_json::to_value(decoded)? != encoded { return Err(invalid()); }

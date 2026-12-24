@@ -148,10 +148,10 @@ fn management_tool_description(
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Wait {
-    Start { condition: String, max_wait_secs: u64 },
-    Continue,
+    Start { condition: String, max_wait_secs: u64, #[serde(default)] quiet: bool },
+    Continue { #[serde(default)] quiet: bool },
     End { reason: String },
-    Replace { condition: String, max_wait_secs: u64, reason: String },
+    Replace { condition: String, max_wait_secs: u64, reason: String, #[serde(default)] quiet: bool },
 }
 
 fn subject_tool<T: schemars::JsonSchema>(name: &str, description: &str, artifact: &Digest) -> OfferedTool {
@@ -179,7 +179,7 @@ pub fn catalog_for(
         subject_tool::<SteerSpec>("steer", "采用本轮已接纳的实时插入。", &artifact),
         subject_tool::<PolicySpec>("policy", "记录对运行政策的请求。", &artifact),
         subject_tool::<ReconcileSpec>("reconcile", "基于本轮列出的收据接受一项仍未知的外部效果。", &artifact),
-        subject_tool::<Wait>("semantic_wait", "开始、继续、结束或替换语义等待。最长 600 秒，继续和替换都不能延长原截止时间。", &artifact),
+        subject_tool::<Wait>("semantic_wait", "留意一件事，最长 600 秒；也可以继续、结束或换一件。留意不占用你，期间照样想、照样做别的。quiet 为 true 时你先安静下来，不用一轮轮回应：有人说话、后台工作有了结果、约好的时间到了，或者到了时限，你会接着想。安不安静由你选。继续和替换都不能延长原截止时间。", &artifact),
         subject_tool::<TaskCancelSpec>("task_cancel", "取消一个真实子任务。取消只阻止新工作，不撤销已开始的效果，也不删除原始回执。", &artifact),
     ];
     if identity.is_some() {
@@ -341,14 +341,14 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                 "semantic_wait" => {
                     let wait_id = || wait.ok_or_else(|| "本轮没有活动的语义等待".to_owned());
                     let secs = |n: u64| if (1..=SemanticWait::MAX_WAIT_SECS).contains(&n) { Ok(n) } else { Err("等待时长须为 1 至 600 秒".to_owned()) };
-                    let change = match argument(value)? {
-                        Wait::Start { condition, max_wait_secs } if wait.is_none() => SemanticWaitChange::Start { condition:text(condition)?, max_wait_secs:secs(max_wait_secs)? },
+                    let (change, quiet) = match argument(value)? {
+                        Wait::Start { condition, max_wait_secs, quiet } if wait.is_none() => (SemanticWaitChange::Start { condition:text(condition)?, max_wait_secs:secs(max_wait_secs)? }, quiet),
                         Wait::Start { .. } => return Err("已有活动的语义等待".into()),
-                        Wait::Continue => SemanticWaitChange::Continue { wait_id: wait_id()? },
-                        Wait::End { reason } => SemanticWaitChange::End { wait_id:wait_id()?, reason:text(reason)? },
-                        Wait::Replace { condition, max_wait_secs, reason } => SemanticWaitChange::Replace { wait_id:wait_id()?, condition:text(condition)?, max_wait_secs:secs(max_wait_secs)?, reason:text(reason)? },
+                        Wait::Continue { quiet } => (SemanticWaitChange::Continue { wait_id: wait_id()? }, quiet),
+                        Wait::End { reason } => (SemanticWaitChange::End { wait_id:wait_id()?, reason:text(reason)? }, false),
+                        Wait::Replace { condition, max_wait_secs, reason, quiet } => (SemanticWaitChange::Replace { wait_id:wait_id()?, condition:text(condition)?, max_wait_secs:secs(max_wait_secs)?, reason:text(reason)? }, quiet),
                     };
-                    Ok(OutputAction::SemanticWait { change })
+                    Ok(OutputAction::SemanticWait { change, quiet })
                 }
                 _ => Err("无法解释此版本的主体工具".into()),
             }

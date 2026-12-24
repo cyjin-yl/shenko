@@ -978,6 +978,10 @@ pub enum OutputAction {
     /// The subject's own semantic wait decision. One wait control per result.
     SemanticWait {
         change: crate::subject::SemanticWaitChange,
+        /// The subject chose to be quiet until something happens. Without it
+        /// the subject keeps thinking while the wait is open.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        quiet: bool,
     },
     /// Authored disposition of one selected input event.
     Dispose {
