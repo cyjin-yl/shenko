@@ -123,6 +123,17 @@ export type ReceiptState =
   | 'rejected'
   | 'unknown';
 
+/** One tool call as the model writes it. `written` does not say it ran. */
+export interface LiveToolCall { index: number; id: string; name: string; arguments: string; written: boolean;
+  /** Bytes of the arguments received so far. */
+  received: number }
+
+export interface StepControlDto {
+  action_id: string;
+  tool_call?: { id: string; name: string; arguments: string };
+  action?: { kind?: string; reason?: unknown };
+}
+
 export interface TimelinePart {
   role: 'subject';
   web_content?: boolean;
@@ -148,6 +159,8 @@ export interface TimelinePart {
   /** Optional verbatim provider reasoning (Inspect only; never shown in IM). */
   reasoning?: string | null;
   next_reasoning_seq?: number;
+  /** Calls this round is writing, or wrote before its own record was read. */
+  tool_calls?: LiveToolCall[];
   stream_id?: string;
   request_id?: string;
   attempt_id?: string;
@@ -201,7 +214,7 @@ export interface StepInspectDto {
   inputs?: StepInspectItemDto[];
   perturbations?: StepInspectItemDto[];
   system_prompts?: StepInspectItemDto[];
-  controls?: unknown[];
+  controls?: StepControlDto[];
   runtime_errors?: Array<StepRuntimeErrorDto | Record<string, unknown> | string>;
 }
 
@@ -806,7 +819,10 @@ function addAction(
 }
 
 function entryNodes(state: UiState, actions: Record<string, UiAction>): UiNode[] {
-  const subjectRows = state.timeline.filter((part) => part.content.length > 0 || Boolean(part.reasoning) || state.steps_inspect[part.step_id]?.has_reasoning).map((part) => {
+  // A committed round is a fact even when it said nothing: what it did is read
+  // from its own record. A stream appears with its first text, thought or call.
+  const subjectRows = state.timeline.filter((part) => part.committed || part.content.length > 0 || Boolean(part.reasoning)
+    || Boolean(part.tool_calls?.length)).map((part) => {
     const identity = JSON.stringify(part.request_id ? [part.message_id, part.part_id, part.request_id, part.attempt_id, part.stream_id]
       : [part.message_id, part.part_id]);
     const copyAction = addAction(

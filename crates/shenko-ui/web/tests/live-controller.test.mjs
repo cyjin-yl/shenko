@@ -462,6 +462,12 @@ test('Inspect replays reasoning before the first text chunk and absorbs the atte
   next.receive(reasoning(2, '答'));
   next.receive(reasoning(2, '答'));
   next.receive(reasoning(1, '再回'));
+  // A call is readable while it is written; a missed piece waits for the next full copy.
+  const call = (from, text, written = false) => ({...identity, schema_version: 2, type: 'inspect_tool_call', index: 0, call_id: 'c', name: 'bash', from, text, written});
+  next.receive(call(0, '{"command":"读'));
+  next.receive(call(14, 'lost'));
+  next.receive(call(15, '"}', true));
+  assert.deepEqual(rows()[0].tool_calls.map(c => [c.arguments, c.written]), [['{"command":"读"}', true]]);
   const literal = '[reply:web_ui] 示例\n[end]';
   next.receive({...identity, schema_version: 2, type: 'stream_part', role: 'subject', content: literal,
     part_id: 'text/0', part_revision: 'r1', chunk_seq: 0, terminal: false, committed_only: true,
@@ -474,7 +480,9 @@ test('Inspect replays reasoning before the first text chunk and absorbs the atte
   next.receive(previous);
   next.receive({...committedPart('s', 1, literal), ...identity});
   next.receive(reasoning(3, '迟到'));
-  assert.deepEqual(rows().map(p => [p.committed,p.content,p.reasoning]), [[true,literal,'先思考再回答']]);
+  assert.deepEqual(rows().map(p => [p.committed,p.content,p.reasoning,p.tool_calls.length]), [[true,literal,'先思考再回答',1]]);
+  next.receive(committedPart('quiet', 2, ''));
+  assert.equal(rows().length, 2, 'a round that only called tools stays readable');
   controller.inspectReasoning(false);
   assert.deepEqual(next.sent.at(-1), {schema_version: 2, type: 'inspect_subscription', enabled: false});
 });

@@ -1,6 +1,7 @@
 import { text as t } from './messages';
 import * as React from 'react';
 import { Icon } from './icons';
+import { WorkRow } from './work-row';
 import { Markdown } from './markdown';
 import type { Thread, ThreadMessage, ThreadWork, Participant } from './threads';
 import type { WebAttachmentRef } from './projection';
@@ -652,7 +653,7 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
       lastDay = day;
     }
     if (message.work) {
-      out.push(<WorkRow key={message.key} message={message} work={message.work} />);
+      out.push(<WorkRow key={message.key} rowKey={message.key} work={message.work} />);
       return;
     }
     if (message.kind === 'system') {
@@ -679,30 +680,6 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
   });
   return <>{out}</>;
 }
-
-/// A thought or a tool call between two messages. It stays one line until it
-/// is opened, and only then puts its text on the page.
-const WorkRow = React.memo(function WorkRow({ message, work }: { message: ThreadMessage; work: ThreadWork }) {
-  const [open, setOpen] = React.useState(false);
-  return (
-    <CollapsibleRoot className="im-work" data-message-key={message.key} open={open} onOpenChange={(detail: { open: boolean }) => setOpen(detail.open)}>
-      <CollapsibleTrigger className="im-work-trigger">
-        <Icon name="chevron" size={12} />
-        <span className="im-work-title">{work.title}</span>
-        {work.hint && <span className="im-work-hint">{work.hint}</span>}
-        {work.state && <span className={`im-work-state${work.failed ? ' is-error' : ''}`}>{work.state}</span>}
-      </CollapsibleTrigger>
-      <CollapsibleContent className="im-work-body">
-        {open && work.blocks.map((block, index) => (
-          <div key={index}>
-            {block.label && <div className="im-work-label">{block.label}</div>}
-            <pre className="im-work-text">{block.text}</pre>
-          </div>
-        ))}
-      </CollapsibleContent>
-    </CollapsibleRoot>
-  );
-}, (previous, next) => JSON.stringify(previous.work) === JSON.stringify(next.work));
 
 const localTimestamp = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 

@@ -25,7 +25,7 @@ import { collectThreads, isAttentionTask, subjectParticipant, type DemoThreadDat
 import { lensSnapshot, subscribeLenses, syncWorkLenses, type LensContribution } from './slots';
 import { WorkFrame } from './work-frame';
 import { isLiveArtifact } from './playground-widgets';
-import { InspectContext } from './delegation-branches';
+import { InspectContext } from './step-calls';
 import { TimelineSurface } from './timeline-surface';
 import { SemanticDocumentView } from './timeline-entries';
 import { Composer } from './composer';

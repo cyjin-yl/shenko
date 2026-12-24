@@ -1019,6 +1019,10 @@ class LiveController implements ProjectionController {
         if (this.inspectActive) this.timeline.handleReasoning(data);
         return;
       }
+      if (data.type === 'inspect_tool_call') {
+        if (this.inspectActive) this.timeline.handleToolCall(data);
+        return;
+      }
       if (data.type === 'stream_part') {
         this.timeline.handleStreamPart(data);
         return;

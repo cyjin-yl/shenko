@@ -6,7 +6,6 @@ import { Icon } from './icons';
 import { Markdown } from './markdown';
 import { Button, CollapsibleRoot, CollapsibleTrigger, CollapsibleContent, Separator, dayLabel, formatTime, type Emit } from './ui-kit';
 import { isPage } from './slots';
-import { DelegationBranches } from './delegation-branches';
 import { resolveInspectFacets, splitRuntimeToolBlocks } from './inspect-facets';
 
 export function EmptyTimeline({ connection, demo }: { connection: ConnectionState; demo: boolean; name?: string }) {
@@ -165,7 +164,8 @@ function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: 
   const displayTime = timelinePartTime(part, effectiveStep);
   const canonicalText = state.committed && (part.part_id === 'text/0' || part.part_id === `text/0@${part.commit_ref}`);
   const content = canonicalText ? effectiveStep?.visible_output ?? part.content : part.content;
-  const reasoningOnly = canonicalText && effectiveStep?.visible_output === '' && effectiveStep.has_reasoning;
+  const reasoningOnly = canonicalText && effectiveStep?.visible_output === '' && effectiveStep.has_reasoning
+    && !effectiveStep.controls?.some((control) => control.tool_call);
   const { prose, records } = React.useMemo(() => splitRuntimeToolBlocks(content), [content]);
   const facetCtx = { part, step: effectiveStep, toolRecords: records };
   const beforeFacets = resolveInspectFacets('before_body');
@@ -214,7 +214,6 @@ function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: 
           {displayTime && <time dateTime={displayTime} title={displayTime}>{formatTime(displayTime)}</time>}
           {!state.committed && <span className="tag tag-quiet">{t('timeline.uncommitted')}</span>}
           {part.gap && <span className="tag tag-warn">{t('timeline.gap')}</span>}
-          {usageSummary && <span className="tag tag-quiet">{usageSummary}</span>}
         </header>
         {detailError && !effectiveStep?.inputs?.length && <p className="entry-meta" role="status">{detailError}
           <button type="button" className="im-link" onClick={() => setReload(value => value + 1)}>{t('common.retry')}</button>
@@ -227,7 +226,6 @@ function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: 
           </div>
         )}
         {afterFacets.map((facet) => <React.Fragment key={facet.id}>{facet.render(facetCtx)}</React.Fragment>)}
-        {state.committed && <DelegationBranches stepId={part.step_id} />}
         <footer className="entry-tools">{seen && <>
           <Button variant="ghost" size="sm" label={t('timeline.copyRound')} onClick={() => emit(node.node_id, node.action_refs[0])}>
             <Icon name="copy" size={15} /><span>{t('common.copy')}</span>
@@ -242,6 +240,7 @@ function SubjectPartView({ node, emit, name, continued, stepInfo, liveSource }: 
               <div><dt>revision</dt><dd>{part.part_revision}</dd></div>
               <div><dt>commit</dt><dd>{part.commit_ref}</dd></div>
               <div><dt>request / attempt</dt><dd>{part.request_id ?? t('common.unknown')} / {part.attempt_id ?? t('common.unknown')}</dd></div>
+              {usageSummary && <div><dt>usage</dt><dd>{usageSummary}</dd></div>}
               <div><dt>{t('common.state')}</dt><dd>{state.committed ? t('timeline.committed') : t('timeline.durableUncommitted')}</dd></div>
             </dl></CollapsibleContent>
           </CollapsibleRoot>
@@ -365,7 +364,7 @@ function WorkEntry({ node, emit, onOpenWork }: { node: UiNode; emit: Emit; onOpe
             </span>
           </span>
           <Button
-            variant="outline"
+            variant="ghost"
             size="sm"
             onClick={() => page ? onOpenWork(work.artifact_id) : emit(node.node_id, node.action_refs[0])}
           >
@@ -434,12 +433,6 @@ export function SemanticDocumentView({ node, emit }: { node: UiNode; emit: Emit 
     <article className="entry attachment" data-entry-key={node.node_id} data-document-id={document.document_id}>
       <div className="entry-main">
         <div className={`doc is-${document.mode}`}>
-          <header className="doc-head">
-            <span className="doc-kind"><Icon name="spark" size={15} />{t('document.ui')}</span>
-            <span className="doc-mode" data-mode={document.mode}>
-              {document.mode === 'rich' ? t('document.rich') : document.mode === 'card' ? t('document.card') : t('document.text')}
-            </span>
-          </header>
           <p className="doc-summary">{document.summary}</p>
           {document.mode === 'rich' && Array.isArray(document.nodes) && document.nodes.length > 0 && (
             <RichDocument
@@ -463,7 +456,6 @@ export function SemanticDocumentView({ node, emit }: { node: UiNode; emit: Emit 
                       disabled={pending || !node.action_refs[index]}
                       onClick={() => emit(node.node_id, node.action_refs[index])}
                     >
-                      <span className="doc-option-index">{index + 1}</span>
                       <span className="doc-option-label">{option.label}</span>
                       {receipt && (
                         <span className={`doc-option-receipt is-${receipt.stage}`} data-stage={receipt.stage}>

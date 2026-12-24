@@ -159,16 +159,21 @@ pub trait StreamJournalSink: Send + Sync {
     fn close_stream(&self, request_id: EntityId) -> Result<(), StreamSinkError>;
 }
 
-/// 主体 Inspect 单独订阅 provider 的原生思考。公共正文和通用 journal 都没有这条数据。
-pub trait InspectReasoningSink: Send + Sync {
+/// 主体 Inspect 单独订阅 provider 的原生思考和正在写的工具调用。公共正文没有这两条数据。
+pub trait InspectStreamSink: Send + Sync {
     fn append_reasoning(
         &self, request_id: EntityId, identity: &StreamIdentity, chunk_seq: u64, text: &str,
     ) -> Result<(), StreamSinkError>;
+
+    /// The tool calls the model is writing, in the order the provider sent
+    /// them. Only `ToolUse*` events arrive here. They are a view of the request
+    /// in flight: the journal already keeps them, so nothing is stored again.
+    fn show_tool_calls(&self, request_id: EntityId, identity: &StreamIdentity, events: Vec<StreamEvent>);
 }
 
 /// The public surface a reader consumes.
 pub trait PublicStreamSink: Send + Sync {
-    fn inspect_reasoning_sink(&self) -> Option<&dyn InspectReasoningSink> { None }
+    fn inspect_stream_sink(&self) -> Option<&dyn InspectStreamSink> { None }
     fn publish_text(&self, chunk: &PublicTextChunk) -> Result<(), StreamSinkError>;
     fn publish_terminal(
         &self,
@@ -342,6 +347,9 @@ struct PublisherState {
     reasoning: String,
     reasoning_seq: u64,
     reasoning_flushed_at: i64,
+    /// Tool call events not yet shown to Inspect.
+    tool_events: Vec<StreamEvent>,
+    tools_shown_at: i64,
     /// Visible text released by the gate and not yet published. It leaves as
     /// one chunk per bounded batch, with the journal batch it belongs to.
     public_text: String,
@@ -382,6 +390,8 @@ impl BoundedStreamPublisher {
                 reasoning: String::new(),
                 reasoning_seq: 0,
                 reasoning_flushed_at: 0,
+                tool_events: Vec::new(),
+                tools_shown_at: 0,
                 public_text: String::new(),
                 first_at_ms: 0,
                 last_at_ms: 0,
@@ -428,7 +438,7 @@ impl BoundedStreamPublisher {
             state.first_at_ms = now_ms;
         }
         state.last_at_ms = now_ms;
-        if let Some(inspect) = self.public.as_ref().and_then(|sink| sink.inspect_reasoning_sink()) {
+        if let Some(inspect) = self.public.as_ref().and_then(|sink| sink.inspect_stream_sink()) {
             if let StreamEvent::ReasoningDelta { text } = &event {
                 state.reasoning.push_str(text);
             }
@@ -437,6 +447,13 @@ impl BoundedStreamPublisher {
                 || now_ms.saturating_sub(state.reasoning_flushed_at) >= STREAM_FLUSH_INTERVAL_MS as i64
             {
                 self.flush_reasoning(inspect, &mut state, now_ms)?;
+            }
+            let delta = matches!(event, StreamEvent::ToolUseDelta { .. });
+            if delta || matches!(event, StreamEvent::ToolUseStart { .. } | StreamEvent::ToolUseStop { .. }) {
+                state.tool_events.push(event.clone());
+                if !delta || now_ms.saturating_sub(state.tools_shown_at) >= STREAM_FLUSH_INTERVAL_MS as i64 {
+                    self.show_tool_events(inspect, &mut state, now_ms);
+                }
             }
         }
         if let StreamEvent::TextDelta { text } = &event {
@@ -469,7 +486,7 @@ impl BoundedStreamPublisher {
         Ok(())
     }
 
-    fn flush_reasoning(&self, sink: &dyn InspectReasoningSink, state: &mut PublisherState, now_ms: i64)
+    fn flush_reasoning(&self, sink: &dyn InspectStreamSink, state: &mut PublisherState, now_ms: i64)
         -> Result<(), StreamSinkError>
     {
         if !state.reasoning.is_empty() {
@@ -479,6 +496,13 @@ impl BoundedStreamPublisher {
             state.reasoning_flushed_at = now_ms;
         }
         Ok(())
+    }
+
+    fn show_tool_events(&self, sink: &dyn InspectStreamSink, state: &mut PublisherState, now_ms: i64) {
+        if !state.tool_events.is_empty() {
+            sink.show_tool_calls(self.request_id, &self.identity, std::mem::take(&mut state.tool_events));
+            state.tools_shown_at = now_ms;
+        }
     }
 
     /// Publish the pending batch, respecting the serialized size bound.
@@ -574,8 +598,11 @@ impl BoundedStreamPublisher {
         if state.terminal_sent {
             return Ok(());
         }
-        let inspect_flush = self.public.as_ref().and_then(|sink| sink.inspect_reasoning_sink())
-            .map(|sink| self.flush_reasoning(sink, &mut state, now_ms)).transpose();
+        let inspect_flush = self.public.as_ref().and_then(|sink| sink.inspect_stream_sink())
+            .map(|sink| {
+                self.show_tool_events(sink, &mut state, now_ms);
+                self.flush_reasoning(sink, &mut state, now_ms)
+            }).transpose();
         state.terminal_sent = true;
         drop(state);
         if let Some(journal) = &self.journal {

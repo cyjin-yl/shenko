@@ -160,14 +160,14 @@ export class TimelineReducer {
     const key = this.partKey(data);
     const origin = this.streamKey(data);
     let replacedIndex = -1;
-    let matchedReasoning: string | undefined;
+    let matched: TimelinePart | undefined;
     if (!isStream && data.chunk_seq === 0) {
       const corrected = this.isCorrectedText(data);
       const superseded = (part: TimelinePart) => part.message_id === data.message_id && (
         (!part.committed && (part.part_id === data.part_id || (corrected && this.isOriginalText(part, data.message_id, stepId)))) ||
         (corrected && part.commit_ref === data.commit_ref && this.isOriginalText(part, data.message_id, stepId)));
       const matchesOrigin = typeof data.stream_id === 'string' && typeof data.request_id === 'string' && typeof data.attempt_id === 'string';
-      if (matchesOrigin) matchedReasoning = this.state.timeline.find(part => superseded(part) && this.streamKey(part) === origin)?.reasoning ?? undefined;
+      if (matchesOrigin) matched = this.state.timeline.find(part => superseded(part) && this.streamKey(part) === origin);
       replacedIndex = this.state.timeline.findIndex(superseded);
       if (replacedIndex >= 0) {
         this.state.timeline = this.state.timeline.filter(part => !superseded(part));
@@ -244,7 +244,8 @@ export class TimelineReducer {
         ...(validRevision(data.commit_seq) ? { commit_seq: data.commit_seq } : {}),
         observed_at: typeof data.observed_at === 'string' ? data.observed_at : '',
         recorded_at: recordedAt,
-        reasoning: typeof data.reasoning === 'string' ? data.reasoning : matchedReasoning,
+        reasoning: typeof data.reasoning === 'string' ? data.reasoning : matched?.reasoning,
+        ...(matched?.tool_calls ? { tool_calls: matched.tool_calls } : {}),
         ...(typeof data.stream_id === 'string' ? { stream_id: data.stream_id } : {}),
         ...(typeof data.request_id === 'string' ? { request_id: data.request_id } : {}),
         ...(typeof data.attempt_id === 'string' ? { attempt_id: data.attempt_id } : {}),
@@ -347,14 +348,7 @@ export class TimelineReducer {
       this.emit();
       return;
     }
-    if (!part) {
-      part = { role: 'subject', content: '', message_id: row.message_id, part_id: 'text/0',
-        part_revision: 'r1', next_chunk_seq: 0, committed: false, terminal: false, step: 0,
-        step_id: row.message_id, commit_ref: frame.commit_ref, commit_seq: row.commit_seq,
-        recorded_at: row.recorded_at, observed_at: '', stream_id: row.stream_id,
-        request_id: row.request_id, attempt_id: row.attempt_id, gap: false };
-      this.state.timeline = [...this.state.timeline, part];
-    }
+    part ??= this.openPart(row as Record<string, string>, { commit_ref: frame.commit_ref, commit_seq: row.commit_seq, recorded_at: row.recorded_at });
     const next = this.replacePart(part, {
       reasoning: (part.reasoning ?? '') + row.content, next_reasoning_seq: row.chunk_seq + 1,
     });
@@ -365,6 +359,38 @@ export class TimelineReducer {
       next.next_reasoning_seq = sequence + 1;
     }
     if (pending?.size === 0) this.pendingReasoning.delete(key);
+    this.emit();
+  }
+
+  private openPart(row: Record<string, string>, facts: Partial<TimelinePart>): TimelinePart {
+    const part: TimelinePart = { role: 'subject', content: '', message_id: row.message_id, part_id: 'text/0',
+      part_revision: 'r1', next_chunk_seq: 0, committed: false, terminal: false, step: 0,
+      step_id: row.message_id, commit_ref: '', observed_at: '', stream_id: row.stream_id,
+      request_id: row.request_id, attempt_id: row.attempt_id, gap: false, ...facts };
+    this.state.timeline = [...this.state.timeline, part];
+    return part;
+  }
+
+  /** The new end of one call the model is writing. `from` 0 starts it over;
+   * text that does not continue what is held waits for the next full copy. */
+  handleToolCall(frame: Record<string, unknown>): void {
+    if (frame.schema_version !== 2 || !this.state.streaming || typeof frame.message_id !== 'string'
+      || typeof frame.stream_id !== 'string' || typeof frame.request_id !== 'string' || typeof frame.attempt_id !== 'string'
+      || typeof frame.index !== 'number' || typeof frame.name !== 'string' || typeof frame.call_id !== 'string'
+      || typeof frame.text !== 'string' || typeof frame.from !== 'number') return;
+    if (this.retired({ ...frame, message_id: frame.message_id })
+      || this.state.timeline.some((part) => part.message_id === frame.message_id && part.committed)) return;
+    const origin = this.streamKey(frame);
+    const part = this.state.timeline.find((row) => row.part_id === 'text/0' && this.streamKey(row) === origin)
+      ?? this.openPart(frame as Record<string, string>, {});
+    const calls = part.tool_calls ?? [];
+    const held = calls.find((call) => call.index === frame.index);
+    if (frame.from > 0 && held?.received !== frame.from) return;
+    const received = frame.from + new TextEncoder().encode(frame.text).length;
+    const next = { index: frame.index, id: frame.call_id, name: frame.name, written: frame.written === true, received,
+      arguments: (frame.from > 0 ? held!.arguments : '') + frame.text };
+    this.replacePart(part, { tool_calls: held ? calls.map((call) => (call === held ? next : call)) : [...calls, next] });
+    if (this.state.display.reading === 'following_latest') this.state.display.scroll_request += 1;
     this.emit();
   }
 

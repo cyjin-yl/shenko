@@ -441,7 +441,7 @@ function childCalls(record: Record<string, unknown>): ChildCall[] {
 }
 
 /// JSON is laid out for reading; anything else stays as it was written.
-function readable(value: unknown): string {
+export function readable(value: unknown): string {
   let data = value;
   if (typeof value === 'string') {
     if (!/^\s*[[{]/.test(value)) return value;
@@ -450,10 +450,43 @@ function readable(value: unknown): string {
   return JSON.stringify(data, null, 2) ?? '';
 }
 
+function unescape(text: string): string {
+  try { return JSON.parse(`"${text}"`); } catch { return text; }
+}
+
+/// A call's fields as a person reads them: a command is a command, not a JSON
+/// string with escapes. Text that is not JSON yet stays as it was written.
+export function callText(value: unknown): string {
+  let data = value;
+  if (typeof value === 'string') {
+    try { data = JSON.parse(value); } catch {
+      const only = /^\s*\{\s*"[^"]*"\s*:\s*"((?:[^"\\]|\\.)*)$/.exec(value)?.[1];
+      return only === undefined ? value : unescape(only);
+    }
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return readable(data);
+  const fields = Object.entries(data);
+  const show = (item: unknown) => (typeof item === 'string' ? item : JSON.stringify(item, null, 2));
+  if (fields.length === 1) return show(fields[0][1]);
+  return fields.map(([name, item]) => {
+    const text = show(item);
+    return text.includes('\n') ? `${name}:\n${text}` : `${name}: ${text}`;
+  }).join('\n');
+}
+
 /// The first words of a call's own arguments, so a row says what it was about.
-function callHint(value: unknown): string | undefined {
-  if (!value || typeof value !== 'object') return undefined;
-  const first = Object.values(value).find((item) => typeof item === 'string' && item.trim()) as string | undefined;
+/// Arguments still being written are JSON without an end.
+export function callHint(value: unknown): string | undefined {
+  let first: string | undefined;
+  if (typeof value === 'string') {
+    try { return callHint(JSON.parse(value)); } catch {
+      const open = /"\s*:\s*"((?:[^"\\]|\\.)+)/.exec(value)?.[1];
+      first = open && unescape(open);
+    }
+  } else {
+    if (!value || typeof value !== 'object') return undefined;
+    first = Object.values(value).find((item) => typeof item === 'string' && item.trim()) as string | undefined;
+  }
   const line = first?.trim().replace(/\s+/g, ' ');
   return line && line.length > 60 ? `${line.slice(0, 59)}…` : line;
 }
@@ -514,7 +547,7 @@ registerRecordView('model.child.generate.v1', ({ operation, subject, child, tool
         const placed = tools.findIndex((task) => task.task_id === result?.task_id);
         const task = placed < 0 ? undefined : tools.splice(placed, 1)[0];
         const state = result?.outcome ?? task?.state ?? result?.state;
-        const blocks = [{ label: t('delegation.arguments'), text: readable(call.arguments ?? {}) }];
+        const blocks = [{ label: t('delegation.arguments'), text: callText(call.arguments ?? {}) }];
         if (result?.text) blocks.push({ label: t(result.truncated ? 'delegation.resultStart' : 'delegation.result'), text: readable(result.text) });
         const name = String(made.kind ?? call.name) || t('delegation.tool');
         work(`tool-${call.action.index}`, toolParticipant(name), {
@@ -526,7 +559,7 @@ registerRecordView('model.child.generate.v1', ({ operation, subject, child, tool
       default:
         work(`refused-${index}`, toolParticipant(call.name), {
           kind: 'tool', title: call.name, hint: callHint(call.arguments), state: t('delegation.notExecuted'), failed: true,
-          blocks: [{ label: t('delegation.arguments'), text: readable(call.arguments ?? {}) }, { label: t('delegation.result'), text: String(call.action.reason ?? '') }],
+          blocks: [{ label: t('delegation.arguments'), text: callText(call.arguments ?? {}) }, { label: t('delegation.result'), text: String(call.action.reason ?? '') }],
         });
     }
   }
