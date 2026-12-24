@@ -241,6 +241,7 @@ fn parse_content(
                         })),
                     },
                     object: None,
+                    perceived: Vec::new(),
                     expires_at: None,
                 }],
             )

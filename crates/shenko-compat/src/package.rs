@@ -114,6 +114,31 @@ pub enum Effect {
 pub struct Provides {
     #[serde(default)]
     pub browser_engine: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub senses: Vec<SenseTool>,
+    /// Awareness, perception or skill units that come with the plugin, as
+    /// package paths of their Markdown files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cognition: Vec<String>,
+}
+
+/// A tool that perceives received media before the message reaches the subject.
+/// The host calls it with `{"source": <object number>}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SenseTool {
+    pub tool: String,
+    /// Media types such as `image/gif` or `video/*`.
+    pub media: Vec<String>,
+}
+
+impl SenseTool {
+    pub fn takes(&self, media_type: &str) -> bool {
+        self.media.iter().any(|media| match media.strip_suffix('*') {
+            Some(family) => media_type.starts_with(family),
+            None => media == media_type,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -281,6 +306,17 @@ impl Manifest {
                     ensure!(tool.property(field), "{kind}: positional {field} is not an input property");
                 }
             }
+        }
+        for sense in &self.provides.senses {
+            let tool = self.tools.iter().find(|tool| tool.kind == sense.tool)
+                .with_context(|| format!("the sense {} is not a tool of this plugin", sense.tool))?;
+            ensure!(tool.effect == Effect::None && tool.input_schema["properties"]["source"]["format"] == "shenko-object",
+                "{}: a sense has no effect and takes a stored object as \"source\"", sense.tool);
+            ensure!(!sense.media.is_empty() && sense.media.iter().all(|media| media.split('/').count() == 2 && !media.starts_with('*')),
+                "{}: media must be types such as image/gif or video/*", sense.tool);
+        }
+        for path in &self.provides.cognition {
+            ensure!(path.ends_with(".md") && files.contains_key(path), "{path} is not a Markdown file of the package");
         }
         Ok(())
     }

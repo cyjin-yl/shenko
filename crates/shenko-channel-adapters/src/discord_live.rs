@@ -2878,6 +2878,7 @@ fn parse_attachments(data: &Value) -> Vec<ChannelAttachment> {
                     params: None,
                 },
                 object: None,
+                perceived: Vec::new(),
                 expires_at: url.as_deref().and_then(cdn_expiry),
             })
         })

@@ -7,12 +7,12 @@ use anyhow::{Context as _, Result, ensure};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use shenko_compat::package;
-use shenko_compat_mcp::plugin_host::watch_plugins;
+use shenko_compat_mcp::plugin_host::{PluginSenses, watch_plugins};
 use shenko_kernel::{Supervisor, task::{ChildToolCall, ChildToolOutcome}};
 use shenko_node::Node;
 use shenko_store::Store;
 use shenko_subject::{NativeChildPlugin, NativeChildService};
-use shenko_types::{commit::CommitRef, ids::*, operation::{AuthorityRef, EffectStatus}, subject::*, task::TaskRecord};
+use shenko_types::{channel::Senses, commit::CommitRef, ids::*, operation::{AuthorityRef, EffectStatus}, subject::*, task::TaskRecord};
 use tokio_util::sync::CancellationToken;
 
 /// An MCP server with one thread per call.
@@ -26,7 +26,7 @@ def send(message):
     with lock:
         sys.stdout.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n"); sys.stdout.flush()
 def call(id, args):
-    do = args["do"]
+    do = args.get("do", "film")
     if do == "crash": os._exit(3)
     if do == "silent": return
     if do.startswith("sleep"): time.sleep(float(do.split()[1]))
@@ -55,12 +55,13 @@ fn write_package(root: &Path, version: &str, tool_version: u32) -> Result<PathBu
     std::fs::create_dir_all(&source)?;
     std::fs::write(source.join("server.py"), format!("VERSION = {version:?}\n{SERVER}"))?;
     let tool = |kind: &str, effect: &str, limit: u32| json!({"kind": kind, "version": tool_version, "mcp_tool": "act",
-        "description": "Input {\"do\":\"...\"}.", "effect": effect, "timeout_secs": limit,
-        "input_schema": {"type": "object", "properties": {"do": {"type": "string"}, "source": {"type": "string", "format": "shenko-object"}}, "required": ["do"]}});
+        "description": "Input {\"do\":\"...\",\"source\":\"blake3:...\"}.", "effect": effect, "timeout_secs": limit,
+        "input_schema": {"type": "object", "properties": {"do": {"type": "string"}, "source": {"type": "string", "format": "shenko-object"}}, "required": [if kind == "fixture.look" { "source" } else { "do" }]}});
     std::fs::write(source.join("plugin.json"), serde_json::to_vec(&json!({
         "schema": "shenko.plugin.v1", "id": "fixture", "version": version, "description": "test plugin",
         "run": {"program": "/usr/bin/python3", "args": ["-I", "server.py"], "env": ["PATH"]},
-        "tools": [tool("fixture.read", "none", 4), tool("fixture.write", "external", 2)],
+        "tools": [tool("fixture.read", "none", 4), tool("fixture.write", "external", 2), tool("fixture.look", "none", 4)],
+        "provides": {"senses": [{"tool": "fixture.look", "media": ["video/*", "image/gif"]}]},
     }))?)?;
     Ok(source)
 }
@@ -90,6 +91,7 @@ fn initialize(store: &Store) -> Result<(EntityId, AuthorityRef)> {
 
 struct Fixture {
     root: tempfile::TempDir,
+    senses: Senses,
     store: Arc<Store>,
     children: Arc<NativeChildService>,
     parent: EntityId,
@@ -112,9 +114,11 @@ impl Fixture {
         supervisor.spawn(NativeChildPlugin, (store.clone(), RuntimeGeneration::new("plugin-host"))).await?;
         let children = supervisor.context().try_service::<NativeChildService>()?;
         let cancel = CancellationToken::new();
+        let (senses, plugin_senses) = (Senses::default(), Arc::new(PluginSenses::default()));
+        senses.connect(plugin_senses.clone());
         let node = Arc::new(Mutex::new(Node::open(&root.path().join("node"))?));
-        let watcher = watch_plugins(&supervisor, store.clone(), node, root.path(), cancel.clone(), || {}).await?;
-        Ok(Self { root, store, children, parent, authority, cancel, watcher, _supervisor: supervisor })
+        let watcher = watch_plugins(&supervisor, store.clone(), node, root.path(), cancel.clone(), plugin_senses.clone(), || {}).await?;
+        Ok(Self { root, store, senses, children, parent, authority, cancel, watcher, _supervisor: supervisor })
     }
 
     /// A second connection, as the command line uses.
@@ -194,6 +198,11 @@ async fn one_lost_answer_ends_only_its_own_call() -> Result<()> {
     let observed = &seen.result.as_ref().context("no result")?["observation"];
     ensure!(observed["text"] == "the original\n[picture 1]\n[picture 2]" && observed["moments"] == json!([0.5, 1.5]), "{seen:?}");
     ensure!(host.store.cas.read_object(&serde_json::from_value(observed["images"][1]["digest"].clone())?)? == [0, 1, 2]);
+    // As a sense it perceives the same object before anyone asks for it.
+    let perceived = host.senses.perceive(&film, "video/mp4").await;
+    ensure!(perceived.len() == 1 && perceived[0].by == "fixture.look" && perceived[0].moments == [0.5, 1.5]
+        && perceived[0].images.len() == 2 && perceived[0].text.is_empty(), "{perceived:?}");
+    ensure!(host.senses.perceive(&film, "image/png").await.is_empty(), "a still picture is not its business");
     ensure!(std::fs::read_dir(package::plugin_data_dir(host.root.path(), "fixture").join("input"))?.next().is_none(), "the file stays behind");
     let missing = host.call("fixture.read", 1, "silent").await?;
     ensure!(missing.outcome == "failed", "a lost answer without effects is a failure: {missing:?}");

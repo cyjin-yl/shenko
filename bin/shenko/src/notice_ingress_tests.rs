@@ -235,6 +235,7 @@ impl Installation {
             self.agent,
             &self.spool,
             &self.plugin,
+            &Default::default(),
             event,
         )
         .await?
@@ -955,6 +956,7 @@ async fn an_unknown_notice_still_classifies_to_nothing() -> Result<()> {
         installation.agent,
         &installation.spool,
         &installation.plugin,
+        &Default::default(),
         event,
     )
     .await?;

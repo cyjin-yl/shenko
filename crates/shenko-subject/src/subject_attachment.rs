@@ -179,6 +179,17 @@ impl<'a> AttachmentProjection<'a> {
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or(object.media_type.as_str())
                 .to_ascii_lowercase();
+            if !attachment.perceived.is_empty() {
+                parts.push(InferencePart::Text { text: format!("[本轮频道附件 {}] {}（{declared_mime}，编号 {}）",
+                    attachment.attachment_id, label(attachment), object.digest.0) });
+                for perceived in &attachment.perceived {
+                    parts.push(InferencePart::Text { text: format!("[{}] {}", perceived.by, perceived.text) });
+                    let (shown, charges) = self.project_pictures(&perceived.images, &perceived.moments)?;
+                    parts.extend(shown);
+                    image_charges.extend(charges);
+                }
+                continue;
+            }
             // An animated picture is a short film, and only a still one is shown directly.
             let is_image = declared_mime != "image/gif"
                 && (attachment.kind.eq_ignore_ascii_case("image") || declared_mime.starts_with("image/"));
@@ -205,13 +216,16 @@ impl<'a> AttachmentProjection<'a> {
         &mut self,
         result: Option<&serde_json::Value>,
     ) -> Result<(Vec<InferencePart>, Vec<u32>), ShenkoError> {
-        let images = tool_images(result);
         let moments = result.and_then(|result| result.pointer("/observation/moments"))
-            .and_then(|moments| <Vec<f64> as serde::Deserialize>::deserialize(moments).ok())
-            .filter(|moments| moments.len() == images.len() && moments.len() > 1);
+            .and_then(|moments| <Vec<f64> as serde::Deserialize>::deserialize(moments).ok()).unwrap_or_default();
+        self.project_pictures(&tool_images(result), &moments)
+    }
+
+    fn project_pictures(&mut self, images: &[ObjectRef], moments: &[f64]) -> Result<(Vec<InferencePart>, Vec<u32>), ShenkoError> {
+        let moments = Some(moments).filter(|moments| moments.len() == images.len() && moments.len() > 1);
         let vision = self.caps.and_then(|caps| caps.vision).filter(|vision| vision.patch_px > 0 && vision.max_image_context > 0);
         let (mut parts, mut charges) = (Vec::new(), Vec::new());
-        if let (Some(moments), Some((vision, clip))) = (&moments, vision.and_then(|vision| Some((vision, vision.video_clip_frames?)))) {
+        if let (Some(moments), Some((vision, clip))) = (moments, vision.and_then(|vision| Some((vision, vision.video_clip_frames?)))) {
             let clip = clip.max(1) as usize;
             for (objects, moments) in images.chunks(clip).zip(moments.chunks(clip)) {
                 let mut frames = Vec::with_capacity(objects.len());
@@ -225,11 +239,11 @@ impl<'a> AttachmentProjection<'a> {
                     frames.push(Arc::clone(&image.bytes));
                 }
                 if frames.len() != objects.len() {
-                    parts.push(InferencePart::Text { text: "[工具视频] 有的画面未通过验证，这一段没有传递给你，看不到画面。".into() });
+                    parts.push(InferencePart::Text { text: "[视频] 有的画面未通过验证，这一段没有传递给你，看不到画面。".into() });
                     continue;
                 }
                 let times = moments.iter().map(|at| format!("{at:.1}")).collect::<Vec<_>>().join("、");
-                parts.push(InferencePart::Text { text: format!("[工具视频] 下面是一段视频，共 {} 帧，各帧在原片中的时间（秒）：{times}", frames.len()) });
+                parts.push(InferencePart::Text { text: format!("[视频] 下面是一段视频，共 {} 帧，各帧在原片中的时间（秒）：{times}", frames.len()) });
                 parts.push(InferencePart::Video { media_type: still_type(&frames[0]).into(), frames });
                 charges.push(charge);
             }
@@ -238,11 +252,11 @@ impl<'a> AttachmentProjection<'a> {
         let limit = vision.and_then(|vision| vision.max_images_per_request).map_or(images.len(), |limit| limit as usize);
         let shown = if moments.is_some() { images.len().min(limit.max(1)) } else { images.len() };
         if shown < images.len() {
-            parts.push(InferencePart::Text { text: format!("[工具图片] 共 {} 张，一次请求放不下，均匀取其中 {shown} 张。", images.len()) });
+            parts.push(InferencePart::Text { text: format!("[图片] 共 {} 张，一次请求放不下，均匀取其中 {shown} 张。", images.len()) });
         }
         for index in (0..shown).map(|step| (2 * step + 1) * images.len() / (2 * shown)) {
             let object = &images[index];
-            let at = moments.as_ref().map(|moments| format!("（{:.1} 秒）", moments[index])).unwrap_or_default();
+            let at = moments.map(|moments| format!("（{:.1} 秒）", moments[index])).unwrap_or_default();
             self.project_image(&format!("工具图片 {}{at}", index + 1), object, &object.media_type, &mut parts, &mut charges)?;
         }
         Ok((parts, charges))

@@ -1074,6 +1074,7 @@ mod tests {
                 params: None,
             },
             object: None,
+            perceived: Vec::new(),
             expires_at: None,
         }
     }
@@ -1150,6 +1151,7 @@ mod tests {
                 params: None,
             },
             object: None,
+            perceived: Vec::new(),
             expires_at: None,
         }
     }
