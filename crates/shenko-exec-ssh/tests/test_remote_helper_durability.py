@@ -1,4 +1,4 @@
-"""Two local helper checks; existing durable root, synthetic files, no SSH.
+"""Local helper checks; existing durable root, synthetic files, no SSH.
 
 Run: python3 -I -S test_helper_durability.py /absolute/remote_helper.py
 These are syscall-order/fault-injection checks, not a power-loss test.
@@ -20,9 +20,9 @@ OPERATION = "ccf3fbd2-3655-4629-ac98-349020891fee"
 
 
 class HelperDurability(unittest.TestCase):
-    def invoke(self, root, destination, mode="dispatch"):
-        payload = {"kind": "upload", "path": str(destination),
-                   "data_b64": base64.b64encode(b"owned durable fixture").decode()}
+    def invoke(self, root, destination, mode="dispatch", payload=None):
+        payload = payload or {"kind": "upload", "path": str(destination),
+                              "data_b64": base64.b64encode(b"owned durable fixture").decode()}
         output = io.StringIO()
         with patch.object(sys, "argv", [str(HELPER), str(root), OPERATION, "fixture-seal", mode]), \
              patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
@@ -86,6 +86,30 @@ class HelperDurability(unittest.TestCase):
             self.assertEqual(self.invoke(root, destination), receipt)
             self.assertFalse(destination.exists())
             self.assertEqual(list((root / OPERATION).iterdir()), [])
+
+    def test_query_without_a_record_answers_finally_and_stops_a_late_dispatch(self):
+        with tempfile.TemporaryDirectory(prefix="shenko-helper-claim-") as temporary:
+            root = Path(temporary) / "receipts"
+            destination = Path(temporary) / "result"
+            receipt = self.invoke(root, destination, "query")
+            self.assertEqual(receipt["state"], "no_record")
+            self.assertEqual(self.invoke(root, destination), receipt)
+            self.assertEqual(self.invoke(root, destination, "query"), receipt)
+            # A dispatch that cannot claim its directory reports that it did not start.
+            shared = Path(temporary) / "shared"
+            shared.mkdir()
+            shared.chmod(0o755)
+            refused = self.invoke(shared, destination)
+            self.assertEqual(refused["state"], "not_started")
+            self.assertIn("0700", refused["error"])
+            self.assertEqual(list(shared.iterdir()), [])
+            self.assertFalse(destination.exists())
+            # A program that cannot be started is told apart from one that exits 1.
+            for name, argv in [("absent", [str(destination)]), ("exits", [sys.executable, "-c", "exit(1)"])]:
+                receipt = self.invoke(Path(temporary) / name, destination,
+                                      payload={"kind": "exec", "argv": argv, "stdin_b64": ""})
+                self.assertEqual((receipt["state"], receipt["exit_code"]), ("completed", 1))
+                self.assertEqual("FileNotFoundError" in (receipt["error"] or ""), name == "absent")
 
 
 if __name__ == "__main__":
