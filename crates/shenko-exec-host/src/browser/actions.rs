@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use super::protocol::{FaultStage, TabHandle, fault_stage};
 use super::engine::EngineFamily;
+use super::sandbox;
 use super::{
     ActionReceipt, ActionReport, ActionRequest, BrowserProvider, BrowserSession, ControlFacts, ControlOp, ControlRequest,
     ControllerRole, IdentityFacts, IdentityOp, IdentityRequest, ObserveOptions, PageAction, StorageState,
@@ -104,6 +105,8 @@ impl BrowserProvider {
                         effect: "none".into(),
                         detail: Some(format!("the action was never dispatched: {reason}")),
                         observed_effect: None,
+                        screenshot_object: None,
+                        sandbox_path: None,
                     }
                 }));
                 break;
@@ -113,6 +116,7 @@ impl BrowserProvider {
         // A click may have started loading another page or opened a tab.
         tokio::time::sleep(Duration::from_millis(150)).await;
         let mut notices = session.protocol.take_notices();
+        notices.extend(self.sync_downloads(&session).await);
         let known: Vec<String> = session.tabs.lock().await.keys().cloned().collect();
         if self.sync_tabs(&session).await.is_ok() {
             notices.extend(self.tab_facts(&session).await.into_iter().filter(|tab| !known.contains(&tab.tab_id)).map(
@@ -191,6 +195,8 @@ impl BrowserProvider {
             effect: "none".into(),
             detail: None,
             observed_effect: None,
+            screenshot_object: None,
+            sandbox_path: None,
         };
         match action {
             PageAction::Navigate { url } => {
@@ -235,6 +241,91 @@ impl BrowserProvider {
                     // A handler's exception does not reach the script, so the
                     // script itself failed before it clicked.
                     Err(error) => faulted(&mut receipt, &error, "none"),
+                }
+            }
+            PageAction::ClickAt {
+                x,
+                y,
+                button,
+                count,
+            } => {
+                if !x.is_finite() || !y.is_finite() {
+                    return rejected(receipt, "click_at coordinates must be finite numbers");
+                }
+                if *count == 0 || *count > 3 {
+                    return rejected(receipt, "click_at count must be 1..=3");
+                }
+                match session.protocol.click_at(tab, *x, *y, *button, *count).await {
+                    Ok(()) => {
+                        receipt.effect = "partial".into();
+                        receipt.detail = Some(UNVERIFIED.into());
+                        receipt.observed_effect = Some(format!(
+                            "clicked ({x:.0}, {y:.0}) with {} button (count {count})",
+                            button.cdp_name()
+                        ));
+                    }
+                    Err(error) => faulted(&mut receipt, &error, "partial"),
+                }
+            }
+            PageAction::Hover { selector, x, y } => {
+                let coords = match (selector.as_deref(), x, y) {
+                    (Some(selector), _, _) => {
+                        let script = super::scripts::locate_script(selector);
+                        match session.protocol.evaluate_json(tab, &script).await {
+                            Ok(result) if !found(&result) => {
+                                return rejected(receipt, "no element matched the requested hover selector");
+                            }
+                            Ok(result) => {
+                                let cx = result.get("x").and_then(Value::as_f64);
+                                let cy = result.get("y").and_then(Value::as_f64);
+                                match (cx, cy) {
+                                    (Some(cx), Some(cy)) if cx.is_finite() && cy.is_finite() => (cx, cy),
+                                    _ => return rejected(receipt, "hover target had no finite bounding box"),
+                                }
+                            }
+                            Err(error) => {
+                                faulted(&mut receipt, &error, "none");
+                                return receipt;
+                            }
+                        }
+                    }
+                    (None, Some(x), Some(y)) if x.is_finite() && y.is_finite() => (*x, *y),
+                    _ => {
+                        return rejected(receipt, "hover requires a selector or finite x and y coordinates");
+                    }
+                };
+                match session.protocol.hover(tab, coords.0, coords.1).await {
+                    Ok(()) => {
+                        receipt.effect = "partial".into();
+                        receipt.detail = Some(UNVERIFIED.into());
+                        receipt.observed_effect =
+                            Some(format!("moved pointer to ({:.0}, {:.0})", coords.0, coords.1));
+                    }
+                    Err(error) => faulted(&mut receipt, &error, "partial"),
+                }
+            }
+            PageAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+            } => {
+                if !from_x.is_finite()
+                    || !from_y.is_finite()
+                    || !to_x.is_finite()
+                    || !to_y.is_finite()
+                {
+                    return rejected(receipt, "drag coordinates must be finite numbers");
+                }
+                match session.protocol.drag(tab, *from_x, *from_y, *to_x, *to_y).await {
+                    Ok(()) => {
+                        receipt.effect = "partial".into();
+                        receipt.detail = Some(UNVERIFIED.into());
+                        receipt.observed_effect = Some(format!(
+                            "dragged from ({from_x:.0}, {from_y:.0}) to ({to_x:.0}, {to_y:.0})"
+                        ));
+                    }
+                    Err(error) => faulted(&mut receipt, &error, "partial"),
                 }
             }
             PageAction::Fill {
@@ -297,25 +388,42 @@ impl BrowserProvider {
                     Err(error) => faulted(&mut receipt, &error, "partial"),
                 }
             }
-            PageAction::Press { key } => {
-                if key.is_empty() || key.len() > 32 {
-                    return rejected(receipt, "key name must be 1..=32 characters");
+            PageAction::Press { key, modifiers } => {
+                if key.is_empty() || key.len() > 64 {
+                    return rejected(receipt, "key name must be 1..=64 characters");
                 }
-                match session.protocol.press_key(tab, key).await {
+                match session.protocol.press_key(tab, key, modifiers).await {
                     Ok(()) => {
                         receipt.effect = "partial".into();
                         receipt.detail = Some(UNVERIFIED.into());
-                        receipt.observed_effect = Some(format!("pressed {key}"));
+                        receipt.observed_effect = if modifiers.is_empty() {
+                            Some(format!("pressed {key}"))
+                        } else {
+                            let mods: Vec<&str> = modifiers.iter().map(|m| m.key_name()).collect();
+                            Some(format!("pressed {}+{key}", mods.join("+")))
+                        };
                     }
                     Err(error) => faulted(&mut receipt, &error, "partial"),
                 }
             }
-            PageAction::Scroll { dy } => {
-                match session.protocol.scroll(tab, *dy).await {
+            PageAction::Scroll { dx, dy, x, y } => {
+                if !dx.is_finite()
+                    || !dy.is_finite()
+                    || x.is_some_and(|v| !v.is_finite())
+                    || y.is_some_and(|v| !v.is_finite())
+                {
+                    return rejected(receipt, "scroll deltas and coordinates must be finite numbers");
+                }
+                let (px, py) = (x.unwrap_or(0.0), y.unwrap_or(0.0));
+                match session.protocol.scroll(tab, *dx, *dy, px, py).await {
                     Ok(()) => {
                         receipt.effect = "partial".into();
                         receipt.detail = Some(UNVERIFIED.into());
-                        receipt.observed_effect = Some(format!("sent a wheel movement of {dy}"));
+                        receipt.observed_effect = Some(if *dx == 0.0 {
+                            format!("sent a wheel movement of {dy}")
+                        } else {
+                            format!("sent a wheel movement of ({dx}, {dy})")
+                        });
                     }
                     Err(error) => faulted(&mut receipt, &error, "partial"),
                 }
@@ -360,7 +468,7 @@ impl BrowserProvider {
                     Err(error) => faulted(&mut receipt, &error, "partial"),
                 }
             }
-            PageAction::Screenshot => {
+            PageAction::Screenshot { save_to } => {
                 let bytes = match session.protocol.screenshot(tab).await {
                     Ok(bytes) => bytes,
                     Err(error) => return rejected(receipt, &format!("{error:#}")),
@@ -374,8 +482,36 @@ impl BrowserProvider {
                 );
                 match sealed {
                     Ok(sealed) => {
+                        let digest = sealed.object.digest.to_string();
+                        let mut sandbox_path = None;
+                        match (&self.home_dir, save_to) {
+                            (Some(home), Some(explicit)) => {
+                                match sandbox::write_home_file(home, explicit, &bytes) {
+                                    Ok(saved) => sandbox_path = Some(saved),
+                                    Err(error) => {
+                                        receipt.detail = Some(format!(
+                                            "screenshot sealed to CAS but could not be saved to {explicit}: {error:#}"
+                                        ));
+                                    }
+                                }
+                            }
+                            (Some(home), None) => {
+                                let default_path = sandbox::default_screenshot_guest_path(&tab.id);
+                                if let Ok(saved) = sandbox::write_home_file(home, &default_path, &bytes) {
+                                    sandbox_path = Some(saved);
+                                }
+                            }
+                            (None, Some(explicit)) => {
+                                receipt.detail = Some(format!(
+                                    "screenshot sealed to CAS, but save_to={explicit} requires a configured sandbox /home directory"
+                                ));
+                            }
+                            (None, None) => {}
+                        }
                         receipt.effect = "complete".into();
-                        receipt.observed_effect = Some(sealed.object.digest.to_string());
+                        receipt.observed_effect = Some(digest);
+                        receipt.screenshot_object = Some(sealed.object);
+                        receipt.sandbox_path = sandbox_path;
                     }
                     Err(error) => {
                         self.store.close_external_writer();
@@ -749,7 +885,7 @@ mod tests {
     use super::*;
     use crate::browser::engine::{EngineFamily, EngineSpec, SessionMode};
     use crate::browser::protocol::{
-        AxNode, BrowserProtocol, Cookie, NavOutcome, TabInfo,
+        AxNode, BrowserProtocol, Cookie, KeyModifier, MouseButton, NavOutcome, TabInfo,
     };
     use crate::desktop::HumanInputObserver;
     use shenko_store::Store;
@@ -849,11 +985,41 @@ mod tests {
             self.typed.lock().unwrap().push(text.into());
             Ok(())
         }
-        async fn press_key(&self, _tab: &TabHandle, key: &str) -> Result<()> {
+        async fn press_key(&self, _tab: &TabHandle, key: &str, _modifiers: &[KeyModifier]) -> Result<()> {
             self.pressed.lock().unwrap().push(key.into());
             Ok(())
         }
-        async fn scroll(&self, _tab: &TabHandle, _delta_y: f64) -> Result<()> {
+        async fn click_at(
+            &self,
+            _tab: &TabHandle,
+            _x: f64,
+            _y: f64,
+            _button: MouseButton,
+            _count: u32,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn hover(&self, _tab: &TabHandle, _x: f64, _y: f64) -> Result<()> {
+            Ok(())
+        }
+        async fn drag(
+            &self,
+            _tab: &TabHandle,
+            _from_x: f64,
+            _from_y: f64,
+            _to_x: f64,
+            _to_y: f64,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn scroll(
+            &self,
+            _tab: &TabHandle,
+            _delta_x: f64,
+            _delta_y: f64,
+            _x: f64,
+            _y: f64,
+        ) -> Result<()> {
             Ok(())
         }
         async fn close_browser(&self) {}
@@ -891,6 +1057,8 @@ mod tests {
         let session = Arc::new(BrowserSession {
             session_id,
             profile_id: "default".into(),
+            ephemeral: false,
+            ephemeral_dir: StdMutex::new(None),
             run_id: "run-1".into(),
             engine: EngineSpec {
                 path: PathBuf::from("/fixture/browser"),
@@ -914,6 +1082,11 @@ mod tests {
             lease: AsyncMutex::new(None),
             tabs: AsyncMutex::new(tabs),
             observations: AsyncMutex::new(BTreeMap::new()),
+            download_dir: provider.root().join("downloads/default"),
+            download_sandbox_dir: None,
+            downloads: AsyncMutex::new(BTreeMap::new()),
+            known_download_files: AsyncMutex::new(BTreeMap::new()),
+            pending_download_notices: AsyncMutex::new(Vec::new()),
             closed: AtomicBool::new(false),
         });
         provider.state().sessions.insert(session_id, session);
@@ -937,6 +1110,7 @@ mod tests {
                 },
                 PageAction::Press {
                     key: "Enter".into(),
+                    modifiers: vec![],
                 },
                 PageAction::Type {
                     text: "hello".into(),
@@ -1051,6 +1225,242 @@ mod tests {
         assert_eq!(protocol.pressed.lock().unwrap().clone(), vec!["Enter"]);
         assert_eq!(protocol.typed.lock().unwrap().clone(), vec!["hello"]);
         assert_eq!(report.controller_epoch, 1);
+    }
+
+    #[tokio::test]
+    async fn browser_closed_loop_input_screenshots_downloads_and_persistent_profiles() {
+        use crate::browser::handlers::{
+            BrowserActionHandler, BrowserPageHandler, BrowserSessionHandler,
+        };
+        use crate::browser::protocol::DownloadEvent;
+        use shenko_kernel::task::NativeTaskHandler;
+
+        struct FullProtocol {
+            events: StdMutex<Vec<String>>,
+            downloads: StdMutex<Vec<DownloadEvent>>,
+        }
+        #[async_trait::async_trait]
+        impl BrowserProtocol for FullProtocol {
+            fn kind(&self) -> &'static str { "test" }
+            fn endpoint(&self) -> String { "test://full".into() }
+            fn product(&self) -> String { "fixture".into() }
+            async fn create_tab(&self) -> Result<TabHandle> { Ok(TabHandle { id: "tab-1".into() }) }
+            async fn list_tabs(&self) -> Result<Vec<TabInfo>> {
+                Ok(vec![TabInfo { tab_id: "tab-1".into(), url: "https://example.test/".into(), title: "Demo".into(), group: String::new() }])
+            }
+            async fn close_tab(&self, _tab: &TabHandle) -> Result<()> { Ok(()) }
+            async fn navigate(&self, _tab: &TabHandle, url: &str) -> Result<NavOutcome> {
+                self.events.lock().unwrap().push(format!("navigate:{url}"));
+                Ok(NavOutcome { url: url.into(), loader: None, error_text: None, ready_state: Some("complete".into()) })
+            }
+            async fn evaluate_json(&self, _tab: &TabHandle, script: &str) -> Result<Value> {
+                if script.contains("MAX_TARGETS = 256") || script == super::super::scripts::PAGE_STATE_SCRIPT {
+                    return Ok(serde_json::json!({
+                        "url": "https://example.test/",
+                        "title": "Demo",
+                        "readyState": "complete",
+                        "text": "hello world",
+                        "textTruncated": false,
+                        "viewport": {"width": 1280, "height": 720, "deviceScaleFactor": 1.0},
+                        "links": [{"role": "link", "name": "Docs", "selector": "a#docs", "href": "/docs", "visible": true, "rect": [10.4, 20.6, 80.2, 24.0]}],
+                        "inputs": [],
+                        "buttons": []
+                    }));
+                }
+                if script.contains("scrollIntoView") && script.contains("rect.width / 2") {
+                    return Ok(serde_json::json!({"found": true, "tag": "a", "x": 50.5, "y": 32.6}));
+                }
+                Ok(serde_json::json!({"found": true, "tag": "button"}))
+            }
+            async fn screenshot(&self, _tab: &TabHandle) -> Result<Vec<u8>> {
+                Ok(b"\x89PNG\r\n\x1a\nfake-png".to_vec())
+            }
+            async fn ax_nodes(&self, _tab: &TabHandle) -> Result<Option<Vec<AxNode>>> { Ok(None) }
+            async fn cookies(&self) -> Result<Vec<Cookie>> { Ok(vec![]) }
+            async fn set_cookies(&self, _cookies: &[Cookie]) -> Result<()> { Ok(()) }
+            async fn insert_text(&self, _tab: &TabHandle, _text: &str) -> Result<()> { Ok(()) }
+            async fn press_key(&self, _tab: &TabHandle, key: &str, modifiers: &[KeyModifier]) -> Result<()> {
+                self.events.lock().unwrap().push(format!("press:{key}:{modifiers:?}"));
+                Ok(())
+            }
+            async fn click_at(&self, _tab: &TabHandle, x: f64, y: f64, button: MouseButton, count: u32) -> Result<()> {
+                self.events.lock().unwrap().push(format!("click_at:{x},{y}:{}:{count}", button.cdp_name()));
+                Ok(())
+            }
+            async fn hover(&self, _tab: &TabHandle, x: f64, y: f64) -> Result<()> {
+                self.events.lock().unwrap().push(format!("hover:{x},{y}"));
+                Ok(())
+            }
+            async fn drag(&self, _tab: &TabHandle, fx: f64, fy: f64, tx: f64, ty: f64) -> Result<()> {
+                self.events.lock().unwrap().push(format!("drag:{fx},{fy}->{tx},{ty}"));
+                Ok(())
+            }
+            async fn scroll(&self, _tab: &TabHandle, dx: f64, dy: f64, x: f64, y: f64) -> Result<()> {
+                self.events.lock().unwrap().push(format!("scroll:{dx},{dy}@{x},{y}"));
+                Ok(())
+            }
+            fn take_download_events(&self) -> Vec<DownloadEvent> {
+                std::mem::take(&mut *self.downloads.lock().unwrap())
+            }
+            async fn close_browser(&self) {}
+            async fn shutdown(&self) {}
+        }
+
+        let dir = std::env::temp_dir().join(format!("shenko-browser-loop-{}", EntityId::new()));
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap());
+        let provider = Arc::new(
+            BrowserProvider::new(Arc::clone(&store), dir.join("browser")).with_home_dir(home.clone()),
+        );
+
+        // Verify tool definition versions bumped to v2 (#709).
+        assert_eq!(BrowserSessionHandler::new(Arc::clone(&provider)).descriptor().unwrap().definition_version, 2);
+        assert_eq!(BrowserPageHandler::new(Arc::clone(&provider)).descriptor().unwrap().definition_version, 2);
+        assert_eq!(BrowserActionHandler::new(Arc::clone(&provider)).descriptor().unwrap().definition_version, 2);
+
+        // Create persistent profile + verify survival across provider restart (kept outside /home).
+        let created = provider.create_identity("work", EngineFamily::Firefox).unwrap();
+        assert!(!PathBuf::from(&created.directory).starts_with(&home));
+        std::fs::write(PathBuf::from(&created.directory).join("cookies.sqlite"), b"cookie-db").unwrap();
+        let reopened = BrowserProvider::new(Arc::clone(&store), dir.join("browser")).with_home_dir(home.clone());
+        let listed = reopened.list_identities();
+        assert!(listed.iter().any(|id| id.profile_id == "work" && id.engine_family == "firefox"), "{listed:?}");
+        assert_eq!(std::fs::read(PathBuf::from(&created.directory).join("cookies.sqlite")).unwrap(), b"cookie-db");
+
+        // Attach a live session with managed downloads directory under /home/.browser/downloads/default.
+        let dl_dir = home.join(".browser/downloads/default");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let protocol = Arc::new(FullProtocol { events: StdMutex::new(vec![]), downloads: StdMutex::new(vec![]) });
+        let session_id = EntityId::new();
+        let mut tabs = BTreeMap::new();
+        tabs.insert("tab-1".to_string(), crate::browser::TabEntry {
+            handle: TabHandle { id: "tab-1".into() },
+            group: "default".into(),
+            url: "https://example.test/".into(),
+            title: "Demo".into(),
+            revision: 1,
+            opened: 0,
+        });
+        let ephem_path = dir.join("browser/ephemeral/temp-test");
+        std::fs::create_dir_all(&ephem_path).unwrap();
+        let session = Arc::new(BrowserSession {
+            session_id,
+            profile_id: "default".into(),
+            ephemeral: false,
+            ephemeral_dir: StdMutex::new(None),
+            run_id: "run-full".into(),
+            engine: EngineSpec {
+                path: PathBuf::from("/fixture/browser"),
+                name: "fixture".into(),
+                family: EngineFamily::Chromium,
+                version: "1".into(),
+                env: BTreeMap::new(),
+            },
+            mode_requested: "headless".into(),
+            mode_effective: SessionMode::Headless,
+            mode_degradation: None,
+            display: None,
+            domain_id: None,
+            endpoint: "test://full".into(),
+            product: "fixture".into(),
+            protocol: protocol.clone(),
+            process: AsyncMutex::new(None),
+            writer: StdMutex::new(None),
+            display_handle: AsyncMutex::new(None),
+            epoch: AtomicU64::new(1),
+            lease: AsyncMutex::new(None),
+            tabs: AsyncMutex::new(tabs),
+            observations: AsyncMutex::new(BTreeMap::new()),
+            download_dir: dl_dir.clone(),
+            download_sandbox_dir: Some("/home/.browser/downloads/default".into()),
+            downloads: AsyncMutex::new(BTreeMap::new()),
+            known_download_files: AsyncMutex::new(BTreeMap::new()),
+            pending_download_notices: AsyncMutex::new(Vec::new()),
+            closed: AtomicBool::new(false),
+        });
+        provider.state().sessions.insert(session_id, session);
+
+        // 1. Screenshot observe -> CAS object + sandbox_path + viewport + target rect.
+        let obs = provider
+            .observe(session_id, None, ObserveOptions { screenshot: true, accessibility: false, save_to: Some("/home/shots/view.png".into()) })
+            .await
+            .unwrap();
+        assert_eq!(obs.screenshot_sandbox_path.as_deref(), Some("/home/shots/view.png"));
+        assert!(obs.screenshot_object.is_some());
+        assert_eq!(std::fs::read(home.join("shots/view.png")).unwrap(), b"\x89PNG\r\n\x1a\nfake-png");
+        let page_view = Value::Object(crate::browser::view::page(&obs, 0, crate::browser::view::RESULT_BYTES));
+        assert_eq!(page_view["viewport"]["width"], 1280);
+        assert_eq!(page_view["viewport"]["height"], 720);
+        assert_eq!(page_view["usable_targets"][0]["rect"], serde_json::json!({"x": 10, "y": 21, "w": 80, "h": 24}));
+        assert_eq!(page_view["sandbox_path"], "/home/shots/view.png");
+        assert_eq!(page_view["images"].as_array().unwrap().len(), 1);
+
+        // 2. Real mouse/keyboard actions + screenshot action.
+        let caller = EntityId::new();
+        let lease = provider
+            .control(ControlRequest { session_id, op: ControlOp::Acquire, role: None, lease_token: None }, caller)
+            .await
+            .unwrap()
+            .lease_token
+            .unwrap();
+        let report = provider
+            .act(ActionRequest {
+                session_id,
+                tab_id: None,
+                observation_id: obs.observation_id,
+                lease_token: lease,
+                actions: vec![
+                    PageAction::ClickAt { x: 100.0, y: 200.0, button: MouseButton::Right, count: 2 },
+                    PageAction::Hover { selector: Some("a#docs".into()), x: None, y: None },
+                    PageAction::Drag { from_x: 10.0, from_y: 20.0, to_x: 90.0, to_y: 120.0 },
+                    PageAction::Scroll { dx: 15.0, dy: 300.0, x: Some(400.0), y: Some(300.0) },
+                    PageAction::Press { key: "a".into(), modifiers: vec![KeyModifier::Control] },
+                    PageAction::Screenshot { save_to: Some("/home/shots/act.png".into()) },
+                ],
+            }, caller)
+            .await
+            .unwrap();
+        assert_eq!(report.receipts.len(), 6);
+        assert_eq!(report.receipts[5].sandbox_path.as_deref(), Some("/home/shots/act.png"));
+        assert!(report.receipts[5].screenshot_object.is_some());
+        let report_view = crate::browser::view::report(&report);
+        assert_eq!(report_view["images"].as_array().unwrap().len(), 1);
+        let events = protocol.events.lock().unwrap().clone();
+        assert_eq!(events, vec![
+            "click_at:100,200:right:2",
+            "hover:50.5,32.6",
+            "drag:10,20->90,120",
+            "scroll:15,300@400,300",
+            "press:a:[Control]",
+        ]);
+
+        // 3. Managed download sealing (protocol event + disk fallback) and observe notices.
+        std::fs::write(dl_dir.join("report.csv"), b"a,b\n1,2\n").unwrap();
+        protocol.downloads.lock().unwrap().push(DownloadEvent {
+            download_id: "dl-1".into(),
+            url: Some("https://example.test/report.csv".into()),
+            suggested_filename: Some("report.csv".into()),
+            file_path: Some(dl_dir.join("report.csv")),
+            bytes: Some(8),
+            status: "completed".into(),
+        });
+        std::fs::write(dl_dir.join("extra.txt"), b"hello").unwrap();
+        let obs2 = provider.observe(session_id, None, ObserveOptions::default()).await.unwrap();
+        assert!(obs2.notices.iter().any(|n| n.contains("report.csv") && n.contains("/home/.browser/downloads/default/report.csv")), "{:?}", obs2.notices);
+        assert!(obs2.notices.iter().any(|n| n.contains("extra.txt") && n.contains("blake3:")), "{:?}", obs2.notices);
+        let (dl_sandbox_dir, listed_dl) = provider.list_downloads(session_id).await.unwrap();
+        assert_eq!(dl_sandbox_dir.as_deref(), Some("/home/.browser/downloads/default"));
+        assert_eq!(listed_dl.len(), 2);
+        assert!(listed_dl.iter().all(|d| d.status == "completed" && d.digest.is_some() && d.sandbox_path.is_some()));
+
+        // 4. Ephemeral guard cleans up temporary directory on drop/close.
+        let guard = crate::browser::EphemeralDir(ephem_path.clone());
+        assert!(ephem_path.exists());
+        drop(guard);
+        assert!(!ephem_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

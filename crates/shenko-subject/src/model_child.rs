@@ -40,8 +40,10 @@ use shenko_store::{
     child::{ChildSubjectMessage, DialogueDelivery, MAX_CHILD_DIALOGUE_BYTES, NATIVE_OPERATION_ID, PeerMessage, PeerSend, memo_uuid},
     external::{
         InferenceSendBinding, MODEL_CHILD_KIND as STORE_MODEL_CHILD_KIND,
-        MODEL_CHILD_CONTRIBUTION_STEP_SCHEMA, MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA, MODEL_CHILD_QUOTA_STEP_SCHEMA,
-        MODEL_CHILD_RESULT_OPERATION, MODEL_CHILD_STEP_OPERATION,
+        MODEL_CHILD_CONTRIBUTION_STEP_SCHEMA, MODEL_CHILD_NAMED_PICTURES_CONTRIBUTION_STEP_SCHEMA,
+        MODEL_CHILD_NAMED_PICTURES_QUOTA_OUTPUT_STEP_SCHEMA,
+        MODEL_CHILD_NAMED_PICTURES_QUOTA_STEP_SCHEMA, MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA,
+        MODEL_CHILD_QUOTA_STEP_SCHEMA, MODEL_CHILD_RESULT_OPERATION, MODEL_CHILD_STEP_OPERATION,
     },
 };
 use shenko_types::{
@@ -73,7 +75,9 @@ use crate::quota_gate::{
     FrozenQuotaSelection, QuotaGate, QuotaRouteOwner, observe_quota_response, quota_dispatch_gate,
     select_quota_route, settle_quota_terminal,
 };
-use crate::context_projection::subject_attachment::tool_images;
+use crate::context_projection::subject_attachment::{
+    revalidated_image_dimensions, tool_images,
+};
 use crate::child_receipt_verdicts::{dispatch_fence, generation_complete};
 use crate::model_child_calls::{
     ModelChildAction, ModelChildCall, ModelChildReply, ModelChildSubjectTurn, ModelChildTell,
@@ -101,6 +105,10 @@ const MAX_STEP_TEXT_BYTES: usize = 64 * 1024;
 const MAX_TOOL_RESULT_BYTES: usize = 16 * 1024;
 /// The whole transcript kept in one step payload.
 const MAX_TRANSCRIPT_BYTES: usize = 256 * 1024;
+/// Bounded number of tool-produced images attached to one model child step.
+const MAX_CHILD_IMAGES_PER_STEP: usize = 5;
+/// Prefix identifying a synthetic user message carrying tool-produced images.
+const CHILD_IMAGE_CAPTION_PREFIX: &str = "[工具图片 ";
 
 const ROLE_CONTRACT: &str = "运行角色：有明确任务边界的有限模型 child，不是持续主体，也没有第二条无限主动循环。\n\
 你可以分多步完成一个明确任务：每一步先判断还需要什么事实或真实效果，需要时直接调用本次请求提供的工具，读到结果后继续。没有任何工具调用的一步就是你的最终回答，运行随之结束。\n\
@@ -779,23 +787,69 @@ fn read_step(store: &Store, object: &ObjectRef) -> Result<FrozenModelChildStep> 
         bytes.len() as u64 == object.bytes && Digest::blake3(&bytes) == object.digest,
         "model child step input closure mismatch"
     );
-    let step: FrozenModelChildStep = serde_json::from_slice(&bytes)?;
+    let mut step: FrozenModelChildStep = serde_json::from_slice(&bytes)?;
     match (step.schema_version, &step.contribution_plan, &step.quota_selection) {
-        (1, None, None) | (MODEL_CHILD_CONTRIBUTION_STEP_SCHEMA, Some(_), None) => {}
-        (MODEL_CHILD_QUOTA_STEP_SCHEMA | MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA, Some(_), Some(selection)) => {
+        (1, None, None)
+        | (
+            MODEL_CHILD_CONTRIBUTION_STEP_SCHEMA
+            | MODEL_CHILD_NAMED_PICTURES_CONTRIBUTION_STEP_SCHEMA,
+            Some(_),
+            None,
+        ) => {}
+        (
+            MODEL_CHILD_QUOTA_STEP_SCHEMA
+            | MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA
+            | MODEL_CHILD_NAMED_PICTURES_QUOTA_STEP_SCHEMA
+            | MODEL_CHILD_NAMED_PICTURES_QUOTA_OUTPUT_STEP_SCHEMA,
+            Some(_),
+            Some(selection),
+        ) => {
             ensure!(selection.effort.as_ref().is_none_or(|effort| {
                 !effort.requested.trim().is_empty()
                     && effort.native.matches_native_options(&step.payload.native_options)
             }), "model child effort differs from the sealed payload");
             ensure!(match (step.schema_version, selection.max_output_tokens) {
-                (MODEL_CHILD_QUOTA_STEP_SCHEMA, None) => true,
-                (MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA, Some(limit)) => step.max_tokens > 0
+                (
+                    MODEL_CHILD_QUOTA_STEP_SCHEMA
+                    | MODEL_CHILD_NAMED_PICTURES_QUOTA_STEP_SCHEMA,
+                    None,
+                ) => true,
+                (
+                    MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA
+                    | MODEL_CHILD_NAMED_PICTURES_QUOTA_OUTPUT_STEP_SCHEMA,
+                    Some(limit),
+                ) => step.max_tokens > 0
                     && step.max_tokens <= u64::from(limit.get())
                     && step.payload.max_tokens == Some(step.max_tokens),
                 _ => false,
             }, "model child output budget differs from the sealed payload or quota schema");
         }
         _ => anyhow::bail!("unsupported model child step input"),
+    }
+    let expects_named_pictures =
+        step.schema_version >= MODEL_CHILD_NAMED_PICTURES_CONTRIBUTION_STEP_SCHEMA;
+    for (_, pictures) in step
+        .payload
+        .messages
+        .iter_mut()
+        .flat_map(|message| &mut message.parts)
+        .filter_map(InferencePart::pictures_mut)
+    {
+        for picture in pictures {
+            let sealed = picture.object().cloned();
+            ensure!(
+                sealed.is_some() == expects_named_pictures,
+                "model child step pictures do not match step schema"
+            );
+            if let Some(sealed) = sealed {
+                let raw = store.cas.read_object(&sealed.digest)?;
+                ensure!(
+                    raw.len() as u64 == sealed.bytes && Digest::blake3(&raw) == sealed.digest,
+                    "model child step picture closure mismatch"
+                );
+                picture.fill(raw);
+            }
+        }
     }
     Ok(step)
 }
@@ -1350,11 +1404,12 @@ impl ModelChildHandler {
     }
 
     /// The transcript of the run: the opening message, then every finished
-    /// step and the result of every tool call it made.
+    /// step and the result of every tool call it made (including bounded
+    /// tool-produced images).
     fn transcript(
         contract: &FrozenModelChild,
         history: &ChildHistory,
-        tool_results: &[Vec<(String, bool)>],
+        tool_results: &[Vec<ChildToolResult>],
         sends: &[PeerSend],
         unread: &[DialogueDelivery],
     ) -> Vec<InferenceMessage> {
@@ -1387,10 +1442,19 @@ impl ModelChildHandler {
             messages.push(InferenceMessage { role: "assistant".into(), parts });
             // The messages the next step read are the ones that ended a wait.
             let arrived = !history.records.get(index + 1).map_or(unread, |next| next.dialogue.as_slice()).is_empty();
+            let mut turn_images: Vec<ChildToolImage> = Vec::new();
+            let mut turn_notes: Vec<String> = Vec::new();
             for call in &calls {
                 let (content, is_error) = match &call.action {
-                    ModelChildAction::Tool { index: tool } => tool_results.get(index).and_then(|results| results.get(*tool))
-                        .cloned().unwrap_or_else(|| ("unknown: this call has no recorded result".into(), true)),
+                    ModelChildAction::Tool { index: tool } => {
+                        if let Some(result) = tool_results.get(index).and_then(|results| results.get(*tool)) {
+                            turn_images.extend(result.images.iter().cloned());
+                            turn_notes.extend(result.image_notes.iter().cloned());
+                            (result.content.clone(), result.is_error)
+                        } else {
+                            ("unknown: this call has no recorded result".into(), true)
+                        }
+                    }
                     ModelChildAction::Tell { index: tell } => record.tells.get(*tell).map_or_else(
                         || ("这条消息没有记录".into(), true), |sent| tell_receipt(record, *tell, &sent.to, sends)),
                     ModelChildAction::Ask => ("问题已交给 owner".into(), false),
@@ -1404,6 +1468,34 @@ impl ModelChildHandler {
                     ModelChildAction::Rejected { reason } => (format!("未执行：{reason}"), true),
                 };
                 messages.push(answer(call, content, is_error));
+            }
+            if !turn_images.is_empty() || !turn_notes.is_empty() {
+                let mut image_parts = Vec::with_capacity(turn_images.len() * 2 + turn_notes.len());
+                let mut seen_turn = BTreeSet::new();
+                for note in turn_notes {
+                    image_parts.push(InferencePart::Text { text: note });
+                }
+                for image in turn_images {
+                    if !seen_turn.insert(image.object.digest.clone()) {
+                        continue;
+                    }
+                    image_parts.push(InferencePart::Text {
+                        text: format!(
+                            "{CHILD_IMAGE_CAPTION_PREFIX}{}] 原始 {} 图像 {}×{}，图像输入如下。",
+                            image.object.digest.0, image.media_type, image.width, image.height
+                        ),
+                    });
+                    image_parts.push(InferencePart::Image {
+                        media_type: image.media_type,
+                        bytes: image.bytes,
+                    });
+                }
+                if !image_parts.is_empty() {
+                    messages.push(InferenceMessage {
+                        role: "user".into(),
+                        parts: image_parts,
+                    });
+                }
             }
         }
         if history.inherited_count >= history.records.len() {
@@ -1422,14 +1514,25 @@ impl ModelChildHandler {
                 serde_json::to_vec(part).map_or(MAX_TRANSCRIPT_BYTES + 1, |bytes| bytes.len()),
             _ => 0,
         }).sum::<usize>();
+        let is_tool_image_followup = |message: &InferenceMessage| {
+            message.role == "user"
+                && message.parts.iter().any(|part| {
+                    matches!(part, InferencePart::Image { .. })
+                        || matches!(part, InferencePart::Text { text } if text.starts_with(CHILD_IMAGE_CAPTION_PREFIX))
+                })
+        };
         let mut total: usize = messages.iter().map(message_bytes).sum();
         while total > MAX_TRANSCRIPT_BYTES && messages.len() > 1 {
             total = total.saturating_sub(message_bytes(&messages.remove(1)));
-            // 调用和它的所有回执属于同一轮历史，一起移出窗口。
+            // 调用和它的所有回执（以及紧随其后的工具图像）属于同一轮历史，一起移出窗口。
             while messages.get(1).is_some_and(|message| message.role == "tool") {
                 total = total.saturating_sub(message_bytes(&messages.remove(1)));
             }
+            if messages.get(1).is_some_and(is_tool_image_followup) {
+                total = total.saturating_sub(message_bytes(&messages.remove(1)));
+            }
         }
+        enforce_child_image_budget(&mut messages, MAX_CHILD_IMAGES_PER_STEP);
         messages
     }
 
@@ -2134,12 +2237,49 @@ impl ModelChildHandler {
             }
             None => ContributionPlan::default(),
         };
+        let has_pictures = payload
+            .messages
+            .iter()
+            .flat_map(|message| &message.parts)
+            .any(InferencePart::is_visual);
+        if has_pictures {
+            for (media_type, pictures) in payload
+                .messages
+                .iter_mut()
+                .flat_map(|message| &mut message.parts)
+                .filter_map(InferencePart::pictures_mut)
+            {
+                for picture in pictures.iter_mut().filter(|picture| picture.object().is_none()) {
+                    let sealed = match self.store.cas.seal_object(
+                        picture,
+                        media_type,
+                        "input_pictures",
+                        "raw",
+                        1,
+                    ) {
+                        Ok(sealed) => sealed.object,
+                        Err(error) => {
+                            self.store.close_external_writer();
+                            return Err(error.into());
+                        }
+                    };
+                    picture.name(sealed);
+                }
+            }
+        }
         let sealed_contract_digest = contract_digest_of(contract)?;
         let step = FrozenModelChildStep {
-            schema_version: match selection {
-                Some(quota) if quota.max_output_tokens.is_some() => MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA,
-                Some(_) => MODEL_CHILD_QUOTA_STEP_SCHEMA,
-                None => MODEL_CHILD_CONTRIBUTION_STEP_SCHEMA,
+            schema_version: match (has_pictures, selection) {
+                (true, Some(quota)) if quota.max_output_tokens.is_some() => {
+                    MODEL_CHILD_NAMED_PICTURES_QUOTA_OUTPUT_STEP_SCHEMA
+                }
+                (true, Some(_)) => MODEL_CHILD_NAMED_PICTURES_QUOTA_STEP_SCHEMA,
+                (true, None) => MODEL_CHILD_NAMED_PICTURES_CONTRIBUTION_STEP_SCHEMA,
+                (false, Some(quota)) if quota.max_output_tokens.is_some() => {
+                    MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA
+                }
+                (false, Some(_)) => MODEL_CHILD_QUOTA_STEP_SCHEMA,
+                (false, None) => MODEL_CHILD_CONTRIBUTION_STEP_SCHEMA,
             },
             contract_digest: sealed_contract_digest,
             step_index,
@@ -2678,7 +2818,7 @@ impl ModelChildHandler {
         &self,
         contract: &FrozenModelChild,
         history: &ChildHistory,
-    ) -> Result<Vec<Vec<(String, bool)>>> {
+    ) -> Result<Vec<Vec<ChildToolResult>>> {
         let mut results = vec![];
         for record in history.records.iter() {
             let mut step_results = vec![];
@@ -2686,7 +2826,8 @@ impl ModelChildHandler {
                 let subtask = child_tool_task_id(&call.call_id);
                 let outcome = self.store.native_task_result(subtask)?;
                 let succeeded = outcome.as_ref().is_some_and(|result| matches!(result.outcome, TaskOutcome::Succeeded));
-                let pictures = tool_images(outcome.as_ref().and_then(|result| result.result.as_ref())).len();
+                let raw_images = tool_images(outcome.as_ref().and_then(|result| result.result.as_ref()));
+                let (images, image_notes) = self.load_child_tool_images(&raw_images);
                 let body = match outcome {
                     Some(result) => {
                         let payload = result
@@ -2710,14 +2851,76 @@ impl ModelChildHandler {
                     (head, true) => format!("{head}…[truncated]"),
                     (whole, false) => whole,
                 };
-                let body = if pictures == 0 { body } else {
-                    format!("{body}\n（结果带有 {pictures} 张图片。子代理收不到画面，不要描述它们；只有主体自己调用这个工具时才看得到。）")
-                };
-                step_results.push((body, !succeeded));
+                step_results.push(ChildToolResult {
+                    content: body,
+                    is_error: !succeeded,
+                    images,
+                    image_notes,
+                });
             }
             results.push(step_results);
         }
         Ok(results)
+    }
+
+    /// Load and validate sealed tool images from CAS, keeping each picture
+    /// bound to its `ObjectRef` so sealed child step plans stay compact.
+    fn load_child_tool_images(
+        &self,
+        objects: &[ObjectRef],
+    ) -> (Vec<ChildToolImage>, Vec<String>) {
+        let mut images = Vec::new();
+        let mut notes = Vec::new();
+        for object in objects {
+            if object.bytes == 0
+                || object.bytes > shenko_store::web_attachment::MAX_WEB_ATTACHMENT_BYTES
+            {
+                notes.push(format!(
+                    "{CHILD_IMAGE_CAPTION_PREFIX}{}] 图像字节大小超出允许范围（{} 字节）；未传递画面。",
+                    object.digest.0, object.bytes
+                ));
+                continue;
+            }
+            let raw = match self.store.web_attachment_bytes(&object.digest) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    notes.push(format!(
+                        "{CHILD_IMAGE_CAPTION_PREFIX}{}] 对象库中找不到这张图片，未传递画面。",
+                        object.digest.0
+                    ));
+                    continue;
+                }
+            };
+            if raw.len() as u64 != object.bytes || Digest::blake3(&raw) != object.digest {
+                notes.push(format!(
+                    "{CHILD_IMAGE_CAPTION_PREFIX}{}] 图片字节与封存摘要不一致，未传递画面。",
+                    object.digest.0
+                ));
+                continue;
+            }
+            let Some((width, height)) = revalidated_image_dimensions(&raw) else {
+                notes.push(format!(
+                    "{CHILD_IMAGE_CAPTION_PREFIX}{}] {} 未通过有界 PNG/JPEG 静态栅格验证；未传递画面。",
+                    object.digest.0, object.media_type
+                ));
+                continue;
+            };
+            let media_type = if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+                "image/png".to_string()
+            } else {
+                "image/jpeg".to_string()
+            };
+            let mut picture = PictureBytes::from(Arc::<[u8]>::from(raw));
+            picture.name(object.clone());
+            images.push(ChildToolImage {
+                media_type,
+                object: object.clone(),
+                bytes: picture,
+                width,
+                height,
+            });
+        }
+        (images, notes)
     }
 
     /// The answer kept for a call that never became a subtask. A continued
@@ -2998,6 +3201,77 @@ impl ModelChildHandler {
             Some(outcome),
             effect_status,
         )
+    }
+}
+
+#[derive(Clone)]
+struct ChildToolImage {
+    media_type: String,
+    object: ObjectRef,
+    bytes: PictureBytes,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone)]
+struct ChildToolResult {
+    content: String,
+    is_error: bool,
+    images: Vec<ChildToolImage>,
+    image_notes: Vec<String>,
+}
+
+/// Keep at most `max_images` newest distinct images across a child transcript,
+/// replacing older or earlier duplicate images with explicit omission notices.
+fn enforce_child_image_budget(messages: &mut [InferenceMessage], max_images: usize) {
+    let mut positions: Vec<(usize, usize, Option<Digest>)> = Vec::new();
+    for (msg_idx, message) in messages.iter().enumerate() {
+        for (part_idx, part) in message.parts.iter().enumerate() {
+            if let InferencePart::Image { bytes, .. } = part {
+                positions.push((
+                    msg_idx,
+                    part_idx,
+                    bytes.object().map(|object| object.digest.clone()),
+                ));
+            }
+        }
+    }
+    if positions.is_empty() {
+        return;
+    }
+    // Walk newest-to-oldest: keep unique digests up to `max_images`.
+    let mut seen_digests = BTreeSet::new();
+    let mut keep = vec![false; positions.len()];
+    let mut kept_count = 0usize;
+    for (idx, (_, _, digest)) in positions.iter().enumerate().rev() {
+        if kept_count >= max_images {
+            continue;
+        }
+        if let Some(digest) = digest
+            && !seen_digests.insert(digest.clone())
+        {
+            continue;
+        }
+        keep[idx] = true;
+        kept_count += 1;
+    }
+    let omitted = positions.len().saturating_sub(kept_count);
+    if omitted == 0 {
+        return;
+    }
+    let notice = format!(
+        "{CHILD_IMAGE_CAPTION_PREFIX}省略] 子代理单步请求最多保留最新 {max_images} 张图片，已省略较早或重复的 {omitted} 张图片。"
+    );
+    for (idx, &(msg_idx, part_idx, _)) in positions.iter().enumerate() {
+        if !keep[idx]
+            && let Some(part) = messages
+                .get_mut(msg_idx)
+                .and_then(|message| message.parts.get_mut(part_idx))
+        {
+            *part = InferencePart::Text {
+                text: notice.clone(),
+            };
+        }
     }
 }
 
@@ -3734,4 +4008,176 @@ mod grant_account_tests {
         Ok(())
     }
 
+    #[test]
+    fn model_child_tool_images_object_ref_budget_and_legacy_step_compat() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-child-vision-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(shenko_store::Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let (_, broker) = shenko_broker::broker::Broker::offline()?;
+        let handler = ModelChildHandler::new(Arc::clone(&store), broker, cordis_core::Context::new())?;
+
+        // Build 6 distinct valid 1x1 PNGs so revalidated_image_dimensions passes.
+        let make_png = |r: u8| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut enc = png::Encoder::new(&mut out, 1, 1);
+            enc.set_color(png::ColorType::Rgb);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[r, 128, 255]).unwrap();
+            drop(writer);
+            out
+        };
+        let mut refs = Vec::new();
+        for i in 0..6u8 {
+            let bytes = make_png(i * 40);
+            let sealed = store.cas.seal_object(&bytes, "image/png", "browser-effects", "browser-screenshot", 1)?;
+            refs.push((bytes, sealed.object));
+        }
+
+        // tool_images supports both top-level {"images": [...]} (browser) and {"observation": {"images": [...]}} (MCP plugin).
+        let browser_shape = serde_json::json!({"screenshot_digest": refs[0].1.digest, "images": [refs[0].1]});
+        let plugin_shape = serde_json::json!({"observation": {"images": [refs[1].1]}});
+        assert_eq!(tool_images(Some(&browser_shape)).len(), 1);
+        assert_eq!(tool_images(Some(&plugin_shape)).len(), 1);
+
+        // Load all 6 images and build a transcript with 6 images across one step -> capped at 5 newest!
+        let all_refs: Vec<ObjectRef> = refs.iter().map(|(_, obj)| obj.clone()).collect();
+        let (loaded, notes) = handler.load_child_tool_images(&all_refs);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert_eq!(loaded.len(), 6);
+
+        let frozen = contract(spec("qq:9", None), CONTRACT_SCHEMA)?;
+        let call = ModelChildCall {
+            id: "c1".into(),
+            name: "browser__page".into(),
+            arguments: serde_json::json!({"op": "observe", "screenshot": true}),
+            action: ModelChildAction::Tool { index: 0 },
+        };
+        let mut history = ChildHistory::default();
+        history.records.push(ModelChildStepRecord {
+            schema_version: 1,
+            task_id: frozen.task_id,
+            step_index: 0,
+            request_id: EntityId::new(),
+            provider_binding: frozen.provider_binding.clone(),
+            stop_reason: "tool_use".into(),
+            text: String::new(),
+            text_truncated: false,
+            reasoning: None,
+            output_ref: None,
+            usage: None,
+            complete: true,
+            calls: vec![call],
+            tool_calls: vec![],
+            reply: None,
+            question: None,
+            tells: vec![],
+            subject_turns: vec![],
+            wait: None,
+            wait_from: None,
+            dialogue: vec![],
+            protocol_errors: vec![],
+        });
+        let tool_results = vec![vec![ChildToolResult {
+            content: "succeeded {}".into(),
+            is_error: false,
+            images: loaded,
+            image_notes: vec![],
+        }]];
+        let messages = ModelChildHandler::transcript(&frozen, &history, &tool_results, &[], &[]);
+        let image_parts: Vec<&PictureBytes> = messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|p| match p {
+                InferencePart::Image { bytes, .. } => Some(bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(image_parts.len(), MAX_CHILD_IMAGES_PER_STEP);
+        // Oldest image (refs[0]) omitted; newest 5 (refs[1..6]) kept with exact bytes and ObjectRef.
+        assert_eq!(&**image_parts[0], refs[1].0.as_slice());
+        assert_eq!(&**image_parts[4], refs[5].0.as_slice());
+        assert!(image_parts.iter().all(|p| p.object().is_some()));
+
+        // Seal a schema-5 step with named pictures -> JSON is compact ObjectRefs and read_step restores exact bytes.
+        let payload = InferencePayload {
+            system_prompt: "test".into(),
+            messages,
+            max_tokens: Some(128),
+            tools: vec![],
+            native_options: Default::default(),
+        };
+        let step_v5 = FrozenModelChildStep {
+            schema_version: MODEL_CHILD_NAMED_PICTURES_CONTRIBUTION_STEP_SCHEMA,
+            contract_digest: contract_digest_of(&frozen)?,
+            step_index: 1,
+            request_id: EntityId::new(),
+            provider_binding: frozen.provider_binding.clone(),
+            max_tokens: 128,
+            payload_fingerprint: Digest::blake3(&serde_json::to_vec(&payload)?),
+            payload: payload.clone(),
+            contribution_plan: Some(ContributionPlan::default()),
+            dialogue: vec![],
+            quota_selection: None,
+            offered_tools: vec![],
+        };
+        let v5_ref = seal_value(&store, &serde_json::to_value(&step_v5)?, "model-child-step-input", 5)?;
+        let raw_v5 = String::from_utf8(store.cas.read_object(&v5_ref.digest)?)?;
+        assert!(raw_v5.contains(&refs[5].1.digest.0), "sealed step must name picture by digest");
+        let restored = read_step(&store, &v5_ref)?;
+        let restored_imgs: Vec<&[u8]> = restored
+            .payload
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter_map(|p| match p {
+                InferencePart::Image { bytes, .. } => Some(&**bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(restored_imgs.len(), MAX_CHILD_IMAGES_PER_STEP);
+        assert_eq!(restored_imgs[4], refs[5].0.as_slice());
+
+        // Legacy schema-2 text-only step remains 100% readable (#617), while mismatched forms are refused.
+        let text_payload = InferencePayload {
+            system_prompt: "legacy".into(),
+            messages: vec![InferenceMessage::text("user", "hi")],
+            max_tokens: Some(64),
+            tools: vec![],
+            native_options: Default::default(),
+        };
+        let step_v2 = FrozenModelChildStep {
+            schema_version: MODEL_CHILD_CONTRIBUTION_STEP_SCHEMA,
+            contract_digest: contract_digest_of(&frozen)?,
+            step_index: 0,
+            request_id: EntityId::new(),
+            provider_binding: frozen.provider_binding.clone(),
+            max_tokens: 64,
+            payload_fingerprint: Digest::blake3(&serde_json::to_vec(&text_payload)?),
+            payload: text_payload,
+            contribution_plan: Some(ContributionPlan::default()),
+            dialogue: vec![],
+            quota_selection: None,
+            offered_tools: vec![],
+        };
+        let v2_ref = seal_value(&store, &serde_json::to_value(&step_v2)?, "model-child-step-input", 2)?;
+        assert_eq!(read_step(&store, &v2_ref)?.schema_version, 2);
+
+        // Schema-2 with a named picture must be refused; schema-5 with raw inline bytes must be refused.
+        let mut bad_v2 = step_v5.clone();
+        bad_v2.schema_version = MODEL_CHILD_CONTRIBUTION_STEP_SCHEMA;
+        let bad_v2_ref = seal_value(&store, &serde_json::to_value(&bad_v2)?, "model-child-step-input", 2)?;
+        assert!(read_step(&store, &bad_v2_ref).is_err());
+
+        let mut bad_v5 = step_v5;
+        bad_v5.payload.messages = vec![InferenceMessage {
+            role: "user".into(),
+            parts: vec![InferencePart::image("image/png", Arc::from(refs[0].0.clone()))],
+        }];
+        let bad_v5_ref = seal_value(&store, &serde_json::to_value(&bad_v5)?, "model-child-step-input", 5)?;
+        assert!(read_step(&store, &bad_v5_ref).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
 }

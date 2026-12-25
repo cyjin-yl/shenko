@@ -153,31 +153,61 @@ function command(name, usageText, run) {
 const piped = (ctx) =>
   host.utf8Decode(Uint8Array.from(ctx.stdin, (letter) => letter.charCodeAt(0)));
 
-const BROWSER_USAGE = `usage: browser open <url>          open a page and show it
-       browser read [--from <n>]   show the page again, its text from character n
-       browser click <selector>    or: browser click --text <visible text>
+const BROWSER_USAGE = `usage: browser open [--profile <name>|--ephemeral] <url|/home/…>
+                                    open a web URL or local /home/ file (persistent "default" profile by default)
+       browser read [--from <n>]    show the page again, its text from character n
+       browser click <selector>     or: --text <visible text> | --xy <x>,<y> [--button left|right|middle] [--count 1|2]
+       browser hover <selector>     or: browser hover --xy <x>,<y>
+       browser drag <x1>,<y1> <x2>,<y2>
+       browser scroll <dy> [--dx <n>] [--x <n>] [--y <n>]
+       browser press <key> [--mod Control,Shift]
        browser type <selector> <text> [--submit]
-       browser screenshot          take a picture and print its digest
-       browser close               close your tab
-Selectors come from the page listing. You have your own tab. The browser, its cookies
-and its logins are shared with the other children. Tool calls used: open 3, close 2,
-read, screenshot, click and type 1; the first click or type of a command line 1 more.`;
+       browser wait <selector> [--timeout <ms>]
+       browser screenshot [--out /home/…]
+       browser downloads            list managed downloads for this session
+       browser close                close your tab
+Selectors and bounding boxes [x,y wxh] come from the page listing. You have your own tab.
+Persistent profiles save cookies/storage/logins locally across restarts (default: "default");
+pass --ephemeral for a clean temporary session discarded on close. Tool calls used:
+open 3, close 2, read, screenshot, downloads and actions 1; the first action of a command line 1 more.`;
 
 // The group of tabs that no child asked for. They do not keep the browser open.
 const POPUPS = "opened-elsewhere";
 
+function parsePair(raw, label) {
+  const parts = String(raw ?? "").split(",");
+  if (parts.length !== 2) throw new UsageError(`${label} needs <x>,<y>`);
+  const x = Number(parts[0]);
+  const y = Number(parts[1]);
+  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new UsageError(`${label} needs numeric <x>,<y>`);
+  return [x, y];
+}
+
+function parseFinite(raw, label) {
+  const n = Number(raw);
+  if (raw === undefined || raw === "" || !Number.isFinite(n)) throw new UsageError(`${label} needs a number`);
+  return n;
+}
+
 // A page as text: what it says, then what can be used on it.
 function pageText(page) {
-  const lines = [`${page.title}\n${page.url}`, "", page.text];
+  const header = page.viewport
+    ? `${page.title}\n${page.url} (viewport ${page.viewport.width}x${page.viewport.height})`
+    : `${page.title}\n${page.url}`;
+  const lines = [header, "", page.text];
   if (page.text_next_offset != null) {
     lines.push(`(more text: browser read --from ${page.text_next_offset})`);
   }
-  const targets = page.usable_targets.filter((target) => !target.hidden);
-  if (targets.length) lines.push("");
-  for (const { selector, name, href, type, role } of targets) {
-    lines.push(`  ${selector}  ${name}` + (href ? `  -> ${href}` : ` (${type ?? role})`));
+  if (page.notices) {
+    lines.push(`notices: ${page.notices}`);
   }
-  const left = page.usable_targets_total - page.usable_targets.length;
+  const targets = (page.usable_targets ?? []).filter((target) => !target.hidden);
+  if (targets.length) lines.push("");
+  for (const { selector, name, href, type, role, rect } of targets) {
+    const box = rect ? ` [${rect.x},${rect.y} ${rect.w}x${rect.h}]` : "";
+    lines.push(`  ${selector}${box}  ${name}` + (href ? `  -> ${href}` : ` (${type ?? role})`));
+  }
+  const left = (page.usable_targets_total ?? targets.length) - (page.usable_targets?.length ?? 0);
   if (left > 0 && !page.text_offset) lines.push(`  (${left} more targets are not shown)`);
   return `${lines.join("\n")}\n`;
 }
@@ -214,13 +244,16 @@ function browserCommand(call, versions, { cwd, child }, files) {
     };
     const show = async (more) => {
       const seen = send("browser.page", { op: "observe", ...tab(), ...more });
-      await save({ ...tab(), observation_id: seen.observation_id });
+      await save({ ...state, ...tab(), observation_id: seen.observation_id });
       return seen;
     };
-    // The open session of the default profile, which `open` would refuse to
-    // open twice, whoever opened it.
-    const live = () => send("browser.session", { op: "list" }).sessions
-      .find((one) => one.profile_id === "default");
+    // Find an open session by profile id (or by saved session id).
+    const sessions = () => send("browser.session", { op: "list" }).sessions ?? [];
+    const liveProfile = (profile_id) =>
+      sessions().find((one) => !one.ephemeral && one.profile_id === profile_id);
+    const liveCurrent = () =>
+      sessions().find((one) => one.session_id === state.session_id)
+      ?? liveProfile(state.profile_id ?? "default");
     const act = async (step) => {
       const where = tab();
       if (!state.observation_id) throw new Error("run `browser read` first");
@@ -235,7 +268,7 @@ function browserCommand(call, versions, { cwd, child }, files) {
         throw error;
       }
       // The report ends with the page, unless that could not be read.
-      await save({ ...where, observation_id: report.observation_id });
+      await save({ ...state, ...where, observation_id: report.observation_id });
       const [receipt] = report.receipts;
       if (receipt.transport !== "acked" || receipt.effect === "none") {
         throw new Error(`${receipt.kind} had effect ${receipt.effect}: ${receipt.detail ?? receipt.transport}`);
@@ -249,21 +282,51 @@ function browserCommand(call, versions, { cwd, child }, files) {
     };
     switch (action) {
       case "open": {
-        const [url] = words;
+        let profile_id;
+        let ephemeral = false;
+        const pos = [];
+        for (let i = 0; i < words.length; i++) {
+          if (words[i] === "--profile") {
+            profile_id = words[++i];
+            if (!profile_id) throw new UsageError("--profile needs a profile name");
+          } else if (words[i] === "--ephemeral") {
+            ephemeral = true;
+          } else {
+            pos.push(words[i]);
+          }
+        }
+        if (ephemeral && profile_id) throw new UsageError("use either --profile or --ephemeral, not both");
+        const [url] = pos;
         if (!url) throw new UsageError("open needs a URL");
-        const session = live();
-        const session_id = session?.session_id;
         let problem;
-        if (!session) {
-          const opened = send("browser.session", { op: "open", url });
+        if (ephemeral) {
+          const opened = send("browser.session", { op: "open", ephemeral: true, url });
           problem = opened.notes?.join("; ");
-          await save({ session_id: opened.session_id, tab_id: opened.tabs[0].tab_id });
-        } else if (session.tabs.some((one) => one.tab_id === state.tab_id)) {
-          send("browser.page", { op: "navigate", ...tab(), url });
+          await save({
+            session_id: opened.session_id, tab_id: opened.tabs[0].tab_id,
+            profile_id: opened.profile_id, ephemeral: true,
+          });
         } else {
-          const opened = send("browser.page", { op: "open_tab", session_id, url });
-          problem = opened.error_text;
-          await save({ session_id, tab_id: opened.tab_id });
+          const wantedProfile = profile_id ?? state.profile_id ?? "default";
+          const session = liveProfile(wantedProfile);
+          const session_id = session?.session_id;
+          if (!session) {
+            const opened = send("browser.session", { op: "open", profile_id: wantedProfile, url });
+            problem = opened.notes?.join("; ");
+            await save({
+              session_id: opened.session_id, tab_id: opened.tabs[0].tab_id,
+              profile_id: opened.profile_id, ephemeral: false,
+            });
+          } else if (state.session_id === session_id && session.tabs.some((one) => one.tab_id === state.tab_id)) {
+            send("browser.page", { op: "navigate", ...tab(), url });
+          } else {
+            const opened = send("browser.page", { op: "open_tab", session_id, url });
+            problem = opened.error_text;
+            await save({
+              session_id, tab_id: opened.tab_id,
+              profile_id: wantedProfile, ephemeral: false,
+            });
+          }
         }
         return {
           stdout: pageText(await show()), stderr: problem ? `browser: ${problem}\n` : "", exitCode: 0,
@@ -277,12 +340,86 @@ function browserCommand(call, versions, { cwd, child }, files) {
         }
         return ok(pageText(await show({ text_offset: from })));
       }
-      case "click":
+      case "click": {
         if (words[0] === "--text" && words[1]) {
           return act({ kind: "click", text: words.slice(1).join(" ") });
         }
-        if (!words[0]) throw new UsageError("click needs a selector");
+        if (words.includes("--xy")) {
+          let xy;
+          let button;
+          let count;
+          for (let i = 0; i < words.length; i++) {
+            if (words[i] === "--xy") xy = parsePair(words[++i], "--xy");
+            else if (words[i] === "--button") button = words[++i];
+            else if (words[i] === "--count") count = parseFinite(words[++i], "--count");
+            else throw new UsageError(`unknown click option ${words[i]}`);
+          }
+          if (!xy) throw new UsageError("click --xy needs <x>,<y>");
+          const step = { kind: "click_at", x: xy[0], y: xy[1] };
+          if (button) step.button = button;
+          if (count !== undefined) step.count = count;
+          return act(step);
+        }
+        if (!words[0]) throw new UsageError("click needs a selector, --text <text>, or --xy <x>,<y>");
         return act({ kind: "click", selector: words.join(" ") });
+      }
+      case "hover": {
+        if (words[0] === "--xy") {
+          const [x, y] = parsePair(words[1], "--xy");
+          return act({ kind: "hover", x, y });
+        }
+        if (!words[0]) throw new UsageError("hover needs a selector or --xy <x>,<y>");
+        return act({ kind: "hover", selector: words.join(" ") });
+      }
+      case "drag": {
+        let from;
+        let to;
+        if (words.length === 2) {
+          from = parsePair(words[0], "drag start");
+          to = parsePair(words[1], "drag end");
+        } else if (words.length === 4) {
+          from = [parseFinite(words[0], "from_x"), parseFinite(words[1], "from_y")];
+          to = [parseFinite(words[2], "to_x"), parseFinite(words[3], "to_y")];
+        } else {
+          throw new UsageError("drag needs <x1>,<y1> <x2>,<y2>");
+        }
+        return act({ kind: "drag", from_x: from[0], from_y: from[1], to_x: to[0], to_y: to[1] });
+      }
+      case "scroll": {
+        let dx;
+        let x;
+        let y;
+        const pos = [];
+        for (let i = 0; i < words.length; i++) {
+          if (words[i] === "--dx") dx = parseFinite(words[++i], "--dx");
+          else if (words[i] === "--x") x = parseFinite(words[++i], "--x");
+          else if (words[i] === "--y") y = parseFinite(words[++i], "--y");
+          else pos.push(words[i]);
+        }
+        if (pos.length !== 1) throw new UsageError("scroll needs <dy> [--dx <n>] [--x <n>] [--y <n>]");
+        const step = { kind: "scroll", dy: parseFinite(pos[0], "dy") };
+        if (dx !== undefined) step.dx = dx;
+        if (x !== undefined) step.x = x;
+        if (y !== undefined) step.y = y;
+        return act(step);
+      }
+      case "press": {
+        let modifiers = [];
+        const pos = [];
+        for (let i = 0; i < words.length; i++) {
+          if (words[i] === "--mod" || words[i] === "--modifiers") {
+            const raw = words[++i];
+            if (!raw) throw new UsageError("--mod needs modifier names");
+            modifiers = raw.split(",").map((m) => m.trim()).filter(Boolean);
+          } else {
+            pos.push(words[i]);
+          }
+        }
+        if (pos.length !== 1) throw new UsageError("press needs <key> [--mod Control,Shift]");
+        const step = { kind: "press", key: pos[0] };
+        if (modifiers.length) step.modifiers = modifiers;
+        return act(step);
+      }
       case "type": {
         const submit = words.includes("--submit");
         const [selector, ...rest] = words.filter((word) => word !== "--submit");
@@ -290,16 +427,53 @@ function browserCommand(call, versions, { cwd, child }, files) {
         if (!selector || value === undefined) throw new UsageError("type needs a selector and text");
         return act({ kind: "fill", selector, value, submit });
       }
+      case "wait": {
+        let timeout_ms;
+        const pos = [];
+        for (let i = 0; i < words.length; i++) {
+          if (words[i] === "--timeout") timeout_ms = parseFinite(words[++i], "--timeout");
+          else pos.push(words[i]);
+        }
+        if (!pos.length) throw new UsageError("wait needs <selector> [--timeout <ms>]");
+        const step = { kind: "wait_for", selector: pos.join(" ") };
+        if (timeout_ms !== undefined) step.timeout_ms = timeout_ms;
+        return act(step);
+      }
       case "screenshot": {
-        const { screenshot_digest, screenshot_note } = await show({ screenshot: true });
-        if (!screenshot_digest) throw new Error(screenshot_note ?? "no picture was taken");
-        return ok(`${screenshot_digest}\n`);
+        let save_to;
+        if (words.length) {
+          if (words[0] === "--out" && words[1] && words.length === 2) {
+            save_to = words[1];
+          } else {
+            throw new UsageError("screenshot takes only --out </home/...>");
+          }
+        }
+        const seen = await show({ screenshot: true, ...(save_to ? { save_to } : {}) });
+        if (!seen.screenshot_digest) throw new Error(seen.screenshot_note ?? "no picture was taken");
+        const line = seen.sandbox_path
+          ? `${seen.screenshot_digest} ${seen.sandbox_path}\n`
+          : `${seen.screenshot_digest}\n`;
+        return {
+          stdout: line,
+          stderr: seen.screenshot_note ? `browser: ${seen.screenshot_note}\n` : "",
+          exitCode: 0,
+        };
+      }
+      case "downloads": {
+        const session_id = state.session_id ?? liveCurrent()?.session_id;
+        if (!session_id) throw new Error("no browser session is open");
+        const res = send("browser.page", { op: "downloads", session_id });
+        const list = res.downloads ?? [];
+        if (!list.length) return ok("no downloads\n");
+        const lines = list.map((d) =>
+          [d.status, d.filename, `${d.bytes}B`, d.mime, d.digest ?? "-", d.sandbox_path ?? "-"].join("\t"));
+        return ok(`${lines.join("\n")}\n`);
       }
       case "close": {
         const where = tab();
-        const session = live();
+        const session = liveCurrent();
         if (session?.session_id === where.session_id) {
-          if (session.tabs.some((one) => one.tab_id !== where.tab_id && one.group !== POPUPS)) {
+          if (!state.ephemeral && session.tabs.some((one) => one.tab_id !== where.tab_id && one.group !== POPUPS)) {
             send("browser.page", { op: "close_tab", ...where });
           } else {
             send("browser.session", { op: "close", session_id: where.session_id });

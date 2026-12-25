@@ -13,6 +13,9 @@ pub const MODEL_CHILD_STEP_OPERATION: &str = "model.child.generate.v1";
 pub const MODEL_CHILD_CONTRIBUTION_STEP_SCHEMA: u32 = 2;
 pub const MODEL_CHILD_QUOTA_STEP_SCHEMA: u32 = 3;
 pub const MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA: u32 = 4;
+pub const MODEL_CHILD_NAMED_PICTURES_CONTRIBUTION_STEP_SCHEMA: u32 = 5;
+pub const MODEL_CHILD_NAMED_PICTURES_QUOTA_STEP_SCHEMA: u32 = 6;
+pub const MODEL_CHILD_NAMED_PICTURES_QUOTA_OUTPUT_STEP_SCHEMA: u32 = 7;
 /// The model child's own run operation. It carries the child's result, not a
 /// provider send, and is bound to the same sealed delegation contract.
 pub const MODEL_CHILD_RESULT_OPERATION: &str = "model.child.result.v1";
@@ -647,13 +650,21 @@ impl Store {
                         "model child step input is not its own closure");
                     let quota_selection = step.get("quota_selection");
                     let supported = match op.input_schema_version {
-                        MODEL_CHILD_CONTRIBUTION_STEP_SCHEMA => quota_selection.is_none(),
-                        MODEL_CHILD_QUOTA_STEP_SCHEMA => binding.send_id.is_some()
-                            && quota_selection.is_some_and(|selection|
-                                selection.is_object() && selection.get("max_output_tokens").is_none()),
-                        MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA => binding.send_id.is_some()
-                            && quota_selection.is_some_and(|selection|
-                                selection.get("max_output_tokens").is_some()),
+                        MODEL_CHILD_CONTRIBUTION_STEP_SCHEMA
+                        | MODEL_CHILD_NAMED_PICTURES_CONTRIBUTION_STEP_SCHEMA => {
+                            quota_selection.is_none()
+                        }
+                        MODEL_CHILD_QUOTA_STEP_SCHEMA
+                        | MODEL_CHILD_NAMED_PICTURES_QUOTA_STEP_SCHEMA => binding.send_id.is_some()
+                            && quota_selection.is_some_and(|selection| {
+                                selection.is_object() && selection.get("max_output_tokens").is_none()
+                            }),
+                        MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA
+                        | MODEL_CHILD_NAMED_PICTURES_QUOTA_OUTPUT_STEP_SCHEMA => {
+                            binding.send_id.is_some()
+                                && quota_selection
+                                    .is_some_and(|selection| selection.get("max_output_tokens").is_some())
+                        }
                         _ => false,
                     };
                     ensure!(supported
@@ -686,7 +697,11 @@ impl Store {
                         .ok_or_else(|| anyhow::anyhow!("model child step lacks token reservation"))?;
                     let delegated_tokens = sealed["max_tokens"].as_u64()
                         .context("model child delegation lacks its token bound")?;
-                    let output_limit = if op.input_schema_version == MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA {
+                    let output_limit = if matches!(
+                        op.input_schema_version,
+                        MODEL_CHILD_QUOTA_OUTPUT_STEP_SCHEMA
+                            | MODEL_CHILD_NAMED_PICTURES_QUOTA_OUTPUT_STEP_SCHEMA
+                    ) {
                         let limit = crate::quota::sealed_output_limit(&tx,
                             quota_selection.context("missing quota output selection")?)?;
                         ensure!(step["payload"]["max_tokens"].as_u64() == Some(tokens),
