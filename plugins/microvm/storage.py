@@ -168,6 +168,9 @@ class VMStorage:
             "vm": vm_name,
             "storage_mode": "persistent",
             "rollback_supported": False,
+            "root_disk_rollback_supported": False,
+            "dag_rollback_supported": False,
+            "rollback_scope": "none",
             "cow_mechanism": "none",
             "disk_path": str(disk_path),
             "disk_format": fmt,
@@ -212,10 +215,20 @@ class VMStorage:
             disk_mib=disk_mib,
         )
 
+        root_disk_backed = mechanism == "qcow2_backing"
+        rollback_scope = "vm_root_disk_qcow2" if root_disk_backed else "overlay_tree_only"
+        note = (
+            "LayerFS qcow2 backing-chain CoW active: snapshots and rollback cover the VM root disk."
+            if root_disk_backed
+            else "LayerFS overlay_tree CoW DAG active for managed overlay files; VM raw boot disk rollback requires qemu-img (qcow2_backing) on a qcow2-capable backend."
+        )
         meta = {
             "vm": vm_name,
             "storage_mode": "layerfs",
-            "rollback_supported": True,
+            "rollback_supported": root_disk_backed,
+            "root_disk_rollback_supported": root_disk_backed,
+            "dag_rollback_supported": True,
+            "rollback_scope": rollback_scope,
             "cow_mechanism": mechanism,
             "base_digest": base["digest"],
             "base_path": base["path"],
@@ -231,6 +244,7 @@ class VMStorage:
             "history": [
                 {"at": now, "op": "init", "head": root_snap_id, "branch": "main"}
             ],
+            "note": note,
         }
         write_json(self._meta_path(vm_name), meta)
         return meta
@@ -385,7 +399,7 @@ class VMStorage:
         """Seal current writable delta as an immutable DAG snapshot node."""
         with file_lock(self._lock_path(vm_name)):
             meta = self.inspect(vm_name)
-            if not meta.get("rollback_supported"):
+            if not meta.get("dag_rollback_supported"):
                 raise StorageError(
                     f"VM {vm_name!r} uses storage_mode='persistent' (rollback_supported=false); "
                     "snapshots are not supported on non-rollbackable persistent disks"
@@ -462,7 +476,10 @@ class VMStorage:
                 "vm": vm_name,
                 "snapshot": node,
                 "active_head": snap_id,
-                "rollback_supported": True,
+                "rollback_supported": bool(meta.get("root_disk_rollback_supported")),
+                "root_disk_rollback_supported": bool(meta.get("root_disk_rollback_supported")),
+                "dag_rollback_supported": True,
+                "rollback_scope": meta.get("rollback_scope", "overlay_tree_only"),
                 "cow_mechanism": mechanism,
             }
 
@@ -470,7 +487,7 @@ class VMStorage:
         """Instant DAG pointer-switch rollback preserving prior history branches."""
         with file_lock(self._lock_path(vm_name)):
             meta = self.inspect(vm_name)
-            if not meta.get("rollback_supported"):
+            if not meta.get("dag_rollback_supported"):
                 raise StorageError(
                     f"VM {vm_name!r} uses storage_mode='persistent' (rollback_supported=false); "
                     "rollback is not supported on non-rollbackable persistent disks"
@@ -517,18 +534,24 @@ class VMStorage:
                 "active_head": snapshot_id,
                 "snapshot": target,
                 "branches": meta["branches"],
-                "rollback_supported": True,
+                "rollback_supported": bool(meta.get("root_disk_rollback_supported")),
+                "root_disk_rollback_supported": bool(meta.get("root_disk_rollback_supported")),
+                "dag_rollback_supported": True,
+                "rollback_scope": meta.get("rollback_scope", "overlay_tree_only"),
                 "cow_mechanism": meta["cow_mechanism"],
             }
 
     def list_snapshots(self, vm_name: str) -> dict[str, Any]:
         with file_lock(self._lock_path(vm_name), shared=True):
             meta = self.inspect(vm_name)
-        if not meta.get("rollback_supported"):
+        if not meta.get("dag_rollback_supported"):
             return {
                 "vm": vm_name,
                 "storage_mode": meta["storage_mode"],
                 "rollback_supported": False,
+                "root_disk_rollback_supported": False,
+                "dag_rollback_supported": False,
+                "rollback_scope": "none",
                 "cow_mechanism": "none",
                 "active_head": None,
                 "snapshots": [],
@@ -539,13 +562,17 @@ class VMStorage:
         return {
             "vm": vm_name,
             "storage_mode": "layerfs",
-            "rollback_supported": True,
+            "rollback_supported": bool(meta.get("root_disk_rollback_supported")),
+            "root_disk_rollback_supported": bool(meta.get("root_disk_rollback_supported")),
+            "dag_rollback_supported": True,
+            "rollback_scope": meta.get("rollback_scope", "overlay_tree_only"),
             "cow_mechanism": meta["cow_mechanism"],
             "base_digest": meta["base_digest"],
             "active_head": meta["active_head"],
             "branches": meta["branches"],
             "snapshots": nodes,
             "history": meta.get("history", [])[-20:],
+            "note": meta.get("note", ""),
         }
 
     def destroy(self, vm_name: str) -> None:

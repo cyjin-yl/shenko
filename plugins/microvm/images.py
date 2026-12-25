@@ -15,6 +15,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 import shutil
 import time
 import urllib.error
@@ -28,6 +29,10 @@ from config import file_lock, read_json, write_json
 SPARE_BYTES = 256 << 20  # Keep at least 256 MiB spare disk headroom
 MAX_DOWNLOAD_ATTEMPTS = 4
 USER_AGENT = "shenko-plugin-microvm/1.0"
+
+IMAGE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+IMAGE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+ALLOWED_DISK_FORMATS = frozenset({"qcow2", "raw"})
 
 # Built-in default catalog metadata (minimal cloud/microvm images; URLs and digests can be
 # overridden or extended via SHENKO_PLUGIN_DATA/config.json `image_catalog_url` or
@@ -60,6 +65,59 @@ DEFAULT_CATALOG: list[dict[str, Any]] = [
 
 class ImageError(Exception):
     """Raised when an image download, checksum verification, or rollback fails."""
+
+
+def validate_image_id(image_id: str) -> str:
+    """Strictly validate an image identifier so it can never traverse directories."""
+    if (
+        not isinstance(image_id, str)
+        or not image_id
+        or ".." in image_id
+        or "/" in image_id
+        or "\\" in image_id
+        or "\x00" in image_id
+        or not IMAGE_ID_RE.fullmatch(image_id)
+    ):
+        raise ImageError(
+            f"invalid image id {image_id!r}: must match ^[a-z0-9][a-z0-9._-]{{0,63}}$ with no '..' or path separators"
+        )
+    return image_id
+
+
+def validate_image_version(version: str) -> str:
+    """Strictly validate an image version tag so it can never traverse directories."""
+    if (
+        not isinstance(version, str)
+        or not version
+        or ".." in version
+        or "/" in version
+        or "\\" in version
+        or "\x00" in version
+        or not IMAGE_VERSION_RE.fullmatch(version)
+    ):
+        raise ImageError(
+            f"invalid image version {version!r}: must match ^[A-Za-z0-9][A-Za-z0-9._+-]{{0,63}}$ with no '..' or path separators"
+        )
+    return version
+
+
+def validate_disk_format(disk_format: str) -> str:
+    """Allowlist only supported VM disk image formats."""
+    if not isinstance(disk_format, str) or disk_format not in ALLOWED_DISK_FORMATS:
+        allowed = ", ".join(sorted(ALLOWED_DISK_FORMATS))
+        raise ImageError(f"unsupported disk format {disk_format!r}: must be one of {allowed}")
+    return disk_format
+
+
+def _assert_confined_path(path: Path, parent: Path, *, allow_same: bool = False) -> Path:
+    """Verify `path` resolves strictly within `parent` (defense-in-depth against traversal)."""
+    parent_resolved = parent.resolve()
+    resolved = path.resolve()
+    if not resolved.is_relative_to(parent_resolved):
+        raise ImageError(f"refused path {path}: escapes store boundary {parent_resolved}")
+    if not allow_same and resolved == parent_resolved:
+        raise ImageError(f"refused path {path}: must name a subdirectory inside {parent_resolved}")
+    return resolved
 
 
 def sha256_file(path: Path) -> str:
@@ -139,13 +197,16 @@ class ImageStore:
         }
 
     def get_installed(self, image_id: str) -> dict[str, Any] | None:
+        image_id = validate_image_id(image_id)
         with file_lock(self.lock_path, shared=True):
             state = self._load_state()
         rec = state["images"].get(image_id)
         if not rec or not rec.get("current"):
             return None
         cur = rec["current"]
-        if not Path(cur["path"]).is_file():
+        img_dir = _assert_confined_path(self.store_dir / image_id, self.store_dir)
+        cur_path = _assert_confined_path(Path(cur["path"]), img_dir)
+        if not cur_path.is_file():
             return None
         return cur
 
@@ -259,18 +320,22 @@ class ImageStore:
     ) -> dict[str, Any]:
         """Download, SHA-256 verify, and atomically publish an image (keeping previous for rollback)."""
         catalog = {entry["id"]: entry for entry in self.load_catalog() if "id" in entry}
+        if image_id is not None:
+            image_id = validate_image_id(image_id)
         entry = catalog.get(image_id) if image_id else None
 
         resolved_id = image_id or (entry["id"] if entry else None)
         if not resolved_id:
             raise ImageError("provide either a catalog `image` id or both `image` name and `url`")
+        resolved_id = validate_image_id(resolved_id)
 
         resolved_url = url or (entry.get("url") if entry else None)
         resolved_sha = (sha256 or (entry.get("sha256") if entry else None) or "").strip().lower()
         resolved_arch = arch or (entry.get("arch") if entry else "x86_64")
-        resolved_version = version or (entry.get("version") if entry else None) or resolved_sha[:12]
-        resolved_format = disk_format or (entry.get("format") if entry else None) or (
-            "qcow2" if (resolved_url or "").endswith(".qcow2") else "raw"
+        raw_version = version if version is not None else ((entry.get("version") if entry else None) or resolved_sha[:12])
+        raw_format = disk_format if disk_format is not None else (
+            (entry.get("format") if entry else None)
+            or ("qcow2" if (resolved_url or "").endswith(".qcow2") else "raw")
         )
         expected_size = entry.get("size_bytes") if entry and not url else None
 
@@ -280,6 +345,8 @@ class ImageStore:
             raise ImageError(
                 f"refusing unverified image download for {resolved_id!r}: a 64-hex SHA-256 digest is required"
             )
+        resolved_version = validate_image_version(str(raw_version))
+        resolved_format = validate_disk_format(str(raw_format))
 
         with file_lock(self.lock_path):
             state = self._load_state()
@@ -288,18 +355,19 @@ class ImageStore:
             if cur and cur.get("sha256") == resolved_sha and Path(cur["path"]).is_file():
                 return {"outcome": "already_installed", "image": cur}
 
+            img_dir = _assert_confined_path(self.store_dir / resolved_id, self.store_dir)
+            ver_dir = _assert_confined_path(img_dir / f"{resolved_version}-{resolved_sha[:8]}", img_dir)
+            staging_dir = _assert_confined_path(img_dir / f".staging-{resolved_sha[:12]}-{os.getpid()}", img_dir)
+
             downloaded = self._download_with_resume(resolved_url, resolved_sha, expected_size)
             size_bytes = downloaded.stat().st_size
 
             # Publish into immutable version directory atomically.
-            img_dir = self.store_dir / resolved_id
             img_dir.mkdir(parents=True, exist_ok=True)
-            ver_dir = img_dir / f"{resolved_version}-{resolved_sha[:8]}"
-            staging_dir = img_dir / f".staging-{resolved_sha[:12]}-{os.getpid()}"
             shutil.rmtree(staging_dir, ignore_errors=True)
             staging_dir.mkdir(parents=True, exist_ok=True)
             filename = f"rootfs.{resolved_format}"
-            dest_file = staging_dir / filename
+            dest_file = _assert_confined_path(staging_dir / filename, staging_dir)
             os.replace(downloaded, dest_file)
             os.chmod(dest_file, 0o444)
 
@@ -328,15 +396,18 @@ class ImageStore:
 
     def rollback(self, image_id: str) -> dict[str, Any]:
         """Atomically switch an image back to its retained previous verified version."""
+        image_id = validate_image_id(image_id)
+        img_dir = _assert_confined_path(self.store_dir / image_id, self.store_dir)
         with file_lock(self.lock_path):
             state = self._load_state()
             rec = state["images"].get(image_id)
             if not rec or not rec.get("previous"):
                 raise ImageError(f"image {image_id!r} has no previous version to roll back to")
             prev = rec["previous"]
-            if not Path(prev["path"]).is_file():
+            prev_path = _assert_confined_path(Path(prev["path"]), img_dir)
+            if not prev_path.is_file():
                 raise ImageError(f"previous image file for {image_id!r} is missing on disk")
-            actual = sha256_file(Path(prev["path"]))
+            actual = sha256_file(prev_path)
             if actual != prev["sha256"]:
                 raise ImageError(f"previous image {image_id!r} failed SHA-256 integrity re-check")
             rec["current"], rec["previous"] = prev, rec.get("current")
@@ -347,10 +418,12 @@ class ImageStore:
     def _prune_unreferenced(
         self, img_dir: Path, current: dict[str, Any] | None, previous: dict[str, Any] | None
     ) -> None:
+        confined_img_dir = _assert_confined_path(img_dir, self.store_dir)
         keep_dirs = {
             Path(slot["path"]).parent.name for slot in (current, previous) if slot and slot.get("path")
         }
-        for child in list(img_dir.iterdir()):
+        for child in list(confined_img_dir.iterdir()):
             if child.is_dir() and child.name not in keep_dirs:
+                confined_child = _assert_confined_path(child, confined_img_dir)
                 with contextlib.suppress(OSError):
-                    shutil.rmtree(child)
+                    shutil.rmtree(confined_child)

@@ -311,6 +311,15 @@ class VirtualNetworkManager:
             "outside_network": network_mode in ("user_nat", "host_bridge"),
             "rootless_portable": network_mode in ("user_nat", "isolated"),
             "block_host_lan": self.config.network.block_host_lan,
+            "host_lan_enforcement": (
+                "guest_firewall_best_effort" if self.config.network.block_host_lan else "disabled"
+            ),
+            "host_lan_note": (
+                "Best-effort guest-side nftables egress guard; a privileged root process inside the guest "
+                "can flush guest rules unless host-side firewall enforcement is also configured."
+                if self.config.network.block_host_lan
+                else "Host-LAN egress guard disabled by owner runtime config."
+            ),
             "allow_lan_cidrs": list(self.config.network.allow_lan_cidrs),
             "ssh_host": "127.0.0.1",
             "ssh_host_port": ssh_port,

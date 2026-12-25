@@ -240,7 +240,7 @@ class MicroVmPluginTests(unittest.TestCase):
         self.assertEqual(sel["acceleration"], "kvm")
         self.assertTrue(sel["hardware_accelerated"])
 
-        # 3) macOS arm64 with vfkit selects apple-vf (HVF).
+        # 3) macOS arm64 with vfkit selects apple-vf (HVF) and honestly reports raw-disk-only (no qcow2 backing).
         macos_probe = {
             "os": "darwin",
             "arch": "aarch64",
@@ -252,6 +252,15 @@ class MicroVmPluginTests(unittest.TestCase):
         drv, sel = backends.select_backend(macos_probe, "auto")
         self.assertEqual(drv.name, "apple-vf")
         self.assertEqual(sel["acceleration"], "hvf")
+        self.assertFalse(drv.supports_qcow2_disk(macos_probe))
+
+        macos_qemu_hvf = {
+            **macos_probe,
+            "binaries": {"qemu-system-aarch64": "/opt/homebrew/bin/qemu-system-aarch64"},
+        }
+        drv_hvf, _ = backends.select_backend(macos_qemu_hvf, "auto")
+        self.assertEqual(drv_hvf.name, "apple-vf")
+        self.assertTrue(drv_hvf.supports_qcow2_disk(macos_qemu_hvf))
 
         # 4) Android aarch64 phone selects android-avf (AVF / pKVM), or software TCG if AVF missing.
         android_avf = {
@@ -291,9 +300,14 @@ class MicroVmPluginTests(unittest.TestCase):
             store.rollback("persist-vm", "snap-base")
         self.assertFalse(store.list_snapshots("persist-vm")["rollback_supported"])
 
-        # 2) Self-contained LayerFS CoW DAG with instant pointer-switch rollback.
+        # 2) Self-contained LayerFS CoW DAG (overlay_tree fallback without qemu-img).
+        # Must honestly report root_disk_rollback_supported=False / rollback_scope='overlay_tree_only'
+        # while still supporting CoW DAG snapshots and pointer-switch rollback on overlay files.
         l_meta = store.provision("layer-vm", storage_mode="layerfs", disk_mib=256)
-        self.assertTrue(l_meta["rollback_supported"])
+        self.assertTrue(l_meta["dag_rollback_supported"])
+        self.assertFalse(l_meta["root_disk_rollback_supported"])
+        self.assertFalse(l_meta["rollback_supported"])
+        self.assertEqual(l_meta["rollback_scope"], "overlay_tree_only")
         self.assertEqual(l_meta["cow_mechanism"], "overlay_tree")
 
         store.write_overlay_file("layer-vm", "etc/app.conf", b"v1")
@@ -335,6 +349,29 @@ class MicroVmPluginTests(unittest.TestCase):
 
         img_store = images.ImageStore(plugin_data, spare_bytes=0)
 
+        # Reject path traversal and non-allowlisted disk formats without touching outside directories.
+        outside_canary = plugin_data / "images" / "escape" / "keep"
+        outside_canary.mkdir(parents=True, exist_ok=True)
+        (outside_canary / "sentinel.txt").write_text("do-not-delete", encoding="utf-8")
+
+        for bad_kwargs in (
+            {"image_id": "../escape", "url": f"{base}/v1.qcow2", "sha256": v1_sha},
+            {"image_id": "/tmp/escape", "url": f"{base}/v1.qcow2", "sha256": v1_sha},
+            {"image_id": "a/b", "url": f"{base}/v1.qcow2", "sha256": v1_sha},
+            {"image_id": "alpine-test", "url": f"{base}/v1.qcow2", "sha256": v1_sha, "version": "../../x"},
+            {"image_id": "alpine-test", "url": f"{base}/v1.qcow2", "sha256": v1_sha, "version": "../escape"},
+            {"image_id": "alpine-test", "url": f"{base}/v1.qcow2", "sha256": v1_sha, "disk_format": "vmdk"},
+            {"image_id": "alpine-test", "url": f"{base}/v1.qcow2", "sha256": v1_sha, "disk_format": "raw/../../x"},
+        ):
+            with self.assertRaises(images.ImageError, msg=f"should reject {bad_kwargs}"):
+                img_store.pull(**bad_kwargs)
+        for bad_id in ("../escape", "/tmp/escape", "a/b"):
+            with self.assertRaises(images.ImageError):
+                img_store.rollback(bad_id)
+            with self.assertRaises(images.ImageError):
+                img_store.get_installed(bad_id)
+        self.assertTrue((outside_canary / "sentinel.txt").is_file())
+
         # Reject missing or mismatched SHA-256.
         with self.assertRaises(images.ImageError):
             img_store.pull(image_id="alpine-test", url=f"{base}/v1.qcow2", sha256="0" * 64)
@@ -370,6 +407,8 @@ class MicroVmPluginTests(unittest.TestCase):
         self.assertTrue(plan["outside_network"])
         self.assertTrue(plan["rootless_portable"])
         self.assertTrue(plan["block_host_lan"])
+        self.assertEqual(plan["host_lan_enforcement"], "guest_firewall_best_effort")
+        self.assertIn("best-effort", plan["host_lan_note"].lower())
         self.assertEqual(plan["ssh_host"], "127.0.0.1")
         self.assertEqual(os.stat(plan["ssh_private_key_path"]).st_mode & 0o777, 0o600)
 
@@ -452,7 +491,10 @@ class MicroVmPluginTests(unittest.TestCase):
                 "disk_mib": 256,
             })
             self.assertEqual(created["outcome"], "created")
-            self.assertTrue(created["vm"]["rollback_supported"])
+            self.assertTrue(created["vm"]["layerfs_dag_supported"])
+            self.assertEqual(created["vm"]["host_lan_enforcement"], "guest_firewall_best_effort")
+            expected_root_rb = created["vm"]["cow_mechanism"] == "qcow2_backing"
+            self.assertEqual(created["vm"]["rollback_supported"], expected_root_rb)
 
             started = mgr.manage({"action": "start", "name": "trial"})
             self.assertEqual(started["outcome"], "started")
@@ -494,10 +536,65 @@ class MicroVmPluginTests(unittest.TestCase):
             stopped = mgr.manage({"action": "stop", "name": "trial"})
             self.assertEqual(stopped["outcome"], "stopped")
             snapped = mgr.manage({"action": "snapshot", "name": "trial", "label": "post-run"})
-            self.assertTrue(snapped["rollback_supported"])
+            self.assertTrue(snapped["dag_rollback_supported"])
+            self.assertEqual(snapped["rollback_supported"], expected_root_rb)
             destroyed = mgr.manage({"action": "destroy", "name": "trial"})
             self.assertEqual(destroyed["outcome"], "destroyed")
             self.assertTrue(Path(created["vm"]["shared_mount"]["host_path"]).is_dir())
+
+    def test_quota_safety_caps_prevent_host_oom(self):
+        _, plugin_data = self._make_shenko_tree()
+        bin_dir = plugin_data / "bin"
+        bin_dir.mkdir(parents=True)
+        arch = probe.normalize_arch()
+        fake_qemu = bin_dir / f"qemu-system-{arch}"
+        fake_qemu.write_text(FAKE_QEMU, encoding="utf-8")
+        fake_qemu.chmod(0o755)
+
+        constrained_probe = {
+            "os": "linux",
+            "arch": arch,
+            "is_android": False,
+            "hardware_virt": {"kind": "kvm", "present": True, "accessible": False, "reason": "no rw"},
+            "binaries": {f"qemu-system-{arch}": str(fake_qemu), "ssh-keygen": "/usr/bin/ssh-keygen"},
+            "resources": {
+                "cpu_count": 6,
+                "mem_total_mib": 5863,
+                "mem_available_mib": 3000,
+                "disk_total_mib": 37000,
+                "disk_free_mib": 4000,
+            },
+            "external_hypervisor_required": False,
+        }
+
+        with mock.patch.object(manager, "probe_host", return_value=constrained_probe):
+            mgr = manager.MicroVmManager(plugin_data)
+
+            # Oversized memory_mib (exceeds 3000 - 1024 = 1976 MiB), vcpus (> 5), and disk_mib (> 4000 - 1536 = 2464).
+            with self.assertRaises(manager.MicroVmError):
+                mgr.manage({"action": "create", "name": "oom-vm", "memory_mib": 32768, "vcpus": 1, "disk_mib": 512})
+            with self.assertRaises(manager.MicroVmError):
+                mgr.manage({"action": "create", "name": "cpu-vm", "memory_mib": 512, "vcpus": 6, "disk_mib": 512})
+            with self.assertRaises(manager.MicroVmError):
+                mgr.manage({"action": "create", "name": "disk-vm", "memory_mib": 512, "vcpus": 1, "disk_mib": 3500})
+
+            # Two 1200 MiB VMs can each fit individually (1200 <= 1976), but starting the second
+            # while the first is running exceeds cumulative safe RAM (1976 - 1200 = 776 < 1200).
+            mgr.manage({"action": "create", "name": "vm-a", "memory_mib": 1200, "vcpus": 1, "disk_mib": 512, "backend": "qemu-tcg"})
+            mgr.manage({"action": "create", "name": "vm-b", "memory_mib": 1200, "vcpus": 1, "disk_mib": 512, "backend": "qemu-tcg"})
+            try:
+                started_a = mgr.manage({"action": "start", "name": "vm-a"})
+                self.assertEqual(started_a["outcome"], "started")
+                with self.assertRaises(manager.MicroVmError):
+                    mgr.manage({"action": "start", "name": "vm-b"})
+            finally:
+                mgr.manage({"action": "stop", "name": "vm-a", "force": True})
+
+            # Explicit config.json max_memory_mib cap is also enforced.
+            config.write_json(plugin_data / "config.json", {"max_memory_mib": 512})
+            mgr.refresh_probe()
+            with self.assertRaises(manager.MicroVmError):
+                mgr.manage({"action": "create", "name": "cap-vm", "memory_mib": 768, "vcpus": 1, "disk_mib": 512})
 
 
 if __name__ == "__main__":

@@ -40,6 +40,10 @@ class BackendDriver:
     def availability(self, probe: dict[str, Any]) -> tuple[bool, str]:
         raise NotImplementedError
 
+    def supports_qcow2_disk(self, probe: dict[str, Any]) -> bool:
+        """Whether this backend boots qcow2 backing-chain overlays natively."""
+        return False
+
     def build_launch_spec(
         self,
         *,
@@ -190,6 +194,9 @@ class QemuKvmBackend(BackendDriver):
         if not _qemu_binary(probe, arch):
             return False, f"qemu-system-{arch} not found on PATH or plugin bin/"
         return True, f"KVM hardware acceleration via qemu-system-{arch}"
+
+    def supports_qcow2_disk(self, probe: dict[str, Any]) -> bool:
+        return True
 
     def build_launch_spec(self, **kwargs) -> LaunchSpec:
         probe = kwargs["probe"]
@@ -365,6 +372,11 @@ class MacosVirtualizationBackend(BackendDriver):
             return True, f"macOS HVF available via qemu-system-{probe['arch']}"
         return False, "neither vfkit nor qemu-system found on PATH"
 
+    def supports_qcow2_disk(self, probe: dict[str, Any]) -> bool:
+        # vfkit boots raw block devices without qcow2 backing chains; qemu-hvf supports qcow2.
+        bins = probe.get("binaries", {})
+        return (not bool(bins.get("vfkit"))) and bool(_qemu_binary(probe, probe["arch"]))
+
     def build_launch_spec(self, **kwargs) -> LaunchSpec:
         vm = kwargs["vm"]
         probe = kwargs["probe"]
@@ -493,6 +505,9 @@ class QemuTcgBackend(BackendDriver):
             return False, f"qemu-system-{arch} not found on PATH or plugin bin/"
         return True, f"portable QEMU-TCG software emulation via qemu-system-{arch} (no hardware virt required)"
 
+    def supports_qcow2_disk(self, probe: dict[str, Any]) -> bool:
+        return True
+
     def build_launch_spec(self, **kwargs) -> LaunchSpec:
         probe = kwargs["probe"]
         arch = kwargs["vm"].get("arch") or probe["arch"]
@@ -534,6 +549,7 @@ def evaluate_backends(probe: dict[str, Any]) -> list[dict[str, Any]]:
             "available": available,
             "acceleration": driver.acceleration,
             "hardware_accelerated": driver.hardware_accelerated,
+            "supports_qcow2_disk": driver.supports_qcow2_disk(probe),
             "supported_arches": list(driver.supported_arches),
             "reason": reason,
         })

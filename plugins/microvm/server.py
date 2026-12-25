@@ -164,10 +164,15 @@ def render_page(manager: MicroVmManager, arguments: dict[str, Any]) -> dict[str,
     if vms:
         vm_rows = []
         for vm in vms:
-            rb = word["yes"] if vm["rollback_supported"] else f"{word['no']} (rollback_supported=false)"
+            rb_scope = vm.get("rollback_scope", "none")
+            rb = (
+                f"{word['yes']} ({rb_scope})"
+                if vm["rollback_supported"]
+                else f"{word['no']} ({rb_scope})"
+            )
             storage_desc = f"{vm['storage_mode']} ({vm['cow_mechanism']}), rollback={rb}"
             net_desc = f"{vm['network_mode']}" + (f" ({vm['bridge']})" if vm.get("bridge") else "")
-            net_desc += f" | {vm['ssh_endpoint']}"
+            net_desc += f" [{vm.get('host_lan_enforcement', 'disabled')}] | {vm['ssh_endpoint']}"
             vm_rows.append([
                 vm["name"],
                 f"{vm['state']} ({vm['backend']}/{vm['acceleration']})",
@@ -187,7 +192,7 @@ def render_page(manager: MicroVmManager, arguments: dict[str, Any]) -> dict[str,
 
     snap_rows = []
     for vm in vms:
-        if vm["rollback_supported"]:
+        if vm.get("layerfs_dag_supported"):
             dag = manager.snapshots(vm["name"])
             active = dag.get("active_head")
             for item in dag.get("snapshots", []):

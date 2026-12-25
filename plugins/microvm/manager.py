@@ -16,10 +16,11 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
-from backends import select_backend
+from backends import DRIVER_BY_NAME, select_backend
 from config import (
     ConfigError,
     PluginConfig,
+    enforce_quota,
     file_lock,
     read_json,
     recommend_quota,
@@ -206,6 +207,28 @@ class MicroVmManager:
                 vm["last_note"] = "VM process is no longer running (reconciled from OS process check)"
         return vm
 
+    def _running_vms_allocated_mem(self, state: dict[str, Any], exclude_vm: str | None = None) -> int:
+        """Sum allocated memory_mib across all currently running MicroVMs (after PID reconciliation)."""
+        total = 0
+        for name, rec in state.get("vms", {}).items():
+            if name == exclude_vm:
+                continue
+            self._reconcile_vm_state(rec)
+            if rec.get("state") == "running":
+                total += int(rec.get("quota", {}).get("memory_mib") or 0)
+        return total
+
+    def _effective_rollback(self, vm: dict[str, Any], storage_meta: dict[str, Any]) -> tuple[bool, str]:
+        """Compute honest VM-level root disk rollback capability from both storage and backend."""
+        if not storage_meta.get("dag_rollback_supported"):
+            return False, "none"
+        if not storage_meta.get("root_disk_rollback_supported"):
+            return False, storage_meta.get("rollback_scope", "overlay_tree_only")
+        driver = DRIVER_BY_NAME.get(vm.get("backend") or "")
+        if driver is not None and not driver.supports_qcow2_disk(self._probe_cache):
+            return False, "backend_raw_disk_only"
+        return True, "vm_root_disk_qcow2"
+
     def status(self, name: str | None = None) -> dict[str, Any]:
         host = self._probe_summary()
         quota = recommend_quota(self._probe_cache["resources"], self.config)
@@ -230,6 +253,7 @@ class MicroVmManager:
                 if vm.get("state") != before:
                     changed = True
                 storage_meta = self.storage.inspect(vm_name)
+                rb_ok, rb_scope = self._effective_rollback(vm, storage_meta)
                 vms_out.append({
                     "name": vm["name"],
                     "state": vm["state"],
@@ -240,7 +264,10 @@ class MicroVmManager:
                     "hardware_accelerated": vm["hardware_accelerated"],
                     "quota": vm["quota"],
                     "storage_mode": storage_meta["storage_mode"],
-                    "rollback_supported": storage_meta["rollback_supported"],
+                    "rollback_supported": rb_ok,
+                    "root_disk_rollback_supported": rb_ok,
+                    "layerfs_dag_supported": bool(storage_meta.get("dag_rollback_supported")),
+                    "rollback_scope": rb_scope,
                     "cow_mechanism": storage_meta["cow_mechanism"],
                     "active_snapshot": storage_meta.get("active_head"),
                     "snapshot_count": len(storage_meta.get("nodes", {})),
@@ -248,6 +275,10 @@ class MicroVmManager:
                     "bridge": vm["network"].get("bridge"),
                     "outside_network": vm["network"]["outside_network"],
                     "block_host_lan": vm["network"]["block_host_lan"],
+                    "host_lan_enforcement": vm["network"].get(
+                        "host_lan_enforcement",
+                        "guest_firewall_best_effort" if vm["network"].get("block_host_lan") else "disabled",
+                    ),
                     "ssh_endpoint": f"{vm['network']['ssh_user']}@{vm['network']['ssh_host']}:{vm['network']['ssh_host_port']}",
                     "shared_mount": vm["shared_mount"],
                     "image": vm.get("image"),
@@ -273,12 +304,16 @@ class MicroVmManager:
         requested_backend = str(arguments.get("backend") or self.config.default_backend)
         bridge = arguments.get("bridge")
         image_id = arguments.get("image") or self.config.default_image
+
+        # Re-probe live host resources and reload runtime config so quota checks reflect real headroom.
+        self.config = PluginConfig.load(self.data_dir)
+        self._probe_cache = probe_host(self.data_dir)
         arch = str(arguments.get("arch") or self._probe_cache["arch"])
 
         recommended = recommend_quota(self._probe_cache["resources"], self.config)
-        vcpus = int(arguments.get("vcpus") or recommended["vcpus"])
-        memory_mib = int(arguments.get("memory_mib") or recommended["memory_mib"])
-        disk_mib = int(arguments.get("disk_mib") or recommended["disk_mib"])
+        vcpus = int(arguments["vcpus"]) if arguments.get("vcpus") is not None else recommended["vcpus"]
+        memory_mib = int(arguments["memory_mib"]) if arguments.get("memory_mib") is not None else recommended["memory_mib"]
+        disk_mib = int(arguments["disk_mib"]) if arguments.get("disk_mib") is not None else recommended["disk_mib"]
 
         shared = resolve_shared_dir(self.config)
         driver, selection = select_backend(self._probe_cache, requested_backend)
@@ -297,6 +332,20 @@ class MicroVmManager:
             state = self._load_vms()
             if vm_name in state["vms"]:
                 raise MicroVmError(f"VM {vm_name!r} already exists")
+
+            running_mem = self._running_vms_allocated_mem(state)
+            try:
+                enforce_quota(
+                    vcpus=vcpus,
+                    memory_mib=memory_mib,
+                    disk_mib=disk_mib,
+                    host_resources=self._probe_cache["resources"],
+                    config=self.config,
+                    running_vms_mem_mib=running_mem,
+                )
+            except ConfigError as exc:
+                raise MicroVmError(str(exc)) from exc
+
             used_ports = {
                 int(v["network"]["ssh_host_port"])
                 for v in state["vms"].values()
@@ -331,7 +380,7 @@ class MicroVmManager:
                 "hardware_accelerated": selection["hardware_accelerated"],
                 "quota": {"vcpus": vcpus, "memory_mib": memory_mib, "disk_mib": disk_mib},
                 "storage_mode": storage_meta["storage_mode"],
-                "rollback_supported": storage_meta["rollback_supported"],
+                "rollback_supported": False,
                 "network": net_plan,
                 "shared_mount": shared,
                 "image": base_image["id"] if base_image else None,
@@ -341,6 +390,8 @@ class MicroVmManager:
                 "started_at": None,
                 "last_note": selection["reason"] if driver is None else "created and ready to start",
             }
+            rb_ok, _ = self._effective_rollback(vm_record, storage_meta)
+            vm_record["rollback_supported"] = rb_ok
             state["vms"][vm_name] = vm_record
             self._save_vms(state)
 
@@ -365,7 +416,21 @@ class MicroVmManager:
             if vm["state"] == "running":
                 already_running = True
             else:
+                self.config = PluginConfig.load(self.data_dir)
                 self._probe_cache = probe_host(self.data_dir)
+                running_mem = self._running_vms_allocated_mem(state, exclude_vm=vm_name)
+                try:
+                    enforce_quota(
+                        vcpus=int(vm["quota"]["vcpus"]),
+                        memory_mib=int(vm["quota"]["memory_mib"]),
+                        disk_mib=int(vm["quota"]["disk_mib"]),
+                        host_resources=self._probe_cache["resources"],
+                        config=self.config,
+                        running_vms_mem_mib=running_mem,
+                    )
+                except ConfigError as exc:
+                    raise MicroVmError(str(exc)) from exc
+
                 driver, selection = select_backend(self._probe_cache, vm.get("requested_backend", "auto"))
                 if driver is None:
                     raise MicroVmError(selection["reason"])
@@ -418,6 +483,8 @@ class MicroVmManager:
                 vm["backend"] = spec.backend
                 vm["acceleration"] = spec.acceleration
                 vm["hardware_accelerated"] = spec.hardware_accelerated
+                rb_ok, _ = self._effective_rollback(vm, storage_meta)
+                vm["rollback_supported"] = rb_ok
                 vm["qmp_socket"] = spec.qmp_socket
                 vm["launch_argv"] = spec.argv
                 vm["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -577,6 +644,9 @@ class MicroVmManager:
             "default_mode": self.config.network.default_mode,
             "configured_bridge": self.config.network.host_bridge,
             "block_host_lan": self.config.network.block_host_lan,
+            "host_lan_enforcement": (
+                "guest_firewall_best_effort" if self.config.network.block_host_lan else "disabled"
+            ),
             "allow_lan_cidrs": self.config.network.allow_lan_cidrs,
             "ssh_port_range": [self.config.network.ssh_port_start, self.config.network.ssh_port_end],
             "combined_ssh_config": str(self.network.ssh_root / "ssh_config"),

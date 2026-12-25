@@ -24,6 +24,9 @@ VM_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 DEFAULT_VCPUS = 1
 DEFAULT_MEMORY_MIB = 512
 DEFAULT_DISK_MIB = 2048
+MIN_VCPUS = 1
+MIN_MEMORY_MIB = 64
+MIN_DISK_MIB = 128
 MIN_HOST_RESERVE_MIB = 1024
 MIN_DISK_RESERVE_MIB = 1536
 
@@ -107,6 +110,9 @@ class PluginConfig:
     default_vcpus: int | None = None
     default_memory_mib: int | None = None
     default_disk_mib: int | None = None
+    max_vcpus: int | None = None
+    max_memory_mib: int | None = None
+    max_disk_mib: int | None = None
     default_image: str | None = None
     image_catalog_url: str | None = None
     shared_dir: Path | None = None
@@ -144,6 +150,9 @@ class PluginConfig:
             default_disk_mib=(
                 int(raw["default_disk_mib"]) if raw.get("default_disk_mib") is not None else None
             ),
+            max_vcpus=(int(raw["max_vcpus"]) if raw.get("max_vcpus") is not None else None),
+            max_memory_mib=(int(raw["max_memory_mib"]) if raw.get("max_memory_mib") is not None else None),
+            max_disk_mib=(int(raw["max_disk_mib"]) if raw.get("max_disk_mib") is not None else None),
             default_image=(str(raw["default_image"]) if raw.get("default_image") else None),
             image_catalog_url=(str(raw["image_catalog_url"]) if raw.get("image_catalog_url") else None),
             shared_dir=(Path(shared_raw) if isinstance(shared_raw, str) and shared_raw.strip() else None),
@@ -324,3 +333,60 @@ def recommend_quota(host_resources: dict[str, Any], config: PluginConfig) -> dic
         "low_quota_profile": True,
         "warnings": warnings,
     }
+
+
+def enforce_quota(
+    *,
+    vcpus: int,
+    memory_mib: int,
+    disk_mib: int,
+    host_resources: dict[str, Any],
+    config: PluginConfig,
+    running_vms_mem_mib: int = 0,
+) -> dict[str, int]:
+    """Enforce hard CPU, RAM, and disk safety ceilings against live host headroom and config caps.
+
+    Prevents a VM create or start from overcommitting memory and OOM-killing the host Shenko
+    service, accounting for both MIN_HOST_RESERVE_MIB and already-running MicroVMs' allocated RAM.
+    """
+    cpu_count = max(1, int(host_resources.get("cpu_count") or 1))
+    mem_avail = int(host_resources.get("mem_available_mib") or 0)
+    disk_free = int(host_resources.get("disk_free_mib") or 0)
+
+    host_max_vcpus = max(1, cpu_count - 1) if cpu_count > 1 else 1
+    max_vcpus = min(host_max_vcpus, max(1, config.max_vcpus)) if config.max_vcpus is not None else host_max_vcpus
+
+    if vcpus < MIN_VCPUS or vcpus > max_vcpus:
+        raise ConfigError(
+            f"requested vcpus ({vcpus}) outside safe host limit [{MIN_VCPUS}, {max_vcpus}] "
+            f"(host_cpus={cpu_count}, config_max_vcpus={config.max_vcpus})"
+        )
+
+    if mem_avail > 0:
+        live_mem_cap = max(0, mem_avail - MIN_HOST_RESERVE_MIB - max(0, int(running_vms_mem_mib)))
+    else:
+        live_mem_cap = DEFAULT_MEMORY_MIB
+    max_mem = min(live_mem_cap, config.max_memory_mib) if config.max_memory_mib is not None else live_mem_cap
+
+    if memory_mib < MIN_MEMORY_MIB or memory_mib > max_mem:
+        raise ConfigError(
+            f"requested memory_mib ({memory_mib}) exceeds safe host limit {max_mem} MiB "
+            f"(min={MIN_MEMORY_MIB} MiB, host_mem_available={mem_avail} MiB, "
+            f"host_reserve={MIN_HOST_RESERVE_MIB} MiB, running_vms_allocated={running_vms_mem_mib} MiB, "
+            f"config_max_memory_mib={config.max_memory_mib})"
+        )
+
+    if disk_free > 0:
+        live_disk_cap = max(0, disk_free - MIN_DISK_RESERVE_MIB)
+    else:
+        live_disk_cap = DEFAULT_DISK_MIB
+    max_disk = min(live_disk_cap, config.max_disk_mib) if config.max_disk_mib is not None else live_disk_cap
+
+    if disk_mib < MIN_DISK_MIB or disk_mib > max_disk:
+        raise ConfigError(
+            f"requested disk_mib ({disk_mib}) exceeds safe host disk limit {max_disk} MiB "
+            f"(min={MIN_DISK_MIB} MiB, host_disk_free={disk_free} MiB, "
+            f"disk_reserve={MIN_DISK_RESERVE_MIB} MiB, config_max_disk_mib={config.max_disk_mib})"
+        )
+
+    return {"max_vcpus": max_vcpus, "max_memory_mib": max_mem, "max_disk_mib": max_disk}
