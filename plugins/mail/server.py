@@ -35,30 +35,125 @@ def _size(value: Any) -> int:
     return len(json.dumps(json.dumps(value, ensure_ascii=False), ensure_ascii=False).encode("utf-8"))
 
 
+def _truncate_str(value: str, limit: int) -> tuple[str, bool]:
+    if len(value) <= limit:
+        return value, False
+    suffix = "…[truncated]"
+    keep = max(0, limit - len(suffix))
+    return value[:keep] + suffix, True
+
+
+def _bound_message_metadata(
+    record: dict[str, Any],
+    *,
+    header_cap: int = 512,
+    small_cap: int = 256,
+) -> bool:
+    """Cap oversized header/attachment metadata fields in place. Returns True if anything changed."""
+    changed = False
+    for key in ("subject", "from", "to", "cc", "reply_to", "references"):
+        val = record.get(key)
+        if isinstance(val, str) and len(val) > header_cap:
+            record[key], did = _truncate_str(val, header_cap)
+            changed = changed or did
+    for key in ("message_id", "in_reply_to", "date", "folder", "note"):
+        val = record.get(key)
+        if isinstance(val, str) and len(val) > small_cap:
+            record[key], did = _truncate_str(val, small_cap)
+            changed = changed or did
+    if isinstance(record.get("attachment_names"), list):
+        names = []
+        for item in record["attachment_names"][:10]:
+            s = str(item)
+            if len(s) > 128:
+                s, _ = _truncate_str(s, 128)
+                changed = True
+            names.append(s)
+        if len(record["attachment_names"]) > 10:
+            changed = True
+        record["attachment_names"] = names
+    if isinstance(record.get("attachments"), list):
+        bounded_atts = []
+        for att in record["attachments"]:
+            if isinstance(att, dict):
+                copy_att = dict(att)
+                for field in ("filename", "saved_path", "save_skipped", "content_type"):
+                    v = copy_att.get(field)
+                    if isinstance(v, str) and len(v) > small_cap:
+                        copy_att[field], did = _truncate_str(v, small_cap)
+                        changed = changed or did
+                bounded_atts.append(copy_att)
+            else:
+                bounded_atts.append(att)
+        record["attachments"] = bounded_atts
+    return changed
+
+
 def _bound_answer(answer: dict[str, Any]) -> dict[str, Any]:
-    """Ensure tool responses fit within ANSWER_BYTES without truncating JSON mid-object."""
+    """Ensure tool responses strictly fit within ANSWER_BYTES without breaking JSON."""
     if _size(answer) <= ANSWER_BYTES:
         return answer
     bounded = dict(answer)
-    if isinstance(bounded.get("body_text"), str):
-        text = bounded["body_text"]
-        while _size(bounded) > ANSWER_BYTES and len(text) > 200:
-            text = text[: int(len(text) * 0.75)]
-            bounded["body_text"] = text + "…[truncated]"
-            bounded["body_truncated"] = True
-        return bounded
+
+    # 1. Bound oversized metadata fields first so huge headers do not crush body/messages.
+    if _bound_message_metadata(bounded):
+        bounded["headers_truncated"] = True
+
     if isinstance(bounded.get("messages"), list):
         msgs = [dict(m) for m in bounded["messages"]]
         bounded["messages"] = msgs
-        # First shrink snippets; if still too large, trim trailing messages.
         for msg in msgs:
-            if isinstance(msg.get("snippet"), str) and len(msg["snippet"]) > 80:
-                msg["snippet"] = msg["snippet"][:79] + "…"
+            if _bound_message_metadata(msg, header_cap=256, small_cap=160):
+                msg["headers_truncated"] = True
+            if isinstance(msg.get("snippet"), str) and len(msg["snippet"]) > 120:
+                msg["snippet"], _ = _truncate_str(msg["snippet"], 120)
+        if _size(bounded) > ANSWER_BYTES:
+            for msg in msgs:
+                if isinstance(msg.get("snippet"), str) and len(msg["snippet"]) > 64:
+                    msg["snippet"], _ = _truncate_str(msg["snippet"], 64)
         while _size(bounded) > ANSWER_BYTES and len(msgs) > 1:
             msgs.pop()
             bounded["returned"] = len(msgs)
             bounded["list_truncated"] = True
-        return bounded
+        if _size(bounded) > ANSWER_BYTES and msgs:
+            _bound_message_metadata(msgs[0], header_cap=96, small_cap=64)
+            if isinstance(msgs[0].get("snippet"), str):
+                msgs[0]["snippet"], _ = _truncate_str(msgs[0]["snippet"], 40)
+
+    # 2. If a single-message response has many attachments, trim list before crushing body.
+    if _size(bounded) > ANSWER_BYTES and isinstance(bounded.get("attachments"), list):
+        orig_len = len(bounded["attachments"])
+        atts = list(bounded["attachments"])
+        while _size(bounded) > ANSWER_BYTES and len(atts) > 5:
+            atts.pop()
+            bounded["attachments"] = atts
+            bounded["attachments_truncated"] = True
+            bounded["attachments_total"] = orig_len
+
+    # 3. Shrink body_text if still above budget.
+    if _size(bounded) > ANSWER_BYTES and isinstance(bounded.get("body_text"), str):
+        text = bounded["body_text"]
+        while _size(bounded) > ANSWER_BYTES and len(text) > 0:
+            next_len = int(len(text) * 0.75) if len(text) > 120 else max(0, len(text) - 40)
+            text = text[:next_len]
+            bounded["body_text"] = (text + "…[truncated]") if text else "[truncated]"
+            bounded["body_truncated"] = True
+
+    # 4. Final strict cap pass over headers/lists if any other field pushed size over budget.
+    if _size(bounded) > ANSWER_BYTES:
+        if _bound_message_metadata(bounded, header_cap=128, small_cap=96):
+            bounded["headers_truncated"] = True
+    for list_key in ("attachments", "folders", "accounts", "warnings"):
+        if _size(bounded) > ANSWER_BYTES and isinstance(bounded.get(list_key), list):
+            items = list(bounded[list_key])
+            while _size(bounded) > ANSWER_BYTES and items:
+                items.pop()
+                bounded[list_key] = items
+                bounded[f"{list_key}_truncated"] = True
+    if _size(bounded) > ANSWER_BYTES:
+        for key, val in list(bounded.items()):
+            if isinstance(val, str) and len(val) > 128 and _size(bounded) > ANSWER_BYTES:
+                bounded[key], _ = _truncate_str(val, 128)
     return bounded
 
 
