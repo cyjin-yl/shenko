@@ -146,7 +146,12 @@ pub mod plugin_lifecycle;
 
 /// Durable source-bound content stream journal.
 pub mod content_stream;
+pub mod runtime_hygiene;
 pub mod trajectory;
+pub use runtime_hygiene::{
+    ActiveBackgroundTask, ActiveBackgroundTasksSummary, OutboundPublicationRecord,
+    OutboundPublicationStatus, OutboundPublicationSummary,
+};
 pub use content_stream::{
     CONTENT_CHUNK_MAX_BYTES, CONTENT_FLUSH_MAX_MILLIS, CONTENT_WHOLE_MAX_BYTES,
     ContentStreamBatcher, ContentStreamRecord, ContentStreamUnit, provider_stream_id,
