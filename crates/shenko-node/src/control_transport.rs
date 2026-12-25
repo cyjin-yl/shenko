@@ -1405,6 +1405,22 @@ mod admission_object_tests {
     }
 
     #[test]
+    fn reading_the_digest_index_reaches_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = Node::open(&dir.path().join("node")).unwrap();
+        assert_eq!(node.read_digest_index("").unwrap(), None);
+        let mut digests: Vec<_> = (0..65)
+            .map(|n: i32| object_reference(&node.conn, &n.to_le_bytes(), "text/plain").digest.0)
+            .collect();
+        digests.sort();
+        let first = node.read_digest_index("").unwrap().unwrap();
+        assert_eq!(first, digests[63]);
+        let last = node.read_digest_index(&first).unwrap().unwrap();
+        assert_eq!(last, digests[64]);
+        assert_eq!(node.read_digest_index(&last).unwrap(), None);
+    }
+
+    #[test]
     fn seen_objects_are_not_looked_up_again() {
         let dir = tempfile::tempdir().unwrap();
         let dir = dir.path().join("node");
