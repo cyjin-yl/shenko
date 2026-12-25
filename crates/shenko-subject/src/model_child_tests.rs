@@ -217,7 +217,7 @@ async fn nested_siblings_share_durable_budget_and_leave_room_for_final_text() ->
         .result
         .context("payload")?;
     assert_eq!(result["termination"], "completed");
-    assert_eq!(result["reserved_tokens"], 768);
+    assert_eq!(result["reserved_tokens"], 526);
     assert_eq!(result["reserved_tool_calls"], 1);
     let call_id = result["transcript"][0]["tool_calls"][1]["call_id"]
         .as_str()
@@ -238,7 +238,7 @@ async fn nested_siblings_share_durable_budget_and_leave_room_for_final_text() ->
     drop(store);
     let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
     let usage = reopened.model_child_budget_usage(task.task_id)?;
-    assert_eq!(usage.reserved_tokens, 768);
+    assert_eq!(usage.reserved_tokens, 526);
     assert_eq!(usage.reserved_tool_calls, 1);
     assert!(
         reopened
@@ -306,7 +306,7 @@ async fn refused_child_calls_exhaust_the_same_finite_repair_budget() -> anyhow::
     assert!(matches!(settled.outcome, TaskOutcome::Failed { .. }));
     let result = settled.result.context("result payload")?;
     assert_eq!(result["termination"], "protocol_invalid");
-    assert_eq!(result["reserved_tokens"], 128);
+    assert_eq!(result["reserved_tokens"], 14);
     assert_eq!(
         result["transcript"].as_array().context("transcript")?.len(),
         2
@@ -2705,7 +2705,7 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
     assert_eq!(payload["continuation"]["owner_answer_required"], true);
     assert_eq!(
         payload["continuation"]["remaining_total_tokens"],
-        serde_json::json!(512_u64 - 64_u64),
+        serde_json::json!(512_u64 - 7_u64),
         "the answer may only spend what the question left"
     );
     assert_eq!(payload["steps"], 1, "the question ended the run");
@@ -2767,7 +2767,7 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         serde_json::json!({
             "goal": "观察一次实验并交回结论。", "system_prompt": "只报告观察事实。",
             "model": "question-child", "max_tokens": 64,
-            "budget": {"max_total_tokens": 448, "max_steps": 4, "max_tool_calls": 4},
+            "budget": {"max_total_tokens": 505, "max_steps": 4, "max_tool_calls": 4},
             "continue_task_id": task.task_id, "owner_answer": "数据集是 alpha。",
         })
     );
@@ -2801,7 +2801,7 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         reopened
             .model_child_budget_usage(task.task_id)?
             .reserved_tokens,
-        64,
+        7,
         "rejected batch creates no partial transfer"
     );
     assert!(reopened.native_task_candidates_after(None, 8)?.is_empty());
@@ -4307,6 +4307,564 @@ async fn tool_refused_before_arming_is_a_failure_the_child_reads_and_outlives() 
         && result.text.as_deref().is_some_and(|text| text.contains("field session_id is missing"))), "{shown:?}");
     let result = store.native_task_result(task.task_id)?.context("the child settled")?;
     assert!(matches!(result.outcome, shenko_types::task::TaskOutcome::Succeeded), "{:?}", result.outcome);
+    native.close_and_join(0).await;
+    run.abort();
+    let _ = run.await;
+    Ok(())
+}
+
+async fn reply_calls_with_usage(
+    socket: &mut TcpStream,
+    text: &str,
+    calls: &[(String, serde_json::Value)],
+    completion_tokens: Option<u64>,
+) {
+    let tool_calls: Vec<_> = calls.iter().enumerate().map(|(index, (name, arguments))| serde_json::json!({
+        "id": format!("call_{index}"), "type": "function",
+        "function": {"name": name, "arguments": arguments.as_str().map_or_else(|| arguments.to_string(), str::to_owned)},
+    })).collect();
+    let mut message = serde_json::json!({"role": "assistant", "content": text});
+    if !tool_calls.is_empty() {
+        message["tool_calls"] = tool_calls.into();
+    }
+    let mut body = serde_json::json!({
+        "id": "scripted-loopback-result",
+        "choices": [{"message": message, "finish_reason": if calls.is_empty() { "stop" } else { "tool_calls" }}],
+    });
+    if let Some(tokens) = completion_tokens {
+        body["usage"] = serde_json::json!({"prompt_tokens": 20, "completion_tokens": tokens});
+    }
+    let raw = body.to_string();
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{raw}",
+                raw.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket.shutdown().await.unwrap();
+}
+
+/// Reconciling a terminal step releases unused reserved tokens so a child whose
+/// per-step `max_tokens` equals `max_total_tokens` (e.g. 2048/2048) still
+/// completes with a real answer instead of `budget_exhausted` with `answer=""`.
+#[tokio::test]
+async fn reconciled_step_reservation_releases_unused_tokens_for_followup_answer() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    use shenko_types::operation::{AttemptDispatchStage, EffectStatus, OperationRecord};
+
+    struct NoteTool {
+        store: Arc<Store>,
+        plugin_id: EntityId,
+    }
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for NoteTool {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
+            Ok(NativeTaskDescriptor {
+                kind: "fixture.note".into(),
+                definition_version: 1,
+                implementation_ref: ImplementationRef {
+                    plugin_id: self.plugin_id,
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                    registry_revision: 0,
+                },
+                role_revision: "native-child/1".into(),
+                authority_refs: vec!["fixture.note/1".into()],
+                prompt_section: Some("Return a fixed note.".into()),
+            })
+        }
+        async fn execute(&self, invocation: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+            let input_ref = self.store.cas.seal_object(
+                &serde_json::to_vec(&invocation.input)?, "application/json", "test", "note-in", 1,
+            )?.object;
+            let result_ref = self.store.cas.seal_object(
+                br#"{"note":"verified fact"}"#, "application/json", "test", "note-out", 1,
+            )?.object;
+            let version = shenko_types::object::VersionRef {
+                artifact: shenko_types::object::ArtifactRef {
+                    digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                    locator: "builtin:fixture-note".into(),
+                },
+                symbol: "fixture.note".into(),
+                schema: shenko_types::object::SchemaRef {
+                    name: "fixture-note".into(),
+                    major: 1,
+                    digest: shenko_kernel::native_artifact::native_schema_digest("fixture-note", 1),
+                },
+            };
+            let zero = shenko_types::commit::CommitRef::new(EntityId::nil(), shenko_types::ids::LedgerSeq::ZERO);
+            let mut op = OperationRecord {
+                record_schema_version: 1,
+                operation_id: invocation.operation_id,
+                record_revision: shenko_types::ids::RecordRevision(0),
+                task_id: invocation.task.task_id,
+                logical_key: "fixture-note".into(),
+                operation_name: "fixture.note".into(),
+                input_schema_version: 1,
+                output_schema_version: 1,
+                final_input_ref: input_ref.clone(),
+                input_digest: input_ref.digest.clone(),
+                contract_ref: shenko_types::operation::OperationContractRef {
+                    plugin_id: self.plugin_id,
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                    contract_digest: shenko_types::object::Digest::blake3(b"fixture.note"),
+                    receipt_reader_ref: version.clone(),
+                },
+                resource_bindings_ref: input_ref.clone(),
+                authority_ref: invocation.authority.clone(),
+                acceptance_predicate_ref: input_ref.clone(),
+                retry_contract_ref: input_ref.clone(),
+                checkpoint_scope_ref: None,
+                state: OperationState::InFlight,
+                outcome: None,
+                outcome_conflict: false,
+                effect_status: EffectStatus::Unknown,
+                retry_of: None,
+                compensates: None,
+                possible_duplicate_of: vec![],
+                prepared_commit: zero,
+                evidence_through: None,
+            };
+            let mut att = shenko_types::operation::AttemptRecord {
+                record_schema_version: 1,
+                attempt_id: EntityId::new(),
+                operation_id: op.operation_id,
+                attempt_no: 1,
+                invocation_id: invocation.task_invocation.invocation_id,
+                worker_id: invocation.task_invocation.worker_id,
+                node_id: invocation.task_invocation.node_id,
+                epoch: invocation.task_invocation.epoch,
+                implementation_ref: version.clone(),
+                dispatch_stage: AttemptDispatchStage::Armed,
+                armed_commit: zero,
+                provider_handle: None,
+                provider_idempotency: None,
+                transport_ref: None,
+                started_at: None,
+                last_observed_at: None,
+                final_receipt_id: None,
+            };
+            self.store.arm_external_operation(&invocation.task_invocation, &mut op, &mut att)?;
+            let ev = shenko_types::evidence::EvidenceReceipt {
+                record_schema_version: 1,
+                receipt_id: EntityId::new(),
+                operation_id: Some(op.operation_id),
+                attempt_id: Some(att.attempt_id),
+                source_id: "fixture.note".into(),
+                source_instance_id: "test".into(),
+                source_event_key: Some(format!("note:{}", op.operation_id)),
+                producer_epoch: Some(invocation.task_invocation.epoch.0),
+                producer_schema_version: Some("1".into()),
+                raw_ref: result_ref.clone(),
+                decoder_ref: Some(version),
+                decode_status: shenko_types::evidence::DecodeStatus::Decoded,
+                observation_level: None,
+                normalized_ref: Some(result_ref),
+                observed_at: Some(chrono::Utc::now()),
+                received_commit: op.prepared_commit,
+            };
+            self.store.record_external_evidence(
+                op.operation_id, att.attempt_id, ev,
+                Some(OperationOutcome::Succeeded), EffectStatus::Complete,
+            )
+        }
+        async fn reconcile(&self, _: &TaskRecord, id: EntityId) -> anyhow::Result<OperationRecord> {
+            self.store.external_operation(id)
+        }
+    }
+
+    let (dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let server = tokio::spawn(async move {
+        let mut wires = vec![];
+        let (mut step0, wire0) = read_wire(&listener).await;
+        wires.push(wire0);
+        reply_calls_with_usage(
+            &mut step0,
+            "",
+            &[(tool_name("fixture.note"), serde_json::json!({"topic": "check"}))],
+            Some(97),
+        )
+        .await;
+        let (mut step1, wire1) = read_wire(&listener).await;
+        wires.push(wire1);
+        reply_calls_with_usage(&mut step1, "Final reconciled answer.", &[], Some(45)).await;
+        Ok::<_, anyhow::Error>(wires)
+    });
+    let (broker, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    native.install(Arc::new(NoteTool { store: Arc::clone(&store), plugin_id: EntityId::new() }))?;
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
+        "goal": "Check note and summarize.",
+        "system_prompt": "Call fixture.note and answer.",
+        "model": "reconcile-child",
+        "max_tokens": 2048,
+        "budget": {"max_total_tokens": 2048, "max_steps": 4, "max_tool_calls": 2},
+        "tools": [{"kind": "fixture.note", "definition_version": 1}],
+    }))).await;
+    let task = store.native_task_candidates_after(None, 8)?.pop().context("child task")?.1;
+    let run = tokio::spawn(broker.run());
+    drive_until(
+        &native,
+        || store.native_task_result(task.task_id).unwrap().is_some(),
+        || format!("usage={:?}", store.model_child_budget_usage(task.task_id)),
+    )
+    .await;
+    let wires = server.await??;
+    assert_eq!(wires.len(), 2, "child must proceed to step 1 instead of dying at step 0");
+    assert_eq!(wires[0]["max_tokens"], 2048);
+    assert_eq!(wires[1]["max_tokens"], 1951, "step 1 max_tokens must reflect 2048 - 97 remaining");
+    let settled = store.native_task_result(task.task_id)?.context("child result")?;
+    assert!(matches!(settled.outcome, TaskOutcome::Succeeded), "{settled:?}");
+    let payload = settled.result.context("result payload")?;
+    assert_eq!(payload["termination"], "completed", "{payload}");
+    assert_eq!(payload["answer"], "Final reconciled answer.");
+    assert_eq!(payload["reserved_tokens"], 142);
+    assert_eq!(payload["spent_tokens"], 142);
+
+    native.close_and_join(0).await;
+    drop((native, _publication, subject, handle));
+    run.abort();
+    let _ = run.await;
+    drop(store);
+    let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
+    assert_eq!(reopened.model_child_budget_usage(task.task_id)?.reserved_tokens, 142);
+    Ok(())
+}
+
+/// K5 invariant: an in-flight/Unknown step AND a resolved step without
+/// observed `output_tokens` both keep their full `step.max_tokens` reservation.
+#[tokio::test]
+async fn unknown_and_usageless_steps_retain_full_reservation_k5() -> anyhow::Result<()> {
+    // Part A: Unknown (provider drops connection mid-flight) retains full reservation.
+    {
+        let (_dir, store, agent) = fixture();
+        store.start_subject_dispatcher()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (socket, _wire) = read_wire(&listener).await;
+            let _ = hold_tx.send(());
+            // Close without a valid HTTP response -> Unknown / transport failure after send.
+            drop(socket);
+        });
+        let (broker, handle) =
+            Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+        let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+        let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+        let _publication = publish_service(&mut subject, &native);
+        commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
+            "goal": "Probe unknown retention.",
+            "system_prompt": "Answer concisely.",
+            "model": "k5-child",
+            "max_tokens": 512,
+            "budget": {"max_total_tokens": 512, "max_steps": 2, "max_tool_calls": 0},
+        }))).await;
+        let task = store.native_task_candidates_after(None, 8)?.pop().context("child task")?.1;
+        let run = tokio::spawn(broker.run());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while store.external_task_operations(task.task_id, MODEL_CHILD_STEP_OPERATION).unwrap().is_empty() {
+                let _ = native.run_once().await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await?;
+        let _ = hold_rx.await;
+        let _ = server.await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let step_op = child_step(&store, task.task_id);
+        assert_ne!(step_op.state, OperationState::Resolved, "dropped send must remain unresolved/Unknown");
+        assert_eq!(
+            store.model_child_budget_usage(task.task_id)?.reserved_tokens,
+            512,
+            "K5: Unknown/in-flight step must keep full max_tokens reservation"
+        );
+        native.close_and_join(0).await;
+        run.abort();
+        let _ = run.await;
+    }
+
+    // Part B: ProviderTerminal response without usage retains full reservation.
+    {
+        let (_dir, store, agent) = fixture();
+        store.start_subject_dispatcher()?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move {
+            let (mut socket, _wire) = read_wire(&listener).await;
+            reply_calls_with_usage(&mut socket, "Done without usage.", &[], None).await;
+        });
+        let (broker, handle) =
+            Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+        let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+        let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+        let _publication = publish_service(&mut subject, &native);
+        commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
+            "goal": "Answer without usage field.",
+            "system_prompt": "Answer concisely.",
+            "model": "no-usage-child",
+            "max_tokens": 256,
+            "budget": {"max_total_tokens": 512, "max_steps": 2, "max_tool_calls": 0},
+        }))).await;
+        let task = store.native_task_candidates_after(None, 8)?.pop().context("child task")?.1;
+        let run = tokio::spawn(broker.run());
+        drive_until(
+            &native,
+            || store.native_task_result(task.task_id).unwrap().is_some(),
+            || "no-usage child pending".into(),
+        )
+        .await;
+        server.await?;
+        let payload = store.native_task_result(task.task_id)?.context("result")?.result.context("payload")?;
+        assert_eq!(payload["termination"], "completed");
+        assert_eq!(payload["reserved_tokens"], 256, "missing provider usage must retain full step reservation");
+        assert_eq!(store.model_child_budget_usage(task.task_id)?.reserved_tokens, 256);
+        native.close_and_join(0).await;
+        run.abort();
+        let _ = run.await;
+    }
+    Ok(())
+}
+
+/// Continuing a child with `continue_task_id` inherits its frozen `tools` when
+/// `tools` is omitted (`None`), and narrows to text-only when `tools: []` is
+/// passed explicitly.
+#[tokio::test]
+async fn continue_task_id_inherits_omitted_tools_and_respects_explicit_empty_tools() -> anyhow::Result<()> {
+    use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+    use shenko_types::operation::{AttemptDispatchStage, EffectStatus, OperationRecord};
+
+    struct PingTool {
+        store: Arc<Store>,
+        plugin_id: EntityId,
+    }
+    #[async_trait::async_trait]
+    impl NativeTaskHandler for PingTool {
+        fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
+            Ok(NativeTaskDescriptor {
+                kind: "fixture.ping".into(),
+                definition_version: 1,
+                implementation_ref: ImplementationRef {
+                    plugin_id: self.plugin_id,
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                    registry_revision: 0,
+                },
+                role_revision: "native-child/1".into(),
+                authority_refs: vec!["fixture.ping/1".into()],
+                prompt_section: Some("Ping tool.".into()),
+            })
+        }
+        async fn execute(&self, invocation: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+            let input_ref = self.store.cas.seal_object(
+                &serde_json::to_vec(&invocation.input)?, "application/json", "test", "ping-in", 1,
+            )?.object;
+            let result_ref = self.store.cas.seal_object(
+                br#"{"pong":true}"#, "application/json", "test", "ping-out", 1,
+            )?.object;
+            let version = shenko_types::object::VersionRef {
+                artifact: shenko_types::object::ArtifactRef {
+                    digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                    locator: "builtin:fixture-ping".into(),
+                },
+                symbol: "fixture.ping".into(),
+                schema: shenko_types::object::SchemaRef {
+                    name: "fixture-ping".into(),
+                    major: 1,
+                    digest: shenko_kernel::native_artifact::native_schema_digest("fixture-ping", 1),
+                },
+            };
+            let zero = shenko_types::commit::CommitRef::new(EntityId::nil(), shenko_types::ids::LedgerSeq::ZERO);
+            let mut op = OperationRecord {
+                record_schema_version: 1,
+                operation_id: invocation.operation_id,
+                record_revision: shenko_types::ids::RecordRevision(0),
+                task_id: invocation.task.task_id,
+                logical_key: "fixture-ping".into(),
+                operation_name: "fixture.ping".into(),
+                input_schema_version: 1,
+                output_schema_version: 1,
+                final_input_ref: input_ref.clone(),
+                input_digest: input_ref.digest.clone(),
+                contract_ref: shenko_types::operation::OperationContractRef {
+                    plugin_id: self.plugin_id,
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                    contract_digest: shenko_types::object::Digest::blake3(b"fixture.ping"),
+                    receipt_reader_ref: version.clone(),
+                },
+                resource_bindings_ref: input_ref.clone(),
+                authority_ref: invocation.authority.clone(),
+                acceptance_predicate_ref: input_ref.clone(),
+                retry_contract_ref: input_ref.clone(),
+                checkpoint_scope_ref: None,
+                state: OperationState::InFlight,
+                outcome: None,
+                outcome_conflict: false,
+                effect_status: EffectStatus::Unknown,
+                retry_of: None,
+                compensates: None,
+                possible_duplicate_of: vec![],
+                prepared_commit: zero,
+                evidence_through: None,
+            };
+            let mut att = shenko_types::operation::AttemptRecord {
+                record_schema_version: 1,
+                attempt_id: EntityId::new(),
+                operation_id: op.operation_id,
+                attempt_no: 1,
+                invocation_id: invocation.task_invocation.invocation_id,
+                worker_id: invocation.task_invocation.worker_id,
+                node_id: invocation.task_invocation.node_id,
+                epoch: invocation.task_invocation.epoch,
+                implementation_ref: version.clone(),
+                dispatch_stage: AttemptDispatchStage::Armed,
+                armed_commit: zero,
+                provider_handle: None,
+                provider_idempotency: None,
+                transport_ref: None,
+                started_at: None,
+                last_observed_at: None,
+                final_receipt_id: None,
+            };
+            self.store.arm_external_operation(&invocation.task_invocation, &mut op, &mut att)?;
+            let ev = shenko_types::evidence::EvidenceReceipt {
+                record_schema_version: 1,
+                receipt_id: EntityId::new(),
+                operation_id: Some(op.operation_id),
+                attempt_id: Some(att.attempt_id),
+                source_id: "fixture.ping".into(),
+                source_instance_id: "test".into(),
+                source_event_key: Some(format!("ping:{}", op.operation_id)),
+                producer_epoch: Some(invocation.task_invocation.epoch.0),
+                producer_schema_version: Some("1".into()),
+                raw_ref: result_ref.clone(),
+                decoder_ref: Some(version),
+                decode_status: shenko_types::evidence::DecodeStatus::Decoded,
+                observation_level: None,
+                normalized_ref: Some(result_ref),
+                observed_at: Some(chrono::Utc::now()),
+                received_commit: op.prepared_commit,
+            };
+            self.store.record_external_evidence(
+                op.operation_id, att.attempt_id, ev,
+                Some(OperationOutcome::Succeeded), EffectStatus::Complete,
+            )
+        }
+        async fn reconcile(&self, _: &TaskRecord, id: EntityId) -> anyhow::Result<OperationRecord> {
+            self.store.external_operation(id)
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let ping_provider_name = tool_name("fixture.ping");
+    let ping_for_server = ping_provider_name.clone();
+    let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        // 1. Original child asks a question.
+        let (mut s0, w0) = read_wire(&listener).await;
+        wires_tx.send(w0)?;
+        reply_calls(&mut s0, "", &[("ask".into(), serde_json::json!({"question": "Proceed?"}))]).await;
+        // 2. Continuation A (tools omitted) calls inherited fixture.ping, then completes.
+        let (mut s1, w1) = read_wire(&listener).await;
+        wires_tx.send(w1)?;
+        reply_calls(&mut s1, "", &[(ping_for_server, serde_json::json!({}))]).await;
+        let (mut s2, w2) = read_wire(&listener).await;
+        wires_tx.send(w2)?;
+        reply_text(&mut s2, "Ping succeeded after inheriting tools.").await;
+        // 3. Continuation B (explicit tools: []) gets no fixture.ping and returns plain text.
+        let (mut s3, w3) = read_wire(&listener).await;
+        wires_tx.send(w3)?;
+        reply_text(&mut s3, "Plain text continuation.").await;
+        Ok::<(), anyhow::Error>(())
+    });
+    let (broker, handle) =
+        Broker::with_local_provider(LocalModelProvider::new(endpoint, "subject-model".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    native.install(Arc::new(PingTool { store: Arc::clone(&store), plugin_id: EntityId::new() }))?;
+    let _publication = publish_service(&mut subject, &native);
+
+    commit_output(&store, &mut subject, 1, &[], &format!("[delegate] {}", serde_json::json!({
+        "goal": "Ask then ping.",
+        "system_prompt": "Use fixture.ping after owner confirms.",
+        "model": "inherit-child",
+        "max_tokens": 64,
+        "budget": {"max_total_tokens": 512, "max_steps": 4, "max_tool_calls": 4},
+        "tools": [{"kind": "fixture.ping", "definition_version": 1}],
+    }))).await;
+    let original = store.native_task_candidates_after(None, 8)?.pop().context("original task")?.1;
+    let run = tokio::spawn(broker.run());
+    drive_until(&native, || store.native_task_result(original.task_id).unwrap().is_some(), || "orig".into()).await;
+    let _w0 = wires_rx.recv().await.context("w0")?;
+
+    // Continuation A: `tools` omitted -> must inherit `fixture.ping`.
+    commit_output(&store, &mut subject, 2, &[], &format!("[delegate] {}", serde_json::json!({
+        "goal": "Continue and ping.",
+        "system_prompt": "Use fixture.ping now.",
+        "model": "inherit-child",
+        "max_tokens": 64,
+        "budget": {"max_total_tokens": 200, "max_steps": 3, "max_tool_calls": 2},
+        "continue_task_id": original.task_id,
+        "owner_answer": "Yes, go ahead.",
+    }))).await;
+    let cont_a = store.native_task_candidates_after(None, 8)?.pop().context("cont_a")?.1;
+    drive_until(&native, || store.native_task_result(cont_a.task_id).unwrap().is_some(), || "cont_a".into()).await;
+    let w1 = wires_rx.recv().await.context("w1")?;
+    let _w2 = wires_rx.recv().await.context("w2")?;
+    let w1_tools: Vec<&str> = w1["tools"]
+        .as_array()
+        .context("w1 tools")?
+        .iter()
+        .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
+        .collect();
+    assert!(
+        w1_tools.contains(&ping_provider_name.as_str()),
+        "omitted tools must inherit parent's fixture.ping: {w1_tools:?}"
+    );
+    let res_a = store.native_task_result(cont_a.task_id)?.context("res_a")?.result.context("payload_a")?;
+    assert_eq!(res_a["termination"], "completed");
+    assert_eq!(res_a["answer"], "Ping succeeded after inheriting tools.");
+    assert_eq!(res_a["tool_calls"], 1);
+
+    // Continuation B: explicit `tools: []` -> must narrow to plain text (no fixture.ping).
+    commit_output(&store, &mut subject, 3, &[], &format!("[delegate] {}", serde_json::json!({
+        "goal": "Summarize without tools.",
+        "system_prompt": "Answer in plain text only.",
+        "model": "inherit-child",
+        "max_tokens": 64,
+        "budget": {"max_total_tokens": 200, "max_steps": 2, "max_tool_calls": 0},
+        "tools": [],
+        "continue_task_id": original.task_id,
+        "owner_answer": "Just summarize without tools.",
+    }))).await;
+    let cont_b = store.native_task_candidates_after(None, 8)?.pop().context("cont_b")?.1;
+    drive_until(&native, || store.native_task_result(cont_b.task_id).unwrap().is_some(), || "cont_b".into()).await;
+    let w3 = wires_rx.recv().await.context("w3")?;
+    let w3_tools: Vec<&str> = w3["tools"]
+        .as_array()
+        .context("w3 tools")?
+        .iter()
+        .filter_map(|t| t.pointer("/function/name").and_then(|v| v.as_str()))
+        .collect();
+    assert!(
+        !w3_tools.contains(&ping_provider_name.as_str()),
+        "explicit tools: [] must strip parent's fixture.ping: {w3_tools:?}"
+    );
+    let res_b = store.native_task_result(cont_b.task_id)?.context("res_b")?.result.context("payload_b")?;
+    assert_eq!(res_b["termination"], "completed");
+    assert_eq!(res_b["answer"], "Plain text continuation.");
+
+    server.await??;
     native.close_and_join(0).await;
     run.abort();
     let _ = run.await;

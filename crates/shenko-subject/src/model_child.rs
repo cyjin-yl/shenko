@@ -212,7 +212,7 @@ impl FrozenModelChild {
                 "invalid child context block"
             );
         }
-        for tool in &spec.tools {
+        for tool in spec.tools_slice() {
             ensure!(
                 !tool.kind.is_empty()
                     && tool.kind.len() <= 128
@@ -303,7 +303,7 @@ impl FrozenModelChild {
         let reply_target = spec.reply_grant.as_ref().map(|grant| grant.target.clone());
         let max_tokens = spec.max_tokens;
         let prompt_fingerprint = Digest::blake3(spec.system_prompt.as_bytes());
-        let toolset_fingerprint = Digest::blake3(&serde_json::to_vec(&spec.tools)?);
+        let toolset_fingerprint = Digest::blake3(&serde_json::to_vec(spec.tools_slice())?);
         Ok(Self {
             schema_version: schema,
             task_id,
@@ -349,7 +349,7 @@ impl FrozenModelChild {
     /// The tool kinds the child may call. An empty list means a text-only
     /// child: it has no tools at all.
     fn allowed_tools(&self) -> &[ModelChildTool] {
-        &self.spec.tools
+        self.spec.tools_slice()
     }
 
 }
@@ -556,6 +556,7 @@ enum ModelChildTermination {
 /// Only the subject's admitted structured control reaches this constructor.
 /// The binding is its sealed S0 transport, never mutable runtime environment.
 pub(crate) fn prepare_model_delegation(
+    store: &Store,
     task_id: EntityId,
     step_id: EntityId,
     spec: &ModelChildSpec,
@@ -563,10 +564,18 @@ pub(crate) fn prepare_model_delegation(
     child_provider_bindings: Option<&[ProviderBinding]>,
     generation: &RuntimeGeneration,
 ) -> Result<DelegationIntent> {
+    let mut resolved_spec = spec.clone();
+    if resolved_spec.tools.is_none()
+        && let Some(previous_id) = resolved_spec.continue_task_id
+        && let Some(inherited) = store.model_child_tools(previous_id)?
+        && !inherited.is_empty()
+    {
+        resolved_spec.tools = Some(inherited);
+    }
     let frozen = FrozenModelChild::new(
         task_id,
         step_id,
-        spec.clone(),
+        resolved_spec,
         transport,
         child_provider_bindings,
         generation.clone(),
@@ -661,7 +670,7 @@ fn refused_tool_reason(contract: &FrozenModelChild, call: &ModelChildToolCall) -
     }
     let spec: ModelChildSpec = serde_json::from_value(call.input.clone()).ok()?;
     let widened = spec
-        .tools
+        .tools_slice()
         .iter()
         .filter(|tool| !nested_tool_granted(contract, tool))
         .map(|tool| format!("{}:{}", tool.kind, tool.definition_version))
@@ -1531,10 +1540,8 @@ impl ModelChildHandler {
                 .cloned()
                 .context("continued model child result has no budget")?,
         )?;
-        let reserved = value
-            .get("reserved_tokens")
-            .and_then(|value| value.as_u64())
-            .unwrap_or(0);
+        let own_usage = self.store.model_child_own_budget_usage(previous_id)?;
+        let reserved = own_usage.reserved_tokens;
         let tool_calls = value
             .get("reserved_tool_calls").or_else(|| value.get("tool_calls"))
             .and_then(|value| value.as_u64())
@@ -1868,7 +1875,7 @@ impl ModelChildHandler {
             let conclusive = record.complete;
             let calls = record.tool_calls.clone();
             let question = record.question.clone();
-            history.reserved_tokens = history.reserved_tokens.saturating_add(step.reserved_tokens);
+            self.refresh_budget_history(contract.task_id, &mut history)?;
             history.spent_tokens = history.spent_tokens.saturating_add(
                 record
                     .usage
@@ -2082,7 +2089,6 @@ impl ModelChildHandler {
             return Ok(Some(StepOutcome {
                 record,
                 operation: operation.clone(),
-                reserved_tokens: read_step(&self.store, &operation.final_input_ref)?.max_tokens,
             }));
         }
         // The child uses the parent's installed strategies with its own
@@ -2094,10 +2100,16 @@ impl ModelChildHandler {
         ).await?.context("model child cancelled before quota selection")?;
         self.refresh_invocation(invocation)?;
         let selection = route.selection.as_ref();
-        let max_tokens = selection.map_or(contract.max_tokens, |quota| quota.output_budget(contract.max_tokens));
-        if max_tokens > contract.budget.max_total_tokens.saturating_sub(history.reserved_tokens) {
+        let remaining = contract
+            .budget
+            .max_total_tokens
+            .saturating_sub(history.reserved_tokens);
+        if remaining == 0 {
             return Ok(None);
         }
+        let max_tokens = selection
+            .map_or(contract.max_tokens, |quota| quota.output_budget(contract.max_tokens))
+            .min(remaining);
         payload.max_tokens = Some(max_tokens);
         if let Some(effort) = selection.and_then(|quota| quota.effort.as_ref()) {
             effort.native.apply(&mut payload.native_options)?;
@@ -2285,7 +2297,6 @@ impl ModelChildHandler {
             let record = read_step_record(&self.store, &existing)?;
             return Ok(Some(StepOutcome {
                 record,
-                reserved_tokens: read_step(&self.store, &existing.final_input_ref)?.max_tokens,
                 operation: existing,
             }));
         }
@@ -2349,7 +2360,7 @@ impl ModelChildHandler {
             "model child step outcome is unresolved; reconcile the original attempt"
         );
         let record = read_step_record(&self.store, &operation)?;
-        Ok(Some(StepOutcome { record, operation, reserved_tokens: step.max_tokens }))
+        Ok(Some(StepOutcome { record, operation }))
     }
 
     /// T1 admission of one step.
@@ -2485,7 +2496,7 @@ impl ModelChildHandler {
         // tool choice is authored by a model, so accepting it unmapped would
         // let a child grant itself a capability the owner never delegated.
         let widened = nested_spec
-            .tools
+            .tools_slice()
             .iter()
             .filter(|tool| !nested_tool_granted(contract, tool))
             .map(|tool| format!("{}:{}", tool.kind, tool.definition_version))
@@ -2993,7 +3004,6 @@ impl ModelChildHandler {
 struct StepOutcome {
     record: ModelChildStepRecord,
     operation: OperationRecord,
-    reserved_tokens: u64,
 }
 
 fn task_outcome_name(outcome: &TaskOutcome) -> &'static str {
@@ -3493,7 +3503,7 @@ mod grant_account_tests {
             model: "scripted".into(),
             profile_id: None,
             max_tokens: 256,
-            tools: vec![],
+            tools: None,
             context: vec![],
             budget: None,
             reply_grant: Some(ModelChildReplyGrant {
