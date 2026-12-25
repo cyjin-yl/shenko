@@ -730,7 +730,7 @@ impl Store {
         if budget.max_total_tokens < spec.max_tokens {
             return Err(invalid());
         }
-        for tool in &spec.tools {
+        for tool in spec.tools_slice() {
             if tool.kind.is_empty()
                 || tool.kind.len() > 128
                 || !tool.kind.bytes().all(|byte| {
@@ -780,6 +780,28 @@ impl Store {
         } else if spec.owner_answer.is_some() {
             return Err(invalid());
         }
+        let mut resolved_spec = spec.clone();
+        if resolved_spec.tools.is_none()
+            && let Some(previous) = continuation.as_ref()
+        {
+            let inherited = self
+                .model_child_tools_from_task(previous)
+                .map_err(crate::store::storage_error)?;
+            if !inherited.is_empty() {
+                resolved_spec.tools = Some(inherited);
+            }
+        }
+        for tool in resolved_spec.tools_slice() {
+            if tool.kind.is_empty()
+                || tool.kind.len() > 128
+                || !tool.kind.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
+                })
+                || tool.definition_version == 0
+            {
+                return Err(invalid());
+            }
+        }
         // The outbound authority of a child is exactly what the delegator
         // granted in the authored control. The contract binds it to the
         // child's own task identity.
@@ -822,7 +844,7 @@ impl Store {
             || input.get("created_by_step_id") != Some(&serde_json::to_value(step.step_id)?)
             || input.get("software_generation") != Some(&serde_json::to_value(&head.software_generation)?)
             || input.get("provider_binding") != Some(&binding)
-            || input.get("spec") != Some(&serde_json::to_value(spec)?)
+            || input.get("spec") != Some(&serde_json::to_value(&resolved_spec)?)
             || input.get("budget") != Some(&serde_json::to_value(&budget)?)
             || input.get("max_tokens").and_then(|value| value.as_u64()) != Some(spec.max_tokens)
             || input.get("continued_from") != Some(&serde_json::to_value(spec.continue_task_id)?)

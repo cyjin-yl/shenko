@@ -679,8 +679,9 @@ impl Store {
                         == Some(sealed_digest_text.as_str()),
                         "model child step does not descend from the sealed delegation");
                     let budget = self.model_child_budget(&task)?;
-                    let mut usage = self.model_child_budget_usage_tx(&tx, &task)?;
-                    ensure!(usage.steps < budget.max_steps, "model child step budget exhausted");
+                    let mut gross = self.model_child_gross_budget_usage_tx(&tx, &task)?;
+                    let mut effective = self.model_child_budget_usage_tx(&tx, &task)?;
+                    ensure!(effective.steps < budget.max_steps, "model child step budget exhausted");
                     let tokens = step.get("max_tokens").and_then(|value| value.as_u64())
                         .ok_or_else(|| anyhow::anyhow!("model child step lacks token reservation"))?;
                     let delegated_tokens = sealed["max_tokens"].as_u64()
@@ -694,13 +695,21 @@ impl Store {
                     } else {
                         None
                     };
-                    let expected = output_limit.map_or(delegated_tokens,
+                    let cap = output_limit.map_or(delegated_tokens,
                         |limit| delegated_tokens.min(u64::from(limit.get())));
+                    let remaining = budget.max_total_tokens.saturating_sub(effective.reserved_tokens);
+                    if remaining == 0 {
+                        effective.charge(&budget, cap, 0)?;
+                    }
+                    let expected = cap.min(remaining);
                     ensure!(tokens > 0 && tokens == expected,
                         "model child step token reservation differs from its frozen contract");
-                    usage.charge(&budget, tokens, 0)?;
-                    usage.steps += 1;
-                    task.memos.insert(crate::model_child_budget::BUDGET_USAGE.into(), serde_json::to_value(&usage)?);
+                    effective.charge(&budget, tokens, 0)?;
+                    gross.reserved_tokens = gross.reserved_tokens.checked_add(tokens)
+                        .context("model child token reservation overflow")?;
+                    gross.steps = gross.steps.checked_add(1)
+                        .context("model child step reservation overflow")?;
+                    task.memos.insert(crate::model_child_budget::BUDGET_USAGE.into(), serde_json::to_value(&gross)?);
                     ensure!(step.get("request_id") == Some(&serde_json::to_value(binding.request_id)?)
                         && step.get("provider_binding") == sealed.get("provider_binding"),
                         "model child step request/transport differs from the sealed delegation");
