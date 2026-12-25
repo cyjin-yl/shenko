@@ -353,9 +353,18 @@ pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
              -- nearest lineage disposition is a deferral. Seek exactly those,
              -- then resolve each one's nearest disposition, instead of
              -- joining the whole inbox to every disposition on every pass.
+             -- Settled channel input stays unconsumed, so it is left out here;
+             -- the last arm brings back what a nearer branch deferred.
              candidates(event_id) AS (
-                 SELECT i.event_id FROM inbox_events i INDEXED BY idx_inbox_agent
+                 SELECT i.event_id FROM inbox_events i INDEXED BY inbox_selectable
                  WHERE i.agent_id=?1 AND i.consumed=0
+                   AND (i.kind<>'system_event' OR i.source<>'commit-authority')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM subject_event_dispositions s JOIN lineage l ON l.branch_id=s.branch_id
+                       WHERE s.event_id=i.event_id AND s.disposition<>'\"deferred\"'
+                         AND COALESCE(CASE WHEN json_valid(s.disposition)
+                             THEN json_extract(s.disposition,'$.disposition') END,'')<>'deferred'
+                   )
                    AND NOT EXISTS (
                        SELECT 1 FROM inbox_unwired_channel_archives u
                        WHERE u.agent_id=i.agent_id AND u.event_id=i.event_id AND u.state='archived'
@@ -2096,10 +2105,10 @@ mod pending_page_plan {
                 && !line.contains("idx_subject_event_dispositions_deferred"))
             .collect();
         assert!(scans.is_empty(), "pending page scans history: {plan:#?}");
-        // The inbox is only ever reached by its unconsumed prefix or by an
+        // The inbox is only ever reached by its selectable rows or by an
         // individual candidate's identity.
         assert!(plan.iter().filter(|line| line.contains("SEARCH i ")).all(|line|
-            line.contains("idx_inbox_agent (agent_id=? AND consumed=?)") || line.contains("(event_id=?)")), "{plan:#?}");
+            line.contains("inbox_selectable (agent_id=?)") || line.contains("(event_id=?)")), "{plan:#?}");
         assert!(plan.iter().any(|line| line.contains("idx_subject_event_dispositions_deferred")), "{plan:#?}");
     }
 

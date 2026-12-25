@@ -1095,6 +1095,10 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_agent ON inbox_events(agent_id, consumed, created_at);
+-- Input a step can still select. Control-log facts are never selected and are
+-- most of the table. The WHERE must stay implied by PENDING_INBOX_ELIGIBLE.
+CREATE INDEX IF NOT EXISTS inbox_selectable ON inbox_events(agent_id, event_id)
+    WHERE consumed=0 AND (kind<>'system_event' OR source<>'commit-authority');
 -- 同一主体的有效渠道原件按隐式 rowid 排列，实时订阅只读末行。
 CREATE INDEX IF NOT EXISTS idx_channel_inbox_arrivals ON inbox_events(agent_id)
     WHERE kind IN ('message','media_priority') AND json_type(data,'$.payload.reply_target')='object';
