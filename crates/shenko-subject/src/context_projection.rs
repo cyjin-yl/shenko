@@ -1513,7 +1513,7 @@ fn project_payload(
                 let msg_idx = messages.len();
                 messages.push(InferenceMessage { role: "user".into(), parts: vec![
                     InferencePart::Text { text: format!("[lossy context frame of raw seq {from}..{to}; retain its raw pointer]") },
-                    InferencePart::Image { media_type, bytes },
+                    InferencePart::image(media_type, bytes),
                 ] });
                 emitted_images.push((msg_idx, 1, true, false, window.cost.vision_tokens_estimate));
             }

@@ -2354,8 +2354,10 @@ pub fn configure_sqlite(conn: &Connection) -> Result<()> {
 /// being reinterpreted or rewritten.
 /// 15 adds a frozen child-provider routing table. Older plans have no table
 /// semantics and continue only through their original provider binding.
+/// 19 and 20 are 17 and 18 with every picture named as an object instead of
+/// written out.
 pub(crate) fn admitted_input_plan_schema(version: Option<u64>) -> bool {
-    matches!(version, Some(12..=18))
+    matches!(version, Some(12..=20))
 }
 
 /// The admitted action that commits the step after `head`.

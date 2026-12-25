@@ -171,6 +171,8 @@ fn s0_seal_and_web_selection_stay_linear_in_an_image_bearing_plan() {
         selected.pointer("/payload/messages").is_none()
             && selected.pointer("/context/capabilities").is_none()
     );
+    // The plan names its pictures; written out they made it 7.0 MB.
+    assert!(seal.bytes < 1_000_000, "a {} byte plan", seal.bytes);
     // Before field selection the S0 commit and the first web selection read
     // each built a ~12x DOM of the plan (94.7 MB and 92.2 MB for 7.0 MB).
     eprintln!(
@@ -178,7 +180,7 @@ fn s0_seal_and_web_selection_stay_linear_in_an_image_bearing_plan() {
         seal.bytes
     );
     assert!(
-        seal_peak < 5 * seal.bytes as usize,
+        seal_peak < 32 << 20,
         "S0 seal peak {seal_peak} for a {} byte plan",
         seal.bytes
     );

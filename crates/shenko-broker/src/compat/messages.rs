@@ -140,9 +140,11 @@ impl NormalizedPart {
             },
             InferencePart::Image { media_type, bytes } => Self::Image {
                 media_type: media_type.clone(),
-                bytes: Arc::clone(bytes),
+                bytes: bytes.shared(),
             },
-            InferencePart::Video { media_type, frames } => Self::Video { media_type: media_type.clone(), frames: frames.clone() },
+            InferencePart::Video { media_type, frames } => Self::Video {
+                media_type: media_type.clone(), frames: frames.iter().map(|frame| frame.shared()).collect(),
+            },
             InferencePart::Document {
                 source,
                 media_type,

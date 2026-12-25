@@ -688,7 +688,7 @@ impl Store {
         }).ok_or_else(invalid)?;
         let plan: serde_json::Value = serde_json::from_slice(&self.cas.read_object(&decision.input_plan_ref.digest)?)?;
         let plan_schema = plan.get("schema_version").and_then(serde_json::Value::as_u64);
-        let frozen_routes = if matches!(plan_schema, Some(15..=18)) {
+        let frozen_routes = if matches!(plan_schema, Some(15..=20)) {
             let routes = plan.get("child_provider_bindings")
                 .and_then(serde_json::Value::as_array).ok_or_else(invalid)?;
             let mut profiles = std::collections::BTreeSet::new();

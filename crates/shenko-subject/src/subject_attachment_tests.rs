@@ -61,6 +61,17 @@ fn retained_original(store: &shenko_store::Store, digest: &Digest) {
     assert!(!snapshot.external_or_absent_digests.contains(digest));
 }
 
+/// The request with its pictures written out, as it was before it was sealed.
+fn written_out(payload: &InferencePayload) -> serde_json::Value {
+    let mut payload = payload.clone();
+    for (_, pictures) in payload.messages.iter_mut().flat_map(|message| &mut message.parts)
+        .filter_map(InferencePart::pictures_mut)
+    {
+        for picture in pictures { *picture = picture.shared().into(); }
+    }
+    serde_json::to_value(&payload).unwrap()
+}
+
 #[tokio::test]
 async fn subject_attachment_png_original_survives_staging_reopen_seal_and_wire() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -130,7 +141,7 @@ async fn subject_attachment_png_original_survives_staging_reopen_seal_and_wire()
         .await
         .unwrap();
     let frozen = super::super::frozen_input(&store, &subject.step).unwrap();
-    assert_eq!(serde_json::to_value(&frozen.payload).unwrap(), before);
+    assert_eq!(written_out(&frozen.payload), before);
     assert_eq!(frozen.provider_binding.as_ref(), Some(&binding));
     assert_eq!(
         frozen.context.capabilities.as_ref().unwrap().binding,
@@ -151,8 +162,24 @@ async fn subject_attachment_png_original_survives_staging_reopen_seal_and_wire()
     let (_, step) = store.load_subject(agent).unwrap();
     let frozen = super::super::frozen_input(&store, &step).unwrap();
     assert_eq!(store.cas.read_object(&seal.digest).unwrap(), frozen_bytes);
-    assert_eq!(serde_json::to_value(&frozen.payload).unwrap(), before);
+    assert_eq!(written_out(&frozen.payload), before);
     retained_original(&store, &attachment.digest);
+    // The plan names the picture. One that writes it out, as plans did before,
+    // still reads, and its request keeps the digest it was admitted under.
+    let mut plan: serde_json::Value = serde_json::from_slice(&frozen_bytes).unwrap();
+    assert!(frozen_bytes.windows(71).any(|part| part == attachment.digest.0.as_bytes()));
+    assert_eq!(plan["schema_version"], 19);
+    plan["payload"] = before.clone();
+    let reread = |plan: &serde_json::Value| {
+        let major = plan["schema_version"].as_u64().unwrap() as u32;
+        let mut step = step.clone();
+        step.input_plan_ref = Some(store.cas.seal_object(&serde_json::to_vec(plan).unwrap(),
+            "application/json", "input_plans", "subject_step_input", major).unwrap().object);
+        super::super::frozen_input(&store, &step)
+    };
+    assert!(reread(&plan).is_err(), "a plan of the new schema that writes a picture out");
+    plan["schema_version"] = 17.into();
+    assert_eq!(serde_json::to_value(&reread(&plan).unwrap().payload).unwrap(), before);
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut bytes = Vec::new();
@@ -758,7 +785,7 @@ fn subject_attachment_max_images_per_request_keeps_newest_and_replaces_older_wit
         .iter()
         .flat_map(|m| &m.parts)
         .filter_map(|p| match p {
-            InferencePart::Image { bytes, .. } => Some(bytes.as_ref().to_vec()),
+            InferencePart::Image { bytes, .. } => Some(bytes.to_vec()),
             _ => None,
         })
         .collect();

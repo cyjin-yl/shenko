@@ -140,13 +140,13 @@ again later. A definition that is not registered at all still waits for it.
 
 | Phase | What commits | What may still fail |
 | --- | --- | --- |
-| S0 (`planned → preparing`) | the sealed input plan (schemas 12–18; new seals emit 17, or 18 when quota `max_output_tokens` is active) | the plan CAS may reject a moved source; the step stays `planned` and is re-projected |
+| S0 (`planned → preparing`) | the sealed input plan (schemas 12–20; new seals emit 19, or 20 when quota `max_output_tokens` is active) | the plan CAS may reject a moved source; the step stays `planned` and is re-projected |
 | dispatch (`preparing → awaiting_model`) | the `AwaitingModel` transition, the quota send claim and the **armed request row** in ONE transaction | nothing may be sent before the arm is committed |
 | result (`awaiting_model → result_recorded`) | the sealed model text and the sealed outcome | the result may be non-terminal; that is a retry fact, not a decision |
 | S1 (`result_recorded → committed`) | the decision, the per-event dispositions, the intents, the head and the unique successor in ONE transaction | a rejected commit leaves the step resumable; it never creates a second successor |
 
 <a id="the-sealed-request-schema-12"></a>
-## The sealed request (schemas 12–18)
+## The sealed request (schemas 12–20)
 
 `FrozenStepInput` is the immutable projection of one step's input. It is
 sealed into CAS and read back by the store, the retry path and the recovery
@@ -154,7 +154,7 @@ path, so all of them see the same facts.
 
 | Field | Why it is sealed |
 | --- | --- |
-| `schema_version` | currently `12..=18` (12 baseline; 13 reconciliation docket; 14 payload layout & major-matched codec; 15 frozen `child_provider_bindings` per [model-children.md](model-children.md); 16 quota `max_output_tokens` per [quota-resources.md](quota-resources.md)). 17 and 18 correspond to 15 and 16 with the offered tool declarations frozen in `offered_tools`. New seals emit `17` (or `18` when a quota output cap applies); readers enforce version-specific invariants and refuse any unrecognized version instead of guessing. |
+| `schema_version` | currently `12..=20` (12 baseline; 13 reconciliation docket; 14 payload layout & major-matched codec; 15 frozen `child_provider_bindings` per [model-children.md](model-children.md); 16 quota `max_output_tokens` per [quota-resources.md](quota-resources.md)). 17 and 18 correspond to 15 and 16 with the offered tool declarations frozen in `offered_tools`. 19 and 20 correspond to 17 and 18 with every picture of the request named as an object: `bytes` of an image or video part holds an object reference instead of the bytes, and a reader fills it from the object store and checks length and digest. A plan that replaces an older one keeps that one's schema. New seals emit `19` (or `20` when a quota output cap applies); readers enforce version-specific invariants and refuse any unrecognized version instead of guessing. |
 | `step_id`, `step_no` | the plan belongs to exactly one step of one branch. |
 | `events` | the original inbox events selected into this step, with their durable ids. A disposition may only name one of them. |
 | `provider_binding`, `payload` | the exact wire request. The store re-checks the seal against the provider binding on every admission. |
