@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use shenko_awareness_core::CognitionCatalog;
 use shenko_store::Store;
-use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation, ShellCommand};
 use shenko_types::{
     commit::CommitRef,
     evidence::{DecodeStatus, EvidenceReceipt},
@@ -400,6 +400,20 @@ impl NativeTaskHandler for CognitionQueryHandler {
             shenko_types::tool::parameters_for::<ListInput>()
         } else {
             shenko_types::tool::parameters_for::<EvidenceInput>()
+        }
+    }
+
+    fn shell_command(&self) -> Option<ShellCommand> {
+        if self.kind == "cognition.unit.list" {
+            Some(ShellCommand {
+                name: "cognition".into(),
+                positional: vec!["provides".into()],
+            })
+        } else {
+            Some(ShellCommand {
+                name: "cognition-evidence".into(),
+                positional: vec!["unit_id".into()],
+            })
         }
     }
 

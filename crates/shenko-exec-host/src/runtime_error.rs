@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use shenko_store::{RUNTIME_ERROR_EVENT_TYPE, SessionEventFilter, Store};
-use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation, ShellCommand};
 use shenko_types::{
     commit::CommitRef,
     evidence::{DecodeStatus, EvidenceReceipt},
@@ -408,6 +408,13 @@ impl ErrorsReadHandler {
 impl NativeTaskHandler for ErrorsReadHandler {
     fn input_schema(&self) -> serde_json::Value {
         shenko_types::tool::parameters_for::<ErrorsInput>()
+    }
+
+    fn shell_command(&self) -> Option<ShellCommand> {
+        Some(ShellCommand {
+            name: "errors".into(),
+            positional: vec!["op".into(), "query".into()],
+        })
     }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
@@ -931,6 +938,13 @@ impl NativeTaskHandler for IssueSubmitHandler {
             },
             "required": ["title", "summary"],
             "additionalProperties": false
+        })
+    }
+
+    fn shell_command(&self) -> Option<ShellCommand> {
+        Some(ShellCommand {
+            name: "issues".into(),
+            positional: vec!["title".into(), "summary".into()],
         })
     }
 
