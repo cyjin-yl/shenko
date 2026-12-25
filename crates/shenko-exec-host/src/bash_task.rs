@@ -8,6 +8,7 @@
 //! as an ordinary recorded subtask of the `bash` task.
 use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -36,7 +37,7 @@ use shenko_wasm::{
     WasiResourceLimits, WasiRunControl, WasiRunOutcome, WasmRuntime,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -78,6 +79,14 @@ const OBJECTS_GUEST_PATH: &str = "/objects";
 const MAX_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
 /// The longest line the shell may send for one tool call.
 const MAX_CALL_BYTES: u64 = 1024 * 1024;
+/// Size and I/O bounds for guest-installed `/home/.local/bin/*.wasm` binaries.
+const MAX_LOCAL_WASM_BYTES: usize = 64 * 1024 * 1024;
+const MAX_LOCAL_WASM_ARGS: usize = 256;
+const MAX_LOCAL_WASM_ARG_BYTES: usize = 256 * 1024;
+const MAX_LOCAL_WASM_STDIN_BYTES: usize = 512 * 1024;
+const MAX_LOCAL_WASM_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+const LOCAL_BIN_SUBDIRS: &[&str] = &[".local", "bin"];
+const WASM_MAGIC: &[u8; 4] = b"\0asm";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,6 +108,31 @@ struct FrozenInput {
     tools: Vec<ModelChildTool>,
 }
 
+/// Read-only discovery metadata for an installed node command that is not
+/// granted to this shell. Never grants authority.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct AvailableViaDelegation {
+    name: String,
+    kinds: Vec<String>,
+}
+
+/// One request as the shell sends it over `SHENKO_HOST_STREAM`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum GuestRequest {
+    WasmBin(GuestWasmBinCall),
+    Tool(GuestCall),
+}
+
+impl GuestRequest {
+    fn id(&self) -> u64 {
+        match self {
+            Self::WasmBin(call) => call.id,
+            Self::Tool(call) => call.id,
+        }
+    }
+}
+
 /// One tool call as the shell sends it.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,6 +141,18 @@ struct GuestCall {
     kind: String,
     version: u32,
     input: Value,
+}
+
+/// One `/home/.local/bin/*.wasm` execution request from the shell.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuestWasmBinCall {
+    id: u64,
+    wasm_bin: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    stdin_b64: String,
 }
 
 struct Prepared {
@@ -292,10 +338,13 @@ impl BashHandler {
             .map_err(|error| PrepareError::Fault(error.into()))??;
         let mut mounts = self.mounts.clone();
         mounts.extend(objects.as_ref().map(OpenObjects::mount));
+        let granted_shell = runtime.shell_tools(&tools);
+        let ungranted = available_via_delegation(runtime, &tools, &granted_shell);
         let request = guest_request(
             &with_guest_paths(&input.command, self.store.cas.base()),
             &mounts,
-            &runtime.shell_tools(&tools),
+            &granted_shell,
+            &ungranted,
             timeout_secs,
             child_task_id.unwrap_or(invocation.task.agent_id),
         );
@@ -388,6 +437,8 @@ impl BashHandler {
             runtime,
             invocation,
             granted: &frozen.tools,
+            mounts: &frozen.mounts,
+            deadline: started + timeout,
             cancellation: calls.clone(),
             answered: AtomicU64::new(0),
         };
@@ -442,11 +493,61 @@ impl Drop for StopOnDrop {
     }
 }
 
+/// Read-only list of installed commands on this node that exist in the
+/// registry but were not granted to this shell.
+fn available_via_delegation(
+    runtime: &dyn ChildToolRuntime,
+    granted: &[ModelChildTool],
+    granted_shell: &[ShellTool],
+) -> Vec<AvailableViaDelegation> {
+    let granted_keys: BTreeSet<(&str, u32)> =
+        granted.iter().map(|tool| (tool.kind.as_str(), tool.definition_version)).collect();
+    let mut granted_names: BTreeSet<&str> = granted_shell
+        .iter()
+        .filter_map(|tool| tool.command.as_ref().map(|cmd| cmd.name.as_str()))
+        .collect();
+    if granted.iter().any(|tool| tool.kind.starts_with("browser.")) {
+        granted_names.insert("browser");
+    }
+    let ungranted: Vec<ModelChildTool> = runtime
+        .installed_tools()
+        .into_iter()
+        .filter(|tool| {
+            tool.kind != MODEL_CHILD_KIND
+                && tool.kind != BASH_KIND
+                && !granted_keys.contains(&(tool.kind.as_str(), tool.definition_version))
+        })
+        .collect();
+    let mut by_name: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for tool in runtime.shell_tools(&ungranted) {
+        if let Some(command) = tool.command
+            && !granted_names.contains(command.name.as_str())
+        {
+            by_name.entry(command.name).or_default().insert(tool.kind);
+        }
+    }
+    if !granted_names.contains("browser") {
+        let browser_kinds: BTreeSet<String> = ungranted
+            .iter()
+            .filter(|tool| tool.kind.starts_with("browser."))
+            .map(|tool| tool.kind.clone())
+            .collect();
+        if !browser_kinds.is_empty() {
+            by_name.insert("browser".into(), browser_kinds);
+        }
+    }
+    by_name
+        .into_iter()
+        .map(|(name, kinds)| AvailableViaDelegation { name, kinds: kinds.into_iter().collect() })
+        .collect()
+}
+
 /// What the shell reads from its standard input.
 fn guest_request(
     command: &str,
     mounts: &[MountSpec],
     tools: &[ShellTool],
+    available_via_delegation: &[AvailableViaDelegation],
     timeout_secs: u64,
     caller: EntityId,
 ) -> Value {
@@ -468,6 +569,7 @@ fn guest_request(
         "roots": mounts.iter().map(|mount| &mount.guest_path).collect::<Vec<_>>(),
         "kinds": kinds,
         "commands": commands,
+        "available_via_delegation": available_via_delegation,
         "timeout_ms": timeout_secs * 1000,
         "child": caller,
     })
@@ -513,6 +615,78 @@ fn run_guest_with_stream_limit(
         stdout_overflow: stdout.did_overflow(),
         stderr_overflow: stderr.did_overflow(),
         elapsed_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+fn valid_local_wasm_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name != "."
+        && name != ".."
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\', '\0'])
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn read_local_wasm_binary(home_source: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+    let candidates: Vec<String> = if name.ends_with(".wasm") {
+        vec![name.to_owned()]
+    } else {
+        vec![format!("{name}.wasm"), name.to_owned()]
+    };
+    for candidate in candidates {
+        if let Some(bytes) = shenko_wasm::read_confined_file(
+            home_source,
+            LOCAL_BIN_SUBDIRS,
+            &candidate,
+            MAX_LOCAL_WASM_BYTES,
+        )? {
+            return Ok(Some(bytes));
+        }
+    }
+    Ok(None)
+}
+
+struct LocalWasmRun {
+    end: std::result::Result<WasiRunOutcome, String>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+fn run_local_wasm_binary(
+    wasm_bytes: &[u8],
+    mounts: Vec<MountSpec>,
+    argv: Vec<String>,
+    stdin_bytes: Vec<u8>,
+    limit: Duration,
+    stop: WasiCancellation,
+) -> LocalWasmRun {
+    let stdout = BoundedOutputPipe::new(MAX_LOCAL_WASM_OUTPUT_BYTES);
+    let stderr = BoundedOutputPipe::new(MAX_LOCAL_WASM_OUTPUT_BYTES);
+    let mut command =
+        WasiCommand::new(MemoryInputPipe::new(stdin_bytes), stdout.clone(), stderr.clone());
+    command.arguments = argv;
+    command.environment = vec![
+        ("HOME".into(), shenko_wasm::HOME_GUEST_PATH.into()),
+        ("TMPDIR".into(), "/tmp".into()),
+        ("TZ".into(), "UTC".into()),
+    ];
+    command.limits = WasiResourceLimits { max_fuel: None, max_memory_bytes: Some(MAX_MEMORY_BYTES) };
+    command.control =
+        WasiRunControl { deadline: Some(limit), cancel: Some(stop), revocation: None };
+    let run = WasmRuntime::with_mounts(mounts)
+        .and_then(|mut runtime| runtime.run_wasi_module(wasm_bytes, command));
+    let end = run.map_err(|error| format!("{error:#}"));
+    LocalWasmRun {
+        end,
+        stdout: stdout.contents().to_vec(),
+        stderr: stderr.contents().to_vec(),
+        stdout_truncated: stdout.did_overflow(),
+        stderr_truncated: stderr.did_overflow(),
     }
 }
 
@@ -649,6 +823,8 @@ struct Bridge<'a> {
     runtime: Arc<dyn ChildToolRuntime>,
     invocation: &'a NativeTaskInvocation,
     granted: &'a [ModelChildTool],
+    mounts: &'a [MountSpec],
+    deadline: tokio::time::Instant,
     cancellation: CancellationToken,
     /// How many tool calls the shell got an answer to.
     answered: AtomicU64,
@@ -671,13 +847,19 @@ impl Bridge<'_> {
                 return Ok(());
             }
             ensure!(line.ends_with(b"\n"), "a tool call line was cut or is longer than {MAX_CALL_BYTES} bytes");
-            let (outcome, result) = match serde_json::from_slice::<GuestCall>(&line) {
-                Ok(call) if call.id == sequence => self.answer(call).await
-                    // The store failed; nothing says whether the tool ran. The
-                    // shell reads that and goes on.
-                    .unwrap_or_else(|error| ("unknown".into(), json!({"reason": format!("{error:#}")}))),
-                Ok(call) => ("failed".into(),
-                    json!({"reason": format!("the shell sent call {} as number {sequence}", call.id)})),
+            let mut counted_tool_call = false;
+            let (outcome, result) = match serde_json::from_slice::<GuestRequest>(&line) {
+                Ok(request) if request.id() != sequence => ("failed".into(),
+                    json!({"reason": format!("the shell sent call {} as number {sequence}", request.id())})),
+                Ok(GuestRequest::Tool(call)) => {
+                    counted_tool_call = true;
+                    self.answer(call).await
+                        // The store failed; nothing says whether the tool ran. The
+                        // shell reads that and goes on.
+                        .unwrap_or_else(|error| ("unknown".into(), json!({"reason": format!("{error:#}")})))
+                }
+                Ok(GuestRequest::WasmBin(call)) => self.answer_wasm_bin(call).await
+                    .unwrap_or_else(|error| ("failed".into(), json!({"exit_code": 126, "reason": format!("{error:#}")}))),
                 Err(error) => ("failed".into(),
                     json!({"reason": format!("this line is not a tool call: {error}")})),
             };
@@ -685,9 +867,160 @@ impl Bridge<'_> {
                 serde_json::to_vec(&json!({"id": sequence, "outcome": outcome, "result": result}))?;
             answer.push(b'\n');
             stream.get_mut().write_all(&answer).await?;
-            self.answered.fetch_add(1, Ordering::Relaxed);
+            if counted_tool_call {
+                self.answered.fetch_add(1, Ordering::Relaxed);
+            }
         }
         Ok(())
+    }
+
+    /// Execute a guest-installed WASI preview1 binary from `/home/.local/bin/`
+    /// under the exact same confined mounts and remaining time budget as `bash`.
+    async fn answer_wasm_bin(&self, call: GuestWasmBinCall) -> Result<(String, Value)> {
+        if !valid_local_wasm_name(&call.wasm_bin) {
+            return Ok((
+                "failed".into(),
+                json!({
+                    "exit_code": 126,
+                    "reason": format!(
+                        "invalid command name {:?}: must be a single filename under /home/.local/bin",
+                        call.wasm_bin
+                    )
+                }),
+            ));
+        }
+        if call.args.len() > MAX_LOCAL_WASM_ARGS
+            || call.args.iter().map(String::len).sum::<usize>() > MAX_LOCAL_WASM_ARG_BYTES
+            || call.args.iter().any(|arg| arg.contains('\0'))
+        {
+            return Ok((
+                "failed".into(),
+                json!({"exit_code": 126, "reason": "arguments exceed local wasm binary limits or contain NUL"}),
+            ));
+        }
+        let stdin_bytes = match B64.decode(call.stdin_b64.as_bytes()) {
+            Ok(bytes) if bytes.len() <= MAX_LOCAL_WASM_STDIN_BYTES => bytes,
+            Ok(_) => {
+                return Ok((
+                    "failed".into(),
+                    json!({"exit_code": 126, "reason": format!("stdin exceeds {} bytes", MAX_LOCAL_WASM_STDIN_BYTES)}),
+                ));
+            }
+            Err(error) => {
+                return Ok((
+                    "failed".into(),
+                    json!({"exit_code": 126, "reason": format!("invalid base64 stdin: {error}")}),
+                ));
+            }
+        };
+        let Some(home_mount) = self.mounts.iter().find(|m| m.guest_path == shenko_wasm::HOME_GUEST_PATH) else {
+            return Ok(("failed".into(), json!({"exit_code": 126, "reason": "/home mount is unavailable"})));
+        };
+        let home_source = home_mount.source.clone();
+        let bin_name = call.wasm_bin.clone();
+        let loaded = tokio::task::spawn_blocking(move || read_local_wasm_binary(&home_source, &bin_name))
+            .await
+            .context("local wasm lookup thread failed")?;
+        let wasm_bytes = match loaded {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                return Ok((
+                    "failed".into(),
+                    json!({"exit_code": 127, "reason": format!("{}: command not found in /home/.local/bin", call.wasm_bin)}),
+                ));
+            }
+            Err(error) => {
+                return Ok((
+                    "failed".into(),
+                    json!({"exit_code": 126, "reason": format!("{}: {error:#}", call.wasm_bin)}),
+                ));
+            }
+        };
+        if !wasm_bytes.starts_with(WASM_MAGIC) {
+            return Ok((
+                "failed".into(),
+                json!({
+                    "exit_code": 126,
+                    "reason": format!("{}: not a WebAssembly binary (missing \\0asm magic)", call.wasm_bin)
+                }),
+            ));
+        }
+        let remaining = self.deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() || self.cancellation.is_cancelled() {
+            return Ok((
+                "succeeded".into(),
+                json!({
+                    "exit_code": 124,
+                    "stdout_b64": "",
+                    "stderr_b64": B64.encode(format!("{}: stopped at time limit\n", call.wasm_bin)),
+                    "timed_out": true
+                }),
+            ));
+        }
+        let stop = WasiCancellation::default();
+        let _stop_on_drop = StopOnDrop(stop.clone());
+        let mounts = self.mounts.to_vec();
+        let argv: Vec<String> = std::iter::once(call.wasm_bin.clone()).chain(call.args).collect();
+        let mut handle = tokio::task::spawn_blocking({
+            let stop = stop.clone();
+            move || run_local_wasm_binary(&wasm_bytes, mounts, argv, stdin_bytes, remaining, stop)
+        });
+        let run = tokio::select! {
+            biased;
+            _res = &mut handle => _res,
+            () = self.cancellation.cancelled() => {
+                stop.cancel();
+                handle.await
+            }
+        }
+        .context("local wasm execution thread failed")?;
+        let stdout_b64 = B64.encode(&run.stdout);
+        let stderr_b64 = B64.encode(&run.stderr);
+        match run.end {
+            Ok(WasiRunOutcome::Exited(code)) => Ok((
+                "succeeded".into(),
+                json!({
+                    "exit_code": code,
+                    "stdout_b64": stdout_b64,
+                    "stderr_b64": stderr_b64,
+                    "stdout_truncated": run.stdout_truncated,
+                    "stderr_truncated": run.stderr_truncated,
+                }),
+            )),
+            Ok(WasiRunOutcome::DeadlineExceeded) => Ok((
+                "succeeded".into(),
+                json!({
+                    "exit_code": 124,
+                    "stdout_b64": stdout_b64,
+                    "stderr_b64": stderr_b64,
+                    "stdout_truncated": run.stdout_truncated,
+                    "stderr_truncated": run.stderr_truncated,
+                    "timed_out": true,
+                }),
+            )),
+            Ok(WasiRunOutcome::Cancelled) => Ok((
+                "succeeded".into(),
+                json!({
+                    "exit_code": 130,
+                    "stdout_b64": stdout_b64,
+                    "stderr_b64": stderr_b64,
+                    "stdout_truncated": run.stdout_truncated,
+                    "stderr_truncated": run.stderr_truncated,
+                    "cancelled": true,
+                }),
+            )),
+            Err(reason) => Ok((
+                "failed".into(),
+                json!({
+                    "exit_code": 126,
+                    "reason": reason,
+                    "stdout_b64": stdout_b64,
+                    "stderr_b64": stderr_b64,
+                    "stdout_truncated": run.stdout_truncated,
+                    "stderr_truncated": run.stderr_truncated,
+                }),
+            )),
+        }
     }
 
     async fn answer(&self, call: GuestCall) -> Result<(String, Value)> {
@@ -1018,6 +1351,8 @@ mod tests {
                 runtime: self.invocation.child_tools.clone().unwrap(),
                 invocation: &self.invocation,
                 granted: &granted,
+                mounts: &self.handler.mounts,
+                deadline: tokio::time::Instant::now() + Duration::from_secs(30),
                 cancellation: CancellationToken::new(),
                 answered: AtomicU64::new(0),
             };
@@ -1166,7 +1501,7 @@ mod tests {
             mounts.extend(objects.as_ref().map(OpenObjects::mount));
             let request =
                 guest_request(&with_guest_paths(command, fixture.store.cas.base()), &mounts,
-                    &runtime.shell_tools(&tools), timeout_secs, fixture.child);
+                    &runtime.shell_tools(&tools), &[], timeout_secs, fixture.child);
             let frozen = FrozenInput {
                 command: command.into(), timeout_secs, shell: Digest::blake3(b""), mounts,
                 child_task_id: Some(fixture.child), tools,
@@ -1329,5 +1664,382 @@ mod tests {
         assert_eq!(result2["timed_out"], true, "{result2}");
         assert_eq!(result2["partial_output"], true, "{result2}");
         Ok(())
+    }
+
+    /// Minimal stub handler for testing installed-but-ungranted discovery without
+    /// pulling in the full browser subsystem.
+    struct StubBrowserTool {
+        kind: &'static str,
+        runs: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl NativeTaskHandler for StubBrowserTool {
+        fn descriptor(&self) -> Result<NativeTaskDescriptor> {
+            Ok(NativeTaskDescriptor {
+                kind: self.kind.into(),
+                definition_version: 1,
+                implementation_ref: ImplementationRef {
+                    plugin_id: EntityId::derived("stub-browser", self.kind.as_bytes()),
+                    artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
+                    registry_revision: 0,
+                },
+                role_revision: "stub-browser/1".into(),
+                authority_refs: vec![],
+                prompt_section: None,
+            })
+        }
+        async fn execute(&self, _: NativeTaskInvocation) -> Result<OperationRecord> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            Err(anyhow::anyhow!("stub browser tool must not be executed"))
+        }
+        async fn reconcile(&self, _: &TaskRecord, _: EntityId) -> Result<OperationRecord> {
+            Err(anyhow::anyhow!("unused"))
+        }
+    }
+
+    fn encode_leb_u32(mut value: u32, out: &mut Vec<u8>) {
+        loop {
+            let mut byte = (value & 0x7f) as u8;
+            value >>= 7;
+            if value != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if value == 0 {
+                break;
+            }
+        }
+    }
+
+    fn encode_wasm_section(id: u8, body: &[u8], out: &mut Vec<u8>) {
+        out.push(id);
+        encode_leb_u32(body.len() as u32, out);
+        out.extend_from_slice(body);
+    }
+
+    fn encode_wasm_str(text: &str, out: &mut Vec<u8>) {
+        encode_leb_u32(text.len() as u32, out);
+        out.extend_from_slice(text.as_bytes());
+    }
+
+    /// Valid WASI preview1 binary that prints `"hello <argv[1]>\n"` to stdout.
+    fn test_wasi_hello_argv_module() -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        // Types: 0=(i32,i32)->i32, 1=(i32,i32,i32,i32)->i32, 2=()->()
+        let types = vec![
+            3,
+            0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+            0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+            0x60, 0, 0,
+        ];
+        encode_wasm_section(1, &types, &mut wasm);
+
+        let mut imports = vec![3];
+        for (name, ty) in [("args_sizes_get", 0u8), ("args_get", 0), ("fd_write", 1)] {
+            encode_wasm_str("wasi_snapshot_preview1", &mut imports);
+            encode_wasm_str(name, &mut imports);
+            imports.extend_from_slice(&[0x00, ty]);
+        }
+        encode_wasm_section(2, &imports, &mut wasm);
+        encode_wasm_section(3, &[1, 2], &mut wasm);
+        encode_wasm_section(5, &[1, 0x00, 1], &mut wasm);
+
+        let mut exports = vec![2];
+        encode_wasm_str("memory", &mut exports);
+        exports.extend_from_slice(&[0x02, 0]);
+        encode_wasm_str("_start", &mut exports);
+        exports.extend_from_slice(&[0x00, 3]);
+        encode_wasm_section(7, &exports, &mut wasm);
+
+        // Locals: 2 x i32 (0 = ptr, 1 = len).
+        let mut body = vec![1, 2, 0x7f];
+        // args_sizes_get(16, 20)
+        body.extend_from_slice(&[0x41, 16, 0x41, 20, 0x10, 0, 0x1a]);
+        // args_get(256, 512)
+        body.extend_from_slice(&[0x41, 0x80, 0x02, 0x41, 0x80, 0x04, 0x10, 1, 0x1a]);
+        // if i32.load(16) >= 2 { ptr = i32.load(260); len = strlen(ptr); }
+        body.extend_from_slice(&[
+            0x41, 16, 0x28, 2, 0, 0x41, 2, 0x4d, // i32.ge_u
+            0x04, 0x40, // if
+            0x41, 0x84, 0x02, 0x28, 2, 0, 0x21, 0, // local.set 0 (i32.load(260))
+            0x02, 0x40, // block
+            0x03, 0x40, // loop
+            0x20, 0, 0x20, 1, 0x6a, 0x2d, 0, 0, 0x45, // i32.eqz(i32.load8_u(ptr + len))
+            0x0d, 1, // br_if 1 (break block)
+            0x20, 1, 0x41, 1, 0x6a, 0x21, 1, // len += 1
+            0x0c, 0, // br 0 (continue loop)
+            0x0b, // end loop
+            0x0b, // end block
+            0x0b, // end if
+        ]);
+        // iov[0] = {0, 6} ("hello "), iov[1] = {ptr, len}, iov[2] = {6, 1} ("\n") at addr 64
+        body.extend_from_slice(&[
+            0x41, 0xc0, 0x00, 0x41, 0, 0x36, 2, 0, // [64] = 0
+            0x41, 0xc4, 0x00, 0x41, 6, 0x36, 2, 0, // [68] = 6
+            0x41, 0xc8, 0x00, 0x20, 0, 0x36, 2, 0, // [72] = ptr
+            0x41, 0xcc, 0x00, 0x20, 1, 0x36, 2, 0, // [76] = len
+            0x41, 0xd0, 0x00, 0x41, 6, 0x36, 2, 0, // [80] = 6
+            0x41, 0xd4, 0x00, 0x41, 1, 0x36, 2, 0, // [84] = 1
+        ]);
+        // fd_write(1, 64, 3, 32)
+        body.extend_from_slice(&[0x41, 1, 0x41, 0xc0, 0x00, 0x41, 3, 0x41, 32, 0x10, 2, 0x1a, 0x0b]);
+
+        let mut code = vec![1];
+        encode_leb_u32(body.len() as u32, &mut code);
+        code.extend_from_slice(&body);
+        encode_wasm_section(10, &code, &mut wasm);
+
+        let payload = b"hello \n";
+        let mut data = vec![1, 0x00, 0x41, 0, 0x0b];
+        encode_leb_u32(payload.len() as u32, &mut data);
+        data.extend_from_slice(payload);
+        encode_wasm_section(11, &data, &mut wasm);
+        wasm
+    }
+
+    /// Valid WASI preview1 binary that loops forever (tests timeout enforcement).
+    fn test_wasi_spin_module() -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        encode_wasm_section(1, &[1, 0x60, 0, 0], &mut wasm);
+        encode_wasm_section(3, &[1, 0], &mut wasm);
+        encode_wasm_section(5, &[1, 0x00, 1], &mut wasm);
+        let mut exports = vec![2];
+        encode_wasm_str("memory", &mut exports);
+        exports.extend_from_slice(&[0x02, 0]);
+        encode_wasm_str("_start", &mut exports);
+        exports.extend_from_slice(&[0x00, 0]);
+        encode_wasm_section(7, &exports, &mut wasm);
+        // local_count=0, loop, br 0, end, end
+        encode_wasm_section(10, &[1, 6, 0, 0x03, 0x40, 0x0c, 0, 0x0b, 0x0b], &mut wasm);
+        wasm
+    }
+
+    /// Valid WASI preview1 binary that writes > MAX_LOCAL_WASM_OUTPUT_BYTES to stdout.
+    fn test_wasi_flood_module() -> Vec<u8> {
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        encode_wasm_section(
+            1,
+            &[2, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0],
+            &mut wasm,
+        );
+        let mut imports = vec![1];
+        encode_wasm_str("wasi_snapshot_preview1", &mut imports);
+        encode_wasm_str("fd_write", &mut imports);
+        imports.extend_from_slice(&[0x00, 0x00]);
+        encode_wasm_section(2, &imports, &mut wasm);
+        encode_wasm_section(3, &[1, 1], &mut wasm);
+        encode_wasm_section(5, &[1, 0x00, 1], &mut wasm);
+        let mut exports = vec![2];
+        encode_wasm_str("memory", &mut exports);
+        exports.extend_from_slice(&[0x02, 0]);
+        encode_wasm_str("_start", &mut exports);
+        exports.extend_from_slice(&[0x00, 1]);
+        encode_wasm_section(7, &exports, &mut wasm);
+
+        // Write 4096 bytes x 600 iterations = 2.4 MiB (> 2 MiB pipe cap).
+        let mut body = vec![1, 1, 0x7f]; // local 0: counter
+        body.extend_from_slice(&[
+            0x41, 0xd8, 0x04, 0x21, 0, // local.set 0 = 600
+            0x03, 0x40, // loop
+            0x41, 1, 0x41, 0, 0x41, 1, 0x41, 8, 0x10, 0, 0x1a, // fd_write(1, 0, 1, 8)
+            0x20, 0, 0x41, 1, 0x6b, 0x22, 0, // local.tee 0 (counter - 1)
+            0x0d, 0, // br_if 0
+            0x0b, // end loop
+            0x0b, // end func
+        ]);
+        let mut code = vec![1];
+        encode_leb_u32(body.len() as u32, &mut code);
+        code.extend_from_slice(&body);
+        encode_wasm_section(10, &code, &mut wasm);
+
+        let mut data_bytes = Vec::with_capacity(16 + 4096);
+        data_bytes.extend_from_slice(&16u32.to_le_bytes());
+        data_bytes.extend_from_slice(&4096u32.to_le_bytes());
+        data_bytes.extend_from_slice(&[0u8; 8]);
+        data_bytes.extend_from_slice(&[b'A'; 4096]);
+        let mut data = vec![1, 0x00, 0x41, 0, 0x0b];
+        encode_leb_u32(data_bytes.len() as u32, &mut data);
+        data.extend_from_slice(&data_bytes);
+        encode_wasm_section(11, &data, &mut wasm);
+        wasm
+    }
+
+    #[test]
+    fn builtin_read_tools_expose_valid_unique_shell_commands() -> Result<()> {
+        let (dir, store, _, _, _) = store_with_subject("bash-builtin-cmds")?;
+        let node = Arc::new(Mutex::new(shenko_node::Node::open(&dir.join("node"))?));
+        let catalog = Arc::new(shenko_awareness_core::CognitionCatalog::new(node));
+        let knowledge = Arc::new(shenko_awareness_core::SelfKnowledgeProvider::new("test", "test"));
+        let handlers: Vec<(&str, Box<dyn NativeTaskHandler>)> = vec![
+            ("history", Box::new(crate::history_task::HistoryHandler::new(Arc::clone(&store)))),
+            ("memory", Box::new(crate::memory_task::MemoryHandler::new(Arc::clone(&store)))),
+            ("cognition", Box::new(crate::cognition_query::CognitionQueryHandler::list(Arc::clone(&store), Arc::clone(&catalog)))),
+            ("cognition-evidence", Box::new(crate::cognition_query::CognitionQueryHandler::evidence(Arc::clone(&store), Arc::clone(&catalog)))),
+            ("cognition-read", Box::new(crate::cognition_task::CognitionReadHandler::new(Arc::clone(&store), catalog))),
+            ("errors", Box::new(crate::runtime_error::ErrorsReadHandler::new(Arc::clone(&store)))),
+            ("issues", Box::new(crate::runtime_error::IssueSubmitHandler::new(Arc::clone(&store), dir.join("issues")))),
+            ("self-knowledge", Box::new(crate::self_knowledge_task::SelfKnowledgeHandler::new(Arc::clone(&store), knowledge))),
+        ];
+        let mut seen = BTreeSet::new();
+        for (expected, handler) in handlers {
+            let cmd = handler.shell_command().with_context(|| format!("missing shell_command for {expected}"))?;
+            assert_eq!(cmd.name, expected);
+            cmd.validate()?;
+            assert!(seen.insert(cmd.name), "duplicate shell command {expected}");
+        }
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ungranted_installed_commands_report_honest_delegation_hints() -> Result<()> {
+        let path = std::env::var("SHENKO_BASH_WASM").context("SHENKO_BASH_WASM is not set")?;
+        let fixture = fixture("bash-ungranted-hints", 10).await?;
+        let browser_runs = Arc::new(AtomicUsize::new(0));
+        for kind in ["browser.session", "browser.page"] {
+            let stub: Arc<dyn NativeTaskHandler> =
+                Arc::new(StubBrowserTool { kind, runs: Arc::clone(&browser_runs) });
+            fixture.supervisor.spawn(NativeTaskHandlerPlugin, stub).await?;
+        }
+        let runtime = fixture.invocation.child_tools.clone().context("child_tools")?;
+        let granted = vec![ModelChildTool { kind: "test.echo".into(), definition_version: 1 }];
+        let granted_shell = runtime.shell_tools(&granted);
+        let hints = available_via_delegation(runtime.as_ref(), &granted, &granted_shell);
+        assert_eq!(
+            hints,
+            vec![AvailableViaDelegation {
+                name: "browser".into(),
+                kinds: vec!["browser.page".into(), "browser.session".into()],
+            }]
+        );
+
+        let module = Arc::new(PreparedModule::new(&std::fs::read(path)?)?);
+        let mounts = fixture.handler.mounts.clone();
+        let request = guest_request(
+            "browser open https://example.com",
+            &mounts,
+            &granted_shell,
+            &hints,
+            30,
+            fixture.child,
+        );
+        let prepared = Prepared {
+            frozen: FrozenInput {
+                command: "browser open https://example.com".into(),
+                timeout_secs: 30,
+                shell: Digest::blake3(b""),
+                mounts,
+                child_task_id: Some(fixture.child),
+                tools: granted,
+            },
+            module,
+            request: serde_json::to_vec(&request)?,
+            objects: None,
+        };
+        let mut invocation = fixture.invocation();
+        invocation.operation_id = EntityId::new();
+        let (result, outcome, _) = fixture.handler.run_shell(&invocation, runtime, prepared).await?;
+        assert_eq!((result["exit_code"].as_i64(), outcome), (Some(127), OperationOutcome::Failed));
+        let stderr = result["stderr"].as_str().context("stderr string")?;
+        assert!(
+            stderr.contains("browser is installed on this node (browser.*: browser.page, browser.session) but not granted to this shell; grant those tools to a model child to use it."),
+            "{stderr}"
+        );
+        assert_eq!(browser_runs.load(Ordering::SeqCst), 0);
+        fixture.finish().await
+    }
+
+    #[tokio::test]
+    async fn local_bin_wasm_executes_on_path_and_enforces_sandbox_bounds() -> Result<()> {
+        let path = std::env::var("SHENKO_BASH_WASM").context("SHENKO_BASH_WASM is not set")?;
+        let fixture = fixture("bash-local-wasm-path", 10).await?;
+        let home = fixture.handler.mounts[0].source.clone();
+        let bin_dir = home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin_dir)?;
+        let hello_wasm = test_wasi_hello_argv_module();
+        std::fs::write(bin_dir.join("hello.wasm"), &hello_wasm)?;
+        std::fs::write(bin_dir.join("bare"), &hello_wasm)?;
+        std::fs::write(bin_dir.join("notwasm"), b"plain text, not wasm")?;
+        std::fs::write(bin_dir.join("spin.wasm"), test_wasi_spin_module())?;
+        #[cfg(unix)]
+        {
+            let outside = fixture.dir.join("outside.wasm");
+            std::fs::write(&outside, &hello_wasm)?;
+            std::os::unix::fs::symlink(&outside, bin_dir.join("escape.wasm"))?;
+        }
+
+        // Direct bridge confinement checks: path traversal, symlink escape, non-wasm.
+        let bridge_answers = fixture
+            .converse(&[
+                json!({"wasm_bin": "../outside.wasm", "args": [], "stdin_b64": ""}),
+                json!({"wasm_bin": "notwasm", "args": [], "stdin_b64": ""}),
+                #[cfg(unix)]
+                json!({"wasm_bin": "escape.wasm", "args": [], "stdin_b64": ""}),
+            ])
+            .await?;
+        assert_eq!(bridge_answers[0]["outcome"], "failed", "{bridge_answers:?}");
+        assert_eq!(bridge_answers[0]["result"]["exit_code"], 126);
+        assert_eq!(bridge_answers[1]["outcome"], "failed", "{bridge_answers:?}");
+        assert_eq!(bridge_answers[1]["result"]["exit_code"], 126);
+        #[cfg(unix)]
+        {
+            assert_eq!(bridge_answers[2]["outcome"], "failed", "{bridge_answers:?}");
+            assert_eq!(bridge_answers[2]["result"]["exit_code"], 126);
+        }
+
+        // Bounded output cap check.
+        let flood = run_local_wasm_binary(
+            &test_wasi_flood_module(),
+            fixture.handler.mounts.clone(),
+            vec!["flood".into()],
+            vec![],
+            Duration::from_secs(10),
+            WasiCancellation::default(),
+        );
+        assert!(flood.stdout_truncated, "expected stdout cap overflow");
+        assert!(flood.stdout.len() <= MAX_LOCAL_WASM_OUTPUT_BYTES);
+
+        // End-to-end invocation inside real bash.wasm via $PATH (`hello arg1` and `bare arg2`).
+        let module = Arc::new(PreparedModule::new(&std::fs::read(path)?)?);
+        let run = async |command: &str, timeout_secs: u64| {
+            let runtime = fixture.invocation.child_tools.clone().context("child_tools")?;
+            let tools = vec![ModelChildTool { kind: "test.echo".into(), definition_version: 1 }];
+            let mounts = fixture.handler.mounts.clone();
+            let request = guest_request(
+                command,
+                &mounts,
+                &runtime.shell_tools(&tools),
+                &[],
+                timeout_secs,
+                fixture.child,
+            );
+            let prepared = Prepared {
+                frozen: FrozenInput {
+                    command: command.into(),
+                    timeout_secs,
+                    shell: Digest::blake3(b""),
+                    mounts,
+                    child_task_id: Some(fixture.child),
+                    tools,
+                },
+                module: Arc::clone(&module),
+                request: serde_json::to_vec(&request)?,
+                objects: None,
+            };
+            let mut invocation = fixture.invocation();
+            invocation.operation_id = EntityId::new();
+            fixture.handler.run_shell(&invocation, runtime, prepared).await
+        };
+
+        let (result, outcome, _) = run("hello arg1 && bare arg2 | tr a-z A-Z", 30).await?;
+        assert_eq!(outcome, OperationOutcome::Succeeded, "{result}");
+        assert_eq!(result["stdout"], "hello arg1\nHELLO ARG2\n", "{result}");
+
+        // Timeout bound check: spinning local wasm stops within bash timeout.
+        let (result, outcome, _) = run("spin", 2).await?;
+        assert_ne!(outcome, OperationOutcome::Succeeded, "{result}");
+        fixture.finish().await
     }
 }

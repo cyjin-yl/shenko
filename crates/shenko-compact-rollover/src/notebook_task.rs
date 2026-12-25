@@ -25,7 +25,7 @@ use shenko_context_policy::{
     RolloverRequest,
 };
 use shenko_store::Store;
-use shenko_kernel::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+use shenko_kernel::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation, task::ShellCommand};
 use shenko_types::{
     commit::CommitRef,
     effect::{
@@ -546,6 +546,13 @@ fn json_number(revision: u64) -> serde_json::Value {
 impl NativeTaskHandler for ContextNotebookHandler {
     fn input_schema(&self) -> serde_json::Value {
         shenko_types::tool::parameters_for::<NotebookInput>()
+    }
+
+    fn shell_command(&self) -> Option<ShellCommand> {
+        Some(ShellCommand {
+            name: "notebook".into(),
+            positional: vec!["op".into(), "text".into()],
+        })
     }
 
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {

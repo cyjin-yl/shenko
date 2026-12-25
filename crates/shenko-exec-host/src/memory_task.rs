@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use shenko_memory::{MemoryBackend, MemoryHit, MemorySupersessionStatus, RecallQuery, StoreMemoryBackend};
 use shenko_store::Store;
-use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation, ShellCommand};
 use shenko_types::plugin_runtime::{CapabilityUsability, NativeCapabilityDeclaration};
 use shenko_types::{
     commit::CommitRef,
@@ -498,6 +498,13 @@ impl MemoryHandler {
 impl NativeTaskHandler for MemoryHandler {
     fn input_schema(&self) -> serde_json::Value {
         shenko_types::tool::parameters_for::<MemoryInput>()
+    }
+
+    fn shell_command(&self) -> Option<ShellCommand> {
+        Some(ShellCommand {
+            name: "memory".into(),
+            positional: vec!["op".into(), "query".into()],
+        })
     }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {

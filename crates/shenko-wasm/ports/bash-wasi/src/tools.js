@@ -4,19 +4,21 @@ import * as host from "host";
 import * as os from "qjs:os";
 import * as std from "qjs:std";
 import { defineCommand } from "just-bash/browser";
+import { latin1 } from "./globals.js";
 
 const ok = (stdout) => ({ stdout, stderr: "", exitCode: 0 });
 const failed = (stderr, exitCode = 1) => ({ stdout: "", stderr: `${stderr}\n`, exitCode });
+const LOCAL_BIN_PREFIX = "/home/.local/bin/";
 
 class UsageError extends Error {}
 
-function connect() {
+function connectStream() {
   const fd = Number(std.getenv("SHENKO_HOST_STREAM"));
   let sequence = 0;
   let rest = new Uint8Array(0);
-  return function call(kind, version, input) {
+  return function send(payload) {
     const id = ++sequence;
-    const line = host.utf8Encode(`${JSON.stringify({ id, kind, version, input })}\n`);
+    const line = host.utf8Encode(`${JSON.stringify({ id, ...payload })}\n`);
     for (let at = 0; at < line.length;) {
       const sent = os.write(fd, line.buffer, at, line.length - at);
       if (sent <= 0) throw new Error("the host closed the tool stream");
@@ -41,8 +43,55 @@ function connect() {
     for (const chunk of chunks) { whole.set(chunk, at); at += chunk.length; }
     const answer = JSON.parse(host.utf8Decode(whole));
     if (answer.id !== id) throw new Error("the host answered another call");
-    if (answer.outcome !== "succeeded") throw new Error(explain(answer));
-    return answer.result;
+    return answer;
+  };
+}
+
+function stdinToBytes(stdin) {
+  if (!stdin) return new Uint8Array(0);
+  for (let i = 0; i < stdin.length; i++) {
+    if (stdin.charCodeAt(i) > 255) return host.utf8Encode(stdin);
+  }
+  return Uint8Array.from(stdin, (ch) => ch.charCodeAt(0));
+}
+
+function base64ToBytes(encoded) {
+  if (!encoded) return new Uint8Array(0);
+  return Uint8Array.from(atob(encoded), (ch) => ch.charCodeAt(0));
+}
+
+function createLocalWasmRunner(send) {
+  return async function runLocalWasm(ctx, path, args, stdin) {
+    if (!path.startsWith(LOCAL_BIN_PREFIX)) return null;
+    const name = path.slice(LOCAL_BIN_PREFIX.length);
+    if (!name || name.includes("/") || name === "." || name === "..") return null;
+    let bytes;
+    try {
+      bytes = await ctx.fs.readFileBuffer(path);
+    } catch {
+      return null;
+    }
+    // Only intercept WebAssembly binaries (\0asm); plain scripts run as bash.
+    if (bytes.length < 4 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
+      return null;
+    }
+    const stdinBytes = stdinToBytes(stdin);
+    const stdin_b64 = stdinBytes.length ? btoa(latin1(stdinBytes)) : "";
+    const answer = send({ wasm_bin: name, args, stdin_b64 });
+    const result = answer.result ?? {};
+    const stdout = result.stdout_b64 ? atob(result.stdout_b64) : "";
+    let stderr = result.stderr_b64 ? host.utf8Decode(base64ToBytes(result.stderr_b64)) : "";
+    if (result.stdout_truncated) stderr += `${name}: stdout exceeded capture limit and was truncated\n`;
+    if (result.stderr_truncated) stderr += `${name}: stderr exceeded capture limit and was truncated\n`;
+    if (answer.outcome !== "succeeded") {
+      const reason = result.reason ?? explain(answer);
+      stderr += `${name}: ${reason}\n`;
+      return { stdout, stderr, exitCode: result.exit_code ?? 126, stdoutKind: "bytes" };
+    }
+    if (result.timed_out && !stderr) {
+      stderr += `${name}: stopped at time limit\n`;
+    }
+    return { stdout, stderr, exitCode: result.exit_code ?? 0, stdoutKind: "bytes" };
   };
 }
 
@@ -70,8 +119,23 @@ function text(result) {
   return shown.endsWith("\n") ? shown : `${shown}\n`;
 }
 
+function schemaVariant(schema) {
+  if (!schema) return { type: "string" };
+  if (schema.type) {
+    const type = [].concat(schema.type).find((one) => one !== "null") ?? "string";
+    return { ...schema, type };
+  }
+  const branches = schema.anyOf ?? schema.oneOf;
+  if (Array.isArray(branches)) {
+    const branch = branches.find((one) => one && one.type !== "null");
+    if (branch) return schemaVariant(branch);
+  }
+  return { ...schema, type: "string" };
+}
+
 function convert(name, value, schema) {
-  const type = [].concat(schema?.type ?? "string").find((one) => one !== "null");
+  const resolved = schemaVariant(schema);
+  const type = resolved.type;
   if (type === "integer" || type === "number") {
     const number = Number(value);
     if (value === "" || Number.isNaN(number)) throw new UsageError(`--${name} needs a number`);
@@ -85,7 +149,7 @@ function convert(name, value, schema) {
     try {
       return JSON.parse(value);
     } catch {
-      if (type === "array") return value.split(",").map((item) => convert(name, item, schema.items));
+      if (type === "array") return value.split(",").map((item) => convert(name, item, resolved.items));
       throw new UsageError(`--${name} needs JSON`);
     }
   }
@@ -107,7 +171,7 @@ function readArguments(command, args, ctx) {
     let value = inline;
     if (value === undefined) {
       const next = args[at + 1];
-      if (properties[name].type === "boolean" && next !== "true" && next !== "false") value = "true";
+      if (schemaVariant(properties[name]).type === "boolean" && next !== "true" && next !== "false") value = "true";
       else if (next === undefined) throw new UsageError(`--${flag} needs a value`);
       else { value = next; at++; }
     }
@@ -134,7 +198,7 @@ function usage(command) {
   const options = Object.entries(properties).filter(([name]) => !command.positional.includes(name));
   return `usage: ${[command.name, ...command.positional.map((name) => `<${name}>`)].join(" ")}` +
     options.map(([name, schema]) =>
-      `\n  --${name.replaceAll("_", "-")} ${[].concat(schema.type ?? "string").join("|")}` +
+      `\n  --${name.replaceAll("_", "-")} ${schemaVariant(schema).type}` +
       (schema.description ? `  ${schema.description}` : "")).join("");
 }
 
@@ -313,18 +377,55 @@ function browserCommand(call, versions, { cwd, child }, files) {
   });
 }
 
+export function delegationHints(stderr, available = []) {
+  if (!stderr || !Array.isArray(available) || !available.length) return "";
+  const byName = new Map(available.map((entry) => [entry.name, entry]));
+  const seen = new Set();
+  const lines = [];
+  const pattern = /^(?:bash: (?:line \d+: )?)?([A-Za-z0-9._-]+): command not found$/gm;
+  let match;
+  while ((match = pattern.exec(stderr)) !== null) {
+    const name = match[1];
+    if (seen.has(name)) continue;
+    const entry = byName.get(name);
+    if (!entry) continue;
+    seen.add(name);
+    const kinds = Array.isArray(entry.kinds) ? entry.kinds : [];
+    const label = name === "browser"
+      ? (kinds.length ? `browser.*: ${kinds.join(", ")}` : "browser.*")
+      : kinds.join(", ");
+    const target = name === "browser" || kinds.length > 1 ? "those tools" : "it";
+    lines.push(`${name} is installed on this node (${label}) but not granted to this shell; grant ${target} to a model child to use it.`);
+  }
+  return lines.length ? `${lines.join("\n")}\n` : "";
+}
+
 export function toolCommands(request, files) {
-  const call = connect();
+  const send = connectStream();
+  const call = (kind, version, input) => {
+    const answer = send({ kind, version, input });
+    if (answer.outcome !== "succeeded") throw new Error(explain(answer));
+    return answer.result;
+  };
   const versions = request.kinds;
+  const available = Array.isArray(request.available_via_delegation) ? request.available_via_delegation : [];
   const commands = request.commands.map((entry) =>
     command(entry.name, usage(entry), async (args, ctx) =>
       ok(text(call(entry.kind, entry.version, readArguments(entry, args, ctx))))));
   const kinds = Object.keys(versions);
-  const listed = [
+  const listedParts = [
     "usage: tool <kind> '<json input>'",
     `kinds: ${kinds.join(", ") || "none"}`,
     ...request.commands.map((entry) => usage(entry).replace("usage: ", "")),
-  ].join("\n");
+  ];
+  if (available.length) {
+    listedParts.push(
+      `installed on this node (not granted here; grant to a model child): ${available.map((entry) =>
+        `${entry.name} (${entry.name === "browser" ? "browser.*" : (entry.kinds ?? []).join(", ")})`
+      ).join(", ")}`
+    );
+  }
+  const listed = listedParts.join("\n");
   commands.push(command("tool", listed,
     async ([kind, ...words], ctx) => {
       if (!kind) return ok(`${listed}\n`);
@@ -341,5 +442,5 @@ export function toolCommands(request, files) {
   if (kinds.some((kind) => kind.startsWith("browser."))) {
     commands.push(browserCommand(call, versions, request, files));
   }
-  return commands;
+  return { commands, runLocalWasm: createLocalWasmRunner(send) };
 }

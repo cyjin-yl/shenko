@@ -78,6 +78,17 @@ const fixes = [
     'catch(C){if(C instanceof we||C instanceof _e)throw C;let g=C instanceof Error?C.message:String(C),w=C instanceof x?x.EXIT_CODE:2;return{stdout:h.getOutput(),stderr:`awk: ${g}\n`,exitCode:w}}',
     'catch(C){if(C instanceof we||C instanceof _e)throw C;if(C instanceof x&&C.limitType==="time"){C.stdout=h.getOutput();throw C}let g=C instanceof Error?C.message:String(C),w=C instanceof x?x.EXIT_CODE:2;return{stdout:h.getOutput(),stderr:`awk: ${g}\n`,exitCode:w}}',
   ],
+  // Discover `/home/.local/bin/<name>.wasm` on PATH when `<name>` is not a
+  // builtin or granted tool verb.
+  ['let l=`${o.startsWith("/")?o:t.fs.resolvePath(t.state.cwd,o)}/${e}`;if(await t.fs.exists(l))try{',
+    'let l=`${o.startsWith("/")?o:t.fs.resolvePath(t.state.cwd,o)}/${e}`;' +
+    'if(!await t.fs.exists(l)&&o==="/home/.local/bin"&&!e.endsWith(".wasm")&&await t.fs.exists(`${l}.wasm`))l=`${l}.wasm`;' +
+    'if(await t.fs.exists(l))try{'],
+  // Delegate `/home/.local/bin/*.wasm` binaries to the host WASI runner while
+  // keeping regular shell scripts executable via the interpreter.
+  ['async function OD(t,e,n,r,s){let i;try{i=await t.fs.readFile(e)}catch(l){return k(l),ee(`bash: ${e}: No such file or directory\n`,127)}',
+    'async function OD(t,e,n,r,s){if(globalThis.__shenkoRunWasm){let w=await globalThis.__shenkoRunWasm(t,e,n,r);if(w)return w}' +
+    'let i;try{i=await t.fs.readFile(e)}catch(l){return k(l),ee(`bash: ${e}: No such file or directory\n`,127)}'],
 ];
 let text = readFileSync(file, "utf8");
 for (const [from, to] of fixes) {

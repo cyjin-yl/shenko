@@ -852,12 +852,162 @@ impl ToolHandler {
     }
 }
 
+/// Normalize a plugin ID or MCP tool name into a lowercase kebab-case slug.
+fn normalize_cli_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    for (index, &ch) in chars.iter().enumerate() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && index > 0 {
+                let prev = chars[index - 1];
+                let next_is_lower = chars.get(index + 1).is_some_and(char::is_ascii_lowercase);
+                if (prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase() && next_is_lower))
+                    && !out.is_empty()
+                    && !out.ends_with('-')
+                {
+                    out.push('-');
+                }
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+fn truncate_cli_name(mut name: String, max_len: usize) -> String {
+    if name.len() > max_len {
+        name.truncate(max_len);
+    }
+    while name.ends_with('-') {
+        name.pop();
+    }
+    name
+}
+
+fn schema_is_string(schema: &Value) -> bool {
+    if let Some(ty) = schema.get("type") {
+        if ty.as_str() == Some("string") {
+            return true;
+        }
+        if let Some(arr) = ty.as_array() {
+            let mut non_null = arr.iter().filter_map(Value::as_str).filter(|s| *s != "null");
+            if non_null.next() == Some("string") && non_null.next().is_none() {
+                return true;
+            }
+        }
+    }
+    if let Some(branches) =
+        schema.get("anyOf").or_else(|| schema.get("oneOf")).and_then(Value::as_array)
+    {
+        let non_null: Vec<_> = branches
+            .iter()
+            .filter(|branch| branch.get("type").and_then(Value::as_str) != Some("null"))
+            .collect();
+        if non_null.len() == 1 {
+            return schema_is_string(non_null[0]);
+        }
+    }
+    false
+}
+
+fn synthesized_positional(input_schema: &Value) -> Vec<String> {
+    let Some(required) = input_schema.get("required").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if required.len() != 1 {
+        return Vec::new();
+    }
+    let Some(field) = required[0].as_str() else {
+        return Vec::new();
+    };
+    let Some(prop) = input_schema.get("properties").and_then(|props| props.get(field)) else {
+        return Vec::new();
+    };
+    if schema_is_string(prop) { vec![field.to_owned()] } else { Vec::new() }
+}
+
+/// Deterministic, collision-checked shell command for an MCP plugin tool.
+/// Explicit `tool.command` declarations always take precedence; tools without
+/// one receive a canonical `<plugin>-<tool>` verb validated against shell
+/// builtins and sibling tools.
+pub fn synthesized_shell_command(manifest: &package::Manifest, target: &Tool) -> Option<ShellCommand> {
+    if let Some(explicit) = &target.command {
+        return Some(explicit.clone());
+    }
+    let plugin_slug = normalize_cli_slug(&manifest.id);
+    let mut used: BTreeSet<String> = manifest
+        .tools
+        .iter()
+        .filter_map(|tool| tool.command.as_ref().map(|cmd| cmd.name.clone()))
+        .collect();
+    let mut auto_tools: Vec<&Tool> = manifest
+        .tools
+        .iter()
+        .filter(|tool| tool.command.is_none())
+        .collect();
+    auto_tools.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.version.cmp(&b.version)));
+
+    for tool in auto_tools {
+        let tool_slug = {
+            let from_mcp = normalize_cli_slug(&tool.mcp_tool);
+            if from_mcp.is_empty() { normalize_cli_slug(&tool.kind) } else { from_mcp }
+        };
+        let combined = if plugin_slug.is_empty() {
+            tool_slug
+        } else if tool_slug.is_empty() {
+            plugin_slug.clone()
+        } else if tool_slug == plugin_slug || tool_slug.starts_with(&format!("{plugin_slug}-")) {
+            tool_slug
+        } else {
+            format!("{plugin_slug}-{tool_slug}")
+        };
+        let mut candidate = if combined.starts_with(|c: char| c.is_ascii_lowercase()) {
+            combined
+        } else if combined.is_empty() {
+            "mcp-tool".into()
+        } else {
+            format!("mcp-{combined}")
+        };
+        candidate = truncate_cli_name(candidate, 64);
+        let is_valid_name = |name: &str| {
+            ShellCommand { name: name.to_owned(), positional: Vec::new() }.validate().is_ok()
+        };
+        if !is_valid_name(&candidate) {
+            candidate = truncate_cli_name(format!("mcp-{candidate}"), 64);
+        }
+        if used.contains(&candidate) || !is_valid_name(&candidate) {
+            let hash = Digest::blake3(format!("{}:{}", tool.kind, tool.version).as_bytes());
+            let suffix = &hash.hex()[..6];
+            let stem = truncate_cli_name(candidate, 64 - 1 - suffix.len());
+            candidate = format!("{stem}-{suffix}");
+        }
+        let command = ShellCommand {
+            name: candidate.clone(),
+            positional: synthesized_positional(&tool.input_schema),
+        };
+        if command.validate().is_ok()
+            && used.insert(candidate)
+            && tool.kind == target.kind
+            && tool.version == target.version
+        {
+            return Some(command);
+        }
+    }
+    None
+}
+
 #[async_trait]
 impl NativeTaskHandler for ToolHandler {
     fn joins_execution_on_cancel(&self) -> bool { true }
     fn descriptor(&self) -> Result<NativeTaskDescriptor> { Ok(descriptor(&self.active.process.installed, &self.tool)) }
     fn input_schema(&self) -> Value { self.tool.input_schema.clone() }
-    fn shell_command(&self) -> Option<ShellCommand> { self.tool.command.clone() }
+    fn shell_command(&self) -> Option<ShellCommand> {
+        synthesized_shell_command(&self.active.process.installed.package.manifest, &self.tool)
+    }
     fn subject_calls_directly(&self) -> bool { self.tool.effect == Effect::None }
     fn effect_contracts(&self) -> Result<Vec<EffectContract>> { Ok(effect_contracts(&self.active.process.installed, &self.tool)) }
     fn capabilities(&self) -> Vec<NativeCapabilityDeclaration> {
@@ -1148,4 +1298,104 @@ async fn pass<F: Fn()>(host: &mut Host<F>, seen: &mut Option<(i64, u64)>) -> boo
         tracing::warn!(error = %format!("{error:#}"), "could not follow the installed plugins; trying again");
     }
     result.is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use package::{Manifest, Run};
+
+    fn make_tool(kind: &str, mcp_tool: &str, schema: Value, command: Option<ShellCommand>) -> Tool {
+        Tool {
+            kind: kind.into(),
+            version: 1,
+            mcp_tool: mcp_tool.into(),
+            description: "tool".into(),
+            input_schema: schema,
+            effect: Effect::None,
+            timeout_secs: 60,
+            command,
+        }
+    }
+
+    #[test]
+    fn mcp_cli_verbs_are_deterministic_and_collision_safe() -> Result<()> {
+        let manifest = Manifest {
+            schema: package::MANIFEST_SCHEMA.into(),
+            id: "demo-mcp".into(),
+            version: "1.0.0".into(),
+            description: "demo".into(),
+            run: Run { program: "/bin/true".into(), args: vec![], env: vec![] },
+            tools: vec![
+                // Explicit command must take priority.
+                make_tool(
+                    "demo.explicit",
+                    "explicit_call",
+                    json!({"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}),
+                    Some(ShellCommand { name: "demo-mcp-clash".into(), positional: vec!["q".into()] }),
+                ),
+                // Collides with explicit name above -> disambiguated deterministically.
+                make_tool(
+                    "demo.clash",
+                    "clash",
+                    json!({"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}),
+                    None,
+                ),
+                // CamelCase + single required string -> positional derived.
+                make_tool(
+                    "demo.camel",
+                    "listPullRequests",
+                    json!({"type": "object", "properties": {"repo": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["repo"]}),
+                    None,
+                ),
+                // Already prefixed with plugin id -> no duplicate prefix; multi-required -> flags only.
+                make_tool(
+                    "demo.prefixed",
+                    "demo_mcp_status",
+                    json!({"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "string"}}, "required": ["a", "b"]}),
+                    None,
+                ),
+                // Sibling slug collision (`foo_bar` vs `foo-bar`).
+                make_tool("demo.one", "foo_bar", json!({"type": "object", "properties": {}}), None),
+                make_tool("demo.two", "foo-bar", json!({"type": "object", "properties": {}}), None),
+            ],
+            provides: Default::default(),
+        };
+
+        let explicit = synthesized_shell_command(&manifest, &manifest.tools[0]).context("explicit")?;
+        assert_eq!(explicit.name, "demo-mcp-clash");
+        assert_eq!(explicit.positional, vec!["q"]);
+
+        let clash = synthesized_shell_command(&manifest, &manifest.tools[1]).context("clash")?;
+        assert!(clash.name.starts_with("demo-mcp-clash-"), "{clash:?}");
+        assert_eq!(clash.positional, vec!["query"]);
+        clash.validate()?;
+
+        let camel = synthesized_shell_command(&manifest, &manifest.tools[2]).context("camel")?;
+        assert_eq!(camel.name, "demo-mcp-list-pull-requests");
+        assert_eq!(camel.positional, vec!["repo"]);
+
+        let prefixed = synthesized_shell_command(&manifest, &manifest.tools[3]).context("prefixed")?;
+        assert_eq!(prefixed.name, "demo-mcp-status");
+        assert!(prefixed.positional.is_empty());
+
+        let one = synthesized_shell_command(&manifest, &manifest.tools[4]).context("one")?;
+        let two = synthesized_shell_command(&manifest, &manifest.tools[5]).context("two")?;
+        assert_eq!(one.name, "demo-mcp-foo-bar");
+        assert!(two.name.starts_with("demo-mcp-foo-bar-"), "{two:?}");
+        assert_ne!(one.name, two.name);
+        one.validate()?;
+        two.validate()?;
+
+        // Builtin collision (plugin id "grep" + tool "grep") -> prefixed with "mcp-".
+        let builtin_manifest = Manifest {
+            id: "grep".into(),
+            tools: vec![make_tool("custom.grep", "grep", json!({"type": "object", "properties": {}}), None)],
+            ..manifest
+        };
+        let safe = synthesized_shell_command(&builtin_manifest, &builtin_manifest.tools[0]).context("safe")?;
+        assert_eq!(safe.name, "mcp-grep");
+        safe.validate()?;
+        Ok(())
+    }
 }
