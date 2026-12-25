@@ -117,10 +117,12 @@ pub struct ShellCommand {
 
 /// Names a tool command cannot take: `tool` and `browser`, and every keyword,
 /// builtin and text command of the shell in `crates/shenko-wasm/ports/bash-wasi`.
+/// `history` is intentionally excluded: each sandbox run is a stateless single
+/// command with no shell history, leaving `history` available for `history.query`.
 const SHELL_NAMES: &str = "tool browser \
     if then else elif fi case esac for select while until do done in function time coproc \
     alias bg break builtin caller cd command compgen complete compopt continue declare dirs disown \
-    echo enable eval exec exit export false fc fg getopts hash help history jobs kill let local \
+    echo enable eval exec exit export false fc fg getopts hash help jobs kill let local \
     logout mapfile popd printf pushd pwd read readarray readonly return set shift shopt source \
     suspend test times trap true type typeset ulimit umask unalias unset wait \
     awk base64 basename bash cat chmod clear column comm cp cut date diff dirname du egrep env \
@@ -177,6 +179,12 @@ pub trait ChildToolRuntime: Send + Sync + 'static {
 
     /// The same tools with their input schema and shell command.
     fn shell_tools(&self, allowed: &[shenko_types::output::ModelChildTool]) -> Vec<ShellTool>;
+
+    /// Every currently installed tool definition on this node (read-only discovery
+    /// metadata; never grants authority).
+    fn installed_tools(&self) -> Vec<shenko_types::output::ModelChildTool> {
+        Vec::new()
+    }
 
     async fn call_tool(
         &self,

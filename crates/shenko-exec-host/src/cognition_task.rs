@@ -613,6 +613,13 @@ impl NativeTaskHandler for CognitionReadHandler {
         shenko_types::tool::parameters_for::<ReadInput>()
     }
 
+    fn shell_command(&self) -> Option<shenko_kernel::task::ShellCommand> {
+        Some(shenko_kernel::task::ShellCommand {
+            name: "cognition-read".into(),
+            positional: vec!["unit_id".into(), "revision".into()],
+        })
+    }
+
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
             kind: "cognition.unit.read".into(),

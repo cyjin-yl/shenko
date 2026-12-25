@@ -48,7 +48,7 @@ SHENKO_BASH_WASM=/path/to/new-directory/bash.wasm \
   everything outside the mounts is in memory.
 - `src/tools.js` turns granted tools into commands and talks to the host over
   the stream in `SHENKO_HOST_STREAM`.
-- `src/patch-just-bash.mjs` changes ten places in the published just-bash
-  bundle and fails if one of them no longer matches.
+- `src/patch-just-bash.mjs` patches the published just-bash bundle in exact-once
+  places and fails if one of them no longer matches.
 - `src/main.c`, `src/globals.js`, `src/zlib.js` supply what the bundle expects
   from its JavaScript host.
