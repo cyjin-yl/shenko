@@ -99,6 +99,8 @@ class NetworkConfig:
     allow_lan_cidrs: list[str] = field(default_factory=list)
     ssh_port_start: int = 22200
     ssh_port_end: int = 22999
+    mcp_port_start: int = 23200
+    mcp_port_end: int = 23999
     sync_ssh_hosts_plugin: bool = False
 
 
@@ -135,6 +137,8 @@ class PluginConfig:
             ],
             ssh_port_start=int(net_raw.get("ssh_port_start", 22200)),
             ssh_port_end=int(net_raw.get("ssh_port_end", 22999)),
+            mcp_port_start=int(net_raw.get("mcp_port_start", 23200)),
+            mcp_port_end=int(net_raw.get("mcp_port_end", 23999)),
             sync_ssh_hosts_plugin=bool(net_raw.get("sync_ssh_hosts_plugin", False)),
         )
         shared_raw = raw.get("shared_dir")

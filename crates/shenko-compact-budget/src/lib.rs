@@ -5,14 +5,15 @@
 //! call unit and a recent tail of whole units, and replaces the rest with
 //! pointers the history tools resolve by seq/event id. Raw events are untouched.
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use cordis_core::{Context, InjectSpec, Plugin, PreparedChange, Service};
 use shenko_context_policy::{
-    Availability, CONTRACT_VERSION, ContextInput, ContextPolicy, CostReport, HistoryItem,
-    ItemKind, ModelCaps, PolicyError, PolicyManifest, PolicyRegistry, PreparedWindow, TriggerInput,
-    WindowEntry, estimate_tokens, install_on, unit_is_unfinished, units,
-    unknown_call_pointer_suffix, unresolved_calls,
+    Availability, CONTRACT_VERSION, ContextInput, ContextPolicy, CostReport, HandoffDigestConfig,
+    HistoryItem, ItemKind, ModelCaps, PolicyError, PolicyManifest, PolicyRegistry, PreparedWindow,
+    TriggerInput, WindowEntry, compaction_handoff_digest, estimate_tokens, install_on,
+    unit_is_unfinished, units, unknown_call_pointer_suffix, unresolved_calls,
 };
 
 pub const POLICY_ID: &str = "budget-compact";
@@ -23,11 +24,31 @@ pub struct BudgetConfig {
     pub trigger_ratio: f32,
     /// Share of the model context the verbatim recent tail may use.
     pub recent_ratio: f32,
+    /// Attach a bounded structural handoff digest (recent conversations,
+    /// remember calls, and tool/task outcomes) to compacted pointer ranges.
+    pub include_handoff_digest: bool,
+    /// Character ceiling for one dropped range's handoff digest.
+    pub handoff_digest_max_chars: usize,
+    /// Distinct conversations outside the global recent tail that may retain
+    /// per-conversation recent anchor units (0 disables anchor retention).
+    pub anchor_conversations: usize,
+    /// Maximum recent units retained per anchored conversation.
+    pub anchor_units_per_conversation: usize,
+    /// Share of the model context available for per-conversation anchor units.
+    pub anchor_budget_ratio: f32,
 }
 
 impl Default for BudgetConfig {
     fn default() -> Self {
-        Self { trigger_ratio: 0.85, recent_ratio: 0.3 }
+        Self {
+            trigger_ratio: 0.85,
+            recent_ratio: 0.3,
+            include_handoff_digest: true,
+            handoff_digest_max_chars: 2400,
+            anchor_conversations: 4,
+            anchor_units_per_conversation: 2,
+            anchor_budget_ratio: 0.15,
+        }
     }
 }
 
@@ -47,6 +68,11 @@ impl BudgetCompact {
         serde_json::json!({
             "trigger_ratio": config.trigger_ratio,
             "recent_ratio": config.recent_ratio,
+            "include_handoff_digest": config.include_handoff_digest,
+            "handoff_digest_max_chars": config.handoff_digest_max_chars,
+            "anchor_conversations": config.anchor_conversations,
+            "anchor_units_per_conversation": config.anchor_units_per_conversation,
+            "anchor_budget_ratio": config.anchor_budget_ratio,
         })
     }
 
@@ -66,13 +92,47 @@ impl BudgetCompact {
                     .ok_or_else(|| format!("budget compact {key} must be a number")),
             }
         };
+        let boolean = |key: &str, fallback: bool| -> Result<bool, String> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| format!("budget compact {key} must be a boolean")),
+            }
+        };
+        let bounded = |key: &str, fallback: usize, max: usize| -> Result<usize, String> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n <= max)
+                    .ok_or_else(|| format!("budget compact {key} must be an integer in 0..={max}")),
+            }
+        };
         let config = BudgetConfig {
             trigger_ratio: ratio("trigger_ratio", default.trigger_ratio)?,
             recent_ratio: ratio("recent_ratio", default.recent_ratio)?,
+            include_handoff_digest: boolean("include_handoff_digest", default.include_handoff_digest)?,
+            handoff_digest_max_chars: bounded(
+                "handoff_digest_max_chars",
+                default.handoff_digest_max_chars,
+                16_384,
+            )?,
+            anchor_conversations: bounded("anchor_conversations", default.anchor_conversations, 32)?,
+            anchor_units_per_conversation: bounded(
+                "anchor_units_per_conversation",
+                default.anchor_units_per_conversation,
+                16,
+            )?,
+            anchor_budget_ratio: ratio("anchor_budget_ratio", default.anchor_budget_ratio)?,
         };
         let valid = |value: f32| value > 0.0 && value <= 1.0;
-        if !valid(config.trigger_ratio) || !valid(config.recent_ratio) {
-            return Err("budget compact ratios must be in (0, 1]".into());
+        if !valid(config.trigger_ratio)
+            || !valid(config.recent_ratio)
+            || !(0.0..=0.5).contains(&config.anchor_budget_ratio)
+        {
+            return Err("budget compact ratios must be in range".into());
         }
         Ok(config)
     }
@@ -93,6 +153,40 @@ fn pointer(slice: &[HistoryItem]) -> WindowEntry {
     WindowEntry::Pointer { from, to, note, tokens }
 }
 
+fn pointer_with_digest(
+    slice: &[HistoryItem],
+    include_digest: bool,
+    max_digest_chars: usize,
+    max_digest_tokens: u32,
+) -> WindowEntry {
+    let base = pointer(slice);
+    if !include_digest || max_digest_chars < 120 || max_digest_tokens < 40 {
+        return base;
+    }
+    let WindowEntry::Pointer { from, to, note, tokens } = base else {
+        unreachable!();
+    };
+    let char_cap = max_digest_chars.min((max_digest_tokens as usize).saturating_mul(2));
+    let digest_cfg = HandoffDigestConfig {
+        max_chars: char_cap,
+        ..HandoffDigestConfig::default()
+    };
+    let Some(digest) = compaction_handoff_digest(slice, &digest_cfg) else {
+        return WindowEntry::Pointer { from, to, note, tokens };
+    };
+    let candidate = format!("{note}\n{digest}");
+    let candidate_tokens = estimate_tokens(&candidate);
+    if candidate_tokens.saturating_sub(tokens) > max_digest_tokens {
+        return WindowEntry::Pointer { from, to, note, tokens };
+    }
+    WindowEntry::Pointer {
+        from,
+        to,
+        note: candidate,
+        tokens: candidate_tokens,
+    }
+}
+
 impl ContextPolicy for BudgetCompact {
     fn manifest(&self) -> PolicyManifest {
         PolicyManifest {
@@ -101,7 +195,7 @@ impl ContextPolicy for BudgetCompact {
             contract: CONTRACT_VERSION,
             requires: Vec::new(),
             provides: vec!["context.budget-window".into()],
-            summary: "Starts a new context window that keeps the system prefix, every unfinished call unit and a recent tail of whole units, and points at the rest.".into(),
+            summary: "Starts a new context window that keeps the system prefix, every unfinished call unit, per-conversation recent anchors and a recent tail of whole units, with bounded handoff digests on dropped ranges.".into(),
             dependencies: Vec::new(),
         }
     }
@@ -118,6 +212,7 @@ impl ContextPolicy for BudgetCompact {
         let items = input.items;
         let units = units(items);
         let unresolved = unresolved_calls(items);
+        let source_tokens: u32 = items.iter().fold(0_u32, |acc, item| acc.saturating_add(item.tokens));
         let system_units = units
             .iter()
             .take_while(|u| items[u.start..u.end].iter().all(|i| i.kind == ItemKind::System))
@@ -156,35 +251,156 @@ impl ContextPolicy for BudgetCompact {
             tail_start = index;
         }
 
-        let verbatim = |entries: &mut Vec<WindowEntry>, range: std::ops::Range<usize>| {
-            entries.extend(
-                items[range].iter().map(|i| WindowEntry::Verbatim { at: i.at, tokens: i.tokens }),
-            );
-        };
-        let mut entries = Vec::new();
+        let mut keep: Vec<bool> = units
+            .iter()
+            .enumerate()
+            .map(|(index, _)| mandatory[index] || index >= tail_start)
+            .collect();
+
+        // Per-conversation recent anchor retention: when bursts in other
+        // conversations push Conversation X out of the global tail, retain up
+        // to `anchor_units_per_conversation` recent units for up to
+        // `anchor_conversations` displaced conversations within the bounded
+        // anchor budget, without ever breaking the context limit or minimum
+        // compaction reduction.
+        let mut anchored_tokens = 0_u32;
+        if self.config.anchor_conversations > 0
+            && self.config.anchor_units_per_conversation > 0
+            && self.config.anchor_budget_ratio > 0.0
+            && tail_start > system_units
+        {
+            let tail_conversations: HashSet<&str> = units[tail_start..]
+                .iter()
+                .flat_map(|range| items[range.clone()].iter())
+                .filter_map(|item| item.conversation_key.as_deref())
+                .collect();
+            let base_used = mandatory_cost.saturating_add(tail_tokens);
+            let reduction_ceiling = source_tokens.saturating_sub(source_tokens / 10);
+            let max_room = input
+                .caps
+                .max_context
+                .min(reduction_ceiling)
+                .saturating_sub(base_used);
+            let anchor_budget = ((input.caps.max_context as f32 * self.config.anchor_budget_ratio) as u32)
+                .min(max_room);
+            let mut per_conv: HashMap<&str, usize> = HashMap::new();
+            // Each isolated anchor unit can split one dropped span into two
+            // pointers; reserve a conservative 32 tokens of pointer overhead.
+            const POINTER_SPLIT_OVERHEAD: u32 = 32;
+            for index in (system_units..tail_start).rev() {
+                if keep[index] {
+                    continue;
+                }
+                let unit_items = &items[units[index].clone()];
+                let Some(conv_key) = unit_items
+                    .iter()
+                    .rev()
+                    .find_map(|item| item.conversation_key.as_deref())
+                else {
+                    continue;
+                };
+                if tail_conversations.contains(conv_key) {
+                    continue;
+                }
+                let existing = per_conv.get(conv_key).copied().unwrap_or(0);
+                if existing == 0 && per_conv.len() >= self.config.anchor_conversations {
+                    continue;
+                }
+                if existing >= self.config.anchor_units_per_conversation {
+                    continue;
+                }
+                let unit_cost = unit_items
+                    .iter()
+                    .fold(0_u32, |used, item| used.saturating_add(item.tokens));
+                let total_cost = unit_cost.saturating_add(POINTER_SPLIT_OVERHEAD);
+                if anchored_tokens.saturating_add(total_cost) > anchor_budget {
+                    continue;
+                }
+                keep[index] = true;
+                anchored_tokens = anchored_tokens.saturating_add(total_cost);
+                *per_conv.entry(conv_key).or_insert(0) += 1;
+            }
+        }
+
+        // First collect verbatim units and dropped spans so we know exact
+        // remaining headroom before attaching bounded handoff digests.
+        enum Segment {
+            Verbatim(std::ops::Range<usize>),
+            Dropped(usize, usize),
+        }
+        let mut segments = Vec::new();
         let mut dropped: Option<(usize, usize)> = None;
         for (index, unit) in units.iter().enumerate() {
-            let keep = mandatory[index] || index >= tail_start;
-            if keep {
+            if keep[index] {
                 if let Some((start, end)) = dropped.take() {
-                    entries.push(pointer(&items[start..end]));
+                    segments.push(Segment::Dropped(start, end));
                 }
-                verbatim(&mut entries, unit.clone());
+                segments.push(Segment::Verbatim(unit.clone()));
             } else {
                 dropped = Some(dropped.map_or((unit.start, unit.end), |(start, _)| (start, unit.end)));
             }
         }
         if let Some((start, end)) = dropped {
-            entries.push(pointer(&items[start..end]));
+            segments.push(Segment::Dropped(start, end));
         }
-        if !entries.iter().any(|e| matches!(e, WindowEntry::Pointer { .. })) {
+        let dropped_count = segments
+            .iter()
+            .filter(|seg| matches!(seg, Segment::Dropped(..)))
+            .count();
+        if dropped_count == 0 {
             return Err(PolicyError::NoReduction);
+        }
+
+        let base_window_tokens: u32 = segments.iter().fold(0_u32, |acc, seg| match seg {
+            Segment::Verbatim(range) => items[range.clone()]
+                .iter()
+                .fold(acc, |sum, item| sum.saturating_add(item.tokens)),
+            Segment::Dropped(start, end) => acc.saturating_add(pointer(&items[*start..*end]).tokens()),
+        });
+        let reduction_ceiling = source_tokens.saturating_sub(source_tokens / 10);
+        let digest_headroom = input
+            .caps
+            .max_context
+            .min(reduction_ceiling)
+            .saturating_sub(base_window_tokens);
+        let mut remaining_digest_tokens = digest_headroom;
+
+        let mut entries = Vec::new();
+        for seg in segments {
+            match seg {
+                Segment::Verbatim(range) => {
+                    entries.extend(
+                        items[range]
+                            .iter()
+                            .map(|i| WindowEntry::Verbatim { at: i.at, tokens: i.tokens }),
+                    );
+                }
+                Segment::Dropped(start, end) => {
+                    let slice = &items[start..end];
+                    let slice_tokens: u32 = slice
+                        .iter()
+                        .fold(0_u32, |acc, item| acc.saturating_add(item.tokens));
+                    let bare_tokens = pointer(slice).tokens();
+                    let per_span_cap = remaining_digest_tokens
+                        .min(slice_tokens.saturating_sub(bare_tokens))
+                        .min((self.config.handoff_digest_max_chars / 2) as u32);
+                    let ptr = pointer_with_digest(
+                        slice,
+                        self.config.include_handoff_digest,
+                        self.config.handoff_digest_max_chars,
+                        per_span_cap,
+                    );
+                    let extra = ptr.tokens().saturating_sub(bare_tokens);
+                    remaining_digest_tokens = remaining_digest_tokens.saturating_sub(extra);
+                    entries.push(ptr);
+                }
+            }
         }
 
         let mut carried_calls: Vec<String> = unresolved.into_iter().collect();
         carried_calls.sort();
         let cost = CostReport {
-            source_tokens: items.iter().map(|i| i.tokens).sum(),
+            source_tokens,
             window_tokens: entries.iter().map(WindowEntry::tokens).sum(),
             ..CostReport::default()
         };
@@ -239,8 +455,11 @@ impl Plugin for BudgetCompactPlugin {
 
     fn prepare(&self, config: BudgetConfig) -> Result<ValidBudgetConfig, std::io::Error> {
         let valid = |r: f32| r > 0.0 && r <= 1.0;
-        if !valid(config.trigger_ratio) || !valid(config.recent_ratio) {
-            return Err(std::io::Error::other("budget compact ratios must be in (0, 1]"));
+        if !valid(config.trigger_ratio)
+            || !valid(config.recent_ratio)
+            || !(0.0..=0.5).contains(&config.anchor_budget_ratio)
+        {
+            return Err(std::io::Error::other("budget compact ratios must be in range"));
         }
         Ok(ValidBudgetConfig(config))
     }

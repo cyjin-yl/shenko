@@ -132,9 +132,20 @@ def _build_qemu_argv(
         "-device", "virtio-9p-pci,fsdev=fs_shared,mount_tag=shenko_shared",
     ]
 
-    # Network uplink + isolated loopback SSH forward.
+    # Network uplink + isolated loopback SSH & declared MCP HTTP forwards.
     net_mode = network_plan["mode"]
     ssh_port = int(network_plan["ssh_host_port"])
+    extra_fwds: list[str] = []
+    for entry in network_plan.get("forwarded_ports") or []:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("host", "127.0.0.1") != "127.0.0.1":
+            continue
+        hport = int(entry.get("host_port") or 0)
+        gport = int(entry.get("guest_port") or 0)
+        if 1024 <= hport <= 65535 and 1 <= gport <= 65535 and hport != ssh_port:
+            extra_fwds.append(f",hostfwd=tcp:127.0.0.1:{hport}-:{gport}")
+    extra_fwd_str = "".join(extra_fwds)
     notes: list[str] = []
 
     if net_mode == "host_bridge":
@@ -142,21 +153,21 @@ def _build_qemu_argv(
         argv += [
             "-netdev", f"bridge,id=net0,br={bridge}",
             "-device", "virtio-net-pci,netdev=net0",
-            # Dedicated loopback SSH channel so WASM/SSH reaches the VM deterministically.
-            "-netdev", f"user,id=netssh,restrict=on,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
+            # Dedicated loopback SSH/MCP channel so WASM/SSH and host MCP reach the VM deterministically.
+            "-netdev", f"user,id=netssh,restrict=on,hostfwd=tcp:127.0.0.1:{ssh_port}-:22{extra_fwd_str}",
             "-device", "virtio-net-pci,netdev=netssh",
         ]
         notes.append(f"outside uplink bridged via owner-configured host link {bridge}; SSH pinned to 127.0.0.1:{ssh_port}")
     elif net_mode == "isolated":
         argv += [
-            "-netdev", f"user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
+            "-netdev", f"user,id=net0,restrict=on,hostfwd=tcp:127.0.0.1:{ssh_port}-:22{extra_fwd_str}",
             "-device", "virtio-net-pci,netdev=net0",
         ]
         notes.append(f"isolated virtual network (no outside uplink); SSH pinned to 127.0.0.1:{ssh_port}")
     else:
         # Portable user-mode NAT (SLIRP): works without root on Linux, macOS, Android.
         argv += [
-            "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22",
+            "-netdev", f"user,id=net0,hostfwd=tcp:127.0.0.1:{ssh_port}-:22{extra_fwd_str}",
             "-device", "virtio-net-pci,netdev=net0",
         ]
         notes.append(f"portable user-mode NAT uplink (rootless); SSH pinned to 127.0.0.1:{ssh_port}")
