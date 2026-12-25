@@ -417,3 +417,66 @@ fn offline_context_inspection_reads_the_selected_live_slot() -> Result<()> {
     std::fs::remove_dir_all(&root)?;
     Ok(())
 }
+
+#[cfg(feature = "compat-mcp")]
+#[test]
+fn plugin_cognition_namespace_discovers_toggles_and_customizes_units() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("shenko-plugin-cognition-ns-{}", EntityId::new()));
+    std::fs::create_dir_all(&root)?;
+    let store = Arc::new(Store::open(root.join("shenko.db"), root.join("cas"))?);
+    let installed = crate::plugins::install_default_plugins(&root, &store)?;
+    ensure!(installed == vec!["values-compass".to_string()]);
+
+    let service = ConfigService::new(Arc::clone(&store));
+    register_bootstrap_cognition_namespace(&service, &store, &root);
+
+    let ns = service
+        .discover()
+        .into_iter()
+        .find(|ns| ns.namespace == PLUGIN_COGNITION_NAMESPACE)
+        .context("shenko.plugin-cognition namespace must be discoverable")?;
+    ensure!(ns.logical_keys.iter().any(|k| k == "awareness.own-dignity"));
+
+    let before = service.read(PLUGIN_COGNITION_NAMESPACE, "awareness.own-dignity")?;
+    ensure!(before.current_value.as_ref().and_then(|v| v["enabled"].as_bool()) == Some(true));
+
+    // Toggle unit off during bootstrap customization.
+    let disabled = service.apply(request(
+        PLUGIN_COGNITION_NAMESPACE,
+        "awareness.own-dignity",
+        json!({ "enabled": false }),
+        0,
+    ))?;
+    ensure!(disabled.change.state == "applied");
+    let after_disable = service.read(PLUGIN_COGNITION_NAMESPACE, "awareness.own-dignity")?;
+    ensure!(after_disable.current_value.as_ref().and_then(|v| v["enabled"].as_bool()) == Some(false));
+
+    // Customize title, card, and body and re-enable; preserves immutable history.
+    let customized = service.apply(request(
+        PLUGIN_COGNITION_NAMESPACE,
+        "awareness.own-dignity",
+        json!({
+            "enabled": true,
+            "title": "自定义尊严边界",
+            "capability_card": "用户自定义的尊严觉察卡片。",
+            "body": "这是用户在引导阶段改写的反思正文。"
+        }),
+        1,
+    ))?;
+    ensure!(customized.change.state == "applied");
+    let after_edit = service.read(PLUGIN_COGNITION_NAMESPACE, "awareness.own-dignity")?;
+    let current = after_edit.current_value.context("current value present")?;
+    ensure!(current["enabled"] == json!(true));
+    ensure!(current["title"] == json!("自定义尊严边界"));
+    ensure!(current["revision"] == json!("custom-r2"));
+
+    let node = Arc::new(parking_lot::Mutex::new(crate::node_sync::open_node(&root, &store)?));
+    let catalog = shenko_awareness_core::CognitionCatalog::new(node);
+    ensure!(catalog.versions("awareness.own-dignity")?.len() >= 2, "original bundled version must be retained");
+
+    drop(catalog);
+    drop(service);
+    drop(store);
+    std::fs::remove_dir_all(&root)?;
+    Ok(())
+}

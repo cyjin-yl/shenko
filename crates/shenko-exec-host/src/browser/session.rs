@@ -9,6 +9,7 @@ use std::time::Duration;
 use serde_json::Value;
 use shenko_types::ids::EntityId;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -17,9 +18,10 @@ use super::engine::{self, Discovery, EngineChoice, EngineFamily, EngineSpec, Ses
 use super::protocol::{
     FaultStage, LOAD_TIMEOUT, NavOutcome, PageTarget, RestoreCoverage, TabHandle, Viewport, fault, fault_stage,
 };
+use super::sandbox;
 use super::view::clip;
 use super::{
-    BrowserProvider, BrowserSession, ControllerRole, ObserveOptions, RequestedMode,
+    BrowserProvider, BrowserSession, ControllerRole, DownloadRecord, ObserveOptions, RequestedMode,
     Observation, SessionFacts, SessionRequest, TabEntry, TabFacts, WriterFacts, digest_hex, now_rfc3339,
     redact_endpoint, writer_facts, MAX_NAME, MAX_URL, OBSERVATION_VALIDITY_MS,
 };
@@ -60,18 +62,26 @@ pub(super) const BLANK: &str = "about:blank";
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(8);
 
 impl BrowserProvider {
-    /// Open a real browser session against a persistent identity.
+    /// Open a real browser session against a persistent identity (default) or
+    /// an isolated ephemeral/incognito profile (`ephemeral: true`).
     pub async fn open_session(
         &self,
         request: SessionRequest,
         caller: EntityId,
         node: &str,
     ) -> Result<SessionFacts> {
-        let profile_id = request
-            .profile_id
-            .clone()
-            .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
-        Self::validate_profile_id(&profile_id)?;
+        let ephemeral = request.ephemeral;
+        let session_id = EntityId::new();
+        let profile_id = if ephemeral {
+            format!("ephemeral-{}", &session_id.to_string()[..8])
+        } else {
+            let id = request
+                .profile_id
+                .clone()
+                .unwrap_or_else(|| DEFAULT_PROFILE.to_string());
+            Self::validate_profile_id(&id)?;
+            id
+        };
         let group = request.group.unwrap_or_else(|| DEFAULT_GROUP.into());
         ensure!(group.len() <= MAX_NAME, "group name is too long");
         let url = request.url.unwrap_or_else(|| BLANK.into());
@@ -95,12 +105,27 @@ impl BrowserProvider {
             },
             found.notes.iter().map(|note| format!("; {note}")).collect::<String>()
         );
-        let engine = self.select_engine(&found, &profile_id, &choice)?;
+        let engine = if ephemeral {
+            found.engines[0].clone()
+        } else {
+            self.select_engine(&found, &profile_id, &choice)?
+        };
 
-        // The persistent identity is created before the browser starts, so the
-        // profile directory is real and the writer lock has a subject.
-        self.create_identity(&profile_id, engine.family)?;
-        let directory = self.profile_dir(&profile_id);
+        let (directory, ephemeral_guard, writer, record) = if ephemeral {
+            let dir = self.ephemeral_dir().join(session_id.to_string());
+            std::fs::create_dir_all(&dir).with_context(|| {
+                format!("create ephemeral browser profile directory {}", dir.display())
+            })?;
+            (dir.clone(), Some(super::EphemeralDir(dir)), None, None)
+        } else {
+            // The persistent identity is created before the browser starts, so the
+            // profile directory is real and the writer lock has a subject.
+            self.create_identity(&profile_id, engine.family)?;
+            let dir = self.profile_dir(&profile_id);
+            let writer = self.acquire_writer(&profile_id, caller, node, session_id)?;
+            let record = writer.record.clone();
+            (dir, None, Some(writer), Some(record))
+        };
 
         let requested_mode = request.mode.unwrap_or_default();
         let (mode, display_handle, degradation) = match requested_mode {
@@ -124,19 +149,53 @@ impl BrowserProvider {
             },
         };
 
-        let session_id = EntityId::new();
-        let writer = self.acquire_writer(&profile_id, caller, node, session_id)?;
-        let record = writer.record.clone();
+        let (download_dir, download_sandbox_dir) =
+            sandbox::profile_downloads_dir(&self.root, self.home_dir.as_deref(), &profile_id);
+        std::fs::create_dir_all(&download_dir).with_context(|| {
+            format!(
+                "create browser downloads directory {}",
+                download_dir.display()
+            )
+        })?;
+        // Snapshot pre-existing files in the download directory so only newly
+        // downloaded files trigger completion notices during this session.
+        let mut initial_files = BTreeMap::new();
+        if let Ok(entries) = std::fs::read_dir(&download_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Ok(meta) = std::fs::metadata(&path)
+                    && meta.is_file()
+                {
+                    initial_files.insert(path, (meta.len(), meta.modified().ok()));
+                }
+            }
+        }
+
         // A browser that did not come up has loaded no page.
-        let launched = engine::launch(&engine, &directory, mode, display_handle.as_ref())
-            .await
-            .map_err(|error| fault(FaultStage::NotSent, format!("{error:#}")))?;
+        let launched = engine::launch(
+            &engine,
+            &directory,
+            mode,
+            display_handle.as_ref(),
+            Some(&download_dir),
+        )
+        .await
+        .map_err(|error| fault(FaultStage::NotSent, format!("{error:#}")))?;
+
+        let mut startup_notes = Vec::new();
+        if let Err(error) = launched.protocol.configure_downloads(&download_dir).await {
+            startup_notes.push(format!(
+                "browser download behavior could not be configured via protocol: {error:#}"
+            ));
+        }
 
         // A failure from here on drops the session: its process is killed, its
         // display stops and the profile's write ownership is given back.
         let session = Arc::new(BrowserSession {
             session_id,
             profile_id: profile_id.clone(),
+            ephemeral,
+            ephemeral_dir: std::sync::Mutex::new(ephemeral_guard),
             run_id: digest_hex(session_id.to_string().as_bytes()),
             engine,
             mode_requested: requested_mode.as_str().into(),
@@ -148,12 +207,17 @@ impl BrowserProvider {
             product: launched.product,
             protocol: launched.protocol,
             process: super::AsyncMutex::new(launched.process),
-            writer: std::sync::Mutex::new(Some(writer)),
+            writer: std::sync::Mutex::new(writer),
             display_handle: super::AsyncMutex::new(display_handle),
             epoch: std::sync::atomic::AtomicU64::new(1),
             lease: super::AsyncMutex::new(None),
             tabs: super::AsyncMutex::new(BTreeMap::new()),
             observations: super::AsyncMutex::new(BTreeMap::new()),
+            download_dir,
+            download_sandbox_dir,
+            downloads: super::AsyncMutex::new(BTreeMap::new()),
+            known_download_files: super::AsyncMutex::new(initial_files),
+            pending_download_notices: super::AsyncMutex::new(Vec::new()),
             closed: std::sync::atomic::AtomicBool::new(false),
         });
         let (_, navigation) = self
@@ -163,12 +227,15 @@ impl BrowserProvider {
         {
             let mut state = self.state();
             state.sessions.insert(session_id, Arc::clone(&session));
-            if let Some(identity) = state.identities.get_mut(&profile_id) {
+            if let Some(record) = record
+                && let Some(identity) = state.identities.get_mut(&profile_id)
+            {
                 identity.writer = Some(record);
             }
         }
         let mut facts = self.session_facts(&session).await?;
         facts.notes.extend(found.notes);
+        facts.notes.extend(startup_notes);
         if let Some(error) = navigation.and_then(|outcome| outcome.error_text) {
             facts.notes.push(format!("the session is open, but {url} did not load: {error}"));
         }
@@ -259,6 +326,10 @@ impl BrowserProvider {
             }
         }
         *session.writer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        *session
+            .ephemeral_dir
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         Ok(facts)
     }
 
@@ -297,9 +368,21 @@ impl BrowserProvider {
                 .get(&session.profile_id)
                 .and_then(|identity| identity.writer.as_ref().map(writer_facts))
         };
+        let restore = if session.ephemeral {
+            RestoreCoverage {
+                persistent_profile: false,
+                storage_state_exportable: true,
+                live_tabs_restored: false,
+                in_page_state_restored: false,
+                note: "ephemeral/incognito session: temporary profile directory is deleted on close; cookies and storage are not persisted".into(),
+            }
+        } else {
+            RestoreCoverage::default()
+        };
         Ok(SessionFacts {
             session_id: session.session_id,
             profile_id: session.profile_id.clone(),
+            ephemeral: session.ephemeral,
             run_id: session.run_id.clone(),
             engine_name: session.engine.name.clone(),
             engine_version: session.engine.version.clone(),
@@ -315,7 +398,7 @@ impl BrowserProvider {
             endpoint: session.endpoint.clone(),
             tabs: tab_facts,
             controller_epoch: session.epoch.load(Ordering::Relaxed),
-            restore: RestoreCoverage::default(),
+            restore,
             opened_at: now_rfc3339(),
             writer_owner: writer.unwrap_or(WriterFacts {
                 instance: EntityId::nil(),
@@ -418,17 +501,21 @@ impl BrowserProvider {
         tab: &TabHandle,
         url: &str,
     ) -> Result<NavOutcome> {
-        let mut outcome = session.protocol.navigate(tab, url).await?;
+        let resolved = sandbox::resolve_navigation_url(self.home_dir.as_deref(), url)?;
+        let mut outcome = session.protocol.navigate(tab, &resolved).await?;
         if outcome.error_text.is_none()
             && let Some(state) =
                 session.protocol.wait_loaded(tab, outcome.loader.as_deref(), LOAD_TIMEOUT).await
         {
+            let display_url = sandbox::redact_home_file_url(self.home_dir.as_deref(), &state.url);
             if let Some(entry) = session.tabs.lock().await.get_mut(&tab.id) {
-                entry.url.clone_from(&state.url);
+                entry.url.clone_from(&display_url);
                 entry.title = state.title;
             }
-            outcome.url = state.url;
+            outcome.url = display_url;
             outcome.ready_state = Some(state.ready_state);
+        } else {
+            outcome.url = sandbox::redact_home_file_url(self.home_dir.as_deref(), &outcome.url);
         }
         Ok(outcome)
     }
@@ -469,7 +556,9 @@ impl BrowserProvider {
         let session = self.session(session_id)?;
         let tab = self.resolve_tab(&session, tab_id).await?;
         let mut observation = self.observe_tab(&session, &tab.handle, &options).await?;
-        observation.notices = session.protocol.take_notices();
+        let mut notices = session.protocol.take_notices();
+        notices.extend(self.sync_downloads(&session).await);
+        observation.notices = notices;
         let mut tabs = session.tabs.lock().await;
         if let Some(entry) = tabs.get_mut(&tab.handle.id) {
             entry.url = observation.url.clone();
@@ -483,6 +572,186 @@ impl BrowserProvider {
             .await
             .insert(tab.handle.id.clone(), observation.clone());
         Ok(observation)
+    }
+
+    /// Reconcile protocol download events and the managed download directory,
+    /// sealing completed files into CAS and returning any newly produced
+    /// download notices.
+    pub(super) async fn sync_downloads(&self, session: &BrowserSession) -> Vec<String> {
+        let events = session.protocol.take_download_events();
+        let mut downloads = session.downloads.lock().await;
+        let mut known = session.known_download_files.lock().await;
+        let mut notices = std::mem::take(&mut *session.pending_download_notices.lock().await);
+
+        struct SealedDownloadFile {
+            filename: String,
+            bytes: u64,
+            mime: String,
+            digest: Option<String>,
+            sandbox_path: Option<String>,
+        }
+        let seal_file = |path: &Path| -> Option<SealedDownloadFile> {
+            let root = session.download_dir.canonicalize().ok()?;
+            let canonical = path.canonicalize().ok()?;
+            if !canonical.starts_with(&root) {
+                return None;
+            }
+            let meta = std::fs::metadata(&canonical).ok()?;
+            if !meta.is_file() {
+                return None;
+            }
+            let filename = canonical.file_name()?.to_string_lossy().to_string();
+            let bytes_len = meta.len();
+            let sandbox_path = self
+                .home_dir
+                .as_deref()
+                .and_then(|home| sandbox::host_to_sandbox_path(home, &canonical));
+            let (mime, digest) = if bytes_len <= sandbox::MAX_SEALED_DOWNLOAD_BYTES {
+                match std::fs::read(&canonical) {
+                    Ok(bytes) => {
+                        let mime = sandbox::detect_mime(&bytes, &filename).to_string();
+                        let digest = match self.store.cas.seal_object(
+                            &bytes,
+                            &mime,
+                            "browser-effects",
+                            "browser-download",
+                            1,
+                        ) {
+                            Ok(sealed) => Some(sealed.object.digest.to_string()),
+                            Err(_) => {
+                                self.store.close_external_writer();
+                                None
+                            }
+                        };
+                        (mime, digest)
+                    }
+                    Err(_) => (sandbox::detect_mime(&[], &filename).to_string(), None),
+                }
+            } else {
+                (sandbox::detect_mime(&[], &filename).to_string(), None)
+            };
+            Some(SealedDownloadFile {
+                filename,
+                bytes: bytes_len,
+                mime,
+                digest,
+                sandbox_path,
+            })
+        };
+
+        for event in events {
+            let entry = downloads
+                .entry(event.download_id.clone())
+                .or_insert_with(|| DownloadRecord {
+                    download_id: event.download_id.clone(),
+                    filename: event
+                        .suggested_filename
+                        .clone()
+                        .unwrap_or_else(|| event.download_id.clone()),
+                    url: event.url.clone(),
+                    bytes: event.bytes.unwrap_or(0),
+                    mime: "application/octet-stream".into(),
+                    digest: None,
+                    sandbox_path: None,
+                    status: event.status.clone(),
+                    updated_at: now_rfc3339(),
+                });
+            if let Some(url) = event.url {
+                entry.url = Some(url);
+            }
+            if let Some(name) = event.suggested_filename {
+                entry.filename = name;
+            }
+            if let Some(bytes) = event.bytes {
+                entry.bytes = bytes;
+            }
+            let was_completed = entry.status == "completed" && entry.digest.is_some();
+            entry.status = event.status.clone();
+            entry.updated_at = now_rfc3339();
+
+            if entry.status == "completed" {
+                let candidate = event.file_path.unwrap_or_else(|| {
+                    session.download_dir.join(&entry.filename)
+                });
+                if let Some(sealed) = seal_file(&candidate) {
+                    entry.filename = sealed.filename;
+                    entry.bytes = sealed.bytes;
+                    entry.mime = sealed.mime;
+                    entry.digest = sealed.digest;
+                    entry.sandbox_path = sealed.sandbox_path;
+                    if let Ok(meta) = std::fs::metadata(&candidate) {
+                        known.insert(candidate, (meta.len(), meta.modified().ok()));
+                    }
+                }
+                if !was_completed {
+                    notices.push(format_download_notice(entry));
+                }
+            } else if entry.status == "canceled" || entry.status == "failed" {
+                notices.push(format_download_notice(entry));
+            }
+        }
+
+        // Reconcile any completed file written directly to download_dir
+        // (e.g., Firefox/Camoucat builds without BiDi download events).
+        if let Ok(entries) = std::fs::read_dir(&session.download_dir) {
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for path in paths {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if sandbox::is_partial_download_name(name) {
+                    continue;
+                }
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let sig = (meta.len(), meta.modified().ok());
+                if known.get(&path) == Some(&sig) {
+                    continue;
+                }
+                if let Some(sealed) = seal_file(&path) {
+                    known.insert(path.clone(), sig);
+                    let id = format!("file:{}", sealed.filename);
+                    let record = DownloadRecord {
+                        download_id: id.clone(),
+                        filename: sealed.filename,
+                        url: None,
+                        bytes: sealed.bytes,
+                        mime: sealed.mime,
+                        digest: sealed.digest,
+                        sandbox_path: sealed.sandbox_path,
+                        status: "completed".into(),
+                        updated_at: now_rfc3339(),
+                    };
+                    notices.push(format_download_notice(&record));
+                    downloads.insert(id, record);
+                }
+            }
+        }
+
+        notices
+    }
+
+    /// List managed downloads for a live session (after reconciling pending events/files).
+    pub async fn list_downloads(
+        &self,
+        session_id: EntityId,
+    ) -> Result<(Option<String>, Vec<DownloadRecord>)> {
+        let session = self.session(session_id)?;
+        let newly_produced = self.sync_downloads(&session).await;
+        if !newly_produced.is_empty() {
+            session
+                .pending_download_notices
+                .lock()
+                .await
+                .extend(newly_produced);
+        }
+        let records = session.downloads.lock().await.values().cloned().collect();
+        Ok((session.download_sandbox_dir.clone(), records))
     }
 
     pub(super) async fn resolve_tab(
@@ -522,7 +791,8 @@ impl BrowserProvider {
             .evaluate_json(tab, &super::scripts::snapshot_script())
             .await
             .context("read the page snapshot")?;
-        let url = string_field(&raw, "url");
+        let raw_url = string_field(&raw, "url");
+        let url = sandbox::redact_home_file_url(self.home_dir.as_deref(), &raw_url);
         let title = string_field(&raw, "title");
         let ready_state = string_field(&raw, "readyState");
         let text = string_field(&raw, "text");
@@ -580,8 +850,11 @@ impl BrowserProvider {
         }
 
         let mut screenshot_digest = None;
+        let mut screenshot_object = None;
+        let mut screenshot_sandbox_path = None;
         let mut screenshot_note = None;
-        if options.screenshot {
+        let want_screenshot = options.screenshot || options.save_to.is_some();
+        if want_screenshot {
             match session.protocol.screenshot(tab).await {
                 Ok(bytes) => {
                     let sealed = self.store.cas.seal_object(
@@ -594,6 +867,31 @@ impl BrowserProvider {
                     match sealed {
                         Ok(sealed) => {
                             screenshot_digest = Some(sealed.object.digest.to_string());
+                            screenshot_object = Some(sealed.object);
+                            match (&self.home_dir, &options.save_to) {
+                                (Some(home), Some(explicit)) => {
+                                    match sandbox::write_home_file(home, explicit, &bytes) {
+                                        Ok(saved) => screenshot_sandbox_path = Some(saved),
+                                        Err(error) => {
+                                            screenshot_note = Some(format!(
+                                                "screenshot sealed to CAS but could not be saved to {explicit}: {error:#}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                (Some(home), None) => {
+                                    let default_path = sandbox::default_screenshot_guest_path(&tab.id);
+                                    if let Ok(saved) = sandbox::write_home_file(home, &default_path, &bytes) {
+                                        screenshot_sandbox_path = Some(saved);
+                                    }
+                                }
+                                (None, Some(explicit)) => {
+                                    screenshot_note = Some(format!(
+                                        "screenshot sealed to CAS, but save_to={explicit} requires a configured sandbox /home directory"
+                                    ));
+                                }
+                                (None, None) => {}
+                            }
                         }
                         Err(error) => {
                             self.store.close_external_writer();
@@ -649,6 +947,8 @@ impl BrowserProvider {
             controller_epoch: session.epoch.load(Ordering::Relaxed),
             valid_for_ms: OBSERVATION_VALIDITY_MS,
             screenshot_digest,
+            screenshot_object,
+            screenshot_sandbox_path,
             screenshot_note,
             notices: vec![],
             restore: RestoreCoverage::default(),
@@ -671,6 +971,18 @@ impl BrowserProvider {
             ..observation
         })
     }
+}
+
+fn format_download_notice(record: &DownloadRecord) -> String {
+    let summary = serde_json::json!({
+        "filename": record.filename,
+        "bytes": record.bytes,
+        "mime": record.mime,
+        "digest": record.digest,
+        "sandbox_path": record.sandbox_path,
+        "status": record.status,
+    });
+    format!("download {}: {summary}", record.status)
 }
 
 fn next_position(tabs: &BTreeMap<String, TabEntry>) -> u64 {

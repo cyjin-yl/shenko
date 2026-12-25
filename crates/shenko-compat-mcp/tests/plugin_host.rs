@@ -338,3 +338,32 @@ async fn a_changed_file_stops_the_start_and_the_child_learns_why() -> Result<()>
     ensure!(status().last_error.is_some_and(|error| error.contains("server.py was changed")));
     host.stop().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cognition_only_plugin_activates_with_no_process() -> Result<()> {
+    let host = Fixture::start().await?;
+    let source = host.root.path().join("source-cognition");
+    std::fs::create_dir_all(source.join("cognition"))?;
+    std::fs::write(
+        source.join("cognition/unit.md"),
+        "---\nid: awareness.fixture-note\nversion: 0.1.0\nkind: awareness\ntitle: Fixture Note\ncapability_card: A reflective note.\n---\n\nReflective prose.\n",
+    )?;
+    std::fs::write(
+        source.join("plugin.json"),
+        serde_json::to_vec(&json!({
+            "schema": "shenko.plugin.v1",
+            "id": "fixture-cognition",
+            "version": "0.1.0",
+            "description": "cognition-only fixture",
+            "provides": {"cognition": ["cognition/unit.md"]},
+        }))?,
+    )?;
+    package::install(&mut host.node()?, host.root.path(), &source, true)?;
+    let status = || package::read_status(host.root.path(), "fixture-cognition").unwrap_or_default();
+    until("the cognition-only plugin is active", || status().state == "active").await?;
+    ensure!(status().pid.is_none(), "cognition-only plugin must not spawn a process");
+    ensure!(status().last_error.is_none());
+    package::set_enabled(&mut host.node()?, host.root.path(), "fixture-cognition", false)?;
+    until("the cognition-only plugin stopped", || status().state == "stopped").await?;
+    host.stop().await
+}

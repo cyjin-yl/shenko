@@ -128,6 +128,22 @@ pub(crate) async fn start(
         naming = ?identity.naming,
         "identity ready"
     );
+    // On a fresh local installation (not a replicated follower), install the
+    // distribution's default pluggable cognition packs (e.g. `values-compass`)
+    // through the ordinary plugin lifecycle. Previously disabled or removed
+    // packs are never forced back on.
+    #[cfg(feature = "compat-mcp")]
+    if store.cognition_subject_origin(agent_id)?.is_none() {
+        match crate::plugins::install_default_plugins(&data_dir, &store) {
+            Ok(installed) if !installed.is_empty() => {
+                info!(plugins = ?installed, "default plugin packs installed");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "default plugin packs were not installed");
+            }
+        }
+    }
 
     let runtime_instance = shenko_types::ids::EntityId::new();
     // The launch binds this process to the durable control
@@ -366,21 +382,51 @@ pub(crate) async fn start(
     {
         let node = Arc::new(parking_lot::Mutex::new(node_sync::open_node(&data_dir, &store)?));
         let (runtime, children) = (Arc::clone(&supervisor.runtime), Arc::clone(&native_child));
-        let (knowledge, cognition) = (Arc::clone(&self_knowledge), Arc::clone(&cognition));
+        let (knowledge, cognition_view) = (Arc::clone(&self_knowledge), Arc::clone(&cognition));
         let senses = Arc::new(shenko_compat_mcp::plugin_host::RunningPlugins::default());
         channel_services.registry.senses().connect(senses.clone());
         lenses = Some(senses.clone());
-        let (plugins, plugin_files) = (Arc::clone(&node), data_dir.clone());
-        state.plugin_watcher = Some(shenko_compat_mcp::plugin_host::watch_plugins(
-            supervisor, Arc::clone(&store), node, &data_dir, cancel.clone(), senses,
-            move || match runtime_cognition::install_from_plugins(&cognition, &plugins, &plugin_files).and_then(|()| cognition.units()) {
+        let reconciler = shenko_compat_mcp::plugin_host::PluginReconciler::new();
+        let refresh_knowledge: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let (knowledge, cognition_view) = (Arc::clone(&knowledge), Arc::clone(&cognition_view));
+            let (children, runtime) = (Arc::clone(&children), Arc::clone(&runtime));
+            let (plugins, plugin_files) = (Arc::clone(&node), data_dir.clone());
+            move || match runtime_cognition::install_from_plugins(&cognition_view, &plugins, &plugin_files)
+                .and_then(|()| cognition_view.units())
+            {
                 Ok(units) => {
                     knowledge.install_runtime_capabilities(&children.installed_definitions(), &units);
                     knowledge.install_agent_capabilities(&runtime.agent_capabilities());
                 }
                 Err(error) => tracing::error!(%error, "could not refresh the capability view after a plugin change"),
-            },
-        ).await?);
+            }
+        });
+        let _plugin_manage = supervisor
+            .spawn(
+                shenko_compat_mcp::plugin_manage::PluginManagePlugin,
+                shenko_compat_mcp::plugin_manage::PluginManageConfig {
+                    store: Arc::clone(&store),
+                    node: Arc::clone(&node),
+                    data_dir: data_dir.clone(),
+                    reconciler: reconciler.clone(),
+                    cognition: Some(Arc::clone(&cognition)),
+                    on_cognition_changed: Some(Arc::clone(&refresh_knowledge)),
+                },
+            )
+            .await?;
+        refresh_knowledge();
+        state.plugin_watcher = Some(
+            shenko_compat_mcp::plugin_host::watch_plugins_with_reconciler(
+                supervisor,
+                Arc::clone(&store),
+                node,
+                &data_dir,
+                cancel.clone(),
+                shenko_compat_mcp::plugin_host::PluginHostHandles { senses, reconciler },
+                move || refresh_knowledge(),
+            )
+            .await?,
+        );
     }
 
     // Built after any connector-scoped handler install so the sealed
@@ -684,6 +730,7 @@ async fn run_deterministic_ui(
     let host_stop = &state.host_stop;
     let config = Arc::new(shenko_ui::config_service::ConfigService::new(Arc::clone(&store)));
     config.register(endpoints.clone());
+    crate::policy_config::register_bootstrap_cognition_namespace(&config, &store, &data_dir);
     let ui = shenko_ui::server::UiServer::new(port)
         .with_inbox(subject_inbox.sender())
         .with_store(store)

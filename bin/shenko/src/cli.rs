@@ -69,6 +69,34 @@ pub enum PluginCommand {
     List,
     /// Version, digest, process state, last error and last stderr lines.
     Status { id: String },
+    /// Guide initial setup of a cognition plugin pack: install it and choose,
+    /// edit/replace, or skip its cognition units. Interactive on a TTY when no
+    /// selection flags are given; deterministic with flags.
+    Bootstrap {
+        /// Plugin directory or .tar.gz archive (defaults to the distribution's
+        /// default cognition pack when omitted).
+        #[arg(long)]
+        source: Option<std::path::PathBuf>,
+        /// Skip enabling this cognition pack (installs disabled so automatic
+        /// first-run bootstrap will not re-enable it).
+        #[arg(long)]
+        skip: bool,
+        /// Enable only these cognition unit IDs; all other units in the pack
+        /// are disabled (repeatable).
+        #[arg(long = "enable-unit")]
+        enable_units: Vec<String>,
+        /// Disable (skip) these cognition unit IDs while keeping the rest
+        /// enabled (repeatable).
+        #[arg(long = "disable-unit")]
+        disable_units: Vec<String>,
+        /// Replace one cognition unit with a custom Markdown file:
+        /// `UNIT_ID=/path/to/custom.md` (repeatable).
+        #[arg(long = "replace-unit")]
+        replace_units: Vec<String>,
+        /// Accept defaults without interactive prompts.
+        #[arg(long)]
+        non_interactive: bool,
+    },
 }
 
 #[cfg(feature = "compat-poppy")]

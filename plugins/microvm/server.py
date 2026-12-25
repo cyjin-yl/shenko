@@ -23,6 +23,7 @@ from config import ConfigError
 from images import ImageError
 from manager import MicroVmError, MicroVmManager
 from network import NetworkError
+from pty_sessions import PtyError
 from storage import StorageError
 
 WORDS = {
@@ -31,6 +32,7 @@ WORDS = {
         "vms_section": "本地 MicroVM 实例",
         "snapshots_section": "LayerFS 快照与回滚",
         "images_section": "自管理镜像",
+        "pty_section": "交互式后台 PTY 会话",
         "recent_section": "最近操作",
         "key": "项目",
         "value": "状态",
@@ -62,6 +64,10 @@ WORDS = {
         "no_vms": "还没有创建本地 MicroVM。可用 `vm create <name>` 创建（支持 layerfs 可回滚或 persistent 持久盘模式）。",
         "no_snaps": "尚无 LayerFS 快照记录。使用 persistent 持久盘模式的虚拟机如实报告 rollback_supported=false。",
         "no_images": "尚未拉取自管理镜像。镜像由插件自行按 SHA-256 下载校验，不打入 Shenko 二进制。",
+        "no_pty": "当前没有交互式后台 PTY 会话。",
+        "pty_id": "会话 ID",
+        "pty_cmd": "命令",
+        "pty_bytes": "已缓冲字节",
         "no_recent": "本次启动后尚无 MicroVM 操作记录。",
         "yes": "是",
         "no": "否",
@@ -72,6 +78,7 @@ WORDS = {
         "vms_section": "Local MicroVMs",
         "snapshots_section": "LayerFS Snapshots & Rollback",
         "images_section": "Self-Managed Images",
+        "pty_section": "Interactive Background PTY Sessions",
         "recent_section": "Recent Activity",
         "key": "Field",
         "value": "Value",
@@ -103,6 +110,10 @@ WORDS = {
         "no_vms": "No local MicroVM yet. Create one with `vm create <name>` (supports rollbackable layerfs or non-rollbackable persistent disk).",
         "no_snaps": "No LayerFS snapshots yet. Persistent-disk VMs honestly report rollback_supported=false.",
         "no_images": "No self-managed guest image pulled yet. Images are downloaded and SHA-256 verified by the plugin, never bundled in Shenko.",
+        "no_pty": "No interactive background PTY sessions.",
+        "pty_id": "Session ID",
+        "pty_cmd": "Command",
+        "pty_bytes": "Buffered",
         "no_recent": "No MicroVM operations since this plugin started.",
         "yes": "yes",
         "no": "no",
@@ -236,6 +247,27 @@ def render_page(manager: MicroVmManager, arguments: dict[str, Any]) -> dict[str,
     else:
         imgs_node = node("image-empty", "text", text=word["no_images"])
 
+    pty_sessions = snap.get("pty_sessions", [])
+    if pty_sessions:
+        pty_rows = []
+        for sess in pty_sessions:
+            state_str = "running" if sess["running"] else f"exited ({sess['exit_code']})"
+            pty_rows.append([
+                sess["session_id"],
+                sess["vm"],
+                state_str,
+                (sess.get("command") or "")[:80],
+                _fmt_bytes(int(sess.get("total_bytes", 0))),
+            ])
+        pty_node = node(
+            "pty-table",
+            "table",
+            columns=[word["pty_id"], word["vm"], word["state"], word["pty_cmd"], word["pty_bytes"]],
+            rows=pty_rows,
+        )
+    else:
+        pty_node = node("pty-empty", "text", text=word["no_pty"])
+
     recent_rows = []
     for at_ts, vm_name, action, outcome in list(manager.recent):
         at = time.localtime(at_ts)
@@ -263,6 +295,7 @@ def render_page(manager: MicroVmManager, arguments: dict[str, Any]) -> dict[str,
             node("vms", "section", [vms_node], title=word["vms_section"]),
             node("snapshots", "section", [snaps_node], title=word["snapshots_section"]),
             node("images", "section", [imgs_node], title=word["images_section"]),
+            node("pty", "section", [pty_node], title=word["pty_section"]),
             node("recent", "section", [recent_node], title=word["recent_section"]),
         ]
     }
@@ -276,12 +309,16 @@ def dispatch_tool(manager: MicroVmManager, name: str, arguments: dict[str, Any])
             answer = manager.manage(arguments)
         elif name == "microvm_exec":
             answer = manager.exec_ssh(arguments)
+        elif name == "microvm_pty":
+            answer = manager.pty_action(arguments)
+        elif name == "microvm_pty_read":
+            answer = manager.pty_read_only(arguments)
         elif name == "page":
             answer = render_page(manager, arguments)
         else:
             raise MicroVmError(f"unknown tool {name!r}")
         failed = False
-    except (MicroVmError, ConfigError, StorageError, NetworkError, ImageError, ValueError) as exc:
+    except (MicroVmError, PtyError, ConfigError, StorageError, NetworkError, ImageError, ValueError) as exc:
         answer, failed = {"error": (str(exc) or type(exc).__name__)[:900]}, True
     except Exception as exc:
         answer, failed = {"error": f"{type(exc).__name__}: {exc}"[:900]}, True
@@ -295,7 +332,7 @@ def dispatch_tool(manager: MicroVmManager, name: str, arguments: dict[str, Any])
     return result
 
 
-SERVED_TOOLS = frozenset({"microvm_status", "microvm_manage", "microvm_exec", "page"})
+SERVED_TOOLS = frozenset({"microvm_status", "microvm_manage", "microvm_exec", "microvm_pty", "microvm_pty_read", "page"})
 
 
 def serve(package: Path, manager: MicroVmManager) -> None:
@@ -339,8 +376,17 @@ def serve(package: Path, manager: MicroVmManager) -> None:
 
 
 if __name__ == "__main__":
-    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
     data = Path(os.environ["SHENKO_PLUGIN_DATA"])
-    serve(Path(__file__).resolve().parent, MicroVmManager(data))
+    mgr = MicroVmManager(data)
+
+    def _handle_sigterm(*_):
+        mgr.shutdown()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    try:
+        serve(Path(__file__).resolve().parent, mgr)
+    finally:
+        mgr.shutdown()

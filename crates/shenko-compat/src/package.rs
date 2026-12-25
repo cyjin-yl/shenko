@@ -43,11 +43,20 @@ pub struct Manifest {
     pub id: String,
     pub version: String,
     pub description: String,
-    pub run: Run,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<Run>,
     #[serde(default)]
     pub tools: Vec<Tool>,
     #[serde(default)]
     pub provides: Provides,
+}
+
+impl Manifest {
+    /// True when the package declares a host process to execute tools,
+    /// a browser engine, or a lens page. Cognition-only packs omit `run`.
+    pub fn has_process(&self) -> bool {
+        self.run.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -245,8 +254,23 @@ fn valid_id(id: &str) -> bool {
     word(id, &['-'])
 }
 
+/// Whether `id` is a valid plugin or dynamic mount identifier.
+pub fn is_valid_id(id: &str) -> bool {
+    valid_id(id)
+}
+
+/// Whether `namespace` is reserved for Shenko's own built-in tools.
+pub fn is_reserved_namespace(namespace: &str) -> bool {
+    RESERVED.contains(&namespace)
+}
+
+/// Whether `kind` is a syntactically valid `<namespace>.<name>` tool kind.
+pub fn is_valid_tool_kind(kind: &str) -> bool {
+    word(kind, &['.', '_']) && kind.contains('.') && kind.split('.').all(|part| !part.is_empty())
+}
+
 impl Manifest {
-    fn validate(&self, files: &BTreeMap<String, PackageFile>) -> Result<()> {
+    pub fn validate(&self, files: &BTreeMap<String, PackageFile>) -> Result<()> {
         ensure!(self.schema == MANIFEST_SCHEMA, "plugin.json schema must be {MANIFEST_SCHEMA}");
         ensure!(valid_id(&self.id), "plugin id must be lowercase letters, digits and '-'");
         ensure!(
@@ -259,28 +283,39 @@ impl Manifest {
             !self.description.trim().is_empty() && self.description.len() <= 2048,
             "plugin description must be 1 to 2048 bytes"
         );
+        let needs_process = !self.tools.is_empty()
+            || self.provides.browser_engine
+            || self.provides.lens.is_some();
         ensure!(
-            self.run.args.len() <= 64
-                && self.run.args.iter().all(|arg| arg.len() <= 4096 && !arg.contains('\0')),
-            "invalid run.args"
+            needs_process || !self.provides.cognition.is_empty(),
+            "a plugin must declare a tool, provide browser_engine, or provide cognition"
         );
-        for name in &self.run.env {
+        if needs_process {
             ensure!(
-                !name.is_empty() && !name.contains(['=', '\0']) && name != "SHENKO_PLUGIN_DATA",
-                "invalid name in run.env"
+                self.run.is_some(),
+                "a plugin with tools, browser_engine, or a lens must declare run"
             );
         }
-        if !Path::new(&self.run.program).is_absolute() {
+        if let Some(run) = &self.run {
             ensure!(
-                files.get(&self.run.program).is_some_and(|file| file.executable),
-                "run.program {} is not an executable file of the package",
-                self.run.program
+                run.args.len() <= 64
+                    && run.args.iter().all(|arg| arg.len() <= 4096 && !arg.contains('\0')),
+                "invalid run.args"
             );
+            for name in &run.env {
+                ensure!(
+                    !name.is_empty() && !name.contains(['=', '\0']) && name != "SHENKO_PLUGIN_DATA",
+                    "invalid name in run.env"
+                );
+            }
+            if !Path::new(&run.program).is_absolute() {
+                ensure!(
+                    files.get(&run.program).is_some_and(|file| file.executable),
+                    "run.program {} is not an executable file of the package",
+                    run.program
+                );
+            }
         }
-        ensure!(
-            !self.tools.is_empty() || self.provides.browser_engine,
-            "a plugin must declare a tool or provide browser_engine"
-        );
         ensure!(self.tools.len() <= 64, "a plugin can declare at most 64 tools");
         let mut kinds = BTreeSet::new();
         let mut commands = BTreeSet::new();
@@ -333,8 +368,10 @@ impl Manifest {
             ensure!(!lens.mcp_tool.is_empty() && self.tools.iter().all(|tool| tool.mcp_tool != lens.mcp_tool),
                 "a lens needs an MCP tool of its own");
         }
+        let mut cognition_paths = BTreeSet::new();
         for path in &self.provides.cognition {
             ensure!(path.ends_with(".md") && files.contains_key(path), "{path} is not a Markdown file of the package");
+            ensure!(cognition_paths.insert(path), "cognition path {path} is declared twice");
         }
         Ok(())
     }
@@ -650,6 +687,71 @@ fn change_files(node: &Node, data_dir: &Path) -> Result<std::fs::File> {
     Ok(lock)
 }
 
+/// Stage and validate a plugin package directory or `.tar.gz` archive into a
+/// MicroVM shared directory (`<data_dir>/home/vm-shared/.shenko-packages/<id>/<digest>/`)
+/// without executing anything on the host.
+///
+/// Reuses the exact `Staging` and `Manifest::validate` invariants (no symlinks,
+/// no special files, bounded file count and bytes, reserved namespaces, shell
+/// command names, JSON schema validation). Returns `(manifest, digest, host_dir, guest_dir)`.
+pub fn stage_microvm_package(
+    data_dir: &Path,
+    source: &Path,
+) -> Result<(Manifest, Digest, PathBuf, String)> {
+    let shared_root = data_dir.join("home").join("vm-shared").join(".shenko-packages");
+    std::fs::create_dir_all(&shared_root)?;
+    let mut staging = Staging::new(&shared_root)?;
+    if source.is_dir() {
+        staging.copy_directory(source)?;
+    } else {
+        let name = source.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        ensure!(name.ends_with(".tar.gz") || name.ends_with(".tgz"), "a plugin is a directory or a .tar.gz file");
+        staging.extract(source).with_context(|| format!("read {}", source.display()))?;
+    }
+    let root = staging.package_root()?;
+    ensure!(staging.files["plugin.json"].bytes <= MAX_MANIFEST_BYTES, "plugin.json is too large");
+    let manifest: Manifest = serde_json::from_slice(&std::fs::read(root.join("plugin.json"))?).context("read plugin.json")?;
+    manifest.validate(&staging.files)?;
+    let id = manifest.id.clone();
+    let package = Package { schema: PACKAGE_SCHEMA.into(), manifest: manifest.clone(), files: staging.files.clone() };
+    let artifact = serde_json::to_vec(&package)?;
+    let digest = Digest::blake3(&artifact);
+    let hex = digest.canonical_blake3_hex().context("staged package digest is not canonical")?;
+    let target = shared_root.join(&id).join(hex);
+    if !target.is_dir() {
+        std::fs::create_dir_all(shared_root.join(&id))?;
+        std::fs::rename(&root, &target)?;
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(shared_root.join(&id)) {
+            let _ = dir.sync_all();
+        }
+    }
+    let guest_workdir = format!("/shared/.shenko-packages/{id}/{hex}");
+    Ok((manifest, digest, target, guest_workdir))
+}
+
+/// Inspect a plugin package without installing it, returning its validated
+/// manifest and content digest. Used to verify host-admin digest allowlists.
+pub fn inspect_package_digest(data_dir: &Path, source: &Path) -> Result<(Manifest, Digest)> {
+    let plugins = data_dir.join("plugins");
+    std::fs::create_dir_all(&plugins)?;
+    let mut staging = Staging::new(&plugins)?;
+    if source.is_dir() {
+        staging.copy_directory(source)?;
+    } else {
+        let name = source.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        ensure!(name.ends_with(".tar.gz") || name.ends_with(".tgz"), "a plugin is a directory or a .tar.gz file");
+        staging.extract(source).with_context(|| format!("read {}", source.display()))?;
+    }
+    let root = staging.package_root()?;
+    ensure!(staging.files["plugin.json"].bytes <= MAX_MANIFEST_BYTES, "plugin.json is too large");
+    let manifest: Manifest = serde_json::from_slice(&std::fs::read(root.join("plugin.json"))?).context("read plugin.json")?;
+    manifest.validate(&staging.files)?;
+    let package = Package { schema: PACKAGE_SCHEMA.into(), manifest: manifest.clone(), files: staging.files.clone() };
+    let digest = Digest::blake3(&serde_json::to_vec(&package)?);
+    Ok((manifest, digest))
+}
+
 /// Install or update from a directory or a `.tar.gz` file. The version before
 /// this one is kept for rollback; older ones are deleted.
 pub fn install(node: &mut Node, data_dir: &Path, source: &Path, enable: bool) -> Result<InstalledPackage> {
@@ -700,7 +802,22 @@ pub fn install(node: &mut Node, data_dir: &Path, source: &Path, enable: bool) ->
             packages: vec![UnitPackage {
                 unit: UnitDescriptor {
                     unit_id: unit.clone(), kind: UnitKind::Code, revision: version.clone(), artifact_digest: digest.clone(),
-                    provides: installed.package.manifest.tools.iter().map(|tool| format!("tool:{}", tool.kind)).collect(),
+                    provides: installed
+                        .package
+                        .manifest
+                        .tools
+                        .iter()
+                        .map(|tool| format!("tool:{}", tool.kind))
+                        .chain(
+                            installed
+                                .package
+                                .manifest
+                                .provides
+                                .cognition
+                                .iter()
+                                .map(|path| format!("cognition:{path}")),
+                        )
+                        .collect(),
                     dependencies: Vec::new(), applicability: None, config: json!({"plugin": {"schema": PACKAGE_SCHEMA}}),
                 },
                 artifact_base64: STANDARD.encode(&artifact), evidence: Vec::new(), resolved_dependencies: None,
@@ -944,5 +1061,47 @@ mod tests {
         std::fs::write(source.join("plugin.json"), manifest("one", "3", "one.read", shape)).unwrap();
         install(&mut node, root.path(), &source, true).unwrap();
         assert!(installed_package(&node, "one").unwrap().enabled);
+    }
+
+    #[test]
+    fn a_cognition_only_plugin_installs_without_run_or_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let mut node = Node::open(&root.path().join("node")).unwrap();
+        let source = root.path().join("cognition-pack");
+        std::fs::create_dir_all(source.join("cognition")).unwrap();
+        std::fs::write(source.join("cognition/unit.md"), "---\nid: awareness.sample\nversion: 0.1.0\n---\n\nReflective note.\n").unwrap();
+        std::fs::write(source.join("plugin.json"), serde_json::to_vec(&json!({
+            "schema": MANIFEST_SCHEMA,
+            "id": "cognition-pack",
+            "version": "0.1.0",
+            "description": "cognition-only pack",
+            "provides": {"cognition": ["cognition/unit.md"]},
+        })).unwrap()).unwrap();
+        let installed = install(&mut node, root.path(), &source, true).unwrap();
+        assert!(!installed.package.manifest.has_process());
+        assert!(installed.enabled);
+        assert_eq!(installed.package.manifest.provides.cognition, vec!["cognition/unit.md"]);
+        // Empty plugin (no tools, no browser_engine, no cognition) is still refused.
+        let empty = root.path().join("empty-pack");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::write(empty.join("plugin.json"), serde_json::to_vec(&json!({
+            "schema": MANIFEST_SCHEMA,
+            "id": "empty-pack",
+            "version": "0.1.0",
+            "description": "empty",
+        })).unwrap()).unwrap();
+        assert!(install(&mut node, root.path(), &empty, true).is_err());
+        // Tool plugin without `run` is refused.
+        let no_run = root.path().join("no-run");
+        std::fs::create_dir_all(&no_run).unwrap();
+        std::fs::write(no_run.join("plugin.json"), serde_json::to_vec(&json!({
+            "schema": MANIFEST_SCHEMA,
+            "id": "no-run",
+            "version": "0.1.0",
+            "description": "missing run",
+            "tools": [{"kind": "demo.read", "version": 1, "mcp_tool": "t", "description": "Input {\"q\":\"...\"}", "effect": "none",
+                "input_schema": {"type": "object", "properties": {"q": {}}, "required": ["q"]}}],
+        })).unwrap()).unwrap();
+        assert!(format!("{:#}", install(&mut node, root.path(), &no_run, true).unwrap_err()).contains("must declare run"));
     }
 }
