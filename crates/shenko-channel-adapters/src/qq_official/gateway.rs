@@ -40,7 +40,8 @@ use crate::ingress::SharedAdapterIngress;
 
 use super::api::QqOfficialApi;
 use super::config::QqOfficialConfig;
-use super::events::{QQ_OFFICIAL_SOURCE, classify};
+use super::events::{QQ_OFFICIAL_KIND_GROUP, QQ_OFFICIAL_SOURCE, classify};
+use super::group_names::{GroupNameCache, labeled_group_name};
 
 /// The longest wait between two connection attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -141,6 +142,7 @@ pub struct QqGatewaySession {
     replies: ReplyContextCache,
     cursor_path: PathBuf,
     ledger: SharedAdapterIngress,
+    group_names: GroupNameCache,
 }
 
 impl QqGatewaySession {
@@ -160,7 +162,14 @@ impl QqGatewaySession {
             replies,
             cursor_path,
             ledger,
+            group_names: GroupNameCache::new(),
         }
+    }
+
+    /// Share a group-name cache with the channel plugin.
+    pub fn with_group_names(mut self, group_names: GroupNameCache) -> Self {
+        self.group_names = group_names;
+        self
     }
 
     /// Run the gateway until the runtime asks it to stop.
@@ -442,6 +451,13 @@ impl QqGatewaySession {
         let (envelope, replay) = match original {
             Some(original) => (original, true),
             None => {
+                let mut envelope = envelope;
+                if let Some(target) = envelope.reply_target.as_mut()
+                    && target.kind == QQ_OFFICIAL_KIND_GROUP
+                    && let Some(name) = self.group_names.resolve(&self.api, &target.id).await
+                {
+                    target.label = labeled_group_name(&name);
+                }
                 let recorded = self.ledger.record(QQ_OFFICIAL_SOURCE, &envelope, frame)?;
                 if recorded.is_new() {
                     (envelope, false)
