@@ -11657,14 +11657,14 @@ async fn participation_speak_accepts_post_listen_history_invitation_and_rejects_
 
     // Step 1: a pre-listen message in the group.
     let before = qq_group_event("99001", "m-1", "hello before quiet");
-    execute_step(1, &[before.clone()], &mut subject, &cancelled).await.unwrap();
+    execute_step(1, std::slice::from_ref(&before), &mut subject, &cancelled).await.unwrap();
     let body = chat_body("Noted.", &[]);
     record_result_with_response(&store, &mut subject, "Noted.", &body);
     execute_step(1, &[], &mut subject, &open).await.unwrap();
 
     // Step 2: group asks to listen; subject commits participation(listen).
     let listen_msg = qq_group_event("99001", "m-2", "please stay quiet");
-    execute_step(2, &[listen_msg.clone()], &mut subject, &cancelled).await.unwrap();
+    execute_step(2, std::slice::from_ref(&listen_msg), &mut subject, &cancelled).await.unwrap();
     let body = chat_body(
         "Staying quiet.",
         &[(
@@ -11682,7 +11682,7 @@ async fn participation_speak_accepts_post_listen_history_invitation_and_rejects_
 
     // Step 3: new invitation arrives, subject runs work first without speaking yet.
     let invite = qq_group_event("99001", "m-3", "please search and answer this");
-    execute_step(3, &[invite.clone()], &mut subject, &cancelled).await.unwrap();
+    execute_step(3, std::slice::from_ref(&invite), &mut subject, &cancelled).await.unwrap();
     let body = chat_body("Checking first.", &[]);
     record_result_with_response(&store, &mut subject, "Checking first.", &body);
     execute_step(3, &[], &mut subject, &open).await.unwrap();
