@@ -251,6 +251,12 @@ jobs:
           shutil.copy2(ws / ".ci" / "bash-wasi" / "BUILD-RECEIPT.txt", shell_dir / "bash.receipt.txt")
           shutil.copy2(ws / ".ci" / "bash-wasi" / "LICENSES.txt", stage_root / "licenses" / "BASH-WASI-LICENSES.txt")
 
+          # Stage the default pluggable cognition pack alongside the binary so
+          # distributions can inspect, replace, or omit it without rebuilding.
+          default_plugins_dir = stage_root / "share" / "shenko" / "plugins"
+          default_plugins_dir.mkdir(parents=True)
+          shutil.copytree(ws / "plugins" / "values-compass", default_plugins_dir / "values-compass")
+
           for root_file in ("LICENSE", "README.md", "CHANGELOG.md"):
               shutil.copy2(ws / root_file, stage_root / root_file)
 
@@ -375,6 +381,7 @@ jobs:
                   "licenses/RUSSH-SHENKO-PATCH.md",
                   "licenses/BASH-WASI-LICENSES.txt",
                   "share/shenko/wasm/bash.wasm",
+                  "share/shenko/plugins/values-compass/plugin.json",
               ):
                   if not (extracted_root / required).is_file():
                       raise SystemExit(f"Missing expected archive member: {required}")
