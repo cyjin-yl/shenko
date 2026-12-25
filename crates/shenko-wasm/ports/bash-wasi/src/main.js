@@ -4,7 +4,7 @@ import * as host from "host";
 import * as std from "qjs:std";
 import { Bash, InMemoryFs, MountableFs } from "just-bash/browser";
 import { RealFs } from "./files.js";
-import { toolCommands } from "./tools.js";
+import { delegationHints, toolCommands } from "./tools.js";
 
 // The host stops a run on time, memory and output, so loops need no low count.
 const MANY = 1e9;
@@ -29,11 +29,17 @@ const files = new MountableFs({
   base: new InMemoryFs(),
   mounts: roots.map((root) => ({ mountPoint: root, filesystem: new RealFs(root) })),
 });
-const tools = toolCommands(request, files);
+const { commands: tools, runLocalWasm } = toolCommands(request, files);
+globalThis.__shenkoRunWasm = runLocalWasm;
 const shell = new Bash({
   fs: files,
   cwd: request.cwd,
-  env: { HOME: request.cwd, TMPDIR: "/tmp", TZ: "UTC" },
+  env: {
+    HOME: request.cwd,
+    PATH: `/usr/bin:/bin:${request.cwd}/.local/bin`,
+    TMPDIR: "/tmp",
+    TZ: "UTC",
+  },
   defenseInDepth: false,
   executionLimits: { ...limits, maxExecutionTimeMs: request.timeout_ms },
   customCommands: tools,
@@ -50,6 +56,8 @@ async function run() {
     print(std.out, result.stdout, result.stdoutKind);
     print(std.err, result.stderr, "text");
     if (status === 127 || result.stderr.includes("command not found")) {
+      const hints = delegationHints(result.stderr, request.available_via_delegation);
+      if (hints) print(std.err, hints, "text");
       print(std.err, `Tool commands here: ${tools.map((tool) => tool.name).join(", ")}. ` +
         "Ordinary commands: run `help`.\n", "text");
     }

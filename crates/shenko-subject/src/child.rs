@@ -188,6 +188,18 @@ impl ChildToolRuntime for NativeToolRuntime {
             .collect()
     }
 
+    fn installed_tools(&self) -> Vec<shenko_types::output::ModelChildTool> {
+        let registry = self.service.registry.read();
+        registry
+            .current
+            .keys()
+            .map(|(kind, version)| shenko_types::output::ModelChildTool {
+                kind: kind.clone(),
+                definition_version: *version,
+            })
+            .collect()
+    }
+
     async fn call_tool(
         &self,
         call: &ChildToolCall,
