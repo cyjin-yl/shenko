@@ -14,7 +14,7 @@
 
 ## 2 协议适配层
 
-`protocol.rs` 定义引擎无关 `BrowserProtocol` trait（目标/标签页、导航、JS 求值、点击/输入/滚轮、cookie/storageState、截图、AX、关闭），两种真实适配：
+`protocol.rs` 定义引擎无关 `BrowserProtocol` trait（目标/标签页、导航、JS 求值、真实坐标点击/悬停/拖拽/二维滚轮/带修饰键按键、托管下载、cookie/storageState、截图、AX、关闭），两种真实适配：
 
 - `protocol_cdp.rs` — Chromium DevTools Protocol（`Target.createTarget` + flatten session、`Page`/`Runtime`/`Input`/`Storage`/`Accessibility`），端口 0 由浏览器自选，浏览器级 WebSocket 地址（端口与每进程唯一的路径）直接从 profile 的 DevToolsActivePort 文件读取，不猜测，也不经过 HTTP 发现端点。
 - `protocol_bidi.rs` — WebDriver BiDi（Firefox 族，含 Camoucat；`session.new` + browsingContext/script/storage/input 模块），ws URL 从引擎 stderr 解析。对话框按与 CDP 相同的规则处理：alert 与 beforeunload 接受，confirm 与 prompt 取消，并作为 notices 报告；BiDi 由引擎自己执行这条规则，因此无命令运行时打开的对话框也立即被处理。
@@ -31,7 +31,7 @@
 
 | 标识 | 实现 |
 | --- | --- |
-| `profile_id` | 长期身份。`data_dir/browser/profiles/<profile_id>/` 即真实引擎 profile 目录（chromium `--user-data-dir` / firefox `--profile`），cookies/localStorage/登录态由引擎自己持久化。多身份天然隔离。 |
+| `profile_id` | 长期身份。`data_dir/browser/profiles/<profile_id>/` 即真实引擎 profile 目录（chromium `--user-data-dir` / firefox `--profile`），cookies/localStorage/IndexedDB/登录态由引擎自己持久化，跨关闭重开与进程重启保留且 `browser.identity list/describe` 自动从盘面恢复。显式传 `ephemeral: true` 则使用 `data_dir/browser/ephemeral/<session_id>/` 临时目录并在关闭时删除。两者均不进入 `/home`、记忆同步或 CAS 快照。 |
 | `session_id` | 一次实际运行（新 `EntityId` + 派生 `run_id`）。重启后 open 形成新运行身份。 |
 | `tab_group`/`tab_id` | 会话内分组与具名标签页；不形成独立登录身份。每次使用前与引擎的实际标签页对齐：页面或人打开的标签页以 `opened-elsewhere` 分组加入，已关闭的移除。 |
 | `controller_epoch`/`input lease` | 每会话原子 epoch + 互斥 lease（`Agent`/`Human`）；迟到输入携带旧 epoch 即被拒。 |
@@ -44,7 +44,7 @@
 
 ## 4 观察与动作回执
 
-`observe` 返回结构化 `Observation`：DOM 快照（url/title/具名元素矩形）、内容文本、AX 树（能力可用时；按 `MAX_AX_NODES` 截断）、可选截图（PNG 字节进 CAS，digest 入回执）、content/identity digest。`observation_id` 由内容绑定 digest 派生——同一页面状态重复观察得到同一 id，变化才产生新 id。
+`observe` 返回结构化 `Observation`：DOM 快照（url/title/`viewport`/具名元素边界框 `rect`）、内容文本、AX 树（能力可用时；按 `MAX_AX_NODES` 截断）、可选截图（PNG 字节进 CAS、镜像写入 `/home/.browser/screenshots/` 或显式 `save_to`，并作为有界图像 `images` 直接交给主体与 model child 视觉）、托管下载通知（`op: "downloads"` 亦可查询，下载目录为 `/home/.browser/downloads/<profile_id>/`，完成后封存 CAS 并在通知中给出 `{filename, bytes, mime, digest, sandbox_path, status}`）、content/identity digest。导航与 `open_tab` 支持安全本地预览 `/home/...`、`shenko-home:///...` 与 `file:///home/...`（严格校验规范路径在 `<data_dir>/home` 内，拒绝 `..` 与逃逸符号链接）。`observation_id` 由内容绑定 digest 派生——同一页面状态重复观察得到同一 id，变化才产生新 id。
 
 模型 child 只看得到工具结果的前 16 KiB，因此 normalized 结果由 `view.rs` 控制在 15 KiB 内：先放 `observation_id`、url、标题、回执与正文，再用剩余空间放 `usable_targets`。`usable_targets_total` 给出总数；正文未完时 `text_next_offset` 给出续读位置，用 `observe` 的 `text_offset` 接着读。完整观察作为该 operation 的 raw 证据保存。
 

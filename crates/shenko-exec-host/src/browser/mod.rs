@@ -33,6 +33,7 @@ pub mod handlers;
 pub mod protocol;
 pub mod protocol_bidi;
 pub mod protocol_cdp;
+pub mod sandbox;
 pub mod scripts;
 mod session;
 mod view;
@@ -41,6 +42,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use serde::{Deserialize, Serialize};
 use shenko_store::Store;
 use shenko_types::ids::EntityId;
+use shenko_types::object::ObjectRef;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -49,7 +51,8 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use engine::{EngineFamily, EngineSpec, SessionMode, VirtualDisplay};
 use protocol::{
-    AxNode, BrowserProtocol, Cookie, PageTarget, RestoreCoverage, TabHandle, Viewport,
+    AxNode, BrowserProtocol, Cookie, KeyModifier, MouseButton, PageTarget, RestoreCoverage,
+    TabHandle, Viewport,
 };
 
 /// The provider's contract digest, bound into every operation contract.
@@ -77,7 +80,13 @@ pub struct SessionRequest {
     /// program name or path.
     pub engine: Option<String>,
     /// The persistent identity to use. A missing identity is created.
+    /// Ignored when `ephemeral` is true.
     pub profile_id: Option<String>,
+    /// When true, launch an isolated temporary/incognito profile whose cookies
+    /// and site storage are discarded on close instead of persisting in
+    /// `<data_dir>/browser/profiles/<profile_id>`. Default: false (persistent).
+    #[serde(default)]
+    pub ephemeral: bool,
     /// The URL of the first tab.
     pub url: Option<String>,
     /// A tab group label inside this session.
@@ -107,6 +116,10 @@ impl RequestedMode {
 pub struct SessionFacts {
     pub session_id: EntityId,
     pub profile_id: String,
+    /// True when this session uses an isolated temporary profile that is
+    /// removed on close rather than a persistent profile on disk.
+    #[serde(default)]
+    pub ephemeral: bool,
     /// A new run identity: a restart or a crash produces a different one.
     pub run_id: String,
     pub engine_name: String,
@@ -157,6 +170,27 @@ pub struct ObserveOptions {
     pub screenshot: bool,
     /// Ask the engine for its accessibility tree (CDP only).
     pub accessibility: bool,
+    /// Optional `/home/...` sandbox path where the screenshot PNG should also be written.
+    #[serde(default)]
+    pub save_to: Option<String>,
+}
+
+/// One managed browser download tracked for a session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DownloadRecord {
+    pub download_id: String,
+    pub filename: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub bytes: u64,
+    pub mime: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_path: Option<String>,
+    /// "in_progress" | "completed" | "canceled" | "failed"
+    pub status: String,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +225,12 @@ pub struct Observation {
     pub controller_epoch: u64,
     pub valid_for_ms: i64,
     pub screenshot_digest: Option<String>,
+    /// Sealed CAS object reference of the screenshot PNG, when captured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_object: Option<ObjectRef>,
+    /// Sandbox `/home/...` path where the screenshot PNG was mirrored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_sandbox_path: Option<String>,
     /// Why a requested screenshot is missing.
     pub screenshot_note: Option<String>,
     /// Page events answered without the caller since the last observation.
@@ -238,6 +278,12 @@ pub struct ActionReceipt {
     pub detail: Option<String>,
     /// What was actually observed after the action, when it could be seen.
     pub observed_effect: Option<String>,
+    /// Sealed CAS object reference of a screenshot captured by this action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_object: Option<ObjectRef>,
+    /// Sandbox `/home/...` path where this action's screenshot was mirrored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -323,6 +369,10 @@ pub struct StorageState {
     pub note: String,
 }
 
+fn default_click_count() -> u32 {
+    1
+}
+
 /// One typed page action.
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -333,6 +383,28 @@ pub enum PageAction {
     Click {
         selector: Option<String>,
         text: Option<String>,
+    },
+    ClickAt {
+        x: f64,
+        y: f64,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "default_click_count")]
+        count: u32,
+    },
+    Hover {
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default)]
+        x: Option<f64>,
+        #[serde(default)]
+        y: Option<f64>,
+    },
+    Drag {
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
     },
     Fill {
         selector: String,
@@ -345,9 +417,17 @@ pub enum PageAction {
     },
     Press {
         key: String,
+        #[serde(default)]
+        modifiers: Vec<KeyModifier>,
     },
     Scroll {
+        #[serde(default)]
+        dx: f64,
         dy: f64,
+        #[serde(default)]
+        x: Option<f64>,
+        #[serde(default)]
+        y: Option<f64>,
     },
     WaitFor {
         selector: String,
@@ -357,7 +437,10 @@ pub enum PageAction {
     Evaluate {
         script: String,
     },
-    Screenshot,
+    Screenshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_to: Option<String>,
+    },
 }
 
 impl PageAction {
@@ -365,13 +448,16 @@ impl PageAction {
         match self {
             PageAction::Navigate { .. } => "navigate",
             PageAction::Click { .. } => "click",
+            PageAction::ClickAt { .. } => "click_at",
+            PageAction::Hover { .. } => "hover",
+            PageAction::Drag { .. } => "drag",
             PageAction::Fill { .. } => "fill",
             PageAction::Type { .. } => "type",
             PageAction::Press { .. } => "press",
             PageAction::Scroll { .. } => "scroll",
             PageAction::WaitFor { .. } => "wait_for",
             PageAction::Evaluate { .. } => "evaluate",
-            PageAction::Screenshot => "screenshot",
+            PageAction::Screenshot { .. } => "screenshot",
         }
     }
 }
@@ -434,9 +520,21 @@ struct TabEntry {
     opened: u64,
 }
 
+/// Temporary profile directory for an ephemeral/incognito session.
+/// Deleted automatically when the session closes or is dropped.
+struct EphemeralDir(PathBuf);
+
+impl Drop for EphemeralDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 struct BrowserSession {
     session_id: EntityId,
     profile_id: String,
+    ephemeral: bool,
+    ephemeral_dir: Mutex<Option<EphemeralDir>>,
     run_id: String,
     engine: EngineSpec,
     mode_requested: String,
@@ -455,6 +553,16 @@ struct BrowserSession {
     tabs: AsyncMutex<BTreeMap<String, TabEntry>>,
     /// The latest observation per tab; an action must bind to one of these.
     observations: AsyncMutex<BTreeMap<String, Observation>>,
+    /// Managed per-profile download directory on the host.
+    download_dir: PathBuf,
+    /// Sandbox `/home/...` prefix for `download_dir`, when inside `/home`.
+    download_sandbox_dir: Option<String>,
+    /// Tracked downloads keyed by protocol id or file path.
+    downloads: AsyncMutex<BTreeMap<String, DownloadRecord>>,
+    /// Files already sealed from `download_dir`, keyed by path -> (len, mtime).
+    known_download_files: AsyncMutex<BTreeMap<PathBuf, (u64, Option<std::time::SystemTime>)>>,
+    /// Download notices awaiting the next observe/act report.
+    pending_download_notices: AsyncMutex<Vec<String>>,
     closed: AtomicBool,
 }
 
@@ -470,6 +578,9 @@ struct ProviderState {
 pub struct BrowserProvider {
     store: Arc<Store>,
     root: PathBuf,
+    /// Optional `<data_dir>/home` sandbox root for screenshots, downloads, and
+    /// local `/home/` file preview.
+    home_dir: Option<PathBuf>,
     /// Lists the engine files of the plugins that are enabled now.
     engine_files: Option<EngineFiles>,
     state: Mutex<ProviderState>,
@@ -485,9 +596,22 @@ impl BrowserProvider {
         Self {
             store,
             root,
+            home_dir: None,
             engine_files: None,
             state: Mutex::new(ProviderState::default()),
         }
+    }
+
+    /// Bind the sandbox `/home` directory (`<data_dir>/home`) so screenshots
+    /// and downloads enter the sandbox and local `/home/...` files can be
+    /// safely previewed.
+    pub fn with_home_dir(mut self, home_dir: PathBuf) -> Self {
+        self.home_dir = Some(home_dir);
+        self
+    }
+
+    pub fn home_dir(&self) -> Option<&Path> {
+        self.home_dir.as_deref()
     }
 
     /// Prefer the engines of enabled plugins. The list is read again for each
@@ -508,6 +632,10 @@ impl BrowserProvider {
 
     fn profiles_dir(&self) -> PathBuf {
         self.root.join("profiles")
+    }
+
+    fn ephemeral_dir(&self) -> PathBuf {
+        self.root.join("ephemeral")
     }
 
     fn identities_dir(&self) -> PathBuf {
@@ -620,9 +748,65 @@ impl BrowserProvider {
         })
     }
 
-    /// List every known identity.
+    /// Load any persistent identities already recorded on disk (e.g. from an
+    /// earlier process run) into the in-memory registry without overwriting
+    /// live in-memory writer state.
+    fn hydrate_disk_identities(&self, state: &mut ProviderState) {
+        let Ok(entries) = std::fs::read_dir(self.identities_dir()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                continue;
+            };
+            let Some(profile_id) = record.get("profile_id").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if Self::validate_profile_id(profile_id).is_err() {
+                continue;
+            }
+            if state.identities.contains_key(profile_id) {
+                continue;
+            }
+            let family = record
+                .get("engine_family")
+                .and_then(|v| serde_json::from_value::<EngineFamily>(v.clone()).ok())
+                .unwrap_or(EngineFamily::Chromium);
+            let created_at = record
+                .get("created_at")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let directory = self.profile_dir(profile_id);
+            let writer = std::fs::read(self.lock_path(profile_id))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<WriterRecord>(&raw).ok())
+                .filter(|owner| process_alive(owner.pid));
+            state.identities.insert(
+                profile_id.to_string(),
+                Identity {
+                    profile_id: profile_id.to_string(),
+                    directory,
+                    family,
+                    created_at,
+                    writer,
+                },
+            );
+        }
+    }
+
+    /// List every known identity, including persistent profiles created by
+    /// earlier runs of this process.
     pub fn list_identities(&self) -> Vec<IdentityFacts> {
-        let state = self.state();
+        let mut state = self.state();
+        self.hydrate_disk_identities(&mut state);
         state
             .identities
             .values()
@@ -639,11 +823,11 @@ impl BrowserProvider {
                 live_sessions: state
                     .sessions
                     .values()
-                    .filter(|session| session.profile_id == identity.profile_id)
+                    .filter(|session| !session.ephemeral && session.profile_id == identity.profile_id)
                     .map(|session| session.session_id)
                     .collect(),
                 storage_state: None,
-                note: "persistent identity: the browser's own profile directory".into(),
+                note: "persistent identity: the browser's own profile directory (local device state only; never synced into /home or CAS)".into(),
             })
             .collect()
     }

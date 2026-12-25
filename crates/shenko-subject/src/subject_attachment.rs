@@ -347,7 +347,11 @@ impl<'a> AttachmentProjection<'a> {
 /// The pictures of a recorded tool answer, in its order.
 pub(crate) fn tool_images(result: Option<&serde_json::Value>) -> Vec<ObjectRef> {
     result
-        .and_then(|result| result.pointer("/observation/images"))
+        .and_then(|result| {
+            result
+                .pointer("/observation/images")
+                .or_else(|| result.pointer("/images"))
+        })
         .and_then(|images| serde::Deserialize::deserialize(images).ok())
         .unwrap_or_default()
 }

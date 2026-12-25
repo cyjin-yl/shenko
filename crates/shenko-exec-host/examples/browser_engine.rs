@@ -58,7 +58,7 @@ impl Run {
 
     async fn open(&self, mode: RequestedMode, url: &str) -> Result<SessionFacts> {
         let request = SessionRequest {
-            mode: Some(mode), engine: None, profile_id: Some("test".into()), url: Some(url.into()), group: None,
+            mode: Some(mode), engine: None, profile_id: Some("test".into()), ephemeral: false, url: Some(url.into()), group: None,
         };
         self.provider.open_session(request, self.caller, "test").await
     }
@@ -107,7 +107,7 @@ async fn main() -> Result<()> {
     ensure!(opened.engine_family == "firefox" && opened.protocol == "bidi" && opened.engine_version != "unknown");
     let id = opened.session_id;
 
-    let page = run.provider.observe(id, None, ObserveOptions { screenshot: true, accessibility: true }).await?;
+    let page = run.provider.observe(id, None, ObserveOptions { screenshot: true, accessibility: true, save_to: None }).await?;
     ensure!(page.title == "测试页" && page.text.contains("你好，噗噗") && page.links.len() == 1, "{page:?}");
     let digest = page.screenshot_digest.with_context(|| format!("no screenshot: {:?}", page.screenshot_note))?;
     let picture = run.provider.store().cas.read_object(&Digest(digest))?;
@@ -122,14 +122,14 @@ async fn main() -> Result<()> {
         evaluate("document.getElementById('name').focus()"),
         PageAction::Type { text: typed.into() },
         evaluate("document.getElementById('name').value"),
-        PageAction::Press { key: "Tab".into() },
+        PageAction::Press { key: "Tab".into(), modifiers: vec![] },
         evaluate("document.activeElement.id"),
         click("#go"),
-        PageAction::Scroll { dy: 600.0 },
+        PageAction::Scroll { dx: 0.0, dy: 600.0, x: None, y: None },
         PageAction::WaitFor { selector: "#go".into(), timeout_ms: None },
         evaluate("new Promise((done) => setTimeout(() => done(String(scrollY > 0)), 500))"),
         evaluate("missing.name"),
-        PageAction::Screenshot,
+        PageAction::Screenshot { save_to: None },
     ]).await?;
     let seen = |index: usize| report.receipts[index].observed_effect.as_deref().unwrap_or_default();
     ensure!(seen(2) == typed, "typed {:?}", seen(2));
@@ -145,7 +145,7 @@ async fn main() -> Result<()> {
 
     let named = ["Enter", "Tab", "Escape", "Backspace", "Delete", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "PageUp", "PageDown", "Home", "End"];
     let mut actions = vec![evaluate("window.keys = []; addEventListener('keydown', (event) => { keys.push(event.key); event.preventDefault() }, true)")];
-    actions.extend(named.map(|key| PageAction::Press { key: key.into() }));
+    actions.extend(named.map(|key| PageAction::Press { key: key.into(), modifiers: vec![] }));
     actions.push(evaluate("keys.join()"));
     let report = run.act(id, actions).await?;
     ensure!(report.receipts[named.len() + 1].observed_effect.as_deref() == Some(named.join(",").as_str()), "{report:?}");

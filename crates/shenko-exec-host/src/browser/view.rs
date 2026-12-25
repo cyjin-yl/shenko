@@ -55,6 +55,14 @@ fn target_row(target: &PageTarget) -> Value {
     if !target.visible {
         row["hidden"] = json!(true);
     }
+    if let Some([x, y, w, h]) = target.rect {
+        row["rect"] = json!({
+            "x": x.round() as i64,
+            "y": y.round() as i64,
+            "w": w.round() as i64,
+            "h": h.round() as i64,
+        });
+    }
     row
 }
 
@@ -80,6 +88,10 @@ pub(super) fn page(observation: &Observation, offset: usize, limit: usize) -> Ma
         "url": clip(&observation.url, 1000),
         "title": clip(&observation.title, 200),
         "ready_state": observation.ready_state,
+        "viewport": {
+            "width": observation.viewport.width,
+            "height": observation.viewport.height,
+        },
         "text": "",
         "text_offset": offset.min(total),
         "text_total": total,
@@ -90,10 +102,19 @@ pub(super) fn page(observation: &Observation, offset: usize, limit: usize) -> Ma
     if observation.text_truncated {
         view["text_note"] = json!("the page is longer than one observation holds; text_total counts the part that was read");
     }
-    for (key, value) in [("screenshot_digest", &observation.screenshot_digest), ("screenshot_note", &observation.screenshot_note)] {
+    for (key, value) in [
+        ("screenshot_digest", &observation.screenshot_digest),
+        ("sandbox_path", &observation.screenshot_sandbox_path),
+        ("screenshot_note", &observation.screenshot_note),
+    ] {
         if let Some(value) = value {
             view[key] = json!(clip(value, 300));
         }
+    }
+    if let Some(object) = &observation.screenshot_object
+        && let Ok(serialized) = serde_json::to_value(object)
+    {
+        view["images"] = json!([serialized]);
     }
     if !observation.notices.is_empty() {
         view["notices"] = json!(clip(&observation.notices.join("; "), 1000));
@@ -155,6 +176,7 @@ fn take(room: &mut usize, size: usize) -> bool {
 /// A batch report: its receipts, then the page it left behind.
 pub(super) fn report(report: &ActionReport) -> Value {
     let share = 6000 / report.receipts.len().max(1);
+    let mut images = Vec::new();
     let receipts: Vec<Value> = report
         .receipts
         .iter()
@@ -165,6 +187,14 @@ pub(super) fn report(report: &ActionReport) -> Value {
             }
             if let Some(observed) = &receipt.observed_effect {
                 row["observed_effect"] = json!(clip(observed, share - share / 3));
+            }
+            if let Some(sandbox_path) = &receipt.sandbox_path {
+                row["sandbox_path"] = json!(clip(sandbox_path, 300));
+            }
+            if let Some(object) = &receipt.screenshot_object
+                && let Ok(serialized) = serde_json::to_value(object)
+            {
+                images.push(serialized);
             }
             row
         })
@@ -178,11 +208,21 @@ pub(super) fn report(report: &ActionReport) -> Value {
     if !report.notices.is_empty() {
         view["notices"] = json!(clip(&report.notices.join("; "), 1000));
     }
+    if !images.is_empty() {
+        view["images"] = json!(images);
+    }
     match &report.after {
         Some(after) => {
             let used = encoded(&view);
             for (key, value) in page(after, 0, RESULT_BYTES.saturating_sub(used)) {
-                view[key] = value;
+                if key == "images"
+                    && let Some(existing) = view.get_mut("images").and_then(Value::as_array_mut)
+                    && let Some(extra) = value.as_array()
+                {
+                    existing.extend(extra.iter().cloned());
+                } else {
+                    view[key] = value;
+                }
             }
         }
         None => view["page_note"] = json!("the page could not be read after the batch; observe it before the next action"),

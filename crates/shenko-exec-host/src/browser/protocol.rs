@@ -20,6 +20,7 @@ use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::net::TcpStream;
@@ -217,6 +218,119 @@ pub struct Viewport {
     pub device_scale_factor: f64,
 }
 
+/// Mouse button for real pointer actions.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+impl MouseButton {
+    pub fn cdp_name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+        }
+    }
+
+    pub fn cdp_mask(self) -> u32 {
+        match self {
+            Self::Left => 1,
+            Self::Right => 2,
+            Self::Middle => 4,
+        }
+    }
+
+    pub fn bidi_code(self) -> u32 {
+        match self {
+            Self::Left => 0,
+            Self::Middle => 1,
+            Self::Right => 2,
+        }
+    }
+}
+
+/// Keyboard modifier for real key combinations.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, schemars::JsonSchema)]
+pub enum KeyModifier {
+    Control,
+    Shift,
+    Alt,
+    Meta,
+}
+
+impl KeyModifier {
+    pub fn cdp_bit(self) -> u32 {
+        match self {
+            Self::Alt => 1,
+            Self::Control => 2,
+            Self::Meta => 4,
+            Self::Shift => 8,
+        }
+    }
+
+    pub fn key_name(self) -> &'static str {
+        match self {
+            Self::Control => "Control",
+            Self::Shift => "Shift",
+            Self::Alt => "Alt",
+            Self::Meta => "Meta",
+        }
+    }
+
+    pub fn parse_prefix(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_lowercase().as_str() {
+            "control" | "ctrl" => Some(Self::Control),
+            "shift" => Some(Self::Shift),
+            "alt" | "option" => Some(Self::Alt),
+            "meta" | "cmd" | "command" | "super" => Some(Self::Meta),
+            _ => None,
+        }
+    }
+}
+
+/// Split a key specification such as `"Control+Shift+a"` plus any explicit
+/// `modifiers` list into `(base_key, deduped_modifiers)`.
+pub fn parse_key_combo(raw_key: &str, explicit: &[KeyModifier]) -> (String, Vec<KeyModifier>) {
+    let mut mods: Vec<KeyModifier> = Vec::new();
+    for m in explicit {
+        if !mods.contains(m) {
+            mods.push(*m);
+        }
+    }
+    if raw_key.contains('+') && raw_key.len() > 1 {
+        let parts: Vec<&str> = raw_key.split('+').collect();
+        if parts.len() >= 2 && parts[..parts.len() - 1].iter().all(|part| KeyModifier::parse_prefix(part).is_some()) {
+            for part in &parts[..parts.len() - 1] {
+                if let Some(m) = KeyModifier::parse_prefix(part)
+                    && !mods.contains(&m)
+                {
+                    mods.push(m);
+                }
+            }
+            let base = parts[parts.len() - 1];
+            return (if base.is_empty() { "+".into() } else { base.to_string() }, mods);
+        }
+    }
+    (raw_key.to_string(), mods)
+}
+
+/// Protocol-level download lifecycle event emitted by CDP or WebDriver BiDi.
+#[derive(Debug, Clone)]
+pub struct DownloadEvent {
+    pub download_id: String,
+    pub url: Option<String>,
+    pub suggested_filename: Option<String>,
+    pub file_path: Option<PathBuf>,
+    pub bytes: Option<u64>,
+    /// "in_progress" | "completed" | "canceled" | "failed"
+    pub status: String,
+}
+
 /// The protocol-neutral browser surface used by the provider.
 #[async_trait::async_trait]
 pub trait BrowserProtocol: Send + Sync {
@@ -284,10 +398,32 @@ pub trait BrowserProtocol: Send + Sync {
     /// Insert text at the focused element through the engine's real input
     /// channel (not a scripted value assignment).
     async fn insert_text(&self, tab: &TabHandle, text: &str) -> Result<()>;
-    /// Press one named key through the engine's real input channel.
-    async fn press_key(&self, tab: &TabHandle, key: &str) -> Result<()>;
-    /// Scroll the viewport by a real wheel/gesture amount.
-    async fn scroll(&self, tab: &TabHandle, delta_y: f64) -> Result<()>;
+    /// Press one named key (optionally with modifier keys) through the
+    /// engine's real input channel.
+    async fn press_key(&self, tab: &TabHandle, key: &str, modifiers: &[KeyModifier]) -> Result<()>;
+    /// Click at viewport coordinates through the engine's real pointer channel.
+    async fn click_at(
+        &self,
+        tab: &TabHandle,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        count: u32,
+    ) -> Result<()>;
+    /// Move the pointer to viewport coordinates without clicking.
+    async fn hover(&self, tab: &TabHandle, x: f64, y: f64) -> Result<()>;
+    /// Drag the primary mouse button from `(from_x, from_y)` to `(to_x, to_y)`.
+    async fn drag(&self, tab: &TabHandle, from_x: f64, from_y: f64, to_x: f64, to_y: f64) -> Result<()>;
+    /// Scroll the viewport at `(x, y)` by a real wheel/gesture amount `(delta_x, delta_y)`.
+    async fn scroll(&self, tab: &TabHandle, delta_x: f64, delta_y: f64, x: f64, y: f64) -> Result<()>;
+    /// Configure the engine's download behavior to save into `dir`.
+    async fn configure_downloads(&self, _dir: &Path) -> Result<()> {
+        Ok(())
+    }
+    /// Download lifecycle events reported by the engine since the last call.
+    fn take_download_events(&self) -> Vec<DownloadEvent> {
+        vec![]
+    }
     /// Page events the adapter answered by itself since the last call, in
     /// plain words.
     fn take_notices(&self) -> Vec<String> {
@@ -488,4 +624,133 @@ fn protocol_result(value: &Value) -> Result<Value> {
     };
     let detail = detail.and_then(Value::as_str).filter(|detail| !detail.is_empty());
     Err(fault(stage, format!("{message}{}", detail.map(|detail| format!(" ({detail})")).unwrap_or_default())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::protocol_bidi::BidiClient;
+    use crate::browser::protocol_cdp::CdpClient;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn cdp_and_bidi_protocol_input_and_downloads_over_loopback_ws() {
+        assert_eq!(
+            parse_key_combo("Control+Shift+a", &[]),
+            ("a".into(), vec![KeyModifier::Control, KeyModifier::Shift])
+        );
+
+        // --- CDP loopback mock server ---
+        let cdp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdp_addr = cdp_listener.local_addr().unwrap();
+        let cdp_seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let cdp_seen_srv = Arc::clone(&cdp_seen);
+        let cdp_task = tokio::spawn(async move {
+            let (stream, _) = cdp_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or_default().to_string();
+                cdp_seen_srv.lock().unwrap().push(req.clone());
+                let result = match method.as_str() {
+                    "Browser.getVersion" => json!({"product": "Chromium/test"}),
+                    "Target.setAutoAttach" => {
+                        let ev = json!({
+                            "method": "Target.attachedToTarget",
+                            "params": {"sessionId": "sess-1", "targetInfo": {"targetId": "tab-1", "type": "page"}}
+                        });
+                        ws.send(Message::text(ev.to_string())).await.unwrap();
+                        json!({})
+                    }
+                    "Browser.setDownloadBehavior" => {
+                        let ev1 = json!({
+                            "method": "Browser.downloadWillBegin",
+                            "params": {"guid": "g1", "url": "https://x/a.bin", "suggestedFilename": "a.bin"}
+                        });
+                        let ev2 = json!({
+                            "method": "Browser.downloadProgress",
+                            "params": {"guid": "g1", "receivedBytes": 42, "totalBytes": 42, "state": "completed"}
+                        });
+                        ws.send(Message::text(ev1.to_string())).await.unwrap();
+                        ws.send(Message::text(ev2.to_string())).await.unwrap();
+                        json!({})
+                    }
+                    _ => json!({}),
+                };
+                ws.send(Message::text(json!({"id": id, "result": result}).to_string())).await.unwrap();
+            }
+        });
+
+        let cdp = CdpClient::connect(format!("ws://{cdp_addr}/devtools/browser/test")).await.unwrap();
+        let tab = TabHandle { id: "tab-1".into() };
+        cdp.configure_downloads(Path::new("/tmp/dl")).await.unwrap();
+        cdp.click_at(&tab, 42.0, 84.0, MouseButton::Right, 2).await.unwrap();
+        cdp.hover(&tab, 12.0, 34.0).await.unwrap();
+        cdp.drag(&tab, 1.0, 2.0, 10.0, 20.0).await.unwrap();
+        cdp.scroll(&tab, 10.0, 250.0, 100.0, 150.0).await.unwrap();
+        cdp.press_key(&tab, "Control+a", &[]).await.unwrap();
+        let cdp_dl = cdp.take_download_events();
+        assert_eq!(cdp_dl.len(), 2);
+        assert_eq!(cdp_dl[1].status, "completed");
+        let cdp_msgs = cdp_seen.lock().unwrap().clone();
+        assert!(cdp_msgs.iter().any(|m| m["method"] == "Browser.setDownloadBehavior" && m["params"]["eventsEnabled"] == true));
+        assert!(cdp_msgs.iter().any(|m| m["method"] == "Input.dispatchMouseEvent" && m["params"]["type"] == "mousePressed" && m["params"]["button"] == "right" && m["params"]["clickCount"] == 2));
+        assert!(cdp_msgs.iter().any(|m| m["method"] == "Input.dispatchMouseEvent" && m["params"]["type"] == "mouseWheel" && m["params"]["deltaX"] == 10.0 && m["params"]["deltaY"] == 250.0));
+        assert!(cdp_msgs.iter().any(|m| m["method"] == "Input.dispatchKeyEvent" && m["params"]["key"] == "a" && m["params"]["modifiers"] == 2 && m["params"]["text"] == ""));
+        cdp.shutdown().await;
+        cdp_task.abort();
+
+        // --- BiDi loopback mock server ---
+        let bidi_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bidi_addr = bidi_listener.local_addr().unwrap();
+        let bidi_seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let bidi_seen_srv = Arc::clone(&bidi_seen);
+        let bidi_task = tokio::spawn(async move {
+            let (stream, _) = bidi_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or_default().to_string();
+                bidi_seen_srv.lock().unwrap().push(req.clone());
+                let result = match method.as_str() {
+                    "session.new" => json!({"sessionId": "bidi-1"}),
+                    "browser.setDownloadBehavior" => {
+                        let ev1 = json!({
+                            "method": "browsingContext.downloadWillBegin",
+                            "params": {"navigation": "nav-1", "url": "https://x/b.pdf", "suggestedFilename": "b.pdf"}
+                        });
+                        let ev2 = json!({
+                            "method": "browsingContext.downloadEnd",
+                            "params": {"navigation": "nav-1", "status": "complete", "filepath": "/tmp/dl/b.pdf", "url": "https://x/b.pdf"}
+                        });
+                        ws.send(Message::text(ev1.to_string())).await.unwrap();
+                        ws.send(Message::text(ev2.to_string())).await.unwrap();
+                        json!({})
+                    }
+                    _ => json!({}),
+                };
+                ws.send(Message::text(json!({"id": id, "result": result}).to_string())).await.unwrap();
+            }
+        });
+
+        let bidi = BidiClient::connect(format!("ws://{bidi_addr}/session"), "firefox-test".into()).await.unwrap();
+        bidi.configure_downloads(Path::new("/tmp/dl")).await.unwrap();
+        bidi.click_at(&tab, 50.0, 60.0, MouseButton::Middle, 1).await.unwrap();
+        bidi.hover(&tab, 70.0, 80.0).await.unwrap();
+        bidi.drag(&tab, 5.0, 6.0, 25.0, 36.0).await.unwrap();
+        bidi.scroll(&tab, -20.0, 120.0, 50.0, 60.0).await.unwrap();
+        bidi.press_key(&tab, "Enter", &[KeyModifier::Shift]).await.unwrap();
+        let bidi_dl = bidi.take_download_events();
+        assert_eq!(bidi_dl.len(), 2);
+        assert_eq!(bidi_dl[1].status, "completed");
+        let bidi_msgs = bidi_seen.lock().unwrap().clone();
+        assert!(bidi_msgs.iter().any(|m| m["method"] == "browser.setDownloadBehavior"));
+        assert!(bidi_msgs.iter().any(|m| m["method"] == "input.performActions" && m["params"]["actions"][0]["type"] == "pointer"));
+        assert!(bidi_msgs.iter().any(|m| m["method"] == "input.performActions" && m["params"]["actions"][0]["type"] == "wheel" && m["params"]["actions"][0]["actions"][0]["deltaX"] == -20));
+        assert!(bidi_msgs.iter().any(|m| m["method"] == "input.performActions" && m["params"]["actions"][0]["type"] == "key" && m["params"]["actions"][0]["actions"].as_array().unwrap().len() == 4));
+        bidi.shutdown().await;
+        bidi_task.abort();
+    }
 }

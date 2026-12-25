@@ -161,6 +161,26 @@ pub fn exists_script(selector: &str) -> String {
     )
 }
 
+/// Scroll a selector into view and return its viewport center coordinates.
+pub fn locate_script(selector: &str) -> String {
+    let selector = serde_json::to_string(selector).unwrap_or_default();
+    format!(
+        r#"(function () {{
+  const el = document.querySelector({selector});
+  if (!el) return JSON.stringify({{found: false}});
+  el.scrollIntoView({{block: "center", inline: "center"}});
+  const rect = el.getBoundingClientRect();
+  return JSON.stringify({{
+    found: true,
+    tag: el.tagName.toLowerCase(),
+    x: rect.x + rect.width / 2,
+    y: rect.y + rect.height / 2,
+    rect: [rect.x, rect.y, rect.width, rect.height]
+  }});
+}})()"#
+    )
+}
+
 /// Export the origin-scoped localStorage of the current page.
 pub fn local_storage_script() -> String {
     r#"(function () {
