@@ -276,7 +276,7 @@ pub(crate) struct RequestCapture {
 }
 
 impl RequestCapture {
-    fn new(deadline: Duration) -> Self {
+    pub(crate) fn new(deadline: Duration) -> Self {
         Self {
             deadline: Instant::now() + deadline, budget: capture_budget(deadline),
             failure: Arc::new(Mutex::new(None)),

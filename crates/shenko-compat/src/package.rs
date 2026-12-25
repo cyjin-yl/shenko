@@ -254,8 +254,23 @@ fn valid_id(id: &str) -> bool {
     word(id, &['-'])
 }
 
+/// Whether `id` is a valid plugin or dynamic mount identifier.
+pub fn is_valid_id(id: &str) -> bool {
+    valid_id(id)
+}
+
+/// Whether `namespace` is reserved for Shenko's own built-in tools.
+pub fn is_reserved_namespace(namespace: &str) -> bool {
+    RESERVED.contains(&namespace)
+}
+
+/// Whether `kind` is a syntactically valid `<namespace>.<name>` tool kind.
+pub fn is_valid_tool_kind(kind: &str) -> bool {
+    word(kind, &['.', '_']) && kind.contains('.') && kind.split('.').all(|part| !part.is_empty())
+}
+
 impl Manifest {
-    fn validate(&self, files: &BTreeMap<String, PackageFile>) -> Result<()> {
+    pub fn validate(&self, files: &BTreeMap<String, PackageFile>) -> Result<()> {
         ensure!(self.schema == MANIFEST_SCHEMA, "plugin.json schema must be {MANIFEST_SCHEMA}");
         ensure!(valid_id(&self.id), "plugin id must be lowercase letters, digits and '-'");
         ensure!(
@@ -670,6 +685,71 @@ fn change_files(node: &Node, data_dir: &Path) -> Result<std::fs::File> {
         }
     }
     Ok(lock)
+}
+
+/// Stage and validate a plugin package directory or `.tar.gz` archive into a
+/// MicroVM shared directory (`<data_dir>/home/vm-shared/.shenko-packages/<id>/<digest>/`)
+/// without executing anything on the host.
+///
+/// Reuses the exact `Staging` and `Manifest::validate` invariants (no symlinks,
+/// no special files, bounded file count and bytes, reserved namespaces, shell
+/// command names, JSON schema validation). Returns `(manifest, digest, host_dir, guest_dir)`.
+pub fn stage_microvm_package(
+    data_dir: &Path,
+    source: &Path,
+) -> Result<(Manifest, Digest, PathBuf, String)> {
+    let shared_root = data_dir.join("home").join("vm-shared").join(".shenko-packages");
+    std::fs::create_dir_all(&shared_root)?;
+    let mut staging = Staging::new(&shared_root)?;
+    if source.is_dir() {
+        staging.copy_directory(source)?;
+    } else {
+        let name = source.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        ensure!(name.ends_with(".tar.gz") || name.ends_with(".tgz"), "a plugin is a directory or a .tar.gz file");
+        staging.extract(source).with_context(|| format!("read {}", source.display()))?;
+    }
+    let root = staging.package_root()?;
+    ensure!(staging.files["plugin.json"].bytes <= MAX_MANIFEST_BYTES, "plugin.json is too large");
+    let manifest: Manifest = serde_json::from_slice(&std::fs::read(root.join("plugin.json"))?).context("read plugin.json")?;
+    manifest.validate(&staging.files)?;
+    let id = manifest.id.clone();
+    let package = Package { schema: PACKAGE_SCHEMA.into(), manifest: manifest.clone(), files: staging.files.clone() };
+    let artifact = serde_json::to_vec(&package)?;
+    let digest = Digest::blake3(&artifact);
+    let hex = digest.canonical_blake3_hex().context("staged package digest is not canonical")?;
+    let target = shared_root.join(&id).join(hex);
+    if !target.is_dir() {
+        std::fs::create_dir_all(shared_root.join(&id))?;
+        std::fs::rename(&root, &target)?;
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(shared_root.join(&id)) {
+            let _ = dir.sync_all();
+        }
+    }
+    let guest_workdir = format!("/shared/.shenko-packages/{id}/{hex}");
+    Ok((manifest, digest, target, guest_workdir))
+}
+
+/// Inspect a plugin package without installing it, returning its validated
+/// manifest and content digest. Used to verify host-admin digest allowlists.
+pub fn inspect_package_digest(data_dir: &Path, source: &Path) -> Result<(Manifest, Digest)> {
+    let plugins = data_dir.join("plugins");
+    std::fs::create_dir_all(&plugins)?;
+    let mut staging = Staging::new(&plugins)?;
+    if source.is_dir() {
+        staging.copy_directory(source)?;
+    } else {
+        let name = source.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        ensure!(name.ends_with(".tar.gz") || name.ends_with(".tgz"), "a plugin is a directory or a .tar.gz file");
+        staging.extract(source).with_context(|| format!("read {}", source.display()))?;
+    }
+    let root = staging.package_root()?;
+    ensure!(staging.files["plugin.json"].bytes <= MAX_MANIFEST_BYTES, "plugin.json is too large");
+    let manifest: Manifest = serde_json::from_slice(&std::fs::read(root.join("plugin.json"))?).context("read plugin.json")?;
+    manifest.validate(&staging.files)?;
+    let package = Package { schema: PACKAGE_SCHEMA.into(), manifest: manifest.clone(), files: staging.files.clone() };
+    let digest = Digest::blake3(&serde_json::to_vec(&package)?);
+    Ok((manifest, digest))
 }
 
 /// Install or update from a directory or a `.tar.gz` file. The version before
