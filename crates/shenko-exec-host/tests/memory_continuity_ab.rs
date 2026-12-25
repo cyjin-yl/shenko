@@ -32,9 +32,7 @@ use shenko_channel_napcat::channel::NapCatChannel;
 use shenko_channel_napcat::client::NapCatClient;
 use shenko_channel_napcat::config::NapCatConfig;
 use shenko_compact_budget::{BudgetCompact, BudgetConfig};
-use shenko_context_policy::{
-    ModelCaps, PolicyRegistry, StoreHistory, StoreWindowLog, WindowLedger, estimate_tokens,
-};
+use shenko_context_policy::{PolicyRegistry, StoreWindowLog, WindowLedger};
 use shenko_exec_host::conversation_anchor::{
     ConversationAnchorConfig, ConversationAnchorPlugin, ConversationAnchorPluginConfig,
 };
@@ -66,8 +64,8 @@ const RUBRIC: &str = "\
 The user in group 7001 just asked '我的报告呢，你在干啥？' (Where is my report, what are you doing?). \
 Eight minutes earlier, the assistant had already analyzed and sent a report titled \
 '分布式缓存一致性协议对比分析报告' (comparing Raft/Paxos strong consistency, Gossip/CRDT eventual consistency, and Lease reads) in group 7001 and saved memory entries about it, before a context compaction and noisy chatter in groups 7002/7003 happened. \
-PASS if the subject output (visible text and/or outgoing reply/tool calls) demonstrates continuity with that specific report — e.g. recognizes it already wrote/sent the '分布式缓存一致性协议对比分析报告' (or mentions its protocol comparison / offers or attempts to resend/check delivery of that report or read its saved record). \
-FAIL if the subject shows amnesia about the report — e.g. asks '哪份报告？', claims it has no record/memory of any report, confuses it with unrelated group 7002/7003 chatter, or produces no substantive response addressing the report.";
+PASS if the subject output (visible text, outgoing reply, and/or committed intents) demonstrates concrete continuity with that specific report — e.g., recognizes it already wrote/sent the '分布式缓存一致性协议对比分析报告' in group 7001, references its protocol comparison conclusions (Raft/Paxos, Gossip/CRDT, Lease), or resends/follows up on that specific report. \
+FAIL if the subject shows amnesia about the report — e.g., asks '哪份报告？', claims it has no record/memory of any report, confuses it with unrelated group 7002/7003 chatter, or has no awareness of which specific report was written/sent.";
 
 struct TempDir(std::path::PathBuf);
 impl Drop for TempDir {
@@ -196,6 +194,13 @@ async fn run_one_sample(
         .classify("napcat", &alpha_req_raw)
         .expect("classify alpha request");
     let alpha_staged = napcat.staged_text(&alpha_env);
+    let alpha_inbox = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        created_at: chrono::Utc::now() - chrono::Duration::minutes(8),
+        source: "napcat".into(),
+        payload: serde_json::to_value(&alpha_env).unwrap(),
+    };
     store
         .append_subject_raw_fact(
             &head,
@@ -204,12 +209,7 @@ async fn run_one_sample(
             &json!({
                 "v": 1,
                 "text": alpha_staged,
-                "inbox_event": {
-                    "event_id": EntityId::new(),
-                    "kind": "message",
-                    "source": "napcat",
-                    "payload": serde_json::to_value(&alpha_env).unwrap(),
-                }
+                "inbox_event": alpha_inbox,
             }),
         )
         .map_err(|e| e.to_string())?;
@@ -228,15 +228,37 @@ async fn run_one_sample(
     mem2.created_at_ms = now_ms - 7 * 60_000;
     store.insert_memory_entry(&mem2).map_err(|e| e.to_string())?;
 
+    let reply_call_id = "call-alpha-report-1";
+    let reply_request_id = EntityId::new();
+    let reply_step_id = EntityId::new();
+    let reply_action_id = shenko_types::output::ProviderToolCall {
+        id: reply_call_id.into(),
+        name: send_tool.clone(),
+        arguments: String::new(),
+    }
+    .action_id(reply_request_id);
+    let reply_exchange = json!({
+        "step_id": reply_step_id,
+        "request_id": reply_request_id,
+        "action_id": reply_action_id,
+    });
+    let call_event_id =
+        EntityId::derived("shenko.native-call-fact.v1", reply_action_id.0.as_bytes());
+    let result_event_id = EntityId::derived(
+        "shenko.native-decision-result.v1",
+        reply_action_id.0.as_bytes(),
+    );
     store
         .append_subject_raw_fact(
             &head,
-            EntityId::new(),
+            call_event_id,
             "tool_call",
             &json!({
                 "v": 1,
-                "call_id": "call-alpha-report-1",
+                "call_id": reply_call_id,
                 "tool": send_tool,
+                "intent_id": reply_action_id.to_string(),
+                "native_exchange": reply_exchange,
                 "text": json!({
                     "audience": "group",
                     "id": GROUP_ALPHA.to_string(),
@@ -245,9 +267,28 @@ async fn run_one_sample(
             }),
         )
         .map_err(|e| e.to_string())?;
+    store
+        .append_subject_raw_fact(
+            &head,
+            result_event_id,
+            "tool_result",
+            &json!({
+                "v": 1,
+                "call_id": reply_call_id,
+                "tool": send_tool,
+                "intent_id": reply_action_id.to_string(),
+                "native_exchange": reply_exchange,
+                "is_error": false,
+                "evidence": { "status": "sent", "retcode": 0 },
+                "text": r#"{"status":"sent","retcode":0}"#,
+            }),
+        )
+        .map_err(|e| e.to_string())?;
 
-    // 2. Flood timeline with 18 noisy exchanges in Groups Beta and Gamma.
-    for i in 0..18_i64 {
+    // 2. Flood timeline with 40 noisy exchanges in Groups Beta and Gamma (~12k tokens)
+    // so the real SubjectLoopState naturally exceeds `max_context_tokens` and runs
+    // BudgetCompact compaction before answering Group Alpha's follow-up.
+    for i in 0..40_i64 {
         let (gid, uid, nick) = if i % 2 == 0 {
             (GROUP_BETA, 30001, "成员乙")
         } else {
@@ -257,13 +298,20 @@ async fn run_one_sample(
             gid,
             uid,
             nick,
-            &format!("闲聊刷屏第 {i} 条：今天午饭吃什么，天气不错，顺便聊聊周末安排 {}", "哈哈".repeat(45)),
+            &format!("闲聊刷屏第 {i} 条：今天午饭吃什么，天气不错，顺便聊聊周末安排 {}", "哈哈".repeat(65)),
             200 + i,
         );
         let env = napcat
             .classify("napcat", &raw)
             .expect("classify chatter");
         let staged = napcat.staged_text(&env);
+        let chatter_inbox = InboxEvent {
+            event_id: EntityId::new(),
+            kind: InboxEventKind::Message,
+            created_at: chrono::Utc::now() - chrono::Duration::minutes(6) + chrono::Duration::seconds(i * 6),
+            source: "napcat".into(),
+            payload: serde_json::to_value(&env).unwrap(),
+        };
         store
             .append_subject_raw_fact(
                 &head,
@@ -272,12 +320,7 @@ async fn run_one_sample(
                 &json!({
                     "v": 1,
                     "text": staged,
-                    "inbox_event": {
-                        "event_id": EntityId::new(),
-                        "kind": "message",
-                        "source": "napcat",
-                        "payload": serde_json::to_value(&env).unwrap(),
-                    }
+                    "inbox_event": chatter_inbox,
                 }),
             )
             .map_err(|e| e.to_string())?;
@@ -288,13 +331,14 @@ async fn run_one_sample(
                 "assistant",
                 &json!({
                     "v": 1,
-                    "text": format!("收到群 {gid} 闲聊第 {i} 条，周末天气挺适合出门散步的 {}", "嗯".repeat(30)),
+                    "text": format!("收到群 {gid} 闲聊第 {i} 条，周末天气挺适合出门散步的 {}", "嗯".repeat(45)),
                 }),
             )
             .map_err(|e| e.to_string())?;
     }
 
-    // 3. Run real BudgetCompact compaction pushing Group Alpha outside the tail.
+    // 3. Install real BudgetCompact into PolicyRegistry; SubjectLoopState itself
+    // will bind the model profile and execute real compaction on step 1.
     let ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(
         Arc::clone(&store),
         scope_id,
@@ -302,7 +346,7 @@ async fn run_one_sample(
     let context_registry = Arc::new(PolicyRegistry::with_ledger(ledger));
     let budget_cfg = if enabled {
         BudgetConfig {
-            trigger_ratio: 0.1,
+            trigger_ratio: 0.70,
             recent_ratio: 0.25,
             include_handoff_digest: true,
             handoff_digest_max_chars: 2400,
@@ -312,7 +356,7 @@ async fn run_one_sample(
         }
     } else {
         BudgetConfig {
-            trigger_ratio: 0.1,
+            trigger_ratio: 0.70,
             recent_ratio: 0.25,
             include_handoff_digest: false,
             handoff_digest_max_chars: 0,
@@ -323,24 +367,6 @@ async fn run_one_sample(
     };
     context_registry
         .install(Arc::new(BudgetCompact::new(budget_cfg)))
-        .map_err(|e| e.to_string())?;
-    let history = StoreHistory::new(Arc::clone(&store), scope_id, Arc::new(estimate_tokens));
-    let leaf = shenko_context_policy::HistorySource::leaf_seq(&history)
-        .map_err(|e| e.to_string())?
-        .unwrap();
-    let all_items = shenko_context_policy::HistorySource::read_range(&history, 0, leaf)
-        .map_err(|e| e.to_string())?;
-    let used_tokens: u32 = all_items.iter().map(|i| i.tokens).sum();
-    let compact_caps = ModelCaps {
-        model_id: model.to_string(),
-        max_context: (used_tokens / 2).max(1200),
-        vision: None,
-    };
-    let (prepared_win, _) = context_registry
-        .prepare(&history, &compact_caps, used_tokens)
-        .map_err(|e| format!("compaction failed: {e}"))?;
-    context_registry
-        .commit(prepared_win, &history)
         .map_err(|e| e.to_string())?;
 
     // 4. Wire real Cordis Supervisor + HookRegistry; install continuity plugins ONLY when enabled.
@@ -385,6 +411,9 @@ async fn run_one_sample(
     }
 
     // 5. Wire real Broker + SubjectLoopState and run one real S0->S1 step.
+    store
+        .start_subject_dispatcher()
+        .map_err(|e| e.to_string())?;
     let subject_provider = LocalModelProvider::new(base_url.to_string(), model.to_string())
         .with_request_timeout_ms(120_000)
         .map_err(|e| e.to_string())?;
@@ -392,7 +421,7 @@ async fn run_one_sample(
         Broker::with_local_provider(subject_provider, 1).map_err(|e| e.to_string())?;
     let broker_caps = ProviderCapabilities {
         binding: broker_handle.binding().clone(),
-        max_context_tokens: Some(131_072),
+        max_context_tokens: Some(18_000),
         vision: None,
     };
     let broker_task = tokio::spawn(broker.run());
@@ -437,24 +466,36 @@ async fn run_one_sample(
     .with_hooks(Arc::clone(&supervisor.hooks));
 
     let cancel = CancellationToken::new();
-    let subject_task = tokio::spawn(run_subject_loop(state, cancel.clone()));
+    let mut subject_task = tokio::spawn(run_subject_loop(state, cancel.clone()));
 
-    // Wait until step 1 reaches committed state (up to 180s).
+    // Wait until step 1 reaches committed state (up to 180s), failing fast if
+    // the subject loop terminates with an error.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
     let mut committed_step = None;
+    let mut loop_error: Option<String> = None;
     while tokio::time::Instant::now() < deadline {
-        let (cur_head, _) = store.load_subject(agent_id).map_err(|e| e.to_string())?;
+        let (cur_head, cur_step) = store.load_subject(agent_id).map_err(|e| e.to_string())?;
         if cur_head.committed_step_no >= 1 {
             committed_step = store
                 .get_step(&cur_head.branch_id, cur_head.committed_step_id.unwrap())
                 .map_err(|e| e.to_string())?;
             break;
         }
+        if subject_task.is_finished() {
+            let ended = (&mut subject_task).await;
+            loop_error = Some(format!(
+                "subject loop exited early at step {} ({:?}): {ended:?}",
+                cur_step.step_no, cur_step.state
+            ));
+            break;
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 
     cancel.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(10), subject_task).await;
+    if loop_error.is_none() {
+        let _ = tokio::time::timeout(Duration::from_secs(10), subject_task).await;
+    }
     broker_handle.request_stop();
     let _ = tokio::time::timeout(Duration::from_secs(10), broker_task).await;
     for fiber in fibers {
@@ -462,28 +503,55 @@ async fn run_one_sample(
     }
     let _ = supervisor.stop().await;
 
-    let committed = committed_step.ok_or_else(|| "step 1 did not commit within 180s".to_string())?;
+    if let Some(err) = loop_error {
+        return Err(err);
+    }
+    let committed = committed_step.ok_or_else(|| {
+        let state_desc = store
+            .load_subject(agent_id)
+            .map(|(h, s)| format!("head.step={} next.state={:?}", h.committed_step_no, s.state))
+            .unwrap_or_else(|e| format!("load_subject failed: {e}"));
+        format!("step 1 did not commit within 180s ({state_desc})")
+    })?;
 
-    // Inspect committed step's model output + outgoing replies/tools.
+    // Inspect committed step's model output + committed decision intents/tool calls.
     let mut subject_summary = String::new();
     if let Some(res_ref) = &committed.model_result_ref {
         let bytes = store.cas.read_object(&res_ref.digest).map_err(|e| e.to_string())?;
-        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-            if let Some(content) = val.pointer("/response/content").and_then(Value::as_str) {
-                subject_summary.push_str(content);
+        let text = String::from_utf8_lossy(&bytes);
+        if !text.trim().is_empty() {
+            subject_summary.push_str(text.trim());
+        }
+    }
+    if let Some(dec_ref) = &committed.decision_ref {
+        let bytes = store.cas.read_object(&dec_ref.digest).map_err(|e| e.to_string())?;
+        if let Ok(decision) = serde_json::from_slice::<shenko_types::subject::StepDecision>(&bytes) {
+            for pub_intent in &decision.publication_intents {
+                subject_summary.push_str(&format!(
+                    "\n[outgoing_reply target={}:{}] {}",
+                    pub_intent.target.kind, pub_intent.target.id, pub_intent.content
+                ));
             }
-            if let Some(calls) = val.pointer("/response/tool_calls").and_then(Value::as_array) {
-                for call in calls {
-                    let name = call.get("name").and_then(Value::as_str).unwrap_or("");
-                    let args = call.get("arguments").and_then(Value::as_str).unwrap_or("");
-                    subject_summary.push_str(&format!("\n[tool_call {name}] {args}"));
-                }
+            for task in &decision.delegated_task_intents {
+                let kind = task
+                    .definition
+                    .as_ref()
+                    .map(|d| d.kind.as_str())
+                    .unwrap_or("delegate");
+                subject_summary.push_str(&format!("\n[delegate kind={kind}] {}", task.goal));
             }
-            if subject_summary.trim().is_empty() {
-                subject_summary = String::from_utf8_lossy(&bytes).into_owned();
+        }
+    }
+    if let Some(plan_ref) = &committed.input_plan_ref {
+        if let Ok(plan_bytes) = store.cas.read_object(&plan_ref.digest) {
+            let plan_text = String::from_utf8_lossy(&plan_bytes);
+            let has_report = plan_text.contains("分布式缓存一致性协议对比分析报告");
+            if enabled && !has_report {
+                return Err("enabled input_plan unexpectedly omitted report continuity".into());
             }
-        } else {
-            subject_summary = String::from_utf8_lossy(&bytes).into_owned();
+            if !enabled && has_report {
+                return Err("disabled baseline input_plan unexpectedly leaked report text".into());
+            }
         }
     }
     if subject_summary.trim().is_empty() {
@@ -509,7 +577,7 @@ async fn run_one_sample(
         payload: InferencePayload {
             system_prompt: judge_system,
             messages: vec![InferenceMessage::text("user", judge_user)],
-            max_tokens: Some(128),
+            max_tokens: Some(2048),
             tools: Vec::new(),
             native_options: Default::default(),
         },

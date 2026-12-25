@@ -86,7 +86,7 @@ pub fn reconcile_units(node: &mut Node, package_root: &Path) -> Result<()> {
         if existing.is_some() && revision == entry.version {
             continue;
         }
-        let enabled = existing.map_or(true, |export| export.enabled);
+        let enabled = existing.is_none_or(|export| export.enabled);
         let config = existing
             .and_then(|export| export.packages.first())
             .map(|package| package.unit.config.clone())

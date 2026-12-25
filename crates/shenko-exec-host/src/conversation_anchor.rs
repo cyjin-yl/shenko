@@ -84,7 +84,15 @@ impl Default for ConversationAnchorConfig {
 
 impl ConversationAnchorConfig {
     pub fn default_config() -> Value {
-        serde_json::to_value(Self::default()).expect("default ConversationAnchorConfig JSON")
+        let d = Self::default();
+        serde_json::json!({
+            "max_conversations": d.max_conversations,
+            "max_items_per_conversation": d.max_items_per_conversation,
+            "lookback_events": d.lookback_events,
+            "max_excerpt_chars": d.max_excerpt_chars,
+            "max_total_chars": d.max_total_chars,
+            "skip_if_live_items_at_least": d.skip_if_live_items_at_least,
+        })
     }
 
     pub fn config_from_json(value: &Value) -> Result<Self, String> {

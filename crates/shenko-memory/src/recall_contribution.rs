@@ -87,7 +87,16 @@ impl Default for MemoryRecallConfig {
 
 impl MemoryRecallConfig {
     pub fn default_config() -> Value {
-        serde_json::to_value(Self::default()).expect("default MemoryRecallConfig JSON")
+        let d = Self::default();
+        serde_json::json!({
+            "max_recent_entries": d.max_recent_entries,
+            "recent_window_hours": d.recent_window_hours,
+            "max_query_hits": d.max_query_hits,
+            "include_memory_index_doc": d.include_memory_index_doc,
+            "max_snippet_chars": d.max_snippet_chars,
+            "max_doc_preview_chars": d.max_doc_preview_chars,
+            "max_total_chars": d.max_total_chars,
+        })
     }
 
     pub fn config_from_json(value: &Value) -> Result<Self, String> {
@@ -175,7 +184,7 @@ fn extract_query_terms(request: &ContextCollectRequest) -> Vec<String> {
         }) {
             let token = raw.trim();
             let len = token.chars().count();
-            if len >= 2 && len <= 32 && seen.insert(token.to_string()) {
+            if (2..=32).contains(&len) && seen.insert(token.to_string()) {
                 candidates.push(token.to_string());
             }
         }
