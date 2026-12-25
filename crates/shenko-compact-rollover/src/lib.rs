@@ -46,10 +46,10 @@ use std::sync::Arc;
 use cordis_core::{Context, InjectSpec, Plugin, Service};
 use shenko_context_policy::{
     Availability, CONTRACT_VERSION, ContextInput, ContextPolicy, CostReport, HandoffDigestConfig,
-    HistoryItem, ItemKind, ModelCaps, NoteRevision, NotesJournal, PolicyError, PolicyManifest,
-    PolicyRegistry, PreparedWindow, TriggerInput, WindowEntry, compaction_handoff_digest,
-    estimate_tokens, install_on, unit_is_unfinished, units, unknown_call_pointer_suffix,
-    unresolved_calls,
+    HistoryItem, ItemKind, ModelCaps, NoteRevision, NotesJournal, PointerHygieneConfig,
+    PolicyError, PolicyManifest, PolicyRegistry, PreparedWindow, TriggerInput, WindowEntry,
+    compaction_handoff_digest, compaction_pointer_hygiene_suffix, estimate_tokens, install_on,
+    unit_is_unfinished, units, unresolved_calls,
 };
 
 pub mod notebook_task;
@@ -69,6 +69,10 @@ pub struct RolloverConfig {
     /// Complete recent units retained verbatim. Unfinished call units are
     /// always retained whatever this value is.
     pub retain_units: usize,
+    /// Configurable hygiene for compacted pointer notes (newest-first unknown
+    /// refs, archived acknowledged-unknown count, and confirmed outbound
+    /// publication summaries).
+    pub hygiene: PointerHygieneConfig,
     /// Attach a bounded structural handoff digest to dropped pointer ranges.
     pub include_handoff_digest: bool,
     /// Character ceiling for one dropped range's handoff digest.
@@ -81,6 +85,7 @@ impl Default for RolloverConfig {
             trigger_ratio: 0.85,
             reminder_ratio: 0.7,
             retain_units: 4,
+            hygiene: PointerHygieneConfig::default(),
             include_handoff_digest: true,
             handoff_digest_max_chars: 2400,
         }
@@ -105,6 +110,9 @@ impl NotesRollover {
             "trigger_ratio": config.trigger_ratio,
             "reminder_ratio": config.reminder_ratio,
             "retain_units": config.retain_units,
+            "max_unknown_refs": config.hygiene.max_unknown_refs,
+            "show_acknowledged_count": config.hygiene.show_acknowledged_count,
+            "max_confirmed_publications": config.hygiene.max_confirmed_publications,
             "include_handoff_digest": config.include_handoff_digest,
             "handoff_digest_max_chars": config.handoff_digest_max_chars,
         })
@@ -126,16 +134,37 @@ impl NotesRollover {
                     .ok_or_else(|| format!("notes rollover {key} must be a number")),
             }
         };
+        let bounded_usize = |key: &str, fallback: usize, max: usize| -> Result<usize, String> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n <= max)
+                    .ok_or_else(|| format!("notes rollover {key} must be an integer in 0..={max}")),
+            }
+        };
         let config = RolloverConfig {
             trigger_ratio: ratio("trigger_ratio", default.trigger_ratio)?,
             reminder_ratio: ratio("reminder_ratio", default.reminder_ratio)?,
-            retain_units: match object.get("retain_units") {
-                None => default.retain_units,
-                Some(value) => value
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .filter(|value| *value <= 64)
-                    .ok_or_else(|| "notes rollover retain_units must be an integer in 0..=64".to_string())?,
+            retain_units: bounded_usize("retain_units", default.retain_units, 64)?,
+            hygiene: PointerHygieneConfig {
+                max_unknown_refs: bounded_usize(
+                    "max_unknown_refs",
+                    default.hygiene.max_unknown_refs,
+                    64,
+                )?,
+                show_acknowledged_count: match object.get("show_acknowledged_count") {
+                    None => default.hygiene.show_acknowledged_count,
+                    Some(value) => value.as_bool().ok_or_else(|| {
+                        "notes rollover show_acknowledged_count must be a boolean".to_string()
+                    })?,
+                },
+                max_confirmed_publications: bounded_usize(
+                    "max_confirmed_publications",
+                    default.hygiene.max_confirmed_publications,
+                    32,
+                )?,
             },
             include_handoff_digest: match object.get("include_handoff_digest") {
                 None => default.include_handoff_digest,
@@ -187,13 +216,14 @@ fn pointer_note(from: u64, to: u64) -> String {
 /// a later rehydration of a changed call can restore exactly this run.
 fn stand_in(
     slice: &[HistoryItem],
+    hygiene: &PointerHygieneConfig,
     include_digest: bool,
     max_digest_chars: usize,
     max_digest_tokens: u32,
 ) -> WindowEntry {
     let from = slice.first().map_or(0, |item| item.at.seq);
     let to = slice.last().map_or(from, |item| item.at.seq);
-    let pointer = match unknown_call_pointer_suffix(slice) {
+    let pointer = match compaction_pointer_hygiene_suffix(slice, hygiene) {
         Some(suffix) => format!(
             "[history seq {from}..={to} left this window{suffix}; the raw events stay readable by seq or event id through history.query]"
         ),
@@ -299,13 +329,14 @@ impl ContextPolicy for NotesRollover {
             segments.push(Segment::Dropped(start, end));
         }
 
+        let hygiene = &self.config.hygiene;
         let source_tokens: u32 = items.iter().fold(0_u32, |acc, item| acc.saturating_add(item.tokens));
         let note_tokens = notebook.as_ref().map_or(0, |note| notebook_entry(note).tokens());
         let base_window_tokens: u32 = segments.iter().fold(note_tokens, |acc, seg| match seg {
             Segment::Verbatim(range) => items[range.clone()]
                 .iter()
                 .fold(acc, |sum, item| sum.saturating_add(item.tokens)),
-            Segment::Dropped(start, end) => acc.saturating_add(stand_in(&items[*start..*end], false, 0, 0).tokens()),
+            Segment::Dropped(start, end) => acc.saturating_add(stand_in(&items[*start..*end], hygiene, false, 0, 0).tokens()),
         });
         let reduction_ceiling = if input.rollover {
             input.caps.max_context
@@ -329,12 +360,13 @@ impl ContextPolicy for NotesRollover {
                 Segment::Dropped(start, end) => {
                     let slice = &items[start..end];
                     let slice_tokens: u32 = slice.iter().fold(0_u32, |acc, item| acc.saturating_add(item.tokens));
-                    let bare_tokens = stand_in(slice, false, 0, 0).tokens();
+                    let bare_tokens = stand_in(slice, hygiene, false, 0, 0).tokens();
                     let per_span_cap = remaining_digest_tokens
                         .min(slice_tokens / 4)
                         .min((self.config.handoff_digest_max_chars / 2) as u32);
                     let entry = stand_in(
                         slice,
+                        hygiene,
                         self.config.include_handoff_digest,
                         self.config.handoff_digest_max_chars,
                         per_span_cap,

@@ -36,6 +36,7 @@ mod runtime_encounter;
 mod runtime_perception;
 mod runtime_consumers;
 mod runtime_inference;
+mod runtime_hygiene_plugins;
 mod runtime_host;
 mod runtime_lifecycle;
 mod runtime_model_health;

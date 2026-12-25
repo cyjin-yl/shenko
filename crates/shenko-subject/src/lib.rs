@@ -23,6 +23,8 @@ mod subject_receipt;
 pub mod quota_runtime;
 pub mod quota_strategies;
 pub mod stream_journal;
+mod runtime_hygiene;
+pub use runtime_hygiene::{inflight_tasks_text, outbound_publications_text};
 mod time_awareness;
 pub use time_awareness::{inbox_backlog_text, time_awareness_text};
 
