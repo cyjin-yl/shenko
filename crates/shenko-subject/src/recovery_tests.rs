@@ -11601,6 +11601,178 @@ async fn authority_quorum_grant_toctou_preserves_prepared_transition_without_mas
 }
 
 #[tokio::test]
+async fn participation_speak_accepts_post_listen_history_invitation_and_rejects_pre_listen_replay() {
+    use shenko_types::channel::{
+        ChannelActor, ChannelContent, ChannelEnvelope, ChannelReplyTarget,
+    };
+
+    fn qq_group_event(group_id: &str, message_id: &str, text: &str) -> shenko_types::inbox::InboxEvent {
+        let envelope = ChannelEnvelope {
+            schema_version: 1,
+            provider: "qq".into(),
+            account: "qq:10000".into(),
+            tenant: None,
+            transport_identity_domain: "napcat".into(),
+            conversation: Some(group_id.into()),
+            thread: None,
+            message_id: message_id.into(),
+            source_event_revision: None,
+            occurred_at: None,
+            received_at: chrono::Utc::now(),
+            actor: ChannelActor {
+                platform_id: "user-1".into(),
+                display_name: Some("member".into()),
+                alias: None,
+                person_ref: None,
+                role_grant_ref: None,
+                group_role: None,
+                own_account: Some(false),
+            },
+            content: ChannelContent {
+                text: text.into(),
+                segments: vec![],
+                mentions: vec![],
+                reply_to: None,
+            },
+            reply_target: Some(ChannelReplyTarget {
+                kind: "group".into(),
+                id: group_id.into(),
+                label: format!("group {group_id}"),
+                account: "qq:10000".into(),
+                tenant: None,
+                conversation: Some(group_id.into()),
+                shape: None,
+            }),
+            attachments: vec![],
+            raw_ref: None,
+        };
+        shenko_types::inbox::InboxEvent {
+            event_id: EntityId::new(),
+            kind: shenko_types::inbox::InboxEventKind::Message,
+            payload: serde_json::to_value(envelope).unwrap(),
+            created_at: chrono::Utc::now(),
+            source: "napcat".into(),
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let branch = EntityId(subject.head.branch_id.0);
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let open = tokio_util::sync::CancellationToken::new();
+
+    // Step 1: a pre-listen message in the group.
+    let before = qq_group_event("99001", "m-1", "hello before quiet");
+    execute_step(1, std::slice::from_ref(&before), &mut subject, &cancelled).await.unwrap();
+    let body = chat_body("Noted.", &[]);
+    record_result_with_response(&store, &mut subject, "Noted.", &body);
+    execute_step(1, &[], &mut subject, &open).await.unwrap();
+
+    // Step 2: group asks to listen; subject commits participation(listen).
+    let listen_msg = qq_group_event("99001", "m-2", "please stay quiet");
+    execute_step(2, std::slice::from_ref(&listen_msg), &mut subject, &cancelled).await.unwrap();
+    let body = chat_body(
+        "Staying quiet.",
+        &[(
+            "participation",
+            serde_json::json!({
+                "event_id": listen_msg.event_id,
+                "state": "listen",
+                "reason": "group asked for quiet",
+            }),
+        )],
+    );
+    record_result_with_response(&store, &mut subject, "Staying quiet.", &body);
+    execute_step(2, &[], &mut subject, &open).await.unwrap();
+    assert_eq!(store.listening_conversations(agent, branch).unwrap().len(), 1);
+
+    // Step 3: new invitation arrives, subject runs work first without speaking yet.
+    let invite = qq_group_event("99001", "m-3", "please search and answer this");
+    execute_step(3, std::slice::from_ref(&invite), &mut subject, &cancelled).await.unwrap();
+    let body = chat_body("Checking first.", &[]);
+    record_result_with_response(&store, &mut subject, "Checking first.", &body);
+    execute_step(3, &[], &mut subject, &open).await.unwrap();
+    assert_eq!(store.listening_conversations(agent, branch).unwrap().len(), 1);
+
+    // Step 4: after tool step (no new inbound messages in current ctx.events):
+    // pre-listen and listen messages are rejected; post-listen invitation is accepted.
+    execute_step(4, &[], &mut subject, &cancelled).await.unwrap();
+    let sealed = super::frozen_input(&store, &subject.step).unwrap();
+    let tools = crate::native_output::catalog(&subject).unwrap();
+    let ctx = crate::native_output::DecisionContext {
+        channels: &subject.channels,
+        wait: None,
+        events: &sealed.events,
+        store: &store,
+        source: &sealed.context.source,
+    };
+    for stale in [before.event_id, listen_msg.event_id] {
+        let raw = store
+            .cas
+            .seal_object(b"Try stale speak.", "text/plain", "fixture", "raw", 1)
+            .unwrap()
+            .object;
+        let outcome = shenko_types::subject::SubjectModelOutcome {
+            schema_version: 3,
+            request_id: EntityId::new(),
+            result_ref: raw.clone(),
+            stop_reason: "tool_use".into(),
+            tool_calls: vec![shenko_types::output::ProviderToolCall {
+                id: "call_stale".into(),
+                name: "participation".into(),
+                arguments: serde_json::json!({
+                    "event_id": stale,
+                    "state": "speak",
+                    "reason": "replaying old message",
+                })
+                .to_string(),
+            }],
+            raw_response: "{}".into(),
+            usage: None,
+        };
+        let parsed = crate::native_output::parse(
+            subject.step.step_id,
+            raw,
+            "Try stale speak.",
+            &outcome,
+            &tools,
+            &ctx,
+            false,
+        )
+        .unwrap();
+        assert!(
+            matches!(parsed.controls[0].action, shenko_types::output::OutputAction::ToolError { .. }),
+            "stale event {stale} must not unlock listen mode: {:?}",
+            parsed.controls[0].action
+        );
+    }
+
+    let body = chat_body(
+        "Resuming speech for the post-listen invitation.",
+        &[(
+            "participation",
+            serde_json::json!({
+                "event_id": invite.event_id,
+                "state": "speak",
+                "reason": "new invitation arrived after listen",
+            }),
+        )],
+    );
+    record_result_with_response(
+        &store,
+        &mut subject,
+        "Resuming speech for the post-listen invitation.",
+        &body,
+    );
+    execute_step(4, &[], &mut subject, &open).await.unwrap();
+    assert!(
+        store.listening_conversations(agent, branch).unwrap().is_empty(),
+        "post-listen invitation in frozen history must settle speak through S1"
+    );
+}
+
+#[tokio::test]
 async fn context_collect_hook_contributions_merge_seal_and_withdraw_on_s0() {
     use shenko_context_policy::contribution::{ContributionPayload, scope_wide};
     use shenko_kernel::hooks::{

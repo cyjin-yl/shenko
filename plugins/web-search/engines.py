@@ -1,14 +1,17 @@
 """Search engines. All of them are asked at the same time and their lists are merged.
 
-Bing is left out on purpose: for Chinese queries it returned poisoned results.
+Bing web search is left out on purpose: for Chinese queries it returned poisoned results.
+Bing News RSS serves news items directly and supports day/week/month intervals.
 """
 
+import email.utils
 import queue
 import re
 import threading
 import time
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
-from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 from page import parse, title
 
@@ -130,19 +133,122 @@ def mojeek(web, query, page):
     return mojeek_results(_open(web, "GET", "https://www.mojeek.com/search", params=params))
 
 
+def _bing_news_target(link):
+    """Bing News RSS links wrap the publisher URL in a `url=` query parameter."""
+    real = parse_qs(urlsplit(link).query).get("url")
+    return real[0] if real and real[0] else link
+
+
+def bing_news_results(xml_text):
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError as error:
+        raise NoAnswer(f"invalid news feed XML: {error}") from error
+    for item in root.findall(".//item"):
+        title_text = (item.findtext("title") or "").strip()
+        link = _bing_news_target((item.findtext("link") or "").strip())
+        if not (title_text and link):
+            continue
+        pub_raw = (item.findtext("pubDate") or "").strip()
+        date_text = pub_raw
+        if pub_raw:
+            try:
+                parsed = email.utils.parsedate_to_datetime(pub_raw)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                date_text = parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%MZ")
+            except (TypeError, ValueError):
+                date_text = pub_raw
+        source = next((child.text.strip() for child in item if child.tag.endswith("Source") and child.text), "")
+        description = (item.findtext("description") or "").strip()
+        snippet = parse(description).text() if description else ""
+        yield {
+            "title": title_text,
+            "url": link,
+            "date": date_text,
+            "source": source,
+            "snippet": snippet,
+        }
+
+
+PERIOD_DAYS = {"d": 1, "w": 7, "m": 30}
+BING_NEWS_INTERVAL = {"d": "7", "w": "8", "m": "9"}
+_CST = timezone(timedelta(hours=8))
+
+
+def _baidu_published_at(text, now=None):
+    """Best-effort UTC timestamp for a Baidu News Chinese date string, or None."""
+    now = now or datetime.now(timezone.utc)
+    local_now = now.astimezone(_CST)
+    text = text.strip()
+    if not text:
+        return None
+    if found := re.search(r"(\d+)\s*(分钟|小时|天)前", text):
+        amount, unit = int(found[1]), found[2]
+        minutes = {"分钟": 1, "小时": 60, "天": 1440}[unit]
+        return now - timedelta(minutes=amount * minutes)
+    if text.startswith(("刚刚", "今天")):
+        return now
+    if text.startswith("昨天"):
+        return (local_now - timedelta(days=1)).astimezone(timezone.utc)
+    if text.startswith("前天"):
+        return (local_now - timedelta(days=2)).astimezone(timezone.utc)
+    if found := re.search(r"(\d{4})\s*[年\-/.]\s*(\d{1,2})\s*[月\-/.]\s*(\d{1,2})", text):
+        try:
+            dt = datetime(int(found[1]), int(found[2]), int(found[3]), 12, 0, tzinfo=_CST)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            return None
+    if found := re.search(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日", text):
+        try:
+            year = local_now.year
+            dt = datetime(year, int(found[1]), int(found[2]), 12, 0, tzinfo=_CST)
+            if dt > local_now + timedelta(days=2):
+                dt = dt.replace(year=year - 1)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            return None
+    return None
+
+
 def yahoo_news(web, query, period):
     params = {"p": query} | ({"btf": period} if period else {})
     return yahoo_news_results(_open(web, "GET", "https://news.search.yahoo.com/search", params=params))
 
 
 def baidu_news(web, query, period):
+    params = {"tn": "news", "word": query}
+    now = datetime.now(timezone.utc)
+    cutoff = None
     if period:
-        raise NoAnswer("it cannot limit news to a period")
-    return baidu_news_results(_open(web, "GET", "https://www.baidu.com/s", params={"tn": "news", "word": query}))
+        days = PERIOD_DAYS[period]
+        start = int((now - timedelta(days=days)).timestamp())
+        params |= {"gpc": f"stf={start},{int(now.timestamp())}|stftype=1", "tfflag": "1"}
+        cutoff = now - timedelta(days=days, hours=12)
+    items = baidu_news_results(_open(web, "GET", "https://www.baidu.com/s", params=params))
+    if cutoff is None:
+        return items
+    filtered = []
+    for item in items:
+        when = _baidu_published_at(item.get("date", ""), now=now)
+        if when is None or when >= cutoff:
+            filtered.append(item)
+    return filtered
+
+
+def bing_news(web, query, period):
+    params = {"q": query, "format": "rss"}
+    if period:
+        params["qft"] = f'interval="{BING_NEWS_INTERVAL[period]}"'
+    reply = web.request("GET", "https://www.bing.com/news/search", params=params)
+    web.title = "bing-news-rss"
+    if reply.status != 200:
+        raise NoAnswer(f"HTTP {reply.status}")
+    return bing_news_results(reply.text)
 
 
 SEARCH = {"yahoo": yahoo, "baidu": baidu, "startpage": startpage, "mojeek": mojeek}
-NEWS = {"yahoo-news": yahoo_news, "baidu-news": baidu_news}
+NEWS = {"bing-news": bing_news, "baidu-news": baidu_news, "yahoo-news": yahoo_news}
 
 
 # How long the other engines still have once one has answered, and all of them together.

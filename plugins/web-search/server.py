@@ -94,10 +94,15 @@ def _read(url):
         title, text = "", reply.text
     else:
         raise client.Refused(f"this is not a text page but {reply.kind or 'of an unnamed type'}")
+    entry = (time.monotonic(), reply.url, title, text)
+    keys = (url,) if reply.url == url else (url, reply.url)
     with _pages_lock:
-        while len(_pages) >= 16:
+        for key in keys:
+            _pages.pop(key, None)
+        while len(_pages) + len(keys) > 16:
             _pages.pop(next(iter(_pages)))
-        _pages[url] = (time.monotonic(), reply.url, title, text)
+        for key in keys:
+            _pages[key] = entry
     return reply.url, title, text
 
 
@@ -105,18 +110,28 @@ def web_read(arguments):
     """One part of a page. The rest follows from next_offset."""
     url, title, text = _read(str(arguments.get("url") or ""))
     start, length = max(0, int(arguments.get("offset", 0))), 5000
+    if start >= len(text):
+        return {
+            "url": url,
+            "title": title[:200],
+            "offset": start,
+            "total_characters": len(text),
+            "next_offset": None,
+            "text_from_the_site": "",
+        }
     while True:
-        end = start + length
+        end = min(len(text), start + length)
         answer = {
             "url": url,
             "title": title[:200],
+            "offset": start,
             "total_characters": len(text),
             "next_offset": end if end < len(text) else None,
             "text_from_the_site": text[start:end],
         }
         if _size(answer) <= ANSWER_BYTES or length < 100:
             return answer
-        length = length * 3 // 4
+        length = max(1, length * 3 // 4)
 
 
 TOOLS = {"web_search": web_search, "web_news": web_news, "web_read": web_read}

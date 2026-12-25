@@ -1091,6 +1091,17 @@ impl CognitionCatalog {
         })
     }
 
+    /// The active (or latest retained) revision of `unit_id`, if installed.
+    pub fn current_revision(&self, unit_id: &str) -> Result<Option<String>> {
+        let node = self.node.lock();
+        let facts = node.retained_unit_facts(unit_id)?;
+        Ok(facts
+            .iter()
+            .find(|fact| fact.current)
+            .or_else(|| facts.last())
+            .map(|fact| fact.revision.clone()))
+    }
+
     /// Read one unit's content at one exact version.
     pub fn read(&self, unit_id: &str, revision: &str) -> Result<CognitionRead> {
         let node = self.node.lock();
@@ -1098,7 +1109,22 @@ impl CognitionCatalog {
         let fact = facts
             .iter()
             .find(|fact| fact.revision == revision)
-            .with_context(|| format!("unit '{unit_id}' has no retained revision '{revision}'"))?;
+            .with_context(|| {
+                if facts.is_empty() {
+                    format!("unit '{unit_id}' is not installed (no retained revisions)")
+                } else {
+                    let mut available = Vec::new();
+                    for item in &facts {
+                        if !available.contains(&item.revision.as_str()) {
+                            available.push(item.revision.as_str());
+                        }
+                    }
+                    format!(
+                        "unit '{unit_id}' has no retained revision '{revision}' (available revisions: {})",
+                        available.join(", ")
+                    )
+                }
+            })?;
         let content = node.unit_content(unit_id, revision, None)?;
         let metadata = metadata_from_config(&fact.descriptor.config);
         let entry_text = String::from_utf8_lossy(&content.bytes).to_string();

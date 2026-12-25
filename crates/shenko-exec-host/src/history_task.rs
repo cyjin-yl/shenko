@@ -123,8 +123,14 @@ impl HistoryHandler {
     /// then used another number, such as the `seq` of a commit.
     fn ensure_within_history(&self, session_id: EntityId, filter: &SessionEventFilter) -> Result<()> {
         let last = self.store.branch_history_leaf_seq(session_id)?.unwrap_or(0);
-        ensure!(filter.from_seq <= last, "from_seq {} is behind the last history event, which has seq {last}; \
-            the seq in a commit_ref counts commits, not history events", filter.from_seq);
+        let suggested = last.saturating_sub(i64::try_from(filter.limit).unwrap_or(20));
+        ensure!(
+            filter.from_seq <= last,
+            "from_seq {} is behind the last history event, which has seq {last} \
+             (valid history seq range is 0..={last}; use from_seq {suggested} or omit from_seq \
+             for recent events — the seq in a commit_ref counts commits, not history events)",
+            filter.from_seq
+        );
         Ok(())
     }
 
@@ -210,14 +216,16 @@ impl HistoryHandler {
             }
             HistoryOp::List => {
                 ensure!(
-                    query.is_none() && event_id.is_none() && seq.is_none(),
+                    query.as_deref().is_none_or(str::is_empty)
+                        && event_id.is_none()
+                        && seq.is_none(),
                     "list accepts only range and filter fields"
                 );
                 FrozenQuery::List { filter }
             }
             HistoryOp::Read => {
                 ensure!(
-                    query.is_none()
+                    query.as_deref().is_none_or(str::is_empty)
                         && from_seq == 0
                         && to_seq.is_none()
                         && !limit_was_specified
@@ -395,7 +403,7 @@ impl HistoryHandler {
             }
             FrozenQuery::ReadEvent { event_id } => {
                 let event = self.store.branch_history_event(frozen.session_id, *event_id)?;
-                Ok(read_result(frozen.session_id, *event_id, None, event))
+                Ok(read_result(frozen.session_id, *event_id, None, event, None))
             }
             FrozenQuery::ReadSeq { seq } => {
                 let event = self
@@ -403,11 +411,17 @@ impl HistoryHandler {
                     .branch_history_range(frozen.session_id, *seq, *seq)?
                     .into_iter()
                     .next();
+                let last_seq = event
+                    .is_none()
+                    .then(|| self.store.branch_history_leaf_seq(frozen.session_id))
+                    .transpose()?
+                    .flatten();
                 Ok(read_result(
                     frozen.session_id,
                     EntityId::nil(),
                     Some(*seq),
                     event,
+                    last_seq,
                 ))
             }
         }
@@ -691,8 +705,15 @@ pub(crate) fn read_result(
     event_id: EntityId,
     seq: Option<i64>,
     event: Option<StoredSessionEvent>,
+    last_seq: Option<i64>,
 ) -> (serde_json::Value, OperationOutcome) {
     let Some(event) = event else {
+        let message = match (seq, last_seq) {
+            (Some(requested), Some(last)) if requested > last => format!(
+                "no event with seq {requested} in this subject's raw session (valid history seq range is 0..={last}; commit_ref seq counts commits, not history events)"
+            ),
+            _ => "no such event in this subject's raw session".to_owned(),
+        };
         return (
             serde_json::json!({
                 "schema_version": 1,
@@ -700,7 +721,7 @@ pub(crate) fn read_result(
                 "op": "read",
                 "session_id": session_id,
                 "requested": {"event_id": (event_id != EntityId::nil()).then_some(event_id), "seq": seq},
-                "error": {"code": "event_not_found", "message": "no such event in this subject's raw session"}
+                "error": {"code": "event_not_found", "message": message}
             }),
             OperationOutcome::Failed,
         );
@@ -784,7 +805,14 @@ mod tests {
         assert_eq!(long["events"][0]["data_preview_match_visible"], false);
         assert_eq!(long["events"][0]["data_preview"].as_str().unwrap().chars().count(), MAX_PREVIEW_CHARS);
         let commit_number = handler.freeze(serde_json::json!({"op":"search", "query":"needle", "from_seq":2_493_700}), session_id);
-        assert!(commit_number.unwrap_err().to_string().contains("which has seq 4"));
+        let commit_err = commit_number.unwrap_err().to_string();
+        assert!(commit_err.contains("which has seq 4"));
+        assert!(commit_err.contains("0..=4"));
+        let list_empty_query = query(serde_json::json!({"op":"list", "query":"", "limit":1}));
+        assert_eq!(list_empty_query["events"][0]["seq"], 1);
+        let missing_seq = query(serde_json::json!({"op":"read", "seq":999}));
+        assert_eq!(missing_seq["error"]["code"], "event_not_found");
+        assert!(missing_seq["error"]["message"].as_str().unwrap().contains("0..=4"));
         let obligations = query(serde_json::json!({"op":"obligations","limit":1}));
         assert_eq!(obligations["page"]["total_open"], 0);
         assert_eq!(obligations["page"]["obligations"], serde_json::json!([]));

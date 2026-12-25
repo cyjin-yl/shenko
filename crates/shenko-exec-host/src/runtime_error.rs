@@ -298,7 +298,7 @@ impl ErrorsReadHandler {
             FrozenErrorsQuery::ReadEvent { event_id } => {
                 let event = self.store.branch_history_event(frozen.session_id, *event_id)?
                     .filter(|event| event.event_type == RUNTIME_ERROR_EVENT_TYPE);
-                Ok(read_result(frozen.session_id, *event_id, None, event))
+                Ok(read_result(frozen.session_id, *event_id, None, event, None))
             }
             FrozenErrorsQuery::ReadSeq { seq } => {
                 let event = self
@@ -306,7 +306,18 @@ impl ErrorsReadHandler {
                     .branch_history_range(frozen.session_id, *seq, *seq)?
                     .into_iter()
                     .find(|event| event.event_type == RUNTIME_ERROR_EVENT_TYPE);
-                Ok(read_result(frozen.session_id, EntityId::nil(), Some(*seq), event))
+                let last_seq = event
+                    .is_none()
+                    .then(|| self.store.branch_history_leaf_seq(frozen.session_id))
+                    .transpose()?
+                    .flatten();
+                Ok(read_result(
+                    frozen.session_id,
+                    EntityId::nil(),
+                    Some(*seq),
+                    event,
+                    last_seq,
+                ))
             }
         }
     }

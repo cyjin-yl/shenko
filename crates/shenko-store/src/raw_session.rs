@@ -1018,31 +1018,98 @@ impl Store {
     pub(crate) fn input_in_frozen_history_on(conn: &rusqlite::Connection, source: &SubjectContextRef, id: EntityId)
         -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError>
     {
+        Ok(Self::input_with_commit_in_frozen_history_on(conn, source, id)?.map(|(event, _)| event))
+    }
+
+    /// 恢复发言时允许引用已封存历史中的入站邀请，但前提是该事件在该会话当前只接收约定生效之后才到达，
+    /// 避免在经过多轮工具调用后无法恢复发言，同时绝不允许重放只接收之前的旧消息绕过约定。
+    pub fn speak_input_in_frozen_history(
+        &self,
+        source: &SubjectContextRef,
+        spec: &shenko_types::output::ParticipationSpec,
+    ) -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError> {
+        Self::speak_input_in_frozen_history_on(&self.ledger.conn.lock(), source, spec)
+    }
+
+    pub(crate) fn speak_input_in_frozen_history_on(
+        conn: &rusqlite::Connection,
+        source: &SubjectContextRef,
+        spec: &shenko_types::output::ParticipationSpec,
+    ) -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError> {
+        let Some((inbox_event, staged_commit_seq)) =
+            Self::input_with_commit_in_frozen_history_on(conn, source, spec.event_id)?
+        else {
+            return Ok(None);
+        };
+        let Some(target) = spec.target(&inbox_event) else {
+            return Ok(None);
+        };
+        let agent_id: Option<String> = conn
+            .query_row(
+                "SELECT agent_id FROM raw_sessions WHERE session_id=?1",
+                params![source.scope_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        if let Some(agent_id) = agent_id {
+            let agent_id: EntityId = agent_id.parse().map_err(storage_error)?;
+            if let Some((listen_event_id, listen_created_seq)) =
+                crate::channel::active_listen_seq(conn, agent_id, source.scope_id, &target)
+                    .map_err(|error| ShenkoError::storage(error.to_string()))?
+                && (spec.event_id == listen_event_id || staged_commit_seq <= listen_created_seq)
+            {
+                return Ok(None);
+            }
+        }
+        Ok(Some(inbox_event))
+    }
+
+    fn input_with_commit_in_frozen_history_on(
+        conn: &rusqlite::Connection,
+        source: &SubjectContextRef,
+        id: EntityId,
+    ) -> Result<Option<(shenko_types::inbox::InboxEvent, i64)>, ShenkoError> {
         let Some(leaf) = source.leaf_seq else { return Ok(None); };
         let through = i64::try_from(leaf).map_err(storage_error)?;
-        let Some(raw) = Self::first_input_through(conn, source.scope_id, id, through)? else { return Ok(None); };
+        let Some((raw, staged_commit_seq)) =
+            Self::first_input_through_with_commit(conn, source.scope_id, id, through)?
+        else {
+            return Ok(None);
+        };
         if raw.event_type != "user" { return Ok(None); }
         #[derive(serde::Deserialize)]
         struct Original { inbox_event: shenko_types::inbox::InboxEvent }
         let Original { inbox_event } = serde_json::from_str(&raw.data)?;
         if inbox_event.event_id != id { return Err(ShenkoError::conflict("历史原件与来源事件不符")); }
-        Ok(Some(inbox_event))
+        Ok(Some((inbox_event, staged_commit_seq)))
     }
 
     fn first_input_through(conn: &rusqlite::Connection, branch: EntityId, source_event_id: EntityId, through: i64)
         -> Result<Option<StoredSessionEvent>, ShenkoError>
     {
+        Ok(Self::first_input_through_with_commit(conn, branch, source_event_id, through)?.map(|(raw, _)| raw))
+    }
+
+    fn first_input_through_with_commit(
+        conn: &rusqlite::Connection,
+        branch: EntityId,
+        source_event_id: EntityId,
+        through: i64,
+    ) -> Result<Option<(StoredSessionEvent, i64)>, ShenkoError> {
         for (scope, lower, upper) in crate::subject_branches::history_segments(conn, branch, 0, through)? {
-            let raw_id: Option<String> = conn.query_row(
-                "SELECT raw_event_id FROM subject_raw_inputs
+            let found: Option<(String, i64)> = conn.query_row(
+                "SELECT raw_event_id, commit_seq FROM subject_raw_inputs
                  WHERE session_id=?1 AND source_event_id=?2 AND seq BETWEEN ?3 AND ?4
                  ORDER BY seq LIMIT 1",
-                params![scope.to_string(), source_event_id.to_string(), lower, upper], |row| row.get(0),
+                params![scope.to_string(), source_event_id.to_string(), lower, upper],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional().map_err(storage_error)?;
-            if let Some(raw_id) = raw_id {
+            if let Some((raw_id, commit_seq)) = found {
                 let id = raw_id.parse().map_err(storage_error)?;
-                return read_session_event(conn, id)?.map(Some).ok_or_else(||
-                    ShenkoError::conflict("staged input original raw row missing"));
+                let raw = read_session_event(conn, id)?.ok_or_else(||
+                    ShenkoError::conflict("staged input original raw row missing"))?;
+                return Ok(Some((raw, commit_seq)));
             }
         }
         Ok(None)
