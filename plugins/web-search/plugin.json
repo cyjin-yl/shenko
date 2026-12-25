@@ -1,7 +1,7 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "web-search",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Web search, news search and page reading without an account or key.",
   "run": {"program": "/usr/bin/python3", "args": ["-I", "server.py"], "env": ["PATH", "HOME", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE"]},
   "tools": [
