@@ -77,6 +77,15 @@ def allocate_ssh_port(net_cfg: NetworkConfig, used_ports: set[int]) -> int:
     raise NetworkError(f"no free loopback SSH port available in range {start}-{end}")
 
 
+def allocate_mcp_port(net_cfg: NetworkConfig, used_ports: set[int]) -> int:
+    start = max(1024, min(net_cfg.mcp_port_start, 65000))
+    end = max(start, min(net_cfg.mcp_port_end, 65500))
+    for port in range(start, end + 1):
+        if port not in used_ports and _is_port_free(port):
+            return port
+    raise NetworkError(f"no free loopback MCP port available in range {start}-{end}")
+
+
 def validate_host_bridge(bridge: str | None) -> str:
     if not bridge or not IFACE_NAME_RE.fullmatch(bridge):
         raise NetworkError(
@@ -245,6 +254,7 @@ class VirtualNetworkManager:
             resolved_bridge = validate_host_bridge(bridge or self.config.network.host_bridge)
 
         ssh_port = existing_port if existing_port is not None else allocate_ssh_port(self.config.network, used_ports)
+        mcp_port = allocate_mcp_port(self.config.network, used_ports | {ssh_port})
         vm_ssh_dir = self.ssh_root / vm_name
         vm_ssh_dir.mkdir(parents=True, exist_ok=True)
         os.chmod(vm_ssh_dir, 0o700)
@@ -324,6 +334,17 @@ class VirtualNetworkManager:
             "ssh_host": "127.0.0.1",
             "ssh_host_port": ssh_port,
             "ssh_guest_port": 22,
+            "mcp_host": "127.0.0.1",
+            "mcp_host_port": mcp_port,
+            "mcp_guest_port": 8765,
+            "forwarded_ports": [
+                {
+                    "host": "127.0.0.1",
+                    "host_port": mcp_port,
+                    "guest_port": 8765,
+                    "purpose": "mcp_http",
+                }
+            ],
             "ssh_user": vm_user,
             "ssh_config_path": str(ssh_config_path),
             "ssh_private_key_path": client_key_path,

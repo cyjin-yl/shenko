@@ -31,6 +31,7 @@ from config import (
 from images import ImageError, ImageStore
 from network import NetworkError, VirtualNetworkManager
 from probe import probe_host
+from pty_sessions import PtyError, PtySessionManager
 from storage import StorageError, VMStorage
 
 ANSWER_BYTES = 14000
@@ -151,6 +152,7 @@ class MicroVmManager:
             qemu_img_bin=self._probe_cache.get("binaries", {}).get("qemu-img"),
         )
         self.network = VirtualNetworkManager(self.config)
+        self.pty = PtySessionManager()
         self.recent: deque[tuple[float, str, str, str]] = deque(maxlen=30)
         self._children: dict[str, subprocess.Popen] = {}
 
@@ -295,6 +297,7 @@ class MicroVmManager:
             "shared_transfer_dir": shared,
             "images": imgs,
             "vms": vms_out,
+            "pty_sessions": self.pty.list(vm_name=name)["sessions"],
         }
 
     def create(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -346,11 +349,16 @@ class MicroVmManager:
             except ConfigError as exc:
                 raise MicroVmError(str(exc)) from exc
 
-            used_ports = {
-                int(v["network"]["ssh_host_port"])
-                for v in state["vms"].values()
-                if v.get("network", {}).get("ssh_host_port")
-            }
+            used_ports: set[int] = set()
+            for v in state["vms"].values():
+                net_info = v.get("network") or {}
+                if net_info.get("ssh_host_port"):
+                    used_ports.add(int(net_info["ssh_host_port"]))
+                if net_info.get("mcp_host_port"):
+                    used_ports.add(int(net_info["mcp_host_port"]))
+                for fp in net_info.get("forwarded_ports") or []:
+                    if isinstance(fp, dict) and fp.get("host_port"):
+                        used_ports.add(int(fp["host_port"]))
 
             storage_meta = self.storage.provision(
                 vm_name,
@@ -504,6 +512,7 @@ class MicroVmManager:
 
     def stop(self, vm_name: str, force: bool = False) -> dict[str, Any]:
         vm_name = validate_vm_name(vm_name)
+        self.pty.stop_for_vm(vm_name)
         with file_lock(self.lock_path):
             state = self._load_vms()
             vm = state["vms"].get(vm_name)
@@ -734,6 +743,82 @@ class MicroVmManager:
         result_tag = f"exit {answer['exit_code']}" if ended == "exited" else ended
         self._record_activity(vm_name, f"ssh: {command[:80]}", result_tag)
         return answer
+
+    def pty_action(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Interactive background PTY actions inside a named MicroVM over confined SSH."""
+        action = str(arguments.get("action") or "")
+        if action in ("pty_start", "start"):
+            vm_name = validate_vm_name(str(arguments.get("name") or ""))
+            command = str(arguments.get("command") or "")
+            with file_lock(self.lock_path, shared=True):
+                state = self._load_vms()
+                vm = state["vms"].get(vm_name)
+                if vm is None:
+                    raise MicroVmError(f"VM {vm_name!r} does not exist")
+                ssh_config = Path(vm["network"]["ssh_config_path"])
+            result = self.pty.start(
+                vm_name=vm_name,
+                ssh_config=ssh_config,
+                command=command,
+                cols=int(arguments.get("cols", 120)),
+                rows=int(arguments.get("rows", 32)),
+                idle_timeout_seconds=int(arguments.get("idle_timeout_seconds", 1800)),
+                initial_wait_ms=int(arguments.get("initial_wait_ms", 300)),
+            )
+            self._record_activity(vm_name, f"pty_start: {command[:60]}", result["session_id"])
+            return result
+        if action in ("pty_read", "read"):
+            return self.pty.read(
+                str(arguments.get("session_id") or ""),
+                offset=arguments.get("offset"),
+                max_bytes=int(arguments.get("max_bytes", 12000)),
+                wait_ms=int(arguments.get("wait_ms", 0)),
+            )
+        if action in ("pty_write", "write"):
+            return self.pty.write(
+                str(arguments.get("session_id") or ""),
+                str(arguments.get("data") or ""),
+                append_newline=bool(arguments.get("append_newline", False)),
+            )
+        if action in ("pty_signal", "signal"):
+            res = self.pty.signal(
+                str(arguments.get("session_id") or ""),
+                signal_name=str(arguments.get("signal") or "SIGINT"),
+            )
+            self._record_activity(res["vm"], f"pty_signal:{res['signal']}", res["session_id"])
+            return res
+        if action in ("pty_stop", "stop"):
+            res = self.pty.stop(
+                str(arguments.get("session_id") or ""),
+                force=bool(arguments.get("force", False)),
+                remove=bool(arguments.get("remove", False)),
+            )
+            self._record_activity(res["vm"], "pty_stop", res["session_id"])
+            return res
+        if action in ("pty_list", "list"):
+            vm_filter = arguments.get("name")
+            if vm_filter:
+                validate_vm_name(str(vm_filter))
+            return self.pty.list(vm_name=vm_filter)
+        raise MicroVmError(f"unknown pty action {action!r}")
+
+    def pty_read_only(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Read-only inspection of PTY sessions (list or incremental read)."""
+        session_id = arguments.get("session_id")
+        if session_id:
+            return self.pty.read(
+                str(session_id),
+                offset=arguments.get("offset"),
+                max_bytes=int(arguments.get("max_bytes", 12000)),
+                wait_ms=int(arguments.get("wait_ms", 0)),
+            )
+        vm_filter = arguments.get("name")
+        if vm_filter:
+            validate_vm_name(str(vm_filter))
+        return self.pty.list(vm_name=vm_filter)
+
+    def shutdown(self) -> None:
+        self.pty.shutdown()
 
     def manage(self, arguments: dict[str, Any]) -> dict[str, Any]:
         action = str(arguments.get("action") or "")

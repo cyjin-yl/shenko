@@ -1,7 +1,7 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "microvm",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Self-contained portable MicroVM plugin for Shenko. Runs locally on Linux (KVM), macOS (Virtualization/HVF), Android (AVF/KVM), or QEMU-TCG software fallback with zero external hypervisor dependency. Supports persistent disks or self-contained LayerFS CoW snapshot/rollback, self-managed SHA-256 verified guest images, user-mode NAT or owner-configured host LAN bridge uplink, isolated per-VM SSH for WASM/SSH tools, bounded /home/vm-shared transfer mount, and a read-only WebUI lens.",
   "run": {
     "program": "/usr/bin/python3",
@@ -100,6 +100,61 @@
       "effect": "external",
       "timeout_secs": 600,
       "command": {"name": "vm-ssh", "positional": ["name", "command"]}
+    },
+    {
+      "kind": "microvm.pty",
+      "version": 1,
+      "mcp_tool": "microvm_pty",
+      "description": "microvm.pty/v1 manages non-blocking interactive background PTY sessions strictly inside a named MicroVM over its isolated SSH channel (never on the host). Input {\"action\":\"pty_start\"|\"pty_read\"|\"pty_write\"|\"pty_signal\"|\"pty_stop\"|\"pty_list\",\"name\":\"vm-name\" (for pty_start, optional filter for pty_list),\"command\":\"command to run in the VM\" (for pty_start),\"session_id\":\"pty-...\" (for pty_read/pty_write/pty_signal/pty_stop),\"offset\":0 (byte offset cursor for pty_read),\"max_bytes\":12000,\"wait_ms\":0-10000,\"data\":\"text\" (for pty_write),\"append_newline\":false,\"signal\":\"SIGINT\"|\"SIGTERM\"|\"SIGKILL\"|\"SIGHUP\"|\"EOF\" (for pty_signal),\"cols\":120,\"rows\":32,\"idle_timeout_seconds\":30-7200,\"initial_wait_ms\":0-5000,\"force\":false,\"remove\":false}. Output is buffered in a bounded ring buffer with incremental byte-offset cursor (offset -> next_offset) so interactive OAuth URLs or prompts can be read immediately while the process keeps running. In your shell this tool is `vm-pty <action> [name]`.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["pty_start", "pty_read", "pty_write", "pty_signal", "pty_stop", "pty_list"]
+          },
+          "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+          "command": {"type": "string", "minLength": 1},
+          "session_id": {"type": "string", "minLength": 1, "maxLength": 64},
+          "offset": {"type": "integer", "minimum": 0},
+          "max_bytes": {"type": "integer", "minimum": 1, "maximum": 12000},
+          "wait_ms": {"type": "integer", "minimum": 0, "maximum": 10000},
+          "data": {"type": "string", "maxLength": 16384},
+          "append_newline": {"type": "boolean"},
+          "signal": {"type": "string", "enum": ["SIGINT", "SIGTERM", "SIGKILL", "SIGHUP", "EOF"]},
+          "cols": {"type": "integer", "minimum": 20, "maximum": 400},
+          "rows": {"type": "integer", "minimum": 5, "maximum": 200},
+          "idle_timeout_seconds": {"type": "integer", "minimum": 30, "maximum": 7200},
+          "initial_wait_ms": {"type": "integer", "minimum": 0, "maximum": 5000},
+          "force": {"type": "boolean"},
+          "remove": {"type": "boolean"}
+        },
+        "required": ["action"],
+        "additionalProperties": false
+      },
+      "effect": "external",
+      "timeout_secs": 30,
+      "command": {"name": "vm-pty", "positional": ["action", "name"]}
+    },
+    {
+      "kind": "microvm.pty_read",
+      "version": 1,
+      "mcp_tool": "microvm_pty_read",
+      "description": "microvm.pty_read/v1 inspects interactive background MicroVM PTY sessions without side effects. Input {\"session_id\":\"pty-...\" (optional; omit to list sessions),\"name\":\"optional vm name filter\",\"offset\":0,\"max_bytes\":12000,\"wait_ms\":0-10000}. Returns incremental output (offset -> next_offset), running/exit_code status, or session list. In your shell this tool is `vm-pty-read [session_id]`.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "session_id": {"type": "string", "minLength": 1, "maxLength": 64},
+          "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+          "offset": {"type": "integer", "minimum": 0},
+          "max_bytes": {"type": "integer", "minimum": 1, "maximum": 12000},
+          "wait_ms": {"type": "integer", "minimum": 0, "maximum": 10000}
+        },
+        "additionalProperties": false
+      },
+      "effect": "none",
+      "timeout_secs": 30,
+      "command": {"name": "vm-pty-read", "positional": ["session_id"]}
     }
   ],
   "provides": {
