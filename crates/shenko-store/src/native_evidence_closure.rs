@@ -164,10 +164,19 @@ impl Store {
     ) -> Result<(), ShenkoError> {
         if root.codec.name == "commit-admission" && root.codec.major == 1 {
             typed_json(root, "commit-admission", 1)?;
-            let envelope: serde_json::Value = self.read_native_json(root, "commit-admission", 1)?;
-            let transition = serde_json::from_value(envelope["action"]["transition_ref"].clone()).map_err(invalid)?;
-            let result = self.arm_result_commit(&transition)?;
-            let Some(raw) = crate::native_facts::local_application(conn, result)? else {
+            // An application here keeps its admission and transition, so a
+            // missing object means that this Store never applied them.
+            let result = self.read_native_json(root, "commit-admission", 1)
+                .and_then(|envelope: serde_json::Value| {
+                    let transition = serde_json::from_value(envelope["action"]["transition_ref"].clone()).map_err(invalid)?;
+                    self.arm_result_commit(&transition)
+                });
+            let raw = match result {
+                Ok(result) => crate::native_facts::local_application(conn, result)?,
+                Err(ShenkoError::NotFound(_)) => None,
+                Err(error) => return Err(error),
+            };
+            let Some(raw) = raw else {
                 return Err(conflict("native E1 base is not one actual local T1 application"));
             };
             let row: serde_json::Value = serde_json::from_str(&raw).map_err(invalid)?;
