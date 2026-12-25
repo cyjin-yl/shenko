@@ -365,6 +365,50 @@ class WebSearch(unittest.TestCase):
         self.assertIn("captcha_blocked", payload["engines_that_failed"]["baidu"])
         self.assertIn("http_403", payload["engines_that_failed"]["so360"])
 
+    def test_empty_http_200_echoing_captcha_query_is_not_misclassified(self):
+        class EmptyEchoWeb:
+            def __init__(self, page_title, query):
+                self.page_title = page_title
+                self.query = query
+                self.title = ""
+                self.body_head = ""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def request(self, method, url, **options):
+                if "wikipedia.org" in url:
+                    return mock.Mock(status=200, text='{"query": {"search": []}}')
+                body = (
+                    f'<html><head><title>{self.page_title}</title></head>'
+                    f'<body><input name="q" value="{self.query}"><p>No results for {self.query}.</p></body></html>'
+                )
+                return mock.Mock(status=200, text=body)
+
+        for query, page_title in (
+            ("captcha xyznonexistent", "captcha xyznonexistent - Search"),
+            ("验证码 xyznonexistent", "验证码 xyznonexistent - 360搜索"),
+        ):
+            with self.assertRaises(engines.NoAnswer) as caught:
+                engines.ask(
+                    engines.SEARCH,
+                    lambda q=query, t=page_title: EmptyEchoWeb(t, q),
+                    query,
+                    1,
+                    5,
+                    fallback=engines.SEARCH_FALLBACK,
+                )
+            error = caught.exception
+            self.assertIsNone(error.reason)
+            self.assertNotIn("captcha_blocked", str(error))
+            for engine_name in engines.SEARCH:
+                why = error.engines_that_failed[engine_name]
+                self.assertIn("its answer held no results", why)
+                self.assertNotIn("captcha_blocked", why)
+
     def test_optional_configured_search_providers(self):
         with tempfile.TemporaryDirectory() as data:
             data_dir = Path(data)

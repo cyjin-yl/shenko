@@ -8,6 +8,7 @@ general web engines fail or return sparse hits. Optional owner-configured provid
 """
 
 import email.utils
+import html
 import json
 import queue
 import re
@@ -30,11 +31,17 @@ class NoAnswer(Exception):
         self.engines_that_failed = dict(engines_that_failed) if engines_that_failed else {}
 
 
-_CAPTCHA_PATTERNS = re.compile(
-    r"captcha|安全验证|人机验证|验证码|anubis_challenge|anomaly-modal|"
-    r"verify you are human|cf-challenge|just a moment|bots use duckduckgo|"
-    r"unfortunately,\s*bots|attention required!\s*\|\s*cloudflare|"
-    r"antispider|access denied",
+_CAPTCHA_TITLE_PATTERNS = re.compile(
+    r"^\s*(?:captcha|验证码|verification)\s*$|安全验证|百度安全验证|人机验证|"
+    r"just a moment|attention required!\s*\|\s*cloudflare|^\s*access denied\b|"
+    r"robot check|are you a robot|security check",
+    re.I,
+)
+_CAPTCHA_BODY_PATTERNS = re.compile(
+    r"anubis_challenge|anubis_version|anomaly-modal|cf-challenge|cf-turnstile|"
+    r"challenges\.cloudflare\.com|g-recaptcha|h-captcha|wappass\.baidu\.com|"
+    r"安全验证码|百度安全验证|人机验证|verify you are human|bots use duckduckgo|"
+    r"unfortunately,\s*bots|attention required!\s*\|\s*cloudflare|antispider",
     re.I,
 )
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
@@ -46,9 +53,22 @@ def _text(node):
     return node.text() if node else ""
 
 
-def _block_reason(status, page_title, body=""):
-    sample = f"{page_title}\n{body[:8192]}"
-    is_captcha = status == 202 or bool(_CAPTCHA_PATTERNS.search(sample))
+def _strip_query(text, query):
+    if not (text and query):
+        return text
+    cleaned = text
+    for needle in dict.fromkeys((query.strip(), html.escape(query.strip(), quote=True))):
+        if needle:
+            cleaned = re.sub(re.escape(needle), "", cleaned, flags=re.I)
+    return cleaned
+
+
+def _block_reason(status, page_title, body="", query=""):
+    cleaned_title = _strip_query(page_title, query)
+    cleaned_body = _strip_query(body[:8192], query)
+    is_captcha = status == 202 or bool(
+        _CAPTCHA_TITLE_PATTERNS.search(cleaned_title) or _CAPTCHA_BODY_PATTERNS.search(cleaned_body)
+    )
     if status == 403 and is_captcha:
         return f"http_403, captcha_blocked (page title: {page_title})", "captcha_blocked"
     if status == 403:
@@ -521,7 +541,7 @@ def _asked(name, engine, open_web, query, argument, answers):
         else:
             page_title = getattr(web, "title", "") or "no title"
             body_head = getattr(web, "body_head", "") or ""
-            blocked, _ = _block_reason(200, page_title, body_head)
+            blocked, _ = _block_reason(200, page_title, body_head, query=query)
             why = blocked or f"its answer held no results (page title: {page_title})"
         answers.put((name, found, why))
     except Exception as error:  # one engine refusing is normal; the others are asked too
