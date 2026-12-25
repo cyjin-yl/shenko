@@ -40,9 +40,13 @@ enum MediaReadOp {
 #[serde(deny_unknown_fields)]
 struct MediaReadInput {
     op: MediaReadOp,
-    provider: String,
-    account: String,
-    stream_id: String,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    account: Option<String>,
+    #[serde(default)]
+    stream_id: Option<String>,
+    #[serde(default)]
     recording_id: Option<String>,
 }
 
@@ -101,23 +105,74 @@ impl MediaReadHandler {
     fn freeze(&self, value: serde_json::Value, agent_id: EntityId) -> Result<FrozenMediaReadInput> {
         let MediaReadInput { op, provider, account, stream_id, recording_id } =
             serde_json::from_value(value)?;
-        let stream = MediaStreamDescriptor {
-            provider: bounded_id("provider", provider)?,
-            account: bounded_id("account", account)?,
-            stream_id: bounded_id("stream_id", stream_id)?,
+        let non_empty = |v: Option<String>| v.filter(|s| !s.is_empty());
+        let (provider, account, stream_id, recording_id) = (
+            non_empty(provider),
+            non_empty(account),
+            non_empty(stream_id),
+            non_empty(recording_id),
+        );
+        let require_stream = |provider: Option<String>,
+                              account: Option<String>,
+                              stream_id: Option<String>|
+         -> Result<MediaStreamDescriptor> {
+            Ok(MediaStreamDescriptor {
+                provider: bounded_id("provider", provider.context("provider is required")?)?,
+                account: bounded_id("account", account.context("account is required")?)?,
+                stream_id: bounded_id("stream_id", stream_id.context("stream_id is required")?)?,
+            })
         };
         let query = match op {
             MediaReadOp::Transcript => {
                 ensure!(recording_id.is_none(), "transcript does not accept a recording pointer");
-                FrozenMediaQuery::Transcript { stream }
+                FrozenMediaQuery::Transcript {
+                    stream: require_stream(provider, account, stream_id)?,
+                }
             }
             MediaReadOp::Recording => {
-                let recording_id = bounded_id("recording_id", recording_id.context("recording requires recording_id")?)?;
+                let recording_id = bounded_id(
+                    "recording_id",
+                    recording_id.context("recording requires recording_id")?,
+                )?;
+                let stream = match (provider, account, stream_id) {
+                    (Some(provider), Some(account), Some(stream_id)) => MediaStreamDescriptor {
+                        provider: bounded_id("provider", provider)?,
+                        account: bounded_id("account", account)?,
+                        stream_id: bounded_id("stream_id", stream_id)?,
+                    },
+                    (None, None, None) => {
+                        let matches = self.store.media_recording_streams_by_id(agent_id, &recording_id)?;
+                        match matches.as_slice() {
+                            [single] => single.clone(),
+                            [] => anyhow::bail!(
+                                "no live media recording '{recording_id}' found for this subject; \
+                                 media.read only reads live audio streams (not chat attachments) — \
+                                 pass provider, account and stream_id if targeting a specific stream"
+                            ),
+                            many => {
+                                let choices: Vec<_> = many
+                                    .iter()
+                                    .map(|s| format!("provider={}, account={}, stream_id={}", s.provider, s.account, s.stream_id))
+                                    .collect();
+                                anyhow::bail!(
+                                    "recording '{recording_id}' matches multiple streams ({}); \
+                                     specify provider, account and stream_id",
+                                    choices.join("; ")
+                                )
+                            }
+                        }
+                    }
+                    _ => anyhow::bail!(
+                        "specify all three of provider, account and stream_id, or omit all three to look up a recording by recording_id"
+                    ),
+                };
                 FrozenMediaQuery::Recording { stream, recording_id }
             }
             MediaReadOp::Priority => {
                 ensure!(recording_id.is_none(), "priority does not accept a recording pointer");
-                FrozenMediaQuery::Priority { stream }
+                FrozenMediaQuery::Priority {
+                    stream: require_stream(provider, account, stream_id)?,
+                }
             }
         };
         Ok(FrozenMediaReadInput { schema_version: 1, agent_id, query })
@@ -378,16 +433,57 @@ impl NativeTaskHandler for MediaReadHandler {
 
     fn input_schema(&self) -> serde_json::Value {
         let id = |description: &str| serde_json::json!({"type": "string", "minLength": 1, "maxLength": MAX_ID_CHARS, "description": description});
+        let stream_props = || serde_json::json!({
+            "provider": id("The provider of the live stream."),
+            "account": id("The account of the live stream."),
+            "stream_id": id("The live stream."),
+        });
         serde_json::json!({
             "type": "object",
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "op": {"const": "transcript"},
+                        "provider": id("The provider of the live stream."),
+                        "account": id("The account of the live stream."),
+                        "stream_id": id("The live stream."),
+                    },
+                    "required": ["op", "provider", "account", "stream_id"],
+                    "additionalProperties": false,
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "op": {"const": "priority"},
+                        "provider": id("The provider of the live stream."),
+                        "account": id("The account of the live stream."),
+                        "stream_id": id("The live stream."),
+                    },
+                    "required": ["op", "provider", "account", "stream_id"],
+                    "additionalProperties": false,
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "op": {"const": "recording"},
+                        "recording_id": id("Recording id to inspect."),
+                        "provider": id("Optional provider to disambiguate the stream."),
+                        "account": id("Optional account to disambiguate the stream."),
+                        "stream_id": id("Optional stream_id to disambiguate the stream."),
+                    },
+                    "required": ["op", "recording_id"],
+                    "additionalProperties": false,
+                },
+            ],
             "properties": {
                 "op": {"type": "string", "enum": ["transcript", "recording", "priority"]},
-                "provider": id("The provider of the live stream."),
-                "account": id("The account of the live stream."),
-                "stream_id": id("The live stream."),
-                "recording_id": id("Only for recording, which needs it."),
+                "provider": stream_props()["provider"],
+                "account": stream_props()["account"],
+                "stream_id": stream_props()["stream_id"],
+                "recording_id": id("Required for recording; omit for transcript and priority."),
             },
-            "required": ["op", "provider", "account", "stream_id"],
+            "required": ["op"],
             "additionalProperties": false,
         })
     }
@@ -428,4 +524,72 @@ fn bounded_id(field: &str, value: String) -> Result<String> {
         "{field} must be 1..={MAX_ID_CHARS} chars"
     );
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recording_read_resolves_unique_stream_by_recording_id_and_schema_uses_one_of() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-media-query-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let agent_id = EntityId::new();
+        let stream = MediaStreamDescriptor {
+            provider: "test-asr".into(),
+            account: "acct-1".into(),
+            stream_id: "call-42".into(),
+        };
+        store.admit_media_recording(
+            agent_id,
+            MediaRecordingControl {
+                control_id: "ctl-1".into(),
+                recording_id: "rec-42".into(),
+                stream: stream.clone(),
+                action: MediaRecordingAction::Start,
+                scope: Some(MediaRecordingScope {
+                    kind: "call".into(),
+                    store_audio: true,
+                    retention: "session".into(),
+                    provider_facts: serde_json::Map::new(),
+                }),
+                reason: None,
+            },
+        )?;
+
+        let handler = MediaReadHandler::new(Arc::clone(&store));
+        let schema = handler.input_schema();
+        assert_eq!(schema["oneOf"].as_array().map(Vec::len), Some(3));
+        assert_eq!(schema["required"], serde_json::json!(["op"]));
+
+        let frozen = handler.freeze(
+            serde_json::json!({"op": "recording", "recording_id": "rec-42"}),
+            agent_id,
+        )?;
+        match frozen.query {
+            FrozenMediaQuery::Recording { stream: resolved, recording_id } => {
+                assert_eq!(resolved, stream);
+                assert_eq!(recording_id, "rec-42");
+            }
+            other => panic!("expected recording query, got {other:?}"),
+        }
+
+        let missing = handler.freeze(
+            serde_json::json!({"op": "recording", "recording_id": "rec-missing"}),
+            agent_id,
+        );
+        assert!(missing.unwrap_err().to_string().contains("no live media recording"));
+
+        let partial = handler.freeze(
+            serde_json::json!({"op": "recording", "recording_id": "rec-42", "provider": "test-asr"}),
+            agent_id,
+        );
+        assert!(partial.unwrap_err().to_string().contains("specify all three"));
+
+        drop(handler);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
 }

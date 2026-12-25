@@ -2321,6 +2321,35 @@ impl Store {
         read_recording(&conn, &media_stream_key(stream), recording_id)
     }
 
+    /// Streams owned by `agent_id` that have a committed recording with `recording_id`.
+    pub fn media_recording_streams_by_id(
+        &self,
+        agent_id: EntityId,
+        recording_id: &str,
+    ) -> Result<Vec<MediaStreamDescriptor>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        let mut statement = conn
+            .prepare(
+                "SELECT s.provider, s.account, s.stream_id
+                 FROM media_recordings r
+                 JOIN media_streams s ON s.stream_key = r.stream_key
+                 WHERE r.agent_id = ?1 AND r.recording_id = ?2
+                 ORDER BY r.admitted_at_ms DESC, s.stream_key ASC",
+            )
+            .map_err(storage_error)?;
+        let rows = statement
+            .query_map(params![agent_id.to_string(), recording_id], |row| {
+                Ok(MediaStreamDescriptor {
+                    provider: row.get(0)?,
+                    account: row.get(1)?,
+                    stream_id: row.get(2)?,
+                })
+            })
+            .map_err(storage_error)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)
+    }
+
     /// Storage cost actually sealed for one recording's stream: total sealed
     /// audio bytes, revisions carrying sealed audio, and retained revision
     /// count. Computed from the retained facts, never estimated.
