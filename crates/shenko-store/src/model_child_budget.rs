@@ -5,9 +5,10 @@ use anyhow::{Context as _, Result, ensure};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use shenko_types::{
+    evidence::EvidenceReceipt,
     ids::EntityId,
     object::{Digest, ObjectRef},
-    operation::OperationRecord,
+    operation::{AttemptRecord, EffectStatus, OperationRecord, OperationState},
     output::{ModelChildBudget, ModelChildTool},
     task::{TaskOwner, TaskRecord},
 };
@@ -163,6 +164,32 @@ impl Store {
         Ok(None)
     }
 
+    pub(crate) fn model_child_tools_from_task(
+        &self,
+        task: &TaskRecord,
+    ) -> Result<Vec<ModelChildTool>> {
+        let contract = self.model_child_contract(task)?;
+        let Some(tools) = contract.pointer("/spec/tools") else {
+            return Ok(vec![]);
+        };
+        if tools.is_null() {
+            return Ok(vec![]);
+        }
+        Ok(serde_json::from_value(tools.clone())?)
+    }
+
+    /// The frozen tools of an existing model child task, or `None` when the
+    /// task does not exist or is not a model child.
+    pub fn model_child_tools(&self, task_id: EntityId) -> Result<Option<Vec<ModelChildTool>>> {
+        let Some(task) = self.get_task(task_id)? else {
+            return Ok(None);
+        };
+        if task.kind != MODEL_CHILD_KIND {
+            return Ok(None);
+        }
+        Ok(Some(self.model_child_tools_from_task(&task)?))
+    }
+
     /// The nearest model child above a task, and the tools its sealed contract
     /// grants it.
     pub fn granting_model_child(
@@ -172,15 +199,21 @@ impl Store {
         let Some(child) = self.model_child_above(task_id)? else {
             return Ok(None);
         };
-        let contract = self.model_child_contract(&child)?;
-        let tools = contract.pointer("/spec/tools").cloned().unwrap_or_else(|| serde_json::json!([]));
-        Ok(Some((child.task_id, serde_json::from_value(tools)?)))
+        Ok(Some((child.task_id, self.model_child_tools_from_task(&child)?)))
     }
 
     pub fn model_child_budget_usage(&self, task_id: EntityId) -> Result<ModelChildBudgetUsage> {
         let conn = self.ledger.conn.lock();
         let task = crate::child::read_task(&conn, task_id)?.context("model child task missing")?;
         self.model_child_budget_usage_tx(&conn, &task)
+    }
+
+    /// Reconciled budget usage of this run alone, excluding allocations
+    /// transferred to continuation runs.
+    pub fn model_child_own_budget_usage(&self, task_id: EntityId) -> Result<ModelChildBudgetUsage> {
+        let conn = self.ledger.conn.lock();
+        let task = crate::child::read_task(&conn, task_id)?.context("model child task missing")?;
+        self.model_child_own_budget_usage_tx(&conn, &task)
     }
 
     /// Current durable remainder for a new continuation. The immutable result
@@ -276,60 +309,157 @@ impl Store {
         Ok(task.memos.get(UNEXECUTED_TOOLS).and_then(|answers| answers.get(tool_task_id.to_string())).cloned())
     }
 
+    /// Gross reservations charged at T1 / nested-child admission before
+    /// reconciling resolved steps back to observed token usage.
+    pub(crate) fn model_child_gross_budget_usage_tx(
+        &self,
+        conn: &Connection,
+        task: &TaskRecord,
+    ) -> Result<ModelChildBudgetUsage> {
+        if let Some(value) = task.memos.get(BUDGET_USAGE) {
+            return Ok(serde_json::from_value(value.clone())?);
+        }
+        // Existing installations acquire their initial balance from original
+        // T1s and frozen child allocations, including unresolved operations.
+        // A corrupt object fails closed; it is never silently counted as zero.
+        let mut usage = ModelChildBudgetUsage::default();
+        let mut query = conn.prepare("SELECT data FROM operations WHERE json_extract(data,'$.task_id')=?1 AND json_extract(data,'$.operation_name')=?2")?;
+        for row in query.query_map(
+            params![task.task_id.to_string(), MODEL_CHILD_STEP_OPERATION],
+            |row| row.get::<_, String>(0),
+        )? {
+            let operation: OperationRecord = serde_json::from_str(&row?)?;
+            let step = self.read_model_child_object(&operation.final_input_ref)?;
+            let tokens = step
+                .get("max_tokens")
+                .and_then(|value| value.as_u64())
+                .context("original model child T1 lacks max_tokens")?;
+            usage.reserved_tokens = usage
+                .reserved_tokens
+                .checked_add(tokens)
+                .context("model child token reservation overflow")?;
+            usage.steps = usage
+                .steps
+                .checked_add(1)
+                .context("model child step reservation overflow")?;
+        }
+        let mut children =
+            conn.prepare("SELECT data FROM tasks WHERE json_extract(data,'$.owner.id')=?1")?;
+        for row in
+            children.query_map([task.task_id.to_string()], |row| row.get::<_, String>(0))?
+        {
+            let child: TaskRecord = serde_json::from_str(&row?)?;
+            if child.owner != (TaskOwner::Task { id: task.task_id }) {
+                continue;
+            }
+            let (tokens, calls) =
+                self.model_child_tool_charge(&child.kind, &child.input_ref)?;
+            usage.reserved_tokens = usage
+                .reserved_tokens
+                .checked_add(tokens)
+                .context("model child token reservation overflow")?;
+            usage.reserved_tool_calls = usage
+                .reserved_tool_calls
+                .checked_add(calls)
+                .context("model child tool reservation overflow")?;
+        }
+        Ok(usage)
+    }
+
+    /// Unused reserved tokens that may be released from resolved step
+    /// operations with durable terminal receipts.
+    ///
+    /// Strict K5 invariant: in-flight steps, reconciling/unknown steps,
+    /// conflicted outcomes, and resolved steps without observed provider
+    /// `output_tokens` retain their full `step.max_tokens` reservation.
+    fn model_child_reconciled_step_release_tx(
+        &self,
+        conn: &Connection,
+        task: &TaskRecord,
+    ) -> Result<u64> {
+        let mut released = 0u64;
+        let mut query = conn.prepare(
+            "SELECT data FROM operations WHERE json_extract(data,'$.task_id')=?1 AND json_extract(data,'$.operation_name')=?2",
+        )?;
+        for row in query.query_map(
+            params![task.task_id.to_string(), MODEL_CHILD_STEP_OPERATION],
+            |row| row.get::<_, String>(0),
+        )? {
+            let operation: OperationRecord = serde_json::from_str(&row?)?;
+            if operation.state != OperationState::Resolved || operation.outcome_conflict {
+                continue;
+            }
+            let step = self.read_model_child_object(&operation.final_input_ref)?;
+            let reserved = step
+                .get("max_tokens")
+                .and_then(|value| value.as_u64())
+                .context("original model child T1 lacks max_tokens")?;
+            let step_release = match operation.effect_status {
+                EffectStatus::None => reserved,
+                EffectStatus::Complete => {
+                    let attempt_data: Option<String> = conn
+                        .query_row(
+                            "SELECT data FROM attempts WHERE operation_id=?1 ORDER BY rowid LIMIT 1",
+                            [operation.operation_id.to_string()],
+                            |row| row.get(0),
+                        )
+                        .ok();
+                    let Some(attempt_data) = attempt_data else {
+                        continue;
+                    };
+                    let attempt: AttemptRecord = serde_json::from_str(&attempt_data)?;
+                    let Some(receipt_id) = attempt.final_receipt_id else {
+                        continue;
+                    };
+                    let evidence_data: Option<String> = conn
+                        .query_row(
+                            "SELECT data FROM evidence_receipts WHERE receipt_id=?1",
+                            [receipt_id.to_string()],
+                            |row| row.get(0),
+                        )
+                        .ok();
+                    let Some(evidence_data) = evidence_data else {
+                        continue;
+                    };
+                    let evidence: EvidenceReceipt = serde_json::from_str(&evidence_data)?;
+                    let Some(normalized_ref) = evidence.normalized_ref.as_ref() else {
+                        continue;
+                    };
+                    let record = self.read_model_child_object(normalized_ref)?;
+                    match record
+                        .pointer("/usage/output_tokens")
+                        .and_then(|value| value.as_u64())
+                    {
+                        Some(actual) => reserved.saturating_sub(actual),
+                        None => 0,
+                    }
+                }
+                EffectStatus::Unknown | EffectStatus::Partial => 0,
+            };
+            released = released
+                .checked_add(step_release)
+                .context("model child reconciled token release overflow")?;
+        }
+        Ok(released)
+    }
+
+    pub(crate) fn model_child_own_budget_usage_tx(
+        &self,
+        conn: &Connection,
+        task: &TaskRecord,
+    ) -> Result<ModelChildBudgetUsage> {
+        let mut usage = self.model_child_gross_budget_usage_tx(conn, task)?;
+        let released = self.model_child_reconciled_step_release_tx(conn, task)?;
+        usage.reserved_tokens = usage.reserved_tokens.saturating_sub(released);
+        Ok(usage)
+    }
+
     pub(crate) fn model_child_budget_usage_tx(
         &self,
         conn: &Connection,
         task: &TaskRecord,
     ) -> Result<ModelChildBudgetUsage> {
-        let mut usage = if let Some(value) = task.memos.get(BUDGET_USAGE) {
-            serde_json::from_value(value.clone())?
-        } else {
-            // Existing installations acquire their initial balance from original
-            // T1s and frozen child allocations, including unresolved operations.
-            // A corrupt object fails closed; it is never silently counted as zero.
-            let mut usage = ModelChildBudgetUsage::default();
-            let mut query = conn.prepare("SELECT data FROM operations WHERE json_extract(data,'$.task_id')=?1 AND json_extract(data,'$.operation_name')=?2")?;
-            for row in query.query_map(
-                params![task.task_id.to_string(), MODEL_CHILD_STEP_OPERATION],
-                |row| row.get::<_, String>(0),
-            )? {
-                let operation: OperationRecord = serde_json::from_str(&row?)?;
-                let step = self.read_model_child_object(&operation.final_input_ref)?;
-                let tokens = step
-                    .get("max_tokens")
-                    .and_then(|value| value.as_u64())
-                    .context("original model child T1 lacks max_tokens")?;
-                usage.reserved_tokens = usage
-                    .reserved_tokens
-                    .checked_add(tokens)
-                    .context("model child token reservation overflow")?;
-                usage.steps = usage
-                    .steps
-                    .checked_add(1)
-                    .context("model child step reservation overflow")?;
-            }
-            let mut children =
-                conn.prepare("SELECT data FROM tasks WHERE json_extract(data,'$.owner.id')=?1")?;
-            for row in
-                children.query_map([task.task_id.to_string()], |row| row.get::<_, String>(0))?
-            {
-                let child: TaskRecord = serde_json::from_str(&row?)?;
-                if child.owner != (TaskOwner::Task { id: task.task_id }) {
-                    continue;
-                }
-                let (tokens, calls) =
-                    self.model_child_tool_charge(&child.kind, &child.input_ref)?;
-                usage.reserved_tokens = usage
-                    .reserved_tokens
-                    .checked_add(tokens)
-                    .context("model child token reservation overflow")?;
-                usage.reserved_tool_calls = usage
-                    .reserved_tool_calls
-                    .checked_add(calls)
-                    .context("model child tool reservation overflow")?;
-            }
-            usage
-        };
+        let mut usage = self.model_child_own_budget_usage_tx(conn, task)?;
         for budget in self
             .model_child_continuation_reservations_tx(conn, task)?
             .values()

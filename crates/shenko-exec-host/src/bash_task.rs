@@ -196,6 +196,9 @@ struct GuestRun {
     end: std::result::Result<WasiRunOutcome, String>,
     stdout: String,
     stderr: String,
+    stdout_overflow: bool,
+    stderr_overflow: bool,
+    elapsed_ms: u64,
 }
 
 pub struct BashHandler {
@@ -478,8 +481,21 @@ fn run_guest(
     limit: Duration,
     stop: WasiCancellation,
 ) -> GuestRun {
-    let stdout = BoundedOutputPipe::new(MAX_STREAM_BYTES);
-    let stderr = BoundedOutputPipe::new(MAX_STREAM_BYTES);
+    run_guest_with_stream_limit(module, mounts, request, stream, limit, stop, MAX_STREAM_BYTES)
+}
+
+fn run_guest_with_stream_limit(
+    module: &PreparedModule,
+    mounts: Vec<MountSpec>,
+    request: Vec<u8>,
+    stream: std::net::TcpStream,
+    limit: Duration,
+    stop: WasiCancellation,
+    max_stream_bytes: usize,
+) -> GuestRun {
+    let started = std::time::Instant::now();
+    let stdout = BoundedOutputPipe::new(max_stream_bytes);
+    let stderr = BoundedOutputPipe::new(max_stream_bytes);
     let mut command = WasiCommand::new(MemoryInputPipe::new(request), stdout.clone(), stderr.clone());
     command.arguments = vec![BASH_TOOL.into()];
     command.host_stream = Some(stream);
@@ -490,7 +506,14 @@ fn run_guest(
         .and_then(|mut runtime| runtime.run_prepared_module(module, command));
     let text = |pipe: &BoundedOutputPipe| String::from_utf8_lossy(&pipe.contents()).into_owned();
     let end = run.map_err(|error| format!("{error:#}"));
-    GuestRun { end, stdout: text(&stdout), stderr: text(&stderr) }
+    GuestRun {
+        end,
+        stdout: text(&stdout),
+        stderr: text(&stderr),
+        stdout_overflow: stdout.did_overflow(),
+        stderr_overflow: stderr.did_overflow(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
 }
 
 /// The child's result. A shell that exits by itself has done all its file
@@ -502,11 +525,18 @@ fn settle(
     expired: Option<u64>,
     answered: u64,
 ) -> (Value, OperationOutcome, EffectStatus) {
+    let has_output = !run.stdout.is_empty() || !run.stderr.is_empty();
     let mut result = json!({
         "stdout": shorten(&run.stdout, SHOWN_STDOUT_BYTES),
         "stderr": shorten(&run.stderr, SHOWN_STDERR_BYTES),
     });
-    let mut stopped = |how: String| {
+    if run.stdout_overflow {
+        result["stdout_truncated"] = true.into();
+    }
+    if run.stderr_overflow {
+        result["stderr_truncated"] = true.into();
+    }
+    let stopped = |result: &mut Value, how: String| {
         result["error"] = format!(
             "{how}; files may be partly written; {answered} tool calls had been answered"
         )
@@ -514,7 +544,18 @@ fn settle(
     };
     let (outcome, effect) = match (run.end, expired) {
         (Ok(WasiRunOutcome::Exited(_)), Some(secs)) => {
-            stopped(format!("stopped after {secs} s; stdout has what was printed until then"));
+            result["timed_out"] = true.into();
+            result["elapsed_ms"] = run.elapsed_ms.into();
+            result["partial_output"] = has_output.into();
+            stopped(&mut result, format!(
+                "stopped after {secs} s ({} ms elapsed); {}",
+                run.elapsed_ms,
+                if has_output {
+                    "partial stdout/stderr preserved"
+                } else {
+                    "no output had been printed before timeout"
+                }
+            ));
             (OperationOutcome::Interrupted, EffectStatus::Partial)
         }
         (Ok(WasiRunOutcome::Exited(code)), None) => {
@@ -524,16 +565,46 @@ fn settle(
             (outcome, EffectStatus::Complete)
         }
         (Ok(WasiRunOutcome::DeadlineExceeded), _) => {
-            stopped("stopped inside one long step after the time limit; printed output is lost".into());
+            result["timed_out"] = true.into();
+            result["elapsed_ms"] = run.elapsed_ms.into();
+            result["partial_output"] = has_output.into();
+            let how = if has_output {
+                format!(
+                    "stopped after {} ms (time limit exceeded); partial stdout/stderr preserved",
+                    run.elapsed_ms
+                )
+            } else {
+                format!(
+                    "stopped inside one long step after {} ms (time limit exceeded); no output had been written",
+                    run.elapsed_ms
+                )
+            };
+            stopped(&mut result, how);
             (OperationOutcome::Interrupted, EffectStatus::Partial)
         }
         (Ok(WasiRunOutcome::Cancelled), _) => {
-            stopped("cancelled; printed output is lost".into());
+            result["elapsed_ms"] = run.elapsed_ms.into();
+            result["partial_output"] = has_output.into();
+            let how = if has_output {
+                "cancelled; partial stdout/stderr preserved"
+            } else {
+                "cancelled; no output had been written"
+            };
+            stopped(&mut result, how.into());
             (OperationOutcome::Cancelled, EffectStatus::Partial)
         }
         // For example out of memory.
         (Err(reason), _) => {
-            stopped(format!("the shell broke down: {reason}; printed output is lost"));
+            result["elapsed_ms"] = run.elapsed_ms.into();
+            result["partial_output"] = has_output.into();
+            stopped(&mut result, format!(
+                "the shell broke down: {reason}; {}",
+                if has_output {
+                    "partial stdout/stderr preserved"
+                } else {
+                    "no output had been written"
+                }
+            ));
             (OperationOutcome::Failed, EffectStatus::Partial)
         }
     };
@@ -1155,6 +1226,108 @@ mod tests {
         assert_eq!((outcome, effect), stopped, "{result}");
         assert_eq!(result["stdout"], "{\n  \"text\": \"one\"\n}\n", "{result}");
         assert!(result["error"].as_str().unwrap().contains("2 tool calls"), "{result}");
+
+        // awk: BEGIN-only without stdin returns immediately; -f, --version, -W version,
+        // and bitwise builtins (and/or/xor/lshift/rshift) work cleanly.
+        let (result, outcome, _) = run("awk 'BEGIN { print 1+2 }'", 10).await?;
+        assert_eq!((outcome, result["stdout"].as_str()), (OperationOutcome::Succeeded, Some("3\n")), "{result}");
+
+        let (result, outcome, _) = run(
+            "cat > /home/prog.awk <<'EOF'\nBEGIN { print and(255, 15), or(240, 15), xor(255, 15), lshift(1, 31), rshift(256, 4), and(15, 10, 12) }\n{ print NR \":\" $1 }\nEOF\n\
+             printf 'alpha\\nbeta\\n' | awk -f /home/prog.awk\n\
+             awk --version >/dev/null && awk -W version >/dev/null && echo ver-ok",
+            10,
+        ).await?;
+        assert_eq!(outcome, OperationOutcome::Succeeded, "{result}");
+        assert_eq!(
+            result["stdout"],
+            "15 255 240 2147483648 16 8\n1:alpha\n2:beta\nver-ok\n",
+            "{result}"
+        );
+
+        // Long-running awk script hitting timeout preserves both prior stdout and awk's own output.
+        let (result, outcome, effect) = run(
+            "echo pre-awk; awk 'BEGIN { print \"in-awk\"; while (1) { i++ } }'",
+            2,
+        ).await?;
+        assert_eq!((outcome, effect), stopped, "{result}");
+        assert_eq!(result["timed_out"], true, "{result}");
+        assert_eq!(result["partial_output"], true, "{result}");
+        assert_eq!(result["stdout"], "pre-awk\nin-awk\n", "{result}");
+
         fixture.finish().await
+    }
+
+    /// When a WASI guest writes stdout/stderr and then hits `DeadlineExceeded`,
+    /// the host preserves the already-written bounded output alongside timeout metadata.
+    #[test]
+    fn deadline_exceeded_preserves_partial_stdout_stderr_and_enforces_bound() -> Result<()> {
+        // WASI preview1 module that writes to stdout and stderr, then loops until DeadlineExceeded.
+        let wat = r#"
+            (module
+              (import "wasi_snapshot_preview1" "fd_write"
+                (func $fd_write (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 16) "before-timeout\n")
+              (data (i32.const 64) "err-before-timeout\n")
+              (func (export "_start")
+                ;; iov for stdout: ptr=16, len=15
+                (i32.store (i32.const 0) (i32.const 16))
+                (i32.store (i32.const 4) (i32.const 15))
+                (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                ;; iov for stderr: ptr=64, len=19
+                (i32.store (i32.const 0) (i32.const 64))
+                (i32.store (i32.const 4) (i32.const 19))
+                (drop (call $fd_write (i32.const 2) (i32.const 0) (i32.const 1) (i32.const 8)))
+                ;; spin forever until host deadline interrupts
+                (loop $spin (br $spin))))
+        "#;
+        let module = PreparedModule::new(wat.as_bytes())?;
+        let (_host, guest) = shenko_wasm::host_stream_pair()?;
+        let home = std::env::temp_dir().join(format!("shenko-bash-deadline-{}", EntityId::new()));
+        std::fs::create_dir_all(&home)?;
+        let mounts = vec![MountSpec::new(
+            home.clone(), shenko_wasm::HOME_GUEST_PATH, shenko_wasm::MountMode::ReadWrite, true, false,
+        )];
+        let run = run_guest(&module, mounts.clone(), vec![], guest, Duration::from_millis(120), WasiCancellation::default());
+        assert_eq!(run.end, Ok(WasiRunOutcome::DeadlineExceeded));
+        let (result, outcome, effect) = settle(run, None, 0);
+        assert_eq!((outcome, effect), (OperationOutcome::Interrupted, EffectStatus::Partial));
+        assert_eq!(result["stdout"], "before-timeout\n", "{result}");
+        assert_eq!(result["stderr"], "err-before-timeout\n", "{result}");
+        assert_eq!(result["timed_out"], true, "{result}");
+        assert_eq!(result["partial_output"], true, "{result}");
+        assert!(result["elapsed_ms"].as_u64().unwrap_or(0) >= 80, "{result}");
+        assert!(result["error"].as_str().unwrap().contains("partial stdout/stderr preserved"), "{result}");
+
+        // A runaway print loop stays strictly bounded by BoundedOutputPipe and never OOMs.
+        let runaway_wat = r#"
+            (module
+              (import "wasi_snapshot_preview1" "fd_write"
+                (func $fd_write (param i32 i32 i32 i32) (result i32)))
+              (memory (export "memory") 1)
+              (data (i32.const 16) "0123456789abcdef")
+              (func (export "_start")
+                (i32.store (i32.const 0) (i32.const 16))
+                (i32.store (i32.const 4) (i32.const 16))
+                (loop $spam
+                  (drop (call $fd_write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+                  (br $spam))))
+        "#;
+        let runaway = PreparedModule::new(runaway_wat.as_bytes())?;
+        let (_host2, guest2) = shenko_wasm::host_stream_pair()?;
+        let run2 = run_guest_with_stream_limit(
+            &runaway, mounts, vec![], guest2, Duration::from_millis(120), WasiCancellation::default(), 64,
+        );
+        std::fs::remove_dir_all(home)?;
+        assert_eq!(run2.end, Ok(WasiRunOutcome::DeadlineExceeded));
+        assert!(run2.stdout.len() <= 64, "output must remain bounded: len={}", run2.stdout.len());
+        assert!(run2.stdout_overflow, "overflow flag must record rejected runaway writes");
+        let (result2, outcome2, effect2) = settle(run2, None, 0);
+        assert_eq!((outcome2, effect2), (OperationOutcome::Interrupted, EffectStatus::Partial));
+        assert_eq!(result2["stdout_truncated"], true, "{result2}");
+        assert_eq!(result2["timed_out"], true, "{result2}");
+        assert_eq!(result2["partial_output"], true, "{result2}");
+        Ok(())
     }
 }
