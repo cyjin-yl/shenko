@@ -1333,7 +1333,7 @@ mod tests {
             id: "demo-mcp".into(),
             version: "1.0.0".into(),
             description: "demo".into(),
-            run: Run { program: "/bin/true".into(), args: vec![], env: vec![] },
+            run: Some(Run { program: "/bin/true".into(), args: vec![], env: vec![] }),
             tools: vec![
                 // Explicit command must take priority.
                 make_tool(
