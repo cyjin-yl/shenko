@@ -11840,14 +11840,14 @@ async fn context_collect_hook_contributions_merge_seal_and_withdraw_on_s0() {
                 point_major: STANDARD_HOOK_POINT_MAJOR,
                 implementation: VersionRef {
                     artifact: ArtifactRef {
-                        digest: Digest::blake3(b"test-continuity"),
+                        digest: shenko_types::object::Digest::blake3(b"test-continuity"),
                         locator: "test:continuity".into(),
                     },
                     symbol: "test.continuity".into(),
                     schema: SchemaRef {
                         name: "context-collect".into(),
                         major: STANDARD_HOOK_POINT_MAJOR,
-                        digest: Digest::blake3(b"context-collect/v1"),
+                        digest: shenko_types::object::Digest::blake3(b"context-collect/v1"),
                     },
                 },
                 after: Vec::new(),

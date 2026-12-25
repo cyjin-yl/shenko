@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use shenko_broker::broker::Broker;
 use shenko_broker::local_provider::LocalModelProvider;
 use shenko_broker::request::{
-    InferenceMessage, InferencePayload, InferencePriority, InferenceRequest, ModelProvider,
+    InferenceMessage, InferencePayload, InferencePriority, InferenceRequest,
     ProviderBinding, ProviderCapabilities,
 };
 use shenko_channel_napcat::channel::NapCatChannel;
@@ -47,8 +47,13 @@ use shenko_store::{MemoryEntry, Store};
 use shenko_subject::inbox::Inbox;
 use shenko_subject::loop_runner::{SubjectLoopState, run_subject_loop};
 use shenko_types::channel::{ChannelPlugin, ChannelRegistry};
-use shenko_types::ids::{ControllerEpoch, EntityId, RuntimeGeneration};
+use shenko_types::commit::CommitRef;
+use shenko_types::ids::{BranchId, ControllerEpoch, EntityId, LedgerSeq, RecordRevision, RuntimeGeneration};
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
+use shenko_types::subject::{
+    GenesisRef, SubjectBranchHead, SubjectGenesis, SubjectMode, SubjectStep, SubjectStepState,
+};
+use shenko_types::task::TaskRecord;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -85,7 +90,73 @@ fn group_payload(group_id: u64, user_id: u64, nickname: &str, text: &str, msg_id
     })
 }
 
+fn init_subject(store: &Store) -> Result<SubjectBranchHead, String> {
+    let agent = EntityId::new();
+    let genesis_id = EntityId::new();
+    let first_id = EntityId::new();
+    let ledger_id = store.ledger.ledger_id();
+    let precommit = CommitRef::new(ledger_id, LedgerSeq(0));
+    let object = store
+        .cas
+        .seal_object(b"continuity ab fixture", "text/plain", "fixture", "raw", 1)
+        .map_err(|e| e.to_string())?
+        .object;
+    let genesis = SubjectGenesis {
+        genesis_id,
+        subject_id: agent,
+        bootstrap_id: EntityId::new(),
+        launch_id: EntityId::new(),
+        seed_manifest_ref: object.clone(),
+        initial_profile_ref: object.clone(),
+        home_manifest_ref: object.clone(),
+        bootstrap_event_ref: object.clone(),
+        created_commit: precommit,
+    };
+    let head = SubjectBranchHead {
+        branch_origin: None,
+        agent_id: agent,
+        branch_id: BranchId::new(),
+        subject_root_task_id: EntityId::new(),
+        controller_epoch: ControllerEpoch(1),
+        software_generation: RuntimeGeneration("continuity-ab".into()),
+        genesis_ref: GenesisRef { ledger_id, genesis_id },
+        committed_step_no: 0,
+        committed_step_id: None,
+        committed_at: precommit,
+        next_step_id: first_id,
+        mode: SubjectMode::Active,
+        mode_reason_ref: None,
+        record_revision: RecordRevision(0),
+    };
+    let first = SubjectStep {
+        step_id: first_id,
+        branch_id: head.branch_id.clone(),
+        step_no: 1,
+        expected_parent_commit: precommit,
+        controller_epoch: head.controller_epoch,
+        software_generation: head.software_generation.clone(),
+        state: SubjectStepState::Planned,
+        input_plan_ref: None,
+        context_revision: None,
+        active_request_id: None,
+        active_attempt_id: None,
+        model_result_ref: None,
+        model_outcome_ref: None,
+        decision_ref: None,
+        commit_ref: None,
+        retry_reason_ref: None,
+        record_revision: RecordRevision(0),
+        created_by_step_id: None,
+    };
+    let root = TaskRecord::subject_root(head.subject_root_task_id, agent, object, precommit);
+    store
+        .initialize_genesis(&genesis, &head, &first, &root)
+        .map_err(|e| e.to_string())?;
+    Ok(store.load_subject(agent).map_err(|e| e.to_string())?.0)
+}
+
 async fn run_one_sample(
+    base_url: &str,
     model: &str,
     enabled: bool,
     judge_provider: &LocalModelProvider,
@@ -98,9 +169,7 @@ async fn run_one_sample(
     let store = Arc::new(
         Store::open(dir.0.join("store.db"), dir.0.join("cas")).map_err(|e| e.to_string())?,
     );
-    let (head, _) = store
-        .initialize_genesis(EntityId::new(), "continuity-ab")
-        .map_err(|e| e.to_string())?;
+    let head = init_subject(&store)?;
     let agent_id = head.agent_id;
     let scope_id = EntityId(head.branch_id.0);
 
@@ -125,9 +194,8 @@ async fn run_one_sample(
     );
     let alpha_env = napcat
         .classify("napcat", &alpha_req_raw)
-        .map_err(|e| e.to_string())?
         .expect("classify alpha request");
-    let alpha_staged = napcat.staged_text(&alpha_env).map_err(|e| e.to_string())?;
+    let alpha_staged = napcat.staged_text(&alpha_env);
     store
         .append_subject_raw_fact(
             &head,
@@ -194,9 +262,8 @@ async fn run_one_sample(
         );
         let env = napcat
             .classify("napcat", &raw)
-            .map_err(|e| e.to_string())?
             .expect("classify chatter");
-        let staged = napcat.staged_text(&env).map_err(|e| e.to_string())?;
+        let staged = napcat.staged_text(&env);
         store
             .append_subject_raw_fact(
                 &head,
@@ -318,7 +385,11 @@ async fn run_one_sample(
     }
 
     // 5. Wire real Broker + SubjectLoopState and run one real S0->S1 step.
-    let (broker, broker_handle) = Broker::new().map_err(|e| e.to_string())?;
+    let subject_provider = LocalModelProvider::new(base_url.to_string(), model.to_string())
+        .with_request_timeout_ms(120_000)
+        .map_err(|e| e.to_string())?;
+    let (broker, broker_handle) =
+        Broker::with_local_provider(subject_provider, 1).map_err(|e| e.to_string())?;
     let broker_caps = ProviderCapabilities {
         binding: broker_handle.binding().clone(),
         max_context_tokens: Some(131_072),
@@ -336,16 +407,21 @@ async fn run_one_sample(
     );
     let followup_env = napcat
         .classify("napcat", &followup_raw)
-        .map_err(|e| e.to_string())?
         .expect("classify followup");
     let followup_event = InboxEvent {
         event_id: EntityId::new(),
         kind: InboxEventKind::Message,
+        created_at: chrono::Utc::now(),
         source: "napcat".into(),
         payload: serde_json::to_value(&followup_env).unwrap(),
     };
     store
         .retain_inbox_event(agent_id, &followup_event)
+        .map_err(|e| e.to_string())?;
+    inbox
+        .sender()
+        .send(followup_event)
+        .await
         .map_err(|e| e.to_string())?;
 
     let state = SubjectLoopState::new(
@@ -392,16 +468,22 @@ async fn run_one_sample(
     let mut subject_summary = String::new();
     if let Some(res_ref) = &committed.model_result_ref {
         let bytes = store.cas.read_object(&res_ref.digest).map_err(|e| e.to_string())?;
-        let val: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-        if let Some(content) = val.pointer("/response/content").and_then(Value::as_str) {
-            subject_summary.push_str(content);
-        }
-        if let Some(calls) = val.pointer("/response/tool_calls").and_then(Value::as_array) {
-            for call in calls {
-                let name = call.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = call.get("arguments").and_then(Value::as_str).unwrap_or("");
-                subject_summary.push_str(&format!("\n[tool_call {name}] {args}"));
+        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+            if let Some(content) = val.pointer("/response/content").and_then(Value::as_str) {
+                subject_summary.push_str(content);
             }
+            if let Some(calls) = val.pointer("/response/tool_calls").and_then(Value::as_array) {
+                for call in calls {
+                    let name = call.get("name").and_then(Value::as_str).unwrap_or("");
+                    let args = call.get("arguments").and_then(Value::as_str).unwrap_or("");
+                    subject_summary.push_str(&format!("\n[tool_call {name}] {args}"));
+                }
+            }
+            if subject_summary.trim().is_empty() {
+                subject_summary = String::from_utf8_lossy(&bytes).into_owned();
+            }
+        } else {
+            subject_summary = String::from_utf8_lossy(&bytes).into_owned();
         }
     }
     if subject_summary.trim().is_empty() {
@@ -467,7 +549,8 @@ async fn memory_continuity_across_compaction_ab() {
         .unwrap_or(0.85);
 
     let judge_provider = LocalModelProvider::new(base_url.clone(), model.clone())
-        .with_request_timeout_ms(120_000);
+        .with_request_timeout_ms(120_000)
+        .expect("configure judge provider");
     let binding = judge_provider.binding();
 
     let mut report_variants = Vec::new();
@@ -476,7 +559,7 @@ async fn memory_continuity_across_compaction_ab() {
         let mut passed = 0usize;
         let mut failures = Vec::new();
         for idx in 1..=samples {
-            match run_one_sample(&model, enabled, &judge_provider, &binding).await {
+            match run_one_sample(&base_url, &model, enabled, &judge_provider, &binding).await {
                 Ok((true, verdict, _)) => {
                     passed += 1;
                     eprintln!("[{label}] sample {idx}/{samples}: PASS ({verdict})");

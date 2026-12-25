@@ -382,7 +382,7 @@ impl ContextPolicy for BudgetCompact {
                         .fold(0_u32, |acc, item| acc.saturating_add(item.tokens));
                     let bare_tokens = pointer(slice).tokens();
                     let per_span_cap = remaining_digest_tokens
-                        .min(slice_tokens / 4)
+                        .min(slice_tokens.saturating_sub(bare_tokens))
                         .min((self.config.handoff_digest_max_chars / 2) as u32);
                     let ptr = pointer_with_digest(
                         slice,

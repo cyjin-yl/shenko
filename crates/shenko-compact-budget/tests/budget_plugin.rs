@@ -222,16 +222,6 @@ fn budget_compact_preserves_displaced_conversation_anchors_and_handoff_digest() 
         40,
         conv_a.clone(),
     );
-    history.append(
-        ItemKind::ToolCall {
-            call_id: "mem-1".into(),
-            tool: "remember".into(),
-            args_ref: "ledger://call/mem-1".into(),
-            status: CallStatus::Executed { ok: true },
-        },
-        r#"{"text":"已完成缓存一致性分析报告并发送至群 alpha","knowledge_kind":"note"}"#,
-        35,
-    );
     let alpha_reply = history.append_in_conversation(
         ItemKind::ToolCall {
             call_id: "send-alpha-1".into(),
@@ -241,6 +231,17 @@ fn budget_compact_preserves_displaced_conversation_anchors_and_handoff_digest() 
         },
         r#"{"audience":"group","id":"alpha","text":"缓存一致性分析报告正文：三种协议对比..."}"#,
         45,
+        conv_a.clone(),
+    );
+    history.append(
+        ItemKind::ToolCall {
+            call_id: "mem-1".into(),
+            tool: "remember".into(),
+            args_ref: "ledger://call/mem-1".into(),
+            status: CallStatus::Executed { ok: true },
+        },
+        r#"{"text":"已完成缓存一致性分析报告并发送至群 alpha","knowledge_kind":"note"}"#,
+        35,
     );
 
     // Noisy burst across two other groups pushes group:alpha well before tail_start.
