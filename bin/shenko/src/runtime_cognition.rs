@@ -6,30 +6,125 @@ use tracing::info;
 
 use crate::{compat, node_sync, obelisk};
 
-/// Install the units that came with the enabled plugins. A unit that is already
-/// installed keeps its own version and state, like the shipped seeds.
+/// Parse every cognition Markdown unit declared by one installed plugin package,
+/// returning each parsed package together with its exact artifact digest.
+#[cfg(feature = "compat-mcp")]
+pub(crate) fn plugin_cognition_packages(
+    plugin: &shenko_compat::package::InstalledPackage,
+    data_dir: &Path,
+) -> Result<Vec<(shenko_awareness_core::CognitionPackage, shenko_types::object::Digest)>> {
+    let directory = plugin.directory(data_dir)?;
+    let mut parsed = Vec::new();
+    for path in &plugin.package.manifest.provides.cognition {
+        let entry = directory.join(path);
+        let unit = std::fs::read_to_string(&entry)
+            .map_err(anyhow::Error::from)
+            .and_then(|text| shenko_awareness_core::parse_cognition_entry(&text, &entry));
+        match unit {
+            Ok(unit) => match unit.export() {
+                Ok((_, digest)) => parsed.push((unit, digest)),
+                Err(error) => tracing::error!(
+                    plugin = plugin.package.manifest.id,
+                    path,
+                    error = %format!("{error:#}"),
+                    "cognition unit of a plugin could not be hashed"
+                ),
+            },
+            Err(error) => tracing::error!(
+                plugin = plugin.package.manifest.id,
+                path,
+                error = %format!("{error:#}"),
+                "cognition unit of a plugin was not installed"
+            ),
+        }
+    }
+    Ok(parsed)
+}
+
+/// Sync the units of one plugin after an explicit plugin install/enable/disable/remove.
+///
+/// Unmodified units (whose current installed digest still matches the plugin's
+/// bundled Markdown) follow the plugin's enable state; subject-revised versions
+/// (different artifact digest) are never overwritten or toggled.
+#[cfg(feature = "compat-mcp")]
+pub(crate) fn sync_plugin_toggle(
+    cognition: &shenko_awareness_core::CognitionCatalog,
+    plugin: &shenko_compat::package::InstalledPackage,
+    data_dir: &Path,
+    enabled: bool,
+    other_enabled_units: &std::collections::HashSet<String>,
+) -> Result<Vec<String>> {
+    let installed: std::collections::HashMap<String, shenko_awareness_core::CognitionUnit> = cognition
+        .units()?
+        .into_iter()
+        .map(|unit| (unit.unit_id.clone(), unit))
+        .collect();
+    let cognition_root = shenko_awareness_core::cognition_package_root(data_dir);
+    let mut changed = Vec::new();
+    for (unit, digest) in plugin_cognition_packages(plugin, data_dir)? {
+        if enabled {
+            match installed.get(&unit.unit_id) {
+                None => {
+                    cognition.install(&unit, &cognition_root)?;
+                    changed.push(unit.unit_id.clone());
+                    info!(plugin = plugin.package.manifest.id, unit = %unit.unit_id, "cognition unit of a plugin installed");
+                }
+                Some(current) if current.artifact_digest == digest.0 && !current.enabled => {
+                    cognition.set_enabled(&unit.unit_id, true)?;
+                    changed.push(unit.unit_id.clone());
+                    info!(plugin = plugin.package.manifest.id, unit = %unit.unit_id, "cognition unit of a plugin re-enabled");
+                }
+                Some(_) => {}
+            }
+        } else if !other_enabled_units.contains(&unit.unit_id)
+            && let Some(current) = installed.get(&unit.unit_id)
+            && current.artifact_digest == digest.0
+            && current.enabled
+        {
+            cognition.set_enabled(&unit.unit_id, false)?;
+            changed.push(unit.unit_id.clone());
+            info!(plugin = plugin.package.manifest.id, unit = %unit.unit_id, "cognition unit of a disabled/removed plugin disabled");
+        }
+    }
+    Ok(changed)
+}
+
+/// Install the units that came with the enabled plugins, and disable unmodified
+/// units whose plugin is currently disabled. A unit that is already installed
+/// keeps its own version and individual enable/disable choice while its plugin
+/// stays enabled, like the shipped seeds.
 #[cfg(feature = "compat-mcp")]
 pub(crate) fn install_from_plugins(
     cognition: &shenko_awareness_core::CognitionCatalog,
     node: &parking_lot::Mutex<shenko_node::Node>,
     data_dir: &Path,
 ) -> Result<()> {
-    let (packages, _) = shenko_compat::package::retained_packages(&node.lock())?;
-    let known: std::collections::HashSet<String> = cognition.units()?.into_iter().map(|unit| unit.unit_id).collect();
+    let (packages, _) = shenko_compat::package::installed_packages(&node.lock())?;
+    let installed: std::collections::HashMap<String, shenko_awareness_core::CognitionUnit> = cognition
+        .units()?
+        .into_iter()
+        .map(|unit| (unit.unit_id.clone(), unit))
+        .collect();
+    let cognition_root = shenko_awareness_core::cognition_package_root(data_dir);
+    let mut enabled_unit_ids = std::collections::HashSet::new();
     for plugin in packages.iter().filter(|plugin| plugin.enabled) {
-        let directory = plugin.directory(data_dir)?;
-        for path in &plugin.package.manifest.provides.cognition {
-            let entry = directory.join(path);
-            let unit = std::fs::read_to_string(&entry).map_err(anyhow::Error::from)
-                .and_then(|text| shenko_awareness_core::parse_cognition_entry(&text, &entry));
-            // One unreadable unit must not hide the plugin's tools.
-            match unit {
-                Ok(unit) if known.contains(&unit.unit_id) => {}
-                Ok(unit) => {
-                    cognition.install(&unit, &shenko_awareness_core::cognition_package_root(data_dir))?;
-                    info!(plugin = plugin.package.manifest.id, unit = %unit.unit_id, "cognition unit of a plugin installed");
-                }
-                Err(error) => tracing::error!(plugin = plugin.package.manifest.id, path, error = %format!("{error:#}"), "cognition unit of a plugin was not installed"),
+        for (unit, _) in plugin_cognition_packages(plugin, data_dir)? {
+            enabled_unit_ids.insert(unit.unit_id.clone());
+            if !installed.contains_key(&unit.unit_id) {
+                cognition.install(&unit, &cognition_root)?;
+                info!(plugin = plugin.package.manifest.id, unit = %unit.unit_id, "cognition unit of a plugin installed");
+            }
+        }
+    }
+    for plugin in packages.iter().filter(|plugin| !plugin.enabled) {
+        for (unit, digest) in plugin_cognition_packages(plugin, data_dir)? {
+            if !enabled_unit_ids.contains(&unit.unit_id)
+                && let Some(current) = installed.get(&unit.unit_id)
+                && current.artifact_digest == digest.0
+                && current.enabled
+            {
+                cognition.set_enabled(&unit.unit_id, false)?;
+                info!(plugin = plugin.package.manifest.id, unit = %unit.unit_id, "cognition unit of a disabled plugin disabled");
             }
         }
     }
