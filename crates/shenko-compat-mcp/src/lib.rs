@@ -1,10 +1,13 @@
 //! Independently installable MCP protocol compatibility. No third-party
 //! server, vendor catalog, account authorization or Skill reader is included.
 
+pub mod dynamic_host;
 pub mod native;
 mod http;
 pub mod plugin_host;
+pub mod plugin_manage;
 pub mod protocol;
+pub mod skill_import;
 
 /// Publishes the native MCP surface only while `compat.mcp` is enabled.
 pub use native::McpPlugin;
