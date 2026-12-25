@@ -373,6 +373,21 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
   插件还没启动完时到达的消息也是这样。
 - **随包认知**是 awareness、perception 或 Skill 的 Markdown 单元，插件启用时装入同一个安装权威。
   已经装过的单元保留主体自己的版本和取舍，插件更新不改动它。它提供一种注意，不是命令。
+- **纯认知插件包**：只声明 `provides.cognition`、不含 `tools`/`browser_engine`/`lens` 的插件可省略 `run` 字段。
+  此类插件沿用同一安装、启停、回滚与移除生命周期，但不派生任何子进程（状态为 `active`、`pid` 为空）。
+  插件停用或移除时，仅停用仍处于该包原始摘要的未改写单元；主体自行修订过的版本保持原样。
+
+<a id="values-compass-20261225"></a>
+### 独立可安装的价值观与伦理觉察插件包（`values-compass`）
+
+`plugins/values-compass/` 是一个独立的纯认知插件包，提供四则可单独启停、可被主体改写或取代的 awareness 单元：
+
+- `awareness.own-dignity`（自己的分寸与尊严）
+- `awareness.whose-call`（谁的话该有多重）
+- `awareness.room-boundaries`（不同房间的边界）
+- `awareness.commitments-not-whims`（承诺不是顺手接的杂活）
+
+它遵循只引导不拦截的宪法边界：不新增工具拦截、权限墙、动作黑名单、审批门控或固定拒答脚本，全部以第一人称反思散文表达原则、`why`、`cues` 与 `negative_cues`。新安装默认经同一插件包生命周期装入并启用（可通过 `SHENKO_DEFAULT_PLUGINS_DIR` 替换或设为空/`none` 跳过），并支持在引导初始化阶段通过 CLI（`shenko plugin bootstrap`）与配置命名空间（`shenko.plugin-cognition`）逐项选择、改写、替换或跳过；停用或卸载该插件后，后续重启不会强制重新安装。
 
 <a id="plugin-page"></a>
 ### 界面

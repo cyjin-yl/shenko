@@ -42,6 +42,8 @@ pub const UPDATE_NAMESPACE: &str = "shenko.update";
 pub const UPDATE_STATE_KEY: &str = "activation_state";
 pub const CHANNELS_NAMESPACE: &str = "shenko.channels";
 pub const CHANNELS_CAPABILITIES_KEY: &str = "installed_capabilities";
+#[cfg(feature = "compat-mcp")]
+pub const PLUGIN_COGNITION_NAMESPACE: &str = "shenko.plugin-cognition";
 
 const CONTEXT_CONSUMER: &str = "shenko-context-policy.selection";
 const SUBJECT_INFERENCE_CONSUMER: &str = "shenko-subject.inference";
@@ -62,6 +64,8 @@ const SUBJECT_CONTRACT: &[u8] = b"shenko.subject/v1: live subject runtime bounds
 const WORKSPACE_CONTRACT: &[u8] = b"shenko.workspace.profile/v1: workspace tool installation profile (enabled, editor, root) stored in Node unit record; adopted on next process start";
 const UPDATE_CONTRACT: &[u8] = b"shenko.update.activation_state/v1: read-only durable slot and generation activation state from Store";
 const CHANNELS_CONTRACT: &[u8] = b"shenko.channels.installed_capabilities/v1: read-only non-secret summary of installed channel runtime facts";
+#[cfg(feature = "compat-mcp")]
+const PLUGIN_COGNITION_CONTRACT: &[u8] = b"shenko.plugin-cognition/v1: dynamic settings for cognition units provided by installed plugin packs; toggle enable/disable or customize title/card/why/cues/body during bootstrap or runtime; hot reload into Node CognitionCatalog";
 
 fn descriptor(
     namespace: &str,
@@ -1244,6 +1248,417 @@ impl MemoryViewProvider for StoreGitMemoryViewProvider {
     }
 }
 
+/// Pluggable bootstrap & runtime customization namespace for every cognition
+/// unit supplied by any installed plugin pack (`provides.cognition`).
+///
+/// Discovers keys dynamically from Node's installed plugin packages — zero
+/// hardcoded plugin names or unit IDs. Exposed in both first-run deterministic
+/// setup UI (before a model is configured) and live runtime Settings UI /
+/// `config.manage`, so the owner can choose, edit, replace, or skip initial
+/// awareness units during bootstrap or at any later time.
+#[cfg(feature = "compat-mcp")]
+pub struct PluginCognitionNamespace {
+    store: Arc<Store>,
+    data_dir: PathBuf,
+}
+
+#[cfg(feature = "compat-mcp")]
+impl PluginCognitionNamespace {
+    pub fn new(store: Arc<Store>, data_dir: &Path) -> Self {
+        Self {
+            store,
+            data_dir: data_dir.to_path_buf(),
+        }
+    }
+
+    fn discovered_units(
+        &self,
+    ) -> Result<Vec<(String, shenko_awareness_core::CognitionPackage, Digest)>> {
+        let Some(node) = Node::open_inspect(&self.data_dir.join("node"))? else {
+            return Ok(Vec::new());
+        };
+        let (packages, _) = shenko_compat::package::installed_packages(&node)?;
+        let mut by_unit: std::collections::BTreeMap<
+            String,
+            (String, shenko_awareness_core::CognitionPackage, Digest),
+        > = std::collections::BTreeMap::new();
+        for plugin in packages {
+            if plugin.package.manifest.provides.cognition.is_empty() {
+                continue;
+            }
+            let plugin_id = plugin.package.manifest.id.clone();
+            if let Ok(units) =
+                crate::runtime_cognition::plugin_cognition_packages(&plugin, &self.data_dir)
+            {
+                for (unit, digest) in units {
+                    by_unit
+                        .entry(unit.unit_id.clone())
+                        .or_insert((plugin_id.clone(), unit, digest));
+                }
+            }
+        }
+        Ok(by_unit.into_values().collect())
+    }
+
+    fn read_unit_state(
+        &self,
+        unit_id: &str,
+    ) -> Result<Option<(shenko_awareness_core::CognitionUnit, shenko_awareness_core::CognitionRead)>>
+    {
+        let Some(node) = Node::open_inspect(&self.data_dir.join("node"))? else {
+            return Ok(None);
+        };
+        let catalog =
+            shenko_awareness_core::CognitionCatalog::new(Arc::new(parking_lot::Mutex::new(node)));
+        let Some(unit) = catalog.units()?.into_iter().find(|u| u.unit_id == unit_id) else {
+            return Ok(None);
+        };
+        let read = catalog.read(&unit.unit_id, &unit.revision)?;
+        Ok(Some((unit, read)))
+    }
+}
+
+#[cfg(feature = "compat-mcp")]
+fn plugin_cognition_value_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "enabled": { "type": "boolean" },
+            "title": { "type": "string", "minLength": 1 },
+            "capability_card": { "type": "string", "minLength": 1 },
+            "why": { "type": ["string", "null"] },
+            "cues": { "type": "array", "items": { "type": "string" } },
+            "negative_cues": { "type": "array", "items": { "type": "string" } },
+            "body": { "type": "string", "minLength": 1 }
+        },
+        "required": ["enabled"],
+        "additionalProperties": false
+    })
+}
+
+#[cfg(feature = "compat-mcp")]
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginCognitionPatch {
+    enabled: bool,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    capability_card: Option<String>,
+    #[serde(default)]
+    why: Option<Option<String>>,
+    #[serde(default)]
+    cues: Option<Vec<String>>,
+    #[serde(default)]
+    negative_cues: Option<Vec<String>>,
+    #[serde(default)]
+    body: Option<String>,
+}
+
+#[cfg(feature = "compat-mcp")]
+fn render_cognition_markdown(package: &shenko_awareness_core::CognitionPackage) -> Result<String> {
+    let mut front = format!(
+        "---\nid: {}\nversion: {}\nkind: {}\ntitle: {}\ncapability_card: {}\n",
+        package.unit_id,
+        package.revision,
+        package.kind.as_str(),
+        package.title,
+        package.capability_card,
+    );
+    if let Some(why) = &package.why {
+        front.push_str(&format!("why: {why}\n"));
+    }
+    if !package.cues.is_empty() {
+        front.push_str(&format!("cues: {}\n", serde_json::to_string(&package.cues)?));
+    }
+    if !package.negative_cues.is_empty() {
+        front.push_str(&format!(
+            "negative_cues: {}\n",
+            serde_json::to_string(&package.negative_cues)?
+        ));
+    }
+    if !package.provenance_refs.is_empty() {
+        front.push_str(&format!(
+            "provenance: {}\n",
+            serde_json::to_string(&package.provenance_refs)?
+        ));
+    }
+    front.push_str("---\n\n");
+    front.push_str(package.body.trim());
+    front.push('\n');
+    Ok(front)
+}
+
+#[cfg(feature = "compat-mcp")]
+impl ConfigNamespaceHandler for PluginCognitionNamespace {
+    fn descriptor(&self) -> ConfigNamespace {
+        let discovered = self.discovered_units().unwrap_or_default();
+        let keys: Vec<ConfigKeySchema> = discovered
+            .into_iter()
+            .map(|(plugin_id, unit, _)| {
+                let default_value = json!({
+                    "enabled": unit.enabled,
+                    "title": unit.title,
+                    "capability_card": unit.capability_card,
+                    "why": unit.why,
+                    "cues": unit.cues,
+                    "negative_cues": unit.negative_cues,
+                    "body": unit.body,
+                });
+                ConfigKeySchema {
+                    key: unit.unit_id.clone(),
+                    title: format!("{} ({plugin_id})", unit.title),
+                    description: format!(
+                        "Plugin-supplied cognition unit `{}` from `{plugin_id}`. Toggle `enabled` to keep or skip it, or customize `title`, `capability_card`, `why`, `cues`, `negative_cues`, and `body` during bootstrap or runtime.",
+                        unit.unit_id
+                    ),
+                    value_schema: plugin_cognition_value_schema(),
+                    control: "object".into(),
+                    default_value,
+                    unit: None,
+                    options: Vec::new(),
+                    application: Some(ConfigApplication::HotReload),
+                    read_only: false,
+                    subject_writable: true,
+                }
+            })
+            .collect();
+        descriptor(
+            PLUGIN_COGNITION_NAMESPACE,
+            keys,
+            PLUGIN_COGNITION_CONTRACT,
+            ConfigApplication::HotReload,
+            "cognition",
+            "Cognition Packs & Values",
+            "Customizable awareness/cognition units supplied by installed plugin packs. Toggle any unit on/off or edit its prose without altering kernel prompts; changes take effect on the next subject step and preserve immutable version history.",
+        )
+    }
+
+    fn read(&self) -> Result<Value> {
+        let discovered = self.discovered_units()?;
+        let mut map = serde_json::Map::new();
+        for (_, unit, _) in discovered {
+            map.insert(unit.unit_id.clone(), self.read_key(&unit.unit_id)?);
+        }
+        Ok(Value::Object(map))
+    }
+
+    fn read_key(&self, logical_key: &str) -> Result<Value> {
+        let discovered = self.discovered_units()?;
+        let Some((plugin_id, bundled, _)) = discovered
+            .into_iter()
+            .find(|(_, unit, _)| unit.unit_id == logical_key)
+        else {
+            bail!("unknown plugin cognition unit {logical_key:?}");
+        };
+        if let Some((unit, read)) = self.read_unit_state(logical_key)? {
+            Ok(json!({
+                "enabled": unit.enabled,
+                "title": unit.title,
+                "capability_card": unit.capability_card,
+                "why": unit.why,
+                "cues": unit.cues,
+                "negative_cues": unit.negative_cues,
+                "body": read.body,
+                "revision": unit.revision,
+                "plugin_id": plugin_id,
+            }))
+        } else {
+            Ok(json!({
+                "enabled": false,
+                "title": bundled.title,
+                "capability_card": bundled.capability_card,
+                "why": bundled.why,
+                "cues": bundled.cues,
+                "negative_cues": bundled.negative_cues,
+                "body": bundled.body,
+                "revision": bundled.revision,
+                "plugin_id": plugin_id,
+            }))
+        }
+    }
+
+    fn validate_desired(&self, key: &str, value: &Value) -> Result<()> {
+        let discovered = self.discovered_units()?;
+        ensure!(
+            discovered.iter().any(|(_, unit, _)| unit.unit_id == key),
+            "unknown plugin cognition unit {key:?}"
+        );
+        let patch: PluginCognitionPatch = serde_json::from_value(value.clone())
+            .context("plugin cognition value must be an object with boolean `enabled` and optional text fields")?;
+        if let Some(title) = &patch.title {
+            ensure!(!title.trim().is_empty(), "title must not be empty");
+        }
+        if let Some(card) = &patch.capability_card {
+            ensure!(
+                !card.trim().is_empty() && card.len() <= shenko_awareness_core::MAX_CARD_BYTES,
+                "capability_card must be 1..={} bytes",
+                shenko_awareness_core::MAX_CARD_BYTES
+            );
+        }
+        if let Some(body) = &patch.body {
+            ensure!(!body.trim().is_empty(), "body must not be empty");
+        }
+        Ok(())
+    }
+
+    fn consumers(&self) -> Vec<String> {
+        vec!["shenko-awareness.cognition-catalog".into()]
+    }
+
+    fn apply(&self, change: &ConfigChange, desired: &Value) -> Result<ConfigApplyOutcome> {
+        let unit_id = &change.logical_key;
+        self.validate_desired(unit_id, desired)
+            .map_err(ConfigApplyRefusal::new)?;
+        let patch: PluginCognitionPatch =
+            serde_json::from_value(desired.clone()).map_err(|e| ConfigApplyRefusal::new(e.into()))?;
+        let discovered = self.discovered_units().map_err(ConfigApplyRefusal::new)?;
+        let Some((plugin_id, bundled, _)) = discovered
+            .into_iter()
+            .find(|(_, unit, _)| unit.unit_id == *unit_id)
+        else {
+            return Err(ConfigApplyRefusal::new(anyhow::anyhow!(
+                "unknown plugin cognition unit {unit_id:?}"
+            ))
+            .into());
+        };
+        let node = Arc::new(parking_lot::Mutex::new(
+            crate::node_sync::open_node(&self.data_dir, &self.store)?,
+        ));
+        let catalog = shenko_awareness_core::CognitionCatalog::new(node);
+        let cognition_root = shenko_awareness_core::cognition_package_root(&self.data_dir);
+
+        let existing = catalog
+            .units()?
+            .into_iter()
+            .find(|u| u.unit_id == *unit_id);
+        let existing_read = match &existing {
+            Some(unit) => Some(catalog.read(&unit.unit_id, &unit.revision)?),
+            None => None,
+        };
+
+        let base_title = existing.as_ref().map(|u| u.title.clone()).unwrap_or_else(|| bundled.title.clone());
+        let base_card = existing.as_ref().map(|u| u.capability_card.clone()).unwrap_or_else(|| bundled.capability_card.clone());
+        let base_why = existing.as_ref().map(|u| u.why.clone()).unwrap_or_else(|| bundled.why.clone());
+        let base_cues = existing.as_ref().map(|u| u.cues.clone()).unwrap_or_else(|| bundled.cues.clone());
+        let base_negative_cues = existing.as_ref().map(|u| u.negative_cues.clone()).unwrap_or_else(|| bundled.negative_cues.clone());
+        let base_body = existing_read.as_ref().map(|r| r.body.clone()).unwrap_or_else(|| bundled.body.clone());
+
+        let next_title = patch.title.unwrap_or_else(|| base_title.clone());
+        let next_card = patch.capability_card.unwrap_or_else(|| base_card.clone());
+        let next_why = patch.why.unwrap_or_else(|| base_why.clone());
+        let next_cues = patch.cues.unwrap_or_else(|| base_cues.clone());
+        let next_negative_cues = patch.negative_cues.unwrap_or_else(|| base_negative_cues.clone());
+        let next_body = patch.body.unwrap_or_else(|| base_body.clone());
+
+        let content_changed = next_title != base_title
+            || next_card != base_card
+            || next_why != base_why
+            || next_cues != base_cues
+            || next_negative_cues != base_negative_cues
+            || next_body != base_body;
+
+        let effective_revision = if existing.is_none() && !content_changed {
+            let mut pkg = bundled;
+            pkg.enabled = patch.enabled;
+            catalog.install(&pkg, &cognition_root)?;
+            pkg.revision
+        } else if content_changed {
+            let mut provenance = existing
+                .as_ref()
+                .map(|u| u.provenance_refs.clone())
+                .unwrap_or_else(|| bundled.provenance_refs.clone());
+            if !provenance.iter().any(|p| p == "owner:bootstrap-customize") {
+                provenance.push("owner:bootstrap-customize".into());
+            }
+            let supersedes = existing
+                .as_ref()
+                .map(|prev| {
+                    vec![shenko_awareness_core::SupersedesRef {
+                        revision: prev.revision.clone(),
+                        artifact_digest: prev.artifact_digest.clone(),
+                        reason: Some("customized via shenko.plugin-cognition".into()),
+                    }]
+                })
+                .unwrap_or_default();
+            let revision = format!("custom-r{}", change.desired_revision);
+            let mut pkg = shenko_awareness_core::CognitionPackage {
+                unit_id: unit_id.clone(),
+                kind: existing.as_ref().map(|u| u.kind).unwrap_or(bundled.kind),
+                revision: revision.clone(),
+                title: next_title,
+                capability_card: next_card,
+                why: next_why,
+                cues: next_cues,
+                negative_cues: next_negative_cues,
+                applicability: existing.as_ref().and_then(|u| u.applicability.clone()).or(bundled.applicability),
+                knowledge: existing.as_ref().map(|u| u.knowledge.clone()).unwrap_or(bundled.knowledge),
+                provenance_refs: provenance,
+                learning: None,
+                supersedes,
+                provides: existing.as_ref().map(|u| u.provides.clone()).unwrap_or(bundled.provides),
+                dependencies: Vec::new(),
+                body: next_body,
+                entry_text: String::new(),
+                enabled: patch.enabled,
+            };
+            pkg.entry_text = render_cognition_markdown(&pkg)?;
+            catalog.install(&pkg, &cognition_root)?;
+            revision
+        } else {
+            catalog.set_enabled(unit_id, patch.enabled)?;
+            existing.map(|u| u.revision).unwrap_or(bundled.revision)
+        };
+
+        let observation = self.store.seal_config_object(
+            &json!({
+                "schema_version": 1,
+                "namespace": PLUGIN_COGNITION_NAMESPACE,
+                "logical_key": unit_id,
+                "plugin_id": plugin_id,
+                "revision": effective_revision,
+                "enabled": patch.enabled,
+                "content_changed": content_changed,
+                "observed_at": chrono::Utc::now(),
+            }),
+            "config-observation",
+        )?;
+        let detail = format!(
+            "{unit_id}@{effective_revision} (from {plugin_id}) enabled={} content_changed={content_changed}",
+            patch.enabled
+        );
+        Ok(ConfigApplyOutcome {
+            adopted: vec![ConfigAdoption {
+                consumer_id: "shenko-awareness.cognition-catalog".into(),
+                adopted_revision: change.desired_revision,
+                adopted_at_commit: change.updated_commit,
+                detail: detail.clone(),
+            }],
+            observation_refs: vec![observation],
+            detail,
+        })
+    }
+}
+
+/// Register the pluggable cognition-pack bootstrap namespace so first-run setup
+/// UI (before a model is configured) and live runtime both allow customizing
+/// plugin-supplied awareness units.
+pub fn register_bootstrap_cognition_namespace(
+    config: &shenko_ui::config_service::ConfigService,
+    store: &Arc<Store>,
+    data_dir: &Path,
+) {
+    #[cfg(feature = "compat-mcp")]
+    config.register(Arc::new(PluginCognitionNamespace::new(
+        Arc::clone(store),
+        data_dir,
+    )));
+    #[cfg(not(feature = "compat-mcp"))]
+    {
+        let _ = (config, store, data_dir);
+    }
+}
+
 /// Register the full default set of runtime configuration namespaces and the
 /// installed reference memory plugin's view provider (zero secret material).
 pub fn register_runtime_namespaces(
@@ -1262,6 +1677,7 @@ pub fn register_runtime_namespaces(
         data_dir,
     )));
     config.register(Arc::new(ChannelsRuntimeNamespace(store.read_view())));
+    register_bootstrap_cognition_namespace(config, store, data_dir);
     config.register_memory_view(Arc::new(StoreGitMemoryViewProvider(Arc::clone(store))));
 }
 
