@@ -1,0 +1,111 @@
+{
+  "schema": "shenko.plugin.v1",
+  "id": "microvm",
+  "version": "1.0.0",
+  "description": "Self-contained portable MicroVM plugin for Shenko. Runs locally on Linux (KVM), macOS (Virtualization/HVF), Android (AVF/KVM), or QEMU-TCG software fallback with zero external hypervisor dependency. Supports persistent disks or self-contained LayerFS CoW snapshot/rollback, self-managed SHA-256 verified guest images, user-mode NAT or owner-configured host LAN bridge uplink, isolated per-VM SSH for WASM/SSH tools, bounded /home/vm-shared transfer mount, and a read-only WebUI lens.",
+  "run": {
+    "program": "/usr/bin/python3",
+    "args": ["-I", "server.py"],
+    "env": ["PATH", "HOME", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE"]
+  },
+  "tools": [
+    {
+      "kind": "microvm.status",
+      "version": 1,
+      "mcp_tool": "microvm_status",
+      "description": "microvm.status/v1 inspects local host virtualization capabilities (OS, arch, KVM/HVF/AVF/QEMU-TCG acceleration mode, RAM/CPU/disk headroom, recommended low-quota defaults), self-managed images, and MicroVM state without changing anything. Input {\"name\":\"optional vm name\"} (omit name to list all VMs). Answer {\"host\":{...},\"recommended_quota\":{...},\"shared_transfer_dir\":...,\"images\":{...},\"vms\":[...]}. Acceleration mode, root-disk rollback_supported/rollback_scope (true only when qcow2_backing runs on a qcow2-capable backend), and host_lan_enforcement (guest_firewall_best_effort unless host-side firewall rules are configured) are reported truthfully.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"}
+        },
+        "additionalProperties": false
+      },
+      "effect": "none",
+      "timeout_secs": 30,
+      "command": {"name": "vm-status", "positional": ["name"]}
+    },
+    {
+      "kind": "microvm.manage",
+      "version": 1,
+      "mcp_tool": "microvm_manage",
+      "description": "microvm.manage/v1 manages local Shenko MicroVMs, self-managed SHA-256 images, LayerFS CoW snapshots/rollbacks, virtual network uplinks, and isolated per-VM SSH provisioning. Input {\"action\":\"status\"|\"probe\"|\"create\"|\"start\"|\"stop\"|\"restart\"|\"destroy\"|\"snapshot\"|\"rollback\"|\"snapshots\"|\"images\"|\"image_pull\"|\"image_rollback\"|\"ssh_info\"|\"ssh_provision\"|\"network_info\",\"name\":\"vm-name\" (for VM actions),\"vcpus\":1-16,\"memory_mib\":128-32768,\"disk_mib\":256-131072,\"storage_mode\":\"layerfs\"|\"persistent\",\"network_mode\":\"user_nat\"|\"host_bridge\"|\"isolated\",\"bridge\":\"owner-configured-bridge-name\",\"backend\":\"auto\"|\"qemu-kvm\"|\"firecracker\"|\"cloud-hypervisor\"|\"apple-vf\"|\"android-avf\"|\"qemu-tcg\",\"image\":\"image-id\",\"url\":\"https://...\",\"sha256\":\"64-hex\",\"arch\":\"x86_64\"|\"aarch64\",\"label\":\"snapshot label\",\"snapshot_id\":\"snap-...\",\"force\":false,\"export_wasm_key\":false}. Quotas are enforced against live host CPU/RAM/disk headroom and running VMs. Persistent disk VMs honestly report rollback_supported=false and refuse snapshot/rollback; overlay_tree fallback or raw-disk backends report rollback_supported=false for VM root disk. Guest-side block_host_lan nftables is best-effort without host-side firewall enforcement. In your shell this tool is `vm <action> [name]`.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "status",
+              "probe",
+              "create",
+              "start",
+              "stop",
+              "restart",
+              "destroy",
+              "snapshot",
+              "rollback",
+              "snapshots",
+              "images",
+              "image_pull",
+              "image_rollback",
+              "ssh_info",
+              "ssh_provision",
+              "network_info"
+            ]
+          },
+          "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+          "vcpus": {"type": "integer", "minimum": 1, "maximum": 16},
+          "memory_mib": {"type": "integer", "minimum": 128, "maximum": 32768},
+          "disk_mib": {"type": "integer", "minimum": 256, "maximum": 131072},
+          "storage_mode": {"type": "string", "enum": ["layerfs", "persistent"]},
+          "network_mode": {"type": "string", "enum": ["user_nat", "host_bridge", "isolated"]},
+          "bridge": {"type": "string", "minLength": 1, "maxLength": 64},
+          "backend": {
+            "type": "string",
+            "enum": ["auto", "qemu-kvm", "firecracker", "cloud-hypervisor", "apple-vf", "android-avf", "qemu-tcg"]
+          },
+          "image": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$"},
+          "url": {"type": "string", "pattern": "^(https?|file)://.+"},
+          "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+          "arch": {"type": "string", "enum": ["x86_64", "aarch64"]},
+          "label": {"type": "string", "maxLength": 128},
+          "snapshot_id": {"type": "string", "minLength": 1, "maxLength": 64},
+          "force": {"type": "boolean"},
+          "export_wasm_key": {"type": "boolean"}
+        },
+        "required": ["action"],
+        "additionalProperties": false
+      },
+      "effect": "external",
+      "timeout_secs": 300,
+      "command": {"name": "vm", "positional": ["action", "name"]}
+    },
+    {
+      "kind": "microvm.exec",
+      "version": 1,
+      "mcp_tool": "microvm_exec",
+      "description": "microvm.exec/v1 runs one command inside a running local MicroVM over its isolated per-VM SSH connection (pinned host key, per-VM Ed25519 key, BatchMode). Input {\"name\":\"vm-name\",\"command\":\"shell command to run in the VM\",\"stdin\":\"text\" (optional),\"timeout_seconds\":1-540 (default 60)}. Answer {\"vm\",\"ended\":\"exited\"|\"not_connected\"|\"connection_lost\"|\"timed_out\",\"exit_code\",\"stdout\",\"stderr\",\"note\"}. not_connected means nothing ran. After connection_lost or timed_out the command may still be running in the VM: check its effect before repeating. Files placed in /home/vm-shared appear at /shared inside the VM. In your shell this tool is `vm-ssh NAME 'command'`.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
+          "command": {"type": "string", "minLength": 1},
+          "stdin": {"type": "string"},
+          "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 540}
+        },
+        "required": ["name", "command"],
+        "additionalProperties": false
+      },
+      "effect": "external",
+      "timeout_secs": 600,
+      "command": {"name": "vm-ssh", "positional": ["name", "command"]}
+    }
+  ],
+  "provides": {
+    "lens": {
+      "title": "MicroVM",
+      "mcp_tool": "page"
+    }
+  }
+}
