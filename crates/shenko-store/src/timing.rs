@@ -104,7 +104,7 @@ struct Observation {
     started_unix_us: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Event {
     schema: u8,
     event: &'static str,
@@ -179,7 +179,7 @@ pub(crate) fn observe_statements(conn: &mut rusqlite::Connection) {
         let parent = STACK.with(|stack| stack.borrow().last().copied());
         let elapsed_us = micros(elapsed.as_micros());
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| micros(time.as_micros())).unwrap_or(0);
-        send(Event {
+        let end = Event {
             schema: 1,
             event: "end",
             pid: std::process::id(),
@@ -191,7 +191,10 @@ pub(crate) fn observe_statements(conn: &mut rusqlite::Connection) {
             dropped_before: DROPPED.load(Ordering::Relaxed),
             binding: parent.map(|parent| parent.binding).unwrap_or_default(),
             statement: Some(sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()),
-        });
+        };
+        // Readers of this channel count only pairs, so a statement is one too.
+        send(Event { event: "begin", elapsed_us: None, ..end.clone() });
+        send(end);
     }));
 }
 
@@ -372,7 +375,7 @@ mod tests {
         sink().unwrap().send(Message::Flush(ack)).unwrap();
         delivered.recv_timeout(Duration::from_secs(5)).unwrap();
         let lines = lines.0.lock().unwrap();
-        assert!(lines.contains("WITH RECURSIVE n(i)"), "{lines}");
+        assert_eq!(lines.matches("WITH RECURSIVE n(i)").count(), 2, "one begin and one end: {lines}");
         assert!(!lines.contains("SELECT 1\\\"") && !lines.contains("private"), "{lines}");
     }
 }

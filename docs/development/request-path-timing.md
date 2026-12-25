@@ -26,9 +26,12 @@ alter the journey's acceptance predicates.
 
 Each `shenko_timing` record contains a versioned `timing_json` object. It names
 the process, scope, parent scope, fixed phase label and available subject,
-task, operation, attempt and action identities. It includes no prompt, SQL,
-error detail, endpoint or credential. Begin records are sampled before the
-measured work; end records carry monotonic wall time in integer microseconds.
+task, operation, attempt and action identities. It includes no prompt,
+error detail, endpoint or credential. Only `sqlite.slow_statement` carries SQL:
+the first 200 characters of the program's own statement, never a bound value.
+Begin records are sampled before the
+measured work, except that a slow statement's pair is written after it ends;
+end records carry monotonic wall time in integer microseconds.
 The Unix start time is only a log-correlation aid; clock adjustments do not
 change the elapsed duration. Correlation keys in the report also contain the
 source log, so a reused process ID after restart cannot merge samples.
@@ -88,6 +91,7 @@ estimated:
 | `control.inspect`, `control.inspect_closure` | Receiver-side predecessor reconstruction, closure and validation. |
 | `sqlite.mutex_wait` | In-process connection mutex acquisition at the instrumented boundaries. |
 | `sqlite.begin_immediate`, `sqlite.begin_deferred`, `sqlite.commit` | The actual SQLite call, including any internal wait and I/O. BEGIN time is not asserted to be pure lock contention. |
+| `sqlite.slow_statement` | One Store statement that took 10 ms or more, under the phase that ran it. Shorter statements stay in that phase's self time. A statement that is read row by row includes the work between its rows. |
 | `snapshot.cas_publication_wait`, `snapshot.installation_wait`, `authority.installation_wait` | The indicated shared publication or installation acquisition. |
 | `capture.rows` | Row-witness capture; nested schema, evaluation, postimage, preimage and closure phases separate its work. |
 | `canonical.admission`, `authority.order`, `authority.acquire` | Sealed action ordering and authority acquisition. |
