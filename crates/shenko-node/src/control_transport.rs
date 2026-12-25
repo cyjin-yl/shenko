@@ -479,6 +479,15 @@ impl Node {
         Ok(held)
     }
 
+    /// Read the next stretch of the digest index and return where it ended,
+    /// or nothing at the end. Every admission looks up digests it has just
+    /// made, each on a random page of this index; a page read once is cached.
+    pub fn read_digest_index(&self, after: &str) -> Result<Option<String>> {
+        Ok(self.conn.prepare_cached(
+            "SELECT max(digest) FROM (SELECT digest FROM objects WHERE digest > ?1 ORDER BY digest LIMIT 64)",
+        )?.query_row([after], |row| row.get(0))?)
+    }
+
     /// Every digest the Node CAS holds. Each was verified when it was
     /// stored, and the Node CAS has no delete/update path, so a sender may
     /// leave these bytes out of a later admission.

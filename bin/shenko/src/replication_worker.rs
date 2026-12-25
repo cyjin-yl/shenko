@@ -95,10 +95,27 @@ impl Drop for ReplicationWorker {
     }
 }
 
+/// Bring the Node's digest index into the page cache between passes, once per
+/// runtime. It rests twice as long as it reads, so a slow disk stays free.
+fn read_digest_index(
+    data_dir: &std::path::Path, mut after: Option<String>, pass: &ReplicationPass, until: Instant,
+) -> Result<Option<String>> {
+    let node = shenko_node::Node::open(&data_dir.join("node"))?;
+    while let Some(from) = &after {
+        if pass.cancel.is_cancelled() || Instant::now() >= until { return Ok(after); }
+        let started = Instant::now();
+        after = node.read_digest_index(from)?;
+        thread::park_timeout(started.elapsed() * 2);
+    }
+    tracing::info!("Node digest index read once");
+    Ok(None)
+}
+
 pub(crate) fn spawn_runtime(
     store: Arc<Store>, data_dir: PathBuf, cancel: &CancellationToken, host: &HostStop,
 ) -> ReplicationWorker {
     ReplicationWorker::start(cancel, host, move |pass| {
+        let mut index = Some(String::new());
         while !pass.cancel.is_cancelled() {
             let started = Instant::now();
             let pushed = {
@@ -118,6 +135,12 @@ pub(crate) fn spawn_runtime(
             }
             let pause = super::replication_pause(started.elapsed());
             let idle = Instant::now();
+            if index.is_some() {
+                index = read_digest_index(&data_dir, index, pass, idle + pause).unwrap_or_else(|error| {
+                    tracing::warn!(%error, "the Node digest index stays cold; admissions read it from disk");
+                    None
+                });
+            }
             while !pass.cancel.is_cancelled() && idle.elapsed() < pause {
                 thread::park_timeout(pause.saturating_sub(idle.elapsed()));
             }
