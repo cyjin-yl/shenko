@@ -1,5 +1,5 @@
-// Changes the pinned just-bash bundle in ten places. Each text must occur
-// exactly once, so a version change fails the build instead of losing a fix.
+// Changes the pinned just-bash bundle in exact-once places. Each text must
+// occur exactly once, so a version change fails the build instead of losing a fix.
 import { readFileSync, writeFileSync } from "node:fs";
 
 const file = process.argv[2];
@@ -26,6 +26,58 @@ const fixes = [
   ["function al(t,e){if(!t)return t;", "function al(t,e){return t;"],
   // A stream that became shorter after it was counted ended the script.
   ["(!Number.isSafeInteger(s)||s<0||s>o)&&", "s=Math.min(s,o),(!Number.isSafeInteger(s)||s<0)&&"],
+  // awk: support -f <file>, --version / -V / -W version, joined -v, and `--`.
+  [
+    'options:["-F FS      use FS as field separator","-v VAR=VAL assign VAL to variable VAR","    --help display this help and exit"]',
+    'options:["-F FS      use FS as field separator","-f FILE    read program source from FILE","-v VAR=VAL assign VAL to variable VAR","    --version display version information and exit","    --help display this help and exit"]',
+  ],
+  [
+    'let r=new es(/\\s+/),s=" ",i=Object.create(null),o=0;for(let C=0;C<t.length;C++){let g=t[C];if(g==="-F"&&C+1<t.length)s=sp(t[++C]),r=Ny(s),o=C+1;else if(g.startsWith("-F"))s=sp(g.slice(2)),r=Ny(s),o=C+1;else if(g==="-v"&&C+1<t.length){let w=t[++C],b=w.indexOf("=");if(b>0){let E=w.slice(0,b),y=sp(w.slice(b+1));i[E]=y}o=C+1}else{if(g.startsWith("--"))return ue("awk",g);if(g.startsWith("-")&&g.length>1){let w=g[1];if(w!=="F"&&w!=="v")return ue("awk",`-${w}`);o=C+1}else if(!g.startsWith("-")){o=C;break}}}if(o>=t.length)return{stdout:"",stderr:`awk: missing program\n`,exitCode:1};let a=t[o],l=t.slice(o+1),',
+    'let r=new es(/\\s+/),s=" ",i=Object.create(null),o=0,pf=[];for(let C=0;C<t.length;C++){let g=t[C];if(g==="--version"||g==="-V"||g==="-Wversion"||(g==="-W"&&C+1<t.length&&t[C+1]==="version"))return{stdout:"just-bash awk 3.6.5\\n",stderr:"",exitCode:0};if(g==="--"){o=C+1;break}if(g==="-F"&&C+1<t.length)s=sp(t[++C]),r=Ny(s),o=C+1;else if(g.startsWith("-F")&&g.length>2)s=sp(g.slice(2)),r=Ny(s),o=C+1;else if(g==="-f"&&C+1<t.length)pf.push(t[++C]),o=C+1;else if(g.startsWith("-f")&&g.length>2)pf.push(g.slice(2)),o=C+1;else if((g==="-v"&&C+1<t.length)||(g.startsWith("-v")&&g.length>2)){let w=g==="-v"?t[++C]:g.slice(2),b=w.indexOf("=");if(b>0){let E=w.slice(0,b),y=sp(w.slice(b+1));i[E]=y}o=C+1}else{if(g.startsWith("--"))return ue("awk",g);if(g.startsWith("-")&&g.length>1){let w=g[1];if(w!=="F"&&w!=="v"&&w!=="f")return ue("awk",`-${w}`);o=C+1}else if(!g.startsWith("-")){o=C;break}}}let a,l;if(pf.length>0){let ps=[];for(let fp of pf){if(fp==="-")ps.push(be(e.stdin));else{let ap=e.fs.resolvePath(e.cwd,fp);try{ps.push(await n("program file read",()=>e.fs.readFile(ap)))}catch(S){return k(S),{stdout:"",stderr:`awk: ${fp}: No such file or directory\\n`,exitCode:1}}}}a=ps.join("\\n");l=t.slice(o)}else{if(o>=t.length)return{stdout:"",stderr:`awk: missing program\n`,exitCode:1};a=t[o];l=t.slice(o+1)}let ',
+  ],
+  // awk: add gawk bitwise builtins (and, or, xor, lshift, rshift, compl).
+  [
+    '["srand",yF],["system",',
+    '["srand",yF],["and",async(t,e,n)=>{if(t.length<2)return 0;let u=v=>BigInt.asUintN(53,BigInt(Number.isFinite(v)?Math.trunc(v):0)),r=u(lr(await n.evalExpr(t[0])));for(let s=1;s<t.length;s++)r&=u(lr(await n.evalExpr(t[s])));return Number(r)}],["or",async(t,e,n)=>{if(t.length<2)return 0;let u=v=>BigInt.asUintN(53,BigInt(Number.isFinite(v)?Math.trunc(v):0)),r=u(lr(await n.evalExpr(t[0])));for(let s=1;s<t.length;s++)r|=u(lr(await n.evalExpr(t[s])));return Number(r)}],["xor",async(t,e,n)=>{if(t.length<2)return 0;let u=v=>BigInt.asUintN(53,BigInt(Number.isFinite(v)?Math.trunc(v):0)),r=u(lr(await n.evalExpr(t[0])));for(let s=1;s<t.length;s++)r^=u(lr(await n.evalExpr(t[s])));return Number(r)}],["lshift",async(t,e,n)=>{if(t.length<2)return 0;let v=lr(await n.evalExpr(t[0])),c=lr(await n.evalExpr(t[1])),s=Number.isFinite(c)?Math.trunc(c):-1;if(s<0||s>=53)return 0;let r=BigInt.asUintN(53,BigInt(Number.isFinite(v)?Math.trunc(v):0));return Number(BigInt.asUintN(53,r<<BigInt(s)))}],["rshift",async(t,e,n)=>{if(t.length<2)return 0;let v=lr(await n.evalExpr(t[0])),c=lr(await n.evalExpr(t[1])),s=Number.isFinite(c)?Math.trunc(c):-1;if(s<0||s>=53)return 0;let r=BigInt.asUintN(53,BigInt(Number.isFinite(v)?Math.trunc(v):0));return Number(r>>BigInt(s))}],["compl",async(t,e,n)=>{if(t.length===0)return 0;let v=lr(await n.evalExpr(t[0])),r=BigInt.asUintN(53,BigInt(Number.isFinite(v)?Math.trunc(v):0));return Number(BigInt.asUintN(53,~r))}],["system",',
+  ],
+  // awk: propagate executionScope into loops so long awk scripts obey
+  // maxExecutionTimeMs and preserve partial output on timeout.
+  [
+    'coverage:e.coverage,requireDefenseContext:e.requireDefenseContext});d.FS=s',
+    'coverage:e.coverage,requireDefenseContext:e.requireDefenseContext,executionScope:e.executionScope});d.FS=s',
+  ],
+  [
+    'coverage:c,requireDefenseContext:u}=t;return{FS:" "',
+    'coverage:c,requireDefenseContext:u,executionScope:ec}=t;return{FS:" ",executionScope:ec',
+  ],
+  [
+    'if(n++,n>t.maxIterations)throw new x(`awk: while loop exceeded maximum iterations (${t.maxIterations})`,"iterations",t.output);',
+    'if(n++,(n&255)===0&&t.executionScope?.throwIfAborted("awk"),n>t.maxIterations)throw new x(`awk: while loop exceeded maximum iterations (${t.maxIterations})`,"iterations",t.output);',
+  ],
+  [
+    'if(n++,n>t.maxIterations)throw new x(`awk: do-while loop exceeded maximum iterations (${t.maxIterations})`,"iterations",t.output);',
+    'if(n++,(n&255)===0&&t.executionScope?.throwIfAborted("awk"),n>t.maxIterations)throw new x(`awk: do-while loop exceeded maximum iterations (${t.maxIterations})`,"iterations",t.output);',
+  ],
+  [
+    'if(i++,i>t.maxIterations)throw new x(`awk: for loop exceeded maximum iterations (${t.maxIterations})`,"iterations",t.output);',
+    'if(i++,(i&255)===0&&t.executionScope?.throwIfAborted("awk"),i>t.maxIterations)throw new x(`awk: for loop exceeded maximum iterations (${t.maxIterations})`,"iterations",t.output);',
+  ],
+  [
+    'if(n)for(let r of Object.keys(n)){if(t.vars[e.variable]=r,',
+    'if(n){let fi=0;for(let r of Object.keys(n)){if((++fi&255)===0)t.executionScope?.throwIfAborted("awk");if(t.vars[e.variable]=r,',
+  ],
+  [
+    'if(t.shouldExit||t.shouldNext||t.hasReturn)break}}async function KF(',
+    'if(t.shouldExit||t.shouldNext||t.hasReturn)break}}}async function KF(',
+  ],
+  [
+    'for(d.FILENAME=E,d.FNR=0,d.lines=O,d.lineIndex=-1,d.shouldNextFile=!1;d.lineIndex<O.length-1;){d.lineIndex++;let N=d.lineIndex;',
+    'for(d.FILENAME=E,d.FNR=0,d.lines=O,d.lineIndex=-1,d.shouldNextFile=!1;d.lineIndex<O.length-1;){d.lineIndex++;if((d.lineIndex&255)===0)e.executionScope?.throwIfAborted("awk");let N=d.lineIndex;',
+  ],
+  [
+    'catch(C){if(C instanceof we||C instanceof _e)throw C;let g=C instanceof Error?C.message:String(C),w=C instanceof x?x.EXIT_CODE:2;return{stdout:h.getOutput(),stderr:`awk: ${g}\n`,exitCode:w}}',
+    'catch(C){if(C instanceof we||C instanceof _e)throw C;if(C instanceof x&&C.limitType==="time"){C.stdout=h.getOutput();throw C}let g=C instanceof Error?C.message:String(C),w=C instanceof x?x.EXIT_CODE:2;return{stdout:h.getOutput(),stderr:`awk: ${g}\n`,exitCode:w}}',
+  ],
 ];
 let text = readFileSync(file, "utf8");
 for (const [from, to] of fixes) {
