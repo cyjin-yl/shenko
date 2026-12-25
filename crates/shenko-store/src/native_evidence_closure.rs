@@ -164,14 +164,13 @@ impl Store {
     ) -> Result<(), ShenkoError> {
         if root.codec.name == "commit-admission" && root.codec.major == 1 {
             typed_json(root, "commit-admission", 1)?;
-            let mut statement = conn.prepare("SELECT data FROM control_materializations WHERE json_extract(data,'$.admission.payload_ref.digest')=?1 LIMIT 2")
-                .map_err(storage_error)?;
-            let rows = statement.query_map([root.digest.to_string()], |row| row.get::<_, String>(0))
-                .map_err(storage_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(storage_error)?;
-            let [raw] = rows.as_slice() else {
+            let envelope: serde_json::Value = self.read_native_json(root, "commit-admission", 1)?;
+            let transition = serde_json::from_value(envelope["action"]["transition_ref"].clone()).map_err(invalid)?;
+            let result = self.arm_result_commit(&transition)?;
+            let Some(raw) = crate::native_facts::local_application(conn, result)? else {
                 return Err(conflict("native E1 base is not one actual local T1 application"));
             };
-            let row: serde_json::Value = serde_json::from_str(raw).map_err(invalid)?;
+            let row: serde_json::Value = serde_json::from_str(&raw).map_err(invalid)?;
             let fact = CanonicalFact {
                 admission: serde_json::from_value(row["admission"].clone()).map_err(invalid)?,
                 transition_ref: serde_json::from_value(row["transition_ref"].clone()).map_err(invalid)?,

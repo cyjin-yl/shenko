@@ -117,6 +117,9 @@ struct Event {
     elapsed_us: Option<u64>,
     dropped_before: u64,
     binding: Binding,
+    /// The program's own statement text. Bound values never enter it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    statement: Option<String>,
 }
 
 impl Observation {
@@ -141,7 +144,7 @@ impl Observation {
 
     fn emit(&self, event: &'static str, elapsed_us: Option<u64>) {
         // Only fixed phase labels, numeric time and typed identities enter the
-        // event. Prompts, SQL, errors, endpoint URLs and credentials do not.
+        // event. Prompts, errors, endpoint URLs and credentials do not.
         let event = Event {
             schema: 1,
             event,
@@ -153,12 +156,43 @@ impl Observation {
             elapsed_us,
             dropped_before: DROPPED.load(Ordering::Relaxed),
             binding: self.frame.binding,
+            statement: None,
         };
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        if sink().is_none_or(|sender| sender.try_send(Message::Event(dispatch, event)).is_err()) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-        }
+        send(event);
     }
+}
+
+fn send(event: Event) {
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    if sink().is_none_or(|sender| sender.try_send(Message::Event(dispatch, event)).is_err()) {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Statements shorter than this are not worth a line.
+const SLOW_STATEMENT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Report each slow statement of this connection under the phase that ran it.
+pub(crate) fn observe_statements(conn: &mut rusqlite::Connection) {
+    conn.profile(Some(|sql, elapsed| {
+        if elapsed < SLOW_STATEMENT || !tracing::enabled!(target: "shenko_timing", tracing::Level::DEBUG) { return; }
+        let parent = STACK.with(|stack| stack.borrow().last().copied());
+        let elapsed_us = micros(elapsed.as_micros());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| micros(time.as_micros())).unwrap_or(0);
+        send(Event {
+            schema: 1,
+            event: "end",
+            pid: std::process::id(),
+            scope_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            parent_id: parent.map(|parent| parent.id),
+            phase: "sqlite.slow_statement",
+            started_unix_us: now.saturating_sub(elapsed_us),
+            elapsed_us: Some(elapsed_us),
+            dropped_before: DROPPED.load(Ordering::Relaxed),
+            binding: parent.map(|parent| parent.binding).unwrap_or_default(),
+            statement: Some(sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()),
+        });
+    }));
 }
 
 impl Phase {

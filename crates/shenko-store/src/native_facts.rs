@@ -219,6 +219,23 @@ pub(crate) fn has_ordinary_children(
     Ok(false)
 }
 
+const LOCAL_APPLICATION: &str = "SELECT data FROM control_materializations
+        WHERE json_extract(data,'$.logical_result.ledger_id')=?1 AND json_extract(data,'$.logical_result.seq')=?2 LIMIT 2";
+
+/// The one local application whose logical result is this commit.
+pub(crate) fn local_application(conn: &Connection, logical: CommitRef) -> Result<Option<String>, ShenkoError> {
+    let mut statement = conn.prepare_cached(LOCAL_APPLICATION)
+        .map_err(storage_error)?;
+    let mut records = statement
+        .query_map(params![logical.ledger_id.to_string(), i64::try_from(logical.seq.0).map_err(invalid)?],
+            |row| row.get::<_, String>(0))
+        .map_err(storage_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(storage_error)?;
+    if records.len() > 1 { return Err(invalid("multiple local applications share a logical result")); }
+    Ok(records.pop())
+}
+
 impl Store {
     pub(crate) fn read_native_json<T: serde::de::DeserializeOwned>(
         &self,
@@ -240,29 +257,8 @@ impl Store {
         logical: CommitRef,
         kind: &str,
     ) -> Result<Option<CanonicalFact>, ShenkoError> {
-        let mut statement = conn.prepare("SELECT data FROM control_materializations
-            WHERE json_extract(data,'$.logical_result.ledger_id')=?1 AND json_extract(data,'$.logical_result.seq')=?2")
-            .map_err(storage_error)?;
-        let records = statement
-            .query_map(
-                params![
-                    logical.ledger_id.to_string(),
-                    i64::try_from(logical.seq.0).map_err(invalid)?
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(storage_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage_error)?;
-        let Some(raw) = records.first() else {
-            return Ok(None);
-        };
-        if records.len() != 1 {
-            return Err(invalid(
-                "multiple local applications share a logical result",
-            ));
-        }
-        let value: serde_json::Value = serde_json::from_str(raw).map_err(invalid)?;
+        let Some(raw) = local_application(conn, logical)? else { return Ok(None) };
+        let value: serde_json::Value = serde_json::from_str(&raw).map_err(invalid)?;
         let fact = CanonicalFact {
             admission: serde_json::from_value(value["admission"].clone()).map_err(invalid)?,
             transition_ref: serde_json::from_value(value["transition_ref"].clone())
@@ -487,5 +483,17 @@ mod tests {
                 ShenkoError::Conflict(message) if message == format!("{prefix}: source failed")
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod lookup_tests {
+    #[test]
+    fn a_local_application_is_found_without_reading_the_table() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::initialize_schema(&conn).unwrap();
+        let plan: String = conn.query_row(&format!("EXPLAIN QUERY PLAN {}", super::LOCAL_APPLICATION),
+            ["ledger", "1"], |row| row.get(3)).unwrap();
+        assert!(plan.contains("USING INDEX control_materializations_result"), "{plan}");
     }
 }
