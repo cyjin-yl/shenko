@@ -59,7 +59,7 @@ fn base(history: &MemoryHistory, source_window: EntityId, model_generation: u64)
 
 fn strategy(notes: Arc<dyn NotesJournal>, retain_units: usize) -> NotesRollover {
     NotesRollover::new(
-        RolloverConfig { trigger_ratio: 0.85, reminder_ratio: 0.7, retain_units },
+        RolloverConfig { trigger_ratio: 0.85, reminder_ratio: 0.7, retain_units, ..Default::default() },
         notes,
     )
 }
@@ -504,4 +504,42 @@ fn rollover_compacts_unknown_to_recoverable_pointer_and_isolates_pending_from_re
         _ => None,
     }).expect("Unknown call compacted to recoverable pointer");
     assert!(pointer_note.contains("seq=1") && pointer_note.contains("status=Unknown"), "{pointer_note}");
+}
+
+#[test]
+fn notebook_non_destructive_section_upsert_append_and_remove() {
+    use shenko_context_policy::{
+        MAX_NOTE_BYTES, merge_note_append, merge_note_remove_section, merge_note_upsert_section,
+    };
+
+    // Group A writes a completed report section; Group B later adds a banter section
+    // without wiping Group A's section (Incident B regression).
+    let rev1 = merge_note_upsert_section("", "群 A · 调研报告", "已完成分析报告，结论与回执已记录。").unwrap();
+    let rev2 = merge_note_upsert_section(&rev1, "群 B · 日常话题", "记录群 B 新讨论要点。").unwrap();
+    assert!(rev2.contains("## 群 A · 调研报告"), "{rev2}");
+    assert!(rev2.contains("已完成分析报告"), "{rev2}");
+    assert!(rev2.contains("## 群 B · 日常话题"), "{rev2}");
+
+    // Updating Group B's section replaces only Group B, leaving Group A intact.
+    let rev3 = merge_note_upsert_section(&rev2, "## 群 B · 日常话题", "更新群 B 进度。").unwrap();
+    assert!(rev3.contains("已完成分析报告"), "{rev3}");
+    assert!(rev3.contains("更新群 B 进度。") && !rev3.contains("记录群 B 新讨论要点。"), "{rev3}");
+
+    // Appending preserves all existing sections.
+    let rev4 = merge_note_append(&rev3, "补充待办：核对回执。");
+    assert!(rev4.contains("已完成分析报告") && rev4.contains("补充待办：核对回执。"), "{rev4}");
+
+    // Removing one section keeps the remaining sections and reports None for absent sections.
+    assert!(merge_note_remove_section(&rev4, "不存在的小节").is_none());
+    let rev5 = merge_note_remove_section(&rev4, "群 B · 日常话题").unwrap();
+    assert!(rev5.contains("## 群 A · 调研报告") && !rev5.contains("## 群 B · 日常话题"), "{rev5}");
+
+    // Journal invariants remain intact across non-destructive merges.
+    let journal = MemoryNotesJournal::new(EntityId::new());
+    let first = journal.replace(0, &rev1, NoteSource::Tool).unwrap();
+    let second = journal.replace(first.revision, &rev2, NoteSource::Tool).unwrap();
+    assert_eq!(second.revision, 2);
+    assert!(journal.replace(first.revision, &rev3, NoteSource::Tool).is_err());
+    assert!(journal.replace(second.revision, &"z".repeat(MAX_NOTE_BYTES + 1), NoteSource::Tool).is_err());
+    assert_eq!(journal.visible().unwrap().unwrap().text, rev2);
 }

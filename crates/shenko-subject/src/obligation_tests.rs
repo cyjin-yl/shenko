@@ -733,6 +733,7 @@ async fn obligation_projection_survives_real_history_compaction() -> anyhow::Res
             shenko_compact_budget::BudgetConfig {
                 trigger_ratio: 0.1,
                 recent_ratio: 0.01,
+                ..Default::default()
             },
         )))
         .unwrap();
