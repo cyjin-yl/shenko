@@ -136,6 +136,59 @@ impl Store {
                         || !decision.policy_intents.iter().any(|p| p.intent_id == id && matches!(&p.kind,
                             shenko_types::subject::PolicyKind::Participation { spec: recorded, target: t } if recorded == spec && t == &source)) { return Err(invalid()); }
                 }
+                (ToolExecutor::Subject { .. }, OutputAction::Identity { change })
+                    if call.name == "identity" => {
+                    let obj = args.as_object().ok_or_else(invalid)?;
+                    let op_ok = match obj.get("op") {
+                        None | Some(Value::Null) => true,
+                        Some(v) => v.as_str() == Some("update"),
+                    };
+                    if !op_ok
+                        || obj.get("target_revision").is_some_and(|v| !v.is_null())
+                        || obj.get("limit").is_some_and(|v| !v.is_null())
+                    {
+                        return Err(invalid());
+                    }
+                    let field = obj.get("field").and_then(Value::as_str).ok_or_else(invalid)?;
+                    let value = obj.get("value").and_then(Value::as_str).ok_or_else(invalid)?;
+                    let decoded = match field {
+                        "name" => shenko_types::identity::IdentityChange::Name(value.to_owned()),
+                        "soul" => shenko_types::identity::IdentityChange::Soul(value.to_owned()),
+                        "personality" => shenko_types::identity::IdentityChange::Personality(value.to_owned()),
+                        _ => return Err(invalid()),
+                    };
+                    if &decoded != change { return Err(invalid()); }
+                }
+                (ToolExecutor::Subject { .. }, OutputAction::IdentityInspect { include_history, limit })
+                    if call.name == "identity" => {
+                    let obj = args.as_object().ok_or_else(invalid)?;
+                    let expected_op = if *include_history { "history" } else { "inspect" };
+                    if obj.get("op").and_then(Value::as_str) != Some(expected_op)
+                        || obj.get("field").is_some_and(|v| !v.is_null())
+                        || obj.get("value").is_some_and(|v| !v.is_null())
+                        || obj.get("target_revision").is_some_and(|v| !v.is_null())
+                    {
+                        return Err(invalid());
+                    }
+                    let arg_limit = match obj.get("limit") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(usize::try_from(v.as_u64().ok_or_else(invalid)?).map_err(|_| invalid())?),
+                    };
+                    if !*include_history && arg_limit.is_some() { return Err(invalid()); }
+                    if arg_limit != *limit { return Err(invalid()); }
+                }
+                (ToolExecutor::Subject { .. }, OutputAction::IdentityRestore { target_revision })
+                    if call.name == "identity" => {
+                    let obj = args.as_object().ok_or_else(invalid)?;
+                    if obj.get("op").and_then(Value::as_str) != Some("restore")
+                        || obj.get("target_revision").and_then(Value::as_u64) != Some(*target_revision)
+                        || obj.get("field").is_some_and(|v| !v.is_null())
+                        || obj.get("value").is_some_and(|v| !v.is_null())
+                        || obj.get("limit").is_some_and(|v| !v.is_null())
+                    {
+                        return Err(invalid());
+                    }
+                }
                 (ToolExecutor::Subject { .. }, action) => {
                     let encoded = serde_json::to_value(action)?;
                     if encoded["kind"].as_str() != Some(&call.name) || call.name == "remember" { return Err(invalid()); }

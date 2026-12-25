@@ -983,6 +983,19 @@ pub enum OutputAction {
     Identity {
         change: IdentityChange,
     },
+    /// Read-only inspection of the current identity snapshot (and optional
+    /// revision history with factual provenance).
+    IdentityInspect {
+        #[serde(default)]
+        include_history: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
+    /// Restore `name`/`soul`/`personality` to a prior revision as a new
+    /// monotonic revision (preserving immutable history per K3).
+    IdentityRestore {
+        target_revision: u64,
+    },
     /// The subject's own semantic wait decision. One wait control per result.
     SemanticWait {
         change: crate::subject::SemanticWaitChange,

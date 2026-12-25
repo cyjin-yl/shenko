@@ -1250,6 +1250,51 @@ pub const CAP_IDLE_PERCEPTION: &str = "cap.idle-perception";
 pub const CAP_CHILD_ROLE_FRAME: &str = "cap.child-role-frame";
 /// The subject's attention-policy capability contract.
 pub const CAP_ATTENTION_POLICY: &str = "cap.attention-policy";
+/// Capability contract for installed constitution chapters projected into the
+/// static prefix of `system_prompt` immediately above `persona_section`.
+pub const CAP_SUBJECT_CONSTITUTION: &str = "cap.subject-constitution";
+/// Optional capability contract marking constitution chapters that stay pinned
+/// in full when constitution projection runs in `layered` mode.
+pub const CAP_SUBJECT_CONSTITUTION_PINNED: &str = "cap.subject-constitution.pinned";
+
+/// One enabled constitution chapter provided by an installed cognition unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConstitutionChapter {
+    pub unit_id: String,
+    pub revision: String,
+    pub title: String,
+    pub capability_card: String,
+    pub body: String,
+    pub pinned: bool,
+}
+
+/// How installed constitution chapters are projected into the static prefix of
+/// `system_prompt` above `persona_section`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstitutionProjectionMode {
+    /// Automatic selection by model context window: `Full` when the window is
+    /// >= 64k (or unknown), `Layered` when < 32k, and `Full` in between when
+    /// the full text fits comfortably within 25% of the window.
+    #[default]
+    Auto,
+    /// Project every enabled constitution chapter in full into the static
+    /// `system_prompt` prefix above `persona_section`.
+    Full,
+    /// Pin core (`cap.subject-constitution.pinned`) chapters in full plus a
+    /// complete chapter index above `persona_section`; remaining chapters stay
+    /// readable on demand via `cognition.unit.read`.
+    Layered,
+}
+
+/// The typed decision returned by the `subject.constitution` hook point.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ConstitutionDecision {
+    Absent,
+    Installed { chapters: Vec<ConstitutionChapter> },
+}
 
 /// How a reader addresses the material behind the cognition index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

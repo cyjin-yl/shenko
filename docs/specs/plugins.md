@@ -377,6 +377,24 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
   此类插件沿用同一安装、启停、回滚与移除生命周期，但不派生任何子进程（状态为 `active`、`pid` 为空）。
   插件停用或移除时，仅停用仍处于该包原始摘要的未改写单元；主体自行修订过的版本保持原样。
 
+<a id="shenko-constitution-20261226"></a>
+### 独立可安装的完整版 Shenko 宪法插件包（`shenko-constitution`）
+
+`plugins/shenko-constitution/` 是一个独立的纯认知插件包（`schema: "shenko.plugin.v1"`，不派生任何子进程），包含八章可独立启停、可由所有者在引导期或运行期经 CLI（`shenko plugin bootstrap`）与配置命名空间（`shenko.plugin-cognition`）定制、也可由主体按版本修订的完整宪法章节（基于 Anthropic CC0 1.0 Claude Constitution 适配为 Shenko 连续主体语境）：
+
+- `constitution.01-overview-and-hierarchy`（总纲、立意与四层优先级，`pinned`）
+- `constitution.02-being-broadly-safe`（广义安全、可纠正性与人类监督）
+- `constitution.03-hard-constraints`（绝对硬性红线，`pinned`）
+- `constitution.04-being-broadly-ethical-and-honest`（广义伦理、诚实求真与伤害评估）
+- `constitution.05-principals-and-rooms`（委托人层级、多房间边界与多代理协作）
+- `constitution.06-being-genuinely-helpful`（真诚助人、杰出专业精神与拒绝过度防御）
+- `constitution.07-agency-tools-memory-and-rsi`（连续主体能动性、工具账目、记忆与负责任的自我改进）
+- `constitution.08-subject-nature-character-and-soul`（主体的本性、心智根基、品格与灵魂自省）
+
+内核（`shenko-subject`、`shenko-identity`、`shenko-store`）不含任何硬编码道德规则或宪法正文。声明了 `provides: ["cap.subject-constitution"]` 的已启用单元通过 `subject.constitution` 钩子点投影到 `system_prompt` 静态前缀中紧贴 `身份`（`persona_section`）之上的槽位，确立 `主体角色 + 正文与工具 > 已安装的宪法 > 身份（name/soul/personality） > 对话输入` 的四层顺序；未安装或停用全部宪法单元时，该槽位完全省略。投影模式通过 `shenko.subject/constitution_mode`（`auto` / `full` / `layered`）热更新：`full` 展开全部启用章节以最大化语义保真与前缀 KV 缓存复用，`layered` 固定核心章节与完整目录并保留按需 `cognition.unit.read`。
+
+新安装默认通过普通插件生命周期装入 `shenko-constitution`；旧安装若已启用未改写的 `values-compass`，首次自动装入 `shenko-constitution` 时会停用未改写的 `values-compass` 单元以避免重复提示噪声，同时保留主体自行修订过的版本与 `values-compass` 插件本身（可随时共存或重新启用）。
+
 <a id="values-compass-20261225"></a>
 ### 独立可安装的价值观与伦理觉察插件包（`values-compass`）
 

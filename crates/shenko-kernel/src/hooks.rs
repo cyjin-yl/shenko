@@ -109,6 +109,9 @@ impl HookPointId {
     pub const CONTEXT_COLLECT: HookPointId = HookPointId::from_static("context.collect");
     /// The subject's installed role-frame decision point.
     pub const SUBJECT_ROLE_FRAME: HookPointId = HookPointId::from_static("subject.role_frame");
+    /// The subject's installed constitution chapters decision point.
+    pub const SUBJECT_CONSTITUTION: HookPointId =
+        HookPointId::from_static("subject.constitution");
     /// The subject's installed idle-perception decision point.
     pub const SUBJECT_IDLE_PERCEPTION: HookPointId =
         HookPointId::from_static("subject.idle_perception");

@@ -168,3 +168,68 @@ fn the_shipped_frame_seed_is_the_compiled_contract_verbatim() {
         "the owner's default-address ruling is the last sentence of the frame"
     );
 }
+
+#[test]
+fn constitution_chapters_resolve_and_render_full_vs_layered() {
+    use shenko_types::cognition::ConstitutionProjectionMode;
+
+    // 1. No constitution installed -> slot completely omitted (zero hardcoded morality).
+    assert!(
+        super::render_constitution_section(&[], ConstitutionProjectionMode::Auto, Some(128_000))
+            .is_none(),
+        "empty constitution must omit the slot completely"
+    );
+
+    // 2. Real plugin chapters from plugins/shenko-constitution/ install & resolve in deterministic order.
+    let dir = scratch("constitution");
+    let packages = dir.join("capability-units");
+    std::fs::create_dir_all(&packages).unwrap();
+    let plugin_cognition = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../plugins/shenko-constitution/cognition"
+    ));
+    for entry in std::fs::read_dir(plugin_cognition).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+            std::fs::copy(&path, packages.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let catalog = catalog(&dir);
+    let chapters = catalog.constitution_chapters().unwrap();
+    assert_eq!(chapters.len(), 8);
+    assert_eq!(chapters[0].unit_id, "constitution.01-overview-and-hierarchy");
+    assert_eq!(chapters[7].unit_id, "constitution.08-subject-nature-character-and-soul");
+    assert!(chapters[0].pinned, "chapter 01 must be pinned");
+    assert!(chapters[2].pinned, "chapter 03 must be pinned");
+    assert!(!chapters[1].pinned);
+
+    // Full mode & Auto on large (>=64k) context project all 8 chapters in full.
+    let (full_src, full_text) = super::render_constitution_section(
+        &chapters,
+        ConstitutionProjectionMode::Auto,
+        Some(128_000),
+    )
+    .expect("constitution renders");
+    assert!(full_src.contains("full (8 chapters)"), "{full_src}");
+    for ch in &chapters {
+        assert!(full_text.contains(&ch.title), "missing chapter {}", ch.unit_id);
+        assert!(full_text.contains(ch.body.trim()), "missing full body of {}", ch.unit_id);
+    }
+
+    // Layered mode & Auto on small (<32k) context pin core chapters + full index.
+    let (layered_src, layered_text) = super::render_constitution_section(
+        &chapters,
+        ConstitutionProjectionMode::Auto,
+        Some(16_384),
+    )
+    .expect("layered constitution renders");
+    assert!(layered_src.contains("layered (8 chapters)"), "{layered_src}");
+    assert!(layered_text.contains(chapters[0].body.trim()), "pinned ch01 body included");
+    assert!(layered_text.contains(chapters[2].body.trim()), "pinned ch03 body included");
+    assert!(!layered_text.contains(chapters[5].body.trim()), "unpinned ch06 body omitted in layered");
+    for ch in &chapters {
+        assert!(layered_text.contains(&ch.unit_id), "layered index must list {}", ch.unit_id);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

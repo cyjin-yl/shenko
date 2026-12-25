@@ -33,10 +33,11 @@ use shenko_node::{
 };
 use shenko_kernel::services::CognitionProjectionHandle;
 use shenko_types::cognition::{
-    CAP_ATTENTION_POLICY, CAP_CHILD_ROLE_FRAME, CAP_IDLE_PERCEPTION, CAP_SUBJECT_FRAME,
-    CapabilityCandidate, CognitionAdoptionProjection, CognitionCall,
-    CognitionDependencyProjection, CognitionMetapackageProjection, CognitionProjection,
-    LIST_TOOL, READ_TOOL, TOOL_VERSION,
+    CAP_ATTENTION_POLICY, CAP_CHILD_ROLE_FRAME, CAP_IDLE_PERCEPTION, CAP_SUBJECT_CONSTITUTION,
+    CAP_SUBJECT_CONSTITUTION_PINNED, CAP_SUBJECT_FRAME, CapabilityCandidate,
+    CognitionAdoptionProjection, CognitionCall, CognitionDependencyProjection,
+    CognitionMetapackageProjection, CognitionProjection, ConstitutionChapter, LIST_TOOL,
+    READ_TOOL, TOOL_VERSION,
 };
 use shenko_types::object::Digest;
 
@@ -523,11 +524,13 @@ pub fn seed_packages() -> Result<Vec<CognitionPackage>> {
 /// the subject's next step is built from, so it is a self-modification and
 /// leaves a reason-bearing attitude record
 /// (cognition-units spec §57.9).
-pub const HARNESS_READ_CAPABILITIES: [&str; 4] = [
+pub const HARNESS_READ_CAPABILITIES: [&str; 6] = [
     CAP_SUBJECT_FRAME,
     CAP_ATTENTION_POLICY,
     CAP_IDLE_PERCEPTION,
     CAP_CHILD_ROLE_FRAME,
+    CAP_SUBJECT_CONSTITUTION,
+    CAP_SUBJECT_CONSTITUTION_PINNED,
 ];
 
 /// Whether a version's declarations name a contract the harness reads.
@@ -607,6 +610,41 @@ impl CognitionCatalog {
                     .collect(),
             }),
         }
+    }
+
+    /// Resolve all enabled constitution chapters (`cap.subject-constitution`)
+    /// in deterministic `unit_id` order. Returns an empty list when no
+    /// constitution unit is installed or enabled.
+    pub fn constitution_chapters(&self) -> Result<Vec<ConstitutionChapter>> {
+        let installed = self.units()?;
+        let mut providers: Vec<&CognitionUnit> = installed
+            .iter()
+            .filter(|unit| {
+                unit.enabled
+                    && unit
+                        .provides
+                        .iter()
+                        .any(|name| name == CAP_SUBJECT_CONSTITUTION)
+            })
+            .collect();
+        providers.sort_by(|left, right| left.unit_id.cmp(&right.unit_id));
+        let mut chapters = Vec::with_capacity(providers.len());
+        for unit in providers {
+            let read = self.read(&unit.unit_id, &unit.revision)?;
+            let pinned = unit
+                .provides
+                .iter()
+                .any(|name| name == CAP_SUBJECT_CONSTITUTION_PINNED);
+            chapters.push(ConstitutionChapter {
+                unit_id: unit.unit_id.clone(),
+                revision: unit.revision.clone(),
+                title: unit.title.clone(),
+                capability_card: unit.capability_card.clone(),
+                body: read.body,
+                pinned,
+            });
+        }
+        Ok(chapters)
     }
 }
 
