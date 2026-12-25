@@ -292,13 +292,12 @@ pub(crate) fn immediate(conn: &mut rusqlite::Connection) -> rusqlite::Result<rus
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::{sync::Mutex, time::Duration};
     use tracing::{Event, Metadata, Subscriber, span::{Attributes, Id, Record}};
 
     #[test]
     fn slow_log_destination_drops_observations_without_blocking_sqlite() {
         use std::sync::atomic::AtomicBool;
-        use std::time::Duration;
 
         struct Blocked {
             first: AtomicBool,
@@ -341,5 +340,39 @@ mod tests {
         let (ack, delivered) = mpsc::sync_channel(1);
         sink().unwrap().send(Message::Flush(ack)).unwrap();
         delivered.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn a_slow_statement_is_reported_with_its_text_and_without_its_values() {
+        #[derive(Clone, Default)]
+        struct Lines(std::sync::Arc<Mutex<String>>);
+        impl tracing::field::Visit for Lines {
+            fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.lock().unwrap().push_str(&format!("{value:?}\n"));
+            }
+        }
+        impl Subscriber for Lines {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool { metadata.target() == "shenko_timing" }
+            fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) { event.record(&mut self.clone()); }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+        let lines = Lines::default();
+        tracing::subscriber::with_default(lines.clone(), || {
+            let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+            observe_statements(&mut conn);
+            conn.query_row("SELECT 1", [], |_| Ok(())).unwrap();
+            conn.query_row("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000000)
+                SELECT count(*) FROM n WHERE i<>?1", ["private"], |_| Ok(())).unwrap();
+        });
+        let (ack, delivered) = mpsc::sync_channel(1);
+        sink().unwrap().send(Message::Flush(ack)).unwrap();
+        delivered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let lines = lines.0.lock().unwrap();
+        assert!(lines.contains("WITH RECURSIVE n(i)"), "{lines}");
+        assert!(!lines.contains("SELECT 1\\\"") && !lines.contains("private"), "{lines}");
     }
 }
