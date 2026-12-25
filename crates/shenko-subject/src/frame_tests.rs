@@ -216,19 +216,21 @@ fn constitution_chapters_resolve_and_render_full_vs_layered() {
         assert!(full_text.contains(ch.body.trim()), "missing full body of {}", ch.unit_id);
     }
 
-    // Layered mode & Auto on small (<32k) context pin core chapters + full index.
-    let (layered_src, layered_text) = super::render_constitution_section(
-        &chapters,
-        ConstitutionProjectionMode::Auto,
-        Some(16_384),
-    )
-    .expect("layered constitution renders");
-    assert!(layered_src.contains("layered (8 chapters)"), "{layered_src}");
-    assert!(layered_text.contains(chapters[0].body.trim()), "pinned ch01 body included");
-    assert!(layered_text.contains(chapters[2].body.trim()), "pinned ch03 body included");
-    assert!(!layered_text.contains(chapters[5].body.trim()), "unpinned ch06 body omitted in layered");
-    for ch in &chapters {
-        assert!(layered_text.contains(&ch.unit_id), "layered index must list {}", ch.unit_id);
+    // Layered mode & Auto on tight windows (16k or 64k where full exceeds window/3) pin core chapters + full index.
+    for tight_window in [16_384, 65_536] {
+        let (layered_src, layered_text) = super::render_constitution_section(
+            &chapters,
+            ConstitutionProjectionMode::Auto,
+            Some(tight_window),
+        )
+        .expect("layered constitution renders");
+        assert!(layered_src.contains("layered (8 chapters)"), "{layered_src}");
+        assert!(layered_text.contains(chapters[0].body.trim()), "pinned ch01 body included");
+        assert!(layered_text.contains(chapters[2].body.trim()), "pinned ch03 body included");
+        assert!(!layered_text.contains(chapters[5].body.trim()), "unpinned ch06 body omitted in layered");
+        for ch in &chapters {
+            assert!(layered_text.contains(&ch.unit_id), "layered index must list {}", ch.unit_id);
+        }
     }
 
     let _ = std::fs::remove_dir_all(&dir);

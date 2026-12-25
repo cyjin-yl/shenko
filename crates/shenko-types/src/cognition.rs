@@ -1274,9 +1274,10 @@ pub struct ConstitutionChapter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConstitutionProjectionMode {
-    /// Automatic selection by model context window: `Full` when the window is
-    /// at least 64k (or unknown), `Layered` when below 32k, and `Full` in
-    /// between when the full text fits comfortably within 25% of the window.
+    /// Automatic selection by model context window: `Layered` when below 32k,
+    /// `Full` when the window is unknown or the full constitution fits within
+    /// one-third of the context window (e.g. `Full` on 128k+ models and
+    /// `Layered` on tighter 32k–64k windows when full native tools are loaded).
     #[default]
     Auto,
     /// Project every enabled constitution chapter in full into the static

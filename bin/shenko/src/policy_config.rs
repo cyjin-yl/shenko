@@ -679,7 +679,7 @@ impl ConfigNamespaceHandler for SubjectRuntimeNamespace {
             ConfigKeySchema {
                 key: CONSTITUTION_MODE_KEY.into(),
                 title: "Constitution Projection Mode".into(),
-                description: "How installed constitution chapters (`cap.subject-constitution`) project into the static system_prompt prefix above persona_section: `auto` (full >= 64k context, layered < 32k), `full` (all enabled chapters), or `layered` (pinned core chapters + full chapter index). Omitted entirely when no constitution unit is enabled.".into(),
+                description: "How installed constitution chapters (`cap.subject-constitution`) project into the static system_prompt prefix above persona_section: `auto` (full when constitution fits within 1/3 of context window, layered on smaller windows), `full` (all enabled chapters), or `layered` (pinned core chapters + full chapter index). Omitted entirely when no constitution unit is enabled.".into(),
                 value_schema: json!({
                     "type": "string",
                     "enum": ["auto", "full", "layered"],

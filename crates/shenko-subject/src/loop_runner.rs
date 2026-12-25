@@ -2153,8 +2153,7 @@ pub fn render_constitution_section(
         ConstitutionProjectionMode::Auto => match max_context_tokens {
             None => true,
             Some(window) if window < 32_768 => false,
-            Some(window) if window >= 65_536 => true,
-            Some(window) => estimated_full_tokens <= window / 4,
+            Some(window) => estimated_full_tokens <= window / 3,
         },
     };
     let mut text = String::new();

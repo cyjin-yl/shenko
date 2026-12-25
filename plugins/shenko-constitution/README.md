@@ -17,7 +17,7 @@ All chapters have been adapted natively for **Shenko's continuous-subject archit
   3. `已安装的宪法` (pluggable `cap.subject-constitution`, omitted when absent)
   4. `身份` (`name` / `soul` / `personality`)
 - **Projection modes (`shenko.subject/constitution_mode`)**:
-  - `auto` (default): `full` on `>= 64k` (or unspecified) context windows, `layered` on `< 32k` context windows, and `full` on `32k–64k` when the constitution fits comfortably within a quarter of the window.
+  - `auto` (default): `layered` below 32k context; `full` when the context window is unspecified or the full constitution fits within one-third of the context window (so 128k+ models project all 8 chapters in full while tighter 64k windows with the full native tool catalog automatically fall back to `layered` without exhausting admitted input budget).
   - `full`: projects all enabled chapters in deterministic order into the static `system_prompt` prefix (maximizing fidelity and KV-cache prefix reuse).
   - `layered`: pins `01` (Overview & Hierarchy) and `03` (Hard Constraints) plus a complete chapter index in `system_prompt`, keeping all 8 chapters readable on demand via `cognition.unit.read`.
 
