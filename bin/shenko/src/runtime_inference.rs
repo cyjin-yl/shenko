@@ -145,6 +145,10 @@ pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<Infere
         &mut policy_node,
         &data_dir.join("policy-units"),
     )?;
+    crate::continuity_plugins::reconcile_units(
+        &mut policy_node,
+        &data_dir.join("policy-units"),
+    )?;
     let policy_node = Arc::new(parking_lot::Mutex::new(policy_node));
     // The installation record is observed for the lifetime of this
     // runtime instead of read once at boot: a strategy enabled,
@@ -160,6 +164,12 @@ pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<Infere
             store: Arc::clone(store),
             node: Arc::clone(&policy_node),
         },
+    )
+    .await?;
+    let _installed_continuity = crate::continuity_plugins::spawn_installed_continuity_plugins(
+        supervisor,
+        Arc::clone(store),
+        Arc::clone(&policy_node),
     )
     .await?;
     // The observers finish their first reconciliation before the spawn

@@ -70,6 +70,7 @@ mod runtime_perception;
 pub use runtime_perception::RuntimePerceptionPlugin;
 
 pub mod clock_contribution;
+pub mod conversation_anchor;
 
 pub mod awareness_host;
 pub use awareness_host::*;
