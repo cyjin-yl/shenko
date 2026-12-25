@@ -47,15 +47,15 @@ const RESTART_AFTER_TIMEOUTS: u32 = 3;
 const RETRY_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq)]
-enum Sending { Waiting, Sent, GivenUp }
+pub(crate) enum Sending { Waiting, Sent, GivenUp }
 
 /// Whether the pipe took a byte of a request before its caller gave up.
 #[derive(Clone)]
-struct SendMark(Arc<Mutex<Sending>>);
+pub(crate) struct SendMark(pub(crate) Arc<Mutex<Sending>>);
 
 impl SendMark {
     /// Stops an unsent request. True when it had already been sent.
-    fn give_up(&self) -> bool {
+    pub(crate) fn give_up(&self) -> bool {
         let mut state = self.0.lock();
         if *state == Sending::Waiting { *state = Sending::GivenUp; }
         *state == Sending::Sent
@@ -88,14 +88,14 @@ impl AsyncWrite for MarkedStdin {
 }
 
 /// Sends one message at a time, so the writer knows whose bytes it gets.
-struct MarkedTransport {
+pub(crate) struct MarkedTransport {
     frames: AsyncRwTransport<RoleClient, DuplexStream, MarkedStdin>,
     current: Arc<Mutex<Option<SendMark>>>,
     turn: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MarkedTransport {
-    fn new(stdout: ChildStdout, stdin: ChildStdin, log: PathBuf) -> Self {
+    pub(crate) fn new(stdout: ChildStdout, stdin: ChildStdin, log: PathBuf) -> Self {
         let (reader, writer) = tokio::io::duplex(64 * 1024);
         // Ends when the plugin's stdout or the session is closed.
         tokio::spawn(bound_answers(stdout, writer, log));
@@ -221,7 +221,7 @@ struct Calls {
 }
 
 /// How one tool call ended.
-enum Ending {
+pub(crate) enum Ending {
     Answer(CallToolResult),
     Rejected(String),
     /// Stopped for this reason before the plugin received it.
@@ -507,7 +507,7 @@ impl PluginProcess {
 }
 
 /// The result of whichever future ends first; `a` is asked before `b`.
-async fn first<T>(a: impl Future<Output = T>, b: impl Future<Output = T>) -> T {
+pub(crate) async fn first<T>(a: impl Future<Output = T>, b: impl Future<Output = T>) -> T {
     tokio::pin!(a, b);
     std::future::poll_fn(|context| match a.as_mut().poll(context) {
         std::task::Poll::Pending => b.as_mut().poll(context),
@@ -532,7 +532,7 @@ impl RunningChild {
     }
 }
 
-async fn copy_stderr(mut stderr: tokio::process::ChildStderr, log: PathBuf) {
+pub(crate) async fn copy_stderr(mut stderr: tokio::process::ChildStderr, log: PathBuf) {
     let mut buffer = vec![0; 8192];
     while let Ok(read) = stderr.read(&mut buffer).await && read > 0 {
         append_log(&log, &buffer[..read]);
@@ -540,7 +540,7 @@ async fn copy_stderr(mut stderr: tokio::process::ChildStderr, log: PathBuf) {
 }
 
 /// Append to `stderr.log`. A full file becomes `stderr.log.1`.
-fn append_log(path: &Path, bytes: &[u8]) {
+pub(crate) fn append_log(path: &Path, bytes: &[u8]) {
     let write = || -> std::io::Result<()> {
         if std::fs::metadata(path).is_ok_and(|metadata| metadata.len() >= MAX_LOG_BYTES) {
             std::fs::rename(path, path.with_extension("log.1"))?;
@@ -730,7 +730,7 @@ fn effect_contracts(installed: &InstalledPackage, tool: &Tool) -> Vec<EffectCont
 
 /// The part of the answer its caller reads. Pictures are sealed and named by
 /// their number; other media is only named.
-fn readable(store: &Store, result: &CallToolResult) -> Result<Value> {
+pub(crate) fn readable(store: &Store, result: &CallToolResult) -> Result<Value> {
     let mut parts = Vec::new();
     let mut images = Vec::new();
     let mut moments: Vec<f64> = Vec::new();
@@ -775,7 +775,7 @@ fn readable(store: &Store, result: &CallToolResult) -> Result<Value> {
 }
 
 /// Files made for one call; they go when the call ends.
-struct Opened(Vec<PathBuf>);
+pub(crate) struct Opened(Vec<PathBuf>);
 
 impl Drop for Opened {
     fn drop(&mut self) {
@@ -788,7 +788,7 @@ impl Drop for Opened {
 /// Gives the plugin a file for every argument that names a stored object. The
 /// schema marks such an argument with `"format": "shenko-object"`; any other
 /// value of it, such as a web address, goes to the plugin as it is.
-fn open_objects(store: &Store, tool: &Tool, input: &mut JsonObject, directory: &Path) -> Result<Opened> {
+pub(crate) fn open_objects(store: &Store, tool: &Tool, input: &mut JsonObject, directory: &Path) -> Result<Opened> {
     let mut opened = Opened(Vec::new());
     for (name, value) in input.iter_mut() {
         if tool.input_schema["properties"][name.as_str()]["format"] != "shenko-object" { continue; }
@@ -1133,6 +1133,76 @@ impl Resident {
     }
 }
 
+struct DynamicResident {
+    definitions: FiberHandle,
+    active: Arc<crate::dynamic_host::DynamicActive>,
+}
+
+/// Live trigger allowing `plugin.manage` to force an immediate `Host::reconcile`
+/// pass and await completion without restarting Shenko.
+#[derive(Clone)]
+pub struct PluginReconciler {
+    notify: Arc<Notify>,
+    requested: Arc<std::sync::atomic::AtomicU64>,
+    completed: Arc<watch::Sender<u64>>,
+    force_reload: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl Default for PluginReconciler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PluginReconciler {
+    pub fn new() -> Self {
+        let (completed, _) = watch::channel(0);
+        Self {
+            notify: Arc::new(Notify::new()),
+            requested: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            completed: Arc::new(completed),
+            force_reload: Arc::new(Mutex::new(BTreeSet::new())),
+        }
+    }
+
+    /// Request an immediate reconcile pass and wait until it completes.
+    pub async fn reconcile_now(&self, reload_id: Option<&str>) -> Result<()> {
+        if let Some(id) = reload_id {
+            self.force_reload.lock().insert(id.to_owned());
+        }
+        let target = self
+            .requested
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let mut rx = self.completed.subscribe();
+        self.notify.notify_one();
+        tokio::time::timeout(Duration::from_secs(30), rx.wait_for(|&done| done >= target))
+            .await
+            .context("timed out waiting for live plugin host reconcile")?
+            .map_err(|_| anyhow::anyhow!("plugin host watcher stopped before reconcile completed"))?;
+        Ok(())
+    }
+
+    fn current_requested(&self) -> u64 {
+        self.requested.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn take_force_reload(&self) -> BTreeSet<String> {
+        std::mem::take(&mut *self.force_reload.lock())
+    }
+
+    fn mark_completed(&self, seq: u64) {
+        self.completed.send_if_modified(|cur| {
+            if seq > *cur {
+                *cur = seq;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
 struct Host<F> {
     registry: Arc<PluginRegistry>,
     children: Arc<NativeChildService>,
@@ -1140,10 +1210,12 @@ struct Host<F> {
     node: Arc<Mutex<Node>>,
     data_dir: PathBuf,
     active: BTreeMap<String, Resident>,
+    dynamic_active: BTreeMap<String, DynamicResident>,
     /// Keyed by package digest.
     inactive: BTreeMap<String, FiberHandle>,
     /// When the last process of each plugin was gone.
     gone: BTreeMap<String, CancellationToken>,
+    dynamic_gone: BTreeMap<String, CancellationToken>,
     retiring: JoinSet<()>,
     stop: CancellationToken,
     senses: Arc<RunningPlugins>,
@@ -1151,9 +1223,9 @@ struct Host<F> {
 }
 
 impl<F: Fn()> Host<F> {
-    /// Make the running plugins match the Node. One bad plugin does not stop
-    /// the others; its error goes to its status file.
-    async fn reconcile(&mut self) -> Result<()> {
+    /// Make the running plugins and dynamically mounted MCP servers match
+    /// the Node and dynamic registry. One bad plugin does not stop the others.
+    async fn reconcile(&mut self, force_reload: &BTreeSet<String>) -> Result<()> {
         let (versions, unreadable) = package::retained_packages(&self.node.lock())?;
         let wanted = versions.iter().filter(|version| version.enabled)
             .map(|version| (version.package.manifest.id.clone(), version.clone())).collect::<BTreeMap<_, _>>();
@@ -1189,6 +1261,58 @@ impl<F: Fn()> Host<F> {
         for package in unreadable.into_iter().filter(|package| package.enabled) {
             self.not_activated(&package.id, &package.version, &package.digest.0, package.error);
         }
+
+        // Reconcile dynamically mounted MicroVM MCP servers.
+        let dynamic_registry = shenko_compat::dynamic_mcp::load_registry(&self.data_dir)?;
+        let wanted_dynamic = dynamic_registry
+            .mounts
+            .values()
+            .filter(|mount| mount.enabled)
+            .map(|mount| (mount.id.clone(), mount.clone()))
+            .collect::<BTreeMap<_, _>>();
+        for id in self
+            .dynamic_active
+            .keys()
+            .filter(|id| !wanted_dynamic.contains_key(*id))
+            .cloned()
+            .collect::<Vec<_>>()
+        {
+            changed = true;
+            if let Some(old) = self.dynamic_active.remove(&id) {
+                self.retire_dynamic(old).await;
+            }
+        }
+        for (id, mount) in &wanted_dynamic {
+            let needs_reload = force_reload.contains(id) || force_reload.contains("*");
+            let same_digest = self
+                .dynamic_active
+                .get(id)
+                .is_some_and(|res| res.active.process.mount.digest == mount.digest);
+            if !needs_reload && same_digest {
+                continue;
+            }
+            changed = true;
+            // When reloading an identical digest, withdraw the old fiber first so
+            // its teardown cannot unregister the replacement `(kind, version, digest)`.
+            if same_digest && let Some(old) = self.dynamic_active.remove(id) {
+                self.retire_dynamic(old).await;
+            }
+            let activated = self.activate_dynamic(mount.clone()).await;
+            if let Some(old) = self.dynamic_active.remove(id) {
+                self.retire_dynamic(old).await;
+            }
+            match activated {
+                Ok(resident) => {
+                    tracing::info!(mount = id, version = mount.version, "dynamic MCP tools offered");
+                    self.dynamic_active.insert(id.clone(), resident);
+                }
+                Err(error) => {
+                    let error = format!("{error:#}");
+                    self.not_activated_dynamic(id, &mount.version, &mount.digest.0, error);
+                }
+            }
+        }
+
         if changed {
             *self.senses.0.lock() = self.active.values().map(|resident| resident.active.clone()).collect();
             (self.changed)();
@@ -1201,6 +1325,87 @@ impl<F: Fn()> Host<F> {
         }
         while self.retiring.try_join_next().is_some() {}
         Ok(())
+    }
+
+    fn not_activated_dynamic(&mut self, id: &str, version: &str, digest: &str, error: String) {
+        tracing::error!(mount = id, error, "dynamic MCP mount was not activated");
+        let status = ProcessStatus {
+            state: "not activated".into(),
+            version: version.into(),
+            digest: digest.into(),
+            last_error: Some(error),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+            ..ProcessStatus::default()
+        };
+        let reported = CancellationToken::new();
+        let predecessor = self.dynamic_gone.insert(id.to_owned(), reported.clone());
+        let (id, data_dir) = (id.to_owned(), self.data_dir.clone());
+        self.retiring.spawn(async move {
+            let _reported = reported.drop_guard();
+            if let Some(predecessor) = predecessor {
+                predecessor.cancelled().await;
+            }
+            if let Err(err) = shenko_compat::dynamic_mcp::write_mount_status(&data_dir, &id, &status) {
+                tracing::warn!(mount = id, %err, "could not write dynamic MCP status file");
+            }
+        });
+    }
+
+    async fn activate_dynamic(
+        &mut self,
+        mount: shenko_compat::dynamic_mcp::DynamicMcpMount,
+    ) -> Result<DynamicResident> {
+        let id = mount.id.clone();
+        let kinds = mount
+            .tools
+            .iter()
+            .map(|tool| tool.kind.clone())
+            .collect::<BTreeSet<_>>();
+        let own = self
+            .dynamic_active
+            .get(&id)
+            .map(|res| &res.active.process.mount.tools);
+        for (kind, _) in self.children.installed_definitions() {
+            ensure!(
+                !kinds.contains(&kind)
+                    || own.is_some_and(|own| own.iter().any(|tool| tool.kind == kind)),
+                "tool kind {kind} is already in use"
+            );
+        }
+        let record_bytes = serde_json::to_vec(&mount)?;
+        if let Err(error) = self.store.cas.seal_object(
+            &record_bytes,
+            "application/json",
+            "native-implementation",
+            "dynamic-mcp-mount",
+            1,
+        ) {
+            self.store.close_external_writer();
+            return Err(error.into());
+        }
+        let process = crate::dynamic_host::DynamicMcpProcess::new(mount, self.data_dir.clone());
+        let active = crate::dynamic_host::DynamicActive::new(
+            process.clone(),
+            self.store.clone(),
+            self.stop.clone(),
+        );
+        let definitions = self
+            .registry
+            .spawn(crate::dynamic_host::ActiveDynamicPlugin(active.clone()), ())
+            .await?;
+        let predecessor = self.dynamic_gone.insert(id, process.gone.clone());
+        tokio::spawn(process.supervise(predecessor));
+        Ok(DynamicResident { definitions, active })
+    }
+
+    async fn retire_dynamic(&mut self, resident: DynamicResident) {
+        withdraw(resident.definitions).await;
+        tracing::info!(
+            mount = resident.active.process.id(),
+            version = resident.active.process.mount.version,
+            "dynamic MCP tools withdrawn"
+        );
+        self.retiring.spawn(async move { resident.active.retire().await });
     }
 
     /// Report the error once the version before this one has written its last status.
@@ -1259,21 +1464,76 @@ async fn withdraw(definitions: FiberHandle) {
     }
 }
 
-/// Follow the Node's plugin installations until `cancel` or the host shuts
-/// down. `changed` runs after the offered tools changed. The first pass is
-/// finished when this returns. The returned task ends after every plugin
-/// process has ended.
-pub async fn watch_plugins(supervisor: &Supervisor, store: Arc<Store>, node: Arc<Mutex<Node>>, data_dir: &Path,
-    cancel: CancellationToken, senses: Arc<RunningPlugins>, changed: impl Fn() + Send + Sync + 'static) -> Result<tokio::task::JoinHandle<()>> {
+/// Live handles shared between the plugin watcher and `plugin.manage`.
+#[derive(Clone)]
+pub struct PluginHostHandles {
+    pub senses: Arc<RunningPlugins>,
+    pub reconciler: PluginReconciler,
+}
+
+/// Follow the Node's plugin installations and dynamic MCP mounts until
+/// `cancel` or the host shuts down. `changed` runs after the offered tools
+/// changed. The first pass is finished when this returns.
+pub async fn watch_plugins(
+    supervisor: &Supervisor,
+    store: Arc<Store>,
+    node: Arc<Mutex<Node>>,
+    data_dir: &Path,
+    cancel: CancellationToken,
+    senses: Arc<RunningPlugins>,
+    changed: impl Fn() + Send + Sync + 'static,
+) -> Result<tokio::task::JoinHandle<()>> {
+    watch_plugins_with_reconciler(
+        supervisor,
+        store,
+        node,
+        data_dir,
+        cancel,
+        PluginHostHandles {
+            senses,
+            reconciler: PluginReconciler::new(),
+        },
+        changed,
+    )
+    .await
+}
+
+/// Same as [`watch_plugins`], exposing a [`PluginReconciler`] handle so
+/// `plugin.manage` can trigger immediate live reconciliation without waiting
+/// for the periodic tick.
+pub async fn watch_plugins_with_reconciler(
+    supervisor: &Supervisor,
+    store: Arc<Store>,
+    node: Arc<Mutex<Node>>,
+    data_dir: &Path,
+    cancel: CancellationToken,
+    handles: PluginHostHandles,
+    changed: impl Fn() + Send + Sync + 'static,
+) -> Result<tokio::task::JoinHandle<()>> {
+    let PluginHostHandles { senses, reconciler } = handles;
     let shutdown = supervisor.lifecycle.shutdown_token();
-    let mut host = Host { registry: supervisor.plugins.clone(), children: supervisor.context().try_service::<NativeChildService>()?, store, node,
+    let mut host = Host {
+        registry: supervisor.plugins.clone(),
+        children: supervisor.context().try_service::<NativeChildService>()?,
+        store,
+        node,
         // A plugin runs in its own directory, so its data path must be absolute.
         data_dir: std::path::absolute(data_dir)?,
-        active: BTreeMap::new(), inactive: BTreeMap::new(), gone: BTreeMap::new(), retiring: JoinSet::new(),
-        stop: CancellationToken::new(), senses, changed };
+        active: BTreeMap::new(),
+        dynamic_active: BTreeMap::new(),
+        inactive: BTreeMap::new(),
+        gone: BTreeMap::new(),
+        dynamic_gone: BTreeMap::new(),
+        retiring: JoinSet::new(),
+        stop: CancellationToken::new(),
+        senses,
+        changed,
+    };
     end_leftovers(&host.data_dir);
     let mut seen = None;
-    pass(&mut host, &mut seen).await;
+    let mut seen_dynamic = None;
+    let empty_force = BTreeSet::new();
+    pass(&mut host, &mut seen, &mut seen_dynamic, &empty_force).await;
     Ok(tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1281,27 +1541,49 @@ pub async fn watch_plugins(supervisor: &Supervisor, store: Arc<Store>, node: Arc
             tokio::select! { biased;
                 _ = cancel.cancelled() => break,
                 _ = shutdown.cancelled() => break,
-                _ = tick.tick() => if !pass(&mut host, &mut seen).await { tick.reset_after(RETRY_WAIT); },
+                _ = reconciler.notify.notified() => {
+                    let seq = reconciler.current_requested();
+                    let force = reconciler.take_force_reload();
+                    let ok = pass(&mut host, &mut seen, &mut seen_dynamic, &force).await;
+                    reconciler.mark_completed(seq);
+                    if !ok { tick.reset_after(RETRY_WAIT); }
+                }
+                _ = tick.tick() => {
+                    let seq = reconciler.current_requested();
+                    let force = reconciler.take_force_reload();
+                    let ok = pass(&mut host, &mut seen, &mut seen_dynamic, &force).await;
+                    reconciler.mark_completed(seq);
+                    if !ok { tick.reset_after(RETRY_WAIT); }
+                }
             }
         }
         host.stop.cancel();
         for resident in std::mem::take(&mut host.active).into_values() { host.retire(resident).await; }
+        for resident in std::mem::take(&mut host.dynamic_active).into_values() { host.retire_dynamic(resident).await; }
         for definitions in std::mem::take(&mut host.inactive).into_values() { withdraw(definitions).await; }
         while host.retiring.join_next().await.is_some() {}
     }))
 }
 
-/// Read the plugins again only after the Node file changed or a pass failed.
-/// False when this pass failed.
-async fn pass<F: Fn()>(host: &mut Host<F>, seen: &mut Option<(i64, u64)>) -> bool {
+/// Read the plugins and dynamic MCP registry again only after either changed,
+/// a reload was forced, or a pass failed. False when this pass failed.
+async fn pass<F: Fn()>(
+    host: &mut Host<F>,
+    seen: &mut Option<(i64, u64)>,
+    seen_dynamic: &mut Option<u64>,
+    force_reload: &BTreeSet<String>,
+) -> bool {
     let result = async {
         let token = host.node.lock().change_token()?;
-        if *seen != Some(token) {
-            host.reconcile().await?;
+        let dyn_rev = shenko_compat::dynamic_mcp::registry_revision(&host.data_dir);
+        if *seen != Some(token) || *seen_dynamic != Some(dyn_rev) || !force_reload.is_empty() {
+            host.reconcile(force_reload).await?;
             *seen = Some(token);
+            *seen_dynamic = Some(dyn_rev);
         }
         anyhow::Ok(())
-    }.await;
+    }
+    .await;
     if let Err(error) = &result {
         tracing::warn!(error = %format!("{error:#}"), "could not follow the installed plugins; trying again");
     }

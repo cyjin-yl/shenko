@@ -192,7 +192,7 @@ class MicroVmPluginTests(unittest.TestCase):
         self.assertEqual(init["result"]["serverInfo"]["name"], "microvm")
         self.assertEqual(rpc(2, "ping")["result"], {})
         listed = {t["name"] for t in rpc(3, "tools/list")["result"]["tools"]}
-        self.assertEqual(listed, {"microvm_status", "microvm_manage", "microvm_exec", "page"})
+        self.assertEqual(listed, {"microvm_status", "microvm_manage", "microvm_exec", "microvm_pty", "microvm_pty_read", "page"})
 
         status_resp = rpc(4, "tools/call", {"name": "microvm_status", "arguments": {}})
         self.assertFalse(status_resp["result"]["isError"])
@@ -595,6 +595,177 @@ class MicroVmPluginTests(unittest.TestCase):
             mgr.refresh_probe()
             with self.assertRaises(manager.MicroVmError):
                 mgr.manage({"action": "create", "name": "cap-vm", "memory_mib": 768, "vcpus": 1, "disk_mib": 512})
+
+    def test_interactive_background_pty_oauth_flow_ring_buffer_and_cleanup(self):
+        """Interactive background PTY: mock OAuth CLI, streaming read, write, signal, ring buffer & cleanup."""
+        _, plugin_data = self._make_shenko_tree()
+        bin_dir = plugin_data / "bin"
+        bin_dir.mkdir(parents=True)
+        arch = probe.normalize_arch()
+        fake_qemu = bin_dir / f"qemu-system-{arch}"
+        fake_qemu.write_text(FAKE_QEMU, encoding="utf-8")
+        fake_qemu.chmod(0o755)
+
+        fake_pty_ssh = bin_dir / "ssh"
+        fake_pty_ssh.write_text(
+            """#!/usr/bin/python3
+import os, signal, sys, time
+# Confined SSH must always pass -F <ssh_config> and -tt for PTY sessions.
+assert "-F" in sys.argv and "-tt" in sys.argv, f"missing confined flags: {sys.argv}"
+cmd = sys.argv[-1]
+if cmd == "agently-cli auth login":
+    print("Open this URL to authorize: https://auth.example.test/oauth?code=DEMO-4860", flush=True)
+    line = sys.stdin.readline().strip()
+    print(f"Authorization complete ({line}): token saved.", flush=True)
+    sys.exit(0)
+if cmd == "flood":
+    for i in range(200):
+        print(f"LINE-{i:04d}-" + ("A" * 40), flush=True)
+    sys.exit(0)
+if cmd == "hang":
+    caught = []
+    def on_int(*_):
+        print("CAUGHT_SIGINT", flush=True)
+        sys.exit(130)
+    signal.signal(signal.SIGINT, on_int)
+    print("READY_TO_WAIT", flush=True)
+    while True:
+        time.sleep(0.05)
+print("UNKNOWN:" + cmd, flush=True)
+sys.exit(1)
+""",
+            encoding="utf-8",
+        )
+        fake_pty_ssh.chmod(0o755)
+
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}):
+            mgr = manager.MicroVmManager(plugin_data)
+            self.addCleanup(mgr.shutdown)
+            created = mgr.manage({
+                "action": "create",
+                "name": "ptybox",
+                "storage_mode": "layerfs",
+                "network_mode": "user_nat",
+                "backend": "qemu-tcg",
+                "vcpus": 1,
+                "memory_mib": 256,
+                "disk_mib": 256,
+            })
+            # Verify MCP HTTP loopback forwarded port is allocated alongside SSH.
+            net_info = mgr.network_info("ptybox")["network"]
+            self.assertEqual(net_info["mcp_host"], "127.0.0.1")
+            self.assertGreaterEqual(net_info["mcp_host_port"], 23200)
+            self.assertTrue(any(fp["purpose"] == "mcp_http" for fp in net_info["forwarded_ports"]))
+
+            # Nonexistent VM must be rejected (zero host execution).
+            with self.assertRaises(manager.MicroVmError):
+                mgr.pty_action({"action": "pty_start", "name": "no-such-vm", "command": "agently-cli auth login"})
+
+            # 1) Start mock interactive OAuth CLI and read OAuth URL immediately while still running!
+            started = mgr.pty_action({
+                "action": "pty_start",
+                "name": "ptybox",
+                "command": "agently-cli auth login",
+                "initial_wait_ms": 1500,
+            })
+            sid = started["session_id"]
+            self.assertTrue(started["running"], f"expected live OAuth process: {started}")
+            self.assertIsNone(started["exit_code"])
+            self.assertIn("https://auth.example.test/oauth?code=DEMO-4860", started["output"])
+            cursor = started["next_offset"]
+            self.assertGreater(cursor, 0)
+
+            # Read-only lens & pty_list show the running session with zero actions.
+            listed = mgr.pty_read_only({})
+            self.assertEqual(listed["running_count"], 1)
+            self.assertEqual(listed["sessions"][0]["session_id"], sid)
+            page = server.render_page(mgr, {"locale": "en-US"})
+            _validate_lens_nodes(self, page["nodes"])
+            self.assertIn(sid, json.dumps(page))
+
+            # Simulate user completing OAuth -> send confirmation via pty_write, observe incremental output & exit 0.
+            wrote = mgr.pty_action({
+                "action": "pty_write",
+                "session_id": sid,
+                "data": "approved",
+                "append_newline": True,
+            })
+            self.assertGreater(wrote["written_bytes"], 0)
+
+            combined = ""
+            final_snap = mgr.pty_read_only({"session_id": sid, "offset": cursor, "wait_ms": 3000})
+            combined += final_snap["output"]
+            for _ in range(10):
+                if not final_snap["running"]:
+                    break
+                final_snap = mgr.pty_read_only({"session_id": sid, "offset": final_snap["next_offset"], "wait_ms": 1000})
+                combined += final_snap["output"]
+            self.assertIn("Authorization complete", combined)
+            self.assertIn("token saved.", combined)
+            self.assertFalse(final_snap["running"])
+            self.assertEqual(final_snap["exit_code"], 0)
+
+            # 2) Bounded ring buffer truncation & incremental cursor correctness.
+            import pty_sessions
+            small_pty = pty_sessions.PtySessionManager(max_buffer_bytes=2048, exited_retention_secs=60)
+            self.addCleanup(small_pty.shutdown)
+            mgr.pty.shutdown()
+            mgr.pty = small_pty
+
+            flood = mgr.pty_action({
+                "action": "pty_start",
+                "name": "ptybox",
+                "command": "flood",
+                "initial_wait_ms": 2000,
+            })
+            flood_sid = flood["session_id"]
+            # Wait for flood process to exit completely.
+            snap = mgr.pty_read_only({"session_id": flood_sid, "offset": 0, "wait_ms": 2000})
+            while snap["running"]:
+                snap = mgr.pty_read_only({"session_id": flood_sid, "offset": snap["next_offset"], "wait_ms": 500})
+            full_check = mgr.pty_read_only({"session_id": flood_sid, "offset": 0})
+            self.assertTrue(full_check["truncated"])
+            self.assertGreater(full_check["base_offset"], 0)
+            self.assertGreater(full_check["dropped_bytes"], 0)
+            self.assertLessEqual(full_check["total_bytes"] - full_check["base_offset"], 2048)
+
+            # 3) Signal (SIGINT) & stop cleanup.
+            hang = mgr.pty_action({
+                "action": "pty_start",
+                "name": "ptybox",
+                "command": "hang",
+                "initial_wait_ms": 1500,
+            })
+            hang_sid = hang["session_id"]
+            self.assertTrue(hang["running"])
+            self.assertIn("READY_TO_WAIT", hang["output"])
+            sig = mgr.pty_action({"action": "pty_signal", "session_id": hang_sid, "signal": "SIGINT"})
+            self.assertTrue(sig["delivered"])
+            sig_out = ""
+            after_sig = mgr.pty_read_only({"session_id": hang_sid, "offset": hang["next_offset"], "wait_ms": 2000})
+            sig_out += after_sig["output"]
+            for _ in range(10):
+                if not after_sig["running"]:
+                    break
+                after_sig = mgr.pty_read_only({"session_id": hang_sid, "offset": after_sig["next_offset"], "wait_ms": 500})
+                sig_out += after_sig["output"]
+            self.assertIn("CAUGHT_SIGINT", sig_out)
+            self.assertFalse(after_sig["running"])
+            self.assertEqual(after_sig["exit_code"], 130)
+
+            # 4) Explicit pty_stop terminates a running session and releases master FD cleanly.
+            hang2 = mgr.pty_action({
+                "action": "pty_start",
+                "name": "ptybox",
+                "command": "hang",
+                "initial_wait_ms": 1000,
+            })
+            self.assertTrue(hang2["running"])
+            stopped = mgr.pty_action({"action": "pty_stop", "session_id": hang2["session_id"], "remove": True})
+            self.assertEqual(stopped["outcome"], "stopped")
+            self.assertFalse(stopped["running"])
+            with self.assertRaises(pty_sessions.PtyError):
+                mgr.pty_read_only({"session_id": hang2["session_id"]})
 
 
 if __name__ == "__main__":
