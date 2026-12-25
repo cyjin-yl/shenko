@@ -1,6 +1,6 @@
 //! Peak allocation of one S0 seal over a production-shaped history: 447 raw
 //! messages, a 5-image request limit and image attachments throughout. The
-//! sealed plan then carries five inline images as JSON number arrays.
+//! sealed plan names its five images; the seal still holds their bytes.
 use super::{admit_web_event, fixture, message, state};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
