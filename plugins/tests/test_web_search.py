@@ -156,6 +156,98 @@ class WebSearch(unittest.TestCase):
         self.assertEqual([tool["name"] for tool in replies[2]["result"]["tools"]], ["web_search", "web_news", "web_read"])
         self.assertTrue(replies[3]["result"]["isError"])
 
+    def test_news_period_works_for_baidu_and_bing_rss(self):
+        baidu_html = """
+        <html><head><title>百度资讯搜索</title></head><body>
+          <div mu="https://example.cn/fresh">
+            <h3><a href="#">今日人工智能进展</a></h3>
+            <span aria-label="发布于">3小时前</span>
+            <span aria-label="新闻来源">示例新闻</span>
+            <span aria-label="摘要">刚刚发布的消息</span>
+          </div>
+          <div mu="https://example.cn/old">
+            <h3><a href="#">去年的旧新闻</a></h3>
+            <span aria-label="发布于">2024年1月5日</span>
+            <span aria-label="新闻来源">示例新闻</span>
+            <span aria-label="摘要">很久以前</span>
+          </div>
+        </body></html>
+        """
+        seen_params = []
+
+        class FakeWeb:
+            def __init__(self, body):
+                self.body = body
+                self.title = ""
+
+            def request(self, method, url, **options):
+                seen_params.append((url, options.get("params")))
+                return mock.Mock(status=200, text=self.body)
+
+        baidu_items = list(engines.baidu_news(FakeWeb(baidu_html), "人工智能", "d"))
+        self.assertEqual([item["url"] for item in baidu_items], ["https://example.cn/fresh"])
+        self.assertIn("gpc", seen_params[0][1])
+        self.assertEqual(seen_params[0][1]["tfflag"], "1")
+
+        bing_xml = """<?xml version="1.0" encoding="utf-8"?>
+        <rss version="2.0" xmlns:News="http://www.bing.com/news">
+          <channel><item>
+            <title>人工智能新动态</title>
+            <link>https://www.bing.com/news/apiclick.aspx?tid=1&amp;url=https%3a%2f%2fnews.example.cn%2fstory%2f42</link>
+            <description>&lt;b&gt;要闻&lt;/b&gt;摘要</description>
+            <pubDate>Thu, 24 Dec 2026 16:00:00 GMT</pubDate>
+            <News:Source>示例日报</News:Source>
+          </item></channel>
+        </rss>"""
+        bing_items = list(engines.bing_news(FakeWeb(bing_xml), "人工智能", "w"))
+        self.assertEqual(bing_items, [{
+            "title": "人工智能新动态",
+            "url": "https://news.example.cn/story/42",
+            "date": "2026-12-24T16:00Z",
+            "source": "示例日报",
+            "snippet": "要闻摘要",
+        }])
+        self.assertEqual(seen_params[1][1]["qft"], 'interval="8"')
+        self.assertIn("bing-news", engines.NEWS)
+
+    def test_web_read_caches_redirected_url_and_reports_offset(self):
+        site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+        site.seen = []
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        self.addCleanup(site.server_close)
+        self.addCleanup(site.shutdown)
+        port = site.server_port
+        real = socket.getaddrinfo
+
+        def lookup(host, *args, **kwargs):
+            return real("127.0.0.1" if host == "public.example" else host, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as data, mock.patch.object(server, "DATA", Path(data)):
+            with server._pages_lock:
+                server._pages.clear()
+            with mock.patch.object(socket, "getaddrinfo", lookup), mock.patch.object(client, "is_public", lambda _: True):
+                first = json.loads(server._call(
+                    "web_read", {"url": f"http://public.example:{port}/to?http://public.example:{port}/a"}
+                )["content"][0]["text"])
+                self.assertEqual(first["offset"], 0)
+                self.assertEqual(first["url"], f"http://public.example:{port}/a")
+                self.assertGreater(first["next_offset"], 0)
+                fetches_after_first = len(site.seen)
+
+                second = json.loads(server._call(
+                    "web_read", {"url": first["url"], "offset": first["next_offset"]}
+                )["content"][0]["text"])
+                self.assertEqual(second["offset"], first["next_offset"])
+                self.assertEqual(len(site.seen), fetches_after_first)
+                if second["next_offset"] is not None:
+                    self.assertGreater(second["next_offset"], second["offset"])
+
+                past_end = json.loads(server._call(
+                    "web_read", {"url": first["url"], "offset": first["total_characters"] + 100}
+                )["content"][0]["text"])
+                self.assertEqual(past_end["text_from_the_site"], "")
+                self.assertIsNone(past_end["next_offset"])
+
 
 if __name__ == "__main__":
     unittest.main()
