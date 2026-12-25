@@ -125,6 +125,8 @@ impl Store {
                         Some(event) => spec.target(event),
                         None if target.is_some() && spec.state == shenko_types::output::ParticipationState::Listen =>
                             Self::input_in_frozen_history_on(tx, &plan.context.source, spec.event_id)?.as_ref().and_then(|event| spec.target(event)),
+                        None if target.is_some() =>
+                            Self::speak_input_in_frozen_history_on(tx, &plan.context.source, spec)?.as_ref().and_then(|event| spec.target(event)),
                         None => None,
                     };
                     let source = source.ok_or_else(invalid)?;

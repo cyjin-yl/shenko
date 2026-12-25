@@ -120,7 +120,8 @@ impl ContextNotebookHandler {
         let op = match op {
             NotebookOp::Read => {
                 ensure!(
-                    expected_revision.is_none() && text.is_none(),
+                    matches!(expected_revision, None | Some(0))
+                        && text.as_deref().is_none_or(str::is_empty),
                     "read accepts no expected_revision or text"
                 );
                 FrozenOp::Read
@@ -140,7 +141,10 @@ impl ContextNotebookHandler {
                 }
             }
             NotebookOp::Clear => {
-                ensure!(text.is_none(), "clear accepts no text");
+                ensure!(
+                    text.as_deref().is_none_or(str::is_empty),
+                    "clear accepts no text"
+                );
                 FrozenOp::Clear {
                     expected_revision: expected_revision
                         .context("clear requires the expected_revision the caller read (0 when there is none)")?,
@@ -148,7 +152,8 @@ impl ContextNotebookHandler {
             }
             NotebookOp::Rollover => {
                 ensure!(
-                    expected_revision.is_none() && text.is_none(),
+                    matches!(expected_revision, None | Some(0))
+                        && text.as_deref().is_none_or(str::is_empty),
                     "rollover accepts no expected_revision or text"
                 );
                 FrozenOp::Rollover
@@ -629,5 +634,42 @@ impl NativeTaskHandler for ContextNotebookHandler {
                 self.settle_write_after_crash(&operation, &attempt, &frozen)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shenko_context_policy::StoreNotesJournal;
+
+    #[test]
+    fn read_and_rollover_accept_default_zero_revision_and_empty_text_only() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-notebook-freeze-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let scope = EntityId::new();
+        let handler = ContextNotebookHandler::new(
+            Arc::clone(&store),
+            Arc::new(StoreNotesJournal::new(Arc::clone(&store), scope)),
+            Arc::new(PolicyRegistry::new()),
+        );
+        assert!(matches!(
+            handler.freeze(serde_json::json!({"op":"read","expected_revision":0,"text":""}), scope)?.op,
+            FrozenOp::Read
+        ));
+        assert!(matches!(
+            handler.freeze(serde_json::json!({"op":"rollover","expected_revision":0}), scope)?.op,
+            FrozenOp::Rollover
+        ));
+        assert!(matches!(
+            handler.freeze(serde_json::json!({"op":"clear","expected_revision":1,"text":""}), scope)?.op,
+            FrozenOp::Clear { expected_revision: 1 }
+        ));
+        assert!(handler.freeze(serde_json::json!({"op":"read","expected_revision":2}), scope).is_err());
+        assert!(handler.freeze(serde_json::json!({"op":"read","text":"non-empty"}), scope).is_err());
+        drop(handler);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
     }
 }

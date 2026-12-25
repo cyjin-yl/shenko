@@ -46,7 +46,9 @@ const MAX_LIST: usize = 32;
 #[serde(deny_unknown_fields)]
 struct ReadInput {
     unit_id: String,
-    revision: String,
+    /// Revision to read; omit (or pass "current"/"latest") for the active revision.
+    #[serde(default)]
+    revision: Option<String>,
 }
 
 /// The source a learned unit was derived from.
@@ -360,9 +362,16 @@ impl CognitionReadHandler {
     fn freeze(&self, value: serde_json::Value) -> Result<FrozenRead> {
         let input: ReadInput = serde_json::from_value(value)?;
         let unit_id = input.unit_id.trim().to_string();
-        let revision = input.revision.trim().to_string();
         ensure!(!unit_id.is_empty() && unit_id.len() <= 128, "unit_id must be 1..=128 characters");
-        ensure!(!revision.is_empty() && revision.len() <= 64, "revision must be 1..=64 characters");
+        let requested = input.revision.as_deref().map(str::trim).unwrap_or("");
+        let revision = if requested.is_empty() || matches!(requested, "current" | "latest") {
+            self.catalog
+                .current_revision(&unit_id)?
+                .unwrap_or_else(|| "current".to_owned())
+        } else {
+            ensure!(requested.len() <= 64, "revision must be 1..=64 characters");
+            requested.to_owned()
+        };
         Ok(FrozenRead {
             schema_version: 1,
             unit_id,
@@ -1334,6 +1343,52 @@ mod tests {
         assert!(normalize_provides(vec!["bad,name".into()]).is_err());
         assert!(normalize_provides(vec!["a".repeat(129)]).is_err());
         assert!(normalize_provides((0..=MAX_LIST).map(|_| "topic.x".into()).collect()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cognition_read_defaults_to_current_revision_and_lists_available_revisions() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-cognition-read-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let node = Arc::new(parking_lot::Mutex::new(shenko_node::Node::open(&dir.join("node"))?));
+        let catalog = Arc::new(CognitionCatalog::new(node));
+        let package = CognitionPackage {
+            unit_id: "awareness.sample".into(),
+            revision: "0.2.0".into(),
+            kind: UnitKind::Awareness,
+            title: "Sample".into(),
+            capability_card: "Short card".into(),
+            why: None,
+            cues: vec![],
+            negative_cues: vec![],
+            applicability: None,
+            knowledge: vec![],
+            provenance_refs: vec![],
+            provides: vec![],
+            dependencies: vec![],
+            learning: None,
+            body: "Body text.".into(),
+            enabled: true,
+            supersedes: vec![],
+            entry_text: "---\nid: awareness.sample\nrevision: 0.2.0\ntitle: Sample\n---\nBody text.\n".into(),
+        };
+        catalog.install(&package, &dir.join("packages"))?;
+        let handler = CognitionReadHandler::new(Arc::clone(&store), Arc::clone(&catalog));
+
+        let omitted = handler.freeze(serde_json::json!({"unit_id": "awareness.sample"}))?;
+        assert_eq!(omitted.revision, "0.2.0");
+        let current = handler.freeze(serde_json::json!({"unit_id": "awareness.sample", "revision": "current"}))?;
+        assert_eq!(current.revision, "0.2.0");
+        assert_eq!(catalog.read(&omitted.unit_id, &omitted.revision)?.revision, "0.2.0");
+
+        let wrong_err = format!("{:#}", catalog.read("awareness.sample", "0.1.0").unwrap_err());
+        assert!(wrong_err.contains("available revisions: 0.2.0"), "{wrong_err}");
+
+        drop(handler);
+        drop(catalog);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }
 }
