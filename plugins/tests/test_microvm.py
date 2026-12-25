@@ -1,0 +1,772 @@
+"""python3 -m unittest plugins/tests/test_microvm.py
+
+End-to-end unit and integration tests for the self-contained `plugins/microvm/` package:
+- Real stdio MCP JSON-RPC protocol & read-only WebUI lens (#689)
+- Pluggable local backends (Linux KVM, macOS HVF/vfkit, Android AVF/crosvm, QEMU-TCG fallback)
+  and low-quota defaults for constrained hosts
+- Dual storage: non-rollbackable persistent disk vs self-contained LayerFS CoW DAG rollback
+- Self-managed images with HTTP Range resume, SHA-256 verification, and rollback
+- WASM <-> MicroVM virtual network, user-mode NAT, runtime-configured host bridge,
+  host-LAN isolation rules, and isolated per-VM SSH provisioning
+- Bounded /home/vm-shared transfer directory boundary enforcement
+- Truthful VM process lifecycle and SSH command execution receipts
+"""
+
+import hashlib
+import http.server
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+PACKAGE = Path(__file__).resolve().parents[1] / "microvm"
+sys.path.insert(0, str(PACKAGE))
+
+import backends
+import config
+import images
+import manager
+import network
+import probe
+import server
+import storage
+
+KNOWN_NODE_KINDS = {
+    "section", "text", "markdown", "code", "table",
+    "compare", "select", "form", "chart", "media", "actions",
+}
+
+FAKE_QEMU = """#!/usr/bin/python3
+import json, signal, sys, time
+running = True
+def stop(*_):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, stop)
+# Record argv next to console.log if present for assertion.
+for i, arg in enumerate(sys.argv):
+    if arg == "-chardev" and i + 1 < len(sys.argv) and "path=" in sys.argv[i + 1]:
+        log_path = sys.argv[i + 1].split("path=", 1)[1]
+        with open(log_path, "w", encoding="utf-8") as f:
+            json.dump(sys.argv, f)
+while running:
+    time.sleep(0.05)
+"""
+
+FAKE_SSH = """#!/usr/bin/python3
+import sys
+command = sys.argv[-1]
+log_path = sys.argv[sys.argv.index("-E") + 1]
+with open(log_path, "a", encoding="utf-8") as log:
+    if command == "refused":
+        print("ssh: connect to host 127.0.0.1 port 22200: Connection refused", file=log)
+        sys.exit(255)
+    print("debug1: Sending command: " + command, file=log)
+    if command == "lost":
+        print("Connection to 127.0.0.1 closed by remote host.", file=log)
+        sys.exit(255)
+    if command == "long":
+        print("begin" + "x" * 250000 + "end")
+    else:
+        print("vm-ok:" + command)
+    print(sys.stdin.read(), file=sys.stderr, end="")
+    print("debug1: client_input_channel_req: channel 0 rtype exit-status reply 0", file=log)
+sys.exit(0 if command != "fail3" else 3)
+"""
+
+
+def _validate_lens_nodes(testcase: unittest.TestCase, nodes: list) -> None:
+    seen = set()
+
+    def walk(node: dict) -> None:
+        nid = node.get("node_id", "")
+        testcase.assertTrue(bool(nid), "empty node_id")
+        testcase.assertNotIn(nid, seen, f"duplicate node_id {nid}")
+        seen.add(nid)
+        testcase.assertIn(node.get("kind"), KNOWN_NODE_KINDS)
+        testcase.assertIsInstance(node.get("props"), dict)
+        testcase.assertNotIn("action", node, "plugin lens page must not carry actions")
+        for child in node.get("children", []):
+            walk(child)
+
+    testcase.assertIsInstance(nodes, list)
+    testcase.assertGreater(len(nodes), 0)
+    for item in nodes:
+        walk(item)
+
+
+class _ImageHTTPHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        srv = self.server
+        body = srv.files.get(self.path)
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        rng = self.headers.get("Range")
+        start = 0
+        if rng and rng.startswith("bytes=") and rng.endswith("-"):
+            start = int(rng[6:-1])
+        srv.requests.append((self.path, rng))
+        if start > 0:
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{len(body) - 1}/{len(body)}")
+        else:
+            self.send_response(200)
+        # Cut the first request halfway to exercise HTTP Range resume.
+        if srv.cut_once:
+            srv.cut_once = False
+            chunk = body[start : start + max(1, (len(body) - start) // 2)]
+        else:
+            chunk = body[start:]
+        self.send_header("Content-Length", str(len(body) - start))
+        self.end_headers()
+        self.wfile.write(chunk)
+
+    def log_message(self, *_):
+        pass
+
+
+class MicroVmPluginTests(unittest.TestCase):
+    def _make_shenko_tree(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "home").mkdir()
+        (root / "shenko.db").write_bytes(b"sqlite-secret")
+        (root / "node.sqlite3").write_bytes(b"node-secret")
+        plugin_data = root / "plugins" / "microvm" / "data"
+        plugin_data.mkdir(parents=True)
+        return root, plugin_data
+
+    def test_manifest_mcp_stdio_and_lens_page(self):
+        manifest = json.loads((PACKAGE / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema"], "shenko.plugin.v1")
+        self.assertEqual(manifest["id"], "microvm")
+        self.assertEqual(manifest["provides"]["lens"], {"title": "MicroVM", "mcp_tool": "page"})
+        cmds = {t["command"]["name"] for t in manifest["tools"]}
+        self.assertIn("vm", cmds)
+        self.assertIn("vm-ssh", cmds)
+        self.assertIn("vm-status", cmds)
+        for tool in manifest["tools"]:
+            for req in tool["input_schema"].get("required", []):
+                self.assertIn(f'"{req}"', tool["description"])
+
+        _, plugin_data = self._make_shenko_tree()
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "SHENKO_PLUGIN_DATA": str(plugin_data),
+        }
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(PACKAGE / "server.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+        )
+        def _close_proc():
+            proc.terminate()
+            proc.wait(timeout=5)
+            for s in (proc.stdin, proc.stdout, proc.stderr):
+                if s is not None:
+                    s.close()
+
+        self.addCleanup(_close_proc)
+
+        def rpc(req_id, method, params=None):
+            msg = {"jsonrpc": "2.0", "id": req_id, "method": method}
+            if params is not None:
+                msg["params"] = params
+            proc.stdin.write(json.dumps(msg) + "\n")
+            proc.stdin.flush()
+            return json.loads(proc.stdout.readline())
+
+        init = rpc(1, "initialize", {})
+        self.assertEqual(init["result"]["serverInfo"]["name"], "microvm")
+        self.assertEqual(rpc(2, "ping")["result"], {})
+        listed = {t["name"] for t in rpc(3, "tools/list")["result"]["tools"]}
+        self.assertEqual(listed, {"microvm_status", "microvm_manage", "microvm_exec", "microvm_pty", "microvm_pty_read", "page"})
+
+        status_resp = rpc(4, "tools/call", {"name": "microvm_status", "arguments": {}})
+        self.assertFalse(status_resp["result"]["isError"])
+        status_payload = json.loads(status_resp["result"]["content"][0]["text"])
+        self.assertFalse(status_payload["host"]["external_hypervisor_required"])
+        self.assertEqual(status_payload["shared_transfer_dir"]["wasm_guest_path"], "/home/vm-shared")
+
+        for idx, locale in ((5, "zh-CN"), (6, "en-US")):
+            page_resp = rpc(idx, "tools/call", {"name": "page", "arguments": {"locale": locale}})
+            self.assertFalse(page_resp["result"]["isError"])
+            nodes = page_resp["result"]["structuredContent"]["nodes"]
+            _validate_lens_nodes(self, nodes)
+
+    def test_pluggable_backends_acceleration_and_low_quota(self):
+        _, plugin_data = self._make_shenko_tree()
+        cfg = config.PluginConfig.load(plugin_data)
+
+        # 1) Linux host where /dev/kvm exists but is inaccessible -> honest software_tcg fallback.
+        linux_no_kvm_perm = {
+            "os": "linux",
+            "arch": "x86_64",
+            "is_android": False,
+            "hardware_virt": {"kind": "kvm", "present": True, "accessible": False, "reason": "permission denied"},
+            "binaries": {"qemu-system-x86_64": "/usr/bin/qemu-system-x86_64"},
+            "resources": {"cpu_count": 6, "mem_total_mib": 5863, "mem_available_mib": 5322, "disk_free_mib": 7900},
+        }
+        drv, sel = backends.select_backend(linux_no_kvm_perm, "auto")
+        self.assertEqual(drv.name, "qemu-tcg")
+        self.assertEqual(sel["acceleration"], "software_tcg")
+        self.assertFalse(sel["hardware_accelerated"])
+
+        # Low-quota defaults on a 6 vCPU / 5.8 GiB RAM / 7.9 GiB disk host stay safe (1 vCPU, 512 MiB, 2048 MiB).
+        quota = config.recommend_quota(linux_no_kvm_perm["resources"], cfg)
+        self.assertEqual(quota["vcpus"], 1)
+        self.assertLessEqual(quota["memory_mib"], 512)
+        self.assertLessEqual(quota["disk_mib"], 2048)
+
+        # 2) Linux host with accessible KVM selects qemu-kvm.
+        linux_kvm = {
+            **linux_no_kvm_perm,
+            "hardware_virt": {"kind": "kvm", "present": True, "accessible": True, "reason": "/dev/kvm rw"},
+        }
+        drv, sel = backends.select_backend(linux_kvm, "auto")
+        self.assertEqual(drv.name, "qemu-kvm")
+        self.assertEqual(sel["acceleration"], "kvm")
+        self.assertTrue(sel["hardware_accelerated"])
+
+        # 3) macOS arm64 with vfkit selects apple-vf (HVF) and honestly reports raw-disk-only (no qcow2 backing).
+        macos_probe = {
+            "os": "darwin",
+            "arch": "aarch64",
+            "is_android": False,
+            "hardware_virt": {"kind": "hvf", "present": True, "accessible": True, "reason": "HVF"},
+            "binaries": {"vfkit": "/opt/homebrew/bin/vfkit"},
+            "resources": {"cpu_count": 8, "mem_total_mib": 16384, "mem_available_mib": 10000, "disk_free_mib": 50000},
+        }
+        drv, sel = backends.select_backend(macos_probe, "auto")
+        self.assertEqual(drv.name, "apple-vf")
+        self.assertEqual(sel["acceleration"], "hvf")
+        self.assertFalse(drv.supports_qcow2_disk(macos_probe))
+
+        macos_qemu_hvf = {
+            **macos_probe,
+            "binaries": {"qemu-system-aarch64": "/opt/homebrew/bin/qemu-system-aarch64"},
+        }
+        drv_hvf, _ = backends.select_backend(macos_qemu_hvf, "auto")
+        self.assertEqual(drv_hvf.name, "apple-vf")
+        self.assertTrue(drv_hvf.supports_qcow2_disk(macos_qemu_hvf))
+
+        # 4) Android aarch64 phone selects android-avf (AVF / pKVM), or software TCG if AVF missing.
+        android_avf = {
+            "os": "linux",
+            "arch": "aarch64",
+            "is_android": True,
+            "hardware_virt": {"kind": "avf", "present": True, "accessible": True, "reason": "AVF"},
+            "binaries": {"vm": "/apex/com.android.virt/bin/vm"},
+            "resources": {"cpu_count": 8, "mem_total_mib": 8192, "mem_available_mib": 3500, "disk_free_mib": 12000},
+        }
+        drv, sel = backends.select_backend(android_avf, "auto")
+        self.assertEqual(drv.name, "android-avf")
+        self.assertEqual(sel["acceleration"], "avf")
+
+        android_tcg = {
+            **android_avf,
+            "hardware_virt": {"kind": "none", "present": False, "accessible": False, "reason": "no avf"},
+            "binaries": {"qemu-system-aarch64": "/data/data/com.termux/files/usr/bin/qemu-system-aarch64"},
+        }
+        drv, sel = backends.select_backend(android_tcg, "auto")
+        self.assertEqual(drv.name, "qemu-tcg")
+        self.assertEqual(sel["acceleration"], "software_tcg")
+
+    def test_storage_persistent_vs_layerfs_dag_rollback(self):
+        _, plugin_data = self._make_shenko_tree()
+        # Force portable overlay_tree (qemu_img_bin="") so the test verifies CoW file deltas & whiteouts directly.
+        store = storage.VMStorage(plugin_data / "storage", qemu_img_bin="")
+        store.qemu_img = None
+
+        # 1) Non-rollbackable persistent mode.
+        p_meta = store.provision("persist-vm", storage_mode="persistent", disk_mib=256)
+        self.assertFalse(p_meta["rollback_supported"])
+        self.assertEqual(p_meta["storage_mode"], "persistent")
+        with self.assertRaises(storage.StorageError):
+            store.snapshot("persist-vm", label="nope")
+        with self.assertRaises(storage.StorageError):
+            store.rollback("persist-vm", "snap-base")
+        self.assertFalse(store.list_snapshots("persist-vm")["rollback_supported"])
+
+        # 2) Self-contained LayerFS CoW DAG (overlay_tree fallback without qemu-img).
+        # Must honestly report root_disk_rollback_supported=False / rollback_scope='overlay_tree_only'
+        # while still supporting CoW DAG snapshots and pointer-switch rollback on overlay files.
+        l_meta = store.provision("layer-vm", storage_mode="layerfs", disk_mib=256)
+        self.assertTrue(l_meta["dag_rollback_supported"])
+        self.assertFalse(l_meta["root_disk_rollback_supported"])
+        self.assertFalse(l_meta["rollback_supported"])
+        self.assertEqual(l_meta["rollback_scope"], "overlay_tree_only")
+        self.assertEqual(l_meta["cow_mechanism"], "overlay_tree")
+
+        store.write_overlay_file("layer-vm", "etc/app.conf", b"v1")
+        store.write_overlay_file("layer-vm", "var/keep.txt", b"hello")
+        s1 = store.snapshot("layer-vm", label="v1-clean")["snapshot"]["id"]
+
+        store.write_overlay_file("layer-vm", "etc/app.conf", b"v2-broken")
+        store.delete_overlay_file("layer-vm", "var/keep.txt")
+        self.assertEqual(store.read_overlay_tree("layer-vm"), {"etc/app.conf": b"v2-broken"})
+        s2 = store.snapshot("layer-vm", label="v2-broken")["snapshot"]["id"]
+
+        # Uncommitted dirty write discarded on rollback.
+        store.write_overlay_file("layer-vm", "tmp/dirty", b"scratch")
+        rb = store.rollback("layer-vm", s1)
+        self.assertEqual(rb["active_head"], s1)
+        self.assertEqual(rb["rolled_back_from"], s2)
+        self.assertEqual(store.read_overlay_tree("layer-vm"), {"etc/app.conf": b"v1", "var/keep.txt": b"hello"})
+
+        # Prior branch s2 is preserved in the DAG (never silently erased) and can be switched back to!
+        dag = store.list_snapshots("layer-vm")
+        self.assertIn(s2, dag["branches"].values())
+        store.rollback("layer-vm", s2)
+        self.assertEqual(store.read_overlay_tree("layer-vm"), {"etc/app.conf": b"v2-broken"})
+
+    def test_self_managed_images_resume_sha256_and_rollback(self):
+        _, plugin_data = self._make_shenko_tree()
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ImageHTTPHandler)
+        v1_bytes = b"ALPINE-V1-IMAGE" * 4096
+        v2_bytes = b"ALPINE-V2-IMAGE" * 4096
+        v1_sha = hashlib.sha256(v1_bytes).hexdigest()
+        v2_sha = hashlib.sha256(v2_bytes).hexdigest()
+        srv.files = {"/v1.qcow2": v1_bytes, "/v2.qcow2": v2_bytes}
+        srv.requests = []
+        srv.cut_once = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base = f"http://127.0.0.1:{srv.server_port}"
+
+        img_store = images.ImageStore(plugin_data, spare_bytes=0)
+
+        # Reject path traversal and non-allowlisted disk formats without touching outside directories.
+        outside_canary = plugin_data / "images" / "escape" / "keep"
+        outside_canary.mkdir(parents=True, exist_ok=True)
+        (outside_canary / "sentinel.txt").write_text("do-not-delete", encoding="utf-8")
+
+        for bad_kwargs in (
+            {"image_id": "../escape", "url": f"{base}/v1.qcow2", "sha256": v1_sha},
+            {"image_id": "/tmp/escape", "url": f"{base}/v1.qcow2", "sha256": v1_sha},
+            {"image_id": "a/b", "url": f"{base}/v1.qcow2", "sha256": v1_sha},
+            {"image_id": "alpine-test", "url": f"{base}/v1.qcow2", "sha256": v1_sha, "version": "../../x"},
+            {"image_id": "alpine-test", "url": f"{base}/v1.qcow2", "sha256": v1_sha, "version": "../escape"},
+            {"image_id": "alpine-test", "url": f"{base}/v1.qcow2", "sha256": v1_sha, "disk_format": "vmdk"},
+            {"image_id": "alpine-test", "url": f"{base}/v1.qcow2", "sha256": v1_sha, "disk_format": "raw/../../x"},
+        ):
+            with self.assertRaises(images.ImageError, msg=f"should reject {bad_kwargs}"):
+                img_store.pull(**bad_kwargs)
+        for bad_id in ("../escape", "/tmp/escape", "a/b"):
+            with self.assertRaises(images.ImageError):
+                img_store.rollback(bad_id)
+            with self.assertRaises(images.ImageError):
+                img_store.get_installed(bad_id)
+        self.assertTrue((outside_canary / "sentinel.txt").is_file())
+
+        # Reject missing or mismatched SHA-256.
+        with self.assertRaises(images.ImageError):
+            img_store.pull(image_id="alpine-test", url=f"{base}/v1.qcow2", sha256="0" * 64)
+
+        # Pull v1 with mid-download cut -> resumes via Range header and verifies SHA-256.
+        srv.cut_once = True
+        r1 = img_store.pull(image_id="alpine-test", url=f"{base}/v1.qcow2", sha256=v1_sha, version="1.0")
+        self.assertEqual(r1["outcome"], "installed")
+        self.assertTrue(any(rng and rng.startswith("bytes=") for _, rng in srv.requests))
+
+        # Pull v2 -> keeps v1 as previous for rollback.
+        r2 = img_store.pull(image_id="alpine-test", url=f"{base}/v2.qcow2", sha256=v2_sha, version="2.0")
+        self.assertEqual(r2["outcome"], "installed")
+        self.assertEqual(r2["previous"]["sha256"], v1_sha)
+
+        # Rollback restores v1 after re-verifying SHA-256.
+        rb = img_store.rollback("alpine-test")
+        self.assertEqual(rb["image"]["sha256"], v1_sha)
+        self.assertEqual(rb["previous"]["sha256"], v2_sha)
+
+    def test_virtual_network_uplinks_and_isolated_wasm_ssh(self):
+        shenko_root, plugin_data = self._make_shenko_tree()
+        cfg = config.PluginConfig.load(plugin_data)
+        net = network.VirtualNetworkManager(cfg)
+
+        # 1) Default portable user_nat with host-LAN anti-leakage + isolated per-VM SSH keys.
+        plan = net.provision_vm_network(
+            vm_name="devbox",
+            network_mode="user_nat",
+            bridge=None,
+            used_ports=set(),
+        )
+        self.assertTrue(plan["outside_network"])
+        self.assertTrue(plan["rootless_portable"])
+        self.assertTrue(plan["block_host_lan"])
+        self.assertEqual(plan["host_lan_enforcement"], "guest_firewall_best_effort")
+        self.assertIn("best-effort", plan["host_lan_note"].lower())
+        self.assertEqual(plan["ssh_host"], "127.0.0.1")
+        self.assertEqual(os.stat(plan["ssh_private_key_path"]).st_mode & 0o777, 0o600)
+
+        # Cloud-init seeds authorized_keys, pinned host key, /shared mount, and host-LAN nftables guard.
+        user_data = (Path(plan["seed_dir"]) / "user-data").read_text(encoding="utf-8")
+        self.assertIn(plan["ssh_public_key"], user_data)
+        self.assertIn("shenko_shared /shared", user_data)
+        self.assertIn("10.0.0.0/8", user_data)
+        self.assertIn("100.64.0.0/10", user_data)
+
+        # known_hosts pins the exact guest host key (no TOFU).
+        kh = Path(plan["known_hosts_path"]).read_text(encoding="utf-8")
+        self.assertIn(f"[127.0.0.1]:{plan['ssh_host_port']} {plan['ssh_host_public_key']}", kh)
+
+        # Exporting WASM key puts ONLY this VM's key in managed /home/.ssh/microvm/ with mode 0600.
+        exported = net.export_wasm_ssh_key("devbox", plan)
+        self.assertTrue(Path(exported["host_key_path"]).is_file())
+        self.assertEqual(os.stat(exported["host_key_path"]).st_mode & 0o777, 0o600)
+        self.assertEqual(exported["wasm_guest_key_path"], "/home/.ssh/microvm/devbox_ed25519")
+        info = net.build_ssh_info("devbox", plan, wasm_export=exported)
+        self.assertEqual(info["wasi_exec_network_grant"]["host"], "127.0.0.1")
+        self.assertEqual(info["wasi_exec_network_grant"]["port"], plan["ssh_host_port"])
+        self.assertEqual(info["ssh_wasi_connection"]["host_public_key"], plan["ssh_host_public_key"])
+        self.assertIn(str(plugin_data / "ssh" / "ssh_config"), info["ssh_hosts_include_line"])
+
+        # 2) host_bridge mode refuses unconfigured or nonexistent link, accepts real link (e.g. loopback `lo`).
+        with self.assertRaises(network.NetworkError):
+            net.provision_vm_network(vm_name="badbr", network_mode="host_bridge", bridge="nonexistent-br99", used_ports=set())
+        if Path("/sys/class/net/lo").exists():
+            br_plan = net.provision_vm_network(vm_name="bridged", network_mode="host_bridge", bridge="lo", used_ports={plan["ssh_host_port"]})
+            self.assertEqual(br_plan["bridge"], "lo")
+            self.assertTrue(br_plan["outside_network"])
+            self.assertNotEqual(br_plan["ssh_host_port"], plan["ssh_host_port"])
+
+    def test_bounded_shared_transfer_mount_isolation(self):
+        shenko_root, plugin_data = self._make_shenko_tree()
+        cfg = config.PluginConfig.load(plugin_data)
+
+        # Default inside a Shenko data_dir resolves cleanly to <data_dir>/home/vm-shared.
+        shared = config.resolve_shared_dir(cfg)
+        self.assertEqual(Path(shared["host_path"]), (shenko_root / "home" / "vm-shared").resolve())
+        self.assertEqual(shared["wasm_guest_path"], "/home/vm-shared")
+        self.assertEqual(shared["vm_guest_path"], "/shared")
+
+        # Broad/secret/database targets are strictly refused.
+        for bad in (
+            Path("/"),
+            shenko_root,
+            shenko_root / "home",
+            shenko_root / "home" / ".ssh",
+            shenko_root / "cas",
+            shenko_root / "plugins",
+        ):
+            bad_cfg = config.PluginConfig(data_dir=plugin_data, shared_dir=bad)
+            with self.assertRaises(config.ConfigError, msg=f"should refuse {bad}"):
+                config.resolve_shared_dir(bad_cfg)
+
+    def test_vm_lifecycle_and_truthful_ssh_exec(self):
+        _, plugin_data = self._make_shenko_tree()
+        bin_dir = plugin_data / "bin"
+        bin_dir.mkdir(parents=True)
+        arch = probe.normalize_arch()
+        fake_qemu = bin_dir / f"qemu-system-{arch}"
+        fake_qemu.write_text(FAKE_QEMU, encoding="utf-8")
+        fake_qemu.chmod(0o755)
+        fake_ssh = bin_dir / "ssh"
+        fake_ssh.write_text(FAKE_SSH, encoding="utf-8")
+        fake_ssh.chmod(0o755)
+
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}):
+            mgr = manager.MicroVmManager(plugin_data)
+            created = mgr.manage({
+                "action": "create",
+                "name": "trial",
+                "storage_mode": "layerfs",
+                "network_mode": "user_nat",
+                "backend": "qemu-tcg",
+                "vcpus": 1,
+                "memory_mib": 256,
+                "disk_mib": 256,
+            })
+            self.assertEqual(created["outcome"], "created")
+            self.assertTrue(created["vm"]["layerfs_dag_supported"])
+            self.assertEqual(created["vm"]["host_lan_enforcement"], "guest_firewall_best_effort")
+            expected_root_rb = created["vm"]["cow_mechanism"] == "qcow2_backing"
+            self.assertEqual(created["vm"]["rollback_supported"], expected_root_rb)
+
+            started = mgr.manage({"action": "start", "name": "trial"})
+            self.assertEqual(started["outcome"], "started")
+            self.assertEqual(started["vm"]["state"], "running")
+            self.assertEqual(started["vm"]["acceleration"], "software_tcg")
+
+            # Verify launch argv mounts ONLY bounded /home/vm-shared and pins SSH to 127.0.0.1.
+            console_log = plugin_data / "runtime" / "trial" / "console.log"
+            argv = json.loads(console_log.read_text(encoding="utf-8"))
+            self.assertTrue(any("mount_tag=shenko_shared" in a for a in argv))
+            self.assertTrue(any("hostfwd=tcp:127.0.0.1:" in a for a in argv))
+            self.assertFalse(any("0.0.0.0" in a for a in argv))
+
+            # Calling start again is idempotent (and does not deadlock on vms.lock).
+            again = mgr.manage({"action": "start", "name": "trial"})
+            self.assertEqual(again["outcome"], "already_running")
+
+            # Truthful SSH execution receipts: refused, lost (unknown), exited, and bounded long output.
+            refused = mgr.exec_ssh({"name": "trial", "command": "refused"})
+            lost = mgr.exec_ssh({"name": "trial", "command": "lost"})
+            ok = mgr.exec_ssh({"name": "trial", "command": "uname", "stdin": "hi"})
+            fail3 = mgr.exec_ssh({"name": "trial", "command": "fail3"})
+            long_out = mgr.exec_ssh({"name": "trial", "command": "long"})
+
+            self.assertEqual(refused["ended"], "not_connected")
+            self.assertIsNone(refused["exit_code"])
+            self.assertEqual(lost["ended"], "connection_lost")
+            self.assertIsNone(lost["exit_code"])
+            self.assertEqual((ok["ended"], ok["exit_code"], ok["stderr"]), ("exited", 0, "hi"))
+            self.assertEqual((fail3["ended"], fail3["exit_code"]), ("exited", 3))
+            self.assertIn("bytes left out", long_out["stdout"])
+            self.assertLess(len(json.dumps(long_out)), manager.ANSWER_BYTES)
+
+            # Lens page renders the live VM and recent activity cleanly without actions.
+            page = server.render_page(mgr, {"locale": "en-US"})
+            _validate_lens_nodes(self, page["nodes"])
+
+            # Stop, take snapshot while stopped, then destroy (shared transfer dir stays intact).
+            stopped = mgr.manage({"action": "stop", "name": "trial"})
+            self.assertEqual(stopped["outcome"], "stopped")
+            snapped = mgr.manage({"action": "snapshot", "name": "trial", "label": "post-run"})
+            self.assertTrue(snapped["dag_rollback_supported"])
+            self.assertEqual(snapped["rollback_supported"], expected_root_rb)
+            destroyed = mgr.manage({"action": "destroy", "name": "trial"})
+            self.assertEqual(destroyed["outcome"], "destroyed")
+            self.assertTrue(Path(created["vm"]["shared_mount"]["host_path"]).is_dir())
+
+    def test_quota_safety_caps_prevent_host_oom(self):
+        _, plugin_data = self._make_shenko_tree()
+        bin_dir = plugin_data / "bin"
+        bin_dir.mkdir(parents=True)
+        arch = probe.normalize_arch()
+        fake_qemu = bin_dir / f"qemu-system-{arch}"
+        fake_qemu.write_text(FAKE_QEMU, encoding="utf-8")
+        fake_qemu.chmod(0o755)
+
+        constrained_probe = {
+            "os": "linux",
+            "arch": arch,
+            "is_android": False,
+            "hardware_virt": {"kind": "kvm", "present": True, "accessible": False, "reason": "no rw"},
+            "binaries": {f"qemu-system-{arch}": str(fake_qemu), "ssh-keygen": "/usr/bin/ssh-keygen"},
+            "resources": {
+                "cpu_count": 6,
+                "mem_total_mib": 5863,
+                "mem_available_mib": 3000,
+                "disk_total_mib": 37000,
+                "disk_free_mib": 4000,
+            },
+            "external_hypervisor_required": False,
+        }
+
+        with mock.patch.object(manager, "probe_host", return_value=constrained_probe):
+            mgr = manager.MicroVmManager(plugin_data)
+
+            # Oversized memory_mib (exceeds 3000 - 1024 = 1976 MiB), vcpus (> 5), and disk_mib (> 4000 - 1536 = 2464).
+            with self.assertRaises(manager.MicroVmError):
+                mgr.manage({"action": "create", "name": "oom-vm", "memory_mib": 32768, "vcpus": 1, "disk_mib": 512})
+            with self.assertRaises(manager.MicroVmError):
+                mgr.manage({"action": "create", "name": "cpu-vm", "memory_mib": 512, "vcpus": 6, "disk_mib": 512})
+            with self.assertRaises(manager.MicroVmError):
+                mgr.manage({"action": "create", "name": "disk-vm", "memory_mib": 512, "vcpus": 1, "disk_mib": 3500})
+
+            # Two 1200 MiB VMs can each fit individually (1200 <= 1976), but starting the second
+            # while the first is running exceeds cumulative safe RAM (1976 - 1200 = 776 < 1200).
+            mgr.manage({"action": "create", "name": "vm-a", "memory_mib": 1200, "vcpus": 1, "disk_mib": 512, "backend": "qemu-tcg"})
+            mgr.manage({"action": "create", "name": "vm-b", "memory_mib": 1200, "vcpus": 1, "disk_mib": 512, "backend": "qemu-tcg"})
+            try:
+                started_a = mgr.manage({"action": "start", "name": "vm-a"})
+                self.assertEqual(started_a["outcome"], "started")
+                with self.assertRaises(manager.MicroVmError):
+                    mgr.manage({"action": "start", "name": "vm-b"})
+            finally:
+                mgr.manage({"action": "stop", "name": "vm-a", "force": True})
+
+            # Explicit config.json max_memory_mib cap is also enforced.
+            config.write_json(plugin_data / "config.json", {"max_memory_mib": 512})
+            mgr.refresh_probe()
+            with self.assertRaises(manager.MicroVmError):
+                mgr.manage({"action": "create", "name": "cap-vm", "memory_mib": 768, "vcpus": 1, "disk_mib": 512})
+
+    def test_interactive_background_pty_oauth_flow_ring_buffer_and_cleanup(self):
+        """Interactive background PTY: mock OAuth CLI, streaming read, write, signal, ring buffer & cleanup."""
+        _, plugin_data = self._make_shenko_tree()
+        bin_dir = plugin_data / "bin"
+        bin_dir.mkdir(parents=True)
+        arch = probe.normalize_arch()
+        fake_qemu = bin_dir / f"qemu-system-{arch}"
+        fake_qemu.write_text(FAKE_QEMU, encoding="utf-8")
+        fake_qemu.chmod(0o755)
+
+        fake_pty_ssh = bin_dir / "ssh"
+        fake_pty_ssh.write_text(
+            """#!/usr/bin/python3
+import os, signal, sys, time
+# Confined SSH must always pass -F <ssh_config> and -tt for PTY sessions.
+assert "-F" in sys.argv and "-tt" in sys.argv, f"missing confined flags: {sys.argv}"
+cmd = sys.argv[-1]
+if cmd == "agently-cli auth login":
+    print("Open this URL to authorize: https://auth.example.test/oauth?code=DEMO-4860", flush=True)
+    line = sys.stdin.readline().strip()
+    print(f"Authorization complete ({line}): token saved.", flush=True)
+    sys.exit(0)
+if cmd == "flood":
+    for i in range(200):
+        print(f"LINE-{i:04d}-" + ("A" * 40), flush=True)
+    sys.exit(0)
+if cmd == "hang":
+    caught = []
+    def on_int(*_):
+        print("CAUGHT_SIGINT", flush=True)
+        sys.exit(130)
+    signal.signal(signal.SIGINT, on_int)
+    print("READY_TO_WAIT", flush=True)
+    while True:
+        time.sleep(0.05)
+print("UNKNOWN:" + cmd, flush=True)
+sys.exit(1)
+""",
+            encoding="utf-8",
+        )
+        fake_pty_ssh.chmod(0o755)
+
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}):
+            mgr = manager.MicroVmManager(plugin_data)
+            self.addCleanup(mgr.shutdown)
+            created = mgr.manage({
+                "action": "create",
+                "name": "ptybox",
+                "storage_mode": "layerfs",
+                "network_mode": "user_nat",
+                "backend": "qemu-tcg",
+                "vcpus": 1,
+                "memory_mib": 256,
+                "disk_mib": 256,
+            })
+            # Verify MCP HTTP loopback forwarded port is allocated alongside SSH.
+            net_info = mgr.network_info("ptybox")["network"]
+            self.assertEqual(net_info["mcp_host"], "127.0.0.1")
+            self.assertGreaterEqual(net_info["mcp_host_port"], 23200)
+            self.assertTrue(any(fp["purpose"] == "mcp_http" for fp in net_info["forwarded_ports"]))
+
+            # Nonexistent VM must be rejected (zero host execution).
+            with self.assertRaises(manager.MicroVmError):
+                mgr.pty_action({"action": "pty_start", "name": "no-such-vm", "command": "agently-cli auth login"})
+
+            # 1) Start mock interactive OAuth CLI and read OAuth URL immediately while still running!
+            started = mgr.pty_action({
+                "action": "pty_start",
+                "name": "ptybox",
+                "command": "agently-cli auth login",
+                "initial_wait_ms": 1500,
+            })
+            sid = started["session_id"]
+            self.assertTrue(started["running"], f"expected live OAuth process: {started}")
+            self.assertIsNone(started["exit_code"])
+            self.assertIn("https://auth.example.test/oauth?code=DEMO-4860", started["output"])
+            cursor = started["next_offset"]
+            self.assertGreater(cursor, 0)
+
+            # Read-only lens & pty_list show the running session with zero actions.
+            listed = mgr.pty_read_only({})
+            self.assertEqual(listed["running_count"], 1)
+            self.assertEqual(listed["sessions"][0]["session_id"], sid)
+            page = server.render_page(mgr, {"locale": "en-US"})
+            _validate_lens_nodes(self, page["nodes"])
+            self.assertIn(sid, json.dumps(page))
+
+            # Simulate user completing OAuth -> send confirmation via pty_write, observe incremental output & exit 0.
+            wrote = mgr.pty_action({
+                "action": "pty_write",
+                "session_id": sid,
+                "data": "approved",
+                "append_newline": True,
+            })
+            self.assertGreater(wrote["written_bytes"], 0)
+
+            combined = ""
+            final_snap = mgr.pty_read_only({"session_id": sid, "offset": cursor, "wait_ms": 3000})
+            combined += final_snap["output"]
+            for _ in range(10):
+                if not final_snap["running"]:
+                    break
+                final_snap = mgr.pty_read_only({"session_id": sid, "offset": final_snap["next_offset"], "wait_ms": 1000})
+                combined += final_snap["output"]
+            self.assertIn("Authorization complete", combined)
+            self.assertIn("token saved.", combined)
+            self.assertFalse(final_snap["running"])
+            self.assertEqual(final_snap["exit_code"], 0)
+
+            # 2) Bounded ring buffer truncation & incremental cursor correctness.
+            import pty_sessions
+            small_pty = pty_sessions.PtySessionManager(max_buffer_bytes=2048, exited_retention_secs=60)
+            self.addCleanup(small_pty.shutdown)
+            mgr.pty.shutdown()
+            mgr.pty = small_pty
+
+            flood = mgr.pty_action({
+                "action": "pty_start",
+                "name": "ptybox",
+                "command": "flood",
+                "initial_wait_ms": 2000,
+            })
+            flood_sid = flood["session_id"]
+            # Wait for flood process to exit completely.
+            snap = mgr.pty_read_only({"session_id": flood_sid, "offset": 0, "wait_ms": 2000})
+            while snap["running"]:
+                snap = mgr.pty_read_only({"session_id": flood_sid, "offset": snap["next_offset"], "wait_ms": 500})
+            full_check = mgr.pty_read_only({"session_id": flood_sid, "offset": 0})
+            self.assertTrue(full_check["truncated"])
+            self.assertGreater(full_check["base_offset"], 0)
+            self.assertGreater(full_check["dropped_bytes"], 0)
+            self.assertLessEqual(full_check["total_bytes"] - full_check["base_offset"], 2048)
+
+            # 3) Signal (SIGINT) & stop cleanup.
+            hang = mgr.pty_action({
+                "action": "pty_start",
+                "name": "ptybox",
+                "command": "hang",
+                "initial_wait_ms": 1500,
+            })
+            hang_sid = hang["session_id"]
+            self.assertTrue(hang["running"])
+            self.assertIn("READY_TO_WAIT", hang["output"])
+            sig = mgr.pty_action({"action": "pty_signal", "session_id": hang_sid, "signal": "SIGINT"})
+            self.assertTrue(sig["delivered"])
+            sig_out = ""
+            after_sig = mgr.pty_read_only({"session_id": hang_sid, "offset": hang["next_offset"], "wait_ms": 2000})
+            sig_out += after_sig["output"]
+            for _ in range(10):
+                if not after_sig["running"]:
+                    break
+                after_sig = mgr.pty_read_only({"session_id": hang_sid, "offset": after_sig["next_offset"], "wait_ms": 500})
+                sig_out += after_sig["output"]
+            self.assertIn("CAUGHT_SIGINT", sig_out)
+            self.assertFalse(after_sig["running"])
+            self.assertEqual(after_sig["exit_code"], 130)
+
+            # 4) Explicit pty_stop terminates a running session and releases master FD cleanly.
+            hang2 = mgr.pty_action({
+                "action": "pty_start",
+                "name": "ptybox",
+                "command": "hang",
+                "initial_wait_ms": 1000,
+            })
+            self.assertTrue(hang2["running"])
+            stopped = mgr.pty_action({"action": "pty_stop", "session_id": hang2["session_id"], "remove": True})
+            self.assertEqual(stopped["outcome"], "stopped")
+            self.assertFalse(stopped["running"])
+            with self.assertRaises(pty_sessions.PtyError):
+                mgr.pty_read_only({"session_id": hang2["session_id"]})
+
+
+if __name__ == "__main__":
+    unittest.main()

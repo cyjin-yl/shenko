@@ -5,11 +5,13 @@
 //! accessibility domain in this adapter, so the AX path honestly reports
 //! "unavailable" instead of inventing nodes.
 use super::protocol::{
-    AxNode, BrowserProtocol, Cookie, FaultStage, NAVIGATE_TIMEOUT, NavOutcome, STEER_TIMEOUT, TabHandle, TabInfo,
-    WsClient, fault, fault_stage, script_value,
+    AxNode, BrowserProtocol, Cookie, DownloadEvent, FaultStage, KeyModifier, MouseButton,
+    NAVIGATE_TIMEOUT, NavOutcome, STEER_TIMEOUT, TabHandle, TabInfo, WsClient, fault, fault_stage,
+    parse_key_combo, script_value,
 };
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 /// A real WebDriver BiDi client bound to one Firefox-family browser process.
@@ -19,6 +21,7 @@ pub struct BidiClient {
     product: String,
     session_id: String,
     notices: Arc<Mutex<Vec<String>>>,
+    downloads: Arc<Mutex<Vec<DownloadEvent>>>,
 }
 
 impl BidiClient {
@@ -40,18 +43,83 @@ impl BidiClient {
         ws.request("session.subscribe", json!({"events": ["browsingContext.userPromptOpened"]}), Some(&session_id))
             .await
             .context("BiDi session.subscribe failed")?;
+        // Best-effort subscribe to BiDi download events (newer Firefox/Camoucat);
+        // older versions fall back cleanly to managed-directory reconciliation.
+        let _ = ws
+            .request_within(
+                "session.subscribe",
+                json!({"events": ["browsingContext.downloadWillBegin", "browsingContext.downloadEnd"]}),
+                Some(&session_id),
+                STEER_TIMEOUT,
+            )
+            .await;
         let notices = Arc::new(Mutex::new(Vec::new()));
+        let downloads = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::clone(&notices);
+        let kept_downloads = Arc::clone(&downloads);
         tokio::spawn(async move {
             while let Some(event) = events.recv().await {
-                if event["method"] == "browsingContext.userPromptOpened" {
-                    let dialog = &event["params"];
-                    let message: String = dialog["message"].as_str().unwrap_or_default().chars().take(300).collect();
-                    kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(format!(
-                        "the page opened a {} dialog {message:?}; it was {} automatically",
-                        dialog["type"].as_str().unwrap_or("unknown"),
-                        if dialog["handler"] == "accept" { "accepted" } else { "dismissed" }
-                    ));
+                match event["method"].as_str() {
+                    Some("browsingContext.userPromptOpened") => {
+                        let dialog = &event["params"];
+                        let message: String = dialog["message"].as_str().unwrap_or_default().chars().take(300).collect();
+                        kept.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(format!(
+                            "the page opened a {} dialog {message:?}; it was {} automatically",
+                            dialog["type"].as_str().unwrap_or("unknown"),
+                            if dialog["handler"] == "accept" { "accepted" } else { "dismissed" }
+                        ));
+                    }
+                    Some("browsingContext.downloadWillBegin") => {
+                        let params = &event["params"];
+                        let id = params["navigation"]
+                            .as_str()
+                            .or_else(|| params["context"].as_str())
+                            .unwrap_or("bidi-download")
+                            .to_string();
+                        kept_downloads
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(DownloadEvent {
+                                download_id: id,
+                                url: params["url"].as_str().map(str::to_string),
+                                suggested_filename: params["suggestedFilename"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string),
+                                file_path: None,
+                                bytes: None,
+                                status: "in_progress".into(),
+                            });
+                    }
+                    Some("browsingContext.downloadEnd") => {
+                        let params = &event["params"];
+                        let id = params["navigation"]
+                            .as_str()
+                            .or_else(|| params["context"].as_str())
+                            .unwrap_or("bidi-download")
+                            .to_string();
+                        let status = match params["status"].as_str() {
+                            Some("complete") => "completed",
+                            Some("canceled") => "canceled",
+                            _ => "failed",
+                        };
+                        let file_path = params["filepath"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from);
+                        kept_downloads
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(DownloadEvent {
+                                download_id: id,
+                                url: params["url"].as_str().map(str::to_string),
+                                suggested_filename: None,
+                                file_path,
+                                bytes: None,
+                                status: status.into(),
+                            });
+                    }
+                    _ => {}
                 }
             }
         });
@@ -61,6 +129,7 @@ impl BidiClient {
             product,
             session_id,
             notices,
+            downloads,
         })
     }
 
@@ -302,8 +371,18 @@ impl BrowserProtocol for BidiClient {
         Ok(())
     }
 
-    async fn press_key(&self, tab: &TabHandle, key: &str) -> Result<()> {
-        let value = bidi_key_value(key);
+    async fn press_key(&self, tab: &TabHandle, key: &str, modifiers: &[KeyModifier]) -> Result<()> {
+        let (base_key, mods) = parse_key_combo(key, modifiers);
+        let value = bidi_key_value(&base_key);
+        let mut sequence: Vec<Value> = Vec::with_capacity(mods.len() * 2 + 2);
+        for modifier in &mods {
+            sequence.push(json!({"type": "keyDown", "value": bidi_modifier_value(*modifier)}));
+        }
+        sequence.push(json!({"type": "keyDown", "value": value}));
+        sequence.push(json!({"type": "keyUp", "value": value}));
+        for modifier in mods.iter().rev() {
+            sequence.push(json!({"type": "keyUp", "value": bidi_modifier_value(*modifier)}));
+        }
         self.call(
             "input.performActions",
             json!({
@@ -311,10 +390,7 @@ impl BrowserProtocol for BidiClient {
                 "actions": [{
                     "type": "key",
                     "id": "shenko-key",
-                    "actions": [
-                        {"type": "keyDown", "value": value},
-                        {"type": "keyUp", "value": value},
-                    ],
+                    "actions": sequence,
                 }],
             }),
         )
@@ -323,7 +399,121 @@ impl BrowserProtocol for BidiClient {
         Ok(())
     }
 
-    async fn scroll(&self, tab: &TabHandle, delta_y: f64) -> Result<()> {
+    async fn click_at(
+        &self,
+        tab: &TabHandle,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        count: u32,
+    ) -> Result<()> {
+        let btn = button.bidi_code();
+        let mut pointer_actions = vec![json!({
+            "type": "pointerMove",
+            "x": x.round() as i64,
+            "y": y.round() as i64,
+            "origin": "viewport",
+        })];
+        for _ in 0..count.max(1) {
+            pointer_actions.push(json!({"type": "pointerDown", "button": btn}));
+            pointer_actions.push(json!({"type": "pointerUp", "button": btn}));
+        }
+        self.call(
+            "input.performActions",
+            json!({
+                "context": tab.id,
+                "actions": [{
+                    "type": "pointer",
+                    "id": "shenko-mouse",
+                    "parameters": {"pointerType": "mouse"},
+                    "actions": pointer_actions,
+                }],
+            }),
+        )
+        .await
+        .context("BiDi pointer click failed")?;
+        Ok(())
+    }
+
+    async fn hover(&self, tab: &TabHandle, x: f64, y: f64) -> Result<()> {
+        self.call(
+            "input.performActions",
+            json!({
+                "context": tab.id,
+                "actions": [{
+                    "type": "pointer",
+                    "id": "shenko-mouse",
+                    "parameters": {"pointerType": "mouse"},
+                    "actions": [{
+                        "type": "pointerMove",
+                        "x": x.round() as i64,
+                        "y": y.round() as i64,
+                        "origin": "viewport",
+                    }],
+                }],
+            }),
+        )
+        .await
+        .context("BiDi pointer hover failed")?;
+        Ok(())
+    }
+
+    async fn drag(
+        &self,
+        tab: &TabHandle,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+    ) -> Result<()> {
+        let mut pointer_actions = vec![
+            json!({
+                "type": "pointerMove",
+                "x": from_x.round() as i64,
+                "y": from_y.round() as i64,
+                "origin": "viewport",
+            }),
+            json!({"type": "pointerDown", "button": 0}),
+        ];
+        const STEPS: usize = 5;
+        for step in 1..=STEPS {
+            let t = step as f64 / STEPS as f64;
+            let cx = from_x + (to_x - from_x) * t;
+            let cy = from_y + (to_y - from_y) * t;
+            pointer_actions.push(json!({
+                "type": "pointerMove",
+                "x": cx.round() as i64,
+                "y": cy.round() as i64,
+                "origin": "viewport",
+                "duration": 20,
+            }));
+        }
+        pointer_actions.push(json!({"type": "pointerUp", "button": 0}));
+        self.call(
+            "input.performActions",
+            json!({
+                "context": tab.id,
+                "actions": [{
+                    "type": "pointer",
+                    "id": "shenko-mouse",
+                    "parameters": {"pointerType": "mouse"},
+                    "actions": pointer_actions,
+                }],
+            }),
+        )
+        .await
+        .context("BiDi pointer drag failed")?;
+        Ok(())
+    }
+
+    async fn scroll(
+        &self,
+        tab: &TabHandle,
+        delta_x: f64,
+        delta_y: f64,
+        x: f64,
+        y: f64,
+    ) -> Result<()> {
         self.call(
             "input.performActions",
             json!({
@@ -331,13 +521,48 @@ impl BrowserProtocol for BidiClient {
                 "actions": [{
                     "type": "wheel",
                     "id": "shenko-wheel",
-                    "actions": [{"type": "scroll", "x": 0, "y": 0, "deltaX": 0, "deltaY": delta_y}],
+                    "actions": [{
+                        "type": "scroll",
+                        "x": x.round() as i64,
+                        "y": y.round() as i64,
+                        "deltaX": delta_x.round() as i64,
+                        "deltaY": delta_y.round() as i64,
+                    }],
                 }],
             }),
         )
         .await
         .context("BiDi wheel action failed")?;
         Ok(())
+    }
+
+    async fn configure_downloads(&self, dir: &Path) -> Result<()> {
+        // Best-effort BiDi download behavior command; Firefox profile user.js
+        // already sets browser.download.dir at launch.
+        let _ = self
+            .ws
+            .request_within(
+                "browser.setDownloadBehavior",
+                json!({
+                    "downloadBehavior": {
+                        "type": "allowed",
+                        "destinationFolder": dir.to_string_lossy(),
+                    }
+                }),
+                Some(&self.session_id),
+                STEER_TIMEOUT,
+            )
+            .await;
+        Ok(())
+    }
+
+    fn take_download_events(&self) -> Vec<DownloadEvent> {
+        std::mem::take(
+            &mut *self
+                .downloads
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     fn take_notices(&self) -> Vec<String> {
@@ -374,6 +599,16 @@ fn plain(result: &Value) -> Value {
     }
 }
 
+/// BiDi code point for a keyboard modifier key.
+fn bidi_modifier_value(modifier: KeyModifier) -> &'static str {
+    match modifier {
+        KeyModifier::Control => "\u{e009}",
+        KeyModifier::Shift => "\u{e008}",
+        KeyModifier::Alt => "\u{e00a}",
+        KeyModifier::Meta => "\u{e03d}",
+    }
+}
+
 /// BiDi names a key by the code point the WebDriver standard gives it, or by its character.
 fn bidi_key_value(key: &str) -> String {
     match key {
@@ -391,6 +626,22 @@ fn bidi_key_value(key: &str) -> String {
         "Home" => "\u{e011}".into(),
         "End" => "\u{e010}".into(),
         "Space" => " ".into(),
+        "Control" => "\u{e009}".into(),
+        "Shift" => "\u{e008}".into(),
+        "Alt" => "\u{e00a}".into(),
+        "Meta" => "\u{e03d}".into(),
+        "F1" => "\u{e031}".into(),
+        "F2" => "\u{e032}".into(),
+        "F3" => "\u{e033}".into(),
+        "F4" => "\u{e034}".into(),
+        "F5" => "\u{e035}".into(),
+        "F6" => "\u{e036}".into(),
+        "F7" => "\u{e037}".into(),
+        "F8" => "\u{e038}".into(),
+        "F9" => "\u{e039}".into(),
+        "F10" => "\u{e03a}".into(),
+        "F11" => "\u{e03b}".into(),
+        "F12" => "\u{e03c}".into(),
         other => other.to_string(),
     }
 }

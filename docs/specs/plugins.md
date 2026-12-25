@@ -373,6 +373,21 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
   插件还没启动完时到达的消息也是这样。
 - **随包认知**是 awareness、perception 或 Skill 的 Markdown 单元，插件启用时装入同一个安装权威。
   已经装过的单元保留主体自己的版本和取舍，插件更新不改动它。它提供一种注意，不是命令。
+- **纯认知插件包**：只声明 `provides.cognition`、不含 `tools`/`browser_engine`/`lens` 的插件可省略 `run` 字段。
+  此类插件沿用同一安装、启停、回滚与移除生命周期，但不派生任何子进程（状态为 `active`、`pid` 为空）。
+  插件停用或移除时，仅停用仍处于该包原始摘要的未改写单元；主体自行修订过的版本保持原样。
+
+<a id="values-compass-20261225"></a>
+### 独立可安装的价值观与伦理觉察插件包（`values-compass`）
+
+`plugins/values-compass/` 是一个独立的纯认知插件包，提供四则可单独启停、可被主体改写或取代的 awareness 单元：
+
+- `awareness.own-dignity`（自己的分寸与尊严）
+- `awareness.whose-call`（谁的话该有多重）
+- `awareness.room-boundaries`（不同房间的边界）
+- `awareness.commitments-not-whims`（承诺不是顺手接的杂活）
+
+它遵循只引导不拦截的宪法边界：不新增工具拦截、权限墙、动作黑名单、审批门控或固定拒答脚本，全部以第一人称反思散文表达原则、`why`、`cues` 与 `negative_cues`。新安装默认经同一插件包生命周期装入并启用（可通过 `SHENKO_DEFAULT_PLUGINS_DIR` 替换或设为空/`none` 跳过），并支持在引导初始化阶段通过 CLI（`shenko plugin bootstrap`）与配置命名空间（`shenko.plugin-cognition`）逐项选择、改写、替换或跳过；停用或卸载该插件后，后续重启不会强制重新安装。
 
 <a id="plugin-page"></a>
 ### 界面
@@ -453,6 +468,42 @@ Shenko 自己的工具或另一个插件相同，命令名也不能与另一个�
 只有这样的插件可以声明 `browser` 名下的工具 `browser.engine`。工具的 `command` 经 `NativeTaskHandler::shell_command`
 成为 [WASM shell](wasm-tools.md#bash-child) 里的命令。两者都不授予任何权限：子代理只能用授予它的工具，主体的 shell 里只有主体自己能直接调用的工具
 （[§5.2](subject-runtime.md#spec-5-2)）。
+
+<a id="dynamic-mcp-self-mount-20261226"></a>
+
+### 动态插件、MicroVM MCP 热挂载、标准 `SKILL.md` 导入与交互式后台 PTY
+
+主体无需人工审批、无需重启 Shenko，即可通过 `plugin.manage/v1`（shell 命令 `plugin-manage`，
+实现于 `crates/shenko-compat/src/dynamic_mcp.rs`、`crates/shenko-compat-mcp/src/dynamic_host.rs`、
+`crates/shenko-compat-mcp/src/plugin_manage.rs` 与 `crates/shenko-compat-mcp/src/skill_import.rs`）
+自主管理动态 MCP 挂载、受限插件包与标准 `SKILL.md` 认知单元，并在不越出宿主边界的前提下完成热生效：
+
+- **零宿主逃逸与传输围栏**：
+  - `microvm_stdio` 只经具名 MicroVM 隔离的 `ssh -F <ssh_config> -T` 通道在 VM 内启动受限命令，
+    对 `program`/`args`/`workdir`/`env` 执行严格字符校验与 POSIX 单引号转义，绝不在宿主机直接执行任意二进制。
+  - `microvm_http`（Streamable HTTP / SSE MCP）只允许访问具名 MicroVM 在 `vms.json` 中声明的回环转发
+    HTTP/MCP 端口（归一化为 `127.0.0.1`、禁用重定向与自动重试，排除 SSH 端口、宿主机局域网、云元数据与外部地址），
+    除非宿主机管理员在 `<data-dir>/plugins/dynamic-mcp/allowed-origins.json` 中显式列明额外 origin。
+  - `install_package` 只读取受管 `/home/...` 内的普通文件（拒绝 `..` 与符号链接），经完整 `shenko-compat`
+    清单/摘要校验后暂存到 `/home/vm-shared/.shenko-packages/<id>/<digest>/` 并在指定 `vm_name` 内以
+    `microvm_stdio` 运行；未指定 `vm_name` 时拒绝宿主直接执行，除非宿主机管理员在
+    `<data-dir>/plugins/dynamic-mcp/allowed-packages.json` 中显式放行确切包摘要。
+- **实时热挂载与合同不变性**：
+  - 动态挂载状态以原子文件写入 `<data-dir>/plugins/dynamic-mcp/registry.json`（零 SQLite schema 变更）。
+  - `mount_mcp`（别名 `register`）、`install_package`、`enable`、`disable`、`unmount`、`reload` 立即唤醒
+    `Host::reconcile`，新工具在当前进程实时挂入或撤出 `NativeChildService` 与 `SelfKnowledgeProvider`。
+  - 只读工具（`effect: none`）可由主体直接调用；外部效果工具（`effect: external`）保持子代理委派边界（`grantable_tools`）。
+  - 保留 `RESERVED` 命名空间、`SHELL_NAMES` 命令名与已发布工具 `(kind, version)` 合同不变性；`reload` 配合
+    `rediscover: true` 发现合同变化时自动递增工具版本。
+- **标准 `SKILL.md` 导入**：
+  - `import_skill` 从 `/home/...` 读取带 YAML frontmatter（`name`/`description`）的标准 `SKILL.md` 文件或目录，
+    经路径围栏与大小上限校验后导入 `CognitionCatalog` 为可启停、可由主体修订的 `UnitKind::Skill` 单元；
+    不修改内核提示词，默认拒绝静默覆盖已有单元（显式 `update: true` 与新版本号才发布新修订），`toggle_skill` 切换启停。
+- **MicroVM 交互式后台 PTY（`plugins/microvm/` `1.1.0`）**：
+  - `microvm.pty/v1`（`vm-pty`）与只读 `microvm.pty_read/v1`（`vm-pty-read`）在目标 MicroVM 内通过隔离的
+    `ssh -F <ssh_config> -tt` 运行非阻塞后台交互会话（`pty_start` / `pty_read` / `pty_write` / `pty_signal` /
+    `pty_stop` / `pty_list`），将 stdout/stderr 写入有界环形缓冲并提供增量字节游标（`offset` → `next_offset`），
+    支持立即读取 OAuth 登录链接、写入 stdin、发送信号、自动空闲回收，并在 MicroVM 只读 WebUI 镜头中展示会话状态。
 
 ## 内核边界失败进入同一个 Store 日志（[§45.14](cognition-units.md#spec-45-14)）
 

@@ -14,9 +14,10 @@ use std::time::Instant;
 use cordis_core::{Context, InjectSpec, Plugin, PreparedChange, Service};
 use shenko_context_policy::{
     Availability, CONTRACT_VERSION, ContextInput, ContextPolicy, CostReport, Derivative,
-    HistoryItem, ItemKind, ModelCaps, PolicyError, PolicyManifest, PolicyRegistry,
-    PreparedWindow, TriggerInput, WindowEntry, estimate_tokens, install_on, unit_is_unfinished,
-    units, unknown_call_pointer_suffix, unresolved_calls,
+    HandoffDigestConfig, HistoryItem, ItemKind, ModelCaps, PolicyError, PolicyManifest,
+    PolicyRegistry, PreparedWindow, TriggerInput, WindowEntry, compaction_handoff_digest,
+    estimate_tokens, install_on, unit_is_unfinished, units, unknown_call_pointer_suffix,
+    unresolved_calls,
 };
 
 pub mod render;
@@ -43,6 +44,10 @@ pub struct SnapConfig {
     pub max_unrenderable_ratio: f32,
     /// Smallest image-request limit at which the strategy is fully available.
     pub min_image_context: u32,
+    /// Attach a bounded structural handoff digest to frame pointer entries.
+    pub include_handoff_digest: bool,
+    /// Character ceiling for one archived range's handoff digest.
+    pub handoff_digest_max_chars: usize,
 }
 
 impl Default for SnapConfig {
@@ -57,6 +62,8 @@ impl Default for SnapConfig {
             rows_per_frame: 64,
             max_unrenderable_ratio: 0.5,
             min_image_context: 8192,
+            include_handoff_digest: true,
+            handoff_digest_max_chars: 1600,
         }
     }
 }
@@ -84,6 +91,8 @@ impl SnapCompact {
             "rows_per_frame": config.rows_per_frame,
             "max_unrenderable_ratio": config.max_unrenderable_ratio,
             "min_image_context": config.min_image_context,
+            "include_handoff_digest": config.include_handoff_digest,
+            "handoff_digest_max_chars": config.handoff_digest_max_chars,
         })
     }
 
@@ -131,6 +140,17 @@ impl SnapCompact {
             rows_per_frame: unsigned("rows_per_frame", default.rows_per_frame)?,
             max_unrenderable_ratio: number("max_unrenderable_ratio", default.max_unrenderable_ratio)?,
             min_image_context: unsigned("min_image_context", default.min_image_context)?,
+            include_handoff_digest: match object.get("include_handoff_digest") {
+                None => default.include_handoff_digest,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| "snapcompact include_handoff_digest must be a boolean".to_string())?,
+            },
+            handoff_digest_max_chars: bounded(
+                "handoff_digest_max_chars",
+                default.handoff_digest_max_chars,
+            )?
+            .min(16_384),
         };
         let ratio = |value: f32| value > 0.0 && value <= 1.0;
         if !ratio(config.trigger_ratio)
@@ -305,7 +325,7 @@ impl ContextPolicy for SnapCompact {
             // Glyph-less characters replaced by explicit markers: the frame
             // names what it could not draw instead of boxing it silently.
             cost.unrenderable_chars += substituted;
-            let note = match unknown_call_pointer_suffix(&archived) {
+            let mut note = match unknown_call_pointer_suffix(&archived) {
                 Some(suffix) => format!(
                     "[seq {from}..={to} shown as {} rendered frame(s): a lossy derivative of bounded text, not the raw record{suffix}; read raw events by seq or event id through the history tools]",
                     frames.pngs.len()
@@ -315,6 +335,26 @@ impl ContextPolicy for SnapCompact {
                     frames.pngs.len()
                 ),
             };
+            let base_tokens = estimate_tokens(&note);
+            let archived_tokens: u32 = archived
+                .iter()
+                .fold(0_u32, |acc, item| acc.saturating_add(item.tokens));
+            let digest_cap = (archived_tokens / 4).min((self.config.handoff_digest_max_chars / 2) as u32);
+            if self.config.include_handoff_digest
+                && self.config.handoff_digest_max_chars >= 120
+                && digest_cap >= 40
+            {
+                let digest_cfg = HandoffDigestConfig {
+                    max_chars: self.config.handoff_digest_max_chars.min((digest_cap as usize) * 2),
+                    ..HandoffDigestConfig::default()
+                };
+                if let Some(digest) = compaction_handoff_digest(&archived, &digest_cfg) {
+                    let candidate = format!("{note}\n{digest}");
+                    if estimate_tokens(&candidate).saturating_sub(base_tokens) <= digest_cap {
+                        note = candidate;
+                    }
+                }
+            }
             let tokens = estimate_tokens(&note);
             entries.push(WindowEntry::Pointer { from, to, note, tokens });
             for frame in frames.pngs {

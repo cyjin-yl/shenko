@@ -527,10 +527,11 @@ pub async fn launch(
     profile_dir: &Path,
     mode: SessionMode,
     display: Option<&VirtualDisplay>,
+    download_dir: Option<&Path>,
 ) -> Result<Launched> {
     match engine.family {
         EngineFamily::Chromium => launch_chromium(engine, profile_dir, mode, display).await,
-        EngineFamily::Firefox => launch_firefox(engine, profile_dir, mode, display).await,
+        EngineFamily::Firefox => launch_firefox(engine, profile_dir, mode, display, download_dir).await,
     }
 }
 
@@ -650,16 +651,31 @@ async fn launch_firefox(
     profile_dir: &Path,
     mode: SessionMode,
     display: Option<&VirtualDisplay>,
+    download_dir: Option<&Path>,
 ) -> Result<Launched> {
     // Firefox reads its profile preferences from user.js on every start.
     std::fs::create_dir_all(profile_dir).context("create firefox profile directory")?;
-    let prefs = "user_pref(\"remote.active-protocols\", 1);\n\
-                user_pref(\"browser.shell.checkDefaultBrowser\", false);\n\
-                user_pref(\"browser.startup.homepage\", \"about:blank\");\n\
-                user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);\n\
-                user_pref(\"toolkit.telemetry.enabled\", false);\n\
-                user_pref(\"browser.tabs.warnOnClose\", false);\n\
-                user_pref(\"app.update.auto\", false);\n";
+    let mut prefs = String::from(
+        "user_pref(\"remote.active-protocols\", 1);\n\
+         user_pref(\"browser.shell.checkDefaultBrowser\", false);\n\
+         user_pref(\"browser.startup.homepage\", \"about:blank\");\n\
+         user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);\n\
+         user_pref(\"toolkit.telemetry.enabled\", false);\n\
+         user_pref(\"browser.tabs.warnOnClose\", false);\n\
+         user_pref(\"app.update.auto\", false);\n",
+    );
+    if let Some(dir) = download_dir {
+        let escaped = serde_json::to_string(&dir.to_string_lossy().as_ref())
+            .unwrap_or_else(|_| "\"\"".into());
+        prefs.push_str(&format!(
+            "user_pref(\"browser.download.folderList\", 2);\n\
+             user_pref(\"browser.download.dir\", {escaped});\n\
+             user_pref(\"browser.download.useDownloadDir\", true);\n\
+             user_pref(\"browser.download.manager.showWhenStarting\", false);\n\
+             user_pref(\"browser.download.always_ask_before_handling_new_types\", false);\n\
+             user_pref(\"browser.helperApps.alwaysAsk.force\", false);\n"
+        ));
+    }
     std::fs::write(profile_dir.join("user.js"), prefs).context("write firefox profile prefs")?;
     let port = reserve_loopback_port().await?;
     let mut command = Command::new(&engine.path);

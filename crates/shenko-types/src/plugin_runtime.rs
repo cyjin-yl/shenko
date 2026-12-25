@@ -269,6 +269,43 @@ pub struct ContributionUsage {
     pub total_tokens: u64,
 }
 
+/// Bounded structural summary of one inbox event selected into a subject step,
+/// passed to `context.collect` hook handlers so pluggable continuity/recall
+/// plugins can inspect active conversations and inputs without coupling to the
+/// subject core.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectedEventSummary {
+    pub event_id: EntityId,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_key: Option<String>,
+    #[serde(default)]
+    pub text_preview: String,
+}
+
+/// Neutral structural input dispatched on `context.collect` during S0 context
+/// assembly. The kernel names no concrete recall or anchor strategy; plugins
+/// subscribed to `context.collect` interpret these facts and return bounded
+/// [`ContextContribution`] records.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextCollectRequest {
+    pub agent_id: EntityId,
+    pub scope_id: EntityId,
+    pub step_no: u64,
+    pub window_id: EntityId,
+    pub window_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_covers_through: Option<u64>,
+    /// Highest raw sequence number currently covered by a lossy/compacted
+    /// entry (`Pointer` / `Text` / `Image`) in the active window, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compacted_through: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leaf_seq: Option<u64>,
+    #[serde(default)]
+    pub selected_events: Vec<SelectedEventSummary>,
+}
+
 /// Durable identity of the hook graph bound to one request.
 ///
 /// `graph_digest` is a content digest over the admitted point contracts and

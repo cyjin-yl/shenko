@@ -70,6 +70,7 @@ mod runtime_perception;
 pub use runtime_perception::RuntimePerceptionPlugin;
 
 pub mod clock_contribution;
+pub mod conversation_anchor;
 pub mod inflight_tasks_contribution;
 pub mod publication_hygiene_contribution;
 

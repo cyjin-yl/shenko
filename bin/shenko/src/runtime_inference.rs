@@ -145,6 +145,10 @@ pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<Infere
         &mut policy_node,
         &data_dir.join("policy-units"),
     )?;
+    crate::continuity_plugins::reconcile_units(
+        &mut policy_node,
+        &data_dir.join("policy-units"),
+    )?;
     crate::runtime_hygiene_plugins::reconcile_units(
         &mut policy_node,
         &data_dir.join("policy-units"),
@@ -164,6 +168,12 @@ pub(crate) async fn install(input: InferenceInstall<'_>) -> Result<Option<Infere
             store: Arc::clone(store),
             node: Arc::clone(&policy_node),
         },
+    )
+    .await?;
+    let _installed_continuity = crate::continuity_plugins::spawn_installed_continuity_plugins(
+        supervisor,
+        Arc::clone(store),
+        Arc::clone(&policy_node),
     )
     .await?;
     let _installed_hygiene = crate::runtime_hygiene_plugins::spawn_installed_hygiene_plugins(

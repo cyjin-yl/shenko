@@ -45,10 +45,11 @@ use std::sync::Arc;
 
 use cordis_core::{Context, InjectSpec, Plugin, Service};
 use shenko_context_policy::{
-    Availability, CONTRACT_VERSION, ContextInput, ContextPolicy, CostReport, HistoryItem, ItemKind,
-    ModelCaps, NoteRevision, NotesJournal, PointerHygieneConfig, PolicyError, PolicyManifest,
-    PolicyRegistry, PreparedWindow, TriggerInput, WindowEntry, compaction_pointer_hygiene_suffix,
-    estimate_tokens, install_on, unit_is_unfinished, units, unresolved_calls,
+    Availability, CONTRACT_VERSION, ContextInput, ContextPolicy, CostReport, HandoffDigestConfig,
+    HistoryItem, ItemKind, ModelCaps, NoteRevision, NotesJournal, PointerHygieneConfig,
+    PolicyError, PolicyManifest, PolicyRegistry, PreparedWindow, TriggerInput, WindowEntry,
+    compaction_handoff_digest, compaction_pointer_hygiene_suffix, estimate_tokens, install_on,
+    unit_is_unfinished, units, unresolved_calls,
 };
 
 pub mod notebook_task;
@@ -72,6 +73,10 @@ pub struct RolloverConfig {
     /// refs, archived acknowledged-unknown count, and confirmed outbound
     /// publication summaries).
     pub hygiene: PointerHygieneConfig,
+    /// Attach a bounded structural handoff digest to dropped pointer ranges.
+    pub include_handoff_digest: bool,
+    /// Character ceiling for one dropped range's handoff digest.
+    pub handoff_digest_max_chars: usize,
 }
 
 impl Default for RolloverConfig {
@@ -81,6 +86,8 @@ impl Default for RolloverConfig {
             reminder_ratio: 0.7,
             retain_units: 4,
             hygiene: PointerHygieneConfig::default(),
+            include_handoff_digest: true,
+            handoff_digest_max_chars: 2400,
         }
     }
 }
@@ -106,6 +113,8 @@ impl NotesRollover {
             "max_unknown_refs": config.hygiene.max_unknown_refs,
             "show_acknowledged_count": config.hygiene.show_acknowledged_count,
             "max_confirmed_publications": config.hygiene.max_confirmed_publications,
+            "include_handoff_digest": config.include_handoff_digest,
+            "handoff_digest_max_chars": config.handoff_digest_max_chars,
         })
     }
 
@@ -157,6 +166,20 @@ impl NotesRollover {
                     32,
                 )?,
             },
+            include_handoff_digest: match object.get("include_handoff_digest") {
+                None => default.include_handoff_digest,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| "notes rollover include_handoff_digest must be a boolean".to_string())?,
+            },
+            handoff_digest_max_chars: match object.get("handoff_digest_max_chars") {
+                None => default.handoff_digest_max_chars,
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n <= 16_384)
+                    .ok_or_else(|| "notes rollover handoff_digest_max_chars must be an integer in 0..=16384".to_string())?,
+            },
         };
         let valid = |value: f32| value > 0.0 && value <= 1.0;
         if !valid(config.trigger_ratio) || !valid(config.reminder_ratio) {
@@ -191,7 +214,13 @@ fn pointer_note(from: u64, to: u64) -> String {
 /// One entry per run keeps coverage exact: `from..=to` is the raw range this
 /// entry stands for, so no entry claims events another entry already shows and
 /// a later rehydration of a changed call can restore exactly this run.
-fn stand_in(slice: &[HistoryItem], hygiene: &PointerHygieneConfig) -> WindowEntry {
+fn stand_in(
+    slice: &[HistoryItem],
+    hygiene: &PointerHygieneConfig,
+    include_digest: bool,
+    max_digest_chars: usize,
+    max_digest_tokens: u32,
+) -> WindowEntry {
     let from = slice.first().map_or(0, |item| item.at.seq);
     let to = slice.last().map_or(from, |item| item.at.seq);
     let pointer = match compaction_pointer_hygiene_suffix(slice, hygiene) {
@@ -200,8 +229,27 @@ fn stand_in(slice: &[HistoryItem], hygiene: &PointerHygieneConfig) -> WindowEntr
         ),
         None => pointer_note(from, to),
     };
-    let tokens = estimate_tokens(&pointer);
-    WindowEntry::Pointer { from, to, note: pointer, tokens }
+    let base_tokens = estimate_tokens(&pointer);
+    if include_digest && max_digest_chars >= 120 && max_digest_tokens >= 40 {
+        let char_cap = max_digest_chars.min((max_digest_tokens as usize).saturating_mul(2));
+        let digest_cfg = HandoffDigestConfig {
+            max_chars: char_cap,
+            ..HandoffDigestConfig::default()
+        };
+        if let Some(digest) = compaction_handoff_digest(slice, &digest_cfg) {
+            let with_digest = format!("{pointer}\n{digest}");
+            let with_tokens = estimate_tokens(&with_digest);
+            if with_tokens.saturating_sub(base_tokens) <= max_digest_tokens {
+                return WindowEntry::Pointer {
+                    from,
+                    to,
+                    note: with_digest,
+                    tokens: with_tokens,
+                };
+            }
+        }
+    }
+    WindowEntry::Pointer { from, to, note: pointer, tokens: base_tokens }
 }
 
 /// The notebook entry: branch working state with no raw range of its own.
@@ -258,31 +306,77 @@ impl ContextPolicy for NotesRollover {
             .map_err(|error| PolicyError::Other(format!("notebook is unreadable: {error}")))?
             .filter(|note| note.visible && !note.text.trim().is_empty());
 
-        let verbatim = |entries: &mut Vec<WindowEntry>, range: std::ops::Range<usize>| {
-            entries.extend(
-                items[range].iter().map(|item| WindowEntry::Verbatim { at: item.at, tokens: item.tokens }),
-            );
-        };
-        let hygiene = &self.config.hygiene;
-        let flush = |entries: &mut Vec<WindowEntry>, run: Option<(usize, usize)>| {
-            if let Some((start, end)) = run {
-                entries.push(stand_in(&items[start..end], hygiene));
-            }
-        };
-        let mut entries = Vec::new();
+        enum Segment {
+            Verbatim(std::ops::Range<usize>),
+            Dropped(usize, usize),
+        }
+        let mut segments = Vec::new();
         let mut dropped: Option<(usize, usize)> = None;
         for (index, unit) in units.iter().enumerate() {
             let keep = index < system_units
                 || index >= keep_from
                 || unit_is_unfinished(&items[unit.clone()], &unresolved);
             if keep {
-                flush(&mut entries, dropped.take());
-                verbatim(&mut entries, unit.clone());
+                if let Some((start, end)) = dropped.take() {
+                    segments.push(Segment::Dropped(start, end));
+                }
+                segments.push(Segment::Verbatim(unit.clone()));
             } else {
                 dropped = Some(dropped.map_or((unit.start, unit.end), |(start, _)| (start, unit.end)));
             }
         }
-        flush(&mut entries, dropped.take());
+        if let Some((start, end)) = dropped {
+            segments.push(Segment::Dropped(start, end));
+        }
+
+        let hygiene = &self.config.hygiene;
+        let source_tokens: u32 = items.iter().fold(0_u32, |acc, item| acc.saturating_add(item.tokens));
+        let note_tokens = notebook.as_ref().map_or(0, |note| notebook_entry(note).tokens());
+        let base_window_tokens: u32 = segments.iter().fold(note_tokens, |acc, seg| match seg {
+            Segment::Verbatim(range) => items[range.clone()]
+                .iter()
+                .fold(acc, |sum, item| sum.saturating_add(item.tokens)),
+            Segment::Dropped(start, end) => acc.saturating_add(stand_in(&items[*start..*end], hygiene, false, 0, 0).tokens()),
+        });
+        let reduction_ceiling = if input.rollover {
+            input.caps.max_context
+        } else {
+            source_tokens.saturating_sub(source_tokens / 10)
+        };
+        let mut remaining_digest_tokens = input
+            .caps
+            .max_context
+            .min(reduction_ceiling)
+            .saturating_sub(base_window_tokens);
+
+        let mut entries = Vec::new();
+        for seg in segments {
+            match seg {
+                Segment::Verbatim(range) => {
+                    entries.extend(
+                        items[range].iter().map(|item| WindowEntry::Verbatim { at: item.at, tokens: item.tokens }),
+                    );
+                }
+                Segment::Dropped(start, end) => {
+                    let slice = &items[start..end];
+                    let slice_tokens: u32 = slice.iter().fold(0_u32, |acc, item| acc.saturating_add(item.tokens));
+                    let bare_tokens = stand_in(slice, hygiene, false, 0, 0).tokens();
+                    let per_span_cap = remaining_digest_tokens
+                        .min(slice_tokens / 4)
+                        .min((self.config.handoff_digest_max_chars / 2) as u32);
+                    let entry = stand_in(
+                        slice,
+                        hygiene,
+                        self.config.include_handoff_digest,
+                        self.config.handoff_digest_max_chars,
+                        per_span_cap,
+                    );
+                    remaining_digest_tokens = remaining_digest_tokens
+                        .saturating_sub(entry.tokens().saturating_sub(bare_tokens));
+                    entries.push(entry);
+                }
+            }
+        }
 
         // A size-triggered preparation that drops nothing is not a rollover:
         // it would replace the same raw history with the same window and cost

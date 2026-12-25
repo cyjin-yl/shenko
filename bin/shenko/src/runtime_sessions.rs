@@ -43,6 +43,7 @@ pub(super) async fn install_device_sessions(
         Arc::clone(store),
         data_dir.join("browser"),
     )
+    .with_home_dir(data_dir.join("home"))
     .with_engine_files(browser_engine_files(data_dir)));
     computer_use_backend.register_human_input_observer(browser_provider.clone());
     #[cfg(feature = "compat-poppy")]

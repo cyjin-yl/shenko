@@ -84,7 +84,7 @@ struct ReminderThreshold {
 /// The bounded reminder text a context near its automatic threshold adds to
 /// the per-step prompt suffix. It names capabilities; it does not script the
 /// model's reasoning.
-pub const ROLLOVER_REMINDER: &str = "本窗口接近自动切分点。若当前工作状态重要，用 context.notebook 的 replace 写入要点（最新版本会进入下一个窗口），然后在需要时用 rollover 在下一个安全边界开始新窗口；原始历史仍可经 history.query 按 seq/event_id 读取。";
+pub const ROLLOVER_REMINDER: &str = "本窗口接近自动切分点。若当前工作状态重要，可用 context.notebook 的 upsert_section（按主题小节更新，不覆盖其他小节）、append 或 replace 写入要点（最新版本会进入下一个窗口），需要时用 rollover 在下一个安全边界开始新窗口；原始历史仍可经 history.query 按 seq/event_id 读取。";
 
 /// Facts of one issued reminder, for honest reporting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

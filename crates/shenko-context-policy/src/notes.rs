@@ -172,6 +172,100 @@ pub fn visible_note_text(journal: &dyn NotesJournal) -> Result<Option<String>, N
     Ok(journal.visible()?.filter(|note| !note.text.is_empty()).map(|note| note.text))
 }
 
+/// Normalize a Markdown section title for `upsert_section` / `remove_section`.
+/// Leading `#` markers and surrounding whitespace are stripped; empty or
+/// multi-line titles are rejected.
+pub fn normalize_section_title(title: &str) -> Option<String> {
+    let stripped = title.trim().trim_start_matches('#').trim();
+    if stripped.is_empty() || stripped.contains('\n') || stripped.contains('\r') {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+/// Parse a notebook body into `(preamble, sections)` where each section starts
+/// with a top-level `## <title>` line outside fenced code blocks.
+fn split_notebook_sections(existing: &str) -> (String, Vec<(String, String)>) {
+    let mut preamble = Vec::<&str>::new();
+    let mut sections: Vec<(String, Vec<&str>)> = Vec::new();
+    let mut in_fence = false;
+    for line in existing.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+        }
+        if !in_fence
+            && let Some(rest) = line.strip_prefix("## ")
+            && let Some(title) = normalize_section_title(rest)
+        {
+            sections.push((title, Vec::new()));
+            continue;
+        }
+        if let Some((_, body)) = sections.last_mut() {
+            body.push(line);
+        } else {
+            preamble.push(line);
+        }
+    }
+    let preamble_text = preamble.join("\n").trim().to_string();
+    let parsed = sections
+        .into_iter()
+        .map(|(title, lines)| (title, lines.join("\n").trim().to_string()))
+        .collect();
+    (preamble_text, parsed)
+}
+
+fn render_notebook_sections(preamble: &str, sections: &[(String, String)]) -> String {
+    let mut blocks = Vec::new();
+    if !preamble.trim().is_empty() {
+        blocks.push(preamble.trim().to_string());
+    }
+    for (title, body) in sections {
+        if body.trim().is_empty() {
+            blocks.push(format!("## {title}"));
+        } else {
+            blocks.push(format!("## {title}\n{}", body.trim()));
+        }
+    }
+    blocks.join("\n\n")
+}
+
+/// Non-destructively append `addition` to an existing notebook body.
+pub fn merge_note_append(existing: &str, addition: &str) -> String {
+    let addition = addition.trim();
+    if existing.trim().is_empty() {
+        addition.to_string()
+    } else {
+        format!("{}\n\n{addition}", existing.trim_end())
+    }
+}
+
+/// Update or append a single `## <section>` block while keeping the preamble
+/// and every other section untouched.
+pub fn merge_note_upsert_section(existing: &str, section: &str, body: &str) -> Option<String> {
+    let target = normalize_section_title(section)?;
+    let (preamble, mut sections) = split_notebook_sections(existing);
+    if let Some((_, slot)) = sections.iter_mut().find(|(title, _)| title == &target) {
+        *slot = body.trim().to_string();
+    } else {
+        sections.push((target, body.trim().to_string()));
+    }
+    Some(render_notebook_sections(&preamble, &sections))
+}
+
+/// Remove a single `## <section>` block while keeping the preamble and every
+/// other section untouched. Returns `None` when the section was not found.
+pub fn merge_note_remove_section(existing: &str, section: &str) -> Option<String> {
+    let target = normalize_section_title(section)?;
+    let (preamble, mut sections) = split_notebook_sections(existing);
+    let before = sections.len();
+    sections.retain(|(title, _)| title != &target);
+    if sections.len() == before {
+        return None;
+    }
+    Some(render_notebook_sections(&preamble, &sections))
+}
+
 pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
