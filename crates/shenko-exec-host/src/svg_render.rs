@@ -109,7 +109,11 @@ fn has_svg_root_tag(text: &str) -> bool {
                 return false;
             };
             rest = rest[end + 3..].trim_start();
-        } else if rest.len() >= 9 && rest[..9].eq_ignore_ascii_case("<!doctype") {
+        } else if rest
+            .as_bytes()
+            .get(..9)
+            .is_some_and(|head| head.eq_ignore_ascii_case(b"<!doctype"))
+        {
             let Some(end) = rest.find('>') else {
                 return false;
             };
@@ -118,11 +122,15 @@ fn has_svg_root_tag(text: &str) -> bool {
             break;
         }
     }
-    let Some(after) = rest.strip_prefix("<svg").or_else(|| {
-        (rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("<svg")).then(|| &rest[4..])
-    }) else {
+    if !rest
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|head| head.eq_ignore_ascii_case(b"<svg"))
+    {
         return false;
-    };
+    }
+    // Matched 4 ASCII bytes ("<svg"), so index 4 is always a char boundary.
+    let after = &rest[4..];
     after
         .chars()
         .next()
@@ -143,6 +151,9 @@ fn parse_background(spec: &str) -> Result<Option<resvg::tiny_skia::Color>, Strin
     let hex = s
         .strip_prefix('#')
         .ok_or_else(|| format!("unsupported background color {spec:?}; use #rrggbb, #rrggbbaa, white, black, or transparent"))?;
+    if !hex.is_ascii() {
+        return Err(format!("invalid hex background color {spec:?}"));
+    }
     let (r, g, b, a) = match hex.len() {
         3 | 4 => {
             let digits: Vec<u8> = hex
@@ -803,6 +814,8 @@ mod tests {
         assert!(looks_like_svg(svg));
         assert!(looks_like_svg(b"<?xml version=\"1.0\"?><!-- c --><svg width=\"10\" height=\"10\"/>"));
         assert!(!looks_like_svg(b"\x89PNG\r\n\x1a\n"));
+        assert!(!looks_like_svg("你好世界".as_bytes()));
+        assert!(!looks_like_svg("a你好世界".as_bytes()));
 
         let rendered = render_svg_to_png(svg, &SvgRenderOptions::default()).unwrap();
         assert_eq!((rendered.width, rendered.height), (96, 64));
@@ -819,9 +832,22 @@ mod tests {
         .unwrap();
         assert_eq!((scaled.width, scaled.height), (192, 128));
 
-        // Invalid & oversized rejections.
+        // Invalid & oversized rejections (including multi-byte UTF-8 background values).
         assert!(render_svg_to_png(b"", &SvgRenderOptions::default()).is_err());
         assert!(render_svg_to_png(b"<not-svg>oops", &SvgRenderOptions::default()).is_err());
+        for bad_bg in ["#红色", "红色", "#你好世界"] {
+            assert!(
+                render_svg_to_png(
+                    svg,
+                    &SvgRenderOptions {
+                        background: Some(bad_bg.into()),
+                        ..Default::default()
+                    }
+                )
+                .is_err(),
+                "{bad_bg}"
+            );
+        }
         let huge_dim = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10000" height="10000"/>"#;
         assert!(render_svg_to_png(huge_dim, &SvgRenderOptions::default()).is_err());
         assert!(
