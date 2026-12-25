@@ -1195,6 +1195,8 @@ tmux send-keys、按回车确认、任意 shell、无端到端幂等承诺的消
 
 S1 的行 schema / codec 8 按此收窄六张表（`control_transition.rs` 的 `ReadScope`）：`inbox_events` 只读 `authority.bound`；`session_events` 只读本分支当时的最后一条事实；`subject_intents` 只读本步的意图；`content_streams` 与 `content_stream_units` 只读本分支模型结果流及本步位置；`child_subject_dialogue` 只读本步处置的消息。S1 准备之后、应用之前，子代理、回执结算和运行时错误可以继续写这些表。其他写入者向同一分支历史追加事实时，位置排在已准备的 S1 行之后（`Store::next_free_session_seq`），已选定的 S1 保持原字节。schema 7 只含 `inbox_events` 收窄，schema 2 为整表见证；两者仍可读取。只在 `ON` 子句中提到自己所在表的触发器只见到 NEW/OLD 的变更行，不算间接读取。
 
+schema / codec 9 再收窄四张随步数一直增长的表：`subject_steps` 只读本步；`subject_raw_inputs` 只读本步送入的输入；`subject_input_retirements` 只读本步的计划是否已退役；`subject_event_dispositions` 只读本步处置的事件在各分支上的处置。S1 对其他步骤只用到编号、分支和序号，写下后不再改变；本分支的新步骤由 head 行拦住。决定里引用的更早输入在冻结历史内查找，新的关联只会排在末尾之后。因此一次提交的开销不再随历史增长。schema 8 仍可读取。
+
 ## 实现记录：S0→S1 并发已决对账案例处理（2026-12-20）
 
 遵循 X11，存储层（`Store::commit_step_and_advance_head` 与 `acknowledge_unknown_effect`）继续严格拒绝任何直接携带已决（`resolved` 或 `acknowledged_unknown`）对账案例的 `unknown_acknowledgements` 提交（返回 `conflict: reconciliation case is already decided`），绝不将 `resolved` 降级为 `acknowledged_unknown`。当某案例在 S0 封印时处于未决状态，但在该步 S1 提交前已由确定 E1 证据或先前提交决定时，主体运行时先做协议校验（包括拒绝同一步对同一 `case_id` 的重复 `reconcile` 控制），随后在 S1 组装阶段及一次有界并发冲突重试中跳过该过期确认并保留原 `decision.output` 不可变；原生工具回执明确写入 `status: "already_decided"` 与当前权威状态（非错误、非未完成调用），并在提交后写入 `reconciliation_acknowledgement_superseded` 运行时记录，使同一步其余动作正常推进。这些实现记录不改变上方迁移保存的合同原文。
