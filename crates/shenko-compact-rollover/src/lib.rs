@@ -46,9 +46,9 @@ use std::sync::Arc;
 use cordis_core::{Context, InjectSpec, Plugin, Service};
 use shenko_context_policy::{
     Availability, CONTRACT_VERSION, ContextInput, ContextPolicy, CostReport, HistoryItem, ItemKind,
-    ModelCaps, NoteRevision, NotesJournal, PolicyError, PolicyManifest, PolicyRegistry,
-    PreparedWindow, TriggerInput, WindowEntry, estimate_tokens, install_on, unit_is_unfinished,
-    units, unknown_call_pointer_suffix, unresolved_calls,
+    ModelCaps, NoteRevision, NotesJournal, PointerHygieneConfig, PolicyError, PolicyManifest,
+    PolicyRegistry, PreparedWindow, TriggerInput, WindowEntry, compaction_pointer_hygiene_suffix,
+    estimate_tokens, install_on, unit_is_unfinished, units, unresolved_calls,
 };
 
 pub mod notebook_task;
@@ -68,11 +68,20 @@ pub struct RolloverConfig {
     /// Complete recent units retained verbatim. Unfinished call units are
     /// always retained whatever this value is.
     pub retain_units: usize,
+    /// Configurable hygiene for compacted pointer notes (newest-first unknown
+    /// refs, archived acknowledged-unknown count, and confirmed outbound
+    /// publication summaries).
+    pub hygiene: PointerHygieneConfig,
 }
 
 impl Default for RolloverConfig {
     fn default() -> Self {
-        Self { trigger_ratio: 0.85, reminder_ratio: 0.7, retain_units: 4 }
+        Self {
+            trigger_ratio: 0.85,
+            reminder_ratio: 0.7,
+            retain_units: 4,
+            hygiene: PointerHygieneConfig::default(),
+        }
     }
 }
 
@@ -94,6 +103,9 @@ impl NotesRollover {
             "trigger_ratio": config.trigger_ratio,
             "reminder_ratio": config.reminder_ratio,
             "retain_units": config.retain_units,
+            "max_unknown_refs": config.hygiene.max_unknown_refs,
+            "show_acknowledged_count": config.hygiene.show_acknowledged_count,
+            "max_confirmed_publications": config.hygiene.max_confirmed_publications,
         })
     }
 
@@ -113,16 +125,37 @@ impl NotesRollover {
                     .ok_or_else(|| format!("notes rollover {key} must be a number")),
             }
         };
+        let bounded_usize = |key: &str, fallback: usize, max: usize| -> Result<usize, String> {
+            match object.get(key) {
+                None => Ok(fallback),
+                Some(value) => value
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n <= max)
+                    .ok_or_else(|| format!("notes rollover {key} must be an integer in 0..={max}")),
+            }
+        };
         let config = RolloverConfig {
             trigger_ratio: ratio("trigger_ratio", default.trigger_ratio)?,
             reminder_ratio: ratio("reminder_ratio", default.reminder_ratio)?,
-            retain_units: match object.get("retain_units") {
-                None => default.retain_units,
-                Some(value) => value
-                    .as_u64()
-                    .and_then(|value| usize::try_from(value).ok())
-                    .filter(|value| *value <= 64)
-                    .ok_or_else(|| "notes rollover retain_units must be an integer in 0..=64".to_string())?,
+            retain_units: bounded_usize("retain_units", default.retain_units, 64)?,
+            hygiene: PointerHygieneConfig {
+                max_unknown_refs: bounded_usize(
+                    "max_unknown_refs",
+                    default.hygiene.max_unknown_refs,
+                    64,
+                )?,
+                show_acknowledged_count: match object.get("show_acknowledged_count") {
+                    None => default.hygiene.show_acknowledged_count,
+                    Some(value) => value.as_bool().ok_or_else(|| {
+                        "notes rollover show_acknowledged_count must be a boolean".to_string()
+                    })?,
+                },
+                max_confirmed_publications: bounded_usize(
+                    "max_confirmed_publications",
+                    default.hygiene.max_confirmed_publications,
+                    32,
+                )?,
             },
         };
         let valid = |value: f32| value > 0.0 && value <= 1.0;
@@ -158,10 +191,10 @@ fn pointer_note(from: u64, to: u64) -> String {
 /// One entry per run keeps coverage exact: `from..=to` is the raw range this
 /// entry stands for, so no entry claims events another entry already shows and
 /// a later rehydration of a changed call can restore exactly this run.
-fn stand_in(slice: &[HistoryItem]) -> WindowEntry {
+fn stand_in(slice: &[HistoryItem], hygiene: &PointerHygieneConfig) -> WindowEntry {
     let from = slice.first().map_or(0, |item| item.at.seq);
     let to = slice.last().map_or(from, |item| item.at.seq);
-    let pointer = match unknown_call_pointer_suffix(slice) {
+    let pointer = match compaction_pointer_hygiene_suffix(slice, hygiene) {
         Some(suffix) => format!(
             "[history seq {from}..={to} left this window{suffix}; the raw events stay readable by seq or event id through history.query]"
         ),
@@ -230,9 +263,10 @@ impl ContextPolicy for NotesRollover {
                 items[range].iter().map(|item| WindowEntry::Verbatim { at: item.at, tokens: item.tokens }),
             );
         };
+        let hygiene = &self.config.hygiene;
         let flush = |entries: &mut Vec<WindowEntry>, run: Option<(usize, usize)>| {
             if let Some((start, end)) = run {
-                entries.push(stand_in(&items[start..end]));
+                entries.push(stand_in(&items[start..end], hygiene));
             }
         };
         let mut entries = Vec::new();

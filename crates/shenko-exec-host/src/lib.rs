@@ -70,6 +70,8 @@ mod runtime_perception;
 pub use runtime_perception::RuntimePerceptionPlugin;
 
 pub mod clock_contribution;
+pub mod inflight_tasks_contribution;
+pub mod publication_hygiene_contribution;
 
 pub mod awareness_host;
 pub use awareness_host::*;

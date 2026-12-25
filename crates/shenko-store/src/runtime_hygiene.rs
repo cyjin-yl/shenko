@@ -1,0 +1,770 @@
+//! Read-only, bounded queries for runtime execution hygiene projections:
+//!
+//! * [`Store::active_background_tasks`] reads currently in-flight non-terminal
+//!   tasks for a subject using the existing `idx_tasks_agent_revision` index.
+//! * [`Store::recent_outbound_publications`] reads recent outbound publication
+//!   intents joined with durable `operations`, `evidence_receipts` and
+//!   `reconciliation_cases` using existing indexes, truthfully distinguishing
+//!   E1-confirmed deliveries from still-unknown or acknowledged-unknown rows
+//!   (Kernel K5).
+//!
+//! Neither query mutates state, neither performs an unbounded table scan, and
+//! neither requires any SQLite schema or index migration.
+
+use chrono::{DateTime, NaiveDateTime, Utc};
+use rusqlite::params;
+use serde::{Deserialize, Serialize};
+use shenko_types::error::ShenkoError;
+use shenko_types::evidence::EvidenceReceipt;
+use shenko_types::ids::EntityId;
+use shenko_types::object::Digest;
+use shenko_types::operation::{EffectStatus, OperationOutcome, OperationRecord, OperationState};
+use shenko_types::subject::PublicationIntent;
+use shenko_types::task::{TASK_TITLE_MEMO_KEY, TaskRecord, TaskState};
+
+use crate::store::{Store, storage_error};
+
+/// Maximum characters retained in a single-line outbound publication preview.
+const MAX_PUBLICATION_PREVIEW_CHARS: usize = 72;
+
+/// One non-terminal background/delegated task currently active for a subject.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveBackgroundTask {
+    pub task_id: EntityId,
+    pub kind: String,
+    pub state: String,
+    pub started_at: Option<DateTime<Utc>>,
+    pub created_at: String,
+    pub title: Option<String>,
+    pub background: bool,
+    pub abort_requested: bool,
+    pub waiting_on_count: usize,
+    pub sleeping_until: Option<DateTime<Utc>>,
+}
+
+/// Bounded read-only snapshot of active in-flight tasks for one subject.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveBackgroundTasksSummary {
+    pub tasks: Vec<ActiveBackgroundTask>,
+    /// Total active tasks observed inside the bounded scan window (may exceed
+    /// `tasks.len()` when `limit` caps the returned list).
+    pub total_active_observed: usize,
+    /// True when the scan hit `scan_limit` rows, so older active tasks outside
+    /// the recent revision window may exist.
+    pub scan_truncated: bool,
+}
+
+/// Truthful durable ledger classification of one outbound publication (K5).
+///
+/// Never infers confirmation from timeout, dispatch attempt, or local guesses:
+/// `Confirmed` requires durable E1 `OperationState::Resolved` +
+/// `OperationOutcome::Succeeded` + `EffectStatus::Complete` without conflict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundPublicationStatus {
+    Confirmed,
+    FailedNoEffect,
+    CancelledNoEffect,
+    Pending,
+    AcknowledgedUnknown,
+    Unknown,
+}
+
+/// Compact, bounded record of one recent outbound publication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundPublicationRecord {
+    pub intent_id: EntityId,
+    pub channel: String,
+    pub account: String,
+    pub target_kind: String,
+    pub target_id: String,
+    /// First 8 hex characters of BLAKE3 over the publication content (and image
+    /// locator when present) for compact deduplication reference.
+    pub content_hash: String,
+    pub content_preview: String,
+    pub has_image: bool,
+    pub status: OutboundPublicationStatus,
+    pub timestamp: Option<DateTime<Utc>>,
+}
+
+/// Bounded read-only summary of recent outbound publications, strictly
+/// separating E1-confirmed sends from unreconciled Unknown and archived
+/// acknowledged-unknown entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundPublicationSummary {
+    pub confirmed: Vec<OutboundPublicationRecord>,
+    pub unknown: Vec<OutboundPublicationRecord>,
+    pub total_unknown_observed: usize,
+    pub acknowledged_unknown_count: usize,
+    pub pending_count: usize,
+    pub failed_no_effect_count: usize,
+    pub scan_truncated: bool,
+}
+
+fn parse_store_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .map(|dt| dt.to_utc())
+        .or_else(|_| {
+            NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S%.f").map(|dt| dt.and_utc())
+        })
+        .ok()
+}
+
+fn single_line_preview(content: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut last_space = false;
+    let mut count = 0usize;
+    for ch in content.trim().chars() {
+        let normalized = if ch.is_whitespace() { ' ' } else { ch };
+        if normalized == ' ' {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(normalized);
+        count += 1;
+    }
+    out
+}
+
+fn short_publication_hash(content: &str, image: Option<&str>) -> String {
+    let mut material = content.as_bytes().to_vec();
+    if let Some(image) = image {
+        material.push(0);
+        material.extend_from_slice(image.as_bytes());
+    }
+    let hex = Digest::blake3(&material).0;
+    let stripped = hex.strip_prefix("blake3:").unwrap_or(&hex);
+    stripped.chars().take(8).collect()
+}
+
+fn classify_publication_status(
+    dispatch_state: &str,
+    operation: Option<&OperationRecord>,
+    reconciliation_state: Option<&str>,
+) -> OutboundPublicationStatus {
+    // Durable E1 operation resolution takes precedence over stale intent states
+    // (`unknown` / `acknowledged` / `claimed`): once E1 proves a definite
+    // resolved outcome without conflict, report that exact fact (K5).
+    if let Some(op) = operation {
+        if op.state == OperationState::Resolved && !op.outcome_conflict {
+            match (op.outcome, op.effect_status) {
+                (Some(OperationOutcome::Succeeded), EffectStatus::Complete) => {
+                    return OutboundPublicationStatus::Confirmed;
+                }
+                (Some(OperationOutcome::Failed), EffectStatus::None) => {
+                    return OutboundPublicationStatus::FailedNoEffect;
+                }
+                (Some(OperationOutcome::Cancelled), EffectStatus::None) => {
+                    return OutboundPublicationStatus::CancelledNoEffect;
+                }
+                _ => {
+                    // Resolved with Unknown/Partial effect, Interrupted, or missing
+                    // outcome MUST stay Unknown (or AcknowledgedUnknown if X11).
+                }
+            }
+        } else if matches!(op.state, OperationState::Prepared | OperationState::InFlight) {
+            return OutboundPublicationStatus::Pending;
+        }
+    }
+
+    if reconciliation_state == Some("acknowledged_unknown") || dispatch_state == "acknowledged" {
+        return OutboundPublicationStatus::AcknowledgedUnknown;
+    }
+
+    if operation.is_none() {
+        match dispatch_state {
+            "blocked" => return OutboundPublicationStatus::FailedNoEffect,
+            "ready" => return OutboundPublicationStatus::Pending,
+            _ => return OutboundPublicationStatus::Unknown,
+        }
+    }
+
+    OutboundPublicationStatus::Unknown
+}
+
+fn task_state_label(state: &TaskState) -> (&'static str, usize, Option<DateTime<Utc>>) {
+    match state {
+        TaskState::Pending { .. } => ("pending", 0, None),
+        TaskState::Running { .. } => ("running", 0, None),
+        TaskState::Waiting { on_task_ids, .. } => ("waiting", on_task_ids.len(), None),
+        TaskState::Sleeping { until_utc, .. } => ("sleeping", 0, Some(*until_utc)),
+        TaskState::Completing { .. } => ("completing", 0, None),
+        TaskState::Terminal { .. } => ("terminal", 0, None),
+    }
+}
+
+impl Store {
+    /// Read currently active (non-terminal) background/delegated tasks for
+    /// `agent_id` using a strictly bounded scan over `idx_tasks_agent_revision`.
+    pub fn active_background_tasks(
+        &self,
+        agent_id: EntityId,
+        limit: usize,
+        scan_limit: usize,
+    ) -> Result<ActiveBackgroundTasksSummary, ShenkoError> {
+        let limit = limit.clamp(1, 64);
+        let scan_limit = scan_limit.clamp(limit, 2048);
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "SELECT data, created_at
+                 FROM tasks
+                 WHERE json_extract(data,'$.agent_id') = ?1
+                 ORDER BY updated_commit_seq DESC
+                 LIMIT ?2",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params![agent_id.to_string(), scan_limit as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)?;
+        let scan_truncated = rows.len() >= scan_limit;
+        let mut tasks = Vec::new();
+        let mut total_active_observed = 0usize;
+        for (raw, created_at) in rows {
+            let record: TaskRecord = match serde_json::from_str(&raw) {
+                Ok(record) => record,
+                Err(_) => continue,
+            };
+            if record.is_terminal()
+                || matches!(record.kind.as_str(), "subject_root" | "subject_publication")
+                || record.memos.contains_key("cognition_imported")
+            {
+                continue;
+            }
+            total_active_observed += 1;
+            if tasks.len() >= limit {
+                continue;
+            }
+            let (state_label, waiting_on_count, sleeping_until) = task_state_label(&record.state);
+            let started_at = record
+                .first_run_at
+                .or_else(|| parse_store_timestamp(&created_at));
+            let title = record
+                .memos
+                .get(TASK_TITLE_MEMO_KEY)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(|t| single_line_preview(t, 48));
+            tasks.push(ActiveBackgroundTask {
+                task_id: record.task_id,
+                kind: record.kind,
+                state: state_label.to_owned(),
+                started_at,
+                created_at,
+                title,
+                background: record.background,
+                abort_requested: record.abort_request.is_some(),
+                waiting_on_count,
+                sleeping_until,
+            });
+        }
+        Ok(ActiveBackgroundTasksSummary {
+            tasks,
+            total_active_observed,
+            scan_truncated,
+        })
+    }
+
+    /// Read recent outbound publications for `agent_id` using a strictly
+    /// bounded CTE over `subject_intents_agent_revision`, joined with durable
+    /// `operations`, `evidence_receipts` and `reconciliation_cases`.
+    pub fn recent_outbound_publications(
+        &self,
+        agent_id: EntityId,
+        max_confirmed: usize,
+        max_unknown: usize,
+        scan_limit: usize,
+    ) -> Result<OutboundPublicationSummary, ShenkoError> {
+        let max_confirmed = max_confirmed.min(32);
+        let max_unknown = max_unknown.min(32);
+        let scan_limit = scan_limit.clamp(16, 2048);
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "WITH recent_intents AS (
+                    SELECT intent_id, step_id, agent_id, kind, payload, state, updated_seq
+                    FROM subject_intents
+                    WHERE agent_id = ?1
+                    ORDER BY updated_seq DESC
+                    LIMIT ?2
+                 )
+                 SELECT r.intent_id, r.payload, r.state,
+                        COALESCE(t.created_at, s.created_at),
+                        o.data,
+                        (SELECT e.data FROM evidence_receipts e
+                         WHERE e.operation_id = r.intent_id
+                         ORDER BY e.updated_commit_seq DESC, e.receipt_id DESC LIMIT 1),
+                        (SELECT rc.state FROM reconciliation_cases rc
+                         WHERE rc.operation_id = r.intent_id
+                         ORDER BY rc.created_commit_seq DESC, rc.rowid DESC LIMIT 1),
+                        (SELECT COUNT(*) FROM recent_intents)
+                 FROM recent_intents r
+                 LEFT JOIN subject_steps s ON s.step_id = r.step_id
+                 LEFT JOIN tasks t ON t.task_id = r.intent_id
+                     AND json_extract(t.data,'$.agent_id') = r.agent_id
+                 LEFT JOIN operations o ON o.operation_id = r.intent_id
+                 WHERE r.kind = 'publication'
+                 ORDER BY r.updated_seq DESC, r.intent_id DESC",
+            )
+            .map_err(storage_error)?;
+        let rows = stmt
+            .query_map(params![agent_id.to_string(), scan_limit as i64], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, i64>(7)?,
+                ))
+            })
+            .map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)?;
+
+        let mut summary = OutboundPublicationSummary::default();
+        for (
+            intent_id_raw,
+            payload_raw,
+            dispatch_state,
+            recorded_at,
+            operation_raw,
+            receipt_raw,
+            reconciliation_state,
+            scanned_total,
+        ) in rows
+        {
+            if scanned_total as usize >= scan_limit {
+                summary.scan_truncated = true;
+            }
+            let Ok(intent_id) = intent_id_raw.parse::<EntityId>() else {
+                continue;
+            };
+            let Ok(publication) = serde_json::from_str::<PublicationIntent>(&payload_raw) else {
+                continue;
+            };
+            let operation = operation_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<OperationRecord>(raw).ok());
+            let evidence = receipt_raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<EvidenceReceipt>(raw).ok());
+            let status = classify_publication_status(
+                &dispatch_state,
+                operation.as_ref(),
+                reconciliation_state.as_deref(),
+            );
+            let timestamp = evidence
+                .and_then(|e| e.observed_at)
+                .or_else(|| recorded_at.as_deref().and_then(parse_store_timestamp));
+
+            let build_record = || OutboundPublicationRecord {
+                intent_id,
+                channel: publication.target.channel.clone(),
+                account: publication.target.account.clone(),
+                target_kind: publication.target.kind.clone(),
+                target_id: publication.target.id.clone(),
+                content_hash: short_publication_hash(
+                    &publication.content,
+                    publication.target.image.as_deref(),
+                ),
+                content_preview: single_line_preview(
+                    &publication.content,
+                    MAX_PUBLICATION_PREVIEW_CHARS,
+                ),
+                has_image: publication.target.image.is_some(),
+                status,
+                timestamp,
+            };
+
+            match status {
+                OutboundPublicationStatus::Confirmed => {
+                    if summary.confirmed.len() < max_confirmed {
+                        summary.confirmed.push(build_record());
+                    }
+                }
+                OutboundPublicationStatus::Unknown => {
+                    summary.total_unknown_observed += 1;
+                    if summary.unknown.len() < max_unknown {
+                        summary.unknown.push(build_record());
+                    }
+                }
+                OutboundPublicationStatus::AcknowledgedUnknown => {
+                    summary.acknowledged_unknown_count += 1;
+                }
+                OutboundPublicationStatus::Pending => {
+                    summary.pending_count += 1;
+                }
+                OutboundPublicationStatus::FailedNoEffect
+                | OutboundPublicationStatus::CancelledNoEffect => {
+                    summary.failed_no_effect_count += 1;
+                }
+            }
+        }
+        Ok(summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shenko_types::commit::CommitRef;
+    use shenko_types::ids::{
+        BranchId, ControllerEpoch, LedgerSeq, RecordRevision, RuntimeGeneration, TaskRevision,
+    };
+    use shenko_types::object::{ArtifactRef, ObjectRef, SchemaRef, VersionRef};
+    use shenko_types::operation::{AuthorityRef, OperationContractRef};
+    use shenko_types::output::PublicationTarget;
+    use shenko_types::subject::{
+        GenesisRef, SubjectBranchHead, SubjectGenesis, SubjectMode, SubjectStep, SubjectStepState,
+    };
+    use shenko_types::task::{DispatchEligibility, ImplementationRef, RunMode, TaskOwner};
+
+    struct TempRoot(std::path::PathBuf);
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn obj_ref() -> ObjectRef {
+        ObjectRef {
+            locator: "cas://obj".into(),
+            digest: Digest::blake3(b"obj"),
+            bytes: 3,
+            media_type: "application/octet-stream".into(),
+            store_namespace: "test".into(),
+            codec: SchemaRef {
+                name: "test".into(),
+                major: 1,
+                digest: Digest::blake3(b"test-schema"),
+            },
+        }
+    }
+
+    fn reader_ref() -> VersionRef {
+        VersionRef {
+            artifact: ArtifactRef {
+                digest: Digest::blake3(b"reader"),
+                locator: "builtin://reader".into(),
+            },
+            symbol: "reader".into(),
+            schema: SchemaRef {
+                name: "reader".into(),
+                major: 1,
+                digest: Digest::blake3(b"reader-schema"),
+            },
+        }
+    }
+
+    fn init_subject(store: &Store) -> (SubjectBranchHead, SubjectStep) {
+        let agent = EntityId::new();
+        let ledger_id = store.ledger.ledger_id();
+        let precommit = CommitRef::new(ledger_id, LedgerSeq(0));
+        let object = store
+            .cas
+            .seal_object(b"seed", "text/plain", "test", "raw", 1)
+            .unwrap()
+            .object;
+        let first_id = EntityId::new();
+        let genesis = SubjectGenesis {
+            genesis_id: EntityId::new(),
+            subject_id: agent,
+            bootstrap_id: EntityId::new(),
+            launch_id: EntityId::new(),
+            seed_manifest_ref: object.clone(),
+            initial_profile_ref: object.clone(),
+            home_manifest_ref: object.clone(),
+            bootstrap_event_ref: object.clone(),
+            created_commit: precommit,
+        };
+        let head = SubjectBranchHead {
+            branch_origin: None,
+            agent_id: agent,
+            branch_id: BranchId::new(),
+            subject_root_task_id: EntityId::new(),
+            controller_epoch: ControllerEpoch(1),
+            software_generation: RuntimeGeneration("fixture-gen".into()),
+            genesis_ref: GenesisRef {
+                ledger_id,
+                genesis_id: genesis.genesis_id,
+            },
+            committed_step_no: 0,
+            committed_step_id: None,
+            committed_at: precommit,
+            next_step_id: first_id,
+            mode: SubjectMode::Active,
+            mode_reason_ref: None,
+            record_revision: RecordRevision(0),
+        };
+        let first = SubjectStep {
+            step_id: first_id,
+            branch_id: head.branch_id.clone(),
+            step_no: 1,
+            expected_parent_commit: precommit,
+            controller_epoch: head.controller_epoch,
+            software_generation: head.software_generation.clone(),
+            state: SubjectStepState::Planned,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: RecordRevision(0),
+            created_by_step_id: None,
+        };
+        let root_task = TaskRecord::subject_root(head.subject_root_task_id, agent, object, precommit);
+        store
+            .initialize_genesis(&genesis, &head, &first, &root_task)
+            .unwrap();
+        (head, first)
+    }
+
+    fn make_task(
+        agent_id: EntityId,
+        kind: &str,
+        state: TaskState,
+        title: Option<&str>,
+    ) -> TaskRecord {
+        let mut memos = serde_json::Map::new();
+        if let Some(title) = title {
+            memos.insert(TASK_TITLE_MEMO_KEY.into(), serde_json::json!(title));
+        }
+        TaskRecord {
+            record_schema_version: 1,
+            task_id: EntityId::new(),
+            task_revision: TaskRevision(1),
+            record_revision: RecordRevision(1),
+            agent_id,
+            conversation_id: agent_id,
+            owner: TaskOwner::Conversation { id: agent_id },
+            background: true,
+            kind: kind.into(),
+            definition_version: 1,
+            implementation_ref: ImplementationRef {
+                plugin_id: EntityId::nil(),
+                artifact_digest: Digest::blake3(b"impl"),
+                registry_revision: 1,
+            },
+            input_ref: obj_ref(),
+            state,
+            abort_request: None,
+            memos,
+            residual_case_ids: vec![],
+            created_by_step_id: None,
+            dispatch_eligibility: DispatchEligibility::Ready,
+            no_progress_crashes: 0,
+            first_run_at: Some(Utc::now() - chrono::Duration::seconds(42)),
+            terminal_at: None,
+            created_commit: CommitRef::new(EntityId::new(), LedgerSeq(1)),
+            updated_commit: CommitRef::new(EntityId::new(), LedgerSeq(1)),
+        }
+    }
+
+    fn make_op(
+        id: EntityId,
+        state: OperationState,
+        outcome: Option<OperationOutcome>,
+        effect: EffectStatus,
+    ) -> OperationRecord {
+        OperationRecord {
+            record_schema_version: 1,
+            operation_id: id,
+            record_revision: RecordRevision(1),
+            task_id: id,
+            logical_key: format!("pub-{id}"),
+            operation_name: "channel.send".into(),
+            input_schema_version: 1,
+            output_schema_version: 1,
+            final_input_ref: obj_ref(),
+            input_digest: Digest::blake3(b"in"),
+            contract_ref: OperationContractRef {
+                plugin_id: EntityId::nil(),
+                artifact_digest: Digest::blake3(b"a"),
+                contract_digest: Digest::blake3(b"c"),
+                receipt_reader_ref: reader_ref(),
+            },
+            resource_bindings_ref: obj_ref(),
+            authority_ref: AuthorityRef {
+                delegation_id: id,
+                delegation_revision: RecordRevision(1),
+                decision_ref: id,
+            },
+            acceptance_predicate_ref: obj_ref(),
+            retry_contract_ref: obj_ref(),
+            checkpoint_scope_ref: None,
+            state,
+            outcome,
+            outcome_conflict: false,
+            effect_status: effect,
+            retry_of: None,
+            compensates: None,
+            possible_duplicate_of: vec![],
+            prepared_commit: CommitRef::new(EntityId::new(), LedgerSeq(1)),
+            evidence_through: Some(CommitRef::new(EntityId::new(), LedgerSeq(2))),
+        }
+    }
+
+    #[test]
+    fn bounded_hygiene_queries_report_inflight_tasks_and_truthful_e1_publications() {
+        let root = std::env::temp_dir().join(format!("shenko-hygiene-store-{}", EntityId::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempRoot(root.clone());
+        let store = Store::open(root.join("store.db"), root.join("cas")).unwrap();
+        let (head, step) = init_subject(&store);
+        let agent = head.agent_id;
+
+        // Insert active & terminal tasks via SQL to test bounded query directly.
+        let running_bash = make_task(
+            agent,
+            "bash",
+            TaskState::Running {
+                checkpoint_ref: None,
+                invocation_id: EntityId::new(),
+                mode: RunMode::Run,
+                epoch: ControllerEpoch(1),
+            },
+            Some("render svg"),
+        );
+        let pending_child = make_task(
+            agent,
+            "model.child",
+            TaskState::Pending { checkpoint_ref: None },
+            None,
+        );
+        let done_bash = make_task(
+            agent,
+            "bash",
+            TaskState::Terminal {
+                outcome_ref: obj_ref(),
+            },
+            Some("already done"),
+        );
+        {
+            let conn = store.ledger.conn.lock();
+            for (seq, task) in [(10i64, &running_bash), (11, &pending_child), (12, &done_bash)] {
+                conn.execute(
+                    "INSERT INTO tasks(task_id, record_revision, data, updated_commit_seq) VALUES(?1, 1, ?2, ?3)",
+                    params![task.task_id.to_string(), serde_json::to_string(task).unwrap(), seq],
+                )
+                .unwrap();
+            }
+
+            // Insert 4 publications: Confirmed, Unknown (Reconciling), Partial-Fail (MUST stay Unknown), AcknowledgedUnknown.
+            let insert_pub = |seq: i64, room: &str, text: &str, intent_state: &str, op: OperationRecord| {
+                let intent_id = op.operation_id;
+                let intent = PublicationIntent {
+                    intent_id,
+                    target: PublicationTarget::new("chat", "group", room, "bot-1"),
+                    content: text.into(),
+                    reply_grant_id: None,
+                };
+                conn.execute(
+                    "INSERT INTO subject_intents(intent_id, step_id, agent_id, kind, contract, payload, decision_ref, state, created_seq, updated_seq)
+                     VALUES(?1, ?2, ?3, 'publication', 'channel.publish/v1', ?4, '{}', ?5, ?6, ?6)",
+                    params![
+                        intent_id.to_string(),
+                        step.step_id.to_string(),
+                        agent.to_string(),
+                        serde_json::to_string(&intent).unwrap(),
+                        intent_state,
+                        seq
+                    ],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO operations(operation_id, record_revision, data, updated_commit_seq)
+                     VALUES(?1, 1, ?2, ?3)",
+                    params![intent_id.to_string(), serde_json::to_string(&op).unwrap(), seq],
+                )
+                .unwrap();
+            };
+
+            insert_pub(
+                20,
+                "room-1",
+                "Report delivered",
+                "settled",
+                make_op(
+                    EntityId::new(),
+                    OperationState::Resolved,
+                    Some(OperationOutcome::Succeeded),
+                    EffectStatus::Complete,
+                ),
+            );
+            insert_pub(
+                21,
+                "room-2",
+                "Ambiguous send",
+                "unknown",
+                make_op(
+                    EntityId::new(),
+                    OperationState::Reconciling,
+                    None,
+                    EffectStatus::Unknown,
+                ),
+            );
+            insert_pub(
+                22,
+                "room-3",
+                "Partial failure send",
+                "unknown",
+                make_op(
+                    EntityId::new(),
+                    OperationState::Resolved,
+                    Some(OperationOutcome::Failed),
+                    EffectStatus::Partial,
+                ),
+            );
+            insert_pub(
+                23,
+                "room-4",
+                "Archived unknown send",
+                "acknowledged",
+                make_op(
+                    EntityId::new(),
+                    OperationState::Reconciling,
+                    None,
+                    EffectStatus::Unknown,
+                ),
+            );
+        }
+
+        let active = store.active_background_tasks(agent, 8, 64).unwrap();
+        assert_eq!(active.total_active_observed, 2);
+        assert_eq!(active.tasks.len(), 2);
+        assert!(active.tasks.iter().any(|t| t.task_id == running_bash.task_id && t.kind == "bash" && t.state == "running" && t.title.as_deref() == Some("render svg")));
+        assert!(active.tasks.iter().any(|t| t.task_id == pending_child.task_id && t.kind == "model.child" && t.state == "pending"));
+        assert!(!active.tasks.iter().any(|t| t.task_id == done_bash.task_id));
+
+        let pubs = store.recent_outbound_publications(agent, 8, 8, 64).unwrap();
+        assert_eq!(pubs.confirmed.len(), 1);
+        assert_eq!(pubs.confirmed[0].target_id, "room-1");
+        assert_eq!(pubs.confirmed[0].content_preview, "Report delivered");
+        assert_eq!(pubs.confirmed[0].content_hash.len(), 8);
+        assert_eq!(pubs.confirmed[0].status, OutboundPublicationStatus::Confirmed);
+        // Both Reconciling/Unknown and Resolved/Failed/Partial stay Unknown (K5).
+        assert_eq!(pubs.total_unknown_observed, 2);
+        assert_eq!(pubs.unknown.len(), 2);
+        assert_eq!(pubs.acknowledged_unknown_count, 1);
+    }
+}

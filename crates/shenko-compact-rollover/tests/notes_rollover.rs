@@ -59,7 +59,7 @@ fn base(history: &MemoryHistory, source_window: EntityId, model_generation: u64)
 
 fn strategy(notes: Arc<dyn NotesJournal>, retain_units: usize) -> NotesRollover {
     NotesRollover::new(
-        RolloverConfig { trigger_ratio: 0.85, reminder_ratio: 0.7, retain_units },
+        RolloverConfig { trigger_ratio: 0.85, reminder_ratio: 0.7, retain_units, ..RolloverConfig::default() },
         notes,
     )
 }
@@ -504,4 +504,84 @@ fn rollover_compacts_unknown_to_recoverable_pointer_and_isolates_pending_from_re
         _ => None,
     }).expect("Unknown call compacted to recoverable pointer");
     assert!(pointer_note.contains("seq=1") && pointer_note.contains("status=Unknown"), "{pointer_note}");
+}
+
+#[test]
+fn rollover_pointer_hygiene_is_configurable_and_surfaces_confirmed_publications() {
+    // Backward-compatible config parsing (omitted hygiene fields take defaults).
+    let legacy = NotesRollover::config_from_json(&serde_json::json!({
+        "trigger_ratio": 0.8,
+        "reminder_ratio": 0.65,
+        "retain_units": 2
+    }))
+    .unwrap();
+    assert_eq!(legacy.hygiene.max_unknown_refs, 8);
+    assert_eq!(legacy.hygiene.max_confirmed_publications, 6);
+
+    // Custom hygiene configuration parses cleanly and toggles behavior.
+    let custom = NotesRollover::config_from_json(&serde_json::json!({
+        "retain_units": 1,
+        "max_unknown_refs": 2,
+        "show_acknowledged_count": false,
+        "max_confirmed_publications": 0
+    }))
+    .unwrap();
+    assert_eq!(custom.hygiene.max_unknown_refs, 2);
+    assert!(!custom.hygiene.show_acknowledged_count);
+    assert_eq!(custom.hygiene.max_confirmed_publications, 0);
+
+    let history = MemoryHistory::new();
+    history.append(ItemKind::System, "system", 20);
+    history.append(
+        ItemKind::ToolCall {
+            call_id: "send-confirmed-1".into(),
+            tool: "send_chat_bot".into(),
+            args_ref: "args".into(),
+            status: CallStatus::Executed { ok: true },
+        },
+        r#"{"audience":"group","id":"room-99","text":"Confirmed rollout update."}"#,
+        30,
+    );
+    history.append(
+        ItemKind::ToolResult {
+            call_id: "send-confirmed-1".into(),
+            status: CallStatus::Executed { ok: true },
+        },
+        r#"{"status":"sent"}"#,
+        20,
+    );
+    history.append(ItemKind::User, "follow up question", 30);
+
+    let notes: Arc<dyn NotesJournal> = Arc::new(MemoryNotesJournal::new(EntityId::new()));
+    let with_hygiene = prepare(
+        &NotesRollover::new(
+            RolloverConfig { retain_units: 1, ..RolloverConfig::default() },
+            Arc::clone(&notes),
+        ),
+        &history,
+        false,
+    )
+    .unwrap();
+    let pointer = with_hygiene
+        .entries
+        .iter()
+        .find_map(|entry| match entry {
+            WindowEntry::Pointer { note, .. } => Some(note.as_str()),
+            _ => None,
+        })
+        .expect("pointer entry");
+    assert!(pointer.contains("confirmed outbound publication(s)"), "{pointer}");
+    assert!(pointer.contains("target=group:room-99"), "{pointer}");
+    assert!(pointer.contains("Confirmed rollout update."), "{pointer}");
+
+    let without_pubs = prepare(&NotesRollover::new(custom, notes), &history, false).unwrap();
+    let pointer_off = without_pubs
+        .entries
+        .iter()
+        .find_map(|entry| match entry {
+            WindowEntry::Pointer { note, .. } => Some(note.as_str()),
+            _ => None,
+        })
+        .expect("pointer entry");
+    assert!(!pointer_off.contains("confirmed outbound publication(s)"), "{pointer_off}");
 }
