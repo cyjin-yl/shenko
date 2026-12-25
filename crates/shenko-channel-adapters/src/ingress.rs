@@ -673,26 +673,27 @@ impl AdapterIngress {
         Ok(None)
     }
 
-    /// The one message of a conversation whose event id starts with `short`.
+    /// The message whose event id starts with `short`, with its conversation.
     ///
     /// Platform message ids can be over a hundred characters long, so the
     /// subject is shown the start of the event id instead.
-    pub(crate) fn message_by_short_id(&self, conversation: &str, short: &str) -> Result<Option<StoredAdapterEvent>, String> {
+    pub(crate) fn message_by_short_id(&self, short: &str) -> Result<Option<(String, StoredAdapterEvent)>, String> {
         if short.len() < SHORT_ID_LEN || !short.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-') {
             return Ok(None);
         }
         let short = short.to_ascii_lowercase();
-        let ids: Vec<String> = {
+        let found: Vec<(String, String)> = {
             let backend = self.backend()?;
             let mut statement = backend.connection.prepare_cached(
-                "SELECT event_id FROM adapter_ingress WHERE event_id>=?1 AND event_id<?1||'g'
-                   AND json_extract(body, '$.envelope.reply_target.id')=?2 LIMIT 2",
+                "SELECT event_id, json_extract(body, '$.envelope.reply_target.id') AS conversation FROM adapter_ingress
+                 WHERE event_id>=?1 AND event_id<?1||'g' AND conversation IS NOT NULL LIMIT 2",
             ).map_err(sql)?;
-            statement.query_map(params![short, conversation], |row| row.get(0)).map_err(sql)?
+            statement.query_map([short], |row| Ok((row.get(0)?, row.get(1)?))).map_err(sql)?
                 .collect::<Result<_, _>>().map_err(sql)?
         };
-        let [id] = ids.as_slice() else { return Ok(None) };
-        self.event(id.parse().map_err(|error| format!("adapter ingress event id: {error}"))?)
+        let [(id, conversation)] = found.as_slice() else { return Ok(None) };
+        let event = self.event(id.parse().map_err(|error| format!("adapter ingress event id: {error}"))?)?;
+        Ok(event.map(|event| (conversation.clone(), event)))
     }
 
     /// One event, by identity.

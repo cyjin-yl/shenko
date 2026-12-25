@@ -2889,6 +2889,11 @@ fn cancelled_publication_is_settled_never_dispatched_without_stopping_dispatch()
         serde_json::from_slice(&store.cas.read_object(&outcome_ref.digest).unwrap()).unwrap();
     assert_eq!(detail["kind"], "publication_never_dispatched");
     assert_eq!(detail["reason_kind"], "cancelled");
+    let (head, _) = store.load_subject(agent)?;
+    let results: Vec<_> = store.session_events_range(EntityId(head.branch_id.0), 0, i64::MAX)?.into_iter()
+        .filter(|event| event.event_type == "tool_result" && event.data.contains(&intent_id.to_string())).collect();
+    assert_eq!(results.len(), 1, "one refusal is one result: {results:?}");
+    assert!(results[0].data.contains(detail["reason"].as_str().unwrap()), "and it says why");
     assert_eq!(detail["dispatched"], false);
     assert_eq!(detail["effect_status"], "none");
 

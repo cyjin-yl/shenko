@@ -710,6 +710,9 @@ async fn a_quote_and_a_picture_reach_the_wire() {
         assert_eq!(forwarded.attachments[0].locator.params.as_ref().unwrap()["attachment_id"], "forward-qq-0");
         assert!(forwarded.params.get("message_reference").is_none());
         assert!(plugin.describe(&room(Some("00000000"), None), "x").is_err());
+        let elsewhere = plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "hall").unwrap().with_message_reference(Some(short.clone()));
+        let refused = plugin.describe(&elsewhere, "x").unwrap_err().to_string();
+        assert!(refused.contains("在另一个会话 id=room，不在 id=hall"), "{refused}");
 
         let dispatch = plugin.describe(&room(Some(&short), Some("https://example.com/p.png")), "**看**").unwrap();
         let (sent, (upload, message)) = tokio::join!(plugin.dispatch(&dispatch, "**看**"), async {

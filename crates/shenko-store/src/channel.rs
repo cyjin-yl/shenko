@@ -988,9 +988,6 @@ impl Store {
                         )?;
                     }
                 }
-                self.append_intent_result_fact(&tx, intent_id,
-                    EntityId::derived("shenko.publication-refused.v1", intent_id.0.as_bytes()),
-                    &serde_json::json!({"kind":"publication_never_dispatched","dispatched":false,"effect_status":"none","receipt":object}))?;
                 authority.record_admission(&tx, commit)?;
                 self.intent_log(&tx, commit)?;
                 tx.commit()?;

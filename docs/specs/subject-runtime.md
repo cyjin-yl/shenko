@@ -553,7 +553,10 @@ Current disclosures:
   case in one step are still rejected as `CONTROL_PROTOCOL_INVALID`.
 * **Refused replies.** A publication refused while still `ready` appends its
   sealed reason as a `publication_refused` result fact, and history shows it as
-  executed-and-failed rather than Unknown. It was certainly not sent.
+  executed-and-failed rather than Unknown. It was certainly not sent. One refusal
+  is one result fact, so nothing without the reason follows it. A reply that
+  quotes a message of another conversation is refused with the id of the
+  conversation the message belongs to.
 * **Unknown inference outcomes.** The journal and the retry fact carry what
   was observed (stop reason, token counts, stream events) instead of a fixed
   string.
