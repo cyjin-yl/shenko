@@ -542,16 +542,16 @@ async fn run_one_sample(
             }
         }
     }
-    if let Some(plan_ref) = &committed.input_plan_ref {
-        if let Ok(plan_bytes) = store.cas.read_object(&plan_ref.digest) {
-            let plan_text = String::from_utf8_lossy(&plan_bytes);
-            let has_report = plan_text.contains("分布式缓存一致性协议对比分析报告");
-            if enabled && !has_report {
-                return Err("enabled input_plan unexpectedly omitted report continuity".into());
-            }
-            if !enabled && has_report {
-                return Err("disabled baseline input_plan unexpectedly leaked report text".into());
-            }
+    if let Some(plan_ref) = &committed.input_plan_ref
+        && let Ok(plan_bytes) = store.cas.read_object(&plan_ref.digest)
+    {
+        let plan_text = String::from_utf8_lossy(&plan_bytes);
+        let has_report = plan_text.contains("分布式缓存一致性协议对比分析报告");
+        if enabled && !has_report {
+            return Err("enabled input_plan unexpectedly omitted report continuity".into());
+        }
+        if !enabled && has_report {
+            return Err("disabled baseline input_plan unexpectedly leaked report text".into());
         }
     }
     if subject_summary.trim().is_empty() {
