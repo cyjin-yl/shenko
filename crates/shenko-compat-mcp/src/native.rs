@@ -10,7 +10,7 @@ use shenko_compat::{installation::UnitRef, recorded::{RecordedCall, Workers, joi
 use shenko_node::Node;
 use shenko_store::Store;
 use shenko_subject::{NativeChildService, NativeTaskHandlerPlugin};
-use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation, ShellCommand};
 use shenko_types::{effect::*, evidence::ObservationLevel, ids::EntityId, operation::*,
     plugin_runtime::NativeCapabilityDeclaration, task::TaskRecord};
 use tokio::sync::RwLock;
@@ -203,6 +203,31 @@ impl NativeTaskHandler for Handler {
     fn joins_execution_on_cancel(&self) -> bool { true }
 
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> { descriptor() }
+    fn input_schema(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "unit": {
+                    "type": "object",
+                    "description": "Exact installed MCP connection unit {unit_id, revision, artifact_digest}"
+                },
+                "request": {
+                    "type": "object",
+                    "description": "MCP JSON-RPC request {method, params}"
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600
+                }
+            },
+            "required": ["unit", "request"],
+            "additionalProperties": false
+        })
+    }
+    fn shell_command(&self) -> Option<ShellCommand> {
+        Some(ShellCommand { name: "mcp".into(), positional: Vec::new() })
+    }
     fn capabilities(&self) -> Vec<NativeCapabilityDeclaration> {
         vec![NativeCapabilityDeclaration { capability_id: NAME.into(), version: "1".into(), description: PROMPT.into(),
             usage: Some("delegate:compat.mcp.request:1 {\"unit\":{\"unit_id\":\"...\",\"revision\":\"...\",\"artifact_digest\":\"blake3:...\"},\"request\":{\"method\":\"tools/list\",\"params\":{}}}".into()) }]

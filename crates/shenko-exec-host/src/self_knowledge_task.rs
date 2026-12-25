@@ -10,7 +10,7 @@ use shenko_awareness_core::{
     SelfTargetResolution,
 };
 use shenko_store::Store;
-use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation, ShellCommand};
 use shenko_types::{
     commit::CommitRef,
     evidence::{DecodeStatus, EvidenceReceipt},
@@ -565,6 +565,13 @@ impl SelfKnowledgeHandler {
 impl NativeTaskHandler for SelfKnowledgeHandler {
     fn input_schema(&self) -> serde_json::Value {
         shenko_types::tool::parameters_for::<KnowledgeInput>()
+    }
+
+    fn shell_command(&self) -> Option<ShellCommand> {
+        Some(ShellCommand {
+            name: "self-knowledge".into(),
+            positional: vec!["op".into(), "query".into()],
+        })
     }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {

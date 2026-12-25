@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use shenko_store::{SessionEventFilter, Store, StoredSessionEvent};
-use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation, ShellCommand};
 use shenko_types::{
     commit::CommitRef,
     effect::{
@@ -515,6 +515,13 @@ impl HistoryHandler {
 impl NativeTaskHandler for HistoryHandler {
     fn input_schema(&self) -> serde_json::Value {
         shenko_types::tool::parameters_for::<HistoryInput>()
+    }
+
+    fn shell_command(&self) -> Option<ShellCommand> {
+        Some(ShellCommand {
+            name: "history".into(),
+            positional: vec!["op".into(), "query".into()],
+        })
     }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {

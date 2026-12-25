@@ -400,6 +400,74 @@ impl OwnedDir {
     }
 }
 
+/// Read a single regular file strictly confined under `root/<subdir...>/<filename>`
+/// without following any symbolic link along the directory walk or on the final
+/// file component (A08). Returns `Ok(None)` when the directory or file does not
+/// exist; returns `Err` on symlink, non-regular file, path traversal, or size
+/// exceeding `max_bytes`.
+pub fn read_confined_file(
+    root: &Path,
+    subdirs: &[&str],
+    filename: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use std::io::Read as _;
+
+    let is_single_component = |name: &str| {
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains(['/', '\\', '\0'])
+    };
+    if !is_single_component(filename) {
+        bail!("CONFINED_PATH_INVALID: invalid filename {filename:?}");
+    }
+    let mut dir = OwnedDir::admit_absolute(root)?;
+    for sub in subdirs {
+        if !is_single_component(sub) {
+            bail!("CONFINED_PATH_INVALID: invalid directory component {sub:?}");
+        }
+        let next = match fsx::open_component(dir.dir(), Path::new(sub)) {
+            Ok(Some(file)) => OwnedDir {
+                dir: cap_std::fs::Dir::from_std_file(file),
+                dev: 0,
+                ino: 0,
+            },
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                return Err(admission_failure(root, std::ffi::OsStr::new(sub), error));
+            }
+        };
+        dir = next;
+    }
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    let Some(file) = fsx::open_component_with(dir.dir(), Path::new(filename), &options)
+        .map_err(|error| admission_failure(root, std::ffi::OsStr::new(filename), error))?
+    else {
+        return Ok(None);
+    };
+    let metadata = file.metadata().context("stat confined file")?;
+    if !metadata.is_file() {
+        bail!("CONFINED_PATH_INVALID: {filename:?} is not a regular file");
+    }
+    if metadata.len() > max_bytes as u64 {
+        bail!(
+            "CONFINED_FILE_TOO_LARGE: {filename:?} is {} bytes (limit {max_bytes})",
+            metadata.len()
+        );
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context("read confined file")?;
+    if bytes.len() > max_bytes {
+        bail!("CONFINED_FILE_TOO_LARGE: {filename:?} exceeds {max_bytes} bytes");
+    }
+    Ok(Some(bytes))
+}
+
 /// One host-side admission failure, classified by cause.
 ///
 /// A component that does not exist, a component this process may not enter,
