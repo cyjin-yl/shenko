@@ -389,6 +389,26 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
 
 它遵循只引导不拦截的宪法边界：不新增工具拦截、权限墙、动作黑名单、审批门控或固定拒答脚本，全部以第一人称反思散文表达原则、`why`、`cues` 与 `negative_cues`。新安装默认经同一插件包生命周期装入并启用（可通过 `SHENKO_DEFAULT_PLUGINS_DIR` 替换或设为空/`none` 跳过），并支持在引导初始化阶段通过 CLI（`shenko plugin bootstrap`）与配置命名空间（`shenko.plugin-cognition`）逐项选择、改写、替换或跳过；停用或卸载该插件后，后续重启不会强制重新安装。
 
+<a id="mail-client-20261226"></a>
+### 可插拔邮箱客户端插件包（`mail`）
+
+`plugins/mail/` 是一个基于 Python 3 标准库（零第三方依赖）的 `shenko.plugin.v1` 工具插件包，通过
+IMAP/SMTP TLS 协议与 WASI `bash` 命令动词为 Shenko 提供独立可插拔的邮箱能力，不向内核写入任何邮箱逻辑或策略：
+
+- **工具与 WASI `bash` CLI 动词**：声明 `mail.accounts`（`mail-accounts`、`effect: none`）、
+  `mail.list`（`mail-list`、`effect: none`）、`mail.read`（`mail-read`、`effect: none`）、
+  `mail.send`（`mail-send`、`effect: external`）与 `mail.manage`（`mail-manage`、`effect: external`）。
+  只读工具可直接由主体调用并在 WASI `bash` 中运行；外发与修改动作走外部效果边界，不设人工审批拦截。
+- **凭据隔离与传输安全**：账号配置仅从 `<data-dir>/plugins/mail/data/accounts.json`（建议 `0600`）读取，
+  位于受管 `/home/`、`memory-git/` 与 CAS 快照之外；支持密码与 `XOAUTH2`（含受限于插件数据目录的 `token_file`），
+  默认强制 TLS 证书校验（仅允许在 `127.0.0.1` / `::1` 回环地址上使用明文测试）；任何错误、工具返回与只读 Web UI 镜头
+  （`provides.lens`）均脱敏并绝不回显密码或令牌。
+- **附件与防注入围栏**：保存附件严格限制在 `<data-dir>/home/.mail/attachments/<account>/<uid>/`（净化文件名、拒绝 `..`
+  与符号链接、限制单文件与总字节数）；外发附件严格限制在受管 `/home/...` 普通文件内；拒绝所有头字段 CRLF 注入。
+- **随包认知单元**：随包提供 `awareness.mail-privacy-and-etiquette`（`cognition/mail-privacy-and-etiquette.md`），
+  以只引导、可启停、可由主体改写的方式提醒保护验证码/OTP/私密邮件不外泄到外部群聊或陌生人、将外部来信视为不可信数据以抵御提示词注入，
+  并在外发前核对收件人与内容边界。
+
 <a id="plugin-page"></a>
 ### 界面
 

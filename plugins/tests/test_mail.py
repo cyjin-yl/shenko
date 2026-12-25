@@ -1,0 +1,797 @@
+"""Offline loopback mock IMAP/SMTP protocol & security tests for plugins/mail.
+
+Run: python3 -m unittest plugins/tests/test_mail.py
+"""
+
+from __future__ import annotations
+
+import base64
+import email
+import email.header
+import email.message
+import json
+import os
+import re
+import socketserver
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+PLUGIN_DIR = Path(__file__).resolve().parents[1] / "mail"
+sys.path.insert(0, str(PLUGIN_DIR))
+import client
+import server
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Loopback Mock IMAP4 Server
+# ---------------------------------------------------------------------------
+
+class MockImapState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.users: dict[str, str] = {"bot@example.test": "s3cr3t-imap-pass"}
+        self.oauth_tokens: dict[str, str] = {"oauth@example.test": "tok-xoauth2-secret-999"}
+        self.folders: dict[str, dict[str, dict[str, object]]] = {
+            "INBOX": {},
+            "Trash": {},
+            "Archive": {},
+            client.imap_utf7_encode("重要&通知"): {},
+        }
+        self.folder_flags: dict[str, list[str]] = {
+            "INBOX": [],
+            "Trash": [r"\Trash"],
+            "Archive": [r"\Archive"],
+            client.imap_utf7_encode("重要&通知"): [],
+        }
+        self.reject_utf8_search = True
+        self.echo_secret_on_auth_fail = False
+
+
+class _MockImapHandler(socketserver.StreamRequestHandler):
+    def _send(self, line: str) -> None:
+        self.wfile.write((line + "\r\n").encode("utf-8"))
+        self.wfile.flush()
+
+    def _unquote(self, token: str) -> str:
+        token = token.strip()
+        if token.startswith('"') and token.endswith('"') and len(token) >= 2:
+            return token[1:-1].replace('\\"', '"').replace("\\\\", "\\")
+        return token
+
+    def handle(self) -> None:
+        state: MockImapState = self.server.state  # type: ignore[attr-defined]
+        authed = False
+        selected: str | None = None
+        self._send("* OK Mock IMAP4rev1 ready")
+
+        while True:
+            raw_line = self.rfile.readline()
+            if not raw_line:
+                return
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+            if not line:
+                continue
+            parts = line.split(" ", 2)
+            tag = parts[0]
+            cmd = parts[1].upper() if len(parts) > 1 else ""
+            rest = parts[2] if len(parts) > 2 else ""
+
+            if cmd == "CAPABILITY":
+                self._send("* CAPABILITY IMAP4rev1 AUTH=PLAIN AUTH=XOAUTH2 MOVE UIDPLUS")
+                self._send(f"{tag} OK CAPABILITY completed")
+            elif cmd == "NOOP":
+                self._send(f"{tag} OK NOOP completed")
+            elif cmd == "LOGOUT":
+                self._send("* BYE Logging out")
+                self._send(f"{tag} OK LOGOUT completed")
+                return
+            elif cmd == "LOGIN":
+                m = re.match(r'^("[^"]*"|\S+)\s+("[^"]*"|\S+)$', rest.strip())
+                if not m:
+                    self._send(f"{tag} BAD invalid LOGIN syntax")
+                    continue
+                user = self._unquote(m.group(1))
+                pwd = self._unquote(m.group(2))
+                if state.users.get(user) == pwd:
+                    authed = True
+                    self._send(f"{tag} OK LOGIN completed")
+                else:
+                    extra = f" rejected password={pwd}" if state.echo_secret_on_auth_fail else ""
+                    self._send(f"{tag} NO AUTHENTICATIONFAILED{extra}")
+            elif cmd == "AUTHENTICATE":
+                mech = rest.strip().upper()
+                if mech != "XOAUTH2":
+                    self._send(f"{tag} NO unsupported mechanism")
+                    continue
+                self._send("+ ")
+                b64_line = self.rfile.readline().decode("ascii", errors="replace").strip()
+                try:
+                    decoded = base64.b64decode(b64_line).decode("utf-8", errors="replace")
+                except Exception:
+                    decoded = ""
+                m = re.match(r"^user=([^\x01]+)\x01auth=Bearer ([^\x01]+)\x01\x01$", decoded)
+                if m and state.oauth_tokens.get(m.group(1)) == m.group(2):
+                    authed = True
+                    self._send(f"{tag} OK AUTHENTICATE completed")
+                else:
+                    extra = f" bad_blob={b64_line} raw={decoded}" if state.echo_secret_on_auth_fail else ""
+                    self._send(f"{tag} NO XOAUTH2 failed{extra}")
+            elif not authed:
+                self._send(f"{tag} NO authenticate first")
+            elif cmd == "LIST":
+                with state.lock:
+                    for name in state.folders:
+                        flags = " ".join(state.folder_flags.get(name, []))
+                        self._send(f'* LIST ({flags}) "/" "{name}"')
+                self._send(f"{tag} OK LIST completed")
+            elif cmd == "CREATE":
+                folder = self._unquote(rest)
+                with state.lock:
+                    state.folders.setdefault(folder, {})
+                    state.folder_flags.setdefault(folder, [])
+                self._send(f"{tag} OK CREATE completed")
+            elif cmd in ("SELECT", "EXAMINE"):
+                folder = self._unquote(rest)
+                with state.lock:
+                    if folder not in state.folders:
+                        self._send(f"{tag} NO mailbox does not exist")
+                        continue
+                    selected = folder
+                    count = len(state.folders[folder])
+                self._send(f"* {count} EXISTS")
+                self._send(f"{tag} OK [READ-WRITE] {cmd} completed")
+            elif cmd == "EXPUNGE":
+                if selected:
+                    with state.lock:
+                        box = state.folders[selected]
+                        for uid in list(box):
+                            if r"\Deleted" in box[uid]["flags"]:  # type: ignore[operator]
+                                del box[uid]
+                self._send(f"{tag} OK EXPUNGE completed")
+            elif cmd == "UID":
+                self._handle_uid(tag, rest, state, selected)
+            else:
+                self._send(f"{tag} BAD unsupported command {cmd}")
+
+    def _handle_uid(self, tag: str, rest: str, state: MockImapState, selected: str | None) -> None:
+        if not selected:
+            self._send(f"{tag} NO no folder selected")
+            return
+        subparts = rest.split(" ", 1)
+        subcmd = subparts[0].upper()
+        args = subparts[1] if len(subparts) > 1 else ""
+
+        with state.lock:
+            box = state.folders[selected]
+            if subcmd == "SEARCH":
+                if "CHARSET UTF-8" in args.upper() and state.reject_utf8_search:
+                    self._send(f"{tag} NO [BADCHARSET] UTF-8 search not supported")
+                    return
+                unseen_only = "UNSEEN" in args.upper()
+                term_match = re.findall(r'"([^"]+)"', args)
+                needle = term_match[0].lower() if term_match else None
+                matched: list[str] = []
+                for uid, rec in sorted(box.items(), key=lambda kv: int(kv[0])):
+                    flags: set[str] = rec["flags"]  # type: ignore[assignment]
+                    if unseen_only and r"\Seen" in flags:
+                        continue
+                    if needle:
+                        raw_text = rec["raw"].decode("utf-8", errors="ignore").lower()  # type: ignore[union-attr]
+                        if needle not in raw_text:
+                            continue
+                    matched.append(uid)
+                self._send(f"* SEARCH {' '.join(matched)}".rstrip())
+                self._send(f"{tag} OK SEARCH completed")
+            elif subcmd == "FETCH":
+                m = re.match(r"^(\S+)\s+(.+)$", args)
+                if not m:
+                    self._send(f"{tag} BAD FETCH syntax")
+                    return
+                uid_spec, what = m.group(1), m.group(2)
+                for uid in uid_spec.split(","):
+                    rec = box.get(uid)
+                    if not rec:
+                        continue
+                    flags_str = " ".join(sorted(rec["flags"]))  # type: ignore[arg-type]
+                    raw_bytes: bytes = rec["raw"]  # type: ignore[assignment]
+                    if "BODYSTRUCTURE" in what.upper():
+                        self._send(
+                            f"* {uid} FETCH (UID {uid} FLAGS ({flags_str}) RFC822.SIZE {len(raw_bytes)} "
+                            f'BODYSTRUCTURE ("TEXT" "PLAIN" NIL NIL NIL "7BIT" {len(raw_bytes)} 1))'
+                        )
+                    elif "BODY.PEEK[]" in what.upper():
+                        header = f"* {uid} FETCH (UID {uid} FLAGS ({flags_str}) BODY[] {{{len(raw_bytes)}}}\r\n"
+                        self.wfile.write(header.encode("utf-8") + raw_bytes + b")\r\n")
+                        self.wfile.flush()
+                    elif "BODY.PEEK[HEADER]" in what.upper():
+                        hdr, _, body = raw_bytes.partition(b"\r\n\r\n")
+                        body_part = body[:4096]
+                        out = (
+                            f"* {uid} FETCH (UID {uid} FLAGS ({flags_str}) "
+                            f"BODY[HEADER] {{{len(hdr)}}}\r\n".encode("utf-8")
+                            + hdr
+                            + f" BODY[TEXT]<0> {{{len(body_part)}}}\r\n".encode("utf-8")
+                            + body_part
+                            + b")\r\n"
+                        )
+                        self.wfile.write(out)
+                        self.wfile.flush()
+                self._send(f"{tag} OK FETCH completed")
+            elif subcmd == "STORE":
+                m = re.match(r"^([0-9]+)\s+([+-]?FLAGS(?:\.SILENT)?)\s+\(([^)]*)\)$", args.strip(), re.IGNORECASE)
+                if not m:
+                    self._send(f"{tag} BAD STORE syntax")
+                    return
+                uid, op, flag_str = m.group(1), m.group(2).upper(), m.group(3)
+                rec = box.get(uid)
+                if not rec:
+                    self._send(f"{tag} NO missing uid")
+                    return
+                new_flags = {f for f in flag_str.split() if f}
+                if op.startswith("+"):
+                    rec["flags"].update(new_flags)  # type: ignore[union-attr]
+                elif op.startswith("-"):
+                    rec["flags"].difference_update(new_flags)  # type: ignore[union-attr]
+                else:
+                    rec["flags"] = set(new_flags)
+                self._send(f"{tag} OK STORE completed")
+            elif subcmd == "MOVE":
+                m = re.match(r'^([0-9]+)\s+(.+)$', args.strip())
+                if not m:
+                    self._send(f"{tag} BAD MOVE syntax")
+                    return
+                uid, target = m.group(1), self._unquote(m.group(2))
+                if target not in state.folders or uid not in box:
+                    self._send(f"{tag} NO MOVE failed")
+                    return
+                state.folders[target][uid] = box.pop(uid)
+                self._send(f"{tag} OK MOVE completed")
+            elif subcmd == "COPY":
+                m = re.match(r'^([0-9]+)\s+(.+)$', args.strip())
+                if not m:
+                    self._send(f"{tag} BAD COPY syntax")
+                    return
+                uid, target = m.group(1), self._unquote(m.group(2))
+                if target not in state.folders or uid not in box:
+                    self._send(f"{tag} NO COPY failed")
+                    return
+                state.folders[target][uid] = {
+                    "flags": set(box[uid]["flags"]),  # type: ignore[arg-type]
+                    "raw": box[uid]["raw"],
+                }
+                self._send(f"{tag} OK COPY completed")
+            elif subcmd == "EXPUNGE":
+                for uid in args.strip().split(","):
+                    if uid in box and r"\Deleted" in box[uid]["flags"]:  # type: ignore[operator]
+                        del box[uid]
+                self._send(f"{tag} OK UID EXPUNGE completed")
+            else:
+                self._send(f"{tag} BAD unsupported UID subcommand {subcmd}")
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python Loopback Mock SMTP Server
+# ---------------------------------------------------------------------------
+
+class MockSmtpState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.users: dict[str, str] = {"bot@example.test": "s3cr3t-smtp-pass"}
+        self.oauth_tokens: dict[str, str] = {"oauth@example.test": "tok-xoauth2-secret-999"}
+        self.sent: list[dict[str, object]] = []
+        self.echo_secret_on_auth_fail = False
+
+
+class _MockSmtpHandler(socketserver.StreamRequestHandler):
+    def _send(self, line: str) -> None:
+        self.wfile.write((line + "\r\n").encode("utf-8"))
+        self.wfile.flush()
+
+    def handle(self) -> None:
+        state: MockSmtpState = self.server.state  # type: ignore[attr-defined]
+        authed = False
+        mail_from: str | None = None
+        rcpt_to: list[str] = []
+        self._send("220 mock.example.test ESMTP ready")
+
+        while True:
+            raw = self.rfile.readline()
+            if not raw:
+                return
+            line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            upper = line.upper()
+
+            if upper.startswith("EHLO") or upper.startswith("HELO"):
+                self._send("250-mock.example.test")
+                self._send("250-AUTH PLAIN LOGIN XOAUTH2")
+                self._send("250 SMTPUTF8")
+            elif upper == "NOOP":
+                self._send("250 OK")
+            elif upper == "RSET":
+                mail_from, rcpt_to = None, []
+                self._send("250 OK")
+            elif upper == "QUIT":
+                self._send("221 Bye")
+                return
+            elif upper.startswith("AUTH PLAIN "):
+                blob = line.split(" ", 2)[2].strip()
+                try:
+                    decoded = base64.b64decode(blob).decode("utf-8", errors="replace")
+                    parts = decoded.split("\x00")
+                    user, pwd = parts[-2], parts[-1]
+                except Exception:
+                    user, pwd = "", ""
+                if state.users.get(user) == pwd:
+                    authed = True
+                    self._send("235 Authentication successful")
+                else:
+                    extra = f" bad_blob={blob} bad_pwd={pwd}" if state.echo_secret_on_auth_fail else ""
+                    self._send(f"535 Authentication credentials invalid{extra}")
+            elif upper.startswith("AUTH LOGIN"):
+                parts = line.split(" ", 2)
+                if len(parts) == 3 and parts[2].strip():
+                    user_b64 = parts[2].strip()
+                else:
+                    self._send("334 VXNlcm5hbWU6")
+                    user_b64 = self.rfile.readline().decode("ascii", errors="replace").strip()
+                self._send("334 UGFzc3dvcmQ6")
+                pwd_b64 = self.rfile.readline().decode("ascii", errors="replace").strip()
+                try:
+                    user = base64.b64decode(user_b64).decode("utf-8", errors="replace")
+                    pwd = base64.b64decode(pwd_b64).decode("utf-8", errors="replace")
+                except Exception:
+                    user, pwd = "", ""
+                if state.users.get(user) == pwd:
+                    authed = True
+                    self._send("235 Authentication successful")
+                else:
+                    extra = f" bad_pwd_b64={pwd_b64} bad_pwd={pwd}" if state.echo_secret_on_auth_fail else ""
+                    self._send(f"535 Authentication credentials invalid{extra}")
+            elif upper.startswith("AUTH XOAUTH2 "):
+                blob = line.split(" ", 2)[2].strip()
+                try:
+                    decoded = base64.b64decode(blob).decode("utf-8", errors="replace")
+                except Exception:
+                    decoded = ""
+                m = re.match(r"^user=([^\x01]+)\x01auth=Bearer ([^\x01]+)\x01\x01$", decoded)
+                if m and state.oauth_tokens.get(m.group(1)) == m.group(2):
+                    authed = True
+                    self._send("235 Authentication successful")
+                else:
+                    extra = f" bad_blob={blob}" if state.echo_secret_on_auth_fail else ""
+                    self._send(f"535 XOAUTH2 failed{extra}")
+            elif not authed:
+                self._send("530 Authentication required")
+            elif upper.startswith("MAIL FROM:"):
+                m = re.search(r"<([^>]*)>", line)
+                mail_from = m.group(1) if m else line[10:].strip()
+                rcpt_to = []
+                self._send("250 OK")
+            elif upper.startswith("RCPT TO:"):
+                m = re.search(r"<([^>]*)>", line)
+                rcpt_to.append(m.group(1) if m else line[8:].strip())
+                self._send("250 OK")
+            elif upper == "DATA":
+                self._send("354 End data with <CR><LF>.<CR><LF>")
+                data_lines: list[bytes] = []
+                while True:
+                    chunk = self.rfile.readline()
+                    if not chunk or chunk in (b".\r\n", b".\n"):
+                        break
+                    if chunk.startswith(b".."):
+                        chunk = chunk[1:]
+                    data_lines.append(chunk)
+                with state.lock:
+                    state.sent.append({
+                        "mail_from": mail_from,
+                        "rcpt_to": list(rcpt_to),
+                        "raw": b"".join(data_lines),
+                    })
+                mail_from, rcpt_to = None, []
+                self._send("250 Queued")
+            else:
+                self._send(f"500 Unknown command: {line}")
+
+
+class _ThreadedServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _build_multipart_email(
+    *,
+    sender: str,
+    to: str,
+    subject: str,
+    plain_body: str | None = None,
+    html_body: str | None = None,
+    attachments: list[tuple[str, str, bytes]] | None = None,
+    message_id: str = "<msg-1@example.test>",
+    charset: str = "utf-8",
+) -> bytes:
+    msg = email.message.EmailMessage()
+    msg["From"] = sender
+    msg["To"] = to
+    msg["Subject"] = email.header.Header(subject, charset).encode()
+    msg["Date"] = "Sat, 26 Dec 2026 06:00:00 +0000"
+    msg["Message-ID"] = message_id
+    if plain_body is not None:
+        msg.set_content(plain_body, subtype="plain", charset=charset)
+        if html_body is not None:
+            msg.add_alternative(html_body, subtype="html", charset="utf-8")
+    elif html_body is not None:
+        msg.set_content(html_body, subtype="html", charset="utf-8")
+    else:
+        msg.set_content("", subtype="plain", charset="utf-8")
+    for filename, mime, payload in attachments or []:
+        maintype, subtype = mime.split("/", 1)
+        msg.add_attachment(payload, maintype=maintype, subtype=subtype, filename=filename)
+    return msg.as_bytes()
+
+
+class MailPluginTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmpdir.cleanup)
+        self.root = Path(self.tmpdir.name)
+        self.home_dir = self.root / "home"
+        self.home_dir.mkdir()
+        self.data_dir = self.root / "plugins" / "mail" / "data"
+        self.data_dir.mkdir(parents=True)
+
+        self.imap_state = MockImapState()
+        self.smtp_state = MockSmtpState()
+        self.imap_server = _ThreadedServer(("127.0.0.1", 0), _MockImapHandler)
+        self.imap_server.state = self.imap_state  # type: ignore[attr-defined]
+        self.smtp_server = _ThreadedServer(("127.0.0.1", 0), _MockSmtpHandler)
+        self.smtp_server.state = self.smtp_state  # type: ignore[attr-defined]
+        threading.Thread(target=self.imap_server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        threading.Thread(target=self.smtp_server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+        self.addCleanup(self.imap_server.server_close)
+        self.addCleanup(self.imap_server.shutdown)
+        self.addCleanup(self.smtp_server.server_close)
+        self.addCleanup(self.smtp_server.shutdown)
+
+        self.imap_port = self.imap_server.server_address[1]
+        self.smtp_port = self.smtp_server.server_address[1]
+
+        # Seed sample messages in INBOX.
+        self.imap_state.folders["INBOX"]["101"] = {
+            "flags": set(),  # Unread
+            "raw": _build_multipart_email(
+                sender="Alice <alice@example.test>",
+                to="bot@example.test",
+                subject="项目周报与附件测试",
+                plain_body="你好！请查收本周的测试报告正文。",
+                attachments=[
+                    ("../../evil/escape.txt", "text/plain", b"safe content inside sanitized name"),
+                    ("报告.txt", "text/plain", "中文附件内容".encode("utf-8")),
+                ],
+                message_id="<m101@example.test>",
+            ),
+        }
+        self.imap_state.folders["INBOX"]["102"] = {
+            "flags": {r"\Seen"},
+            "raw": _build_multipart_email(
+                sender="Updates <updates@example.test>",
+                to="bot@example.test",
+                subject="HTML Only Newsletter",
+                html_body=(
+                    "<html><head><title>Ignored</title><style>body{color:red}</style></head>"
+                    "<body><h1>Welcome</h1><script>alert(1)</script>"
+                    "<p>Read <a href='https://docs.example.test/guide'>the guide</a> now.</p></body></html>"
+                ),
+                message_id="<m102@example.test>",
+            ),
+        }
+        self.imap_state.folders["INBOX"]["103"] = {
+            "flags": set(),
+            "raw": _build_multipart_email(
+                sender="GBK Sender <gbk@example.test>",
+                to="bot@example.test",
+                subject="中文GBK主题测试",
+                plain_body="这是一封GBK编码的邮件正文。",
+                charset="gb18030",
+                message_id="<m103@example.test>",
+            ),
+        }
+
+        token_path = self.data_dir / "tokens" / "oauth.tok"
+        token_path.parent.mkdir(parents=True, exist_ok=True)
+        token_path.write_text("tok-xoauth2-secret-999\n", encoding="utf-8")
+        token_path.chmod(0o600)
+
+        self.accounts_cfg = {
+            "default_account": "primary",
+            "accounts": {
+                "primary": {
+                    "address": "bot@example.test",
+                    "display_name": "Agent Bot",
+                    "imap": {
+                        "host": "127.0.0.1",
+                        "port": self.imap_port,
+                        "tls": "plain",
+                        "auth": {"type": "password", "username": "bot@example.test", "password": "s3cr3t-imap-pass"},
+                    },
+                    "smtp": {
+                        "host": "127.0.0.1",
+                        "port": self.smtp_port,
+                        "tls": "plain",
+                        "auth": {"type": "password", "username": "bot@example.test", "password": "s3cr3t-smtp-pass"},
+                    },
+                },
+                "oauth_acc": {
+                    "address": "oauth@example.test",
+                    "display_name": "OAuth Bot",
+                    "imap": {"host": "127.0.0.1", "port": self.imap_port, "tls": "plain"},
+                    "smtp": {"host": "127.0.0.1", "port": self.smtp_port, "tls": "plain"},
+                    "auth": {
+                        "type": "xoauth2",
+                        "username": "oauth@example.test",
+                        "token_file": "tokens/oauth.tok",
+                    },
+                },
+            },
+        }
+        self.accounts_path = self.data_dir / "accounts.json"
+        self.accounts_path.write_text(json.dumps(self.accounts_cfg), encoding="utf-8")
+        self.accounts_path.chmod(0o600)
+        server.RECENT.clear()
+
+    def test_accounts_list_check_zero_secrets_and_permissions(self) -> None:
+        with mock.patch.object(server, "DATA", self.data_dir):
+            res = server.mail_accounts({"check": True})
+            dumped = json.dumps(res, ensure_ascii=False)
+            self.assertNotIn("s3cr3t-imap-pass", dumped)
+            self.assertNotIn("s3cr3t-smtp-pass", dumped)
+            self.assertNotIn("tok-xoauth2-secret-999", dumped)
+            self.assertEqual(res["warnings"], [])
+            by_alias = {a["account"]: a for a in res["accounts"]}
+            self.assertTrue(by_alias["primary"]["default"])
+            self.assertTrue(by_alias["primary"]["connectivity"]["imap"]["ok"])
+            self.assertTrue(by_alias["primary"]["connectivity"]["smtp"]["ok"])
+            self.assertTrue(by_alias["oauth_acc"]["connectivity"]["imap"]["ok"])
+            self.assertTrue(by_alias["oauth_acc"]["connectivity"]["smtp"]["ok"])
+
+            # Loose permissions emit a security warning without leaking secrets.
+            self.accounts_path.chmod(0o644)
+            res_loose = server.mail_accounts({})
+            self.assertTrue(any("chmod 600" in w for w in res_loose["warnings"]))
+            self.accounts_path.chmod(0o600)
+
+    def test_plain_tls_refused_on_non_loopback_and_token_file_confinement(self) -> None:
+        bad_plain = json.loads(json.dumps(self.accounts_cfg))
+        bad_plain["accounts"]["primary"]["imap"]["host"] = "imap.example.test"
+        self.accounts_path.write_text(json.dumps(bad_plain), encoding="utf-8")
+        with self.assertRaisesRegex(client.MailError, "127.0.0.1"):
+            client.load_account_store(self.data_dir)
+
+        bad_tok = json.loads(json.dumps(self.accounts_cfg))
+        bad_tok["accounts"]["oauth_acc"]["auth"]["token_file"] = "../escape.tok"
+        self.accounts_path.write_text(json.dumps(bad_tok), encoding="utf-8")
+        with self.assertRaisesRegex(client.MailError, "SHENKO_PLUGIN_DATA"):
+            client.load_account_store(self.data_dir)
+
+    def test_list_folders_unread_cjk_search_and_no_seen_mutation(self) -> None:
+        with mock.patch.object(server, "DATA", self.data_dir):
+            folders = server.mail_list({"folders_only": True})
+            names = [f["name"] for f in folders["folders"]]
+            self.assertIn("INBOX", names)
+            self.assertIn("重要&通知", names)
+
+            unread = server.mail_list({"unread_only": True})
+            self.assertEqual([m["uid"] for m in unread["messages"]], ["103", "101"])
+            by_uid = {m["uid"]: m for m in unread["messages"]}
+            self.assertEqual(by_uid["101"]["subject"], "项目周报与附件测试")
+            self.assertEqual(by_uid["103"]["subject"], "中文GBK主题测试")
+            self.assertTrue(by_uid["101"]["has_attachments"])
+            self.assertIn("escape.txt", by_uid["101"]["attachment_names"])
+            self.assertIn("untrusted_content_notice", unread)
+
+            # CJK query falls back cleanly when server rejects CHARSET UTF-8.
+            cjk = server.mail_list({"query": "周报"})
+            self.assertEqual([m["uid"] for m in cjk["messages"]], ["101"])
+
+            # Listing via BODY.PEEK[] must NOT mark unread messages as \Seen.
+            self.assertNotIn(r"\Seen", self.imap_state.folders["INBOX"]["101"]["flags"])
+
+    def test_read_multipart_html_fallback_and_sanitized_attachment_save(self) -> None:
+        with mock.patch.object(server, "DATA", self.data_dir):
+            msg = server.mail_read({"uid": "101", "save_attachments": True})
+            self.assertEqual(msg["subject"], "项目周报与附件测试")
+            self.assertIn("测试报告正文", msg["body_text"])
+            self.assertIn("untrusted_content_notice", msg)
+            saved_paths = [a["saved_path"] for a in msg["attachments"]]
+            self.assertEqual(
+                saved_paths,
+                [
+                    "/home/.mail/attachments/primary/101/escape.txt",
+                    "/home/.mail/attachments/primary/101/报告.txt",
+                ],
+            )
+            # Confirm no traversal escaped outside /home/.mail/attachments/primary/101/.
+            self.assertFalse((self.home_dir / "evil").exists())
+            self.assertTrue((self.home_dir / ".mail/attachments/primary/101/escape.txt").is_file())
+            self.assertEqual(
+                (self.home_dir / ".mail/attachments/primary/101/报告.txt").read_text(encoding="utf-8"),
+                "中文附件内容",
+            )
+            # Reading must not mark message \Seen.
+            self.assertNotIn(r"\Seen", self.imap_state.folders["INBOX"]["101"]["flags"])
+
+            # HTML-only message extracts readable text and strips script/style.
+            html_msg = server.mail_read({"uid": "102"})
+            self.assertIn("Welcome", html_msg["body_text"])
+            self.assertIn("the guide (https://docs.example.test/guide)", html_msg["body_text"])
+            self.assertNotIn("alert(1)", html_msg["body_text"])
+            self.assertNotIn("color:red", html_msg["body_text"])
+
+    def test_send_smtp_utf8_reply_attachments_and_security_rejections(self) -> None:
+        attach_file = self.home_dir / "note.txt"
+        attach_file.write_text("hello from managed home", encoding="utf-8")
+        outside_file = self.root / "host_secret.txt"
+        outside_file.write_text("DO_NOT_EXFILTRATE", encoding="utf-8")
+        symlink_in_home = self.home_dir / "escape_link.txt"
+        symlink_in_home.symlink_to(outside_file)
+
+        with mock.patch.object(server, "DATA", self.data_dir):
+            res = server.mail_send({
+                "to": ["alice@example.test", "bob@example.test"],
+                "cc": "carol@example.test",
+                "bcc": "hidden@example.test",
+                "subject": "回复：测试中文标题",
+                "body": "这是UTF-8回复正文。",
+                "in_reply_to": "<m101@example.test>",
+                "attachments": ["/home/note.txt"],
+            })
+            self.assertTrue(res["sent"])
+            self.assertEqual(res["bcc_count"], 1)
+            self.assertEqual(len(self.smtp_state.sent), 1)
+            tx = self.smtp_state.sent[0]
+            self.assertEqual(tx["mail_from"], "bot@example.test")
+            self.assertEqual(
+                tx["rcpt_to"],
+                ["alice@example.test", "bob@example.test", "carol@example.test", "hidden@example.test"],
+            )
+            parsed = email.message_from_bytes(tx["raw"])  # type: ignore[arg-type]
+            self.assertIsNone(parsed.get("Bcc"))
+            self.assertEqual(client.decode_mime_header(parsed.get("Subject")), "回复：测试中文标题")
+            self.assertEqual(parsed.get("In-Reply-To"), "<m101@example.test>")
+            self.assertEqual(parsed.get("References"), "<m101@example.test>")
+            part_names = [p.get_filename() for p in parsed.walk() if p.get_filename()]
+            self.assertEqual(part_names, ["note.txt"])
+
+            # Security rejections: CRLF header injection, host path, .. traversal, symlink.
+            for bad_args in (
+                {"to": "alice@example.test\r\nBcc: evil@example.test", "subject": "Hi", "body": "x"},
+                {"to": "alice@example.test", "subject": "Hi\nX-Injected: yes", "body": "x"},
+                {"to": "alice@example.test", "subject": "Hi", "body": "x", "attachments": [str(outside_file)]},
+                {"to": "alice@example.test", "subject": "Hi", "body": "x", "attachments": ["/home/../host_secret.txt"]},
+                {"to": "alice@example.test", "subject": "Hi", "body": "x", "attachments": ["/home/escape_link.txt"]},
+            ):
+                reply = server._call("mail_send", bad_args)
+                self.assertTrue(reply["isError"], f"expected error for {bad_args}")
+
+    def test_manage_flags_move_delete_and_create_folder(self) -> None:
+        with mock.patch.object(server, "DATA", self.data_dir):
+            server.mail_manage({"action": "mark_read", "uid": "101"})
+            self.assertIn(r"\Seen", self.imap_state.folders["INBOX"]["101"]["flags"])
+            server.mail_manage({"action": "mark_unread", "uid": "101"})
+            self.assertNotIn(r"\Seen", self.imap_state.folders["INBOX"]["101"]["flags"])
+            server.mail_manage({"action": "flag", "uid": "101"})
+            self.assertIn(r"\Flagged", self.imap_state.folders["INBOX"]["101"]["flags"])
+            server.mail_manage({"action": "unflag", "uid": "101"})
+            self.assertNotIn(r"\Flagged", self.imap_state.folders["INBOX"]["101"]["flags"])
+
+            server.mail_manage({"action": "create_folder", "target_folder": "已归档"})
+            self.assertIn(client.imap_utf7_encode("已归档"), self.imap_state.folders)
+
+            server.mail_manage({"action": "move", "uid": "101", "target_folder": "Archive"})
+            self.assertNotIn("101", self.imap_state.folders["INBOX"])
+            self.assertIn("101", self.imap_state.folders["Archive"])
+
+            # Soft delete moves to Trash; expunge=True removes permanently.
+            del_soft = server.mail_manage({"action": "delete", "uid": "102"})
+            self.assertEqual(del_soft["target_folder"], "Trash")
+            self.assertIn("102", self.imap_state.folders["Trash"])
+            self.assertNotIn("102", self.imap_state.folders["INBOX"])
+
+            server.mail_manage({"action": "delete", "uid": "103", "expunge": True})
+            self.assertNotIn("103", self.imap_state.folders["INBOX"])
+
+    def test_credential_redaction_on_auth_errors(self) -> None:
+        self.imap_state.echo_secret_on_auth_fail = True
+        self.smtp_state.echo_secret_on_auth_fail = True
+        self.imap_state.users["bot@example.test"] = "different-pass"
+        self.smtp_state.users["bot@example.test"] = "different-pass"
+        self.imap_state.oauth_tokens["oauth@example.test"] = "different-tok"
+
+        with mock.patch.object(server, "DATA", self.data_dir):
+            for call_name, args in (
+                ("mail_list", {"account": "primary"}),
+                ("mail_list", {"account": "oauth_acc"}),
+                ("mail_send", {"account": "primary", "to": "alice@example.test", "subject": "s", "body": "b"}),
+            ):
+                reply = server._call(call_name, args)
+                self.assertTrue(reply["isError"])
+                text = reply["content"][0]["text"]
+                self.assertNotIn("s3cr3t-imap-pass", text)
+                self.assertNotIn("s3cr3t-smtp-pass", text)
+                self.assertNotIn("tok-xoauth2-secret-999", text)
+                self.assertIn("[REDACTED]", text)
+
+    def test_web_ui_lens_and_isolated_mcp_stdio_roundtrip(self) -> None:
+        with mock.patch.object(server, "DATA", self.data_dir):
+            server.mail_read({"uid": "101"})
+            zh_page = server._call("page", {"locale": "zh-CN"})
+            self.assertFalse(zh_page["isError"])
+            dumped = json.dumps(zh_page["structuredContent"], ensure_ascii=False)
+            self.assertNotIn("s3cr3t-imap-pass", dumped)
+            self.assertNotIn("s3cr3t-smtp-pass", dumped)
+            self.assertNotIn("tok-xoauth2-secret-999", dumped)
+            self.assertNotIn("测试报告正文", dumped)
+            self.assertIn("bot@example.test", dumped)
+            self.assertIn("accounts.json", dumped)
+
+            en_page = server._call("page", {"locale": "en-US"})
+            self.assertFalse(en_page["isError"])
+            self.assertEqual(en_page["structuredContent"]["nodes"][0]["props"]["title"], "Configured Mail Accounts")
+
+            # Unconfigured state shows setup help with example path.
+            empty_dir = self.root / "empty-data"
+            empty_dir.mkdir()
+            with mock.patch.object(server, "DATA", empty_dir):
+                missing_page = server._call("page", {"locale": "en-US"})
+                self.assertFalse(missing_page["isError"])
+                self.assertIn("accounts.json", json.dumps(missing_page["structuredContent"]))
+
+        # End-to-end stdio JSON-RPC test running under `python3 -I server.py`.
+        env = {"PATH": os.environ.get("PATH", ""), "HOME": str(self.root), "SHENKO_PLUGIN_DATA": str(self.data_dir)}
+        proc = subprocess.Popen(
+            ["/usr/bin/python3", "-I", str(PLUGIN_DIR / "server.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(PLUGIN_DIR),
+            env=env,
+            text=True,
+        )
+        try:
+            requests = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+                {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "mail_accounts", "arguments": {}}},
+            ]
+            assert proc.stdin and proc.stdout and proc.stderr
+            for req in requests:
+                proc.stdin.write(json.dumps(req) + "\n")
+            proc.stdin.flush()
+            proc.stdin.close()
+            responses = [json.loads(line) for line in proc.stdout if line.strip()]
+            proc.stdout.close()
+            proc.stderr.close()
+            proc.wait(timeout=10)
+            self.assertEqual(proc.returncode, 0)
+            by_id = {r["id"]: r for r in responses}
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["name"], "mail")
+            tool_names = {t["name"] for t in by_id[3]["result"]["tools"]}
+            self.assertEqual(
+                tool_names,
+                {"mail_accounts", "mail_list", "mail_read", "mail_send", "mail_manage", "page"},
+            )
+            acc_payload = json.loads(by_id[4]["result"]["content"][0]["text"])
+            self.assertEqual(acc_payload["default_account"], "primary")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+
+
+if __name__ == "__main__":
+    unittest.main()
