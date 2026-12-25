@@ -684,9 +684,12 @@ pub struct ModelChildSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<String>,
     pub max_tokens: u64,
-    /// The tools this child may call. Empty means a text-only child.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tools: Vec<ModelChildTool>,
+    /// The tools this child may call. Omitting this field on a fresh child
+    /// creates a text-only child; omitting it with `continue_task_id` inherits
+    /// the continued run's frozen tools, while an explicit `[]` narrows to a
+    /// text-only child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<ModelChildTool>>,
     /// Authored context handed to the child next to its goal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub context: Vec<ModelChildContext>,
@@ -724,6 +727,11 @@ pub struct ModelChildSpec {
 impl ModelChildSpec {
     /// Bound for a child name or a team label.
     pub const MAX_LABEL_CHARS: usize = 64;
+
+    /// The explicitly authored tools, or an empty slice when omitted.
+    pub fn tools_slice(&self) -> &[ModelChildTool] {
+        self.tools.as_deref().unwrap_or(&[])
+    }
 
     /// The goal's first non-empty line, cut to 80 characters: how a roster
     /// or a task list names this child's work in one line.

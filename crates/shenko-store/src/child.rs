@@ -1464,12 +1464,23 @@ impl Store {
                 if let Some((_, payer)) = payer {
                     let mut child = read_task(&tx, payer)?.context("model child task missing")?;
                     let budget = self.model_child_budget(&child)?;
-                    let mut usage = self.model_child_budget_usage_tx(&tx, &child)?;
+                    let mut gross = self.model_child_gross_budget_usage_tx(&tx, &child)?;
+                    let mut effective = self.model_child_budget_usage_tx(&tx, &child)?;
                     let (tokens, calls) = self.model_child_tool_charge(kind, &input_ref)?;
-                    let refusal = usage.charge(&budget, tokens, calls).err();
+                    let refusal = effective.charge(&budget, tokens, calls).err();
+                    if refusal.is_none() {
+                        gross.reserved_tokens = gross
+                            .reserved_tokens
+                            .checked_add(tokens)
+                            .context("model child token reservation overflow")?;
+                        gross.reserved_tool_calls = gross
+                            .reserved_tool_calls
+                            .checked_add(calls)
+                            .context("model child tool reservation overflow")?;
+                    }
                     child.record_revision = RecordRevision(child.record_revision.0 + 1);
                     child.updated_commit = commit;
-                    child.memos.insert(crate::model_child_budget::BUDGET_USAGE.into(), serde_json::to_value(&usage)?);
+                    child.memos.insert(crate::model_child_budget::BUDGET_USAGE.into(), serde_json::to_value(&gross)?);
                     if let Some(refusal) = &refusal {
                         let refusals = child.memos.entry(crate::model_child_budget::TOOL_REFUSALS)
                             .or_insert_with(|| serde_json::json!({}));
