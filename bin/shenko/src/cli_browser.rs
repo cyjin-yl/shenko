@@ -32,7 +32,7 @@ pub(crate) async fn browser_batch(data_dir: &std::path::Path, file: Option<&std:
             (Some(observation), Some(token)) => (observation.to_owned(), token.parse()?),
             _ => {
                 let observation = provider.observe(session_id, tab_id.as_deref(), ObserveOptions {
-                    screenshot: false, accessibility: false,
+                    screenshot: false, accessibility: false, save_to: None,
                 }).await?;
                 let control = provider.control(ControlRequest {
                     session_id, op: ControlOp::Acquire,
@@ -56,6 +56,7 @@ pub(crate) async fn browser_batch(data_dir: &std::path::Path, file: Option<&std:
     let store = crate::runtime_bootstrap::open_installation_store(data_dir)?;
     let provider = Arc::new(
         BrowserProvider::new(Arc::new(store), data_dir.join("browser"))
+            .with_home_dir(data_dir.join("home"))
             .with_engine_files(crate::runtime_sessions::browser_engine_files(data_dir)),
     );
     let caller = shenko_types::ids::EntityId::new();
@@ -125,11 +126,23 @@ pub(crate) async fn browser_batch(data_dir: &std::path::Path, file: Option<&std:
                                 .get("accessibility")
                                 .and_then(serde_json::Value::as_bool)
                                 .unwrap_or(true),
+                            save_to: step
+                                .get("save_to")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned),
                         };
                         let tab_id = step
                             .get("tab_id")
                             .and_then(serde_json::Value::as_str);
                         serde_json::to_value(provider.observe(session_id, tab_id, options).await?)?
+                    }
+                    "downloads" => {
+                        let (downloads_dir, downloads) = provider.list_downloads(session_id).await?;
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "downloads_dir": downloads_dir,
+                            "downloads": downloads,
+                        })
                     }
                     other => anyhow::bail!("unknown browser page action {other}"),
                 }

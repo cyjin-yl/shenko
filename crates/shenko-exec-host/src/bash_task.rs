@@ -22,7 +22,7 @@ use shenko_types::{
         ExternalEffect, GuaranteeBasis, IdempotencyGuarantee, LifecycleContract, ResourceAccess,
     },
     ids::EntityId,
-    object::Digest,
+    object::{Digest, ObjectRef},
     operation::{
         AttemptDispatchStage, EffectStatus, OperationOutcome, OperationRecord, OperationState,
         ResourceBindings,
@@ -390,6 +390,7 @@ impl BashHandler {
             granted: &frozen.tools,
             cancellation: calls.clone(),
             answered: AtomicU64::new(0),
+            images: std::sync::Mutex::new(Vec::new()),
         };
         let serve = bridge.serve(host);
         tokio::pin!(serve);
@@ -430,7 +431,13 @@ impl BashHandler {
             let _ = serve.await;
         }
         let guest = guest.context("shell thread failed")?;
-        Ok(settle(guest, expired, bridge.answered.load(Ordering::Relaxed)))
+        let images = std::mem::take(
+            &mut *bridge
+                .images
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        );
+        Ok(settle(guest, expired, bridge.answered.load(Ordering::Relaxed), images))
     }
 }
 
@@ -524,6 +531,7 @@ fn settle(
     run: GuestRun,
     expired: Option<u64>,
     answered: u64,
+    images: Vec<ObjectRef>,
 ) -> (Value, OperationOutcome, EffectStatus) {
     let has_output = !run.stdout.is_empty() || !run.stderr.is_empty();
     let mut result = json!({
@@ -535,6 +543,11 @@ fn settle(
     }
     if run.stderr_overflow {
         result["stderr_truncated"] = true.into();
+    }
+    if !images.is_empty()
+        && let Ok(serialized) = serde_json::to_value(&images)
+    {
+        result["images"] = serialized;
     }
     let stopped = |result: &mut Value, how: String| {
         result["error"] = format!(
@@ -652,6 +665,8 @@ struct Bridge<'a> {
     cancellation: CancellationToken,
     /// How many tool calls the shell got an answer to.
     answered: AtomicU64,
+    /// Sealed image objects produced by tools invoked during this shell run.
+    images: std::sync::Mutex<Vec<ObjectRef>>,
 }
 
 impl Bridge<'_> {
@@ -720,7 +735,31 @@ impl Bridge<'_> {
                 self.cancellation.clone(),
             )
             .await;
-        answer.map(|answer| (answer.outcome, answer.result.unwrap_or(Value::Null)))
+        answer.map(|answer| {
+            if let Some(images_val) = answer
+                .result
+                .as_ref()
+                .and_then(|res| res.pointer("/observation/images").or_else(|| res.pointer("/images")))
+                && let Ok(found) = serde_json::from_value::<Vec<ObjectRef>>(images_val.clone())
+                && !found.is_empty()
+            {
+                let mut kept = self
+                    .images
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for image in found {
+                    if !kept.iter().any(|existing| existing.digest == image.digest) {
+                        kept.push(image);
+                    }
+                }
+                const MAX_BASH_IMAGES: usize = 8;
+                if kept.len() > MAX_BASH_IMAGES {
+                    let drop_count = kept.len() - MAX_BASH_IMAGES;
+                    kept.drain(..drop_count);
+                }
+            }
+            (answer.outcome, answer.result.unwrap_or(Value::Null))
+        })
     }
 }
 
@@ -846,9 +885,12 @@ is no python, tar, trap or background job, and no network except through your to
 tools are commands here too: `tool` alone lists them, `tool <kind> '<json input>'` calls \
 one, and some have a short name of their own with --help. A tool that takes one text also reads it \
 from a pipe. If you have a tool budget, each tool call and each bash call counts against it. With the \
-browser tools: browser open <url> (3 tool calls), browser read, browser click <selector>, browser \
-type <selector> <text>, browser screenshot (1 each, and 1 more for the first click or type of a \
-bash call), browser close (2). You have your own browser tab, but cookies and logins are shared \
+browser tools: browser open [--profile <name>|--ephemeral] <url|/home/…> (3 tool calls; persists cookies/logins in the default profile unless --ephemeral), \
+browser read, browser click <selector|--text …|--xy x,y>, \
+browser hover <selector|--xy x,y>, browser drag <x1,y1> <x2,y2>, browser scroll <dy>, browser press <key>, \
+browser type <selector> <text>, browser wait <selector>, browser screenshot [--out /home/…], browser downloads \
+(1 each, and 1 more for the first action of a bash call), browser close (2). You have your own browser tab, \
+but cookies and logins are shared \
 with others. An unknown command exits with 127. Files under /home stay between calls; \
 variables, cd, functions and /tmp do not. A stored object, such as a file that someone sent you, is \
 the read-only file /objects/<the 64 digits of its blake3 number> in a command that writes this path. \
@@ -1020,6 +1062,7 @@ mod tests {
                 granted: &granted,
                 cancellation: CancellationToken::new(),
                 answered: AtomicU64::new(0),
+                images: std::sync::Mutex::new(Vec::new()),
             };
             let (host, shell) = shenko_wasm::host_stream_pair()?;
             let mut shell = BufReader::new(tokio::net::TcpStream::from_std(shell)?);
@@ -1132,7 +1175,7 @@ mod tests {
         let limit = Duration::from_secs(10);
         let run = run_guest(&module, mounts, vec![], guest, limit, WasiCancellation::default());
         std::fs::remove_dir_all(home)?;
-        let (result, outcome, effect) = settle(run, None, 0);
+        let (result, outcome, effect) = settle(run, None, 0, vec![]);
         assert_eq!((outcome, effect), (OperationOutcome::Failed, EffectStatus::Partial));
         assert!(result["error"].as_str().unwrap().contains("unreachable"), "{result}");
         assert!(result.get("exit_code").is_none());
@@ -1291,7 +1334,7 @@ mod tests {
         )];
         let run = run_guest(&module, mounts.clone(), vec![], guest, Duration::from_millis(120), WasiCancellation::default());
         assert_eq!(run.end, Ok(WasiRunOutcome::DeadlineExceeded));
-        let (result, outcome, effect) = settle(run, None, 0);
+        let (result, outcome, effect) = settle(run, None, 0, vec![]);
         assert_eq!((outcome, effect), (OperationOutcome::Interrupted, EffectStatus::Partial));
         assert_eq!(result["stdout"], "before-timeout\n", "{result}");
         assert_eq!(result["stderr"], "err-before-timeout\n", "{result}");
@@ -1323,7 +1366,7 @@ mod tests {
         assert_eq!(run2.end, Ok(WasiRunOutcome::DeadlineExceeded));
         assert!(run2.stdout.len() <= 64, "output must remain bounded: len={}", run2.stdout.len());
         assert!(run2.stdout_overflow, "overflow flag must record rejected runaway writes");
-        let (result2, outcome2, effect2) = settle(run2, None, 0);
+        let (result2, outcome2, effect2) = settle(run2, None, 0, vec![]);
         assert_eq!((outcome2, effect2), (OperationOutcome::Interrupted, EffectStatus::Partial));
         assert_eq!(result2["stdout_truncated"], true, "{result2}");
         assert_eq!(result2["timed_out"], true, "{result2}");

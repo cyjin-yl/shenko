@@ -175,7 +175,7 @@ toybox 端口在 `crates/shenko-wasm/ports/toybox-wasi/`：上游归档与 wasi-
 - 最后一个位置参数没有给出、而标准输入来自管线时，用管线内容。
 - `tool` 列出全部可用工具，`tool <kind> '<json>'` 调用任何一个，没有短名的工具也可以。
 - 成功的结果写到 stdout；失败写到 stderr，退出码非零。参数错误是 2，被拒绝或失败的调用是 1，未知命令是 127 并列出可用的工具命令。
-- `browser open|read|click|type|screenshot|close` 组合内置的 `browser.*` 工具，用 `default` profile。一个 profile 只有一个会话，所以各 child 共用这个浏览器及其 cookie 与登录，但每个 child 有自己的标签页。会话、标签页和最近看到的页面写在 `/home/.shell/browser/<child>.json`（先写临时文件再改名）；文件缺失或损坏时，`open` 找到已经打开的会话并在其中新开标签页。`close` 关闭自己的标签页，没有别的 child 的标签页时关闭会话。输入租约只在一行命令内沿用，child 轮流取得。工具调用次数：open 3，close 2，其余各 1，每行命令的第一次 click 或 type 再加 1。页面字段依照[浏览器](browser.md)的结果形状。click 与 type 还需要授予 `browser.control` 和 `browser.action`。
+- `browser open [--profile <name>|--ephemeral] <url|/home/…>`、`read`、`click [<selector>|--text …|--xy x,y]`、`hover [<selector>|--xy x,y]`、`drag <x1,y1> <x2,y2>`、`scroll <dy>`、`press <key>`、`type`、`wait`、`screenshot [--out /home/…]`、`downloads`、`close` 组合内置的 `browser.*` 工具。默认用持久化 `default` profile（或 `--profile <name>` 指定持久化 profile，跨关闭重开与进程重启保留 cookie/localStorage/IndexedDB/登录态，目录位于 `<data_dir>/browser/profiles/<name>`，不进 `/home`、记忆同步或 CAS 快照）；传 `--ephemeral` 打开独立临时/无痕会话，关闭即删除临时目录。会话、标签页和最近看到的页面写在 `/home/.shell/browser/<child>.json`（先写临时文件再改名）；文件缺失或损坏时，`open` 找到已经打开的会话并在其中新开标签页。`close` 关闭自己的标签页，没有别的 child 的标签页（或为无痕会话）时关闭会话。输入租约只在一行命令内沿用，child 轮流取得。工具调用次数：open 3，close 2，其余各 1，每行命令的第一次动作再加 1。页面字段依照[浏览器](browser.md)的结果形状（含 `viewport` 与目标边界框 `rect`）。动作还需要授予 `browser.control` 和 `browser.action`。
 
 ### 会保留的和不会保留的
 

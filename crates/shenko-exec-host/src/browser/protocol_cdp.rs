@@ -4,12 +4,14 @@
 //! session so page commands never leak into another tab. Every reply is the
 //! engine's own reply: an engine refusal is reported as a refusal.
 use super::protocol::{
-    AxNode, BrowserProtocol, Cookie, FaultStage, NAVIGATE_TIMEOUT, NavOutcome, STEER_TIMEOUT, TabHandle,
-    TabInfo, WsClient, fault, fault_stage, script_value,
+    AxNode, BrowserProtocol, Cookie, DownloadEvent, FaultStage, KeyModifier, MouseButton,
+    NAVIGATE_TIMEOUT, NavOutcome, STEER_TIMEOUT, TabHandle, TabInfo, WsClient, fault, fault_stage,
+    parse_key_combo, script_value,
 };
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
@@ -42,6 +44,7 @@ struct PageStates {
     /// session id -> its open dialog
     open: HashMap<String, Value>,
     answered: Vec<String>,
+    downloads: Vec<DownloadEvent>,
 }
 
 impl PageStates {
@@ -128,6 +131,52 @@ impl Pages {
                 }
                 (Some("Page.javascriptDialogClosed"), _, Some(session)) => {
                     self.state().open.remove(session);
+                }
+                (Some("Browser.downloadWillBegin"), _, _) => {
+                    let guid = params.get("guid").and_then(Value::as_str).unwrap_or_default().to_string();
+                    if !guid.is_empty() {
+                        self.state().downloads.push(DownloadEvent {
+                            download_id: guid,
+                            url: params.get("url").and_then(Value::as_str).map(str::to_string),
+                            suggested_filename: params
+                                .get("suggestedFilename")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string),
+                            file_path: None,
+                            bytes: None,
+                            status: "in_progress".into(),
+                        });
+                    }
+                }
+                (Some("Browser.downloadProgress"), _, _) => {
+                    let guid = params.get("guid").and_then(Value::as_str).unwrap_or_default().to_string();
+                    if !guid.is_empty() {
+                        let status = match params.get("state").and_then(Value::as_str) {
+                            Some("completed") => "completed",
+                            Some("canceled") => "canceled",
+                            _ => "in_progress",
+                        };
+                        let bytes = params
+                            .get("receivedBytes")
+                            .and_then(Value::as_f64)
+                            .or_else(|| params.get("totalBytes").and_then(Value::as_f64))
+                            .filter(|v| *v >= 0.0)
+                            .map(|v| v as u64);
+                        let file_path = params
+                            .get("filePath")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from);
+                        self.state().downloads.push(DownloadEvent {
+                            download_id: guid,
+                            url: None,
+                            suggested_filename: None,
+                            file_path,
+                            bytes,
+                            status: status.into(),
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -508,59 +557,278 @@ impl BrowserProtocol for CdpClient {
         Ok(())
     }
 
-    async fn press_key(&self, tab: &TabHandle, key: &str) -> Result<()> {
+    async fn press_key(&self, tab: &TabHandle, key: &str, modifiers: &[KeyModifier]) -> Result<()> {
         self.to_front(tab).await?;
-        let (code, key_code, text) = key_descriptor(key);
+        let (base_key, mods) = parse_key_combo(key, modifiers);
+        let mut active_mask: u32 = 0;
+        for modifier in &mods {
+            let mod_name = modifier.key_name();
+            let (code, key_code, _) = key_descriptor(mod_name);
+            active_mask |= modifier.cdp_bit();
+            self.call(
+                tab,
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyDown",
+                    "key": mod_name,
+                    "code": code,
+                    "windowsVirtualKeyCode": key_code,
+                    "nativeVirtualKeyCode": key_code,
+                    "modifiers": active_mask,
+                }),
+            )
+            .await
+            .context("CDP modifier keyDown failed")?;
+        }
+        let (code, key_code, text) = key_descriptor(&base_key);
+        let suppress_text = mods
+            .iter()
+            .any(|m| matches!(m, KeyModifier::Control | KeyModifier::Alt | KeyModifier::Meta));
+        let effective_text = if suppress_text { String::new() } else { text };
         self.call(
             tab,
             "Input.dispatchKeyEvent",
             json!({
                 "type": "keyDown",
-                "key": key,
+                "key": base_key,
                 "code": code,
                 "windowsVirtualKeyCode": key_code,
                 "nativeVirtualKeyCode": key_code,
-                "text": text,
+                "modifiers": active_mask,
+                "text": effective_text,
             }),
         )
         .await
         .context("CDP keyDown failed")?;
+        let up_result = self
+            .call(
+                tab,
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp",
+                    "key": base_key,
+                    "code": code,
+                    "windowsVirtualKeyCode": key_code,
+                    "nativeVirtualKeyCode": key_code,
+                    "modifiers": active_mask,
+                }),
+            )
+            .await
+            .map_err(|error| match fault_stage(&error) {
+                Some(FaultStage::Lost) => error,
+                // The key went down, so the page may have acted on it.
+                _ => fault(
+                    FaultStage::Answered,
+                    format!("the key went down but was not released: {error:#}"),
+                ),
+            });
+        for modifier in mods.iter().rev() {
+            active_mask &= !modifier.cdp_bit();
+            let mod_name = modifier.key_name();
+            let (code, key_code, _) = key_descriptor(mod_name);
+            let _ = self
+                .call(
+                    tab,
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyUp",
+                        "key": mod_name,
+                        "code": code,
+                        "windowsVirtualKeyCode": key_code,
+                        "nativeVirtualKeyCode": key_code,
+                        "modifiers": active_mask,
+                    }),
+                )
+                .await;
+        }
+        up_result.map(|_| ())
+    }
+
+    async fn click_at(
+        &self,
+        tab: &TabHandle,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        count: u32,
+    ) -> Result<()> {
+        self.to_front(tab).await?;
+        let btn = button.cdp_name();
+        let mask = button.cdp_mask();
         self.call(
             tab,
-            "Input.dispatchKeyEvent",
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseMoved", "x": x, "y": y}),
+        )
+        .await
+        .context("CDP mouseMoved failed")?;
+        for click_index in 1..=count.max(1) {
+            self.call(
+                tab,
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mousePressed",
+                    "x": x,
+                    "y": y,
+                    "button": btn,
+                    "buttons": mask,
+                    "clickCount": click_index,
+                }),
+            )
+            .await
+            .context("CDP mousePressed failed")?;
+            self.call(
+                tab,
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseReleased",
+                    "x": x,
+                    "y": y,
+                    "button": btn,
+                    "buttons": 0,
+                    "clickCount": click_index,
+                }),
+            )
+            .await
+            .map_err(|error| match fault_stage(&error) {
+                Some(FaultStage::Lost) => error,
+                _ => fault(
+                    FaultStage::Answered,
+                    format!("the mouse button was pressed but not released: {error:#}"),
+                ),
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn hover(&self, tab: &TabHandle, x: f64, y: f64) -> Result<()> {
+        self.to_front(tab).await?;
+        self.call(
+            tab,
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseMoved", "x": x, "y": y}),
+        )
+        .await
+        .context("CDP hover mouseMoved failed")?;
+        Ok(())
+    }
+
+    async fn drag(
+        &self,
+        tab: &TabHandle,
+        from_x: f64,
+        from_y: f64,
+        to_x: f64,
+        to_y: f64,
+    ) -> Result<()> {
+        self.to_front(tab).await?;
+        self.call(
+            tab,
+            "Input.dispatchMouseEvent",
+            json!({"type": "mouseMoved", "x": from_x, "y": from_y}),
+        )
+        .await
+        .context("CDP drag initial mouseMoved failed")?;
+        self.call(
+            tab,
+            "Input.dispatchMouseEvent",
             json!({
-                "type": "keyUp",
-                "key": key,
-                "code": code,
-                "windowsVirtualKeyCode": key_code,
-                "nativeVirtualKeyCode": key_code,
+                "type": "mousePressed",
+                "x": from_x,
+                "y": from_y,
+                "button": "left",
+                "buttons": 1,
+                "clickCount": 1,
+            }),
+        )
+        .await
+        .context("CDP drag mousePressed failed")?;
+        const STEPS: usize = 5;
+        for step in 1..=STEPS {
+            let t = step as f64 / STEPS as f64;
+            let cx = from_x + (to_x - from_x) * t;
+            let cy = from_y + (to_y - from_y) * t;
+            self.call(
+                tab,
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseMoved",
+                    "x": cx,
+                    "y": cy,
+                    "button": "left",
+                    "buttons": 1,
+                }),
+            )
+            .await
+            .context("CDP drag mouseMoved failed")?;
+        }
+        self.call(
+            tab,
+            "Input.dispatchMouseEvent",
+            json!({
+                "type": "mouseReleased",
+                "x": to_x,
+                "y": to_y,
+                "button": "left",
+                "buttons": 0,
+                "clickCount": 1,
             }),
         )
         .await
         .map_err(|error| match fault_stage(&error) {
             Some(FaultStage::Lost) => error,
-            // The key went down, so the page may have acted on it.
-            _ => fault(FaultStage::Answered, format!("the key went down but was not released: {error:#}")),
-        })
-        .map(|_| ())
+            _ => fault(
+                FaultStage::Answered,
+                format!("the drag button was pressed but not released: {error:#}"),
+            ),
+        })?;
+        Ok(())
     }
 
-    async fn scroll(&self, tab: &TabHandle, delta_y: f64) -> Result<()> {
+    async fn scroll(
+        &self,
+        tab: &TabHandle,
+        delta_x: f64,
+        delta_y: f64,
+        x: f64,
+        y: f64,
+    ) -> Result<()> {
         self.to_front(tab).await?;
         self.call(
             tab,
             "Input.dispatchMouseEvent",
             json!({
                 "type": "mouseWheel",
-                "x": 0,
-                "y": 0,
-                "deltaX": 0,
+                "x": x,
+                "y": y,
+                "deltaX": delta_x,
                 "deltaY": delta_y,
             }),
         )
         .await
         .context("CDP mouseWheel failed")?;
         Ok(())
+    }
+
+    async fn configure_downloads(&self, dir: &Path) -> Result<()> {
+        self.ws
+            .request_within(
+                "Browser.setDownloadBehavior",
+                json!({
+                    "behavior": "allow",
+                    "downloadPath": dir.to_string_lossy(),
+                    "eventsEnabled": true,
+                }),
+                None,
+                STEER_TIMEOUT,
+            )
+            .await
+            .context("CDP Browser.setDownloadBehavior failed")?;
+        Ok(())
+    }
+
+    fn take_download_events(&self) -> Vec<DownloadEvent> {
+        std::mem::take(&mut self.pages.state().downloads)
     }
 
     fn take_notices(&self) -> Vec<String> {
@@ -578,26 +846,51 @@ impl BrowserProtocol for CdpClient {
 
 /// Map a named key to the CDP key fields. Unknown names fall back to a plain
 /// character key so a caller is never silently ignored.
-fn key_descriptor(key: &str) -> (&'static str, u32, String) {
+fn key_descriptor(key: &str) -> (String, u32, String) {
     match key {
-        "Enter" => ("Enter", 13, "\r".into()),
-        "Tab" => ("Tab", 9, String::new()),
-        "Escape" => ("Escape", 27, String::new()),
-        "Backspace" => ("Backspace", 8, String::new()),
-        "Delete" => ("Delete", 46, String::new()),
-        "ArrowUp" => ("ArrowUp", 38, String::new()),
-        "ArrowDown" => ("ArrowDown", 40, String::new()),
-        "ArrowLeft" => ("ArrowLeft", 37, String::new()),
-        "ArrowRight" => ("ArrowRight", 39, String::new()),
-        "PageUp" => ("PageUp", 33, String::new()),
-        "PageDown" => ("PageDown", 34, String::new()),
-        "Home" => ("Home", 36, String::new()),
-        "End" => ("End", 35, String::new()),
-        "Space" => ("Space", 32, " ".into()),
+        "Enter" => ("Enter".into(), 13, "\r".into()),
+        "Tab" => ("Tab".into(), 9, String::new()),
+        "Escape" => ("Escape".into(), 27, String::new()),
+        "Backspace" => ("Backspace".into(), 8, String::new()),
+        "Delete" => ("Delete".into(), 46, String::new()),
+        "ArrowUp" => ("ArrowUp".into(), 38, String::new()),
+        "ArrowDown" => ("ArrowDown".into(), 40, String::new()),
+        "ArrowLeft" => ("ArrowLeft".into(), 37, String::new()),
+        "ArrowRight" => ("ArrowRight".into(), 39, String::new()),
+        "PageUp" => ("PageUp".into(), 33, String::new()),
+        "PageDown" => ("PageDown".into(), 34, String::new()),
+        "Home" => ("Home".into(), 36, String::new()),
+        "End" => ("End".into(), 35, String::new()),
+        "Space" | " " => ("Space".into(), 32, " ".into()),
+        "Control" => ("ControlLeft".into(), 17, String::new()),
+        "Shift" => ("ShiftLeft".into(), 16, String::new()),
+        "Alt" => ("AltLeft".into(), 18, String::new()),
+        "Meta" => ("MetaLeft".into(), 91, String::new()),
+        "F1" => ("F1".into(), 112, String::new()),
+        "F2" => ("F2".into(), 113, String::new()),
+        "F3" => ("F3".into(), 114, String::new()),
+        "F4" => ("F4".into(), 115, String::new()),
+        "F5" => ("F5".into(), 116, String::new()),
+        "F6" => ("F6".into(), 117, String::new()),
+        "F7" => ("F7".into(), 118, String::new()),
+        "F8" => ("F8".into(), 119, String::new()),
+        "F9" => ("F9".into(), 120, String::new()),
+        "F10" => ("F10".into(), 121, String::new()),
+        "F11" => ("F11".into(), 122, String::new()),
+        "F12" => ("F12".into(), 123, String::new()),
         other => {
             let mut chars = other.chars();
             let first = chars.next().unwrap_or(' ');
-            ("KeyUnknown", first as u32, first.to_string())
+            if chars.next().is_none() {
+                if first.is_ascii_alphabetic() {
+                    let upper = first.to_ascii_uppercase();
+                    return (format!("Key{upper}"), upper as u32, first.to_string());
+                }
+                if first.is_ascii_digit() {
+                    return (format!("Digit{first}"), first as u32, first.to_string());
+                }
+            }
+            ("KeyUnknown".into(), first as u32, first.to_string())
         }
     }
 }
