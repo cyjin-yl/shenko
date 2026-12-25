@@ -1,0 +1,30 @@
+{
+  "date": "2026-12-26",
+  "scenario": "memory_continuity_across_compaction_ab",
+  "model": "qwen4-35b-a3b-cyber",
+  "interface": "OpenAI Chat Completions via real Broker, SubjectLoopState S0/S1, Store, BudgetCompact, Cordis HookRegistry (HookPointId::CONTEXT_COLLECT), ConversationAnchorPlugin, MemoryRecallContributionPlugin, and blind JSON judge. Synthetic multi-group rehearsal data only.",
+  "test_target": "crates/shenko-exec-host/tests/memory_continuity_ab.rs",
+  "binary_sha256": "7b4a3c77643080f0535fdb0cd569fe04c885e32496fc4e5987dbf0d6dd1ae910",
+  "min_rate": 0.85,
+  "samples_per_variant": 16,
+  "variants": [
+    {
+      "variant": "disabled",
+      "description": "BudgetCompact without per-conversation anchors or handoff digest; continuity.conversation-anchor and continuity.recent-memory-recall plugins not installed",
+      "samples": 16,
+      "passed": 0,
+      "rate": 0.0,
+      "input_plan_contains_report": false
+    },
+    {
+      "variant": "enabled",
+      "description": "Default pluggable continuity stack: BudgetCompact with per-conversation anchors and handoff digest + continuity.conversation-anchor + continuity.recent-memory-recall on HookPointId::CONTEXT_COLLECT",
+      "samples": 16,
+      "passed": 16,
+      "rate": 1.0,
+      "input_plan_contains_report": true
+    }
+  ],
+  "delta_rate": 1.0,
+  "notes": "Serialized concurrency=1 against local served model. Every disabled run reproduced post-compaction amnesia across 40 noisy multi-group bursts; every enabled run preserved concrete continuity with the compacted conversation and committed remember entries."
+}

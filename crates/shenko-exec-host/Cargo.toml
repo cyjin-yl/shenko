@@ -48,6 +48,7 @@ rusqlite = { workspace = true }
 # launcher resolves it (durable slot pointer) and records its own binary's
 # sha256 as declared source binding. Both are consumer-only, dev-only needs.
 shenko-update = { path = "../shenko-update" }
+shenko-compact-budget = { path = "../shenko-compact-budget" }
 sha2 = { workspace = true }
 
 # The self-learning proof consumer takes its own `--binary`/`--repo` and runs

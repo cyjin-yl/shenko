@@ -16,6 +16,7 @@ pub mod document;
 pub mod memory_store;
 pub mod intervention;
 pub mod intervention_runtime;
+pub mod recall_contribution;
 pub mod worker;
 
 pub use backend::{

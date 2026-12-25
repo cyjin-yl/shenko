@@ -4774,6 +4774,7 @@ dependencies = [
  "shenko-awareness-core",
  "shenko-broker",
  "shenko-channel-napcat",
+ "shenko-compact-budget",
  "shenko-context-policy",
  "shenko-document",
  "shenko-exec-ssh",
@@ -4883,6 +4884,7 @@ name = "shenko-memory"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "cordis-core",
  "libc",
@@ -4891,6 +4893,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shenko-context-policy",
+ "shenko-kernel",
  "shenko-store",
  "shenko-types",
  "thiserror 2.0.21",

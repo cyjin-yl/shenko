@@ -53,6 +53,7 @@ struct Payload {
     request_id: Option<EntityId>,
     evidence: Option<serde_json::Value>,
     is_error: Option<bool>,
+    inbox_event: Option<serde_json::Value>,
 }
 
 /// Highest session event payload version this reader interprets.
@@ -371,6 +372,7 @@ impl StoreHistory {
                 native_tool: None,
                 assistant_request: None,
                 operation_id: None,
+                conversation_key: None,
                 at: ItemRef { seq, event_id: event.event_id },
                 kind: ItemKind::Other { event_type: event.event_type, role: event.role },
                 text,
@@ -384,6 +386,7 @@ impl StoreHistory {
         if let Some(v) = payload.v.filter(|v| *v > PAYLOAD_VERSION) {
             return Ok(HistoryItem {
                 native_tool: None, assistant_request: None, operation_id: None,
+                conversation_key: None,
                 at: ItemRef { seq, event_id: event.event_id },
                 kind: ItemKind::Other { event_type: format!("{}@v{v}", event.event_type), role: event.role },
                 tokens: (self.count)(&event.data),
@@ -437,9 +440,19 @@ impl StoreHistory {
         } else {
             (kind, text)
         };
+        let conversation_key = match &kind {
+            ItemKind::User => payload
+                .inbox_event
+                .as_ref()
+                .and_then(crate::history::conversation_key_for_inbox_json),
+            ItemKind::ToolCall { tool, .. } => {
+                crate::history::conversation_key_for_send_call(tool, &text)
+            }
+            _ => None,
+        };
         let tokens = (self.count)(&text);
         Ok(HistoryItem {
-            native_tool, assistant_request, operation_id,
+            native_tool, assistant_request, operation_id, conversation_key,
             at: ItemRef { seq, event_id: event.event_id },
             kind,
             text,
@@ -1760,6 +1773,7 @@ mod projection_index_tests {
                 ItemKind::ToolResult { call_id, status }
             };
             let item = HistoryItem { native_tool: None, assistant_request: None, operation_id: None,
+                conversation_key: None,
                 at: ItemRef { seq, event_id: EntityId::new() }, kind, text: String::new(), tokens: 0 };
             index.index_occurrence(&item);
             index.calls.insert(seq, IndexedCall { scope: window, payload: Payload::default(), item: item.clone() });

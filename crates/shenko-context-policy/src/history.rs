@@ -123,6 +123,10 @@ pub struct HistoryItem {
     pub assistant_request: Option<EntityId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub operation_id: Option<String>,
+    /// Opaque structural conversation key (e.g. matching inbound envelopes and
+    /// outbound channel send calls), derived without hardcoded platform names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_key: Option<String>,
     pub at: ItemRef,
     pub kind: ItemKind,
     pub text: String,
@@ -290,6 +294,17 @@ impl MemoryHistory {
 
     /// Append one raw event with the next sequence number.
     pub fn append(&self, kind: ItemKind, text: impl Into<String>, tokens: u32) -> ItemRef {
+        self.append_in_conversation(kind, text, tokens, None)
+    }
+
+    /// Append one raw event tagged with an opaque structural conversation key.
+    pub fn append_in_conversation(
+        &self,
+        kind: ItemKind,
+        text: impl Into<String>,
+        tokens: u32,
+        conversation_key: Option<String>,
+    ) -> ItemRef {
         let mut items = self.items.write();
         let at = ItemRef { seq: items.len() as u64, event_id: EntityId::new() };
         items.push(HistoryItem {
@@ -300,6 +315,7 @@ impl MemoryHistory {
             native_tool: None,
             assistant_request: None,
             operation_id: None,
+            conversation_key,
         });
         at
     }
@@ -564,6 +580,291 @@ pub fn unit_is_unfinished(items: &[HistoryItem], unresolved: &HashSet<String>) -
         }
         _ => false,
     })
+}
+
+/// Extract a stable, platform-agnostic conversation key from a raw `InboxEvent`
+/// JSON object (or value). Uses only normalized `ChannelEnvelope` fields
+/// (`provider`, `account`, `reply_target.{kind,id}`, `conversation`) plus
+/// standard fallback shapes, matching `conversation_key_for_send_call` 1-to-1
+/// across all channel plugins without naming any specific platform.
+pub fn conversation_key_for_inbox_json(inbox: &serde_json::Value) -> Option<String> {
+    let source = inbox.get("source").and_then(serde_json::Value::as_str).unwrap_or("");
+    let payload = inbox.get("payload")?;
+    conversation_key_from_parts(source, payload)
+}
+
+/// Extract the same structural conversation key from a typed [`shenko_types::inbox::InboxEvent`].
+pub fn conversation_key_for_inbox_event(event: &shenko_types::inbox::InboxEvent) -> Option<String> {
+    conversation_key_from_parts(&event.source, &event.payload)
+}
+
+fn conversation_key_from_parts(source: &str, payload: &serde_json::Value) -> Option<String> {
+    if let Some(reply_target) = payload.get("reply_target").and_then(serde_json::Value::as_object)
+        && let (Some(kind), Some(id)) = (
+            reply_target.get("kind").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()),
+            reply_target.get("id").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty()),
+        )
+    {
+        let provider = payload
+            .get("provider")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(source);
+        if let Some(account) = payload
+            .get("account")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            let tool = shenko_types::tool::channel_send_tool_name(provider, account);
+            return Some(format!("{tool}:{kind}:{id}"));
+        }
+        return Some(format!("{provider}:{kind}:{id}"));
+    }
+    if let Some(conversation) = payload
+        .get("conversation")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let provider = payload
+            .get("provider")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(source);
+        let account = payload
+            .get("account")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        return Some(if account.is_empty() {
+            format!("{provider}:conversation:{conversation}")
+        } else {
+            format!("{provider}:{account}:conversation:{conversation}")
+        });
+    }
+    if let Some(message_type) = payload.get("message_type").and_then(serde_json::Value::as_str) {
+        let id = match message_type {
+            "group" => payload.get("group_id"),
+            "private" => payload.get("user_id"),
+            _ => None,
+        };
+        if let Some(id_str) = id.and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        }) {
+            return Some(format!("{source}:{message_type}:{id_str}"));
+        }
+    }
+    if source == "web_ui" {
+        return Some("web_ui".to_string());
+    }
+    None
+}
+
+/// Extract the matching structural conversation key from a native outbound
+/// channel send tool call (`send_*` with JSON `{audience, id}`).
+pub fn conversation_key_for_send_call(tool: &str, args_json: &str) -> Option<String> {
+    if !tool.starts_with("send_") {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(args_json).ok()?;
+    let audience = value.get("audience").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty())?;
+    let id = value.get("id").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty())?;
+    Some(format!("{tool}:{audience}:{id}"))
+}
+
+/// Short human-readable label for a structural conversation key (e.g. `group:ABC`
+/// or `web_ui`), omitting hashed internal tool-name prefixes.
+pub fn conversation_display_label(key: &str) -> String {
+    if let Some((_, rest)) = key.split_once(':') {
+        // Strip leading `send_<slug>_1_<hash>:` prefix when present so the
+        // model sees concise `<audience>:<id>` instead of an opaque hash.
+        if key.starts_with("send_") {
+            return rest.to_string();
+        }
+    }
+    key.to_string()
+}
+
+/// Collapse whitespace and truncate a text snippet cleanly on UTF-8 char
+/// boundaries without panicking.
+pub fn bounded_excerpt(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut prev_space = false;
+    let mut count = 0usize;
+    for ch in text.trim().chars() {
+        let normalized = if ch.is_whitespace() { ' ' } else { ch };
+        if normalized == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(normalized);
+        count += 1;
+    }
+    out
+}
+
+/// Configuration for the opt-in compaction handoff digest attached to dropped
+/// pointer ranges by strategies that enable it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandoffDigestConfig {
+    pub max_chars: usize,
+    pub max_conversations: usize,
+    pub max_remembers: usize,
+    pub max_tasks: usize,
+    pub max_excerpt_chars: usize,
+}
+
+impl Default for HandoffDigestConfig {
+    fn default() -> Self {
+        Self {
+            max_chars: 2400,
+            max_conversations: 6,
+            max_remembers: 6,
+            max_tasks: 6,
+            max_excerpt_chars: 110,
+        }
+    }
+}
+
+/// Build a compact, truthful, purely structural handoff digest for a slice of
+/// dropped history items:
+/// - recently active conversations (latest user input + latest outbound reply & status),
+/// - recently committed `remember` tool calls (with truthful status & text snippet),
+/// - recently completed/failed/cancelled/unknown delegations/tasks (never turning
+///   failures or unknowns into success).
+///
+/// Returns `None` when the slice has no notable facts or `max_chars` is too
+/// small to fit a meaningful digest.
+pub fn compaction_handoff_digest(
+    items: &[HistoryItem],
+    config: &HandoffDigestConfig,
+) -> Option<String> {
+    if items.is_empty() || config.max_chars < 120 {
+        return None;
+    }
+    struct ConvSummary<'a> {
+        key: &'a str,
+        latest_seq: u64,
+        last_user: Option<(u64, String)>,
+        last_reply: Option<(u64, CallStatus, String)>,
+    }
+    let mut convs: HashMap<&str, ConvSummary<'_>> = HashMap::new();
+    let mut remembers: Vec<(u64, CallStatus, String)> = Vec::new();
+    let mut tasks: Vec<(u64, String, String, CallStatus)> = Vec::new();
+
+    for item in items {
+        if let Some(key) = item.conversation_key.as_deref() {
+            let entry = convs.entry(key).or_insert_with(|| ConvSummary {
+                key,
+                latest_seq: item.at.seq,
+                last_user: None,
+                last_reply: None,
+            });
+            entry.latest_seq = entry.latest_seq.max(item.at.seq);
+            match &item.kind {
+                ItemKind::User => {
+                    entry.last_user = Some((item.at.seq, bounded_excerpt(&item.text, config.max_excerpt_chars)));
+                }
+                ItemKind::ToolCall { tool, status, .. } if tool.starts_with("send_") => {
+                    let body = serde_json::from_str::<serde_json::Value>(&item.text)
+                        .ok()
+                        .and_then(|v| v.get("text").and_then(serde_json::Value::as_str).map(str::to_owned))
+                        .unwrap_or_else(|| item.text.clone());
+                    entry.last_reply = Some((item.at.seq, *status, bounded_excerpt(&body, config.max_excerpt_chars)));
+                }
+                _ => {}
+            }
+        }
+        if let ItemKind::ToolCall { call_id, tool, status, .. } = &item.kind {
+            if tool == "remember" || tool == "memory" {
+                let body = serde_json::from_str::<serde_json::Value>(&item.text)
+                    .ok()
+                    .and_then(|v| v.get("text").and_then(serde_json::Value::as_str).map(str::to_owned))
+                    .unwrap_or_else(|| item.text.clone());
+                remembers.push((item.at.seq, *status, bounded_excerpt(&body, config.max_excerpt_chars)));
+            } else if !tool.starts_with("send_")
+                && tool != "dispose"
+                && tool != "wait"
+                && tool != "remember"
+                && *status != CallStatus::AcknowledgedUnknown
+            {
+                tasks.push((item.at.seq, tool.clone(), call_id.clone(), *status));
+            }
+        }
+    }
+
+    let mut conv_list: Vec<ConvSummary<'_>> = convs.into_values().collect();
+    conv_list.sort_by(|a, b| b.latest_seq.cmp(&a.latest_seq).then_with(|| a.key.cmp(b.key)));
+    conv_list.truncate(config.max_conversations);
+
+    remembers.reverse();
+    remembers.truncate(config.max_remembers);
+
+    tasks.reverse();
+    tasks.truncate(config.max_tasks);
+
+    if conv_list.is_empty() && remembers.is_empty() && tasks.is_empty() {
+        return None;
+    }
+
+    let mut lines = Vec::new();
+    lines.push("compacted handoff digest (lossy index of dropped range; read full raw events via history.query by seq or event_id):".to_string());
+    if !conv_list.is_empty() {
+        lines.push("recent conversations:".to_string());
+        for conv in conv_list {
+            let label = conversation_display_label(conv.key);
+            let mut parts = Vec::new();
+            if let Some((seq, text)) = conv.last_user {
+                parts.push(format!("user@{seq}: {text}"));
+            }
+            if let Some((seq, status, text)) = conv.last_reply {
+                parts.push(format!("reply@{seq}({status:?}): {text}"));
+            }
+            if !parts.is_empty() {
+                lines.push(format!("- {label}: {}", parts.join(" | ")));
+            }
+        }
+    }
+    if !remembers.is_empty() {
+        lines.push("recent remember calls:".to_string());
+        for (seq, status, text) in remembers {
+            lines.push(format!("- remember@{seq}({status:?}): {text}"));
+        }
+    }
+    if !tasks.is_empty() {
+        lines.push("recent tool/task calls:".to_string());
+        for (seq, tool, call_id, status) in tasks {
+            lines.push(format!("- {tool}@{seq}(call_id={call_id}, status={status:?})"));
+        }
+    }
+    if lines.len() <= 1 {
+        return None;
+    }
+
+    let mut out = String::new();
+    for line in lines {
+        let addition_chars = line.chars().count() + usize::from(!out.is_empty());
+        if out.chars().count() + addition_chars > config.max_chars {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&line);
+    }
+    (!out.is_empty() && out.contains('\n')).then_some(out)
 }
 
 #[cfg(test)]

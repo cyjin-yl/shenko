@@ -22,7 +22,8 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use shenko_context_policy::{
     MAX_NOTE_BYTES, NoteRevision, NoteSource, NotesError, NotesJournal, PolicyRegistry,
-    RolloverRequest,
+    RolloverRequest, merge_note_append, merge_note_remove_section, merge_note_upsert_section,
+    normalize_section_title,
 };
 use shenko_store::Store;
 use shenko_kernel::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
@@ -51,6 +52,9 @@ const OPERATION_NAME: &str = "context.notebook.v1";
 enum NotebookOp {
     Read,
     Replace,
+    Append,
+    UpsertSection,
+    RemoveSection,
     Clear,
     Rollover,
 }
@@ -61,7 +65,13 @@ struct NotebookInput {
     op: NotebookOp,
     /// The revision the caller last read; 0 means "no note yet".
     expected_revision: Option<u64>,
+    /// Heading title for `upsert_section` / `remove_section` (without leading `##`).
+    section: Option<String>,
     text: Option<String>,
+    /// Optional rollover request on non-destructive updates (`append`,
+    /// `upsert_section`, `remove_section`; defaults to false so routine note
+    /// updates do not force an unnecessary window cut).
+    rollover: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +79,9 @@ struct NotebookInput {
 enum FrozenOp {
     Read,
     Replace { expected_revision: u64, text: String },
+    Append { expected_revision: u64, text: String, rollover: bool },
+    UpsertSection { expected_revision: u64, section: String, text: String, rollover: bool },
+    RemoveSection { expected_revision: u64, section: String, rollover: bool },
     Clear { expected_revision: u64 },
     Rollover,
 }
@@ -116,17 +129,20 @@ impl ContextNotebookHandler {
     }
 
     fn freeze(&self, value: serde_json::Value, scope_id: EntityId) -> Result<FrozenInput> {
-        let NotebookInput { op, expected_revision, text } = serde_json::from_value(value)?;
+        let NotebookInput { op, expected_revision, section, text, rollover } = serde_json::from_value(value)?;
         let op = match op {
             NotebookOp::Read => {
                 ensure!(
                     matches!(expected_revision, None | Some(0))
-                        && text.as_deref().is_none_or(str::is_empty),
-                    "read accepts no expected_revision or text"
+                        && section.as_deref().is_none_or(str::is_empty)
+                        && text.as_deref().is_none_or(str::is_empty)
+                        && rollover.is_none_or(|v| !v),
+                    "read accepts no expected_revision, section, text or rollover"
                 );
                 FrozenOp::Read
             }
             NotebookOp::Replace => {
+                ensure!(section.is_none(), "replace accepts no section; use op=upsert_section for section-level updates");
                 let text = text.context("replace requires text")?;
                 ensure!(!text.trim().is_empty(), "replace requires non-empty text; use op=clear to end the notebook");
                 ensure!(
@@ -140,10 +156,58 @@ impl ContextNotebookHandler {
                     text,
                 }
             }
+            NotebookOp::Append => {
+                ensure!(section.is_none(), "append accepts no section; use op=upsert_section for named sections");
+                let text = text.context("append requires text")?;
+                ensure!(!text.trim().is_empty(), "append requires non-empty text");
+                ensure!(
+                    text.len() <= MAX_NOTE_BYTES,
+                    "appended text of {} UTF-8 bytes exceeds the {MAX_NOTE_BYTES}-byte limit; the previous note is unchanged",
+                    text.len()
+                );
+                FrozenOp::Append {
+                    expected_revision: expected_revision
+                        .context("append requires the expected_revision the caller read (0 when there is none)")?,
+                    text,
+                    rollover: rollover.unwrap_or(false),
+                }
+            }
+            NotebookOp::UpsertSection => {
+                let raw_section = section.context("upsert_section requires section")?;
+                let section = normalize_section_title(&raw_section)
+                    .context("upsert_section requires a non-empty single-line section title")?;
+                let text = text.context("upsert_section requires text")?;
+                ensure!(!text.trim().is_empty(), "upsert_section requires non-empty text; use op=remove_section to drop a section");
+                ensure!(
+                    text.len() <= MAX_NOTE_BYTES,
+                    "section text of {} UTF-8 bytes exceeds the {MAX_NOTE_BYTES}-byte limit; the previous note is unchanged",
+                    text.len()
+                );
+                FrozenOp::UpsertSection {
+                    expected_revision: expected_revision
+                        .context("upsert_section requires the expected_revision the caller read (0 when there is none)")?,
+                    section,
+                    text,
+                    rollover: rollover.unwrap_or(false),
+                }
+            }
+            NotebookOp::RemoveSection => {
+                ensure!(text.is_none(), "remove_section accepts no text");
+                let raw_section = section.context("remove_section requires section")?;
+                let section = normalize_section_title(&raw_section)
+                    .context("remove_section requires a non-empty single-line section title")?;
+                FrozenOp::RemoveSection {
+                    expected_revision: expected_revision
+                        .context("remove_section requires the expected_revision the caller read")?,
+                    section,
+                    rollover: rollover.unwrap_or(false),
+                }
+            }
             NotebookOp::Clear => {
                 ensure!(
-                    text.as_deref().is_none_or(str::is_empty),
-                    "clear accepts no text"
+                    section.as_deref().is_none_or(str::is_empty)
+                        && text.as_deref().is_none_or(str::is_empty),
+                    "clear accepts no section or text"
                 );
                 FrozenOp::Clear {
                     expected_revision: expected_revision
@@ -153,8 +217,10 @@ impl ContextNotebookHandler {
             NotebookOp::Rollover => {
                 ensure!(
                     matches!(expected_revision, None | Some(0))
-                        && text.as_deref().is_none_or(str::is_empty),
-                    "rollover accepts no expected_revision or text"
+                        && section.as_deref().is_none_or(str::is_empty)
+                        && text.as_deref().is_none_or(str::is_empty)
+                        && rollover.is_none_or(|v| !v),
+                    "rollover accepts no expected_revision, section, text or rollover"
                 );
                 FrozenOp::Rollover
             }
@@ -238,15 +304,89 @@ impl ContextNotebookHandler {
 
     fn write_note(&self, frozen: &FrozenInput) -> Result<(serde_json::Value, OperationOutcome)> {
         self.check_scope(frozen)?;
-        let (note, op) = match &frozen.op {
+        let current_head = self.notes.head()?;
+        let current_rev = current_head.as_ref().map(|note| note.revision).unwrap_or(0);
+        let existing_visible = current_head
+            .as_ref()
+            .filter(|note| note.visible)
+            .map(|note| note.text.as_str())
+            .unwrap_or("");
+        let (note, op, arm_rollover) = match &frozen.op {
             FrozenOp::Replace { expected_revision, text } => (
                 self.notes.replace(*expected_revision, text, NoteSource::Tool)?,
                 "replace",
+                true,
             ),
-            FrozenOp::Clear { expected_revision } => (self.notes.clear(*expected_revision)?, "clear"),
+            FrozenOp::Append { expected_revision, text, rollover } => {
+                if current_rev != *expected_revision {
+                    return Err(NotesError::StaleRevision {
+                        expected: *expected_revision,
+                        current: current_head.map(|note| note.revision),
+                    }.into());
+                }
+                let merged = merge_note_append(existing_visible, text);
+                (
+                    self.notes.replace(*expected_revision, &merged, NoteSource::Tool)?,
+                    "append",
+                    *rollover,
+                )
+            }
+            FrozenOp::UpsertSection { expected_revision, section, text, rollover } => {
+                if current_rev != *expected_revision {
+                    return Err(NotesError::StaleRevision {
+                        expected: *expected_revision,
+                        current: current_head.map(|note| note.revision),
+                    }.into());
+                }
+                let merged = merge_note_upsert_section(existing_visible, section, text)
+                    .context("invalid section title")?;
+                (
+                    self.notes.replace(*expected_revision, &merged, NoteSource::Tool)?,
+                    "upsert_section",
+                    *rollover,
+                )
+            }
+            FrozenOp::RemoveSection { expected_revision, section, rollover } => {
+                if current_rev != *expected_revision {
+                    return Err(NotesError::StaleRevision {
+                        expected: *expected_revision,
+                        current: current_head.map(|note| note.revision),
+                    }.into());
+                }
+                let Some(merged) = merge_note_remove_section(existing_visible, section) else {
+                    return Ok((
+                        serde_json::json!({
+                            "schema_version": 1,
+                            "status": "failed",
+                            "error": {
+                                "code": "section_not_found",
+                                "message": format!("section '{section}' does not exist in revision {current_rev}; notebook unchanged"),
+                                "current_revision": current_rev,
+                            },
+                        }),
+                        OperationOutcome::Failed,
+                    ));
+                };
+                let next = if merged.trim().is_empty() {
+                    self.notes.clear(*expected_revision)?
+                } else {
+                    self.notes.replace(*expected_revision, &merged, NoteSource::Tool)?
+                };
+                (next, "remove_section", *rollover)
+            }
+            FrozenOp::Clear { expected_revision } => {
+                (self.notes.clear(*expected_revision)?, "clear", true)
+            }
             _ => anyhow::bail!("write_note called for a non-writing operation"),
         };
-        let armed = self.armed(frozen)?;
+        let armed = if arm_rollover {
+            self.armed(frozen)?
+        } else {
+            serde_json::json!({
+                "armed": false,
+                "scope": frozen.scope_id,
+            })
+        };
         Ok((
             serde_json::json!({
                 "schema_version": 1,
@@ -306,8 +446,19 @@ impl ContextNotebookHandler {
                     EffectStatus::None,
                 ))
             }
-            FrozenOp::Replace { .. } | FrozenOp::Clear { .. } => match self.write_note(frozen) {
-                Ok((result, outcome)) => Ok((result, outcome, EffectStatus::Complete)),
+            FrozenOp::Replace { .. }
+            | FrozenOp::Append { .. }
+            | FrozenOp::UpsertSection { .. }
+            | FrozenOp::RemoveSection { .. }
+            | FrozenOp::Clear { .. } => match self.write_note(frozen) {
+                Ok((result, outcome)) => {
+                    let effect = if outcome == OperationOutcome::Succeeded {
+                        EffectStatus::Complete
+                    } else {
+                        EffectStatus::None
+                    };
+                    Ok((result, outcome, effect))
+                }
                 Err(error) => {
                     if let Some(notes) = error.downcast_ref::<NotesError>() {
                         return Ok((self.refused(notes), OperationOutcome::Failed, EffectStatus::None));
@@ -325,7 +476,14 @@ impl ContextNotebookHandler {
         input_ref: ObjectRef,
     ) -> Result<(OperationRecord, AttemptRecord)> {
         let artifact_digest = shenko_kernel::native_artifact::native_artifact_digest()?;
-        let writes = matches!(frozen.op, FrozenOp::Replace { .. } | FrozenOp::Clear { .. });
+        let writes = matches!(
+            frozen.op,
+            FrozenOp::Replace { .. }
+                | FrozenOp::Append { .. }
+                | FrozenOp::UpsertSection { .. }
+                | FrozenOp::RemoveSection { .. }
+                | FrozenOp::Clear { .. }
+        );
         let scope_id = frozen.scope_id;
         let bindings = ResourceBindings {
             provider: "store.context_notes.v1".into(),
@@ -459,16 +617,25 @@ impl ContextNotebookHandler {
     ) -> Result<OperationRecord> {
         let head = self.notes.head()?;
         let expected = match &frozen.op {
-            FrozenOp::Replace { expected_revision, .. } | FrozenOp::Clear { expected_revision } => {
-                *expected_revision
-            }
+            FrozenOp::Replace { expected_revision, .. }
+            | FrozenOp::Append { expected_revision, .. }
+            | FrozenOp::UpsertSection { expected_revision, .. }
+            | FrozenOp::RemoveSection { expected_revision, .. }
+            | FrozenOp::Clear { expected_revision } => *expected_revision,
             _ => 0,
         };
         let applied = head.as_ref().is_some_and(|note| note.revision > expected);
         let result = serde_json::json!({
             "schema_version": 1,
             "status": if applied { "unknown" } else { "failed" },
-            "op": match &frozen.op { FrozenOp::Replace { .. } => "replace", FrozenOp::Clear { .. } => "clear", _ => "unknown" },
+            "op": match &frozen.op {
+                FrozenOp::Replace { .. } => "replace",
+                FrozenOp::Append { .. } => "append",
+                FrozenOp::UpsertSection { .. } => "upsert_section",
+                FrozenOp::RemoveSection { .. } => "remove_section",
+                FrozenOp::Clear { .. } => "clear",
+                _ => "unknown",
+            },
             "scope": frozen.scope_id,
             "recovery": {
                 "expected_revision": expected,
@@ -560,7 +727,7 @@ impl NativeTaskHandler for ContextNotebookHandler {
             role_revision: "native-context-notebook/1".into(),
             authority_refs: vec!["store.context_notes.read_write.own_subject/v1".into()],
             prompt_section: Some(
-                "context.notebook/v1 是本分支的工作笔记与安全边界切窗工具（不调用摘要模型，不改写原始历史）。读：[delegate:context.notebook:1] {\"op\":\"read\"}。写：[delegate:context.notebook:1] {\"op\":\"replace\",\"expected_revision\":<刚读到的 revision，0 表示还没有>,\"text\":\"...\"}；写入后会在下一个安全边界请求新窗口，笔记最新版本进入新窗口。结束可见笔记（reset）：{\"op\":\"clear\",\"expected_revision\":<revision>}。只要在合适边界切窗而不改笔记：{\"op\":\"rollover\"}。笔记上限 16384 UTF-8 字节，超限或 revision 过期会被拒绝且旧笔记不变。原始事件始终可经 history.query 按 seq/event_id 读取，窗口化不删除经历。"
+                "context.notebook/v1 是本分支的工作笔记与安全边界切窗工具（不调用摘要模型，不改写原始历史）。读：{\"op\":\"read\"}。按小节更新（不覆盖其他主题小节，默认不触发切窗，可带 \"rollover\":true）：{\"op\":\"upsert_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\",\"text\":\"...\"}；删除单个小节：{\"op\":\"remove_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\"}；末尾追加：{\"op\":\"append\",\"expected_revision\":<revision>,\"text\":\"...\"}。整篇替换并请求切窗：{\"op\":\"replace\",\"expected_revision\":<revision，0 表示还没有>,\"text\":\"...\"}。清空可见笔记：{\"op\":\"clear\",\"expected_revision\":<revision>}。仅请求安全边界切窗：{\"op\":\"rollover\"}。笔记上限 16384 UTF-8 字节，超限或 revision 过期会被拒绝且旧笔记不变。原始事件始终可经 history.query 按 seq/event_id 读取。"
                     .into(),
             ),
         })
@@ -602,8 +769,8 @@ impl NativeTaskHandler for ContextNotebookHandler {
         vec![NativeCapabilityDeclaration {
             capability_id: "native.context.notebook".into(),
             version: "1".into(),
-            description: "Read, replace or clear this branch's journaled working notes and request a new context window at the next safe boundary; no summarization model is called".into(),
-            usage: Some("delegate:context.notebook:1 {\"op\":\"read\"|\"replace\"|\"clear\"|\"rollover\"}".into()),
+            description: "Read, upsert/remove sections, append, replace or clear this branch's journaled working notes and request a new context window at the next safe boundary; no summarization model is called".into(),
+            usage: Some("delegate:context.notebook:1 {\"op\":\"read\"|\"upsert_section\"|\"remove_section\"|\"append\"|\"replace\"|\"clear\"|\"rollover\"}".into()),
         }]
     }
 
@@ -630,7 +797,11 @@ impl NativeTaskHandler for ContextNotebookHandler {
         let frozen = self.frozen(&operation)?;
         match frozen.op {
             FrozenOp::Read | FrozenOp::Rollover => self.observe(&operation, &attempt, &frozen),
-            FrozenOp::Replace { .. } | FrozenOp::Clear { .. } => {
+            FrozenOp::Replace { .. }
+            | FrozenOp::Append { .. }
+            | FrozenOp::UpsertSection { .. }
+            | FrozenOp::RemoveSection { .. }
+            | FrozenOp::Clear { .. } => {
                 self.settle_write_after_crash(&operation, &attempt, &frozen)
             }
         }
