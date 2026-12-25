@@ -114,6 +114,15 @@ impl Drop for ObserverExit {
     }
 }
 
+/// Ctrl-C, or the SIGTERM a service manager sends to stop the program.
+async fn stop_signal() -> std::io::Result<()> {
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        result = tokio::signal::ctrl_c() => result,
+        _ = terminate.recv() => Ok(()),
+    }
+}
+
 struct SignalObserver {
     shutdown: CancellationToken,
     worker: Option<thread::JoinHandle<Result<()>>>,
@@ -130,9 +139,9 @@ impl SignalObserver {
                 let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()
                     .context("create host signal observer runtime")?;
                 runtime.block_on(async {
-                    let signal = tokio::signal::ctrl_c();
+                    let signal = stop_signal();
                     tokio::pin!(signal);
-                    // ctrl_c registers on its first poll. Do not start an
+                    // Both signals register on the first poll. Do not start an
                     // incarnation before that real registration has completed.
                     let first = std::future::poll_fn(|cx| Poll::Ready(match signal.as_mut().poll(cx) {
                         Poll::Ready(result) => Some(result),
