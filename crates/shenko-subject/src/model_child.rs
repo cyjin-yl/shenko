@@ -2112,7 +2112,7 @@ impl ModelChildHandler {
         // the rolling transcript reconstructed from model/tool results.
         let registry = self.refresh_contributions()?;
         let scope = ContributionScope { scope_id: contract.task_id, task_id: Some(contract.task_id) };
-        let collected = crate::context_projection::collect_contributions(&self.store, registry.as_deref(), &scope)?;
+        let collected = crate::context_projection::collect_contributions(&self.store, registry.as_deref(), &scope, &[])?;
         let contribution_plan = match collected {
             Some(collected) => {
                 if let Some(text) = collected.material {

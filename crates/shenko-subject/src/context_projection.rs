@@ -2729,7 +2729,7 @@ async fn dispatch_context_collect(
     for outcome in &dispatch.results {
         if let Some(error) = &outcome.error {
             tracing::warn!(
-                hook = %outcome.name,
+                hook = %outcome.hook_id,
                 %error,
                 "context.collect handler reported an error; continuing with remaining contributions"
             );
