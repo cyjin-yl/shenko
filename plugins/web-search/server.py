@@ -30,11 +30,18 @@ def _count(value) -> int:
     return max(1, min(int(value), 10))
 
 
-def _find(kind, arguments, argument):
+def _find(kind, arguments, argument, *, fallback=None):
     query = str(arguments.get("query") or "").strip()
     if not query:
         raise client.Refused("query is empty")
-    found = engines.ask(kind, lambda: client.Browser(DATA), query, argument, _count(arguments.get("max_results", 6)))
+    found = engines.ask(
+        kind,
+        lambda: client.Browser(DATA),
+        query,
+        argument,
+        _count(arguments.get("max_results", 6)),
+        fallback=fallback,
+    )
     while _size(found) > ANSWER_BYTES:
         found["results"].pop()
     return found
@@ -49,7 +56,13 @@ def _look_into(result, query, limit):
 
 
 def web_search(arguments):
-    found = _find(engines.SEARCH, arguments, max(1, int(arguments.get("page", 1))))
+    search_engines = engines.SEARCH | engines.load_configured_engines(DATA)
+    found = _find(
+        search_engines,
+        arguments,
+        max(1, int(arguments.get("page", 1))),
+        fallback=engines.SEARCH_FALLBACK,
+    )
     reading = found["results"][: max(0, min(int(arguments.get("read", 0)), 3))]
     if reading:
         looks = [threading.Thread(target=_look_into, args=(result, str(arguments["query"]), 1500), daemon=True) for result in reading]
@@ -140,6 +153,13 @@ TOOLS = {"web_search": web_search, "web_news": web_news, "web_read": web_read}
 def _call(name, arguments):
     try:
         answer, failed = TOOLS[name](arguments), False
+    except engines.NoAnswer as error:
+        answer = {"error": (f"{error}" or type(error).__name__)[:900]}
+        if error.reason:
+            answer["reason"] = error.reason
+        if error.engines_that_failed:
+            answer["engines_that_failed"] = error.engines_that_failed
+        failed = True
     except Exception as error:
         answer, failed = {"error": (f"{error}" or type(error).__name__)[:900]}, True
     return {"content": [{"type": "text", "text": json.dumps(answer, ensure_ascii=False)}], "isError": failed}
