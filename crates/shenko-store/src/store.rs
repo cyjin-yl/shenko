@@ -220,6 +220,7 @@ impl Store {
             permit.ok_or_else(|| anyhow::anyhow!("installed Store open requires a physical permit"))?.validate(domain)?;
         }
         let mut conn = Connection::open(&db_path)?;
+        crate::timing::observe_statements(&mut conn);
         configure_sqlite(&conn)?;
         crate::contacts::register_profile_slot(&conn)?;
 
@@ -325,8 +326,9 @@ impl Store {
 
     /// Open another read-only connection to this database.
     pub(crate) fn open_reader(&self) -> Result<Connection> {
-        let conn = Connection::open_with_flags(&self.db_path,
+        let mut conn = Connection::open_with_flags(&self.db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        crate::timing::observe_statements(&mut conn);
         conn.busy_timeout(std::time::Duration::from_secs(30))?;
         crate::contacts::register_profile_slot(&conn)?;
         Ok(conn)

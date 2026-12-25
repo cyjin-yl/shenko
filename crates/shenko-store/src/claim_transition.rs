@@ -480,28 +480,8 @@ impl Store {
         conn: &Connection,
         task: &TaskRecord,
     ) -> Result<Option<S1Birth>, ShenkoError> {
-        let mut statement = conn.prepare(
-            "SELECT data FROM control_materializations WHERE json_extract(data,'$.logical_result.ledger_id')=?1
-             AND json_extract(data,'$.logical_result.seq')=?2",
-        ).map_err(storage_error)?;
-        let records = statement
-            .query_map(
-                params![
-                    task.created_commit.ledger_id.to_string(),
-                    i64::try_from(task.created_commit.seq.0).map_err(invalid)?
-                ],
-                |row| row.get::<_, String>(0),
-            )
-            .map_err(storage_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(storage_error)?;
-        let Some(raw) = records.first() else {
-            return Ok(None);
-        };
-        if records.len() != 1 {
-            return Err(invalid("multiple local receipts claim the task's S1 birth"));
-        }
-        let value: serde_json::Value = serde_json::from_str(raw).map_err(invalid)?;
+        let Some(raw) = crate::native_facts::local_application(conn, task.created_commit)? else { return Ok(None) };
+        let value: serde_json::Value = serde_json::from_str(&raw).map_err(invalid)?;
         let birth = S1Birth {
             admission: serde_json::from_value(value["admission"].clone()).map_err(invalid)?,
             transition_ref: serde_json::from_value(value["transition_ref"].clone())
@@ -721,10 +701,11 @@ impl Store {
         if !first_delegation(&task) {
             return Ok(false);
         }
+        if self.claim_birth(&conn, &task)?.is_some() { return Ok(true); }
         // A source fact can route to strict validation but cannot authorize a
         // claim: missing local materialization must refuse, never fall through
         // to a legacy claim of a canonical task whose proof was lost.
-        let known: bool = conn.query_row(
+        Ok(conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM inbox_events WHERE source='commit-authority'
              AND json_extract(data,'$.payload.committed_at.ledger_id')=?1
              AND json_extract(data,'$.payload.committed_at.seq')=?2
@@ -734,8 +715,7 @@ impl Store {
                 i64::try_from(task.created_commit.seq.0)?
             ],
             |row| row.get(0),
-        )?;
-        Ok(known || self.claim_birth(&conn, &task)?.is_some())
+        )?)
     }
 
     pub(crate) fn canonical_native_claim(

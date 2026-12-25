@@ -59,7 +59,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static SINK: OnceLock<Option<SyncSender<Message>>> = OnceLock::new();
 
 enum Message {
-    Event(tracing::Dispatch, Event),
+    Event(tracing::Dispatch, Box<Event>),
     #[cfg(test)]
     Flush(SyncSender<()>),
 }
@@ -104,7 +104,7 @@ struct Observation {
     started_unix_us: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct Event {
     schema: u8,
     event: &'static str,
@@ -117,6 +117,9 @@ struct Event {
     elapsed_us: Option<u64>,
     dropped_before: u64,
     binding: Binding,
+    /// The program's own statement text. Bound values never enter it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    statement: Option<String>,
 }
 
 impl Observation {
@@ -141,7 +144,7 @@ impl Observation {
 
     fn emit(&self, event: &'static str, elapsed_us: Option<u64>) {
         // Only fixed phase labels, numeric time and typed identities enter the
-        // event. Prompts, SQL, errors, endpoint URLs and credentials do not.
+        // event. Prompts, errors, endpoint URLs and credentials do not.
         let event = Event {
             schema: 1,
             event,
@@ -153,12 +156,46 @@ impl Observation {
             elapsed_us,
             dropped_before: DROPPED.load(Ordering::Relaxed),
             binding: self.frame.binding,
+            statement: None,
         };
-        let dispatch = tracing::dispatcher::get_default(Clone::clone);
-        if sink().is_none_or(|sender| sender.try_send(Message::Event(dispatch, event)).is_err()) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
-        }
+        send(event);
     }
+}
+
+fn send(event: Event) {
+    let dispatch = tracing::dispatcher::get_default(Clone::clone);
+    if sink().is_none_or(|sender| sender.try_send(Message::Event(dispatch, Box::new(event))).is_err()) {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Statements shorter than this are not worth a line.
+const SLOW_STATEMENT: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Report each slow statement of this connection under the phase that ran it.
+pub(crate) fn observe_statements(conn: &mut rusqlite::Connection) {
+    conn.profile(Some(|sql, elapsed| {
+        if elapsed < SLOW_STATEMENT || !tracing::enabled!(target: "shenko_timing", tracing::Level::DEBUG) { return; }
+        let parent = STACK.with(|stack| stack.borrow().last().copied());
+        let elapsed_us = micros(elapsed.as_micros());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|time| micros(time.as_micros())).unwrap_or(0);
+        let end = Event {
+            schema: 1,
+            event: "end",
+            pid: std::process::id(),
+            scope_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            parent_id: parent.map(|parent| parent.id),
+            phase: "sqlite.slow_statement",
+            started_unix_us: now.saturating_sub(elapsed_us),
+            elapsed_us: Some(elapsed_us),
+            dropped_before: DROPPED.load(Ordering::Relaxed),
+            binding: parent.map(|parent| parent.binding).unwrap_or_default(),
+            statement: Some(sql.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect()),
+        };
+        // Readers of this channel count only pairs, so a statement is one too.
+        send(Event { event: "begin", elapsed_us: None, ..end.clone() });
+        send(end);
+    }));
 }
 
 impl Phase {
@@ -258,13 +295,12 @@ pub(crate) fn immediate(conn: &mut rusqlite::Connection) -> rusqlite::Result<rus
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+    use std::{sync::Mutex, time::Duration};
     use tracing::{Event, Metadata, Subscriber, span::{Attributes, Id, Record}};
 
     #[test]
     fn slow_log_destination_drops_observations_without_blocking_sqlite() {
         use std::sync::atomic::AtomicBool;
-        use std::time::Duration;
 
         struct Blocked {
             first: AtomicBool,
@@ -307,5 +343,39 @@ mod tests {
         let (ack, delivered) = mpsc::sync_channel(1);
         sink().unwrap().send(Message::Flush(ack)).unwrap();
         delivered.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn a_slow_statement_is_reported_with_its_text_and_without_its_values() {
+        #[derive(Clone, Default)]
+        struct Lines(std::sync::Arc<Mutex<String>>);
+        impl tracing::field::Visit for Lines {
+            fn record_debug(&mut self, _: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0.lock().unwrap().push_str(&format!("{value:?}\n"));
+            }
+        }
+        impl Subscriber for Lines {
+            fn enabled(&self, metadata: &Metadata<'_>) -> bool { metadata.target() == "shenko_timing" }
+            fn new_span(&self, _: &Attributes<'_>) -> Id { Id::from_u64(1) }
+            fn record(&self, _: &Id, _: &Record<'_>) {}
+            fn record_follows_from(&self, _: &Id, _: &Id) {}
+            fn event(&self, event: &Event<'_>) { event.record(&mut self.clone()); }
+            fn enter(&self, _: &Id) {}
+            fn exit(&self, _: &Id) {}
+        }
+        let lines = Lines::default();
+        tracing::subscriber::with_default(lines.clone(), || {
+            let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+            observe_statements(&mut conn);
+            conn.query_row("SELECT 1", [], |_| Ok(())).unwrap();
+            conn.query_row("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000000)
+                SELECT count(*) FROM n WHERE i<>?1", ["private"], |_| Ok(())).unwrap();
+        });
+        let (ack, delivered) = mpsc::sync_channel(1);
+        sink().unwrap().send(Message::Flush(ack)).unwrap();
+        delivered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let lines = lines.0.lock().unwrap();
+        assert_eq!(lines.matches("WITH RECURSIVE n(i)").count(), 2, "one begin and one end: {lines}");
+        assert!(!lines.contains("SELECT 1\\\"") && !lines.contains("private"), "{lines}");
     }
 }

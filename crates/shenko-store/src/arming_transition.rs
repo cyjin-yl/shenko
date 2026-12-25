@@ -789,6 +789,11 @@ impl Store {
         ))
     }
 
+    /// The commit whose local application this T1 transition records.
+    pub(crate) fn arm_result_commit(&self, reference: &ObjectRef) -> Result<CommitRef, ShenkoError> {
+        Ok(self.read_arm_transition(reference)?.rows.result_commit)
+    }
+
     fn read_arm_transition(&self, reference: &ObjectRef) -> Result<ArmTransition, ShenkoError> {
         if !matches!(reference.codec.major, 1..=ANCESTRY_CODEC_MAJOR) {
             return Err(invalid("unsupported transition type or size"));

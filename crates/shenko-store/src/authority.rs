@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS control_recovery_progress (
 CREATE INDEX IF NOT EXISTS control_materializations_subject_seq ON control_materializations(
  json_extract(data,'$.admission.subject_id'), updated_commit_seq DESC
 );
+CREATE INDEX IF NOT EXISTS control_materializations_result ON control_materializations(
+ json_extract(data,'$.logical_result.seq')
+) WHERE json_extract(data,'$.logical_result.seq') IS NOT NULL;
 "#;
 
 #[derive(Default)]
