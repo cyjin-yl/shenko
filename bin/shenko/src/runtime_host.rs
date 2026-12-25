@@ -118,7 +118,7 @@ impl Drop for ObserverExit {
 async fn stop_signal() -> std::io::Result<()> {
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
-        result = tokio::signal::ctrl_c() => result,
+        _interrupted = tokio::signal::ctrl_c() => _interrupted,
         _ = terminate.recv() => Ok(()),
     }
 }
