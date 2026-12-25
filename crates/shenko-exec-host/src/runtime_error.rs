@@ -423,7 +423,7 @@ impl NativeTaskHandler for ErrorsReadHandler {
             authority_refs: vec!["store.runtime_errors.read.own_subject/v1".into()],
             prompt_section: Some(
                 "errors.read/v1 是已安装的只读运行时错误 child。每个 engine/runtime 错误在被停止或降级时已作为 runtime_error 事实提交进你自己的原始历史。列出错误：\
-                 [delegate:errors.read:1] {\"op\":\"list\",\"limit\":20}；op=search 按字面词检索并给出以命中为中心的有界预览，op=read 重读一条完整 data（给 event_id 或 seq）。\
+                 {\"op\":\"list\",\"limit\":20}；op=search 按字面词检索并给出以命中为中心的有界预览，op=read 重读一条完整 data（给 event_id 或 seq）。\
                  只读 runtime_error 事件；search/list 只含 data_preview，截断标志与起始 Unicode 标量位置标明预览不是全文；预览没显示某内容不证明原文没有，需要完整正文用 read。\
                  journal_dropped_total 非零表示有错误日志在提交前丢失。"
                     .into(),
@@ -465,23 +465,45 @@ impl NativeTaskHandler for ErrorsReadHandler {
 // issue.submit — subject-authored issue draft into the local outbox.
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum IssueOp {
+    #[default]
+    Submit,
+    List,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct IssueInput {
-    title: String,
-    summary: String,
+    #[serde(default)]
+    op: IssueOp,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    summary: Option<String>,
     #[serde(default)]
     error_refs: Vec<String>,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct FrozenIssueInput {
     schema_version: u32,
     agent_id: EntityId,
+    #[serde(default)]
+    op: IssueOp,
+    #[serde(default)]
     title: String,
+    #[serde(default)]
     summary: String,
+    #[serde(default)]
     error_refs: Vec<String>,
+    #[serde(default)]
     digest: String,
+    #[serde(default)]
+    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -573,42 +595,69 @@ impl IssueSubmitHandler {
     }
 
     fn freeze(&self, value: serde_json::Value, agent_id: EntityId) -> Result<FrozenIssueInput> {
-        let IssueInput { title, summary, error_refs } = serde_json::from_value(value)?;
-        let title = title.trim().to_owned();
-        let summary = summary.trim().to_owned();
-        ensure!(
-            !title.is_empty() && title.chars().count() <= MAX_TITLE_CHARS,
-            "title must be 1..=200 characters"
-        );
-        ensure!(
-            !summary.is_empty() && summary.chars().count() <= MAX_SUMMARY_CHARS,
-            "summary must be 1..=8000 characters"
-        );
-        ensure!(error_refs.len() <= MAX_ERROR_REFS, "at most 32 error_refs");
-        for reference in &error_refs {
-            ensure!(
-                !reference.trim().is_empty() && reference.chars().count() <= MAX_ERROR_REF_CHARS,
-                "each error_ref must be 1..=512 characters"
-            );
+        let IssueInput { op, title, summary, error_refs, limit } = serde_json::from_value(value)?;
+        match op {
+            IssueOp::List => {
+                ensure!(
+                    title.as_deref().is_none_or(|t| t.trim().is_empty())
+                        && summary.as_deref().is_none_or(|s| s.trim().is_empty())
+                        && error_refs.is_empty(),
+                    "op=list accepts only optional limit"
+                );
+                let limit = limit.unwrap_or(20);
+                ensure!((1..=MAX_LIMIT).contains(&limit), "limit must be 1..=50");
+                Ok(FrozenIssueInput {
+                    schema_version: 1,
+                    agent_id,
+                    op: IssueOp::List,
+                    title: String::new(),
+                    summary: String::new(),
+                    error_refs: Vec::new(),
+                    digest: String::new(),
+                    limit: Some(limit),
+                })
+            }
+            IssueOp::Submit => {
+                ensure!(limit.is_none(), "submit does not accept limit");
+                let title = title.context("title is required")?.trim().to_owned();
+                let summary = summary.context("summary is required")?.trim().to_owned();
+                ensure!(
+                    !title.is_empty() && title.chars().count() <= MAX_TITLE_CHARS,
+                    "title must be 1..=200 characters"
+                );
+                ensure!(
+                    !summary.is_empty() && summary.chars().count() <= MAX_SUMMARY_CHARS,
+                    "summary must be 1..=8000 characters"
+                );
+                ensure!(error_refs.len() <= MAX_ERROR_REFS, "at most 32 error_refs");
+                for reference in &error_refs {
+                    ensure!(
+                        !reference.trim().is_empty() && reference.chars().count() <= MAX_ERROR_REF_CHARS,
+                        "each error_ref must be 1..=512 characters"
+                    );
+                }
+                let digest = Digest::blake3(
+                    serde_json::to_vec(&serde_json::json!({
+                        "v": 1,
+                        "agent_id": agent_id,
+                        "title": title,
+                        "summary": summary,
+                        "error_refs": error_refs,
+                    }))?
+                    .as_slice(),
+                );
+                Ok(FrozenIssueInput {
+                    schema_version: 1,
+                    agent_id,
+                    op: IssueOp::Submit,
+                    title,
+                    summary,
+                    error_refs,
+                    digest: digest.to_string(),
+                    limit: None,
+                })
+            }
         }
-        let digest = Digest::blake3(
-            serde_json::to_vec(&serde_json::json!({
-                "v": 1,
-                "agent_id": agent_id,
-                "title": title,
-                "summary": summary,
-                "error_refs": error_refs,
-            }))?
-            .as_slice(),
-        );
-        Ok(FrozenIssueInput {
-            schema_version: 1,
-            agent_id,
-            title,
-            summary,
-            error_refs,
-            digest: digest.to_string(),
-        })
     }
 
     fn frozen(&self, operation: &OperationRecord) -> Result<FrozenIssueInput> {
@@ -817,12 +866,106 @@ impl IssueSubmitHandler {
         Ok((published, path, written))
     }
 
+    fn list_drafts(&self, limit: usize) -> Result<(usize, Vec<serde_json::Value>)> {
+        let entries = match std::fs::read_dir(&self.outbox_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, Vec::new())),
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("issue outbox {} unreadable", self.outbox_dir.display())
+                });
+            }
+        };
+        let mut drafts = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("issue-") || !name.ends_with(".json") {
+                continue;
+            }
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else { continue };
+            if !metadata.is_file() || metadata.len() > MAX_DRAFT_BYTES as u64 {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let Ok(draft) = serde_json::from_slice::<PublishedIssueDraft>(&bytes) else {
+                continue;
+            };
+            if draft.v != 1 || draft.source != "shenko.issue.submit.v1" {
+                continue;
+            }
+            drafts.push(draft);
+        }
+        drafts.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.digest.cmp(&b.digest))
+        });
+        let total = drafts.len();
+        let items = drafts
+            .into_iter()
+            .take(limit)
+            .map(|draft| {
+                let preview: String = draft.issue.summary.chars().take(200).collect();
+                let truncated = draft.issue.summary.chars().count() > 200;
+                serde_json::json!({
+                    "digest": draft.digest,
+                    "created_at": draft.created_at,
+                    "title": draft.issue.title,
+                    "summary_preview": preview,
+                    "summary_truncated": truncated,
+                })
+            })
+            .collect();
+        Ok((total, items))
+    }
+
     fn observe(
         &self,
         operation: &OperationRecord,
         attempt: &AttemptRecord,
         frozen: &FrozenIssueInput,
     ) -> Result<OperationRecord> {
+        if frozen.op == IssueOp::List {
+            let limit = frozen.limit.unwrap_or(20).clamp(1, MAX_LIMIT);
+            let (total, issues) = self.list_drafts(limit)?;
+            let result = serde_json::json!({
+                "schema_version": 1,
+                "status": "ok",
+                "op": "list",
+                "total": total,
+                "issues": issues,
+            });
+            let raw = self.seal_bytes(&serde_json::to_vec(&result)?, "issue-list-observation")?;
+            let evidence = EvidenceReceipt {
+                record_schema_version: 1,
+                receipt_id: EntityId::new(),
+                operation_id: Some(operation.operation_id),
+                attempt_id: Some(attempt.attempt_id),
+                source_id: "issue.submit.v1".into(),
+                source_instance_id: attempt.node_id.to_string(),
+                source_event_key: Some(format!("issue-list:{}", attempt.attempt_id)),
+                producer_epoch: Some(attempt.epoch.0),
+                producer_schema_version: Some("1".into()),
+                raw_ref: raw.clone(),
+                decoder_ref: Some(operation.contract_ref.receipt_reader_ref.clone()),
+                decode_status: DecodeStatus::Decoded,
+                observation_level: None,
+                normalized_ref: Some(raw),
+                observed_at: Some(chrono::Utc::now()),
+                received_commit: operation.prepared_commit,
+            };
+            return self.store.record_external_evidence(
+                operation.operation_id,
+                attempt.attempt_id,
+                evidence,
+                Some(OperationOutcome::Succeeded),
+                EffectStatus::None,
+            );
+        }
         let (bytes, path, written) = self.publish(frozen)?;
         let artifact = self.seal_bytes(&bytes, "issue-draft-artifact")?;
         let result = serde_json::json!({
@@ -911,8 +1054,8 @@ impl NativeTaskHandler for IssueSubmitHandler {
             role_revision: "native-issue-submit/1".into(),
             authority_refs: vec!["outbox.issue_drafts.write/v1".into()],
             prompt_section: Some(
-                "issue.submit/v1 写下这套系统自身的一个毛病，或你希望它变成什么样。\
-                 title 一句话说清；summary 写你想做什么、实际发生了什么、怎么绕过去的、你猜原因在哪里；\
+                "issue.submit/v1 写下这套系统自身的一个毛病，或你希望它变成什么样；也可用 {\"op\":\"list\"} 查看已提交的问题目录避免重复提交。\
+                 提交时写 title（一句话说清）和 summary（想做什么、实际发生了什么、怎么绕过去的、猜测原因）；\
                  error_refs 可以放 errors.read 给出的 event_ref。\
                  它存进本机的问题目录，维护这套系统的人能在那里读到，不会发到网上；内容相同的只存一份。写不写、写什么由你决定。"
                     .into(),
@@ -921,16 +1064,46 @@ impl NativeTaskHandler for IssueSubmitHandler {
     }
 
     fn input_schema(&self) -> serde_json::Value {
+        let title = serde_json::json!({"type": "string", "minLength": 1, "maxLength": MAX_TITLE_CHARS});
+        let summary = serde_json::json!({"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_CHARS});
+        let error_refs = serde_json::json!({
+            "type": "array",
+            "maxItems": MAX_ERROR_REFS,
+            "items": {"type": "string", "minLength": 1, "maxLength": MAX_ERROR_REF_CHARS}
+        });
+        let limit = serde_json::json!({"type": "integer", "minimum": 1, "maximum": MAX_LIMIT});
         serde_json::json!({
             "type": "object",
+            "oneOf": [
+                {
+                    "type": "object",
+                    "properties": {
+                        "op": {"const": "submit"},
+                        "title": title,
+                        "summary": summary,
+                        "error_refs": error_refs,
+                    },
+                    "required": ["title", "summary"],
+                    "additionalProperties": false,
+                },
+                {
+                    "type": "object",
+                    "properties": {
+                        "op": {"const": "list"},
+                        "limit": limit,
+                    },
+                    "required": ["op"],
+                    "additionalProperties": false,
+                },
+            ],
             "properties": {
-                "title": {"type": "string", "minLength": 1, "maxLength": MAX_TITLE_CHARS},
-                "summary": {"type": "string", "minLength": 1, "maxLength": MAX_SUMMARY_CHARS},
-                "error_refs": {"type": "array", "maxItems": MAX_ERROR_REFS,
-                    "items": {"type": "string", "minLength": 1, "maxLength": MAX_ERROR_REF_CHARS}}
+                "op": {"type": "string", "enum": ["submit", "list"]},
+                "title": title,
+                "summary": summary,
+                "error_refs": error_refs,
+                "limit": limit,
             },
-            "required": ["title", "summary"],
-            "additionalProperties": false
+            "additionalProperties": false,
         })
     }
 
@@ -1284,6 +1457,39 @@ mod tests {
         assert_ne!(rejected.effect_status, EffectStatus::Complete);
         assert!(store.external_operation_evidence(rejected_id).unwrap().is_empty());
         assert_eq!(std::fs::read(&drafts_after[0]).unwrap(), tampered_bytes);
+
+        // `op: "list"` reads back valid outbox drafts newest-first without external writes.
+        let list_frozen = handler.freeze(serde_json::json!({"op": "list", "limit": 10}), agent)?;
+        let (list_task, list_invocation) = running_task(
+            &store,
+            handler.descriptor()?.implementation_ref,
+            agent,
+            step_id,
+            "issue.submit",
+            handler.seal(&list_frozen, "issue-list-input")?,
+        );
+        let mut batch = WriteBatch::new();
+        batch.task_upserts.push(list_task.clone());
+        store.commit(batch)?;
+        let list_op = handler
+            .execute(native_invocation(
+                list_task,
+                list_invocation,
+                serde_json::json!({"op": "list", "limit": 10}),
+            ))
+            .await?;
+        assert_eq!(list_op.state, OperationState::Resolved);
+        assert_eq!(list_op.effect_status, EffectStatus::None);
+        let list_ev = store.external_operation_evidence(list_op.operation_id)?;
+        let list_body: serde_json::Value = serde_json::from_slice(
+            &store
+                .cas
+                .read_object(&list_ev[0].normalized_ref.as_ref().unwrap().digest)?,
+        )?;
+        assert_eq!(list_body["op"], "list");
+        assert_eq!(list_body["total"], 1);
+        assert_eq!(list_body["issues"][0]["title"], "a different submission");
+
         drop(handler);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

@@ -11764,3 +11764,85 @@ async fn participation_speak_accepts_post_listen_history_invitation_and_rejects_
         "post-listen invitation in frozen history must settle speak through S1"
     );
 }
+
+#[tokio::test]
+async fn semantic_wait_start_rejection_discloses_active_wait_details() {
+    let (_dir, store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline().unwrap();
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let open = tokio_util::sync::CancellationToken::new();
+
+    // Step 1: start an active semantic wait.
+    execute_step(1, &[], &mut subject, &cancelled).await.unwrap();
+    let body = chat_body(
+        "Starting wait.",
+        &[(
+            "semantic_wait",
+            serde_json::json!({
+                "action": "start",
+                "condition": "wait for tool result",
+                "max_wait_secs": 300,
+                "quiet": false,
+            }),
+        )],
+    );
+    record_result_with_response(&store, &mut subject, "Starting wait.", &body);
+    execute_step(1, &[], &mut subject, &open).await.unwrap();
+    let active = store.semantic_wait(agent).unwrap().expect("active wait committed");
+
+    // Step 2: attempting `start` again discloses wait_id, deadline/remaining secs, and valid actions.
+    execute_step(2, &[], &mut subject, &cancelled).await.unwrap();
+    let sealed = super::frozen_input(&store, &subject.step).unwrap();
+    let tools = crate::native_output::catalog(&subject).unwrap();
+    let ctx = crate::native_output::DecisionContext {
+        channels: &subject.channels,
+        wait: Some(active.wait_id),
+        events: &sealed.events,
+        store: &store,
+        source: &sealed.context.source,
+    };
+    let raw = store
+        .cas
+        .seal_object(b"Try duplicate start.", "text/plain", "fixture", "raw", 1)
+        .unwrap()
+        .object;
+    let outcome = shenko_types::subject::SubjectModelOutcome {
+        schema_version: 3,
+        request_id: EntityId::new(),
+        result_ref: raw.clone(),
+        stop_reason: "tool_use".into(),
+        tool_calls: vec![shenko_types::output::ProviderToolCall {
+            id: "call_dup_start".into(),
+            name: "semantic_wait".into(),
+            arguments: serde_json::json!({
+                "action": "start",
+                "condition": "second wait",
+                "max_wait_secs": 120,
+                "quiet": false,
+            })
+            .to_string(),
+        }],
+        raw_response: "{}".into(),
+        usage: None,
+    };
+    let parsed = crate::native_output::parse(
+        subject.step.step_id,
+        raw,
+        "Try duplicate start.",
+        &outcome,
+        &tools,
+        &ctx,
+        false,
+    )
+    .unwrap();
+    match &parsed.controls[0].action {
+        shenko_types::output::OutputAction::ToolError { reason } => {
+            assert!(reason.contains(&active.wait_id.to_string()), "{reason}");
+            assert!(reason.contains("剩余约"), "{reason}");
+            assert!(reason.contains("continue") && reason.contains("replace") && reason.contains("end"), "{reason}");
+        }
+        other => panic!("expected ToolError disclosing active wait, got {other:?}"),
+    }
+}

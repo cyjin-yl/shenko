@@ -360,7 +360,7 @@ impl NativeTaskHandler for NodeSelectionHandler {
             role_revision: "native-node-selection-recorder/1".into(),
             authority_refs: vec!["node.selection.record.own_installation/v1".into()],
             prompt_section: Some(
-                "node.selection.record/v1 是已安装的显式节点选择记录 child。先依据实际观测自行判断，再用 [delegate:node.selection.record:1] {\"node_id\":\"节点 UUID\",\"observed_profile_digest\":\"观测返回的完整 blake3 摘要\",\"reason\":\"选择理由\"} 记录这一选择；reason 为 1..4096 UTF-8 字节。不要自行计算或猜测摘要，不传 decision_id、路径、权限或 SSH 命令。decision_id 由真实操作生成。receipt 的 recorded 仅说明选择已写入本地 journal，不是节点仍可用、资源预约、权限授予或执行完成；unavailable 返回当时不匹配的事实，由主体决定是否重新观察或另作选择，不自动换节点。恢复只查询原回执；unknown 保持未知，不能据此重复同一效果。此能力不执行 SSH，目标执行仍须独立验证真实 target/resource 权限。"
+                "node.selection.record/v1 是已安装的显式节点选择记录 child。先依据实际观测自行判断，再以参数 {\"node_id\":\"节点 UUID\",\"observed_profile_digest\":\"观测返回的完整 blake3 摘要\",\"reason\":\"选择理由\"} 记录这一选择；reason 为 1..4096 UTF-8 字节。不要自行计算或猜测摘要，不传 decision_id、路径、权限或 SSH 命令。decision_id 由真实操作生成。receipt 的 recorded 仅说明选择已写入本地 journal，不是节点仍可用、资源预约、权限授予或执行完成；unavailable 返回当时不匹配的事实，由主体决定是否重新观察或另作选择，不自动换节点。恢复只查询原回执；unknown 保持未知，不能据此重复同一效果。此能力不执行 SSH，目标执行仍须独立验证真实 target/resource 权限。"
                 .into(),
             ),
         })
