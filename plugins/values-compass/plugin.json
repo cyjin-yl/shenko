@@ -1,0 +1,14 @@
+{
+  "schema": "shenko.plugin.v1",
+  "id": "values-compass",
+  "version": "0.1.0",
+  "description": "Four independently toggleable, revisable awareness units on dignity, speaker discernment, room boundaries, and genuine commitments.",
+  "provides": {
+    "cognition": [
+      "cognition/own-dignity.md",
+      "cognition/whose-call.md",
+      "cognition/room-boundaries.md",
+      "cognition/commitments-not-whims.md"
+    ]
+  }
+}

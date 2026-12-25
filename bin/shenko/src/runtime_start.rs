@@ -128,6 +128,22 @@ pub(crate) async fn start(
         naming = ?identity.naming,
         "identity ready"
     );
+    // On a fresh local installation (not a replicated follower), install the
+    // distribution's default pluggable cognition packs (e.g. `values-compass`)
+    // through the ordinary plugin lifecycle. Previously disabled or removed
+    // packs are never forced back on.
+    #[cfg(feature = "compat-mcp")]
+    if store.cognition_subject_origin(agent_id)?.is_none() {
+        match crate::plugins::install_default_plugins(&data_dir, &store) {
+            Ok(installed) if !installed.is_empty() => {
+                info!(plugins = ?installed, "default plugin packs installed");
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(%error, "default plugin packs were not installed");
+            }
+        }
+    }
 
     let runtime_instance = shenko_types::ids::EntityId::new();
     // The launch binds this process to the durable control
@@ -684,6 +700,7 @@ async fn run_deterministic_ui(
     let host_stop = &state.host_stop;
     let config = Arc::new(shenko_ui::config_service::ConfigService::new(Arc::clone(&store)));
     config.register(endpoints.clone());
+    crate::policy_config::register_bootstrap_cognition_namespace(&config, &store, &data_dir);
     let ui = shenko_ui::server::UiServer::new(port)
         .with_inbox(subject_inbox.sender())
         .with_store(store)
