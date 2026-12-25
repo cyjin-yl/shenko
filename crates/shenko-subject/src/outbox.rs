@@ -54,7 +54,7 @@ pub(super) fn direct_inputs(store: &shenko_store::Store, head: &shenko_types::su
     }
     for (branch, id) in parents {
         if let Some(step) = store.get_step(&shenko_types::ids::BranchId(branch), id)?
-            && step.input_plan_ref.as_ref().is_some_and(|r| matches!(r.codec.major, 17 | 18))
+            && step.input_plan_ref.as_ref().is_some_and(|r| matches!(r.codec.major, 17..=20))
             && let Some(reference) = step.decision_ref {
             let decision: StepDecision = serde_json::from_slice(&store.cas.read_object(&reference.digest)?)?;
             let waits_for_result = decision.output.controls.iter().any(|control| matches!(control.action,

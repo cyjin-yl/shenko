@@ -1681,7 +1681,7 @@ mod responses_hardening_tests {
     fn frames_of_a_film_go_out_as_one_video_block_in_their_order() -> Result<()> {
         let frame = |byte: u8| -> std::sync::Arc<[u8]> { std::sync::Arc::from([byte]) };
         let content = openai_content(&[InferencePart::text("see"),
-            InferencePart::Video { media_type: "image/jpeg".into(), frames: vec![frame(1), frame(2)] }])?;
+            InferencePart::Video { media_type: "image/jpeg".into(), frames: vec![frame(1).into(), frame(2).into()] }])?;
         assert_eq!(content[1], serde_json::json!({"type": "video_url", "video_url": {"frames":
             ["data:image/jpeg;base64,AQ==", "data:image/jpeg;base64,Ag=="]}}));
         Ok(())

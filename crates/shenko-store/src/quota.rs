@@ -65,7 +65,7 @@ pub(crate) fn subject_sealed_output_limit(store: &Store, conn: &Connection,
     step: &shenko_types::subject::SubjectStep) -> Result<Option<NonZeroU32>, ShenkoError>
 {
     use shenko_types::object::Digest;
-    let Some(object) = step.input_plan_ref.as_ref().filter(|object| matches!(object.codec.major, 16 | 18)) else {
+    let Some(object) = step.input_plan_ref.as_ref().filter(|object| matches!(object.codec.major, 16 | 18 | 20)) else {
         return Ok(None);
     };
     let bytes = store.cas.read_object(&object.digest)?;

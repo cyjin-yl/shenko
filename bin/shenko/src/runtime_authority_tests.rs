@@ -1251,7 +1251,7 @@ fn recover_ordered_request(point: PausePoint) -> Result<()> {
         assert!(frozen.active_request_id.is_none() && frozen.active_attempt_id.is_none());
         assert!(frozen.model_result_ref.is_none() && frozen.model_outcome_ref.is_none() && frozen.decision_ref.is_none());
         let plan = frozen.input_plan_ref.context("missing S0")?;
-        assert_eq!(plan.codec.major, 17);
+        assert_eq!(plan.codec.major, 19);
         let input: serde_json::Value = serde_json::from_slice(&store.cas.read_object(&plan.digest)?)?;
         assert!(store.subject_request_attempts_for_step(agent, original.step_id)?.is_empty());
         assert!(stub.bodies().is_empty());

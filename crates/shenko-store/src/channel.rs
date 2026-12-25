@@ -73,7 +73,7 @@ pub(crate) const LEGACY_DECISION_SCHEMA_VERSION: u32 = 7;
 pub const OUTPUT_SCHEMA_VERSION: u32 = 5;
 
 pub(crate) fn output_schema_for(plan: &shenko_types::object::ObjectRef) -> u32 {
-    if plan.codec.name == "subject_step_input" && matches!(plan.codec.major, 17 | 18) { 6 } else { OUTPUT_SCHEMA_VERSION }
+    if plan.codec.name == "subject_step_input" && matches!(plan.codec.major, 17..=20) { 6 } else { OUTPUT_SCHEMA_VERSION }
 }
 
 /// The contract of the generic channel publication operation.
@@ -988,9 +988,6 @@ impl Store {
                         )?;
                     }
                 }
-                self.append_intent_result_fact(&tx, intent_id,
-                    EntityId::derived("shenko.publication-refused.v1", intent_id.0.as_bytes()),
-                    &serde_json::json!({"kind":"publication_never_dispatched","dispatched":false,"effect_status":"none","receipt":object}))?;
                 authority.record_admission(&tx, commit)?;
                 self.intent_log(&tx, commit)?;
                 tx.commit()?;

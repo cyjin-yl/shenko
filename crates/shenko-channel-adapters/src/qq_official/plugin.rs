@@ -553,9 +553,17 @@ impl QqOfficialChannel {
 
     /// The message of this conversation the subject named by its short id.
     fn named_message(&self, conversation: &str, short: &str) -> Result<StoredAdapterEvent, ChannelError> {
-        self.ledger.message_by_short_id(conversation, short.trim()).map_err(|detail| {
+        let found = self.ledger.message_by_short_id(short.trim()).map_err(|detail| {
             ChannelError::ValidationUnavailable { channel: QQ_OFFICIAL_CHANNEL_ID.into(), detail }
-        })?.ok_or_else(|| rejected(format!("这个会话里没有 message_id={short} 的消息，消息未发送")))
+        })?;
+        match found {
+            Some((home, event)) if home == conversation => Ok(event),
+            // The subject may have mixed up two conversations: say where the
+            // message it named really is.
+            Some((home, _)) => Err(rejected(format!(
+                "message_id={short} 的消息在另一个会话 id={home}，不在 id={conversation}，消息未发送"))),
+            None => Err(rejected(format!("没有 message_id={short} 的消息，消息未发送"))),
+        }
     }
 
     /// What the platform wants for quoting one message: its own `msg_idx` in

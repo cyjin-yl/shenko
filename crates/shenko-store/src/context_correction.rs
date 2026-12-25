@@ -187,7 +187,7 @@ impl Store {
         }
         let parent_ref = previous.input_plan_ref.as_ref().ok_or_else(|| invalid("parent seal missing"))?;
         let parent = self.correction_parent(parent_ref)?;
-        let current_format = matches!(parent.schema_version, 14..=18);
+        let current_format = matches!(parent.schema_version, 14..=20);
         let mut observation = parent.context.correction_observation;
         let mut prior_pinned_corrections = 0;
         while prior_pinned_corrections < MAX_PINNED_CONTROL_CORRECTIONS {
@@ -286,7 +286,7 @@ impl Store {
                 "correction cannot downgrade or reinterpret its parent's schema",
             ));
         }
-        if !matches!(version, Some(14..=18)) {
+        if !matches!(version, Some(14..=20)) {
             return Ok(());
         }
         if [next_ref, parent_ref].iter().any(|reference| {

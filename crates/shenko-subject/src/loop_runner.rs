@@ -568,7 +568,7 @@ fn semantic_wait_route(
 ) -> Result<QuotaRoute, ShenkoError> {
     let input = shenko_store::sealed_json::select_fields(&read_sealed(store, &wait.context_ref)?,
         &["schema_version", "step_id", "provider_binding"])?;
-    if !matches!(input.get("schema_version").and_then(serde_json::Value::as_u64), Some(12..=18))
+    if !matches!(input.get("schema_version").and_then(serde_json::Value::as_u64), Some(12..=20))
         || input.get("step_id") != Some(&serde_json::to_value(wait.created_step_id)?)
     {
         return Err(ShenkoError::conflict("semantic wait origin does not identify its original S0"));
@@ -603,19 +603,30 @@ fn frozen_input(
         .input_plan_ref
         .as_ref()
         .ok_or_else(|| ShenkoError::conflict("recovery_blocked: missing frozen input"))?;
-    let input: FrozenStepInput = serde_json::from_slice(&read_sealed(store, object)?)
+    let mut input: FrozenStepInput = serde_json::from_slice(&read_sealed(store, object)?)
         .map_err(|_| ShenkoError::conflict("recovery_blocked: obsolete/incomplete S0 protocol: explicit reconciliation/migration required"))?;
     // 13 adds the reconciliation docket. A schema-12 plan is still the same
     // sealed request; it simply carried no case the subject could accept, so
     // an acknowledgement naming a case at 12 is refused (old
     // bytes keep their old meaning).
-    if !matches!(input.schema_version, 12..=18)
+    if !matches!(input.schema_version, 12..=20)
         || input.step_id != step.step_id
         || input.step_no != step.step_no
     {
         return Err(ShenkoError::conflict(
             "recovery_blocked: frozen input identity mismatch",
         ));
+    }
+    for (_, pictures) in input.payload.messages.iter_mut().flat_map(|message| &mut message.parts)
+        .filter_map(shenko_broker::request::InferencePart::pictures_mut)
+    {
+        for picture in pictures {
+            let sealed = picture.object().cloned();
+            if sealed.is_some() != (input.schema_version >= NAMED_PICTURES_SCHEMA) {
+                return Err(ShenkoError::conflict("recovery_blocked: pictures do not match S0 schema"));
+            }
+            if let Some(sealed) = sealed { picture.fill(read_sealed(store, &sealed)?); }
+        }
     }
     if input.schema_version >= 14 {
         if object.store_namespace != "input_plans" || object.codec.name != "subject_step_input"
@@ -630,7 +641,7 @@ fn frozen_input(
         return Err(ShenkoError::conflict("recovery_blocked: legacy input cannot interpret schema-14 projection metadata"));
     }
     match (input.schema_version, input.child_provider_bindings.as_deref()) {
-        (15..=18, Some(bindings)) => crate::model_child::validate_child_provider_bindings(bindings)
+        (15..=20, Some(bindings)) => crate::model_child::validate_child_provider_bindings(bindings)
             .map_err(|error| ShenkoError::conflict(format!("recovery_blocked: invalid frozen child routes: {error}")))?,
         (12..=14, None) => {},
         _ => return Err(ShenkoError::conflict("recovery_blocked: child routes do not match S0 schema")),
@@ -640,7 +651,7 @@ fn frozen_input(
     {
         return Err(ShenkoError::conflict("recovery_blocked: frozen context capabilities/provider binding mismatch"));
     }
-    if matches!(input.schema_version, 16 | 18) != input.provider_selection.quota.as_ref()
+    if matches!(input.schema_version, 16 | 18 | 20) != input.provider_selection.quota.as_ref()
         .is_some_and(|selection| selection.max_output_tokens.is_some())
     {
         return Err(ShenkoError::conflict("recovery_blocked: output authorization differs from the frozen schema"));
@@ -666,7 +677,7 @@ fn frozen_input(
         return Err(ShenkoError::conflict("recovery_blocked: pre-seal quota selection differs from the frozen request"));
     }
     match (input.schema_version, &input.offered_tools) {
-        (17 | 18, Some(tools)) if tools.iter().map(shenko_types::tool::OfferedTool::declaration).eq(input.payload.tools.iter().cloned()) => (),
+        (17..=20, Some(tools)) if tools.iter().map(shenko_types::tool::OfferedTool::declaration).eq(input.payload.tools.iter().cloned()) => (),
         (12..=16, None) => (),
         _ => return Err(ShenkoError::conflict("frozen tool declarations differ from the sealed request")),
     }
@@ -2523,7 +2534,7 @@ fn sealed_previous_projection(
     let input: serde_json::Value = serde_json::from_slice(&read_sealed(store, object)?)?;
     if !matches!(
         input.get("schema_version").and_then(serde_json::Value::as_u64),
-        Some(12..=18)
+        Some(12..=20)
     ) {
         // Older committed history can still be read, but its prior usage is
         // not silently bound to this new projection.
@@ -2544,6 +2555,28 @@ fn sealed_previous_projection(
     Ok(PreviousProjection { binding, estimated, window })
 }
 
+
+/// From this plan schema on, a plan names its pictures as objects.
+const NAMED_PICTURES_SCHEMA: u32 = 19;
+
+/// Seal the plan of one step. A plan that replaces an older one keeps the
+/// schema of the older one, and with it the way its pictures are written.
+fn seal_input(
+    store: &shenko_store::store::Store, seq: u64, input: &mut FrozenStepInput,
+) -> Result<ObjectRef, ShenkoError> {
+    if input.schema_version >= NAMED_PICTURES_SCHEMA {
+        for (media_type, pictures) in input.payload.messages.iter_mut().flat_map(|message| &mut message.parts)
+            .filter_map(shenko_broker::request::InferencePart::pictures_mut)
+        {
+            for picture in pictures.iter_mut().filter(|picture| picture.object().is_none()) {
+                let object = seal_step_object(store, seq, picture, media_type, "input_pictures", "raw", 1)?;
+                picture.name(object);
+            }
+        }
+    }
+    seal_step_object(store, seq, &serde_json::to_vec(input)?, "application/json",
+        "input_plans", "subject_step_input", input.schema_version)
+}
 
 /// CAS 失败直接返回，绝不制造空 locator 后继续提交。
 fn seal_step_object(
@@ -2727,8 +2760,8 @@ async fn execute_step_with_hooks(
             Err(error) => return Err(error),
         };
         let schema_version = if input_provider_selection.quota.as_ref()
-            .is_some_and(|selection| selection.max_output_tokens.is_some()) { 18 } else { 17 };
-        let input = FrozenStepInput {
+            .is_some_and(|selection| selection.max_output_tokens.is_some()) { 20 } else { 19 };
+        let mut input = FrozenStepInput {
             schema_version,
             step_id,
             step_no: seq,
@@ -2752,15 +2785,7 @@ async fn execute_step_with_hooks(
             reconciliation_docket,
             attention,
         };
-        step.input_plan_ref = Some(seal_step_object(
-            &store,
-            seq,
-            &serde_json::to_vec(&input)?,
-            "application/json",
-            "input_plans",
-            "subject_step_input",
-            schema_version,
-        )?);
+        step.input_plan_ref = Some(seal_input(&store, seq, &mut input)?);
         step.context_revision = Some(seq);
         step.state = SubjectStepState::Preparing;
         let expected = step.record_revision;
@@ -2954,15 +2979,7 @@ async fn execute_step_with_hooks(
                     reselect_unbindable(state, &step, error)?;
                     return Ok(None);
                 }
-                let rebound_ref = seal_step_object(
-                    &store,
-                    step.step_no,
-                    &serde_json::to_vec(&input)?,
-                    "application/json",
-                    "input_plans",
-                    "subject_step_input",
-                    input.schema_version,
-                )?;
+                let rebound_ref = seal_input(&store, step.step_no, &mut input)?;
                 step.input_plan_ref = Some(rebound_ref);
                 // Fail-closed self-check: guarantee the re-sealed S0 passes
                 // validate_resume -> frozen_input on any subsequent reopen
@@ -2988,15 +3005,7 @@ async fn execute_step_with_hooks(
                             reselect_unbindable(state, &step, error)?;
                             return Ok(None);
                         }
-                        let rebound_ref = seal_step_object(
-                            &store,
-                            step.step_no,
-                            &serde_json::to_vec(&input)?,
-                            "application/json",
-                            "input_plans",
-                            "subject_step_input",
-                            input.schema_version,
-                        )?;
+                        let rebound_ref = seal_input(&store, step.step_no, &mut input)?;
                         step.input_plan_ref = Some(rebound_ref);
                         // Fail-closed self-check: guarantee the rebound S0 passes
                         // validate_resume -> frozen_input on any subsequent reopen
@@ -4211,10 +4220,7 @@ async fn replace_rejected_output(
         input.step_id = replacement_id;
         input.request_id = EntityId::new();
         replacement.state = SubjectStepState::Preparing;
-        replacement.input_plan_ref = Some(seal_step_object(
-            &store, retired.step_no, &serde_json::to_vec(&input)?, "application/json",
-            "input_plans", "subject_step_input", input.schema_version,
-        )?);
+        replacement.input_plan_ref = Some(seal_input(&store, retired.step_no, &mut input)?);
         replacement.context_revision = Some(retired.context_revision
             .and_then(|revision| revision.checked_add(1))
             .ok_or_else(|| ShenkoError::conflict("correction context revision exhausted/missing"))?);

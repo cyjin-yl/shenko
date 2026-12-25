@@ -2,7 +2,7 @@
 //! No URLs, conversions, new CAS objects, or inference outside subject S0.
 use std::{collections::HashMap, sync::Arc};
 
-use shenko_broker::request::InferencePart;
+use shenko_broker::request::{InferencePart, PictureBytes};
 use shenko_context_policy::{ItemRef, ModelCaps};
 use shenko_store::{Store, web_attachment::WebAttachment};
 use shenko_types::{error::ShenkoError, ids::EntityId, object::{Digest, ObjectRef}};
@@ -121,7 +121,7 @@ impl<'a> AttachmentProjection<'a> {
             parts.push(InferencePart::Text { text: format!(
                 "[本轮附件 {}] 原始 PNG 字节 {}×{}，图像输入如下。历史文字中的推理限制只描述当时的投影。",
                 attachment.digest.0, width, height) });
-            parts.push(InferencePart::Image { media_type: attachment.media_type, bytes: Arc::clone(bytes) });
+            parts.push(InferencePart::image(attachment.media_type, Arc::clone(bytes)));
         }
         let _ = tokens;
         Ok((parts, image_charges))
@@ -228,7 +228,7 @@ impl<'a> AttachmentProjection<'a> {
         if let (Some(moments), Some((vision, clip))) = (moments, vision.and_then(|vision| Some((vision, vision.video_clip_frames?)))) {
             let clip = clip.max(1) as usize;
             for (objects, moments) in images.chunks(clip).zip(moments.chunks(clip)) {
-                let mut frames = Vec::with_capacity(objects.len());
+                let mut frames: Vec<PictureBytes> = Vec::with_capacity(objects.len());
                 let mut charge = 0_u32;
                 for (index, object) in objects.iter().enumerate() {
                     let Some(image) = self.validated(object)? else { continue };
@@ -236,7 +236,7 @@ impl<'a> AttachmentProjection<'a> {
                     if index % 2 == 0 {
                         charge = charge.saturating_add(image.width.div_ceil(vision.patch_px).saturating_mul(image.height.div_ceil(vision.patch_px)));
                     }
-                    frames.push(Arc::clone(&image.bytes));
+                    frames.push(Arc::clone(&image.bytes).into());
                 }
                 if frames.len() != objects.len() {
                     parts.push(InferencePart::Text { text: "[视频] 有的画面未通过验证，这一段没有传递给你，看不到画面。".into() });
@@ -339,10 +339,7 @@ impl<'a> AttachmentProjection<'a> {
                 object.digest.0, wire_mime, width, height
             ),
         });
-        parts.push(InferencePart::Image {
-            media_type: wire_mime,
-            bytes,
-        });
+        parts.push(InferencePart::image(wire_mime, bytes));
         Ok(())
     }
 }

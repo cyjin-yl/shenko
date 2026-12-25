@@ -134,7 +134,10 @@ fn committed_timeline_messages(state: &WsState, out: OutboxMessage, replayed: bo
             // Streamed content diverges from the committed decision text —
             // a producer contract violation. The committed truth wins under
             // a corrected part identity so clients replace, not append.
-            warn!(step = out.step, "streamed part diverges from committed text; emitting corrected part");
+            // A replay repeats what was reported when the step was committed.
+            if !replayed {
+                warn!(step = out.step, "streamed part diverges from committed text; emitting corrected part");
+            }
             base.part_id = format!("{TEXT_PART_ID}@{}", base.commit_ref);
             vec![base]
         }

@@ -140,13 +140,13 @@ again later. A definition that is not registered at all still waits for it.
 
 | Phase | What commits | What may still fail |
 | --- | --- | --- |
-| S0 (`planned → preparing`) | the sealed input plan (schemas 12–18; new seals emit 17, or 18 when quota `max_output_tokens` is active) | the plan CAS may reject a moved source; the step stays `planned` and is re-projected |
+| S0 (`planned → preparing`) | the sealed input plan (schemas 12–20; new seals emit 19, or 20 when quota `max_output_tokens` is active) | the plan CAS may reject a moved source; the step stays `planned` and is re-projected |
 | dispatch (`preparing → awaiting_model`) | the `AwaitingModel` transition, the quota send claim and the **armed request row** in ONE transaction | nothing may be sent before the arm is committed |
 | result (`awaiting_model → result_recorded`) | the sealed model text and the sealed outcome | the result may be non-terminal; that is a retry fact, not a decision |
 | S1 (`result_recorded → committed`) | the decision, the per-event dispositions, the intents, the head and the unique successor in ONE transaction | a rejected commit leaves the step resumable; it never creates a second successor |
 
 <a id="the-sealed-request-schema-12"></a>
-## The sealed request (schemas 12–18)
+## The sealed request (schemas 12–20)
 
 `FrozenStepInput` is the immutable projection of one step's input. It is
 sealed into CAS and read back by the store, the retry path and the recovery
@@ -154,7 +154,7 @@ path, so all of them see the same facts.
 
 | Field | Why it is sealed |
 | --- | --- |
-| `schema_version` | currently `12..=18` (12 baseline; 13 reconciliation docket; 14 payload layout & major-matched codec; 15 frozen `child_provider_bindings` per [model-children.md](model-children.md); 16 quota `max_output_tokens` per [quota-resources.md](quota-resources.md)). 17 and 18 correspond to 15 and 16 with the offered tool declarations frozen in `offered_tools`. New seals emit `17` (or `18` when a quota output cap applies); readers enforce version-specific invariants and refuse any unrecognized version instead of guessing. |
+| `schema_version` | currently `12..=20` (12 baseline; 13 reconciliation docket; 14 payload layout & major-matched codec; 15 frozen `child_provider_bindings` per [model-children.md](model-children.md); 16 quota `max_output_tokens` per [quota-resources.md](quota-resources.md)). 17 and 18 correspond to 15 and 16 with the offered tool declarations frozen in `offered_tools`. 19 and 20 correspond to 17 and 18 with every picture of the request named as an object: `bytes` of an image or video part holds an object reference instead of the bytes, and a reader fills it from the object store and checks length and digest. A plan that replaces an older one keeps that one's schema. New seals emit `19` (or `20` when a quota output cap applies); readers enforce version-specific invariants and refuse any unrecognized version instead of guessing. |
 | `step_id`, `step_no` | the plan belongs to exactly one step of one branch. |
 | `events` | the original inbox events selected into this step, with their durable ids. A disposition may only name one of them. |
 | `provider_binding`, `payload` | the exact wire request. The store re-checks the seal against the provider binding on every admission. |
@@ -417,7 +417,7 @@ hide the evidence needed for recovery.
 
 消息进入新 S0 时从已持久化的原件读取时间。渠道消息优先显示平台发送时间，网页显示服务接受提交的时间，缺少来源时刻则标明接收时间。Inspect 的输入列表采用相同出处。积压、再次呈现和重启均沿用原时刻。时间标注计入消息预算，纠错继承父请求的 `message_timestamps` 设置；旧 seal 缺省为 `false`。
 
-实例启用 `SHENKO_SUBJECT_REQUIRE_OUTPUT_END=1` 后，新的有输入回合在最终输入边界约定：模型写完可见正文后，在正文最后独占一行写 `[end]`，然后再发起本轮的工具调用——同一次 provider 响应的正文总在 tool_calls 之前，所以结束行也写在调用之前。S0 记录该约定和预算，补写继承父约定。稳定系统提示的输出合同与最终边界消息使用同一措辞：结束行是可见正文的最后一行，不是工具调用之后的一行。正式解析器在 Markdown 引用和代码块之外识别这个结束行（容忍最多三个前导空格和行尾空白），将其从正文和动作中排除；结束行之后仍有可见内容按 `CONTROL_PROTOCOL_INVALID` 拒绝。结果带有原生工具调用时，正文之后的调用已经证明正文没有中途截断，缺少结束行仍按完整结果处理。只有正文、已收到 provider `stop` 但缺少约定结束行时，保存完整原件，以 `MODEL_RESULT_INCOMPLETE` 进入有界纠错；只有结束行或控制时按 `MODEL_RESULT_EMPTY` 处理。模型仍负责判断正文内容是否完整。旧 seal 和空闲续想沿用原协议。提示文本的这次修订改变 context profile digest 并推进模型代：已封存的 S0 与已发布候选仍按原绑定核验，重绑定后才按新提示投影，历史窗口不因此被改写。PinnedCorrection 复制父 seal 的 payload_layout 与 system_prompt 前缀，所以这条更可实现的措辞对已在补写链上的请求仍沿用旧的冻结合同，直到该链达到上限转为 CorrectionLimit 的重新投影，或主体按新绑定封存新的 S0。
+实例启用 `SHENKO_SUBJECT_REQUIRE_OUTPUT_END=1` 后，新的有输入回合在最终输入边界约定：模型写完可见正文后，在正文最后独占一行写 `[end]`，然后再发起本轮的工具调用——同一次 provider 响应的正文总在 tool_calls 之前，所以结束行也写在调用之前。S0 记录该约定和预算，补写继承父约定。稳定系统提示的输出合同与最终边界消息使用同一措辞：结束行是可见正文的最后一行，不是工具调用之后的一行。正式解析器在 Markdown 引用和代码块之外识别这个结束行（容忍最多三个前导空格和行尾空白），将其从正文和动作中排除；流式正文也扣住这一行，读者看到的流始终是提交正文的前缀；结束行之后仍有可见内容按 `CONTROL_PROTOCOL_INVALID` 拒绝。结果带有原生工具调用时，正文之后的调用已经证明正文没有中途截断，缺少结束行仍按完整结果处理。只有正文、已收到 provider `stop` 但缺少约定结束行时，保存完整原件，以 `MODEL_RESULT_INCOMPLETE` 进入有界纠错；只有结束行或控制时按 `MODEL_RESULT_EMPTY` 处理。模型仍负责判断正文内容是否完整。旧 seal 和空闲续想沿用原协议。提示文本的这次修订改变 context profile digest 并推进模型代：已封存的 S0 与已发布候选仍按原绑定核验，重绑定后才按新提示投影，历史窗口不因此被改写。PinnedCorrection 复制父 seal 的 payload_layout 与 system_prompt 前缀，所以这条更可实现的措辞对已在补写链上的请求仍沿用旧的冻结合同，直到该链达到上限转为 CorrectionLimit 的重新投影，或主体按新绑定封存新的 S0。
 
 对可见正文与原生思考分开记账。交互回合的 provider 终局只有思考时，把原始回执保留在该步，并经已有的有界 correction 让模型补写正文。没有新输入的回合可只思考，思考始终不产生动作。Inspect 按原始回执显示正文。新 Chat 回合及其补写尾部将已核实的纯思考放入独立的 reasoning 字段。选窗策略和模型投影读取同一份思考原文，并按实际回放文本估价。重开已写入回退文本的旧结果时保留原引用，并经 R0 回到正文补写。
 
@@ -553,7 +553,10 @@ Current disclosures:
   case in one step are still rejected as `CONTROL_PROTOCOL_INVALID`.
 * **Refused replies.** A publication refused while still `ready` appends its
   sealed reason as a `publication_refused` result fact, and history shows it as
-  executed-and-failed rather than Unknown. It was certainly not sent.
+  executed-and-failed rather than Unknown. It was certainly not sent. One refusal
+  is one result fact, so nothing without the reason follows it. A reply that
+  quotes a message of another conversation is refused with the id of the
+  conversation the message belongs to.
 * **Unknown inference outcomes.** The journal and the retry fact carry what
   was observed (stop reason, token counts, stream events) instead of a fixed
   string.

@@ -3282,7 +3282,7 @@ async fn quota_anthropic_effort_matches_wire_and_preserves_original_resume() {
     let input = super::super::frozen_input(&store, &subject.step).unwrap();
     let quota = input.provider_selection.quota.as_ref().unwrap();
     let effort = quota.effort.as_ref().unwrap();
-    assert_eq!(input.schema_version, 18);
+    assert_eq!(input.schema_version, 20);
     assert!(!input.payload.tools.is_empty());
     assert_eq!(quota.max_output_tokens.unwrap().get(), 61);
     assert_eq!(effort.requested, "high");

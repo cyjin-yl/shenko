@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use shenko_types::ids::{ControllerEpoch, EntityId};
 use shenko_types::generation::SealedGenerationBinding;
+use shenko_types::object::ObjectRef;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -421,6 +422,58 @@ impl InferenceMessage {
     }
 }
 
+/// The bytes of one picture. A sealed plan names the object that holds them:
+/// the same picture stays in the request for many steps, and written out it
+/// outweighs everything else in the plan. A picture without an object is
+/// written with its bytes, as every plan did before.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PictureBytes {
+    bytes: Arc<[u8]>,
+    object: Option<ObjectRef>,
+}
+
+impl PictureBytes {
+    pub fn object(&self) -> Option<&ObjectRef> { self.object.as_ref() }
+
+    /// The object the picture was sealed as.
+    pub fn name(&mut self, object: ObjectRef) { self.object = Some(object); }
+
+    /// The bytes read back from the object a plan names.
+    pub fn fill(&mut self, bytes: Vec<u8>) { self.bytes = bytes.into(); }
+
+    pub fn shared(&self) -> Arc<[u8]> { Arc::clone(&self.bytes) }
+}
+
+impl From<Arc<[u8]>> for PictureBytes {
+    fn from(bytes: Arc<[u8]>) -> Self { Self { bytes, object: None } }
+}
+
+impl std::ops::Deref for PictureBytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.bytes }
+}
+
+impl Serialize for PictureBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.object {
+            Some(object) => object.serialize(serializer),
+            None => self.bytes.serialize(serializer),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PictureBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Written { Bytes(Vec<u8>), Object(ObjectRef) }
+        Ok(match Written::deserialize(deserializer)? {
+            Written::Bytes(bytes) => Self { bytes: bytes.into(), object: None },
+            Written::Object(object) => Self { bytes: Arc::from([]), object: Some(object) },
+        })
+    }
+}
+
 /// One ordered part of a message body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -437,13 +490,13 @@ pub enum InferencePart {
     /// copies them; the bytes are encoded only at the provider wire boundary.
     Image {
         media_type: String,
-        bytes: Arc<[u8]>,
+        bytes: PictureBytes,
     },
     /// A stretch of film as frames in order of time, for a model that watches
     /// video itself. Two frames in a row become one step of its time.
     Video {
         media_type: String,
-        frames: Vec<Arc<[u8]>>,
+        frames: Vec<PictureBytes>,
     },
     /// A document block. Documents carry their source and may enable
     /// citations on the blocks that reference them.
@@ -487,7 +540,16 @@ impl InferencePart {
     pub fn image(media_type: impl Into<String>, bytes: Arc<[u8]>) -> Self {
         Self::Image {
             media_type: media_type.into(),
-            bytes,
+            bytes: bytes.into(),
+        }
+    }
+
+    /// The pictures of this part with their media type, in order.
+    pub fn pictures_mut(&mut self) -> Option<(&str, &mut [PictureBytes])> {
+        match self {
+            Self::Image { media_type, bytes } => Some((media_type, std::slice::from_mut(bytes))),
+            Self::Video { media_type, frames } => Some((media_type, frames)),
+            _ => None,
         }
     }
 
