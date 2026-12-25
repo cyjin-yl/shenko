@@ -1754,27 +1754,62 @@ impl Store {
     }
 }
 
-/// 按分支可见的已提交决定恢复每个会话的参与状态。
-fn listening_conversations(conn: &rusqlite::Connection, agent: EntityId, branch: EntityId) -> Result<Vec<shenko_types::subject::PolicyIntent>> {
+/// 按分支可见的已提交决定恢复每个会话的参与状态及其生效提交序号。
+pub(crate) fn listening_conversations_with_seq(
+    conn: &rusqlite::Connection,
+    agent: EntityId,
+    branch: EntityId,
+) -> Result<Vec<(shenko_types::subject::PolicyIntent, i64)>> {
     use shenko_types::{output::ParticipationState, subject::{PolicyIntent, PolicyKind}};
     let mut latest = std::collections::BTreeMap::new();
-    let mut query = conn.prepare_cached("SELECT i.payload FROM subject_intents i JOIN subject_steps s ON s.step_id=i.step_id
+    let mut query = conn.prepare_cached("SELECT i.payload, i.created_seq FROM subject_intents i JOIN subject_steps s ON s.step_id=i.step_id
         WHERE i.agent_id=?1 AND i.contract='subject.participation/v1' AND i.state='settled' AND s.branch_id=?2 AND s.step_no<=?3
         ORDER BY i.created_seq,i.intent_id")?;
     for segment in crate::subject_branches::branch_lineage(conn, branch)? {
         let max = segment.max_step_no.map(i64::try_from).transpose()?.unwrap_or(i64::MAX);
-        let rows = query.query_map(params![agent.to_string(), segment.branch_id.to_string(), max], |row| row.get::<_,String>(0))?;
-        for payload in rows {
-            let policy: PolicyIntent = serde_json::from_str(&payload?)?;
+        let rows = query.query_map(
+            params![agent.to_string(), segment.branch_id.to_string(), max],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        for row in rows {
+            let (payload, created_seq) = row?;
+            let policy: PolicyIntent = serde_json::from_str(&payload)?;
             let PolicyKind::Participation { spec, target } = &policy.kind else { anyhow::bail!("invalid participation intent"); };
             let key = (target.channel.clone(), target.account.clone(), target.tenant.clone(), target.kind.clone(), target.id.clone());
             match spec.state {
-                ParticipationState::Listen => { latest.insert(key, policy); }
+                ParticipationState::Listen => { latest.insert(key, (policy, created_seq)); }
                 ParticipationState::Speak => { latest.remove(&key); }
             }
         }
     }
     Ok(latest.into_values().collect())
+}
+
+/// 按分支可见的已提交决定恢复每个会话的参与状态。
+fn listening_conversations(conn: &rusqlite::Connection, agent: EntityId, branch: EntityId) -> Result<Vec<shenko_types::subject::PolicyIntent>> {
+    Ok(listening_conversations_with_seq(conn, agent, branch)?.into_iter().map(|(policy, _)| policy).collect())
+}
+
+/// 该会话当前处于只接收状态时，返回生效该约定的来源事件 ID 与提交序号。
+pub(crate) fn active_listen_seq(
+    conn: &rusqlite::Connection,
+    agent: EntityId,
+    branch: EntityId,
+    target: &shenko_types::output::PublicationTarget,
+) -> Result<Option<(EntityId, i64)>> {
+    use shenko_types::subject::PolicyKind;
+    for (policy, created_seq) in listening_conversations_with_seq(conn, agent, branch)? {
+        if let PolicyKind::Participation { spec, target: active } = policy.kind
+            && active.channel == target.channel
+            && active.account == target.account
+            && active.tenant == target.tenant
+            && active.kind == target.kind
+            && active.id == target.id
+        {
+            return Ok(Some((spec.event_id, created_seq)));
+        }
+    }
+    Ok(None)
 }
 
 /// Child completion is not cancellation. Preserve its original task revision

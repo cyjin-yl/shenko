@@ -319,7 +319,11 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                                 .ok_or("该来源事件不在本轮已封存的分支历史中")?;
                             &original
                         }
-                        None => return Err("恢复发言需要本轮收到的新邀请".into()),
+                        None => {
+                            original = ctx.store.speak_input_in_frozen_history(ctx.source, &spec).map_err(|error| error.to_string())?
+                                .ok_or("恢复发言需要收于当前只接收约定之后的新邀请")?;
+                            &original
+                        }
                     };
                     let target = spec.target(event).ok_or("来源不是可核实的入站会话发言")?;
                     let source = channels.channel_for_source(&event.source).ok_or("来源渠道未安装")?;
