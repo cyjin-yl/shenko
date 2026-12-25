@@ -334,12 +334,20 @@ pub(super) fn collect_contributions(
     store: &Store,
     registry: Option<&shenko_context_policy::ContributionRegistry>,
     scope: &shenko_context_policy::ContributionScope,
+    hook_contributions: &[shenko_types::plugin_runtime::ContextContribution],
 ) -> Result<Option<CollectedContributions>, ShenkoError> {
-    let Some(registry) = registry else {
-        // No contribution runtime installed: there is nothing to collect.
+    if registry.is_none() && hook_contributions.is_empty() {
+        // Neither a prepared registry nor any context.collect hook handler
+        // supplied contributions for this step.
         return Ok(None);
-    };
-    let plan = registry.collect(scope, chrono::Utc::now().timestamp_millis());
+    }
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let mut plan = registry
+        .map(|registry| registry.collect(scope, now_ms))
+        .unwrap_or_default();
+    if !hook_contributions.is_empty() {
+        merge_hook_contributions(&mut plan, scope, now_ms, hook_contributions);
+    }
     if !plan.missing_required.is_empty() {
         return Err(ShenkoError::conflict(format!(
             "CONTRIBUTION_REQUIRED_MISSING: {}",
@@ -383,6 +391,128 @@ pub(super) fn collect_contributions(
         }
     }
     Ok(Some(CollectedContributions { plan, material }))
+}
+
+/// Merge contributions returned by `HookPointId::CONTEXT_COLLECT` handlers into
+/// the step's contribution plan under the kernel's single conflict/scope/expiry
+/// rules, without naming or coupling to any concrete plugin.
+fn merge_hook_contributions(
+    plan: &mut shenko_context_policy::ContributionPlan,
+    scope: &shenko_context_policy::ContributionScope,
+    now_ms: i64,
+    hook_contributions: &[shenko_types::plugin_runtime::ContextContribution],
+) {
+    use shenko_context_policy::contribution::omission_record;
+    use shenko_kernel::contribution::{CONTRIBUTION_CONFLICT, same_contribution};
+    use shenko_types::plugin_runtime::ContributionSlot;
+
+    let mut required_keys: Vec<(ContributionSlot, String)> = Vec::new();
+    let mut conflicted_keys: Vec<(ContributionSlot, String)> = Vec::new();
+    for contribution in hook_contributions {
+        if contribution.scope != *scope {
+            plan.omitted.push(omission_record(
+                contribution,
+                "scope_mismatch",
+                format!(
+                    "prepared for scope {:?}, requested {:?}",
+                    contribution.scope, scope
+                ),
+            ));
+            continue;
+        }
+        if contribution.required
+            && !required_keys
+                .iter()
+                .any(|(slot, key)| *slot == contribution.slot && key == &contribution.key)
+        {
+            required_keys.push((contribution.slot, contribution.key.clone()));
+        }
+        if contribution.is_expired(now_ms) {
+            plan.omitted.push(omission_record(
+                contribution,
+                "expired",
+                format!("lifetime {:?} ended before collection", contribution.lifetime),
+            ));
+            continue;
+        }
+        if contribution.tokens > contribution.budget_tokens {
+            plan.omitted.push(omission_record(
+                contribution,
+                "budget_exceeded",
+                format!(
+                    "occupies {} tokens but declared a budget of {}",
+                    contribution.tokens, contribution.budget_tokens
+                ),
+            ));
+            continue;
+        }
+        if conflicted_keys
+            .iter()
+            .any(|(slot, key)| *slot == contribution.slot && key == &contribution.key)
+        {
+            plan.omitted.push(omission_record(
+                contribution,
+                CONTRIBUTION_CONFLICT,
+                "different prepared material shares this slot/key",
+            ));
+            continue;
+        }
+        if let Some(pos) = plan
+            .contributions
+            .iter()
+            .position(|existing| existing.slot == contribution.slot && existing.key == contribution.key)
+        {
+            if same_contribution(&plan.contributions[pos], contribution) {
+                continue;
+            }
+            let existing = plan.contributions.remove(pos);
+            plan.total_tokens = plan.total_tokens.saturating_sub(existing.tokens);
+            plan.omitted.push(omission_record(
+                &existing,
+                CONTRIBUTION_CONFLICT,
+                "different prepared material shares this slot/key",
+            ));
+            plan.omitted.push(omission_record(
+                contribution,
+                CONTRIBUTION_CONFLICT,
+                "different prepared material shares this slot/key",
+            ));
+            conflicted_keys.push((contribution.slot, contribution.key.clone()));
+            continue;
+        }
+        let Some(next_total) = plan.total_tokens.checked_add(contribution.tokens) else {
+            plan.omitted.push(omission_record(
+                contribution,
+                "budget_exceeded",
+                "the aggregate contribution token count exceeds u64",
+            ));
+            continue;
+        };
+        plan.total_tokens = next_total;
+        plan.contributions.push(contribution.clone());
+    }
+    plan.contributions.sort_by(|left, right| {
+        let rank = |slot: ContributionSlot| {
+            ContributionSlot::ALL
+                .iter()
+                .position(|known| *known == slot)
+                .unwrap_or(usize::MAX)
+        };
+        rank(left.slot)
+            .cmp(&rank(right.slot))
+            .then_with(|| left.source.plugin_id.cmp(&right.source.plugin_id))
+            .then_with(|| left.key.cmp(&right.key))
+    });
+    for (slot, key) in required_keys {
+        if !plan
+            .contributions
+            .iter()
+            .any(|c| c.slot == slot && c.key == key)
+            && !plan.missing_required.contains(&key)
+        {
+            plan.missing_required.push(key);
+        }
+    }
 }
 
 /// A prepared window can only be adopted against the history it was cut
@@ -2521,28 +2651,98 @@ fn obligation_frontier_text(frontier: &shenko_store::subject_state::ObligationFr
     Ok(text)
 }
 
-#[cfg(test)]
-pub(super) fn prepare_context(
-    state: &mut SubjectLoopState,
-    events: &[InboxEvent],
-) -> Result<Option<PreparedContextInput>, ShenkoError> {
-    prepare_context_inner(state, events, &CognitionDecisions::default())
+/// Highest raw sequence covered by any compacted (`Pointer` / `Text` / `Image`)
+/// entry in `window`, or `None` when the window is uncompacted.
+fn window_compacted_through(window: &CommittedWindow) -> Option<u64> {
+    window
+        .entries
+        .iter()
+        .filter_map(|entry| match entry {
+            shenko_context_policy::WindowEntry::Pointer { to, .. }
+            | shenko_context_policy::WindowEntry::Text { to, .. }
+            | shenko_context_policy::WindowEntry::Image { to, .. } => Some(*to),
+            shenko_context_policy::WindowEntry::Verbatim { .. }
+            | shenko_context_policy::WindowEntry::Note { .. } => None,
+        })
+        .max()
 }
 
-pub(super) async fn prepare_context_with_hooks(
-    state: &mut SubjectLoopState,
-    events: &[InboxEvent],
+/// Dispatch `HookPointId::CONTEXT_COLLECT` under the leased hook graph with
+/// neutral structural step facts so any installed continuity/recall plugin can
+/// contribute bounded context material without coupling to `shenko-subject`.
+async fn dispatch_context_collect(
+    state: &SubjectLoopState,
+    recovered: &[InboxEvent],
     hooks: Option<&HookSnapshot>,
-) -> Result<Option<PreparedContextInput>, ShenkoError> {
-    let decisions = resolve_cognition(hooks).await;
-    prepare_context_inner(state, events, &decisions)
+) -> Vec<shenko_types::plugin_runtime::ContextContribution> {
+    let Some(hooks) = hooks else {
+        return Vec::new();
+    };
+    let scope_id = EntityId(state.head.branch_id.0);
+    let Ok(window) = state.context_registry.ledger().current() else {
+        return Vec::new();
+    };
+    let leaf_seq = state
+        .store
+        .branch_history_leaf_seq(scope_id)
+        .ok()
+        .flatten()
+        .and_then(|seq| u64::try_from(seq).ok());
+    let selected_events = recovered
+        .iter()
+        .map(|event| {
+            let preview = shenko_context_policy::bounded_excerpt(
+                &staged_message_text(&event.payload, &event.source, &state.channels),
+                240,
+            );
+            shenko_types::plugin_runtime::SelectedEventSummary {
+                event_id: event.event_id,
+                source: event.source.clone(),
+                conversation_key: shenko_context_policy::conversation_key_for_inbox_event(event),
+                text_preview: preview,
+            }
+        })
+        .collect();
+    let request = shenko_types::plugin_runtime::ContextCollectRequest {
+        agent_id: state.agent_id,
+        scope_id,
+        step_no: state.step.step_no,
+        window_id: window.id,
+        window_generation: window.generation,
+        window_covers_through: window.covers_through,
+        compacted_through: window_compacted_through(&window),
+        leaf_seq,
+        selected_events,
+    };
+    let Ok(value) = serde_json::to_value(&request) else {
+        return Vec::new();
+    };
+    let dispatch = hooks
+        .dispatch(&shenko_kernel::hooks::HookPayload::Custom {
+            point: shenko_kernel::hooks::HookPointId::CONTEXT_COLLECT,
+            value,
+        })
+        .await;
+    if !dispatch.point_declared {
+        return Vec::new();
+    }
+    for outcome in &dispatch.results {
+        if let Some(error) = &outcome.error {
+            tracing::warn!(
+                hook = %outcome.name,
+                %error,
+                "context.collect handler reported an error; continuing with remaining contributions"
+            );
+        }
+    }
+    dispatch.contributions
 }
 
-fn prepare_context_inner(
+fn observe_wait_and_stage_inputs(
     state: &mut SubjectLoopState,
     events: &[InboxEvent],
     decisions: &CognitionDecisions,
-) -> Result<Option<PreparedContextInput>, ShenkoError> {
+) -> Result<(Vec<InboxEvent>, Vec<EntityId>), ShenkoError> {
     // Observe the durable cap before taking this new S0 snapshot. New input is
     // evidence for the model, not an automatic semantic-wait exit.
     state.semantic_wait = state.store.observe_semantic_wait(&state.head)?;
@@ -2595,6 +2795,36 @@ fn prepare_context_inner(
         });
         input_raw_event_ids.push(record.event_id);
     }
+    Ok((recovered, input_raw_event_ids))
+}
+
+#[cfg(test)]
+pub(super) fn prepare_context(
+    state: &mut SubjectLoopState,
+    events: &[InboxEvent],
+) -> Result<Option<PreparedContextInput>, ShenkoError> {
+    let decisions = CognitionDecisions::default();
+    let staged = observe_wait_and_stage_inputs(state, events, &decisions)?;
+    prepare_context_inner(state, staged, &decisions, &[])
+}
+
+pub(super) async fn prepare_context_with_hooks(
+    state: &mut SubjectLoopState,
+    events: &[InboxEvent],
+    hooks: Option<&HookSnapshot>,
+) -> Result<Option<PreparedContextInput>, ShenkoError> {
+    let decisions = resolve_cognition(hooks).await;
+    let staged = observe_wait_and_stage_inputs(state, events, &decisions)?;
+    let hook_contributions = dispatch_context_collect(state, &staged.0, hooks).await;
+    prepare_context_inner(state, staged, &decisions, &hook_contributions)
+}
+
+fn prepare_context_inner(
+    state: &mut SubjectLoopState,
+    (recovered, input_raw_event_ids): (Vec<InboxEvent>, Vec<EntityId>),
+    decisions: &CognitionDecisions,
+    hook_contributions: &[shenko_types::plugin_runtime::ContextContribution],
+) -> Result<Option<PreparedContextInput>, ShenkoError> {
     // Cognition units are installed material, not a keyword lookup: the model
     // receives a bounded, step-rotated page of cards and decides what, if
     // anything, it means here. A word-matching gate would withhold the unit
@@ -2740,6 +2970,7 @@ fn prepare_context_inner(
     let collected = collect_contributions(
         &state.store, state.contribution_registry.as_deref(),
         &shenko_context_policy::contribution::scope_wide(scope_id),
+        hook_contributions,
     )?;
     let mut contribution_estimate = 0;
     let (contribution_material, contributions, contribution_omissions, contribution_tokens) =

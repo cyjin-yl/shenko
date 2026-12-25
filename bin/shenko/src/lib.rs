@@ -20,6 +20,7 @@ mod plugins;
 #[cfg(feature = "compat-poppy")]
 mod poppy;
 mod context_policy;
+mod continuity_plugins;
 mod policy_config;
 mod document;
 mod document_runtime;

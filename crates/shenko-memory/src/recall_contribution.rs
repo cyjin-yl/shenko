@@ -1,0 +1,545 @@
+//! Pluggable recent & relevant memory recall contribution plugin on
+//! `HookPointId::CONTEXT_COLLECT`.
+//!
+//! Surfaces a bounded, provenance-bearing index of:
+//! 1. Recently committed live `memory_entries` (so a `remember` written minutes
+//!    ago does not vanish into a cold warehouse across compactions);
+//! 2. Lightweight full-text/substring recall of older live `memory_entries`
+//!    matching non-trivial terms from the step's selected events (no hardcoded
+//!    domain keywords, no audience/channel/group filter — R104 compliant);
+//! 3. A bounded preview of the committed `MEMORY.md` document when present
+//!    (document-memory context contract).
+//!
+//! Strictly K7/K8/K9 compliant:
+//! - Registered via Cordis `Plugin` lifecycle onto `HookPointId::CONTEXT_COLLECT`
+//!   and withdrawn cleanly on disposal.
+//! - Independently configurable, disableable, and replaceable by alternative
+//!   recall plugins (e.g. embedding/QMD/OpenViking) without touching the kernel.
+//! - Zero lecturing, zero blocking, zero audience ACL, and zero retired/uncommitted
+//!   leakage.
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use cordis_core::{Context, InjectSpec, Plugin, Service};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use shenko_context_policy::contribution::{ContributionPayload, scope_wide};
+use shenko_context_policy::{bounded_excerpt, estimate_tokens};
+use shenko_kernel::hooks::{
+    HOOK_SCHEMA_VERSION, HookEntry, HookHandler, HookPayload, HookPointId, HookRegistry,
+    HookResult, HookSpec, STANDARD_HOOK_POINT_MAJOR,
+};
+use shenko_store::{MemoryEntry, MemoryQueryFilter, Store};
+use shenko_types::ids::EntityId;
+use shenko_types::object::{ArtifactRef, Digest, SchemaRef, VersionRef};
+use shenko_types::plugin_runtime::{
+    ContextCollectRequest, ContextContribution, ContributionKind, ContributionLifetime,
+    ContributionSlot, ContributionSource,
+};
+
+pub const UNIT_ID: &str = "continuity.recent-memory-recall";
+pub const CONTRIBUTION_KEY: &str = "memory.recent-recall";
+
+fn plugin_id() -> EntityId {
+    EntityId(uuid::Uuid::from_u128(
+        0x9a42e815_3c7f_4b2d_8e10_6f5d4c3b2a19,
+    ))
+}
+
+fn hook_id() -> EntityId {
+    EntityId::derived("shenko.continuity.recent-memory-recall.hook.v1", b"context.collect")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryRecallConfig {
+    /// Maximum recent live `memory_entries` listed in the recent-memory index.
+    pub max_recent_entries: usize,
+    /// Age window (hours) for the recent-memory index.
+    pub recent_window_hours: u64,
+    /// Maximum older live `memory_entries` surfaced via lightweight query recall.
+    pub max_query_hits: usize,
+    /// Include a bounded preview of the committed `MEMORY.md` document if present.
+    pub include_memory_index_doc: bool,
+    /// Maximum characters per memory entry snippet.
+    pub max_snippet_chars: usize,
+    /// Maximum characters for the committed `MEMORY.md` preview.
+    pub max_doc_preview_chars: usize,
+    /// Maximum total characters across the whole memory recall contribution.
+    pub max_total_chars: usize,
+}
+
+impl Default for MemoryRecallConfig {
+    fn default() -> Self {
+        Self {
+            max_recent_entries: 8,
+            recent_window_hours: 24,
+            max_query_hits: 4,
+            include_memory_index_doc: true,
+            max_snippet_chars: 180,
+            max_doc_preview_chars: 600,
+            max_total_chars: 2800,
+        }
+    }
+}
+
+impl MemoryRecallConfig {
+    pub fn default_config() -> Value {
+        serde_json::to_value(Self::default()).expect("default MemoryRecallConfig JSON")
+    }
+
+    pub fn config_from_json(value: &Value) -> Result<Self, String> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| "recent-memory-recall configuration must be an object".to_string())?;
+        let def = Self::default();
+        let usize_field = |key: &str, fallback: usize, max: usize| -> Result<usize, String> {
+            match obj.get(key) {
+                None => Ok(fallback),
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n <= max)
+                    .ok_or_else(|| format!("recent-memory-recall {key} must be an integer in 0..={max}")),
+            }
+        };
+        let u64_field = |key: &str, fallback: u64, max: u64| -> Result<u64, String> {
+            match obj.get(key) {
+                None => Ok(fallback),
+                Some(v) => v
+                    .as_u64()
+                    .filter(|n| *n <= max)
+                    .ok_or_else(|| format!("recent-memory-recall {key} must be an integer in 0..={max}")),
+            }
+        };
+        let bool_field = |key: &str, fallback: bool| -> Result<bool, String> {
+            match obj.get(key) {
+                None => Ok(fallback),
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| format!("recent-memory-recall {key} must be a boolean")),
+            }
+        };
+        Ok(Self {
+            max_recent_entries: usize_field("max_recent_entries", def.max_recent_entries, 32)?,
+            recent_window_hours: u64_field("recent_window_hours", def.recent_window_hours, 720)?,
+            max_query_hits: usize_field("max_query_hits", def.max_query_hits, 16)?,
+            include_memory_index_doc: bool_field(
+                "include_memory_index_doc",
+                def.include_memory_index_doc,
+            )?,
+            max_snippet_chars: usize_field("max_snippet_chars", def.max_snippet_chars, 1_000)?,
+            max_doc_preview_chars: usize_field(
+                "max_doc_preview_chars",
+                def.max_doc_preview_chars,
+                4_096,
+            )?,
+            max_total_chars: usize_field("max_total_chars", def.max_total_chars, 16_384)?,
+        })
+    }
+}
+
+pub struct MemoryRecallPluginConfig {
+    pub store: Arc<Store>,
+    pub config: MemoryRecallConfig,
+}
+
+struct MemoryRecallHandler {
+    store: Arc<Store>,
+    config: MemoryRecallConfig,
+}
+
+/// Extract up to 3 longest structural search tokens from selected event
+/// previews (splitting purely on whitespace and punctuation; zero domain
+/// keyword lists).
+fn extract_query_terms(request: &ContextCollectRequest) -> Vec<String> {
+    let mut candidates = Vec::<String>::new();
+    let mut seen = BTreeSet::new();
+    for event in &request.selected_events {
+        // Strip leading `[header] ` prefix added by `staged_message_text` so
+        // sender nicknames / bracket metadata do not dominate query terms.
+        let body = event
+            .text_preview
+            .split_once("] ")
+            .map_or(event.text_preview.as_str(), |(_, rest)| rest);
+        for raw in body.split(|c: char| {
+            c.is_whitespace()
+                || c.is_ascii_punctuation()
+                || matches!(
+                    c,
+                    '，' | '。' | '？' | '！' | '：' | '；' | '、' | '（' | '）' | '【' | '】'
+                        | '“' | '”' | '‘' | '’' | '《' | '》' | '·' | '—' | '…'
+                )
+        }) {
+            let token = raw.trim();
+            let len = token.chars().count();
+            if len >= 2 && len <= 32 && seen.insert(token.to_string()) {
+                candidates.push(token.to_string());
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
+    candidates.truncate(3);
+    candidates
+}
+
+fn relative_age_label(now_ms: i64, created_at_ms: i64) -> String {
+    let mins = now_ms.saturating_sub(created_at_ms).max(0) / 60_000;
+    match mins {
+        0 => "刚刚".to_string(),
+        1..60 => format!("{mins} 分钟前"),
+        60..2_880 => format!("约 {} 小时前", mins / 60),
+        _ => format!("约 {} 天前", mins / 1_440),
+    }
+}
+
+fn format_entry_line(entry: &MemoryEntry, now_ms: i64, max_snippet_chars: usize) -> String {
+    let age = relative_age_label(now_ms, entry.created_at_ms);
+    let snippet = bounded_excerpt(&entry.content, max_snippet_chars);
+    format!("- [entry {} · {} · {}] {}", entry.entry_id, entry.kind, age, snippet)
+}
+
+impl MemoryRecallHandler {
+    fn source(&self) -> ContributionSource {
+        ContributionSource {
+            plugin_id: plugin_id(),
+            plugin_version: env!("CARGO_PKG_VERSION").into(),
+            artifact_digest: None,
+            kind: ContributionKind::Reminder,
+        }
+    }
+
+    fn build_recall_text(
+        &self,
+        request: &ContextCollectRequest,
+        now_ms: i64,
+    ) -> anyhow::Result<Option<String>> {
+        if self.config.max_total_chars < 120 {
+            return Ok(None);
+        }
+        let filter = MemoryQueryFilter {
+            agent_id: Some(request.agent_id),
+            knowledge_kinds: &[],
+            scopes: &[],
+            include_retired: false,
+        };
+        let mut seen_ids = BTreeSet::new();
+
+        // 1. Recent live committed entries (within configured age window).
+        let cutoff_ms = now_ms.saturating_sub(
+            i64::try_from(self.config.recent_window_hours.saturating_mul(3_600_000))
+                .unwrap_or(i64::MAX),
+        );
+        let mut recent = Vec::new();
+        if self.config.max_recent_entries > 0 {
+            let entries = self
+                .store
+                .query_memory(None, &filter, self.config.max_recent_entries)?;
+            for entry in entries {
+                if entry.created_at_ms >= cutoff_ms && seen_ids.insert(entry.entry_id) {
+                    recent.push(entry);
+                }
+            }
+        }
+
+        // 2. Lightweight recall of older live entries matching current turn terms.
+        let mut recalled = Vec::new();
+        if self.config.max_query_hits > 0 && !request.selected_events.is_empty() {
+            for term in extract_query_terms(request) {
+                if recalled.len() >= self.config.max_query_hits {
+                    break;
+                }
+                let remaining = self.config.max_query_hits - recalled.len();
+                let hits = self.store.query_memory(Some(&term), &filter, remaining)?;
+                for entry in hits {
+                    if seen_ids.insert(entry.entry_id) {
+                        recalled.push(entry);
+                        if recalled.len() >= self.config.max_query_hits {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Committed MEMORY.md document preview (only committed, non-retired).
+        let mut doc_preview: Option<(u64, String)> = None;
+        if self.config.include_memory_index_doc && self.config.max_doc_preview_chars > 0
+            && let Some(doc) = self
+                .store
+                .memory_document_at_path(request.agent_id, "MEMORY.md")?
+            && !doc.retired
+            && let Ok(bytes) = self.store.cas.read_object(&Digest(doc.digest.clone()))
+            && let Ok(body) = String::from_utf8(bytes)
+        {
+            let trimmed = body.trim();
+            if !trimmed.is_empty() {
+                doc_preview = Some((
+                    doc.revision,
+                    bounded_excerpt(trimmed, self.config.max_doc_preview_chars),
+                ));
+            }
+        }
+
+        if recent.is_empty() && recalled.is_empty() && doc_preview.is_none() {
+            return Ok(None);
+        }
+
+        let mut text = String::new();
+        let append_line = |buf: &mut String, line: &str, max_chars: usize| -> bool {
+            let add = line.chars().count() + usize::from(!buf.is_empty());
+            if buf.chars().count() + add > max_chars {
+                return false;
+            }
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(line);
+            true
+        };
+
+        if !recent.is_empty() {
+            append_line(
+                &mut text,
+                "[最近记忆索引] 以下为最近已提交的个人记忆摘要（完整正文可经 memory.query 按 entry_id 读取，或用 search 检索更早记录）：",
+                self.config.max_total_chars,
+            );
+            for entry in &recent {
+                let line = format_entry_line(entry, now_ms, self.config.max_snippet_chars);
+                if !append_line(&mut text, &line, self.config.max_total_chars) {
+                    break;
+                }
+            }
+        }
+        if !recalled.is_empty() {
+            append_line(
+                &mut text,
+                "[相关记忆召回] 以下较早的已提交记忆与本轮输入词项匹配（可经 memory.query 读取完整内容）：",
+                self.config.max_total_chars,
+            );
+            for entry in &recalled {
+                let line = format_entry_line(entry, now_ms, self.config.max_snippet_chars);
+                if !append_line(&mut text, &line, self.config.max_total_chars) {
+                    break;
+                }
+            }
+        }
+        if let Some((revision, preview)) = doc_preview {
+            let line = format!("[MEMORY.md 已提交入口 · rev {revision}] {preview}");
+            let _ = append_line(&mut text, &line, self.config.max_total_chars);
+        }
+
+        Ok((!text.is_empty()).then_some(text))
+    }
+}
+
+#[async_trait]
+impl HookHandler for MemoryRecallHandler {
+    async fn handle(&self, payload: &HookPayload) -> anyhow::Result<HookResult> {
+        let HookPayload::Custom { value, .. } = payload else {
+            return Ok(HookResult::NoChange);
+        };
+        let request: ContextCollectRequest = serde_json::from_value(value.clone())?;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let Some(text) = self.build_recall_text(&request, now_ms)? else {
+            return Ok(HookResult::NoChange);
+        };
+        let bytes = ContributionPayload::seal(&text)?;
+        let sealed = self.store.cas.seal_object(
+            &bytes,
+            "application/json",
+            "context-contribution",
+            "recent-memory-recall",
+            1,
+        )?;
+        let tokens = u64::from(estimate_tokens(&text));
+        Ok(HookResult::Contribute {
+            items: vec![ContextContribution {
+                key: CONTRIBUTION_KEY.into(),
+                slot: ContributionSlot::TransientReminder,
+                source: self.source(),
+                scope: scope_wide(request.scope_id),
+                input_revision: format!(
+                    "recent-memory-recall:step-{}:window-{}",
+                    request.step_no, request.window_id
+                ),
+                lifetime: ContributionLifetime::ThisRequest,
+                required: false,
+                budget_tokens: tokens,
+                tokens,
+                data: sealed.object,
+                prepared_at_ms: now_ms,
+            }],
+        })
+    }
+}
+
+pub struct MemoryRecallContributionPlugin;
+
+impl Plugin for MemoryRecallContributionPlugin {
+    type Config = MemoryRecallPluginConfig;
+    type Input = MemoryRecallPluginConfig;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed(UNIT_ID)
+    }
+
+    fn inject(&self) -> InjectSpec {
+        InjectSpec::none().require(HookRegistry::NAME)
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    async fn apply(&self, ctx: Context, input: &Self::Input) -> Result<(), Self::ApplyError> {
+        let registry = ctx
+            .try_service::<HookRegistry>()
+            .map_err(std::io::Error::other)?;
+        let artifact_digest = shenko_kernel::native_artifact::native_artifact_digest()
+            .map_err(std::io::Error::other)?;
+        let entry = HookEntry::new(
+            HookSpec {
+                hook_id: hook_id(),
+                plugin_id: plugin_id(),
+                point: HookPointId::CONTEXT_COLLECT,
+                name: UNIT_ID.into(),
+                schema_version: HOOK_SCHEMA_VERSION,
+                point_major: STANDARD_HOOK_POINT_MAJOR,
+                implementation: VersionRef {
+                    artifact: ArtifactRef {
+                        digest: artifact_digest,
+                        locator: format!("builtin:{UNIT_ID}"),
+                    },
+                    symbol: "recent_memory_recall.context_collect".into(),
+                    schema: SchemaRef {
+                        name: "context-collect".into(),
+                        major: STANDARD_HOOK_POINT_MAJOR,
+                        digest: shenko_kernel::native_artifact::native_schema_digest(
+                            "context-collect",
+                            STANDARD_HOOK_POINT_MAJOR,
+                        ),
+                    },
+                },
+                after: Vec::new(),
+                before: Vec::new(),
+                requires: Vec::new(),
+                possible_model_call: false,
+                deterministic: false,
+            },
+            Arc::new(MemoryRecallHandler {
+                store: Arc::clone(&input.store),
+                config: input.config.clone(),
+            }),
+        );
+        let publication = registry
+            .install_generation(vec![entry])
+            .map_err(std::io::Error::other)?;
+        ctx.effect_sync(move || {
+            let _ = registry.withdraw_generation(&publication);
+        })
+        .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shenko_kernel::Supervisor;
+    use shenko_store::MemoryEntry;
+    use shenko_types::ids::RuntimeGeneration;
+    use shenko_types::plugin_runtime::SelectedEventSummary;
+
+    #[tokio::test]
+    async fn memory_recall_surfaces_recent_entries_fts_hits_and_omits_retired() {
+        let dir = std::env::temp_dir().join(format!("shenko-mem-recall-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+        let (head, _) = store.initialize_genesis(EntityId::new(), "recall-test").unwrap();
+        let agent_id = head.agent_id;
+        let scope_id = EntityId(head.branch_id.0);
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        // Recent live entry (8 minutes ago).
+        let mut recent_entry = MemoryEntry::new(agent_id, "已完成合成案例的中立深度分析报告并发送");
+        recent_entry.created_at_ms = now_ms - 8 * 60_000;
+        store.insert_memory_entry(&recent_entry).unwrap();
+
+        // Older live entry (5 days ago) matched by query term.
+        let mut older_entry = MemoryEntry::new(agent_id, "量子纠错基准测试参数固定为 d=7");
+        older_entry.created_at_ms = now_ms - 5 * 86_400_000;
+        store.insert_memory_entry(&older_entry).unwrap();
+
+        // Forgotten entry must NEVER be surfaced.
+        let mut retired_entry = MemoryEntry::new(agent_id, "已遗忘的旧草稿量子纠错参数");
+        retired_entry.created_at_ms = now_ms - 2 * 60_000;
+        retired_entry.deleted = true;
+        store.insert_memory_entry(&retired_entry).unwrap();
+
+        let supervisor = Supervisor::new(RuntimeGeneration("recall-test".into()));
+        supervisor.publish_services().await.unwrap();
+        let fiber = supervisor
+            .spawn(
+                MemoryRecallContributionPlugin,
+                MemoryRecallPluginConfig {
+                    store: Arc::clone(&store),
+                    config: MemoryRecallConfig::default(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let request = ContextCollectRequest {
+            agent_id,
+            scope_id,
+            step_no: 12,
+            window_id: EntityId::new(),
+            window_generation: 1,
+            window_covers_through: None,
+            compacted_through: None,
+            leaf_seq: None,
+            selected_events: vec![SelectedEventSummary {
+                event_id: EntityId::new(),
+                source: "web_ui".into(),
+                conversation_key: Some("web_ui".into()),
+                text_preview: "[user] 查一下 量子纠错 的参数".into(),
+            }],
+        };
+
+        let dispatch = supervisor
+            .hooks
+            .snapshot()
+            .dispatch(&HookPayload::Custom {
+                point: HookPointId::CONTEXT_COLLECT,
+                value: serde_json::to_value(&request).unwrap(),
+            })
+            .await;
+        assert_eq!(dispatch.contributions.len(), 1);
+        let bytes = store
+            .cas
+            .read_object(&dispatch.contributions[0].data.digest)
+            .unwrap();
+        let text = ContributionPayload::read(&bytes).unwrap();
+        assert!(text.contains("[最近记忆索引]") && text.contains("中立深度分析报告"), "{text}");
+        assert!(text.contains("[相关记忆召回]") && text.contains("量子纠错基准测试参数"), "{text}");
+        assert!(!text.contains("已遗忘的旧草稿"), "retired memory must never surface: {text}");
+
+        // Withdrawal removes the hook completely.
+        fiber.dispose().await.unwrap();
+        let after = supervisor
+            .hooks
+            .snapshot()
+            .dispatch(&HookPayload::Custom {
+                point: HookPointId::CONTEXT_COLLECT,
+                value: serde_json::to_value(&request).unwrap(),
+            })
+            .await;
+        assert!(after.contributions.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

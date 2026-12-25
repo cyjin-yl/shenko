@@ -2472,6 +2472,7 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
             shenko_compact_budget::BudgetConfig {
                 trigger_ratio: 0.85,
                 recent_ratio: 0.1,
+                ..Default::default()
             },
         )))
         .expect("install budget compact");
@@ -2676,6 +2677,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
             shenko_compact_budget::BudgetConfig {
                 trigger_ratio: 0.1,
                 recent_ratio: 0.01,
+                ..Default::default()
             },
         )))
         .expect("install budget compact");
@@ -3162,6 +3164,7 @@ async fn oversized_fresh_batch_stays_pending_across_reopen() -> anyhow::Result<(
             shenko_compact_budget::BudgetConfig {
                 trigger_ratio: 0.1,
                 recent_ratio: 0.01,
+                ..Default::default()
             },
         )))
         .expect("install budget compact");
@@ -3584,6 +3587,7 @@ async fn compaction_wait_refuses_when_prepared_window_cannot_fit() -> anyhow::Re
                 shenko_compact_budget::BudgetConfig {
                     trigger_ratio: 0.1,
                     recent_ratio: 0.01,
+                    ..Default::default()
                 },
             ),
         }))
@@ -3756,6 +3760,7 @@ impl shenko_context_policy::ContextPolicy for MispricedPointerPolicy {
         shenko_compact_budget::BudgetCompact::new(shenko_compact_budget::BudgetConfig {
             trigger_ratio: 0.1,
             recent_ratio: 0.01,
+            ..Default::default()
         })
         .manifest()
     }
@@ -3900,6 +3905,7 @@ fn gated_context_subject(
                 shenko_compact_budget::BudgetConfig {
                     trigger_ratio: 0.1,
                     recent_ratio: 0.01,
+                    ..Default::default()
                 },
             ),
         }))
@@ -4159,6 +4165,7 @@ async fn context_preparer_replacement_does_not_inherit_old_failure() -> anyhow::
             shenko_compact_budget::BudgetConfig {
                 trigger_ratio: 0.1,
                 recent_ratio: 0.01,
+                ..Default::default()
             },
         )))
         .unwrap();
@@ -4491,7 +4498,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         subject.context_registry.install(Arc::new(GatedContextPolicy {
             gate: Arc::clone(&gate), fail: false,
             budget: shenko_compact_budget::BudgetCompact::new(
-                shenko_compact_budget::BudgetConfig { trigger_ratio: 0.1, recent_ratio: 0.01 }),
+                shenko_compact_budget::BudgetConfig { trigger_ratio: 0.1, recent_ratio: 0.01, ..Default::default() }),
         }))?;
         let registry = Arc::clone(&subject.context_registry);
         let window_before = registry.ledger().current()?.id;
@@ -11591,4 +11598,132 @@ async fn authority_quorum_grant_toctou_preserves_prepared_transition_without_mas
         store.reconciliation_case(case_a.case_id).unwrap().unwrap().state,
         ReconciliationState::Resolved
     );
+}
+
+#[tokio::test]
+async fn context_collect_hook_contributions_merge_seal_and_withdraw_on_s0() {
+    use shenko_context_policy::contribution::{ContributionPayload, scope_wide};
+    use shenko_kernel::hooks::{
+        HOOK_SCHEMA_VERSION, HookEntry, HookHandler, HookPayload, HookPointId, HookRegistry,
+        HookResult, HookSpec, STANDARD_HOOK_POINT_MAJOR,
+    };
+    use shenko_types::object::{ArtifactRef, SchemaRef, VersionRef};
+    use shenko_types::plugin_runtime::{
+        ContextCollectRequest, ContextContribution, ContributionKind, ContributionLifetime,
+        ContributionSlot, ContributionSource,
+    };
+
+    struct SyntheticCollectHook {
+        store: Arc<Store>,
+        plugin_id: EntityId,
+    }
+
+    #[async_trait::async_trait]
+    impl HookHandler for SyntheticCollectHook {
+        async fn handle(&self, payload: &HookPayload) -> anyhow::Result<HookResult> {
+            let HookPayload::Custom { value, .. } = payload else {
+                return Ok(HookResult::NoChange);
+            };
+            let req: ContextCollectRequest = serde_json::from_value(value.clone())?;
+            let text = format!("[hook continuity step={}] events={}", req.step_no, req.selected_events.len());
+            let bytes = ContributionPayload::seal(&text)?;
+            let sealed = self.store.cas.seal_object(
+                &bytes, "application/json", "context-contribution", "test-hook", 1,
+            )?;
+            let tokens = u64::from(shenko_context_policy::estimate_tokens(&text));
+            Ok(HookResult::Contribute {
+                items: vec![ContextContribution {
+                    key: "test.continuity".into(),
+                    slot: ContributionSlot::TransientReminder,
+                    source: ContributionSource {
+                        plugin_id: self.plugin_id,
+                        plugin_version: "0.1.0".into(),
+                        artifact_digest: None,
+                        kind: ContributionKind::Reminder,
+                    },
+                    scope: scope_wide(req.scope_id),
+                    input_revision: format!("step-{}", req.step_no),
+                    lifetime: ContributionLifetime::ThisRequest,
+                    required: false,
+                    budget_tokens: tokens,
+                    tokens,
+                    data: sealed.object,
+                    prepared_at_ms: chrono::Utc::now().timestamp_millis(),
+                }],
+            })
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    let hooks = Arc::new(HookRegistry::new());
+    let plugin_id = EntityId::new();
+    let publication = hooks
+        .install_generation(vec![HookEntry::new(
+            HookSpec {
+                hook_id: EntityId::new(),
+                plugin_id,
+                point: HookPointId::CONTEXT_COLLECT,
+                name: "test.continuity".into(),
+                schema_version: HOOK_SCHEMA_VERSION,
+                point_major: STANDARD_HOOK_POINT_MAJOR,
+                implementation: VersionRef {
+                    artifact: ArtifactRef {
+                        digest: Digest::blake3(b"test-continuity"),
+                        locator: "test:continuity".into(),
+                    },
+                    symbol: "test.continuity".into(),
+                    schema: SchemaRef {
+                        name: "context-collect".into(),
+                        major: STANDARD_HOOK_POINT_MAJOR,
+                        digest: Digest::blake3(b"context-collect/v1"),
+                    },
+                },
+                after: Vec::new(),
+                before: Vec::new(),
+                requires: Vec::new(),
+                possible_model_call: false,
+                deterministic: true,
+            },
+            Arc::new(SyntheticCollectHook { store: Arc::clone(&store), plugin_id }),
+        )])
+        .unwrap();
+
+    let mut subject = state(store, agent).unwrap().with_hooks(Arc::clone(&hooks));
+    let event = message("你好，检查一下上下文收集钩子");
+    let snapshot = hooks.snapshot();
+    let prepared = crate::context_projection::prepare_context_with_hooks(
+        &mut subject,
+        std::slice::from_ref(&event),
+        Some(&snapshot),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(prepared.contributions.len(), 1);
+    assert!(prepared.contribution_tokens > 0);
+    let rendered: String = prepared
+        .payload
+        .messages
+        .iter()
+        .flat_map(|m| &m.parts)
+        .filter_map(|p| match p {
+            shenko_broker::request::InferencePart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("[hook continuity step=1] events=1"), "{rendered}");
+
+    // Withdrawing the hook leaves no contribution on the next projection.
+    hooks.withdraw_generation(&publication).unwrap();
+    let snapshot_after = hooks.snapshot();
+    let after = crate::context_projection::prepare_context_with_hooks(
+        &mut subject,
+        std::slice::from_ref(&event),
+        Some(&snapshot_after),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(after.contributions.is_empty());
 }
