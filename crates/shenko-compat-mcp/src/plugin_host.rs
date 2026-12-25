@@ -289,6 +289,12 @@ impl PluginProcess {
         if let Some(predecessor) = predecessor {
             predecessor.cancelled().await;
         }
+        if !self.installed.package.manifest.has_process() {
+            // Cognition-only packages register no tools and spawn no OS child process.
+            self.report("active", None, 0, None);
+            self.stop.cancelled().await;
+            return;
+        }
         self.report("waiting for the first call", None, 0, None);
         tokio::select! { biased;
             _ = self.stop.cancelled() => return,
@@ -353,7 +359,9 @@ impl PluginProcess {
         let data = package::plugin_data_dir(&self.data_dir, id);
         std::fs::create_dir_all(&data)?;
         let log = package::stderr_log(&self.data_dir, id);
-        let run = &self.installed.package.manifest.run;
+        let Some(run) = &self.installed.package.manifest.run else {
+            anyhow::bail!("this plugin has no process to start");
+        };
         let program = if Path::new(&run.program).is_absolute() { PathBuf::from(&run.program) } else { root.join(&run.program) };
         let mut command = tokio::process::Command::new(&program);
         command.args(&run.args).current_dir(&root).env_clear().env("SHENKO_PLUGIN_DATA", &data)
