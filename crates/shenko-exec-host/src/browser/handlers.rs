@@ -253,16 +253,16 @@ fn browser_plugin_id() -> EntityId {
         .expect("fixed browser plugin UUID")
 }
 
-fn descriptor_for(kind: &str, authority: &str, prompt: &str) -> Result<NativeTaskDescriptor> {
+fn descriptor_for(kind: &str, version: u32, authority: &str, prompt: &str) -> Result<NativeTaskDescriptor> {
     Ok(NativeTaskDescriptor {
         kind: kind.into(),
-        definition_version: 1,
+        definition_version: version,
         implementation_ref: ImplementationRef {
             plugin_id: browser_plugin_id(),
             artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
             registry_revision: 0,
         },
-        role_revision: "native-browser/1".into(),
+        role_revision: format!("native-browser/{version}"),
         authority_refs: vec![authority.into()],
         prompt_section: Some(prompt.into()),
     })
@@ -317,13 +317,16 @@ struct SessionOpInput {
     /// Default: open.
     #[serde(default)]
     op: SessionOp,
-    /// open: the persistent identity; lowercase letters, digits, '-' and '_'. Default: "default".
+    /// open: the persistent identity; lowercase letters, digits, '-' and '_'. Default: "default" (persists cookies/localStorage/IndexedDB/logins under <data_dir>/browser/profiles/<profile_id>).
     profile_id: Option<String>,
+    /// open: set true for a temporary/incognito session whose profile directory is deleted on close. Default: false (persistent).
+    #[serde(default)]
+    ephemeral: bool,
     /// open: default auto.
     mode: Option<RequestedMode>,
     /// open: "auto", "chromium", "firefox", or a program name or absolute path.
     engine: Option<String>,
-    /// open: the first page.
+    /// open: the first page (supports https://... or local /home/...).
     url: Option<String>,
     /// open: a label for the first tab.
     group: Option<String>,
@@ -331,7 +334,7 @@ struct SessionOpInput {
     session_id: Option<EntityId>,
 }
 
-const SESSION_PROMPT: &str = "browser.session/v1 opens, closes and lists real browser sessions of an engine on this device {\"op\":\"open\"|\"close\"|\"list\",\"profile_id\":\"name\",\"mode\":\"auto\"|\"virtual_headed\"|\"headless\",\"engine\":\"auto\"|\"chromium\"|\"firefox\"|<program name or path>,\"url\":\"https://…\",\"group\":\"label\",\"session_id\":uuid}. open returns the session_id that the other browser tools need. Order of work: open; browser.page observe; browser.control acquire; browser.action; close when done, which also saves recent cookies. Each profile_id is a persistent identity with its own cookies and storage and one open session at a time. Without engine, a new profile takes the engine of an enabled browser plugin first, then an installed browser, and a profile that was used before keeps its browser family; when no engine of that family is available, open fails and says why. The default mode is a headed browser on a virtual display, which a human can take over; headless needs no display. A reopened profile restores persistent profile state only, never live tabs or in-page memory.";
+const SESSION_PROMPT: &str = "browser.session/v2 opens, closes and lists real browser sessions of an engine on this device {\"op\":\"open\"|\"close\"|\"list\",\"profile_id\":\"name\",\"ephemeral\":bool,\"mode\":\"auto\"|\"virtual_headed\"|\"headless\",\"engine\":\"auto\"|\"chromium\"|\"firefox\"|<program name or path>,\"url\":\"https://…|/home/…\",\"group\":\"label\",\"session_id\":uuid}. open returns the session_id that the other browser tools need. Order of work: open; browser.page observe; browser.control acquire; browser.action; close when done, which flushes recent cookies and storage to disk. By default (ephemeral: false), sessions use a persistent local profile (default: \"default\", or a named profile_id) whose cookies, localStorage, IndexedDB and logins persist across close/reopen and restarts, kept strictly local outside /home and snapshots; pass ephemeral: true for a clean temporary/incognito profile discarded on close. Without engine, a new profile takes the engine of an enabled browser plugin first, then an installed browser, and a profile that was used before keeps its browser family; when no engine of that family is available, open fails and says why. The default mode is a headed browser on a virtual display, which a human can take over; headless needs no display. A reopened profile restores persistent profile state only, never live tabs or in-page memory.";
 
 pub struct BrowserSessionHandler {
     provider: Arc<BrowserProvider>,
@@ -352,6 +355,7 @@ impl BrowserSessionHandler {
                     mode: input.mode,
                     engine: input.engine.clone(),
                     profile_id: input.profile_id.clone(),
+                    ephemeral: input.ephemeral,
                     url: input.url.clone(),
                     group: input.group.clone(),
                 };
@@ -447,6 +451,7 @@ enum PageOp {
     Tabs,
     OpenTab,
     CloseTab,
+    Downloads,
 }
 
 #[derive(Debug, Serialize, Deserialize, schemars::JsonSchema)]
@@ -458,18 +463,20 @@ struct PageOpInput {
     session_id: EntityId,
     /// Default: the session's oldest open tab. close_tab: required.
     tab_id: Option<String>,
-    /// navigate: required. open_tab: the page to load.
+    /// navigate: required (supports https://..., /home/..., shenko-home:///..., file:///home/...). open_tab: the page to load.
     url: Option<String>,
     /// observe: the first character of the page text to return; pass text_next_offset to read on.
     #[serde(default)]
     text_offset: usize,
-    /// observe: also store a PNG and return its digest.
+    /// observe: capture a PNG screenshot (sealed to CAS, mirrored to /home/.browser/screenshots/, and attached as an image observation).
     screenshot: Option<bool>,
+    /// observe: optional /home/... path to save the screenshot PNG (implies screenshot=true).
+    save_to: Option<String>,
     /// observe: also return accessibility nodes (Chromium only).
     accessibility: Option<bool>,
 }
 
-const PAGE_PROMPT: &str = "browser.page/v1 reads and navigates pages of a live browser session {\"op\":\"observe\"|\"navigate\"|\"tabs\"|\"open_tab\"|\"close_tab\",\"session_id\":uuid,\"tab_id\":str,\"url\":\"https://…\",\"text_offset\":n,\"screenshot\":bool,\"accessibility\":bool}. observe returns observation_id, url, title, the page text and usable_targets (fields, buttons and links with a selector for browser.action). A long page returns a part of its text: call observe again with text_offset set to text_next_offset until it is null; usable_targets_total says how many targets exist. browser.action must carry the newest observation_id of the tab, and a page that changed since rejects the action. navigate waits up to 15 s for the page to load and reports ready_state. Tabs that a page opens are listed by tabs. Reading needs no input lease.";
+const PAGE_PROMPT: &str = "browser.page/v2 reads and navigates pages of a live browser session {\"op\":\"observe\"|\"navigate\"|\"tabs\"|\"open_tab\"|\"close_tab\"|\"downloads\",\"session_id\":uuid,\"tab_id\":str,\"url\":\"https://…|/home/…\",\"text_offset\":n,\"screenshot\":bool,\"save_to\":\"/home/…\",\"accessibility\":bool}. observe returns observation_id, url, title, viewport {width,height}, the page text, notices (dialogs and completed downloads), and usable_targets (fields, buttons and links with selector and bounding box rect {x,y,w,h} for browser.action). When screenshot is true or save_to is set, the PNG is sealed to CAS (screenshot_digest), mirrored into the sandbox (sandbox_path), and attached as an image part for direct visual inspection. A long page returns a part of its text: call observe again with text_offset set to text_next_offset until it is null; usable_targets_total says how many targets exist. browser.action must carry the newest observation_id of the tab, and a page that changed since rejects the action. navigate and open_tab accept web URLs and local sandbox files under /home/ (or shenko-home:///… / file:///home/…); navigate waits up to 15 s and reports ready_state. downloads lists managed downloads for the session with filename, bytes, mime, digest, sandbox_path and status. Tabs that a page opens are listed by tabs. Reading needs no input lease.";
 
 pub struct BrowserPageHandler {
     provider: Arc<BrowserProvider>,
@@ -486,8 +493,9 @@ impl BrowserPageHandler {
         match input.op {
             PageOp::Observe => {
                 let options = ObserveOptions {
-                    screenshot: input.screenshot.unwrap_or(false),
+                    screenshot: input.screenshot.unwrap_or(false) || input.save_to.is_some(),
                     accessibility: input.accessibility.unwrap_or(false),
+                    save_to: input.save_to.clone(),
                 };
                 let frozen = serde_json::to_value(&input)?;
                 let provider = Arc::clone(&self.provider);
@@ -640,6 +648,44 @@ impl BrowserPageHandler {
                 },)
                 .await
             }
+            PageOp::Downloads => {
+                let frozen = serde_json::json!({"op":"downloads","session_id":session_id});
+                let provider = Arc::clone(&self.provider);
+                drive(&self.provider, invocation,
+                "browser.page",
+                "browser-page-downloads",
+                frozen.clone(),
+                serde_json::json!({"op": "downloads"}),
+                "the managed per-profile download directory and protocol download events are reconciled and completed files are sealed in CAS",
+                false,
+                async move {
+                    let (downloads_dir, downloads) = provider.list_downloads(session_id).await?;
+                    let items: Vec<serde_json::Value> = downloads
+                        .iter()
+                        .map(|d| serde_json::json!({
+                            "filename": d.filename,
+                            "bytes": d.bytes,
+                            "mime": d.mime,
+                            "digest": d.digest,
+                            "sandbox_path": d.sandbox_path,
+                            "status": d.status,
+                            "url": d.url,
+                            "updated_at": d.updated_at,
+                        }))
+                        .collect();
+                    Ok(BrowserOutcome::done(
+                        OperationOutcome::Succeeded,
+                        EffectStatus::None,
+                        ObservationLevel::PostconditionVerified,
+                        serde_json::json!({
+                            "session_id": session_id,
+                            "downloads_dir": downloads_dir,
+                            "downloads": items,
+                        }),
+                    ))
+                },)
+                .await
+            }
         }
     }
 }
@@ -663,7 +709,7 @@ struct ActionOpInput {
     actions: Vec<PageAction>,
 }
 
-const ACTION_PROMPT: &str = "browser.action/v1 performs page actions bound to one observation and one input lease {\"session_id\":uuid,\"tab_id\":str,\"observation_id\":\"blake3:…\",\"lease_token\":uuid,\"actions\":[{\"kind\":\"navigate\",\"url\":\"…\"}|{\"kind\":\"click\",\"selector\":\"…\"}|{\"kind\":\"click\",\"text\":\"Sign in\"}|{\"kind\":\"fill\",\"selector\":\"…\",\"value\":\"…\",\"submit\":bool}|{\"kind\":\"type\",\"text\":\"…\"}|{\"kind\":\"press\",\"key\":\"Enter\"}|{\"kind\":\"scroll\",\"dy\":n}|{\"kind\":\"wait_for\",\"selector\":\"…\",\"timeout_ms\":n}|{\"kind\":\"evaluate\",\"script\":\"…\"}|{\"kind\":\"screenshot\"}]}. The result has one receipt per action, then the page after the batch with its new observation_id for the next call. A receipt with effect partial means the page took the input but nobody checked what the application did: read the page that follows, or observe again if it loads later. transport rejected or refused means the action was not run, and detail says why. unknown means it was sent and never answered; do not repeat it before you looked at the page. evaluate returns any value, a plain string too; about 4 KB of it is shown when it is the only action, so return only the part you need. While an action runs, alerts are accepted and confirm or prompt dialogs dismissed; notices lists them and any tab that opened. A human takeover revokes the lease and rejects later input.";
+const ACTION_PROMPT: &str = "browser.action/v2 performs page actions bound to one observation and one input lease {\"session_id\":uuid,\"tab_id\":str,\"observation_id\":\"blake3:…\",\"lease_token\":uuid,\"actions\":[{\"kind\":\"navigate\",\"url\":\"…\"}|{\"kind\":\"click\",\"selector\":\"…\"}|{\"kind\":\"click\",\"text\":\"Sign in\"}|{\"kind\":\"click_at\",\"x\":n,\"y\":n,\"button\":\"left\"|\"right\"|\"middle\",\"count\":1|2}|{\"kind\":\"hover\",\"selector\":\"…\"|\"x\":n,\"y\":n}|{\"kind\":\"drag\",\"from_x\":n,\"from_y\":n,\"to_x\":n,\"to_y\":n}|{\"kind\":\"fill\",\"selector\":\"…\",\"value\":\"…\",\"submit\":bool}|{\"kind\":\"type\",\"text\":\"…\"}|{\"kind\":\"press\",\"key\":\"Enter\",\"modifiers\":[\"Control\"|\"Shift\"|\"Alt\"|\"Meta\"]}|{\"kind\":\"scroll\",\"dx\":n,\"dy\":n,\"x\":n,\"y\":n}|{\"kind\":\"wait_for\",\"selector\":\"…\",\"timeout_ms\":n}|{\"kind\":\"evaluate\",\"script\":\"…\"}|{\"kind\":\"screenshot\",\"save_to\":\"/home/…\"}]}. The result has one receipt per action, then the page after the batch with its new observation_id for the next call. screenshot seals PNG to CAS, mirrors it to sandbox_path (/home/.browser/screenshots/… or save_to), and attaches the image directly for vision. A receipt with effect partial means the page took the input but nobody checked what the application did: read the page that follows, or observe again if it loads later. transport rejected or refused means the action was not run, and detail says why. unknown means it was sent and never answered; do not repeat it before you looked at the page. evaluate returns any value, a plain string too; about 4 KB of it is shown when it is the only action, so return only the part you need. While an action runs, alerts are accepted and confirm or prompt dialogs dismissed; notices lists them, completed downloads, and any tab that opened. A human takeover revokes the lease and rejects later input.";
 
 pub struct BrowserActionHandler {
     provider: Arc<BrowserProvider>,
@@ -884,7 +930,7 @@ impl BrowserIdentityHandler {
 #[async_trait]
 impl NativeTaskHandler for BrowserSessionHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
-        descriptor_for("browser.session", "browser.session.manage/v1", SESSION_PROMPT)
+        descriptor_for("browser.session", 2, "browser.session.manage/v1", SESSION_PROMPT)
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -932,7 +978,7 @@ impl NativeTaskHandler for BrowserSessionHandler {
 #[async_trait]
 impl NativeTaskHandler for BrowserPageHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
-        descriptor_for("browser.page", "browser.page.observe/v1", PAGE_PROMPT)
+        descriptor_for("browser.page", 2, "browser.page.observe/v1", PAGE_PROMPT)
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -973,7 +1019,7 @@ impl NativeTaskHandler for BrowserPageHandler {
 #[async_trait]
 impl NativeTaskHandler for BrowserActionHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
-        descriptor_for("browser.action", "browser.action.perform/v1", ACTION_PROMPT)
+        descriptor_for("browser.action", 2, "browser.action.perform/v1", ACTION_PROMPT)
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -1014,7 +1060,7 @@ impl NativeTaskHandler for BrowserActionHandler {
 #[async_trait]
 impl NativeTaskHandler for BrowserControlHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
-        descriptor_for("browser.control", "browser.control.lease/v1", CONTROL_PROMPT)
+        descriptor_for("browser.control", 1, "browser.control.lease/v1", CONTROL_PROMPT)
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -1054,7 +1100,7 @@ impl NativeTaskHandler for BrowserControlHandler {
 #[async_trait]
 impl NativeTaskHandler for BrowserIdentityHandler {
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
-        descriptor_for("browser.identity", "browser.identity.manage/v1", IDENTITY_PROMPT)
+        descriptor_for("browser.identity", 1, "browser.identity.manage/v1", IDENTITY_PROMPT)
     }
 
     fn input_schema(&self) -> serde_json::Value {
@@ -1195,7 +1241,7 @@ fn reads_only(store: &Store, operation: &OperationRecord) -> bool {
     match (operation.operation_name.as_str(), op.as_deref()) {
         ("browser.control", _) => true,
         ("browser.identity", Some(op)) => op != "import_state",
-        ("browser.page", Some(op)) => matches!(op, "observe" | "tabs"),
+        ("browser.page", Some(op)) => matches!(op, "observe" | "tabs" | "downloads"),
         ("browser.session", Some(op)) => op == "list",
         _ => false,
     }
