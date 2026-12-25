@@ -59,7 +59,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static SINK: OnceLock<Option<SyncSender<Message>>> = OnceLock::new();
 
 enum Message {
-    Event(tracing::Dispatch, Event),
+    Event(tracing::Dispatch, Box<Event>),
     #[cfg(test)]
     Flush(SyncSender<()>),
 }
@@ -164,7 +164,7 @@ impl Observation {
 
 fn send(event: Event) {
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    if sink().is_none_or(|sender| sender.try_send(Message::Event(dispatch, event)).is_err()) {
+    if sink().is_none_or(|sender| sender.try_send(Message::Event(dispatch, Box::new(event))).is_err()) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
     }
 }
