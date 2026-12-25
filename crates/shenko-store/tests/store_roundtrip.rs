@@ -3915,7 +3915,7 @@ fn canonical_s1_capacity_is_local_to_captured_rows_and_retains_the_decision() ->
         let grant = chosen.lock().clone().context("actual bounded canonical admission")?;
         let envelope: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&grant.admission.payload_ref.digest)?)?;
         let reference: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
-        assert_eq!(reference.codec.major, 8);
+        assert_eq!(reference.codec.major, 9);
         assert!(reference.bytes < 1024 * 1024, "unchanged read history must not fill the admission");
         let transition: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&reference.digest)?)?;
         let range = transition["tables"].as_array().context("tables")?.iter()

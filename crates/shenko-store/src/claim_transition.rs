@@ -36,7 +36,7 @@ use crate::{
     control_transition::{
         Cell, MAX_IMAGE_BYTES, NATIVE_DIRECT_COMPLETION_READ_SCHEMA, NATIVE_OPERATION_READ_SCHEMA, NATIVE_SUBJECT_READ_SCHEMA,
         NativeReadSelector, PreparedTransition, RowTransition, RowTransitionInput,
-        INBOX_READ_RANGE_SCHEMA, SCOPED_READ_RANGE_SCHEMA, TableTransition,
+        INBOX_READ_RANGE_SCHEMA, SCOPED_READ_RANGE_SCHEMA, STEP_READ_RANGE_SCHEMA, TableTransition,
     },
     native_facts::{CanonicalFact, NativeErrorDomain, column, same, source_error},
     store::storage_error,
@@ -613,7 +613,7 @@ impl Store {
             || envelope["action"]["transition_ref"] != serde_json::to_value(&birth.transition_ref)?
             || envelope["action"]["expected_head"] != serde_json::to_value(&head)?
             || envelope["source_ledger_id"] != serde_json::to_value(rows.source_ledger_id)?
-            || !matches!(rows.schema_version, 1 | 2 | INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA)
+            || !matches!(rows.schema_version, 1 | 2 | INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA | STEP_READ_RANGE_SCHEMA)
             || rows.action_id != admission.action_id
             || admission.action_id
                 != EntityId::derived(

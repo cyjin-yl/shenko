@@ -60,6 +60,9 @@ pub(crate) const NATIVE_DIRECT_COMPLETION_READ_SCHEMA: u32 = 6;
 /// 7 knew only `InboxAuthorityBound`.
 pub(crate) const INBOX_READ_RANGE_SCHEMA: u32 = 7;
 pub(crate) const SCOPED_READ_RANGE_SCHEMA: u32 = 8;
+/// 8 froze the whole tables of steps, staged inputs, retired inputs and
+/// dispositions, which grow with every step the subject ever took.
+pub(crate) const STEP_READ_RANGE_SCHEMA: u32 = 9;
 // Account all retained before/after rows and duplicated change cells together,
 // before the eventual sealed JSON size is known. Untouched tables are not
 // scanned. S1 complete-read ranges stream borrowed values into fixed digests.
@@ -183,6 +186,18 @@ pub(crate) enum ReadScope {
     ModelResultUnit { stream_id: String, step_no: i64 },
     /// The child messages whose disposition the step commits.
     DisposedChildDialogue { message_ids: Vec<EntityId> },
+    /// The committed step itself. Of other steps the body reads only the
+    /// identity, branch and number, which never change; the head row fences
+    /// new steps of the branch.
+    CommittedStep { step_id: EntityId },
+    /// The inputs staged for the committed step. An earlier input that the
+    /// decision names is found inside the frozen history, where links are
+    /// only ever added behind the end.
+    StagedInputs { step_id: EntityId },
+    /// Whether the plan of the committed step was retired.
+    StepInputRetirement { step_id: EntityId },
+    /// Every disposition, on any branch, of the events the step disposes.
+    DisposedEvents { event_ids: Vec<EntityId> },
 }
 
 impl ReadScope {
@@ -194,6 +209,20 @@ impl ReadScope {
             Self::ModelResultStream { .. } => "content_streams",
             Self::ModelResultUnit { .. } => "content_stream_units",
             Self::DisposedChildDialogue { .. } => "child_subject_dialogue",
+            Self::CommittedStep { .. } => "subject_steps",
+            Self::StagedInputs { .. } => "subject_raw_inputs",
+            Self::StepInputRetirement { .. } => "subject_input_retirements",
+            Self::DisposedEvents { .. } => "subject_event_dispositions",
+        }
+    }
+
+    fn schema(&self) -> u32 {
+        match self {
+            Self::InboxAuthorityBound { .. } => INBOX_READ_RANGE_SCHEMA,
+            Self::HistoryEnd { .. } | Self::StepIntents { .. } | Self::ModelResultStream { .. }
+                | Self::ModelResultUnit { .. } | Self::DisposedChildDialogue { .. } => SCOPED_READ_RANGE_SCHEMA,
+            Self::CommittedStep { .. } | Self::StagedInputs { .. } | Self::StepInputRetirement { .. }
+                | Self::DisposedEvents { .. } => STEP_READ_RANGE_SCHEMA,
         }
     }
 
@@ -203,11 +232,12 @@ impl ReadScope {
         match self {
             Self::InboxAuthorityBound { agent_id } => *agent_id == head.agent_id,
             Self::HistoryEnd { session_id, .. } => session_id.0 == head.branch_id.0,
-            Self::StepIntents { step_id } => *step_id == head.next_step_id,
+            Self::StepIntents { step_id } | Self::CommittedStep { step_id } | Self::StagedInputs { step_id }
+                | Self::StepInputRetirement { step_id } => *step_id == head.next_step_id,
             Self::ModelResultStream { stream_id } => *stream_id == stream(),
             Self::ModelResultUnit { stream_id, step_no } => *stream_id == stream()
                 && u64::try_from(*step_no).ok() == head.committed_step_no.checked_add(1),
-            Self::DisposedChildDialogue { .. } => true,
+            Self::DisposedChildDialogue { .. } | Self::DisposedEvents { .. } => true,
         }
     }
 }
@@ -281,12 +311,11 @@ impl RowTransition {
             2 if self.tables.iter().all(|table| table.complete_read == table.read_range.is_some()
                 && table.read_range.as_ref().is_none_or(|range| range.scope.is_none())
                 && table.before.rows.keys().all(|key| table.changes.iter().any(|change| &change.key == key))) => Ok(()),
-            INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA if self.tables.iter().any(|table|
+            INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA | STEP_READ_RANGE_SCHEMA if self.tables.iter().any(|table|
                 table.read_range.as_ref().is_some_and(|range| range.scope.is_some()))
                 && self.tables.iter().all(|table| table.complete_read == table.read_range.is_some()
-                    && (self.schema_version == SCOPED_READ_RANGE_SCHEMA || table.read_range.as_ref()
-                        .and_then(|range| range.scope.as_ref())
-                        .is_none_or(|scope| matches!(scope, ReadScope::InboxAuthorityBound { .. })))
+                    && table.read_range.as_ref().and_then(|range| range.scope.as_ref())
+                        .is_none_or(|scope| scope.schema() <= self.schema_version)
                     && table.before.rows.keys().all(|key| table.changes.iter().any(|change| &change.key == key))) => Ok(()),
             NATIVE_SUBJECT_READ_SCHEMA | NATIVE_OPERATION_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA
                 if self.tables.iter().all(|table| table.read_range.is_none()
@@ -1145,6 +1174,19 @@ fn range_digest_scoped(
             "disposed-child-dialogue-v1", "WHERE \"message_id\" IN (SELECT value FROM json_each(?1))",
             vec![Value::Text(serde_json::to_string(message_ids)?)],
         ))),
+        ReadScope::CommittedStep { step_id } => stream_range(conn, table, Some((
+            "committed-step-v1", "WHERE \"step_id\"=?1", vec![Value::Text(step_id.to_string())],
+        ))),
+        ReadScope::StagedInputs { step_id } => stream_range(conn, table, Some((
+            "staged-inputs-v1", "WHERE \"step_id\"=?1", vec![Value::Text(step_id.to_string())],
+        ))),
+        ReadScope::StepInputRetirement { step_id } => stream_range(conn, table, Some((
+            "step-input-retirement-v1", "WHERE \"step_id\"=?1", vec![Value::Text(step_id.to_string())],
+        ))),
+        ReadScope::DisposedEvents { event_ids } => stream_range(conn, table, Some((
+            "disposed-events-v1", "WHERE \"event_id\" IN (SELECT value FROM json_each(?1))",
+            vec![Value::Text(serde_json::to_string(event_ids)?)],
+        ))),
     }
 }
 
@@ -1625,15 +1667,15 @@ impl Store {
         if !missing.is_empty() {
             return Err(ShenkoError::ObjectClosureIncomplete { missing_count: missing.len() });
         }
-        let has_scoped_range = transitions.iter().any(|table| {
-            table.read_range.as_ref().is_some_and(|range| range.scope.is_some())
-        });
+        let scope_schema = transitions.iter()
+            .filter_map(|table| table.read_range.as_ref()?.scope.as_ref())
+            .map(|scope| scope.schema().max(SCOPED_READ_RANGE_SCHEMA)).max();
         let transition = RowTransition {
             schema_version: if matches!(native_reads, Some(NativeReads::Ancestry(_))) { NATIVE_ANCESTRY_READ_SCHEMA }
                 else if selected.contains_key("subject_branch_heads") { NATIVE_DIRECT_COMPLETION_READ_SCHEMA }
                 else if !selectors.is_empty() { NATIVE_OPERATION_READ_SCHEMA }
                 else if direct_creator.is_some() { NATIVE_SUBJECT_READ_SCHEMA }
-                else if has_scoped_range { SCOPED_READ_RANGE_SCHEMA }
+                else if let Some(schema) = scope_schema { schema }
                 else if summarize_reads { 2 } else { 1 },
             action_id: input.action_id, input_digest: input.input_digest,
             source_ledger_id: self.ledger.ledger_id(), original_head: input.head.clone(),
@@ -1658,6 +1700,8 @@ impl Store {
             .filter(|disposed| disposed.disposition != shenko_types::subject::Disposition::Deferred)
             .map(|disposed| disposed.event_id).collect();
         message_ids.sort();
+        let mut event_ids: Vec<_> = decision.event_dispositions.iter().map(|disposed| disposed.event_id).collect();
+        event_ids.sort();
         let session_id = EntityId(head.branch_id.0);
         let seq = conn.query_row("SELECT COALESCE(MAX(seq),0) FROM session_events WHERE session_id=?1",
             [session_id.to_string()], |row| row.get(0)).map_err(storage_error)?;
@@ -1670,6 +1714,10 @@ impl Store {
             ReadScope::ModelResultStream { stream_id: stream_id.clone() },
             ReadScope::ModelResultUnit { stream_id, step_no },
             ReadScope::DisposedChildDialogue { message_ids },
+            ReadScope::CommittedStep { step_id: step.step_id },
+            ReadScope::StagedInputs { step_id: step.step_id },
+            ReadScope::StepInputRetirement { step_id: step.step_id },
+            ReadScope::DisposedEvents { event_ids },
         ].into_iter().map(|scope| (scope.table().to_owned(), scope)).collect())
     }
 
@@ -1946,7 +1994,7 @@ impl Store {
         reference: &ObjectRef,
     ) -> Result<RowTransition, ShenkoError> {
         if reference.codec.name != CODEC
-            || !matches!(reference.codec.major, 1 | 2 | INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA)
+            || !matches!(reference.codec.major, 1 | 2 | INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA | STEP_READ_RANGE_SCHEMA)
             || reference.media_type != "application/json"
             || reference.bytes > MAX_IMAGE_BYTES as u64
         {
@@ -1982,7 +2030,7 @@ impl Store {
             ..Default::default()
         });
         let transition = self.read_step_transition(reference)?;
-        if !matches!(transition.schema_version, 1 | 2 | INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA)
+        if !matches!(transition.schema_version, 1 | 2 | INBOX_READ_RANGE_SCHEMA | SCOPED_READ_RANGE_SCHEMA | STEP_READ_RANGE_SCHEMA)
             || transition.action_id != admission.action_id
             || transition.input_digest != input_digest(step, head, next)?
             || serde_json::to_value(&transition.original_head)? != serde_json::to_value(head)?
@@ -2523,6 +2571,42 @@ mod tests {
                 "an undeclared table keeps its whole-table range",
             );
         }
+        Ok(())
+    }
+
+    /// The history of earlier steps neither costs a step commit anything nor
+    /// fences it; the rows of the step itself still do.
+    #[test]
+    fn a_step_commit_depends_on_its_own_rows_and_not_on_earlier_steps() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let store = Store::open(directory.path().join("step-scope.db"), directory.path().join("cas"))?;
+        let (step, earlier, event, other) = (EntityId::new(), EntityId::new(), EntityId::new(), EntityId::new());
+        let mut conn = store.ledger.conn.lock();
+        conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let add = |step: EntityId, event: EntityId, state: &str| -> anyhow::Result<()> {
+            tx.execute("INSERT OR REPLACE INTO subject_steps(step_id,branch_id,step_no,state,data,updated_commit_seq) VALUES(?1,'b',1,?2,'{}',1)",
+                params![step.to_string(), state])?;
+            tx.execute("INSERT OR REPLACE INTO subject_raw_inputs VALUES(?1,?2,?3,'s',1,1)",
+                params![step.to_string(), event.to_string(), state])?;
+            tx.execute("INSERT OR REPLACE INTO subject_input_retirements VALUES(?1,'b',?2,1,'age')",
+                params![step.to_string(), state])?;
+            tx.execute("INSERT OR REPLACE INTO subject_event_dispositions VALUES('b',?1,?2,?3,1)",
+                params![event.to_string(), step.to_string(), format!("\"{state}\"")])?;
+            Ok(())
+        };
+        add(step, event, "planned")?;
+        let tables = layouts(&tx)?;
+        let digests = || -> Result<Vec<Digest>, ShenkoError> {
+            [ReadScope::CommittedStep { step_id: step }, ReadScope::StagedInputs { step_id: step },
+                ReadScope::StepInputRetirement { step_id: step }, ReadScope::DisposedEvents { event_ids: vec![event] },
+            ].iter().map(|scope| read_range_digest(&tx, &tables[scope.table()], Some(scope))).collect()
+        };
+        let before = digests()?;
+        add(earlier, other, "committed")?;
+        assert_eq!(digests()?, before);
+        add(step, event, "committed")?;
+        assert!(digests()?.iter().zip(&before).all(|(now, before)| now != before));
         Ok(())
     }
 
