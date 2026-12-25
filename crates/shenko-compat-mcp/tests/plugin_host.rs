@@ -200,6 +200,24 @@ async fn one_lost_answer_ends_only_its_own_call() -> Result<()> {
     let observed = &seen.result.as_ref().context("no result")?["observation"];
     ensure!(observed["text"] == "the original\n[picture 1]\n[picture 2]" && observed["moments"] == json!([0.5, 1.5]), "{seen:?}");
     ensure!(host.store.cas.read_object(&serde_json::from_value(observed["images"][1]["digest"].clone())?)? == [0, 1, 2]);
+    // `/objects/<64hex>` and `/home/...` also resolve through the bounded input directory.
+    let hex = film.digest.canonical_blake3_hex().context("canonical hex")?;
+    let mut by_obj = host.request("fixture.read", 1, "film");
+    by_obj.input["source"] = json!(format!("/objects/{hex}"));
+    ensure!(host.send(&by_obj).await?.outcome == "succeeded");
+    let home_dir = host.root.path().join("home");
+    std::fs::create_dir_all(&home_dir)?;
+    std::fs::write(home_dir.join("local.txt"), b"from-home")?;
+    let mut by_home = host.request("fixture.read", 1, "film");
+    by_home.input["source"] = json!("/home/local.txt");
+    let home_seen = host.send(&by_home).await?;
+    ensure!(home_seen.result.as_ref().context("no result")?["observation"]["text"] == "from-home\n[picture 1]\n[picture 2]", "{home_seen:?}");
+    let mut escaped = host.request("fixture.read", 1, "film");
+    escaped.input["source"] = json!("/home/../shenko.db");
+    ensure!(host.send(&escaped).await?.outcome == "failed");
+    let mut outside = host.request("fixture.read", 1, "film");
+    outside.input["source"] = json!("/etc/hostname");
+    ensure!(host.send(&outside).await?.outcome == "failed");
     // As a sense it perceives the same object before anyone asks for it.
     let perceived = host.senses.perceive(&film, "video/mp4").await;
     ensure!(perceived.len() == 1 && perceived[0].by == "fixture.look" && perceived[0].moments == [0.5, 1.5]

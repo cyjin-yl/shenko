@@ -23,7 +23,7 @@ use shenko_kernel::{Supervisor, plugin::PluginRegistry, task::{NativeTaskDescrip
 use shenko_node::Node;
 use shenko_store::Store;
 use shenko_subject::{NativeChildService, NativeTaskHandlerPlugin};
-use shenko_types::{lens::{PluginLens, PluginLenses}, channel::{Perceived, Sense}, effect::*, evidence::ObservationLevel, ids::EntityId, object::{Digest, ObjectRef}, operation::*,
+use shenko_types::{lens::{PluginLens, PluginLenses}, channel::{Perceived, Sense}, effect::*, evidence::ObservationLevel, ids::EntityId, object::ObjectRef, operation::*,
     plugin_runtime::{CapabilityUsability, NativeCapabilityDeclaration}, task::{ImplementationRef, TaskRecord}};
 use tokio::{io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, DuplexStream}, process::{ChildStdin, ChildStdout},
     sync::{Notify, watch}, task::JoinSet};
@@ -656,7 +656,13 @@ impl PluginLenses for RunningPlugins {
 
 async fn look(active: Arc<Active>, tool: Tool, object: ObjectRef) -> Result<Perceived> {
     let mut input = tool.check_input(&json!({"source": object.digest}))?;
-    let _opened = open_objects(&active.store, &tool, &mut input, &active.process.input_directory())?;
+    let _opened = open_objects(
+        &active.store,
+        &active.process.data_dir.join("home"),
+        &tool,
+        &mut input,
+        &active.process.input_directory(),
+    )?;
     let stopped = async { active.workers.stop.cancelled().await; "the plugin stops".to_owned() };
     let mut result = match active.process.call(&tool.mcp_tool, Duration::from_secs(tool.timeout_secs), input, stopped).await {
         Ending::Answer(result) => result,
@@ -777,16 +783,50 @@ impl Drop for Opened {
     }
 }
 
-/// Gives the plugin a file for every argument that names a stored object. The
+/// Gives the plugin a file for every argument that names a stored object
+/// (`blake3:<64hex>` or `/objects/<64hex>`) or a file under `/home/...`. The
 /// schema marks such an argument with `"format": "shenko-object"`; any other
-/// value of it, such as a web address, goes to the plugin as it is.
-fn open_objects(store: &Store, tool: &Tool, input: &mut JsonObject, directory: &Path) -> Result<Opened> {
+/// non-local value, such as a web address, goes to the plugin as it is.
+fn open_objects(
+    store: &Store,
+    home: &Path,
+    tool: &Tool,
+    input: &mut JsonObject,
+    directory: &Path,
+) -> Result<Opened> {
     let mut opened = Opened(Vec::new());
     for (name, value) in input.iter_mut() {
         if tool.input_schema["properties"][name.as_str()]["format"] != "shenko-object" { continue; }
-        let Some(hash) = value.as_str().and_then(|text| text.strip_prefix("blake3:")) else { continue };
-        ensure!(hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()), "{name} is not a complete object number");
-        let bytes = store.cas.read_object(&Digest(format!("blake3:{hash}"))).with_context(|| format!("{name}: there is no stored object with this number"))?;
+        let Some(text) = value.as_str() else { continue };
+        let bytes = if let Some(digest) = shenko_types::channel::parse_stored_object_digest(text) {
+            let len = store.cas.object_len(&digest)?
+                .with_context(|| format!("{name}: there is no stored object with this number"))?;
+            ensure!(len <= shenko_store::web_attachment::MAX_WEB_ATTACHMENT_BYTES,
+                "{name}: stored object exceeds the attachment size limit");
+            store.cas.read_object(&digest)
+                .with_context(|| format!("{name}: there is no stored object with this number"))?
+        } else if shenko_types::channel::is_stored_object_prefix(text) {
+            anyhow::bail!("{name} is not a complete object number");
+        } else if let Some(relative) = text.strip_prefix("/home/") {
+            let rel = Path::new(relative);
+            ensure!(
+                !rel.as_os_str().is_empty()
+                    && rel.components().all(|part| matches!(part, std::path::Component::Normal(_))),
+                "{name}: invalid /home path"
+            );
+            let root = home.canonicalize().with_context(|| format!("{name}: /home is unavailable"))?;
+            let path = root.join(rel).canonicalize().with_context(|| format!("{name}: file not found under /home"))?;
+            ensure!(path.starts_with(&root), "{name}: path escapes /home");
+            let meta = std::fs::metadata(&path).with_context(|| format!("{name}: cannot inspect file"))?;
+            ensure!(meta.is_file(), "{name}: path is not a regular file");
+            ensure!(meta.len() <= shenko_store::web_attachment::MAX_WEB_ATTACHMENT_BYTES,
+                "{name}: file exceeds the attachment size limit");
+            std::fs::read(&path).with_context(|| format!("{name}: cannot read file"))?
+        } else if text.starts_with('/') || text.starts_with("file:") {
+            anyhow::bail!("{name}: local paths outside /home and /objects are not allowed");
+        } else {
+            continue;
+        };
         std::fs::create_dir_all(directory)?;
         let path = directory.join(EntityId::new().to_string());
         opened.0.push(path.clone());
@@ -810,7 +850,13 @@ impl ToolHandler {
         if let Some(existing) = call.arm(store, &invocation)? { return Ok(existing); }
         let ending = match tool.check_input(&invocation.input) {
             Err(error) => Ending::NoAnswer { sent: false, mute: false, reason: format!("{error:#}") },
-            Ok(mut input) => match open_objects(store, tool, &mut input, &active.process.input_directory()) {
+            Ok(mut input) => match open_objects(
+                store,
+                &active.process.data_dir.join("home"),
+                tool,
+                &mut input,
+                &active.process.input_directory(),
+            ) {
                 Err(error) => Ending::NoAnswer { sent: false, mute: false, reason: format!("{error:#}") },
                 Ok(_opened) => active.process.call(&tool.mcp_tool, Duration::from_secs(tool.timeout_secs), input, handler.cancelled(&invocation)).await,
             },

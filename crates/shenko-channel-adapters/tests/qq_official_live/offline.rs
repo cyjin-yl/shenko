@@ -709,6 +709,14 @@ async fn a_quote_and_a_picture_reach_the_wire() {
         let forwarded = plugin.describe(&room(None, Some(&short)), "").unwrap();
         assert_eq!(forwarded.attachments[0].locator.params.as_ref().unwrap()["attachment_id"], "forward-qq-0");
         assert!(forwarded.params.get("message_reference").is_none());
+        let sample_hex = "a".repeat(64);
+        for raw_ref in [format!("blake3:{sample_hex}"), format!("/objects/{sample_hex}")] {
+            let cas = plugin.describe(&room(None, Some(&raw_ref)), "").unwrap();
+            assert_eq!(cas.attachments[0].locator.kind, shenko_types::channel::STORED_OBJECT_LOCATOR);
+            assert_eq!(cas.attachments[0].locator.params.as_ref().unwrap()["digest"], format!("blake3:{sample_hex}"));
+        }
+        assert!(plugin.describe(&room(None, Some("blake3:short")), "").is_err());
+        assert!(plugin.describe(&room(None, Some("/objects/../etc/passwd")), "").is_err());
         assert!(plugin.describe(&room(Some("00000000"), None), "x").is_err());
         let elsewhere = plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "hall").unwrap().with_message_reference(Some(short.clone()));
         let refused = plugin.describe(&elsewhere, "x").unwrap_err().to_string();

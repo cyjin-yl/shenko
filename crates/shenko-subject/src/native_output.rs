@@ -43,7 +43,7 @@ struct Reply {
     /// 回复哪条原消息。爬楼或回应特定发言时，复制同一会话内那条消息的 message_id。主动发言可省略。
     #[serde(default)]
     reply_to_message_id: Option<String>,
-    /// 附带一张图片，不发图就省略。可写三种来源：本会话中带图消息的 message_id（转发那张图）、https 图片地址、/home 下的图片路径。只发图时 text 留空。
+    /// 附带一张图片，不发图就省略。支持：本会话中带图消息的 message_id（转发那张图）、https 图片地址、/home 下的图片路径（含 .svg，发送时自动转为 PNG）、或已存对象的 blake3:<64位十六进制> / /objects/<64位十六进制>。只发图时 text 留空。
     #[serde(default)]
     image: Option<String>,
 }
@@ -269,11 +269,15 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                 if target.kind != reply.audience || target.id != reply.id {
                     return Err(format!("请使用渠道的原始会话标识 {}", target.id));
                 }
-                let target = if tool.parameters["properties"].get("reply_to_message_id").is_some() {
+                let mut target = target;
+                if tool.parameters["properties"].get("reply_to_message_id").is_some() {
                     if reply.reply_to_message_id.as_ref().is_some_and(|id| id.trim().is_empty()) { return Err("原消息 ID 不能为空".into()); }
+                    target = target.with_message_reference(reply.reply_to_message_id);
+                }
+                if tool.parameters["properties"].get("image").is_some() {
                     if reply.image.as_ref().is_some_and(|image| image.trim().is_empty()) { return Err("图片来源不能为空，不发图就省略 image".into()); }
-                    target.with_message_reference(reply.reply_to_message_id).with_image(reply.image)
-                } else { target };
+                    target = target.with_image(reply.image);
+                }
                 Ok(OutputAction::Reply { target, text: reply.text })
             }
         }

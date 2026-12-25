@@ -47,6 +47,7 @@ use std::{
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_util::sync::CancellationToken;
 
+use crate::bash_inbox::OpenInbox;
 use crate::research_task::{operation_parts, record_outcome, seal};
 use crate::wasi_task::{PrepareError, WasiExecHandler};
 
@@ -114,6 +115,7 @@ struct Prepared {
     module: Arc<PreparedModule>,
     request: Vec<u8>,
     objects: Option<OpenObjects>,
+    inbox: OpenInbox,
 }
 
 /// Copies of the stored objects that one command names, such as a file that
@@ -206,6 +208,7 @@ pub struct BashHandler {
     mounts: Vec<MountSpec>,
     tools: WasiExecHandler,
     objects: PathBuf,
+    inbox: PathBuf,
     /// The compiled shell. Compiling takes longer than most commands.
     module: Mutex<Option<(Digest, Arc<PreparedModule>)>>,
 }
@@ -213,8 +216,10 @@ pub struct BashHandler {
 impl BashHandler {
     pub fn new(store: Arc<Store>, mounts: Vec<MountSpec>, data_dir: PathBuf) -> Self {
         let objects = data_dir.join("shell-objects");
+        let inbox = data_dir.join("shell-inbox");
         Self {
             objects,
+            inbox,
             tools: WasiExecHandler::new(Arc::clone(&store), mounts.clone(), data_dir),
             store,
             mounts,
@@ -286,12 +291,28 @@ impl BashHandler {
             .filter(|tool| tool.kind != MODEL_CHILD_KIND && tool.kind != BASH_KIND)
             .collect();
         let (shell, module) = self.shell(invocation).await?;
-        let (store, command, base) = (Arc::clone(&self.store), input.command.clone(), self.objects.clone());
-        let objects = tokio::task::spawn_blocking(move || OpenObjects::open(&store, &command, &base))
-            .await
-            .map_err(|error| PrepareError::Fault(error.into()))??;
+        let (store, command, base, inbox_base, agent_id) = (
+            Arc::clone(&self.store),
+            input.command.clone(),
+            self.objects.clone(),
+            self.inbox.clone(),
+            invocation.task.agent_id,
+        );
+        let (objects, inbox) = tokio::task::spawn_blocking(move || {
+            let objects = OpenObjects::open(&store, &command, &base)?;
+            let inbox = OpenInbox::open(
+                &store,
+                agent_id,
+                &inbox_base,
+                Duration::from_secs(2 * MAX_TIMEOUT_SECS),
+            )?;
+            Ok::<_, PrepareError>((objects, inbox))
+        })
+        .await
+        .map_err(|error| PrepareError::Fault(error.into()))??;
         let mut mounts = self.mounts.clone();
         mounts.extend(objects.as_ref().map(OpenObjects::mount));
+        mounts.push(inbox.mount());
         let request = guest_request(
             &with_guest_paths(&input.command, self.store.cas.base()),
             &mounts,
@@ -311,6 +332,7 @@ impl BashHandler {
             module,
             request: serde_json::to_vec(&request).map_err(|error| PrepareError::Fault(error.into()))?,
             objects,
+            inbox,
         })
     }
 
@@ -368,7 +390,7 @@ impl BashHandler {
         runtime: Arc<dyn ChildToolRuntime>,
         prepared: Prepared,
     ) -> Result<(Value, OperationOutcome, EffectStatus)> {
-        let Prepared { frozen, module, request, objects } = prepared;
+        let Prepared { frozen, module, request, objects, inbox } = prepared;
         let (host, guest) = shenko_wasm::host_stream_pair().context("connect the shell stream")?;
         let stop = WasiCancellation::default();
         // The guest thread also stops when this future is dropped.
@@ -379,6 +401,7 @@ impl BashHandler {
             let (mounts, stop) = (frozen.mounts.clone(), stop.clone());
             move || {
                 let _objects = objects;
+                let _inbox = inbox;
                 run_guest(&module, mounts, request, guest, timeout + WIND_DOWN, stop)
             }
         });
@@ -852,6 +875,8 @@ bash call), browser close (2). You have your own browser tab, but cookies and lo
 with others. An unknown command exits with 127. Files under /home stay between calls; \
 variables, cd, functions and /tmp do not. A stored object, such as a file that someone sent you, is \
 the read-only file /objects/<the 64 digits of its blake3 number> in a command that writes this path. \
+Recent received attachments are also mounted read-only under /inbox/ with short filenames and \
+/inbox/index.json (mapping each file to its blake3 digest and /objects/<64hex> path). \
 Other files of this computer are not here.";
 
 #[cfg(test)]
@@ -1162,8 +1187,18 @@ mod tests {
                 Ok(objects) => objects,
                 Err(_) => anyhow::bail!("the objects did not open"),
             };
+            let inbox = match OpenInbox::open(
+                &fixture.store,
+                fixture.invocation.task.agent_id,
+                &fixture.handler.inbox,
+                Duration::from_secs(2 * MAX_TIMEOUT_SECS),
+            ) {
+                Ok(inbox) => inbox,
+                Err(_) => anyhow::bail!("the inbox did not open"),
+            };
             let mut mounts = fixture.handler.mounts.clone();
             mounts.extend(objects.as_ref().map(OpenObjects::mount));
+            mounts.push(inbox.mount());
             let request =
                 guest_request(&with_guest_paths(command, fixture.store.cas.base()), &mounts,
                     &runtime.shell_tools(&tools), timeout_secs, fixture.child);
@@ -1172,7 +1207,7 @@ mod tests {
                 child_task_id: Some(fixture.child), tools,
             };
             let prepared = Prepared {
-                frozen, module: Arc::clone(&module), request: serde_json::to_vec(&request)?, objects,
+                frozen, module: Arc::clone(&module), request: serde_json::to_vec(&request)?, objects, inbox,
             };
             // Each command line is its own operation in real use.
             let mut invocation = fixture.invocation();
