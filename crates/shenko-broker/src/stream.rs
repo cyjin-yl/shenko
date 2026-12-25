@@ -25,7 +25,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use shenko_types::{
     ids::EntityId,
-    output::{OutputSource, control_line_content},
+    output::{OutputSource, TURN_END, control_line_content},
 };
 
 use crate::request::{InferenceResponse, ProviderBinding, TerminationEvidence, TokenUsage};
@@ -225,6 +225,9 @@ impl Default for StreamIdentity {
 /// marker or projecting only a reply body); committed text remains the
 /// complete decoder's projection.
 pub struct ControlGate {
+    /// Everything is the provider's own visible body except the line that
+    /// ends the turn. The committed text never carries that line.
+    only_turn_end: bool,
     source: String,
     line_start: usize,
     published: usize,
@@ -233,6 +236,7 @@ pub struct ControlGate {
 impl Default for ControlGate {
     fn default() -> Self {
         Self {
+            only_turn_end: false,
             source: String::new(),
             line_start: 0,
             published: 0,
@@ -243,6 +247,19 @@ impl Default for ControlGate {
 impl ControlGate {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn turn_end_only() -> Self {
+        Self { only_turn_end: true, ..Self::default() }
+    }
+
+    /// Whether the unfinished line may still turn out to be hidden.
+    fn holds(&self, pending: &str) -> bool {
+        if self.only_turn_end {
+            control_line_content(pending).is_some_and(|content| TURN_END.starts_with(content.trim_end()))
+        } else {
+            may_be_control(pending)
+        }
     }
 
     /// Feed a text delta and receive the publishable pieces.
@@ -261,7 +278,7 @@ impl ControlGate {
         }
 
         let pending = &self.source[self.line_start..];
-        if !pending.is_empty() && !may_be_control(pending) {
+        if !pending.is_empty() && !self.holds(pending) {
             published.push(self.source[self.published..].to_owned());
             self.published = self.source.len();
         }
@@ -292,6 +309,10 @@ impl ControlGate {
         let Some(content) = control_line_content(trimmed) else {
             return Some(prose());
         };
+
+        if self.only_turn_end && content.trim_end() != TURN_END {
+            return Some(prose());
+        }
 
         // Keep the gate's cheap candidate rule, but leave the final control /
         // literal decision to the same classifier used by complete decoders.
@@ -377,6 +398,7 @@ impl BoundedStreamPublisher {
         journal: Option<Arc<dyn StreamJournalSink>>,
         public: Option<Arc<dyn PublicStreamSink>>,
     ) -> Self {
+        let gate = if identity.literal_content { ControlGate::turn_end_only() } else { ControlGate::new() };
         Self {
             request_id,
             identity,
@@ -395,7 +417,7 @@ impl BoundedStreamPublisher {
                 public_text: String::new(),
                 first_at_ms: 0,
                 last_at_ms: 0,
-                gate: ControlGate::new(),
+                gate,
                 opened: false,
                 terminal_sent: false,
             }),
@@ -457,17 +479,11 @@ impl BoundedStreamPublisher {
             }
         }
         if let StreamEvent::TextDelta { text } = &event {
-            if self.identity.literal_content {
-                // The web reads the provider's own visible body, without the
-                // control gate. Every chunk is one durable commit, so it
-                // leaves with its batch and not per token.
-                state.public_text.push_str(text);
-            } else {
-                // Gated content stays invisible until the gate releases it;
-                // every released piece becomes visible with its batch.
-                for piece in state.gate.push(text) {
-                    state.public_text.push_str(&piece);
-                }
+            // Gated content stays invisible until the gate releases it. Every
+            // chunk is one durable commit, so a released piece leaves with its
+            // batch and not per token.
+            for piece in state.gate.push(text) {
+                state.public_text.push_str(&piece);
             }
         }
         if event.journalable() {
@@ -910,16 +926,19 @@ mod publisher_tests {
         assert_eq!(*sink.0.lock().expect("recorded chunks"),
             vec![(0, "你好呀\n".to_string()), (1, "再见".to_string())]);
 
-        // The provider's own body skips the gate and keeps the same batches.
+        // The provider's own body keeps its control-looking lines. Only the
+        // line that ends the turn never shows, however it is cut.
         let sink = Arc::new(Recorded::default());
         let publisher = BoundedStreamPublisher::new(
             EntityId::new(), StreamIdentity { literal_content: true, ..StreamIdentity::default() }, None,
             Some(Arc::clone(&sink) as Arc<dyn PublicStreamSink>));
         for at in 0..=STREAM_FLUSH_INTERVAL_MS as i64 { publisher.push(delta("字"), at)?; }
-        publisher.push(delta("[remember] 原文"), STREAM_FLUSH_INTERVAL_MS as i64 + 10)?;
+        for piece in ["\n[remember] 原文\n", "[en", "v]\n\n[e", "nd", "]"] {
+            publisher.push(delta(piece), STREAM_FLUSH_INTERVAL_MS as i64 + 10)?;
+        }
         publisher.finish(&TerminationEvidence::unknown(), STREAM_FLUSH_INTERVAL_MS as i64 + 20)?;
         assert_eq!(*sink.0.lock().expect("recorded chunks"),
-            vec![(0, "字".repeat(STREAM_FLUSH_INTERVAL_MS as usize + 1)), (1, "[remember] 原文".to_string())]);
+            vec![(0, "字".repeat(STREAM_FLUSH_INTERVAL_MS as usize + 1)), (1, "\n[remember] 原文\n[env]\n\n".to_string())]);
         Ok(())
     }
 
