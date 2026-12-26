@@ -934,19 +934,22 @@ def _parse_list_folders(data: list[Any]) -> list[dict[str, Any]]:
     folders: list[dict[str, Any]] = []
     pattern = re.compile(r'^\(([^)]*)\)\s+(?:"((?:\\.|[^"\\])*)"|NIL)\s+(.+)$')
     for item in data or []:
-        if isinstance(item, tuple):
-            line = item[0].decode("utf-8", errors="replace") + " " + item[1].decode("utf-8", errors="replace")
-        elif isinstance(item, bytes):
-            line = item.decode("utf-8", errors="replace")
+        # imaplib 把字面量长度留在响应行里，名称原文单独返回。
+        if isinstance(item, tuple) and len(item) == 2:
+            line, literal = item
         else:
+            line, literal = item, None
+        if not isinstance(line, bytes):
             continue
-        match = pattern.match(line.strip())
+        match = pattern.fullmatch(line.decode("utf-8", errors="replace").strip())
         if not match:
             continue
-        flags = [f for f in match.group(1).split() if f]
+        flags = match.group(1).split()
         delimiter = match.group(2) if match.group(2) is not None else "/"
-        raw_name = match.group(3).strip()
-        if raw_name.startswith('"') and raw_name.endswith('"') and len(raw_name) >= 2:
+        raw_name = match.group(3)
+        if isinstance(literal, bytes) and re.fullmatch(r"\{\d+\}", raw_name):
+            raw_name = literal.decode("utf-8", errors="replace")
+        elif raw_name.startswith('"') and raw_name.endswith('"') and len(raw_name) >= 2:
             raw_name = raw_name[1:-1].replace('\\"', '"').replace("\\\\", "\\")
         folders.append({
             "name": imap_utf7_decode(raw_name),
@@ -1004,13 +1007,30 @@ def _mailbox_scope_segment(folder: str, uidvalidity: str) -> str:
     return f"{slug}-{digest}-v{uv}"
 
 
+def _attachment_destinations(attachments: list[dict[str, Any]]) -> list[tuple[dict[str, Any], str]]:
+    """先按整封邮件的顺序分配目标名，保证分批保存时同名附件也有稳定的路径。"""
+    used_names: set[str] = set()
+    allocated: list[tuple[dict[str, Any], str]] = []
+    for idx, att in enumerate(attachments, start=1):
+        filename = _sanitize_attachment_filename(att["filename"], att["content_type"], idx)
+        candidate = filename
+        base_stem, base_dot, base_ext = _split_attachment_ext(filename)
+        counter = 2
+        while candidate.lower() in used_names:
+            candidate = _fit_attachment_filename(base_stem, f"-{counter}", base_dot, base_ext)
+            counter += 1
+        used_names.add(candidate.lower())
+        allocated.append((att, candidate))
+    return allocated
+
+
 def _save_attachments_to_home(
     data_dir: Path,
     account_alias: str,
     folder: str,
     uidvalidity: str,
     uid: str,
-    attachments: list[dict[str, Any]],
+    selected: list[tuple[dict[str, Any], str]],
 ) -> list[dict[str, Any]]:
     managed_home = detect_managed_home_dir(data_dir)
     if managed_home is None:
@@ -1034,10 +1054,9 @@ def _save_attachments_to_home(
     except ValueError as exc:
         raise MailError("attachment destination escapes managed /home") from exc
 
-    used_names: set[str] = set()
     total_written = 0
     results: list[dict[str, Any]] = []
-    for idx, att in enumerate(attachments, start=1):
+    for att, candidate in selected:
         payload: bytes = att["payload"]
         size = len(payload)
         meta: dict[str, Any] = {
@@ -1057,15 +1076,6 @@ def _save_attachments_to_home(
             )
             results.append(meta)
             continue
-
-        filename = _sanitize_attachment_filename(att["filename"], att["content_type"], idx)
-        candidate = filename
-        base_stem, base_dot, base_ext = _split_attachment_ext(filename)
-        counter = 2
-        while candidate.lower() in used_names:
-            candidate = _fit_attachment_filename(base_stem, f"-{counter}", base_dot, base_ext)
-            counter += 1
-        used_names.add(candidate.lower())
 
         target = dest_dir / candidate
         if target.is_symlink():
@@ -1382,12 +1392,20 @@ def list_mail(data_dir: Path, arguments: dict[str, Any]) -> dict[str, Any]:
                     if len(messages) < limit:
                         messages.append(summary)
             total_matched = matched_total
-            search_incomplete = len(uids) > len(scanned_uids)
+            omitted_matches = matched_total > len(messages)
+            search_incomplete = len(uids) > len(scanned_uids) or omitted_matches
+            if omitted_matches:
+                # before_uid 为开区间，不能越过已匹配但尚未返回的邮件。
+                next_before_uid = messages[-1]["uid"]
+            elif search_incomplete:
+                next_before_uid = scanned_uids[-1]
+            else:
+                next_before_uid = None
             extra = {
                 "search_incomplete": search_incomplete,
                 "scanned_count": len(scanned_uids),
                 "total_candidates": len(uids),
-                "next_before_uid": scanned_uids[-1] if search_incomplete and scanned_uids else None,
+                "next_before_uid": next_before_uid,
             }
         else:
             total_matched = len(uids)
@@ -1538,14 +1556,13 @@ def save_attachments(data_dir: Path, arguments: dict[str, Any]) -> dict[str, Any
             raise MailError(f"message uid {uid} not found in folder {folder!r}")
         parsed = _parse_email_message(pairs[0][1])
 
-        selected: list[dict[str, Any]] = []
-        for idx, att in enumerate(parsed["attachments"], start=1):
-            if indices is not None and idx not in indices:
-                continue
-            if filenames is not None and att["filename"] not in filenames:
-                continue
-            selected.append(att)
-
+        destinations = _attachment_destinations(parsed["attachments"])
+        selected = [
+            (att, destination)
+            for idx, (att, destination) in enumerate(destinations, start=1)
+            if (indices is None or idx in indices)
+            and (filenames is None or att["filename"] in filenames)
+        ]
         attachments_meta: list[dict[str, Any]] = []
         if selected:
             attachments_meta = _save_attachments_to_home(
@@ -1570,6 +1587,15 @@ def save_attachments(data_dir: Path, arguments: dict[str, Any]) -> dict[str, Any
             conn.logout()
         except Exception:
             pass
+
+
+def _smtp_data_payload(msg: email.message.EmailMessage, international: bool) -> bytes:
+    """按 SMTP 的行结束符序列化，转义行首的点并追加 DATA 结束行。"""
+    wire = msg.as_bytes(policy=email.policy.SMTPUTF8 if international else email.policy.SMTP)
+    quoted = re.sub(br"(?m)^\.", b"..", wire)
+    if not quoted.endswith(b"\r\n"):
+        quoted += b"\r\n"
+    return quoted + b".\r\n"
 
 
 def send_mail(data_dir: Path, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1659,9 +1685,43 @@ def send_mail(data_dir: Path, arguments: dict[str, Any]) -> dict[str, Any]:
         })
 
     envelope_recipients = list(dict.fromkeys(to_list + cc_list + bcc_list))
-    conn = _connect_smtp(account, timeout=45.0, secrets=store.secrets)
+    post_data_started = False
+    conn: smtplib.SMTP | None = None
     try:
-        refused = conn.send_message(msg, from_addr=account.address, to_addrs=envelope_recipients)
+        conn = _connect_smtp(account, timeout=45.0, secrets=store.secrets)
+        international = not all(addr.isascii() for addr in [account.address, *envelope_recipients])
+        if international and not conn.has_extn("smtputf8"):
+            raise MailError("SMTP server does not advertise SMTPUTF8 but one or more addresses require it")
+        # 密送地址仅用于信封，构建邮件时不写入 Bcc 头。
+        payload = _smtp_data_payload(msg, international)
+        mail_options = ["SMTPUTF8", "BODY=8BITMIME"] if international else []
+        code, resp = conn.mail(account.address, mail_options)
+        if code != 250:
+            raise smtplib.SMTPSenderRefused(code, resp, account.address)
+        refused: dict[str, tuple[int, bytes]] = {}
+        for recipient in envelope_recipients:
+            code, resp = conn.rcpt(recipient)
+            if code not in (250, 251):
+                refused[recipient] = (code, resp)
+            if code == 421:
+                raise smtplib.SMTPRecipientsRefused(refused)
+        if len(refused) == len(envelope_recipients):
+            raise smtplib.SMTPRecipientsRefused(refused)
+
+        code, resp = conn.docmd("DATA")
+        if code != 354:
+            raise smtplib.SMTPDataError(code, resp)
+        # 收到 354 后才发送正文。此后只有明确的最终回复能确认接受或拒绝。
+        post_data_started = True
+        conn.send(payload)
+        code, resp = conn.getreply()
+        if 400 <= code < 600:
+            post_data_started = False
+            raise smtplib.SMTPDataError(code, resp)
+        if code != 250:
+            raise smtplib.SMTPException(f"Unexpected final SMTP DATA reply: {code} {resp!r}")
+        post_data_started = False
+
         note = "Message accepted by SMTP server."
         if refused:
             note = f"Message sent with partial refusals: {', '.join(sorted(refused.keys()))}"
@@ -1678,13 +1738,35 @@ def send_mail(data_dir: Path, arguments: dict[str, Any]) -> dict[str, Any]:
         }
     except MailError:
         raise
+    except (smtplib.SMTPException, OSError) as exc:
+        reason = redact_secrets(str(exc) or type(exc).__name__, store.secrets)
+        if post_data_started:
+            return {
+                "outcome": "unknown",
+                "delivery_status": "unknown",
+                "message_id": message_id,
+                "account": account.alias,
+                "to": to_list,
+                "subject": subject,
+                "stage": "post_data_ack",
+                "reason": reason,
+                "note": (
+                    "SMTP DATA was transmitted before the connection dropped; check the Sent "
+                    "folder for this message_id before retrying to avoid duplicate sends."
+                ),
+            }
+        raise MailError(f"mail.send failed: {reason}") from None
     except Exception as exc:
         raise MailError(redact_secrets(f"mail.send failed: {exc}", store.secrets)) from None
     finally:
-        try:
-            conn.quit()
-        except Exception:
-            pass
+        if conn is not None:
+            try:
+                if post_data_started:
+                    conn.close()
+                else:
+                    conn.quit()
+            except Exception:
+                pass
 
 
 def _find_trash_folder(conn: imaplib.IMAP4, configured: str | None) -> str | None:

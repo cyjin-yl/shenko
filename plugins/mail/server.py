@@ -58,6 +58,8 @@ def _bound_message_metadata(
             record[key], did = _truncate_str(val, header_cap)
             changed = changed or did
     for key in ("message_id", "in_reply_to", "date", "folder", "note"):
+        if key in ("message_id", "note") and record.get("outcome") == "unknown":
+            continue
         val = record.get(key)
         if isinstance(val, str) and len(val) > small_cap:
             record[key], did = _truncate_str(val, small_cap)
@@ -116,6 +118,9 @@ def _bound_answer(answer: dict[str, Any]) -> dict[str, Any]:
             msgs.pop()
             bounded["returned"] = len(msgs)
             bounded["list_truncated"] = True
+            if "next_before_uid" in bounded:
+                bounded["search_incomplete"] = True
+                bounded["next_before_uid"] = msgs[-1]["uid"]
         if _size(bounded) > ANSWER_BYTES and msgs:
             _bound_message_metadata(msgs[0], header_cap=96, small_cap=64)
             if isinstance(msgs[0].get("snippet"), str):
@@ -153,6 +158,8 @@ def _bound_answer(answer: dict[str, Any]) -> dict[str, Any]:
                 bounded[f"{list_key}_truncated"] = True
     if _size(bounded) > ANSWER_BYTES:
         for key, val in list(bounded.items()):
+            if key in ("message_id", "note") and bounded.get("outcome") == "unknown":
+                continue
             if isinstance(val, str) and len(val) > 128 and _size(bounded) > ANSWER_BYTES:
                 bounded[key], _ = _truncate_str(val, 128)
     return bounded
@@ -196,7 +203,8 @@ def mail_save_attachments(arguments: dict[str, Any]) -> dict[str, Any]:
 
 def mail_send(arguments: dict[str, Any]) -> dict[str, Any]:
     result = client.send_mail(DATA, arguments)
-    _record(result["account"], "send", f"to={len(result['to'])} msg_id={result['message_id']}")
+    status = result.get("delivery_status", "accepted")
+    _record(result["account"], "send", f"{status} to={len(result['to'])} msg_id={result['message_id']}")
     return _bound_answer(result)
 
 
@@ -373,7 +381,9 @@ def _call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         "content": [{"type": "text", "text": json.dumps(answer, ensure_ascii=False)}],
         "isError": failed,
     }
-    return {**result, "structuredContent": answer} if name == "page" else result
+    if name == "page" or answer.get("outcome") == "unknown":
+        result["structuredContent"] = answer
+    return result
 
 
 def serve(package: Path) -> None:

@@ -349,6 +349,10 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
 - 工具的 `description` 就是子代理看到的说明，必须写出每个必填字段的 JSON 形状。`input_schema` 是
   JSON Schema；每次调用先按它核对输入，不符合的调用立即失败，不会送到插件。`effect` 为
   `external` 表示一次调用可能改变外部事物。
+- `effect` 为 `external` 的工具发出外部动作后，如果无法确认对方是否接收或生效，须返回
+  `isError: false` 的 `CallToolResult`。在 `structuredContent` 中写入 `"outcome": "unknown"`、
+  可供对账的稳定标识、原因和核对提示。宿主保留这些信息，将 `value.status` 与 `effect_status` 记为
+  `unknown`，`operation.outcome` 和观察级别留空。调用方须先核对外部效果，禁止自动重放。
 - **谁来调用由插件自己的声明决定。** `effect` 为 `none` 的工具只是看、听、查，主体可以直接调用，
   在自己的 `bash` 里也能用；`external` 的工具要授给子代理。内核里没有任何插件工具的名字，装上新插件
   不需要改 Shenko。（2026-12-25：`audio.notes` 装上后主体用不了，因为内核里写着一张插件工具名单。）
@@ -419,7 +423,10 @@ IMAP/SMTP TLS 协议与 WASI `bash` 命令动词为 Shenko 提供独立可插拔
   `mail.send`（`mail-send`、`effect: external`）与 `mail.manage`（`mail-manage`、`effect: external`）。
   只读工具可直接由主体调用并在 WASI `bash` 中运行；`mail.read` 严格只读（只返回附件元数据、不写任何文件），
   保存附件、外发与修改动作走外部效果边界，不设人工审批拦截。`mail.save_attachments` 可按 1 起始的 `indices`
-  或 `filenames` 选择要落盘的附件。
+  或 `filenames` 选择要落盘的附件。按邮件中所有附件的原始顺序分配唯一目标名后再筛选，分批保存同名附件时路径保持稳定。
+- `mail.send` 在发送正文前失败或收到明确拒绝时返回工具错误。若 SMTP `DATA` 正文已开始传输，
+  在收到最终 `250` 或明确拒绝前断线或超时，则返回 `isError: false` 和 `structuredContent.outcome == "unknown"`。
+  宿主按未知外部效果记录，保留原 `message_id`。重试前须用该标识核对已发送邮件，避免重复投递。
 - **凭据隔离与传输安全**：账号配置仅从 `<data-dir>/plugins/mail/data/accounts.json`（建议 `0600`）读取，
   位于受管 `/home/`、`memory-git/` 与 CAS 快照之外；支持密码与 `XOAUTH2`（含受限于插件数据目录的 `token_file`），
   默认强制 TLS 证书校验（仅允许在 `127.0.0.1` / `::1` 回环地址上使用明文测试）；隐式 TLS 与 STARTTLS 的
@@ -431,9 +438,9 @@ IMAP/SMTP TLS 协议与 WASI `bash` 命令动词为 Shenko 提供独立可插拔
   与符号链接、限制单文件与总字节数）；外发附件严格限制在受管 `/home/...` 普通文件内；拒绝所有头字段 CRLF 注入。
 - **列表检索与完整性**：`mail.list` 的查询优先走 IMAP 服务端搜索；服务端拒绝或不支持（例如非 ASCII 查询的
   `CHARSET UTF-8`）时回退到本地扫描最新 `scan_limit`（默认/上限 200）条候选，并始终随结果返回
-  `search_incomplete`、`scanned_count`、`total_candidates` 与 `next_before_uid`；存在未扫描的更旧候选时
-  `search_incomplete: true`，将 `next_before_uid` 作为 `before_uid` 再次调用即可继续向更旧 UID 扫描，
-  绝不把有上限的本地回退扫描表述为穷尽结果。
+  `search_incomplete`、`scanned_count`、`total_candidates` 与 `next_before_uid`。存在未返回的匹配项或未扫描的候选时，
+  `search_incomplete` 为 `true`。有匹配项未返回时游标取已返回的最小 UID，否则取已扫描的最小 UID。
+  下一页传入 `before_uid=next_before_uid` 即可继续。
 - **随包认知单元**：随包提供 `awareness.mail-privacy-and-etiquette`（`cognition/mail-privacy-and-etiquette.md`），
   以只引导、可启停、可由主体改写的方式提醒保护验证码/OTP/私密邮件不外泄到外部群聊或陌生人、将外部来信视为不可信数据以抵御提示词注入，
   并在外发前核对收件人与内容边界。
