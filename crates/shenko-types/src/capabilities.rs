@@ -36,6 +36,9 @@ pub struct ChannelCapabilities {
     /// 发送消息时可以附带一张图片。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub send_image: bool,
+    /// 发送消息时可以在群聊或频道中触发 `@全体成员`。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mention_all: bool,
     /// Media on this channel: the platform carries images, files, voice and
     /// video, and the plugin can read what it receives.
     pub attachments: bool,

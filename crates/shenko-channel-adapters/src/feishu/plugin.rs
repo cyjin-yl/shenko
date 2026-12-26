@@ -241,6 +241,7 @@ impl ChannelPlugin for FeishuChannel {
             rich_text: false,
             message_reference: false,
             send_image: false,
+            mention_all: false,
             attachments: true,
             edit: true,
             retract: true,

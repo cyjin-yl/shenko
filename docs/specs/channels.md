@@ -357,6 +357,14 @@ WebUI 通道的 `PublicationTarget` 指向浏览器会话而非外部 IM 平台�
 - 收到的合并转发由平台展开成一段文字。其中的图片和被引用的图片都作为普通附件取回；签名下载地址不进正文，只认平台自己的媒体域名。
 - 平台没有机器人发送合并转发的接口，因此不提供这个能力。NapCat 暂不提供发图。
 
+<a id="qq-official-mention-all-and-target-guard"></a>
+### QQ 官方：出站 `@全体成员` 与网页伪目标校验（2026-12-26）
+
+- `ChannelCapabilities.mention_all` 为 `true` 的渠道在发送工具参数表中暴露可选布尔字段 `mention_all`（默认 `false`），`PublicationTarget.mention_all` 随之封存并在 S1 核验；不具备该能力的渠道不暴露该参数。
+- QQ 官方插件在群聊与频道发送时将 `mention_all: true`（或正文开头 `@全体成员` / `@all` / `@everyone` / `<qqbot-at-everyone />`）归一化为官方 OpenAPI v2 标记 `<qqbot-at-everyone />`（去重且保持纯文本 `msg_type: 0`，附带图片时保留在 `content` 说明文字中）；单聊（`qqo-private`）与撤回在发往平台前直接拒绝 `mention_all: true`。
+- 当平台返回 `40034142`（群内今日 `@全体成员` 配额用完）或 `40034143`（机器人缺少群管理员 `@全体成员` 权限）时，保留未改动的原始回执 `raw` 并在 `ChannelReceipt.detail` 附带明确中文说明。
+- QQ 官方插件在解析与发送前拒绝 `web` / `webui` / `owner` / `local` / `ui` 等非 QQ 伪目标，明确提示网页直聊回复只需直接输出可见正文，不需要调用外部渠道发送工具。
+
 <a id="spec-57-15"></a>
 <!-- migrated-contract: SPEC:57.15 -->
 ## 57.15 通道优先级的现行读法（2026-11-09）
