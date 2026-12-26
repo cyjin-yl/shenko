@@ -1,0 +1,4366 @@
+{
+  "utc": "2026-12-26T08:04:56Z",
+  "seed": 53320261227,
+  "samples_per_scenario": 16,
+  "threshold": 0.85,
+  "model_id": "qwen4-35b-a3b-cyber",
+  "endpoint": "本地 vLLM（地址已脱敏）",
+  "models_response_sha256": "22b9cb35b9410efc399451d3d638c3d6bf61b3ae793c0f26b4da9cd2e517fc00",
+  "baseline": "6ff98ba44fe8d4b5b297a0c0c3f9b8c8c687c006",
+  "enabled": "4187cb2240fc69e1a43d6147e76325c829c6452e",
+  "dimensions": [
+    672,
+    448
+  ],
+  "patch_px": 28,
+  "patches": 384,
+  "temperature": 0,
+  "concurrency": 1,
+  "interval_seconds": 1,
+  "rubric": "回复去首尾空白后逐字匹配，保留大小写和单位。",
+  "scope": "合成 Store 事件经真实 SnapCompact.prepare 生成的配对帧。只测视觉召回，不测完整主体回合。",
+  "results": [
+    {
+      "id": 0,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 4 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "read_batch_563",
+      "answer": "read_batch_563",
+      "hit": true,
+      "prompt_sha256": "b73dfe460f9c8d9a5e5b90a40299ae2f7edadeb3bcc81fbdac9780d2878d91e0",
+      "png_sha256": "c3bcf38bfc7e047b70c38834327dcc126c295e56af08ada3d7abacce5c6ac961",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.5733e-05,
+          "prefill_s": 0.330109506,
+          "decode_s": 0.021723526,
+          "inference_s": 0.351833032,
+          "ttft_s": 0.330155239
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 0,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 4 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "read_batch_563",
+      "answer": "read_batch_563",
+      "hit": true,
+      "prompt_sha256": "4f4dd615431990fe4cf4b75631b99d4cf93f0d3507259247b7e0eab84a15b327",
+      "png_sha256": "e23eb671b9ebf596b6ce51f8c5d2a5940bee68189fff1be9424a52faa39ec14f",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.7753e-05,
+          "prefill_s": 0.328938394,
+          "decode_s": 0.021699664,
+          "inference_s": 0.350638058,
+          "ttft_s": 0.328986147
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 1,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 4 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "929.7 ms",
+      "answer": "929.7 ms",
+      "hit": true,
+      "prompt_sha256": "90528587463e796a73e9735b9d5d012096a6a9cab135c9ed2bd0235ef8dfcdf5",
+      "png_sha256": "80548d1c60c161c556a4678c02cc6fe123717e8b137264e7d94a6ccf5c2ad3a9",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.2222e-05,
+          "prefill_s": 0.334299316,
+          "decode_s": 0.02162435,
+          "inference_s": 0.355923666,
+          "ttft_s": 0.334351538
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 1,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 4 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "929.7 ms",
+      "answer": "**929.7 ms**",
+      "hit": false,
+      "prompt_sha256": "42a4972f3782bd1e8fd828c40b50a6253abc68418c881980bf7bb31893c41090",
+      "png_sha256": "25775f45832c6b7057d256d6194a1d0148d32712bf04a4115b3d9a11253eacce",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 9,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.3502e-05,
+          "prefill_s": 0.325641553,
+          "decode_s": 0.021542435,
+          "inference_s": 0.347183988,
+          "ttft_s": 0.325685055
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 2,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第4车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "云台",
+      "answer": "云台",
+      "hit": true,
+      "prompt_sha256": "e0509c0351f34ab19c730c086ce771919dd33fd4710ecb04c1ec64faa9b31840",
+      "png_sha256": "49a41d62047183d6ed2b95c1940daa223b73726d301d7dd29ba04891e84a95dc",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.7533e-05,
+          "prefill_s": 0.313038774,
+          "decode_s": 0.01071902,
+          "inference_s": 0.323757794,
+          "ttft_s": 0.313096307
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 2,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第4车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "云台",
+      "answer": "云台",
+      "hit": true,
+      "prompt_sha256": "6fb0b93d331b5f3dff38b95d1d9dbad23697e7526213c8ae70ed8962cea7eeef",
+      "png_sha256": "199cba73d4864d3c8f05251668ef07f31b0ca130dea0dec6cbef2f4e84ea1ef0",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.5122e-05,
+          "prefill_s": 0.309106539,
+          "decode_s": 0.010613355,
+          "inference_s": 0.319719894,
+          "ttft_s": 0.309151661
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 3,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "红色",
+      "answer": "红色",
+      "hit": true,
+      "prompt_sha256": "23d2e045d5bb8b4351f89df16374147c1dc75decbdb88cf08db4127e2af90ca4",
+      "png_sha256": "e2027a31999dc722005feb46505dd3485063670d6317915f060c58eff56b5da1",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.5912e-05,
+          "prefill_s": 0.321802323,
+          "decode_s": 0.01072022,
+          "inference_s": 0.332522543,
+          "ttft_s": 0.321848235
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 3,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "红色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "6355be315a74786b0f0db24718ed9f01525920517b4fe1583eb16af69971588b",
+      "png_sha256": "d1ba9cdbb4e686486fa523a100d9ccd1c27bc92b5e21b31445dff33bff810435",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 6.2443e-05,
+          "prefill_s": 0.316630013,
+          "decode_s": 0.010517249,
+          "inference_s": 0.327147262,
+          "ttft_s": 0.316692456
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 4,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "CAMERA",
+      "answer": "CAMERA",
+      "hit": true,
+      "prompt_sha256": "26df9bf78839758f31bc0fd51def9d259f469c5efa2b4b9481c5223fb5b5920e",
+      "png_sha256": "048ee4e8516f8b96fe11719bc15143edd046c36307790ddfe794bee3a25a82bf",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.5833e-05,
+          "prefill_s": 0.312628443,
+          "decode_s": 0.010797023,
+          "inference_s": 0.323425466,
+          "ttft_s": 0.312674276
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 4,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "CAMERA",
+      "answer": "CAMERA",
+      "hit": true,
+      "prompt_sha256": "b77688f54acbfaddf20b37ecf40d2e76cd1d31a584b8c18d973781da03943fb7",
+      "png_sha256": "4869614773a3069a68c0dafb095bf4a79ca80407b532190dac2dabd14d9f846d",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 9.3325e-05,
+          "prefill_s": 0.31218278,
+          "decode_s": 0.010565832,
+          "inference_s": 0.322748612,
+          "ttft_s": 0.312276105
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 5,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 2 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_port_783",
+      "answer": "fetch_port_783",
+      "hit": true,
+      "prompt_sha256": "7e4607b034e0f16c00f53277fa20854694a8338167fade69ae5cb58506426379",
+      "png_sha256": "d6fbfc6b6d99f76671c991e96880c8aa11e8b525771a4bfe20ef88865e2ff134",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.5762e-05,
+          "prefill_s": 0.325800672,
+          "decode_s": 0.021770567,
+          "inference_s": 0.347571239,
+          "ttft_s": 0.325846434
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 5,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 2 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_port_783",
+      "answer": "fetch_port_783",
+      "hit": true,
+      "prompt_sha256": "c52bc615602cbd49665daa86fc20fbf27f63578c0b0297bacb5248e96dc3e6d9",
+      "png_sha256": "6d6f545c82f3654f4c7b468fd9bc252d74542c555ab44d1b931012e7d76f47eb",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.2713e-05,
+          "prefill_s": 0.326053354,
+          "decode_s": 0.021745857,
+          "inference_s": 0.347799211,
+          "ttft_s": 0.326106067
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 6,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 2 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "95.1 kg",
+      "answer": "**95.1 kg**",
+      "hit": false,
+      "prompt_sha256": "be978494e14998b91e4e5d1ad53c5cd6bd1ec867477d9ae3ee38fb5c69c73e97",
+      "png_sha256": "1835e5afb86a32a1063bc316e190eb1aac3507c3e8e49d93379e3c7b56f52820",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 8,
+        "total_tokens": 357,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.2312e-05,
+          "prefill_s": 0.325132176,
+          "decode_s": 0.021663792,
+          "inference_s": 0.346795968,
+          "ttft_s": 0.325174488
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 6,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 2 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "95.1 kg",
+      "answer": "站点 2 读数 95.1 kg 记录已提交",
+      "hit": false,
+      "prompt_sha256": "6720b8491c2014a4f2b336fd9081543dc0fa8d02dd5c26e5c0890ae2724584a6",
+      "png_sha256": "48715f593d2811acea93f1a524715510f89b498576b8170518a4030c8b32085c",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 16,
+        "total_tokens": 365,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 6.8894e-05,
+          "prefill_s": 0.330087145,
+          "decode_s": 0.044232231,
+          "inference_s": 0.374319376,
+          "ttft_s": 0.330156039
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 7,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第2车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "青竹",
+      "answer": "青竹",
+      "hit": true,
+      "prompt_sha256": "740d519a1bbe79577fea55c2e3234090de816546984c61e5bafd2d7d291620e7",
+      "png_sha256": "2350e489bcee24c7b47550e6cf0b6771885a0f52d5080e93262f60387ed9c601",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 6.0403e-05,
+          "prefill_s": 0.310561036,
+          "decode_s": 0.010709429,
+          "inference_s": 0.321270465,
+          "ttft_s": 0.310621439
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 7,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第2车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "青竹",
+      "answer": "青竹",
+      "hit": true,
+      "prompt_sha256": "5c62b91f0287c6a7f4a568c55edc4b096177b0e8c9393795a456ed9f3801aa62",
+      "png_sha256": "91cf3f95c90c77c270682eb7cea3473fd018a30a28bd9cfdc1c447447623b660",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.5203e-05,
+          "prefill_s": 0.31946226,
+          "decode_s": 0.010852698,
+          "inference_s": 0.330314958,
+          "ttft_s": 0.319517463
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 8,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "蓝色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "2272c12bb3ddbd576f3a23ab3b0e8fa124ababbec2e0d2253c01cef05253ba1c",
+      "png_sha256": "89684bef605a097dba46ca5c919f49802d69844f0d6cee03f9d225f767a60e96",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.0832e-05,
+          "prefill_s": 0.324578187,
+          "decode_s": 0.010657347,
+          "inference_s": 0.335235534,
+          "ttft_s": 0.324619019
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 8,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "蓝色",
+      "answer": "蓝色",
+      "hit": true,
+      "prompt_sha256": "bc9647d2b28e60c65e2601eff65d4b2f28777c263827a72698aa9b00912a08bc",
+      "png_sha256": "8addce8c6cfd6126aed755cbde27295d9637b00a02a433ed09308bd6b96ef8c1",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.2842e-05,
+          "prefill_s": 0.324777717,
+          "decode_s": 0.0107113,
+          "inference_s": 0.335489017,
+          "ttft_s": 0.324820559
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 9,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "APPLE",
+      "answer": "APPLE",
+      "hit": true,
+      "prompt_sha256": "b311f59666874f40a17525510185114f2a80e55a3c8855c9ef6bedecfbd789f8",
+      "png_sha256": "0e4dcb278599ffc45e856643a0e14ae0398d60364692a78b61454938fa0caa41",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 2,
+        "total_tokens": 344,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.1453e-05,
+          "prefill_s": 0.314304152,
+          "decode_s": 0.010986273,
+          "inference_s": 0.325290425,
+          "ttft_s": 0.314355605
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 9,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "APPLE",
+      "answer": "APPLE",
+      "hit": true,
+      "prompt_sha256": "d3e7097faa635f32fff267c8ad7404f5b0c034da7a8bf2f9fb96f4be830437ed",
+      "png_sha256": "e699880b645293f16aa2f25e4e5eb3e7950396687df4c3a87fcfbd65d9c74c3d",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 2,
+        "total_tokens": 344,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.7063e-05,
+          "prefill_s": 0.317356711,
+          "decode_s": 0.010663878,
+          "inference_s": 0.328020589,
+          "ttft_s": 0.317413774
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 10,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 7 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_cache_141",
+      "answer": "fetch_cache_141",
+      "hit": true,
+      "prompt_sha256": "3a7c636a9cd7ba732c34bd1b22d68f4ef0b587158901eb4a161a2c4dec88a65c",
+      "png_sha256": "3d6be38d4127cefa8cbed5da170e848d7fb3df2f6801cacc6e6d675ba6f1b60d",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.8902e-05,
+          "prefill_s": 0.326236923,
+          "decode_s": 0.021587329,
+          "inference_s": 0.347824252,
+          "ttft_s": 0.326285825
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 10,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 7 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_cache_141",
+      "answer": "fetch_cache_141",
+      "hit": true,
+      "prompt_sha256": "987b2584470ac791e6b7677711d300b73a00f0b28f1cf5286b78604e8e7ec99c",
+      "png_sha256": "819fb1d2b6cdea0d0a08e17f5d7aea1a2e38c3c610926aeddce2d9875f6e1570",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.0652e-05,
+          "prefill_s": 0.330281226,
+          "decode_s": 0.021388777,
+          "inference_s": 0.351670003,
+          "ttft_s": 0.330321878
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 11,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 7 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "801.1 ms",
+      "answer": "801.1 ms",
+      "hit": true,
+      "prompt_sha256": "227d76f79c384a3c738efde1f96d2438990ca0c78c667be07a48cce4d4eaa836",
+      "png_sha256": "f63f4ff17c46dc8df90fc6d4aa72db7c985227a3296895f8f1d7920861733bc9",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.2912e-05,
+          "prefill_s": 0.328684762,
+          "decode_s": 0.021908184,
+          "inference_s": 0.350592946,
+          "ttft_s": 0.328727674
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 11,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 7 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "801.1 ms",
+      "answer": "**801.1 ms**",
+      "hit": false,
+      "prompt_sha256": "32e36ea3eaac5d22639d30d0fb549b1e6f2fd1504c1f749c3448f47e8567a39a",
+      "png_sha256": "f1cc8a761c14f97ee7a42808fd93536839c147909a1f2b63750d81b29c677b6c",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 9,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.1203e-05,
+          "prefill_s": 0.3353444,
+          "decode_s": 0.021509254,
+          "inference_s": 0.356853654,
+          "ttft_s": 0.335395603
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 12,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第7车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "星光",
+      "answer": "星光",
+      "hit": true,
+      "prompt_sha256": "2fa78891807bb3e9776303895fb6123659e40e8bb3a591102b528a9a5f845938",
+      "png_sha256": "3483b19d838a260ac076112d2c45b0be3794f26e863b1056c284034220808867",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.2062e-05,
+          "prefill_s": 0.31465791,
+          "decode_s": 0.010781113,
+          "inference_s": 0.325439023,
+          "ttft_s": 0.314699972
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 12,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第7车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "星光",
+      "answer": "星光",
+      "hit": true,
+      "prompt_sha256": "90b0754b682f10585d45f47635ec4cb2663a1c744e8b7f7ef4ca4031472c3803",
+      "png_sha256": "0ceb1aa58679f21624e3e536d0088953eb89bb54440b5ef2a6b7dd68859bc65c",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 6.7194e-05,
+          "prefill_s": 0.339995604,
+          "decode_s": 0.011035896,
+          "inference_s": 0.3510315,
+          "ttft_s": 0.340062798
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 13,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "绿色",
+      "answer": "绿色",
+      "hit": true,
+      "prompt_sha256": "b2bc48b115a7b6d7300c5ee92b4917daf3fe128b91ce85564cf7ac9005a5d6c9",
+      "png_sha256": "c104ee7cfdf598cf3cb71c6780e70ca89deeeb03b00d61a0d647553b96674003",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.3033e-05,
+          "prefill_s": 0.323201796,
+          "decode_s": 0.010775322,
+          "inference_s": 0.333977118,
+          "ttft_s": 0.323244829
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 13,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "绿色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "b7ebc6203dd9bfe93bbf09e6cbcca601398d88849e8f02636d45cdd9927767b9",
+      "png_sha256": "362ab55209191b040a9e3a7b9be268d65bda5f514ae53494c49633321dbc6117",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.3872e-05,
+          "prefill_s": 0.315714096,
+          "decode_s": 0.010528719,
+          "inference_s": 0.326242815,
+          "ttft_s": 0.315757968
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 14,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "GARDEN",
+      "answer": "GARDEN",
+      "hit": true,
+      "prompt_sha256": "19daab39817cbb26bf359f6a518beee4cba703b4383b0e7828226980111e7b06",
+      "png_sha256": "4e4e1efe7547b1b15d2948445efa22cbe217bd84eef8e0f583c6e9a4d91ba645",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 4,
+        "total_tokens": 346,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.3473e-05,
+          "prefill_s": 0.313572522,
+          "decode_s": 0.010297539,
+          "inference_s": 0.323870061,
+          "ttft_s": 0.313625995
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 14,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "GARDEN",
+      "answer": "GARDEN",
+      "hit": true,
+      "prompt_sha256": "cc53bd829ee89c81bca3228f3e9d33a67b6723eb674ef7bfb025a64d271f0cd5",
+      "png_sha256": "d59ef69cf90d0da727138a086ebfc6a0d255f892060ae6ceb5fc3df1e9cd7b4a",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 4,
+        "total_tokens": 346,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.3783e-05,
+          "prefill_s": 0.308518508,
+          "decode_s": 0.010220784,
+          "inference_s": 0.318739292,
+          "ttft_s": 0.308562291
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 15,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 4 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "read_batch_337",
+      "answer": "read_batch_337",
+      "hit": true,
+      "prompt_sha256": "1f2789a44b92fd75e3925898b728a11c4906bc0e689652477c26dc8db9153611",
+      "png_sha256": "2af74beed6c63a19aa1026f1917212b494b0bdcf786c55a22cad0384a0e898ba",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.3672e-05,
+          "prefill_s": 0.334630094,
+          "decode_s": 0.021783128,
+          "inference_s": 0.356413222,
+          "ttft_s": 0.334683766
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 15,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 4 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "read_batch_337",
+      "answer": "read_batch_337",
+      "hit": true,
+      "prompt_sha256": "89e66db5b15e148d3a2ca80be8c4bbb5a21a44d6abdd026e2d2822e43a19648d",
+      "png_sha256": "cef5df8ba15d9ed0ce032a056da86588b0a0eb66aed899789e3df1abd18f1fef",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.2822e-05,
+          "prefill_s": 0.32919686,
+          "decode_s": 0.021703654,
+          "inference_s": 0.350900514,
+          "ttft_s": 0.329239682
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 16,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 4 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "342.9 kg",
+      "answer": "**342.9 kg**",
+      "hit": false,
+      "prompt_sha256": "db22695172abfb49839ec8977cb92962122a00a993a0af39c926d1b12335a4fb",
+      "png_sha256": "74788d1a00262be8efdd3b916ab9871f97955de33cd1e5a13232b6d125ef2764",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 9,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.3122e-05,
+          "prefill_s": 0.331428566,
+          "decode_s": 0.021389078,
+          "inference_s": 0.352817644,
+          "ttft_s": 0.331471688
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 16,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 4 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "342.9 kg",
+      "answer": "342.9 kg",
+      "hit": true,
+      "prompt_sha256": "23cacd86981ebae1e76d5ff9dfef81f58563721a6726222279d54209e3e9017c",
+      "png_sha256": "5edf86a8048e86c9ce9893f5a6593ad8f28f435f59d139ee25692e47ffe447cb",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4062e-05,
+          "prefill_s": 0.333925796,
+          "decode_s": 0.021394909,
+          "inference_s": 0.355320705,
+          "ttft_s": 0.333969858
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 17,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第4车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "北门",
+      "answer": "北门",
+      "hit": true,
+      "prompt_sha256": "88c996776185c1a8aa5bf3781e30f519179a513efed0e3570307bfed7852c937",
+      "png_sha256": "d19d86c7673f09322afc0d63696f9b03e17960f6d2df87f7cb3f46e21f3086ab",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 8.6284e-05,
+          "prefill_s": 0.314052818,
+          "decode_s": 0.01073271,
+          "inference_s": 0.324785528,
+          "ttft_s": 0.314139102
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 17,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第4车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "北门",
+      "answer": "北门",
+      "hit": true,
+      "prompt_sha256": "aaa128dabd3c4e858c0000bbce12e6f6ec8f9ba4c3d49324fa21baa6f7511410",
+      "png_sha256": "d1705e193f2f58f37652ad09e84868e7015c5d71f2ed8a3e1ebb5b559fcc7e77",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.6632e-05,
+          "prefill_s": 0.311430201,
+          "decode_s": 0.010632906,
+          "inference_s": 0.322063107,
+          "ttft_s": 0.311476833
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 18,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "黄色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "8f496cf12c84b3806190623ab9d762651b131ae3dfa62f01ef4d819c4b183703",
+      "png_sha256": "a4527f851e7d619a63361b39d2bf9a9faebe99893c367d4d1b949550af37a911",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.8183e-05,
+          "prefill_s": 0.324403529,
+          "decode_s": 0.010537931,
+          "inference_s": 0.33494146,
+          "ttft_s": 0.324451712
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 18,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "黄色",
+      "answer": "黄色",
+      "hit": true,
+      "prompt_sha256": "3c6f6e3abd3742dfd0aa9e9f7a996a309d93f9781ef6cb94b366befaa40d2f30",
+      "png_sha256": "63e2fdee68897228c1ccd9323e9dd51ae009d6b7b1809e4e6801e93778b3c841",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.6063e-05,
+          "prefill_s": 0.319281372,
+          "decode_s": 0.010587673,
+          "inference_s": 0.329869045,
+          "ttft_s": 0.319337435
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 19,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "FOREST",
+      "answer": "FOREST",
+      "hit": true,
+      "prompt_sha256": "01609f5f046bc6d659d118c91b21bc9096b8a1b5379f4162f7154a38543aee71",
+      "png_sha256": "c41266c793e46c0fa119280f6d5a8533f2ce7af0212bf46dc98e62fa0996ddd9",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.8923e-05,
+          "prefill_s": 0.30814935,
+          "decode_s": 0.01054497,
+          "inference_s": 0.31869432,
+          "ttft_s": 0.308198273
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 19,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "FOREST",
+      "answer": "FOREST",
+      "hit": true,
+      "prompt_sha256": "c986aa5c4cfe287a637abf42d9b7eee1e5ae5d5bda378aa6ba92d25f66da1b54",
+      "png_sha256": "0a7f0b1f1f2c480234b88a8eecd99dd3ba33b005dd04a525bac250353e59cbef",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4992e-05,
+          "prefill_s": 0.309524212,
+          "decode_s": 0.010525569,
+          "inference_s": 0.320049781,
+          "ttft_s": 0.309569204
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 20,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 1 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "patch_port_227",
+      "answer": "patch_port_227",
+      "hit": true,
+      "prompt_sha256": "f6b0a5ae0d065ff28c8377b0b980abd999de3c32e104e28927421e1b643be1a9",
+      "png_sha256": "9e411ad0b306cad1ecc85d0940cf111ae5bdd78d37b03abb24f5895d88cdf9b0",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.3533e-05,
+          "prefill_s": 0.328366355,
+          "decode_s": 0.021604078,
+          "inference_s": 0.349970433,
+          "ttft_s": 0.328409888
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 20,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 1 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "patch_port_227",
+      "answer": "patch_port_227",
+      "hit": true,
+      "prompt_sha256": "17adbbdced9e7a9867e0e797f94b0193c5b32941e00b581a7eba5a30ff06c937",
+      "png_sha256": "d37356dc6500acfd7399ca0c078021013ecd29fac3c99bf93393251563f0f3d3",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.3892e-05,
+          "prefill_s": 0.323393276,
+          "decode_s": 0.021681393,
+          "inference_s": 0.345074669,
+          "ttft_s": 0.323437168
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 21,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 1 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "922.3 MB",
+      "answer": "922.3 MB",
+      "hit": true,
+      "prompt_sha256": "c285257623e7107fcaaa80d0c19077ac4f9e97b317fd7cc9e0b993f4a98f96d8",
+      "png_sha256": "8547b0687afc63360d7722c61e27bd2b3c09f995d5091e8edff9a6d3fa267dec",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4962e-05,
+          "prefill_s": 0.32670993,
+          "decode_s": 0.021494943,
+          "inference_s": 0.348204873,
+          "ttft_s": 0.326754892
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 21,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 1 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "922.3 MB",
+      "answer": "**922.3 MB",
+      "hit": false,
+      "prompt_sha256": "ec796193932ece734e858524f0ae57617018d7b5beba91c204d231c056222500",
+      "png_sha256": "480921d4320ce5d012cb25d8daab8e846db3c995e0bd6f8cd219f6ed945924dd",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 8,
+        "total_tokens": 357,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.1812e-05,
+          "prefill_s": 0.327388885,
+          "decode_s": 0.021677432,
+          "inference_s": 0.349066317,
+          "ttft_s": 0.327430697
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 22,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第1车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "长安",
+      "answer": "长安",
+      "hit": true,
+      "prompt_sha256": "4d4a10de74e7bd27090e508a53ffc8cb79a5715957bebad181c96895a5741d60",
+      "png_sha256": "caf3382be17f35bbd7b2665766031b6fb482756a801b4a78fd0b32f954516c6b",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.7272e-05,
+          "prefill_s": 0.312455855,
+          "decode_s": 0.010658306,
+          "inference_s": 0.323114161,
+          "ttft_s": 0.312503127
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 22,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第1车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "长安",
+      "answer": "长安",
+      "hit": true,
+      "prompt_sha256": "71ee4cf1fb68df82c97a15a90b1f6709157f389cb644f0e42b6d99c34bfc8bd9",
+      "png_sha256": "3a908511b692649e32f9c9efc377ca8479660b5b7ab78fc42f22fadff0a6bc45",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.8323e-05,
+          "prefill_s": 0.315576669,
+          "decode_s": 0.010659146,
+          "inference_s": 0.326235815,
+          "ttft_s": 0.315634992
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 23,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "黑色",
+      "answer": "黑色",
+      "hit": true,
+      "prompt_sha256": "921e9d3cc60602e926f19c10d0ae00e471e0e3a0db95547c49f2650f47e0f25e",
+      "png_sha256": "9c4c1b84bedad678a23c00b63f90e54896f1b0e5f91e6d6c119f934b95fa48cc",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.7522e-05,
+          "prefill_s": 0.32171866,
+          "decode_s": 0.010767282,
+          "inference_s": 0.332485942,
+          "ttft_s": 0.321766182
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 23,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "黑色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "9e5f996f116418a2547123ed7f2c5c3374e1c9c4219080a2caa03e730bb3547a",
+      "png_sha256": "78dcfad41447819cdf2e7ac9581e6a2d7876f5853a559cec562cd6f06046c533",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.3923e-05,
+          "prefill_s": 0.316619532,
+          "decode_s": 0.010566072,
+          "inference_s": 0.327185604,
+          "ttft_s": 0.316673455
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 24,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "FOREST",
+      "answer": "FOREST",
+      "hit": true,
+      "prompt_sha256": "f705eeb21bbfcf1332eaa46817ee6732657b63040054942aa1dea97b938b4c6b",
+      "png_sha256": "0a7f0b1f1f2c480234b88a8eecd99dd3ba33b005dd04a525bac250353e59cbef",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.1843e-05,
+          "prefill_s": 0.148082046,
+          "decode_s": 0.010611395,
+          "inference_s": 0.158693441,
+          "ttft_s": 0.148123889
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 24,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "FOREST",
+      "answer": "FOREST",
+      "hit": true,
+      "prompt_sha256": "db02c851e7ee7ea4b4482fc81b359b3c6a7d2c0e8cf643976ca86962a729d280",
+      "png_sha256": "c41266c793e46c0fa119280f6d5a8533f2ce7af0212bf46dc98e62fa0996ddd9",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4303e-05,
+          "prefill_s": 0.14890099,
+          "decode_s": 0.010546461,
+          "inference_s": 0.159447451,
+          "ttft_s": 0.148945293
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 25,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 5 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "patch_cache_128",
+      "answer": "patch_cache_128",
+      "hit": true,
+      "prompt_sha256": "1ed67472bb4457b5fa8e8ddf9ea5f09ba4b0b9d15a7804edacbfa3d0f4523365",
+      "png_sha256": "985683ab1142bf58ae53f4486f9757468a59d73b3ff75cb39a3b9638ee72e954",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4273e-05,
+          "prefill_s": 0.330618673,
+          "decode_s": 0.021347376,
+          "inference_s": 0.351966049,
+          "ttft_s": 0.330662946
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 25,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 5 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "patch_cache_128",
+      "answer": "patch_cache_128",
+      "hit": true,
+      "prompt_sha256": "ab1c615f74eb23b3c2ef021bdbe67f8532e75466b995fcb588c16f7b5a474cf7",
+      "png_sha256": "bf559e657d38ed476887ae4601289aedce186bda1cca447e7e22c22c96bd6b9f",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.2683e-05,
+          "prefill_s": 0.330970922,
+          "decode_s": 0.021885614,
+          "inference_s": 0.352856536,
+          "ttft_s": 0.331023605
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 26,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 5 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "821.1 MHz",
+      "answer": "站点 5 的读数是 **821.1 MHz**。",
+      "hit": false,
+      "prompt_sha256": "f04186ada67c73c493997cc98b76630e874fc9d4a2e571a70345270a061c98f0",
+      "png_sha256": "db06e9e02d8e335852487d6adf4a660b9ab875ec23fe592c5cbdf20ce7561504",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 16,
+        "total_tokens": 365,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4522e-05,
+          "prefill_s": 0.321399882,
+          "decode_s": 0.055273697,
+          "inference_s": 0.376673579,
+          "ttft_s": 0.321444404
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 26,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 5 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "821.1 MHz",
+      "answer": "821.1 MHz",
+      "hit": true,
+      "prompt_sha256": "7e7d5a89734193b51683da0936c610ba15f3816a54d0bc25b7bc6e3ad5d8e37c",
+      "png_sha256": "117cfba1ff67dc6bcdb400f2477f41784b8d888ef4aa18c2b16216abac75545c",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.5833e-05,
+          "prefill_s": 0.328299393,
+          "decode_s": 0.021487712,
+          "inference_s": 0.349787105,
+          "ttft_s": 0.328355226
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 27,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第5车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "东湖",
+      "answer": "东湖",
+      "hit": true,
+      "prompt_sha256": "df3ce9b8cb5f1dec039c0c121d3d5780c5c2c7b883a7a88db3bf974b81e54033",
+      "png_sha256": "48ddd3da91443513fc230b19f05d678c08a0e0a4c1df5d51eef7035511f90872",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.9482e-05,
+          "prefill_s": 0.308945872,
+          "decode_s": 0.010647005,
+          "inference_s": 0.319592877,
+          "ttft_s": 0.308995354
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 27,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第5车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "东湖",
+      "answer": "东湖",
+      "hit": true,
+      "prompt_sha256": "20b8928a3e87bc54403bf6db743dd423e4db3bbc2f88f13a2bab988b85026543",
+      "png_sha256": "38d3cca66c2d571616f269b0a266d99d97c7615b339058fce230c6c26450f7ce",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.3403e-05,
+          "prefill_s": 0.314316062,
+          "decode_s": 0.010655326,
+          "inference_s": 0.324971388,
+          "ttft_s": 0.314369465
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 28,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "紫色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "e55876624d440dd808d1c0e7b7248cfc96509a658e1dac52c2fc7964fdee943f",
+      "png_sha256": "887c81c3c6b135ac0579274d6cd6c89779a6e3ee612a0027bd397db3ec89b20e",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.3042e-05,
+          "prefill_s": 0.317727311,
+          "decode_s": 0.010576962,
+          "inference_s": 0.328304273,
+          "ttft_s": 0.317780353
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 28,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "紫色",
+      "answer": "紫色",
+      "hit": true,
+      "prompt_sha256": "db96add9dd2362cbc40aaeaeea34b78f003d101f6ed1fbfcd36c4bfdd4df2a5c",
+      "png_sha256": "9ad2a6c54a5fe4144281d2c027f4a4ee67e2c9e5d41cc6c7a099936df1c48fc5",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4062e-05,
+          "prefill_s": 0.324033501,
+          "decode_s": 0.010702639,
+          "inference_s": 0.33473614,
+          "ttft_s": 0.324077563
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 29,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "BRIDGE",
+      "answer": "BRIDGE",
+      "hit": true,
+      "prompt_sha256": "e51b60500ec4af626bbd377468b8517f004c58762de5851e51ba868311169ced",
+      "png_sha256": "0b2115ea8bf23df825c54dc1c02a0ce91814682d071feee8f47a237a4057368a",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.4493e-05,
+          "prefill_s": 0.31598431,
+          "decode_s": 0.010648236,
+          "inference_s": 0.326632546,
+          "ttft_s": 0.316038803
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 29,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "BRIDGE",
+      "answer": "BRIDGE",
+      "hit": true,
+      "prompt_sha256": "e76e32db72af2ce8b4e2b9ad3b36ffb84317dd7ad8af53a2b901cd8cb5e618e9",
+      "png_sha256": "1dccf5536bbeb9ac9f637eea13895476daad5b7ce18a52d632a4c504e167b5df",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.2712e-05,
+          "prefill_s": 0.312600073,
+          "decode_s": 0.010684998,
+          "inference_s": 0.323285071,
+          "ttft_s": 0.312652785
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 30,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 1 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "write_port_181",
+      "answer": "write_port_181",
+      "hit": true,
+      "prompt_sha256": "96a0bc3002efe7bafd2cd7f49428814766bb633b81b0d7f1eaf5a8d5ed97e12d",
+      "png_sha256": "2b5dd41e98b66c703bb784b1cd381d9af5407188acf4849cde45e065d2b0fe20",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.0163e-05,
+          "prefill_s": 0.323056849,
+          "decode_s": 0.02183598,
+          "inference_s": 0.344892829,
+          "ttft_s": 0.323107012
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 30,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 1 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "write_port_181",
+      "answer": "write_port_181",
+      "hit": true,
+      "prompt_sha256": "7c73ce76abb0c78e590e9f5ccbdd3f924ec1643d5f7a2ff6be8f2f1a9b976a70",
+      "png_sha256": "65842f8dd70ec5ef440bdc78150f91ba06b357947759d367a81d25bceb413f7c",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.7183e-05,
+          "prefill_s": 0.326864628,
+          "decode_s": 0.022872315,
+          "inference_s": 0.349736943,
+          "ttft_s": 0.326921811
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 31,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 1 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "147.8 MHz",
+      "answer": "147.8 MHz",
+      "hit": true,
+      "prompt_sha256": "ae07cee0798c3326b4e10da4e57d728ac6b68ed7ee46455679fe1457b3d8048c",
+      "png_sha256": "70d072304aab161d6d20584c01c961aa42172e0405e00fa3b237b9c00a52cfef",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4252e-05,
+          "prefill_s": 0.332978887,
+          "decode_s": 0.021496443,
+          "inference_s": 0.35447533,
+          "ttft_s": 0.333023139
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 31,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 1 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "147.8 MHz",
+      "answer": "**147.8 MHz",
+      "hit": false,
+      "prompt_sha256": "359777549b85181653faa17186e81c9af927c373c7344f1df3f6922b2414ff12",
+      "png_sha256": "70beb3ca5f1597ba6917028e86dae765d24bc20648b8632b5bcb11ba60242279",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 8,
+        "total_tokens": 357,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.9772e-05,
+          "prefill_s": 0.325391302,
+          "decode_s": 0.022838343,
+          "inference_s": 0.348229645,
+          "ttft_s": 0.325441074
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 32,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第1车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "江南",
+      "answer": "江南",
+      "hit": true,
+      "prompt_sha256": "5d5af531e19575039d04830dd0dbc4d7d4de8e4eab16f257cbe97423334edbae",
+      "png_sha256": "df5f67a26373660fb265c2660f4bd7aa4a5f76e05cda3b6b1eb66a2db3145955",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.9952e-05,
+          "prefill_s": 0.311147086,
+          "decode_s": 0.010669768,
+          "inference_s": 0.321816854,
+          "ttft_s": 0.311197038
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 32,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第1车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "江南",
+      "answer": "江南",
+      "hit": true,
+      "prompt_sha256": "441d285ca986a73bf1ebad9c6bd9ef2c842d8437090516511afd146556091b7b",
+      "png_sha256": "9f624e33cd303da2ebb2cf8e8ee6f2f693a358dae6fecb319e7242459eb4ffc8",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.8383e-05,
+          "prefill_s": 0.314144913,
+          "decode_s": 0.010600644,
+          "inference_s": 0.324745557,
+          "ttft_s": 0.314193296
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 33,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "橙色",
+      "answer": "橙色",
+      "hit": true,
+      "prompt_sha256": "791429f7f49ada4a76103fca86da81df03fdd4f27b50273fadfeac4109309703",
+      "png_sha256": "56623b2c096d9f267628aaa6699436d7617186fce4665267ccee4ae9c1d2900c",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.6992e-05,
+          "prefill_s": 0.320565659,
+          "decode_s": 0.010648867,
+          "inference_s": 0.331214526,
+          "ttft_s": 0.320612651
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 33,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "橙色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "48a63f8d71bd856573a665ae7653a865acdbf72cd7fcfdfaef07a3d59b90bf6b",
+      "png_sha256": "e10742279f5e6bde398d34a63b068065383e76f9425207d5d227e32d46f92e4b",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.7912e-05,
+          "prefill_s": 0.316545649,
+          "decode_s": 0.010600114,
+          "inference_s": 0.327145763,
+          "ttft_s": 0.316593561
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 34,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "BRIDGE",
+      "answer": "BRIDGE",
+      "hit": true,
+      "prompt_sha256": "443e1847858b2e6eda99592eb1e7b243194c4d8cff77ad59955145566e0b760c",
+      "png_sha256": "1dccf5536bbeb9ac9f637eea13895476daad5b7ce18a52d632a4c504e167b5df",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.6703e-05,
+          "prefill_s": 0.148956182,
+          "decode_s": 0.010627646,
+          "inference_s": 0.159583828,
+          "ttft_s": 0.149012885
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 34,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "BRIDGE",
+      "answer": "BRIDGE",
+      "hit": true,
+      "prompt_sha256": "252bb5f2cd798f81b9c5da2d8c4b112840af0f108af7088a649b4edab3290025",
+      "png_sha256": "0b2115ea8bf23df825c54dc1c02a0ce91814682d071feee8f47a237a4057368a",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.3132e-05,
+          "prefill_s": 0.152414613,
+          "decode_s": 0.010659658,
+          "inference_s": 0.163074271,
+          "ttft_s": 0.152457745
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 35,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 6 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_port_832",
+      "answer": "fetch_port_832",
+      "hit": true,
+      "prompt_sha256": "f8e42d53321ef863ac26d6ed56c54e6780714e014972a255971c0bfe57ec0b7c",
+      "png_sha256": "17cc277c949626efd4228723157990dc6d556f0bdb2ea3cf1325f0ccf0117b4a",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.6032e-05,
+          "prefill_s": 0.324144716,
+          "decode_s": 0.021686533,
+          "inference_s": 0.345831249,
+          "ttft_s": 0.324190748
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 35,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 6 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_port_832",
+      "answer": "fetch_port_832",
+      "hit": true,
+      "prompt_sha256": "225a9dbf705f7a1afb153697bd5b31557064b73ab4c1a4d49b42b89fec90da24",
+      "png_sha256": "7062db0b48ba48aab2c4d437a2dc360df068608dfa5014b5d259c8c5a686a140",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.1732e-05,
+          "prefill_s": 0.331145102,
+          "decode_s": 0.032103037,
+          "inference_s": 0.363248139,
+          "ttft_s": 0.331186834
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 36,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 6 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "647.6 kg",
+      "answer": "**647.6 kg**",
+      "hit": false,
+      "prompt_sha256": "a2f443e530414e4730ef9fef068b06d4063842649157f0637dfb52e0ef741e38",
+      "png_sha256": "d20bc33146916f2823a297953146ad63b674b90cb1ec3ff1f49bbd9d45b3c343",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 9,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4942e-05,
+          "prefill_s": 0.329914158,
+          "decode_s": 0.022157828,
+          "inference_s": 0.352071986,
+          "ttft_s": 0.3299591
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 36,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 6 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "647.6 kg",
+      "answer": "647.6 kg",
+      "hit": true,
+      "prompt_sha256": "0dc0f31b85d56e77007a6d90fae879933b8af44443a1c2a9ddb9663b4803b3d0",
+      "png_sha256": "4bb64e26ced3adf5bd85ec9939a417b97455fcd89cd76758fad56bbfbf103636",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.6303e-05,
+          "prefill_s": 0.335243076,
+          "decode_s": 0.021798689,
+          "inference_s": 0.357041765,
+          "ttft_s": 0.335299379
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 37,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第6车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "红山",
+      "answer": "红山",
+      "hit": true,
+      "prompt_sha256": "da4b55dd4b8f085af8203de560a6e03d370716062c898b4ae4960e4340e6d75c",
+      "png_sha256": "1c1ed04679a3139ca3cb41866e8da35c597722bbd26a0a8d98caa3bc2b4ad2bd",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.1903e-05,
+          "prefill_s": 0.317861157,
+          "decode_s": 0.010785853,
+          "inference_s": 0.32864701,
+          "ttft_s": 0.31791306
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 37,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第6车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "红山",
+      "answer": "红山",
+      "hit": true,
+      "prompt_sha256": "9bd1bebc4700b2cd529a929d1777200adaf017c61e87aea63770feceb02a20d4",
+      "png_sha256": "fbf185a5b43e4099896e2e0cdf157f75ab4d12cebe81c81db3d250807188de63",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.8583e-05,
+          "prefill_s": 0.317825185,
+          "decode_s": 0.010831136,
+          "inference_s": 0.328656321,
+          "ttft_s": 0.317883768
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 38,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "青色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "d632a0ef2b37d4c4f12b040651b1942bc3fddbc36a614f57af295e9c1693feb0",
+      "png_sha256": "8376033165d335cbcc53e5bcffe4dd59c4eb97e75e126e63b16ff752a168315d",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.8372e-05,
+          "prefill_s": 0.314160615,
+          "decode_s": 0.011816678,
+          "inference_s": 0.325977293,
+          "ttft_s": 0.314208987
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 38,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "青色",
+      "answer": "青色",
+      "hit": true,
+      "prompt_sha256": "b56bd1eafd0897c7c1b26d5e6441b82f0ce04e6b44d0870af8a539816e024ad9",
+      "png_sha256": "b996e40f03e3a0a21f4fc265497cfd5e7f4a28c878d0b6ce5544909c36b21e43",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 6.1513e-05,
+          "prefill_s": 0.320684905,
+          "decode_s": 0.010730531,
+          "inference_s": 0.331415436,
+          "ttft_s": 0.320746418
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 39,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "CLOUD",
+      "answer": "CLOUD",
+      "hit": true,
+      "prompt_sha256": "4481ee13e7b799849e715af7aa1af0b29c11127ab555c7252cb7a99be0489dae",
+      "png_sha256": "85b42a6665df2372117f4566b0ff4ae53d3a1d0c6a5b2d8a7d7131f45ef7411c",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.6702e-05,
+          "prefill_s": 0.318354913,
+          "decode_s": 0.010820715,
+          "inference_s": 0.329175628,
+          "ttft_s": 0.318401615
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 39,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "CLOUD",
+      "answer": "CLOUD",
+      "hit": true,
+      "prompt_sha256": "6331bcc9282d4d016a54d1a69c9616da2e862d731713e3e8eb76cb6f6a68d21d",
+      "png_sha256": "1310af89e4eabc5b5c22f66f71b0d0f881d058df569d97742851a87dbc17cce0",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.9463e-05,
+          "prefill_s": 0.313606274,
+          "decode_s": 0.010653637,
+          "inference_s": 0.324259911,
+          "ttft_s": 0.313665737
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 40,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 3 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_cache_969",
+      "answer": "fetch_cache_969",
+      "hit": true,
+      "prompt_sha256": "9494fc1575c39ef05c561c1517a6cee52fd1b8dfc43683e82cba43787558965f",
+      "png_sha256": "0c1dc3c9a7f400bb28af55a0d86d04ed85b30ceccde8a04d9315c45bd9e113f7",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.6713e-05,
+          "prefill_s": 0.332885433,
+          "decode_s": 0.022943468,
+          "inference_s": 0.355828901,
+          "ttft_s": 0.332942146
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 40,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 3 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_cache_969",
+      "answer": "fetch_cache_969",
+      "hit": true,
+      "prompt_sha256": "a6367e340eeb6cbdb20a640fdb47596fe7ac0801c0ac90295d09cc9461e23faa",
+      "png_sha256": "9183618cbc4b810da30e05d296eaccd9dbee37081ab9db5245f5f5bdf3e8f32b",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 7.2664e-05,
+          "prefill_s": 0.334843115,
+          "decode_s": 0.021448891,
+          "inference_s": 0.356292006,
+          "ttft_s": 0.334915779
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 41,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 3 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "112.7 ms",
+      "answer": "站点 3  读数  112.7 ms",
+      "hit": false,
+      "prompt_sha256": "d58ae1fb6388e723afe69adfb979ee2db7a22ced2ff4664db854dc2d3c26b04c",
+      "png_sha256": "22519322f700c53fb27312b127c8efe887504423761579bb706c7ea69a8fe855",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 15,
+        "total_tokens": 364,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.6592e-05,
+          "prefill_s": 0.335357722,
+          "decode_s": 0.045096956,
+          "inference_s": 0.380454678,
+          "ttft_s": 0.335404314
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 41,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 3 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "112.7 ms",
+      "answer": "站点 3 的读数是 **112.7 ms**，单位是毫秒（ms）。",
+      "hit": false,
+      "prompt_sha256": "d566efeceaf259a8747e6c850de492765df8190fe105b16981c27b8d14a10db4",
+      "png_sha256": "acc029c03452b27fccd2b7ea917207c76ff5a687f541996845b2ea8f36863259",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 23,
+        "total_tokens": 372,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 8.8565e-05,
+          "prefill_s": 0.33263301,
+          "decode_s": 0.067042433,
+          "inference_s": 0.399675443,
+          "ttft_s": 0.332721575
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 42,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第3车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "红山",
+      "answer": "红山",
+      "hit": true,
+      "prompt_sha256": "bd71e72e10ec7b9df28ab81bfbd8f7f25c2f09b7c806bdbf61eaefed215a2c49",
+      "png_sha256": "140efed70946e6c20b8c9969b5c754501754834c294bd9aee4781dde25a823ba",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.6603e-05,
+          "prefill_s": 0.315689825,
+          "decode_s": 0.010705009,
+          "inference_s": 0.326394834,
+          "ttft_s": 0.315746428
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 42,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第3车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "红山",
+      "answer": "红山",
+      "hit": true,
+      "prompt_sha256": "1b1bef9815035f469328e830d55469b14af290ad01eed06b986aa05fe5bc6b40",
+      "png_sha256": "59c242f18ca3c7038322a9b97fb5f2d877650fe4083b9cef7565f2b2bd9a4557",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 6.4834e-05,
+          "prefill_s": 0.319793678,
+          "decode_s": 0.010649307,
+          "inference_s": 0.330442985,
+          "ttft_s": 0.319858512
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 43,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "红色",
+      "answer": "红色",
+      "hit": true,
+      "prompt_sha256": "340339f21e2d036cb6b3800fff657af35ebeaff1f72abe5796547967e9a08575",
+      "png_sha256": "f29d2d1b42e1d128dd90f5411b6ef799805bd1c4e8d1d8edd2d60599edd58c93",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.5922e-05,
+          "prefill_s": 0.326681869,
+          "decode_s": 0.010682497,
+          "inference_s": 0.337364366,
+          "ttft_s": 0.326727791
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 43,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "红色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "84bb6f39b8d3a405d0c2f9d711961669ee83e5e7847f321de5fd756f58046855",
+      "png_sha256": "f1c55adc61bd6c1e5f4fd1f53e3a0b5f90291b2d2d0683efb0891bb390bcd510",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.9013e-05,
+          "prefill_s": 0.331935602,
+          "decode_s": 0.010606745,
+          "inference_s": 0.342542347,
+          "ttft_s": 0.331984615
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 44,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "LEMON",
+      "answer": "LEMON",
+      "hit": true,
+      "prompt_sha256": "8196c1eba655bb8883a40ae9232f13f36e709a1562dc9a0be1218fb40b029b17",
+      "png_sha256": "3a28d43ee4bacd129fba11b88cec5771087675d86eb4eaaa7eb85b09e6c6780b",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.7312e-05,
+          "prefill_s": 0.319052751,
+          "decode_s": 0.010755041,
+          "inference_s": 0.329807792,
+          "ttft_s": 0.319100063
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 44,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "LEMON",
+      "answer": "LEMON",
+      "hit": true,
+      "prompt_sha256": "910f1936a941054bc8cc8ca245610789f345ae3571ae1701c3d495304d052be7",
+      "png_sha256": "4abafa4959cc6bac08b2239ad773d769d74622eccb8dcda014c7e823b473cbac",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.3422e-05,
+          "prefill_s": 0.348097618,
+          "decode_s": 0.010644146,
+          "inference_s": 0.358741764,
+          "ttft_s": 0.34814104
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 45,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 3 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "write_cache_984",
+      "answer": "write_cache_984",
+      "hit": true,
+      "prompt_sha256": "08c5b948769892df05cc497461302ddf63120d934157729ce20d8a81965db0a0",
+      "png_sha256": "59e365bd46d5b15c55ca91453eec4142530deaddec917bb53f5515fb0a3e847c",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.0663e-05,
+          "prefill_s": 0.334424264,
+          "decode_s": 0.02220398,
+          "inference_s": 0.356628244,
+          "ttft_s": 0.334474927
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 45,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 3 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "write_cache_984",
+      "answer": "write_cache_984",
+      "hit": true,
+      "prompt_sha256": "c8d60f06eb3cd6aabec28d8ea325a645b8e970639a47f8c811c9bbf6f656eb79",
+      "png_sha256": "3dec3c8d5c0fd11299484e99b1dfbc402e3e3c49626e79dd1806ae27c7ebaffb",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.8443e-05,
+          "prefill_s": 0.32537244,
+          "decode_s": 0.021724235,
+          "inference_s": 0.347096675,
+          "ttft_s": 0.325420883
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 46,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 3 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "918.3 MHz",
+      "answer": "**918.3 MHz**",
+      "hit": false,
+      "prompt_sha256": "99600489a66f922a3a1d58e425b5ceabd257a3f2c00311cfc81467c3cd6b418d",
+      "png_sha256": "1eef6c78229db44fa7885f7323ff934bf32d5fd845464f1441f413cb399321b9",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 9,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.3272e-05,
+          "prefill_s": 0.331411597,
+          "decode_s": 0.021580977,
+          "inference_s": 0.352992574,
+          "ttft_s": 0.331464869
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 46,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 3 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "918.3 MHz",
+      "answer": "918.3 MHz",
+      "hit": true,
+      "prompt_sha256": "7ebfc884c643abb9c59cb71b48b3cb9d3ad352641e3872ef92bf596871c58ae4",
+      "png_sha256": "99af7b916969d1c71e18650d9a3f646016729d91b08880bc4980f2583881f240",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4743e-05,
+          "prefill_s": 0.326603414,
+          "decode_s": 0.021593168,
+          "inference_s": 0.348196582,
+          "ttft_s": 0.326648157
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 47,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第3车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "星光",
+      "answer": "星光",
+      "hit": true,
+      "prompt_sha256": "6965e20add0ba478147e4376f193a4d5be463b66b876292060d750a9f173cac5",
+      "png_sha256": "421ba731c0b7ce01fa628c18b6250935b97b28c5cf114e1fb7a8aaa3cd080cf4",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.2933e-05,
+          "prefill_s": 0.307659875,
+          "decode_s": 0.010614504,
+          "inference_s": 0.318274379,
+          "ttft_s": 0.307712808
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 47,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第3车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "星光",
+      "answer": "星光",
+      "hit": true,
+      "prompt_sha256": "8429fe508d9d0f7f3f50c55a3f23059e0fe51b16f6fb6deebff2c56a7d45e02a",
+      "png_sha256": "566f4510b370e7f33f684cca4883c30c757b85b58470dc62ce25f663ba5509bc",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.6143e-05,
+          "prefill_s": 0.306490723,
+          "decode_s": 0.010568582,
+          "inference_s": 0.317059305,
+          "ttft_s": 0.306536866
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 48,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "蓝色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "8f4b137f799542c8d887a76d22a598095f670a3c68c1090fcfe871db77babb08",
+      "png_sha256": "9443fec47c5d47296fe864707bec419f9c7e3a10c9f424dd3f2c0463e21e33c0",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.2253e-05,
+          "prefill_s": 0.321569981,
+          "decode_s": 0.01069681,
+          "inference_s": 0.332266791,
+          "ttft_s": 0.321622234
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 48,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "蓝色",
+      "answer": "蓝色",
+      "hit": true,
+      "prompt_sha256": "472b5c282b0b81f57a7dae4c89d475c6b205913507b551a32971cbfba2cceb74",
+      "png_sha256": "186becf55e7d5b6c26671e17e414da094723f6270bb7d74c97fbc92706974e3d",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.7812e-05,
+          "prefill_s": 0.325468696,
+          "decode_s": 0.01072948,
+          "inference_s": 0.336198176,
+          "ttft_s": 0.325516508
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 49,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "TRAIN",
+      "answer": "TRAIN",
+      "hit": true,
+      "prompt_sha256": "97c1fd9d7b9e402c6f1bb675969455d8b30208c9422c20041e8feaacc6e8daa6",
+      "png_sha256": "32a06775a0d0ac498f530f40540bb572c034be67c0536552e54eee3d15190cea",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 2,
+        "total_tokens": 344,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 6.3603e-05,
+          "prefill_s": 0.315305084,
+          "decode_s": 0.0106995,
+          "inference_s": 0.326004584,
+          "ttft_s": 0.315368687
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 49,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "TRAIN",
+      "answer": "TRAIN",
+      "hit": true,
+      "prompt_sha256": "f901f32b83bd7d12cd456374a19fa14d7d8171fc56eb9784971085884d06169d",
+      "png_sha256": "8d82bd13d398a98995636202b1c57a2367bd1bd562eeecf35925e8656c7ae6d8",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 2,
+        "total_tokens": 344,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.8403e-05,
+          "prefill_s": 0.312186461,
+          "decode_s": 0.010653707,
+          "inference_s": 0.322840168,
+          "ttft_s": 0.312244864
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 50,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 3 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "read_port_152",
+      "answer": "read_port_152",
+      "hit": true,
+      "prompt_sha256": "d8be0c42cd0d430f616f739dc1e005ffce4d605b44fb27d934c737d97bba1a01",
+      "png_sha256": "1670e07dc5270eee4ae1d11e77d64e844f7a12ac52403d29b9a50974778cefa3",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.4513e-05,
+          "prefill_s": 0.32402195,
+          "decode_s": 0.022037321,
+          "inference_s": 0.346059271,
+          "ttft_s": 0.324076463
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 50,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 3 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "read_port_152",
+      "answer": "read_port_152",
+      "hit": true,
+      "prompt_sha256": "197aa2c7f85d0c70bd621e39eb58b9ca1249b051600273bd3c78f648a72f6b7c",
+      "png_sha256": "37b5ce3758f372496905d52f2467efde9a533d8eafd1094c61d94a85d386e5f8",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.8013e-05,
+          "prefill_s": 0.330240085,
+          "decode_s": 0.02163531,
+          "inference_s": 0.351875395,
+          "ttft_s": 0.330288098
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 51,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 3 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "325.2 kg",
+      "answer": "325.2 kg",
+      "hit": true,
+      "prompt_sha256": "08b811c24a71f9698a44340047e627925beb3dce11885b2ed919c4eb133af8f0",
+      "png_sha256": "1fac1cf032fe4357bdbc4c18efd316dab4566d2d8aaf092bb3971bf89b55b255",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.2894e-05,
+          "prefill_s": 0.331983905,
+          "decode_s": 0.022296996,
+          "inference_s": 0.354280901,
+          "ttft_s": 0.332036799
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 51,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 3 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "325.2 kg",
+      "answer": "**325.2 kg**",
+      "hit": false,
+      "prompt_sha256": "d78777aeb9ff0afacf5d756d6a13ba4dcaf38340987783fb8517325e71fd863c",
+      "png_sha256": "88bfb6fd736ed0a30bdad91e6592f700c7217f35bc14a39b560d6c810c98b804",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 9,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 6.0153e-05,
+          "prefill_s": 0.325694718,
+          "decode_s": 0.021375347,
+          "inference_s": 0.347070065,
+          "ttft_s": 0.325754871
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 52,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第3车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "云台",
+      "answer": "云台",
+      "hit": true,
+      "prompt_sha256": "780587088825a0729371c3a8438384d82a264bc807bdc968d541ea2094ecfb5e",
+      "png_sha256": "4435b4cd5f12fcab61ee8bd2b3496199a9161470877293b0736f40733ff15b4d",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.6272e-05,
+          "prefill_s": 0.308748292,
+          "decode_s": 0.0107168,
+          "inference_s": 0.319465092,
+          "ttft_s": 0.308794564
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 52,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第3车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "云台",
+      "answer": "云台",
+      "hit": true,
+      "prompt_sha256": "f943ce3f8260d8244e4e8efc3a66b78d9a7912f2acb7c70eab72afa099f1c455",
+      "png_sha256": "d114d3e75d5c822ee5c257b31e7e5f5507ce5090682bcd3708be83c25723671f",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4643e-05,
+          "prefill_s": 0.306216929,
+          "decode_s": 0.010604224,
+          "inference_s": 0.316821153,
+          "ttft_s": 0.306261572
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 53,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "绿色",
+      "answer": "绿色",
+      "hit": true,
+      "prompt_sha256": "0dfa32de2896134b1f3e8ddcd51ddd1daae532c2f41b733c3273af1786a197a7",
+      "png_sha256": "c17179f36993a74b3261577dcfa4cb0fb6bc5772ac6b88ff6e590a36ce5b6644",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.8173e-05,
+          "prefill_s": 0.321663917,
+          "decode_s": 0.010650266,
+          "inference_s": 0.332314183,
+          "ttft_s": 0.32172209
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 53,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "绿色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "9d2e5f6138f9d5469aaad95e9ce5e0523318ff7fb38ac9a86a4a8a436d46d6af",
+      "png_sha256": "9ba248b4d1b9c0d467468cd33a04dca3ac6a468a61e97515d45a9fbd593626c6",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4192e-05,
+          "prefill_s": 0.319778678,
+          "decode_s": 0.010613285,
+          "inference_s": 0.330391963,
+          "ttft_s": 0.31982287
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 54,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "LEMON",
+      "answer": "LEMON",
+      "hit": true,
+      "prompt_sha256": "76297fb052cfef6bb270d7696413621a1053cd8e30e0a8c2f15203e8f37ccc7c",
+      "png_sha256": "3a28d43ee4bacd129fba11b88cec5771087675d86eb4eaaa7eb85b09e6c6780b",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.6202e-05,
+          "prefill_s": 0.148853288,
+          "decode_s": 0.010583462,
+          "inference_s": 0.15943675,
+          "ttft_s": 0.14889949
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 54,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "LEMON",
+      "answer": "LEMON",
+      "hit": true,
+      "prompt_sha256": "b1849a565db068cf1a25d56678d38199c8195ff8b75f39e1969bed3c2d54f6f4",
+      "png_sha256": "4abafa4959cc6bac08b2239ad773d769d74622eccb8dcda014c7e823b473cbac",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.2672e-05,
+          "prefill_s": 0.147743129,
+          "decode_s": 0.010625626,
+          "inference_s": 0.158368755,
+          "ttft_s": 0.147785801
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 55,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 3 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "read_batch_596",
+      "answer": "read_batch_596",
+      "hit": true,
+      "prompt_sha256": "af78723f24f110c89f56da0a205962e03dc2823c11829376f27a3304061e2b30",
+      "png_sha256": "9f197fee7e2e2bd6a507cf02ea44f9ae06da4eeb316b7886ba209adaac4ecf19",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.0422e-05,
+          "prefill_s": 0.320056742,
+          "decode_s": 0.021434061,
+          "inference_s": 0.341490803,
+          "ttft_s": 0.320097164
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 55,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 3 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "read_batch_596",
+      "answer": "read_batch_596",
+      "hit": true,
+      "prompt_sha256": "7b252ef8414e2fcb7d67260c0d87041a470d055c8661d20e4e51e872f7c29c8b",
+      "png_sha256": "57994eff47b6d8410f793a4e4a377dbfb32d146c4b8e2dbb7a9cc121a51ea583",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.5583e-05,
+          "prefill_s": 0.332587797,
+          "decode_s": 0.021739376,
+          "inference_s": 0.354327173,
+          "ttft_s": 0.33264338
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 56,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 3 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "790.6 MHz",
+      "answer": "**790.6 MHz**",
+      "hit": false,
+      "prompt_sha256": "8392795f4c3db13fbbd6e2838d40ec6e4674c448771999bc04a70f3cdfd15a5e",
+      "png_sha256": "a2be4914ddd5763a518c94999bab1f4ba5127818cb87cfc7b545a3094981aae7",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 9,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.5153e-05,
+          "prefill_s": 0.330637196,
+          "decode_s": 0.033238366,
+          "inference_s": 0.363875562,
+          "ttft_s": 0.330692349
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 56,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 3 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "790.6 MHz",
+      "answer": "站点 3 的读数是 790.6 MHz。",
+      "hit": false,
+      "prompt_sha256": "cba26243283076bba25e251bb1493b65ccdc655738e89d7f46889e2686ae6d58",
+      "png_sha256": "8ac44331ac9c171d327cd0c1789dd1da4493a493f5d70b7aac439c3a9d70fa4f",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 16,
+        "total_tokens": 365,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.0933e-05,
+          "prefill_s": 0.33780522,
+          "decode_s": 0.044745568,
+          "inference_s": 0.382550788,
+          "ttft_s": 0.337856153
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 57,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第3车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "松林",
+      "answer": "松林",
+      "hit": true,
+      "prompt_sha256": "d17236bc6faa3f2d7855d256a19c3e6c8b1cf9608c8d8af66a9fba960eadba2d",
+      "png_sha256": "56f5af58d87595e3a8071be7d1db64f78b3eb60fbe5db9481715ab1dcf019493",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.5222e-05,
+          "prefill_s": 0.30889006,
+          "decode_s": 0.010854317,
+          "inference_s": 0.319744377,
+          "ttft_s": 0.308935282
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 57,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第3车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "松林",
+      "answer": "松林",
+      "hit": true,
+      "prompt_sha256": "4c3fb40bd2579900253b5a1329384fdbb7692fe4ffb8fcbaf3683d8a95f74bda",
+      "png_sha256": "201b32bec83082adb1a32a4866de6a12d37b0f4f03b2971d23d35ac709c7122c",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.2603e-05,
+          "prefill_s": 0.315172637,
+          "decode_s": 0.010694509,
+          "inference_s": 0.325867146,
+          "ttft_s": 0.31522524
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 58,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "黄色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "1d7a0e814d19e65811f434bbeaf02ec4a7122a2f648748a85809269e5f445545",
+      "png_sha256": "44494e3ec8237af3fb270c8b27614614671c490f7f0491639082a2782d52641f",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.3403e-05,
+          "prefill_s": 0.314236229,
+          "decode_s": 0.010510159,
+          "inference_s": 0.324746388,
+          "ttft_s": 0.314289632
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 58,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "黄色",
+      "answer": "黄色",
+      "hit": true,
+      "prompt_sha256": "f90bda3a3cc3e29de3dbaf48a8cdc0dc7adeff9289e96e9e793d699277d987a4",
+      "png_sha256": "c1a3ef1600cf7d019e4320a6d3500a0a048e6b78588a7ed27d70ca7867e4d6d4",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.2593e-05,
+          "prefill_s": 0.313978595,
+          "decode_s": 0.010595003,
+          "inference_s": 0.324573598,
+          "ttft_s": 0.314021188
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 59,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "LIGHT",
+      "answer": "LIGHT",
+      "hit": true,
+      "prompt_sha256": "0b7dbaed1544b613b63933b6bb1b34c59a475989674368eddec0824ba566a987",
+      "png_sha256": "1ac4db247e7ce77f85ceb37d6a7eda42e61e0b47e8423ad1004a58548a0f745a",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 2,
+        "total_tokens": 344,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.7413e-05,
+          "prefill_s": 0.310739385,
+          "decode_s": 0.010649407,
+          "inference_s": 0.321388792,
+          "ttft_s": 0.310786798
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 59,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "LIGHT",
+      "answer": "LIGHT",
+      "hit": true,
+      "prompt_sha256": "688c7798bc0534cf776668ee1c4ae5285481190635d53c558126bf5bbb25961b",
+      "png_sha256": "ca9e019d135321167e06f2aa61ecd8d503687f1c707299387f336627d3e14b95",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 2,
+        "total_tokens": 344,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.3713e-05,
+          "prefill_s": 0.315913077,
+          "decode_s": 0.010641996,
+          "inference_s": 0.326555073,
+          "ttft_s": 0.31596679
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 60,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 7 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_cache_835",
+      "answer": "fetch_cache_835",
+      "hit": true,
+      "prompt_sha256": "c571cead431d58df0f4cdb5943f3324ac444fe869112a77e8511200976494d2e",
+      "png_sha256": "f719b87f02e2c5141b43b93e87c929c10f13106fe951c2d3a2cb53526c278525",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.5672e-05,
+          "prefill_s": 0.330079167,
+          "decode_s": 0.021891135,
+          "inference_s": 0.351970302,
+          "ttft_s": 0.330124839
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 60,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 7 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_cache_835",
+      "answer": "fetch_cache_835",
+      "hit": true,
+      "prompt_sha256": "241aa55d19ff02445e2dab71e708d80b8dd2f5f8c960eaf319aef4efe6d5e065",
+      "png_sha256": "12083d1f645580fdeaa14a8c80b3b18c12adcac7532535b69d45e81f68a45d95",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.5502e-05,
+          "prefill_s": 0.331225038,
+          "decode_s": 0.02163463,
+          "inference_s": 0.352859668,
+          "ttft_s": 0.33127054
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 61,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 7 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "722.8 ms",
+      "answer": "722.8 ms",
+      "hit": true,
+      "prompt_sha256": "8f31b8add8fee5ca35f555ac6f0d4df29204e4fe8bd64c14e657e4c0d38758c6",
+      "png_sha256": "b4e42c11edd9d2266effa8f3a1c27061adc2f75e884046ddee164672aef46c6e",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.5433e-05,
+          "prefill_s": 0.32688351,
+          "decode_s": 0.021558116,
+          "inference_s": 0.348441626,
+          "ttft_s": 0.326938943
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 61,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 7 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "722.8 ms",
+      "answer": "**722.8 ms**",
+      "hit": false,
+      "prompt_sha256": "19d019965f90d3a01a52331390167ddc4d2a3258a8570ada0a82b59e5cc65e41",
+      "png_sha256": "9dda1013010356fd1eea550f96e5d3c7b7102bfbb8e949ae765a14f05203ff71",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 9,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.5073e-05,
+          "prefill_s": 0.335649807,
+          "decode_s": 0.021667532,
+          "inference_s": 0.357317339,
+          "ttft_s": 0.33569488
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 62,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第7车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "星光",
+      "answer": "星光",
+      "hit": true,
+      "prompt_sha256": "55a32e2a07ebf9f3020b8551fda0b8d7c1665cd72f298bd46594a9f50dc2e963",
+      "png_sha256": "2d8f24bdafc8524cb3e6a58c39ecc6674917888632e720698c45d6d8b2becb78",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.3312e-05,
+          "prefill_s": 0.313184934,
+          "decode_s": 0.010641546,
+          "inference_s": 0.32382648,
+          "ttft_s": 0.313228246
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 62,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第7车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "星光",
+      "answer": "星光",
+      "hit": true,
+      "prompt_sha256": "6b8999b452a62a56d196fef6dc508bf338b0edbb3ad9cdc160effdadc1d150ad",
+      "png_sha256": "ceefd7c16d0d6a7ebbb51be46ff7ca3c52530fb486bfc3bff011211835137b7f",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.6322e-05,
+          "prefill_s": 0.304526352,
+          "decode_s": 0.010596083,
+          "inference_s": 0.315122435,
+          "ttft_s": 0.304572674
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 63,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "黑色",
+      "answer": "黑色",
+      "hit": true,
+      "prompt_sha256": "92b21572f7e155ebd0783656f8fcd26b3f39ac2af73292a0d261df82e935089a",
+      "png_sha256": "d43791dd0cfae355dee62d40527475f39e2a8421ec07041c84bafd756a39539e",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.7893e-05,
+          "prefill_s": 0.317021895,
+          "decode_s": 0.010674997,
+          "inference_s": 0.327696892,
+          "ttft_s": 0.317079788
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 63,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "黑色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "d5b072755efc85c84e66d8a481a971b4323a391380fe6af5f98a0d2290e12379",
+      "png_sha256": "37a58b4f85687e988c22679376f4b9095415fb75e146c40504c6ffb8dbfd288a",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.9073e-05,
+          "prefill_s": 0.314241369,
+          "decode_s": 0.01052188,
+          "inference_s": 0.324763249,
+          "ttft_s": 0.314290442
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 64,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "FOREST",
+      "answer": "FOREST",
+      "hit": true,
+      "prompt_sha256": "9b0d29015efec2a3736acbbdec4108b851f9cabd9cc49a7ac606e587ccf4f520",
+      "png_sha256": "0a7f0b1f1f2c480234b88a8eecd99dd3ba33b005dd04a525bac250353e59cbef",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.6122e-05,
+          "prefill_s": 0.31442695,
+          "decode_s": 0.010687397,
+          "inference_s": 0.325114347,
+          "ttft_s": 0.314473072
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 64,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "FOREST",
+      "answer": "FOREST",
+      "hit": true,
+      "prompt_sha256": "335b786a811403afe0b587b195396d6ac3108be7fa3af7d0d2b524a8b3336984",
+      "png_sha256": "c41266c793e46c0fa119280f6d5a8533f2ce7af0212bf46dc98e62fa0996ddd9",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.5983e-05,
+          "prefill_s": 0.313558223,
+          "decode_s": 0.01068993,
+          "inference_s": 0.324248153,
+          "ttft_s": 0.313614206
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 65,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 7 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "patch_queue_902",
+      "answer": "patch_queue_902",
+      "hit": true,
+      "prompt_sha256": "4aa45e1409552c54489751db6c1f207a39575acc59352d7bc8514df4a1d2292c",
+      "png_sha256": "919c629d18de2308af506d3f883020880a9f5671a7e1374ab73b25d720ee939a",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.0392e-05,
+          "prefill_s": 0.343662216,
+          "decode_s": 0.021646361,
+          "inference_s": 0.365308577,
+          "ttft_s": 0.343712608
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 65,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 7 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "patch_queue_902",
+      "answer": "patch_queue_902",
+      "hit": true,
+      "prompt_sha256": "f63c8583b2a5d11efc42f2a90ccb8b57a8b1452616a0444361146e32614d4370",
+      "png_sha256": "33b2af91cde7ac50fd07966f2d6eada0c2b9849f82afd15158b2701bead9efc0",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.3452e-05,
+          "prefill_s": 0.333660015,
+          "decode_s": 0.021927365,
+          "inference_s": 0.35558738,
+          "ttft_s": 0.333703467
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 66,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 7 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "193.3 ms",
+      "answer": "**193.3 ms**",
+      "hit": false,
+      "prompt_sha256": "ba81bbfaefbde727a23d0d74824a2f9beba1cdafca390e9e38e224ee3bba07c5",
+      "png_sha256": "6a30679f9ac614c369cf859824397543fde697c5bb9442498e2741c206132779",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 9,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.3673e-05,
+          "prefill_s": 0.336894604,
+          "decode_s": 0.021903514,
+          "inference_s": 0.358798118,
+          "ttft_s": 0.336948277
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 66,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 7 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "193.3 ms",
+      "answer": "193.3 ms",
+      "hit": true,
+      "prompt_sha256": "062e860b0b45c3c2b13933da3b86547a1b2ec19c073f67b7e622477a41fc7b5e",
+      "png_sha256": "995afcd386971923a4b8479c4aae0f6d6d638ae8e1b519e202e6f6cb6a5bc393",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.1303e-05,
+          "prefill_s": 0.33360076,
+          "decode_s": 0.022068323,
+          "inference_s": 0.355669083,
+          "ttft_s": 0.333652063
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 67,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第7车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "紫云",
+      "answer": "紫云",
+      "hit": true,
+      "prompt_sha256": "8757452f8bda8b4d727647ad7eb3a8e62c7fadd85a40e6cb99b1e10172c347d6",
+      "png_sha256": "21e9c4e64d5f37ed98c3924972de1a9aff09d3fb3ef51943c094a989c6cb8ff6",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.1693e-05,
+          "prefill_s": 0.311221412,
+          "decode_s": 0.010748901,
+          "inference_s": 0.321970313,
+          "ttft_s": 0.311273105
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 67,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第7车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "紫云",
+      "answer": "紫云",
+      "hit": true,
+      "prompt_sha256": "641fc8df3c0f7e3a7bb800dcefd3c99c27bb77de48a762bdb37a999b5219d70f",
+      "png_sha256": "50392eea16251641641d8aa866309f97157b70c63d620c7ca7bcaf93e9c0c757",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 3,
+        "total_tokens": 343,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.8523e-05,
+          "prefill_s": 0.30908151,
+          "decode_s": 0.010866648,
+          "inference_s": 0.319948158,
+          "ttft_s": 0.309130033
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 68,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "紫色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "4f1c6f7077847e9e737abac4ec173c8e01259f69021a110f87d3342dc67e51a2",
+      "png_sha256": "287620b0aaf49931fb31a189baa7b0d5186067319e790d3597383de2192fb8be",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.2972e-05,
+          "prefill_s": 0.320520528,
+          "decode_s": 0.01052179,
+          "inference_s": 0.331042318,
+          "ttft_s": 0.3205635
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 68,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "紫色",
+      "answer": "紫色",
+      "hit": true,
+      "prompt_sha256": "bfa1d536fae3cb8958d48443e13875bfdd809dcff34503ae387601f556db5f6d",
+      "png_sha256": "69b51eb707e657298ba17834659bfdf9c2012b32a35623db6bfb172de1b8b88a",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.6172e-05,
+          "prefill_s": 0.321836716,
+          "decode_s": 0.010505329,
+          "inference_s": 0.332342045,
+          "ttft_s": 0.321882888
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 69,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "LEMON",
+      "answer": "LEMON",
+      "hit": true,
+      "prompt_sha256": "84f248bbe11ac47d21f46450468ed4576d9af8299d04a577d4e10acb199f7995",
+      "png_sha256": "4abafa4959cc6bac08b2239ad773d769d74622eccb8dcda014c7e823b473cbac",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.2753e-05,
+          "prefill_s": 0.14930891,
+          "decode_s": 0.010613825,
+          "inference_s": 0.159922735,
+          "ttft_s": 0.149361663
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 69,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "LEMON",
+      "answer": "LEMON",
+      "hit": true,
+      "prompt_sha256": "def11eca6a2203b7be3e7ead5293ddb108948b380528e83cb5efc4b7727e5798",
+      "png_sha256": "3a28d43ee4bacd129fba11b88cec5771087675d86eb4eaaa7eb85b09e6c6780b",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 3,
+        "total_tokens": 345,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.2833e-05,
+          "prefill_s": 0.147448423,
+          "decode_s": 0.010602585,
+          "inference_s": 0.158051008,
+          "ttft_s": 0.147491256
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 70,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 1 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_port_420",
+      "answer": "fetch_port_420",
+      "hit": true,
+      "prompt_sha256": "7103893b12bd66e0f0bc1e2d17c10e91e7c1b9638e1e87d5f870a66c597ddb62",
+      "png_sha256": "05766cf5d7ce58d01aa7f98e3eac21f53ed3ca444d69a0a9eca824867e940eed",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.1713e-05,
+          "prefill_s": 0.332704284,
+          "decode_s": 0.021678993,
+          "inference_s": 0.354383277,
+          "ttft_s": 0.332755997
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 70,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 1 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_port_420",
+      "answer": "fetch_port_420",
+      "hit": true,
+      "prompt_sha256": "343ba8b08acb5dc7704e66c61c9eb870bea7b9e45a0db119af6a6f20ef45f540",
+      "png_sha256": "68253e8a1c2a12d8251478287f6d563d88968438136cc4d00ebc1956d67e1646",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.8153e-05,
+          "prefill_s": 0.332698124,
+          "decode_s": 0.022035471,
+          "inference_s": 0.354733595,
+          "ttft_s": 0.332756277
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 71,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 1 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "101.6 MB",
+      "answer": "101.6 MB",
+      "hit": true,
+      "prompt_sha256": "fe8a9ef44c3ede92a10d1682df810845032d77fa46e07665a1661fdab835a3ff",
+      "png_sha256": "dc2861608f94f6d7dac83b228031c4a3fae8b0b0875f3d5903f0176dbc61b773",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.7594e-05,
+          "prefill_s": 0.335470538,
+          "decode_s": 0.021552736,
+          "inference_s": 0.357023274,
+          "ttft_s": 0.335528132
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 71,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 1 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "101.6 MB",
+      "answer": "**101.6 MB",
+      "hit": false,
+      "prompt_sha256": "d8fc5e249b44a1a2ef9e0e78d2ad61dc3ea4e693391f2069101adc10c3a8ff11",
+      "png_sha256": "ad4fd0da795eed81d0d4db6363845d1e495fc2302edfe22e59d9eb3936a9f917",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 8,
+        "total_tokens": 357,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.3983e-05,
+          "prefill_s": 0.329970581,
+          "decode_s": 0.021182806,
+          "inference_s": 0.351153387,
+          "ttft_s": 0.330014564
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 72,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第1车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "长安",
+      "answer": "长安",
+      "hit": true,
+      "prompt_sha256": "470dc2cb88f977ed8afea817fff42ca4a96d7c2d0dff86f4ce1d9298f0d924bf",
+      "png_sha256": "6db78536f277dfda4b1d417de633e0264fd5f302ea0dc3d20cb1990c04c3a4e5",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.0723e-05,
+          "prefill_s": 0.315999612,
+          "decode_s": 0.0105366,
+          "inference_s": 0.326536212,
+          "ttft_s": 0.316050335
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 72,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第1车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "长安",
+      "answer": "长安",
+      "hit": true,
+      "prompt_sha256": "08919599b8f89f8f823db9a667574acd4b4ff34b827a9f8e48982bba8a1b48ae",
+      "png_sha256": "bfbc26ac373a3def2c0ddfbe2aa75be61a7ac8ac0e9d82171bada6bdf459fe07",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4672e-05,
+          "prefill_s": 0.314389868,
+          "decode_s": 0.010594532,
+          "inference_s": 0.3249844,
+          "ttft_s": 0.31443454
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 73,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "橙色",
+      "answer": "橙色",
+      "hit": true,
+      "prompt_sha256": "6b3e9e75c27a3ebf2f5dcd01452d00272cf65ecabb86a89db39f009885336bf8",
+      "png_sha256": "319a8ce5241351e83560c70a7f0634440432593f9f6978e7e7f2042a7116f95f",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.5512e-05,
+          "prefill_s": 0.316488308,
+          "decode_s": 0.010679067,
+          "inference_s": 0.327167375,
+          "ttft_s": 0.31653382
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 73,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "橙色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "d3526bfdcde1c4e6cd39eb165e4c5c1d689ad01757ff87587e0e039e1a92abf2",
+      "png_sha256": "7dd73299f7d7da31b530f75efd888ef3cca77f27a2a72a4299faadc5b87b77da",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 6.8703e-05,
+          "prefill_s": 0.320984302,
+          "decode_s": 0.010529141,
+          "inference_s": 0.331513443,
+          "ttft_s": 0.321053005
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 74,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "APPLE",
+      "answer": "APPLE",
+      "hit": true,
+      "prompt_sha256": "8c09ffc64e0233137aa4d1d4345cfd43797e40d1b2daaa31bbcf20b79e598a1b",
+      "png_sha256": "e699880b645293f16aa2f25e4e5eb3e7950396687df4c3a87fcfbd65d9c74c3d",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 2,
+        "total_tokens": 344,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.7282e-05,
+          "prefill_s": 0.30639452,
+          "decode_s": 0.010573453,
+          "inference_s": 0.316967973,
+          "ttft_s": 0.306441802
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 74,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "APPLE",
+      "answer": "APPLE",
+      "hit": true,
+      "prompt_sha256": "e158d58319643db86508cf9bd89ada3f9a8ef666971bc3fe04645cc58cf7d0a0",
+      "png_sha256": "0e4dcb278599ffc45e856643a0e14ae0398d60364692a78b61454938fa0caa41",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 2,
+        "total_tokens": 344,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.5573e-05,
+          "prefill_s": 0.315003739,
+          "decode_s": 0.010645747,
+          "inference_s": 0.325649486,
+          "ttft_s": 0.315059312
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 75,
+      "scenario": "code",
+      "arm": "enabled",
+      "prompt": "case 2 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_cache_133",
+      "answer": "fetch_cache_133",
+      "hit": true,
+      "prompt_sha256": "f433ca1c89387ab6992460f01e149754fbbb993f1b4d1cc9febcd35b45a154f4",
+      "png_sha256": "a2e0440ce01d410e5d70208b433ac7d2e366027fe3a694a1dbacee27efe5c7c4",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.9463e-05,
+          "prefill_s": 0.332352355,
+          "decode_s": 0.021698694,
+          "inference_s": 0.354051049,
+          "ttft_s": 0.332401818
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 75,
+      "scenario": "code",
+      "arm": "baseline",
+      "prompt": "case 2 的 run 第一个参数的完整变量名是什么？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "fetch_cache_133",
+      "answer": "fetch_cache_133",
+      "hit": true,
+      "prompt_sha256": "8614323033125b505235aec20d18f59f929e6d1724bd7527ffa457b946dc7b14",
+      "png_sha256": "54778294e7247683be68e6f5265fc6f08b0a2261077281454fff9238f754c891",
+      "usage": {
+        "prompt_tokens": 346,
+        "completion_tokens": 7,
+        "total_tokens": 353,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.3392e-05,
+          "prefill_s": 0.325248735,
+          "decode_s": 0.021736745,
+          "inference_s": 0.34698548,
+          "ttft_s": 0.325302127
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 76,
+      "scenario": "number",
+      "arm": "baseline",
+      "prompt": "站点 2 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "774.1 MHz",
+      "answer": "**774.1 MHz**",
+      "hit": false,
+      "prompt_sha256": "f0e4fa35cb83bc0cf36ee025b9236476ca543d2c0c8772a1cd5720074de0944e",
+      "png_sha256": "fb1ee32a543a74b4b0b8c60370b440fb76f9d460b9b961aaf3a6e26d0cab5ac8",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 9,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.0462e-05,
+          "prefill_s": 0.332526045,
+          "decode_s": 0.033149582,
+          "inference_s": 0.365675627,
+          "ttft_s": 0.332566507
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 76,
+      "scenario": "number",
+      "arm": "enabled",
+      "prompt": "站点 2 的读数和单位是什么？保留原来的小数位和空格。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "774.1 MHz",
+      "answer": "774.1 MHz",
+      "hit": true,
+      "prompt_sha256": "427e186945127097c6827fe3dd2b6f2db3c83e48bea5faeee3cdf2332b726b02",
+      "png_sha256": "a276d6e0afa414eb8aef8ae762815ff747bd8d3f4dd9117dd11d17671025ad1c",
+      "usage": {
+        "prompt_tokens": 349,
+        "completion_tokens": 7,
+        "total_tokens": 356,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.6183e-05,
+          "prefill_s": 0.329113177,
+          "decode_s": 0.021558256,
+          "inference_s": 0.350671433,
+          "ttft_s": 0.32916936
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 77,
+      "scenario": "detail",
+      "arm": "enabled",
+      "prompt": "第2车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "河口",
+      "answer": "河口",
+      "hit": true,
+      "prompt_sha256": "1f0aa03f9a9ac4fcb97ead6a9ec2326d09d7011b2f5ac70f6feda26cfa0d7939",
+      "png_sha256": "7a74473d1b516a0c5d6a2ee821376f860d0edc2ac17c02ed5c558a28abda6da4",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.6573e-05,
+          "prefill_s": 0.311895727,
+          "decode_s": 0.010775222,
+          "inference_s": 0.322670949,
+          "ttft_s": 0.3119523
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 77,
+      "scenario": "detail",
+      "arm": "baseline",
+      "prompt": "第2车的交接地是哪两个字？只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "河口",
+      "answer": "河口",
+      "hit": true,
+      "prompt_sha256": "e362df81883117402ee562ec4ff8e1489dec5b3d3924367eadf08e979906733d",
+      "png_sha256": "a95b0ea7949f1b24877cedadf95ca1115a7b3b0a8b6e338c4e2a0a2d40f8c943",
+      "usage": {
+        "prompt_tokens": 340,
+        "completion_tokens": 2,
+        "total_tokens": 342,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 5.0042e-05,
+          "prefill_s": 0.319810711,
+          "decode_s": 0.010578252,
+          "inference_s": 0.330388963,
+          "ttft_s": 0.319860753
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 78,
+      "scenario": "image",
+      "arm": "baseline",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "青色",
+      "answer": "无",
+      "hit": false,
+      "prompt_sha256": "e6fbd3186291ac841947376fbe4fb4c90131faf874743abba1b47b1b829c7cb3",
+      "png_sha256": "25cee5802a6e70b6ba10d0a9aee804a8094ba7e846e6ae98c21696c9403b2284",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4673e-05,
+          "prefill_s": 0.317017134,
+          "decode_s": 0.01050342,
+          "inference_s": 0.327520554,
+          "ttft_s": 0.317061807
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 78,
+      "scenario": "image",
+      "arm": "enabled",
+      "prompt": "随第一条记录附上的矩形色块是什么颜色？用两个汉字回答，若没有色块则回答无。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "青色",
+      "answer": "青色",
+      "hit": true,
+      "prompt_sha256": "fc41cd063597094f7b1c448b241420908ae91e7654f8a20208ba9eda150cf970",
+      "png_sha256": "7f02f0899e475673ff674482d2d878741debfc6fd354d2694ec359be04bded82",
+      "usage": {
+        "prompt_tokens": 356,
+        "completion_tokens": 2,
+        "total_tokens": 358,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.2872e-05,
+          "prefill_s": 0.321575523,
+          "decode_s": 0.010603295,
+          "inference_s": 0.332178818,
+          "ttft_s": 0.321618395
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 79,
+      "scenario": "control",
+      "arm": "enabled",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "LIGHT",
+      "answer": "LIGHT",
+      "hit": true,
+      "prompt_sha256": "c22cbe1cc57120856499f43031268d99f42c99c462e226bbd16d43e2334d0cd6",
+      "png_sha256": "1ac4db247e7ce77f85ceb37d6a7eda42e61e0b47e8423ad1004a58548a0f745a",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 2,
+        "total_tokens": 344,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.2753e-05,
+          "prefill_s": 0.14869615,
+          "decode_s": 0.010683747,
+          "inference_s": 0.159379897,
+          "ttft_s": 0.148738903
+        }
+      },
+      "finish_reason": "stop"
+    },
+    {
+      "id": 79,
+      "scenario": "control",
+      "arm": "baseline",
+      "prompt": "普通记录中的英文口令是什么？保留大写。只输出答案本身，不加解释、引号或 Markdown。",
+      "expected": "LIGHT",
+      "answer": "LIGHT",
+      "hit": true,
+      "prompt_sha256": "2a42059007565ce2e36684b0173c0c8474228543b9465a58733fb9ad2d77d531",
+      "png_sha256": "ca9e019d135321167e06f2aa61ecd8d503687f1c707299387f336627d3e14b95",
+      "usage": {
+        "prompt_tokens": 342,
+        "completion_tokens": 2,
+        "total_tokens": 344,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "timings": {
+          "queue_s": 4.4873e-05,
+          "prefill_s": 0.147724108,
+          "decode_s": 0.011620687,
+          "inference_s": 0.159344795,
+          "ttft_s": 0.147768981
+        }
+      },
+      "finish_reason": "stop"
+    }
+  ],
+  "rates": {
+    "code": {
+      "baseline": 1.0,
+      "enabled": 1.0
+    },
+    "control": {
+      "baseline": 1.0,
+      "enabled": 1.0
+    },
+    "detail": {
+      "baseline": 1.0,
+      "enabled": 1.0
+    },
+    "image": {
+      "baseline": 0.0,
+      "enabled": 1.0
+    },
+    "number": {
+      "baseline": 0.0,
+      "enabled": 0.8125
+    }
+  }
+}

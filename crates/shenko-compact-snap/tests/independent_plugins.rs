@@ -335,3 +335,55 @@ fn degraded_layout_stops_at_hard_room_but_not_the_selection_target() {
     assert!(candidate.window.cost.window_tokens > target.max_context);
     assert!(candidate.window.cost.window_tokens <= VISION.image_request_context().unwrap());
 }
+
+#[test]
+fn sealed_attachment_occurs_only_in_its_archived_record_and_keeps_coverage() {
+    use shenko_context_policy::{HistorySource, StoreHistory};
+    use shenko_types::store::{RawSession, RawSessionEvent, WriteBatch};
+    let dir = std::env::temp_dir().join(format!("snap-images-{}", EntityId::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Arc::new(Store::open(dir.join("db"), dir.join("cas")).unwrap());
+    let session_id = EntityId::new();
+    let mut batch = WriteBatch::new();
+    batch.raw_session_upserts.push(RawSession { session_id, agent_id: EntityId::new(),
+        started_at: "2026-12-26T00:00:00Z".into(), data: "{}".into() });
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, 384, 128);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.write_header().unwrap().write_image_data(&[255, 0, 0].repeat(384*128)).unwrap();
+    let image = store.seal_web_attachment(&bytes, "red.png", "image/png").unwrap();
+    for seq in 0..4 {
+        let refs = if seq == 2 { vec![] } else { vec![image.clone()] };
+        let data = serde_json::json!({"text":"正文", "inbox_event": {
+            "source":shenko_store::web_input::WEB_INPUT_SOURCE, "payload":{"attachment_refs":refs}
+        }});
+        batch.session_event_upserts.push(RawSessionEvent { event_id: EntityId::new(), session_id,
+            seq, event_type: "user".into(), role: "user".into(), data: data.to_string() });
+    }
+    store.commit(batch).unwrap();
+    let history = StoreHistory::new(store.clone(), session_id, Arc::new(|_| 1024));
+    let items = history.read_range(0, 3).unwrap();
+    let policy = SnapCompact::new(SnapConfig { tail_ratio: 0.001, columns: 56, ..Default::default() });
+    let result = policy.prepare(&ContextInput {
+        base: WindowBase { source_window: EntityId::nil(), leaf_seq: 3, model_generation: 0, policy_epoch: 0 },
+        items: &items, reserved: &VISION, caps: &VISION, used_tokens: 4096, rollover: false,
+    }).unwrap();
+    assert!(matches!(result.entries.as_slice(), [WindowEntry::Verbatim { at: first, .. },
+        WindowEntry::Pointer { from: 1, to: 2, .. }, WindowEntry::Image { from: 1, to: 2, tokens: 60, .. },
+        WindowEntry::Verbatim { at: last, .. }] if first.seq == 0 && last.seq == 3));
+    let mut decoder = png::Decoder::new(result.derivatives[0].bytes.as_slice());
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    reader.next_frame(&mut pixels).unwrap();
+    let red: Vec<_> = pixels.as_chunks::<3>().0.iter().enumerate().filter_map(|(i,p)| (*p == [255,0,0]).then_some(i)).collect();
+    assert_eq!(red.len(), 192*64);
+    assert_eq!(red[0], 336*14);
+    assert_eq!(red.last(), Some(&(336*(14+63)+191)));
+    let rows = pixels.as_chunks::<{ 336 * 3 }>().0;
+    assert!(rows[14..28].iter().any(|row| row[198*3..].iter().any(|&v| v < 100)));
+    assert!(rows[28..126].iter().all(|row| row[192*3..].iter().all(|&v| v == 255)));
+    assert!(pixels[336*126*3..].iter().any(|&v| v < 100));
+    drop((items, history, store));
+    std::fs::remove_dir_all(dir).unwrap();
+}

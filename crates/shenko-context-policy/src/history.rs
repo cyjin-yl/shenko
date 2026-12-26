@@ -115,8 +115,44 @@ pub struct NativeToolFact {
     pub is_error: Option<bool>,
 }
 
+/// 仅绑定一件已接收的原件。历史副本共享读取能力，不复制原件或持久化读取器。
+#[derive(Clone)]
+pub struct HistoryImage {
+    digest: shenko_types::object::Digest,
+    bytes: u64,
+    read: std::sync::Arc<dyn Fn(usize) -> Option<Vec<u8>> + Send + Sync>,
+}
+
+impl HistoryImage {
+    pub fn new(digest: shenko_types::object::Digest, bytes: u64,
+        read: impl Fn(usize) -> Option<Vec<u8>> + Send + Sync + 'static) -> Self {
+        Self { digest, bytes, read: std::sync::Arc::new(read) }
+    }
+
+    /// 多读一个字节以拒绝伪短声明。原件丢失或不一致时仅保留文字。
+    pub fn read_verified(&self, limit: usize) -> Option<Vec<u8>> {
+        let len = usize::try_from(self.bytes).ok()?;
+        if len == 0 || len > limit { return None; }
+        let data = (self.read)(len.checked_add(1)?)?;
+        (data.len() == len && shenko_types::object::Digest::blake3(&data) == self.digest).then_some(data)
+    }
+}
+
+impl std::fmt::Debug for HistoryImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("HistoryImage").field(&self.digest).field(&self.bytes).finish()
+    }
+}
+
+impl PartialEq for HistoryImage {
+    fn eq(&self, other: &Self) -> bool { (self.bytes, &self.digest) == (other.bytes, &other.digest) }
+}
+impl Eq for HistoryImage {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryItem {
+    #[serde(skip)]
+    pub images: Vec<HistoryImage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_tool: Option<Box<NativeToolFact>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -308,6 +344,7 @@ impl MemoryHistory {
         let mut items = self.items.write();
         let at = ItemRef { seq: items.len() as u64, event_id: EntityId::new() };
         items.push(HistoryItem {
+            images: Vec::new(),
             at,
             kind,
             text: text.into(),

@@ -27,7 +27,7 @@ use shenko_types::ids::EntityId;
 use shenko_types::object::ObjectRef;
 
 use crate::history::{
-    CallBaseline, CallComparison, CallStatus, HistoryItem, HistorySource, ItemKind, ItemRef, NativeExchange,
+    CallBaseline, CallComparison, CallStatus, HistoryImage, HistoryItem, HistorySource, ItemKind, ItemRef, NativeExchange,
     NativeToolFact, StorageError, restore_spans,
 };
 use crate::notes::{
@@ -362,6 +362,62 @@ impl StoreHistory {
         })
     }
 
+    // 只接受原始事件的结构化附件，不解释对话文字中的 URL、路径或摘要。
+    fn images(&self, kind: &ItemKind, inbox: Option<&serde_json::Value>) -> Vec<HistoryImage> {
+        use shenko_store::web_attachment::{MAX_WEB_ATTACHMENTS, WebAttachment};
+        use shenko_types::channel::ChannelEnvelope;
+        let Some(event) = inbox else { return Vec::new() };
+        let Some(payload) = event.get("payload") else { return Vec::new() };
+        let mut images = Vec::new();
+        let mut add = |reference: WebAttachment| {
+            if images.len() == MAX_WEB_ATTACHMENTS { return; }
+            let store = self.store.clone();
+            images.push(HistoryImage::new(reference.digest.clone(), reference.bytes,
+                move |limit| store.web_attachment_prefix(&reference, limit).ok()));
+        };
+        if matches!(kind, ItemKind::User)
+            && event.get("source").and_then(|v| v.as_str()) == Some(shenko_store::web_input::WEB_INPUT_SOURCE)
+        {
+            if let Some(refs) = payload.get("attachment_refs").and_then(|v| v.as_array()) {
+                for value in refs.iter().take(MAX_WEB_ATTACHMENTS) {
+                    if let Ok(reference) = WebAttachment::deserialize(value)
+                        && reference.validate().is_ok() && reference.is_image() { add(reference); }
+                }
+            }
+            return images;
+        }
+        let mut object = |o: ObjectRef| add(WebAttachment {
+            digest: o.digest, bytes: o.bytes, name: String::new(), media_type: o.media_type,
+        });
+        match kind {
+            ItemKind::User if payload.get("attachments").is_some() => {
+                if let Ok(envelope) = ChannelEnvelope::deserialize(payload) {
+                    for attachment in envelope.attachments.into_iter().take(MAX_WEB_ATTACHMENTS) {
+                        let Some(original) = attachment.object else { continue };
+                        if !attachment.perceived.is_empty() {
+                            for image in attachment.perceived.into_iter().flat_map(|p| p.images).take(MAX_WEB_ATTACHMENTS) {
+                                object(image);
+                            }
+                        } else if attachment.kind.eq_ignore_ascii_case("image")
+                            || attachment.mime.as_deref().unwrap_or(&original.media_type).starts_with("image/") {
+                            object(original);
+                        }
+                    }
+                }
+            }
+            ItemKind::ToolResult { .. } => {
+                if let Some(refs) = payload.pointer("/result/observation/images")
+                    .or_else(|| payload.pointer("/result/images")).and_then(|v| v.as_array()) {
+                    for value in refs.iter().take(MAX_WEB_ATTACHMENTS) {
+                        if let Ok(image) = ObjectRef::deserialize(value) { object(image); }
+                    }
+                }
+            }
+            _ => {}
+        }
+        images
+    }
+
     fn item(&self, event: StoredSessionEvent) -> Result<HistoryItem, StorageError> {
         let seq = u64::try_from(event.seq)
             .map_err(|_| StorageError(format!("event {} has negative seq", event.event_id)))?;
@@ -369,6 +425,7 @@ impl StoreHistory {
             let text = runtime_error_projection(&event.data);
             let tokens = (self.count)(&text);
             return Ok(HistoryItem {
+                images: Vec::new(),
                 native_tool: None,
                 assistant_request: None,
                 operation_id: None,
@@ -385,6 +442,7 @@ impl StoreHistory {
         // raw data verbatim under a versioned Other kind.
         if let Some(v) = payload.v.filter(|v| *v > PAYLOAD_VERSION) {
             return Ok(HistoryItem {
+                images: Vec::new(),
                 native_tool: None, assistant_request: None, operation_id: None,
                 conversation_key: None,
                 at: ItemRef { seq, event_id: event.event_id },
@@ -452,6 +510,7 @@ impl StoreHistory {
         };
         let tokens = (self.count)(&text);
         Ok(HistoryItem {
+            images: self.images(&kind, payload.inbox_event.as_ref()),
             native_tool, assistant_request, operation_id, conversation_key,
             at: ItemRef { seq, event_id: event.event_id },
             kind,
@@ -1830,7 +1889,7 @@ mod projection_index_tests {
             } else {
                 ItemKind::ToolResult { call_id, status }
             };
-            let item = HistoryItem { native_tool: None, assistant_request: None, operation_id: None,
+            let item = HistoryItem { images: Vec::new(), native_tool: None, assistant_request: None, operation_id: None,
                 conversation_key: None,
                 at: ItemRef { seq, event_id: EntityId::new() }, kind, text: String::new(), tokens: 0 };
             index.index_occurrence(&item);
