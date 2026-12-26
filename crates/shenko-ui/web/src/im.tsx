@@ -1,15 +1,14 @@
 import { text as t } from './messages';
 import * as React from 'react';
 import { Icon } from './icons';
-import { WorkRow } from './work-row';
+import { WorkRow, sameWork } from './work-row';
 import { Markdown } from './markdown';
-import { submissionActions } from './submission-status';
 import type { Thread, ThreadMessage, ThreadWork, Participant } from './threads';
 import type { WebAttachmentRef } from './projection';
 import { formatBytes } from './composer';
 import {
   ToggleGroupItem, ToggleGroupRoot, MessageRoot, ReadingViewport, ScopeTabs,
-  ScrollBox, ScrollScrollbar, ScrollThumb, Button, MessageBubble, dayLabel, formatTime,
+  ScrollBox, ScrollScrollbar, ScrollThumb, LiquidGlassButton, MessageBubble, dayLabel, formatTime,
   type Emit, type ReadingViewportHandle,
 } from './ui-kit';
 import {
@@ -351,6 +350,37 @@ function shortWhen(value: string | undefined): string {
 /// How often an open thread reads a child that is still working.
 const RUNNING_THREAD_MS = 4000;
 
+function sameThreadMessage(a: ThreadMessage, b: ThreadMessage): boolean {
+  // The attachment host can change even when the exact same node is retained.
+  if (isNodeOnly(a) || isNodeOnly(b)) return false;
+  if (a === b) return true;
+  if (a.key !== b.key || a.kind !== b.kind || a.text !== b.text || a.at !== b.at
+    || a.tone !== b.tone || a.meta !== b.meta || a.tag !== b.tag
+    || a.status?.tone !== b.status?.tone || a.status?.label !== b.status?.label || a.status?.detail !== b.status?.detail
+    || a.link?.label !== b.link?.label || a.link?.target !== b.link?.target
+    || a.from.id !== b.from.id || a.from.name !== b.from.name || a.from.role !== b.from.role
+    || a.node?.node_id !== b.node?.node_id
+    || !sameAttachments(a.attachments, b.attachments) || !sameParts(a.parts, b.parts)) return false;
+  if (a.actions !== b.actions) {
+    if (!a.actions || !b.actions || a.actions.length !== b.actions.length) return false;
+    for (let index = 0; index < a.actions.length; index += 1) {
+      const left = a.actions[index];
+      const right = b.actions[index];
+      if (left.id !== right.id || left.label !== right.label) return false;
+    }
+  }
+  return a.work && b.work ? sameWork(a.work, b.work) : a.work === b.work;
+}
+
+function sameThreadMessages(a: ThreadMessage[], b: ThreadMessage[]): boolean {
+  if (a === b) return !a.some(isNodeOnly);
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (!sameThreadMessage(a[index], b[index])) return false;
+  }
+  return true;
+}
+
 function ThreadView({ thread, revealRequest, onRevealComplete, composer, renderAttachment, emit, onOpenInspect, historyControl, demo, onBack }: {
   onBack: () => void;
   thread: Thread;
@@ -372,7 +402,10 @@ function ThreadView({ thread, revealRequest, onRevealComplete, composer, renderA
     // Steps of a running child do not change the task list, so an open thread
     // reads them itself until the child is done.
     const read = () => thread.load!()
-      .then((messages) => { if (live) { setLoaded(messages); setError(null); } })
+      .then((messages) => { if (live) {
+        setLoaded((previous) => previous && sameThreadMessages(previous, messages) ? previous : messages);
+        setError(null);
+      } })
       .catch((reason) => { if (live) setError(String(reason?.message ?? reason)); })
       .finally(() => { if (live && thread.active) timer = setTimeout(read, RUNNING_THREAD_MS); });
     void read();
@@ -406,22 +439,20 @@ function ThreadView({ thread, revealRequest, onRevealComplete, composer, renderA
         </span>
       </header>
       <MessageViewport key={thread.id} ref={viewport} sent={messages.findLast((row) => row.kind === 'message' && row.from.id === thread.viewer)?.key}>
-        <div className="im-messages">
-          {thread.kind === 'direct' && historyControl?.(() => viewport.current?.beginBackfill())}
-          {thread.note && <p className="im-note">{thread.note}</p>}
-          {error && <p className="im-system is-error">{t('conversation.readError', { detail: error })}</p>}
-          {thread.load && !loaded && !error && !demo && <p className="im-system">{t('common.loading')}</p>}
-          {messages.length === 0 && !thread.load && <p className="im-system">{t('common.messagesEmpty')}</p>}
-          <Messages
-            messages={messages}
-            revealKey={revealRequest?.messageKey}
-            viewer={thread.viewer}
-            group={group}
-            renderAttachment={renderAttachment}
-            emit={emit}
-            onOpenInspect={onOpenInspect}
-          />
-        </div>
+        {thread.kind === 'direct' && historyControl?.(() => viewport.current?.beginBackfill())}
+        {thread.note && <p className="im-note">{thread.note}</p>}
+        {error && <p className="im-system is-error">{t('conversation.readError', { detail: error })}</p>}
+        {thread.load && !loaded && !error && !demo && <p className="im-system">{t('common.loading')}</p>}
+        {messages.length === 0 && !thread.load && <p className="im-system">{t('common.messagesEmpty')}</p>}
+        <Messages
+          messages={messages}
+          revealKey={revealRequest?.messageKey}
+          viewer={thread.viewer}
+          group={group}
+          renderAttachment={renderAttachment}
+          emit={emit}
+          onOpenInspect={onOpenInspect}
+        />
       </MessageViewport>
       {thread.composer ? composer : null}
     </section>
@@ -430,6 +461,7 @@ function ThreadView({ thread, revealRequest, onRevealComplete, composer, renderA
 
 interface MessageAnchor {
   key?: string;
+  node?: HTMLElement;
   offset?: number;
   scrollTop: number;
 }
@@ -454,6 +486,7 @@ function selectionEndpointKeys(host: HTMLElement, selection: Selection): string[
 class MessageViewport extends React.Component<{ children: React.ReactNode; sent?: string }, { paused: boolean; jumpFocused: boolean; pinnedKeys: readonly string[] }> {
   state = { paused: false, jumpFocused: false, pinnedKeys: [] as readonly string[] };
   private element = React.createRef<HTMLDivElement>();
+  private messages = React.createRef<HTMLDivElement>();
   private viewport: ReadingViewportHandle | null = null;
   private offFollowing: (() => void) | undefined;
   private active = false;
@@ -469,6 +502,7 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
   }
 
   private bindContent = (content: HTMLDivElement | null) => {
+    this.scrollSurface = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     if (!content) return;
@@ -583,19 +617,19 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
   };
 
   private surface(): HTMLElement | null {
-    const host = this.element.current;
-    const cached = this.scrollSurface;
-    if (cached && cached.isConnected && host?.contains(cached)) return cached;
-    const viewport = host?.querySelector<HTMLElement>('.im-scroll');
-    if (!viewport) return null;
-    for (const element of [viewport, ...Array.from(viewport.querySelectorAll<HTMLElement>('*'))]) {
-      const overflow = getComputedStyle(element).overflowY;
-      if (overflow === 'auto' || overflow === 'scroll') {
-        this.scrollSurface = element;
-        return element;
-      }
+    const list = this.messages.current;
+    if (!list || !this.element.current?.contains(list)) return null;
+    if (this.scrollSurface?.contains(list)) return this.scrollSurface;
+    this.scrollSurface = findScrollSurface(list);
+    return this.scrollSurface;
+  }
+
+  private messageByKey(key: string): HTMLElement | undefined {
+    const rows = this.messages.current?.children;
+    if (!rows) return;
+    for (const row of rows) {
+      if (row instanceof HTMLElement && row.dataset.messageKey === key) return row;
     }
-    return viewport;
   }
 
   getSnapshotBeforeUpdate(): MessageAnchor | null {
@@ -615,36 +649,47 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
 
   private captureAnchor(): MessageAnchor | null {
     const element = this.surface();
-    if (!element) return null;
+    const rows = this.messages.current?.children;
+    if (!element || !rows) return null;
     const viewport = element.getBoundingClientRect();
-    let summary: HTMLElement | undefined;
-    for (const row of element.querySelectorAll<HTMLElement>('[data-message-key]')) {
+    // Direct flex children are in reading order, including day dividers.
+    // Seek to the first visible box before measuring possible anchors.
+    let first = 0, end = rows.length;
+    while (first < end) {
+      const middle = first + Math.floor((end - first) / 2);
+      const bounds = rows[middle]!.getBoundingClientRect();
+      if (!bounds.height) break;
+      if (bounds.bottom <= viewport.top) first = middle + 1;
+      else end = middle;
+    }
+    let summary: MessageAnchor | undefined;
+    for (let index = first; index < rows.length; index++) {
+      const row = rows[index];
+      if (!(row instanceof HTMLElement) || row.dataset.messageKey === undefined) continue;
       const bounds = row.getBoundingClientRect();
       if (bounds.bottom <= viewport.top) continue;
       if (bounds.top >= viewport.bottom) break;
       // An unpaired-round summary becomes real messages when history loads.
       // Anchor the visible message that survives that classification change.
-      if (row.classList.contains('im-msg')) return {
-        key: row.dataset.messageKey, offset: bounds.top - viewport.top, scrollTop: element.scrollTop,
-      };
-      summary ??= row;
+      const message = row.classList.contains('im-msg');
+      if (summary && !message) continue;
+      const anchor = { node: row, key: row.dataset.messageKey,
+        offset: bounds.top - viewport.top, scrollTop: element.scrollTop };
+      if (message) return anchor;
+      summary = anchor;
     }
-    if (summary) return {
-      key: summary.dataset.messageKey,
-      offset: summary.getBoundingClientRect().top - viewport.top,
-      scrollTop: element.scrollTop,
-    };
-    return { scrollTop: element.scrollTop };
+    return summary ?? { scrollTop: element.scrollTop };
   }
 
   private restore(snapshot: MessageAnchor | null) {
     const element = this.surface();
     if (!element) return;
     if (!this.isFollowing() && snapshot) {
-      let target: HTMLElement | undefined;
-      if (snapshot.key) for (const row of element.querySelectorAll<HTMLElement>('[data-message-key]')) {
-        if (row.dataset.messageKey === snapshot.key) { target = row; break; }
-      }
+      // The anchored row is normally the same DOM node after React updates;
+      // keep its identity so a streaming resize does not rescan every row.
+      const target = snapshot.node?.parentElement === this.messages.current
+        && snapshot.node?.dataset.messageKey === snapshot.key
+        ? snapshot.node : snapshot.key === undefined ? undefined : this.messageByKey(snapshot.key);
       if (target && snapshot.offset !== undefined) {
         element.scrollTop += target.getBoundingClientRect().top
           - element.getBoundingClientRect().top - snapshot.offset;
@@ -672,7 +717,7 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
               native scroll. Composer and resume controls own separate focus. */}
           <div ref={this.bindContent} onFocusCapture={this.hold}>
             <PinnedMessageKeysContext.Provider value={this.state.pinnedKeys}>
-              {this.props.children}
+              <div className="im-messages" ref={this.messages}>{this.props.children}</div>
             </PinnedMessageKeysContext.Provider>
           </div>
         </ReadingViewport>
@@ -683,9 +728,9 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
       {(this.state.paused || this.state.jumpFocused) && <div className="jump-latest"
         onFocusCapture={() => this.setState({ jumpFocused: true })}
         onBlurCapture={() => this.setState({ jumpFocused: false })}>
-        <Button variant="secondary" onClick={() => this.viewport?.getExposes().jumpToEnd()}>
+        <LiquidGlassButton className="im-latest" onClick={() => this.viewport?.getExposes().jumpToEnd()}>
           <Icon name="down" size={15} />{t('timeline.latest')}
-        </Button>
+        </LiquidGlassButton>
       </div>}
     </div>;
   }
@@ -706,7 +751,7 @@ const MESSAGE_ESTIMATE = { day: 34, work: 36, system: 38, message: 72, node: 180
 function findScrollSurface(element: HTMLElement | null): HTMLElement | null {
   for (let parent = element?.parentElement ?? null; parent; parent = parent.parentElement) {
     const overflow = getComputedStyle(parent).overflowY;
-    if (overflow === 'auto' || overflow === 'scroll') return parent;
+    if (overflow === 'auto' || overflow === 'scroll' || parent.classList.contains('im-scroll')) return parent;
   }
   return null;
 }
@@ -717,13 +762,11 @@ function collectWindowElements(parent: HTMLElement): {
 } {
   const days = new Map<string, Element>();
   const messages = new Map<string, Element>();
-  for (const element of parent.querySelectorAll('[data-window-key]')) {
-    const key = element.getAttribute('data-window-key');
-    if (key !== null) days.set(key, element);
-  }
-  for (const element of parent.querySelectorAll('[data-message-key]')) {
-    const key = element.getAttribute('data-message-key');
-    if (key !== null) messages.set(key, element);
+  for (const element of parent.children) {
+    const day = element.getAttribute('data-window-key');
+    if (day !== null) days.set(day, element);
+    const message = element.getAttribute('data-message-key');
+    if (message !== null) messages.set(message, element);
   }
   return { days, messages };
 }
@@ -740,17 +783,18 @@ export function Messages({ messages, revealKey, viewer, group, renderAttachment,
   const today = new Date().toDateString();
   const items = React.useMemo<MessageWindowItem[]>(() => {
     const out: MessageWindowItem[] = [];
-    let lastDay = '';
+    let lastDay: Date | undefined;
     messages.forEach((message, index) => {
-      if (message.kind === 'message' && message.at && Number.isFinite(Date.parse(message.at))) {
-        const day = dayLabel(message.at);
-        if (day !== lastDay) {
+      if (message.kind === 'message' && message.at) {
+        const date = new Date(message.at);
+        if (Number.isFinite(date.getTime()) && (!lastDay || date.getDate() !== lastDay.getDate()
+          || date.getMonth() !== lastDay.getMonth() || date.getFullYear() !== lastDay.getFullYear())) {
           out.push({
-            key: `day:${message.key}`, kind: 'day', message, messageIndex: index, day,
+            key: `day:${message.key}`, kind: 'day', message, messageIndex: index, day: dayLabel(date),
             estimate: MESSAGE_ESTIMATE.day,
           });
+          lastDay = date;
         }
-        lastDay = day;
       }
       if (message.work) {
         out.push({
@@ -985,7 +1029,6 @@ export function Messages({ messages, revealKey, viewer, group, renderAttachment,
         group={group}
         first={!same(messages[item.messageIndex - 1])}
         tail={!same(messages[item.messageIndex + 1])}
-        actions={messageActions(message)}
         renderAttachment={renderAttachment}
         emit={emit}
       />
@@ -1022,7 +1065,6 @@ interface MessageRowProps {
   group: boolean;
   first: boolean;
   tail: boolean;
-  actions: Array<{ id: string; label: string }>;
   renderAttachment: (message: ThreadMessage) => React.ReactNode;
   emit: Emit;
 }
@@ -1030,25 +1072,49 @@ interface MessageRowProps {
 /** A message that is only its UI node, such as a document. */
 const isNodeOnly = (message: ThreadMessage) => message.text === '' && message.node !== undefined;
 
-/** Compares what the row shows. Submissions change in place, so the node behind
- * a message proves nothing; a node-only row always renders again. */
+function sameAttachmentRef(a: WebAttachmentRef, b: WebAttachmentRef): boolean {
+  return a.digest === b.digest && a.name === b.name
+    && a.media_type === b.media_type && a.bytes === b.bytes;
+}
+
+function sameAttachments(a: WebAttachmentRef[] | undefined, b: WebAttachmentRef[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (!sameAttachmentRef(a[index], b[index])) return false;
+  }
+  return true;
+}
+
+function sameParts(a: ThreadMessage['parts'], b: ThreadMessage['parts']): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    const left = a[index];
+    const right = b[index];
+    if (left.kind === 'text') {
+      if (right.kind !== 'text' || left.text !== right.text) return false;
+    } else if (left.kind === 'attachment') {
+      if (right.kind !== 'attachment' || left.id !== right.id
+        || !sameAttachmentRef(left.file, right.file)) return false;
+    } else if (right.kind !== 'unavailable' || left.id !== right.id || left.name !== right.name) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function sameMessageRow(previous: MessageRowProps, next: MessageRowProps): boolean {
-  const a = previous.message;
-  const b = next.message;
-  return !isNodeOnly(a) && !isNodeOnly(b)
-    && a.text === b.text && a.tone === b.tone && a.meta === b.meta && a.status?.label === b.status?.label && a.status?.detail === b.status?.detail && a.tag === b.tag && a.at === b.at
-    && a.from.id === b.from.id && a.from.name === b.from.name && a.from.role === b.from.role
-    && a.attachments === b.attachments && a.parts === b.parts && a.node?.node_id === b.node?.node_id
-    && previous.self === next.self && previous.group === next.group
+  return previous.self === next.self && previous.group === next.group
     && previous.first === next.first && previous.tail === next.tail
     && previous.emit === next.emit
-    && previous.actions.length === next.actions.length
-    && previous.actions.every((action, index) => action.id === next.actions[index].id);
+    && sameThreadMessage(previous.message, next.message);
 }
 
 const MessageRow = React.memo(function MessageRow({
-  message, self, group, first, tail, actions, renderAttachment, emit,
+  message, self, group, first, tail, renderAttachment, emit,
 }: MessageRowProps) {
+  const { actions } = message;
   const at = message.at ? Date.parse(message.at) : NaN;
   const timestamp = Number.isFinite(at) ? localTimestamp.format(at) : undefined;
   const attachment = isNodeOnly(message) ? renderAttachment(message) : null;
@@ -1081,14 +1147,14 @@ const MessageRow = React.memo(function MessageRow({
           </MessageBubble>
         )}
       </div>}
-      {(timestamp || message.meta || message.status || actions.length > 0) && (
+      {(timestamp || message.meta || message.status || !!actions?.length) && (
         <div className="im-meta">
           {timestamp && <time dateTime={message.at} title={timestamp}>{formatTime(message.at)}</time>}
           {message.meta && <span>{message.meta}</span>}
           {message.status && <span className={`im-status tone-${message.status.tone}`} title={message.status.detail}>
             {message.status.label}{message.status.tone === 'error' && message.status.detail && `${t('common.colon')}${message.status.detail}`}
           </span>}
-          {actions.map((action) => (
+          {actions?.map((action) => (
             <button key={action.id} type="button" className="im-link" data-action-id={action.id} onClick={() => message.node && emit(message.node.node_id, action.id)}>
               {action.label}
             </button>
@@ -1116,8 +1182,4 @@ function AttachmentView({ file }: { file: WebAttachmentRef }) {
       </span>
     </a>
   );
-}
-
-function messageActions(message: ThreadMessage): Array<{ id: string; label: string }> {
-  return message.node?.kind === 'user_submission' ? submissionActions(message.node) : [];
 }

@@ -4,7 +4,6 @@ import { createPortal } from 'react-dom';
 import { createReactAdapter, type ReactAdapterHandle } from '@proto.ui/adapter-react';
 import { defineAsHook, definePrototype } from '@proto.ui/core';
 import { asScrollSurface } from '@proto.ui/hooks';
-import { shadcnTextareaRoot } from '@proto.ui/prototypes-shadcn/textarea';
 import {
   shadcnScrollAreaRoot,
   shadcnScrollAreaViewport,
@@ -17,20 +16,12 @@ import {
   type ShadcnMessageScrollerViewportProps,
   type MessageScrollerViewportExposes,
 } from '@proto.ui/prototypes-shadcn/message-scroller';
-import { shadcnToggleGroupRoot, shadcnToggleGroupItem } from '@proto.ui/prototypes-shadcn/toggle-group';
-import { shadcnInputRoot } from '@proto.ui/prototypes-shadcn/input';
 import {
   shadcnResizableRoot,
   shadcnResizablePanel,
   shadcnResizableHandle,
 } from '@proto.ui/prototypes-shadcn/resizable';
 import { shadcnTreeRoot, shadcnTreeItem, shadcnTreeGroup } from '@proto.ui/prototypes-shadcn/tree';
-import {
-  shadcnCardRoot,
-  shadcnCardHeader,
-  shadcnCardContent,
-  shadcnCardFooter,
-} from '@proto.ui/prototypes-shadcn/card';
 import {
   shadcnTabsRoot,
   shadcnTabsList,
@@ -55,17 +46,34 @@ import type { ConnectionState } from './projection';
 import { Button as ShenkoButton, type ButtonProps as ShenkoButtonProps } from '../generated/prototypes/Button';
 import { Toggle as ShenkoToggle } from '../generated/prototypes/Toggle';
 import { TransportBadge as TransportStatus } from '../generated/prototypes/TransportBadge';
+import { ShadcnToggleGroupRoot, type ShadcnToggleGroupRootProps } from '../generated/prototypes/ShadcnToggleGroupRoot';
 
 // Shenko's own controls are Prototypes in ../prototypes, compiled to React by
 // the pinned upstream compiler (decision 0010). They carry no runtime.
 export { MessageBubble } from '../generated/prototypes/MessageBubble';
+export { LiquidGlassButton } from '../generated/prototypes/LiquidGlassButton';
 export { DisclosureRoot } from '../generated/prototypes/DisclosureRoot';
 export { DisclosureTrigger } from '../generated/prototypes/DisclosureTrigger';
 export { DisclosureContent } from '../generated/prototypes/DisclosureContent';
+export { ShadcnCardRoot as CardRoot } from '../generated/prototypes/ShadcnCardRoot';
+export { ShadcnCardHeader as CardHeader } from '../generated/prototypes/ShadcnCardHeader';
+export { ShadcnCardContent as CardContent } from '../generated/prototypes/ShadcnCardContent';
+export { ShadcnCardFooter as CardFooter } from '../generated/prototypes/ShadcnCardFooter';
+export { ShadcnToggleGroupItem as ToggleGroupItem } from '../generated/prototypes/ShadcnToggleGroupItem';
+export { ShadcnInputRoot as ProtoInput } from '../generated/prototypes/ShadcnInputRoot';
+export { ShadcnTextareaRoot as ProtoTextarea } from '../generated/prototypes/ShadcnTextareaRoot';
+
+// The pinned focus module looks up the provider once, in each item's ref.
+// React attaches child refs first. In the client-only shell, commit the group
+// before its members so they all register with the generated controller.
+export function ToggleGroupRoot({ children, ...props }: ShadcnToggleGroupRootProps) {
+  const [attached, setAttached] = React.useState(() => typeof document === 'undefined');
+  React.useLayoutEffect(() => { setAttached(true); }, []);
+  return <ShadcnToggleGroupRoot {...props}>{attached ? children : null}</ShadcnToggleGroupRoot>;
+}
 
 // The adopted upstream families run through the official runtime adapter.
 const adapt = createReactAdapter({ ...React, createPortal });
-export const ProtoTextarea = adapt(shadcnTextareaRoot);
 export const ScrollRoot = adapt(shadcnScrollAreaRoot);
 export const ScrollScrollbar = adapt(shadcnScrollAreaScrollbar);
 export const ScrollThumb = adapt(shadcnScrollAreaThumb);
@@ -172,9 +180,6 @@ export const ReadingViewport = React.forwardRef<ReadingViewportHandle, React.Com
     return <AdaptedReadingViewport {...props} ref={child} />;
   },
 );
-export const ToggleGroupRoot = adapt(shadcnToggleGroupRoot);
-export const ToggleGroupItem = adapt(shadcnToggleGroupItem);
-export const ProtoInput = adapt(shadcnInputRoot);
 export const ResizableRoot = adapt(shadcnResizableRoot);
 export const ResizablePanel = adapt(shadcnResizablePanel);
 export const ResizableHandle = adapt(shadcnResizableHandle);
@@ -183,10 +188,6 @@ export const TreeRoot = adapt(shadcnTreeRoot);
 export const TreeItem = adapt(shadcnTreeItem);
 export const TreeGroup = adapt(shadcnTreeGroup);
 export type InspectorTreeHandle = ReactAdapterHandle<typeof shadcnTreeRoot>;
-export const CardRoot = adapt(shadcnCardRoot);
-export const CardHeader = adapt(shadcnCardHeader);
-export const CardContent = adapt(shadcnCardContent);
-export const CardFooter = adapt(shadcnCardFooter);
 export const TabsRoot = adapt(shadcnTabsRoot);
 export const TabsList = adapt(shadcnTabsList);
 export const TabsTrigger = adapt(shadcnTabsTrigger);
@@ -346,9 +347,9 @@ const dayFormats = new Map<string, Intl.DateTimeFormat>();
 const dayLabels = new Map<string, string>();
 let labelledToday = '';
 
-export function dayLabel(value: string | null): string {
+export function dayLabel(value: string | Date | null): string {
   if (value === null) return t('time.unknown');
-  const date = new Date(value);
+  const date = typeof value === 'string' ? new Date(value) : value;
   if (Number.isNaN(date.getTime())) return t('time.unknown');
   const now = new Date();
   const locale = preferredLocale();

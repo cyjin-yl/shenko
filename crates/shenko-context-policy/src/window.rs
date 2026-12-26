@@ -750,7 +750,7 @@ pub enum Projected {
     /// Window-produced text (pointer notes, derived text), never raw truth.
     Note { from: u64, to: u64, text: String },
     /// A rendered frame; a lossy derivative of the given raw range.
-    Frame { from: u64, to: u64, media_type: String, bytes: Arc<[u8]> },
+    Frame { from: u64, to: u64, tokens: u32, media_type: String, bytes: Arc<[u8]> },
     /// The branch's authored working notebook. It has no raw range: the text
     /// is working state written while working, so it is neither a raw event
     /// nor a derivative of one.
@@ -778,10 +778,10 @@ impl CommittedWindow {
                 WindowEntry::Note { revision, source, text, .. } => {
                     Ok(Projected::WorkingNote { revision, source, text })
                 }
-                WindowEntry::Image { from, to, derivative, .. } => self
+                WindowEntry::Image { from, to, derivative, tokens } => self
                     .derivatives
                     .get(derivative)
-                    .map(|d| Projected::Frame { from, to, media_type: d.media_type.clone(), bytes: Arc::from(d.bytes.as_slice()) })
+                    .map(|d| Projected::Frame { from, to, tokens, media_type: d.media_type.clone(), bytes: Arc::from(d.bytes.as_slice()) })
                     .ok_or_else(|| StorageError(format!("window {} lacks derivative {derivative}", self.id))),
             })
             .collect()

@@ -144,7 +144,7 @@ export function InspectorLayout({ openId, title, subtitle, inspector, onClose, c
     const returnTarget = [
       opener.current,
       shell?.querySelector<HTMLElement>('.tabbar-item[aria-current="page"]'),
-      shell?.querySelector<HTMLElement>('.topbar .tab-item[data-active]'),
+      shell?.querySelector<HTMLElement>('.topbar .tab-item[aria-pressed="true"]'),
     ].find(visible);
     const target = requested === 'opener'
       ? (openId === null ? returnTarget : null)

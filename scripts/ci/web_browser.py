@@ -97,7 +97,7 @@ def build(output, upstream, environment):
         upstream_receipt = Path(environment['PROTO_UI_BUILD_RECEIPT'])
         require(manifest['upstream']['build_receipt']['receipt_sha256'] == assets.sha256(upstream_receipt),
                 'Normal build is not bound to the real public-package receipt')
-        report.update(ownPrototypesVerified=len(assets.own_prototypes(WEB, assets.read_json(WEB / 'upstream-pin.json'), manifest)),
+        report.update(ownPrototypesVerified=len(assets.own_prototypes(WEB, assets.read_json(WEB / 'upstream-pin.json'), manifest, upstream)),
                       staticManifestSha256=assets.sha256(STATIC / 'build-manifest.json'),
                       fullInputsSha256=assets.sha256(output / 'inputs-after.json'),
                       staticArtifacts=assets.files(STATIC), toolchain=manifest['toolchain'], passed=True)

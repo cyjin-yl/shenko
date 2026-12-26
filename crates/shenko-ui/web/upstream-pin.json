@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/Proto-UI/Proto-UI.git",
-  "commit": "1d91810ffce90fd19795992ca34b0c5dd6d28833",
+  "commit": "f947e99011c27538c52c9c0e695da574ff7b63d3",
   "migrated_from": "206da75b4772e676dde10ac4f171ce66b628afcf",
   "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
   "packages": [
@@ -9,14 +9,10 @@
     "@proto.ui/cli@0.4.0-alpha.0"
   ],
   "adopted_families": [
-    "textarea",
     "scroll-area",
     "message-scroller",
-    "toggle-group",
-    "input",
     "resizable",
     "tree",
-    "card",
     "tabs",
     "context-menu",
     "dropdown"
@@ -30,8 +26,64 @@
     "message-bubble",
     "transport-badge"
   ],
+  "upstream_prototypes": [
+    {
+      "family": "liquid-glass-button",
+      "prototype": "liquid-glass-button",
+      "component": "LiquidGlassButton",
+      "source": "packages/prototypes/liquid-glass/src/button/button.proto.ts"
+    },
+    {
+      "family": "input",
+      "prototype": "shadcn-input-root",
+      "component": "ShadcnInputRoot",
+      "source": "packages/prototypes/shadcn/src/input/root.proto.ts"
+    },
+    {
+      "family": "textarea",
+      "prototype": "shadcn-textarea-root",
+      "component": "ShadcnTextareaRoot",
+      "source": "packages/prototypes/shadcn/src/textarea/root.proto.ts"
+    },
+    {
+      "family": "card",
+      "prototype": "shadcn-card-root",
+      "component": "ShadcnCardRoot",
+      "source": "packages/prototypes/shadcn/src/card/root.proto.ts"
+    },
+    {
+      "family": "card",
+      "prototype": "shadcn-card-header",
+      "component": "ShadcnCardHeader",
+      "source": "packages/prototypes/shadcn/src/card/header.proto.ts"
+    },
+    {
+      "family": "card",
+      "prototype": "shadcn-card-content",
+      "component": "ShadcnCardContent",
+      "source": "packages/prototypes/shadcn/src/card/content.proto.ts"
+    },
+    {
+      "family": "card",
+      "prototype": "shadcn-card-footer",
+      "component": "ShadcnCardFooter",
+      "source": "packages/prototypes/shadcn/src/card/footer.proto.ts"
+    },
+    {
+      "family": "toggle-group",
+      "prototype": "shadcn-toggle-group-root",
+      "component": "ShadcnToggleGroupRoot",
+      "source": "packages/prototypes/shadcn/src/toggle-group/root.proto.ts"
+    },
+    {
+      "family": "toggle-group",
+      "prototype": "shadcn-toggle-group-item",
+      "component": "ShadcnToggleGroupItem",
+      "source": "packages/prototypes/shadcn/src/toggle-group/item.proto.ts"
+    }
+  ],
   "compiler": {
     "status": "compiled",
-    "note": "Shenko's own Prototypes (web/prototypes) are written with the 0.4 author API and compiled to React by the pinned upstream compiler before every check and build. The adopted families still run through adapter-react, because the upstream compiler does not compile all their parts yet."
+    "note": "The pinned 0.4 compiler builds Shenko's controls, the shadcn Input, Textarea, Card and ToggleGroup parts and the standalone Liquid Glass Button from source. The IM jump button uses the public viewport action. MessageScroller and the other adapted families retain their runtime owners."
   }
 }

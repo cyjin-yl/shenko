@@ -1,6 +1,6 @@
 import { text as t } from './messages';
 import { timelinePartTime } from './projection';
-import { submissionStatus, type SubmissionStatus } from './submission-status';
+import { submissionActions, submissionStatus, type SubmissionStatus } from './submission-status';
 import type { Submission, TaskSummary, TimelinePart, UiNode, UiProjection, WebAttachmentRef } from './projection';
 
 /**
@@ -37,6 +37,8 @@ export interface ThreadMessage {
   meta?: string;
   /** How far the owner's own message got. */
   status?: SubmissionStatus;
+  /** Offers can change independently of the receipt or the identity of the node. */
+  actions?: ReturnType<typeof submissionActions>;
   /** The UI node behind the message, for actions such as withdraw/retry. */
   node?: UiNode;
   /** A system row that leads somewhere else in the shell. */
@@ -210,14 +212,14 @@ registerThreadSource({
           }
           continue;
         }
-        const status = submissionStatus(submission, entry.props.online as boolean);
         const settled = submission.receipt === 'committed' && !submission.withdrawal;
         messages.push({
           key: entry.node_id, from: OWNER, kind: 'message', at: submission.created_at,
           text: submission.payload.content,
           attachments: submission.payload.attachment_refs,
           tone: 'plain',
-          ...(entry === newest || !settled ? { status } : {}),
+          ...(entry === newest || !settled ? { status: submissionStatus(submission, entry.props.online as boolean) } : {}),
+          actions: submissionActions(entry),
           ...(submission.replaces ? { meta: t('im.edited') } : {}),
           node: entry,
         });
@@ -756,7 +758,7 @@ registerThreadSource({
           : t('channel.groupSubtitle', { channel, shape: t(shape === 'group' ? 'channel.group' : 'channel.shapeUnknown') }),
         participants: [subject, ...people.values()], viewer: subject.id,
         preview: last ? `${last.from.role === 'subject' || audience === 'one_to_one' ? '' : `${last.from.name}${t('common.colon')}`}${last.text}` : '',
-        updated_at: [...messages].reverse().find((message) => message.at)?.at,
+        updated_at: messages.findLast((message) => message.at)?.at,
         messages, composer: false,
         note: t('channel.observe', { subject: subject.name, channel }),
       } satisfies Thread;
