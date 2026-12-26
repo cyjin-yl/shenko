@@ -26,6 +26,10 @@ def saved(name):
     return page.parse((PAGES / f"{name}.html").read_text())
 
 
+def saved_text(name):
+    return (PAGES / name).read_text()
+
+
 class Site(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.server.seen.append(self.path)
@@ -55,6 +59,7 @@ class WebSearch(unittest.TestCase):
             "yahoo": engines.yahoo_results(saved("yahoo")),
             "baidu": engines.baidu_results(saved("baidu")),
             "duckduckgo": engines.duckduckgo_results(saved("duckduckgo")),
+            "searxng_world": engines.searxng_results(saved_text("searxng_world.json")),
             "yahoo_news": engines.yahoo_news_results(saved("yahoo_news")),
         }
         found = {name: list(results) for name, results in found.items()}
@@ -68,6 +73,15 @@ class WebSearch(unittest.TestCase):
         self.assertEqual(found["yahoo"], [{"title": "Asynchronous Programming in Rust", "url": "https://rust-lang.github.io/async-book/?a=1", "snippet": "2 days ago A book about async & await"}])
         self.assertEqual(found["baidu"], [{"title": "噗噗是什么", "url": "https://example.cn/a?x=1&y=2", "snippet": "一段摘要文字"}])
         self.assertEqual(found["duckduckgo"], [{"title": "Async Book", "url": "https://doc.rust-lang.org/book/async.html", "snippet": "Learn async and await in Rust."}])
+        self.assertEqual(
+            found["searxng_world"],
+            [
+                {"title": "Introduction - Asynchronous Programming in Rust", "url": "https://rust-lang.github.io/async-book/", "snippet": "Asynchronous Programming in Rust."},
+                {"title": "Async/await", "url": "https://en.wikipedia.org/wiki/Async/await", "snippet": "Syntactic feature for asynchronous programming."},
+            ],
+        )
+        self.assertIn("duckduckgo", engines.SEARCH)
+        self.assertIn("searxng-world", engines.SEARCH)
         news = {item["url"]: item for item in found["yahoo_news"]}["https://news.example.com/story.html?guccounter=1"]
         self.assertEqual((news["title"], news["source"], news["snippet"]), ("Big story", "Example Times", "What happened."))
         self.assertRegex(news["date"], r"^\d{4}-\d\d-\d\dT")
@@ -159,8 +173,10 @@ class WebSearch(unittest.TestCase):
             process.stdout.close()
         self.assertEqual(replies[0]["error"]["code"], -32601)
         self.assertEqual(replies[1]["result"]["serverInfo"]["name"], "web-search")
-        self.assertEqual(replies[1]["result"]["serverInfo"]["version"], "1.2.0")
-        self.assertEqual([tool["name"] for tool in replies[2]["result"]["tools"]], ["web_search", "web_news", "web_read"])
+        self.assertEqual(replies[1]["result"]["serverInfo"]["version"], "1.3.0")
+        tools = replies[2]["result"]["tools"]
+        self.assertEqual([tool["name"] for tool in tools], ["web_search", "web_news", "web_read"])
+        self.assertIn("engines", tools[0]["inputSchema"]["properties"])
         self.assertTrue(replies[3]["result"]["isError"])
 
     def test_news_period_works_for_baidu_and_bing_rss(self):
@@ -296,6 +312,7 @@ class WebSearch(unittest.TestCase):
             "https://search.yahoo.com/search": mock.Mock(status=403, text="<html><title>Forbidden</title><body>403</body></html>"),
             "https://www.baidu.com/s": mock.Mock(status=200, text="<html><title>安全验证码-独立验证</title><body>请完成验证</body></html>"),
             "https://html.duckduckgo.com/html/": mock.Mock(status=202, text="<html><title>DuckDuckGo</title><body>anomaly-modal</body></html>"),
+            "https://searxng.world/search": mock.Mock(status=403, text="<html><title>Forbidden</title><body>403</body></html>"),
             "https://zh.wikipedia.org/w/api.php": mock.Mock(status=200, text=zh_wiki_json),
             "https://en.wikipedia.org/w/api.php": mock.Mock(status=200, text=en_wiki_json),
         }
@@ -309,6 +326,10 @@ class WebSearch(unittest.TestCase):
         self.assertIn("http_403", cn_found["engines_that_failed"]["yahoo"])
         self.assertIn("captcha_blocked", cn_found["engines_that_failed"]["baidu"])
         self.assertIn("captcha_blocked", cn_found["engines_that_failed"]["duckduckgo"])
+        self.assertEqual(cn_found["engine_status"]["duckduckgo"]["status"], "captcha_blocked")
+        self.assertEqual(cn_found["engine_status"]["duckduckgo"]["hits"], 0)
+        self.assertEqual(cn_found["engine_status"]["searxng-world"]["status"], "http_403")
+        self.assertEqual(cn_found["engine_status"]["wikipedia"], {"status": "ok", "hits": 2, "detail": ""})
 
         # 2) English query falls back to en.wikipedia.org.
         en_found = engines.ask(
@@ -364,6 +385,9 @@ class WebSearch(unittest.TestCase):
         self.assertIn("web.read", payload["error"])
         self.assertIn("captcha_blocked", payload["engines_that_failed"]["baidu"])
         self.assertIn("http_403", payload["engines_that_failed"]["so360"])
+        self.assertEqual(payload["engine_status"]["duckduckgo"]["status"], "captcha_blocked")
+        self.assertEqual(payload["engine_status"]["baidu"]["status"], "captcha_blocked")
+        self.assertEqual(payload["engine_status"]["so360"]["status"], "http_403")
 
     def test_empty_http_200_echoing_captcha_query_is_not_misclassified(self):
         class EmptyEchoWeb:
@@ -380,8 +404,8 @@ class WebSearch(unittest.TestCase):
                 pass
 
             def request(self, method, url, **options):
-                if "wikipedia.org" in url:
-                    return mock.Mock(status=200, text='{"query": {"search": []}}')
+                if "wikipedia.org" in url or "searxng.world" in url:
+                    return mock.Mock(status=200, text='{"query": {"search": []}, "results": []}')
                 body = (
                     f'<html><head><title>{self.page_title}</title></head>'
                     f'<body><input name="q" value="{self.query}"><p>No results for {self.query}.</p></body></html>'
@@ -408,6 +432,176 @@ class WebSearch(unittest.TestCase):
                 why = error.engines_that_failed[engine_name]
                 self.assertIn("its answer held no results", why)
                 self.assertNotIn("captcha_blocked", why)
+
+        # An HTTP 200 empty page whose title literally contains captcha_blocked/http_403
+        # is still no_results, not a blocked engine.
+        literal_title = "captcha_blocked http_403 - Search"
+        with self.assertRaises(engines.NoAnswer) as caught:
+            engines.ask(
+                engines.SEARCH,
+                lambda: EmptyEchoWeb(literal_title, "xyznonexistent"),
+                "xyznonexistent",
+                1,
+                5,
+                fallback=engines.SEARCH_FALLBACK,
+            )
+        literal_error = caught.exception
+        self.assertIsNone(literal_error.reason)
+        for engine_name in engines.SEARCH:
+            self.assertEqual(literal_error.engine_status[engine_name]["status"], "no_results", engine_name)
+        self.assertTrue(all(item["status"] == "no_results" for item in literal_error.engine_status.values()))
+
+    def test_engine_status_engines_selection_and_ddg_priority(self):
+        def one(*urls):
+            return lambda *_: [{"title": url, "url": url, "snippet": ""} for url in urls]
+
+        # DuckDuckGo's 1.25 merge weight ranks its healthy results above equal-rank peers.
+        weighted = engines.ask(
+            {"a": one("https://a/"), "duckduckgo": one("https://ddg/")}, lambda: mock.MagicMock(title="q"), "q", 1, 5
+        )
+        self.assertEqual([item["url"] for item in weighted["results"]], ["https://ddg/", "https://a/"])
+        self.assertEqual(weighted["engine_status"], {
+            "a": {"status": "ok", "hits": 1, "detail": ""},
+            "duckduckgo": {"status": "ok", "hits": 1, "detail": ""},
+        })
+        self.assertEqual(weighted["engines_that_failed"], {})
+
+        searxng_json = saved_text("searxng_world.json")
+        yahoo_html = saved_text("yahoo.html")
+
+        class MixedWeb:
+            seen = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def request(self, method, url, **options):
+                self.seen.append(url)
+                if "duckduckgo.com" in url:
+                    return mock.Mock(status=202, text="<html><title>DuckDuckGo</title><body>anomaly-modal</body></html>")
+                if url.startswith("https://search.yahoo.com/search"):
+                    return mock.Mock(status=200, text=yahoo_html)
+                if url.startswith("https://searxng.world/search"):
+                    return mock.Mock(status=200, text=searxng_json)
+                return mock.Mock(status=403, text="<html><title>Forbidden</title><body>Access Denied</body></html>")
+
+        with tempfile.TemporaryDirectory() as data, \
+             mock.patch.object(server, "DATA", Path(data)), \
+             mock.patch.object(client, "Browser", lambda *_: MixedWeb()):
+            reply = server._call("web_search", {"query": "rust async"})
+            self.assertFalse(reply["isError"], reply)
+            payload = json.loads(reply["content"][0]["text"])
+            self.assertIn("captcha_blocked", payload["engines_that_failed"]["duckduckgo"])
+            self.assertEqual(payload["engine_status"]["duckduckgo"]["status"], "captcha_blocked")
+            self.assertEqual(payload["engine_status"]["duckduckgo"]["hits"], 0)
+            self.assertEqual(payload["engine_status"]["yahoo"]["status"], "ok")
+            self.assertEqual(payload["engine_status"]["yahoo"]["hits"], 1)
+            self.assertEqual(payload["engine_status"]["searxng-world"]["hits"], 2)
+            self.assertEqual(payload["engine_status"]["so360"]["status"], "http_403")
+            self.assertTrue(payload["results"])
+
+            MixedWeb.seen.clear()
+            selected = server._call("web_search", {"query": "rust async", "engines": ["yahoo", "searxng-world"]})
+            self.assertFalse(selected["isError"], selected)
+            selected_payload = json.loads(selected["content"][0]["text"])
+            self.assertEqual(list(selected_payload["engine_status"]), ["yahoo", "searxng-world"])
+            self.assertEqual(selected_payload["engines_that_failed"], {})
+            self.assertTrue(all("search.yahoo.com" in url or "searxng.world" in url for url in MixedWeb.seen))
+
+            unknown = server._call("web_search", {"query": "rust async", "engines": ["nope"]})
+            self.assertTrue(unknown["isError"])
+            unknown_text = unknown["content"][0]["text"]
+            self.assertIn("unknown engine(s): nope", unknown_text)
+            self.assertIn("available engines:", unknown_text)
+            self.assertIn("duckduckgo", unknown_text)
+            self.assertIn("wikipedia", unknown_text)
+
+            empty = server._call("web_search", {"query": "rust async", "engines": []})
+            self.assertTrue(empty["isError"])
+            self.assertIn("available engines:", empty["content"][0]["text"])
+
+    def test_explicit_engines_skip_automatic_wikipedia_fallback(self):
+        yahoo_html = saved_text("yahoo.html")
+
+        class OnlyYahooWeb:
+            seen = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def request(self, method, url, **options):
+                self.seen.append(url)
+                if url.startswith("https://search.yahoo.com/search"):
+                    return mock.Mock(status=200, text=yahoo_html)
+                raise AssertionError(f"unexpected url: {url}")
+
+        with tempfile.TemporaryDirectory() as data, \
+             mock.patch.object(server, "DATA", Path(data)), \
+             mock.patch.object(client, "Browser", lambda *_: OnlyYahooWeb()):
+            reply = server._call("web_search", {"query": "rust async", "max_results": 6, "engines": ["yahoo"]})
+            self.assertFalse(reply["isError"], reply)
+            payload = json.loads(reply["content"][0]["text"])
+            self.assertEqual(len(payload["results"]), 1)
+            self.assertEqual(payload["results"][0]["engines"], ["yahoo"])
+            self.assertEqual(list(payload["engine_status"]), ["yahoo"])
+            self.assertEqual(payload["engines_that_failed"], {})
+            self.assertTrue(OnlyYahooWeb.seen)
+            self.assertTrue(all("search.yahoo.com" in url for url in OnlyYahooWeb.seen), OnlyYahooWeb.seen)
+
+        wiki_json = json.dumps({"query": {"search": [{"title": "Async/await", "snippet": "Syntactic feature."}]}})
+
+        class OnlyWikiWeb:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def request(self, method, url, **options):
+                if "wikipedia.org" in url:
+                    return mock.Mock(status=200, text=wiki_json)
+                raise AssertionError(f"unexpected url: {url}")
+
+        with tempfile.TemporaryDirectory() as data, \
+             mock.patch.object(server, "DATA", Path(data)), \
+             mock.patch.object(client, "Browser", lambda *_: OnlyWikiWeb()):
+            reply = server._call("web_search", {"query": "async rust", "engines": ["wikipedia"]})
+            self.assertFalse(reply["isError"], reply)
+            payload = json.loads(reply["content"][0]["text"])
+            self.assertEqual(list(payload["engine_status"]), ["wikipedia"])
+            self.assertEqual(payload["engine_status"]["wikipedia"]["status"], "ok")
+            self.assertIn("wikipedia.org/wiki/", payload["results"][0]["url"])
+
+    def test_request_timeout_reports_timeout_status(self):
+        def one(*urls):
+            return lambda *_: [{"title": url, "url": url, "snippet": ""} for url in urls]
+
+        def slow(*_):
+            raise TimeoutError("request timed out")
+
+        def wrapped_timeout(*_):
+            try:
+                raise TimeoutError("connect timed out")
+            except TimeoutError as cause:
+                raise client.Refused("PrimpError: request failed") from cause
+
+        found = engines.ask(
+            {"ok": one("https://ok/"), "slow": slow, "wrapped": wrapped_timeout},
+            lambda: mock.MagicMock(title="q"),
+            "q",
+            1,
+            5,
+        )
+        self.assertEqual(found["engine_status"]["slow"], {"status": "timeout", "hits": 0, "detail": "request timed out"})
+        self.assertEqual(found["engine_status"]["wrapped"]["status"], "timeout")
+        self.assertEqual(found["engines_that_failed"]["wrapped"], "PrimpError: request failed")
+        self.assertEqual(found["engine_status"]["ok"], {"status": "ok", "hits": 1, "detail": ""})
 
     def test_optional_configured_search_providers(self):
         with tempfile.TemporaryDirectory() as data:
