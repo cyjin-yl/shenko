@@ -157,7 +157,8 @@ impl<'a> Grid<'a> {
     pub(crate) fn extend(&mut self, text: &str) -> Result<(), LayoutError> {
         let mut syntax = Syntax::default();
         for (i, c) in text.char_indices() {
-            self.push(c, syntax.next(&text[i..], c))?;
+            let (glyph, ink) = syntax.next(&text[i..], c, usize::MAX);
+            self.push(glyph, ink)?;
         }
         Ok(())
     }

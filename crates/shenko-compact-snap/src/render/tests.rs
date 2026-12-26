@@ -23,6 +23,9 @@ fn syntax_changes_ink_and_code_background_without_moving_text() {
     };
     let warm = darkest(2, 0);
     assert!(warm[0] > warm[2] + 60);
+    for col in [0, 1, 3, 4] {
+        assert_eq!(darkest(col, 1), [255; 3]);
+    }
     assert!(darkest(2, 1)[0] > darkest(2, 1)[2] + 60);
     assert!(darkest(7, 1)[2] > darkest(7, 1)[1] + 30);
     assert!(darkest(2, 5)[2] > darkest(2, 5)[1] + 30);
@@ -31,6 +34,19 @@ fn syntax_changes_ink_and_code_background_without_moving_text() {
     assert_eq!(pixel(0, 42), [81, 131, 149]);
     assert_eq!(pixel(19, 42), [235; 3]);
     assert_eq!(pixel(1, 84), [255; 3]);
+}
+
+#[test]
+fn emphasis_keeps_literal_stars_and_never_pairs_across_truncation() {
+    let text = "`**x**` var__id **a**\n```\n**b**\n```\n**cut**";
+    let limit = text.len() - 1;
+    let mut syntax = Syntax::default();
+    let visible: String = text
+        .char_indices()
+        .take(limit)
+        .map(|(i, c)| syntax.next(&text[i..], c, limit - i).0)
+        .collect();
+    assert_eq!(visible, "`**x**` var__id   a  \n```\n**b**\n```\n**cut*");
 }
 
 #[test]

@@ -228,7 +228,7 @@ impl SnapCompact {
                     total += marker.len();
                 } else {
                     if total < limit {
-                        let ink = syntax.next(&item.text[offset..], c);
+                        let (c, ink) = syntax.next(&item.text[offset..], c, limit - total);
                         grid.push(if c != '\n' && c.is_control() { ' ' } else { c }, ink)?;
                     }
                     total += 1;
