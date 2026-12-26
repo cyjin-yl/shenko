@@ -1014,6 +1014,47 @@ mod tests {
                 .len(),
             1
         );
+        // 让下游处理器直接使用恢复出的 E1。检查实际封存的目标和摘要。
+        let next = |handler: &dyn NativeTaskHandler, input: serde_json::Value| -> Result<NativeTaskInvocation> {
+            let descriptor = handler.descriptor()?;
+            let mut call = invocation.clone();
+            let id = EntityId::new();
+            let run = EntityId::new();
+            call.task.task_id = id;
+            call.task.kind = descriptor.kind;
+            call.task.implementation_ref = descriptor.implementation_ref;
+            call.task.input_ref = recovered.seal(&input, "fixture-input")?;
+            call.task.state = TaskState::Running { checkpoint_ref: None, invocation_id: run, mode: RunMode::Run, epoch };
+            call.context.task_id = Some(id);
+            call.context.invocation_id = Some(run);
+            call.task_invocation.task_id = id;
+            call.task_invocation.invocation_id = run;
+            call.operation_id = EntityId::new();
+            call.authority.delegation_id = id;
+            call.input = input;
+            let mut batch = WriteBatch::new();
+            batch.task_upserts.push(call.task.clone());
+            reopened.commit(batch)?;
+            Ok(call)
+        };
+        let retention = crate::RetentionApplyHandler::new(reopened.clone());
+        let request = next(&retention, serde_json::json!({"request_id":EntityId::new(), "mechanism":"status",
+            "target_refs":[operation_id,evidence[0].receipt_id], "reason":"查询观察对象"}))?;
+        let status = retention.execute(request).await?;
+        assert_eq!(status.outcome, Some(OperationOutcome::Succeeded));
+        let targets: serde_json::Value = serde_json::from_slice(&reopened.cas.read_object(&status.final_input_ref.digest)?)?;
+        assert_eq!(targets["target_refs"], serde_json::json!([evidence[0].raw_ref, evidence[0].raw_ref]));
+        let node = Arc::new(parking_lot::Mutex::new(shenko_node::Node::open(&dir.join("node"))?));
+        let catalog = Arc::new(shenko_awareness_core::CognitionCatalog::new(node));
+        let writer = crate::CognitionWriteHandler::new(reopened.clone(), catalog, dir.join("packages"), None);
+        let request = next(&writer, serde_json::json!({"unit_id":"awareness.source", "revision":"0.1.0",
+            "kind":"awareness", "title":"观察来源", "capability_card":"观察", "body":"记录已观察到的历史事件。",
+            "derived_from":{"kind":"cas_object", "reference":format!("operation:{operation_id}")}}))?;
+        let write = writer.execute(request).await?;
+        let unit: serde_json::Value = serde_json::from_slice(&reopened.cas.read_object(&write.final_input_ref.digest)?)?;
+        assert_eq!(unit["derived_from"]["digest"], serde_json::json!(evidence[0].raw_ref.digest));
+        drop(writer);
+        drop(retention);
         drop(recovered);
         drop(reopened);
         let _ = std::fs::remove_dir_all(dir);

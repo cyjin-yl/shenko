@@ -216,7 +216,9 @@ mod tests {
         assert!(err.contains("max_results") && err.contains("query"), "{err}");
 
         let normal = json!({"query": "rust news", "max_results": "5"}).to_string();
-        let normal_err = tool.arguments(&normal).unwrap_err();
+        assert_eq!(tool.arguments(&normal).unwrap(), json!({"query":"rust news","max_results":5}));
+        let out_of_range = json!({"query":"rust news","max_results":"11"}).to_string();
+        let normal_err = tool.arguments(&out_of_range).unwrap_err();
         assert!(!normal_err.contains("</parameter>"), "{normal_err}");
 
         // Valid string content discussing XML markup is never rejected.

@@ -9097,6 +9097,36 @@ async fn commit_tools(
     request
 }
 
+#[tokio::test]
+async fn priority_deferral_receipt_reports_the_committed_review_time() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let first = message("按默认节奏复查");
+    let second = message("按指定时间复查");
+    let start = chrono::Utc::now();
+    let explicit = start + chrono::Duration::minutes(8);
+    let calls = [
+        ("dispose", serde_json::json!({"event_id":first.event_id, "disposition":"deferred",
+            "reason":"等候更多信息", "priority":"high"})),
+        ("dispose", serde_json::json!({"event_id":second.event_id, "disposition":"deferred",
+            "reason":"稍后处理", "priority":"normal", "review_after":explicit})),
+    ];
+    commit_tools(&store, &mut subject, 1, &[first, second], "", &calls).await;
+    let events = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?;
+    let mut times = Vec::new();
+    for event in events.iter().filter(|event| event.event_type == "tool_result") {
+        let row: serde_json::Value = serde_json::from_str(&event.data)?;
+        let receipt = &row["evidence"];
+        assert_eq!(receipt["review_at"], receipt["disposition"]["review_after"]);
+        times.push(serde_json::from_value::<chrono::DateTime<chrono::Utc>>(receipt["review_at"].clone())?);
+    }
+    assert_eq!(times.len(), 2);
+    let cadence = chrono::Duration::seconds(20);
+    assert!((start + cadence..=chrono::Utc::now() + cadence).contains(&times[0]));
+    assert_eq!(times[1], explicit);
+    Ok(())
+}
+
 /// AW14: the subject's own attention decision holds a source out of the
 /// window, and the held fact is kept rather than dropped.
 #[tokio::test]
