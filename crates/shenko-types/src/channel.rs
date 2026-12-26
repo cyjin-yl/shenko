@@ -320,6 +320,31 @@ pub const SUBJECT_FILE_LOCATOR: &str = "subject_file";
 /// Locator kind: `params` names an attachment of an admitted message by
 /// `event_id` and `attachment_id`.
 pub const ADMITTED_ATTACHMENT_LOCATOR: &str = "admitted_attachment";
+/// Locator kind: `params` names a stored CAS object of this subject by
+/// `digest` (`blake3:<64hex>`).
+pub const STORED_OBJECT_LOCATOR: &str = "stored_object";
+
+/// Parse a subject-addressed CAS object reference: either `blake3:<64hex>` or
+/// `/objects/<64hex>`, normalizing hex digits to lowercase canonical form.
+pub fn parse_stored_object_digest(input: &str) -> Option<crate::object::Digest> {
+    let hex = input
+        .strip_prefix("blake3:")
+        .or_else(|| input.strip_prefix("/objects/"))?;
+    if hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(crate::object::Digest(format!(
+            "blake3:{}",
+            hex.to_ascii_lowercase()
+        )))
+    } else {
+        None
+    }
+}
+
+/// Whether `input` attempts to name a stored CAS object (`blake3:` or
+/// `/objects/`), even if its hex digest is incomplete or malformed.
+pub fn is_stored_object_prefix(input: &str) -> bool {
+    input.starts_with("blake3:") || input.starts_with("/objects/")
+}
 
 /// Where attachment bytes live.
 ///

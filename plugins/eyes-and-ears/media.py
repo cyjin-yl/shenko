@@ -10,6 +10,7 @@ import re
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -22,6 +23,9 @@ from urllib.parse import urljoin, urlsplit
 from parts import Parts, Trouble
 
 MAX_BYTES = 400 << 20
+MAX_IMAGE_BYTES = 20 << 20
+MAX_INLINE_IMAGE_BYTES = 2_600_000
+MAX_INLINE_IMAGE_DIM = 1600
 KEEP_SECONDS = 3600
 NOTES_SECONDS = 60
 LISTEN_SECONDS = 600
@@ -129,7 +133,11 @@ class Media:
         return home / "file", json.loads(about.read_text()) if about.is_file() else {}
 
     def _load(self, url, work):
-        direct = re.search(r"\.(mp4|webm|mkv|mov|gif|webp|mp3|m4a|ogg|opus|wav|flac|amr|aac)$", urlsplit(url).path, re.I)
+        direct = re.search(
+            r"\.(mp4|webm|mkv|mov|gif|webp|png|jpe?g|bmp|avif|mp3|m4a|ogg|opus|wav|flac|amr|aac)$",
+            urlsplit(url).path,
+            re.I,
+        )
         if not direct:
             parts = urlsplit(url)
             public_address(parts.hostname or "", parts.port or 443)
@@ -216,6 +224,39 @@ class Media:
         told = {**facts, "from": round(start, 1), "to": round(end, 1), **({"page_says": about} if about else {})}
         return [{"type": "text", "text": json.dumps(told, ensure_ascii=False)}, *parts]
 
+    def look_image(self, source):
+        file, about = self._open(source)
+        if not file.is_file():
+            raise Trouble("the image file could not be opened")
+        raw_size = file.stat().st_size
+        if raw_size == 0 or raw_size > MAX_IMAGE_BYTES:
+            raise Trouble(f"image must be 1 byte to {MAX_IMAGE_BYTES >> 20} MB")
+        data = file.read_bytes()
+        head = data[:512].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+        if head.startswith(b"<svg") or (head.startswith(b"<?xml") and b"<svg" in data[:4096].lower()):
+            raise Trouble("this is an SVG vector file; render it to PNG with svg.render or svg2png first")
+        direct = _direct_raster(data)
+        if direct is not None:
+            mime, width, height = direct
+            if width <= MAX_INLINE_IMAGE_DIM and height <= MAX_INLINE_IMAGE_DIM and len(data) <= MAX_INLINE_IMAGE_BYTES:
+                told = {"mime": mime, "size": [width, height], "bytes": len(data), **({"page_says": about} if about else {})}
+                return [
+                    {"type": "text", "text": json.dumps(told, ensure_ascii=False)},
+                    {"type": "image", "mimeType": mime, "data": base64.b64encode(data).decode()},
+                ]
+        facts = self._facts(file)
+        if not facts["size"]:
+            raise Trouble("this file is not a recognizable picture")
+        fit = "scale='min(1280,iw)':'min(1280,ih)':force_original_aspect_ratio=decrease"
+        picture = self._ffmpeg([], file, ["-frames:v", "1", "-vf", fit, "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", "-"]).stdout
+        if not picture:
+            raise Trouble("no picture could be read from it")
+        told = {"mime": "image/jpeg", "size": facts["size"], "bytes": len(picture), **({"page_says": about} if about else {})}
+        return [
+            {"type": "text", "text": json.dumps(told, ensure_ascii=False)},
+            {"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(picture).decode()},
+        ]
+
     # Listening ---------------------------------------------------------------
 
     @contextlib.contextmanager
@@ -276,3 +317,37 @@ class Media:
         if done.returncode:
             raise Trouble(f"the engine for sound stopped: {done.stderr.strip()[-300:] or done.returncode}")
         return done.stdout
+
+
+def _direct_raster(data):
+    """Return (mime, width, height) for PNG or JPEG without invoking ffmpeg."""
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        width, height = struct.unpack(">II", data[16:24])
+        if width > 0 and height > 0:
+            return "image/png", width, height
+    if len(data) >= 4 and data[:3] == b"\xff\xd8\xff":
+        pos = 2
+        while pos + 1 < len(data):
+            if data[pos] != 0xFF:
+                break
+            while pos < len(data) and data[pos] == 0xFF:
+                pos += 1
+            if pos >= len(data):
+                break
+            marker = data[pos]
+            pos += 1
+            if marker in (0xD9, 0xDA):
+                break
+            if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+                continue
+            if pos + 2 > len(data):
+                break
+            seg_len = struct.unpack(">H", data[pos:pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > len(data):
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF) and seg_len >= 7:
+                height, width = struct.unpack(">HH", data[pos + 3:pos + 7])
+                if width > 0 and height > 0:
+                    return "image/jpeg", width, height
+            pos += seg_len
+    return None

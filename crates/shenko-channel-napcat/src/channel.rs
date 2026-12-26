@@ -12,12 +12,14 @@
 //! voiceprint.
 use std::sync::Arc;
 
+use base64::Engine as _;
 use serde_json::Value;
 use shenko_types::capabilities::ChannelCapabilities;
 use shenko_types::channel::{
-    AttachmentError, BoxFuture, ChannelAction, ChannelAttachment, ChannelDispatch, ChannelEnvelope,
-    AudienceShape, ChannelError, ChannelPlugin, ChannelReceipt, ChannelReplyTarget, ChannelRegistry,
-    ReplyKind, ResolvedAttachment,
+    AttachmentError, AttachmentLocator, AudienceShape, BoxFuture, ChannelAction, ChannelAttachment,
+    ChannelDispatch, ChannelEnvelope, ChannelError, ChannelPlugin, ChannelReceipt,
+    ChannelReplyTarget, ChannelRegistry, ReplyKind, ResolvedAttachment, STORED_OBJECT_LOCATOR,
+    SUBJECT_FILE_LOCATOR, is_stored_object_prefix, parse_stored_object_digest,
 };
 use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
@@ -71,8 +73,13 @@ impl NapCatChannel {
         }
     }
 
-    /// 将查询回来的消息映射成与实时收件一致的信封。请求坐标、平台声明和实际发言人必须一致。
-    pub fn history_message(&self, raw: &Value, audience: &str, peer: u64, observed_at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Value> {
+    fn classify_history_envelope(
+        &self,
+        raw: &Value,
+        audience: &str,
+        peer: u64,
+        observed_at: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<ChannelEnvelope> {
         use anyhow::{Context, ensure};
         let mut frame = raw.clone();
         ensure!(frame.is_object(), "history message must be an object");
@@ -103,13 +110,21 @@ impl NapCatChannel {
         let target = envelope.reply_target.as_ref().context("missing history conversation")?;
         ensure!(target.kind == audience && target.id == peer.to_string() && !envelope.message_id.is_empty(), "history message target or id mismatch");
         envelope.received_at = observed_at;
+        Ok(envelope)
+    }
+
+    /// 将查询回来的消息映射成与实时收件一致的信封。请求坐标、平台声明和实际发言人必须一致。
+    pub fn history_message(&self, raw: &Value, audience: &str, peer: u64, observed_at: chrono::DateTime<chrono::Utc>) -> anyhow::Result<Value> {
+        use anyhow::Context;
+        let envelope = self.classify_history_envelope(raw, audience, peer, observed_at)?;
+        let target = envelope.reply_target.as_ref().context("missing history conversation")?;
         Ok(serde_json::json!({"account":envelope.account, "conversation":target, "message_id":envelope.message_id,
             "message_seq":raw.get("message_seq"), "actor":envelope.actor, "occurred_at":envelope.occurred_at,
             "observed_at":observed_at, "content":envelope.content}))
     }
 
     /// `get_msg` 不限定会话，所以必须从原件确认账号、受众类型以及双方身份。
-    async fn verify_reference(&self, kind: &str, peer: u64, message_id: &str) -> anyhow::Result<()> {
+    async fn verify_reference_envelope(&self, kind: &str, peer: u64, message_id: &str) -> anyhow::Result<ChannelEnvelope> {
         use anyhow::{Context, ensure};
         let number = message_id.parse::<serde_json::Number>().context("原消息不是 OneBot 整数 ID")?;
         ensure!((number.is_i64() || number.is_u64()) && number.to_string() == message_id, "原消息 ID 格式无效");
@@ -132,13 +147,64 @@ impl NapCatChannel {
                 ensure!(platform_id(&raw["target_id"]).as_deref() == Some(&peer.to_string()), "原私聊消息缺少可核对的收件人");
             }
         }
-        self.history_message(raw, kind, peer, response.observed_at)?;
+        let envelope = self.classify_history_envelope(raw, kind, peer, response.observed_at)?;
         if response.raw.get("self_id").is_none() && raw.get("self_id").is_none() {
             let login = self.client.query(ContactQuery::LoginInfo).await?;
             checked(&login)?;
             ensure!(platform_id(&login.raw["data"]["user_id"]).as_deref() == Some(&self.config.bot_qq.to_string()), "登录账号与此次发信账号不符");
         }
-        Ok(())
+        Ok(envelope)
+    }
+
+    async fn verify_reference(&self, kind: &str, peer: u64, message_id: &str) -> anyhow::Result<()> {
+        self.verify_reference_envelope(kind, peer, message_id).await.map(|_| ())
+    }
+
+    fn outbound_image(image: &str) -> Result<ChannelAttachment, ChannelError> {
+        let reject = |detail: String| ChannelError::Rejected {
+            channel: QQ_CHANNEL_ID.to_string(),
+            detail,
+        };
+        let mut attachment = ChannelAttachment {
+            attachment_id: "image".into(),
+            kind: "image".into(),
+            name: None,
+            mime: None,
+            bytes: None,
+            hash: None,
+            locator: AttachmentLocator {
+                kind: "url".into(),
+                host: None,
+                path: None,
+                url: None,
+                params: None,
+            },
+            object: None,
+            expires_at: None,
+            perceived: Vec::new(),
+        };
+        let image = image.trim();
+        if image.starts_with("https://") && !image.contains(char::is_whitespace) {
+            attachment.locator.url = Some(image.into());
+        } else if image.starts_with("/home/") {
+            attachment.locator.kind = SUBJECT_FILE_LOCATOR.into();
+            attachment.locator.path = Some(image.into());
+        } else if let Some(digest) = parse_stored_object_digest(image) {
+            attachment.locator.kind = STORED_OBJECT_LOCATOR.into();
+            attachment.locator.params = Some(serde_json::json!({"digest": digest.0}));
+        } else if is_stored_object_prefix(image) {
+            return Err(reject(
+                "对象编号无效：需要 blake3:<64位十六进制> 或 /objects/<64位十六进制>，消息未发送".into(),
+            ));
+        } else if image.parse::<serde_json::Number>().is_ok_and(|n| (n.is_i64() || n.is_u64()) && n.to_string() == image) {
+            attachment.locator.kind = "onebot_message_image".into();
+            attachment.locator.params = Some(serde_json::json!({"message_id": image}));
+        } else {
+            return Err(reject(format!(
+                "无法识别的图片来源 {image:?}：请使用 https://、/home/...、blake3:<64位十六进制>、/objects/<64位十六进制> 或同会话的整数 message_id，消息未发送"
+            )));
+        }
+        Ok(attachment)
     }
 
     /// The QQ number of a platform id, when it is one.
@@ -315,7 +381,7 @@ impl ChannelPlugin for NapCatChannel {
             // own segments, which is structure, not styled text.
             rich_text: false,
             message_reference: true,
-            send_image: false,
+            send_image: true,
             attachments: true,
             edit: false,
             retract: false,
@@ -633,6 +699,11 @@ impl ChannelPlugin for NapCatChannel {
         if structured && (target.account != scope || target.conversation.as_deref() != Some(&target.id)) {
             return Err(ChannelError::Rejected { channel: target.channel.clone(), detail: "引用目标与账号或会话不匹配".into() });
         }
+        let attachments = target
+            .image
+            .iter()
+            .map(|image| Self::outbound_image(image))
+            .collect::<Result<Vec<_>, _>>()?;
         let outbound = crate::outbound::build_outbound(content, target);
         // 新工具总是使用段数组，正文中的 CQ 代码也只能作为 text 传输。
         let message = if structured { Value::Array(outbound.segments) } else { outbound.wire_message() };
@@ -649,7 +720,7 @@ impl ChannelPlugin for NapCatChannel {
             account: scope,
             tenant: None,
             conversation: target.conversation.clone(),
-            attachments: vec![],
+            attachments,
             contract_digest: if structured { Digest::blake3(b"shenko.qq/onebot11-send/2;scoped-get-msg;sealed-segments;no-blind-replay") } else { Digest::blake3(QQ_SEND_CONTRACT) },
             acceptance_predicate: "onebot_retcode_zero".to_string(),
             echo: None,
@@ -688,13 +759,65 @@ impl ChannelPlugin for NapCatChannel {
             if dispatch.account != channel.config.account_scope() || dispatch.conversation.as_ref().is_some_and(|id| id != &peer.to_string()) {
                 return Err(reject("冻结的账号或会话与 OneBot 目标不一致".to_owned()));
             }
-            if let Some(segments) = dispatch.params["message"].as_array() {
+            let mut params = dispatch.params;
+            if let Some(segments) = params["message"].as_array() {
                 for segment in segments.iter().filter(|segment| segment["type"] == "reply") {
                     let id = segment["data"]["id"].as_str().ok_or_else(|| reject("引用段缺少原消息 ID".to_owned()))?;
                     channel.verify_reference(kind, peer, id).await.map_err(|error| reject(format!("发送前无法核对原消息 {id}：{error}")))?;
                 }
             }
-            let receipt = channel.client.send_action_with_echo(&dispatch.platform_action, dispatch.params, echo).await;
+            if let Some(attachment) = dispatch.attachments.first() {
+                let file_value = if let Some(url) = attachment.locator.url.as_deref() {
+                    url.to_owned()
+                } else if attachment.locator.kind == "onebot_message_image" {
+                    let msg_id = attachment
+                        .locator
+                        .params
+                        .as_ref()
+                        .and_then(|p| p["message_id"].as_str())
+                        .ok_or_else(|| reject("转发图片缺少原消息 ID".to_owned()))?;
+                    let envelope = channel
+                        .verify_reference_envelope(kind, peer, msg_id)
+                        .await
+                        .map_err(|error| reject(format!("发送前无法核对带图消息 {msg_id}：{error}")))?;
+                    let original = envelope
+                        .attachments
+                        .iter()
+                        .find(|item| item.kind == "image")
+                        .ok_or_else(|| reject(format!("message_id={msg_id} 的消息里没有图片，消息未发送")))?;
+                    let resolved = crate::attachments::resolve(original, &channel.config, &channel.client)
+                        .await
+                        .map_err(|error| reject(format!("无法取回原消息图片：{error}")))?;
+                    format!(
+                        "base64://{}",
+                        base64::engine::general_purpose::STANDARD.encode(&resolved.bytes)
+                    )
+                } else if let Some(path) = attachment.locator.path.as_deref() {
+                    let bytes = tokio::fs::read(path)
+                        .await
+                        .map_err(|error| reject(format!("无法读取准备好的图片副本：{error}")))?;
+                    format!(
+                        "base64://{}",
+                        base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    )
+                } else {
+                    return Err(reject("图片附件缺少可用位置，消息未发送".to_owned()));
+                };
+                let image_segment = serde_json::json!({"type": "image", "data": {"file": file_value}});
+                match params.get_mut("message") {
+                    Some(Value::Array(segments)) => segments.push(image_segment),
+                    Some(Value::String(text)) => {
+                        let mut segments = Vec::new();
+                        if !text.is_empty() {
+                            segments.push(serde_json::json!({"type": "text", "data": {"text": text.clone()}}));
+                        }
+                        segments.push(image_segment);
+                        params["message"] = Value::Array(segments);
+                    }
+                    _ => params["message"] = Value::Array(vec![image_segment]),
+                }
+            }
+            let receipt = channel.client.send_action_with_echo(&dispatch.platform_action, params, echo).await;
             match receipt {
                 Ok(receipt) => {
                     // The plugin judges acceptance with its own predicate

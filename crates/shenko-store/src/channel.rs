@@ -84,6 +84,19 @@ pub(crate) const PARTICIPATION_CONTRACT: &str = "subject.participation/v1";
 
 pub const CHANNEL_PUBLISH_CONTRACT: &str = "shenko.channel/publish/2";
 
+/// Summary of one recently admitted inbound attachment whose bytes were sealed
+/// into this store's CAS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdmittedAttachmentSummary {
+    pub event_id: EntityId,
+    pub source: String,
+    pub kind: String,
+    pub name: Option<String>,
+    pub mime: String,
+    pub digest: Digest,
+    pub bytes: u64,
+}
+
 /// The channel fact kinds the runtime records.
 pub const CHANNEL_FACT_KINDS: &[&str] = &[
     "ingress_gap",
@@ -365,6 +378,95 @@ impl Store {
         let Some(payload) = payload else { return Ok(None) };
         let envelope: shenko_types::channel::ChannelEnvelope = serde_json::from_str(&payload)?;
         Ok(envelope.attachments.into_iter().find(|item| item.attachment_id == attachment_id).and_then(|item| item.object))
+    }
+
+    /// Recent admitted inbound attachments for `agent_id` whose bytes were
+    /// sealed into CAS, newest first. Read-only over `inbox_events`.
+    pub fn recent_admitted_attachments(
+        &self,
+        agent_id: EntityId,
+        scan_events: usize,
+        max_items: usize,
+    ) -> Result<Vec<AdmittedAttachmentSummary>> {
+        if scan_events == 0 || max_items == 0 {
+            return Ok(Vec::new());
+        }
+        let rows: Vec<(String, String, String)> = {
+            let conn = self.ledger.conn.lock();
+            let mut stmt = conn.prepare(
+                "SELECT event_id, source, data FROM inbox_events WHERE agent_id=?1 ORDER BY rowid DESC LIMIT ?2",
+            )?;
+            let mapped = stmt.query_map(
+                params![agent_id.to_string(), i64::try_from(scan_events)?],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            mapped.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (event_id_str, source, data) in rows {
+            let Ok(event_id) = event_id_str.parse::<EntityId>() else {
+                continue;
+            };
+            let Ok(raw) = serde_json::from_str::<serde_json::Value>(&data) else {
+                continue;
+            };
+            let Some(payload) = raw.get("payload") else {
+                continue;
+            };
+            if source == crate::web_input::WEB_INPUT_SOURCE {
+                let Some(refs) = payload.get("attachment_refs").and_then(serde_json::Value::as_array) else {
+                    continue;
+                };
+                for item in refs {
+                    let Ok(att) = serde_json::from_value::<crate::web_attachment::WebAttachment>(item.clone()) else {
+                        continue;
+                    };
+                    if att.validate().is_err() || !seen.insert(att.digest.clone()) {
+                        continue;
+                    }
+                    let kind = if att.is_image() { "image" } else { "file" }.to_owned();
+                    out.push(AdmittedAttachmentSummary {
+                        event_id,
+                        source: source.clone(),
+                        kind,
+                        name: Some(att.name),
+                        mime: att.media_type,
+                        digest: att.digest,
+                        bytes: att.bytes,
+                    });
+                    if out.len() >= max_items {
+                        return Ok(out);
+                    }
+                }
+            } else if let Ok(envelope) = serde_json::from_value::<shenko_types::channel::ChannelEnvelope>(payload.clone()) {
+                for att in envelope.attachments {
+                    let Some(object) = att.object else {
+                        continue;
+                    };
+                    if !seen.insert(object.digest.clone()) {
+                        continue;
+                    }
+                    let mime = att
+                        .mime
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or(object.media_type);
+                    out.push(AdmittedAttachmentSummary {
+                        event_id,
+                        source: source.clone(),
+                        kind: att.kind,
+                        name: att.name,
+                        mime,
+                        digest: object.digest,
+                        bytes: object.bytes,
+                    });
+                    if out.len() >= max_items {
+                        return Ok(out);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// T1: claim the publication intent and arm its operation and attempt.
