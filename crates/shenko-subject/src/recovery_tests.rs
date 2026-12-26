@@ -6986,6 +6986,78 @@ impl shenko_kernel::task::NativeTaskHandler for GatedHandler {
 }
 
 #[tokio::test]
+async fn dispatcher_reconciles_superseded_native_completion_without_replaying_e1() -> anyhow::Result<()> {
+    use shenko_types::authority::*;
+    use tokio_util::sync::CancellationToken;
+
+    struct RacingAuthority(CommitAuthorityStamp, parking_lot::Mutex<Vec<CommitAdmission>>);
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    impl CommitAuthorityProvider for RacingAuthority {
+        fn source_id(&self) -> &str { &self.0.source_id }
+        fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+            if admission.conflict_key.contains("/complete/") {
+                let mut completions = self.1.lock();
+                completions.push(admission.clone());
+                // 先让执行线程留下已有 E1 的任务，再拒绝 dispatcher 的首次同步结算。
+                if completions.len() <= 2 {
+                    return Err(admission_superseded("ancestor revision was consumed"));
+                }
+            }
+            Ok(None)
+        }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(Guard(self.0.clone())))
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let service = Arc::new(crate::NativeChildService::new(store.clone(), subject.head.software_generation.clone()));
+    service.install(Arc::new(GatedHandler { store: store.clone(), started: Default::default(),
+        release: Default::default(), hold_reconcile: false }))?;
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    commit_output(&store, &mut subject, 1, &[], "[delegate:cognition.unit.read:1] {}\n委派。").await;
+    let task = store.native_task_candidates_after(None, 1)?[0].1.task_id;
+    let head = store.load_subject(agent)?.0;
+    let source = Arc::new(RacingAuthority(CommitAuthorityStamp {
+        source_id: "completion race".into(), holder_id: EntityId::new(), subject_id: agent,
+        branch_id: head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"race"),
+    }, Default::default()));
+    store.attach_commit_authority(source.clone())?;
+    store.activate_runtime_authority(&head)?;
+    store.start_subject_dispatcher()?;
+    let cancel = CancellationToken::new();
+    let dispatcher = crate::dispatch::run_committed_dispatcher(store.clone(), service, agent,
+        None, CancellationToken::new(), cancel.clone(), || true);
+    tokio::pin!(dispatcher);
+    let result = tokio::select! {
+        stopped = &mut dispatcher => anyhow::bail!("dispatcher stopped: {stopped:?}"),
+        result = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+            loop {
+                if let Some(result) = store.native_task_result(task)? { break anyhow::Ok(result) }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        }) => result??,
+    };
+    cancel.cancel();
+    dispatcher.await?;
+    let completions = source.1.lock();
+    assert_eq!(completions.len(), 3);
+    assert_ne!(completions[1].action_id, completions[2].action_id);
+    assert_eq!(completions[0].operation_id, Some(result.operation_id));
+    let attempts = store.external_operation_attempts(result.operation_id)?;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(completions[0].attempt_id, Some(attempts[0].attempt_id));
+    let receipts = store.external_operation_evidence(result.operation_id)?;
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].receipt_id, result.receipt_id);
+    Ok(())
+}
+
+#[tokio::test]
 async fn model_gate_settles_only_the_finished_native_claim() -> anyhow::Result<()> {
     use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
     use shenko_types::authority::*;

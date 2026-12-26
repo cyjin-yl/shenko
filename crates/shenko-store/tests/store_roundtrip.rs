@@ -5543,6 +5543,34 @@ fn canonical_native_dispatch_retains_one_live_permit_through_prepare_learn_and_r
 }
 
 #[test]
+fn native_t2_defers_ancestor_progress_only_before_choice() -> Result<()> {
+    use shenko_types::{error::ShenkoError, ids::EntityId};
+    let fixture = NativeT2Fixture::new(true)?;
+    let child = fixture.child.as_ref().context("child claim")?;
+    let (operation, evidence) = native_t2_evidence(&fixture.store, child)?;
+    let advance = |task| {
+        let store = Arc::clone(&fixture.store);
+        Box::new(move || {
+            assert!(store.request_native_generation_yield(task, EntityId::new(), "concurrent yield")?);
+            Ok(())
+        })
+    };
+    fixture.state.lock().before_prepare = Some(advance(fixture.parent.task.task_id));
+    let error = fixture.store.complete_native_task(child, &operation).unwrap_err();
+    assert!(error.downcast_ref::<ShenkoError>().is_some_and(|e| e.is_control_preparation_changed_for(fixture.agent)), "{error:#}");
+    assert!(fixture.store.native_task_result(child.task.task_id)?.is_none());
+
+    // 同样的版本变化若发生在获选之后，必须保留原计划供恢复，不能交给 dispatcher 重做。
+    fixture.state.lock().before_materialize = Some(advance(child.task.task_id));
+    let error = fixture.store.complete_native_task(child, &operation).unwrap_err();
+    assert!(matches!(error.downcast_ref::<ShenkoError>(), Some(ShenkoError::Conflict(_))), "{error:#}");
+    assert!(fixture.state.lock().grants.values().any(|grant| grant.admission.conflict_key.contains("/complete/")));
+    assert!(fixture.store.native_task_result(child.task.task_id)?.is_none());
+    assert_eq!(fixture.store.external_evidence(evidence.receipt_id)?, evidence);
+    Ok(())
+}
+
+#[test]
 fn canonical_native_t2_keeps_original_e1_through_settlement_restart_and_foreign_debt() -> Result<()> {
     use shenko_store::{ControlRecoveryOutcome, cognition::CognitionImportOptions};
     use shenko_types::{authority::CommitAuthorityGrant, ids::EntityId, object::ObjectRef, task::DispatchEligibility};

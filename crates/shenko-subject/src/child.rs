@@ -1765,9 +1765,7 @@ impl NativeChildService {
                 self.executions.lock().finished.push_back(claim.into());
                 return Err(error);
             }
-            Err(error) if error.downcast_ref::<shenko_types::error::ShenkoError>()
-                .is_some_and(|error| error.is_control_preparation_changed_for(claim.task.agent_id)) =>
-            {
+            Err(error) if crate::dispatch::preparation_displaced(&error, claim.task.agent_id) => {
                 // The current T2 was not chosen, but its preceding claim WAS
                 // committed. Return that exact claim to durable reconciliation
                 // before allowing another pass; preserve its operation and E1.

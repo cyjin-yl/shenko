@@ -100,6 +100,8 @@ pub struct NativeT2AuthorityState {
     pub fail_before_choose: bool,
     /// The log already consumed a record this action was planned from.
     pub supersede: bool,
+    /// 读取前驱后、准备事务取得本地授权前推进一次任务。
+    pub before_prepare: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
     /// Interleave after the retained choice, immediately before materializing
     /// it. Release the fixture lock before entering the real Store or SQLite.
     pub before_materialize: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
@@ -182,7 +184,10 @@ impl shenko_types::authority::CommitAuthorityProvider for NativeT2Authority {
                 "fixture has no matching chosen T2",
             ));
         }
-        let interleave = grant.and_then(|_| state.before_materialize.take());
+        let interleave = match grant {
+            Some(_) => state.before_materialize.take(),
+            None => state.before_prepare.take(),
+        };
         drop(state);
         if let Some(interleave) = interleave {
             interleave().map_err(|error| shenko_types::error::ShenkoError::other(error.to_string()))?;

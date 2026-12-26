@@ -303,6 +303,13 @@ impl AuthorityReservation {
                 [expected.task_id.to_string()], |row| row.get(0)).map_err(storage_error)?;
             let current: TaskRecord = serde_json::from_str(&raw)?;
             if serde_json::to_value(&current)? != serde_json::to_value(expected)? {
+                // 只有准备事务通过 with_read_conditions 持有尚未排序的读集。
+                // 已提交给授权源的计划（包括没有 grant 的隔离分支）必须严格拒绝。
+                if self.admission.is_none() && self.grant.is_none() && !self.recovery
+                    && let Some(change) = crate::control_predecessor::task_preparation_change(head.agent_id, expected, &current)
+                {
+                    return Err(change);
+                }
                 return Err(ShenkoError::conflict("task or ancestor changed after its authority plan was frozen"));
             }
         }

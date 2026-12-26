@@ -123,11 +123,9 @@ pub enum ShenkoError {
     #[error("runtime admission closed by shutdown of writer {writer_incarnation}")]
     RuntimeAdmissionClosed { writer_incarnation: EntityId },
 
-    /// Fresh snapshot capture observed a newer revision under the same
-    /// identity and authority. No admission for this preparation was ordered.
-    /// Inspection/application of prepared or chosen actions and uncertain
-    /// writes never emit this; it says nothing about earlier action choices.
-    #[error("ordered action preparation changed before snapshot capture: {record:?} {record_id} for subject {subject_id}, revision {expected_revision} -> {actual_revision}")]
+    /// 捕获前驱或准备事务时，同一身份与授权下的记录已推进。此时尚未排序，
+    /// 已获选动作的应用、恢复和结果未知的写入都不能据此重试。
+    #[error("ordered action preparation changed before admission: {record:?} {record_id} for subject {subject_id}, revision {expected_revision} -> {actual_revision}")]
     ControlPreparationChanged {
         subject_id: EntityId,
         record: ControlPreparationRecord,
@@ -135,6 +133,11 @@ pub enum ShenkoError {
         expected_revision: u64,
         actual_revision: u64,
     },
+
+    /// 授权源已确认 T2 的读前驱被消费，且 Store 已清理该未获选计划。
+    /// 本地投影可能尚未推进，不能虚构新修订号。
+    #[error("native completion {action_id} for subject {subject_id} was superseded before admission")]
+    NativeCompletionSuperseded { subject_id: EntityId, action_id: EntityId },
 
     /// The unsealed input needs compaction but the live registry has no strategy.
     #[error("projected input budget {projected} exceeds available context {available}; no context policy is installed in the running registry; no dispatch")]

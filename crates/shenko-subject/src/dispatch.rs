@@ -13,6 +13,15 @@ pub(crate) fn deferred_by_model_gate(error: &anyhow::Error) -> bool {
             .is_some_and(shenko_types::authority::is_model_evidence_fenced)
 }
 
+/// 只允许当前主体重读确定未获选的准备。同步 claim 必须先由调用者持久挂起。
+pub(crate) fn preparation_displaced(error: &anyhow::Error, agent: EntityId) -> bool {
+    use shenko_types::error::ShenkoError;
+    error.downcast_ref::<ShenkoError>().is_some_and(|error| {
+        error.is_control_preparation_changed_for(agent)
+            || matches!(error, ShenkoError::NativeCompletionSuperseded { subject_id, .. } if *subject_id == agent)
+    })
+}
+
 pub async fn run_committed_dispatcher(
     store: Arc<Store>,
     native: Arc<NativeChildService>,
@@ -167,13 +176,9 @@ pub async fn run_committed_dispatcher(
                         continue;
                     }
                     let claim_needs_recovery = error.is::<crate::child::NativeClaimNeedsRecovery>();
-                    // Capture saw a newer same-authority row BEFORE ordering
-                    // this action. End this pass and re-read durable work on
-                    // the normal tick; never retry a chosen image, an old
-                    // permit, an external effect, or an arbitrary Conflict.
-                    if !claim_needs_recovery && error.downcast_ref::<shenko_types::error::ShenkoError>()
-                        .is_some_and(|error| error.is_control_preparation_changed_for(agent_id))
-                    {
+                    // 准备时发现新修订，或排序时确认 T2 前驱已被消费。
+                    // 只重读耐久工作，不能重用已选计划、旧许可或重放外部效果。
+                    if !claim_needs_recovery && preparation_displaced(&error, agent_id) {
                         tracing::debug!(%agent_id, %error, "fresh control preparation changed; re-evaluate durable work on the next dispatcher pass");
                         // A slow snapshot may have missed ticks. Do not
                         // burst through them as immediate preparation retries.

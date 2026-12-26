@@ -621,7 +621,9 @@ impl Store {
         let expected = position.expected_tasks.clone();
         let steps = position.expected_steps.clone();
         let prepared = self.prepare_native_transition(&head, plan, position, evidence_fact)?;
-        let authority = self.reserve_sealed_admission(prepared.admission, expected, steps)?;
+        let action_id = prepared.admission.action_id;
+        let authority = self.order_sealed_admission(prepared.admission, expected, steps)?
+            .ok_or(ShenkoError::NativeCompletionSuperseded { subject_id: head.agent_id, action_id })?;
         self.apply_native_transition(
             &prepared.transition_ref,
             &authority,
