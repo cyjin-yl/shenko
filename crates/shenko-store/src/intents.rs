@@ -709,7 +709,9 @@ impl Store {
         let reject = |reason: &str| ShenkoError::Protocol(ProtocolError::new(
             "CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision,
         ).with_details(serde_json::json!({"intent_id": intent.intent_id, "reason": reason})));
-        let invalid = || reject("binding_mismatch");
+        // 冻结契约内部不一致属于完整性/绑定异常，不是模型可自纠的参数错误：
+        // 保持严格 Conflict，不退役原步、不触发重新生成（避免确定性失配无限重烧 token）。
+        let invalid = || ShenkoError::conflict("model child frozen contract binding mismatch");
         let spec = decision.output.controls.iter().find_map(|control| {
             if control.action_id != intent.intent_id { return None; }
             match &control.action { OutputAction::DelegateModel { spec } => Some(spec.as_ref()), _ => None }

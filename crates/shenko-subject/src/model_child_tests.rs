@@ -1651,7 +1651,7 @@ async fn interactive_input_yields_child_after_original_generation_and_settles_ca
             decision.schema_version,
         )?.object);
         let error = strict.commit_step_and_advance_head(&candidate, &head, next).unwrap_err();
-        assert!(matches!(&error, shenko_types::error::ShenkoError::Protocol(p) if p.code == "CONTROL_PROTOCOL_INVALID"), "{error}");
+        assert!(matches!(&error, shenko_types::error::ShenkoError::Conflict(_)), "{error}");
         assert_eq!(strict.model_child_budget_usage(task.task_id)?, before);
     }
     strict.commit_step_and_advance_head(&committed, &head, next)?;
