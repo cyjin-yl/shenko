@@ -36,6 +36,7 @@ pub const PREFERENCE_KEY: &str = "compaction_preference";
 pub const SUBJECT_NAMESPACE: &str = "shenko.subject";
 pub const MAX_OUTPUT_TOKENS_KEY: &str = "max_output_tokens";
 pub const ATTENTION_BUDGET_KEY: &str = "attention_budget";
+pub const CONSTITUTION_MODE_KEY: &str = "constitution_mode";
 pub const WORKSPACE_NAMESPACE: &str = "shenko.workspace";
 pub const WORKSPACE_PROFILE_KEY: &str = "profile";
 pub const UPDATE_NAMESPACE: &str = "shenko.update";
@@ -48,6 +49,7 @@ pub const PLUGIN_COGNITION_NAMESPACE: &str = "shenko.plugin-cognition";
 const CONTEXT_CONSUMER: &str = "shenko-context-policy.selection";
 const SUBJECT_INFERENCE_CONSUMER: &str = "shenko-subject.inference";
 const SUBJECT_ATTENTION_CONSUMER: &str = "shenko-subject.attention";
+const SUBJECT_CONSTITUTION_CONSUMER: &str = "shenko-subject.constitution";
 const WORKSPACE_CONSUMER: &str = "shenko-workspace.startup-profile";
 
 const MIN_OUTPUT_TOKENS: u32 = 256;
@@ -442,7 +444,8 @@ impl ConfigNamespaceHandler for ContextPreferenceNamespace {
     }
 }
 
-/// Live subject runtime settings (`max_output_tokens`, `attention_budget`).
+/// Live subject runtime settings (`max_output_tokens`, `attention_budget`,
+/// `constitution_mode`).
 /// `max_output_tokens: null` means unlimited / backend-governed so reasoning
 /// models can think freely up to the backend's context window.
 pub struct SubjectRuntimeNamespace {
@@ -451,6 +454,8 @@ pub struct SubjectRuntimeNamespace {
     max_output_tokens_error: RwLock<Option<String>>,
     attention_budget: RwLock<(usize, u64)>,
     attention_budget_error: RwLock<Option<String>>,
+    constitution_mode: RwLock<shenko_types::cognition::ConstitutionProjectionMode>,
+    constitution_mode_error: RwLock<Option<String>>,
 }
 
 fn load_adopted_subject_value<T, F>(
@@ -533,14 +538,30 @@ impl SubjectRuntimeNamespace {
             default_attention,
             parse_attention_budget,
         );
+        let (constitution_mode, constitution_mode_err) = load_adopted_subject_value(
+            &store,
+            CONSTITUTION_MODE_KEY,
+            SUBJECT_CONSTITUTION_CONSUMER,
+            shenko_types::cognition::ConstitutionProjectionMode::Auto,
+            parse_constitution_mode,
+        );
         Self {
             store,
             max_output_tokens: RwLock::new(max_out),
             max_output_tokens_error: RwLock::new(max_out_err),
             attention_budget: RwLock::new(attention),
             attention_budget_error: RwLock::new(attention_err),
+            constitution_mode: RwLock::new(constitution_mode),
+            constitution_mode_error: RwLock::new(constitution_mode_err),
         }
     }
+}
+
+fn parse_constitution_mode(
+    desired: &Value,
+) -> Result<shenko_types::cognition::ConstitutionProjectionMode> {
+    serde_json::from_value(desired.clone())
+        .context("constitution_mode must be \"auto\", \"full\", or \"layered\"")
 }
 
 fn parse_max_output_tokens(desired: &Value) -> Result<Option<u32>> {
@@ -655,6 +676,39 @@ impl ConfigNamespaceHandler for SubjectRuntimeNamespace {
                 read_only: false,
                 subject_writable: true,
             },
+            ConfigKeySchema {
+                key: CONSTITUTION_MODE_KEY.into(),
+                title: "Constitution Projection Mode".into(),
+                description: "How installed constitution chapters (`cap.subject-constitution`) project into the static system_prompt prefix above persona_section: `auto` (full when constitution fits within 1/3 of context window, layered on smaller windows), `full` (all enabled chapters), or `layered` (pinned core chapters + full chapter index). Omitted entirely when no constitution unit is enabled.".into(),
+                value_schema: json!({
+                    "type": "string",
+                    "enum": ["auto", "full", "layered"],
+                    "default": "auto"
+                }),
+                control: "select".into(),
+                default_value: json!("auto"),
+                unit: None,
+                options: vec![
+                    ConfigSelectOption {
+                        value: json!("auto"),
+                        label: "Auto (context-aware)".into(),
+                        description: Some("Full on >=64k windows, layered on <32k windows".into()),
+                    },
+                    ConfigSelectOption {
+                        value: json!("full"),
+                        label: "Full".into(),
+                        description: Some("Project all enabled constitution chapters into system_prompt prefix".into()),
+                    },
+                    ConfigSelectOption {
+                        value: json!("layered"),
+                        label: "Layered".into(),
+                        description: Some("Pin core chapters + full chapter index; read other chapters on demand".into()),
+                    },
+                ],
+                application: Some(ConfigApplication::HotReload),
+                read_only: false,
+                subject_writable: true,
+            },
         ];
         descriptor(
             SUBJECT_NAMESPACE,
@@ -689,6 +743,12 @@ impl ConfigNamespaceHandler for SubjectRuntimeNamespace {
                     "idle_wait_ms": idle_wait_ms,
                 }))
             }
+            CONSTITUTION_MODE_KEY => {
+                if let Some(error) = self.constitution_mode_error.read().clone() {
+                    bail!("saved {SUBJECT_NAMESPACE}/{CONSTITUTION_MODE_KEY} is not usable: {error}");
+                }
+                Ok(serde_json::to_value(*self.constitution_mode.read())?)
+            }
             other => bail!("unknown subject runtime key '{other}'"),
         }
     }
@@ -697,6 +757,7 @@ impl ConfigNamespaceHandler for SubjectRuntimeNamespace {
         vec![
             SUBJECT_INFERENCE_CONSUMER.into(),
             SUBJECT_ATTENTION_CONSUMER.into(),
+            SUBJECT_CONSTITUTION_CONSUMER.into(),
         ]
     }
 
@@ -704,6 +765,7 @@ impl ConfigNamespaceHandler for SubjectRuntimeNamespace {
         match logical_key {
             MAX_OUTPUT_TOKENS_KEY => vec![SUBJECT_INFERENCE_CONSUMER.into()],
             ATTENTION_BUDGET_KEY => vec![SUBJECT_ATTENTION_CONSUMER.into()],
+            CONSTITUTION_MODE_KEY => vec![SUBJECT_CONSTITUTION_CONSUMER.into()],
             _ => self.consumers(),
         }
     }
@@ -768,6 +830,35 @@ impl ConfigNamespaceHandler for SubjectRuntimeNamespace {
                 Ok(ConfigApplyOutcome {
                     adopted: vec![ConfigAdoption {
                         consumer_id: SUBJECT_ATTENTION_CONSUMER.into(),
+                        adopted_revision: change.desired_revision,
+                        adopted_at_commit: change.updated_commit,
+                        detail: detail.clone(),
+                    }],
+                    observation_refs: vec![observation],
+                    detail,
+                })
+            }
+            CONSTITUTION_MODE_KEY => {
+                let mode = parse_constitution_mode(desired).map_err(ConfigApplyRefusal::new)?;
+                let live_value = serde_json::to_value(mode)?;
+                let observation = self.store.seal_config_object(
+                    &json!({
+                        "schema_version": 1,
+                        "namespace": SUBJECT_NAMESPACE,
+                        "logical_key": CONSTITUTION_MODE_KEY,
+                        "change_id": change.change_id,
+                        "desired_revision": change.desired_revision,
+                        "live_value": live_value,
+                        "observed_at": chrono::Utc::now(),
+                    }),
+                    "config-observation",
+                ).map_err(ConfigApplyRefusal::new)?;
+                *self.constitution_mode.write() = mode;
+                *self.constitution_mode_error.write() = None;
+                let detail = format!("subject constitution_mode set to {live_value}");
+                Ok(ConfigApplyOutcome {
+                    adopted: vec![ConfigAdoption {
+                        consumer_id: SUBJECT_CONSTITUTION_CONSUMER.into(),
                         adopted_revision: change.desired_revision,
                         adopted_at_commit: change.updated_commit,
                         detail: detail.clone(),
@@ -1381,6 +1472,12 @@ fn render_cognition_markdown(package: &shenko_awareness_core::CognitionPackage) 
         front.push_str(&format!(
             "provenance: {}\n",
             serde_json::to_string(&package.provenance_refs)?
+        ));
+    }
+    if !package.provides.is_empty() {
+        front.push_str(&format!(
+            "provides: {}\n",
+            serde_json::to_string(&package.provides)?
         ));
     }
     front.push_str("---\n\n");

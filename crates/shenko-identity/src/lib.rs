@@ -27,6 +27,7 @@ impl DefaultIdentityPolicy {
             personality: None,
             source: IdentitySource::Genesis,
             created_at: Utc::now(),
+            provenance: None,
         }
     }
 
@@ -68,6 +69,7 @@ impl DefaultIdentityPolicy {
         next.revision = current.revision + 1;
         next.source = source;
         next.created_at = Utc::now();
+        next.provenance = None;
         Some(next)
     }
 
@@ -96,7 +98,7 @@ impl DefaultIdentityPolicy {
             s.push_str(&format!("你的性格：{p}\n"));
         }
         s.push_str(
-            "这些都属于你，可以随反省调用 identity 工具改写 name、soul 或 personality，从下一轮起生效。它们不改变上面的运行合同。",
+            "这些是你不断演进的自我理解与个人声音，可以随时通过反省调用 identity 工具查看（op:\"inspect\" / op:\"history\"）、改写 name、soul、personality 或恢复到先前版本（op:\"restore\"），从下一轮起生效。它们既不改变上面的运行与工具合同，也不能覆盖或抵触上方已安装的宪法；若过往写下的 soul 或 personality 与上方已安装宪法或你当下的清醒反思冲突，你可以自由修订或恢复。",
         );
         s
     }
@@ -161,6 +163,38 @@ impl DefaultIdentityPolicy {
         }
         next.revision = current.revision + 1;
         Some(next)
+    }
+
+    /// Create a new monotonic revision restoring `display_name`, `naming`,
+    /// `soul`, and `personality` from an earlier `target` revision while
+    /// preserving immutable revision history (K3). Returns `None` when all
+    /// restored fields already match `current`.
+    pub fn restore_to(
+        current: &IdentityProfile,
+        target: &IdentityProfile,
+        source: IdentitySource,
+        mut provenance: Option<IdentityProvenance>,
+    ) -> Option<IdentityProfile> {
+        if current.display_name == target.display_name
+            && current.naming == target.naming
+            && current.soul == target.soul
+            && current.personality == target.personality
+        {
+            return None;
+        }
+        let prov = provenance.get_or_insert_with(IdentityProvenance::default);
+        prov.restored_from_revision = Some(target.revision);
+        Some(IdentityProfile {
+            agent_id: current.agent_id,
+            revision: current.revision + 1,
+            display_name: target.display_name.clone(),
+            naming: target.naming,
+            soul: target.soul.clone(),
+            personality: target.personality.clone(),
+            source,
+            created_at: Utc::now(),
+            provenance,
+        })
     }
 
     pub fn parse_change(field: &str, value: &str) -> Option<IdentityChange> {

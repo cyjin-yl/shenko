@@ -622,6 +622,7 @@ fn seeded_store() -> Seeded {
             personality: None,
             source: IdentitySource::Genesis,
             created_at: chrono::Utc::now(),
+            provenance: None,
         })
         .unwrap();
 

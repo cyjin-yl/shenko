@@ -2077,9 +2077,72 @@ impl Store {
                             })
                         }
                     }
-                    OutputAction::Identity { .. } => {
+                    OutputAction::Identity { change } => {
                         let data: String = tx.query_row("SELECT data FROM subject_identity_receipts WHERE step_id=?1", [step.step_id.to_string()], |r| r.get(0)).map_err(storage_error)?;
-                        serde_json::from_str(&data)?
+                        let mut receipt: serde_json::Value = serde_json::from_str(&data)?;
+                        let current = crate::identity::read_latest(tx, head.agent_id)?;
+                        let applied = receipt.pointer("/outcome/kind").and_then(|v| v.as_str()) == Some("applied");
+                        if let Some(obj) = receipt.as_object_mut() {
+                            obj.insert("op".into(), serde_json::json!("update"));
+                            obj.insert(
+                                "changed_fields".into(),
+                                serde_json::json!(if applied { vec![change.field_name()] } else { Vec::<&str>::new() }),
+                            );
+                            if let Some(profile) = &current {
+                                obj.insert("revision".into(), serde_json::json!(profile.revision));
+                                obj.insert("current".into(), identity_snapshot_json(profile));
+                            }
+                        }
+                        receipt
+                    }
+                    OutputAction::IdentityInspect { include_history, limit } => {
+                        let current = crate::identity::read_latest(tx, head.agent_id)?;
+                        let mut payload = serde_json::json!({
+                            "status": "ok",
+                            "op": if *include_history { "history" } else { "inspect" },
+                            "revision": current.as_ref().map(|p| p.revision),
+                            "changed_fields": [],
+                            "current": current.as_ref().map(identity_snapshot_json),
+                        });
+                        if *include_history {
+                            let all = crate::identity::read_history(tx, head.agent_id)?;
+                            let total = all.len();
+                            let cap = limit.unwrap_or(10).clamp(1, 50);
+                            let slice = if total > cap { &all[total - cap..] } else { &all[..] };
+                            payload["total_revisions"] = serde_json::json!(total);
+                            payload["history"] = serde_json::Value::Array(
+                                slice.iter().map(identity_snapshot_json).collect(),
+                            );
+                        }
+                        payload
+                    }
+                    OutputAction::IdentityRestore { target_revision } => {
+                        let data: String = tx.query_row("SELECT data FROM subject_identity_receipts WHERE step_id=?1", [step.step_id.to_string()], |r| r.get(0)).map_err(storage_error)?;
+                        let mut receipt: serde_json::Value = serde_json::from_str(&data)?;
+                        let current = crate::identity::read_latest(tx, head.agent_id)?;
+                        let applied = receipt.pointer("/outcome/kind").and_then(|v| v.as_str()) == Some("applied");
+                        let changed_fields = if applied {
+                            if let Some(latest) = &current {
+                                let prev = latest.revision.checked_sub(1).and_then(|rev| {
+                                    crate::identity::read_revision(tx, head.agent_id, rev).ok().flatten()
+                                });
+                                diff_identity_fields(prev.as_ref(), latest)
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        if let Some(obj) = receipt.as_object_mut() {
+                            obj.insert("op".into(), serde_json::json!("restore"));
+                            obj.insert("target_revision".into(), serde_json::json!(target_revision));
+                            obj.insert("changed_fields".into(), serde_json::json!(changed_fields));
+                            if let Some(profile) = &current {
+                                obj.insert("revision".into(), serde_json::json!(profile.revision));
+                                obj.insert("current".into(), identity_snapshot_json(profile));
+                            }
+                        }
+                        receipt
                     }
                     OutputAction::SemanticWait { .. } | OutputAction::ObligationTerminal { .. }
                     | OutputAction::Dialogue { .. } | OutputAction::Policy { .. } | OutputAction::Participation { .. } => {
@@ -2147,6 +2210,49 @@ impl Store {
         // stores the outcome in the typed wait receipt and intent rows.
         Ok(())
     }
+}
+
+fn identity_snapshot_json(profile: &shenko_types::identity::IdentityProfile) -> serde_json::Value {
+    serde_json::json!({
+        "revision": profile.revision,
+        "name": profile.display_name,
+        "display_name": profile.display_name,
+        "naming": profile.naming,
+        "soul": profile.soul,
+        "personality": profile.personality,
+        "source": profile.source,
+        "created_at": profile.created_at,
+        "provenance": profile.provenance,
+    })
+}
+
+fn diff_identity_fields(
+    previous: Option<&shenko_types::identity::IdentityProfile>,
+    current: &shenko_types::identity::IdentityProfile,
+) -> Vec<&'static str> {
+    let mut changed = Vec::new();
+    let Some(prev) = previous else {
+        if current.display_name.is_some() {
+            changed.push("name");
+        }
+        if current.soul.is_some() {
+            changed.push("soul");
+        }
+        if current.personality.is_some() {
+            changed.push("personality");
+        }
+        return changed;
+    };
+    if prev.display_name != current.display_name || prev.naming != current.naming {
+        changed.push("name");
+    }
+    if prev.soul != current.soul {
+        changed.push("soul");
+    }
+    if prev.personality != current.personality {
+        changed.push("personality");
+    }
+    changed
 }
 
 #[cfg(test)]

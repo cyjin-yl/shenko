@@ -18,6 +18,9 @@ import { ScrollBox } from './ui-kit';
  *   client never invents an action identity.
  */
 import React from 'react';
+import {
+  documentDraftFieldKey, type DocumentDraftStore,
+} from './document-drafts';
 
 export interface DocumentActionBinding {
   action_id: string;
@@ -197,6 +200,10 @@ export interface RichDocumentProps {
   onAction: (actionRef: string) => void;
   /** The Markdown renderer of the shell, reused so both read the same. */
   renderMarkdown: (text: string) => React.ReactNode;
+  /** Optional persistent drafts for form fields outside a virtualized row. */
+  draftStore?: DocumentDraftStore | null;
+  draftScope?: string;
+  draftRevision?: string;
 }
 
 /**
@@ -206,7 +213,9 @@ export interface RichDocumentProps {
  * shows its own text and names the kind it could not render: the reader sees
  * that something was there, and the committed text beside it is untouched.
  */
-export function RichDocument({ nodes, options, actionRefs, onAction, renderMarkdown }: RichDocumentProps) {
+export function RichDocument({
+  nodes, options, actionRefs, onAction, renderMarkdown, draftStore, draftScope, draftRevision,
+}: RichDocumentProps) {
   const optionIndex = new Map(options.map((option, index) => [option.action_id, index]));
   const actionFor = (node: DocumentNodeView): string | undefined => {
     const actionId = node.action?.action_id;
@@ -223,6 +232,9 @@ export function RichDocument({ nodes, options, actionRefs, onAction, renderMarkd
       actionRef={actionFor(node)}
       onAction={onAction}
       renderMarkdown={renderMarkdown}
+      draftStore={draftStore}
+      draftScope={draftScope}
+      draftRevision={draftRevision}
     />
   );
   return <div className="rich-document">{nodes.map((node) => render(node, 0))}</div>;
@@ -234,12 +246,18 @@ function DocumentNode({
   actionRef,
   onAction,
   renderMarkdown,
+  draftStore,
+  draftScope,
+  draftRevision,
 }: {
   node: DocumentNodeView;
   depth: number;
   actionRef?: string;
   onAction: (actionRef: string) => void;
   renderMarkdown: (text: string) => React.ReactNode;
+  draftStore?: DocumentDraftStore | null;
+  draftScope?: string;
+  draftRevision?: string;
 }) {
   const props = propsOf(node);
   const children = (node.children ?? []).map((child) => (
@@ -250,6 +268,9 @@ function DocumentNode({
       actionRef={undefined}
       onAction={onAction}
       renderMarkdown={renderMarkdown}
+      draftStore={draftStore}
+      draftScope={draftScope}
+      draftRevision={draftRevision}
     />
   ));
   const withChildren = (element: React.ReactNode) => (
@@ -337,32 +358,67 @@ function DocumentNode({
           </ul>
         </div>,
       );
-    case 'form':
+    case 'form': {
+      const persist = (fieldKey: string, value: string) => {
+        if (draftStore && draftScope !== undefined && draftRevision !== undefined) {
+          draftStore.write(draftScope, fieldKey, draftRevision, value);
+        }
+      };
       return withChildren(
         <div className="document-form" data-node-kind="form">
           {props.label ? <p className="document-field-label">{props.label}</p> : null}
-          {props.fields.map((field) => (
-            <label className="document-field" key={field.name || field.label}>
-              <span className="document-field-label">{field.label}</span>
-              {field.options.length > 0 ? (
-                <select defaultValue={field.value} disabled={!actionRef}>
-                  {field.options.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
-                </select>
-              ) : (
-                <input
-                  type={field.type === 'number' ? 'number' : field.type === 'checkbox' ? 'checkbox' : 'text'}
-                  defaultValue={field.value}
-                  required={field.required}
-                  readOnly={!actionRef}
-                />
-              )}
-            </label>
-          ))}
+          {props.fields.map((field, index) => {
+            const fieldKey = documentDraftFieldKey(field.name, field.label, index);
+            const draft = draftStore && draftScope !== undefined && draftRevision !== undefined
+              ? draftStore.read(draftScope, fieldKey, draftRevision)
+              : undefined;
+            const initial = draft ?? field.value;
+            const controlKey = `${fieldKey}:${draftRevision ?? ''}`;
+            if (field.type === 'checkbox') {
+              return (
+                <label className="document-field" key={field.name || field.label || index}>
+                  <span className="document-field-label">{field.label}</span>
+                  <input
+                    key={controlKey}
+                    type="checkbox"
+                    defaultChecked={initial === 'true' || initial === '1' || initial === 'on'}
+                    readOnly={!actionRef}
+                    onChange={(event) => persist(fieldKey, event.currentTarget.checked ? 'true' : 'false')}
+                  />
+                </label>
+              );
+            }
+            return (
+              <label className="document-field" key={field.name || field.label || index}>
+                <span className="document-field-label">{field.label}</span>
+                {field.options.length > 0 ? (
+                  <select
+                    key={controlKey}
+                    defaultValue={initial}
+                    disabled={!actionRef}
+                    onChange={(event) => persist(fieldKey, event.currentTarget.value)}
+                  >
+                    {field.options.map((choice) => <option key={choice.value} value={choice.value}>{choice.label}</option>)}
+                  </select>
+                ) : (
+                  <input
+                    key={controlKey}
+                    type={field.type === 'number' ? 'number' : 'text'}
+                    defaultValue={initial}
+                    required={field.required}
+                    readOnly={!actionRef}
+                    onChange={(event) => persist(fieldKey, event.currentTarget.value)}
+                  />
+                )}
+              </label>
+            );
+          })}
           {actionRef && (
             <button type="button" className="document-submit" onClick={() => onAction(actionRef)}>{t('common.submit')}</button>
           )}
         </div>,
       );
+    }
     case 'chart': {
       const max = props.series.reduce((peak, point) => Math.max(peak, Math.abs(point.value)), 0);
       return withChildren(

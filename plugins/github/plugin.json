@@ -1,0 +1,90 @@
+{
+  "schema": "shenko.plugin.v1",
+  "id": "github",
+  "version": "1.0.0",
+  "description": "GitHub CLI (gh) plugin for Shenko with isolated credential storage, strict secret redaction, private repository visibility tagging, a read-only WebUI lens, and bundled private-content confidentiality awareness.",
+  "run": {
+    "program": "/usr/bin/python3",
+    "args": ["-I", "server.py"],
+    "env": ["PATH", "HOME", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy", "SSL_CERT_FILE"]
+  },
+  "tools": [
+    {
+      "kind": "github.status",
+      "version": 1,
+      "mcp_tool": "github_status",
+      "description": "github.status/v1 inspects GitHub CLI (gh) availability, version, authentication status, and isolated credential directory without making changes. Input {}. Answer {\"ready\":bool,\"gh_found\":bool,\"gh_bin\":string|null,\"gh_version\":string|null,\"logged_in\":bool,\"accounts\":[{\"host\",\"account\",\"active\",\"scopes\"}],\"config_dir\":string,\"config_dir_exists\":bool,\"use_host_config\":bool,\"token_file_present\":bool,\"auth_summary\":string}. All tokens are strictly redacted and remain confined inside the plugin data directory. In your shell this tool is `gh-status`.",
+      "input_schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "effect": "none",
+      "timeout_secs": 20,
+      "command": {"name": "gh-status"}
+    },
+    {
+      "kind": "github.read",
+      "version": 1,
+      "mcp_tool": "github_read",
+      "description": "github.read/v1 runs read-only GitHub CLI (gh) queries with no external side effects. Input {\"args\":\"pr list --limit 10\" (or \"argv\":[\"pr\",\"list\",\"--limit\",\"10\"]),\"repo\":\"owner/repo\" (optional; forwarded as -R for repo-scoped subcommands or via GH_REPO for api/repo/search repos),\"workdir\":\"/home/...\" (optional, strictly confined under /home),\"timeout_seconds\":1-55 (default 45)}. Allowed commands: status, auth status, repo view|list, issue view|list|status, pr view|list|checks|diff|status, run view|list, workflow view|list, release view|list, search ..., gist view|list, label list, project list|view|item-list, and GET/HEAD api calls without mutating flags (-f/-F/--field/--raw-field/--input or non-GET/HEAD -X/--method); explicit --web/-w boolean forms are refused. Mutating commands are refused with a hint to use github.gh (`gh`). Answer {\"command\",\"ended\":\"exited\"|\"timed_out\"|\"not_found\",\"exit_code\",\"stdout\",\"stderr\",\"repo\" (owner/repo, or [HOST/]OWNER/REPO for non-github.com hosts),\"visibility\":\"private\"|\"internal\"|\"public\"|\"unknown\",\"contains_private\":bool,\"confidentiality_notice\":string|null}. Tokens are always redacted. In your shell this tool is `gh-read 'args'`.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "args": {"type": "string", "minLength": 1},
+          "argv": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "minItems": 1,
+            "maxItems": 128
+          },
+          "repo": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
+          "workdir": {"type": "string", "minLength": 1, "maxLength": 512},
+          "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 55}
+        },
+        "anyOf": [
+          {"required": ["args"]},
+          {"required": ["argv"]}
+        ],
+        "additionalProperties": false
+      },
+      "effect": "none",
+      "timeout_secs": 60,
+      "command": {"name": "gh-read", "positional": ["args"]}
+    },
+    {
+      "kind": "github.gh",
+      "version": 1,
+      "mcp_tool": "github_gh",
+      "description": "github.gh/v1 runs any GitHub CLI (gh) subcommand (issue/pr create, edit, comment, review, merge, close, release, workflow run, repo, api, gist, etc.) with isolated credentials and zero confirmation gates. Input {\"args\":\"pr comment 12 --body 'LGTM'\" (or \"argv\":[\"pr\",\"comment\",\"12\",\"--body\",\"LGTM\"]),\"repo\":\"owner/repo\" (optional; forwarded as -R for repo-scoped subcommands or via GH_REPO for api/repo/search repos),\"workdir\":\"/home/...\" (optional, strictly confined under /home),\"stdin\":\"text\" (optional),\"timeout_seconds\":1-160 (default 60)}. Answer {\"command\",\"ended\":\"exited\"|\"timed_out\"|\"not_found\"|\"confined\",\"exit_code\",\"stdout\",\"stderr\",\"repo\" (owner/repo, or [HOST/]OWNER/REPO for non-github.com hosts),\"visibility\":\"private\"|\"internal\"|\"public\"|\"unknown\",\"contains_private\":bool,\"confidentiality_notice\":string|null}. Raw tokens are strictly redacted and `auth token` never dumps credentials into receipts; after timed_out check remote state before repeating. In your shell this tool is `gh 'args'`.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "args": {"type": "string", "minLength": 1},
+          "argv": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "minItems": 1,
+            "maxItems": 128
+          },
+          "repo": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
+          "workdir": {"type": "string", "minLength": 1, "maxLength": 512},
+          "stdin": {"type": "string", "maxLength": 262144},
+          "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 160}
+        },
+        "anyOf": [
+          {"required": ["args"]},
+          {"required": ["argv"]}
+        ],
+        "additionalProperties": false
+      },
+      "effect": "external",
+      "timeout_secs": 180,
+      "command": {"name": "gh", "positional": ["args"]}
+    }
+  ],
+  "provides": {
+    "lens": {"title": "GitHub", "mcp_tool": "page"},
+    "cognition": ["cognition/github-private-boundaries.md"]
+  }
+}

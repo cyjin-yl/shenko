@@ -42,6 +42,29 @@ pub enum IdentityChange {
     Personality(String),
 }
 
+impl IdentityChange {
+    pub fn field_name(&self) -> &'static str {
+        match self {
+            Self::Name(_) => "name",
+            Self::Soul(_) => "soul",
+            Self::Personality(_) => "personality",
+        }
+    }
+}
+
+/// Optional lightweight factual provenance recorded when an identity revision
+/// is created (trigger channels/sources present in the authoring step, or which
+/// prior revision was restored). Purely factual metadata; never blocks edits.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityProvenance {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_channels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trigger_event_ids: Vec<EntityId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_from_revision: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityProfile {
     pub agent_id: EntityId,
@@ -54,6 +77,10 @@ pub struct IdentityProfile {
     pub personality: Option<String>,
     pub source: IdentitySource,
     pub created_at: DateTime<Utc>,
+    /// Optional factual trigger/restore provenance. Backward-compatible:
+    /// existing DB rows without this field deserialize cleanly as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<IdentityProvenance>,
 }
 
 /// One step proposes one atomic profile revision, based only on its S0 snapshot.
