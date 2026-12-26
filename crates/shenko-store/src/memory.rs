@@ -1297,9 +1297,8 @@ impl Store {
     /// forgotten nor superseded entries. Use [`Store::search_memory_including_retired`]
     /// for an audit read that keeps tombstones and supersession status.
     ///
-    /// * CJK queries use the LIKE substring path (see module docs).
-    /// * Other queries use FTS5 `MATCH` when available; any FTS error falls
-    ///   back to LIKE so a build without FTS5 still searches correctly.
+    /// 多词先取交集，无交集时按命中词数排序。双引号中的短语按原文匹配。
+    /// 单个非中文词保留 FTS5，索引不可用时回退到字面匹配。
     pub fn search_memory(
         &self,
         query: &str,
@@ -1339,14 +1338,31 @@ impl Store {
         filter: &MemoryQueryFilter<'_>,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>, ShenkoError> {
-        let query = text.map(str::trim).filter(|query| !query.is_empty());
-        if let Some(query) = query.filter(|query| !contains_cjk(query)) {
-            match self.query_memory_entries(Some(query), filter, limit, true) {
-                Ok(entries) => return Ok(entries),
-                Err(error) => tracing::debug!(%error, "FTS5 memory search failed; using LIKE fallback"),
-            }
+        let Some(query) = text.map(str::trim).filter(|query| !query.is_empty()) else {
+            return self.query_memory_entries(None, filter, limit, false);
+        };
+        let terms = search_terms(query);
+        if terms.is_empty() {
+            return Ok(Vec::new());
         }
-        self.query_memory_entries(query, filter, limit, false)
+        if terms.len() == 1 {
+            let term = terms[0];
+            if !contains_cjk(term) && !query.contains('"') {
+                match self.query_memory_entries(Some(term), filter, limit, true) {
+                    Ok(entries) => return Ok(entries),
+                    Err(error) => tracing::debug!(%error, "FTS5 memory search failed; using LIKE fallback"),
+                }
+            }
+            return self.query_memory_entries(Some(term), filter, limit, false);
+        }
+        let (predicates, mut values) = memory_filters(filter);
+        let ranked = ranked_matches("memory_entries m", "m.rowid", "m.content", &predicates.join(" AND "));
+        values.push(search_patterns(&terms)?.into());
+        values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+        let sql = format!("{ranked} SELECT {ENTRY_COLUMNS} FROM matches
+            JOIN memory_entries m ON m.rowid = matches.id
+            ORDER BY matches.score DESC, m.created_at_ms DESC, m.rowid DESC LIMIT ?");
+        self.query_entries(&sql, params_from_iter(values))
     }
 
     fn query_memory_entries(
@@ -1356,22 +1372,7 @@ impl Store {
         limit: usize,
         fts: bool,
     ) -> Result<Vec<MemoryEntry>, ShenkoError> {
-        let mut predicates = vec!["1".to_string()];
-        let mut values: Vec<Value> = Vec::new();
-        if !filter.include_retired {
-            predicates.push("m.deleted = 0 AND m.superseded_by IS NULL".into());
-        }
-        if let Some(agent_id) = filter.agent_id {
-            predicates.push("m.agent_id = ?".into());
-            values.push(agent_id.to_string().into());
-        }
-        for (column, selected) in [("m.kind", filter.knowledge_kinds), ("m.scope", filter.scopes)] {
-            if !selected.is_empty() {
-                let placeholders = vec!["?"; selected.len()].join(",");
-                predicates.push(format!("{column} IN ({placeholders})"));
-                values.extend(selected.iter().cloned().map(Value::from));
-            }
-        }
+        let (mut predicates, mut values) = memory_filters(filter);
         let (from, order) = if fts {
             ("memory_entries_fts f JOIN memory_entries m ON m.rowid = f.rowid", "rank, m.rowid DESC")
         } else {
@@ -1605,6 +1606,61 @@ pub(crate) fn contains_cjk(s: &str) -> bool {
     })
 }
 
+fn memory_filters(filter: &MemoryQueryFilter<'_>) -> (Vec<String>, Vec<Value>) {
+    let mut predicates = vec!["1".to_string()];
+    let mut values: Vec<Value> = Vec::new();
+    if !filter.include_retired {
+        predicates.push("m.deleted = 0 AND m.superseded_by IS NULL".into());
+    }
+    if let Some(agent_id) = filter.agent_id {
+        predicates.push("m.agent_id = ?".into());
+        values.push(agent_id.to_string().into());
+    }
+    for (column, selected) in [("m.kind", filter.knowledge_kinds), ("m.scope", filter.scopes)] {
+        if !selected.is_empty() {
+            let placeholders = vec!["?"; selected.len()].join(",");
+            predicates.push(format!("{column} IN ({placeholders})"));
+            values.extend(selected.iter().cloned().map(Value::from));
+        }
+    }
+    (predicates, values)
+}
+
+/// 检索与预览共用分词。双引号保留内部空格，重复词不增加权重。
+pub fn search_terms(query: &str) -> Vec<&str> {
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (i, part) in query.split('"').enumerate() {
+        if i % 2 == 0 {
+            terms.extend(part.split_whitespace());
+        } else if !part.trim().is_empty() {
+            terms.push(part.trim());
+        }
+    }
+    terms.retain(|term| seen.insert(term.to_ascii_lowercase()));
+    terms
+}
+
+pub(crate) fn search_patterns(terms: &[&str]) -> Result<String, ShenkoError> {
+    Ok(serde_json::to_string(&terms.iter().map(|term| like_pattern(term)).collect::<Vec<_>>())?)
+}
+
+/// 先在授权范围内按行计分，只暂存行号与分数。词表绑定为一个 JSON 参数，
+/// 避免拼接长表达式或静默截断查询。全匹配非空时不混入部分匹配。
+pub(crate) fn ranked_matches(table: &str, id: &str, text: &str, filters: &str) -> String {
+    format!(r"WITH candidates AS (SELECT {id} AS id, {text} AS body FROM {table} WHERE {filters}),
+        terms AS (SELECT value AS pattern FROM json_each(?)),
+        scores AS MATERIALIZED (
+            SELECT id, (SELECT count(*) FROM terms WHERE body LIKE pattern ESCAPE '\') AS score
+            FROM candidates
+        ),
+        matches AS (
+            SELECT id, score FROM scores WHERE score > 0 AND
+                (score = (SELECT count(*) FROM terms) OR
+                 NOT EXISTS (SELECT 1 FROM scores WHERE score = (SELECT count(*) FROM terms)))
+        )")
+}
+
 /// Escape LIKE metacharacters so user text matches literally.
 pub(crate) fn like_pattern(query: &str) -> String {
     let mut pattern = String::with_capacity(query.len() + 2);
@@ -1706,6 +1762,59 @@ mod tests {
             "reopening should rebuild the stale FTS index"
         );
         assert_eq!(hits[0].entry_id, lost);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_word_memory_search_supports_tokenized_and_ranked_fallback_and_quoted_phrases() {
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-mem-multiword-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("memory.db"), dir.join("cas")).unwrap();
+        let agent = EntityId::new();
+
+        let mixed = MemoryEntry::new(agent, "服务配置里保留了 APIKey 以及对应的本地密钥路径");
+        let token_only = MemoryEntry::new(agent, "轮换 token 时需要更新客户端缓存");
+        let token_and_config =
+            MemoryEntry::new(agent, "部署说明：refresh TOKEN 存放在独立 config 目录");
+        let exact_phrase = MemoryEntry::new(agent, "legacy token config lives in env");
+        for entry in [&mixed, &token_only, &token_and_config, &exact_phrase] {
+            store.insert_memory_entry(entry).unwrap();
+        }
+
+        // Mixed Latin + CJK separated by other text: AND intersection finds it.
+        let mixed_hits = store.search_memory("apikey 密钥", 10).unwrap();
+        assert_eq!(mixed_hits.len(), 1);
+        assert_eq!(mixed_hits[0].entry_id, mixed.entry_id);
+
+        // Multi-word ASCII separated by other text, case-insensitive AND.
+        let latin_hits = store.search_memory("token config", 10).unwrap();
+        let latin_ids: Vec<_> = latin_hits.iter().map(|e| e.entry_id).collect();
+        assert!(latin_ids.contains(&token_and_config.entry_id));
+        assert!(latin_ids.contains(&exact_phrase.entry_id));
+        assert!(!latin_ids.contains(&token_only.entry_id));
+
+        // Ranked OR fallback when no single entry matches all tokens:
+        // entries matching 2/3 tokens rank ahead of entries matching 1/3.
+        let fallback_hits = store.search_memory("token config nonexistent_xyz", 10).unwrap();
+        assert_eq!(fallback_hits.len(), 3);
+        let top_two = [fallback_hits[0].entry_id, fallback_hits[1].entry_id];
+        assert!(top_two.contains(&token_and_config.entry_id));
+        assert!(top_two.contains(&exact_phrase.entry_id));
+        assert_eq!(fallback_hits[2].entry_id, token_only.entry_id);
+
+        // Quoted exact phrase preserves contiguous phrase semantics.
+        let quoted_hits = store.search_memory("\"token config\"", 10).unwrap();
+        assert_eq!(quoted_hits.len(), 1);
+        assert_eq!(quoted_hits[0].entry_id, exact_phrase.entry_id);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

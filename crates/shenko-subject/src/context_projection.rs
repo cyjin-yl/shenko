@@ -1511,6 +1511,22 @@ fn project_payload(
             projection.extend(fresh_items.range(from..=to).map(|(_, item)| Projected::Event(item.clone())));
         }
     }
+    // Cross-step deduplication reuses an undisposed input's original raw row.
+    // If a compaction/rollover window starts strictly after that original seq
+    // without a covering note/frame, surface the pending raw item explicitly so
+    // it remains visible until disposed.
+    let mut projected_ids: std::collections::HashSet<_> = projection
+        .iter()
+        .filter_map(|item| match item {
+            Projected::Event(event) => Some(event.at.event_id),
+            _ => None,
+        })
+        .collect();
+    for item in fresh_items.values() {
+        if projected_ids.insert(item.at.event_id) {
+            projection.push(Projected::Event(item.clone()));
+        }
+    }
     let projection = crate::own_time::fold_repeated_waiting(fold_runtime_error_facts(projection), fresh_ids);
     let fresh_set: std::collections::HashSet<_> = fresh_ids.iter().copied().collect();
     let mut missing = fresh_set.clone();

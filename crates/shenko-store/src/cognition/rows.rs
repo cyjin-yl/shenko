@@ -1228,8 +1228,13 @@ pub(crate) fn spec_for(table: &str) -> Option<&'static TableSpec> {
 pub(super) fn effective_row(row: &CognitionRow, spec: &TableSpec) -> Result<CognitionRow> {
     let mut effective = row.clone();
     match spec.kind {
+        RowKind::InboxEvent => {
+            // 旧节点可携带尚未标记消费的控制回执。只归一化本地投递状态，保留原件。
+            if row.value("kind") == Some("system_event") && row.value("source") == Some("commit-authority") {
+                set_value(&mut effective, "consumed", Some("1".into()));
+            }
+        }
         RowKind::Verbatim
-        | RowKind::InboxEvent
         | RowKind::Monotonic
         | RowKind::Revisioned
         | RowKind::Ladder => {}

@@ -130,6 +130,10 @@ fn raw_history_cjk_mixed_failure_filters_and_refs_survive_reopen() {
     assert_eq!(ids(&search("深刻度")), vec![three]);
     assert_eq!(ids(&search("Qwen3.8")), vec![mixed]);
     assert_eq!(ids(&search("历史 Alpha")), vec![mixed]);
+    // Multi-word AND across separated Latin + CJK tokens and quoted exact phrase.
+    assert_eq!(ids(&search("Qwen3.8 Alpha")), vec![mixed]);
+    assert_eq!(ids(&search("\"历史 Alpha\"")), vec![mixed]);
+    assert_eq!(ids(&search("\"Qwen3.8 Alpha\"")), Vec::<EntityId>::new());
     assert_eq!(ids(&search("E_FAIL")), vec![failed]);
     let tool_only = SessionEventFilter {
         event_types: vec!["tool_result".into()],
