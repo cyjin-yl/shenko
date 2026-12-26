@@ -10,7 +10,9 @@ pub mod config;
 pub mod events;
 pub mod gateway;
 pub mod group_names;
+pub mod operations;
 pub mod outbound;
+mod rich;
 pub mod plugin;
 
 pub use config::QqOfficialConfig;

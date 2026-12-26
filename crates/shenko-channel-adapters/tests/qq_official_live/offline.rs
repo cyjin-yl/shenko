@@ -759,6 +759,615 @@ async fn a_quote_and_a_picture_reach_the_wire() {
     }).await.unwrap();
 }
 
+fn operation(
+    plugin: &QqOfficialChannel,
+    name: &str,
+    params: Value,
+) -> shenko_types::channel::ChannelDispatch {
+    let op = plugin
+        .operations()
+        .iter()
+        .find(|op| op.name == name)
+        .unwrap();
+    op.validate_params(&params)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let target = plugin.resolve_operation(op, &params).unwrap();
+    plugin
+        .describe(
+            &target,
+            &shenko_types::channel::channel_operation_content(name, &params),
+        )
+        .unwrap()
+}
+
+const SENT: &str = r#"{"id":"sent","timestamp":"2026-07-21T10:00:00+08:00"}"#;
+
+async fn round_trip(
+    plugin: &QqOfficialChannel,
+    http: &TcpListener,
+    name: &str,
+    params: Value,
+    path: &str,
+) -> Value {
+    let dispatch = operation(plugin, name, params);
+    let reply = if dispatch.action == ChannelAction::Send {
+        SENT
+    } else {
+        "{}"
+    };
+    let (receipt, body) = timeout(Duration::from_secs(4), async {
+        tokio::join!(
+            plugin.dispatch(&dispatch, ""),
+            respond(http, path, Some((200, reply)))
+        )
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{name} 未完成请求"));
+    assert!(receipt.unwrap().accepted, "{name}");
+    body
+}
+
+#[tokio::test]
+async fn listen_matches_rich_and_media_publications_without_reinterpreting_plain_replies() {
+    use shenko_types::inbox::{InboxEvent, InboxEventKind};
+    use shenko_types::output::{ParticipationSpec, ParticipationState};
+    let http = listener().await;
+    let adapters = cold_start(&http, &listener().await);
+    let plugin = adapters.qq.as_ref().unwrap();
+    let dir = adapters.ingress()[0]
+        .path()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let raw = json!({"op":0,"s":1,"t":"GROUP_AT_MESSAGE_CREATE","d":{
+        "id":"quiet","group_openid":"room","author":{"member_openid":"peer"},"content":"请暂时停发"}});
+    let event = InboxEvent {
+        event_id: shenko_types::ids::EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: json!(plugin.classify(QQ_OFFICIAL_SOURCE, &raw).unwrap()),
+        created_at: chrono::Utc::now(),
+        source: QQ_OFFICIAL_SOURCE.into(),
+    };
+    let spec = ParticipationSpec {
+        event_id: event.event_id,
+        state: ParticipationState::Listen,
+        reason: "本会话要求停发".into(),
+    };
+    let listen = spec.target(&event).unwrap();
+    let private = json!({"op":0,"t":"C2C_MESSAGE_CREATE","d":{
+        "id":"quiet-private","author":{"user_openid":"peer"},"content":"请暂时停发"}});
+    let private_target = spec.target(&InboxEvent {
+        payload: json!(plugin.classify(QQ_OFFICIAL_SOURCE, &private).unwrap()),
+        ..event
+    }).unwrap();
+    let stream = plugin.operations().iter().find(|op| op.name == "send_stream_message").unwrap();
+    let stream_target = plugin.resolve_operation(stream, &json!({"user_openid":"peer"})).unwrap();
+    assert_eq!(stream_target.kind, private_target.kind);
+    assert_eq!(stream_target.id, private_target.id);
+    for (name, params) in [
+        (
+            "send_markdown",
+            json!({"scope":"group","target_id":"room","markdown":{"content":"**通知**"}}),
+        ),
+        (
+            "send_media",
+            json!({"scope":"group","target_id":"room","media_type":"file","source":"/home/notice"}),
+        ),
+    ] {
+        let op = plugin
+            .operations()
+            .iter()
+            .find(|op| op.name == name)
+            .unwrap();
+        let target = plugin.resolve_operation(op, &params).unwrap();
+        // 与 Store::publication_admission 的停发键完全一致。
+        assert_eq!(
+            (
+                &target.channel,
+                &target.account,
+                &target.tenant,
+                &target.kind,
+                &target.id
+            ),
+            (
+                &listen.channel,
+                &listen.account,
+                &listen.tenant,
+                &listen.kind,
+                &listen.id
+            )
+        );
+        let content = shenko_types::channel::channel_operation_content(name, &params);
+        let dispatch = plugin.describe(&target, &content).unwrap();
+        assert_eq!(dispatch.platform_action, name);
+        assert_eq!(dispatch.conversation.as_deref(), Some("room"));
+        let plain = plugin
+            .resolve_reply(QQ_OFFICIAL_KIND_GROUP, "room")
+            .unwrap();
+        let reply = plugin.describe(&plain, &content).unwrap();
+        assert_ne!(reply.platform_action, name);
+        assert!(reply.attachments.is_empty());
+        let mut stale = target;
+        stale.kind = "qqo-platform".into();
+        assert!(plugin.describe(&stale, &content).is_err());
+    }
+    drop(adapters);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn interactive_messages_and_stream_keep_the_platform_reply_context() {
+    let http = listener().await;
+    let adapters = installed(&http, &listener().await).await;
+    let plugin = adapters.qq.as_ref().unwrap();
+    let dir = adapters.ingress()[0]
+        .path()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let keyboard = json!({"content":{"rows":[{"buttons":[{"id":"go","render_data":{"label":"继续"},"action":{"type":1,"data":"next"}}]}]}});
+    let native = json!({"content":"**标题**\n  正文  "});
+    let body=round_trip(plugin,&http,"send_markdown",json!({"scope":"group","target_id":"room","markdown":native,"keyboard":keyboard,"msg_id":"prev","msg_seq":2,"message_reference":{"message_id":"quote"}}),"POST /v2/groups/room/messages").await;
+    assert_eq!(
+        body,
+        json!({"msg_type":2,"markdown":native,"keyboard":keyboard,"msg_id":"prev","msg_seq":2,"message_reference":{"message_id":"quote"}})
+    );
+    let template =
+        json!({"custom_template_id":"tpl","params":[{"key":"title","values":["a","b"]}]});
+    let body=round_trip(plugin,&http,"send_markdown",json!({"scope":"private","target_id":"peer","markdown":template,"keyboard":{"id":"kb"},"event_id":"ev"}),"POST /v2/users/peer/messages").await;
+    assert_eq!(
+        body,
+        json!({"msg_type":2,"markdown":template,"keyboard":{"id":"kb"},"event_id":"ev"})
+    );
+    let ark = json!({"template_id":23,"kv":[{"key":"entry","obj":[{"obj_kv":[{"key":"key","value":"v"}]}]}]});
+    assert_eq!(
+        round_trip(
+            plugin,
+            &http,
+            "send_ark",
+            json!({"scope":"group","target_id":"room","ark":ark}),
+            "POST /v2/groups/room/messages"
+        )
+        .await,
+        json!({"msg_type":3,"ark":ark})
+    );
+    let embed = json!({"title":"标题","thumbnail":{"url":"https://example.org/image"},"fields":[{"name":"条目"}]});
+    assert_eq!(
+        round_trip(
+            plugin,
+            &http,
+            "send_embed",
+            json!({"scope":"channel","target_id":"ch","embed":embed}),
+            "POST /channels/ch/messages"
+        )
+        .await,
+        json!({"embed":embed})
+    );
+    let mut part = json!({"user_openid":"peer","content":"甲","msg_type":0,"msg_id":"orig","msg_seq":2,"stream":{"state":1,"index":0}});
+    let first = operation(plugin, "send_stream_message", part.clone());
+    let (sent, body) = tokio::join!(
+        plugin.dispatch(&first, ""),
+        respond(
+            &http,
+            "POST /v2/users/peer/stream_messages",
+            Some((200, SENT))
+        )
+    );
+    assert_eq!(
+        body,
+        json!({"content_raw":"甲","content_type":"text","input_state":1,"index":0,"msg_id":"orig","msg_seq":2})
+    );
+    part["stream"] = json!({"state":10,"index":1,"id":sent.unwrap().provider_message_id});
+    part["msg_type"] = json!(2);
+    assert_eq!(
+        round_trip(
+            plugin,
+            &http,
+            "send_stream_message",
+            part,
+            "POST /v2/users/peer/stream_messages"
+        )
+        .await,
+        json!({"content_raw":"甲","content_type":"markdown","input_state":10,"index":1,"stream_msg_id":"sent","msg_id":"orig","msg_seq":2})
+    );
+    let notify = operation(
+        plugin,
+        "send_input_notify",
+        json!({"user_openid":"peer","input_second":5}),
+    );
+    let (receipt, body) = tokio::join!(
+        plugin.dispatch(&notify, ""),
+        respond(
+            &http,
+            "POST /v2/users/peer/messages",
+            Some((
+                200,
+                r#"{"id":"indicator","timestamp":"2026-07-21T10:00:00+08:00"}"#
+            ))
+        )
+    );
+    assert!(receipt.unwrap().accepted);
+    assert_eq!(
+        body,
+        json!({"msg_type":6,"input_notify":{"input_type":1,"input_second":5}})
+    );
+    let retract = plugin
+        .resolve_reply(QQ_OFFICIAL_KIND_RETRACT, "peer")
+        .unwrap();
+    assert_eq!(
+        plugin.describe(&retract, "").unwrap().params["message_id"],
+        "sent"
+    );
+    round_trip(
+        plugin,
+        &http,
+        "retract_message",
+        json!({"scope":"private","target_id":"peer","message_id":"sent"}),
+        "DELETE /v2/users/peer/messages/sent",
+    )
+    .await;
+    assert!(matches!(
+        plugin.describe(&retract, ""),
+        Err(ChannelError::UnresolvedReply { .. })
+    ));
+    drop(adapters);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn interaction_replays_once_without_replacing_msg_id() {
+    let scenario = async {
+        let http = listener().await;
+        let gateway = listener().await;
+        let adapters = installed(&http, &gateway).await;
+        let ledger = &adapters.ingress()[0];
+        let dir = ledger.path().unwrap().parent().unwrap().to_owned();
+        let plugin = adapters.qq.as_ref().unwrap();
+        let cancel = CancellationToken::new();
+        let monitor = adapters.run_ingress(cancel.clone()).await.pop().unwrap();
+        let mut socket = connect(&gateway).await;
+        assert_ne!(
+            receive(&mut socket).await["d"]["intents"].as_u64().unwrap() & (1 << 26),
+            0
+        );
+        frame(
+            &mut socket,
+            json!({"op":0,"t":"READY","s":1,"d":{"session_id":"session"}}),
+        )
+        .await;
+        frame(&mut socket,json!({"op":0,"t":"C2C_MESSAGE_CREATE","s":2,"d":{"id":"prev","author":{"user_openid":"peer"},"content":"正文"}})).await;
+        let resolved =
+            json!({"button_id":"button","button_data":"data\nextra","feature_id":"menu"});
+        let mut event = json!({"op":0,"t":"INTERACTION_CREATE","s":3,"d":{"id":"button-event","type":11,"chat_type":2,"scene":"c2c","user_openid":"peer","data":{"resolved":resolved}}});
+        frame(&mut socket, event.clone()).await;
+        event["s"] = json!(4);
+        frame(&mut socket, event).await;
+        while receive(&mut socket).await["d"] != 4 {}
+        let pending = ledger.unacked(0, 10).unwrap();
+        assert_eq!(pending.len(), 2);
+        let event = &pending[1].envelope;
+        assert_eq!(event.message_id, "interaction:button-event");
+        assert_eq!(event.conversation, event.reply_target.as_ref().unwrap().conversation);
+        assert_eq!(event.actor.platform_id, "peer");
+        let segment: Value =
+            serde_json::from_str(event.content.segments[0].text.as_deref().unwrap()).unwrap();
+        assert_eq!(segment["data"]["resolved"], resolved);
+        assert!(plugin.staged_text(event).contains("button-event"));
+        assert_eq!(plugin.replies().get("peer").unwrap().message_id, "prev");
+        assert_eq!(
+            round_trip(
+                plugin,
+                &http,
+                "interaction_ack",
+                json!({"interaction_id":segment["interaction_id"],"code":0}),
+                "PUT /interactions/button-event"
+            )
+            .await,
+            json!({"code":0})
+        );
+        cancel.cancel();
+        monitor.await.unwrap().unwrap();
+        drop(adapters);
+        std::fs::remove_dir_all(dir).unwrap();
+    };
+    timeout(Duration::from_secs(8), scenario).await.unwrap();
+}
+
+#[tokio::test]
+async fn media_upload_precedes_exactly_one_message_and_stops_on_refusal() {
+    use shenko_channel_adapters::qq_official::api::{DIRECT_UPLOAD_LIMIT, MediaScope};
+    let scenario = async {
+        let http = listener().await;
+        let adapters = installed(&http, &listener().await).await;
+        let plugin = adapters.qq.as_ref().unwrap();
+        let dir = adapters.ingress()[0]
+            .path()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        for (kind, file_type, scope, path) in [
+            ("image", 1, "private", "users"),
+            ("video", 2, "group", "groups"),
+            ("voice", 3, "private", "users"),
+            ("file", 4, "group", "groups"),
+        ] {
+            let p = json!({"scope":scope,"target_id":"dest","source":"https://example.org/data","file_name":"doc.bin","media_type":kind,"caption":"说明","reply_to":"prev","msg_seq":file_type});
+            let dispatch = operation(plugin, "send_media", p);
+            let (receipt, (upload, send)) = tokio::join!(plugin.dispatch(&dispatch, ""), async {
+                let upload = respond(
+                    &http,
+                    &format!("POST /v2/{path}/dest/files"),
+                    Some((200, r#"{"file_info":"uploaded"}"#)),
+                )
+                .await;
+                let send = respond(
+                    &http,
+                    &format!("POST /v2/{path}/dest/messages"),
+                    Some((200, SENT)),
+                )
+                .await;
+                (upload, send)
+            });
+            assert!(receipt.unwrap().accepted);
+            assert_eq!(upload["file_type"], file_type);
+            assert_eq!(upload["srv_send_msg"], false);
+            if kind == "file" {
+                assert_eq!(upload["file_name"], "doc.bin");
+            }
+            assert_eq!(
+                send,
+                json!({"msg_type":7,"media":{"file_info":"uploaded"},"content":"说明","msg_id":"prev","msg_seq":file_type})
+            );
+        }
+        let scope = MediaScope::Group("dest".into());
+        let (result, body) = tokio::join!(
+            plugin.api().upload_media(&scope, b"abc", "doc.bin", 4),
+            respond(
+                &http,
+                "POST /v2/groups/dest/files",
+                Some((200, r#"{"file_info":"f"}"#))
+            )
+        );
+        assert_eq!(result.unwrap().file_info, "f");
+        assert_eq!(body["file_data"], "YWJj");
+        let bytes = vec![1; DIRECT_UPLOAD_LIMIT + 1];
+        let (result, body) = tokio::join!(
+            plugin.api().upload_media(&scope, &bytes, "doc.bin", 4),
+            respond(
+                &http,
+                "POST /v2/groups/dest/upload_prepare",
+                Some((200, r#"{"upload_id":"up","block_size":"0","parts":[]}"#))
+            )
+        );
+        assert!(result.is_err());
+        assert_eq!(body["file_size"], bytes.len().to_string());
+        let abnormal = r#"{"code":0,"err_code":1,"parts":[{"index":0,"presigned_url":"https://example.org/hidden"}],"message":"see https://example.org/?q-signature=hidden","access_token":"hidden"}"#;
+        let (result, _) = tokio::join!(
+            plugin.api().upload_media(&scope, &bytes, "doc.bin", 4),
+            respond(
+                &http,
+                "POST /v2/groups/dest/upload_prepare",
+                Some((202, abnormal))
+            )
+        );
+        let error = result.unwrap_err();
+        assert!(!format!("{error:?}").contains("hidden"));
+        let QqApiError::UncertainResponse { response, .. } = error else {
+            panic!("应保留未知回执")
+        };
+        assert_eq!(response.http_status, 202);
+        assert_eq!(response.raw["parts"][0], json!({"index":0}));
+        assert!(futures::FutureExt::now_or_never(http.accept()).is_none());
+        drop(adapters);
+        std::fs::remove_dir_all(dir).unwrap();
+    };
+    timeout(Duration::from_secs(12), scenario).await.unwrap();
+}
+
+#[tokio::test]
+async fn platform_operations_keep_path_query_and_payload_separate() {
+    let http = listener().await;
+    let adapters = installed(&http, &listener().await).await;
+    let plugin = adapters.qq.as_ref().unwrap();
+    let dir = adapters.ingress()[0]
+        .path()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let menu = json!({"items":[{"name":"帮助","type":"send_message","send_message":"help"}]});
+    let panel = json!({"items":[{"type":"command","name":"搜索"}]});
+    let reaction = json!({"channel_id":"ch","message_id":"msg","type":1,"id":"star"});
+    for (name, params, path, expected) in [
+        ("menu_get", json!({}), "GET /v2/menu", Value::Null),
+        (
+            "menu_set",
+            json!({"menu":menu}),
+            "PUT /v2/menu",
+            json!({"menu":menu}),
+        ),
+        (
+            "panels_list",
+            json!({"scope":"group","cursor":"x+y"}),
+            "GET /v2/panels?cursor=x%2By&scope=group",
+            Value::Null,
+        ),
+        (
+            "panel_create",
+            json!({"scope":"group","panel":panel}),
+            "POST /v2/panels",
+            json!({"scope":"group","panel":panel}),
+        ),
+        (
+            "panel_get",
+            json!({"panel_id":"p"}),
+            "GET /v2/panels/p",
+            Value::Null,
+        ),
+        (
+            "panel_update",
+            json!({"panel_id":"p","panel":panel}),
+            "PUT /v2/panels/p",
+            json!({"panel":panel}),
+        ),
+        (
+            "panel_delete",
+            json!({"panel_id":"p"}),
+            "DELETE /v2/panels/p",
+            Value::Null,
+        ),
+        (
+            "announce_list",
+            json!({"group_openid":"room"}),
+            "GET /v2/groups/room/announces",
+            Value::Null,
+        ),
+        (
+            "guild_member",
+            json!({"guild_id":"g","user_id":"person"}),
+            "GET /guilds/g/members/person",
+            Value::Null,
+        ),
+        (
+            "guild_mute",
+            json!({"guild_id":"g","user_id":"person","mute_seconds":"0"}),
+            "PATCH /guilds/g/members/person/mute",
+            json!({"mute_seconds":"0"}),
+        ),
+        (
+            "guild_mute",
+            json!({"guild_id":"g","mute_seconds":"1"}),
+            "PATCH /guilds/g/mute",
+            json!({"mute_seconds":"1"}),
+        ),
+        (
+            "reaction_add",
+            reaction.clone(),
+            "PUT /channels/ch/messages/msg/reactions/1/star",
+            json!({}),
+        ),
+        (
+            "reaction_users",
+            reaction.clone(),
+            "GET /channels/ch/messages/msg/reactions/1/star",
+            Value::Null,
+        ),
+        (
+            "reaction_remove",
+            reaction,
+            "DELETE /channels/ch/messages/msg/reactions/1/star",
+            Value::Null,
+        ),
+        (
+            "channel_pin_add",
+            json!({"channel_id":"ch","message_id":"msg"}),
+            "PUT /channels/ch/pins/msg",
+            json!({}),
+        ),
+        (
+            "channel_pins_list",
+            json!({"channel_id":"ch"}),
+            "GET /channels/ch/pins",
+            Value::Null,
+        ),
+        (
+            "channel_schedule_create",
+            json!({"channel_id":"ch","schedule":{"name":"日程"}}),
+            "POST /channels/ch/schedules",
+            json!({"schedule":{"name":"日程"}}),
+        ),
+        (
+            "channel_thread_get",
+            json!({"channel_id":"ch","thread_id":"thread"}),
+            "GET /channels/ch/threads/thread",
+            Value::Null,
+        ),
+        (
+            "dms_create",
+            json!({"recipient_id":"person","source_guild_id":"g"}),
+            "POST /users/@me/dms",
+            json!({"recipient_id":"person","source_guild_id":"g"}),
+        ),
+        (
+            "dms_send",
+            json!({"guild_id":"dm","content":"私信"}),
+            "POST /dms/dm/messages",
+            json!({"content":"私信"}),
+        ),
+        (
+            "retract_message",
+            json!({"scope":"group","target_id":"room","message_id":"msg"}),
+            "DELETE /v2/groups/room/messages/msg",
+            Value::Null,
+        ),
+        (
+            "retract_message",
+            json!({"scope":"channel","target_id":"ch","message_id":"msg","hidetip":true}),
+            "DELETE /channels/ch/messages/msg?hidetip=true",
+            Value::Null,
+        ),
+    ] {
+        assert_eq!(
+            round_trip(plugin, &http, name, params, path).await,
+            expected,
+            "{name}"
+        );
+    }
+    let read = operation(plugin, "menu_get", json!({}));
+    let write = operation(plugin, "menu_set", json!({"menu":menu}));
+    let (read_failure, _) = tokio::join!(
+        plugin.dispatch(&read, ""),
+        respond(&http, "GET /v2/menu", None)
+    );
+    let (write_failure, _) = tokio::join!(
+        plugin.dispatch(&write, ""),
+        respond(&http, "PUT /v2/menu", None)
+    );
+    assert!(matches!(read_failure, Err(ChannelError::Rejected { .. })));
+    assert!(matches!(write_failure, Err(ChannelError::Unknown { .. })));
+    for (status, raw) in [
+        (408, r#"{"message":"timeout"}"#),
+        (400, r#"{"code":0}"#),
+        (503, r#"{"err_code":123}"#),
+    ] {
+        let (result, _) = tokio::join!(
+            plugin.dispatch(&write, ""),
+            respond(&http, "PUT /v2/menu", Some((status, raw)))
+        );
+        let Err(ChannelError::Unknown {
+            response: Some(response),
+            ..
+        }) = result
+        else {
+            panic!("HTTP {status} 不能确定写入结果")
+        };
+        assert_eq!(response.http_status, status);
+        assert_eq!(response.raw, serde_json::from_str::<Value>(raw).unwrap());
+    }
+    let (result, _) = tokio::join!(
+        plugin.dispatch(&write, ""),
+        respond(
+            &http,
+            "PUT /v2/menu",
+            Some((
+                400,
+                r#"{"err_code":40012010,"message":"denied","token":"hidden"}"#
+            ))
+        )
+    );
+    let refusal = result.unwrap();
+    assert!(!refusal.accepted);
+    assert_eq!(refusal.status, "400");
+    assert_eq!(refusal.retcode, 40012010);
+    assert_eq!(refusal.raw, json!({"err_code":40012010,"message":"denied"}));
+
+    drop(adapters);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[tokio::test]
 async fn mention_all_reaches_group_wire_rejects_private_and_enriches_platform_refusals() {
     timeout(Duration::from_secs(5), async {

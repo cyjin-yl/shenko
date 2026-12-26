@@ -35,16 +35,30 @@
 //! | execute approval strategy | `POST /v2/groups/join_approval_strategy/{strategy_id}/execute` |
 //! | strategy whitelist users | `POST /v2/groups/join_approval_strategy/{strategy_id}/whitelist_users` |
 //! | delete approval strategy | `DELETE /v2/groups/join_approval_strategy/{strategy_id}` |
+//! | stream send (C2C) | `POST /v2/users/{user_openid}/stream_messages` |
+//! | interaction ack | `PUT /interactions/{interaction_id}` |
+//! | channel retract | `DELETE /channels/{channel_id}/messages/{message_id}` |
+//! | menu get/set | `GET/PUT /v2/menu` |
+//! | panels | `GET/POST /v2/panels`, `GET/PUT/DELETE /v2/panels/{panel_id}`, `PUT /v2/panels/{panel_id}/target` |
+//! | bot/guilds | `GET /users/@me`, `GET /users/@me/guilds`, `GET /guilds/{guild_id}`, `GET /guilds/{guild_id}/channels`, `GET /channels/{channel_id}` |
+//! | guild members/roles/mute | `GET /guilds/{guild_id}/members[/{user_id}]`, `GET /guilds/{guild_id}/roles`, `PATCH /guilds/{guild_id}/mute`, `PATCH /guilds/{guild_id}/members/{user_id}/mute` |
+//! | reactions | `PUT/DELETE/GET /channels/{channel_id}/messages/{message_id}/reactions/{type}/{id}` |
+//! | channel pins | `GET /channels/{channel_id}/pins`, `PUT/DELETE /channels/{channel_id}/pins/{message_id}` |
+//! | channel schedules (official docs mark offline) | `GET/POST /channels/{channel_id}/schedules`, `DELETE /channels/{channel_id}/schedules/{schedule_id}` |
+//! | channel DMs | `POST /users/@me/dms`, `POST /dms/{guild_id}/messages` |
 //!
 //! The access token is requested with the app ticket and renewed before it
 //! expires. It is sent as `Authorization: QQBot {token}` and never appears in
 //! a URL, a log line or a receipt.
 
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use shenko_types::channel::{ChannelAction, ChannelReceipt, UnknownChannelResponse};
+use shenko_types::channel::{
+    ChannelAction, ChannelAttachment, ChannelReceipt, UnknownChannelResponse,
+};
 
 use crate::common::{
     CachedToken, PlatformAnswer, PlatformHttp, TokenCache, endpoint_provenance, integer_field,
@@ -95,6 +109,8 @@ fn send_refusal(code: i64, body: &Value) -> bool {
 /// where the platform's raw error message alone can be terse or ambiguous.
 pub fn send_refusal_hint(code: i64) -> Option<&'static str> {
     match code {
+        40012010 => Some("应用无该接口访问权限，请到开放平台申请权限，不要重试。"),
+        40034003 => Some("富媒体文件上传超时，外部 URL 下载超时可改用有界 file_data 上传。"),
         40034142 => Some(
             "QQ 平台拒绝了 @全体成员（err_code 40034142）：该群今日 @全体成员 配额已用完，请改发不带 mention_all 的普通消息或明日再试。",
         ),
@@ -203,12 +219,14 @@ fn message_receipt(
     action: ChannelAction,
     answer: PlatformAnswer,
 ) -> Result<ChannelReceipt, QqApiError> {
-    let (status, body) = match answer {
+    let (status, mut body) = match answer {
         PlatformAnswer::Answered { status, body }
         | PlatformAnswer::Rejected { status, body, .. } => (status, body),
-        PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(detail)),
+        PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(safe_detail(detail))),
     };
-    let (accepted, retcode) = match message_verdict(action, status, &body) {
+    let verdict = message_verdict(action, status, &body);
+    clean_evidence(&mut body, !matches!(verdict, MessageVerdict::Accepted { .. }));
+    let (accepted, retcode) = match verdict {
         // ChannelReceipt requires a normalized return code. Only raw records
         // whether QQ actually supplied one.
         MessageVerdict::Accepted { .. } => (true, 0),
@@ -239,48 +257,161 @@ fn message_receipt(
     })
 }
 
-/// The platform's answer to one group-management call.
-///
-/// Management endpoints answer with their own data or an empty object on
-/// success, and with the platform's error fields on refusal. A 2xx answer
-/// carrying a nonzero business code is the platform's own refusal; a 5xx
-/// answer leaves the effect unknown, because the request may have been
-/// executed even when the answer was lost. The body is kept verbatim
-/// either way.
-fn management_receipt(answer: PlatformAnswer) -> Result<ChannelReceipt, QqApiError> {
-    let (status, body) = match answer {
+/// 响应会封存并可能投影给主体。整段丢弃含签名的文本，避免错误信息
+/// 回显地址、编码后的查询串或无法安全解析的二进制正文。
+fn sensitive_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "presigned",
+        "preview_url",
+        "signature",
+        "q-sign",
+        "x-amz-",
+        "x-cos-",
+        "token",
+        "bearer ",
+        "authorization",
+        "secret=",
+        "sig=",
+        "sig%3d",
+        "sign=",
+        "credential=",
+        "ossaccesskeyid",
+        "access_key_id",
+        "accesskeyid",
+        "key-pair-id",
+        "x-oss-",
+        "x-goog-",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+        || lower.contains("%3f")
+}
+
+fn clean_evidence(value: &mut Value, abnormal: bool) {
+    match value {
+        Value::Object(fields) => fields.retain(|key, item| {
+            let name = key.to_ascii_lowercase().replace(['-', '_'], "");
+            if matches!(
+                name.as_str(),
+                "previewurl"
+                    | "presignedurl"
+                    | "rawbase64"
+                    | "authorization"
+                    | "credential"
+                    | "sig"
+                    | "sign"
+                    | "fileinfo"
+                    | "filedata"
+                    | "accesskey"
+                    | "secretkey"
+                    | "qkeytime"
+                    | "qak"
+            ) || name.ends_with("token")
+                || name.ends_with("secret")
+                || name.ends_with("signature")
+                || name.starts_with("xamz")
+                || name.starts_with("xcos")
+                || name.starts_with("qsign")
+                || sensitive_text(key)
+            {
+                return false;
+            }
+            clean_evidence(item, abnormal);
+            true
+        }),
+        Value::Array(items) => items.iter_mut().for_each(|item| clean_evidence(item, abnormal)),
+        Value::String(text) if sensitive_text(text) || (abnormal && text.contains("://")) => *value = Value::Null,
+        _ => {}
+    }
+}
+
+fn safe_detail(detail: String) -> String {
+    if sensitive_text(&detail) || detail.contains("://") {
+        "平台返回的信息含临时凭据，已省略".into()
+    } else {
+        detail
+    }
+}
+
+/// 只有确定成功的中间上传结果可在内存中保留预签名地址。
+enum ManagementResult {
+    Accepted(u16, Value),
+    Refused {
+        status: u16,
+        code: Option<i64>,
+        receipt: ChannelReceipt,
+    },
+}
+
+fn management_result(answer: PlatformAnswer) -> Result<ManagementResult, QqApiError> {
+    let (status, mut body) = match answer {
         PlatformAnswer::Answered { status, body }
         | PlatformAnswer::Rejected { status, body, .. } => (status, body),
-        PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(detail)),
+        PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(safe_detail(detail))),
     };
-    let refusal = |code| QqApiError::Rejected {
+    let err = integer_field(&body, "err_code");
+    let code = integer_field(&body, "code");
+    let business = err.or(code);
+    let success = (200..300).contains(&status);
+    if !matches!(status, 200..=299 | 400..=499)
+        || matches!(status, 202 | 408)
+        || (!success && business == Some(0))
+        || body.get("raw_text").is_some()
+        || body.get("raw_base64").is_some()
+        || (body.get("err_code").is_some() && err.is_none())
+        || (body.get("code").is_some() && code.is_none())
+        || matches!((err, code), (Some(a), Some(b)) if a != b)
+    {
+        clean_evidence(&mut body, true);
+        return Err(QqApiError::UncertainResponse {
+            detail: format!("HTTP {status} 未给出确定的管理操作结果"),
+            response: Box::new(UnknownChannelResponse {
+                http_status: status,
+                provider_message_id: None,
+                raw: body,
+            }),
+        });
+    }
+    if success && matches!(business, Some(0) | None) {
+        return Ok(ManagementResult::Accepted(status, body));
+    }
+    clean_evidence(&mut body, true);
+    let message = text_field(&body, "message")
+        .or_else(|| text_field(&body, "msg"))
+        .unwrap_or_default();
+    let detail = attach_error_hint(message, business);
+    let receipt = ChannelReceipt {
+        status: status.to_string(),
+        retcode: business.unwrap_or(i64::from(status)),
+        accepted: false,
+        provider_message_id: None,
+        detail: (!detail.is_empty()).then_some(detail),
+        raw: body,
+        observed_at: chrono::Utc::now(),
+    };
+    Ok(ManagementResult::Refused {
         status,
-        code,
-        message: text_field(&body, "message")
-            .or_else(|| text_field(&body, "msg"))
-            .unwrap_or_default(),
-    };
-    if status >= 500 {
-        return Err(QqApiError::Unknown(format!(
-            "management call HTTP {status}: the platform may have executed it"
-        )));
-    }
-    if !(200..300).contains(&status) {
-        return Err(refusal(
-            integer_field(&body, "err_code").or_else(|| integer_field(&body, "code")),
-        ));
-    }
-    match integer_field(&body, "err_code").or_else(|| integer_field(&body, "code")) {
-        Some(0) | None => Ok(ChannelReceipt {
-            status: status.to_string(),
-            retcode: 0,
-            accepted: true,
-            provider_message_id: None,
-            detail: None,
-            raw: body,
-            observed_at: chrono::Utc::now(),
-        }),
-        Some(code) => Err(refusal(Some(code))),
+        code: business,
+        receipt,
+    })
+}
+
+fn management_receipt(answer: PlatformAnswer) -> Result<ChannelReceipt, QqApiError> {
+    match management_result(answer)? {
+        ManagementResult::Refused { receipt, .. } => Ok(receipt),
+        ManagementResult::Accepted(status, mut body) => {
+            clean_evidence(&mut body, false);
+            Ok(ChannelReceipt {
+                status: status.to_string(),
+                retcode: 0,
+                accepted: true,
+                provider_message_id: None,
+                detail: None,
+                raw: body,
+                observed_at: chrono::Utc::now(),
+            })
+        }
     }
 }
 
@@ -302,6 +433,24 @@ fn list_query(cursor: Option<&str>, limit: Option<i64>) -> String {
         String::new()
     } else {
         format!("?{query}")
+    }
+}
+
+/// Attach the stable error-code hint to the platform's own message, keeping
+/// the message verbatim and both the code and the hint readable.
+pub fn attach_error_hint(message: String, code: Option<i64>) -> String {
+    let Some(code) = code else {
+        return message;
+    };
+    let Some(hint) = send_refusal_hint(code) else {
+        return message;
+    };
+    if message.contains(hint) {
+        message
+    } else if message.trim().is_empty() {
+        hint.to_owned()
+    } else {
+        format!("{hint}（平台返回：{message}）")
     }
 }
 
@@ -332,7 +481,216 @@ pub enum QqApiError {
     Incomplete(String),
 }
 
-/// The official QQ bot API client.
+impl QqApiError {
+    /// Build a refusal answer, attaching the stable code hint when one exists.
+    pub fn rejected(status: u16, code: Option<i64>, message: String) -> Self {
+        Self::Rejected {
+            status,
+            code,
+            message: attach_error_hint(safe_detail(message), code),
+        }
+    }
+}
+
+/// Percent-encode one URL path segment (not a full path).
+pub(super) fn encode_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(*byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// 拒绝本地、保留、文档和特殊用途地址。
+pub fn private_or_reserved_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_broadcast()
+                || ip.is_documentation()
+                || ip.is_multicast()
+                || matches!(
+                    ip.octets(),
+                    [0 | 240..=255, ..]
+                        | [100, 64..=127, ..]
+                        | [198, 18..=19, ..]
+                        | [192, 0, 0, _]
+                        | [192, 88, 99, _]
+                )
+        }
+        IpAddr::V6(ip) => {
+            // 只接受全球单播地址，排除转换、文档和特殊用途地址段。
+            !(0x2000..=0x3fff).contains(&ip.segments()[0])
+                || matches!(
+                    ip.segments(),
+                    [0x2001, 0..=0x1ff | 0xdb8, ..] | [0x2002, ..] | [0x3fff, 0..=0xfff, ..]
+                )
+        }
+    }
+}
+
+/// Check an external rich-media URL before it is handed to the platform or
+/// fetched by this adapter.
+///
+/// Only `https://` addresses without embedded credentials and without a
+/// loopback/private/link-local literal host are accepted. A domain name is
+/// additionally resolved and checked before this adapter itself fetches it
+/// ([`fetch_public_media_bounded`]).
+pub fn validate_media_url(url: &str) -> Result<url::Url, String> {
+    let parsed =
+        url::Url::parse(url).map_err(|error| format!("media URL is not valid: {error}"))?;
+    if parsed.scheme() != "https" {
+        return Err(format!(
+            "media URL must use https, got scheme {}",
+            parsed.scheme()
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("media URL must not carry credentials".to_string());
+    }
+    let host = parsed
+        .host()
+        .ok_or_else(|| "media URL carries no host".to_string())?;
+    match host {
+        url::Host::Ipv4(ip) => {
+            if private_or_reserved_ip(IpAddr::V4(ip)) {
+                return Err(
+                    "media URL host is a private, loopback or link-local IP; refused (SSRF guard)"
+                        .to_string(),
+                );
+            }
+        }
+        url::Host::Ipv6(ip) => {
+            if private_or_reserved_ip(IpAddr::V6(ip)) {
+                return Err(
+                    "media URL host is a private, loopback or link-local IP; refused (SSRF guard)"
+                        .to_string(),
+                );
+            }
+        }
+        url::Host::Domain(name) => {
+            let lowered = name.trim_end_matches('.').to_ascii_lowercase();
+            if lowered == "localhost"
+                || lowered.ends_with(".localhost")
+                || lowered.ends_with(".local")
+                || lowered.ends_with(".internal")
+            {
+                return Err("media URL host is local/private; refused (SSRF guard)".to_string());
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+/// Fetch an external media URL under a strict byte bound after checking that
+/// every resolved address is public.
+///
+/// Redirects are never followed, the body is read in chunks and the chunk
+/// that would exceed `max_bytes` stops the fetch. Transport errors are
+/// credential-free and redacted.
+async fn public_client(url: &str) -> Result<(reqwest::Client, url::Url), String> {
+    let parsed = validate_media_url(url)?;
+    let mut builder = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(60));
+    if let Some(host) = parsed.domain() {
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let addresses: Vec<_> = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| "媒体域名解析超时")?
+        .map_err(|_| "无法解析媒体域名")?
+        .collect();
+        if addresses.is_empty() || addresses.iter().any(|a| private_or_reserved_ip(a.ip())) {
+            return Err("媒体地址不是公网地址".into());
+        }
+        // 只连接本次验证过的地址，避免再次解析、系统代理和跳转改变目的地。
+        builder = builder.resolve_to_addrs(host, &addresses);
+    }
+    Ok((builder.build().map_err(|_| "无法创建媒体客户端")?, parsed))
+}
+
+pub(super) async fn fetch_public_media_bounded(
+    url: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    let (client, url) = public_client(url).await?;
+    let response = client.get(url).send().await.map_err(|_| "媒体下载失败")?;
+    let status = response.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("media fetch refused with http {status}"));
+    }
+    if let Some(length) = response.content_length()
+        && length > max_bytes
+    {
+        return Err(format!(
+            "media is {length} bytes, above the {max_bytes} byte limit"
+        ));
+    }
+    let mut bytes = Vec::new();
+    let mut response = response;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len() as u64 + chunk.len() as u64 > max_bytes {
+                    return Err(format!(
+                        "media exceeds the {max_bytes} byte limit; bounded fetch stopped"
+                    ));
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                return Err(format!(
+                    "media body failed: {}",
+                    crate::common::redact_transport_error(&error.without_url().to_string())
+                ));
+            }
+        }
+    }
+    Ok(bytes)
+}
+
+/// 只读取运行时已封存的临时副本，上传前再次比对摘要。
+pub(super) async fn read_media_attachment(
+    attachment: &ChannelAttachment,
+) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt;
+    let object = attachment.object.as_ref().ok_or("媒体尚未由运行时封存")?;
+    let path = attachment
+        .locator
+        .path
+        .as_deref()
+        .ok_or("缺少封存媒体的临时副本")?;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| "无法读取临时副本")?;
+    let mut bytes = Vec::new();
+    file.take(MEDIA_HARD_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| "媒体读取失败")?;
+    if bytes.is_empty()
+        || bytes.len() as u64 > MEDIA_HARD_LIMIT
+        || shenko_types::object::Digest::blake3(&bytes) != object.digest
+    {
+        return Err("媒体为空、超限或与封存内容不符".into());
+    }
+    Ok(bytes)
+}
+
 #[derive(Clone)]
 pub struct QqOfficialApi {
     config: Arc<QqOfficialConfig>,
@@ -390,23 +748,24 @@ impl QqOfficialApi {
         let answer = self.http.post_json(&url, None, &body).await;
         let body = match answer {
             PlatformAnswer::Answered { body, .. } => body,
-            PlatformAnswer::Rejected { status, code, message, .. } => {
-                return Err(QqApiError::Rejected {
-                    status,
-                    code,
-                    message,
-                });
+            PlatformAnswer::Rejected {
+                status,
+                code,
+                message,
+                ..
+            } => {
+                return Err(QqApiError::rejected(status, code, message));
             }
-            PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(detail)),
+            PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(safe_detail(detail))),
         };
         // Token acquisition requires a nonempty access_token.
         let code = integer_field(&body, "code").unwrap_or(0);
         if code != 0 {
-            return Err(QqApiError::Rejected {
-                status: 200,
-                code: Some(code),
-                message: text_field(&body, "message").unwrap_or_default(),
-            });
+            return Err(QqApiError::rejected(
+                200,
+                Some(code),
+                text_field(&body, "message").unwrap_or_default(),
+            ));
         }
         let value = text_field(&body, "access_token").ok_or_else(|| {
             QqApiError::Incomplete("access token response carried no access_token".to_string())
@@ -485,7 +844,24 @@ impl QqOfficialApi {
         })
     }
 
-    /// Retract one message of a single chat.
+    /// `POST /v2/users/{user_openid}/stream_messages`。
+    pub(super) async fn prepare_stream(
+        &self,
+        user_openid: &str,
+        body: Value,
+    ) -> Result<PreparedMessage<'_>, QqApiError> {
+        Ok(PreparedMessage {
+            http: &self.http,
+            authorization: self.authorization().await?,
+            url: format!(
+                "{}/v2/users/{user_openid}/stream_messages",
+                self.config.api_base()
+            ),
+            body,
+        })
+    }
+
+    /// `DELETE /v2/users/{user_openid}/messages/{message_id}`。
     pub async fn retract_private(
         &self,
         openid: &str,
@@ -499,6 +875,7 @@ impl QqOfficialApi {
     }
 
     /// Retract one message of a group.
+    /// `DELETE /v2/groups/{group_openid}/messages/{message_id}`。
     pub async fn retract_group(
         &self,
         group_openid: &str,
@@ -506,6 +883,23 @@ impl QqOfficialApi {
     ) -> Result<ChannelReceipt, QqApiError> {
         let url = format!(
             "{}/v2/groups/{group_openid}/messages/{message_id}",
+            self.config.api_base()
+        );
+        self.delete_authorized(&url).await
+    }
+
+    /// Retract one message of a guild channel.
+    ///
+    /// Official endpoint: `DELETE /channels/{channel_id}/messages/{message_id}`
+    /// with optional `hidetip`. Success is HTTP 200 (no message body).
+    pub async fn retract_channel(
+        &self,
+        channel_id: &str,
+        message_id: &str,
+        hidetip: bool,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let url = format!(
+            "{}/channels/{channel_id}/messages/{message_id}?hidetip={hidetip}",
             self.config.api_base()
         );
         self.delete_authorized(&url).await
@@ -786,6 +1180,106 @@ impl QqOfficialApi {
         management_receipt(self.delete_raw_authorized(&url).await?)
     }
 
+    /// 仅允许 operations 中已登记的方法和路径。私信和撤回使用消息的严格回执。
+    pub(super) async fn operation(
+        &self,
+        endpoint: &super::operations::Endpoint,
+        params: &Value,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        use super::operations::Method::*;
+        let (path, body) = endpoint
+            .request(params)
+            .map_err(|detail| QqApiError::rejected(0, None, detail))?;
+        let url = format!("{}{path}", self.config.api_base());
+        let answer = match endpoint.method {
+            Get => self.get_authorized(&url).await?,
+            Post => self.post_authorized(&url, &body).await?,
+            Put => self.put_authorized(&url, &body).await?,
+            Patch => self.patch_authorized(&url, &body).await?,
+            Delete if body.as_object().is_some_and(|o| !o.is_empty()) => {
+                let request = self
+                    .http
+                    .client()
+                    .delete(&url)
+                    .header("Authorization", self.authorization().await?)
+                    .json(&body);
+                self.http.send(request).await
+            }
+            Delete => self.delete_raw_authorized(&url).await?,
+        };
+        match endpoint.operation.name {
+            "dms_send" => message_receipt(ChannelAction::Send, answer),
+            "dms_retract" => message_receipt(ChannelAction::Retract, answer),
+            _ => management_receipt(answer),
+        }
+    }
+
+    /// Markdown 素材使用 `POST /v2/media-images/prepare`、预签名 PUT 和
+    /// `POST /v2/media-images/complete`。预签名 URL 不进入回执或日志。
+    pub(super) async fn upload_markdown_image(
+        &self,
+        attachment: &ChannelAttachment,
+    ) -> Result<ChannelReceipt, QqApiError> {
+        let bytes = read_media_attachment(attachment)
+            .await
+            .map_err(QqApiError::Incomplete)?;
+        let mime = attachment.mime.as_deref().unwrap_or_default();
+        if bytes.len() > 10 * 1024 * 1024
+            || !matches!(
+                mime,
+                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+            )
+        {
+            return Err(QqApiError::rejected(
+                0,
+                None,
+                "素材须为不超过 10 MB 的 PNG/JPEG/GIF/WebP".into(),
+            ));
+        }
+        let base = self.config.api_base();
+        let md5 = md5_hex(&bytes);
+        let body = json!({"file_name":attachment.name,"file_size":bytes.len(),"content_type":mime,"md5":md5,"sha1":sha1_hex(&bytes)});
+        let answer = self
+            .post_authorized(&format!("{base}/v2/media-images/prepare"), &body)
+            .await?;
+        let prepared = match management_result(answer)? {
+            ManagementResult::Accepted(_, data) => data,
+            ManagementResult::Refused { receipt, .. } => return Ok(receipt),
+        };
+        let upload_id = prepared["upload_id"]
+            .as_str()
+            .ok_or_else(|| QqApiError::Incomplete("缺少 upload_id".into()))?;
+        let presigned = prepared["presigned_url"]
+            .as_str()
+            .ok_or_else(|| QqApiError::Incomplete("缺少素材上传地址".into()))?;
+        let (client, url) = public_client(presigned)
+            .await
+            .map_err(QqApiError::Incomplete)?;
+        let response = client
+            .put(url)
+            .header("Content-Type", mime)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(|_| QqApiError::Unknown("素材上传未收到响应".into()))?;
+        if !response.status().is_success()
+            || !response
+                .headers()
+                .get("etag")
+                .and_then(|h| h.to_str().ok())
+                .is_some_and(|etag| etag.trim_matches('"').eq_ignore_ascii_case(&md5))
+        {
+            return Err(QqApiError::Incomplete("素材上传未确认或 ETag 不符".into()));
+        }
+        management_receipt(
+            self.post_authorized(
+                &format!("{base}/v2/media-images/complete"),
+                &json!({"upload_id":upload_id,"md5":md5}),
+            )
+            .await?,
+        )
+    }
+
     /// Upload media and return the platform's `file_info`.
     ///
     /// Small payloads are uploaded directly as base64 (`file_data`); larger
@@ -799,6 +1293,12 @@ impl QqOfficialApi {
         file_name: &str,
         file_type: u8,
     ) -> Result<UploadedMedia, QqApiError> {
+        if bytes.is_empty()
+            || bytes.len() as u64 > MEDIA_HARD_LIMIT
+            || !(1..=4).contains(&file_type)
+        {
+            return Err(QqApiError::Incomplete("媒体为空、超限或类型无效".into()));
+        }
         let upload_id = if bytes.len() > DIRECT_UPLOAD_LIMIT {
             Some(self.prepare_upload(scope, bytes, file_name, file_type).await?)
         } else {
@@ -820,17 +1320,58 @@ impl QqOfficialApi {
         self.finish_upload(scope, body, upload_id).await
     }
 
-    /// Let the platform fetch a public image itself.
-    pub async fn upload_image_url(&self, scope: &MediaScope, url: &str) -> Result<UploadedMedia, QqApiError> {
-        self.finish_upload(scope, json!({"file_type": 1, "url": url, "srv_send_msg": false}), None).await
+    /// Let the platform fetch a public media URL itself.
+    ///
+    /// `POST /v2/users/{user_openid}/files` 或 `POST /v2/groups/{group_openid}/files`，
+    /// 指定 `file_type`、`url` 和 `srv_send_msg: false`。
+    pub(super) async fn upload_url(
+        &self,
+        scope: &MediaScope,
+        url: &str,
+        file_type: u8,
+        file_name: &str,
+    ) -> Result<UploadedMedia, QqApiError> {
+        self.upload_url_with_fallback(scope, url, file_type, file_name,
+            fetch_public_media_bounded(url, MEDIA_HARD_LIMIT)).await
+    }
+
+    /// 仅在腾讯明确拒绝 URL 上传后才启动下载，其他结果均不轮询下载任务。
+    pub(super) async fn upload_url_with_fallback(
+        &self,
+        scope: &MediaScope,
+        url: &str,
+        file_type: u8,
+        file_name: &str,
+        download: impl Future<Output = Result<Vec<u8>, String>>,
+    ) -> Result<UploadedMedia, QqApiError> {
+        validate_media_url(url).map_err(QqApiError::Incomplete)?;
+        let mut body = json!({"file_type":file_type,"url":url,"srv_send_msg":false});
+        if file_type == 4 {
+            body["file_name"] = json!(file_name);
+        }
+        match self.finish_upload(scope, body, None).await {
+            Err(QqApiError::Rejected {
+                code: Some(40034003),
+                status,
+                ..
+            }) if (200..500).contains(&status) => {
+                let bytes = download
+                    .await
+                    .map_err(|reason| QqApiError::rejected(status, Some(40034003), reason))?;
+                self.upload_media(scope, &bytes, file_name, file_type).await
+            }
+            result => result,
+        }
     }
 
     async fn finish_upload(&self, scope: &MediaScope, body: Value, upload_id: Option<String>) -> Result<UploadedMedia, QqApiError> {
         let url = scope.files_url(self.config.api_base());
         let answer = self.post_upload(&url, &body).await?;
-        let file_info = text_field(&answer, "file_info").ok_or_else(|| {
-            QqApiError::Incomplete("media upload answer carried no file_info".to_string())
-        })?;
+        let file_info = text_field(&answer, "file_info")
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                QqApiError::Incomplete("media upload answer carried no file_info".to_string())
+            })?;
         Ok(UploadedMedia {
             file_info,
             ttl: integer_field(&answer, "ttl"),
@@ -838,7 +1379,9 @@ impl QqOfficialApi {
         })
     }
 
-    /// Start the chunked upload and push every part to its pre-signed URL.
+    /// `POST /v2/groups/{group_openid}/upload_prepare` 或 `POST /v2/users/{user_openid}/upload_prepare`。
+    /// 每片预签名 PUT 后调用 `POST /v2/groups/{group_openid}/upload_part_finish`
+    /// 或 `POST /v2/users/{user_openid}/upload_part_finish`。
     async fn prepare_upload(
         &self,
         scope: &MediaScope,
@@ -859,25 +1402,28 @@ impl QqOfficialApi {
         let upload_id = text_field(&answer, "upload_id").ok_or_else(|| {
             QqApiError::Incomplete("upload_prepare answer carried no upload_id".to_string())
         })?;
-        let block_size = integer_field(&answer, "block_size").unwrap_or(5 * 1024 * 1024) as usize;
-        let parts = answer
-            .get("parts")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        for part in parts {
-            let index = integer_field(&part, "index").unwrap_or(0) as usize;
-            let Some(presigned) = text_field(&part, "presigned_url") else {
-                continue;
-            };
-            let start = index * block_size;
-            let end = (start + block_size).min(bytes.len());
-            let chunk = &bytes[start.min(bytes.len())..end];
-            let part_url = presigned;
-            let response = self
-                .http
-                .client()
-                .put(&part_url)
+        let invalid = || QqApiError::Incomplete("分片清单不完整或大小无效".into());
+        let block_size = integer_field(&answer, "block_size")
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n > 0)
+            .ok_or_else(invalid)?;
+        let parts = answer["parts"]
+            .as_array()
+            .filter(|parts| parts.len() == bytes.len().div_ceil(block_size))
+            .ok_or_else(invalid)?;
+        for (index, (part, chunk)) in parts.iter().zip(bytes.chunks(block_size)).enumerate() {
+            if integer_field(part, "index") != Some(index as i64)
+                || (part.get("block_size").is_some()
+                    && integer_field(part, "block_size") != Some(chunk.len() as i64))
+            {
+                return Err(invalid());
+            }
+            let presigned = part["presigned_url"].as_str().ok_or_else(invalid)?;
+            let (client, url) = public_client(presigned)
+                .await
+                .map_err(QqApiError::Incomplete)?;
+            let response = client
+                .put(url)
                 .header("Content-Type", "application/octet-stream")
                 .body(chunk.to_vec())
                 .send()
@@ -886,22 +1432,22 @@ impl QqOfficialApi {
                 Ok(response) => response.status().as_u16(),
                 Err(error) => {
                     return Err(QqApiError::Unknown(crate::common::redact_transport_error(
-                        &error.to_string(),
+                        &error.without_url().to_string(),
                     )));
                 }
             };
             if !(200..300).contains(&status) {
-                return Err(QqApiError::Rejected {
+                return Err(QqApiError::rejected(
                     status,
-                    code: None,
-                    message: "media part upload refused".to_string(),
-                });
+                    None,
+                    "media part upload refused".to_string(),
+                ));
             }
             let finish_url = scope.part_finish_url(self.config.api_base());
             let finish_body = json!({
                 "upload_id": upload_id,
                 "part_index": index,
-                "block_size": block_size.to_string(),
+                "block_size": chunk.len().to_string(),
                 "md5": md5_hex(chunk),
             });
             self.post_upload(&finish_url, &finish_body).await?;
@@ -923,6 +1469,13 @@ impl QqOfficialApi {
         Ok(self.http.get_with_headers(url, &headers).await)
     }
 
+    /// `PUT` with the bot's authorization header.
+    async fn put_authorized(&self, url: &str, body: &Value) -> Result<PlatformAnswer, QqApiError> {
+        let authorization = self.authorization().await?;
+        let headers = vec![("Authorization".to_string(), authorization)];
+        Ok(self.http.put_json_with_headers(url, &headers, body).await)
+    }
+
     /// `PATCH` with the bot's authorization header.
     async fn patch_authorized(&self, url: &str, body: &Value) -> Result<PlatformAnswer, QqApiError> {
         let authorization = self.authorization().await?;
@@ -939,36 +1492,20 @@ impl QqOfficialApi {
     }
 
     async fn post_upload(&self, url: &str, body: &Value) -> Result<Value, QqApiError> {
-        match self.post_authorized(url, body).await? {
-            PlatformAnswer::Answered { status, body } => {
-                if let Some(code) =
-                    integer_field(&body, "err_code").or_else(|| integer_field(&body, "code"))
-                {
-                    if code != 0 {
-                        return Err(QqApiError::Rejected {
-                            status,
-                            code: Some(code),
-                            message: text_field(&body, "message").unwrap_or_default(),
-                        });
-                    }
-                }
-                Ok(body)
-            }
-            PlatformAnswer::Rejected {
+        match management_result(self.post_authorized(url, body).await?)? {
+            ManagementResult::Accepted(_, data) => Ok(data),
+            ManagementResult::Refused {
                 status,
                 code,
-                message,
-                ..
-            } => Err(QqApiError::Rejected {
+                receipt,
+            } => Err(QqApiError::rejected(
                 status,
                 code,
-                message,
-            }),
-            PlatformAnswer::Unknown { detail } => Err(QqApiError::Unknown(detail)),
+                receipt.detail.unwrap_or_default(),
+            )),
         }
     }
 
-    /// `DELETE` with the bot's authorization header.
     async fn delete_authorized(&self, url: &str) -> Result<ChannelReceipt, QqApiError> {
         let authorization = self.authorization().await?;
         let headers = vec![("Authorization".to_string(), authorization)];
@@ -994,7 +1531,8 @@ impl PreparedMessage<'_> {
     }
 }
 
-/// The largest payload the platform accepts in the direct `file_data` upload.
+/// 所有富媒体的硬上限。超过直接上传阈值时使用分片。
+pub const MEDIA_HARD_LIMIT: u64 = 200 * 1024 * 1024;
 pub const DIRECT_UPLOAD_LIMIT: usize = 5 * 1024 * 1024;
 
 /// Which conversation scope an upload belongs to.
@@ -1065,6 +1603,48 @@ pub fn sha1_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod reevaluate_tests {
     use super::*;
+
+    #[test]
+    fn refusal_hints_preserve_the_platform_code_and_body() {
+        for (code, reason) in [
+            (40012010, "权限"),
+            (40034003, "超时"),
+            (40034142, "配额"),
+            (40034143, "管理员"),
+        ] {
+            let raw = json!({"err_code":code});
+            let answer = || PlatformAnswer::Answered {
+                status: 400,
+                body: raw.clone(),
+            };
+            let rejected = management_receipt(answer()).unwrap();
+            assert!(!rejected.accepted);
+            assert_eq!(rejected.retcode, code);
+            assert_eq!(rejected.raw, raw);
+            assert!(
+                rejected
+                    .detail
+                    .as_deref()
+                    .is_some_and(|text| text.contains(reason))
+            );
+            let result = message_receipt(ChannelAction::Send, answer());
+            if code == 40034003 {
+                // 上传阶段的拒绝不能拿来判定已派发消息的效果。
+                assert!(matches!(result, Err(QqApiError::UncertainResponse { .. })));
+                continue;
+            }
+            let receipt = result.unwrap();
+            assert!(!receipt.accepted);
+            assert_eq!(receipt.retcode, code);
+            assert!(
+                receipt
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains(reason))
+            );
+            assert_eq!(receipt.raw, raw);
+        }
+    }
 
     #[test]
     fn reevaluate_unknown_send_refusal_settles_only_conclusive_send_refusals() {

@@ -1,4 +1,4 @@
-//! The bytes of an image the subject sends with a message.
+//! 出站媒体在发送前从主体家园或 CAS 读取并封存，只有图片才进行栅格化。
 //!
 //! The channel plugin says where an image lives; it has neither the Store nor
 //! the subject's space. The runtime loads the bytes before the send is armed,
@@ -42,8 +42,7 @@ impl Drop for LocalCopy {
     }
 }
 
-/// Load the image a described message carries. `None` when there is none, or
-/// when the platform fetches it itself.
+/// 解析待发送的本地媒体并封存。没有附件或由平台下载时返回 None。
 pub(crate) fn load(
     store: &shenko_store::Store,
     home: &Path,
@@ -53,10 +52,16 @@ pub(crate) fn load(
     let Some(attachment) = dispatch.attachments.first_mut() else {
         return Ok(None);
     };
+    let binary = matches!(attachment.kind.as_str(), "video" | "voice" | "file");
+    let limit = if binary {
+        shenko_channel_adapters::qq_official::api::MEDIA_HARD_LIMIT
+    } else {
+        MAX_IMAGE_BYTES
+    };
     let (raw_bytes, existing_object, source_hint) = match attachment.locator.kind.as_str() {
         SUBJECT_FILE_LOCATOR => {
             let guest = attachment.locator.path.as_deref().unwrap_or_default();
-            let bytes = subject_file(home, guest)?;
+            let bytes = subject_file(home, guest, limit)?;
             let name = Path::new(guest)
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -69,35 +74,27 @@ pub(crate) fn load(
                 .params
                 .as_ref()
                 .and_then(|params| params["digest"].as_str())
-                .ok_or("图片引用缺少对象编号，消息未发送")?;
+                .ok_or("媒体引用缺少对象编号，消息未发送")?;
             let digest = Digest(digest_str.to_owned());
             if digest.canonical_blake3_hex().is_none() {
-                return Err("图片对象编号格式无效，消息未发送".into());
+                return Err("媒体对象编号格式无效，消息未发送".into());
             }
             let len = store
                 .cas
                 .object_len(&digest)
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("存储中不存在对象 {digest}，消息未发送"))?;
-            if len == 0 || len > MAX_IMAGE_BYTES {
-                return Err(format!("对象 {digest} 为空或超过 20 MB，消息未发送"));
+            if len == 0 || len > limit {
+                return Err(format!("对象 {digest} 为空或超过 {limit} 字节，消息未发送"));
             }
             let bytes = store
                 .cas
                 .read_object(&digest)
                 .map_err(|error| error.to_string())?;
-            let existing = if let Some(mime) = shenko_store::web_attachment::raster_media_type(&bytes) {
-                Some(
-                    store
-                        .cas
-                        .seal_object(&bytes, mime, "channel_attachments", "bytes", 1)
-                        .map_err(|error| error.to_string())?
-                        .object,
-                )
-            } else {
-                None
-            };
-            (bytes, existing, attachment.name.clone())
+            if Digest::blake3(&bytes) != digest {
+                return Err("媒体对象与摘要不符".into());
+            }
+            (bytes, None, attachment.name.clone())
         }
         ADMITTED_ATTACHMENT_LOCATOR => {
             let params = attachment.locator.params.clone().unwrap_or_default();
@@ -120,9 +117,9 @@ pub(crate) fn load(
         _ => return Ok(None),
     };
 
-    let (bytes, mime, rasterized_svg) = if let Some(mime) =
-        shenko_store::web_attachment::raster_media_type(&raw_bytes)
-    {
+    let (bytes, mime, rasterized_svg) = if binary {
+        (raw_bytes, "application/octet-stream", false)
+    } else if let Some(mime) = shenko_store::web_attachment::raster_media_type(&raw_bytes) {
         (raw_bytes, mime, false)
     } else if looks_like_svg(&raw_bytes)
         || source_hint
@@ -150,9 +147,27 @@ pub(crate) fn load(
     attachment.object = Some(object);
     attachment.mime = Some(mime.to_owned());
     attachment.bytes = Some(bytes.len() as u64);
-    attachment.name = Some(upload_filename(source_hint.as_deref(), mime, rasterized_svg));
-    let copy = LocalCopy(std::env::temp_dir().join(format!("shenko-image-{intent_id}")));
-    std::fs::write(&copy.0, &bytes).map_err(|error| format!("图片临时副本写入失败：{error}"))?;
+    if binary {
+        attachment.name = attachment.name.take().or(source_hint);
+    } else {
+        attachment.name = Some(upload_filename(
+            attachment.name.as_deref().or(source_hint.as_deref()),
+            mime,
+            rasterized_svg,
+        ));
+    }
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("shenko-media-{intent_id}-{}", EntityId::new()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|error| format!("媒体临时副本创建失败：{error}"))?;
+    let copy = LocalCopy(path);
+    file.write_all(&bytes).map_err(|error| format!("媒体临时副本写入失败：{error}"))?;
     Ok(Some(copy))
 }
 
@@ -180,8 +195,12 @@ fn upload_filename(source_hint: Option<&str>, mime: &str, rasterized_svg: bool) 
 }
 
 /// Read one regular file below `/home`. A link that leads out of it is refused.
-fn subject_file(home: &Path, guest: &str) -> Result<Vec<u8>, String> {
-    let relative = Path::new(guest.strip_prefix("/home/").ok_or("图片路径不在 /home 下")?);
+fn subject_file(home: &Path, guest: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let relative = Path::new(
+        guest
+            .strip_prefix("/home/")
+            .ok_or("图片路径不在 /home 下")?,
+    );
     if !relative
         .components()
         .all(|part| matches!(part, Component::Normal(_)))
@@ -194,11 +213,21 @@ fn subject_file(home: &Path, guest: &str) -> Result<Vec<u8>, String> {
     if !path.starts_with(&root) {
         return Err("图片路径指向 /home 以外".into());
     }
+    use std::io::Read;
     let meta = std::fs::metadata(&path).map_err(missing)?;
-    if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES {
-        return Err(format!("{guest} 不是文件，或超过 20 MB，消息未发送"));
+    if !meta.is_file() || meta.len() == 0 || meta.len() > limit {
+        return Err(format!("{guest} 不是非空普通文件或超过 {limit} 字节"));
     }
-    std::fs::read(&path).map_err(missing)
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .map_err(missing)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(missing)?;
+    if bytes.is_empty() || bytes.len() as u64 > limit {
+        return Err("媒体为空或超限".into());
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -253,12 +282,18 @@ mod tests {
         std::fs::write(dir.join("key"), "secret").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("key"), home.join("link.png")).unwrap();
-        assert_eq!(super::subject_file(&home, "/home/pic/a.png").unwrap(), b"\x89PNG\r\n\x1a\n");
+        assert_eq!(
+            super::subject_file(&home, "/home/pic/a.png", super::MAX_IMAGE_BYTES).unwrap(),
+            b"\x89PNG\r\n\x1a\n"
+        );
         for refused in ["/home/../key", "/home/pic", "/home/none.png", "/etc/passwd"] {
-            assert!(super::subject_file(&home, refused).is_err(), "{refused}");
+            assert!(
+                super::subject_file(&home, refused, super::MAX_IMAGE_BYTES).is_err(),
+                "{refused}"
+            );
         }
         #[cfg(unix)]
-        assert!(super::subject_file(&home, "/home/link.png").is_err());
+        assert!(super::subject_file(&home, "/home/link.png", super::MAX_IMAGE_BYTES).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -337,7 +372,21 @@ mod tests {
         );
         assert!(super::load(&store, &home, EntityId::new(), &mut d_text).is_err());
 
-        drop((copy, copy2, copy3));
+        d_text.attachments[0].kind = "file".into();
+        d_text.attachments[0].name = Some("note.txt".into());
+        let binary = super::load(&store, &home, EntityId::new(), &mut d_text)
+            .unwrap()
+            .unwrap();
+        binary.attach(&mut d_text);
+        assert_eq!(
+            std::fs::read(d_text.attachments[0].locator.path.as_ref().unwrap()).unwrap(),
+            b"plain text"
+        );
+        assert_eq!(
+            d_text.attachments[0].object.as_ref().unwrap().digest,
+            text_obj.digest
+        );
+        drop((copy, copy2, copy3, binary));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
