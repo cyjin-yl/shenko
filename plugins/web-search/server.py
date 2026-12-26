@@ -74,12 +74,17 @@ def _selected_engines(arguments, available):
 
 
 def web_search(arguments):
-    available = engines.SEARCH | engines.load_configured_engines(DATA)
+    configured = engines.load_configured_engines(DATA)
+    available = engines.SEARCH | engines.SEARCH_FALLBACK | configured
+    if arguments.get("engines") is None:
+        selected, fallback = engines.SEARCH | configured, engines.SEARCH_FALLBACK
+    else:
+        selected, fallback = _selected_engines(arguments, available), None
     found = _find(
-        _selected_engines(arguments, available),
+        selected,
         arguments,
         max(1, int(arguments.get("page", 1))),
-        fallback=engines.SEARCH_FALLBACK,
+        fallback=fallback,
     )
     reading = found["results"][: max(0, min(int(arguments.get("read", 0)), 3))]
     if reading:

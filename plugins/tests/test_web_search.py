@@ -499,10 +499,91 @@ class WebSearch(unittest.TestCase):
             self.assertIn("unknown engine(s): nope", unknown_text)
             self.assertIn("available engines:", unknown_text)
             self.assertIn("duckduckgo", unknown_text)
+            self.assertIn("wikipedia", unknown_text)
 
             empty = server._call("web_search", {"query": "rust async", "engines": []})
             self.assertTrue(empty["isError"])
             self.assertIn("available engines:", empty["content"][0]["text"])
+
+    def test_explicit_engines_skip_automatic_wikipedia_fallback(self):
+        yahoo_html = saved_text("yahoo.html")
+
+        class OnlyYahooWeb:
+            seen = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def request(self, method, url, **options):
+                self.seen.append(url)
+                if url.startswith("https://search.yahoo.com/search"):
+                    return mock.Mock(status=200, text=yahoo_html)
+                raise AssertionError(f"unexpected url: {url}")
+
+        with tempfile.TemporaryDirectory() as data, \
+             mock.patch.object(server, "DATA", Path(data)), \
+             mock.patch.object(client, "Browser", lambda *_: OnlyYahooWeb()):
+            reply = server._call("web_search", {"query": "rust async", "max_results": 6, "engines": ["yahoo"]})
+            self.assertFalse(reply["isError"], reply)
+            payload = json.loads(reply["content"][0]["text"])
+            self.assertEqual(len(payload["results"]), 1)
+            self.assertEqual(payload["results"][0]["engines"], ["yahoo"])
+            self.assertEqual(list(payload["engine_status"]), ["yahoo"])
+            self.assertEqual(payload["engines_that_failed"], {})
+            self.assertTrue(OnlyYahooWeb.seen)
+            self.assertTrue(all("search.yahoo.com" in url for url in OnlyYahooWeb.seen), OnlyYahooWeb.seen)
+
+        wiki_json = json.dumps({"query": {"search": [{"title": "Async/await", "snippet": "Syntactic feature."}]}})
+
+        class OnlyWikiWeb:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def request(self, method, url, **options):
+                if "wikipedia.org" in url:
+                    return mock.Mock(status=200, text=wiki_json)
+                raise AssertionError(f"unexpected url: {url}")
+
+        with tempfile.TemporaryDirectory() as data, \
+             mock.patch.object(server, "DATA", Path(data)), \
+             mock.patch.object(client, "Browser", lambda *_: OnlyWikiWeb()):
+            reply = server._call("web_search", {"query": "async rust", "engines": ["wikipedia"]})
+            self.assertFalse(reply["isError"], reply)
+            payload = json.loads(reply["content"][0]["text"])
+            self.assertEqual(list(payload["engine_status"]), ["wikipedia"])
+            self.assertEqual(payload["engine_status"]["wikipedia"]["status"], "ok")
+            self.assertIn("wikipedia.org/wiki/", payload["results"][0]["url"])
+
+    def test_request_timeout_reports_timeout_status(self):
+        def one(*urls):
+            return lambda *_: [{"title": url, "url": url, "snippet": ""} for url in urls]
+
+        def slow(*_):
+            raise TimeoutError("request timed out")
+
+        def wrapped_timeout(*_):
+            try:
+                raise TimeoutError("connect timed out")
+            except TimeoutError as cause:
+                raise client.Refused("PrimpError: request failed") from cause
+
+        found = engines.ask(
+            {"ok": one("https://ok/"), "slow": slow, "wrapped": wrapped_timeout},
+            lambda: mock.MagicMock(title="q"),
+            "q",
+            1,
+            5,
+        )
+        self.assertEqual(found["engine_status"]["slow"], {"status": "timeout", "hits": 0, "detail": "request timed out"})
+        self.assertEqual(found["engine_status"]["wrapped"]["status"], "timeout")
+        self.assertEqual(found["engines_that_failed"]["wrapped"], "PrimpError: request failed")
+        self.assertEqual(found["engine_status"]["ok"], {"status": "ok", "hits": 1, "detail": ""})
 
     def test_optional_configured_search_providers(self):
         with tempfile.TemporaryDirectory() as data:

@@ -12,6 +12,7 @@ import html
 import json
 import queue
 import re
+import socket
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -548,6 +549,23 @@ def same_page(url):
     return host, parts.path.rstrip("/"), urlencode(sorted(query))
 
 
+_TIMEOUT_TEXT = re.compile(r"timed?\s*out|timeout", re.I)
+
+
+def _timeout_failure(error, message):
+    """Whether an engine failure should be reported as a request timeout."""
+    seen = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (TimeoutError, socket.timeout)):
+            return True
+        if _TIMEOUT_TEXT.search(f"{current}"):
+            return True
+        current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+    return bool(_TIMEOUT_TEXT.search(message))
+
+
 def _asked(name, engine, open_web, query, argument, answers):
     web = None
     try:
@@ -558,25 +576,27 @@ def _asked(name, engine, open_web, query, argument, answers):
                 if re.match("https?://", item["url"]) and item["title"] and len(item["url"]) <= 1000
             ]
         if found:
-            why = None
+            answers.put((name, found, None, None))
         else:
             page_title = getattr(web, "title", "") or "no title"
             body_head = getattr(web, "body_head", "") or ""
-            blocked, _ = _block_reason(200, page_title, body_head, query=query)
+            blocked, block_reason = _block_reason(200, page_title, body_head, query=query)
             why = blocked or f"its answer held no results (page title: {page_title})"
-        answers.put((name, found, why))
+            answers.put((name, [], why, block_reason))
     except Exception as error:  # one engine refusing is normal; the others are asked too
-        answers.put((name, [], f"{error}"[:160] or type(error).__name__))
+        why = f"{error}"[:160] or type(error).__name__
+        reason = getattr(error, "reason", None) or ("timeout" if _timeout_failure(error, why) else None)
+        answers.put((name, [], why, reason))
 
 
-def _engine_status_entry(found, why):
+def _engine_status_entry(found, why, reason=None):
     if why is None:
         return {"status": "ok", "hits": len(found), "detail": ""}
-    if why == "it had not answered in time":
+    if why == "it had not answered in time" or reason == "timeout":
         status = "timeout"
-    elif "captcha_blocked" in why:
+    elif reason == "captcha_blocked" or "captcha_blocked" in why:
         status = "captcha_blocked"
-    elif "http_403" in why:
+    elif reason == "http_403" or "http_403" in why:
         status = "http_403"
     elif "its answer held no results" in why:
         status = "no_results"
@@ -593,11 +613,11 @@ def _collect(engines, open_web, query, argument, total_seconds, more_seconds):
     until = time.monotonic() + total_seconds
     while waiting:
         try:
-            name, found, why = answers.get(timeout=max(0, until - time.monotonic()))
+            name, found, why, reason = answers.get(timeout=max(0, until - time.monotonic()))
         except queue.Empty:
             break
         del waiting[name]
-        status[name] = _engine_status_entry(found, why)
+        status[name] = _engine_status_entry(found, why, reason)
         if why:
             failed[name] = why
             continue
@@ -606,7 +626,7 @@ def _collect(engines, open_web, query, argument, total_seconds, more_seconds):
         lists[name] = found
     for name in waiting:
         failed[name] = "it had not answered in time"
-        status[name] = _engine_status_entry([], failed[name])
+        status[name] = _engine_status_entry([], failed[name], "timeout")
     ordered_failed = {name: failed[name] for name in engines if name in failed}
     ordered_status = {name: status[name] for name in engines if name in status}
     return lists, ordered_failed, ordered_status
