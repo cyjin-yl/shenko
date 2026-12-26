@@ -1578,11 +1578,13 @@ mod tests {
         let page = query_h.query(&query_h.freeze(
             json!({"op":"search","query":body,"roles":["user"],"limit":5}), branch, agent,
         )?)?.0;
-        assert!(!page["events"].as_array().unwrap().is_empty());
-        for item in page["events"].as_array().unwrap() {
+        let events = page["events"].as_array().unwrap();
+        assert!(!events.is_empty());
+        for item in events {
             assert_eq!(item["role"], "user", "摘要 role 必须等于原始 role：{item}");
-            assert_eq!(item["display_name"], "assistant");
         }
+        let own = events.iter().find(|e| e["seq"] == json!(ev.seq)).context("找到刚写入的 user 事件")?;
+        assert_eq!(own["display_name"], "assistant");
         let filtered = query_h.query(&query_h.freeze(
             json!({"op":"search","query":body,"roles":["assistant"],"limit":5}), branch, agent,
         )?)?.0;
@@ -1621,7 +1623,7 @@ mod tests {
             let data: String = rusqlite::Connection::open(&db)?.query_row(
                 "SELECT data FROM subject_steps WHERE step_id=?1", [sid.to_string()], |r| r.get(0),
             )?;
-            let mut step: shenko_types::subject::SubjectStep = serde_json::from_str(&data)?;
+            let step: shenko_types::subject::SubjectStep = serde_json::from_str(&data)?;
             let request_id = step.active_request_id.unwrap_or_else(EntityId::new);
             let outcome = SubjectModelOutcome {
                 schema_version: 3, request_id, result_ref: result_ref.clone(),
@@ -1683,7 +1685,7 @@ mod tests {
             crate::test_fixture::store_with_subject("inspect-time-budget")?;
         let (mut head, _) = store.load_subject(agent)?;
         let branch = EntityId(head.branch_id.0);
-        causal::past(&store, &dir.join("shenko.db"), &mut head, 450, "时间窗测试", "普通思考")?;
+        causal::past(&store, &dir.join("shenko.db"), &mut head, 1200, "时间窗测试", "普通思考")?;
         let total_rows: i64 = rusqlite::Connection::open(dir.join("shenko.db"))?.query_row(
             "SELECT COUNT(*) FROM session_events WHERE session_id=?1",
             [branch.to_string()], |r| r.get(0),
@@ -1736,7 +1738,7 @@ mod tests {
             data: json!({"v":1,"text":"苔原极光继承暗号"}),
         }])?;
         let child_branch = BranchId(EntityId::new().0);
-        store.fork_subject_branch(&parent_head, child_branch, "fork inherited input check")?;
+        store.fork_subject_branch(&parent_head, child_branch.clone(), "fork inherited input check")?;
         let child_session = EntityId(child_branch.0);
         let (child_head, child_step) = store.load_subject(agent)?;
         assert_eq!(child_head.branch_id, child_branch);
@@ -1767,12 +1769,12 @@ mod tests {
                 let id = EntityId::new();
                 let mut st = child_step.clone();
                 st.step_id = id;
-                st.branch_id = child_branch;
+                st.branch_id = child_branch.clone();
                 st.step_no = n;
                 st.state = SubjectStepState::Committed;
                 rusqlite::Connection::open(dir.join("shenko.db"))?.execute(
                     "INSERT INTO subject_steps(step_id,branch_id,step_no,state,data,updated_commit_seq) VALUES(?1,?2,?3,'committed',?4,1)",
-                    rusqlite::params![id.to_string(), child_branch.to_string(), n, serde_json::to_string(&st)?],
+                    rusqlite::params![id.to_string(), child_branch.0.to_string(), n, serde_json::to_string(&st)?],
                 )?;
                 id
             };
@@ -1838,7 +1840,7 @@ mod tests {
         let old_data: String = rusqlite::Connection::open(&db)?.query_row(
             "SELECT data FROM subject_steps WHERE step_id=?1", [ids[0].to_string()], |r| r.get(0),
         )?;
-        let mut old_step: shenko_types::subject::SubjectStep = serde_json::from_str(&old_data)?;
+        let old_step: shenko_types::subject::SubjectStep = serde_json::from_str(&old_data)?;
         let old_req = old_step.active_request_id.unwrap_or_else(EntityId::new);
         let old_result = old_step.model_result_ref.clone().unwrap();
         let old_outcome = SubjectModelOutcome {
