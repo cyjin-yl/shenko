@@ -222,6 +222,13 @@ try {
     assert.equal(initial.role, 'separator');
     assert.equal(initial.orientation, 'vertical');
     near(initial.value, 927 * 100 / 1599, 'public ARIA primary-panel value');
+    near(initial.min, 919 * 100 / 1599, '两栏约束决定分隔条可达的最小值', 1e-7);
+    assert.equal(initial.max, 100, '分隔条的可达上界包括折叠点');
+    const hit = await page.locator(selector).evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      return [-7, 7].every(offset => el.contains(document.elementFromPoint(box.x + .5 + offset, box.y + 40)));
+    });
+    assert.ok(hit, '视觉宽度 1px 的分隔条两侧仍可抓取');
     const main = await page.locator('.stream').elementHandle();
     const editor = await page.locator('.composer-input').first().elementHandle();
     assert.ok(editor);

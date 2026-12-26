@@ -27,7 +27,7 @@ export default definePrototype({
         return;
       }
       // 0.4 axis 按输入宿主宽度归一化。用实测分隔条宽度还原位移，再除以两栏净宽。
-      const requested = run.get(start) + sample.totalX * layout.separatorWidth * 100 / layout.extent;
+      const requested = run.get(start) + sample.totalX * layout.separatorWidth / layout.extent * 100;
       const roots = run.anatomy.order.partsOf(RESIZABLE, 'root');
       if (roots.length > 0) roots.at(0).call('requestSizes', requested, sample.phase === 'end');
     });

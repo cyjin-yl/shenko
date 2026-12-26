@@ -1,6 +1,6 @@
 # 0010 继续使用 Adapter；上游 compiler 须原样编译这些源文件
 
-2026-11-25 的决定保留为历史依据。2026-12-24 和 2026-12-26 的 owner 决定已取代 §1 的过渡目标，见文末。本文补充 [0008 §1](0008-files-encounters-attachments-2026-11-19.md#1-界面proto-ui-compiler-与-imessage-质感) 与 [web-interface §6](../specs/web-interface.md)，不减损既有义务。
+2026-11-25 的决定保留为历史依据。2026-12-24 和 2026-12-26 的 owner 决定已取代 §1 的过渡目标。§2 同源限制的调整见文末。本文补充 [0008 §1](0008-files-encounters-attachments-2026-11-19.md#1-界面proto-ui-compiler-与-imessage-质感) 与 [web-interface §6](../specs/web-interface.md)，不减损既有义务。
 
 ## 来源（逐字）
 
@@ -61,3 +61,21 @@ Crater 用 Node 24.22.1、pnpm 10.32.1、固定提交 `f947e99011c27538c52c9c0e6
 | Dropdown | Trigger、Group、Label、Separator | Root、Content、Item 同样在 `use-typeahead-navigation.ts:35` 报 `PUI_TEXT_API`。 |
 
 最终 19 个编译入口中 7 个来自 Shenko、12 个来自上游。后六组仍用 Adapter，保证每组上下文与公开 ref 完整。`reading-viewport` 继续关闭通用锚点，由 Proto-UI 维护跟随状态和租约，Shenko 保留持久化条目键与选区偏移。升级 pin 时重测以上入口和交互。
+
+## 5 2026-12-26 原生 0.4 移植
+
+协调员授权按家族放开 §2 的同源限制。固定 §4 的提交和锁摘要，允许 Shenko 在 `web/prototypes` 下用 `@proto.ui/core/authoring` 新建 `.proto.ts`，逐族替换旧实现。迁移要保留应用实际使用的交互、可访问关系和公开接口，分别核对编译输入、独立重建、Chromium 行为与截图。同一家族整体切换，未迁移的家族仍逐一登记。
+
+只修复旧语法不足以完成迁移。固定版本 `packages/compiler/src/producer.ts` 要求 `definePrototype` 解析到 `@proto.ui/core/authoring`，否则报 `PUI_COMPILER_MISSING [producer/authoring-origin]`。隔离副本中修正首批诊断后，Resizable 三个入口与四个视口到达这条拒绝规则。Tree 在更早阶段还会遇到旧 Toggle 读取 `stateHandles` 的类型错误。生产构建不修改 vendor。
+
+### Resizable
+
+`resizable-root.proto.ts`、`resizable-panel.proto.ts`、`resizable-handle.proto.ts` 用 `resizable.ts` 的同一个 family 和 context 处理 Inspector 的水平双栏。固定上游的对应源文件如下。
+
+| 源文件 | SHA-256 |
+|---|---|
+| `packages/prototypes/base/src/resizable/resizable.proto.ts` | `596bd262a9abde77cd4b30a712abde72031574366206ed58d2f5e4d9d73bce66` |
+| `packages/prototypes/base/src/resizable/model.ts` | `2e63e74b7101966b64c98e302f30ae9207f1cdf34ccb739483fc5d28842aac3e` |
+| `packages/prototypes/shadcn/src/resizable/resizable.proto.ts` | `373fe76305173b5a0745d82de7e3c6ab6491e64174f608ffe7122dbea8d0d312` |
+
+左栏常驻，右栏可收至零。两个展开区间的交集与折叠点构成可行位置，恰好等距时选展开位置。固定版本的 Web 编译目标要求 `view.axis` 的输入和测量属于同一个部件。Handle 用实测宽度把 `totalX` 还原为 CSS px，再按两栏净宽换算百分比。净宽作为 `epoch`，分隔条自身尺寸变化由 `cancel-on-extent-change` 处理。取消不发布 `sizesCommit`。按钮内嵌套的 `requestSizes` 入队后保留焦点交还意图，宽度偏好仍只在对应的提交事件中保存。
