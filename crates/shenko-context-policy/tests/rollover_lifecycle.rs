@@ -238,3 +238,20 @@ fn preparing_without_publication_keeps_the_explicit_boundary_pending() {
     assert!(!registry.rollover_pending());
     assert!(registry.adopt_prepared(&history).unwrap().is_none());
 }
+
+#[test]
+fn recompaction_target_cannot_relax_reserved_room_or_repeat_the_same_cut() {
+    let history = shenko_context_policy::MemoryHistory::new();
+    history.append(shenko_context_policy::ItemKind::User, "original", 100);
+    let registry = registry();
+    registry.install(Arc::new(Fixture)).unwrap();
+    let target = ModelCaps { max_context: 1, ..CAPS };
+    let small = ModelCaps { max_context: 2, ..CAPS };
+    assert!(registry.prepare_candidate_with_target(&history, &small, 100, &target).is_err());
+    let candidate = registry.prepare_candidate_with_target(&history, &CAPS, 100, &target).unwrap();
+    assert!(matches!(candidate.attempts[0].outcome, Err(PolicyError::OverBudget { limit: 1, .. })));
+    assert!(candidate.attempts.last().unwrap().outcome.is_ok());
+    registry.publish(candidate).unwrap();
+    registry.adopt_prepared(&history).unwrap().unwrap();
+    assert!(registry.prepare_candidate_with_target(&history, &CAPS, 100, &target).is_err());
+}

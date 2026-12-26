@@ -623,3 +623,22 @@ fn notebook_non_destructive_section_upsert_append_and_remove() {
     assert!(journal.replace(second.revision, &"z".repeat(MAX_NOTE_BYTES + 1), NoteSource::Tool).is_err());
     assert_eq!(journal.visible().unwrap().unwrap().text, rev2);
 }
+
+#[test]
+fn rollover_can_keep_the_whole_notebook_and_pending_unit_above_the_ratio_target() {
+    let history = history(60, Some("c2"));
+    let registry = PolicyRegistry::with_ledger(WindowLedger::default());
+    let notes = Arc::new(MemoryNotesJournal::new(registry.ledger().scope_id()));
+    let body = "保留".repeat(1500);
+    notes.replace(0, &body, NoteSource::Tool).unwrap();
+    registry.install(Arc::new(strategy(notes, 4))).unwrap();
+    let target = ModelCaps { max_context: 749, ..CAPS };
+    let room = ModelCaps { max_context: 90_000, ..CAPS };
+    assert!(registry.prepare_candidate(&history, &target, 11_024_693).is_err());
+    let candidate = registry.prepare_candidate_with_target(&history, &room, 11_024_693, &target).unwrap();
+    assert!(candidate.window.cost.window_tokens > target.max_context);
+    assert!(candidate.window.carried_calls.contains(&"c2".to_string()));
+    registry.publish(candidate).unwrap();
+    let (window, _) = registry.adopt_prepared(&history).unwrap().unwrap();
+    assert!(matches!(notebook(&window.entries), Some(WindowEntry::Note { text, .. }) if text == &body));
+}
