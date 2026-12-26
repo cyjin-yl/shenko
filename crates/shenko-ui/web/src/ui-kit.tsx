@@ -46,6 +46,7 @@ import type { ConnectionState } from './projection';
 import { Button as ShenkoButton, type ButtonProps as ShenkoButtonProps } from '../generated/prototypes/Button';
 import { Toggle as ShenkoToggle } from '../generated/prototypes/Toggle';
 import { TransportBadge as TransportStatus } from '../generated/prototypes/TransportBadge';
+import { ShadcnToggleGroupRoot, type ShadcnToggleGroupRootProps } from '../generated/prototypes/ShadcnToggleGroupRoot';
 
 // Shenko's own controls are Prototypes in ../prototypes, compiled to React by
 // the pinned upstream compiler (decision 0010). They carry no runtime.
@@ -58,10 +59,18 @@ export { ShadcnCardRoot as CardRoot } from '../generated/prototypes/ShadcnCardRo
 export { ShadcnCardHeader as CardHeader } from '../generated/prototypes/ShadcnCardHeader';
 export { ShadcnCardContent as CardContent } from '../generated/prototypes/ShadcnCardContent';
 export { ShadcnCardFooter as CardFooter } from '../generated/prototypes/ShadcnCardFooter';
-export { ShadcnToggleGroupRoot as ToggleGroupRoot } from '../generated/prototypes/ShadcnToggleGroupRoot';
 export { ShadcnToggleGroupItem as ToggleGroupItem } from '../generated/prototypes/ShadcnToggleGroupItem';
 export { ShadcnInputRoot as ProtoInput } from '../generated/prototypes/ShadcnInputRoot';
 export { ShadcnTextareaRoot as ProtoTextarea } from '../generated/prototypes/ShadcnTextareaRoot';
+
+// The pinned focus module looks up the provider once, in each item's ref.
+// React attaches child refs first. In the client-only shell, commit the group
+// before its members so they all register with the generated controller.
+export function ToggleGroupRoot({ children, ...props }: ShadcnToggleGroupRootProps) {
+  const [attached, setAttached] = React.useState(() => typeof document === 'undefined');
+  React.useLayoutEffect(() => { setAttached(true); }, []);
+  return <ShadcnToggleGroupRoot {...props}>{attached ? children : null}</ShadcnToggleGroupRoot>;
+}
 
 // The adopted upstream families run through the official runtime adapter.
 const adapt = createReactAdapter({ ...React, createPortal });
