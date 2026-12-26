@@ -20,6 +20,13 @@ pub struct HistoryCandidate {
     pub text: String,
 }
 
+/// 一页有界候选扫描结果。游标对应实际检查过的最后一条原始事件，而不是过滤后的命中数。
+pub struct HistoryCandidatesPage {
+    pub candidates: Vec<HistoryCandidate>,
+    pub rows_scanned: usize,
+    pub next_before_seq: Option<i64>,
+}
+
 pub struct StepNeighbors {
     pub previous: Option<EntityId>,
     pub next: Option<EntityId>,
@@ -60,7 +67,8 @@ impl Store {
         Ok((utc_timestamp(&at)?, step))
     }
 
-    /// 以 assistant 事件的真实 seq 翻页。只解析步骤记录中的引用，不信任事件中附带的 CAS 指针。
+    /// 从当前分支往祖先翻页。内层子查询先按 seq 倒序 LIMIT 原始行，保证每页实际检查的
+    /// 原始行数不超过 scan_limit，不受时间过滤未命中的影响；候选上限达到时也停止扫描。
     pub fn history_candidates(
         &self,
         branch: EntityId,
@@ -69,77 +77,182 @@ impl Store {
         start: Option<&str>,
         end: Option<&str>,
         limit: usize,
-    ) -> Result<Vec<HistoryCandidate>> {
-        let (segments, lineage) = {
+        scan_limit: usize,
+    ) -> Result<HistoryCandidatesPage> {
+        let mut candidates = Vec::new();
+        let mut rows_scanned = 0usize;
+        let mut last_examined_seq = None;
+        let mut stopped_early = false;
+        if from <= through && limit > 0 && scan_limit > 0 {
             let conn = self.ledger.conn.lock();
-            (
-                history_segments(&conn, branch, from, through)?,
-                branch_lineage(&conn, branch)?,
-            )
-        };
-        let sql = format!("SELECT e.seq,s.data,s.created_at,coalesce(json_extract(e.data,'$.text'),'')
-            FROM session_events e CROSS JOIN subject_steps s ON s.step_id={EVENT_STEP} AND s.branch_id=e.session_id
-            WHERE e.session_id=?1 AND e.seq BETWEEN ?2 AND ?3 AND e.event_type='assistant' AND json_valid(e.data)
-            AND (?4 IS NULL OR julianday(s.created_at)>=julianday(?4)) AND (?5 IS NULL OR julianday(s.created_at)<=julianday(?5))
-            AND s.step_no<=?6 ORDER BY e.seq DESC LIMIT ?7");
-        let mut rows = Vec::new();
-        for (scope, lo, mut hi) in segments.into_iter().rev() {
-            let Some(segment) = lineage.iter().find(|s| s.branch_id == scope) else {
-                continue;
-            };
-            let upper = segment.max_step_no.unwrap_or(i64::MAX as u64);
-            // 即使时间窗没有命中，每次持锁也只检查一小段原始事件。
-            while hi >= lo && rows.len() < limit.min(32) {
-                let lower = lo.max(hi - 511);
-                let conn = self.ledger.conn.lock();
-                let mut stmt = conn.prepare_cached(&sql)?;
-                let page = stmt.query_map(
-                    params![
-                        scope.to_string(),
-                        lower,
-                        hi,
-                        start,
-                        end,
-                        upper,
-                        limit.min(32) - rows.len()
-                    ],
-                    |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                        ))
-                    },
-                )?;
-                for row in page {
-                    rows.push(row?);
+            let segments = history_segments(&conn, branch, from, through)?;
+            let lineage = branch_lineage(&conn, branch)?;
+            let sql = format!(
+                "SELECT ev.seq, s.data, s.created_at, coalesce(json_extract(e.data,'$.text'),''),
+                    CASE WHEN e.event_type='assistant' AND json_valid(e.data) AND s.data IS NOT NULL
+                          AND (?4 IS NULL OR julianday(s.created_at)>=julianday(?4))
+                          AND (?5 IS NULL OR julianday(s.created_at)<=julianday(?5))
+                          AND s.step_no<=?7 THEN 1 ELSE 0 END
+                 FROM (
+                     SELECT seq FROM session_events
+                     WHERE session_id=?1 AND seq BETWEEN ?2 AND ?3
+                     ORDER BY seq DESC LIMIT ?6
+                 ) ev
+                 JOIN session_events e ON e.session_id=?1 AND e.seq=ev.seq
+                 LEFT JOIN subject_steps s ON s.step_id=CASE WHEN json_valid(e.data) THEN {EVENT_STEP} END
+                     AND s.branch_id=e.session_id
+                 ORDER BY ev.seq DESC"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            'segments: for (scope, seg_lo, mut seg_hi) in segments.into_iter().rev() {
+                let upper_step = lineage
+                    .iter()
+                    .find(|s| s.branch_id == scope)
+                    .and_then(|s| s.max_step_no)
+                    .and_then(|max| i64::try_from(max).ok())
+                    .unwrap_or(i64::MAX);
+                while seg_hi >= seg_lo {
+                    if candidates.len() >= limit || rows_scanned >= scan_limit {
+                        stopped_early = true;
+                        break 'segments;
+                    }
+                    let chunk = (scan_limit - rows_scanned).min(512) as i64;
+                    let rows = stmt
+                        .query_map(
+                            params![scope.to_string(), seg_lo, seg_hi, start, end, chunk, upper_step],
+                            |r| {
+                                Ok((
+                                    r.get::<_, i64>(0)?,
+                                    r.get::<_, Option<String>>(1)?,
+                                    r.get::<_, Option<String>>(2)?,
+                                    r.get::<_, String>(3)?,
+                                    r.get::<_, i64>(4)?,
+                                ))
+                            },
+                        )?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    for (seq, data, created_at, text, keep) in &rows {
+                        rows_scanned += 1;
+                        last_examined_seq = Some(*seq);
+                        seg_hi = seq - 1;
+                        if *keep != 0 && candidates.len() < limit {
+                            let (Some(raw_step), Some(created)) = (data, created_at) else {
+                                continue;
+                            };
+                            candidates.push(HistoryCandidate {
+                                step: serde_json::from_str(raw_step)?,
+                                seq: *seq,
+                                created_at: utc_timestamp(created)?,
+                                text: text.clone(),
+                            });
+                        }
+                        if candidates.len() >= limit || rows_scanned >= scan_limit {
+                            stopped_early = true;
+                            break 'segments;
+                        }
+                    }
+                    if (rows.len() as i64) < chunk {
+                        break;
+                    }
                 }
-                hi = lower - 1;
             }
         }
-        rows.into_iter()
-            .map(|(seq, data, created_at, text)| {
-                Ok(HistoryCandidate {
-                    step: serde_json::from_str(&data)?,
-                    seq,
-                    created_at: utc_timestamp(&created_at)?,
-                    text,
-                })
-            })
-            .collect()
+        Ok(HistoryCandidatesPage {
+            candidates,
+            rows_scanned,
+            next_before_seq: if stopped_early { last_examined_seq } else { None },
+        })
     }
 
-    pub fn history_message_inputs(&self, step: EntityId) -> Result<Vec<String>> {
+    /// 步骤选中的原始输入。原始事件必须与链接的 raw_event_id 对应同一 session 的同一 seq，
+    /// 且链接位置落在 branch 在 through 下的可见祖先前缀内（兼容分叉继承输入）。
+    pub fn history_message_inputs(
+        &self,
+        branch: EntityId,
+        step: EntityId,
+        through: i64,
+    ) -> Result<Vec<String>> {
         let conn = self.ledger.conn.lock();
+        let lineage = branch_lineage(&conn, branch)?;
+        let visible_step = conn
+            .query_row(
+                "SELECT branch_id,step_no FROM subject_steps WHERE step_id=?1",
+                [step.to_string()],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)),
+            )
+            .optional()?
+            .and_then(|(b, n)| b.parse::<EntityId>().ok().map(|b| (b, n)))
+            .is_some_and(|(b, n)| {
+                lineage
+                    .iter()
+                    .any(|s| s.branch_id == b && s.max_step_no.is_none_or(|max| n <= max))
+            });
+        if !visible_step {
+            return Ok(Vec::new());
+        }
+        let segments = history_segments(&conn, branch, 0, through)?;
         let mut stmt = conn.prepare_cached(
-            "SELECT e.data FROM subject_raw_inputs i JOIN session_events e ON e.event_id=i.raw_event_id AND e.session_id=i.session_id
-             JOIN subject_steps s ON s.step_id=i.step_id AND s.branch_id=i.session_id
+            "SELECT i.session_id,i.seq,e.session_id,e.seq,e.data FROM subject_raw_inputs i
+             JOIN session_events e ON e.event_id=i.raw_event_id
              WHERE i.step_id=?1 AND e.event_type='user' ORDER BY i.seq",
         )?;
-        Ok(stmt
-            .query_map([step.to_string()], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?)
+        let rows = stmt
+            .query_map([step.to_string()], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::new();
+        for (i_session, i_seq, e_session, e_seq, data) in rows {
+            if i_session != e_session || i_seq != e_seq {
+                continue;
+            }
+            let Ok(session) = i_session.parse::<EntityId>() else {
+                continue;
+            };
+            if segments
+                .iter()
+                .any(|(scope, lo, hi)| *scope == session && i_seq >= *lo && i_seq <= *hi)
+            {
+                out.push(data);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 原始事件的真实 role（与 event_summary 的 role、history.query 的 roles 筛选同源），
+    /// 以 source_event_id 和 raw_event_id 双键索引供 S0 输入查询。
+    pub fn history_input_roles(
+        &self,
+        step: EntityId,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT i.source_event_id,i.raw_event_id,e.role FROM subject_raw_inputs i
+             JOIN session_events e ON e.event_id=i.raw_event_id WHERE i.step_id=?1",
+        )?;
+        let rows = stmt.query_map([step.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        let mut map = std::collections::HashMap::new();
+        for row in rows {
+            let (source, raw, role) = row?;
+            map.entry(source).or_insert_with(|| role.clone());
+            map.entry(raw).or_insert(role);
+        }
+        Ok(map)
     }
 
     /// 在每个分叉点同时限制祖先的步骤和事件，不能越过冻结的父分支前缀。
@@ -169,25 +282,48 @@ impl Store {
             return Ok(None);
         };
         let current = segment.cumulative_step_offset + n;
+        let segments = history_segments(&conn, branch, 0, through)?;
+        let segment_bounds = |b: EntityId| -> Option<(i64, i64)> {
+            segments
+                .iter()
+                .find(|(sb, _, _)| *sb == b)
+                .map(|(_, lo, hi)| (*lo, *hi))
+        };
         let adjacent = |pos: u64| -> Result<Option<EntityId>> {
             let Some(seg) = lineage
                 .iter()
                 .rev()
-                .find(|s| pos > s.cumulative_step_offset)
+                .find(|s| {
+                    pos > s.cumulative_step_offset
+                        && s.max_step_no.is_none_or(|max| pos - s.cumulative_step_offset <= max)
+                })
             else {
                 return Ok(None);
             };
-            let id: Option<String> = conn.query_row(
-                "SELECT step_id FROM subject_steps WHERE branch_id=?1 AND step_no=?2 AND state='committed'",
-                params![seg.branch_id.to_string(), pos-seg.cumulative_step_offset], |row|row.get(0),
-            ).optional()?;
+            let Some((lo, hi)) = segment_bounds(seg.branch_id) else {
+                return Ok(None);
+            };
+            // 前后相邻步骤同样必须在 through 的可见事件范围内已经落账，封存后新提交的步骤不出现。
+            let sql = format!(
+                "SELECT s.step_id FROM subject_steps s WHERE s.branch_id=?1 AND s.step_no=?2 AND s.state='committed'
+                 AND EXISTS (SELECT 1 FROM session_events e WHERE e.session_id=?1 AND e.seq BETWEEN ?3 AND ?4
+                     AND e.event_type='assistant' AND json_valid(e.data) AND {EVENT_STEP}=s.step_id) LIMIT 1"
+            );
+            let id: Option<String> = conn
+                .query_row(
+                    &sql,
+                    params![seg.branch_id.to_string(), pos - seg.cumulative_step_offset, lo, hi],
+                    |row| row.get(0),
+                )
+                .optional()?;
             Ok(id.map(|s| s.parse()).transpose()?)
         };
         let previous = adjacent(current.saturating_sub(1))?;
         let next = adjacent(current.saturating_add(1))?;
-        let segment = history_segments(&conn, branch, 0, through)?
-            .into_iter()
-            .find(|(b, _, _)| *b == scope);
+        let segment = segments
+            .iter()
+            .find(|(b, _, _)| *b == scope)
+            .map(|(b, lo, hi)| (*b, *lo, *hi));
         drop(conn);
         let Some((_, lo, mut hi)) = segment else {
             return Ok(None);

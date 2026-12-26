@@ -133,6 +133,9 @@ pub struct StepInspect {
     pub tool_calls: Vec<shenko_types::output::ProviderToolCall>,
     #[serde(skip)]
     pub model: Option<String>,
+    /// 模型回执超过 4 MiB 详情上限而未解码；调用方不得把空思考当作完整结果返回。
+    #[serde(skip)]
+    pub outcome_oversized: bool,
     pub inputs: Vec<StepPerturbation>,
     pub system_prompts: Vec<StepSystemPrompt>,
     pub controls: Vec<Value>,
@@ -1163,6 +1166,10 @@ impl Store {
         };
 
         // 1. Model outcome -> stop_reason, usage, verbatim reasoning (separate from prose).
+        let outcome_oversized = step
+            .model_outcome_ref
+            .as_ref()
+            .is_some_and(|reference| reference.bytes > 4 * 1024 * 1024);
         let (stop_reason, usage, reasoning, reasoning_only, tool_calls, model) = step
             .model_outcome_ref
             .as_ref()
@@ -1253,6 +1260,7 @@ impl Store {
             usage,
             tool_calls,
             model,
+            outcome_oversized,
             inputs,
             system_prompts,
             controls,
