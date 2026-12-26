@@ -1,6 +1,6 @@
 import { message as m, resolveMessage, type LocalizedText } from './messages';
 import { compareSubmissionOrder, type BuildManifest, type ConfigEntryView, type IdentityView, type OwnerState, type StepInspectDto, type Submission, type SubmissionCursor, type SubmissionPayload, type TaskSummary, type UiState } from './projection';
-import { isAttentionTask, isDelegation } from './threads';
+import { isAttentionTask } from './threads';
 import { isObject, validRevision } from './live-validation';
 import { singleFlight } from './single-flight';
 import { UiApi } from './ui-api';
@@ -342,9 +342,9 @@ export class LiveReadModels {
           && typeof row.role === 'string' && typeof row.kind === 'string' && typeof row.state === 'string')) {
         throw new Error('invalid tasks');
       }
-      // 普通任务随页更替，只有完整的委派快照才能撤下旧会话。
+      // Inspect 也显示不生成会话的委派，快照完整性按任务角色核对。
       const previous = this.state.tasks?.subject_id === data.subject_id ? this.state.tasks.items ?? [] : [];
-      const children = new Map(previous.filter(isDelegation).map(task => [task.task_id, task]));
+      const children = new Map(previous.filter(task => task.role === 'delegation').map(task => [task.task_id, task]));
       const items = (data.items as TaskSummary[]).map(row => {
         const child = children.get(row.task_id);
         if (!child || row.role !== child.role || row.kind !== child.kind) return row;
@@ -352,7 +352,13 @@ export class LiveReadModels {
         // 冻结输入暂时无法读取时，保持原团队与会话标识，状态仍从新行取。
         return { ...row, team: row.team ?? child.team, name: row.name ?? child.name, goal: row.goal ?? child.goal };
       });
-      if (children.size && data.delegations_complete !== true) throw new Error('incomplete delegations');
+      if (data.delegations_complete !== true) {
+        if (children.size) throw new Error('incomplete delegations');
+        const ids = new Set(items.map(task => task.task_id));
+        if (items.some(task => task.parent_task_id && !ids.has(task.parent_task_id))) {
+          throw new Error('missing task parent');
+        }
+      }
       const sig = items.map((item) => `${item.task_id}:${item.state}:${item.terminal_at ?? ''}`).join('|');
       if (this.lastTaskSignature && sig !== this.lastTaskSignature) {
         this.state.conversations_revision += 1;
