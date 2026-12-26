@@ -2,15 +2,15 @@
   "schema_version": 1,
   "upstream": {
     "repository": "https://github.com/Proto-UI/Proto-UI.git",
-    "commit": "364c785b090c91ef6010b8f40af14709fb78d99a",
+    "commit": "f947e99011c27538c52c9c0e695da574ff7b63d3",
     "previous_reviewed_commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
-    "source_checkout": "/home/ezra/projects/proto-ui-pin-1d91810f",
+    "source_checkout": "/home/ezra/projects/proto-ui-viewport-pref-20261226",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/home/ezra/projects/proto-ui-public-closure-364c.json",
-      "receipt_sha256": "99f15485542706c08d98e25eb7db516c0b9f4f37307c41085067bc776c857ee2"
+      "receipt_path": "/home/ezra/projects/proto-ui-public-closure-f947.json",
+      "receipt_sha256": "25696ef9b626d94ccdd989ddb230e206737a29098685d62cfc63ebd035ae951f"
     }
   },
   "packages": [
@@ -19,10 +19,8 @@
     "@proto.ui/cli@0.4.0-alpha.0"
   ],
   "adopted_families": [
-    "textarea",
     "scroll-area",
     "message-scroller",
-    "input",
     "resizable",
     "tree",
     "tabs",
@@ -74,6 +72,20 @@
         "source_sha256": "0c32ac93bc7848338b3733a3450b4ee8b14033a443f6e35dfda88fdc42330b33"
       },
       {
+        "prototype": "shadcn-input-root",
+        "owner": "proto-ui",
+        "family": "input",
+        "source": "packages/prototypes/shadcn/src/input/root.proto.ts",
+        "source_sha256": "0cb6b907552defedfa6d16a25279d58dde4ea175fb9dc72379d358e45df6e0e6"
+      },
+      {
+        "prototype": "shadcn-textarea-root",
+        "owner": "proto-ui",
+        "family": "textarea",
+        "source": "packages/prototypes/shadcn/src/textarea/root.proto.ts",
+        "source_sha256": "a0158481faffa17a71d79102c13510ae85930389d6cea3e491bb45096d9d0945"
+      },
+      {
         "prototype": "shadcn-card-root",
         "owner": "proto-ui",
         "family": "card",
@@ -118,16 +130,10 @@
     ],
     "adapter": [
       {
-        "family": "textarea"
-      },
-      {
         "family": "scroll-area"
       },
       {
         "family": "message-scroller"
-      },
-      {
-        "family": "input"
       },
       {
         "family": "resizable"
@@ -152,10 +158,8 @@
     "style_profile": "rhea (explicit); no Shadow split profile",
     "source_assets": [
       "packages/adapters/react/dist/index.js",
-      "packages/prototypes/shadcn/dist/textarea/index.js",
       "packages/prototypes/shadcn/dist/scroll-area/index.js",
       "packages/prototypes/shadcn/dist/message-scroller/index.js",
-      "packages/prototypes/shadcn/dist/input/index.js",
       "packages/prototypes/shadcn/dist/resizable/index.js",
       "packages/prototypes/shadcn/dist/tree/index.js",
       "packages/prototypes/shadcn/dist/tabs/index.js",
@@ -172,7 +176,7 @@
   "compiler": {
     "status": "compiled",
     "runtime_imported": false,
-    "note": "Shenko's own Prototypes (web/prototypes) and the pinned upstream shadcn Card and ToggleGroup parts are written with the 0.4 author API and compiled to React by the pinned upstream compiler before every check and build. The remaining adopted families still run through adapter-react, because the upstream compiler does not compile all their parts yet."
+    "note": "Shenko's own Prototypes (web/prototypes) and the pinned upstream shadcn Input, Textarea, Card and ToggleGroup parts are written with the 0.4 author API and compiled to React by the pinned upstream compiler before every check and build. The remaining adopted families still run through adapter-react, because the upstream compiler does not compile all their parts yet."
   },
   "toolchain": {
     "node": "v24.22.1",
@@ -182,15 +186,15 @@
     "react_dom": "19.3.1"
   },
   "web_root": "/home/ezra/projects/shenko-proto04-20261226/crates/shenko-ui/web",
-  "built_at": "2026-12-26T02:50:39.206Z",
+  "built_at": "2026-12-26T03:40:51.333Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1531924,
-      "sha256": "54d78d6612721502407bd7a79d452affccd9a35e800529a74012ba22333ae0ba"
+      "bytes": 1543687,
+      "sha256": "cb923927b2ba812223bdb32cf7bb6c33ffdb2c17a8b8e996dfe2c24cd404f421"
     },
     "chunks/chunk-QMYSRANW.js": {
       "bytes": 84575,

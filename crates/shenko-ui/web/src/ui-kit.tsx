@@ -4,7 +4,6 @@ import { createPortal } from 'react-dom';
 import { createReactAdapter, type ReactAdapterHandle } from '@proto.ui/adapter-react';
 import { defineAsHook, definePrototype } from '@proto.ui/core';
 import { asScrollSurface } from '@proto.ui/hooks';
-import { shadcnTextareaRoot } from '@proto.ui/prototypes-shadcn/textarea';
 import {
   shadcnScrollAreaRoot,
   shadcnScrollAreaViewport,
@@ -17,7 +16,6 @@ import {
   type ShadcnMessageScrollerViewportProps,
   type MessageScrollerViewportExposes,
 } from '@proto.ui/prototypes-shadcn/message-scroller';
-import { shadcnInputRoot } from '@proto.ui/prototypes-shadcn/input';
 import {
   shadcnResizableRoot,
   shadcnResizablePanel,
@@ -61,10 +59,11 @@ export { ShadcnCardContent as CardContent } from '../generated/prototypes/Shadcn
 export { ShadcnCardFooter as CardFooter } from '../generated/prototypes/ShadcnCardFooter';
 export { ShadcnToggleGroupRoot as ToggleGroupRoot } from '../generated/prototypes/ShadcnToggleGroupRoot';
 export { ShadcnToggleGroupItem as ToggleGroupItem } from '../generated/prototypes/ShadcnToggleGroupItem';
+export { ShadcnInputRoot as ProtoInput } from '../generated/prototypes/ShadcnInputRoot';
+export { ShadcnTextareaRoot as ProtoTextarea } from '../generated/prototypes/ShadcnTextareaRoot';
 
 // The adopted upstream families run through the official runtime adapter.
 const adapt = createReactAdapter({ ...React, createPortal });
-export const ProtoTextarea = adapt(shadcnTextareaRoot);
 export const ScrollRoot = adapt(shadcnScrollAreaRoot);
 export const ScrollScrollbar = adapt(shadcnScrollAreaScrollbar);
 export const ScrollThumb = adapt(shadcnScrollAreaThumb);
@@ -171,7 +170,6 @@ export const ReadingViewport = React.forwardRef<ReadingViewportHandle, React.Com
     return <AdaptedReadingViewport {...props} ref={child} />;
   },
 );
-export const ProtoInput = adapt(shadcnInputRoot);
 export const ResizableRoot = adapt(shadcnResizableRoot);
 export const ResizablePanel = adapt(shadcnResizablePanel);
 export const ResizableHandle = adapt(shadcnResizableHandle);

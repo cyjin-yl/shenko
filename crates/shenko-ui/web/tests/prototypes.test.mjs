@@ -10,10 +10,10 @@ const output = await build({
     contents: `import { createElement as h } from 'react';
       import { renderToStaticMarkup } from 'react-dom/server';
       import { Button, Toggle, DisclosureRoot, DisclosureTrigger, DisclosureContent, MessageBubble,
-        CardRoot, CardHeader, CardContent, ToggleGroupRoot, ToggleGroupItem } from './src/ui-kit.tsx';
+        CardRoot, CardHeader, CardContent, ToggleGroupRoot, ToggleGroupItem, ProtoInput, ProtoTextarea } from './src/ui-kit.tsx';
       export const html = (...args) => renderToStaticMarkup(h(...args));
       export { h, Button, Toggle, DisclosureRoot, DisclosureTrigger, DisclosureContent, MessageBubble,
-        CardRoot, CardHeader, CardContent, ToggleGroupRoot, ToggleGroupItem };`,
+        CardRoot, CardHeader, CardContent, ToggleGroupRoot, ToggleGroupItem, ProtoInput, ProtoTextarea };`,
     resolveDir: webRoot, sourcefile: 'prototypes-consumer.tsx', loader: 'tsx',
   },
   bundle: true, write: false, format: 'cjs', platform: 'node', jsx: 'automatic', tsconfig: `${webRoot}/tsconfig.json`,
@@ -23,7 +23,7 @@ const output = await build({
 const module = { exports: {} };
 new Function('module', 'exports', 'require', output.outputFiles[0].text)(module, module.exports, process.getBuiltinModule('node:module').createRequire(import.meta.url));
 const { html, h, Button, Toggle, DisclosureRoot, DisclosureTrigger, DisclosureContent, MessageBubble,
-  CardRoot, CardHeader, CardContent, ToggleGroupRoot, ToggleGroupItem } = module.exports;
+  CardRoot, CardHeader, CardContent, ToggleGroupRoot, ToggleGroupItem, ProtoInput, ProtoTextarea } = module.exports;
 
 test('the controls render their roles, states and Shenko styles', () => {
   const send = html(Button, { size: 'icon', place: 'send', label: 'Send', disabled: true }, 'x');
@@ -51,4 +51,23 @@ test('compiled upstream Card and ToggleGroup keep their classes and semantics', 
   assert.match(group, /aria-label="Views"/);
   assert.match(group, /class="[^"]*\btab-switch\b/);
   assert.match(group, /class="[^"]*\btab-item\b/);
+});
+
+test('compiled upstream Input and Textarea keep their native roles and styles', () => {
+  const input = html(ProtoInput, {
+    styleProfile: 'rhea', className: 'input is-mono', value: 'draft', placeholder: 'new',
+    ariaLabel: 'Config value', labelledBy: 'config-label'
+  });
+  assert.match(input, /<input\b/);
+  assert.match(input, /role="textbox"/);
+  assert.match(input, /aria-label="Config value"/);
+  assert.match(input, /class="[^"]*\binput\b[^"]*\bis-mono\b/);
+  const textarea = html(ProtoTextarea, {
+    styleProfile: 'rhea', className: 'composer-input', value: 'message', rows: 2,
+    ariaLabel: 'Message'
+  });
+  assert.match(textarea, /<textarea\b/);
+  assert.match(textarea, /role="textbox"/);
+  assert.match(textarea, /aria-label="Message"/);
+  assert.match(textarea, /class="[^"]*\bcomposer-input\b/);
 });

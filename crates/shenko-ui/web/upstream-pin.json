@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/Proto-UI/Proto-UI.git",
-  "commit": "364c785b090c91ef6010b8f40af14709fb78d99a",
+  "commit": "f947e99011c27538c52c9c0e695da574ff7b63d3",
   "migrated_from": "206da75b4772e676dde10ac4f171ce66b628afcf",
   "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
   "packages": [
@@ -9,10 +9,8 @@
     "@proto.ui/cli@0.4.0-alpha.0"
   ],
   "adopted_families": [
-    "textarea",
     "scroll-area",
     "message-scroller",
-    "input",
     "resizable",
     "tree",
     "tabs",
@@ -29,6 +27,18 @@
     "transport-badge"
   ],
   "upstream_prototypes": [
+    {
+      "family": "input",
+      "prototype": "shadcn-input-root",
+      "component": "ShadcnInputRoot",
+      "source": "packages/prototypes/shadcn/src/input/root.proto.ts"
+    },
+    {
+      "family": "textarea",
+      "prototype": "shadcn-textarea-root",
+      "component": "ShadcnTextareaRoot",
+      "source": "packages/prototypes/shadcn/src/textarea/root.proto.ts"
+    },
     {
       "family": "card",
       "prototype": "shadcn-card-root",
@@ -68,6 +78,6 @@
   ],
   "compiler": {
     "status": "compiled",
-    "note": "Shenko's own Prototypes (web/prototypes) and the pinned upstream shadcn Card and ToggleGroup parts are written with the 0.4 author API and compiled to React by the pinned upstream compiler before every check and build. The remaining adopted families still run through adapter-react, because the upstream compiler does not compile all their parts yet."
+    "note": "Shenko's own Prototypes (web/prototypes) and the pinned upstream shadcn Input, Textarea, Card and ToggleGroup parts are written with the 0.4 author API and compiled to React by the pinned upstream compiler before every check and build. The remaining adopted families still run through adapter-react, because the upstream compiler does not compile all their parts yet."
   }
 }
