@@ -86,6 +86,18 @@ if args[:1] == ["api"]:
     sys.exit(0)
 
 if args[:2] == ["repo", "list"]:
+    if "large" in args:
+        repos = [
+            {
+                "nameWithOwner": f"acme/large-repo-{i}",
+                "isPrivate": i == 3,
+                "visibility": "PRIVATE" if i == 3 else "PUBLIC",
+                "description": "x" * 700,
+            }
+            for i in range(30)
+        ]
+        print(json.dumps(repos))
+        sys.exit(0)
     print(json.dumps([
         {"nameWithOwner": "acme/public-docs", "isPrivate": False, "visibility": "PUBLIC"},
         {"nameWithOwner": "acme/secret-core", "isPrivate": True, "visibility": "PRIVATE"},
@@ -391,7 +403,16 @@ class GitHubPluginTests(unittest.TestCase):
             self.assertTrue(listed["contains_private"])
             self.assertIsNotNone(listed["confidentiality_notice"])
 
-    def test_workdir_home_confinement_and_symlink_rejection(self):
+            # Large JSON (>20 KB) is inspected before display truncation: private repo is
+            # still detected and display output remains bounded.
+            large = server.github_read({"args": "repo list --json nameWithOwner,isPrivate,visibility,description large"})
+            self.assertTrue(large["contains_private"])
+            self.assertEqual(large["visibility"], "private")
+            self.assertIsNotNone(large["confidentiality_notice"])
+            self.assertIn("bytes left out", large["stdout"])
+            self.assertLessEqual(server._size(large), server.ANSWER_BYTES)
+
+    def test_workdir_home_confinement_symlink_and_managed_home_root(self):
         escape_link = self.managed_home / "escape-link"
         escape_link.symlink_to(self.outside_dir)
         inner_link = self.managed_home / "inner-link"
@@ -416,7 +437,7 @@ class GitHubPluginTests(unittest.TestCase):
                 with self.assertRaises(server.Refused, msg=f"expected refusal for workdir={bad_wd}"):
                     server.github_read({"args": "pr view 1 -R acme/public-docs", "workdir": bad_wd})
 
-    def test_symlinked_managed_home_root_is_rejected_before_resolution(self):
+        # A symlinked <data-dir>/home root must be refused before canonicalization.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             data_dir = root / "plugins" / "github" / "data"
@@ -429,7 +450,9 @@ class GitHubPluginTests(unittest.TestCase):
                     server.resolve_workdir("/home/project")
                 self.assertIn("symlink", str(ctx.exception))
 
-    def test_manifest_and_cognition_unit_bounds(self):
+    def test_manifest_cognition_bounds_and_mcp_stdio_roundtrip(self):
+        import subprocess
+
         plugin_dir = Path(__file__).resolve().parents[1] / "github"
         manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema"], "shenko.plugin.v1")
@@ -444,10 +467,6 @@ class GitHubPluginTests(unittest.TestCase):
                 card = line.split(":", 1)[1].strip()
                 self.assertLessEqual(len(card.encode("utf-8")), 512, "capability_card exceeds MAX_CARD_BYTES")
 
-
-    def test_mcp_stdio_roundtrip(self):
-        import subprocess
-        plugin_dir = Path(__file__).resolve().parents[1] / "github"
         env = {
             "PATH": f"{self.mock_gh.parent}:{os.environ.get('PATH', '')}",
             "HOME": str(self.root / "fake-home"),

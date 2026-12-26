@@ -419,7 +419,7 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
 - **凭据隔离、脱敏与私有仓库可见性标注（K9 知情权）**：
   - 默认始终使用 `<data-dir>/plugins/github/data/gh-config`（`0700`）作为 `GH_CONFIG_DIR`，并支持插件数据目录下的 `token` 文件（`0600`）仅向 `gh` 子进程环境注入；除非在 `config.json` 中显式设置 `"use_host_config": true`，绝不静默回退到宿主 `~/.config/gh`。
   - 所有输出与错误信息均自动擦除 `gh[pousr]_`、`github_pat_` 与已加载 token 原文；调用 `gh auth token` 不输出原始凭据，只返回凭据已隔离的说明。
-  - 对命中的 `[HOST/]OWNER/REPO` 做尽力而为的只读可见性探测与有界 TTL 缓存（保留有效 GitHub 主机名：`gh api --hostname <host>` 与含主机名的缓存键，非 `github.com` 主机在 `repo` 中以 `[HOST/]OWNER/REPO` 呈现，避免企业仓库被误判为同名公开仓库），同时检查 `repo list`/`search` 等 JSON 输出中的私有标记；在返回结构中携带 `repo`、`visibility`、`contains_private`，并在涉及 `private`/`internal` 内容时附带客观的 `confidentiality_notice`（不拦截命令执行）。
+  - 对命中的 `[HOST/]OWNER/REPO` 做尽力而为的只读可见性探测与有界 TTL 缓存（保留有效 GitHub 主机名：`gh api --hostname <host>` 与含主机名的缓存键，非 `github.com` 主机在 `repo` 中以 `[HOST/]OWNER/REPO` 呈现，避免企业仓库被误判为同名公开仓库），同时检查 `repo list`/`search` 等 JSON 输出（在显示截断前对有界原始 stdout 流进行解析）中的私有标记；在返回结构中携带 `repo`、`visibility`、`contains_private`，并在涉及 `private`/`internal` 内容时附带客观的 `confidentiality_notice`（不拦截命令执行）。
 - **只读 WebUI 镜头与随包认知单元**：
   - 提供只读 `GitHub` 镜头（展示 `gh` 状态、脱敏账号/权限范围、私有保密提醒与最近命令）。
   - 随包提供可单独启停、可由主体修订的 `awareness.github-private-boundaries`（`plugins/github/cognition/github-private-boundaries.md`），引导主体在外部群聊、陌生私聊与公开 Issue/PR 中不外泄私有仓库名称与细节，同时避免对网页直聊中的 `user` 本人或公开仓库过度拒答。

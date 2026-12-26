@@ -28,6 +28,9 @@ MANAGED_HOME_OVERRIDE: Path | None = None
 # A child sees up to 16 KiB of a tool result.
 ANSWER_BYTES = 14000
 KEPT = 6000
+# Bounded capture of the raw stream used to inspect JSON privacy metadata
+# before display truncation is applied.
+PRIVACY_SCAN_BYTES = 1048576
 MAX_STDIN_BYTES = 262144
 DEFAULT_VISIBILITY_TTL = 600
 MAX_VISIBILITY_CACHE = 512
@@ -678,10 +681,10 @@ def inspect_json_for_privacy(stdout_text: str) -> tuple[bool, str | None]:
 
 
 class Kept:
-    """The beginning and the end of a stream of any length."""
+    """The beginning, a bounded raw scan window, and the end of a stream of any length."""
 
     def __init__(self, stream):
-        self.head, self.tail, self.size = b"", b"", 0
+        self.head, self.tail, self.scan, self.size = b"", b"", bytearray(), 0
         self.reader = threading.Thread(target=self._read, args=(stream,), daemon=True)
         self.reader.start()
 
@@ -692,11 +695,18 @@ class Kept:
                 room = KEPT - len(self.head)
                 self.head, rest = self.head + piece[:room], piece[room:]
                 self.tail = (self.tail + rest)[-KEPT:]
+                scan_room = PRIVACY_SCAN_BYTES - len(self.scan)
+                if scan_room > 0:
+                    self.scan.extend(piece[:scan_room])
         finally:
             try:
                 stream.close()
             except OSError:
                 pass
+
+    def scan_text(self) -> str:
+        """Raw stream bytes (up to PRIVACY_SCAN_BYTES) before any display truncation."""
+        return bytes(self.scan).decode("utf-8", errors="replace")
 
     def text(self, limit: int) -> str:
         half = limit // 2
@@ -954,8 +964,10 @@ def _execute_gh(arguments: dict[str, Any], *, read_only: bool) -> dict[str, Any]
     if target:
         visibility = lookup_repo_visibility(gh_bin, target, env, _visibility_ttl(config))
 
-    raw_stdout_full = out.text(KEPT * 2)
-    json_private, json_vis = inspect_json_for_privacy(raw_stdout_full)
+    # Inspect privacy metadata on the original bounded stream BEFORE display
+    # truncation can insert an omission marker and invalidate JSON.
+    raw_stdout_scan = out.scan_text()
+    json_private, json_vis = inspect_json_for_privacy(raw_stdout_scan)
     if visibility == "unknown" and json_vis is not None:
         visibility = json_vis
     contains_private = visibility in {"private", "internal"} or json_private
