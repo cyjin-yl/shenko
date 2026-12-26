@@ -567,19 +567,17 @@ impl<'a> HomeCheckpointStore<'a> {
             let mut excluded_secret_paths = Vec::new();
             let known = previous.as_ref().and_then(|manifest| manifest.mounts.get(guest));
             let exclude_secrets = guest == crate::HOME_GUEST_PATH;
-            capture_dir(
-                self.cas,
-                admitted.dir(),
+            let mut ctx = CaptureContext {
+                cas: self.cas,
                 known,
-                "",
-                0,
                 exclude_secrets,
-                &custom_excludes,
-                &mut entries,
-                &mut excluded_secret_paths,
-                &mut stats,
-            )
-            .with_context(|| format!("capture {guest} at {}", dir.display()))?;
+                custom_excludes: &custom_excludes,
+                entries: &mut entries,
+                excluded_secret_paths: &mut excluded_secret_paths,
+                stats: &mut stats,
+            };
+            capture_dir(&mut ctx, admitted.dir(), "", 0)
+                .with_context(|| format!("capture {guest} at {}", dir.display()))?;
             excluded_secret_paths.sort();
             excluded_secret_paths.dedup();
             mounts.insert(
@@ -948,18 +946,21 @@ struct CaptureStats {
     bytes: u64,
 }
 
-#[allow(clippy::too_many_arguments)]
+struct CaptureContext<'a> {
+    cas: &'a ContentStore,
+    known: Option<&'a MountTree>,
+    exclude_secrets: bool,
+    custom_excludes: &'a [String],
+    entries: &'a mut BTreeMap<String, CheckpointEntry>,
+    excluded_secret_paths: &'a mut Vec<String>,
+    stats: &'a mut CaptureStats,
+}
+
 fn capture_dir(
-    cas: &ContentStore,
+    ctx: &mut CaptureContext<'_>,
     dir: &Dir,
-    known: Option<&MountTree>,
     prefix: &str,
     depth: usize,
-    exclude_secrets: bool,
-    custom_excludes: &[String],
-    entries: &mut BTreeMap<String, CheckpointEntry>,
-    excluded_secret_paths: &mut Vec<String>,
-    stats: &mut CaptureStats,
 ) -> Result<()> {
     if depth > MAX_TREE_DEPTH {
         bail!(
@@ -975,15 +976,15 @@ fn capture_dir(
         })?;
         let rel = rel_join(prefix, name);
         validate_rel(&rel)?;
-        if exclude_secrets
-            && shenko_store::home_store::is_secret_excluded_with_custom(&rel, custom_excludes)
+        if ctx.exclude_secrets
+            && shenko_store::home_store::is_secret_excluded_with_custom(&rel, ctx.custom_excludes)
         {
             // Decision 0015 §8: secret/credential paths stay out of immutable
             // checkpoints; record only the path name, never its contents.
-            excluded_secret_paths.push(rel);
+            ctx.excluded_secret_paths.push(rel);
             continue;
         }
-        if entries.len() >= MAX_TREE_ENTRIES {
+        if ctx.entries.len() >= MAX_TREE_ENTRIES {
             bail!(
                 "HOME_CHECKPOINT_UNSUPPORTED: more than {MAX_TREE_ENTRIES} entries below the mount"
             );
@@ -997,7 +998,7 @@ fn capture_dir(
             let target = target.to_str().ok_or_else(|| {
                 anyhow!("HOME_CHECKPOINT_UNSUPPORTED: non-UTF-8 link target at {rel:?}")
             })?;
-            entries.insert(
+            ctx.entries.insert(
                 rel,
                 CheckpointEntry {
                     kind: CheckpointEntryKind::Symlink,
@@ -1008,20 +1009,9 @@ fn capture_dir(
                 },
             );
         } else if file_type.is_dir() {
-            entries.insert(rel.clone(), CheckpointEntry::directory(entry_mode(&metadata)));
+            ctx.entries.insert(rel.clone(), CheckpointEntry::directory(entry_mode(&metadata)));
             let child = dir.open_dir(name).with_context(|| format!("open {rel:?}"))?;
-            capture_dir(
-                cas,
-                &child,
-                known,
-                &rel,
-                depth + 1,
-                exclude_secrets,
-                custom_excludes,
-                entries,
-                excluded_secret_paths,
-                stats,
-            )?;
+            capture_dir(ctx, &child, &rel, depth + 1)?;
         } else if file_type.is_file() {
             // The file is read through the admitted handle. A file whose
             // identity changes underneath the capture makes the view unstable,
@@ -1035,7 +1025,8 @@ fn capture_dir(
                 digest: Digest::blake3(b""),
                 target: None,
             };
-            let known_file = known
+            let known_file = ctx
+                .known
                 .and_then(|tree| tree.entries.get(&rel))
                 .filter(|entry| entry.kind == CheckpointEntryKind::File && entry.bytes == recorded.bytes);
             let unchanged = match known_file {
@@ -1044,14 +1035,15 @@ fn capture_dir(
                     hash.update_reader(&mut file).with_context(|| format!("read {rel:?}"))?;
                     file.rewind().with_context(|| format!("rewind {rel:?}"))?;
                     entry.digest.0 == format!("blake3:{}", hash.finalize().to_hex())
-                        && cas.verify_object(&entry.object_ref()).is_ok()
+                        && ctx.cas.verify_object(&entry.object_ref()).is_ok()
                 }
                 None => false,
             };
             if let Some(entry) = known_file.filter(|_| unchanged) {
                 recorded.digest = entry.digest.clone();
             } else {
-                let sealed = cas
+                let sealed = ctx
+                    .cas
                     .seal_reader(
                         &mut file,
                         FILE_MEDIA_TYPE,
@@ -1060,8 +1052,8 @@ fn capture_dir(
                         CODEC_MAJOR,
                     )
                     .map_err(|error| anyhow!("seal {rel:?}: {error}"))?;
-                stats.objects += 1;
-                stats.bytes += sealed.object.bytes;
+                ctx.stats.objects += 1;
+                ctx.stats.bytes += sealed.object.bytes;
                 recorded.bytes = sealed.object.bytes;
                 recorded.digest = sealed.object.digest;
             }
@@ -1072,7 +1064,7 @@ fn capture_dir(
                 file_identity(&after) == before,
                 "HOME_CHECKPOINT_UNSTABLE: {rel:?} changed while it was captured; capture a quiescent home"
             );
-            entries.insert(rel, recorded);
+            ctx.entries.insert(rel, recorded);
         } else {
             bail!(
                 "HOME_CHECKPOINT_UNSUPPORTED: {rel:?} is a special file; \"/home\" and \"/memory\" checkpoints cover regular files, directories and symbolic links only"
