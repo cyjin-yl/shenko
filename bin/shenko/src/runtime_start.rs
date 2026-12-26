@@ -541,11 +541,12 @@ pub(crate) async fn start(
         authority_runtime.request_shutdown();
         return Ok(());
     };
-    runtime_publications::spawn(
+    let publication_consumer = runtime_publications::spawn(
         &channel_services.registry, &store, agent_id, data_dir.join("home"), consumer_cancel, &cancel, &gate,
     );
     let subject_live = Arc::clone(&live);
-    let cancel_subject = cancel.clone();
+    let subject_stop = cancel.child_token();
+    let cancel_subject = subject_stop.clone();
     let subject_store = Arc::clone(&store);
     let subject_driver = update_runtime::SubjectDriver::new(Arc::clone(&handoff_participants));
     let mut subject_task = host_stop.start_if_running(|| {
@@ -566,6 +567,7 @@ pub(crate) async fn start(
         node_sync::observe(&data_dir, &store, runtime_instance, primary_fence.as_ref())
     } else { Ok(()) };
     let mut subject_finished = false;
+    let mut graceful = false;
     let runtime_result: Result<()> = if observation.is_err() { observation } else { tokio::select! {
         _result = async {
             match &mut subject_task {
@@ -584,8 +586,7 @@ pub(crate) async fn start(
         _result = host_stop.wait() => {
             match _result {
                 Ok(()) => {
-                    authority_runtime.request_shutdown();
-                    info!("shutdown signal; settling subject at a recoverable boundary");
+                    graceful = !cancel.is_cancelled() && !consumer_cancel.is_cancelled();
                     Ok(())
                 }
                 Err(error) => Err(error),
@@ -598,11 +599,16 @@ pub(crate) async fn start(
         },
     } };
     live.set_wired(false);
+    // 先停止主体发起新工作，最后一批已提交消息仍用原写者和原渠道结算。
+    subject_stop.cancel();
+    if let Some(inference) = &state.inference { inference.request_stop(); }
+    let drained = publication_consumer.stop(graceful.then_some(std::time::Duration::from_secs(3))).await;
+    if graceful { authority_runtime.request_shutdown(); }
+    let runtime_result = crate::runtime_host::with_cleanup(runtime_result, drained, "publication settlement");
     // Signal expected delivery shutdown before closing the receiver.
     // Durable consumers retain their separate settlement lifetime.
     cancel.cancel();
     native_child.request_stop();
-    if let Some(inference) = &state.inference { inference.request_stop(); }
     subject_inbox.close().await;
     let result = if !subject_finished && let Some(mut subject_task) = subject_task {
         // The loop leaves its wait without abandoning the broker's receipt.

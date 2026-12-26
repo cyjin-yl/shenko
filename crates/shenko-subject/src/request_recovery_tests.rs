@@ -1238,6 +1238,7 @@ async fn s1_commit_skips_already_terminally_disposed_lineage_events_in_frozen_s0
         &outcome,
         strict_input.offered_tools.as_deref().unwrap(),
         &crate::native_output::DecisionContext {
+            child_only: &[],
             channels: &strict_subject.channels,
             events: &strict_input.events,
             wait: None,
@@ -5200,6 +5201,83 @@ async fn rejected_correction_cross_endpoint_chain_filters_limit_by_endpoint() ->
     worker_a.abort();
     server_b.abort();
     worker_b.abort();
+    drop(store);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_retry_surfaces_real_reason_and_retires_cleanly_without_false_uncommitted_alarm()
+-> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let (_broker, handle) = broker();
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let attempt = arm(&mut subject).await;
+    let interrupted_step_id = subject.step.step_id;
+    store.mark_subject_request_dispatched(attempt.request_id)?;
+    store.journal_runtime_error(agent, shenko_store::RuntimeErrorContext {
+        kind: "inference_broker".into(),
+        message: "INFERENCE_OBSERVATION_STOPPED: local observation stopped during shutdown".into(),
+        extra: serde_json::json!({"request_id":attempt.request_id}),
+        ..Default::default()
+    });
+    receipt(&subject, &attempt, InferenceStatus::Failed, TerminationKind::Unknown);
+    let input = super::super::frozen_input(&store, &subject.step)?;
+    let mut step = subject.step.clone();
+    super::super::recover_awaiting_model(&mut subject, &mut step, &input)?;
+    super::super::retry_continuation(&mut subject, None, true)?;
+    let reason = super::super::retry_reason_summary(&subject, None)
+        .expect("retry_reason_summary should read DispatchLost reason");
+    assert!(
+        reason.contains("INFERENCE_OBSERVATION_STOPPED"),
+        "expected real shutdown reason, got: {reason}"
+    );
+
+    // Cleanly retire step 1 into a fresh same-step-number Planned replacement (as restart recovery does).
+    super::super::reselect_inference(
+        &mut subject,
+        shenko_store::subject_request::InferenceReselection::Interrupted(
+            "the original inference outcome is unknown",
+        ),
+    )?;
+    assert_eq!(subject.step.step_no, 1);
+    assert_ne!(subject.step.step_id, interrupted_step_id);
+    assert_eq!(subject.step.state, SubjectStepState::Planned);
+
+    // Settling the retired step's retry streak must NOT emit a false red `subject_retry_uncommitted` alarm.
+    let retry_streak = Some((chrono::Utc::now(), reason.clone(), 1));
+    super::super::journal_retry_settlement(
+        &subject,
+        1,
+        interrupted_step_id,
+        &Ok(None),
+        retry_streak,
+    );
+    let errors = store.recent_runtime_errors(agent, 20)?;
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.kind.as_deref() != Some("subject_retry_uncommitted")),
+        "clean same-step replacement must not emit subject_retry_uncommitted: {errors:?}"
+    );
+
+    // By contrast, a genuine error outcome on the active step still records `subject_retry_uncommitted`.
+    let active_step_id = subject.step.step_id;
+    super::super::journal_retry_settlement(
+        &subject,
+        1,
+        active_step_id,
+        &Err(shenko_types::error::ShenkoError::other("backend stalled")),
+        Some((chrono::Utc::now(), "backend stalled".into(), 2)),
+    );
+    let errors_after = store.recent_runtime_errors(agent, 20)?;
+    assert!(
+        errors_after
+            .iter()
+            .any(|error| error.kind.as_deref() == Some("subject_retry_uncommitted")),
+        "genuine uncommitted failure must still journal subject_retry_uncommitted: {errors_after:?}"
+    );
+    drop(subject);
     drop(store);
     std::fs::remove_dir_all(dir)?;
     Ok(())

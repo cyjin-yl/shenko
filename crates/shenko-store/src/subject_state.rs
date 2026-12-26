@@ -1008,7 +1008,7 @@ impl Store {
             ensure!(body.obligation_id != EntityId::nil() && body.obligation_id.to_string() == row.key,
                 "invalid obligation projection identity");
             if let Some(origin) = body.origin_event_id {
-                ensure!(rows.iter().any(|event| event.table == "inbox_events" && event.key == origin.to_string()),
+                ensure!(rows.iter().any(|event| matches!(event.table.as_str(), "inbox_events" | "session_events") && event.key == origin.to_string()),
                     "obligation origin event is missing");
             }
             let creator_row = steps.get(row.value("step_id").context("obligation creation step missing")?)

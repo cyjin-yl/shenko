@@ -61,6 +61,7 @@ struct ErrorsInput {
     #[serde(default)]
     from_seq: i64,
     to_seq: Option<i64>,
+    #[schemars(range(min = 1, max = 50))]
     limit: Option<usize>,
 }
 

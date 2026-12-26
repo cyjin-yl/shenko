@@ -89,6 +89,19 @@ const fixes = [
   ['async function OD(t,e,n,r,s){let i;try{i=await t.fs.readFile(e)}catch(l){return k(l),ee(`bash: ${e}: No such file or directory\n`,127)}',
     'async function OD(t,e,n,r,s){if(globalThis.__shenkoRunWasm){let w=await globalThis.__shenkoRunWasm(t,e,n,r);if(w)return w}' +
     'let i;try{i=await t.fs.readFile(e)}catch(l){return k(l),ee(`bash: ${e}: No such file or directory\n`,127)}'],
+  // Release executionScope outputBytes when redirection routes stdout/stderr
+  // to a file or /dev/null so batch file-writing loops never trip maxOutputSize.
+  ['let B=(e.internalOutputAccounting?.stdout??0)+(e.internalOutputAccounting?.stderr??0),C=G(h.stdout),g=G(h.stderr),w=Math.min(C,B);h.internalOutputAccounting={stdout:w,stderr:Math.min(g,B-w)},t.executionScope.accountResult(h,"redirection")',
+    'let B=(e.internalOutputAccounting?.stdout??0)+(e.internalOutputAccounting?.stderr??0),C=G(h.stdout),g=G(h.stderr),w=Math.min(C,B),z=Math.min(g,B-w),q=B-(w+z);q>0&&Rx(t.executionScope,q,"redirection"),h.internalOutputAccounting={stdout:w,stderr:z},t.executionScope.accountResult(h,"redirection")'],
+  // sed: propagate -E/-r extendedRegex to address regexes (/pattern/) so
+  // `sed -i -E '/^(A|B)=/ s/.../.../'` matches instead of silently no-oping,
+  // and accept BSD empty-suffix `sed -i "" ...`.
+  ['case Be.PATTERN:return this.advance(),{pattern:e.pattern||e.value};',
+    'case Be.PATTERN:return this.advance(),{pattern:e.pattern||e.value,extendedRegex:this.extendedRegex};'],
+  ['let o=Gf(Hf(i));return fe(o).test(r)',
+    'let o=Gf(t.extendedRegex?i:Hf(i));return fe(o).test(r)'],
+  ['else if(B==="-i"||B==="--in-place")o=!0;',
+    'else if(B==="-i"||B==="--in-place"){o=!0;if(B==="-i"&&m+1<t.length&&t[m+1]==="")m++}'],
 ];
 let text = readFileSync(file, "utf8");
 for (const [from, to] of fixes) {

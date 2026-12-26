@@ -1114,6 +1114,20 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
+    /// 在分页之前限定分支及终态回执的展示范围，避免旧回执挤掉新请求。
+    pub fn projected_task_cancellations(&self, head: &shenko_types::subject::SubjectBranchHead, limit: u32)
+        -> Result<Vec<(String, String, Option<String>)>>
+    {
+        let conn = self.ledger.conn.lock();
+        let mut query = conn.prepare_cached("SELECT i.intent_id,i.state,i.result_ref FROM subject_intents i
+            JOIN subject_steps s ON s.step_id=i.step_id
+            WHERE s.branch_id=?1 AND i.kind='task_cancel' AND (i.state!='settled' OR i.step_id=?2)
+            ORDER BY i.created_seq DESC,i.intent_id LIMIT ?3")?;
+        let rows = query.query_map(params![head.branch_id.0.to_string(), head.committed_step_id.map(|id| id.to_string()), limit],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn committed_intents(
         &self,
         kind: Option<&str>,
