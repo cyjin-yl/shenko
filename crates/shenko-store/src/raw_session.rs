@@ -1136,7 +1136,7 @@ impl Store {
             let found: Option<(String, i64)> = conn.query_row(
                 "SELECT raw_event_id, commit_seq FROM subject_raw_inputs
                  WHERE session_id=?1 AND source_event_id=?2 AND seq BETWEEN ?3 AND ?4
-                 ORDER BY seq LIMIT 1",
+                 ORDER BY seq, commit_seq LIMIT 1",
                 params![scope.to_string(), source_event_id.to_string(), lower, upper],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional().map_err(storage_error)?;
@@ -1262,10 +1262,10 @@ impl Store {
             return Err(ShenkoError::conflict("S0 staged input scope changed"));
         }
         let staged = staged_event_ids(tx, step.step_id)?;
-        if !context.input_raw_event_ids.iter().all(|id| staged.contains(id)) {
-            return Err(ShenkoError::conflict("S0 staged input scope/set changed"));
-        }
-        if staged.len() > context.input_raw_event_ids.len() {
+        // 后加入的原件可能沿用更早的 seq，须重投影，不能假设新链接只追加在尾部。
+        if staged.len() > context.input_raw_event_ids.len()
+            && context.input_raw_event_ids.iter().all(|id| staged.contains(id))
+        {
             return Err(ShenkoError::ResnapshotRequired {
                 reason: "S0 staged inputs appended during projection".into(),
             });

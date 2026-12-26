@@ -6,16 +6,19 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     crate::ledger::initialize_commit_log(conn)?;
     // Step 1 (v1): base schema, incl. the legacy `memory_entries` table.
     conn.execute_batch(SCHEMA_V1)?;
-    // Historical `commit-authority` receipts stay durable evidence (they are
-    // read by event id, not selected as pending subject input), but older
-    // installations wrote them with consumed=0. Mark them consumed so pending
-    // backlog accounting does not grow with every applied admission; this
-    // column is local state and excluded from cognition replication comparison.
-    conn.execute(
-        "UPDATE inbox_events SET consumed=1
-          WHERE consumed=0 AND kind='system_event' AND source='commit-authority'",
-        [],
+    // 首次安装索引时一并处理旧回执。每次启动都扫描所有历史回执会让重启越来越慢。
+    let indexed: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_inbox_agent_source_kind')",
+        [], |row| row.get(0),
     )?;
+    if !indexed {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS idx_inbox_agent_source_kind
+            ON inbox_events(agent_id, source, kind) WHERE kind='system_event';
+            UPDATE inbox_events SET consumed=1
+            WHERE consumed=0 AND kind='system_event' AND source='commit-authority';")?;
+        tx.commit()?;
+    }
     // Rebuildable call enumeration index; no raw fact or archive schema changes.
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_session_events_calls
         ON session_events(session_id, seq)
@@ -1110,8 +1113,6 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_agent ON inbox_events(agent_id, consumed, created_at);
-CREATE INDEX IF NOT EXISTS idx_inbox_agent_source_kind ON inbox_events(agent_id, source, kind)
-    WHERE kind='system_event';
 -- Input a step can still select. Control-log facts are never selected and are
 -- most of the table. The WHERE must stay implied by PENDING_INBOX_ELIGIBLE.
 CREATE INDEX IF NOT EXISTS inbox_selectable ON inbox_events(agent_id, event_id)

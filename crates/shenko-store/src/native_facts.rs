@@ -194,7 +194,7 @@ pub(crate) fn validate_task_read(
     Ok(())
 }
 
-pub(crate) const ORDINARY_CHILDREN_SQL: &str =
+pub(crate) const CHILDREN_BY_OWNER_SQL: &str =
     "SELECT data FROM tasks WHERE json_extract(data,'$.owner.kind')='task' AND json_extract(data,'$.owner.id')=?1";
 
 pub(crate) fn has_ordinary_children(
@@ -202,7 +202,7 @@ pub(crate) fn has_ordinary_children(
     task: EntityId,
 ) -> Result<bool, ShenkoError> {
     let mut statement = conn
-        .prepare_cached(ORDINARY_CHILDREN_SQL)
+        .prepare_cached(CHILDREN_BY_OWNER_SQL)
         .map_err(storage_error)?;
     let rows = statement
         .query_map([task.to_string()], |row| row.get::<_, String>(0))

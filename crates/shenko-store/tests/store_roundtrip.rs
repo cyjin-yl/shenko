@@ -6807,10 +6807,23 @@ fn ready_native_results_follow_lineage_from_a_settled_floor() {
 #[test]
 fn history_lookups_by_agent_and_task_use_indexes() {
     let dir = tmp_dir();
+    // 从尚未安装索引的旧收件箱启动。迁移只能消费控制回执，不能改写原件或结清待恢复项。
+    let old = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
+    old.execute_batch("CREATE TABLE inbox_events (
+        event_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL,
+        consumed INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+        INSERT INTO inbox_events(event_id,agent_id,kind,source,data) VALUES
+            ('receipt','a','system_event','commit-authority','{}'),
+            ('debt','a','system_event','commit-authority-reconciliation','{}');").unwrap();
+    drop(old);
     let store = Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap();
     assert_eq!(store.trajectory_revision(shenko_types::ids::EntityId::new()).unwrap(), [0; 6]);
     drop(store);
     let conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
+    let states: String = conn.query_row(
+        "SELECT group_concat(consumed, ',') FROM (SELECT consumed FROM inbox_events WHERE data='{}' ORDER BY event_id)",
+        [], |r| r.get(0)).unwrap();
+    assert_eq!(states, "0,1");
     let plan = |sql: &str| -> String {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let rows = stmt.query_map([], |r| r.get::<_, String>(3)).unwrap();
@@ -6858,6 +6871,7 @@ fn history_lookups_by_agent_and_task_use_indexes() {
         for index in expected {
             assert!(plan.contains(index), "{sql}\n  missing {index} in plan: {plan}");
         }
+        assert!(plan.contains("SEARCH "), "{sql}\n  expected indexed SEARCH: {plan}");
         assert!(!plan.contains("SCAN"), "{sql}\n  unexpected SCAN in plan: {plan}");
         assert!(!plan.contains("TEMP B-TREE"), "{sql}\n  unexpected sort in plan: {plan}");
     }
@@ -6866,222 +6880,38 @@ fn history_lookups_by_agent_and_task_use_indexes() {
 
 #[test]
 fn cross_step_undisposed_inputs_reuse_single_session_event_row() -> Result<()> {
-    use shenko_types::{
-        ids::{EntityId, RecordRevision},
-        inbox::{InboxEvent, InboxEventKind},
-        output::ParsedOutput,
-        subject::{StepDecision, SubjectStepState},
-    };
-
+    use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}};
     let (dir, store, agent) = initialized_subject();
-    let (mut head, mut step) = store.load_subject(agent)?;
-    let ledger = shenko_context_policy::WindowLedger::new(std::sync::Arc::new(
-        shenko_context_policy::StoreWindowLog::new(
-            std::sync::Arc::clone(&store),
-            EntityId(head.branch_id.0),
-        ),
-    ));
-    let profile = shenko_types::object::Digest::blake3(b"cross-step-dedup-test-profile");
-    ledger.rebind_model(1, &profile.0).map_err(anyhow::Error::msg)?;
-    let window = ledger.current().map_err(anyhow::Error::msg)?;
-
-    let user_event_id = EntityId::new();
-    let user_inbox = InboxEvent {
-        event_id: user_event_id,
-        kind: InboxEventKind::Message,
-        source: "qqofficial".into(),
-        payload: serde_json::json!({ "text": "hello pending user message" }),
-        created_at: chrono::Utc::now(),
+    let event = |kind, source: &str| InboxEvent {
+        event_id: EntityId::new(), kind, source: source.into(),
+        payload: serde_json::json!({"text": "facts fixture"}), created_at: chrono::Utc::now(),
     };
-    let task_event_id = EntityId::new();
-    let task_inbox = InboxEvent {
-        event_id: task_event_id,
-        kind: InboxEventKind::TaskResult,
-        source: "native-child".into(),
-        payload: serde_json::json!({ "task_id": EntityId::new(), "summary": "child done" }),
-        created_at: chrono::Utc::now(),
-    };
-    let inputs = vec![
-        shenko_store::raw_session::SubjectHistoryInput {
-            event_id: user_event_id,
-            event_type: "user".into(),
-            data: serde_json::json!({ "v": 1, "inbox_event": user_inbox, "text": "hello pending user message" }),
-        },
-        shenko_store::raw_session::SubjectHistoryInput {
-            event_id: task_event_id,
-            event_type: "tool_result".into(),
-            data: serde_json::json!({ "v": 1, "inbox_event": task_inbox, "text": "child done" }),
-        },
-    ];
-
-    let mut first_raw_ids = None;
-    for step_idx in 1..=3 {
+    let user = event(InboxEventKind::Message, "test-channel");
+    let result = event(InboxEventKind::TaskResult, "test-child");
+    store.retain_inbox_event(agent, &user)?;
+    store.retain_inbox_event(agent, &result)?;
+    let inputs = [(&user, "user"), (&result, "tool_result")].map(|(item, kind)| {
+        shenko_store::SubjectHistoryInput {
+            event_id: item.event_id,
+            event_type: kind.into(),
+            data: serde_json::json!({"v": 1, "inbox_event": item, "text": "facts fixture"}),
+        }
+    });
+    let mut first = None;
+    for _ in 0..3 {
+        let (head, step) = store.load_subject(agent)?;
+        let pending = store.pending_inbox_events(agent, 8)?;
+        for item in [&user, &result] {
+            assert!(pending.iter().any(|(id, _)| *id == item.event_id));
+        }
         let staged = store.stage_subject_inputs(&head, &step, &inputs)?;
-        assert_eq!(staged.len(), 2, "step {step_idx} should still see both undisposed inputs");
-        let raw_ids: Vec<EntityId> = staged.iter().map(|r| r.event_id).collect();
-        match &first_raw_ids {
-            None => first_raw_ids = Some(raw_ids.clone()),
-            Some(expected) => assert_eq!(
-                &raw_ids, expected,
-                "step {step_idx} must reuse the exact original raw_event_id rows"
-            ),
-        }
-
-        // Advance to next step without disposing either event.
-        if step_idx < 3 {
-            let next_step_id = EntityId::new();
-            let staged_events = staged
-                .iter()
-                .map(|record| {
-                    serde_json::from_str::<serde_json::Value>(&record.data)
-                        .map(|data| data["inbox_event"].clone())
-                })
-                .collect::<serde_json::Result<Vec<_>>>()?;
-            let frozen_s0 = serde_json::json!({
-                "schema_version": 12,
-                "reconciliation_docket": [],
-                "step_id": step.step_id,
-                "step_no": step.step_no,
-                "events": staged_events,
-                "provider_selection": {
-                    "schema_version": 1, "binding": null, "model": null, "profile_id": null,
-                    "profile_revision": null, "credential_fingerprint": null,
-                    "resource_domain_id": null, "serializer_revision": null
-                },
-                "request_id": "00000000-0000-0000-0000-000000000000",
-                "provider_binding": null,
-                "semantic_wait": null,
-                "identity": null,
-                "identity_provider_revision": "shenko.identity/default@1",
-                "context": {
-                    "source": {
-                        "scope_id": EntityId(head.branch_id.0),
-                        "source_commit_seq": store.current_commit_seq()?,
-                        "leaf_seq": store.session_leaf_seq(EntityId(head.branch_id.0))?,
-                        "input_raw_event_ids": raw_ids,
-                        "window_id": window.id,
-                        "window_generation": window.generation,
-                        "model_generation": 1
-                    },
-                    "profile_digest": profile,
-                    "estimated_input_tokens": null,
-                    "budget_input_tokens": null,
-                    "trigger_budget_input_tokens": null,
-                    "budget_provenance": "store fixture",
-                    "reserved_output_tokens": 4096,
-                    "unfinished_call_ids": [],
-                    "capabilities": null,
-                    "observed_input_tokens": null,
-                    "token_counter": "heuristic:cjk-1-other-4@1",
-                    "policy_contract": shenko_context_policy::CONTRACT_VERSION,
-                    "selection": { "outcome": "unavailable", "reason": "store_fixture" }
-                },
-                "payload": {
-                    "system_prompt": "SYSTEM FRAME TEST",
-                    "messages": [{"role": "user", "parts": [{"text": "S0 CONTEXT PROMPT"}]}],
-                    "max_tokens": 4096,
-                    "tools": []
-                }
-            });
-            let s0_ref = store
-                .cas
-                .seal_object(
-                    &serde_json::to_vec(&frozen_s0)?,
-                    "application/json",
-                    "input_plans",
-                    "subject_step_input",
-                    12,
-                )?
-                .object;
-            let res_ref = store
-                .cas
-                .seal_object(b"still thinking", "text/plain", "test", "raw", 1)?
-                .object;
-            let decision = StepDecision {
-                schema_version: shenko_store::channel::DECISION_SCHEMA_VERSION,
-                step_id: step.step_id,
-                output: ParsedOutput {
-                    direct_input_ids: Vec::new(),
-                    schema_version: shenko_store::channel::OUTPUT_SCHEMA_VERSION,
-                    step_id: step.step_id,
-                    raw_ref: res_ref.clone(),
-                    text: "still thinking".into(),
-                    controls: vec![],
-                },
-                identity_intent: None,
-                input_plan_ref: s0_ref.clone(),
-                model_result_ref: Some(res_ref.clone()),
-                applied_steering_refs: vec![],
-                event_dispositions: vec![],
-                delegated_task_intents: vec![],
-                child_dialogue_intents: vec![],
-                memory_intents: vec![],
-                policy_intents: vec![],
-                publication_intents: vec![],
-                pending_obligations: vec![],
-                unknown_acknowledgements: vec![],
-                attention_policy: None,
-                evidence_refs: vec![],
-                successor_step_id: next_step_id,
-            };
-            let req_id = EntityId::new();
-            let rev0 = step.record_revision.0;
-            step.state = SubjectStepState::Preparing;
-            step.input_plan_ref = Some(s0_ref.clone());
-            step.record_revision = RecordRevision(rev0 + 1);
-            store.upsert_step(&step, &head, RecordRevision(rev0))?;
-
-            step.state = SubjectStepState::AwaitingModel;
-            step.active_request_id = Some(req_id);
-            step.record_revision = RecordRevision(rev0 + 2);
-            store.upsert_step(&step, &head, RecordRevision(rev0 + 1))?;
-
-            let outcome = shenko_types::subject::SubjectModelOutcome {
-                schema_version: 2,
-                tool_calls: vec![],
-                request_id: req_id,
-                result_ref: res_ref.clone(),
-                stop_reason: "stop".into(),
-                raw_response: "data: {\"choices\":[{\"delta\":{\"content\":\"still thinking\"}}]}\ndata: [DONE]\n".into(),
-                usage: Some(serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5})),
-            };
-            let outcome_ref = store
-                .cas
-                .seal_object(
-                    &serde_json::to_vec(&outcome)?,
-                    "application/json",
-                    "model_outcomes",
-                    "SubjectModelOutcome",
-                    2,
-                )?
-                .object;
-            step.state = SubjectStepState::ResultRecorded;
-            step.model_result_ref = Some(res_ref.clone());
-            step.model_outcome_ref = Some(outcome_ref);
-            step.record_revision = RecordRevision(rev0 + 3);
-            store.upsert_step(&step, &head, RecordRevision(rev0 + 2))?;
-
-            let dec_ref = store
-                .cas
-                .seal_object(
-                    &serde_json::to_vec(&decision)?,
-                    "application/json",
-                    "test",
-                    "StepDecision",
-                    9,
-                )?
-                .object;
-            step.decision_ref = Some(dec_ref);
-            step.state = SubjectStepState::Committed;
-            step.record_revision = RecordRevision(rev0 + 4);
-            store.commit_step_and_advance_head(&step, &head, next_step_id)?;
-            let loaded = store.load_subject(agent)?;
-            head = loaded.0;
-            step = loaded.1;
-        }
+        assert_eq!(staged.len(), 2);
+        assert_eq!(&staged, first.get_or_insert_with(|| staged.clone()));
+        // 再次选择同一消息，验证步内幂等，并把该步全部暂存项封入 S0。
+        commit_step_selecting_event(&store, EntityId(head.branch_id.0), &head, step, &user, b"reuse")?;
     }
-
-    // Branch/archive validator must accept cross-step reuse of the same raw_event_id.
+    let (head, _) = store.load_subject(agent)?;
+    // 分支归档保留同一原件被不同步骤引用的所有链接。
     let _export = store.export_cognition(&Default::default())?;
 
     let branch_id = head.branch_id.0.to_string();

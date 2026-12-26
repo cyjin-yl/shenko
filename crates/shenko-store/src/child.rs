@@ -2507,9 +2507,6 @@ pub(crate) fn ensure_owner_active(
     Ok(())
 }
 
-const CHILDREN_BY_OWNER_SQL: &str =
-    "SELECT data FROM tasks WHERE json_extract(data,'$.owner.kind')='task' AND json_extract(data,'$.owner.id')=?1";
-
 fn collect_cancel_scope(
     conn: &rusqlite::Connection,
     target: TaskRecord,
@@ -2522,7 +2519,7 @@ fn collect_cancel_scope(
         return Ok(out);
     }
     let mut frontier = vec![(target_id, 0usize)];
-    let mut stmt = conn.prepare_cached(CHILDREN_BY_OWNER_SQL)?;
+    let mut stmt = conn.prepare_cached(crate::native_facts::CHILDREN_BY_OWNER_SQL)?;
     while let Some((parent_id, depth)) = frontier.pop() {
         if depth >= 64 {
             continue;

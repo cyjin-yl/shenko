@@ -1297,9 +1297,8 @@ impl Store {
     /// forgotten nor superseded entries. Use [`Store::search_memory_including_retired`]
     /// for an audit read that keeps tombstones and supersession status.
     ///
-    /// * CJK queries use the LIKE substring path (see module docs).
-    /// * Other queries use FTS5 `MATCH` when available; any FTS error falls
-    ///   back to LIKE so a build without FTS5 still searches correctly.
+    /// 多词先取交集，无交集时按命中词数排序。双引号中的短语按原文匹配。
+    /// 单个非中文词保留 FTS5，索引不可用时回退到字面匹配。
     pub fn search_memory(
         &self,
         query: &str,
@@ -1342,13 +1341,13 @@ impl Store {
         let Some(query) = text.map(str::trim).filter(|query| !query.is_empty()) else {
             return self.query_memory_entries(None, filter, limit, false);
         };
-        let terms = parse_memory_search_terms(query);
+        let terms = search_terms(query);
         if terms.is_empty() {
-            return self.query_memory_entries(None, filter, limit, false);
+            return Ok(Vec::new());
         }
         if terms.len() == 1 {
-            let term = &terms[0];
-            if !contains_cjk(term) {
+            let term = terms[0];
+            if !contains_cjk(term) && !query.contains('"') {
                 match self.query_memory_entries(Some(term), filter, limit, true) {
                     Ok(entries) => return Ok(entries),
                     Err(error) => tracing::debug!(%error, "FTS5 memory search failed; using LIKE fallback"),
@@ -1356,60 +1355,13 @@ impl Store {
             }
             return self.query_memory_entries(Some(term), filter, limit, false);
         }
-        let exact_and = self.query_memory_multi_term(&terms, filter, limit, false)?;
-        if !exact_and.is_empty() {
-            return Ok(exact_and);
-        }
-        self.query_memory_multi_term(&terms, filter, limit, true)
-    }
-
-    fn query_memory_multi_term(
-        &self,
-        terms: &[String],
-        filter: &MemoryQueryFilter<'_>,
-        limit: usize,
-        ranked_or_fallback: bool,
-    ) -> Result<Vec<MemoryEntry>, ShenkoError> {
-        let mut predicates = vec!["1".to_string()];
-        let mut values: Vec<Value> = Vec::new();
-        if !filter.include_retired {
-            predicates.push("m.deleted = 0 AND m.superseded_by IS NULL".into());
-        }
-        if let Some(agent_id) = filter.agent_id {
-            predicates.push("m.agent_id = ?".into());
-            values.push(agent_id.to_string().into());
-        }
-        for (column, selected) in [("m.kind", filter.knowledge_kinds), ("m.scope", filter.scopes)] {
-            if !selected.is_empty() {
-                let placeholders = vec!["?"; selected.len()].join(",");
-                predicates.push(format!("{column} IN ({placeholders})"));
-                values.extend(selected.iter().cloned().map(Value::from));
-            }
-        }
-        let patterns: Vec<String> = terms.iter().map(|term| like_pattern(term)).collect();
-        let order = if ranked_or_fallback {
-            let or_clause = vec!["m.content LIKE ? ESCAPE '\\'"; patterns.len()].join(" OR ");
-            predicates.push(format!("({or_clause})"));
-            values.extend(patterns.iter().cloned().map(Value::from));
-            let score_expr = vec![
-                "CASE WHEN m.content LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END";
-                patterns.len()
-            ]
-            .join(" + ");
-            values.extend(patterns.into_iter().map(Value::from));
-            format!("({score_expr}) DESC, m.created_at_ms DESC, m.rowid DESC")
-        } else {
-            for pattern in patterns {
-                predicates.push("m.content LIKE ? ESCAPE '\\'".into());
-                values.push(pattern.into());
-            }
-            "m.created_at_ms DESC, m.rowid DESC".to_string()
-        };
+        let (predicates, mut values) = memory_filters(filter);
+        let ranked = ranked_matches("memory_entries m", "m.rowid", "m.content", &predicates.join(" AND "));
+        values.push(search_patterns(&terms)?.into());
         values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
-        let sql = format!(
-            "SELECT {ENTRY_COLUMNS} FROM memory_entries m WHERE {} ORDER BY {order} LIMIT ?",
-            predicates.join(" AND ")
-        );
+        let sql = format!("{ranked} SELECT {ENTRY_COLUMNS} FROM matches
+            JOIN memory_entries m ON m.rowid = matches.id
+            ORDER BY matches.score DESC, m.created_at_ms DESC, m.rowid DESC LIMIT ?");
         self.query_entries(&sql, params_from_iter(values))
     }
 
@@ -1420,22 +1372,7 @@ impl Store {
         limit: usize,
         fts: bool,
     ) -> Result<Vec<MemoryEntry>, ShenkoError> {
-        let mut predicates = vec!["1".to_string()];
-        let mut values: Vec<Value> = Vec::new();
-        if !filter.include_retired {
-            predicates.push("m.deleted = 0 AND m.superseded_by IS NULL".into());
-        }
-        if let Some(agent_id) = filter.agent_id {
-            predicates.push("m.agent_id = ?".into());
-            values.push(agent_id.to_string().into());
-        }
-        for (column, selected) in [("m.kind", filter.knowledge_kinds), ("m.scope", filter.scopes)] {
-            if !selected.is_empty() {
-                let placeholders = vec!["?"; selected.len()].join(",");
-                predicates.push(format!("{column} IN ({placeholders})"));
-                values.extend(selected.iter().cloned().map(Value::from));
-            }
-        }
+        let (mut predicates, mut values) = memory_filters(filter);
         let (from, order) = if fts {
             ("memory_entries_fts f JOIN memory_entries m ON m.rowid = f.rowid", "rank, m.rowid DESC")
         } else {
@@ -1669,37 +1606,59 @@ pub(crate) fn contains_cjk(s: &str) -> bool {
     })
 }
 
-/// Split a search query into quoted exact phrases and whitespace-separated
-/// terms, deduplicated case-insensitively and bounded to prevent pathological
-/// SQL expressions.
-pub(crate) fn parse_memory_search_terms(query: &str) -> Vec<String> {
-    const MAX_TERMS: usize = 16;
-    let mut terms = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut push_term = |raw: &mut String| {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() && terms.len() < MAX_TERMS {
-            let key = trimmed.to_lowercase();
-            if seen.insert(key) {
-                terms.push(trimmed.to_string());
-            }
-        }
-        raw.clear();
-    };
-    for ch in query.chars() {
-        if ch == '"' {
-            push_term(&mut current);
-            in_quotes = !in_quotes;
-        } else if !in_quotes && ch.is_whitespace() {
-            push_term(&mut current);
-        } else {
-            current.push(ch);
+fn memory_filters(filter: &MemoryQueryFilter<'_>) -> (Vec<String>, Vec<Value>) {
+    let mut predicates = vec!["1".to_string()];
+    let mut values: Vec<Value> = Vec::new();
+    if !filter.include_retired {
+        predicates.push("m.deleted = 0 AND m.superseded_by IS NULL".into());
+    }
+    if let Some(agent_id) = filter.agent_id {
+        predicates.push("m.agent_id = ?".into());
+        values.push(agent_id.to_string().into());
+    }
+    for (column, selected) in [("m.kind", filter.knowledge_kinds), ("m.scope", filter.scopes)] {
+        if !selected.is_empty() {
+            let placeholders = vec!["?"; selected.len()].join(",");
+            predicates.push(format!("{column} IN ({placeholders})"));
+            values.extend(selected.iter().cloned().map(Value::from));
         }
     }
-    push_term(&mut current);
+    (predicates, values)
+}
+
+/// 检索与预览共用分词。双引号保留内部空格，重复词不增加权重。
+pub fn search_terms(query: &str) -> Vec<&str> {
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (i, part) in query.split('"').enumerate() {
+        if i % 2 == 0 {
+            terms.extend(part.split_whitespace());
+        } else if !part.trim().is_empty() {
+            terms.push(part.trim());
+        }
+    }
+    terms.retain(|term| seen.insert(term.to_ascii_lowercase()));
     terms
+}
+
+pub(crate) fn search_patterns(terms: &[&str]) -> Result<String, ShenkoError> {
+    Ok(serde_json::to_string(&terms.iter().map(|term| like_pattern(term)).collect::<Vec<_>>())?)
+}
+
+/// 先在授权范围内按行计分，只暂存行号与分数。词表绑定为一个 JSON 参数，
+/// 避免拼接长表达式或静默截断查询。全匹配非空时不混入部分匹配。
+pub(crate) fn ranked_matches(table: &str, id: &str, text: &str, filters: &str) -> String {
+    format!(r"WITH candidates AS (SELECT {id} AS id, {text} AS body FROM {table} WHERE {filters}),
+        terms AS (SELECT value AS pattern FROM json_each(?)),
+        scores AS MATERIALIZED (
+            SELECT id, (SELECT count(*) FROM terms WHERE body LIKE pattern ESCAPE '\') AS score
+            FROM candidates
+        ),
+        matches AS (
+            SELECT id, score FROM scores WHERE score > 0 AND
+                (score = (SELECT count(*) FROM terms) OR
+                 NOT EXISTS (SELECT 1 FROM scores WHERE score = (SELECT count(*) FROM terms)))
+        )")
 }
 
 /// Escape LIKE metacharacters so user text matches literally.

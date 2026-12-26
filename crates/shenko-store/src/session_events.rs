@@ -256,13 +256,13 @@ impl Store {
         if query.is_empty() {
             return Ok(vec![]);
         }
-        let terms = crate::memory::parse_memory_search_terms(query);
+        let terms = crate::memory::search_terms(query);
         if terms.is_empty() {
             return Ok(vec![]);
         }
         if terms.len() == 1 {
-            let term = &terms[0];
-            if crate::memory::contains_cjk(term) {
+            let term = terms[0];
+            if crate::memory::contains_cjk(term) || query.contains('"') {
                 return self.search_session_events_like(session_id, term, filter);
             }
             return match self.search_session_events_fts(session_id, term, filter) {
@@ -273,66 +273,16 @@ impl Store {
                 }
             };
         }
-        let exact_and = self.search_session_events_multi_term(session_id, &terms, filter, false)?;
-        if !exact_and.is_empty() {
-            return Ok(exact_and);
-        }
-        self.search_session_events_multi_term(session_id, &terms, filter, true)
-    }
-
-    fn search_session_events_multi_term(
-        &self,
-        session_id: EntityId,
-        terms: &[String],
-        filter: &SessionEventFilter,
-        ranked_or_fallback: bool,
-    ) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
         let (types, roles, limit) = filter_json(filter)?;
-        let patterns: Vec<String> = terms.iter().map(|t| crate::memory::like_pattern(t)).collect();
-        let mut values: Vec<rusqlite::types::Value> = vec![
-            session_id.to_string().into(),
-            filter.from_seq.into(),
-            filter.to_seq.into(),
-            types.into(),
-            roles.into(),
-        ];
-        let (term_clause, order) = if ranked_or_fallback {
-            let or_clause = vec!["e.data LIKE ? ESCAPE '\\'"; patterns.len()].join(" OR ");
-            values.extend(patterns.iter().cloned().map(rusqlite::types::Value::from));
-            let score_expr = vec![
-                "CASE WHEN e.data LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END";
-                patterns.len()
-            ]
-            .join(" + ");
-            values.extend(patterns.into_iter().map(rusqlite::types::Value::from));
-            (format!("({or_clause})"), format!("({score_expr}) DESC, e.seq ASC"))
-        } else {
-            let and_clause = vec!["e.data LIKE ? ESCAPE '\\'"; patterns.len()].join(" AND ");
-            values.extend(patterns.into_iter().map(rusqlite::types::Value::from));
-            (and_clause, "e.seq ASC".to_string())
-        };
-        values.push(limit.into());
-        let sql = format!(
-            "SELECT {ALIASED_COLUMNS} FROM session_events e
-             WHERE e.session_id = ? AND e.seq BETWEEN ? AND ?
-               AND (json_array_length(?) = 0 OR e.event_type IN
-                    (SELECT value FROM json_each(?)))
-               AND (json_array_length(?) = 0 OR e.role IN
-                    (SELECT value FROM json_each(?)))
-               AND {term_clause}
-             ORDER BY {order} LIMIT ?"
-        );
-        // Duplicate the json filter params because each guard uses its parameter twice.
-        let mut bound = Vec::with_capacity(values.len() + 2);
-        bound.push(values[0].clone());
-        bound.push(values[1].clone());
-        bound.push(values[2].clone());
-        bound.push(values[3].clone());
-        bound.push(values[3].clone());
-        bound.push(values[4].clone());
-        bound.push(values[4].clone());
-        bound.extend(values.into_iter().skip(5));
-        self.query_events(&sql, rusqlite::params_from_iter(bound))
+        let ranked = crate::memory::ranked_matches("session_events e", "e.rowid", "e.data",
+            "e.session_id = ?1 AND e.seq BETWEEN ?2 AND ?3
+             AND (json_array_length(?4) = 0 OR e.event_type IN (SELECT value FROM json_each(?4)))
+             AND (json_array_length(?5) = 0 OR e.role IN (SELECT value FROM json_each(?5)))");
+        let sql = format!("{ranked} SELECT {ALIASED_COLUMNS} FROM matches
+            JOIN session_events e ON e.rowid = matches.id
+            ORDER BY matches.score DESC, e.seq LIMIT ?");
+        self.query_events(&sql, params![session_id.to_string(), filter.from_seq, filter.to_seq,
+            types, roles, crate::memory::search_patterns(&terms)?, limit])
     }
 
     fn search_session_events_fts(

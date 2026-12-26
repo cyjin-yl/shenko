@@ -20,7 +20,7 @@ pub struct MatchExcerpt {
     pub start_char: usize,
     pub truncated_before: bool,
     pub truncated_after: bool,
-    /// The literal query text appears inside this preview.
+    /// 预览中能定位完整短语或至少一个实际命中词。
     pub match_visible: bool,
 }
 
@@ -38,9 +38,9 @@ pub fn excerpt_for(text: &str, query: &str) -> MatchExcerpt {
         locate_span(text, query).or_else(|| {
             // Multi-word searches match separated terms; center on the earliest
             // matching term so the caller sees a real match in the preview.
-            parse_query_terms(query)
+            shenko_store::memory::search_terms(query)
                 .into_iter()
-                .filter_map(|term| locate_span(text, &term))
+                .filter_map(|term| locate_span(text, term))
                 .min_by_key(|(offset, _)| *offset)
         })
     };
@@ -71,31 +71,6 @@ fn locate_span(text: &str, needle: &str) -> Option<(usize, usize)> {
         .map(|byte_offset| text[..byte_offset].chars().count())
         .or_else(|| ascii_case_insensitive_find(text, needle))?;
     Some((offset, needle.chars().count()))
-}
-
-fn parse_query_terms(query: &str) -> Vec<String> {
-    let mut terms = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut push = |raw: &mut String| {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            terms.push(trimmed.to_string());
-        }
-        raw.clear();
-    };
-    for ch in query.chars() {
-        if ch == '"' {
-            push(&mut current);
-            in_quotes = !in_quotes;
-        } else if !in_quotes && ch.is_whitespace() {
-            push(&mut current);
-        } else {
-            current.push(ch);
-        }
-    }
-    push(&mut current);
-    terms
 }
 
 /// ASCII-only case-insensitive substring search; returns the char offset of
