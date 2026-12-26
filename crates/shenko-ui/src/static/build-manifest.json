@@ -10,7 +10,7 @@
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
       "receipt_path": "/work/base/upstream-build.json",
-      "receipt_sha256": "381703e21fa7a5562bb61cb37f302e48f97c629dec1bf31f8ef2585163e49253"
+      "receipt_sha256": "5ee9f8b183c9082b2353780391ff4942104b09ed949a5b4d24d79151b2fb55c9"
     }
   },
   "packages": [
@@ -73,13 +73,13 @@
         "prototype": "tree-root",
         "owner": "shenko",
         "source": "prototypes/tree-root.proto.ts",
-        "source_sha256": "c436d1c3bb431f49697f356c58e724f486e9ff19d76158bf6e23da09b5958359"
+        "source_sha256": "ebdd117460dc4039b65abcd219988c6bd6666ab7b312558e63906286f6032b5f"
       },
       {
         "prototype": "tree-item",
         "owner": "shenko",
         "source": "prototypes/tree-item.proto.ts",
-        "source_sha256": "39c42eefb35ceb95a22c13b4fc5e66d12bfafc62d40942158100360508a3b199"
+        "source_sha256": "f7faf0162f911ba59cab5e4c593d2102c222971fade736e82249b4c922f999a8"
       },
       {
         "prototype": "tree-group",
@@ -252,15 +252,15 @@
     "react_dom": "19.3.1"
   },
   "web_root": "/work/tree/crates/shenko-ui/web",
-  "built_at": "2026-12-26T11:08:45.775Z",
+  "built_at": "2026-12-26T11:56:12.674Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1565968,
-      "sha256": "ecb241b088189409543cd51cbd8972aa0eb59147f95d41378178144a0e26b8fe"
+      "bytes": 1566333,
+      "sha256": "d8cb8ad5c4ff1780519ef18984e83997ecd6287cdf8f67d8601feb4abc4e44ac"
     },
     "chunks/chunk-736MLLI7.js": {
       "bytes": 84736,
