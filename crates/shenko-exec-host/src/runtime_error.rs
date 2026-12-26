@@ -390,7 +390,8 @@ impl ErrorsReadHandler {
             .get_step(&head.branch_id, step_id)?
             .context("errors_read_task_origin_is_outside_current_subject_branch")?;
         let frozen =
-            self.freeze(std::mem::take(&mut invocation.input), EntityId(head.branch_id.0))?;
+            self.freeze(std::mem::take(&mut invocation.input), EntityId(head.branch_id.0))
+            .map_err(shenko_kernel::task::NativeInputError::invalid)?;
         let input_ref = self.seal(&frozen, "errors-read-frozen-input")?;
         let (mut operation, mut attempt) =
             self.operation_parts(&invocation, frozen.session_id, input_ref)?;
@@ -1033,7 +1034,8 @@ impl IssueSubmitHandler {
             .get_step(&head.branch_id, step_id)?
             .context("issue_submit_task_origin_is_outside_current_subject_branch")?;
         let frozen =
-            self.freeze(std::mem::take(&mut invocation.input), invocation.task.agent_id)?;
+            self.freeze(std::mem::take(&mut invocation.input), invocation.task.agent_id)
+            .map_err(shenko_kernel::task::NativeInputError::invalid)?;
         let input_ref = self.seal(&frozen, "issue-submit-frozen-input")?;
         let (mut operation, mut attempt) =
             self.operation_parts(&invocation, frozen.agent_id, input_ref)?;

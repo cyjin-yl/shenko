@@ -147,7 +147,13 @@ impl RuntimeConsumers {
         };
         let (dispatcher, replication) = tokio::join!(dispatcher, replication_task.stop());
         let cleanup = crate::runtime_host::with_cleanup(dispatcher, replication, "replication teardown");
-        crate::runtime_host::with_cleanup(result, cleanup, "consumer teardown")
+        // 预期围栏已在 dispatcher 观察停止信号时处理。剩余的失败不能被
+        // 同时发生的 authority 重建掩盖，也不能放弃等待实际的写入者。
+        match cleanup {
+            Ok(()) => result,
+            Err(failure) => crate::runtime_host::with_cleanup(result, Err(failure), "consumer teardown")
+                .map_err(crate::runtime_authority::consumer_failure),
+        }
     }
 }
 

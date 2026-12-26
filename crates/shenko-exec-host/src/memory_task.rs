@@ -480,7 +480,8 @@ impl MemoryHandler {
         self.store
             .get_step(&head.branch_id, step_id)?
             .context("memory_task_origin_is_outside_current_subject_branch")?;
-        let frozen = self.freeze(std::mem::take(&mut invocation.input), agent_id)?;
+        let frozen = self.freeze(std::mem::take(&mut invocation.input), agent_id)
+            .map_err(shenko_kernel::task::NativeInputError::invalid)?;
         let input_ref = self.seal(&frozen, "memory-query-frozen-input")?;
         let (mut operation, mut attempt) =
             self.operation_parts(&invocation, agent_id, input_ref)?;

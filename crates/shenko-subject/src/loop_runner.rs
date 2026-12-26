@@ -4031,6 +4031,8 @@ async fn execute_step_with_hooks(
     // until the subject disposes of it or its attention policy holds it.
     let mut authored: std::collections::HashMap<EntityId, EventDisposition> =
         std::collections::HashMap::new();
+    // 沿用本轮普通延后复查的时间窗。只补齐有优先级的待复查输入，保留原始控制和显式时刻。
+    let review_at = chrono::Utc::now() + chrono::Duration::seconds(20);
     for (_action_id, spec) in &disposition_specs {
         authored.insert(
             spec.event_id,
@@ -4039,7 +4041,9 @@ async fn execute_step_with_hooks(
                 disposition: spec.disposition,
                 reason: spec.reason.clone(),
                 priority: spec.priority,
-                review_after: spec.review_after,
+                review_after: spec.review_after.or_else(|| {
+                    (spec.disposition == Disposition::Deferred && spec.priority.is_some()).then_some(review_at)
+                }),
             },
         );
     }
@@ -4048,8 +4052,7 @@ async fn execute_step_with_hooks(
     // unmentioned events rotate back, preventing 0s double-reply races while
     // preserving Decision 0011 §4 (`Deferred`, never silently ignored).
     let events = input.events.as_slice();
-    let auto_defer_review_after = (!publication_intents.is_empty())
-        .then(|| chrono::Utc::now() + chrono::Duration::seconds(20));
+    let auto_defer_review_after = (!publication_intents.is_empty()).then_some(review_at);
     let mut event_dispositions = Vec::with_capacity(events.len());
     let mut skipped_prior_dispositions = 0usize;
     let subject_authored: std::collections::HashSet<EntityId> = authored.keys().copied().collect();

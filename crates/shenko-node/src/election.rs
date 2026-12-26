@@ -1431,7 +1431,7 @@ impl Node {
                     actions.insert(admission.action_id),
                     "control suffix repeats an admission action"
                 );
-                let committed = Self::admission_conflict_index(conn, &admission)?;
+                let committed = Self::admission_identity_index(conn, &admission)?;
                 ensure!(
                     committed.is_none_or(|index| index == entry.index),
                     "control admission conflicts with an earlier committed position"

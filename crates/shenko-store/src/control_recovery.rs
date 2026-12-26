@@ -356,8 +356,13 @@ impl Store {
     pub fn settled_control_recovery(&self, grant: &CommitAuthorityGrant) -> Result<Option<ControlRecoveryOutcome>> {
         if self.control_admission_applied_here(&grant.admission)? { return Ok(Some(ControlRecoveryOutcome::Applied)); }
         if self.load_subject(grant.admission.subject_id)?.0.branch_id == grant.admission.branch_id { return Ok(None); }
-        let retained = reconciliation_retained(&self.ledger.conn.lock(), grant)?;
+        let retained = self.control_reconciliation_retained(grant)?;
         Ok(retained.then_some(ControlRecoveryOutcome::ReconciliationRequired))
+    }
+
+    /// 精确债务是 follower 已保留原事实的证据，在当前分支上仍须由当选者复核。
+    pub fn control_reconciliation_retained(&self, grant: &CommitAuthorityGrant) -> Result<bool> {
+        reconciliation_retained(&self.ledger.conn.lock(), grant)
     }
 
     /// The last control entry up to which every chosen action has its final

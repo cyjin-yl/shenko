@@ -36,6 +36,27 @@ impl ToolExecutor {
     }
 }
 
+/// S0、S1 和任务绑定共享同一解析规则。别名只适用于已提供的 Native 实现。
+pub fn resolve_tool<'a>(offered: &'a [OfferedTool], name: &str) -> Result<&'a OfferedTool, Vec<&'a OfferedTool>> {
+    if let Some(exact) = offered.iter().find(|t| t.name == name) { return Ok(exact); }
+    let matches: Vec<_> = offered.iter().filter(|tool| {
+        let ToolExecutor::Native { kind, definition_version, .. } = &tool.executor else { return false };
+        let slug = tool_slug(kind);
+        name == kind || name == slug || name == format!("{slug}_{definition_version}")
+            || tool.name.split_once('_').is_some_and(|(prefix, suffix)| {
+                suffix == name && tool.name == provider_tool_name(prefix, kind, *definition_version)
+            })
+    }).collect();
+    match matches.as_slice() {
+        [only] => Ok(only),
+        _ => Err(matches),
+    }
+}
+
+pub fn tool_slug(kind: &str) -> String {
+    kind.bytes().map(|b| if b.is_ascii_alphanumeric() { b as char } else { '_' }).collect()
+}
+
 impl OfferedTool {
     pub fn declaration(&self) -> Value {
         json!({"type":"function", "function":{
@@ -53,9 +74,9 @@ impl OfferedTool {
             }
         })?;
         let validator = jsonschema::validator_for(&self.parameters).map_err(|error| error.to_string())?;
-        // 已经符合契约的原值必须原样保留，尤其是允许字符串的联合类型。
+        // 保留符合封存契约的原值，形状和标量只在同一处规整。两条路径都要检查字符串边界。
         if !validator.is_valid(&value) {
-            normalize_schema_booleans(&mut value, &self.parameters);
+            crate::arg_normalize::normalize(&mut value, &self.parameters);
             if let Err(error) = validator.validate(&value) {
                 let message = error.to_string();
                 if any_string(&value, contains_xml_param_markup) {
@@ -92,45 +113,6 @@ impl OfferedTool {
     }
 }
 
-fn schema_expects_only_boolean(schema: &Value) -> bool {
-    match schema.get("type") {
-        Some(Value::String(kind)) => kind == "boolean",
-        Some(Value::Array(kinds)) => kinds.iter().any(|k| k == "boolean")
-            && kinds.iter().all(|k| k == "boolean" || k == "null"),
-        _ => false,
-    }
-}
-
-fn normalize_schema_booleans(value: &mut Value, schema: &Value) {
-    match value {
-        Value::String(text) if schema_expects_only_boolean(schema) => {
-            let trimmed = text.trim();
-            if trimmed.eq_ignore_ascii_case("true") {
-                *value = Value::Bool(true);
-            } else if trimmed.eq_ignore_ascii_case("false") {
-                *value = Value::Bool(false);
-            }
-        }
-        Value::Object(map) => {
-            if let Some(props) = schema.get("properties").and_then(Value::as_object) {
-                for (key, item) in map.iter_mut() {
-                    if let Some(prop_schema) = props.get(key) {
-                        normalize_schema_booleans(item, prop_schema);
-                    }
-                }
-            }
-        }
-        Value::Array(items) => {
-            if let Some(item_schema) = schema.get("items") {
-                for item in items.iter_mut() {
-                    normalize_schema_booleans(item, item_schema);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 fn contains_xml_param_markup(text: &str) -> bool {
     text.contains("</parameter>") || text.contains("<parameter=")
 }
@@ -155,7 +137,8 @@ fn any_string(value: &Value, predicate: fn(&str) -> bool) -> bool {
 /// 名称须符合各家函数工具的共同字符集；完整注册身份永久保存在 executor。
 /// 长名字保留可读前缀，摘要使点号、下划线等归一化后的名字仍可区分。
 pub fn provider_tool_name(prefix: &str, kind: &str, version: u32) -> String {
-    let slug: String = kind.bytes().take(33).map(|b| if b.is_ascii_alphanumeric() { b as char } else { '_' }).collect();
+    let mut slug = tool_slug(kind);
+    slug.truncate(33);
     let digest = Digest::blake3(kind.as_bytes());
     format!("{prefix}_{slug}_{version}_{}", &digest.hex()[..10])
 }
@@ -247,7 +230,9 @@ mod tests {
         assert!(err.contains("max_results") && err.contains("query"), "{err}");
 
         let normal = json!({"query": "rust news", "max_results": "5"}).to_string();
-        let normal_err = tool.arguments(&normal).unwrap_err();
+        assert_eq!(tool.arguments(&normal).unwrap(), json!({"query":"rust news","max_results":5}));
+        let out_of_range = json!({"query":"rust news","max_results":"11"}).to_string();
+        let normal_err = tool.arguments(&out_of_range).unwrap_err();
         assert!(!normal_err.contains("</parameter>"), "{normal_err}");
 
         // Valid string content discussing XML markup is never rejected.
@@ -287,6 +272,20 @@ mod tests {
             .arguments(&json!({"query": "hello", "include_retired": " false "}).to_string())
             .expect("false string should coerce");
         assert_eq!(coerced_false["include_retired"], json!(false));
+
+        // 先按封存声明解包，再处理严格布尔字段。有效原串和解包后的值都不能漏过 XML 检查。
+        let wrapped = json!({"arguments":{"query":"hello", "include_retired":"True"}});
+        assert_eq!(tool.arguments(&wrapped.to_string()).unwrap(), json!({"query":"hello", "include_retired":true}));
+        let leaked = json!({"input":{"query":"text</parameter><parameter=note>value", "include_retired":"false"}});
+        assert!(tool.arguments(&leaked.to_string()).unwrap_err().contains("</parameter>"));
+        let nested = OfferedTool { parameters: json!({
+            "type":"object", "required":["filter"], "additionalProperties":false,
+            "properties":{"filter":{"type":"object", "required":["active"], "properties":{
+                "active":{"type":["null","boolean"]}, "label":{"type":["boolean","string"]}
+            }}}
+        }), ..tool.clone() };
+        let flat = json!({"active":"false", "label":"true"});
+        assert_eq!(nested.arguments(&flat.to_string()).unwrap(), json!({"filter":{"active":false,"label":"true"}}));
 
         // Ambiguous strings still fail strict schema validation.
         assert!(

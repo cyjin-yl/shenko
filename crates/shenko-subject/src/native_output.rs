@@ -346,6 +346,7 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
         ToolExecutor::Subject { .. } => {
             let text = |s: String| if s.trim().is_empty() { Err("文本必须非空".to_owned()) } else { Ok(s) };
             let diagnostic = |error: ShenkoError| match error { ShenkoError::Protocol(p) => p.details["reason"].as_str().unwrap_or(&p.code).to_owned(), other => other.to_string() };
+            let arguments = value.to_string();
             match call.name.as_str() {
                 "remember" => {
                     let remember = argument::<Remember>(value)?;
@@ -411,10 +412,10 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                         }
                     }
                 }
-                "dispose" => Ok(OutputAction::Dispose { spec: crate::authored_controls::parse_disposition(&call.arguments, call).map_err(diagnostic)? }),
-                "obligation" => Ok(OutputAction::Obligation { spec: crate::authored_controls::parse_obligation(&call.arguments, call).map_err(diagnostic)? }),
-                "obligation_terminal" => Ok(OutputAction::ObligationTerminal { change: crate::authored_controls::parse_obligation_terminal(&call.arguments, call).map_err(diagnostic)? }),
-                "dialogue" => Ok(OutputAction::Dialogue { spec: crate::authored_controls::parse_dialogue(&call.arguments, call).map_err(diagnostic)? }),
+                "dispose" => Ok(OutputAction::Dispose { spec: crate::authored_controls::parse_disposition(&arguments, call).map_err(diagnostic)? }),
+                "obligation" => Ok(OutputAction::Obligation { spec: crate::authored_controls::parse_obligation(&arguments, call).map_err(diagnostic)? }),
+                "obligation_terminal" => Ok(OutputAction::ObligationTerminal { change: crate::authored_controls::parse_obligation_terminal(&arguments, call).map_err(diagnostic)? }),
+                "dialogue" => Ok(OutputAction::Dialogue { spec: crate::authored_controls::parse_dialogue(&arguments, call).map_err(diagnostic)? }),
                 "participation" => {
                     let spec: ParticipationSpec = argument(value)?;
                     let original;
@@ -438,10 +439,10 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                     }
                     Ok(OutputAction::Participation { spec, target: Some(target) })
                 }
-                "dnd" => Ok(OutputAction::Dnd { spec: crate::authored_controls::parse_dnd(&call.arguments, call).map_err(diagnostic)? }),
-                "steer" => Ok(OutputAction::Steer { spec: crate::authored_controls::parse_steer(&call.arguments, call).map_err(diagnostic)? }),
-                "policy" => Ok(OutputAction::Policy { spec: crate::authored_controls::parse_policy(&call.arguments, call).map_err(diagnostic)? }),
-                "reconcile" => Ok(OutputAction::Reconcile { spec: crate::authored_controls::parse_reconcile(&call.arguments, call).map_err(diagnostic)? }),
+                "dnd" => Ok(OutputAction::Dnd { spec: crate::authored_controls::parse_dnd(&arguments, call).map_err(diagnostic)? }),
+                "steer" => Ok(OutputAction::Steer { spec: crate::authored_controls::parse_steer(&arguments, call).map_err(diagnostic)? }),
+                "policy" => Ok(OutputAction::Policy { spec: crate::authored_controls::parse_policy(&arguments, call).map_err(diagnostic)? }),
+                "reconcile" => Ok(OutputAction::Reconcile { spec: crate::authored_controls::parse_reconcile(&arguments, call).map_err(diagnostic)? }),
                 "task_cancel" => {
                     let spec: TaskCancelSpec = argument(value)?;
                     if spec.task_id == EntityId::nil() { return Err("取消需要真实的任务 ID".into()); }
@@ -449,7 +450,7 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                     Ok(OutputAction::TaskCancel { spec })
                 }
                 "semantic_wait" => {
-                    let wait_id = || wait.ok_or_else(|| "本轮没有活动的语义等待".to_owned());
+                    let wait_id = || wait.ok_or_else(|| "本轮没有活动的语义等待。如需开始等待，可用 action=\"start\" 并提供 condition、max_wait_secs（1 至 600 秒）。".to_owned());
                     let secs = |n: u64| if (1..=SemanticWait::MAX_WAIT_SECS).contains(&n) { Ok(n) } else { Err("等待时长须为 1 至 600 秒".to_owned()) };
                     let (change, quiet) = match argument(value)? {
                         Wait::Start { condition, max_wait_secs, quiet } if wait.is_none() => (SemanticWaitChange::Start { condition:text(condition)?, max_wait_secs:secs(max_wait_secs)? }, quiet),
@@ -484,7 +485,7 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
     }
 }
 
-pub(crate) fn unoffered_tool_hint(requested: &str, tools: &[OfferedTool], child_only: &[(String, u32)]) -> String {
+pub(crate) fn unoffered_tool_hint(requested: &str, tools: &[OfferedTool], child_only: &[(String, u32)]) -> Option<String> {
     // 仅识别子能力的原名或带版本的供应商名称。错误的摘要不能成为调用授权。
     let mut matches = child_only.iter().filter(|(kind, version)| {
         if requested == kind { return true; }
@@ -497,12 +498,12 @@ pub(crate) fn unoffered_tool_hint(requested: &str, tools: &[OfferedTool], child_
         let delegate = tools.iter().find(|tool| matches!(&tool.executor,
             ToolExecutor::Native { kind, .. } if kind == crate::model_child::MODEL_CHILD_KIND));
         let grant = json!({"kind":kind, "definition_version":version});
-        return match delegate {
+        return Some(match delegate {
             Some(tool) => format!("`{kind}` 仅供子任务使用。请用 `{}` 委派 model.child，并在 tools 中加入 {grant}。", tool.name),
             None => format!("`{kind}` 仅供子任务使用。本轮未提供 model.child，委派时需在 tools 中加入 {grant}。"),
-        };
+        });
     }
-    "该工具未在本请求中提供".to_owned()
+    None
 }
 
 pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &shenko_types::subject::SubjectModelOutcome,
@@ -528,7 +529,14 @@ pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &she
             return Err(ProtocolError::new("CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision)
                 .with_details(json!({"reason":"工具调用缺少唯一的原始 ID，本轮没有执行任何动作。", "tool_call_id":call.id})).into());
         }
-        let decoded = tools.iter().find(|tool| tool.name == call.name).ok_or_else(|| unoffered_tool_hint(&call.name, tools, ctx.child_only))
+        let decoded = crate::tool_lookup::resolve_offered_tool(tools, &call.name)
+            .map_err(|error| {
+                let mut reason = error.to_string();
+                if let Some(hint) = unoffered_tool_hint(&call.name, tools, ctx.child_only) {
+                    reason.push_str(&hint);
+                }
+                reason
+            })
             .and_then(|tool| decode(call, tool, ctx));
         let action = match decoded {
             Ok(action) => {

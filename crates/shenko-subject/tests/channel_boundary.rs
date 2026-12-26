@@ -364,7 +364,7 @@ fn registered_and_unknown_reply_kinds() {
         &stub_only,
     )
     .unwrap();
-    assert_eq!(tool_error(&parsed), "该工具未在本请求中提供");
+    assert!(tool_error(&parsed).contains(&qq_send));
 }
 
 /// A channel the core never heard of drives its offered send tool, decode and
@@ -683,7 +683,7 @@ fn a_channel_op_tool_call_decodes_to_a_channel_operation() {
         &stub_only,
     )
     .expect("decode");
-    assert_eq!(tool_error(&parsed), "该工具未在本请求中提供");
+    assert!(tool_error(&parsed).contains(&op_tool));
 }
 
 /// `mention_all` is capability-gated in offered schemas, decodes into

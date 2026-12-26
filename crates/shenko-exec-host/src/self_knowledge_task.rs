@@ -547,7 +547,8 @@ impl SelfKnowledgeHandler {
                 && invocation.task.definition_version == 1,
             "self_knowledge_task_identity_mismatch"
         );
-        let frozen = self.freeze(std::mem::take(&mut invocation.input))?;
+        let frozen = self.freeze(std::mem::take(&mut invocation.input))
+            .map_err(shenko_kernel::task::NativeInputError::invalid)?;
         let input_ref = self.seal(&frozen, "self-knowledge-frozen-input")?;
         let (mut operation, mut attempt) = self.operation_parts(&invocation, input_ref)?;
         if let Some(existing) = self.store.arm_external_operation(

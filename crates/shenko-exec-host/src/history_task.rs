@@ -47,6 +47,7 @@ struct HistoryInput {
     query: Option<String>,
     event_id: Option<EntityId>,
     seq: Option<i64>,
+    /// 历史事件 seq 起点（含），与账本 commit_ref.seq 独立。超过末条时返回最近窗口。
     #[serde(default)]
     from_seq: i64,
     to_seq: Option<i64>,
@@ -83,6 +84,8 @@ struct FrozenInput {
     schema_version: u32,
     session_id: EntityId,
     query: FrozenQuery,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    head_commit_seq: Option<LedgerSeq>,
 }
 
 pub struct HistoryHandler {
@@ -120,22 +123,7 @@ impl HistoryHandler {
         self.seal_bytes(&serde_json::to_vec(value)?, schema)
     }
 
-    /// A range that starts behind the last event finds nothing. The caller
-    /// then used another number, such as the `seq` of a commit.
-    fn ensure_within_history(&self, session_id: EntityId, filter: &SessionEventFilter) -> Result<()> {
-        let last = self.store.branch_history_leaf_seq(session_id)?.unwrap_or(0);
-        let suggested = last.saturating_sub(i64::try_from(filter.limit).unwrap_or(20));
-        ensure!(
-            filter.from_seq <= last,
-            "from_seq {} is behind the last history event, which has seq {last} \
-             (valid history seq range is 0..={last}; use from_seq {suggested} or omit from_seq \
-             for recent events — the seq in a commit_ref counts commits, not history events)",
-            filter.from_seq
-        );
-        Ok(())
-    }
-
-    fn freeze(&self, value: serde_json::Value, session_id: EntityId) -> Result<FrozenInput> {
+    fn freeze(&self, value: serde_json::Value, session_id: EntityId, agent_id: EntityId) -> Result<FrozenInput> {
         let HistoryInput {
             op,
             obligation_id,
@@ -176,7 +164,6 @@ impl HistoryHandler {
             event_types,
             roles,
         };
-        self.ensure_within_history(session_id, &filter)?;
         if !matches!(op, HistoryOp::Obligations | HistoryOp::ReadObligation) {
             ensure!(obligation_id.is_none() && after.is_none(), "raw history queries do not accept obligation coordinates");
         }
@@ -185,7 +172,6 @@ impl HistoryHandler {
                 ensure!(query.is_none() && event_id.is_none() && seq.is_none() && from_seq == 0 && to_seq.is_none()
                     && filter.event_types.is_empty() && filter.roles.is_empty(),
                     "obligation reads do not accept raw history search filters");
-                let agent_id = self.store.raw_session(session_id)?.context("subject session has no owner")?.agent_id;
                 match op {
                     HistoryOp::Obligations => {
                         ensure!(obligation_id.is_none(), "obligations accepts after/limit; use read_obligation for one body");
@@ -248,6 +234,7 @@ impl HistoryHandler {
             schema_version: 1,
             session_id,
             query,
+            head_commit_seq: None,
         })
     }
 
@@ -386,21 +373,27 @@ impl HistoryHandler {
                         "obligation_id":obligation_id}), OperationOutcome::Failed)),
                 }
             }
-            FrozenQuery::Search { query, filter } => {
-                let events = self
-                    .store
-                    .search_branch_history(frozen.session_id, query, filter)?;
-                Ok((
-                    collection_result("search", frozen.session_id, filter, events, Some(query)),
-                    OperationOutcome::Succeeded,
-                ))
-            }
-            FrozenQuery::List { filter } => {
-                let events = self.store.list_branch_history(frozen.session_id, filter)?;
-                Ok((
-                    collection_result("list", frozen.session_id, filter, events, None),
-                    OperationOutcome::Succeeded,
-                ))
+            FrozenQuery::Search { filter, .. } | FrozenQuery::List { filter } => {
+                let head = self.store.branch_history_leaf_seq(frozen.session_id)?.unwrap_or(0);
+                let mut effective = filter.clone();
+                if filter.from_seq > head {
+                    effective.from_seq = (head - filter.limit as i64 + 1).max(0);
+                    effective.to_seq = head;
+                }
+                let mut result = if let FrozenQuery::Search { query, .. } = &frozen.query {
+                    let events = self.store.search_branch_history(frozen.session_id, query, &effective)?;
+                    collection_result("search", frozen.session_id, &effective, events, Some(query))
+                } else {
+                    let events = self.store.list_branch_history(frozen.session_id, &effective)?;
+                    collection_result("list", frozen.session_id, &effective, events, None)
+                };
+                if filter.from_seq > head {
+                    result["effective_from_seq"] = effective.from_seq.into();
+                    result["head_seq"] = head.into();
+                    result["head_commit_seq"] = serde_json::to_value(frozen.head_commit_seq)?;
+                    result["note"] = format!("from_seq {} 超过末条历史事件 seq {head}，已从事件 seq {} 查询最近窗口。commit_ref.seq 是主体账本提交序号，不能用作历史事件序号。", filter.from_seq, effective.from_seq).into();
+                }
+                Ok((result, OperationOutcome::Succeeded))
             }
             FrozenQuery::ReadEvent { event_id } => {
                 let event = self.store.branch_history_event(frozen.session_id, *event_id)?;
@@ -494,10 +487,10 @@ impl HistoryHandler {
         self.store
             .get_step(&head.branch_id, step_id)?
             .context("history_task_origin_is_outside_current_subject_branch")?;
-        let frozen = self.freeze(
-            std::mem::take(&mut invocation.input),
-            EntityId(head.branch_id.0),
-        )?;
+        let mut frozen = self.freeze(
+            std::mem::take(&mut invocation.input), EntityId(head.branch_id.0), head.agent_id,
+        ).map_err(shenko_kernel::task::NativeInputError::invalid)?;
+        frozen.head_commit_seq = Some(head.committed_at.seq);
         let input_ref = self.seal(&frozen, "history-query-frozen-input")?;
         let (mut operation, mut attempt) =
             self.operation_parts(&invocation, frozen.session_id, input_ref)?;
@@ -782,7 +775,7 @@ mod tests {
             });
         }
         store.commit(batch).unwrap();
-        let query = |input| handler.query(&handler.freeze(input, session_id).unwrap()).unwrap().0;
+        let query = |input| handler.query(&handler.freeze(input, session_id, agent_id).unwrap()).unwrap().0;
         let found = query(serde_json::json!({"op":"search", "query":"青铜仪器"}));
         let event = &found["events"][0];
         let preview = event["data_preview"].as_str().unwrap();
@@ -812,10 +805,19 @@ mod tests {
         assert_eq!(long["events"][0]["seq"], 4);
         assert_eq!(long["events"][0]["data_preview_match_visible"], false);
         assert_eq!(long["events"][0]["data_preview"].as_str().unwrap().chars().count(), MAX_PREVIEW_CHARS);
-        let commit_number = handler.freeze(serde_json::json!({"op":"search", "query":"needle", "from_seq":2_493_700}), session_id);
-        let commit_err = commit_number.unwrap_err().to_string();
-        assert!(commit_err.contains("which has seq 4"));
-        assert!(commit_err.contains("0..=4"));
+        let mut frozen = handler.freeze(serde_json::json!({"op":"search", "query":"needle", "from_seq":2_493_700}), session_id, agent_id).unwrap();
+        frozen.head_commit_seq = Some(LedgerSeq(2_493_700));
+        let corrected = handler.query(&frozen).unwrap().0;
+        assert_eq!(corrected["head_seq"], 4);
+        assert_eq!(corrected["head_commit_seq"], 2_493_700);
+        assert_eq!(corrected["effective_from_seq"], 0);
+        assert_eq!(corrected["events"][0]["seq"], 2);
+        let recent = query(serde_json::json!({"op":"list","from_seq":500,"limit":2}));
+        assert_eq!(recent["effective_from_seq"], 3);
+        assert_eq!(recent["events"][0]["seq"], 3);
+        let exact = query(serde_json::json!({"op":"list","from_seq":4}));
+        assert_eq!(exact["events"][0]["seq"], 4);
+        assert!(exact.get("note").is_none());
         let list_empty_query = query(serde_json::json!({"op":"list", "query":"", "limit":1}));
         assert_eq!(list_empty_query["events"][0]["seq"], 1);
         let missing_seq = query(serde_json::json!({"op":"read", "seq":999}));
@@ -844,7 +846,7 @@ mod tests {
         let frozen = handler
             .freeze(
                 serde_json::json!({"op":"search","query":"深刻"}),
-                session_id,
+                session_id, agent_id,
             )
             .unwrap();
         let input_ref = handler.seal(&frozen, "history-query-frozen-input").unwrap();
@@ -973,6 +975,12 @@ mod tests {
         );
         let evidence = reopened.external_operation_evidence(operation_id).unwrap();
         assert_eq!(evidence.len(), 1);
+        for id in [operation_id, evidence[0].receipt_id] {
+            assert_eq!(reopened.subject_observation_refs(agent_id, id, false)?, vec![evidence[0].raw_ref.clone()]);
+            assert!(reopened.subject_observation_refs(EntityId::new(), id, false)?.is_empty());
+        }
+        assert_eq!(reopened.subject_observation_refs(agent_id, operation_id, true)?, vec![evidence[0].raw_ref.clone()]);
+        assert!(reopened.subject_observation_refs(agent_id, evidence[0].receipt_id, true)?.is_empty());
         let normalized = evidence[0].normalized_ref.as_ref().unwrap();
         let result: serde_json::Value =
             serde_json::from_slice(&reopened.cas.read_object(&normalized.digest).unwrap()).unwrap();
@@ -1007,6 +1015,47 @@ mod tests {
                 .len(),
             1
         );
+        // 让下游处理器直接使用恢复出的 E1。检查实际封存的目标和摘要。
+        let next = |handler: &dyn NativeTaskHandler, input: serde_json::Value| -> Result<NativeTaskInvocation> {
+            let descriptor = handler.descriptor()?;
+            let mut call = invocation.clone();
+            let id = EntityId::new();
+            let run = EntityId::new();
+            call.task.task_id = id;
+            call.task.kind = descriptor.kind;
+            call.task.implementation_ref = descriptor.implementation_ref;
+            call.task.input_ref = recovered.seal(&input, "fixture-input")?;
+            call.task.state = TaskState::Running { checkpoint_ref: None, invocation_id: run, mode: RunMode::Run, epoch };
+            call.context.task_id = Some(id);
+            call.context.invocation_id = Some(run);
+            call.task_invocation.task_id = id;
+            call.task_invocation.invocation_id = run;
+            call.operation_id = EntityId::new();
+            call.authority.delegation_id = id;
+            call.input = input;
+            let mut batch = WriteBatch::new();
+            batch.task_upserts.push(call.task.clone());
+            reopened.commit(batch)?;
+            Ok(call)
+        };
+        let retention = crate::RetentionApplyHandler::new(reopened.clone());
+        let request = next(&retention, serde_json::json!({"request_id":EntityId::new(), "mechanism":"status",
+            "target_refs":[operation_id,evidence[0].receipt_id], "reason":"查询观察对象"}))?;
+        let status = retention.execute(request).await?;
+        assert_eq!(status.outcome, Some(OperationOutcome::Succeeded));
+        let targets: serde_json::Value = serde_json::from_slice(&reopened.cas.read_object(&status.final_input_ref.digest)?)?;
+        assert_eq!(targets["target_refs"], serde_json::json!([evidence[0].raw_ref, evidence[0].raw_ref]));
+        let node = Arc::new(parking_lot::Mutex::new(shenko_node::Node::open(&dir.join("node"))?));
+        let catalog = Arc::new(shenko_awareness_core::CognitionCatalog::new(node));
+        let writer = crate::CognitionWriteHandler::new(reopened.clone(), catalog, dir.join("packages"), None);
+        let request = next(&writer, serde_json::json!({"unit_id":"awareness.source", "revision":"0.1.0",
+            "kind":"awareness", "title":"观察来源", "capability_card":"观察", "body":"记录已观察到的历史事件。",
+            "derived_from":{"kind":"cas_object", "reference":format!("operation:{operation_id}")}}))?;
+        let write = writer.execute(request).await?;
+        let unit: serde_json::Value = serde_json::from_slice(&reopened.cas.read_object(&write.final_input_ref.digest)?)?;
+        assert_eq!(unit["derived_from"]["digest"], serde_json::json!(evidence[0].raw_ref.digest));
+        drop(writer);
+        drop(retention);
         drop(recovered);
         drop(reopened);
         let _ = std::fs::remove_dir_all(dir);

@@ -106,7 +106,7 @@ impl NodeAuthorityGuard {
         &self,
         grant: &shenko_types::authority::CommitAuthorityGrant,
     ) -> Result<()> {
-        let stored = Node::committed_admission_conn(&self.node.conn, &grant.admission)?
+        let (index, stored) = Node::committed_admission_conn(&self.node.conn, &grant.admission)?
             .context("admission has no committed local control value")?;
         anyhow::ensure!(
             stored.grant_id == grant.grant_id && stored.admission == grant.admission
@@ -119,7 +119,7 @@ impl NodeAuthorityGuard {
             "admission grant belongs to another actual subject branch"
         );
         if !grant.replayed {
-            Node::validate_admission_current_conn(&self.node.conn, &grant.admission)?;
+            Node::validate_admission_current_conn(&self.node.conn, &grant.admission, index)?;
         }
         Ok(())
     }

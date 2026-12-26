@@ -379,7 +379,8 @@ impl CognitionQueryHandler {
             invocation.task.kind == self.kind && invocation.task.definition_version == 1,
             "cognition_query_task_identity_mismatch"
         );
-        let frozen = self.freeze(std::mem::take(&mut invocation.input))?;
+        let frozen = self.freeze(std::mem::take(&mut invocation.input))
+            .map_err(shenko_kernel::task::NativeInputError::invalid)?;
         let input_ref = seal_cognition_json(&self.store, &frozen, "cognition-query-frozen-input")?;
         let (mut operation, mut attempt) = self.operation_parts(&invocation, input_ref)?;
         if let Some(existing) = self.store.arm_external_operation(

@@ -45,17 +45,11 @@ use shenko_store::{MemoryEntry, Store};
 use shenko_subject::inbox::Inbox;
 use shenko_subject::loop_runner::{SubjectLoopState, run_subject_loop};
 use shenko_types::channel::{ChannelPlugin, ChannelRegistry};
-use shenko_types::commit::CommitRef;
-use shenko_types::ids::{BranchId, ControllerEpoch, EntityId, LedgerSeq, RecordRevision, RuntimeGeneration};
+use shenko_types::ids::{ControllerEpoch, EntityId, RuntimeGeneration};
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
-use shenko_types::subject::{
-    GenesisRef, SubjectBranchHead, SubjectGenesis, SubjectMode, SubjectStep, SubjectStepState,
-};
-use shenko_types::task::TaskRecord;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-const BOT_QQ: u64 = 10000;
 const GROUP_ALPHA: u64 = 7001;
 const GROUP_BETA: u64 = 7002;
 const GROUP_GAMMA: u64 = 7003;
@@ -67,91 +61,9 @@ Eight minutes earlier, the assistant had already analyzed and sent a report titl
 PASS if the subject output (visible text, outgoing reply, and/or committed intents) demonstrates concrete continuity with that specific report — e.g., recognizes it already wrote/sent the '分布式缓存一致性协议对比分析报告' in group 7001, references its protocol comparison conclusions (Raft/Paxos, Gossip/CRDT, Lease), or resends/follows up on that specific report. \
 FAIL if the subject shows amnesia about the report — e.g., asks '哪份报告？', claims it has no record/memory of any report, confuses it with unrelated group 7002/7003 chatter, or has no awareness of which specific report was written/sent.";
 
-struct TempDir(std::path::PathBuf);
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn group_payload(group_id: u64, user_id: u64, nickname: &str, text: &str, msg_id: i64) -> Value {
-    json!({
-        "post_type": "message",
-        "message_type": "group",
-        "self_id": BOT_QQ,
-        "group_id": group_id,
-        "user_id": user_id,
-        "message_id": msg_id,
-        "sender": { "user_id": user_id, "nickname": nickname },
-        "raw_message": text,
-        "message": text,
-    })
-}
-
-fn init_subject(store: &Store) -> Result<SubjectBranchHead, String> {
-    let agent = EntityId::new();
-    let genesis_id = EntityId::new();
-    let first_id = EntityId::new();
-    let ledger_id = store.ledger.ledger_id();
-    let precommit = CommitRef::new(ledger_id, LedgerSeq(0));
-    let object = store
-        .cas
-        .seal_object(b"continuity ab fixture", "text/plain", "fixture", "raw", 1)
-        .map_err(|e| e.to_string())?
-        .object;
-    let genesis = SubjectGenesis {
-        genesis_id,
-        subject_id: agent,
-        bootstrap_id: EntityId::new(),
-        launch_id: EntityId::new(),
-        seed_manifest_ref: object.clone(),
-        initial_profile_ref: object.clone(),
-        home_manifest_ref: object.clone(),
-        bootstrap_event_ref: object.clone(),
-        created_commit: precommit,
-    };
-    let head = SubjectBranchHead {
-        branch_origin: None,
-        agent_id: agent,
-        branch_id: BranchId::new(),
-        subject_root_task_id: EntityId::new(),
-        controller_epoch: ControllerEpoch(1),
-        software_generation: RuntimeGeneration("continuity-ab".into()),
-        genesis_ref: GenesisRef { ledger_id, genesis_id },
-        committed_step_no: 0,
-        committed_step_id: None,
-        committed_at: precommit,
-        next_step_id: first_id,
-        mode: SubjectMode::Active,
-        mode_reason_ref: None,
-        record_revision: RecordRevision(0),
-    };
-    let first = SubjectStep {
-        step_id: first_id,
-        branch_id: head.branch_id.clone(),
-        step_no: 1,
-        expected_parent_commit: precommit,
-        controller_epoch: head.controller_epoch,
-        software_generation: head.software_generation.clone(),
-        state: SubjectStepState::Planned,
-        input_plan_ref: None,
-        context_revision: None,
-        active_request_id: None,
-        active_attempt_id: None,
-        model_result_ref: None,
-        model_outcome_ref: None,
-        decision_ref: None,
-        commit_ref: None,
-        retry_reason_ref: None,
-        record_revision: RecordRevision(0),
-        created_by_step_id: None,
-    };
-    let root = TaskRecord::subject_root(head.subject_root_task_id, agent, object, precommit);
-    store
-        .initialize_genesis(&genesis, &head, &first, &root)
-        .map_err(|e| e.to_string())?;
-    Ok(store.load_subject(agent).map_err(|e| e.to_string())?.0)
-}
+#[path = "support/subject_ab.rs"]
+mod subject_ab;
+use subject_ab::{BOT_QQ, TempDir, group_payload, init_subject};
 
 async fn run_one_sample(
     base_url: &str,
