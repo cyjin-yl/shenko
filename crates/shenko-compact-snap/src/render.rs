@@ -48,113 +48,138 @@ pub fn is_png(bytes: &[u8]) -> bool {
 /// Wrap `text` at `columns` halfwidth cells and paginate into frames of
 /// `rows` text rows. A fullwidth glyph never straddles a line end.
 pub fn render(text: &str, columns: u32, rows: u32) -> Rendered {
-    let mut grid = Grid::new(columns, rows, u64::MAX);
-    grid.extend(text).expect("an in-memory string cannot exceed u64 rows");
-    grid.render()
+    let mut pixels = Vec::new();
+    let mut grid = Grid::paint(columns, rows, &mut pixels);
+    grid.extend(text).expect("painting a pre-sized page has no selection limit");
+    grid.finish()
 }
 
-/// Layout and admission share the exact wrapping used by the PNG encoder.
-/// Empty lines use no space. A partially occupied last page pays for its
-/// actual height, rounded up to patches independently from full pages.
-pub(crate) struct Grid {
+/// The counter and the encoder share wrapping and pagination. The counter
+/// holds no glyphs or pixels. Painting reuses one grayscale bitmap across pages.
+pub(crate) struct Grid<'a> {
     columns: u32,
     rows: u32,
-    max_lines: u64,
-    lines: Vec<Vec<&'static unifont::Glyph>>,
+    patch: u32,
+    room: u32,
     used: u32,
-    unrenderable: u64,
+    lines: u32,
+    pub frames: u32,
+    pub tokens: u32,
+    pixels: Option<&'a mut Vec<u8>>,
+    output: Rendered,
 }
 
-impl Grid {
-    fn new(columns: u32, rows: u32, max_lines: u64) -> Self {
-        Self { columns, rows, max_lines, lines: Vec::new(), used: 0, unrenderable: 0 }
-    }
-
-    pub(crate) fn bounded(columns: u32, rows: u32, patch: u32, room: u32) -> Option<Self> {
+impl<'a> Grid<'a> {
+    pub(crate) fn count(columns: u32, rows: u32, patch: u32, room: u32) -> Option<Self> {
         if columns < 2 || rows == 0 || patch == 0 { return None; }
-        let width = columns.checked_mul(CELL_W)?;
-        let height = rows.checked_mul(CELL_H)?;
-        let across = u64::from(width.div_ceil(patch));
-        let full = across * u64::from(height.div_ceil(patch));
-        let room = u64::from(room);
-        let lines = room / full * u64::from(rows)
-            + (room % full / across) * u64::from(patch) / u64::from(CELL_H);
-        Some(Self::new(columns, rows, lines))
+        columns.checked_mul(CELL_W)?;
+        rows.checked_mul(CELL_H)?;
+        Some(Self {
+            columns, rows, patch, room, used: 0, lines: 0, frames: 0, tokens: 0,
+            pixels: None, output: Rendered { pngs: Vec::new(), unrenderable: 0 },
+        })
     }
 
-    pub(crate) fn extend(&mut self, text: &str) -> Result<(), ()> {
+    pub(crate) fn paint(columns: u32, rows: u32, pixels: &'a mut Vec<u8>) -> Self {
+        let mut grid = Self::count(columns, rows, 1, u32::MAX).expect("valid frame geometry");
+        pixels.clear();
+        grid.pixels = Some(pixels);
+        grid
+    }
+
+    pub(crate) fn extend(&mut self, text: &str) -> Result<(), u32> {
         for c in text.chars() { self.push(c)?; }
         Ok(())
     }
 
-    pub(crate) fn push(&mut self, c: char) -> Result<(), ()> {
+    pub(crate) fn push(&mut self, c: char) -> Result<(), u32> {
         if c == '\n' {
             self.used = 0;
             return Ok(());
         }
         let glyph = unifont::get_glyph(c).unwrap_or_else(|| {
-            self.unrenderable += 1;
+            self.output.unrenderable += 1;
             &MISSING
         });
         let cells = glyph.get_width() as u32 / CELL_W;
         if self.used == 0 || self.used + cells > self.columns {
-            if self.lines.len() as u64 >= self.max_lines { return Err(()); }
-            self.lines.push(Vec::new());
+            if self.lines == self.rows { self.end_page(); }
+            if self.lines == 0 { self.frames += 1; }
+            if let Some(pixels) = &mut self.pixels {
+                // Reuse the allocation while clearing every row to white.
+                pixels.resize((self.lines + 1) as usize * CELL_H as usize * (self.columns * CELL_W) as usize, 0xff);
+            } else {
+                let across = (self.columns * CELL_W).div_ceil(self.patch);
+                let before = (self.lines * CELL_H).div_ceil(self.patch);
+                let after = ((self.lines + 1) * CELL_H).div_ceil(self.patch);
+                let charge = u64::from(self.tokens) + u64::from(across) * u64::from(after - before);
+                if charge > u64::from(self.room) {
+                    return Err(u32::try_from(charge).unwrap_or(u32::MAX));
+                }
+                self.tokens = charge as u32;
+            }
+            self.lines += 1;
             self.used = 0;
         }
-        self.lines.last_mut().expect("a nonempty row exists").push(glyph);
+        if let Some(pixels) = &mut self.pixels {
+            for y in 0..CELL_H as usize {
+                let row = ((self.lines - 1) as usize * CELL_H as usize + y) * (self.columns * CELL_W) as usize;
+                for x in 0..glyph.get_width() {
+                    if glyph.get_pixel(x, y) {
+                        pixels[row + (self.used * CELL_W) as usize + x] = 0;
+                    }
+                }
+            }
+        }
         self.used += cells;
         Ok(())
     }
 
-    pub(crate) fn render(self) -> Rendered {
-        let Self { columns, rows, lines, unrenderable, .. } = self;
-        let mut pngs = Vec::new();
-        for page in lines.chunks(rows as usize) {
-            let width = columns * CELL_W;
-            let height = page.len() as u32 * CELL_H;
-            let mut pixels = vec![255u8; width as usize * height as usize];
-            for (row, line) in page.iter().enumerate() {
-                let mut x0 = 0;
-                for glyph in line {
-                    for y in 0..CELL_H as usize {
-                        for x in 0..glyph.get_width() {
-                            if glyph.get_pixel(x, y) {
-                                let px = x0 + x as u32;
-                                let py = row as u32 * CELL_H + y as u32;
-                                pixels[py as usize * width as usize + px as usize] = 0;
-                            }
-                        }
-                    }
-                    x0 += glyph.get_width() as u32;
-                }
-            }
+    fn end_page(&mut self) {
+        if let Some(pixels) = &mut self.pixels {
+            let width = self.columns * CELL_W;
+            let height = self.lines * CELL_H;
             let mut png = Vec::new();
             {
                 let mut encoder = png::Encoder::new(&mut png, width, height);
                 encoder.set_color(png::ColorType::Grayscale);
                 encoder.set_depth(png::BitDepth::Eight);
                 let mut writer = encoder.write_header().expect("in-memory PNG header");
-                writer.write_image_data(&pixels).expect("in-memory PNG data");
+                writer.write_image_data(pixels).expect("in-memory PNG data");
             }
-            pngs.push(Frame { width, height, png });
+            self.output.pngs.push(Frame { width, height, png });
+            pixels.clear();
         }
-        Rendered { pngs, unrenderable }
+        self.lines = 0;
+    }
+
+    pub(crate) fn finish(mut self) -> Rendered {
+        if self.lines > 0 { self.end_page(); }
+        self.output
     }
 }
 
 #[test]
-fn bounded_layout_charges_partial_pages_and_keeps_the_same_pixels() {
-    // 16 px wide, 48 px per full page. Three patches admit exactly four rows.
+fn partial_pages_charge_exactly_and_grayscale_pixels_match_unifont() {
     let text = "ab中\n\ncd文";
-    let mut grid = Grid::bounded(2, 3, 28, 3).unwrap();
+    let mut grid = Grid::count(2, 3, 28, 3).unwrap();
     grid.extend(text).unwrap();
-    assert!(grid.push('x').is_err());
-    let pages = grid.render().pngs;
+    assert_eq!((grid.frames, grid.tokens), (2, 3));
+    assert_eq!(grid.push('x'), Err(4));
+    assert!(grid.pixels.is_none() && grid.output.pngs.is_empty());
+    let pages = render(text, 2, 3).pngs;
     assert_eq!(pages.len(), 2);
     assert_eq!((pages[0].height, pages[1].height), (48, 16));
-    for (page, original) in pages.iter().zip(render(text, 2, 3).pngs) {
-        assert_eq!(page.png, original.png);
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&pages[0].png));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder.read_info().unwrap();
+    assert_eq!(reader.info().bit_depth, png::BitDepth::Eight);
+    let mut bytes = vec![0; 16 * 48];
+    reader.next_frame(&mut bytes).unwrap();
+    let glyph = unifont::get_glyph('中').unwrap();
+    for y in 0..16 {
+        for x in 0..16 {
+            assert_eq!(bytes[(16 + y) * 16 + x] == 0, glyph.get_pixel(x, y));
+        }
     }
-    assert!(Grid::bounded(2, 3, 28, 2).unwrap().extend(text).is_err());
 }

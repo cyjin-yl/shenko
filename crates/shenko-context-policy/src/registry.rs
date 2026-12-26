@@ -662,11 +662,13 @@ impl PolicyRegistry {
         used_tokens: u32,
         rollover: bool,
     ) -> Result<(PreparedWindow, Vec<Attempt>, ModelCaps), PrepareError> {
-        let items = raw_items(history)?;
-        let items = &items[..];
         let head = self.ledger.current()?;
         let current: u32 = self.ledger.effective_entries(&head, history)?.iter().map(WindowEntry::tokens).sum();
         let ceiling = current - (current as f32 * MIN_GAIN_RATIO) as u32;
+        // Materializing the old window can itself read the entire raw
+        // tail. Release that temporary copy before loading policy inputs.
+        let items = raw_items(history)?;
+        let items = &items[..];
         let mut attempts = Vec::new();
         let mut reserve_candidate = None;
         for (policy, manifest, epoch) in self.candidates() {

@@ -328,8 +328,7 @@ fn degraded_layout_stops_at_hard_room_but_not_the_selection_target() {
     let history = history(|n| format!("step {n}"));
     let target = ModelCaps { max_context: 26, ..VISION };
     let error = registry.prepare_candidate(&history, &target, 11_024_693).unwrap_err();
-    assert!(matches!(&error.attempts()[0].outcome, Err(PolicyError::Other(reason))
-        if reason.contains("frame layout exceeds 26 reserved image tokens")));
+    assert!(matches!(&error.attempts()[0].outcome, Err(PolicyError::OverBudget { limit: 26, .. })));
     let candidate = registry.prepare_candidate_with_target(&history, &VISION, 11_024_693, &target).unwrap();
     assert_eq!(candidate.policy.id, "snapcompact");
     assert!(!candidate.window.derivatives.is_empty());
