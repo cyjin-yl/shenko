@@ -8,7 +8,6 @@ export default definePrototype({
     const props = def.props.define({
       nodeKey: { type: 'string', default: '' },
       parentKey: { type: 'string', default: '' },
-      visibleAncestor: { type: 'string', default: '' },
       relationshipKey: { type: 'string', default: '' },
       textValue: { type: 'string', default: '' },
       level: { type: 'number', default: 1 },
@@ -32,6 +31,7 @@ export default definePrototype({
       const roots = run.anatomy.order.partsOf(TREE, 'root');
       if (roots.length > 0) roots.at(0).call('activate', run.get(props.nodeKey));
     });
+    const navigate = def.expose.event<{ key: string }>('navigate');
     const search = def.expose.event<{ key: string; index: number; labels: readonly string[] }>('search');
     const focusAt = def.action<[number], void>('focusAt', (run, index) => {
       const items = run.anatomy.order.partsOf(TREE, 'item').where('hidden', false);
@@ -58,12 +58,16 @@ export default definePrototype({
         : backward ? items.indexOfState('nodeKey', run.get(props.parentKey))
         : event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
         : event.key === 'ArrowDown' ? index + 1 : index - 1;
-      if (target >= 0 && target < items.length) items.at(target).focusSelf({ reason: 'keyboard' });
+      if (target >= 0 && target < items.length) {
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') run.emit(navigate, { key: event.key });
+        items.at(target).focusSelf({ reason: 'keyboard' });
+      }
     });
     def.event.on('press.commit', activate);
+    // 与固定上游一致，左右键即使没有可达的父子项也由 Tree 消费。
     def.event.on('key.down', move, {
       preventDefault: (read, e) => read.get(focus.focused) && !e.ctrlKey && !e.metaKey && !e.altKey &&
-        (e.key === ' ' || e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End'),
+        (e.key === ' ' || e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === 'Home' || e.key === 'End'),
     });
     const a = asAccessible();
     a.part(TREE, { key: props.relationshipKey });
@@ -75,7 +79,6 @@ export default definePrototype({
     a.state('hidden', props.hidden);
     a.action('activate', activate);
     def.expose.state('focused', focus.focused);
-    def.expose.state('visibleAncestor', props.visibleAncestor);
     def.expose.state('hidden', props.hidden);
     def.expose.state('nodeKey', props.nodeKey);
     def.expose.state('parentKey', props.parentKey);

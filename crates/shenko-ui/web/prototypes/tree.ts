@@ -5,7 +5,7 @@ export const TREE = createAnatomyFamily('shenko-tree', {
     root: { actions: { activate: ['string'], setActive: ['string'], requestExpanded: ['string', 'boolean'] } },
     item: {
       states: { nodeKey: 'string', parentKey: 'string', textValue: 'string', hidden: 'boolean', branch: 'boolean',
-        visibleAncestor: 'string', focused: 'boolean' },
+        focused: 'boolean' },
       focusSelf: true,
     },
     group: {},

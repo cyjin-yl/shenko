@@ -18,7 +18,7 @@ import {
   Button, ScopeTabs, TreeRoot, TreeItem, TreeGroup, type InspectorTreeHandle, formatCompactAge, formatStamp,
 } from './ui-kit';
 import {
-  artifactEntries, taskEntries, presentHierarchy,
+  ancestorKeys, artifactEntries, taskEntries, presentHierarchy,
   type HierarchyEntry, type PresentedHierarchy,
 } from './inspector-tree-model';
 
@@ -349,24 +349,42 @@ function InspectorHierarchy<T extends HierarchyEntry>({
   const expanded = React.useMemo(() => parents.filter(key => !collapsed.has(key)), [parents, collapsed]);
   const presented = React.useMemo(() => presentHierarchy(entries), [entries]);
   const invalid = React.useMemo(() => hasGraphDefect(entries), [entries]);
-  const { visibleKeys, hiddenBy } = React.useMemo(() => {
-    const visibleKeys: string[] = [];
-    const hiddenBy = new Map<string, string>();
-    const visit = (nodes: PresentedHierarchy<T>[], ancestor: string) => {
+  const visible = React.useMemo(() => {
+    const keys = new Set<string>();
+    const visit = (nodes: PresentedHierarchy<T>[]) => {
       for (const { entry, children } of nodes) {
-        if (ancestor) hiddenBy.set(entry.key, ancestor);
-        else visibleKeys.push(entry.key);
-        visit(children, ancestor || (collapsed.has(entry.key) ? entry.key : ''));
+        keys.add(entry.key);
+        if (!collapsed.has(entry.key)) visit(children);
       }
     };
-    if (!invalid) visit(presented, '');
-    return { visibleKeys, hiddenBy };
+    if (!invalid) visit(presented);
+    return keys;
   }, [presented, collapsed, invalid]);
+  const visibleKeys = React.useMemo(() => [...visible], [visible]);
+  const detachedFocus = React.useRef<HTMLElement | null>(null);
+  const navigation = React.useRef<KeyboardEvent | null>(null);
+  // 0.4 在 action 前求值 preventDefault。只有 action 找到目标后才消费上下键和字符键。
+  const consumeNavigation = ({ key }: { key: string }) => {
+    const event = navigation.current;
+    if (event?.key === key) event.preventDefault();
+  };
   React.useLayoutEffect(() => {
     alive.current = true;
     return () => { alive.current = false; };
   }, []);
-  React.useLayoutEffect(() => { current.current = { entries, onActivate }; });
+  React.useLayoutEffect(() => {
+    const previous = current.current.entries;
+    current.current = { entries, onActivate };
+    const detached = detachedFocus.current;
+    detachedFocus.current = null;
+    const lostFocus = !!detached && !detached.isConnected && document.activeElement === document.body;
+    const tree = root.current?.getExposes();
+    if (!tree) return;
+    const active = tree.getActiveKey();
+    if (visible.has(active) && !lostFocus) return;
+    const ancestors = active && !invalid ? ancestorKeys(active, previous, entries) : [];
+    tree.reconcile(ancestors, lostFocus);
+  });
   const activate = ({ value }: { value: string }) => {
     if (!alive.current) return;
     const snapshot = current.current;
@@ -391,8 +409,8 @@ function InspectorHierarchy<T extends HierarchyEntry>({
         relationshipKey={node.reactKey}
         textValue={node.entry.label || node.entry.key}
         level={level}
-        hidden={invalid || hiddenBy.has(node.entry.key)}
-        visibleAncestor={hiddenBy.get(node.entry.key) ?? ''}
+        hidden={!visible.has(node.entry.key)}
+        onNavigate={consumeNavigation}
         branch={node.children.length > 0}
         expanded={!collapsed.has(node.entry.key)}
       >
@@ -407,18 +425,23 @@ function InspectorHierarchy<T extends HierarchyEntry>({
           item.setAttribute('aria-setsize', String(nodes.length));
           if (node.children.length) item.setAttribute('aria-expanded', String(!collapsed.has(node.entry.key)));
           else item.removeAttribute('aria-expanded');
+          return () => {
+            if (document.activeElement === item) detachedFocus.current = item;
+          };
         }}>{renderLabel?.(node.entry) ?? node.entry.label}</span>
         <span className="inspector-tree-meta">{renderMetadata(node.entry)}</span>
       </TreeItem>
       {node.children.length > 0 && (
         <TreeGroup className="inspector-tree-group" nodeKey={node.reactKey}
-          hidden={invalid || hiddenBy.has(node.entry.key) || collapsed.has(node.entry.key)}>
+          hidden={!visible.has(node.entry.key) || collapsed.has(node.entry.key)}>
           {render(node.children, level + 1)}
         </TreeGroup>
       )}
     </React.Fragment>
   ));
-  return <section className="inspector-hierarchy" data-tree-domain={domain}>
+  return <section className="inspector-hierarchy" data-tree-domain={domain}
+    onKeyDownCapture={event => { navigation.current = event.nativeEvent; }}
+    onKeyDown={() => { navigation.current = null; }}>
     <TreeRoot
       ref={root}
       className="inspector-tree-root"

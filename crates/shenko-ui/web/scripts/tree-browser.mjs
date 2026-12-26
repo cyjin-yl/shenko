@@ -347,6 +347,61 @@ try {
     check(final.items.every((item) => item.selected === 'false'), 'controlled-empty App policy does not commit a selected value');
     check(JSON.stringify(await treeState(page, 'artifacts')) === JSON.stringify(other), 'task navigation and expansion leave the artifact domain unchanged');
   });
+  await journey('keyboard-default-actions', {}, async (page, check) => {
+    await openLens(page, 'tasks');
+    await task(page, 'shared').focus();
+    await page.evaluate(() => {
+      window.addEventListener('keydown', event => { window.__treeKey = event; });
+    });
+    const press = async (key, target, prevented) => {
+      await page.keyboard.press(key);
+      await expectedFocus(page, 'task:' + target);
+      const actual = await page.evaluate(() => ({ key: window.__treeKey.key, prevented: window.__treeKey.defaultPrevented }));
+      check(actual.key === key && actual.prevented === prevented, `${key} → ${target}, defaultPrevented=${prevented}`, actual);
+    };
+    await press('ArrowUp', 'shared', false);
+    await press('ArrowDown', 'alpha', true);
+    await press('ArrowUp', 'shared', true);
+    await press('ArrowLeft', 'shared', true);
+    await expectedExpanded(task(page, 'shared'), false);
+    await press('ArrowLeft', 'shared', true);
+    await press('ArrowRight', 'shared', true);
+    await expectedExpanded(task(page, 'shared'), true);
+    await press('ArrowRight', 'alpha', true);
+    await press('End', 'peer', true);
+    await press('ArrowDown', 'peer', false);
+    await press('ArrowRight', 'peer', true);
+    await press('z', 'peer', false);
+    await press('b', 'beta', true);
+    await press('b', 'beta', true);
+    await press('Home', 'shared', true);
+  });
+  await journey('removed-focus-follows-nearest-ancestor', {}, async (page, check) => {
+    await openLens(page, 'tasks');
+    const [b, c, d, , a] = tasks();
+    for (const [remaining, target] of [[[a, b], b], [[a, b, c], c]]) {
+      fixture.tasks = [a, b, c, d];
+      await refreshReadModels(page);
+      await task(page, 'beta').waitFor({ state: 'detached' });
+      await task(page, d.task_id).waitFor({ state: 'visible' });
+      await task(page, c.task_id).focus();
+      await page.keyboard.press('ArrowRight');
+      await expectedFocus(page, 'task:' + d.task_id);
+      fixture.tasks = remaining;
+      await refreshReadModels(page);
+      await task(page, d.task_id).waitFor({ state: 'detached' });
+      await expectedFocus(page, 'task:' + target.task_id);
+      const items = (await treeState(page, 'tasks')).items;
+      const stops = items.filter(item => item.tabIndex === 0);
+      check(items[0].key === 'task:' + a.task_id && stops.length === 1 && stops[0].key === 'task:' + target.task_id,
+        '删除焦点项后最近的可见祖先成为唯一 Tab 入口', items);
+    }
+    await page.locator('.composer-input').first().focus();
+    fixture.tasks = [a, b];
+    await refreshReadModels(page);
+    await task(page, c.task_id).waitFor({ state: 'detached' });
+    check(await page.locator('.composer-input').first().evaluate(el => document.activeElement === el), '树外焦点不被刷新夺走');
+  });
   await journey('artifacts-desktop', {}, async (page, check, entry) => {
     await openLens(page, 'artifacts');
     const initial = await treeState(page, 'artifacts'); entry.initial = initial;
@@ -463,7 +518,7 @@ try {
       active: document.activeElement?.outerHTML,
     }));
   });
-  assert.equal(report.cases.length, 4);
+  assert.equal(report.cases.length, 6);
   assert.equal(report.writes.length, 0, 'tree read/navigation does not emit business writes');
   assert.equal(report.pageErrors.length, 0, 'no page errors');
 } catch (error) {

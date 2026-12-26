@@ -148,6 +148,8 @@ export { TreeGroup } from '../generated/prototypes/TreeGroup';
 
 export interface InspectorTreeHandle {
   getExposes(): {
+    getActiveKey(): string;
+    reconcile(ancestors: string[], lostFocus: boolean): void;
     getExpandedKeys(): string[];
     requestExpanded(key: string, open: boolean): boolean;
   };
@@ -159,6 +161,8 @@ export function TreeRoot({ ref, styleProfile, appearance, className, ...props }:
   const root = React.useRef<TreeRootHandle>(null);
   React.useImperativeHandle(ref, () => ({
     getExposes: () => ({
+      getActiveKey: () => root.current?.active ?? '',
+      reconcile: (ancestors, lostFocus) => { root.current?.reconcile(ancestors, lostFocus); },
       getExpandedKeys: () => [...(root.current?.expandedKeys ?? [])],
       requestExpanded(key, open) {
         const result = root.current?.requestExpanded(key, open);
@@ -180,6 +184,7 @@ export function TreeItem({ styleProfile, appearance, className, ...props }: Tree
       for (let step = 1; step <= labels.length; step++) {
         const next = (index + step) % labels.length;
         if (labels[next].toLowerCase().startsWith(prefix)) {
+          props.onNavigate?.({ key });
           item.current?.focusAt(next);
           return;
         }
