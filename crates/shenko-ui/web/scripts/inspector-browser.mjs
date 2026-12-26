@@ -52,7 +52,9 @@ assert.deepEqual(sourceBefore, buildReceipt.sourceAfter, 'observe only the exact
 assert.equal(pin.commit, buildReceipt.upstreamCandidate);
 assert.equal(pin.commit, manifest.upstream.commit);
 assert.equal(pin.lock_sha256, hash(await readFile(path.join(upstream, 'pnpm-lock.yaml'))));
-assert.equal(manifest.realisation.adapter.some((item) => item.family === 'resizable'), true);
+assert.equal(manifest.realisation.adapter.some((item) => item.family === 'resizable'), false);
+for (const prototype of ['resizable-root', 'resizable-panel', 'resizable-handle'])
+  assert.ok(manifest.realisation.compiled.some((item) => item.prototype === prototype), prototype);
 assert.equal(manifest.realisation.compiled.some((item) => item.prototype === 'button'), true);
 assert.equal(manifest.compiler.runtime_imported, false);
 for (const [name, artifact] of Object.entries(manifest.artifacts))
@@ -118,7 +120,7 @@ async function geometry(page) {
       value: Number(handle.getAttribute('aria-valuenow')), min: Number(handle.getAttribute('aria-valuemin')),
       max: Number(handle.getAttribute('aria-valuemax')), active: document.activeElement?.className,
       stored: localStorage.getItem('shenko.inspector.width.v1'),
-      focusVisible: handle.hasAttribute('data-focus-visible'),
+      focusVisible: handle.classList.contains('resize-focus-visible'),
       outlineWidth: style.outlineWidth, outlineStyle: style.outlineStyle, boxShadow: style.boxShadow,
       horizontalOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     };
@@ -220,6 +222,13 @@ try {
     assert.equal(initial.role, 'separator');
     assert.equal(initial.orientation, 'vertical');
     near(initial.value, 927 * 100 / 1599, 'public ARIA primary-panel value');
+    near(initial.min, 919 * 100 / 1599, '两栏约束决定分隔条可达的最小值', 1e-7);
+    assert.equal(initial.max, 100, '分隔条的可达上界包括折叠点');
+    const hit = await page.locator(selector).evaluate((el) => {
+      const box = el.getBoundingClientRect();
+      return [-7, 7].every(offset => el.contains(document.elementFromPoint(box.x + .5 + offset, box.y + 40)));
+    });
+    assert.ok(hit, '视觉宽度 1px 的分隔条两侧仍可抓取');
     const main = await page.locator('.stream').elementHandle();
     const editor = await page.locator('.composer-input').first().elementHandle();
     assert.ok(editor);
@@ -242,6 +251,20 @@ try {
     assert.equal(await editor.evaluate((element) => element === document.querySelector('.composer-input')), true);
     item.editorReadOnly = await editor.evaluate((element) => element.readOnly);
   });
+
+  await runCase('minimum-width-survives-reload', async (page, item) => {
+    await open(page);
+    await expectWidth(page, 604.8, '1440px 视口的默认宽度');
+    await drag(page, 215);
+    const minimum = await expectWidth(page, 400, '拖过展开下限后停在 400px');
+    item.samples.push({ step: 'minimum-commit', ...minimum });
+    item.inputDocuments.push(await page.evaluate(() => window.__inspectorInputs));
+    await page.reload({ waitUntil: 'networkidle' });
+    await open(page);
+    const restored = await expectWidth(page, 400, '刷新后保持下限宽度，不回落到 42vw');
+    item.samples.push({ step: 'minimum-reload', ...restored });
+    assert.equal(Number(minimum.stored), 400, '持久化的下限值必须能通过严格的读回校验');
+  }, { viewport: { width: 1440, height: 900 } });
 
   await runCase('collapse-restore-focus-and-width-preference', async (page, item) => {
     const opener = await page.locator('.lensbar .lens-item').filter({ hasText: 'Playground' }).elementHandle();
@@ -409,7 +432,7 @@ try {
   report.finishedAt = new Date().toISOString();
   report.passed = !report.failure && report.sourceStable === true && report.pageErrors.length === 0
     && report.webSockets.length === 0 && report.cleanupErrors.length === 0
-    && report.cases.length === 4 && report.cases.every((item) => item.status === 'passed');
+    && report.cases.length === 5 && report.cases.every((item) => item.status === 'passed');
   await writeFile(path.join(evidence, 'receipt.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify({ passed: report.passed, cases: report.cases.map(({ name, status, error }) =>
     ({ name, status, error })), failure: report.failure }, null, 2));

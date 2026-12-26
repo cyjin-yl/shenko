@@ -229,6 +229,9 @@ for (const name of pin.own_prototypes) {
 if (upstreamPaths.some(path => /^packages\/prototypes\/(base|shadcn)\/dist\/tree\//.test(path))) {
   throw new Error('Unexpected runtime Tree in browser graph');
 }
+if (upstreamPaths.some(path => /^packages\/prototypes\/(base|shadcn)\/dist\/resizable\//.test(path))) {
+  throw new Error('Unexpected runtime Resizable in browser graph');
+}
 for (const { family, component } of pin.upstream_prototypes) {
   if (!inputs[`generated/prototypes/${component}.ts`] || upstreamPaths.some((path) =>
     path.startsWith(`packages/prototypes/shadcn/dist/${family}/`))) {

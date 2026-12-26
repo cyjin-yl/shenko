@@ -68,6 +68,8 @@ Crater 用 Node 24.22.1、pnpm 10.32.1、固定提交 `f947e99011c27538c52c9c0e6
 
 只修复旧语法不足以完成迁移。固定版本 `packages/compiler/src/producer.ts` 要求 `definePrototype` 解析到 `@proto.ui/core/authoring`，否则报 `PUI_COMPILER_MISSING [producer/authoring-origin]`。隔离副本中修正首批诊断后，Resizable 三个入口与四个视口到达这条拒绝规则。Tree 在更早阶段还会遇到旧 Toggle 读取 `stateHandles` 的类型错误。生产构建不修改 vendor。
 
+移植后共有 25 个编译入口，其中 13 个由 Shenko 编写，12 个来自上游。ScrollArea、MessageScroller、ContextMenu 和 Dropdown 仍使用 Adapter。
+
 ### Tree
 
 `tree-root.proto.ts`、`tree-item.proto.ts`、`tree-group.proto.ts` 共用 `tree.ts` 的 family 和 context。以下为固定提交上的行为和样式来源。
@@ -79,3 +81,15 @@ Crater 用 Node 24.22.1、pnpm 10.32.1、固定提交 `f947e99011c27538c52c9c0e6
 | `packages/prototypes/shadcn/src/tree/tree.proto.ts` | `7e22e308f45fcebb8aaa00ddbaebbd618326ad39ad7212318e3a87ba7c6dfbb9` |
 
 `matchPrefix` 会经 `foldText` 去除音标。Tree 把可见项标签与当前索引交给宿主按原有 `toLowerCase().startsWith()` 比较，再由编译组件定位。宿主补齐 `aria-posinset`、`aria-setsize` 与分支独有的 `aria-expanded`，后者在 0.4 中只能声明为布尔值，叶项须省略。
+
+### Resizable
+
+`resizable-root.proto.ts`、`resizable-panel.proto.ts`、`resizable-handle.proto.ts` 用 `resizable.ts` 的同一个 family 和 context 处理 Inspector 的水平双栏。固定上游的对应源文件如下。
+
+| 源文件 | SHA-256 |
+|---|---|
+| `packages/prototypes/base/src/resizable/resizable.proto.ts` | `596bd262a9abde77cd4b30a712abde72031574366206ed58d2f5e4d9d73bce66` |
+| `packages/prototypes/base/src/resizable/model.ts` | `2e63e74b7101966b64c98e302f30ae9207f1cdf34ccb739483fc5d28842aac3e` |
+| `packages/prototypes/shadcn/src/resizable/resizable.proto.ts` | `373fe76305173b5a0745d82de7e3c6ab6491e64174f608ffe7122dbea8d0d312` |
+
+左栏常驻，右栏可收至零。两个展开区间的交集与折叠点构成可行位置，恰好等距时选展开位置。固定版本的 Web 编译目标要求 `view.axis` 的输入和测量属于同一个部件。Handle 用实测宽度把 `totalX` 还原为 CSS px，再按两栏净宽换算百分比。净宽作为 `epoch`，分隔条自身尺寸变化由 `cancel-on-extent-change` 处理。取消不发布 `sizesCommit`。Handle 直接接收禁用状态、净宽和分隔条宽度。刷新时 Root 可能先释放上下文，Handle 在失焦清理时仍可从自身属性读取轴输入所需的状态。按钮内嵌套的 `requestSizes` 入队后保留焦点交还意图，宽度偏好仍只在对应的提交事件中保存。
