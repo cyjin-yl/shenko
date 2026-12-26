@@ -461,7 +461,7 @@ IMAP/SMTP TLS 协议与 WASI `bash` 命令动词为 Shenko 提供独立可插拔
 <a id="github-cli-20261226"></a>
 ### 可插拔 GitHub CLI 插件包与私有内容保密觉察（`github`）
 
-`plugins/github/` v1.1.0 遵循 `shenko.plugin.v1`。主体可以自己查看登录状态，在 IM 或 WebUI 私聊中协助主人授权，无需 SSH 或预配凭据。包内工具和私有内容边界觉察均可独立于内核更新。
+`plugins/github/` v1.1.1 遵循 `shenko.plugin.v1`。主体可以自己查看登录状态，在 IM 或 WebUI 私聊中协助主人授权，无需 SSH 或预配凭据。包内工具和私有内容边界觉察均可独立于内核更新。
 
 - **工具面（零审批门控，完整保留主体自主性）**
   - `github.status/v2`（`effect: none`，`gh-status`）检查 `gh` 可用性、登录账号和权限，返回 `config_dir`、`guest_config_dir`、`storage_scope` 和 `pending_login`。未登录或找不到 `gh` 时，`login_guide` 提供设备授权、私下设置 PAT 和在 `microvm` 插件的独立虚拟机中登录的说明。已登录时返回简要提示。

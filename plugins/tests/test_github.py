@@ -588,7 +588,7 @@ class GitHubPluginTests(unittest.TestCase):
         manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema"], "shenko.plugin.v1")
         self.assertEqual(manifest["id"], "github")
-        self.assertEqual(manifest["version"], "1.1.0")
+        self.assertEqual(manifest["version"], "1.1.1")
         self.assertEqual([(t["kind"], t["version"]) for t in manifest["tools"]], [
             ("github.status", 2), ("github.read", 1), ("github.gh", 2)
         ])
