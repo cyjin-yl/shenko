@@ -673,13 +673,21 @@ function findScrollSurface(element: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
-function findWindowItemElement(parent: HTMLElement, item: MessageWindowItem): Element | null {
-  const attribute = item.kind === 'day' ? 'data-window-key' : 'data-message-key';
-  const key = item.kind === 'day' ? item.key : item.message.key;
-  for (const element of parent.querySelectorAll(`[${attribute}]`)) {
-    if (element.getAttribute(attribute) === key) return element;
+function collectWindowElements(parent: HTMLElement): {
+  days: Map<string, Element>;
+  messages: Map<string, Element>;
+} {
+  const days = new Map<string, Element>();
+  const messages = new Map<string, Element>();
+  for (const element of parent.querySelectorAll('[data-window-key]')) {
+    const key = element.getAttribute('data-window-key');
+    if (key !== null) days.set(key, element);
   }
-  return null;
+  for (const element of parent.querySelectorAll('[data-message-key]')) {
+    const key = element.getAttribute('data-message-key');
+    if (key !== null) messages.set(key, element);
+  }
+  return { days, messages };
 }
 
 export function Messages({ messages, revealKey, viewer, group, renderAttachment, emit, onOpenInspect }: {
@@ -772,12 +780,24 @@ export function Messages({ messages, revealKey, viewer, group, renderAttachment,
     if (!parent) return;
     const surface = findScrollSurface(parent);
     if (!surface) return;
-    const onScroll = () => syncRef.current();
+    let frame = 0;
+    const schedule = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        syncRef.current();
+      });
+    };
+    const onScroll = schedule;
     surface.addEventListener('scroll', onScroll, { passive: true });
-    const resize = new ResizeObserver(() => syncRef.current());
+    const resize = new ResizeObserver(schedule);
     resize.observe(surface);
     resize.observe(parent);
-    return () => { surface.removeEventListener('scroll', onScroll); resize.disconnect(); };
+    return () => {
+      surface.removeEventListener('scroll', onScroll);
+      if (frame) cancelAnimationFrame(frame);
+      resize.disconnect();
+    };
   }, []);
 
   const measure = React.useCallback((element: Element, key: string) => {
@@ -809,13 +829,17 @@ export function Messages({ messages, revealKey, viewer, group, renderAttachment,
     }
     const current = new Map<Element, string>();
     let changed = false;
+    const elements = collectWindowElements(parent);
     for (let index = range.start; index < range.end; index++) {
       const item = items[index];
       if (!item) continue;
-      const element = findWindowItemElement(parent, item);
+      const element = item.kind === 'day'
+        ? elements.days.get(item.key)
+        : elements.messages.get(item.message.key);
       if (!element) continue;
       current.set(element, item.key);
-      if (!observed.current.has(element)) observer.observe(element);
+      if (observed.current.get(element) === item.key) continue;
+      observer.observe(element);
       if (measure(element, item.key)) changed = true;
     }
     for (const element of observed.current.keys()) {
@@ -823,7 +847,7 @@ export function Messages({ messages, revealKey, viewer, group, renderAttachment,
     }
     observed.current = current;
     if (changed) setHeightVersion((version) => version + 1);
-  });
+  }, [items, range.start, range.end]);
 
   React.useEffect(() => () => {
     itemObserver.current?.disconnect();
