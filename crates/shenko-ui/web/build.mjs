@@ -82,9 +82,15 @@ const sourceAssets = [
   'packages/adapters/react/dist/index.js',
   ...pin.adopted_families.map((family) => `packages/prototypes/shadcn/dist/${family}/index.js`),
   'packages/cli/bin/proto-ui.js',
+  'packages/cli/dist/services/proto-style-css.js',
+  'packages/cli/src/generated/draft-family-style-tokens.ts',
+  'packages/prototypes/liquid-glass/src/theme.ts',
 ];
 for (const relative of sourceAssets) {
   if (!existsSync(join(sourceRoot, relative))) throw new Error(`Missing audited upstream artifact: ${relative}`);
+}
+for (const { source } of pin.upstream_prototypes) {
+  if (!existsSync(join(sourceRoot, source))) throw new Error(`Missing compiled upstream source: ${source}`);
 }
 
 // Link actual package directories from the reviewed checkout. pnpm places
@@ -145,10 +151,11 @@ rmSync(compiledDir, { recursive: true, force: true });
 run(process.execPath, [join(sourceRoot, 'packages/app/src/cli-entry.mjs'), 'build', '--root', webRoot], { cwd: webRoot });
 
 if (linkOnly) {
-  console.log(`Linked Proto-UI ${pin.commit} packages and compiled ${pin.own_prototypes.length} Prototypes; skipped bundling`);
+  console.log(`Linked Proto-UI ${pin.commit} packages and compiled ${pin.own_prototypes.length + pin.upstream_prototypes.length} Prototypes; skipped bundling`);
   process.exit(0);
 }
 
+const { appendCompiledStyles } = await import('./scripts/compiled-styles.mjs');
 mkdirSync(staticDir, { recursive: true });
 // Preserve prior generations outside the served tree. A new generation's
 // manifest must name exactly its emitted modules, without stale demo chunks.
@@ -210,6 +217,7 @@ run(process.execPath, [join(sourceRoot, 'packages/cli/bin/proto-ui.js'), 'shadcn
   cwd: webRoot,
   stdio: 'inherit',
 });
+await appendCompiledStyles(webRoot, sourceRoot, staticDir);
 copyFileSync(join(webRoot, 'src', 'app.css'), join(staticDir, 'app.css'));
 copyFileSync(join(webRoot, 'src', 'theme-bootstrap.js'), join(staticDir, 'theme-bootstrap.js'));
 const licenseDir = join(staticDir, 'licenses');
@@ -253,9 +261,21 @@ const manifest = {
   adopted_families: pin.adopted_families,
   // Which way each piece of the UI is realised (decision 0010).
   realisation: {
-    compiled: pin.own_prototypes.map((prototype) => ({
-      prototype, owner: 'shenko', source_sha256: sha256(join(webRoot, 'prototypes', `${prototype}.proto.ts`)),
-    })),
+    compiled: [
+      ...pin.own_prototypes.map((prototype) => ({
+        prototype,
+        owner: 'shenko',
+        source: `prototypes/${prototype}.proto.ts`,
+        source_sha256: sha256(join(webRoot, 'prototypes', `${prototype}.proto.ts`)),
+      })),
+      ...pin.upstream_prototypes.map(({ family, prototype, source }) => ({
+        prototype,
+        owner: 'proto-ui',
+        family,
+        source,
+        source_sha256: sha256(join(sourceRoot, source)),
+      })),
+    ],
     adapter: pin.adopted_families.map((family) => ({ family })),
   },
   adoption: {
