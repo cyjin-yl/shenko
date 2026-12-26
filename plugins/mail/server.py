@@ -211,6 +211,8 @@ def mail_send(arguments: dict[str, Any]) -> dict[str, Any]:
 def mail_manage(arguments: dict[str, Any]) -> dict[str, Any]:
     result = client.manage_mail(DATA, arguments)
     detail = f"uid={result['uid']}" if result.get("uid") else f"folder={result.get('target_folder')}"
+    if result.get("outcome") == "unknown":
+        detail = f"unknown {detail} destination={result.get('destination')}"
     _record(result["account"], f"manage({result['action']})", detail)
     return _bound_answer(result)
 
@@ -231,8 +233,11 @@ WORDS = {
         "action": "操作",
         "detail": "摘要",
         "none": "本次启动后尚无邮件操作。",
-        "missing": "尚未配置邮箱账号。请由本机所有者创建以下文件并设置 chmod 600（凭据隔离在受管 /home 与记忆目录之外）：",
-        "setup_hint": "账号凭据文件路径（建议 chmod 600）：",
+        "missing": "尚未配置邮箱账号。",
+        "invalid": "邮箱配置无法读取，请检查文件格式、目录权限和符号链接。",
+        "guide": "可在私密 IM 或 WebUI 直聊中让我协助配置。请提供邮箱地址、IMAP 和 SMTP 的主机、端口、TLS 与认证方式。仅在私密渠道提供应用密码或令牌，我不会在回复中复述凭据。也可在自己的 MicroVM 内配置。",
+        "setup_hint": "WASI 账号文件（目录 0700，文件 0600）",
+        "legacy": "当前使用旧插件数据目录中的账号。新配置优先读取下列路径。",
         "warnings": "安全提示",
     },
     "en": {
@@ -250,8 +255,11 @@ WORDS = {
         "action": "Action",
         "detail": "Summary",
         "none": "No mail operations since the plugin started.",
-        "missing": "No mail account is configured yet. Create this file on the host with chmod 600 (kept outside /home and memory):",
-        "setup_hint": "Account credentials file (chmod 600 recommended):",
+        "missing": "No mail account is configured yet.",
+        "invalid": "Cannot load mail configuration. Check the format, permissions and symlinks.",
+        "guide": "I can help you set up mail in a private IM or WebUI conversation. Provide the address and IMAP/SMTP hosts, ports, TLS and authentication settings. Only share app passwords or tokens privately. I will not repeat them in replies. Setup in your own MicroVM is also an option.",
+        "setup_hint": "WASI account file (directory 0700, file 0600)",
+        "legacy": "Using the legacy plugin data directory. A new file at the path below takes precedence.",
         "warnings": "Security Notices",
     },
 }
@@ -260,7 +268,7 @@ WORDS = {
 def page(arguments: dict[str, Any]) -> dict[str, Any]:
     """Read-only Web UI lens showing configured accounts (zero secrets) and setup path."""
     word = WORDS["en" if str(arguments.get("locale", "")).startswith("en") else "zh"]
-    config_path = DATA / "accounts.json"
+    config_path = client.CONFIG_PATH
 
     def node(name: str, kind: str, children: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (), **props: Any) -> dict[str, Any]:
         return {"node_id": name, "kind": kind, "props": props, "children": list(children)}
@@ -268,6 +276,11 @@ def page(arguments: dict[str, Any]) -> dict[str, Any]:
     account_children: list[dict[str, Any]] = []
     try:
         store = client.load_account_store(DATA)
+    except client.MailError:
+        store = None
+    if store and store.storage_scope == "legacy_plugin_data":
+        account_children.append(node("mail-legacy", "text", text=word["legacy"]))
+    if store and store.accounts:
         rows = []
         for alias in sorted(store.accounts):
             acc = store.accounts[alias]
@@ -287,14 +300,11 @@ def page(arguments: dict[str, Any]) -> dict[str, Any]:
                 rows=rows,
             )
         )
-        account_children.append(
-            node("mail-config-path", "text", text=f"{word['setup_hint']} {config_path}")
-        )
         if store.warnings:
             account_children.append(
                 node("mail-warnings", "text", text=f"{word['warnings']}: " + "; ".join(store.warnings))
             )
-    except client.MailError:
+    else:
         example = json.dumps(
             {
                 "default_account": "personal",
@@ -319,10 +329,12 @@ def page(arguments: dict[str, Any]) -> dict[str, Any]:
             node(
                 "mail-setup-help",
                 "text",
-                [node("mail-setup-example", "code", language=str(config_path), code=example)],
-                text=word["missing"],
+                [node("mail-setup-example", "code", language="json", code=example)],
+                text=f"{word['missing' if store else 'invalid']} {word['guide']}",
             )
         )
+
+    account_children.append(node("mail-config-path", "text", text=f"{word['setup_hint']} {config_path}"))
 
     with _RECENT_LOCK:
         recent_snapshot = list(RECENT)

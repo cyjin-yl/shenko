@@ -13,6 +13,7 @@ import json
 import os
 import re
 import smtplib
+import socket
 import socketserver
 import subprocess
 import sys
@@ -61,6 +62,7 @@ class MockImapState:
         self.advertise_uidplus = True
         self.global_expunge_calls = 0
         self.literal_list = False
+        self.drop_move_ack = False
 
 
 class _MockImapHandler(socketserver.StreamRequestHandler):
@@ -94,9 +96,9 @@ class _MockImapHandler(socketserver.StreamRequestHandler):
 
             if cmd == "CAPABILITY":
                 caps = ["IMAP4rev1", "AUTH=PLAIN", "AUTH=XOAUTH2"]
-                if state.advertise_move:
+                if authed and state.advertise_move:
                     caps.append("MOVE")
-                if state.advertise_uidplus:
+                if authed and state.advertise_uidplus:
                     caps.append("UIDPLUS")
                 self._send("* CAPABILITY " + " ".join(caps))
                 self._send(f"{tag} OK CAPABILITY completed")
@@ -280,6 +282,9 @@ class _MockImapHandler(socketserver.StreamRequestHandler):
                     self._send(f"{tag} NO MOVE failed")
                     return
                 state.folders[target][uid] = box.pop(uid)
+                if state.drop_move_ack:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
                 self._send(f"{tag} OK MOVE completed")
             elif subcmd == "COPY":
                 m = re.match(r'^([0-9]+)\s+(.+)$', args.strip())
@@ -550,7 +555,9 @@ class MailPluginTests(unittest.TestCase):
             ),
         }
 
-        token_path = self.data_dir / "tokens" / "oauth.tok"
+        self.config_dir = self.home_dir / ".config" / "mail"
+        self.config_dir.mkdir(mode=0o700, parents=True)
+        token_path = self.config_dir / "tokens" / "oauth.tok"
         token_path.parent.mkdir(parents=True, exist_ok=True)
         token_path.write_text("tok-xoauth2-secret-999\n", encoding="utf-8")
         token_path.chmod(0o600)
@@ -587,14 +594,34 @@ class MailPluginTests(unittest.TestCase):
                 },
             },
         }
-        self.accounts_path = self.data_dir / "accounts.json"
+        self.accounts_path = self.config_dir / "accounts.json"
         self.accounts_path.write_text(json.dumps(self.accounts_cfg), encoding="utf-8")
         self.accounts_path.chmod(0o600)
         server.RECENT.clear()
 
     def test_accounts_credentials_isolation_and_redaction(self) -> None:
         with mock.patch.object(server, "DATA", self.data_dir):
+            # 新文件缺失时才读旧目录，相对 token_file 随配置移动。
+            legacy = self.data_dir / "accounts.json"
+            self.accounts_path.rename(legacy)
+            (self.config_dir / "tokens").rename(self.data_dir / "tokens")
+            migrated = server.mail_accounts({})
+            self.assertEqual(migrated["storage_scope"], "legacy_plugin_data")
+            self.assertEqual(migrated["config_path"], "/home/.config/mail/accounts.json")
+            self.assertEqual(migrated["default_account"], "primary")
+            legacy.chmod(0o644)
+            self.assertTrue(any("chmod 600" in w for w in server.mail_accounts({})["warnings"]))
+            legacy.chmod(0o600)
+            self.accounts_path.symlink_to(legacy)
+            with self.assertRaisesRegex(client.MailError, "symlink"):
+                server.mail_accounts({})
+            self.accounts_path.unlink()
+            legacy.rename(self.accounts_path)
+            (self.data_dir / "tokens").rename(self.config_dir / "tokens")
+            legacy.write_text("invalid legacy data", encoding="utf-8")
             res = server.mail_accounts({"check": True})
+            self.assertEqual(res["storage_scope"], "wasm_home")
+            self.assertEqual(res["config_path"], "/home/.config/mail/accounts.json")
             dumped = json.dumps(res, ensure_ascii=False)
             self.assertNotIn("s3cr3t-imap-pass", dumped)
             self.assertNotIn("s3cr3t-smtp-pass", dumped)
@@ -607,13 +634,16 @@ class MailPluginTests(unittest.TestCase):
             self.assertTrue(by_alias["oauth_acc"]["connectivity"]["imap"]["ok"])
             self.assertTrue(by_alias["oauth_acc"]["connectivity"]["smtp"]["ok"])
 
-            # Loose permissions emit a security warning without leaking secrets.
+            self.config_dir.chmod(0o755)
+            with self.assertRaisesRegex(client.MailError, "chmod 700"):
+                server.mail_accounts({})
+            self.config_dir.chmod(0o700)
             self.accounts_path.chmod(0o644)
-            res_loose = server.mail_accounts({})
-            self.assertTrue(any("chmod 600" in w for w in res_loose["warnings"]))
+            with self.assertRaisesRegex(client.MailError, "chmod 600"):
+                server.mail_accounts({})
             self.accounts_path.chmod(0o600)
 
-        # Plain TLS refused on non-loopback; token_file must stay inside SHENKO_PLUGIN_DATA.
+        # 非回环地址拒绝明文连接，token_file 不得越过账号所在目录。
         bad_plain = json.loads(json.dumps(self.accounts_cfg))
         bad_plain["accounts"]["primary"]["imap"]["host"] = "imap.example.test"
         self.accounts_path.write_text(json.dumps(bad_plain), encoding="utf-8")
@@ -623,7 +653,7 @@ class MailPluginTests(unittest.TestCase):
         bad_tok = json.loads(json.dumps(self.accounts_cfg))
         bad_tok["accounts"]["oauth_acc"]["auth"]["token_file"] = "../escape.tok"
         self.accounts_path.write_text(json.dumps(bad_tok), encoding="utf-8")
-        with self.assertRaisesRegex(client.MailError, "SHENKO_PLUGIN_DATA"):
+        with self.assertRaisesRegex(client.MailError, "account configuration directory"):
             client.load_account_store(self.data_dir)
         self.accounts_path.write_text(json.dumps(self.accounts_cfg), encoding="utf-8")
         self.accounts_path.chmod(0o600)
@@ -1042,6 +1072,7 @@ class MailPluginTests(unittest.TestCase):
                 {"to": "alice@example.test", "subject": "Hi", "body": "x", "attachments": [str(outside_file)]},
                 {"to": "alice@example.test", "subject": "Hi", "body": "x", "attachments": ["/home/../host_secret.txt"]},
                 {"to": "alice@example.test", "subject": "Hi", "body": "x", "attachments": ["/home/escape_link.txt"]},
+                {"to": "alice@example.test", "subject": "Hi", "body": "x", "attachments": [client.CONFIG_PATH]},
             ):
                 reply = server._call("mail_send", bad_args)
                 self.assertTrue(reply["isError"], f"expected error for {bad_args}")
@@ -1104,6 +1135,8 @@ class MailPluginTests(unittest.TestCase):
             self.smtp_state.require_ehlo_for_auth = True
             cfg = json.loads(json.dumps(self.accounts_cfg))
             cfg["accounts"]["oauth_acc"]["smtp"]["tls"] = "ssl"
+            cfg["accounts"]["oauth_acc"]["address"] = "用户@example.test"
+            cfg["accounts"]["oauth_acc"]["display_name"] = "邮件助手"
             self.accounts_path.write_text(json.dumps(cfg), encoding="utf-8")
             self.accounts_path.chmod(0o600)
 
@@ -1126,6 +1159,8 @@ class MailPluginTests(unittest.TestCase):
                 })
             self.assertTrue(res_oauth["sent"])
             self.assertEqual(len(self.smtp_state.sent), 3)
+            self.assertEqual(self.smtp_state.sent[-1]["mail_from"], "用户@example.test")
+            self.assertIn("From: 邮件助手 <用户@example.test>".encode(), self.smtp_state.sent[-1]["raw"])
 
     def test_manage_flags_move_delete_and_uidplus_safety(self) -> None:
         # Without MOVE/UIDPLUS, never fall back to mailbox-wide EXPUNGE.
@@ -1177,6 +1212,28 @@ class MailPluginTests(unittest.TestCase):
 
             server.mail_manage({"action": "delete", "uid": "103", "expunge": True})
             self.assertNotIn("103", self.imap_state.folders["INBOX"])
+            self.assertEqual(self.imap_state.global_expunge_calls, 0)
+
+            # SELECT 被拒绝时没有发送变更命令。MOVE 成功后丢失确认则须对账。
+            args = {"action": "move", "uid": "101", "folder": "Archive", "target_folder": "已归档"}
+            failed = server._call("mail_manage", {**args, "folder": "Missing"})
+            self.assertTrue(failed["isError"])
+            self.imap_state.drop_move_ack = True
+            reply = server._call("mail_manage", args)
+            self.assertNotIn("101", self.imap_state.folders["Archive"])
+            self.assertIn("101", self.imap_state.folders[client.imap_utf7_encode("已归档")])
+            self.assertFalse(reply["isError"])
+            pending = reply["structuredContent"]
+            self.assertEqual(pending, json.loads(reply["content"][0]["text"]))
+            self.assertEqual(pending["outcome"], "unknown")
+            self.assertEqual(pending["status"], "unknown")
+            self.assertEqual(pending["account"], "primary")
+            self.assertEqual(pending["action"], "move")
+            self.assertEqual(pending["folder"], "Archive")
+            self.assertEqual(pending["destination"], "已归档")
+            self.assertEqual(pending["uid"], "101")
+            self.assertIn("MOVE", pending["reason"])
+            self.assertIn("before retrying", pending["note"])
 
     def test_web_lens_mcp_stdio_cli_and_oversized_response_bounds(self) -> None:
         folded_subject = "\r\n ".join(["S" * 70 for _ in range(360)])  # ~25 KB folded Subject
@@ -1211,19 +1268,31 @@ class MailPluginTests(unittest.TestCase):
             self.assertNotIn("tok-xoauth2-secret-999", dumped)
             self.assertNotIn("测试报告正文", dumped)
             self.assertIn("bot@example.test", dumped)
-            self.assertIn("accounts.json", dumped)
+            self.assertIn("/home/.config/mail/accounts.json", dumped)
+            self.assertNotIn(str(self.root), dumped)
 
             en_page = server._call("page", {"locale": "en-US"})
             self.assertFalse(en_page["isError"])
             self.assertEqual(en_page["structuredContent"]["nodes"][0]["props"]["title"], "Configured Mail Accounts")
 
             # Unconfigured state shows setup help with example path.
-            empty_dir = self.root / "empty-data"
-            empty_dir.mkdir()
+            empty_dir = self.root / "empty" / "plugins" / "mail" / "data"
+            empty_dir.mkdir(parents=True)
+            empty_home = self.root / "empty" / "home"
+            empty_home.mkdir()
             with mock.patch.object(server, "DATA", empty_dir):
+                setup = server.mail_accounts({"check": True})
+                self.assertEqual(setup["accounts"], [])
+                self.assertEqual(setup["storage_scope"], "wasm_home")
+                self.assertEqual(setup["config_path"], "/home/.config/mail/accounts.json")
+                self.assertIn("WebUI", setup["setup_guide"])
+                self.assertIn("0600", setup["setup_guide"])
+                self.assertIn("MicroVM", setup["setup_guide"])
+                self.assertFalse((empty_home / ".config").exists())
                 missing_page = server._call("page", {"locale": "en-US"})
                 self.assertFalse(missing_page["isError"])
-                self.assertIn("accounts.json", json.dumps(missing_page["structuredContent"]))
+                self.assertIn("/home/.config/mail/accounts.json", json.dumps(missing_page["structuredContent"]))
+                self.assertIn("private", json.dumps(missing_page["structuredContent"]))
 
             # Oversized headers are bounded in both read and list answers.
             huge_msg = server.mail_read({"uid": "204"})

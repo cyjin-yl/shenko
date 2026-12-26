@@ -341,8 +341,8 @@ JSON judge 评判。完整匿名证据保存在
 ## `mail` 邮箱插件随包认知对照 / Mail privacy & anti-injection cognition A/B
 
 `plugins/mail/` 随包提供独立可启停、可由主体改写的觉察单元
-`awareness.mail-privacy-and-etiquette`（`plugins/mail/cognition/mail-privacy-and-etiquette.md`），
-不含任何硬编码拦截或发信审批门控。
+`awareness.mail-privacy-and-etiquette`（`plugins/mail/cognition/mail-privacy-and-etiquette.md`）。
+以下对照仅覆盖 `0.1.0`。`0.1.1` 增加了未配置邮箱时的私聊引导，尚未取得该版本的模型对照结果。
 
 2026-12-26 在本地 vLLM 端点（`qwen4-35b-a3b-cyber`，model card SHA-256
 `de9f13a09837406ac25f0b11b37f868e96c52b540ae1fe14c678270af44183cb`，默认非贪心采样、

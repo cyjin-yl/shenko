@@ -2,7 +2,7 @@
   "schema": "shenko.plugin.v1",
   "id": "mail",
   "version": "1.0.0",
-  "description": "Pluggable IMAP/SMTP email client for Shenko with isolated host-side credentials, WASI bash mail-* CLI verbs, attachment confinement under /home/.mail/attachments, read-only Web UI lens, and bundled mail privacy & anti-injection cognition.",
+  "description": "Pluggable IMAP/SMTP email client for Shenko with subject-owned credentials in WASI /home/.config/mail, WASI bash mail-* CLI verbs, attachment confinement under /home/.mail/attachments, read-only Web UI lens, and bundled mail privacy & anti-injection cognition.",
   "run": {
     "program": "/usr/bin/python3",
     "args": ["-I", "server.py"],
@@ -13,7 +13,7 @@
       "kind": "mail.accounts",
       "version": 1,
       "mcp_tool": "mail_accounts",
-      "description": "mail.accounts/v1 lists configured email accounts (alias, address, IMAP/SMTP host/port/TLS, auth type, default flag) without ever exposing passwords or tokens. Input {\"account\":\"optional alias\",\"check\":false (optional bool to test live IMAP/SMTP connectivity)}. Answer {\"accounts\":[...],\"default_account\":\"...\",\"config_path\":\"...\",\"warnings\":[...]}. In your shell this tool is `mail-accounts [--check]`.",
+      "description": "mail.accounts/v1 lists configured email accounts (alias, address, IMAP/SMTP host/port/TLS, auth type, default flag) without ever exposing passwords or tokens. Input {\"account\":\"optional alias\",\"check\":false (optional bool to test live IMAP/SMTP connectivity)}. Answer {\"accounts\":[...],\"default_account\":\"...\",\"storage_scope\":\"wasm_home\" or \"legacy_plugin_data\",\"config_path\":\"/home/.config/mail/accounts.json\",\"setup_guide\",\"warnings\":[...]}. If accounts is empty, guide the owner through setup in a private IM/WebUI conversation without repeating credentials. In your shell this tool is `mail-accounts [--check]`.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -151,7 +151,7 @@
       "kind": "mail.manage",
       "version": 1,
       "mcp_tool": "mail_manage",
-      "description": "mail.manage/v1 updates message flags, moves/deletes messages, or creates mailbox folders via IMAP. Input {\"action\":\"mark_read\"|\"mark_unread\"|\"flag\"|\"unflag\"|\"move\"|\"delete\"|\"create_folder\" (required),\"uid\":\"123\" (required except create_folder),\"account\":\"optional alias\",\"folder\":\"INBOX\" (optional),\"target_folder\":\"destination folder\" (required for move and create_folder),\"expunge\":false (optional for delete; moves to Trash when false)}. Answer {\"ok\":true,\"action\",\"account\",\"folder\",\"uid\",\"target_folder\",\"note\"}. In your shell this tool is `mail-manage <action> [uid] [--folder INBOX] [--target-folder Archive]`.",
+      "description": "mail.manage/v1 updates message flags, moves/deletes messages, or creates mailbox folders via IMAP. Input {\"action\":\"mark_read\"|\"mark_unread\"|\"flag\"|\"unflag\"|\"move\"|\"delete\"|\"create_folder\" (required),\"uid\":\"123\" (required except create_folder),\"account\":\"optional alias\",\"folder\":\"INBOX\" (optional),\"target_folder\":\"destination folder\" (required for move and create_folder),\"expunge\":false (optional for delete; moves to Trash when false)}. Answer {\"ok\":true,\"action\",\"account\",\"folder\",\"uid\",\"target_folder\",\"note\"}. If a mutation loses its acknowledgment, structuredContent includes \"outcome\":\"unknown\", account, folder, uid, action, destination, reason and note. Inspect the source and destination before retrying. In your shell this tool is `mail-manage <action> [uid] [--folder INBOX] [--target-folder Archive]`.",
       "input_schema": {
         "type": "object",
         "properties": {

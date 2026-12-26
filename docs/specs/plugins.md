@@ -427,8 +427,18 @@ IMAP/SMTP TLS 协议与 WASI `bash` 命令动词为 Shenko 提供独立可插拔
 - `mail.send` 在发送正文前失败或收到明确拒绝时返回工具错误。若 SMTP `DATA` 正文已开始传输，
   在收到最终 `250` 或明确拒绝前断线或超时，则返回 `isError: false` 和 `structuredContent.outcome == "unknown"`。
   宿主按未知外部效果记录，保留原 `message_id`。重试前须用该标识核对已发送邮件，避免重复投递。
-- **凭据隔离与传输安全**：账号配置仅从 `<data-dir>/plugins/mail/data/accounts.json`（建议 `0600`）读取，
-  位于受管 `/home/`、`memory-git/` 与 CAS 快照之外；支持密码与 `XOAUTH2`（含受限于插件数据目录的 `token_file`），
+- `mail.manage` 在 IMAP 认证后刷新服务器能力，按当前会话的 `MOVE`、`UIDPLUS` 决定移动和清理方式。
+  在 `MOVE`、`COPY`、`STORE`、`UID EXPUNGE` 或 `CREATE` 等变更命令发出后丢失确认时，返回
+  `isError: false` 和 `structuredContent.outcome == "unknown"`，保留账号、操作、文件夹、UID、目标及脱敏原因。
+  须先核对源与目标邮箱再决定是否重试。连接、认证、参数校验或 `SELECT` 失败仍返回工具错误。
+- 主体可用 `mail.accounts` 发现自己的配置。没有账号时它只读返回空列表和 `setup_guide`，不要求预先配置。
+  主体可通过私密 IM 或 WebUI 直聊引导主人提供邮箱地址、IMAP 与 SMTP 的 `host`、`port`、`tls` 及 `auth`。
+  仅在确认身份的私密渠道接收应用密码或令牌，回复中不复述凭据。配置可放在主体自己的 WASI 家目录或 MicroVM 内。
+- `config_path` 指向 WASI `/home/.config/mail/accounts.json`，目录 `mail` 权限为 `0700`，文件为 `0600`。
+  `storage_scope` 默认为 `wasm_home`。仅当该文件缺失时才读取旧 `SHENKO_PLUGIN_DATA/accounts.json`，
+  此时 `storage_scope` 为 `legacy_plugin_data`。不自动复制凭据，配置无效、权限错误或路径含符号链接时不回退。
+  `token_file` 只允许在当前账号配置文件所在目录内使用相对路径。邮件凭据目录不得作为外发附件来源。
+- 支持密码与 `XOAUTH2`，服务端支持 `SMTPUTF8` 时可使用含非 ASCII 地址及显示名的发件人。
   默认强制 TLS 证书校验（仅允许在 `127.0.0.1` / `::1` 回环地址上使用明文测试）；隐式 TLS 与 STARTTLS 的
   SMTP `XOAUTH2` 认证前都会先发送 `EHLO`/`HELO`；任何错误、工具返回与只读 Web UI 镜头
   （`provides.lens`）均脱敏并绝不回显密码或令牌。
