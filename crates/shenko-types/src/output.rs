@@ -285,6 +285,9 @@ impl PublicationTarget {
 
     /// 附带一张图片。只用于结构化目标。
     pub fn with_image(mut self, image: Option<String>) -> Self {
+        if image.is_some() {
+            self.schema_version = STRUCTURED_PUBLICATION_TARGET_VERSION;
+        }
         self.image = image;
         self
     }

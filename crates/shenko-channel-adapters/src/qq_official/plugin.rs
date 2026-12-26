@@ -19,7 +19,9 @@ use shenko_types::capabilities::ChannelCapabilities;
 use shenko_types::channel::{
     AttachmentError, BoxFuture, ChannelAction, ChannelAttachment, ChannelDispatch, ChannelEnvelope,
     ChannelError, ChannelOperation, ChannelPlugin, ChannelReceipt, ChannelRegistry,
-    ChannelRegistryError, ReplyKind, ResolvedAttachment, ADMITTED_ATTACHMENT_LOCATOR, SUBJECT_FILE_LOCATOR,
+    ChannelRegistryError, ReplyKind, ResolvedAttachment, ADMITTED_ATTACHMENT_LOCATOR,
+    STORED_OBJECT_LOCATOR, SUBJECT_FILE_LOCATOR, is_stored_object_prefix,
+    parse_stored_object_digest,
 };
 use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
@@ -613,6 +615,13 @@ impl QqOfficialChannel {
         } else if image.starts_with("/home/") {
             attachment.locator.kind = SUBJECT_FILE_LOCATOR.into();
             attachment.locator.path = Some(image.into());
+        } else if let Some(digest) = parse_stored_object_digest(image) {
+            attachment.locator.kind = STORED_OBJECT_LOCATOR.into();
+            attachment.locator.params = Some(json!({"digest": digest.0}));
+        } else if is_stored_object_prefix(image) {
+            return Err(rejected(
+                "对象编号无效：需要 blake3:<64位十六进制> 或 /objects/<64位十六进制>，消息未发送".into(),
+            ));
         } else {
             let named = self.named_message(conversation, image)?;
             let original = named.envelope.attachments.iter().find(|item| item.kind == "image")
