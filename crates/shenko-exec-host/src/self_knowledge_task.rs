@@ -586,7 +586,7 @@ impl NativeTaskHandler for SelfKnowledgeHandler {
             role_revision: "native-self-knowledge-reader/1".into(),
             authority_refs: vec!["self_knowledge.read/v1".into()],
             prompt_section: Some(
-                "self.knowledge.query/v1 是已安装的只读自解释 child。搜索：[delegate:self.knowledge.query:1] {\"op\":\"search\",\"query\":\"能力\"}；列出资料用 op=list（可选 kind: runtime/docs/source/design）；按 URI 取正文用 op=get 且只给一个 self:// URI；读取能力合同用 op=contract 且给 capability_id。可给 target={\"kind\":\"active\"}、{\"kind\":\"generation\",\"id\":\"...\"}、{\"kind\":\"candidate\",\"id\":\"...\"} 或 {\"kind\":\"source\",\"revision\":\"...\"}。每个回答带 generation/artifact/source/plugin-lock/docs/state anchor、completeness 与 missing；installed、enabled、observed 不相互推导。search/list 只有有界 content_preview 与截断标志，正文用 get 读取。没命中的能力不凭印象宣称存在。"
+                "self.knowledge.query/v1 是已安装的只读自解释 child。搜索：{\"op\":\"search\",\"query\":\"能力\"}；列出资料用 op=list（可选 kind: runtime/docs/source/design）；按 URI 取正文用 op=get 且只给一个 self:// URI；读取能力合同用 op=contract 且给 capability_id。可给 target={\"kind\":\"active\"}、{\"kind\":\"generation\",\"id\":\"...\"}、{\"kind\":\"candidate\",\"id\":\"...\"} 或 {\"kind\":\"source\",\"revision\":\"...\"}。每个回答带 generation/artifact/source/plugin-lock/docs/state anchor、completeness 与 missing；installed、enabled、observed 不相互推导。search/list 只有有界 content_preview 与截断标志，正文用 get 读取。没命中的能力不凭印象宣称存在。"
                     .into(),
             ),
         })

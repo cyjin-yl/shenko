@@ -747,7 +747,7 @@ impl NativeTaskHandler for PmaEvaluateHandler {
             role_revision: PMA_ROLE.into(),
             authority_refs: vec!["model.inference.finite-text/v1".into()],
             prompt_section: Some(format!(
-                "记忆干预 worker 已注册（kind={PMA_EVALUATE_KIND}, version=1）：用 [delegate:{PMA_EVALUATE_KIND}:1] 传入 JSON {{\"lineage_id\":\"...\",\"epoch_id\":\"...\"}} 启动一次有界判断；它只输出保持沉默或一条带出处的提醒，不接管主体计划，也不需要任何人批准。当前 provider 通路为 {}。",
+                "记忆干预 worker 已注册（kind={PMA_EVALUATE_KIND}, version=1）：传入 JSON {{\"lineage_id\":\"...\",\"epoch_id\":\"...\"}} 启动一次有界判断；它只输出保持沉默或一条带出处的提醒，不接管主体计划，也不需要任何人批准。当前 provider 通路为 {}。",
                 self.broker.binding().profile_id(),
             )),
         })

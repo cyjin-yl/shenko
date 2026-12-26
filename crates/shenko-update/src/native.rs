@@ -478,7 +478,7 @@ impl NativeTaskHandler for UpdateControlHandler {
             ],
             prompt_section: Some(
                 "update.control/v1 是已安装的软件代际交接 child。\
-                 查询现状：[delegate:update.control:1] {\"op\":\"status\"}。\
+                 查询现状：{\"op\":\"status\"}。\
                  准备候选：{\"op\":\"prepare\",\"generation\":\"<新代际名>\",\"source_dir\":\"<源码目录>\"} 或 {\"op\":\"prepare\",\"generation\":\"<新代际名>\",\"artifact\":\"<已构建产物路径>\"}；它会在独立副本上构建/复制/迁移/烟测并产生一条 activation 记录，绝不覆盖唯一运行副本。\
                  切换：{\"op\":\"activate\",\"activation_id\":\"<id>\",\"expected_selector_revision\":<当前 revision>}；这是唯一换权点，旧代际的写入者会被 fence，新事实保留。\
                  回滚：{\"op\":\"rollback\",\"activation_id\":\"<id>\",\"expected_selector_revision\":<当前 revision>}；它创建一条新的 activation 并把新代际的新事实导入旧副本。\

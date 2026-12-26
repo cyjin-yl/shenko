@@ -25,7 +25,7 @@ def _call(tools, name, given):
 
 def serve(package: Path, data: Path):
     media = Media(data)
-    tools = {"look": media.look, "listen": media.listen, "notes": media.notes}
+    tools = {"look": media.look, "look_image": media.look_image, "listen": media.listen, "notes": media.notes}
     manifest = json.loads((package / "plugin.json").read_text())
     offered = [
         {"name": tool["mcp_tool"], "description": tool["description"], "inputSchema": tool["input_schema"]}

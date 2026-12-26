@@ -191,6 +191,21 @@ impl Store {
         read_latest(&conn, agent_id)
     }
 
+    /// Look up one semantic wait by its stable `wait_id`.
+    pub fn semantic_wait_by_id(&self, wait_id: EntityId) -> Result<Option<SemanticWait>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        let data: Option<String> = conn
+            .query_row(
+                "SELECT data FROM semantic_waits WHERE wait_id=?1",
+                [wait_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        data.map(|data| serde_json::from_str(&data).map_err(ShenkoError::from))
+            .transpose()
+    }
+
     /// The exact semantic wait receipt committed by one step.
     pub fn semantic_wait_receipt(
         &self,

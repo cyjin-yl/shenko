@@ -2856,7 +2856,11 @@ fn prepare_context_inner(
     // the request that carries it. Reading it twice is idempotent.
     state.pending_reminder = state.context_registry.pending_rollover_reminder();
     let offered_tools = crate::native_output::catalog(state)?;
-    let stable = stable_system_prompt_with_frame(state, decisions.frame.as_ref());
+    let stable = stable_system_prompt_with_frame(
+        state,
+        decisions.frame.as_ref(),
+        decisions.constitution.as_ref(),
+    );
     let tools: Vec<_> = offered_tools.iter().map(shenko_types::tool::OfferedTool::declaration).collect();
     let mut prompt = SystemPrompt::default();
     prompt.text.push_str("[本轮运行记录]");

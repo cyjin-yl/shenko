@@ -414,7 +414,7 @@ impl SelfKnowledgeProvider {
         let mut content = String::from(
             "本实例启动时实际注册的能力（注册表快照；不是产品全量功能清单，\
             未列出的能力不存在于当前实例）。\n\n\
-            已注册的 native definitions（用 [delegate:kind:version] 委派有限 child）：",
+            已注册的 native definitions（通过对应原生工具传入 JSON 参数委派有限 child）：",
         );
         if native_definitions.is_empty() {
             content.push_str("\n- （无）");

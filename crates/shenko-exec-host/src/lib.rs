@@ -80,8 +80,12 @@ pub use awareness_host::*;
 pub mod wasi_task;
 pub use wasi_task::*;
 
+mod bash_inbox;
 pub mod bash_task;
 pub use bash_task::*;
+
+pub mod svg_render;
+pub use svg_render::*;
 
 pub mod contact_task;
 pub use contact_task::*;
