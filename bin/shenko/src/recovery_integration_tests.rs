@@ -600,7 +600,7 @@ pub(super) fn prepare_fixture_s0(
             "source":shenko_store::SubjectContextRef {
                 scope_id:scope, source_commit_seq:store.current_commit_seq().unwrap(), leaf_seq,
                 input_raw_event_ids, window_id:window.id,
-                window_generation:window.generation, model_generation:1, execution_revision:None },
+                window_generation:window.generation, model_generation:1, execution_revision:None, execution_bindings:None },
             "profile_digest":profile,
             "estimated_input_tokens":null, "budget_input_tokens":null,
             "trigger_budget_input_tokens":null,

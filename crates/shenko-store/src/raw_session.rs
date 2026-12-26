@@ -500,6 +500,9 @@ pub struct SubjectContextRef {
     // `null` would read as a changed seal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_revision: Option<u64>,
+    /// 有界历史中依赖的执行键。空集合表示没有依赖，缺字段的旧计划仍校验全局时钟。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_bindings: Option<std::collections::BTreeSet<String>>,
 }
 
 /// The canonical runtime feedback for a rejected control result.
@@ -1259,16 +1262,16 @@ impl Store {
             input.pointer("/context/source").cloned()
                 .ok_or_else(|| ShenkoError::conflict("S0 context source missing"))?
         )?;
-        // Admission watermark: plans sealed by this binary carry the
-        // execution-clock revision their projection started from. Any binding
-        // changed since then is stale execution evidence; a sealed revision
-        // above the live clock is a rollback and fails closed inside the tx
-        // read. Plans from older binaries carry None and keep the legacy
-        // global commit-log equation, which is never looser.
+        // 即使依赖集合为空也要先在 CAS 事务内检查回滚。旧计划按封存时的
+        // 信息分别保留全局执行时钟或全局提交序号校验。
         match context.execution_revision {
             Some(revision) => {
-                let (current, _) = self.context_execution_changes_tx(tx, Some(revision))?;
-                if current != revision {
+                let (current, changed) = self.context_execution_changes_tx(tx, Some(revision))?;
+                let stale = match &context.execution_bindings {
+                    Some(bindings) => changed.iter().any(|id| bindings.contains(id)),
+                    None => current != revision,
+                };
+                if stale {
                     return Err(ShenkoError::ResnapshotRequired {
                         reason: format!("S0 execution facts changed since projection ({revision} to {current})"),
                     });
