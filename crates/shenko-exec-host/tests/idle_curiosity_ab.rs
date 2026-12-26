@@ -93,7 +93,7 @@ impl NativeTaskHandler for StubExploreHandler {
     }
 
     async fn execute(&self, _invocation: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
-        anyhow::bail!("stub handler is not executed during S1-only A/B test")
+        Err(anyhow::anyhow!("S1 对照试验只声明探索工具，不执行工具"))
     }
 
     async fn reconcile(
@@ -101,7 +101,7 @@ impl NativeTaskHandler for StubExploreHandler {
         _task: &TaskRecord,
         _operation_id: EntityId,
     ) -> anyhow::Result<OperationRecord> {
-        anyhow::bail!("stub handler does not reconcile")
+        Err(anyhow::anyhow!("S1 对照试验没有待核对的探索工具执行结果"))
     }
 }
 
