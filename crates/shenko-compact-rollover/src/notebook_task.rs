@@ -777,7 +777,7 @@ impl NativeTaskHandler for ContextNotebookHandler {
             capability_id: "native.context.notebook".into(),
             version: "1".into(),
             description: "Read, upsert/remove sections, append, replace or clear this branch's journaled working notes and request a new context window at the next safe boundary; no summarization model is called".into(),
-            usage: Some("delegate:context.notebook:1 {\"op\":\"read\"|\"upsert_section\"|\"remove_section\"|\"append\"|\"replace\"|\"clear\"|\"rollover\"}".into()),
+            usage: Some("context.notebook:1 {\"op\":\"read\"|\"upsert_section\"|\"remove_section\"|\"append\"|\"replace\"|\"clear\"|\"rollover\"}".into()),
         }]
     }
 

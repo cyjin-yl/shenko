@@ -115,10 +115,16 @@ pub(super) fn chose_quiet(output: &ParsedOutput) -> bool {
 pub(super) fn wait_text(wait: &SemanticWait, now: DateTime<Utc>) -> String {
     let condition = &wait.condition;
     match &wait.status {
-        SemanticWaitStatus::Active => format!(
-            "\n\n你在留意一件事，从 {} 到 {}（UTC）：{condition}\n\
-             留意不占用你，不用每一轮回报，这期间想做别的都可以做。它发生了，或者你不想再留意了，用 semantic_wait 的 end 结束；想换成别的用 replace。截止时间不会变。\n",
-            wait.started_at.format("%H:%M"), wait.deadline_at.format("%H:%M")),
+        SemanticWaitStatus::Active => {
+            let remaining_secs = (wait.deadline_at - now).num_seconds().max(0);
+            format!(
+                "\n\n你在留意一件事，从 {} 到 {}（UTC，剩余约 {} 秒）：{condition}\n\
+                 留意不占用你，不用每一轮回报，这期间想做别的都可以做。它发生了，或者你不想再留意了，用 semantic_wait 的 end 结束；想换成别的用 replace；保持同一件事用 continue（不需要再次 start）。截止时间不会变。\n",
+                wait.started_at.format("%H:%M"),
+                wait.deadline_at.format("%H:%M"),
+                remaining_secs,
+            )
+        }
         // An ended wait is news once, not a standing fact about the present.
         _ if now - wait.last_observed_at > TimeDelta::minutes(ENDED_MENTION_MINUTES) => String::new(),
         SemanticWaitStatus::Expired { .. } => format!("\n\n你之前留意的事已经到了时限，这次留意结束了：{condition}\n"),

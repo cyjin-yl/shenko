@@ -484,7 +484,7 @@ impl NativeTaskHandler for MediaIdentifyHandler {
             prompt_section: Some(
                 "media.identify/v1 是已安装的说话人识别 child。它让本机已配置的声纹引擎听某一段\
                  【已经封存】的原始音频，并把引擎的说话人 claim 作为同一段的新修订承认：\
-                 [delegate:media.identify:1] {\"provider\":\"…\",\"account\":\"…\",\"stream_id\":\"…\",\"segment\":1}。\
+                 参数如 {\"provider\":\"…\",\"account\":\"…\",\"stream_id\":\"…\",\"segment\":1}。\
                  它不会重新采集、重新下载、重新转写或改动原文本与音频身份；claim 带 confidence/corrected，\
                  未知保持未知，永远不构成身份权威。未配置声纹引擎、缺少该段或该段没有封存音频时返回显式错误，\
                  不伪造 claim。"
@@ -1423,7 +1423,7 @@ mod tests {
                 .prompt_section
                 .as_deref()
                 .unwrap()
-                .contains("[delegate:media.identify:1]")
+                .contains("media.identify/v1")
         );
         let contracts = handler.effect_contracts().unwrap();
         assert_eq!(contracts.len(), 1);

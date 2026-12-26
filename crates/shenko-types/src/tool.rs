@@ -44,10 +44,55 @@ impl OfferedTool {
     }
 
     pub fn arguments(&self, original: &str) -> Result<Value, String> {
-        let value: Value = serde_json::from_str(original).map_err(|error| error.to_string())?;
+        let value: Value = serde_json::from_str(original).map_err(|error| {
+            let message = error.to_string();
+            if contains_xml_param_markup(original) {
+                self.xml_leak_diagnostic(&message)
+            } else {
+                message
+            }
+        })?;
         let validator = jsonschema::validator_for(&self.parameters).map_err(|error| error.to_string())?;
-        validator.validate(&value).map_err(|error| error.to_string())?;
+        if let Err(error) = validator.validate(&value) {
+            let message = error.to_string();
+            if value_has_xml_param_markup(&value) {
+                return Err(self.xml_leak_diagnostic(&message));
+            }
+            return Err(message);
+        }
         Ok(value)
+    }
+
+    fn xml_leak_diagnostic(&self, base_error: &str) -> String {
+        let keys: Vec<&str> = self
+            .parameters
+            .get("properties")
+            .and_then(Value::as_object)
+            .map(|props| props.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        if keys.is_empty() {
+            format!(
+                "{base_error}（检测到参数值混入了未闭合的 XML 工具调用标记 </parameter>/<parameter=...>；请核对参数名后用合法 JSON 重新调用）"
+            )
+        } else {
+            format!(
+                "{base_error}（检测到参数值混入了未闭合的 XML 工具调用标记 </parameter>/<parameter=...>；可能是参数名拼写错误导致解析串行。本工具接受的顶层参数为：{}）",
+                keys.join(", ")
+            )
+        }
+    }
+}
+
+fn contains_xml_param_markup(text: &str) -> bool {
+    text.contains("</parameter>") || text.contains("<parameter=")
+}
+
+fn value_has_xml_param_markup(value: &Value) -> bool {
+    match value {
+        Value::String(text) => contains_xml_param_markup(text),
+        Value::Array(items) => items.iter().any(value_has_xml_param_markup),
+        Value::Object(map) => map.values().any(value_has_xml_param_markup),
+        _ => false,
     }
 }
 
@@ -111,4 +156,46 @@ pub fn parameters_for<T: schemars::JsonSchema>() -> Value {
         schema["properties"] = Value::Object(properties);
     }
     schema
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arguments_appends_xml_leak_diagnostic_only_on_invalid_xml_tainted_calls() {
+        let tool = OfferedTool {
+            name: "task_web_search_2_deadbeef00".into(),
+            description: "web search".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 10}
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            executor: ToolExecutor::Subject {
+                artifact: Digest::blake3(b"test"),
+            },
+        };
+
+        let leaked = json!({
+            "query": "rust news",
+            "max_results": "5\n</parameter>\n<parameter=period>d"
+        })
+        .to_string();
+        let err = tool.arguments(&leaked).unwrap_err();
+        assert!(err.contains("</parameter>"), "{err}");
+        assert!(err.contains("max_results") && err.contains("query"), "{err}");
+
+        let normal = json!({"query": "rust news", "max_results": "5"}).to_string();
+        let normal_err = tool.arguments(&normal).unwrap_err();
+        assert!(!normal_err.contains("</parameter>"), "{normal_err}");
+
+        // Valid string content discussing XML markup is never rejected.
+        let valid = json!({"query": "what is </parameter> in xml?"}).to_string();
+        assert!(tool.arguments(&valid).is_ok());
+    }
 }
