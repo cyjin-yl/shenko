@@ -13,8 +13,8 @@ use shenko_kernel::hooks::{
     STANDARD_HOOK_TIMEOUT_MS, TransformMerge,
 };
 use shenko_types::cognition::{
-    CAP_ATTENTION_POLICY, CAP_CHILD_ROLE_FRAME, CAP_IDLE_PERCEPTION, CAP_SUBJECT_FRAME,
-    CapabilityCandidate, CapabilityDecision,
+    CAP_ATTENTION_POLICY, CAP_CHILD_ROLE_FRAME, CAP_IDLE_PERCEPTION, CAP_SUBJECT_CONSTITUTION,
+    CAP_SUBJECT_FRAME, CapabilityCandidate, CapabilityDecision, ConstitutionDecision,
 };
 use shenko_types::ids::EntityId;
 use shenko_types::object::{ArtifactRef, Digest, SchemaRef, VersionedRef};
@@ -56,6 +56,58 @@ impl HookHandler for CapabilityHook {
             value: serde_json::to_value(decision)?,
         })
     }
+}
+
+struct ConstitutionHook {
+    catalog: Arc<CognitionCatalog>,
+}
+
+#[async_trait]
+impl HookHandler for ConstitutionHook {
+    async fn handle(&self, _payload: &HookPayload) -> Result<HookResult> {
+        let chapters = self.catalog.constitution_chapters()?;
+        let decision = if chapters.is_empty() {
+            ConstitutionDecision::Absent
+        } else {
+            ConstitutionDecision::Installed { chapters }
+        };
+        Ok(HookResult::Decide {
+            value: serde_json::to_value(decision)?,
+        })
+    }
+}
+
+fn constitution_hook_entry(catalog: Arc<CognitionCatalog>) -> HookEntry {
+    let artifact_digest =
+        Digest::blake3(format!("{PLUGIN_ID_NAMESPACE}/{CAP_SUBJECT_CONSTITUTION}").as_bytes());
+    HookEntry::new(
+        HookSpec {
+            hook_id: EntityId::derived(PLUGIN_ID_NAMESPACE, CAP_SUBJECT_CONSTITUTION.as_bytes()),
+            plugin_id: EntityId::derived(PLUGIN_ID_NAMESPACE, b"plugin"),
+            point: HookPointId::SUBJECT_CONSTITUTION,
+            name: CAP_SUBJECT_CONSTITUTION.into(),
+            schema_version: HOOK_SCHEMA_VERSION,
+            point_major: STANDARD_HOOK_POINT_MAJOR,
+            implementation: VersionedRef {
+                artifact: ArtifactRef {
+                    digest: artifact_digest.clone(),
+                    locator: format!("awareness:{CAP_SUBJECT_CONSTITUTION}"),
+                },
+                symbol: "cognition_hooks::ConstitutionHook::handle".into(),
+                schema: SchemaRef {
+                    name: "cognition-capability-decision".into(),
+                    major: 1,
+                    digest: artifact_digest,
+                },
+            },
+            before: Vec::new(),
+            after: Vec::new(),
+            requires: Vec::new(),
+            possible_model_call: false,
+            deterministic: true,
+        },
+        Arc::new(ConstitutionHook { catalog }),
+    )
 }
 
 fn point_contract(point: HookPointId) -> HookPointContract {
@@ -146,6 +198,7 @@ impl Plugin for CognitionHookPlugin {
             .map_err(std::io::Error::other)?;
         for point in [
             HookPointId::SUBJECT_ROLE_FRAME,
+            HookPointId::SUBJECT_CONSTITUTION,
             HookPointId::SUBJECT_IDLE_PERCEPTION,
             HookPointId::SUBJECT_ATTENTION_POLICY,
             HookPointId::CHILD_ROLE_FRAME,
@@ -161,6 +214,7 @@ impl Plugin for CognitionHookPlugin {
                     HookPointId::SUBJECT_ROLE_FRAME,
                     CAP_SUBJECT_FRAME,
                 ),
+                constitution_hook_entry(Arc::clone(input)),
                 hook_entry(
                     Arc::clone(input),
                     HookPointId::SUBJECT_IDLE_PERCEPTION,

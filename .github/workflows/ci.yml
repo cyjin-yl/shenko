@@ -41,7 +41,7 @@ jobs:
     name: rust
     runs-on: ubuntu-24.04
     container: rust:1.98.1-bookworm
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/.ci/target/rust
     steps:

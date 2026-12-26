@@ -44,13 +44,17 @@ impl Store {
         agent_id: EntityId,
     ) -> Result<Vec<IdentityProfile>, ShenkoError> {
         let conn = self.ledger.conn.lock();
-        let mut stmt = conn
-            .prepare("SELECT profile FROM identity_profiles WHERE agent_id = ?1 ORDER BY revision")
-            .map_err(db)?;
-        let rows = stmt
-            .query_map(params![agent_id.to_string()], |r| r.get::<_, String>(0))
-            .map_err(db)?;
-        rows.map(|row| decode(&row.map_err(db)?)).collect()
+        read_history(&conn, agent_id)
+    }
+
+    /// Read one exact identity revision, if present.
+    pub fn identity_at_revision(
+        &self,
+        agent_id: EntityId,
+        revision: u64,
+    ) -> Result<Option<IdentityProfile>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        read_revision(&conn, agent_id, revision)
     }
 
     /// Initialize from an explicit prepared genesis; never invent policy in storage.
@@ -155,6 +159,35 @@ pub(crate) fn read_latest(
     .map_err(db)?
     .map(|json| decode(&json))
     .transpose()
+}
+
+pub(crate) fn read_revision(
+    conn: &Connection,
+    agent_id: EntityId,
+    revision: u64,
+) -> Result<Option<IdentityProfile>, ShenkoError> {
+    conn.query_row(
+        "SELECT profile FROM identity_profiles WHERE agent_id = ?1 AND revision = ?2",
+        params![agent_id.to_string(), revision as i64],
+        |r| r.get::<_, String>(0),
+    )
+    .optional()
+    .map_err(db)?
+    .map(|json| decode(&json))
+    .transpose()
+}
+
+pub(crate) fn read_history(
+    conn: &Connection,
+    agent_id: EntityId,
+) -> Result<Vec<IdentityProfile>, ShenkoError> {
+    let mut stmt = conn
+        .prepare("SELECT profile FROM identity_profiles WHERE agent_id = ?1 ORDER BY revision")
+        .map_err(db)?;
+    let rows = stmt
+        .query_map(params![agent_id.to_string()], |r| r.get::<_, String>(0))
+        .map_err(db)?;
+    rows.map(|row| decode(&row.map_err(db)?)).collect()
 }
 
 /// The primary key rejects a second writer of the same revision.

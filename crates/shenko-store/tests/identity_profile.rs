@@ -75,3 +75,89 @@ fn identity_revisions_persist_and_reject_duplicate_successor() {
     drop(store);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn identity_legacy_rows_deserialize_and_provenance_restore_roundtrips() {
+    use shenko_types::identity::{IdentityProfile, IdentityProvenance};
+
+    let dir = std::env::temp_dir().join(format!("shenko-identity-compat-{}", EntityId::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("s.db");
+    let agent = EntityId::new();
+    let store = Store::open(db_path.clone(), dir.join("cas")).unwrap();
+
+    // Insert a legacy JSON row written before `provenance` existed (zero schema bump).
+    let legacy_json = serde_json::json!({
+        "agent_id": agent,
+        "revision": 1,
+        "display_name": "旧版小满",
+        "naming": "user_given",
+        "soul": "先看清事实。",
+        "personality": "平静直白",
+        "source": { "kind": "genesis" },
+        "created_at": "2026-12-20T00:00:00Z"
+    })
+    .to_string();
+    drop(store);
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO identity_profiles (agent_id, revision, profile, created_at) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![agent.to_string(), 1_i64, legacy_json, "2026-12-20T00:00:00Z"],
+        )
+        .unwrap();
+    }
+
+    let store = Store::open(db_path, dir.join("cas")).unwrap();
+    let r1: IdentityProfile = store.latest_identity(agent).unwrap().unwrap();
+    assert_eq!(r1.revision, 1);
+    assert_eq!(r1.display_name.as_deref(), Some("旧版小满"));
+    assert_eq!(r1.soul.as_deref(), Some("先看清事实。"));
+    assert_eq!(r1.provenance, None);
+
+    // Revision 2 with factual trigger provenance (never blocking).
+    let mut r2 = DefaultIdentityPolicy::successor(
+        &r1,
+        &IdentityChange::Soul("临时漂移的句子".into()),
+        IdentitySource::Subject {
+            step_id: EntityId::new(),
+            step_no: 4,
+        },
+    )
+    .unwrap();
+    r2.provenance = Some(IdentityProvenance {
+        trigger_channels: vec!["qq:group".into()],
+        trigger_event_ids: vec![EntityId::new()],
+        restored_from_revision: None,
+    });
+    store.append_identity(&r2, 1).unwrap();
+
+    // Revision 3 restores revision 1 monotonically (K3 immutable history preserved).
+    let target = store.identity_at_revision(agent, 1).unwrap().unwrap();
+    let r3 = DefaultIdentityPolicy::restore_to(
+        &r2,
+        &target,
+        IdentitySource::Subject {
+            step_id: EntityId::new(),
+            step_no: 5,
+        },
+        Some(IdentityProvenance {
+            trigger_channels: vec!["web".into()],
+            trigger_event_ids: vec![],
+            restored_from_revision: None,
+        }),
+    )
+    .unwrap();
+    store.append_identity(&r3, 2).unwrap();
+
+    let latest = store.latest_identity(agent).unwrap().unwrap();
+    assert_eq!(latest.revision, 3);
+    assert_eq!(latest.soul.as_deref(), Some("先看清事实。"));
+    assert_eq!(
+        latest.provenance.as_ref().and_then(|p| p.restored_from_revision),
+        Some(1)
+    );
+    assert_eq!(store.identity_history(agent).unwrap().len(), 3);
+    drop(store);
+    std::fs::remove_dir_all(dir).unwrap();
+}

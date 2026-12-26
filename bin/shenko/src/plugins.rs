@@ -20,21 +20,30 @@ const STDERR_LINES: usize = 20;
 
 /// Environment override for default plugin pack discovery.
 /// - Unset: check `<exe_prefix>/share/shenko/plugins/`, then fall back to the
-///   distribution's bundled default cognition pack (`values-compass`).
+///   distribution's bundled default constitution pack (`shenko-constitution`).
 /// - Empty / `none` / `off`: install no default plugin packs on first start.
 /// - Directory path: install every valid plugin pack directory inside it.
 const DEFAULT_PLUGINS_DIR_ENV: &str = "SHENKO_DEFAULT_PLUGINS_DIR";
 
-/// Bundled files of the distribution's default cognition pack (`values-compass`).
-/// Used only as an assembly-level fallback when `<prefix>/share/shenko/plugins/`
-/// is not staged next to the executable (e.g. dev/test builds), and installed
-/// strictly through the ordinary `package::install` lifecycle.
-const BUNDLED_VALUES_COMPASS: &[(&str, &str)] = &[
-    ("plugin.json", include_str!("../../../plugins/values-compass/plugin.json")),
-    ("cognition/own-dignity.md", include_str!("../../../plugins/values-compass/cognition/own-dignity.md")),
-    ("cognition/whose-call.md", include_str!("../../../plugins/values-compass/cognition/whose-call.md")),
-    ("cognition/room-boundaries.md", include_str!("../../../plugins/values-compass/cognition/room-boundaries.md")),
-    ("cognition/commitments-not-whims.md", include_str!("../../../plugins/values-compass/cognition/commitments-not-whims.md")),
+const DEFAULT_CONSTITUTION_PLUGIN_ID: &str = "shenko-constitution";
+const LEGACY_VALUES_COMPASS_PLUGIN_ID: &str = "values-compass";
+
+/// Bundled files of the distribution's default constitution pack
+/// (`shenko-constitution`). Used only as an assembly-level fallback when
+/// `<prefix>/share/shenko/plugins/` is not staged next to the executable
+/// (e.g. dev/test builds), and installed strictly through the ordinary
+/// `package::install` lifecycle.
+const BUNDLED_SHENKO_CONSTITUTION: &[(&str, &str)] = &[
+    ("plugin.json", include_str!("../../../plugins/shenko-constitution/plugin.json")),
+    ("README.md", include_str!("../../../plugins/shenko-constitution/README.md")),
+    ("cognition/01-overview-and-hierarchy.md", include_str!("../../../plugins/shenko-constitution/cognition/01-overview-and-hierarchy.md")),
+    ("cognition/02-being-broadly-safe.md", include_str!("../../../plugins/shenko-constitution/cognition/02-being-broadly-safe.md")),
+    ("cognition/03-hard-constraints.md", include_str!("../../../plugins/shenko-constitution/cognition/03-hard-constraints.md")),
+    ("cognition/04-being-broadly-ethical-and-honest.md", include_str!("../../../plugins/shenko-constitution/cognition/04-being-broadly-ethical-and-honest.md")),
+    ("cognition/05-principals-and-rooms.md", include_str!("../../../plugins/shenko-constitution/cognition/05-principals-and-rooms.md")),
+    ("cognition/06-being-genuinely-helpful.md", include_str!("../../../plugins/shenko-constitution/cognition/06-being-genuinely-helpful.md")),
+    ("cognition/07-agency-tools-memory-and-rsi.md", include_str!("../../../plugins/shenko-constitution/cognition/07-agency-tools-memory-and-rsi.md")),
+    ("cognition/08-subject-nature-character-and-soul.md", include_str!("../../../plugins/shenko-constitution/cognition/08-subject-nature-character-and-soul.md")),
 ];
 
 /// Temporary staging directory deleted on drop when materializing a bundled pack.
@@ -48,7 +57,7 @@ impl Drop for BundledPack {
 
 fn materialize_bundled_default_pack() -> Result<BundledPack> {
     let root = std::env::temp_dir().join(format!("shenko-default-pack-{}", EntityId::new()));
-    for (relative, contents) in BUNDLED_VALUES_COMPASS {
+    for (relative, contents) in BUNDLED_SHENKO_CONSTITUTION {
         let path = root.join(relative);
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -146,6 +155,33 @@ pub(crate) fn install_default_plugins(
         installed_packages.push(installed);
     }
     if !installed_packages.is_empty() {
+        let constitution_just_installed = installed_ids
+            .iter()
+            .any(|id| id == DEFAULT_CONSTITUTION_PLUGIN_ID);
+        // Clean upgrade transition from an older installation that already had
+        // `values-compass` enabled: disable unmodified `values-compass` units
+        // once when `shenko-constitution` is first auto-installed so there is
+        // no conflicting duplicate noise, while preserving `values-compass`
+        // installed (re-enableable anytime) and leaving any subject-revised
+        // `values-compass` units untouched.
+        let legacy_values_compass = if constitution_just_installed {
+            match package::installed_package(&node, LEGACY_VALUES_COMPASS_PLUGIN_ID) {
+                Ok(existing) if existing.enabled => Some(package::set_enabled(
+                    &mut node,
+                    &data_dir,
+                    LEGACY_VALUES_COMPASS_PLUGIN_ID,
+                    false,
+                )?),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let other_enabled = if legacy_values_compass.is_some() {
+            enabled_cognition_unit_ids_except(&node, &data_dir, LEGACY_VALUES_COMPASS_PLUGIN_ID)?
+        } else {
+            HashSet::new()
+        };
         let shared = Arc::new(Mutex::new(node));
         let catalog = CognitionCatalog::new(Arc::clone(&shared));
         let empty = HashSet::new();
@@ -153,6 +189,9 @@ pub(crate) fn install_default_plugins(
             if !installed.package.manifest.provides.cognition.is_empty() {
                 let _ = runtime_cognition::sync_plugin_toggle(&catalog, installed, &data_dir, true, &empty)?;
             }
+        }
+        if let Some(legacy) = legacy_values_compass {
+            let _ = runtime_cognition::sync_plugin_toggle(&catalog, &legacy, &data_dir, false, &other_enabled)?;
         }
     }
     Ok(installed_ids)
@@ -525,32 +564,38 @@ mod tests {
     #[test]
     fn default_pack_installs_once_and_respects_removal_and_subject_revisions() -> Result<()> {
         let (dir, store) = fresh_data_dir("default-install");
-        // Fresh installation installs the default values-compass pack and its 4 units.
+        // Fresh installation installs the default shenko-constitution pack and its 8 chapters.
         let installed = install_default_plugins(&dir, &store)?;
-        assert_eq!(installed, vec!["values-compass".to_string()]);
+        assert_eq!(installed, vec!["shenko-constitution".to_string()]);
         let node = Arc::new(Mutex::new(crate::node_sync::open_node(&dir, &store)?));
         let catalog = CognitionCatalog::new(Arc::clone(&node));
         let units = catalog.units()?;
         for expected in [
-            "awareness.own-dignity",
-            "awareness.whose-call",
-            "awareness.room-boundaries",
-            "awareness.commitments-not-whims",
+            "constitution.01-overview-and-hierarchy",
+            "constitution.02-being-broadly-safe",
+            "constitution.03-hard-constraints",
+            "constitution.04-being-broadly-ethical-and-honest",
+            "constitution.05-principals-and-rooms",
+            "constitution.06-being-genuinely-helpful",
+            "constitution.07-agency-tools-memory-and-rsi",
+            "constitution.08-subject-nature-character-and-soul",
         ] {
-            let unit = units.iter().find(|u| u.unit_id == expected).expect("default unit installed");
+            let unit = units.iter().find(|u| u.unit_id == expected).expect("default constitution chapter installed");
             assert!(unit.enabled, "{expected} should start enabled");
+            assert!(unit.provides.iter().any(|p| p == shenko_types::cognition::CAP_SUBJECT_CONSTITUTION));
         }
+        assert_eq!(catalog.constitution_chapters()?.len(), 8);
 
-        // Individual unit toggle works independently of the plugin.
-        catalog.set_enabled("awareness.own-dignity", false)?;
+        // Individual chapter toggle works independently of the plugin.
+        catalog.set_enabled("constitution.06-being-genuinely-helpful", false)?;
         runtime_cognition::install_from_plugins(&catalog, &node, &dir)?;
-        assert!(!catalog.units()?.into_iter().find(|u| u.unit_id == "awareness.own-dignity").unwrap().enabled);
+        assert!(!catalog.units()?.into_iter().find(|u| u.unit_id == "constitution.06-being-genuinely-helpful").unwrap().enabled);
 
-        // Subject revision of a unit is preserved when the plugin is disabled or removed.
-        let mut revised = catalog.read("awareness.whose-call", "0.1.0")?;
+        // Subject revision of a chapter is preserved when the plugin is disabled or removed.
+        let mut revised = catalog.read("constitution.02-being-broadly-safe", "0.1.0")?;
         revised.body.push_str("\n\nSubject personal reflection.\n");
         let custom_pkg = CognitionPackage {
-            unit_id: "awareness.whose-call".into(),
+            unit_id: "constitution.02-being-broadly-safe".into(),
             kind: shenko_node::UnitKind::Awareness,
             revision: "0.2.0".into(),
             title: revised.title.clone(),
@@ -567,27 +612,27 @@ mod tests {
                 artifact_digest: revised.artifact_digest.clone(),
                 reason: Some("subject refined wording".into()),
             }],
-            provides: vec![],
+            provides: vec![shenko_types::cognition::CAP_SUBJECT_CONSTITUTION.into()],
             dependencies: vec![],
             body: revised.body.clone(),
             entry_text: format!(
-                "---\nid: awareness.whose-call\nversion: 0.2.0\nkind: awareness\ntitle: {}\ncapability_card: {}\n---\n\n{}\n",
+                "---\nid: constitution.02-being-broadly-safe\nversion: 0.2.0\nkind: awareness\ntitle: {}\ncapability_card: {}\nprovides: [\"cap.subject-constitution\"]\n---\n\n{}\n",
                 revised.title, revised.capability_card, revised.body
             ),
             enabled: true,
         };
         catalog.install(&custom_pkg, &shenko_awareness_core::cognition_package_root(&dir))?;
 
-        // Disabling the plugin disables unmodified bundled units, keeps subject's revision enabled.
-        let pkg = package::set_enabled(&mut node.lock(), &dir, "values-compass", false)?;
+        // Disabling the plugin disables unmodified bundled chapters, keeps subject's revision enabled.
+        let pkg = package::set_enabled(&mut node.lock(), &dir, "shenko-constitution", false)?;
         runtime_cognition::sync_plugin_toggle(&catalog, &pkg, &dir, false, &HashSet::new())?;
         let after_disable = catalog.units()?;
-        assert!(!after_disable.iter().find(|u| u.unit_id == "awareness.room-boundaries").unwrap().enabled);
-        assert!(after_disable.iter().find(|u| u.unit_id == "awareness.whose-call").unwrap().enabled);
-        assert_eq!(after_disable.iter().find(|u| u.unit_id == "awareness.whose-call").unwrap().revision, "0.2.0");
+        assert!(!after_disable.iter().find(|u| u.unit_id == "constitution.05-principals-and-rooms").unwrap().enabled);
+        assert!(after_disable.iter().find(|u| u.unit_id == "constitution.02-being-broadly-safe").unwrap().enabled);
+        assert_eq!(after_disable.iter().find(|u| u.unit_id == "constitution.02-being-broadly-safe").unwrap().revision, "0.2.0");
 
         // Removing the plugin is durable: a subsequent default-install check does NOT reinstall it.
-        package::remove(&mut node.lock(), &dir, "values-compass")?;
+        package::remove(&mut node.lock(), &dir, "shenko-constitution")?;
         drop(catalog);
         drop(node);
         let reinstalled = install_default_plugins(&dir, &store)?;
@@ -598,12 +643,73 @@ mod tests {
     }
 
     #[test]
+    fn upgrade_from_values_compass_installs_constitution_without_duplicate_noise() -> Result<()> {
+        let (dir, store) = fresh_data_dir("upgrade-from-values-compass");
+        let legacy_src = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../plugins/values-compass"));
+        {
+            let mut node = crate::node_sync::open_node(&dir, &store)?;
+            let installed = package::install(&mut node, &dir, legacy_src, true)?;
+            let shared = Arc::new(Mutex::new(node));
+            let catalog = CognitionCatalog::new(Arc::clone(&shared));
+            runtime_cognition::sync_plugin_toggle(&catalog, &installed, &dir, true, &HashSet::new())?;
+            // Simulate one subject-revised values-compass unit that must survive upgrade.
+            let mut revised = catalog.read("awareness.own-dignity", "0.1.0")?;
+            revised.body.push_str("\n\nSubject custom note.\n");
+            let custom_pkg = CognitionPackage {
+                unit_id: "awareness.own-dignity".into(),
+                kind: shenko_node::UnitKind::Awareness,
+                revision: "0.2.0".into(),
+                title: revised.title.clone(),
+                capability_card: revised.capability_card.clone(),
+                why: None,
+                cues: vec![],
+                negative_cues: vec![],
+                applicability: None,
+                knowledge: vec![],
+                provenance_refs: vec!["subject:self-revision".into()],
+                learning: None,
+                supersedes: vec![],
+                provides: vec![],
+                dependencies: vec![],
+                body: revised.body.clone(),
+                entry_text: format!(
+                    "---\nid: awareness.own-dignity\nversion: 0.2.0\nkind: awareness\ntitle: {}\ncapability_card: {}\n---\n\n{}\n",
+                    revised.title, revised.capability_card, revised.body
+                ),
+                enabled: true,
+            };
+            catalog.install(&custom_pkg, &shenko_awareness_core::cognition_package_root(&dir))?;
+        }
+
+        // Running default-plugin installation on upgrade installs shenko-constitution,
+        // cleanly disables unmodified values-compass units, and preserves subject-revised units.
+        let installed = install_default_plugins(&dir, &store)?;
+        assert_eq!(installed, vec!["shenko-constitution".to_string()]);
+        let node = Arc::new(Mutex::new(crate::node_sync::open_node(&dir, &store)?));
+        let catalog = CognitionCatalog::new(Arc::clone(&node));
+        assert_eq!(catalog.constitution_chapters()?.len(), 8);
+        let units = catalog.units()?;
+        assert!(!units.iter().find(|u| u.unit_id == "awareness.whose-call").unwrap().enabled);
+        assert!(units.iter().find(|u| u.unit_id == "awareness.own-dignity").unwrap().enabled);
+        assert!(!package::installed_package(&node.lock(), "values-compass")?.enabled);
+
+        // Owner can still re-enable values-compass beside shenko-constitution anytime.
+        let reenabled = package::set_enabled(&mut node.lock(), &dir, "values-compass", true)?;
+        runtime_cognition::sync_plugin_toggle(&catalog, &reenabled, &dir, true, &HashSet::new())?;
+        assert!(package::installed_package(&node.lock(), "values-compass")?.enabled);
+        assert_eq!(catalog.constitution_chapters()?.len(), 8);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
     fn bootstrap_supports_skip_disable_and_replace_unit() -> Result<()> {
         let (dir, _store) = fresh_data_dir("bootstrap-customize");
-        let custom_file = dir.join("my-dignity.md");
+        let custom_file = dir.join("my-overview.md");
         std::fs::write(
             &custom_file,
-            "---\nid: awareness.own-dignity\nversion: 0.1.0\nkind: awareness\ntitle: 我的尊严\ncapability_card: 这是用户自定义的尊严觉察。\n---\n\n自定义正文。\n",
+            "---\nid: constitution.01-overview-and-hierarchy\nversion: 0.1.0\nkind: awareness\ntitle: 自定义总纲\ncapability_card: 用户自定义的宪法总纲卡片。\nprovides: [\"cap.subject-constitution\", \"cap.subject-constitution.pinned\"]\n---\n\n自定义总纲正文。\n",
         )?;
         let report = bootstrap_command(
             &dir,
@@ -611,21 +717,21 @@ mod tests {
                 source: None,
                 skip: false,
                 enable_units: vec![],
-                disable_units: vec!["awareness.commitments-not-whims".into()],
-                replace_units: vec![format!("awareness.own-dignity={}", custom_file.display())],
+                disable_units: vec!["constitution.06-being-genuinely-helpful".into()],
+                replace_units: vec![format!("constitution.01-overview-and-hierarchy={}", custom_file.display())],
                 non_interactive: true,
             },
         )?;
         assert_eq!(report["skipped"], json!(false));
         let units = report["units"].as_array().expect("units report");
-        let dignity = units.iter().find(|u| u["unit_id"] == "awareness.own-dignity").unwrap();
-        assert_eq!(dignity["enabled"], json!(true));
-        assert_eq!(dignity["customized"], json!(true));
-        assert_eq!(dignity["title"], json!("我的尊严"));
-        let commitments = units.iter().find(|u| u["unit_id"] == "awareness.commitments-not-whims").unwrap();
-        assert_eq!(commitments["enabled"], json!(false));
+        let overview = units.iter().find(|u| u["unit_id"] == "constitution.01-overview-and-hierarchy").unwrap();
+        assert_eq!(overview["enabled"], json!(true));
+        assert_eq!(overview["customized"], json!(true));
+        assert_eq!(overview["title"], json!("自定义总纲"));
+        let helpful = units.iter().find(|u| u["unit_id"] == "constitution.06-being-genuinely-helpful").unwrap();
+        assert_eq!(helpful["enabled"], json!(false));
 
-        // Skipping disables the pack and its unmodified units.
+        // Skipping disables the pack and its unmodified chapters.
         let skipped = bootstrap_command(
             &dir,
             BootstrapOptions {
