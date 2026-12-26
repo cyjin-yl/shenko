@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/Proto-UI/Proto-UI.git",
-  "commit": "1d91810ffce90fd19795992ca34b0c5dd6d28833",
+  "commit": "364c785b090c91ef6010b8f40af14709fb78d99a",
   "migrated_from": "206da75b4772e676dde10ac4f171ce66b628afcf",
   "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
   "packages": [
@@ -12,11 +12,9 @@
     "textarea",
     "scroll-area",
     "message-scroller",
-    "toggle-group",
     "input",
     "resizable",
     "tree",
-    "card",
     "tabs",
     "context-menu",
     "dropdown"
@@ -30,8 +28,46 @@
     "message-bubble",
     "transport-badge"
   ],
+  "upstream_prototypes": [
+    {
+      "family": "card",
+      "prototype": "shadcn-card-root",
+      "component": "ShadcnCardRoot",
+      "source": "packages/prototypes/shadcn/src/card/root.proto.ts"
+    },
+    {
+      "family": "card",
+      "prototype": "shadcn-card-header",
+      "component": "ShadcnCardHeader",
+      "source": "packages/prototypes/shadcn/src/card/header.proto.ts"
+    },
+    {
+      "family": "card",
+      "prototype": "shadcn-card-content",
+      "component": "ShadcnCardContent",
+      "source": "packages/prototypes/shadcn/src/card/content.proto.ts"
+    },
+    {
+      "family": "card",
+      "prototype": "shadcn-card-footer",
+      "component": "ShadcnCardFooter",
+      "source": "packages/prototypes/shadcn/src/card/footer.proto.ts"
+    },
+    {
+      "family": "toggle-group",
+      "prototype": "shadcn-toggle-group-root",
+      "component": "ShadcnToggleGroupRoot",
+      "source": "packages/prototypes/shadcn/src/toggle-group/root.proto.ts"
+    },
+    {
+      "family": "toggle-group",
+      "prototype": "shadcn-toggle-group-item",
+      "component": "ShadcnToggleGroupItem",
+      "source": "packages/prototypes/shadcn/src/toggle-group/item.proto.ts"
+    }
+  ],
   "compiler": {
     "status": "compiled",
-    "note": "Shenko's own Prototypes (web/prototypes) are written with the 0.4 author API and compiled to React by the pinned upstream compiler before every check and build. The adopted families still run through adapter-react, because the upstream compiler does not compile all their parts yet."
+    "note": "Shenko's own Prototypes (web/prototypes) and the pinned upstream shadcn Card and ToggleGroup parts are written with the 0.4 author API and compiled to React by the pinned upstream compiler before every check and build. The remaining adopted families still run through adapter-react, because the upstream compiler does not compile all their parts yet."
   }
 }

@@ -17,7 +17,6 @@ import {
   type ShadcnMessageScrollerViewportProps,
   type MessageScrollerViewportExposes,
 } from '@proto.ui/prototypes-shadcn/message-scroller';
-import { shadcnToggleGroupRoot, shadcnToggleGroupItem } from '@proto.ui/prototypes-shadcn/toggle-group';
 import { shadcnInputRoot } from '@proto.ui/prototypes-shadcn/input';
 import {
   shadcnResizableRoot,
@@ -25,12 +24,6 @@ import {
   shadcnResizableHandle,
 } from '@proto.ui/prototypes-shadcn/resizable';
 import { shadcnTreeRoot, shadcnTreeItem, shadcnTreeGroup } from '@proto.ui/prototypes-shadcn/tree';
-import {
-  shadcnCardRoot,
-  shadcnCardHeader,
-  shadcnCardContent,
-  shadcnCardFooter,
-} from '@proto.ui/prototypes-shadcn/card';
 import {
   shadcnTabsRoot,
   shadcnTabsList,
@@ -62,6 +55,12 @@ export { MessageBubble } from '../generated/prototypes/MessageBubble';
 export { DisclosureRoot } from '../generated/prototypes/DisclosureRoot';
 export { DisclosureTrigger } from '../generated/prototypes/DisclosureTrigger';
 export { DisclosureContent } from '../generated/prototypes/DisclosureContent';
+export { ShadcnCardRoot as CardRoot } from '../generated/prototypes/ShadcnCardRoot';
+export { ShadcnCardHeader as CardHeader } from '../generated/prototypes/ShadcnCardHeader';
+export { ShadcnCardContent as CardContent } from '../generated/prototypes/ShadcnCardContent';
+export { ShadcnCardFooter as CardFooter } from '../generated/prototypes/ShadcnCardFooter';
+export { ShadcnToggleGroupRoot as ToggleGroupRoot } from '../generated/prototypes/ShadcnToggleGroupRoot';
+export { ShadcnToggleGroupItem as ToggleGroupItem } from '../generated/prototypes/ShadcnToggleGroupItem';
 
 // The adopted upstream families run through the official runtime adapter.
 const adapt = createReactAdapter({ ...React, createPortal });
@@ -172,8 +171,6 @@ export const ReadingViewport = React.forwardRef<ReadingViewportHandle, React.Com
     return <AdaptedReadingViewport {...props} ref={child} />;
   },
 );
-export const ToggleGroupRoot = adapt(shadcnToggleGroupRoot);
-export const ToggleGroupItem = adapt(shadcnToggleGroupItem);
 export const ProtoInput = adapt(shadcnInputRoot);
 export const ResizableRoot = adapt(shadcnResizableRoot);
 export const ResizablePanel = adapt(shadcnResizablePanel);
@@ -183,10 +180,6 @@ export const TreeRoot = adapt(shadcnTreeRoot);
 export const TreeItem = adapt(shadcnTreeItem);
 export const TreeGroup = adapt(shadcnTreeGroup);
 export type InspectorTreeHandle = ReactAdapterHandle<typeof shadcnTreeRoot>;
-export const CardRoot = adapt(shadcnCardRoot);
-export const CardHeader = adapt(shadcnCardHeader);
-export const CardContent = adapt(shadcnCardContent);
-export const CardFooter = adapt(shadcnCardFooter);
 export const TabsRoot = adapt(shadcnTabsRoot);
 export const TabsList = adapt(shadcnTabsList);
 export const TabsTrigger = adapt(shadcnTabsTrigger);

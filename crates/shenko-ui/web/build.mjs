@@ -86,6 +86,9 @@ const sourceAssets = [
 for (const relative of sourceAssets) {
   if (!existsSync(join(sourceRoot, relative))) throw new Error(`Missing audited upstream artifact: ${relative}`);
 }
+for (const { source } of pin.upstream_prototypes) {
+  if (!existsSync(join(sourceRoot, source))) throw new Error(`Missing compiled upstream source: ${source}`);
+}
 
 // Link actual package directories from the reviewed checkout. pnpm places
 // workspace links in each package's own node_modules, not all at the root.
@@ -145,7 +148,7 @@ rmSync(compiledDir, { recursive: true, force: true });
 run(process.execPath, [join(sourceRoot, 'packages/app/src/cli-entry.mjs'), 'build', '--root', webRoot], { cwd: webRoot });
 
 if (linkOnly) {
-  console.log(`Linked Proto-UI ${pin.commit} packages and compiled ${pin.own_prototypes.length} Prototypes; skipped bundling`);
+  console.log(`Linked Proto-UI ${pin.commit} packages and compiled ${pin.own_prototypes.length + pin.upstream_prototypes.length} Prototypes; skipped bundling`);
   process.exit(0);
 }
 
@@ -253,9 +256,21 @@ const manifest = {
   adopted_families: pin.adopted_families,
   // Which way each piece of the UI is realised (decision 0010).
   realisation: {
-    compiled: pin.own_prototypes.map((prototype) => ({
-      prototype, owner: 'shenko', source_sha256: sha256(join(webRoot, 'prototypes', `${prototype}.proto.ts`)),
-    })),
+    compiled: [
+      ...pin.own_prototypes.map((prototype) => ({
+        prototype,
+        owner: 'shenko',
+        source: `prototypes/${prototype}.proto.ts`,
+        source_sha256: sha256(join(webRoot, 'prototypes', `${prototype}.proto.ts`)),
+      })),
+      ...pin.upstream_prototypes.map(({ family, prototype, source }) => ({
+        prototype,
+        owner: 'proto-ui',
+        family,
+        source,
+        source_sha256: sha256(join(sourceRoot, source)),
+      })),
+    ],
     adapter: pin.adopted_families.map((family) => ({ family })),
   },
   adoption: {

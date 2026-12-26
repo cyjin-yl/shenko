@@ -9,9 +9,11 @@ const output = await build({
   stdin: {
     contents: `import { createElement as h } from 'react';
       import { renderToStaticMarkup } from 'react-dom/server';
-      import { Button, Toggle, DisclosureRoot, DisclosureTrigger, DisclosureContent, MessageBubble } from './src/ui-kit.tsx';
+      import { Button, Toggle, DisclosureRoot, DisclosureTrigger, DisclosureContent, MessageBubble,
+        CardRoot, CardHeader, CardContent, ToggleGroupRoot, ToggleGroupItem } from './src/ui-kit.tsx';
       export const html = (...args) => renderToStaticMarkup(h(...args));
-      export { h, Button, Toggle, DisclosureRoot, DisclosureTrigger, DisclosureContent, MessageBubble };`,
+      export { h, Button, Toggle, DisclosureRoot, DisclosureTrigger, DisclosureContent, MessageBubble,
+        CardRoot, CardHeader, CardContent, ToggleGroupRoot, ToggleGroupItem };`,
     resolveDir: webRoot, sourcefile: 'prototypes-consumer.tsx', loader: 'tsx',
   },
   bundle: true, write: false, format: 'cjs', platform: 'node', jsx: 'automatic', tsconfig: `${webRoot}/tsconfig.json`,
@@ -20,7 +22,8 @@ const output = await build({
 });
 const module = { exports: {} };
 new Function('module', 'exports', 'require', output.outputFiles[0].text)(module, module.exports, process.getBuiltinModule('node:module').createRequire(import.meta.url));
-const { html, h, Button, Toggle, DisclosureRoot, DisclosureTrigger, DisclosureContent, MessageBubble } = module.exports;
+const { html, h, Button, Toggle, DisclosureRoot, DisclosureTrigger, DisclosureContent, MessageBubble,
+  CardRoot, CardHeader, CardContent, ToggleGroupRoot, ToggleGroupItem } = module.exports;
 
 test('the controls render their roles, states and Shenko styles', () => {
   const send = html(Button, { size: 'icon', place: 'send', label: 'Send', disabled: true }, 'x');
@@ -33,4 +36,19 @@ test('a disclosure keeps its body off the page until it is open', () => {
   const row = (open) => html(DisclosureRoot, { open }, h(DisclosureTrigger, null, 'line'), h(DisclosureContent, null, 'body'));
   assert.match(row(false), /aria-expanded="false"/);
   assert.ok(!row(false).includes('body<'));
+});
+
+test('compiled upstream Card and ToggleGroup keep their classes and semantics', () => {
+  const card = html(CardRoot, { styleProfile: 'rhea', size: 'sm', className: 'widget-tile' },
+    h(CardHeader, { styleProfile: 'rhea', className: 'widget-head' }, 'head'),
+    h(CardContent, { styleProfile: 'rhea', className: 'widget-body' }, 'body'));
+  assert.match(card, /class="[^"]*\bbg-card\b[^"]*\bwidget-tile\b/);
+  assert.match(card, /class="[^"]*\bwidget-head\b/);
+  assert.match(card, /class="[^"]*\bwidget-body\b/);
+  const group = html(ToggleGroupRoot, { styleProfile: 'rhea', value: ['im'], className: 'tab-switch', a11yLabel: 'Views' },
+    h(ToggleGroupItem, { styleProfile: 'rhea', value: 'im', className: 'tab-item' }, 'Chat'));
+  assert.match(group, /role="group"/);
+  assert.match(group, /aria-label="Views"/);
+  assert.match(group, /class="[^"]*\btab-switch\b/);
+  assert.match(group, /class="[^"]*\btab-item\b/);
 });
