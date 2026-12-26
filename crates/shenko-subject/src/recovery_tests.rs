@@ -6864,7 +6864,7 @@ async fn quiet_wake_filter_controls_wakeup_and_never_overrides_deadline() -> any
     let events = store.session_events_range(EntityId(branch.0), 0, i64::MAX)?;
     let wait_receipt = events.iter().filter(|e| e.event_type == "tool_result")
         .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
-        .filter(|row| row["tool"] == "semantic_wait").next_back().unwrap();
+        .rev().find(|row| row["tool"] == "semantic_wait").unwrap();
     assert_eq!(wait_receipt["is_error"], false);
     let rule_text = wait_receipt["evidence"]["effective_wakeup_rule"].as_str().unwrap_or_default();
     assert!(rule_text.contains("任何待处置入站消息") && rule_text.contains("wake_filter") && rule_text.contains("不参与自动匹配"), "{rule_text}");
@@ -6886,7 +6886,7 @@ async fn quiet_wake_filter_controls_wakeup_and_never_overrides_deadline() -> any
     let events = store.session_events_range(EntityId(branch.0), 0, i64::MAX)?;
     let wait_receipt = events.iter().filter(|e| e.event_type == "tool_result")
         .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
-        .filter(|row| row["tool"] == "semantic_wait").next_back().unwrap();
+        .rev().find(|row| row["tool"] == "semantic_wait").unwrap();
     assert_eq!(wait_receipt["is_error"], false);
     assert!(wait_receipt["evidence"]["effective_wakeup_rule"].as_str().unwrap_or_default().contains("mentions_only=true"));
     assert!(stay_quiet(&mut subject).await?, "quiet begins");
@@ -6951,7 +6951,7 @@ async fn dispose_reason_optional_and_batch_commit_with_honest_receipts() -> anyh
     let events = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?;
     let batch_receipt = events.iter().filter(|e| e.event_type == "tool_result")
         .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
-        .filter(|row| row["tool"] == "dispose").next_back().unwrap();
+        .rev().find(|row| row["tool"] == "dispose").unwrap();
     assert_eq!(batch_receipt["is_error"], false, "{batch_receipt}");
     assert_eq!(batch_receipt["evidence"]["disposed_count"], 2);
     let rows = batch_receipt["evidence"]["dispositions"].as_array().unwrap();
@@ -6968,7 +6968,7 @@ async fn dispose_reason_optional_and_batch_commit_with_honest_receipts() -> anyh
     let events = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?;
     let single_receipt = events.iter().filter(|e| e.event_type == "tool_result")
         .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
-        .filter(|row| row["tool"] == "dispose").next_back().unwrap();
+        .rev().find(|row| row["tool"] == "dispose").unwrap();
     assert_eq!(single_receipt["is_error"], false);
     assert_eq!(single_receipt["evidence"]["disposition"]["reason"], "no action needed");
 
