@@ -22,12 +22,7 @@
 //! * A lost answer is `unknown`: the request may have reached the platform. It
 //!   is never reported as delivered, and it is never followed by a blind
 //!   retry.
-//! * The two single-chat paths the shipped plugin does not produce from a
-//!   reply — the documented streaming endpoint and the interaction-recall
-//!   (`is_wakeup`) message — are measured independently of the plugin, with
-//!   the platform's documented `QQBot` authorization header, so a refusal
-//!   there is the platform's own answer about those paths and not a claim
-//!   about the capability table.
+//! * 单聊流式探测走实际操作接口。互动召回仍为单独的平台探测。
 //!
 //! Run it deliberately:
 //!
@@ -603,7 +598,10 @@ fn verdict_conflict(outcome: &LiveOutcome, verdict: &PluginVerdict) -> Option<St
 fn shipped_path_failures(document: &LiveDocument) -> Vec<String> {
     let mut failures = Vec::new();
     for receipt in &document.receipts {
-        if !matches!(receipt.probe, "single_chat_send" | "single_chat_retract") {
+        if !matches!(
+            receipt.probe,
+            "single_chat_send" | "single_chat_stream" | "single_chat_retract"
+        ) {
             continue;
         }
         match &receipt.outcome {
@@ -766,22 +764,26 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
     );
     let api = QqOfficialApi::new(Arc::clone(&config), http);
     let ledger = Arc::new(shenko_channel_adapters::AdapterIngress::in_memory(
-        QQ_OFFICIAL_CHANNEL_ID, &account,
+        QQ_OFFICIAL_CHANNEL_ID,
+        &account,
     )?);
-    let channel = QqOfficialChannel::new(
-        Arc::clone(&config),
-        api.clone(),
-        HealthState::disabled(
-            QQ_OFFICIAL_CHANNEL_ID,
-            account.as_str(),
-            "operator-run live acceptance harness",
-        ),
-        ReplyContextCache::new(
-            config.reply_context_capacity,
-            Duration::from_secs(config.reply_window_seconds.max(1)),
-        ),
-        ledger.clone(),
-    );
+    let make_channel = || {
+        QqOfficialChannel::new(
+            Arc::clone(&config),
+            api.clone(),
+            HealthState::disabled(
+                QQ_OFFICIAL_CHANNEL_ID,
+                account.as_str(),
+                "operator-run live acceptance harness",
+            ),
+            ReplyContextCache::new(
+                config.reply_context_capacity,
+                Duration::from_secs(config.reply_window_seconds.max(1)),
+            ),
+            ledger.clone(),
+        )
+    };
+    let channel = make_channel();
     let interaction = resolve_interaction(&channel, &ledger, &env)?;
     // The same step the gateway performs when it classifies one inbound
     // message: remember the platform message id so a passive reply can carry
@@ -985,48 +987,50 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         send_verdict,
     ));
 
-    // ── probe: single_chat_stream (documented endpoint, not produced here) ─
+    // 使用同一套 schema、派发和回执判定。
     if interaction.single_chat() {
-        let body = stream_request_body(&send_content, &interaction, 2);
-        let url = format!(
-            "{}/v2/users/{}/stream_messages",
-            config.api_base(),
-            interaction.audience
-        );
-        let answer = tokio::time::timeout(
-            env.timeout,
-            api.http().post_json_with_headers(
-                &url,
-                &[("Authorization".to_string(), authorization.clone())],
-                &body,
-            ),
-        )
-        .await;
-        let (outcome, raw) = match answer {
-            Ok(answer) => classify_answer(&answer),
-            Err(_) => (
-                LiveOutcome::Unknown {
-                    detail: format!(
-                        "the streaming request did not answer within {}s; the platform may have \
-                         delivered it",
-                        env.timeout.as_secs()
-                    ),
-                },
-                None,
-            ),
-        };
+        // 独立的最近消息缓存，避免把撤回探测的目标换成流式消息。
+        let channel = make_channel();
+        let mut params = json!({"user_openid":interaction.audience,"content":send_content,"msg_type":0,"stream":{"index":0,"state":10},"msg_seq":2});
+        if let Some(id) = &interaction.message_id {
+            params["msg_id"] = json!(id);
+        }
+        let op = channel
+            .operations()
+            .iter()
+            .find(|op| op.name == "send_stream_message")
+            .ok_or("缺少流式操作")?;
+        let target = channel
+            .resolve_operation(op, &params)
+            .ok_or("无法定位单聊")?;
+        let content = shenko_types::channel::channel_operation_content(op.name, &params);
+        let dispatch = channel.describe(&target, &content)?;
+        let result = tokio::time::timeout(env.timeout, channel.dispatch(&dispatch, &content))
+            .await
+            .unwrap_or_else(|_| {
+                Err(ChannelError::Unknown {
+                    channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                    response: None,
+                    detail: "流式请求超时".into(),
+                })
+            });
+        let (outcome, raw, verdict) = classify_dispatch(dispatch.action, result);
         receipts.push(LiveReceipt::from_parts(
             ProbeParts {
                 probe: "single_chat_stream",
-                platform_action: "stream_private_message".to_string(),
-                adapter_path: "absent",
-                endpoint: endpoint_provenance(&url),
-                basis: "platform_response",
+                platform_action: dispatch.platform_action,
+                adapter_path: "plugin-dispatch",
+                endpoint: api_base_provenance.clone(),
+                basis: if raw.is_some() {
+                    "platform_response"
+                } else {
+                    "client_typed"
+                },
             },
-            body,
+            params,
             outcome,
             raw,
-            None,
+            verdict,
         ));
     } else {
         receipts.push(LiveReceipt::from_parts(
@@ -1261,23 +1265,6 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         return Err(failures.join("\n").into());
     }
     Ok(())
-}
-
-/// The single-chat streaming request: the plugin's own single-chat body at the
-/// documented streaming endpoint.
-///
-/// The repository has no verified streaming continuation protocol, so this
-/// harness sends the body the shipped single-chat path already produces and
-/// records the platform's answer — including a parameter refusal — instead of
-/// inventing continuation fields. The sequence number differs from the plain
-/// send because the platform refuses a repeated `msg_id` + `msg_seq` pair.
-fn stream_request_body(content: &str, interaction: &Interaction, msg_seq: u32) -> Value {
-    let mut body = build_outbound(content, OutboundScope::Private).wire_body();
-    if let Some(message_id) = &interaction.message_id {
-        body["msg_id"] = json!(message_id);
-        body["msg_seq"] = json!(msg_seq);
-    }
-    body
 }
 
 fn write_document(

@@ -35,7 +35,19 @@ pub const QQ_OFFICIAL_EVENTS: &[&str] = &[
     "GROUP_MESSAGE_CREATE",
     "AT_MESSAGE_CREATE",
     "DIRECT_MESSAGE_CREATE",
+    "INTERACTION_CREATE",
 ];
+
+/// The gateway interaction callback event (intent `INTERACTION`, 1<<26).
+pub const QQ_OFFICIAL_EVENT_INTERACTION_CREATE: &str = "INTERACTION_CREATE";
+
+/// The synthetic message-id prefix of a decoded interaction event.
+///
+/// An interaction is not a message, so its id can never be used as a passive
+/// `msg_id`; the prefix keeps it from colliding with a platform message id
+/// in the ingress ledger and tells the gateway not to record it as a reply
+/// context.
+pub const QQ_OFFICIAL_INTERACTION_ID_PREFIX: &str = "interaction:";
 
 /// The reply audience kinds this connector serves.
 pub const QQ_OFFICIAL_KIND_GROUP: &str = "qqo-group";
@@ -93,6 +105,9 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
     let event = raw.get("t").and_then(Value::as_str)?;
     if !QQ_OFFICIAL_EVENTS.contains(&event) {
         return None;
+    }
+    if event == QQ_OFFICIAL_EVENT_INTERACTION_CREATE {
+        return classify_interaction(config, raw);
     }
     let data = raw.get("d").cloned().unwrap_or(Value::Null);
     let author = data.get("author").cloned().unwrap_or(Value::Null);
@@ -232,6 +247,119 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
         },
         reply_target,
         attachments,
+        raw_ref: None,
+    })
+}
+
+/// `INTERACTION_CREATE` 以 `d.id` 去重，平台原始帧仍由网关保存。
+/// 保留结构化 resolved 的转义和类型，避免按钮文本换行看起来像另一个事件字段。
+fn classify_interaction(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelope> {
+    let data = raw.get("d")?;
+    let interaction_id = text_field(data, "id").unwrap_or_default();
+    let scene = text_field(data, "scene");
+    let chat_type = integer_field(data, "chat_type");
+    let account = config.account_scope();
+    let route = match (scene.as_deref(), chat_type) {
+        (Some("group"), None | Some(1)) | (None, Some(1)) => Some((
+            QQ_OFFICIAL_KIND_GROUP,
+            "group_openid",
+            "群",
+            AudienceShape::Group,
+        )),
+        (Some("c2c"), None | Some(2)) | (None, Some(2)) => Some((
+            QQ_OFFICIAL_KIND_PRIVATE,
+            "user_openid",
+            "单聊",
+            AudienceShape::OneToOne,
+        )),
+        (Some("guild"), None | Some(0)) | (None, Some(0)) => Some((
+            QQ_OFFICIAL_KIND_CHANNEL,
+            "channel_id",
+            "频道",
+            AudienceShape::Group,
+        )),
+        _ => None,
+    };
+    let reply_target = route.and_then(|(kind, key, label, shape)| {
+        let id = text_field(data, key).filter(|s| !s.is_empty())?;
+        Some(ChannelReplyTarget {
+            kind: kind.into(),
+            label: format!("{label} {id}"),
+            account: account.clone(),
+            tenant: None,
+            conversation: (kind != QQ_OFFICIAL_KIND_PRIVATE).then(|| id.clone()),
+            id,
+            shape: Some(shape),
+        })
+    });
+    let conversation = reply_target.as_ref().map(|target| target.id.clone());
+    let platform_id = text_field(data, "group_member_openid")
+        .or_else(|| text_field(data, "user_openid"))
+        .or_else(|| text_field(&data["data"]["resolved"], "user_id"))
+        .unwrap_or_default();
+    let mut fields = json!({"interaction_id":interaction_id});
+    for key in [
+        "type",
+        "scene",
+        "chat_type",
+        "guild_id",
+        "channel_id",
+        "group_openid",
+        "user_openid",
+        "group_member_openid",
+        "data",
+        "version",
+        "application_id",
+    ] {
+        if let Some(value) = data.get(key) {
+            fields[key] = value.clone();
+        }
+    }
+    let text = format!("INTERACTION_CREATE {fields}");
+    let message_id = if interaction_id.is_empty() {
+        String::new()
+    } else {
+        format!("{QQ_OFFICIAL_INTERACTION_ID_PREFIX}{interaction_id}")
+    };
+    Some(ChannelEnvelope {
+        schema_version: ADAPTER_ENVELOPE_SCHEMA_VERSION,
+        provider: QQ_OFFICIAL_CHANNEL_ID.to_string(),
+        account,
+        tenant: None,
+        transport_identity_domain: QQ_OFFICIAL_TRANSPORT_IDENTITY_DOMAIN.to_string(),
+        conversation,
+        thread: None,
+        message_id,
+        source_event_revision: integer_field(data, "version")
+            .map(|version| format!("interaction_version:{version}")),
+        occurred_at: text_field(data, "timestamp")
+            .and_then(|timestamp| chrono::DateTime::parse_from_rfc3339(&timestamp).ok())
+            .map(|timestamp| timestamp.with_timezone(&chrono::Utc)),
+        received_at: chrono::Utc::now(),
+        actor: ChannelActor {
+            platform_id: platform_id.clone(),
+            display_name: None,
+            alias: None,
+            person_ref: None,
+            role_grant_ref: config
+                .is_admin(&platform_id)
+                .then(|| format!("qq-official-admin:{platform_id}")),
+            group_role: None,
+            own_account: Some(false),
+        },
+        content: ChannelContent {
+            text: text.clone(),
+            segments: vec![ChannelSegment {
+                kind: "interaction".to_string(),
+                text: Some(fields.to_string()),
+                attachment_id: None,
+                url: None,
+            }],
+            mentions: Vec::new(),
+            reply_to: None,
+        },
+        reply_target,
+        attachments: Vec::new(),
         raw_ref: None,
     })
 }

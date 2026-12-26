@@ -31,13 +31,15 @@ use crate::ingress::{SharedAdapterIngress, StoredAdapterEvent};
 
 use super::api::{MediaScope, QqApiError, QqOfficialApi};
 use super::config::QqOfficialConfig;
-use super::group_names::{GroupNameCache, group_name_from_label};
-use super::outbound::{OutboundScope, build_outbound};
 use super::events::{
     QQ_OFFICIAL_CHANNEL_ID, QQ_OFFICIAL_KIND_CHANNEL, QQ_OFFICIAL_KIND_GROUP,
     QQ_OFFICIAL_KIND_GROUP_ADMIN, QQ_OFFICIAL_KIND_PRIVATE, QQ_OFFICIAL_KIND_RETRACT,
     QQ_OFFICIAL_KIND_STRATEGY_ADMIN, QQ_OFFICIAL_KIND_USER_ADMIN, QQ_OFFICIAL_SOURCE,
 };
+
+use super::group_names::{GroupNameCache, group_name_from_label};
+use super::outbound::{OutboundScope, build_outbound};
+use super::{operations, rich};
 
 /// The platform action of a single-chat send.
 pub const ACTION_SEND_PRIVATE: &str = "send_private_message";
@@ -105,6 +107,7 @@ pub const QQ_OFFICIAL_ADMIN_KINDS: &[&str] = &[
     QQ_OFFICIAL_KIND_GROUP_ADMIN,
     QQ_OFFICIAL_KIND_USER_ADMIN,
     QQ_OFFICIAL_KIND_STRATEGY_ADMIN,
+    operations::AUDIENCE,
 ];
 
 /// The contract digest of one official QQ management call.
@@ -135,7 +138,7 @@ pub fn admin_operations() -> &'static [ChannelOperation] {
             });
             let cursor = json!({"type": "string", "description": "平台返回的分页游标"});
             let op = |values: &[&'static str]| json!({"type": "string", "enum": values});
-            vec![
+            let mut operations = vec![
                 ChannelOperation {
                     name: "user_info",
                     audience: QQ_OFFICIAL_KIND_USER_ADMIN,
@@ -444,8 +447,12 @@ pub fn admin_operations() -> &'static [ChannelOperation] {
                         "additionalProperties": false,
                     }),
                 },
-            ]
-        });
+            ];
+            operations.extend(rich::operations());
+            operations.extend(operations::ENDPOINTS.iter().map(|e| e.operation.clone()));
+            operations
+        },
+    );
     &OPERATIONS
 }
 
@@ -479,6 +486,15 @@ const SEND_ROUTES: &[SendRoute] = &[
 ];
 
 impl SendRoute {
+    fn for_operation(name: &str, p: &Value) -> Option<&'static Self> {
+        let scope = match rich::scope(name, p)? {
+            "group" => OutboundScope::Group,
+            "private" => OutboundScope::Private,
+            _ => OutboundScope::Channel,
+        };
+        SEND_ROUTES.iter().find(|r| r.scope == scope)
+    }
+
     fn validate(&self, ledger: &SharedAdapterIngress, id: &str) -> Result<(), ChannelError> {
         let reject = |detail| ChannelError::Rejected {
             channel: QQ_OFFICIAL_CHANNEL_ID.into(),
@@ -611,6 +627,7 @@ impl QqOfficialChannel {
         };
         let image = image.trim();
         if image.starts_with("https://") && !image.contains(char::is_whitespace) {
+            super::api::validate_media_url(image).map_err(rejected)?;
             attachment.locator.url = Some(image.into());
         } else if image.starts_with("/home/") {
             attachment.locator.kind = SUBJECT_FILE_LOCATOR.into();
@@ -775,6 +792,77 @@ impl QqOfficialChannel {
         if !params.is_object() {
             return Err(rejected("management operation carries no params object"));
         }
+        declared.validate_params(params).map_err(|e| rejected(&e))?;
+        if self
+            .resolve_operation(declared, params)
+            .is_none_or(|resolved| resolved.id != target.id)
+        {
+            return Err(rejected("操作目标与参数不符"));
+        }
+        let mut attachments = vec![];
+        let mut action = ChannelAction::Admin;
+        let mut contract = QQ_OFFICIAL_ADMIN_CONTRACT;
+        let mut predicate = "qq_official_management_2xx_without_business_error";
+        if let Some(route) = SendRoute::for_operation(operation, params) {
+            route.validate(&self.ledger, &target.id)?;
+            if operation == ACTION_RETRACT {
+                action = ChannelAction::Retract;
+                contract = QQ_OFFICIAL_RETRACT_CONTRACT;
+                predicate = "qq_official_delete_success";
+                if matches!(params["message_id"].as_str(), Some("." | "..")) {
+                    return Err(rejected("无效消息 ID"));
+                }
+            } else {
+                action = ChannelAction::Send;
+                contract = QQ_OFFICIAL_SEND_CONTRACT;
+                predicate = "qq_official_message_id_timestamp";
+                if operation == "send_media" {
+                    let mut attachment = self.outbound_image(
+                        route,
+                        &target.id,
+                        params["source"]
+                            .as_str()
+                            .ok_or_else(|| rejected("缺少媒体来源"))?,
+                    )?;
+                    let kind = params["media_type"]
+                        .as_str()
+                        .ok_or_else(|| rejected("缺少媒体类型"))?;
+                    attachment.kind = kind.into();
+                    attachment.attachment_id = kind.into();
+                    attachment.name = params["file_name"].as_str().map(str::to_owned);
+                    attachments.push(attachment);
+                }
+            }
+        } else if operation == "media_image_upload" {
+            let route = SEND_ROUTES
+                .iter()
+                .find(|r| r.scope == OutboundScope::Private)
+                .ok_or_else(|| rejected("缺少媒体上传路由"))?;
+            attachments.push(
+                self.outbound_image(
+                    route,
+                    &target.id,
+                    params["source"]
+                        .as_str()
+                        .ok_or_else(|| rejected("缺少素材来源"))?,
+                )?,
+            );
+        } else if let Some(endpoint) = operations::endpoint(operation) {
+            endpoint.request(params).map_err(|e| rejected(&e))?;
+            match operation {
+                "dms_send" => {
+                    action = ChannelAction::Send;
+                    contract = QQ_OFFICIAL_SEND_CONTRACT;
+                    predicate = "qq_official_message_id_timestamp";
+                }
+                "dms_retract" => {
+                    action = ChannelAction::Retract;
+                    contract = QQ_OFFICIAL_RETRACT_CONTRACT;
+                    predicate = "qq_official_delete_success";
+                }
+                _ => {}
+            }
+        }
         // The platform's own exclusivity: a strategy addresses groups by
         // OpenID or by group number, exactly one form.
         let exclusive_group_forms = |value: &Value| {
@@ -801,15 +889,15 @@ impl QqOfficialChannel {
         }
         Ok(ChannelDispatch {
             channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
-            action: ChannelAction::Admin,
+            action,
             platform_action: declared.name.to_string(),
             params: params.clone(),
             account: self.config.account_scope(),
             tenant: None,
             conversation: Some(target.id.clone()),
-            attachments: vec![],
-            contract_digest: Digest::blake3(QQ_OFFICIAL_ADMIN_CONTRACT),
-            acceptance_predicate: "qq_official_management_2xx_without_business_error".to_string(),
+            attachments,
+            contract_digest: Digest::blake3(contract),
+            acceptance_predicate: predicate.to_string(),
             echo: None,
         })
     }
@@ -960,9 +1048,11 @@ impl ChannelPlugin for QqOfficialChannel {
         let id = if operation.id_param.is_empty() {
             self.config.app_id.trim()
         } else {
-            params[operation.id_param].as_str()?.trim()
+            params[operation.id_param].as_str()?
         };
-        if id.is_empty() || id.len() > 128 || id.chars().any(char::is_whitespace)
+        if matches!(id, "" | "." | "..")
+            || id.len() > 1024
+            || id.chars().any(char::is_whitespace)
             || id.contains(['/', '?', '#', '%', '\\'])
         {
             return None;
@@ -1104,15 +1194,37 @@ impl ChannelPlugin for QqOfficialChannel {
                 });
             }
             match dispatch.action {
-                ChannelAction::Send => {
+                ChannelAction::Send if dispatch.platform_action != "dms_send" => {
                     let unsupported = || ChannelError::UnsupportedTarget {
                         channel: dispatch.channel.clone(),
                         kind: dispatch.platform_action.clone(),
                     };
-                    let route = SEND_ROUTES.iter().find(|route| route.action == dispatch.platform_action)
+                    let name = dispatch.platform_action.as_str();
+                    let rich_route = SendRoute::for_operation(name, &dispatch.params);
+                    let route = rich_route
+                        .or_else(|| SEND_ROUTES.iter().find(|route| route.action == name))
                         .ok_or_else(unsupported)?;
-                    let id = dispatch.params[route.parameter].as_str().ok_or_else(unsupported)?;
-                    if dispatch.account != ledger.account() || dispatch.tenant.is_some()
+                    if rich_route.is_some() {
+                        admin_operations()
+                            .iter()
+                            .find(|op| op.name == name)
+                            .ok_or_else(unsupported)?
+                            .validate_params(&dispatch.params)
+                            .map_err(rejected)?;
+                    }
+                    let key = if rich_route.is_some() && name != "send_stream_message" {
+                        "target_id"
+                    } else {
+                        route.parameter
+                    };
+                    let id = dispatch.params[key].as_str().ok_or_else(unsupported)?;
+                    if name == ACTION_RETRACT
+                        || (name == "send_media" && dispatch.attachments.len() != 1)
+                    {
+                        return Err(unsupported());
+                    }
+                    if dispatch.account != ledger.account()
+                        || dispatch.tenant.is_some()
                         || dispatch.conversation.as_deref() != Some(id)
                     {
                         return Err(unsupported());
@@ -1120,7 +1232,11 @@ impl ChannelPlugin for QqOfficialChannel {
                     // Admission can race a new inbound fact. Check again after T1,
                     // before touching the previous retract target or doing any I/O.
                     route.validate(&ledger, id)?;
-                    let reply_to = dispatch.params["msg_id"].as_str();
+                    let reply_to = if rich_route.is_none() {
+                        dispatch.params["msg_id"].as_str()
+                    } else {
+                        None
+                    };
                     let msg_seq = dispatch.params["msg_seq"].as_u64().unwrap_or(1) as u32;
                     let preparation_failed = |stage: &str, error: QqApiError| ChannelError::Rejected {
                         channel: dispatch.channel.clone(),
@@ -1135,38 +1251,50 @@ impl ChannelPlugin for QqOfficialChannel {
                             OutboundScope::Private => MediaScope::User(id.to_string()),
                             OutboundScope::Channel => return Err(unsupported()),
                         };
-                        let uploaded = if let Some(url) = attachment.locator.url.as_deref() {
-                            api.upload_image_url(&scope, url).await
-                        } else {
-                        let bytes = crate::common::read_attachment_bytes(api.http(), attachment)
-                            .await
-                            .map_err(|detail| ChannelError::Rejected {
-                                channel: dispatch.channel.clone(),
-                                detail,
-                            })?;
-                        let file_name = attachment.name.as_deref().unwrap_or("attachment");
-                        let file_type = match attachment.kind.as_str() {
-                            "image" => 1,
-                            "video" => 2,
-                            "voice" => 3,
-                            _ => 4,
+                        let (file_type, default_name) = match attachment.kind.as_str() {
+                            "image" => (1, "image.png"),
+                            "video" => (2, "video.mp4"),
+                            "voice" => (3, "voice.silk"),
+                            "file" => (4, "file.bin"),
+                            _ => return Err(unsupported()),
                         };
-                        api.upload_media(&scope, &bytes, file_name, file_type).await
-                        }.map_err(|error| preparation_failed("media upload", error))?;
-                        let mut body = json!({"msg_type": 7, "media": {"file_info": uploaded.file_info}});
-                        let caption = super::outbound::caption(&content, route.scope);
-                        if !caption.is_empty() {
-                            body["content"] = Value::String(caption);
+                        let file_name = attachment.name.as_deref().unwrap_or(default_name);
+                        let uploaded = if let Some(url) = attachment.locator.url.as_deref() {
+                            api.upload_url(&scope, url, file_type, file_name).await
+                        } else {
+                            let bytes = super::api::read_media_attachment(attachment)
+                                .await
+                                .map_err(rejected)?;
+                            api.upload_media(&scope, &bytes, file_name, file_type).await
                         }
+                        .map_err(|error| preparation_failed("media upload", error))?;
+                        let mut body = if rich_route.is_some() {
+                            rich::body(name, &dispatch.params)
+                        } else {
+                            let caption = super::outbound::caption(&content, route.scope);
+                            let mut body = json!({"msg_type":7});
+                            if !caption.is_empty() {
+                                body["content"] = json!(caption);
+                            }
+                            body
+                        };
+                        body["media"] = json!({"file_info":uploaded.file_info});
                         body
+                    } else if rich_route.is_some() {
+                        rich::body(name, &dispatch.params)
                     } else {
                         build_outbound(&content, route.scope).wire_body()
                     };
                     if let Some(reference) = dispatch.params.get("message_reference") {
                         body["message_reference"] = reference.clone();
                     }
-                    let message = api.prepare_message(route.scope, id, body, reply_to, msg_seq)
-                        .await.map_err(|error| preparation_failed("authorization", error))?;
+                    let message = if name == "send_stream_message" {
+                        api.prepare_stream(id, body).await
+                    } else {
+                        api.prepare_message(route.scope, id, body, reply_to, msg_seq)
+                            .await
+                    }
+                    .map_err(|error| preparation_failed("authorization", error))?;
                     // New ingress may have committed during upload or token renewal.
                     // No asynchronous work remains between this check and the POST.
                     route.validate(&ledger, id)?;
@@ -1205,7 +1333,10 @@ impl ChannelPlugin for QqOfficialChannel {
                     }
                     Ok(receipt)
                 }
-                ChannelAction::Retract => {
+                ChannelAction::Retract
+                    if dispatch.params.get("target_id").is_none()
+                        && dispatch.platform_action == ACTION_RETRACT =>
+                {
                     let message_id = dispatch
                         .params
                         .get("message_id")
@@ -1262,7 +1393,7 @@ impl ChannelPlugin for QqOfficialChannel {
                     api.typing(channel).await
                         .map_err(|error| map_api_error(&dispatch.channel, error))
                 }
-                ChannelAction::Admin => {
+                ChannelAction::Admin | ChannelAction::Retract | ChannelAction::Send => {
                     let unsupported = || ChannelError::UnsupportedTarget {
                         channel: dispatch.channel.clone(),
                         kind: dispatch.platform_action.clone(),
@@ -1274,6 +1405,23 @@ impl ChannelPlugin for QqOfficialChannel {
                     // is exactly what the operation addressed.
                     let conversation = dispatch.conversation.as_deref().ok_or_else(unsupported)?;
                     let params = &dispatch.params;
+                    let name = dispatch.platform_action.as_str();
+                    let op = admin_operations()
+                        .iter()
+                        .find(|op| op.name == name)
+                        .ok_or_else(unsupported)?;
+                    op.validate_params(params).map_err(rejected)?;
+                    let expected = if op.id_param.is_empty() {
+                        api.config().app_id.trim()
+                    } else {
+                        params[op.id_param].as_str().ok_or_else(unsupported)?
+                    };
+                    if expected != conversation
+                        || matches!(expected, "" | "." | "..")
+                        || expected.contains(['/', '?', '#', '%', '\\'])
+                    {
+                        return Err(unsupported());
+                    }
                     let string_array = |key: &str| -> Option<Vec<String>> {
                         let items = params[key].as_array()?;
                         let mut out = Vec::with_capacity(items.len());
@@ -1414,9 +1562,55 @@ impl ChannelPlugin for QqOfficialChannel {
                         "delete_approval_strategy" => {
                             api.delete_join_approval_strategy(conversation).await
                         }
-                        _ => return Err(unsupported()),
+                        "media_image_upload" => {
+                            api.upload_markdown_image(
+                                dispatch.attachments.first().ok_or_else(unsupported)?,
+                            )
+                            .await
+                        }
+                        ACTION_RETRACT => {
+                            let route =
+                                SendRoute::for_operation(name, params).ok_or_else(unsupported)?;
+                            route.validate(&ledger, conversation)?;
+                            let raw = params["message_id"].as_str().ok_or_else(unsupported)?;
+                            let mid = super::api::encode_segment(raw);
+                            let receipt = match route.scope {
+                                OutboundScope::Private => {
+                                    api.retract_private(conversation, &mid).await
+                                }
+                                OutboundScope::Group => api.retract_group(conversation, &mid).await,
+                                OutboundScope::Channel => {
+                                    api.retract_channel(
+                                        conversation,
+                                        &mid,
+                                        params["hidetip"].as_bool().unwrap_or(false),
+                                    )
+                                    .await
+                                }
+                            };
+                            if receipt.as_ref().is_ok_and(|r| r.accepted) {
+                                let mut own = own.lock();
+                                if own.get(conversation).is_some_and(|m| m.message_id == raw) {
+                                    own.remove(conversation);
+                                }
+                            }
+                            receipt
+                        }
+                        _ => {
+                            api.operation(
+                                operations::endpoint(name).ok_or_else(unsupported)?,
+                                params,
+                            )
+                            .await
+                        }
                     };
-                    result.map_err(|error| map_admin_api_error(&dispatch.channel, error))
+                    result.map_err(|error| {
+                        if operations::effect(name) == operations::Effect::None {
+                            rejected(format!("读取 {name} 失败，未执行写入。{error}"))
+                        } else {
+                            map_admin_api_error(&dispatch.channel, error)
+                        }
+                    })
                 }
             }
         })

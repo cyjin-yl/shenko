@@ -386,7 +386,8 @@ fn the_operation_table_is_internally_consistent() {
             [
                 QQ_OFFICIAL_KIND_GROUP_ADMIN,
                 QQ_OFFICIAL_KIND_USER_ADMIN,
-                QQ_OFFICIAL_KIND_STRATEGY_ADMIN
+                QQ_OFFICIAL_KIND_STRATEGY_ADMIN,
+                crate::qq_official::operations::AUDIENCE
             ]
             .contains(&operation.audience),
             "{} addresses a declared management audience",
