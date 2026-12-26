@@ -55,6 +55,7 @@ class BackendDriver:
         shared_dir: Path,
         runtime_dir: Path,
         network_plan: dict[str, Any],
+        subject_home_dir: Path | None = None,
         kernel_path: Path | None = None,
         initrd_path: Path | None = None,
     ) -> LaunchSpec:
@@ -75,6 +76,7 @@ def _build_qemu_argv(
     disk_format: str,
     seed_path: Path | None,
     shared_dir: Path,
+    subject_home_dir: Path | None,
     runtime_dir: Path,
     network_plan: dict[str, Any],
     kernel_path: Path | None,
@@ -126,7 +128,15 @@ def _build_qemu_argv(
             "-drive", f"file={seed_path},if=virtio,format=raw,readonly=on",
         ]
 
-    # Bounded shared transfer mount: ONLY shared_dir -> guest tag `shenko_shared` (/shared).
+    # Unified DB-backed subject home: managed WASI `/home` -> guest `$HOME` via tag `shenko_home`
+    # (mounted with `cache=none` in guest cloud-init so credentials stay immediately coherent).
+    if subject_home_dir is not None:
+        argv += [
+            "-fsdev", f"local,id=fs_home,path={subject_home_dir},security_model=mapped-xattr",
+            "-device", "virtio-9p-pci,fsdev=fs_home,mount_tag=shenko_home",
+        ]
+
+    # Backward-compatible bounded shared transfer mount (`shenko_shared` -> `/shared` fallback).
     argv += [
         "-fsdev", f"local,id=fs_shared,path={shared_dir},security_model=mapped-xattr",
         "-device", "virtio-9p-pci,fsdev=fs_shared,mount_tag=shenko_shared",
@@ -222,6 +232,7 @@ class QemuKvmBackend(BackendDriver):
             disk_format=kwargs["disk_format"],
             seed_path=kwargs["seed_path"],
             shared_dir=kwargs["shared_dir"],
+            subject_home_dir=kwargs.get("subject_home_dir"),
             runtime_dir=kwargs["runtime_dir"],
             network_plan=kwargs["network_plan"],
             kernel_path=kwargs.get("kernel_path"),
@@ -349,6 +360,10 @@ class CloudHypervisorBackend(BackendDriver):
             argv += ["--initramfs", str(initrd_path)]
         notes = ["Cloud-Hypervisor KVM with vsock SSH bridge"]
         if probe.get("binaries", {}).get("virtiofsd"):
+            if kwargs.get("subject_home_dir") is not None:
+                virtiofs_home_sock = runtime_dir / "virtiofs-home.sock"
+                argv += ["--fs", f"tag=shenko_home,socket={virtiofs_home_sock}"]
+                notes.append("virtiofsd mounts unified DB-backed subject home (shenko_home -> $HOME)")
             argv += ["--fs", f"tag=shenko_shared,socket={virtiofs_sock}"]
             notes.append("virtiofsd mounts bounded /shared transfer directory")
         return LaunchSpec(
@@ -394,6 +409,7 @@ class MacosVirtualizationBackend(BackendDriver):
         bins = probe.get("binaries", {})
         if bins.get("vfkit"):
             shared_dir: Path = kwargs["shared_dir"]
+            subject_home_dir: Path | None = kwargs.get("subject_home_dir")
             disk_path: Path = kwargs["disk_path"]
             kernel_path: Path | None = kwargs.get("kernel_path")
             initrd_path: Path | None = kwargs.get("initrd_path")
@@ -402,6 +418,10 @@ class MacosVirtualizationBackend(BackendDriver):
                 "--cpus", str(int(vm["quota"]["vcpus"])),
                 "--memory", str(int(vm["quota"]["memory_mib"])),
                 "--device", f"virtio-blk,path={disk_path}",
+            ]
+            if subject_home_dir is not None:
+                argv += ["--device", f"virtio-fs,sharedDir={subject_home_dir},mountTag=shenko_home"]
+            argv += [
                 "--device", f"virtio-fs,sharedDir={shared_dir},mountTag=shenko_shared",
                 "--device", "virtio-net,nat",
             ]
@@ -416,7 +436,7 @@ class MacosVirtualizationBackend(BackendDriver):
                 hardware_accelerated=True,
                 argv=argv,
                 shared_mount_protocol="virtiofs",
-                notes=["macOS Virtualization.framework (vfkit) with native VirtioFS /shared and user NAT"],
+                notes=["macOS Virtualization.framework (vfkit) with native VirtioFS shenko_home ($HOME) + /shared and user NAT"],
             )
         arch = vm.get("arch") or probe["arch"]
         qemu_bin = _qemu_binary(probe, arch) or f"qemu-system-{arch}"
@@ -429,6 +449,7 @@ class MacosVirtualizationBackend(BackendDriver):
             disk_format=kwargs["disk_format"],
             seed_path=kwargs["seed_path"],
             shared_dir=kwargs["shared_dir"],
+            subject_home_dir=kwargs.get("subject_home_dir"),
             runtime_dir=kwargs["runtime_dir"],
             network_plan=kwargs["network_plan"],
             kernel_path=kwargs.get("kernel_path"),
@@ -461,17 +482,22 @@ class AndroidAvfBackend(BackendDriver):
         bins = probe.get("binaries", {})
         disk_path: Path = kwargs["disk_path"]
         shared_dir: Path = kwargs["shared_dir"]
+        subject_home_dir: Path | None = kwargs.get("subject_home_dir")
         runtime_dir: Path = kwargs["runtime_dir"]
         kernel_path: Path | None = kwargs.get("kernel_path")
+        vm_user = str((vm.get("network") or {}).get("ssh_user") or "shenko")
 
         if bins.get("vm"):
             cfg_path = runtime_dir / "avf-vm-config.json"
+            shared_paths = [{"host": str(shared_dir), "guest": "/shared"}]
+            if subject_home_dir is not None:
+                shared_paths.insert(0, {"host": str(subject_home_dir), "guest": f"/home/{vm_user}"})
             avf_cfg = {
                 "name": vm["name"],
                 "cpu_count": int(vm["quota"]["vcpus"]),
                 "memory_mib": int(vm["quota"]["memory_mib"]),
                 "disks": [{"image": str(disk_path), "writable": True}],
-                "shared_paths": [{"host": str(shared_dir), "guest": "/shared"}],
+                "shared_paths": shared_paths,
                 "network": True,
             }
             return LaunchSpec(
@@ -490,6 +516,10 @@ class AndroidAvfBackend(BackendDriver):
             "--cpus", str(int(vm["quota"]["vcpus"])),
             "--mem", str(int(vm["quota"]["memory_mib"])),
             "--rwdisk", str(disk_path),
+        ]
+        if subject_home_dir is not None:
+            argv += ["--shared-dir", f"{subject_home_dir}:shenko_home:type=fs"]
+        argv += [
             "--shared-dir", f"{shared_dir}:shenko_shared:type=fs",
             str(kernel_path or (runtime_dir / "Image")),
         ]
@@ -532,6 +562,7 @@ class QemuTcgBackend(BackendDriver):
             disk_format=kwargs["disk_format"],
             seed_path=kwargs["seed_path"],
             shared_dir=kwargs["shared_dir"],
+            subject_home_dir=kwargs.get("subject_home_dir"),
             runtime_dir=kwargs["runtime_dir"],
             network_plan=kwargs["network_plan"],
             kernel_path=kwargs.get("kernel_path"),

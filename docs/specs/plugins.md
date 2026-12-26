@@ -534,11 +534,19 @@ Shenko 自己的工具或另一个插件相同，命令名也不能与另一个�
   - `import_skill` 从 `/home/...` 读取带 YAML frontmatter（`name`/`description`）的标准 `SKILL.md` 文件或目录，
     经路径围栏与大小上限校验后导入 `CognitionCatalog` 为可启停、可由主体修订的 `UnitKind::Skill` 单元；
     不修改内核提示词，默认拒绝静默覆盖已有单元（显式 `update: true` 与新版本号才发布新修订），`toggle_skill` 切换启停。
-- **MicroVM 交互式后台 PTY（`plugins/microvm/` `1.1.0`）**：
+- **MicroVM 交互式后台 PTY 与统一主体家园（`plugins/microvm/` `1.2.0`）**：
   - `microvm.pty/v1`（`vm-pty`）与只读 `microvm.pty_read/v1`（`vm-pty-read`）在目标 MicroVM 内通过隔离的
     `ssh -F <ssh_config> -tt` 运行非阻塞后台交互会话（`pty_start` / `pty_read` / `pty_write` / `pty_signal` /
     `pty_stop` / `pty_list`），将 stdout/stderr 写入有界环形缓冲并提供增量字节游标（`offset` → `next_offset`），
     支持立即读取 OAuth 登录链接、写入 stdin、发送信号、自动空闲回收，并在 MicroVM 只读 WebUI 镜头中展示会话状态。
+  - `microvm.status/v2` 与 `microvm.exec/v2` 接入统一 DB 后端主体家园（见 [WASM 家园合同](wasm-home.md#unified-db-home-20261226)）：
+    所有本地后端（QEMU KVM/TCG、Cloud-Hypervisor、macOS vfkit、Android AVF/crosvm）均以 `shenko_home` 挂载受管 `/home`
+    至 guest `$HOME`（`/home/<vm_user>`，9p 采用 `cache=none` 以消除凭据缓存漂移），cloud-init 将 `sshd` 的
+    `AuthorizedKeysFile` 移至 `/etc/ssh/authorized_keys/%u`（`root:root`，位于 `$HOME` 之外，避免 `StrictModes` 冲突），
+    导出 `XDG_CONFIG_HOME` / `GH_CONFIG_DIR` / `SHENKO_HOME`，并将 `/shared` 符号链接到 `$HOME/vm-shared`；插件主进程经
+    `home_db.py` 与 `<data-dir>/home.sqlite3` 双向同步，确保 `gh`、`mail` 等适配 WASM `/home` 的插件登录状态在 WASI
+    与 MicroVM 之间实时互通，同时严禁暴露宿主 `/`、宿主 `$HOME`、`shenko.db`、`node.sqlite3`、`home.sqlite3`、`cas/`、
+    `plugins/` 或宿主密钥目录。
 
 ## 内核边界失败进入同一个 Store 日志（[§45.14](cognition-units.md#spec-45-14)）
 

@@ -42,6 +42,7 @@ WORDS = {
         "backend": "选中后端",
         "resources": "宿主机余量",
         "quota": "推荐低配额默认值",
+        "subject_home": "统一主体家园 ($HOME)",
         "shared": "受限共享目录",
         "name": "名称",
         "state": "状态",
@@ -88,6 +89,7 @@ WORDS = {
         "backend": "Selected Backend",
         "resources": "Host Headroom",
         "quota": "Recommended Low-Quota Default",
+        "subject_home": "Unified Subject Home ($HOME)",
         "shared": "Bounded Shared Mount",
         "name": "Name",
         "state": "State",
@@ -141,6 +143,7 @@ def render_page(manager: MicroVmManager, arguments: dict[str, Any]) -> dict[str,
     host = snap["host"]
     res = host["resources"]
     quota = snap["recommended_quota"]
+    subject_home = snap["subject_home"]
     shared = snap["shared_transfer_dir"]
     hw = host["hardware_virt"]
 
@@ -154,6 +157,12 @@ def render_page(manager: MicroVmManager, arguments: dict[str, Any]) -> dict[str,
         f"{res['disk_free_mib']} MiB disk free"
     )
     quota_str = f"{quota['vcpus']} vCPU, {quota['memory_mib']} MiB RAM, {quota['disk_mib']} MiB disk"
+    db_stats = subject_home.get("db_stats") or {}
+    home_str = (
+        f"WASI {subject_home['wasm_guest_path']} <-> VM {subject_home['vm_guest_path']} "
+        f"(tag={subject_home['mount_tag']}, cache={subject_home['cache_mode']}, "
+        f"db_entries={db_stats.get('total_entries', 0)})"
+    )
     shared_str = f"{shared['wasm_guest_path'] or shared['host_path']} <-> {shared['vm_guest_path']} (bounded)"
 
     host_table = node(
@@ -167,6 +176,7 @@ def render_page(manager: MicroVmManager, arguments: dict[str, Any]) -> dict[str,
             [word["backend"], backend_str],
             [word["resources"], res_str],
             [word["quota"], quota_str],
+            [word["subject_home"], home_str],
             [word["shared"], shared_str],
         ],
     )

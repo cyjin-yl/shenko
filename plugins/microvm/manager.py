@@ -25,9 +25,11 @@ from config import (
     read_json,
     recommend_quota,
     resolve_shared_dir,
+    resolve_subject_home,
     validate_vm_name,
     write_json,
 )
+from home_db import HomeDbBridge
 from images import ImageError, ImageStore
 from network import NetworkError, VirtualNetworkManager
 from probe import probe_host
@@ -155,6 +157,31 @@ class MicroVmManager:
         self.pty = PtySessionManager()
         self.recent: deque[tuple[float, str, str, str]] = deque(maxlen=30)
         self._children: dict[str, subprocess.Popen] = {}
+        self._home_sync_lock = threading.Lock()
+        self._home_sync_stop = threading.Event()
+        self._home_sync_thread = threading.Thread(
+            target=self._home_sync_loop, name="microvm-home-db-sync", daemon=True
+        )
+        self._home_sync_thread.start()
+
+    def _subject_home_bridge(self) -> tuple[dict[str, Any], HomeDbBridge]:
+        info = resolve_subject_home(self.config)
+        bridge = HomeDbBridge(Path(info["db_path"]), Path(info["host_path"]))
+        return info, bridge
+
+    def sync_subject_home(self) -> dict[str, Any]:
+        """Synchronize `<data-dir>/home.sqlite3` <-> managed subject home projection."""
+        with self._home_sync_lock:
+            info, bridge = self._subject_home_bridge()
+            report = bridge.sync_bidirectional()
+            return {"subject_home": info, "sync": report, "stats": bridge.stats()}
+
+    def _home_sync_loop(self) -> None:
+        while not self._home_sync_stop.wait(1.0):
+            if not self._children:
+                continue
+            with contextlib.suppress(Exception):
+                self.sync_subject_home()
 
     def _record_activity(self, vm_name: str, action: str, outcome: str) -> None:
         self.recent.appendleft((time.time(), vm_name, action, outcome))
@@ -235,6 +262,8 @@ class MicroVmManager:
         host = self._probe_summary()
         quota = recommend_quota(self._probe_cache["resources"], self.config)
         shared = resolve_shared_dir(self.config)
+        subject_home_info, bridge = self._subject_home_bridge()
+        subject_home = {**subject_home_info, "db_stats": bridge.stats()}
         imgs = self.images.list_images()
 
         with file_lock(self.lock_path):
@@ -283,6 +312,7 @@ class MicroVmManager:
                     ),
                     "ssh_endpoint": f"{vm['network']['ssh_user']}@{vm['network']['ssh_host']}:{vm['network']['ssh_host_port']}",
                     "shared_mount": vm["shared_mount"],
+                    "subject_home": vm.get("subject_home") or subject_home_info,
                     "image": vm.get("image"),
                     "created_at": vm.get("created_at"),
                     "started_at": vm.get("started_at"),
@@ -294,6 +324,7 @@ class MicroVmManager:
         return {
             "host": host,
             "recommended_quota": quota,
+            "subject_home": subject_home,
             "shared_transfer_dir": shared,
             "images": imgs,
             "vms": vms_out,
@@ -319,6 +350,9 @@ class MicroVmManager:
         disk_mib = int(arguments["disk_mib"]) if arguments.get("disk_mib") is not None else recommended["disk_mib"]
 
         shared = resolve_shared_dir(self.config)
+        subject_home = resolve_subject_home(self.config)
+        with contextlib.suppress(Exception):
+            self.sync_subject_home()
         driver, selection = select_backend(self._probe_cache, requested_backend)
         if requested_backend != "auto" and driver is None:
             raise MicroVmError(selection["reason"])
@@ -391,6 +425,7 @@ class MicroVmManager:
                 "rollback_supported": False,
                 "network": net_plan,
                 "shared_mount": shared,
+                "subject_home": subject_home,
                 "image": base_image["id"] if base_image else None,
                 "qmp_socket": None,
                 "launch_argv": None,
@@ -413,6 +448,8 @@ class MicroVmManager:
     def start(self, vm_name: str) -> dict[str, Any]:
         vm_name = validate_vm_name(vm_name)
         shared = resolve_shared_dir(self.config)
+        subject_home = resolve_subject_home(self.config)
+        self.sync_subject_home()
 
         already_running = False
         with file_lock(self.lock_path):
@@ -457,6 +494,7 @@ class MicroVmManager:
                     disk_format=storage_meta["disk_format"],
                     seed_path=seed_iso,
                     shared_dir=Path(shared["host_path"]),
+                    subject_home_dir=Path(subject_home["host_path"]),
                     runtime_dir=runtime_dir,
                     network_plan=vm["network"],
                 )
@@ -553,6 +591,8 @@ class MicroVmManager:
             self._save_vms(state)
 
         self._record_activity(vm_name, "stop", "stopped" if not still_alive else "still_running")
+        with contextlib.suppress(Exception):
+            self.sync_subject_home()
         if still_alive:
             raise MicroVmError(f"VM {vm_name!r} (pid {pid}) did not terminate")
         return {"outcome": "stopped", "vm": vm_name}
@@ -688,6 +728,10 @@ class MicroVmManager:
         if not ssh_config.is_file():
             raise MicroVmError(f"SSH config missing for VM {vm_name!r}: {ssh_config}")
 
+        # Materialize any WASI / plugin DB writes before executing in the MicroVM.
+        with contextlib.suppress(Exception):
+            self.sync_subject_home()
+
         options = [word for opt in SSH_OPTIONS for word in ("-o", opt)]
         with tempfile.NamedTemporaryFile("r", encoding="utf-8", errors="replace") as log:
             with subprocess.Popen(
@@ -740,12 +784,25 @@ class MicroVmManager:
                 break
             length = length * 3 // 4
 
+        # Persist any MicroVM $HOME writes (e.g. gh token refresh) into home.sqlite3 immediately.
+        with contextlib.suppress(Exception):
+            self.sync_subject_home()
+
         result_tag = f"exit {answer['exit_code']}" if ended == "exited" else ended
         self._record_activity(vm_name, f"ssh: {command[:80]}", result_tag)
         return answer
 
     def pty_action(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """Interactive background PTY actions inside a named MicroVM over confined SSH."""
+        with contextlib.suppress(Exception):
+            self.sync_subject_home()
+        try:
+            return self._pty_action_inner(arguments)
+        finally:
+            with contextlib.suppress(Exception):
+                self.sync_subject_home()
+
+    def _pty_action_inner(self, arguments: dict[str, Any]) -> dict[str, Any]:
         action = str(arguments.get("action") or "")
         if action in ("pty_start", "start"):
             vm_name = validate_vm_name(str(arguments.get("name") or ""))
@@ -804,6 +861,8 @@ class MicroVmManager:
 
     def pty_read_only(self, arguments: dict[str, Any]) -> dict[str, Any]:
         """Read-only inspection of PTY sessions (list or incremental read)."""
+        with contextlib.suppress(Exception):
+            self.sync_subject_home()
         session_id = arguments.get("session_id")
         if session_id:
             return self.pty.read(
@@ -818,7 +877,10 @@ class MicroVmManager:
         return self.pty.list(vm_name=vm_filter)
 
     def shutdown(self) -> None:
+        self._home_sync_stop.set()
         self.pty.shutdown()
+        with contextlib.suppress(Exception):
+            self.sync_subject_home()
 
     def manage(self, arguments: dict[str, Any]) -> dict[str, Any]:
         action = str(arguments.get("action") or "")

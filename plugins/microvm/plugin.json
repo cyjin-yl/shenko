@@ -1,8 +1,8 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "microvm",
-  "version": "1.1.0",
-  "description": "Self-contained portable MicroVM plugin for Shenko. Runs locally on Linux (KVM), macOS (Virtualization/HVF), Android (AVF/KVM), or QEMU-TCG software fallback with zero external hypervisor dependency. Supports persistent disks or self-contained LayerFS CoW snapshot/rollback, self-managed SHA-256 verified guest images, user-mode NAT or owner-configured host LAN bridge uplink, isolated per-VM SSH for WASM/SSH tools, bounded /home/vm-shared transfer mount, and a read-only WebUI lens.",
+  "version": "1.2.0",
+  "description": "Self-contained portable MicroVM plugin for Shenko. Runs locally on Linux (KVM), macOS (Virtualization/HVF), Android (AVF/KVM), or QEMU-TCG software fallback with zero external hypervisor dependency. Mounts Shenko's unified DB-backed subject home (`shenko_home`, cache=none) directly at guest `$HOME` so WASI `/home` credentials (e.g. `gh`, `mail`) reuse seamlessly across WASI and MicroVM while keeping host secrets and databases strictly isolated. Supports persistent disks or self-contained LayerFS CoW snapshot/rollback, self-managed SHA-256 verified guest images, user-mode NAT or owner-configured host LAN bridge uplink, isolated per-VM SSH, backward-compatible `/shared -> $HOME/vm-shared`, and a read-only WebUI lens.",
   "run": {
     "program": "/usr/bin/python3",
     "args": ["-I", "server.py"],
@@ -11,9 +11,9 @@
   "tools": [
     {
       "kind": "microvm.status",
-      "version": 1,
+      "version": 2,
       "mcp_tool": "microvm_status",
-      "description": "microvm.status/v1 inspects local host virtualization capabilities (OS, arch, KVM/HVF/AVF/QEMU-TCG acceleration mode, RAM/CPU/disk headroom, recommended low-quota defaults), self-managed images, and MicroVM state without changing anything. Input {\"name\":\"optional vm name\"} (omit name to list all VMs). Answer {\"host\":{...},\"recommended_quota\":{...},\"shared_transfer_dir\":...,\"images\":{...},\"vms\":[...]}. Acceleration mode, root-disk rollback_supported/rollback_scope (true only when qcow2_backing runs on a qcow2-capable backend), and host_lan_enforcement (guest_firewall_best_effort unless host-side firewall rules are configured) are reported truthfully.",
+      "description": "microvm.status/v2 inspects local host virtualization capabilities (OS, arch, KVM/HVF/AVF/QEMU-TCG acceleration mode, RAM/CPU/disk headroom, recommended low-quota defaults), unified DB-backed subject_home (`shenko_home`, cache=none), self-managed images, and MicroVM state without changing anything. Input {\"name\":\"optional vm name\"} (omit name to list all VMs). Answer {\"host\":{...},\"recommended_quota\":{...},\"subject_home\":{...},\"shared_transfer_dir\":...,\"images\":{...},\"vms\":[...]}. Acceleration mode, root-disk rollback_supported/rollback_scope (true only when qcow2_backing runs on a qcow2-capable backend), and host_lan_enforcement (guest_firewall_best_effort unless host-side firewall rules are configured) are reported truthfully.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -83,9 +83,9 @@
     },
     {
       "kind": "microvm.exec",
-      "version": 1,
+      "version": 2,
       "mcp_tool": "microvm_exec",
-      "description": "microvm.exec/v1 runs one command inside a running local MicroVM over its isolated per-VM SSH connection (pinned host key, per-VM Ed25519 key, BatchMode). Input {\"name\":\"vm-name\",\"command\":\"shell command to run in the VM\",\"stdin\":\"text\" (optional),\"timeout_seconds\":1-540 (default 60)}. Answer {\"vm\",\"ended\":\"exited\"|\"not_connected\"|\"connection_lost\"|\"timed_out\",\"exit_code\",\"stdout\",\"stderr\",\"note\"}. not_connected means nothing ran. After connection_lost or timed_out the command may still be running in the VM: check its effect before repeating. Files placed in /home/vm-shared appear at /shared inside the VM. In your shell this tool is `vm-ssh NAME 'command'`.",
+      "description": "microvm.exec/v2 runs one command inside a running local MicroVM over its isolated per-VM SSH connection (pinned host key, per-VM Ed25519 key, BatchMode). Input {\"name\":\"vm-name\",\"command\":\"shell command to run in the VM\",\"stdin\":\"text\" (optional),\"timeout_seconds\":1-540 (default 60)}. Answer {\"vm\",\"ended\":\"exited\"|\"not_connected\"|\"connection_lost\"|\"timed_out\",\"exit_code\",\"stdout\",\"stderr\",\"note\"}. not_connected means nothing ran. After connection_lost or timed_out the command may still be running in the VM: check its effect before repeating. Guest `$HOME` (`/home/shenko`) IS Shenko's unified DB-backed WASI `/home` (mounted via `shenko_home` with `cache=none`, `XDG_CONFIG_HOME=$HOME/.config`, `GH_CONFIG_DIR=$HOME/.config/gh`), so `gh`/plugin credentials reuse seamlessly across WASI and MicroVM, and `/shared` symlinks to `$HOME/vm-shared`. In your shell this tool is `vm-ssh NAME 'command'`.",
       "input_schema": {
         "type": "object",
         "properties": {

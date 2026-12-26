@@ -662,7 +662,19 @@ impl PluginLenses for RunningPlugins {
     }
 }
 
+async fn sync_subject_home_db(data_dir: &Path) {
+    let dir = data_dir.to_path_buf();
+    if let Ok(Err(error)) = tokio::task::spawn_blocking(move || {
+        shenko_store::HomeDb::sync_for_data_dir(&dir)
+    })
+    .await
+    {
+        tracing::warn!(%error, "could not synchronize subject home.sqlite3 around plugin call");
+    }
+}
+
 async fn look(active: Arc<Active>, tool: Tool, object: ObjectRef) -> Result<Perceived> {
+    sync_subject_home_db(&active.process.data_dir).await;
     let mut input = tool.check_input(&json!({"source": object.digest}))?;
     let _opened = open_objects(
         &active.store,
@@ -856,6 +868,7 @@ impl ToolHandler {
             "the plugin's own answer", "a call is never repeated automatically")?;
         call.operation.input_schema_version = tool.version;
         if let Some(existing) = call.arm(store, &invocation)? { return Ok(existing); }
+        sync_subject_home_db(&active.process.data_dir).await;
         let ending = match tool.check_input(&invocation.input) {
             Err(error) => Ending::NoAnswer { sent: false, mute: false, reason: format!("{error:#}") },
             Ok(mut input) => match open_objects(
@@ -869,6 +882,7 @@ impl ToolHandler {
                 Ok(_opened) => active.process.call(&tool.mcp_tool, Duration::from_secs(tool.timeout_secs), input, handler.cancelled(&invocation)).await,
             },
         };
+        sync_subject_home_db(&active.process.data_dir).await;
         let changed = if tool.effect == Effect::External { EffectStatus::Complete } else { EffectStatus::None };
         let answered = Some(ObservationLevel::RemoteCompleted);
         let (value, outcome, effect, level) = match ending {

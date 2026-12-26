@@ -171,6 +171,50 @@ def _build_cloud_init_user_data(
     fw_script = _guest_firewall_script(block_host_lan, allow_lan_cidrs)
     indented_priv = "\n".join(f"      {line}" for line in host_priv_key.splitlines())
     indented_fw = "\n".join(f"      {line}" for line in fw_script.splitlines())
+    vm_home = f"/home/{vm_user}"
+    sshd_dropin = (
+        f"# Shenko unified subject home: keep AuthorizedKeysFile outside $HOME so mounting\n"
+        f"# shenko_home onto {vm_home} never breaks SSH StrictModes or key auth.\n"
+        f"AuthorizedKeysFile /etc/ssh/authorized_keys/%u\n"
+        f"SetEnv XDG_CONFIG_HOME={vm_home}/.config GH_CONFIG_DIR={vm_home}/.config/gh SHENKO_HOME={vm_home}\n"
+    )
+    indented_sshd = "\n".join(f"      {line}" for line in sshd_dropin.splitlines())
+    profile_script = (
+        "#!/bin/sh\n"
+        'export XDG_CONFIG_HOME="$HOME/.config"\n'
+        'export GH_CONFIG_DIR="$HOME/.config/gh"\n'
+        'export SHENKO_HOME="$HOME"\n'
+    )
+    indented_profile = "\n".join(f"      {line}" for line in profile_script.splitlines())
+    mount_script = (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        f"VM_USER='{vm_user}'\n"
+        f"VM_HOME='{vm_home}'\n"
+        "mkdir -p /etc/ssh/authorized_keys\n"
+        "chown root:root /etc/ssh/authorized_keys /etc/ssh/authorized_keys/$VM_USER\n"
+        "chmod 0755 /etc/ssh/authorized_keys\n"
+        "chmod 0644 /etc/ssh/authorized_keys/$VM_USER\n"
+        "if [ -f /etc/ssh/sshd_config ]; then\n"
+        "  if ! grep -q '^AuthorizedKeysFile /etc/ssh/authorized_keys/%u' /etc/ssh/sshd_config 2>/dev/null; then\n"
+        "    printf '\\nAuthorizedKeysFile /etc/ssh/authorized_keys/%%u\\n' >> /etc/ssh/sshd_config\n"
+        "  fi\n"
+        "fi\n"
+        "(systemctl reload ssh || systemctl reload sshd || rc-service sshd reload || kill -HUP $(cat /run/sshd.pid /var/run/sshd.pid 2>/dev/null) || true) 2>/dev/null || true\n"
+        'mkdir -p "$VM_HOME"\n'
+        'if mount -t 9p -o trans=virtio,version=9p2000.L,cache=none shenko_home "$VM_HOME" 2>/dev/null || mount -t virtiofs shenko_home "$VM_HOME" 2>/dev/null; then\n'
+        '  mkdir -p "$VM_HOME/vm-shared"\n'
+        '  if [ -d /shared ] && [ ! -L /shared ]; then rmdir /shared 2>/dev/null || rm -rf /shared; fi\n'
+        '  ln -sfn "$VM_HOME/vm-shared" /shared\n'
+        '  if ! grep -q "shenko_home $VM_HOME" /etc/fstab 2>/dev/null; then\n'
+        '    printf "shenko_home %s 9p trans=virtio,version=9p2000.L,cache=none,nofail 0 0\\n" "$VM_HOME" >> /etc/fstab\n'
+        "  fi\n"
+        "else\n"
+        "  mkdir -p /shared\n"
+        "  mount -t 9p -o trans=virtio,version=9p2000.L,cache=none shenko_shared /shared || mount -t virtiofs shenko_shared /shared || true\n"
+        "fi\n"
+    )
+    indented_mount = "\n".join(f"      {line}" for line in mount_script.splitlines())
     return (
         "#cloud-config\n"
         f"hostname: {vm_name}\n"
@@ -182,19 +226,37 @@ def _build_cloud_init_user_data(
         f"  ed25519_public: {host_pub_key}\n"
         "users:\n"
         f"  - name: {vm_user}\n"
+        f"    homedir: {vm_home}\n"
         "    shell: /bin/sh\n"
         "    sudo: ALL=(ALL) NOPASSWD:ALL\n"
         "    lock_passwd: true\n"
-        "    ssh_authorized_keys:\n"
-        f"      - {client_pub_key}\n"
         "write_files:\n"
+        f"  - path: /etc/ssh/authorized_keys/{vm_user}\n"
+        "    owner: root:root\n"
+        "    permissions: '0644'\n"
+        "    content: |\n"
+        f"      {client_pub_key}\n"
+        "  - path: /etc/ssh/sshd_config.d/99-shenko-home.conf\n"
+        "    owner: root:root\n"
+        "    permissions: '0644'\n"
+        "    content: |\n"
+        f"{indented_sshd}\n"
+        "  - path: /etc/profile.d/shenko-home.sh\n"
+        "    owner: root:root\n"
+        "    permissions: '0644'\n"
+        "    content: |\n"
+        f"{indented_profile}\n"
+        "  - path: /usr/local/sbin/shenko-mount-home.sh\n"
+        "    owner: root:root\n"
+        "    permissions: '0755'\n"
+        "    content: |\n"
+        f"{indented_mount}\n"
         "  - path: /usr/local/sbin/shenko-egress-guard.sh\n"
         "    permissions: '0755'\n"
         "    content: |\n"
         f"{indented_fw}\n"
         "runcmd:\n"
-        "  - mkdir -p /shared\n"
-        "  - mount -t 9p -o trans=virtio,version=9p2000.L shenko_shared /shared || mount -t virtiofs shenko_shared /shared || true\n"
+        "  - /usr/local/sbin/shenko-mount-home.sh\n"
         "  - /usr/local/sbin/shenko-egress-guard.sh || true\n"
     )
 

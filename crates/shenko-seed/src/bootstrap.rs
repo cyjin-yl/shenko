@@ -490,6 +490,9 @@ impl Bootstrap {
                 let name = entry?.file_name();
                 if name != "home" && name != "memory" && name != TOOL_DIR_NAME
                     && name != shenko_wasm::checkpoint::CHECKPOINT_DIR
+                    && name != shenko_store::HOME_DB_FILENAME
+                    && name != "home.sqlite3-wal"
+                    && name != "home.sqlite3-shm"
                 {
                     bail!(
                         "DATA_PATH_CONFLICT: unrecognized data in {}; choose a new path or import explicitly",
