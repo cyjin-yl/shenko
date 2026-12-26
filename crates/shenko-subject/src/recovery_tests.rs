@@ -2174,17 +2174,19 @@ fn contribution_final_budget_keeps_image_estimate() -> anyhow::Result<()> {
                     version: "1".into(),
                     ..Default::default()
                 },
-                entries: vec![WindowEntry::Image {
-                    from: leaf,
-                    to: leaf,
-                    derivative: 0,
-                    tokens: 1,
-                }],
+                entries: vec![
+                    WindowEntry::Image { from: leaf, to: leaf, derivative: 0, tokens: 1 },
+                    WindowEntry::Image { from: leaf, to: leaf, derivative: 1, tokens: 2 },
+                ],
                 carried_calls: vec![],
-                derivatives: vec![Derivative::new("image/png", png)],
+                derivatives: vec![
+                    Derivative::new("image/png", png),
+                    Derivative::new("image/png", image_png(2, 1, 7)),
+                ],
                 cost: CostReport {
-                    window_tokens: 1,
-                    vision_tokens_estimate: 1,
+                    window_tokens: 3,
+                    vision_tokens_estimate: 3,
+                    frames: 2,
                     ..Default::default()
                 },
             },
@@ -2194,6 +2196,8 @@ fn contribution_final_budget_keeps_image_estimate() -> anyhow::Result<()> {
     let baseline = crate::context_projection::prepare_context(&mut subject, &[])
         .unwrap()
         .expect("fixture projection must fit");
+    assert_eq!(baseline.context.payload_layout.as_ref().unwrap().vision_tokens, 3,
+        "two frames charge their own patches, never twice the window total");
     assert!(
         baseline
             .payload
@@ -4035,6 +4039,36 @@ async fn recompaction_reserves_immutable_input_and_seals_after_second_preparatio
             )
     );
     assert_eq!(projected.events, vec![event]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recompaction_keeps_pending_call_above_durable_target_within_real_room() -> anyhow::Result<()> {
+    let (mut subject, _gate, release) = gated_context_subject(16384, false)?;
+    let call = EntityId::new();
+    subject.store.append_subject_raw_fact(&subject.head, EntityId::new(), "tool_call",
+        &serde_json::json!({"v":1,"text":"x".repeat(4096),"call_id":call,
+            "operation_id":call,"tool":"fixture","args_ref":"fixture"}))?;
+    let boundary = shenko_store::ContextRecompactionBoundary {
+        step_id: subject.step.step_id, correction_context_revision: 0,
+    };
+    let window = subject.context_registry.ledger().current()?.id;
+    let (_, target) = subject.store.reserve_subject_context_recompaction(
+        &subject.head, boundary, 0, window, 749, false)?;
+    assert_eq!(target, 749);
+    release.release();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
+    crate::context_projection::wait_for_context_preparer(&mut subject, &cancel).await;
+    let prepared = crate::context_projection::prepare_context(&mut subject, &[])?
+        .context("a smaller representation fits despite the durable target")?;
+    assert!(prepared.context.unfinished_call_ids.contains(&call.to_string()));
+    assert!(prepared.context.budget_input_tokens.unwrap() <= 8192 - 64);
+    let current = subject.context_registry.ledger().current()?;
+    assert_ne!(current.id, window);
+    assert!(current.cost.window_tokens > target);
+    assert_eq!(subject.store.subject_context_recompactions(
+        &subject.head.branch_id, boundary.step_id, 0)?, 2);
     Ok(())
 }
 

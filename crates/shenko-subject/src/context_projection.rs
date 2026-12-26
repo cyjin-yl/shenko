@@ -538,6 +538,7 @@ struct PreparationSource {
     configuration_revision: u64,
     used_tokens: u32,
     caps: ModelCaps,
+    reserved: ModelCaps,
     recompactions: u32,
 }
 
@@ -597,7 +598,6 @@ fn launch_context_preparer(
     registry: &Arc<shenko_context_policy::PolicyRegistry>,
     store: Arc<Store>,
     scope_id: EntityId,
-    caps: ModelCaps,
     source: PreparationSource,
     cache: Arc<shenko_context_policy::HistoryProjectionCache>,
 ) -> ContextPreparer {
@@ -606,6 +606,8 @@ fn launch_context_preparer(
     // The heavy work itself is a subject phase, not a Store one: a window that
     // timed out here was invisible while the subject waited for it.
     let worker_leaf = source.leaf;
+    let reserved = source.reserved.clone();
+    let target = source.caps.clone();
     let task = tokio::task::spawn_blocking(move || {
         let _work = shenko_store::timing::Phase::new("subject.preparer_work");
         let _completion = PreparerCompletion { started: std::time::Instant::now(), leaf: worker_leaf };
@@ -630,7 +632,7 @@ fn launch_context_preparer(
             calls: parking_lot::Mutex::new(HashMap::new()),
             moved: std::sync::atomic::AtomicBool::new(false),
         };
-        let candidate = registry.prepare_candidate(&observed, &caps, used_tokens);
+        let candidate = registry.prepare_candidate_with_target(&observed, &reserved, used_tokens, &target);
         // The prefix through `leaf` is immutable raw history; only the call
         // statuses it carries can move. Re-reading them after the run proves
         // every status the worker used still holds, so the observation is the
@@ -1630,22 +1632,24 @@ fn project_payload(
                     source = source.label(),
                 )));
             }
-            Projected::Frame { from, to, media_type, bytes } => {
+            Projected::Frame { from, to, media_type, bytes, tokens } => {
                 if caps.as_ref().and_then(|caps| caps.vision).is_none() {
                     return Err(ShenkoError::conflict("image window requires observed vision capabilities; explicit window reconciliation required"));
                 }
-                if window.cost.vision_tokens_estimate == 0 {
+                if tokens == 0 || window.cost.vision_tokens_estimate == 0 {
                     return Err(ShenkoError::conflict("image window has no trustworthy frozen image charge"));
                 }
+                // Each surviving frame carries its own patch estimate. The window total
+                // also includes sibling frames, including any omitted by the image cap.
                 frame_tokens = frame_tokens
-                    .checked_add(window.cost.vision_tokens_estimate)
+                    .checked_add(tokens)
                     .ok_or_else(|| ShenkoError::conflict("frame image charge overflow"))?;
                 let msg_idx = messages.len();
                 messages.push(InferenceMessage { role: "user".into(), parts: vec![
                     InferencePart::Text { text: format!("[lossy context frame of raw seq {from}..{to}; retain its raw pointer]") },
                     InferencePart::image(media_type, bytes),
                 ] });
-                emitted_images.push((msg_idx, 1, true, false, window.cost.vision_tokens_estimate));
+                emitted_images.push((msg_idx, 1, true, false, tokens));
             }
         }
     }
@@ -1940,11 +1944,10 @@ use shenko_store::ContextRecompactionBoundary;
 /// window. Historical system events are already charged inside the window.
 /// Fresh inputs must be presented even when a policy covers them with a note.
 fn preparation_reservation(
-    caps: &ModelCaps,
     payload: &InferencePayload,
     layout: &FrozenPayloadLayout,
     contribution_tokens: u32,
-) -> Result<(ModelCaps, u32), ShenkoError> {
+) -> Result<u32, ShenkoError> {
     let (history_end, contribution_start, tail_start) = layout.partitions(payload)?;
     let contribution_end = tail_start - usize::from(layout.fresh_turn_boundary);
     let rendered_contribution = text_message_tokens(&payload.messages[contribution_start..contribution_end]);
@@ -1958,18 +1961,22 @@ fn preparation_reservation(
         .saturating_add(text_message_tokens(&payload.messages[contribution_end..]))
         .saturating_add(estimate_tokens(&payload.system_prompt[..layout.system_prefix_bytes as usize]))
         .saturating_add(tool_envelope_tokens(payload));
+    Ok(immutable)
+}
+
+fn history_room(caps: &ModelCaps, immutable: u32) -> ModelCaps {
     let mut preparation_caps = caps.clone();
     preparation_caps.max_context = preparation_caps.max_context.saturating_sub(immutable);
     if let Some(vision) = &mut preparation_caps.vision {
         vision.max_image_context = vision.max_image_context.saturating_sub(immutable);
     }
-    Ok((preparation_caps, immutable))
+    preparation_caps
 }
 
 /// 根据已经渲染的历史与实际剩余空间按比例收紧策略容量。即便超额大于
 /// 剩余历史预算，只要不可压缩材料还能装下，就允许策略尝试较小的非零窗口。
 ///
-/// 只在额外轮次调用：首轮已经由 `preparation_reservation` 给出不可压缩
+/// 只在额外轮次调用：首轮已经由 `history_room` 给出不可压缩
 /// 材料预留后的剩余容量（策略的 mandatory keeps 就在窗口内，按比例再缩会
 /// 直接否认一个装得下的窗口）。额外轮次的场景是"已采纳窗口仍使完整载荷
 /// 超限"，此时才按已渲染历史与剩余空间收敛。
@@ -1991,7 +1998,7 @@ struct WindowRequest<'a> {
     native_history_reasoning: bool,
     boundary: ContextRecompactionBoundary,
     caps: Option<&'a ModelCaps>,
-    preparation_caps: Option<&'a ModelCaps>,
+    immutable: u32,
     trigger: u32,
     input_limit: Option<u32>,
     additional: bool,
@@ -2011,7 +2018,7 @@ fn select_context_window(
     // result and a new worker's launch. A step that never adopted a window was
     // invisible here, so this is the first thing the subject path reports.
     let _selection = shenko_store::timing::Phase::new("subject.context_select");
-    let WindowRequest { native_history_reasoning, boundary, caps, preparation_caps, trigger: trigger_budget_input_tokens, input_limit, additional } = request;
+    let WindowRequest { native_history_reasoning, boundary, caps, immutable, trigger: trigger_budget_input_tokens, input_limit, additional } = request;
     let Some(caps) = caps else {
         return Ok(WindowSelection {
             selection: ContextSelection::Unavailable {
@@ -2021,7 +2028,11 @@ fn select_context_window(
             recompactions: 0,
         });
     };
-    let preparation_caps = preparation_caps.unwrap_or(caps);
+    let reserved = history_room(caps, immutable);
+    let mut preparation_caps = reserved.clone();
+    if additional && let Some(limit) = input_limit {
+        tighten_history_budget(&mut preparation_caps, trigger_budget_input_tokens, immutable, limit);
+    }
     let registry = Arc::clone(&state.context_registry);
     registry
         .observe_pressure(caps, trigger_budget_input_tokens)
@@ -2050,6 +2061,7 @@ fn select_context_window(
         configuration_revision: registry.configuration_revision(),
         used_tokens: trigger_budget_input_tokens,
         caps: preparation_caps.clone(),
+        reserved,
         recompactions,
     };
     // 轮询已有 worker 时核对它实际获准的容量；新一轮的上界只在派生 worker 时收紧。
@@ -2113,6 +2125,10 @@ fn select_context_window(
         };
         if let Err(error) = result {
             tracing::warn!(%error, admitted_input = caps.max_context,
+                history_room = preparer.source.reserved.max_context,
+                immutable, window_tokens = window.cost.window_tokens,
+                window_frames = window.cost.frames, window_vision = window.cost.vision_tokens_estimate,
+                correction_revision = boundary.correction_context_revision,
                 offered_history = preparer.source.caps.max_context, projected_input = preparer.source.used_tokens,
                 "context preparer produced no publishable candidate");
             // Stale candidates are not failures of the new projection. A
@@ -2197,7 +2213,7 @@ fn select_context_window(
                         }
                         state.context_preparer = Some(launch_context_preparer(
                             &registry, Arc::clone(&state.store), registry.ledger().scope_id(),
-                            preparation_source.caps.clone(), preparation_source, Arc::clone(&state.context_history_cache),
+                            preparation_source, Arc::clone(&state.context_history_cache),
                         ));
                     }
                     ContextSelection::Preparing { attempts: Vec::new() }
@@ -2552,17 +2568,16 @@ pub(super) fn prepare_corrected_context(
                 }
                 layout.fresh_input_tokens = fresh.payload_layout.fresh_input_tokens;
             }
-            let (mut preparation_caps, immutable) = preparation_reservation(caps, &payload, &layout, declared)?;
+            let immutable = preparation_reservation(&payload, &layout, declared)?;
             if oversized && immutable >= limit {
                 return Err(ShenkoError::conflict(format!("correction immutable input budget {immutable} exhausts available context {limit}; original result retained; no dispatch")));
             }
             // The first attempt gets the room the immutable material leaves;
             // only an additional round tightens proportionally.
             let additional = oversized && (reproject || recompactions > 0);
-            if additional { tighten_history_budget(&mut preparation_caps, budget, immutable, limit); }
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
                 native_history_reasoning: parent_layout.native_history_reasoning,
-                boundary, caps: Some(caps), preparation_caps: Some(&preparation_caps), trigger: budget, input_limit: Some(limit), additional,
+                boundary, caps: Some(caps), immutable, trigger: budget, input_limit: Some(limit), additional,
             }, recompactions)?;
             selection = selected.selection;
             recompactions = selected.recompactions;
@@ -3069,8 +3084,8 @@ fn prepare_context_inner(
             // the new window plus the tail, and offering the whole admitted
             // context instead asks for a window that cannot fit once the
             // material is charged again.
-            let preparation_caps = if let Some((caps, limit)) = caps.as_ref().zip(limit) {
-                let (mut tighter, immutable) = preparation_reservation(caps, &payload, &payload_layout, declared)?;
+            let immutable = if let Some(limit) = limit {
+                let immutable = preparation_reservation(&payload, &payload_layout, declared)?;
                 if immutable >= limit {
                     let fresh = payload_layout.fresh_input_tokens.unwrap_or(0);
                     let stalled = immutable_stall.is_some_and(|previous| immutable >= previous);
@@ -3091,21 +3106,11 @@ fn prepare_context_inner(
                     drop_target!();
                     return Err(ShenkoError::conflict(format!("immutable input budget {immutable} exhausts available context {limit}; no dispatch")));
                 }
-                // The first attempt gets the room itself: the mandatory
-                // keeps a strategy cannot compress (the system prefix, every
-                // unfinished call unit, the range pointers) are part of the
-                // window, and a proportional shrink of the whole capacity
-                // denies a window that does fit. Only an additional round —
-                // one whose adopted window still left the sealed payload
-                // oversized — tightens proportionally.
-                if adopted || recompactions > 0 {
-                    tighten_history_budget(&mut tighter, budget, immutable, limit);
-                }
-                Some(tighter)
-            } else { None };
-            let additional = preparation_caps.is_some() && (adopted || recompactions > 0);
+                immutable
+            } else { 0 };
+            let additional = limit.is_some() && (adopted || recompactions > 0);
             let selected = match select_context_window(state, &history, &mut window, WindowRequest {
-                native_history_reasoning, boundary, caps: caps.as_ref(), preparation_caps: preparation_caps.as_ref(), trigger, input_limit: limit, additional,
+                native_history_reasoning, boundary, caps: caps.as_ref(), immutable, trigger, input_limit: limit, additional,
             }, recompactions) {
                 Err(error @ (ShenkoError::ContextPoliciesMissing { .. } | ShenkoError::Conflict(_))) => { drop_target!(); return Err(error); }
                 selected => selected?,
