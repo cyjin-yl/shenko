@@ -1581,13 +1581,30 @@ async fn interactive_input_yields_child_after_original_generation_and_settles_ca
             .context("replay cost is numeric")?
             > 0
     );
+    // 按取消回执续跑，不补造 owner_answer。只录下原生调用就关闭，再从原 S0 提交。
+    let stop = tokio_util::sync::CancellationToken::new();
+    stop.cancel();
+    execute_step(2, &[], &mut subject, &stop).await?;
+    let body = super::chat_body("", &[(
+        &tool_name("model.child"),
+        serde_json::json!({
+            "goal":"继续检查", "system_prompt":"只报告事实", "model":"yield-child",
+            "continue_task_id":task.task_id, "max_tokens":64,
+            "budget":{"max_total_tokens":128,"max_steps":2,"max_tool_calls":1}
+        }),
+    )]);
+    super::record_result_with_response(&store, &mut subject, "", &body);
+    let recorded = subject.step.clone();
+    let head = subject.head.clone();
+    let before = store.model_child_budget_usage(task.task_id)?;
     native.close_and_join(0).await;
     run.abort();
     let _ = run.await;
-    drop(native);
-    drop(subject);
-    drop(store);
-    let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
+    drop((_publication, native, subject, store));
+    let db = dir.join("store.db");
+    let snapshot = dir.join("before-s1.db");
+    rusqlite::Connection::open(&db)?.backup(rusqlite::DatabaseName::Main, &snapshot, None)?;
+    let reopened = Arc::new(Store::open(db, dir.join("cas"))?);
     assert_eq!(
         reopened
             .native_task_result(task.task_id)?
@@ -1599,6 +1616,46 @@ async fn interactive_input_yields_child_after_original_generation_and_settles_ca
         reopened.native_generation_yield_request(task.task_id)?,
         Some(request_id)
     );
+    let mut resumed = state(reopened.clone(), agent)?;
+    assert_eq!(resumed.step.state, shenko_types::subject::SubjectStepState::ResultRecorded);
+    execute_step(2, &[], &mut resumed, &tokio_util::sync::CancellationToken::new())
+        .await?.context("续跑在没有 broker 的重开进程中提交")?;
+    let committed = reopened.get_step(&head.branch_id, recorded.step_id)?.unwrap();
+    assert_eq!(committed.input_plan_ref, recorded.input_plan_ref);
+    assert_eq!(committed.model_outcome_ref, recorded.model_outcome_ref);
+    let next = resumed.step.step_id;
+    assert!(reopened.commit_step_and_advance_head(&committed, &head, next).is_err());
+    assert_eq!(reopened.load_subject(agent)?.1.step_id, next);
+    let after = reopened.model_child_budget_usage(task.task_id)?;
+    assert_eq!(after.reserved_tokens, before.reserved_tokens + 128);
+    assert_eq!(after.reserved_tool_calls, before.reserved_tool_calls + 1);
+    let calls = reopened.recorded_model_outcome(&recorded)?.tool_calls;
+    let child = calls[0].action_id(recorded.active_request_id.unwrap());
+    assert_eq!(reopened.external_task(child)?.created_by_step_id, Some(recorded.step_id));
+
+    // 在同一提交前快照上仅替换派生合同，防止旧 head 或其他无关冲突掩盖校验。
+    let strict = Store::open(snapshot, dir.join("cas"))?;
+    for field in ["provider_binding", "budget"] {
+        let mut candidate = committed.clone();
+        let mut decision: shenko_types::subject::StepDecision = serde_json::from_slice(
+            &strict.cas.read_object(&candidate.decision_ref.as_ref().unwrap().digest)?,
+        )?;
+        let input = &mut decision.delegated_task_intents[0].definition.as_mut().unwrap().input;
+        if field == "provider_binding" {
+            input[field]["model"] = serde_json::json!("other");
+        } else {
+            input[field]["max_total_tokens"] = serde_json::json!(129);
+        }
+        candidate.decision_ref = Some(strict.cas.seal_object(
+            &serde_json::to_vec(&decision)?, "application/json", "decisions", "StepDecision",
+            decision.schema_version,
+        )?.object);
+        let error = strict.commit_step_and_advance_head(&candidate, &head, next).unwrap_err();
+        assert!(matches!(&error, shenko_types::error::ShenkoError::Conflict(_)), "{error}");
+        assert_eq!(strict.model_child_budget_usage(task.task_id)?, before);
+    }
+    strict.commit_step_and_advance_head(&committed, &head, next)?;
+    assert_eq!(strict.model_child_budget_usage(task.task_id)?, after);
     Ok(())
 }
 
@@ -2767,15 +2824,12 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         subject.head.software_generation.clone(),
     );
     let _publication = publish_service(&mut subject, &native);
-    let continuation = format!(
-        "[delegate] {}",
-        serde_json::json!({
-            "goal": "观察一次实验并交回结论。", "system_prompt": "只报告观察事实。",
-            "model": "question-child", "max_tokens": 64,
-            "budget": {"max_total_tokens": 505, "max_steps": 4, "max_tool_calls": 4},
-            "continue_task_id": task.task_id, "owner_answer": "数据集是 alpha。",
-        })
-    );
+    let mut continuation_args = serde_json::json!({
+        "goal": "观察一次实验并交回结论。", "system_prompt": "只报告观察事实。",
+        "model": "question-child", "max_tokens": 64,
+        "budget": {"max_total_tokens": 505, "max_steps": 4, "max_tool_calls": 4},
+        "continue_task_id": task.task_id,
+    });
     let stop_before_generation = tokio_util::sync::CancellationToken::new();
     stop_before_generation.cancel();
     let question_id = shenko_types::ids::EntityId::derived(
@@ -2786,6 +2840,14 @@ async fn a_child_question_is_answered_by_the_same_discussion_after_reopen_body()
         .inbox_event_original(agent, question_id)?
         .expect("the child's question is durable before the owner answers it");
     execute_step(2, &[question], &mut subject, &stop_before_generation).await?;
+    // 有待回答的问题时，省略答复仍须纠错，不能占用续跑额度或卡在 S1。
+    let body = super::chat_body("", &[(&tool_name("model.child"), continuation_args.clone())]);
+    continuation_args["owner_answer"] = serde_json::json!("数据集是 alpha。");
+    let continuation = format!("[delegate] {continuation_args}");
+    let rejected = super::record_result_with_response(&reopened, &mut subject, "", &body);
+    assert!(execute_step(2, &[], &mut subject, &tokio_util::sync::CancellationToken::new()).await?.is_none());
+    assert_ne!(subject.step.step_id, rejected);
+    assert_eq!(reopened.model_child_budget_usage(task.task_id)?.reserved_tokens, 7);
     record_result(
         &reopened,
         &mut subject,

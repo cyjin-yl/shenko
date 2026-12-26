@@ -570,8 +570,9 @@ pub(crate) fn prepare_model_delegation(
     transport: &ProviderBinding,
     child_provider_bindings: Option<&[ProviderBinding]>,
     generation: &RuntimeGeneration,
+    allow_missing_answer: bool,
 ) -> Result<DelegationIntent> {
-    spec.validate_continuation()?;
+    spec.validate_continuation_with(allow_missing_answer)?;
     let mut resolved_spec = spec.clone();
     if resolved_spec.tools.is_none()
         && let Some(previous_id) = resolved_spec.continue_task_id

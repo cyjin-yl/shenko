@@ -463,7 +463,7 @@ pub(super) fn archive_membership_gaps(rows: &[CognitionRow]) -> Vec<CognitionGap
     }
     let events: HashSet<&str> = rows
         .iter()
-        .filter(|row| row.table == "inbox_events")
+        .filter(|row| matches!(row.table.as_str(), "inbox_events" | "session_events"))
         .map(|row| row.key.as_str())
         .collect();
     for row in rows.iter().filter(|row| row.table == "subject_obligations") {

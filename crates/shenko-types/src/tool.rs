@@ -65,7 +65,7 @@ impl OfferedTool {
     }
 
     pub fn arguments(&self, original: &str) -> Result<Value, String> {
-        let value: Value = serde_json::from_str(original).map_err(|error| {
+        let mut value: Value = serde_json::from_str(original).map_err(|error| {
             let message = error.to_string();
             if contains_xml_param_markup(original) {
                 self.xml_leak_diagnostic(&message)
@@ -74,15 +74,21 @@ impl OfferedTool {
             }
         })?;
         let validator = jsonschema::validator_for(&self.parameters).map_err(|error| error.to_string())?;
-        if validator.is_valid(&value) { return Ok(value); }
-        let mut value = value;
-        crate::arg_normalize::normalize(&mut value, &self.parameters);
-        if let Err(error) = validator.validate(&value) {
-            let message = error.to_string();
-            if value_has_xml_param_markup(&value) {
-                return Err(self.xml_leak_diagnostic(&message));
+        // 保留符合封存契约的原值，形状和标量只在同一处规整。两条路径都要检查字符串边界。
+        if !validator.is_valid(&value) {
+            crate::arg_normalize::normalize(&mut value, &self.parameters);
+            if let Err(error) = validator.validate(&value) {
+                let message = error.to_string();
+                if any_string(&value, contains_xml_param_markup) {
+                    return Err(self.xml_leak_diagnostic(&message));
+                }
+                return Err(message);
             }
-            return Err(message);
+        }
+        if any_string(&value, contains_in_string_xml_param_leak) {
+            return Err(self.xml_leak_diagnostic(
+                "tool argument string contains leaked XML parameter tags",
+            ));
         }
         Ok(value)
     }
@@ -100,7 +106,7 @@ impl OfferedTool {
             )
         } else {
             format!(
-                "{base_error}（检测到参数值混入了未闭合的 XML 工具调用标记 </parameter>/<parameter=...>；可能是参数名拼写错误导致解析串行。本工具接受的顶层参数为：{}）",
+                "{base_error}（检测到参数值混入了未闭合的 XML 工具调用标记 </parameter>/<parameter=...>；请用独立的 JSON 字段重新调用。本工具接受的顶层参数为：{}）",
                 keys.join(", ")
             )
         }
@@ -111,11 +117,19 @@ fn contains_xml_param_markup(text: &str) -> bool {
     text.contains("</parameter>") || text.contains("<parameter=")
 }
 
-fn value_has_xml_param_markup(value: &Value) -> bool {
+/// 只有相邻的参数边界可以证明发生了串行，单独提到标签仍是合法文本。
+fn contains_in_string_xml_param_leak(text: &str) -> bool {
+    text.split("</parameter>").skip(1).any(|rest| {
+        let next = rest.trim_start();
+        next.starts_with("<parameter=") || next.starts_with("</function>")
+    })
+}
+
+fn any_string(value: &Value, predicate: fn(&str) -> bool) -> bool {
     match value {
-        Value::String(text) => contains_xml_param_markup(text),
-        Value::Array(items) => items.iter().any(value_has_xml_param_markup),
-        Value::Object(map) => map.values().any(value_has_xml_param_markup),
+        Value::String(text) => predicate(text),
+        Value::Array(items) => items.iter().any(|item| any_string(item, predicate)),
+        Value::Object(map) => map.values().any(|item| any_string(item, predicate)),
         _ => false,
     }
 }
@@ -224,5 +238,75 @@ mod tests {
         // Valid string content discussing XML markup is never rejected.
         let valid = json!({"query": "what is </parameter> in xml?"}).to_string();
         assert!(tool.arguments(&valid).is_ok());
+    }
+
+    #[test]
+    fn arguments_normalize_schema_booleans_and_reject_in_string_xml_leaks() {
+        let tool = OfferedTool {
+            name: "task_memory_query_1_deadbeef00".into(),
+            description: "memory query".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "include_retired": {"type": "boolean"},
+                    "note": {"type": "string"}
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            executor: ToolExecutor::Subject {
+                artifact: Digest::blake3(b"test"),
+            },
+        };
+
+        // Stringified booleans ("True"/"false") normalize cleanly on boolean fields.
+        let coerced = tool
+            .arguments(&json!({"query": "hello", "include_retired": "True", "note": "true"}).to_string())
+            .expect("stringified boolean should coerce");
+        assert_eq!(coerced["include_retired"], json!(true));
+        // String fields stay strings and are never coerced.
+        assert_eq!(coerced["note"], json!("true"));
+
+        let coerced_false = tool
+            .arguments(&json!({"query": "hello", "include_retired": " false "}).to_string())
+            .expect("false string should coerce");
+        assert_eq!(coerced_false["include_retired"], json!(false));
+
+        // 先按封存声明解包，再处理严格布尔字段。有效原串和解包后的值都不能漏过 XML 检查。
+        let wrapped = json!({"arguments":{"query":"hello", "include_retired":"True"}});
+        assert_eq!(tool.arguments(&wrapped.to_string()).unwrap(), json!({"query":"hello", "include_retired":true}));
+        let leaked = json!({"input":{"query":"text</parameter><parameter=note>value", "include_retired":"false"}});
+        assert!(tool.arguments(&leaked.to_string()).unwrap_err().contains("</parameter>"));
+        let nested = OfferedTool { parameters: json!({
+            "type":"object", "required":["filter"], "additionalProperties":false,
+            "properties":{"filter":{"type":"object", "required":["active"], "properties":{
+                "active":{"type":["null","boolean"]}, "label":{"type":["boolean","string"]}
+            }}}
+        }), ..tool.clone() };
+        let flat = json!({"active":"false", "label":"true"});
+        assert_eq!(nested.arguments(&flat.to_string()).unwrap(), json!({"filter":{"active":false,"label":"true"}}));
+
+        // Ambiguous strings still fail strict schema validation.
+        assert!(
+            tool.arguments(&json!({"query": "hello", "include_retired": "yes"}).to_string())
+                .is_err()
+        );
+
+        // Schema-valid strings carrying leaked XML parameter boundaries are rejected.
+        let in_string_leak = json!({
+            "query": "follow up task\n</parameter>\n<parameter=knowledge_kind>\nnote"
+        })
+        .to_string();
+        let err = tool.arguments(&in_string_leak).unwrap_err();
+        assert!(err.contains("</parameter>"), "{err}");
+        assert!(err.contains("include_retired") && err.contains("query"), "{err}");
+
+        let fn_leak = json!({"query": "bad</parameter></function>"}).to_string();
+        assert!(tool.arguments(&fn_leak).unwrap_err().contains("</parameter>"));
+
+        // Ordinary prose mentioning one tag without a parameter boundary remains valid.
+        let prose = json!({"query": "explain </parameter> handling"}).to_string();
+        assert!(tool.arguments(&prose).is_ok());
     }
 }

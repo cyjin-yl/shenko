@@ -5,6 +5,30 @@ use anyhow::Result;
 
 use crate::runtime_channels::journal_channel_error;
 
+/// 停机时由原消费者完成最后一批，避免另起消费者争用同一份派发权。
+pub(crate) struct PublicationConsumer {
+    drain: tokio_util::sync::CancellationToken,
+    handle: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl PublicationConsumer {
+    pub(crate) async fn stop(mut self, drain: Option<std::time::Duration>) -> Result<()> {
+        if let Some(budget) = drain {
+            self.drain.cancel();
+            if let Ok(joined) = tokio::time::timeout(budget, &mut self.handle).await {
+                return joined?;
+            }
+            // T1 已经在网络调用之前落盘，结束本地观察不能证明远端未发送。
+            tracing::warn!(?budget, "publication drain timed out; retain armed operations for reconciliation");
+        }
+        self.handle.abort();
+        match self.handle.await {
+            Err(error) if error.is_cancelled() => Ok(()),
+            joined => joined?,
+        }
+    }
+}
+
 pub(crate) fn spawn(
     channel_registry: &shenko_types::channel::ChannelRegistry,
     store: &Arc<shenko_store::Store>,
@@ -13,7 +37,7 @@ pub(crate) fn spawn(
     consumer_cancel: &tokio_util::sync::CancellationToken,
     cancel: &tokio_util::sync::CancellationToken,
     gate: &crate::runtime_subject::ModelGate,
-) {
+) -> PublicationConsumer {
     // Outbound publications across every registered channel: the
     // model emits an explicit target so we never guess who to
     // answer. T1 (arm_publication) claims the intent and arms the
@@ -28,15 +52,21 @@ pub(crate) fn spawn(
     let reply_store = Arc::clone(store);
     let reply_agent = agent_id;
     let cancel_replies = consumer_cancel.clone();
+    let drain_token = tokio_util::sync::CancellationToken::new();
+    let drain_replies = drain_token.clone();
     let reply_failure = cancel.clone();
     let health = gate.health.clone();
     let runtime = gate.runtime;
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let result: Result<()> = async {
         let mut tick=tokio::time::interval(std::time::Duration::from_millis(250));
-        loop {
+        let mut draining = false;
+        while !draining {
             tokio::select! { biased;
                 _ = cancel_replies.cancelled() => break,
+                _ = drain_replies.cancelled() => {
+                    draining = true;
+                }
                 _ = tick.tick() => {}
             }
             if !health.is_eligible(runtime) {
@@ -46,6 +76,7 @@ pub(crate) fn spawn(
             // The ready index owns the work.
             let pass: Result<()> = async {
             for publication in reply_store.ready_publications(32)? {
+                if cancel_replies.is_cancelled() { break; }
                 let intent_id = publication.intent_id;
                 let target = &publication.target;
                 let mut candidates = reply_registry.plugins().into_iter().filter(|handle| {
@@ -186,6 +217,13 @@ pub(crate) fn spawn(
             Ok(())
             }.await;
             if let Err(error) = pass {
+                let admission_closed = error
+                    .downcast_ref::<shenko_types::error::ShenkoError>()
+                    .is_some_and(|e| e.is_runtime_admission_closed_for(reply_store.capabilities().incarnation));
+                if admission_closed && (draining || drain_replies.is_cancelled() || cancel_replies.is_cancelled()) {
+                    tracing::info!("publication consumer: local runtime admission closed during shutdown");
+                    break;
+                }
                 if !error.downcast_ref::<shenko_types::error::ShenkoError>()
                     .is_some_and(shenko_types::authority::is_model_evidence_fenced) {
                     return Err(error);
@@ -195,7 +233,7 @@ pub(crate) fn spawn(
         }
         Ok(())
         }.await;
-        if let Err(error) = result {
+        if let Err(error) = &result {
             journal_channel_error(
                 &reply_store,
                 reply_agent,
@@ -207,8 +245,30 @@ pub(crate) fn spawn(
             tracing::error!(err=%error, "publication consumer stopped; reopen writer and reconcile");
             reply_failure.cancel();
         }
+        result
     });
+    PublicationConsumer { drain: drain_token, handle }
+}
 
+#[cfg(test)]
+#[tokio::test]
+async fn publication_shutdown_drains_once_and_stops_a_stalled_observer() -> Result<()> {
+    use std::time::Duration;
+    for stall in [false, true] {
+        let drain = tokio_util::sync::CancellationToken::new();
+        let signal = drain.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(async move {
+            signal.cancelled().await;
+            if stall { std::future::pending::<()>().await; }
+            let _ = tx.send(());
+            Ok(())
+        });
+        let consumer = PublicationConsumer { drain, handle };
+        tokio::time::timeout(Duration::from_secs(2), consumer.stop(Some(Duration::from_millis(100)))).await??;
+        assert_eq!(rx.await.is_ok(), !stall);
+    }
+    Ok(())
 }
 
 /// Project "this ready reply will never be dispatched" as a channel fact.

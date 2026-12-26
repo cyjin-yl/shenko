@@ -95,7 +95,7 @@ fn parse(
         content,
         &outcome,
         &tools,
-        &DecisionContext { channels, wait: None, events: &[], store: &store, source: &source },
+        &DecisionContext { channels, child_only: &[], wait: None, events: &[], store: &store, source: &source },
         false,
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -971,6 +971,7 @@ fn mention_all_is_capability_gated_in_catalog_decode_and_s1_roundtrip() {
         &outcome,
         &qqo_catalog,
         &DecisionContext {
+            child_only: &[],
             channels: &qqo_channels,
             wait: None,
             events: &[],
