@@ -783,6 +783,7 @@ where
     host.set_run_stop(stop.clone());
     host.set_replay_io(command.replay_io);
     host.set_revocation(command.control.revocation.as_ref().map(WasiRevocation::state));
+    host.attach_default_home_db(home)?;
     // Sockets are opened from the admission before the guest exists, so the
     // guest can only ever reach an endpoint the caller was granted. A stop
     // observed while connecting ends the run here, with no guest code run.
@@ -963,6 +964,7 @@ impl WasmRuntime {
         let mut host = P1Host::new(bindings, stdio, command.arguments, command.environment)?;
         host.set_replay_io(command.replay_io);
         host.set_revocation(command.control.revocation.as_ref().map(WasiRevocation::state));
+        host.attach_default_home_db(&self.home_dir)?;
         let mut store = Store::new(
             &self.engine,
             ControlledCtx {

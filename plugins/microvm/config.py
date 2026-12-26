@@ -34,12 +34,25 @@ MIN_DISK_RESERVE_MIB = 1536
 FORBIDDEN_SHARED_NAMES = frozenset({
     "shenko.db",
     "node.sqlite3",
+    "home.sqlite3",
     "cas",
     "plugins",
     ".ssh",
     ".gnupg",
     ".aws",
     ".config",
+})
+
+# Paths that must NEVER be mounted as the MicroVM unified subject home (`shenko_home`).
+FORBIDDEN_SUBJECT_HOME_NAMES = frozenset({
+    "shenko.db",
+    "node.sqlite3",
+    "home.sqlite3",
+    "cas",
+    "plugins",
+    ".ssh",
+    ".gnupg",
+    ".aws",
 })
 
 
@@ -118,6 +131,7 @@ class PluginConfig:
     default_image: str | None = None
     image_catalog_url: str | None = None
     shared_dir: Path | None = None
+    subject_home_dir: Path | None = None
     storage_dir: Path | None = None
     network: NetworkConfig = field(default_factory=NetworkConfig)
 
@@ -142,6 +156,7 @@ class PluginConfig:
             sync_ssh_hosts_plugin=bool(net_raw.get("sync_ssh_hosts_plugin", False)),
         )
         shared_raw = raw.get("shared_dir")
+        subject_home_raw = raw.get("subject_home_dir")
         storage_raw = raw.get("storage_dir")
         return cls(
             data_dir=data_dir,
@@ -160,6 +175,11 @@ class PluginConfig:
             default_image=(str(raw["default_image"]) if raw.get("default_image") else None),
             image_catalog_url=(str(raw["image_catalog_url"]) if raw.get("image_catalog_url") else None),
             shared_dir=(Path(shared_raw) if isinstance(shared_raw, str) and shared_raw.strip() else None),
+            subject_home_dir=(
+                Path(subject_home_raw)
+                if isinstance(subject_home_raw, str) and subject_home_raw.strip()
+                else None
+            ),
             storage_dir=(Path(storage_raw) if isinstance(storage_raw, str) and storage_raw.strip() else None),
             network=network,
         )
@@ -184,8 +204,18 @@ def detect_managed_home_dir(plugin_data_dir: Path) -> Path | None:
     shenko_root = detect_shenko_data_dir(plugin_data_dir)
     if shenko_root is not None:
         candidate = shenko_root / "home"
+        if candidate.is_symlink():
+            return None
         if candidate.is_dir():
             return candidate.resolve()
+    return None
+
+
+def detect_home_db_path(plugin_data_dir: Path) -> Path | None:
+    """Locate Shenko's authoritative `<data_dir>/home.sqlite3` (strictly outside `/home`)."""
+    shenko_root = detect_shenko_data_dir(plugin_data_dir)
+    if shenko_root is not None:
+        return (shenko_root / "home.sqlite3").resolve()
     return None
 
 
@@ -207,7 +237,10 @@ def resolve_shared_dir(config: PluginConfig) -> dict[str, Any]:
     shenko_root = detect_shenko_data_dir(config.data_dir)
 
     if config.shared_dir is not None:
-        candidate = config.shared_dir.expanduser().resolve()
+        raw = config.shared_dir.expanduser()
+        if raw.is_symlink() or raw.absolute() != raw.resolve():
+            raise ConfigError("configured transfer directory cannot traverse symlinks")
+        candidate = raw.resolve()
         source = "config"
         wasm_guest_path = (
             "/home/" + str(candidate.relative_to(managed_home))
@@ -215,7 +248,9 @@ def resolve_shared_dir(config: PluginConfig) -> dict[str, Any]:
             else None
         )
     elif managed_home is not None:
-        candidate = (managed_home / "vm-shared").resolve()
+        candidate = managed_home / "vm-shared"
+        if candidate.is_symlink():
+            raise ConfigError("managed transfer directory must not be a symlink")
         source = "managed_home"
         wasm_guest_path = "/home/vm-shared"
     else:
@@ -261,7 +296,7 @@ def resolve_shared_dir(config: PluginConfig) -> dict[str, Any]:
 
     if shenko_root is not None:
         plugin_fallback = (config.data_dir / "shared").resolve()
-        for protected_name in ("shenko.db", "node.sqlite3", "cas", "plugins"):
+        for protected_name in ("shenko.db", "node.sqlite3", "home.sqlite3", "cas", "plugins"):
             protected = (shenko_root / protected_name).resolve()
             if _is_same_or_ancestor(candidate, protected) or _is_same_or_ancestor(protected, candidate):
                 if not (protected_name == "plugins" and source == "plugin_data" and candidate == plugin_fallback):
@@ -269,7 +304,9 @@ def resolve_shared_dir(config: PluginConfig) -> dict[str, Any]:
                         f"refused shared transfer directory {candidate}: overlaps Shenko {protected_name}"
                     )
 
-    if candidate.is_dir() and any((candidate / db_name).exists() for db_name in ("shenko.db", "node.sqlite3")):
+    if candidate.is_dir() and any(
+        (candidate / db_name).exists() for db_name in ("shenko.db", "node.sqlite3", "home.sqlite3")
+    ):
         raise ConfigError(
             f"refused shared transfer directory {candidate}: directory contains Shenko database files"
         )
@@ -277,9 +314,7 @@ def resolve_shared_dir(config: PluginConfig) -> dict[str, Any]:
     if candidate.is_symlink():
         raise ConfigError(f"refused shared transfer directory {candidate}: symlinks are not allowed")
 
-    candidate.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(candidate, 0o750)
+    candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     return {
         "host_path": str(candidate),
@@ -287,7 +322,97 @@ def resolve_shared_dir(config: PluginConfig) -> dict[str, Any]:
         "vm_guest_path": "/shared",
         "source": source,
         "bounded": True,
-        "excludes": ["shenko.db", "node.sqlite3", "host_secrets", "cas"],
+        "excludes": ["shenko.db", "node.sqlite3", "home.sqlite3", "host_secrets", "cas"],
+    }
+
+
+def resolve_subject_home(config: PluginConfig, vm_user: str = "shenko") -> dict[str, Any]:
+    """Resolve and strictly validate the unified DB-backed subject home (`shenko_home`).
+
+    Mounts Shenko's managed WASI `/home` directly as MicroVM `$HOME` (`/home/<vm_user>`)
+    while keeping `home.sqlite3`, `shenko.db`, `node.sqlite3`, `cas/`, `plugins/`, host `/`,
+    host `$HOME`, and host `.ssh`/`.gnupg`/`.aws` strictly outside the guest boundary.
+    """
+    shenko_root = detect_shenko_data_dir(config.data_dir)
+    base = shenko_root or config.data_dir.resolve()
+    candidate = base / ("home" if shenko_root else "subject-home")
+    db_path = base / "home.sqlite3"
+    source = "managed_home" if shenko_root else "plugin_data"
+    if shenko_root is not None and not candidate.is_dir():
+        raise ConfigError("managed home missing, recover it before mounting")
+    if candidate.is_symlink() or db_path.is_symlink():
+        raise ConfigError("subject home and home database must not be symlinks")
+    if config.subject_home_dir is not None:
+        if config.subject_home_dir.expanduser().absolute() != candidate:
+            raise ConfigError("subject_home_dir must match the managed home projection")
+        source = "config"
+
+    home_env = os.environ.get("HOME")
+    forbidden_exact = {Path("/").resolve()}
+    if home_env:
+        forbidden_exact.add(Path(home_env).resolve())
+    if shenko_root is not None:
+        forbidden_exact.add(shenko_root.resolve())
+
+    if candidate in forbidden_exact:
+        raise ConfigError(
+            f"refused subject home directory {candidate}: too broad (would expose host HOME, root, or databases)"
+        )
+
+    if candidate.name in FORBIDDEN_SUBJECT_HOME_NAMES:
+        raise ConfigError(
+            f"refused subject home directory {candidate}: targets a protected secret or database directory"
+        )
+
+    if home_env:
+        home_path = Path(home_env).resolve()
+        for secret_dir in (".ssh", ".gnupg", ".aws"):
+            protected = (home_path / secret_dir).resolve()
+            if _is_same_or_ancestor(candidate, protected) or _is_same_or_ancestor(protected, candidate):
+                raise ConfigError(
+                    f"refused subject home directory {candidate}: overlaps host secret directory {secret_dir}"
+                )
+
+    if shenko_root is not None:
+        for protected_name in ("shenko.db", "node.sqlite3", "home.sqlite3", "cas", "plugins"):
+            protected = (shenko_root / protected_name).resolve()
+            if _is_same_or_ancestor(candidate, protected) or _is_same_or_ancestor(protected, candidate):
+                raise ConfigError(f"refused subject home directory: overlaps Shenko {protected_name}")
+
+    if _is_same_or_ancestor(candidate, db_path):
+        raise ConfigError(
+            f"refused subject home directory {candidate}: home.sqlite3 must stay outside mounted guest home"
+        )
+
+    if candidate.is_dir() and any(
+        (candidate / db_name).exists() for db_name in ("shenko.db", "node.sqlite3", "home.sqlite3")
+    ):
+        raise ConfigError(
+            f"refused subject home directory {candidate}: directory contains Shenko database files"
+        )
+
+    candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    return {
+        "host_path": str(candidate),
+        "db_path": str(db_path),
+        "wasm_guest_path": "/home",
+        "vm_guest_path": f"/home/{vm_user}",
+        "mount_tag": "shenko_home",
+        "cache_mode": "none",
+        "db_backed": True,
+        "source": source,
+        "bounded": True,
+        "excludes": [
+            "host_root",
+            "host_home",
+            "shenko.db",
+            "node.sqlite3",
+            "home.sqlite3",
+            "cas",
+            "plugins",
+            "host_secrets",
+        ],
     }
 
 

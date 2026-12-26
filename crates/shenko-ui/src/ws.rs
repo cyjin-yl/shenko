@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use axum::{
     extract::{
         Extension, Query,
-        ws::{Message, WebSocket, WebSocketUpgrade},
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     response::{IntoResponse, Response},
     http::{HeaderMap, StatusCode, Uri, header},
@@ -630,9 +630,51 @@ struct TimelineBefore {
     before: CommittedPosition,
 }
 
+#[derive(Default)]
+struct SocketStats {
+    sent: u64,
+    subject_lag: u64,
+    committed_lag: u64,
+    stream_lag: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{branch} {detail:?}")]
+struct Disconnect {
+    branch: &'static str,
+    code: Option<u16>,
+    detail: Option<String>,
+}
+
+impl Disconnect {
+    fn peer(frame: Option<CloseFrame>) -> Self {
+        Self { branch: "peer_close", code: frame.as_ref().map(|f| f.code), detail: frame.map(|f| f.reason.to_string()) }
+    }
+
+    fn failure(branch: &'static str, error: impl std::fmt::Display) -> Self {
+        Self { branch, code: None, detail: Some(error.to_string()) }
+    }
+}
+
 async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<ResumeCursor>) {
-    info!("ws client connected");
+    let id = Uuid::new_v4();
+    let started = std::time::Instant::now();
+    info!(%id, "ws client connected");
     let _connection = state.live.connection_added();
+    let mut stats = SocketStats::default();
+    let end = match serve_socket(&mut socket, state, resume, &mut stats).await {
+        Ok(frame) => Disconnect::peer(frame),
+        Err(error) => error,
+    };
+    info!(%id, branch = end.branch, code = end.code, reason = ?end.detail,
+        elapsed_ms = started.elapsed().as_millis() as u64, sent = stats.sent,
+        subject_lag = stats.subject_lag, committed_lag = stats.committed_lag, stream_lag = stats.stream_lag,
+        "ws disconnected");
+}
+
+async fn serve_socket(
+    socket: &mut WebSocket, state: WsState, resume: Option<ResumeCursor>, stats: &mut SocketStats,
+) -> Result<Option<CloseFrame>, Disconnect> {
     let mut rx = state.subject_tx.subscribe();
     let mut outbox_rx = state.outbox_tx.as_ref().map(|tx| tx.subscribe());
     let mut stream_rx = state.stream.as_ref().map(|sink| sink.subscribe());
@@ -674,9 +716,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
         },
         "surface": caps,
     });
-    if socket.send(Message::Text(hello.to_string().into())).await.is_err() {
-        return;
-    }
+    send_json(socket, &mut stats.sent, "hello", &hello).await?;
 
     let mut identity_revision: Option<u64> = None;
     let mut committed = CommittedLane {
@@ -713,39 +753,40 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
     // deadlines live here, so a wakeup from another branch does not re-run
     // the ledger reads before the poll interval has passed.
     let mut stream_poll_at = tokio::time::Instant::now();
+    // 让空闲连接也有流量。慢读或后台标签页不会因错过一次 Pong 被主动踢下线。
+    let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(20));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    keepalive.tick().await;
     loop {
         tokio::select! {
+            _ = keepalive.tick() => {
+                socket.send(Message::Ping(Default::default())).await.map_err(|e| Disconnect::failure("ping", e))?;
+            }
             msg = rx.recv() => {
                 match msg {
-                    Ok(m) => {
-                        if let Ok(json) = serde_json::to_string(&m)
-                            && socket.send(Message::Text(json.into())).await.is_err()
-                        {
-                            break;
-                        }
+                    Ok(m) => send_json(socket, &mut stats.sent, "subject", &m).await?,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        note_lag(&mut stats.subject_lag, "subject", n);
+                        committed.poll_at = tokio::time::Instant::now();
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Committed store replay below is authoritative. A UI-
-                        // private guessed snapshot is not synthesized here.
-                    }
-                    Err(_) => break,
+                    Err(broadcast::error::RecvError::Closed) => return Err(Disconnect::failure("subject", "channel closed")),
                 }
             }
-            out = recv_committed(&state, &mut committed, &mut outbox_rx) => {
-                match out {
+            out = recv_committed(&state, &mut committed, &mut outbox_rx, &mut stats.committed_lag) => {
+                match out? {
                     // The durable replay drained for this connection: tell the
                     // client so it may show counts that sum the whole history.
-                    Some(CommittedReplay::CaughtUp) => {
+                    CommittedReplay::CaughtUp => {
                         let note = serde_json::json!({ "schema_version": 2, "type": "replay_caught_up" });
-                        if socket.send(Message::Text(note.to_string().into())).await.is_err() { break; }
+                        send_json(socket, &mut stats.sent, "replay_caught_up", &note).await?;
                     }
-                    Some(CommittedReplay::Message(boxed, replayed)) => {
+                    CommittedReplay::Message(boxed, replayed) => {
                         let out = *boxed;
                         active_stream_messages.retain(|origin| origin.message != out.step_id);
                         if out.identity_revision.is_some() && out.identity_revision != identity_revision {
                             identity_revision = out.identity_revision;
                             let note = serde_json::json!({ "type": "identity", "revision": identity_revision });
-                            if socket.send(Message::Text(note.to_string().into())).await.is_err() { break; }
+                            send_json(socket, &mut stats.sent, "identity", &note).await?;
                         }
                         if replayed {
                             state.live.seed_committed_step(out.step);
@@ -759,44 +800,31 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                         let documents = state.presentation.as_ref()
                             .map(|presentation| presentation.project(&out.text, out.step_id, out.commit_ref));
                         for message in committed_timeline_messages(&state, out, replayed) {
-                            if let Ok(json) = serde_json::to_string(&message)
-                                && socket.send(Message::Text(json.into())).await.is_err()
-                            {
-                                break;
-                            }
+                            send_json(socket, &mut stats.sent, "timeline_part", &message).await?;
                         }
                         for payload in documents.map(|extracted| document_messages(extracted, caps.as_ref())).unwrap_or_default() {
-                            if !send_json(&mut socket, &payload).await { break; }
+                            send_json(socket, &mut stats.sent, "document", &payload).await?;
                         }
                     }
-                    None => break,
                 }
             }
-            chunk = recv_stream(&state, &mut stream_cursor, &mut stream_history, &mut stream_poll_at, &mut stream_rx) => {
-                match chunk {
-                    Some(chunk) => {
-                        let origin = InspectStreamIdentity { message: chunk.part.message_id, request: chunk.part.request_id,
-                            attempt: chunk.part.attempt_id, stream: chunk.part.stream_id };
-                        let disposition = match (&state.store, state.subject_id) {
-                            (Some(store), Some(subject_id)) => {
-                                stream_part_disposition(store, subject_id, origin)
-                            }
-                            _ => StreamStepDisposition::Emit,
-                        };
-                        if disposition == StreamStepDisposition::Suppress {
-                            continue;
-                        }
-                        if disposition == StreamStepDisposition::EmitLive {
-                            active_stream_messages.insert(origin);
-                        }
-                        if let Ok(json) = serde_json::to_string(&crate::stream::StreamChunkDto::from(chunk))
-                            && socket.send(Message::Text(json.into())).await.is_err()
-                        {
-                            break;
-                        }
+            chunk = recv_stream(&state, &mut stream_cursor, &mut stream_history, &mut stream_poll_at, &mut stream_rx, &mut stats.stream_lag) => {
+                let chunk = chunk?;
+                let origin = InspectStreamIdentity { message: chunk.part.message_id, request: chunk.part.request_id,
+                    attempt: chunk.part.attempt_id, stream: chunk.part.stream_id };
+                let disposition = match (&state.store, state.subject_id) {
+                    (Some(store), Some(subject_id)) => {
+                        stream_part_disposition(store, subject_id, origin)
                     }
-                    None => break,
+                    _ => StreamStepDisposition::Emit,
+                };
+                if disposition == StreamStepDisposition::Suppress {
+                    continue;
                 }
+                if disposition == StreamStepDisposition::EmitLive {
+                    active_stream_messages.insert(origin);
+                }
+                send_json(socket, &mut stats.sent, "stream_part", &crate::stream::StreamChunkDto::from(chunk)).await?;
             }
             _ = async {
                 match &mut older {
@@ -808,7 +836,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                 let Some(page) = loaded.take() else { continue };
                 let page = page.unwrap_or_else(|error| serde_json::json!({
                     "schema_version": 2, "type": "timeline_page", "error": error.to_string() }));
-                if !send_json(&mut socket, &page).await { break; }
+                send_json(socket, &mut stats.sent, "timeline_page", &page).await?;
             }
             _ = async {
                 if !inspect_ready {
@@ -829,7 +857,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                                     shenko_types::ids::LedgerSeq(part.commit_seq));
                                 let frame = serde_json::json!({"type":"inspect_reasoning", "schema_version":2,
                                     "part":part, "commit_ref":commit_ref.to_string()});
-                                if !send_json(&mut socket, &frame).await { return; }
+                                send_json(socket, &mut stats.sent, "inspect_reasoning", &frame).await?;
                                 active_stream_messages.insert(InspectStreamIdentity { message: part.message_id, request: part.request_id,
                                     attempt: part.attempt_id, stream: part.stream_id });
                                 inspect_cursor = part.commit_seq;
@@ -856,7 +884,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                     if live {
                         active_stream_messages.insert(origin);
                         for frame in frames {
-                            if !send_json(&mut socket, &frame).await { return; }
+                            send_json(socket, &mut stats.sent, "inspect_tool_call", &frame).await?;
                         }
                     }
                 }
@@ -870,7 +898,6 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                                     .map(|reason| (*origin, reason))
                             })
                             .collect();
-                        let mut failed = false;
                         for (origin, reason) in retired {
                             active_stream_messages.remove(&origin);
                             let notice = StreamRetiredMessage {
@@ -882,19 +909,15 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                                 stream_id: origin.stream,
                                 reason,
                             };
-                            if !send_json(&mut socket, &notice).await {
-                                failed = true;
-                                break;
-                            }
+                            send_json(socket, &mut stats.sent, "stream_retired", &notice).await?;
                         }
-                        if failed { break; }
                     }
                     if let Ok(next) = store.conversation_inbox_revision(subject_id)
                         && inbox_revision != Some(next)
                     {
                         inbox_revision = Some(next);
                         let notice = serde_json::json!({ "schema_version": 2, "type": "conversations_changed" });
-                        if !send_json(&mut socket, &notice).await { break; }
+                        send_json(socket, &mut stats.sent, "conversations_changed", &notice).await?;
                     }
                     let next_fp = store.trajectory_revision(subject_id).ok();
                     if next_fp.is_some() && next_fp != last_read_model_fp {
@@ -904,7 +927,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                             kind: "tasks_changed",
                             works_revision: store.artifact_records_revision().ok(),
                         };
-                        if !send_json(&mut socket, &notice).await { break; }
+                        send_json(socket, &mut stats.sent, "tasks_changed", &notice).await?;
                     }
                 }
             }
@@ -927,11 +950,11 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                                     placement: None,
                                     detail: "持久输入服务不可用；未接纳，未生成新身份。".to_owned(),
                                 };
-                                if !send_json(&mut socket, &reply).await { break; }
+                                send_json(socket, &mut stats.sent, "receipt", &reply).await?;
                                 continue;
                             };
                             let reply = input.submit(&user_msg);
-                            if !send_json(&mut socket, &reply).await { break; }
+                            send_json(socket, &mut stats.sent, "receipt", &reply).await?;
                         } else if let Ok(query) = serde_json::from_str::<SubmissionQuery>(&text) {
                             let view = if query.schema_version == 2
                                 && query.kind == "query_submission"
@@ -955,13 +978,13 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                                     ..SubmissionView::unavailable(&query.submission_id, query.send_epoch)
                                 }
                             };
-                            if !send_json(&mut socket, &view).await { break; }
+                            send_json(socket, &mut stats.sent, "submission_view", &view).await?;
                         } else if let Ok(withdraw) = serde_json::from_str::<WithdrawRequest>(&text) {
                             let view = match &state.input {
                                 Some(input) => input.withdraw(&withdraw),
                                 None => SubmissionView::unavailable(&withdraw.submission_id, None),
                             };
-                            if !send_json(&mut socket, &view).await { break; }
+                            send_json(socket, &mut stats.sent, "withdraw", &view).await?;
                         } else if let Ok(action) = serde_json::from_str::<ActionSubmission>(&text) {
                             let reply = match (&state.input, &caps) {
                                 (Some(input), Some(caps)) => input.submit_action(&action, caps),
@@ -979,7 +1002,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                                     detail: "动作服务不可用；未接纳。".to_owned(),
                                 },
                             };
-                            if !send_json(&mut socket, &reply).await { break; }
+                            send_json(socket, &mut stats.sent, "action", &reply).await?;
                         } else if let Ok(query) = serde_json::from_str::<InspectSubscription>(&text)
                             && query.schema_version == 2 && query.kind == "inspect_subscription" {
                             inspect_enabled = query.enabled && state.store.is_some() && state.stream.is_some();
@@ -1013,7 +1036,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                                         "type": "capabilities",
                                         "surface": next,
                                     });
-                                    if socket.send(Message::Text(note.to_string().into())).await.is_err() { break; }
+                                    send_json(socket, &mut stats.sent, "capabilities", &note).await?;
                                     // Renegotiation changes how documents may be
                                     // presented, so the newest committed surface
                                     // is re-degraded instead of leaving the client
@@ -1028,9 +1051,7 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                                             out.commit_ref,
                                         );
                                         for payload in degraded_document_messages(documents, &next) {
-                                            if !send_json(&mut socket, &payload).await {
-                                                break;
-                                            }
+                                            send_json(socket, &mut stats.sent, "document", &payload).await?;
                                         }
                                     }
                                 }
@@ -1055,11 +1076,12 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
                                 placement: None,
                                 detail: "无效或未知字段的输入协议；未接纳输入。".to_owned(),
                             };
-                            if !send_json(&mut socket, &reply).await { break; }
+                            send_json(socket, &mut stats.sent, "rejected", &reply).await?;
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => { info!("ws disconnected"); break; }
-                    Some(Err(e)) => { warn!(err=%e, "ws error"); break; }
+                    Some(Ok(Message::Close(frame))) => return Ok(frame),
+                    None => return Err(Disconnect::failure("eof", "no close frame")),
+                    Some(Err(e)) => return Err(Disconnect::failure("receive", e)),
                     _ => {}
                 }
             }
@@ -1067,19 +1089,28 @@ async fn handle_socket(mut socket: WebSocket, state: WsState, resume: Option<Res
     }
 }
 
-async fn send_json(socket: &mut WebSocket, value: &impl Serialize) -> bool {
-    match serde_json::to_string(value) {
-        Ok(json) => socket.send(Message::Text(json.into())).await.is_ok(),
-        Err(_) => true,
-    }
+async fn send_json(
+    socket: &mut WebSocket, sent: &mut u64, branch: &'static str, value: &impl Serialize,
+) -> Result<(), Disconnect> {
+    let json = serde_json::to_string(value).map_err(|e| Disconnect::failure(branch, e))?;
+    socket.send(Message::Text(json.into())).await.map_err(|e| Disconnect::failure(branch, e))?;
+    *sent += 1;
+    Ok(())
 }
 
-async fn recv_outbox(rx: &mut Option<broadcast::Receiver<OutboxMessage>>) -> Option<OutboxMessage> {
+fn note_lag(total: &mut u64, lane: &'static str, skipped: u64) {
+    if *total == 0 {
+        info!(lane, skipped, "ws broadcast lagged");
+    }
+    *total = total.saturating_add(skipped);
+}
+
+async fn recv_outbox(rx: &mut Option<broadcast::Receiver<OutboxMessage>>, lag: &mut u64) -> Option<OutboxMessage> {
     match rx {
         Some(rx) => loop {
             match rx.recv().await {
                 Ok(m) => return Some(m),
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Lagged(n)) => note_lag(lag, "outbox", n),
                 Err(broadcast::error::RecvError::Closed) => return None,
             }
         },
@@ -1113,9 +1144,11 @@ async fn recv_committed(
     state: &WsState,
     lane: &mut CommittedLane,
     wake: &mut Option<broadcast::Receiver<OutboxMessage>>,
-) -> Option<CommittedReplay> {
+    lag: &mut u64,
+) -> Result<CommittedReplay, Disconnect> {
     let Some(store) = &state.store else {
-        return recv_outbox(wake).await.map(|m| CommittedReplay::Message(Box::new(m), false));
+        return recv_outbox(wake, lag).await.map(|m| CommittedReplay::Message(Box::new(m), false))
+            .ok_or_else(|| Disconnect::failure("outbox", "channel closed"));
     };
     let Some(subject_id) = state.subject_id else {
         // Missing or ambiguous local identity never selects another subject.
@@ -1124,13 +1157,13 @@ async fn recv_committed(
     loop {
         if let Some(out) = lane.history.pop_front() {
             lane.cursor = (out.replay_seq, Some(out.step_id));
-            return Some(CommittedReplay::Message(Box::new(out), !lane.caught_up));
+            return Ok(CommittedReplay::Message(Box::new(out), !lane.caught_up));
         }
         // The outbox only shortens the wait: a step imported from another Node
         // is committed without one, so the ledger is also read at the deadline.
         if lane.page.is_none() && tokio::time::Instant::now() < lane.poll_at {
             tokio::select! {
-                _ = recv_wake(wake) => {}
+                _ = recv_wake(wake, lag, "committed") => {}
                 _ = tokio::time::sleep_until(lane.poll_at) => {}
             }
         }
@@ -1141,19 +1174,14 @@ async fn recv_committed(
         });
         let read = page.await.map_err(anyhow::Error::from).and_then(|page| page);
         lane.page = None;
-        match read {
-            Ok(messages) => lane.history.extend(messages),
-            Err(e) => {
-                tracing::error!(err=%e,"committed timeline read failed; no guessed replay");
-                return None;
-            }
-        }
+        lane.history.extend(read.map_err(|e| Disconnect::failure("committed_replay", e))?);
+        lane.poll_at = tokio::time::Instant::now();
         if lane.history.is_empty() {
             let just_caught_up = !lane.caught_up;
             lane.caught_up = true;
             lane.poll_at = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
             if just_caught_up {
-                return Some(CommittedReplay::CaughtUp);
+                return Ok(CommittedReplay::CaughtUp);
             }
         }
     }
@@ -1168,7 +1196,8 @@ async fn recv_stream(
     history: &mut std::collections::VecDeque<shenko_store::output_parts::StoredOutputPart>,
     poll_at: &mut tokio::time::Instant,
     wake: &mut Option<broadcast::Receiver<crate::stream::StreamChunkDto>>,
-) -> Option<shenko_store::output_parts::StoredOutputPart> {
+    lag: &mut u64,
+) -> Result<shenko_store::output_parts::StoredOutputPart, Disconnect> {
     let Some(sink) = &state.stream else {
         return std::future::pending().await;
     };
@@ -1177,25 +1206,26 @@ async fn recv_stream(
             if history.is_empty() {
                 *cursor = Some((&chunk).into());
             }
-            return Some(chunk);
+            return Ok(chunk);
         }
         // An idle cursor waits for a wake or its deadline. A wake that came
         // while this future was dropped is still queued in the receiver.
         if tokio::time::Instant::now() < *poll_at {
             tokio::select! {
-                _ = recv_wake(wake) => {}
+                _ = recv_wake(wake, lag, "stream") => {}
                 _ = tokio::time::sleep_until(*poll_at) => {}
             }
         }
         match sink.parts_after(cursor.as_ref(), 64) {
-            Ok(parts) if !parts.is_empty() => history.extend(parts),
+            Ok(parts) if !parts.is_empty() => {
+                // 一次唤醒可能覆盖多页，直到读空才重新等待。
+                *poll_at = tokio::time::Instant::now();
+                history.extend(parts);
+            }
             Ok(_) => {
                 *poll_at = tokio::time::Instant::now() + std::time::Duration::from_millis(150);
             }
-            Err(e) => {
-                tracing::error!(err=%e, "stream part replay failed; no guessed chunks");
-                return None;
-            }
+            Err(e) => return Err(Disconnect::failure("stream_replay", e)),
         }
     }
 }
@@ -1203,10 +1233,16 @@ async fn recv_stream(
 /// One broadcast wake. `None` = channel closed; `Some(())` = message or lag,
 /// in both cases the durable cursor re-read is the source of truth. A closed
 /// channel is dropped, so later waits last until their own deadline.
-async fn recv_wake<T: Clone>(rx: &mut Option<broadcast::Receiver<T>>) -> Option<()> {
+async fn recv_wake<T: Clone>(rx: &mut Option<broadcast::Receiver<T>>, lag: &mut u64, lane: &'static str) -> Option<()> {
     let Some(receiver) = rx else { return std::future::pending().await };
     match receiver.recv().await {
-        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => Some(()),
+        Ok(_) => Some(()),
+        Err(broadcast::error::RecvError::Lagged(n)) => {
+            note_lag(lag, lane, n);
+            // 唤醒只提示账本变化。合并积压通知后从原游标读取，重读期间的新通知仍会排队。
+            *receiver = receiver.resubscribe();
+            Some(())
+        }
         Err(broadcast::error::RecvError::Closed) => { *rx = None; None }
     }
 }
@@ -1267,6 +1303,35 @@ mod tests {
             observed_step_id: None,
             observed_request_id: None,
         }
+    }
+
+    #[tokio::test]
+    async fn disconnect_preserves_peer_frame_and_sent_count() -> anyhow::Result<()> {
+        use futures::StreamExt;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let app = axum::Router::new().route("/ws", axum::routing::get(move |ws: WebSocketUpgrade| async move {
+            ws.on_upgrade(move |mut socket| async move {
+                let mut stats = SocketStats::default();
+                let result = serve_socket(&mut socket, WsState::new(), None, &mut stats).await;
+                let _ = tx.send((result, stats.sent)).await;
+            })
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("ws://{}/ws", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+        let (mut client, _) = tokio_tungstenite::connect_async(url).await?;
+        let hello = client.next().await.context("缺少 hello")??;
+        assert_eq!(serde_json::from_str::<serde_json::Value>(hello.to_text()?)?["type"], "hello");
+        client.close(Some(tokio_tungstenite::tungstenite::protocol::CloseFrame {
+            code: 1001u16.into(), reason: "切换页面".into(),
+        })).await?;
+        let (result, sent) = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await?
+            .context("缺少关闭记录")?;
+        server.abort();
+        let end = Disconnect::peer(result?);
+        assert_eq!((end.branch, end.code, end.detail.as_deref()), ("peer_close", Some(1001), Some("切换页面")));
+        assert_eq!(sent, 1);
+        Ok(())
     }
 
     #[test]
@@ -1511,6 +1576,7 @@ mod tests {
         state.stream = Some(Arc::clone(&sink));
         let mut wake = Some(sink.subscribe());
         let mut cursor = None;
+        let mut lag = 0;
         let mut history = VecDeque::new();
         let mut expected = imported_parts;
         let imported_count = expected.len();
@@ -1530,9 +1596,11 @@ mod tests {
                 for part in &live_parts {
                     sink.publish(part)?.context("live append has no commit")?;
                 }
+                // 下一页只能靠 Lagged 唤醒，后续页须连续补齐，不能等到轮询截止时间。
+                poll_at = tokio::time::Instant::now() + Duration::from_secs(10);
             }
             let stored = tokio::time::timeout(Duration::from_secs(2),
-                recv_stream(&state, &mut cursor, &mut history, &mut poll_at, &mut wake))
+                recv_stream(&state, &mut cursor, &mut history, &mut poll_at, &mut wake, &mut lag))
                 .await.context("stream receiver stalled at a page boundary")?
                 .context("stream receiver closed before the expected output")?;
             assert_eq!(&stored.part, expected_part, "wrong output at row {index}");
@@ -1555,15 +1623,14 @@ mod tests {
         }
         assert!(history.is_empty());
         assert!(sink.parts_after(cursor.as_ref(), 64)?.is_empty());
-        assert!(matches!(wake.as_mut().context("missing live subscription")?.try_recv(),
-            Err(broadcast::error::TryRecvError::Lagged(_))));
+        assert_eq!(lag, 4);
 
         // Cross the empty durable-read / broadcast-wait boundary as well.
         let tail = OutputPart { content: "after replay drained".into(),
             stream_id: EntityId::new(), ..live_parts[0].clone() };
         let waiting = async {
             tokio::time::timeout(Duration::from_secs(2),
-                recv_stream(&state, &mut cursor, &mut history, &mut poll_at, &mut wake))
+                recv_stream(&state, &mut cursor, &mut history, &mut poll_at, &mut wake, &mut lag))
                 .await.context("live boundary did not resume")?
                 .context("live boundary closed the stream")
         };

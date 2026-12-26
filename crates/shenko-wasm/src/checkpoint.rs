@@ -131,6 +131,10 @@ impl CheckpointEntry {
 pub struct MountTree {
     pub present: bool,
     pub entries: BTreeMap<String, CheckpointEntry>,
+    /// Credential/login paths under `/home` excluded from immutable checkpoints
+    /// per Decision 0015 §8 (path names only, never secret contents).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub excluded_secret_paths: Vec<String>,
 }
 
 impl MountTree {
@@ -138,6 +142,7 @@ impl MountTree {
         Self {
             present: false,
             entries: BTreeMap::new(),
+            excluded_secret_paths: Vec::new(),
         }
     }
 }
@@ -534,6 +539,7 @@ impl<'a> HomeCheckpointStore<'a> {
     pub fn capture(&self, reason: &str) -> Result<CaptureOutcome> {
         let parent = self.head()?;
         let previous = parent.as_ref().map(|head| self.manifest(head)).transpose()?;
+        let custom_excludes = load_custom_secret_excludes(self.data_dir)?;
         let mut mounts = BTreeMap::new();
         let mut stats = CaptureStats::default();
         for (guest, dir) in &self.mounts {
@@ -558,14 +564,28 @@ impl<'a> HomeCheckpointStore<'a> {
                 }
             };
             let mut entries = BTreeMap::new();
+            let mut excluded_secret_paths = Vec::new();
             let known = previous.as_ref().and_then(|manifest| manifest.mounts.get(guest));
-            capture_dir(self.cas, admitted.dir(), known, "", 0, &mut entries, &mut stats)
+            let exclude_secrets = guest == crate::HOME_GUEST_PATH;
+            let mut ctx = CaptureContext {
+                cas: self.cas,
+                known,
+                exclude_secrets,
+                custom_excludes: &custom_excludes,
+                entries: &mut entries,
+                excluded_secret_paths: &mut excluded_secret_paths,
+                stats: &mut stats,
+            };
+            capture_dir(&mut ctx, admitted.dir(), "", 0)
                 .with_context(|| format!("capture {guest} at {}", dir.display()))?;
+            excluded_secret_paths.sort();
+            excluded_secret_paths.dedup();
             mounts.insert(
                 guest.clone(),
                 MountTree {
                     present: true,
                     entries,
+                    excluded_secret_paths,
                 },
             );
         }
@@ -785,6 +805,18 @@ impl<'a> HomeCheckpointStore<'a> {
             )));
         }
 
+        // Reconcile home.sqlite3 (if present) so DB-backed home matches the
+        // restored non-secret files while preserving live secret credentials.
+        let home_db_path = self.data_dir.join(shenko_store::HOME_DB_FILENAME);
+        if home_db_path.is_file()
+            && let Some((_, home_dir)) = self
+                .mounts
+                .iter()
+                .find(|(guest, _)| guest == crate::HOME_GUEST_PATH)
+        {
+            shenko_store::HomeDb::open(&home_db_path)?.reconcile_after_restore(home_dir)?;
+        }
+
         let restored = self.capture(&format!("restored: {reason}"))?;
         let receipt = RestoreReceipt {
             format: RESTORE_RECEIPT_FORMAT.into(),
@@ -846,16 +878,27 @@ impl<'a> HomeCheckpointStore<'a> {
             })?;
             let root = admitted.dir();
 
+            let exclude_secrets = guest == crate::HOME_GUEST_PATH;
+            let custom_excludes = if exclude_secrets {
+                load_custom_secret_excludes(self.data_dir)?
+            } else {
+                Vec::new()
+            };
+            let excluded = |rel: &str| exclude_secrets
+                && shenko_store::home_store::is_secret_excluded_with_custom(rel, &custom_excludes);
             // Directories first: a `/`-separated path always sorts after its own
             // ancestors, so one ordered pass creates every level.
             for (rel, entry) in &tree.entries {
-                if entry.kind != CheckpointEntryKind::Directory {
+                if entry.kind != CheckpointEntryKind::Directory || excluded(rel) {
                     continue;
                 }
                 applied.replaced += usize::from(closure_directory(root, rel)?);
                 applied.written += 1;
             }
             for (rel, entry) in &tree.entries {
+                if excluded(rel) || (exclude_secrets && is_ancestor_of_secret_prefix(rel, &custom_excludes)) {
+                    continue;
+                }
                 match entry.kind {
                     CheckpointEntryKind::File => {
                         let object = self
@@ -881,7 +924,14 @@ impl<'a> HomeCheckpointStore<'a> {
                     CheckpointEntryKind::Directory => {}
                 }
             }
-            applied.removed += apply_removals(root, "", &tree.entries, 0)?;
+            applied.removed += apply_removals(
+                root,
+                "",
+                &tree.entries,
+                0,
+                exclude_secrets,
+                &custom_excludes,
+            )?;
         }
         Ok(())
     }
@@ -900,14 +950,21 @@ struct CaptureStats {
     bytes: u64,
 }
 
+struct CaptureContext<'a> {
+    cas: &'a ContentStore,
+    known: Option<&'a MountTree>,
+    exclude_secrets: bool,
+    custom_excludes: &'a [String],
+    entries: &'a mut BTreeMap<String, CheckpointEntry>,
+    excluded_secret_paths: &'a mut Vec<String>,
+    stats: &'a mut CaptureStats,
+}
+
 fn capture_dir(
-    cas: &ContentStore,
+    ctx: &mut CaptureContext<'_>,
     dir: &Dir,
-    known: Option<&MountTree>,
     prefix: &str,
     depth: usize,
-    entries: &mut BTreeMap<String, CheckpointEntry>,
-    stats: &mut CaptureStats,
 ) -> Result<()> {
     if depth > MAX_TREE_DEPTH {
         bail!(
@@ -923,7 +980,15 @@ fn capture_dir(
         })?;
         let rel = rel_join(prefix, name);
         validate_rel(&rel)?;
-        if entries.len() >= MAX_TREE_ENTRIES {
+        if ctx.exclude_secrets
+            && shenko_store::home_store::is_secret_excluded_with_custom(&rel, ctx.custom_excludes)
+        {
+            // Decision 0015 §8: secret/credential paths stay out of immutable
+            // checkpoints; record only the path name, never its contents.
+            ctx.excluded_secret_paths.push(rel);
+            continue;
+        }
+        if ctx.entries.len() >= MAX_TREE_ENTRIES {
             bail!(
                 "HOME_CHECKPOINT_UNSUPPORTED: more than {MAX_TREE_ENTRIES} entries below the mount"
             );
@@ -937,7 +1002,7 @@ fn capture_dir(
             let target = target.to_str().ok_or_else(|| {
                 anyhow!("HOME_CHECKPOINT_UNSUPPORTED: non-UTF-8 link target at {rel:?}")
             })?;
-            entries.insert(
+            ctx.entries.insert(
                 rel,
                 CheckpointEntry {
                     kind: CheckpointEntryKind::Symlink,
@@ -948,15 +1013,22 @@ fn capture_dir(
                 },
             );
         } else if file_type.is_dir() {
-            entries.insert(rel.clone(), CheckpointEntry::directory(entry_mode(&metadata)));
-            let child = dir.open_dir(name).with_context(|| format!("open {rel:?}"))?;
-            capture_dir(cas, &child, known, &rel, depth + 1, entries, stats)?;
+            ctx.entries.insert(rel.clone(), CheckpointEntry::directory(entry_mode(&metadata)));
+            let child = crate::fsx::open_component(dir, Path::new(name))?
+                .ok_or_else(|| anyhow!("HOME_CHECKPOINT_UNSTABLE: missing {rel:?}"))?;
+            let child = Dir::from_std_file(child);
+            capture_dir(ctx, &child, &rel, depth + 1)?;
         } else if file_type.is_file() {
             // The file is read through the admitted handle. A file whose
             // identity changes underneath the capture makes the view unstable,
             // and that is refused instead of published.
             let before = file_identity(&metadata);
-            let mut file = dir.open(name).with_context(|| format!("open {rel:?}"))?;
+            use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.read(true).follow(FollowSymlinks::No);
+            let mut file = dir.open_with(name, &options).with_context(|| format!("open {rel:?}"))?;
+            ensure!(file_identity(&file.metadata()?) == before,
+                "HOME_CHECKPOINT_UNSTABLE: {rel:?} replaced before capture");
             let mut recorded = CheckpointEntry {
                 kind: CheckpointEntryKind::File,
                 mode: entry_mode(&metadata),
@@ -964,7 +1036,8 @@ fn capture_dir(
                 digest: Digest::blake3(b""),
                 target: None,
             };
-            let known_file = known
+            let known_file = ctx
+                .known
                 .and_then(|tree| tree.entries.get(&rel))
                 .filter(|entry| entry.kind == CheckpointEntryKind::File && entry.bytes == recorded.bytes);
             let unchanged = match known_file {
@@ -973,14 +1046,15 @@ fn capture_dir(
                     hash.update_reader(&mut file).with_context(|| format!("read {rel:?}"))?;
                     file.rewind().with_context(|| format!("rewind {rel:?}"))?;
                     entry.digest.0 == format!("blake3:{}", hash.finalize().to_hex())
-                        && cas.verify_object(&entry.object_ref()).is_ok()
+                        && ctx.cas.verify_object(&entry.object_ref()).is_ok()
                 }
                 None => false,
             };
             if let Some(entry) = known_file.filter(|_| unchanged) {
                 recorded.digest = entry.digest.clone();
             } else {
-                let sealed = cas
+                let sealed = ctx
+                    .cas
                     .seal_reader(
                         &mut file,
                         FILE_MEDIA_TYPE,
@@ -989,8 +1063,8 @@ fn capture_dir(
                         CODEC_MAJOR,
                     )
                     .map_err(|error| anyhow!("seal {rel:?}: {error}"))?;
-                stats.objects += 1;
-                stats.bytes += sealed.object.bytes;
+                ctx.stats.objects += 1;
+                ctx.stats.bytes += sealed.object.bytes;
                 recorded.bytes = sealed.object.bytes;
                 recorded.digest = sealed.object.digest;
             }
@@ -1001,7 +1075,7 @@ fn capture_dir(
                 file_identity(&after) == before,
                 "HOME_CHECKPOINT_UNSTABLE: {rel:?} changed while it was captured; capture a quiescent home"
             );
-            entries.insert(rel, recorded);
+            ctx.entries.insert(rel, recorded);
         } else {
             bail!(
                 "HOME_CHECKPOINT_UNSUPPORTED: {rel:?} is a special file; \"/home\" and \"/memory\" checkpoints cover regular files, directories and symbolic links only"
@@ -1167,12 +1241,15 @@ pub(crate) fn closure_symlink(dir: &Dir, rel: &str, target: &str) -> Result<bool
 /// Remove every entry the restored closure does not contain. A directory that
 /// is absent from the closure cannot contain a recorded path (verification
 /// requires recorded ancestors), so its whole subtree is extra and is removed
-/// as a unit.
+/// as a unit — except secret-excluded paths (and their ancestor directories)
+/// under `/home`, which are preserved untouched per Decision 0015 §8.
 fn apply_removals(
     dir: &Dir,
     prefix: &str,
     tree: &BTreeMap<String, CheckpointEntry>,
     depth: usize,
+    exclude_secrets: bool,
+    custom_excludes: &[String],
 ) -> Result<usize> {
     if depth > MAX_TREE_DEPTH {
         bail!(
@@ -1191,15 +1268,46 @@ fn apply_removals(
     let mut removed = 0usize;
     for name in names {
         let rel = rel_join(prefix, &name);
+        if exclude_secrets
+            && shenko_store::home_store::is_secret_excluded_with_custom(&rel, custom_excludes)
+        {
+            continue;
+        }
         match tree.get(&rel) {
             Some(entry) if entry.kind == CheckpointEntryKind::Directory => {
                 let child = dir.open_dir(&name).with_context(|| format!("open {rel:?}"))?;
-                removed += apply_removals(&child, &rel, tree, depth + 1)?;
+                removed += apply_removals(
+                    &child,
+                    &rel,
+                    tree,
+                    depth + 1,
+                    exclude_secrets,
+                    custom_excludes,
+                )?;
             }
             Some(_) => {}
             None => {
                 match dir.symlink_metadata(&name) {
                     Ok(metadata) if metadata.is_dir() => {
+                        if exclude_secrets && is_ancestor_of_secret_prefix(&rel, custom_excludes) {
+                            let child = dir.open_dir(&name).with_context(|| format!("open {rel:?}"))?;
+                            removed += apply_removals(
+                                &child,
+                                &rel,
+                                tree,
+                                depth + 1,
+                                exclude_secrets,
+                                custom_excludes,
+                            )?;
+                            // Remove the directory only if it became empty (no live secret subtree).
+                            if child.entries().ok().is_some_and(|mut it| it.next().is_none()) {
+                                drop(child);
+                                dir.remove_dir(&name)
+                                    .with_context(|| format!("remove empty extra directory {rel:?}"))?;
+                                removed += 1;
+                            }
+                            continue;
+                        }
                         dir.remove_dir_all(&name)
                             .with_context(|| format!("remove extra directory {rel:?}"))?;
                     }
@@ -1215,6 +1323,23 @@ fn apply_removals(
         }
     }
     Ok(removed)
+}
+
+fn load_custom_secret_excludes(data_dir: &Path) -> Result<Vec<String>> {
+    let db_path = data_dir.join(shenko_store::HOME_DB_FILENAME);
+    match shenko_store::HomeDb::open_existing_readonly(&db_path)? {
+        Some(db) => db.secret_exclude_prefixes(),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn is_ancestor_of_secret_prefix(rel: &str, custom_excludes: &[String]) -> bool {
+    let prefix_with_slash = format!("{}/", rel.trim_matches('/'));
+    shenko_store::home_store::DEFAULT_SECRET_EXCLUDE_PREFIXES
+        .iter()
+        .map(|s| s.trim_matches('/'))
+        .chain(custom_excludes.iter().map(|s| s.trim_matches('/')))
+        .any(|secret| secret.starts_with(&prefix_with_slash))
 }
 
 /// The CAS id of a manifest sealed earlier: the canonical serialization is

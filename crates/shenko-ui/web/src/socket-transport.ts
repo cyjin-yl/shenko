@@ -104,7 +104,7 @@ export class SocketTransport {
     this.socket.onmessage = null;
     this.socket.onerror = null;
     this.socket.onclose = null;
-    this.socket.close();
+    this.socket.close(1000, 'ui_disposed');
     this.socket = null;
   }
 }

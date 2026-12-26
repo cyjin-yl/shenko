@@ -415,7 +415,7 @@ class MicroVmPluginTests(unittest.TestCase):
         # Cloud-init seeds authorized_keys, pinned host key, /shared mount, and host-LAN nftables guard.
         user_data = (Path(plan["seed_dir"]) / "user-data").read_text(encoding="utf-8")
         self.assertIn(plan["ssh_public_key"], user_data)
-        self.assertIn("shenko_shared /shared", user_data)
+        self.assertIn("mount_share shenko_home", user_data)
         self.assertIn("10.0.0.0/8", user_data)
         self.assertIn("100.64.0.0/10", user_data)
 
@@ -423,12 +423,9 @@ class MicroVmPluginTests(unittest.TestCase):
         kh = Path(plan["known_hosts_path"]).read_text(encoding="utf-8")
         self.assertIn(f"[127.0.0.1]:{plan['ssh_host_port']} {plan['ssh_host_public_key']}", kh)
 
-        # Exporting WASM key puts ONLY this VM's key in managed /home/.ssh/microvm/ with mode 0600.
-        exported = net.export_wasm_ssh_key("devbox", plan)
-        self.assertTrue(Path(exported["host_key_path"]).is_file())
-        self.assertEqual(os.stat(exported["host_key_path"]).st_mode & 0o777, 0o600)
-        self.assertEqual(exported["wasm_guest_key_path"], "/home/.ssh/microvm/devbox_ed25519")
-        info = net.build_ssh_info("devbox", plan, wasm_export=exported)
+        info = net.build_ssh_info("devbox", plan)
+        self.assertFalse(info["ssh_wasi_connection"]["key_exported"])
+        self.assertIsNone(info["ssh_wasi_connection"]["private_key"])
         self.assertEqual(info["wasi_exec_network_grant"]["host"], "127.0.0.1")
         self.assertEqual(info["wasi_exec_network_grant"]["port"], plan["ssh_host_port"])
         self.assertEqual(info["ssh_wasi_connection"]["host_public_key"], plan["ssh_host_public_key"])
@@ -501,10 +498,11 @@ class MicroVmPluginTests(unittest.TestCase):
             self.assertEqual(started["vm"]["state"], "running")
             self.assertEqual(started["vm"]["acceleration"], "software_tcg")
 
-            # Verify launch argv mounts ONLY bounded /home/vm-shared and pins SSH to 127.0.0.1.
+            # 默认传输目录随家园一次挂入，SSH 仍绑定到回环。
             console_log = plugin_data / "runtime" / "trial" / "console.log"
             argv = json.loads(console_log.read_text(encoding="utf-8"))
-            self.assertTrue(any("mount_tag=shenko_shared" in a for a in argv))
+            self.assertTrue(any("mount_tag=shenko_home" in a for a in argv))
+            self.assertFalse(any("mount_tag=shenko_shared" in a for a in argv))
             self.assertTrue(any("hostfwd=tcp:127.0.0.1:" in a for a in argv))
             self.assertFalse(any("0.0.0.0" in a for a in argv))
 
@@ -766,6 +764,241 @@ sys.exit(1)
             self.assertFalse(stopped["running"])
             with self.assertRaises(pty_sessions.PtyError):
                 mgr.pty_read_only({"session_id": hang2["session_id"]})
+
+    def test_unified_subject_home_boundary_cloud_init_and_backends(self):
+        """Unified DB-backed subject home: strict isolation, cloud-init SSH decoupling, and all backend mounts."""
+        shenko_root, plugin_data = self._make_shenko_tree()
+        (shenko_root / "home.sqlite3").write_bytes(b"")
+        cfg = config.PluginConfig.load(plugin_data)
+
+        # 1) Default subject_home resolves strictly to <data-dir>/home with home.sqlite3 kept outside.
+        shome = config.resolve_subject_home(cfg)
+        self.assertEqual(Path(shome["host_path"]), (shenko_root / "home").resolve())
+        self.assertEqual(Path(shome["db_path"]), (shenko_root / "home.sqlite3").resolve())
+        self.assertEqual(shome["wasm_guest_path"], "/home")
+        self.assertEqual(shome["vm_guest_path"], "/home/shenko")
+        self.assertEqual(shome["mount_tag"], "shenko_home")
+        self.assertEqual(shome["cache_mode"], "none")
+        self.assertTrue(shome["db_backed"])
+
+        # 2) Strict security boundary: refuse host /, host $HOME, data_dir, DBs, cas/, plugins/, host secrets, symlinks.
+        symlink_home = shenko_root / "home-link"
+        os.symlink(shenko_root / "home", symlink_home)
+        forbidden = [
+            Path("/"),
+            shenko_root,
+            shenko_root / "cas",
+            shenko_root / "plugins",
+            shenko_root / "shenko.db",
+            shenko_root / "node.sqlite3",
+            shenko_root / "home.sqlite3",
+            symlink_home,
+            shenko_root / "second-projection",
+        ]
+        if os.environ.get("HOME"):
+            host_home = Path(os.environ["HOME"]).resolve()
+            forbidden.extend([host_home, host_home / ".ssh", host_home / ".gnupg", host_home / ".aws"])
+        for bad in forbidden:
+            bad_cfg = config.PluginConfig(data_dir=plugin_data, subject_home_dir=bad)
+            with self.assertRaises(config.ConfigError, msg=f"should refuse subject_home {bad}"):
+                config.resolve_subject_home(bad_cfg)
+
+        # 3) Cloud-init decouples AuthorizedKeysFile outside $HOME, mounts shenko_home with cache=none,
+        #    exports XDG_CONFIG_HOME/GH_CONFIG_DIR/SHENKO_HOME, and symlinks /shared -> $HOME/vm-shared.
+        net = network.VirtualNetworkManager(cfg)
+        plan = net.provision_vm_network(vm_name="homevm", network_mode="user_nat", bridge=None, used_ports=set())
+        user_data = (Path(plan["seed_dir"]) / "user-data").read_text(encoding="utf-8")
+        self.assertIn("AuthorizedKeysFile /etc/ssh/authorized_keys/%u", user_data)
+        self.assertIn("/etc/ssh/authorized_keys/shenko", user_data)
+        self.assertIn("version=9p2000.L,cache=none", user_data)
+        self.assertIn("fs=virtiofs opts=defaults", user_data)
+        self.assertIn('"$fs" "$opts" >> /etc/fstab', user_data)
+        cfg.shared_dir = shenko_root / "transfer"
+        separate = net.provision_vm_network(vm_name="separate", network_mode="isolated", bridge=None, used_ports=set())
+        separate_seed = (Path(separate["seed_dir"]) / "user-data").read_text()
+        self.assertIn("mount_share shenko_shared /shared", separate_seed)
+        self.assertNotIn("ln -sfn", separate_seed)
+        cfg.shared_dir = None
+        self.assertIn("/etc/profile.d/shenko-home.sh", user_data)
+        self.assertIn("GH_CONFIG_DIR=", user_data)
+        self.assertIn("XDG_CONFIG_HOME=", user_data)
+        self.assertIn("SHENKO_HOME=", user_data)
+        self.assertIn('ln -sfn "$VM_HOME/vm-shared" /shared', user_data)
+        # Host-side VM SSH keypair stays strictly under SHENKO_PLUGIN_DATA/ssh, outside /home.
+        self.assertTrue(Path(plan["ssh_private_key_path"]).is_relative_to(plugin_data / "ssh"))
+        self.assertFalse(Path(plan["ssh_private_key_path"]).is_relative_to(shenko_root / "home"))
+
+        # 4) QEMU, Cloud-Hypervisor, vfkit, Android AVF, and crosvm launch specs all attach shenko_home.
+        home_path = Path(shome["host_path"])
+        shared_path = Path(config.resolve_shared_dir(cfg)["host_path"])
+        rt_dir = plugin_data / "runtime" / "homevm"
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        vm_rec = {"name": "homevm", "arch": "x86_64", "quota": {"vcpus": 1, "memory_mib": 256, "disk_mib": 256}, "network": plan}
+
+        qemu_spec = backends.QemuTcgBackend().build_launch_spec(
+            vm=vm_rec,
+            probe={"arch": "x86_64", "binaries": {"qemu-system-x86_64": "/usr/bin/qemu-system-x86_64"}},
+            disk_path=rt_dir / "disk.qcow2",
+            disk_format="qcow2",
+            seed_path=None,
+            shared_dir=shared_path,
+            subject_home_dir=home_path,
+            runtime_dir=rt_dir,
+            network_plan=plan,
+        )
+        self.assertTrue(any("mount_tag=shenko_home" in a for a in qemu_spec.argv))
+        self.assertTrue(any(f"path={home_path}" in a for a in qemu_spec.argv))
+
+        ch_spec = backends.CloudHypervisorBackend().build_launch_spec(
+            vm=vm_rec,
+            probe={"arch": "x86_64", "binaries": {"cloud-hypervisor": "/usr/bin/cloud-hypervisor", "virtiofsd": "/usr/bin/virtiofsd"}},
+            disk_path=rt_dir / "disk.raw",
+            disk_format="raw",
+            seed_path=None,
+            shared_dir=shared_path,
+            subject_home_dir=home_path,
+            runtime_dir=rt_dir,
+            network_plan=plan,
+        )
+        self.assertTrue(any("tag=shenko_home" in a for a in ch_spec.argv))
+        self.assertEqual(ch_spec.virtiofs_exports, {rt_dir / "virtiofs-home.sock": home_path})
+
+        vf_spec = backends.MacosVirtualizationBackend().build_launch_spec(
+            vm=vm_rec,
+            probe={"os": "darwin", "arch": "aarch64", "binaries": {"vfkit": "/opt/homebrew/bin/vfkit"}},
+            disk_path=rt_dir / "disk.raw",
+            disk_format="raw",
+            seed_path=None,
+            shared_dir=shared_path,
+            subject_home_dir=home_path,
+            runtime_dir=rt_dir,
+            network_plan=plan,
+        )
+        self.assertTrue(any(f"sharedDir={home_path},mountTag=shenko_home" in a for a in vf_spec.argv))
+
+        avf_spec = backends.AndroidAvfBackend().build_launch_spec(
+            vm=vm_rec,
+            probe={"os": "linux", "arch": "aarch64", "is_android": True, "binaries": {"vm": "/apex/com.android.virt/bin/vm"}},
+            disk_path=rt_dir / "disk.raw",
+            disk_format="raw",
+            seed_path=None,
+            shared_dir=shared_path,
+            subject_home_dir=home_path,
+            runtime_dir=rt_dir,
+            network_plan=plan,
+        )
+        avf_cfg = json.loads(next(iter(avf_spec.config_files.values())))
+        self.assertIn({"host": str(home_path), "guest": "/home/shenko"}, avf_cfg["shared_paths"])
+
+    def test_cross_env_bidirectional_home_db_credential_reuse(self):
+        """模拟 SSH 命令，核对调用前后同步与凭据隔离。"""
+        import home_db
+
+        shenko_root, plugin_data = self._make_shenko_tree()
+        managed_home = shenko_root / "home"
+        db_path = shenko_root / "home.sqlite3"
+        bridge = home_db.HomeDbBridge(db_path, managed_home)
+
+        # 1) WASI / plugin writes gh & mail credentials + notes into authoritative home.sqlite3.
+        bridge.put_file(".config/gh/hosts.yml", b"fixture:\n  oauth_token: wasi-tok-v1\n", mode=0o600)
+        bridge.put_file(".config/mail/accounts.json", b'{"user":"agent-demo"}\n', mode=0o600)
+        bridge.put_file("notes.txt", b"shared-note-v1\n", mode=0o644)
+        self.assertTrue(bridge.get(".config/gh/hosts.yml")["is_secret_excluded"])
+        self.assertTrue(bridge.get(".config/mail/accounts.json")["is_secret_excluded"])
+        self.assertFalse(bridge.get("notes.txt")["is_secret_excluded"])
+
+        bridge.sync_bidirectional()
+        notes = managed_home / "notes.txt"
+        before = notes.stat().st_mtime_ns
+        notes.write_bytes(b"shared-note-v2\n")
+        os.utime(notes, ns=(before, before))
+        bridge.sync_bidirectional()
+        self.assertEqual(bridge.get("notes.txt")["content_blob"], b"shared-note-v2\n")
+        with mock.patch.object(home_db, "MAX_WALK_ENTRIES", 1), self.assertRaises(OSError):
+            bridge.sync_bidirectional()
+        self.assertIsNotNone(bridge.get(".config/gh/hosts.yml"))
+        with mock.patch.object(home_db, "MAX_DB_FILE_BYTES", 1):
+            bridge.sync_bidirectional()
+        self.assertIsNotNone(bridge.get("notes.txt"))
+        outside = shenko_root / "outside"
+        outside.mkdir()
+        (outside / "entry").write_bytes(b"outside")
+        (managed_home / "link").symlink_to(outside, target_is_directory=True)
+        bridge.sync_bidirectional()
+        self.assertIsNone(bridge.get("link/entry"))
+        with home_db._directory(managed_home) as root, self.assertRaises(OSError):
+            with home_db._parent(root, "link/entry"):
+                self.fail("unexpected traversal")
+
+        # Fake ssh simulating a MicroVM mounting managed_home as $HOME: reads gh token & refreshes it!
+        bin_dir = plugin_data / "bin"
+        bin_dir.mkdir(parents=True)
+        arch = probe.normalize_arch()
+        fake_qemu = bin_dir / f"qemu-system-{arch}"
+        fake_qemu.write_text(FAKE_QEMU, encoding="utf-8")
+        fake_qemu.chmod(0o755)
+        fake_ssh = bin_dir / "ssh"
+        fake_ssh.write_text(
+            f"""#!/usr/bin/python3
+import pathlib, sys, time
+home = pathlib.Path({str(managed_home)!r})
+cmd = sys.argv[-1]
+log_path = sys.argv[sys.argv.index("-E") + 1]
+with open(log_path, "a", encoding="utf-8") as log:
+    print("debug1: Sending command: " + cmd, file=log)
+    gh_file = home / ".config" / "gh" / "hosts.yml"
+    mail_file = home / ".config" / "mail" / "accounts.json"
+    notes_file = home / "notes.txt"
+    if cmd == "check-and-refresh-gh":
+        before = gh_file.read_text(encoding="utf-8")
+        mail = mail_file.read_text(encoding="utf-8")
+        print("BEFORE=" + before.strip().replace("\\n", "|") + ";MAIL=" + mail.strip())
+        time.sleep(0.02)
+        gh_file.write_text("fixture:\\n  oauth_token: microvm-refreshed-v2\\n", encoding="utf-8")
+        notes_file.unlink()
+    print("debug1: client_input_channel_req: channel 0 rtype exit-status reply 0", file=log)
+sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        fake_ssh.chmod(0o755)
+
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}):
+            mgr = manager.MicroVmManager(plugin_data)
+            self.addCleanup(mgr.shutdown)
+            mgr.manage({
+                "action": "create",
+                "name": "credvm",
+                "storage_mode": "layerfs",
+                "network_mode": "user_nat",
+                "backend": "qemu-tcg",
+                "vcpus": 1,
+                "memory_mib": 256,
+                "disk_mib": 256,
+            })
+
+            # 2) Exec inside MicroVM sees WASI's exact gh + mail credentials and refreshes gh token!
+            res = mgr.exec_ssh({"name": "credvm", "command": "check-and-refresh-gh"})
+            self.assertEqual(res["ended"], "exited")
+            self.assertEqual(res["exit_code"], 0)
+            self.assertIn("wasi-tok-v1", res["stdout"])
+            self.assertIn("agent-demo", res["stdout"])
+
+            # 3) MicroVM's refresh and deletion are immediately persisted back in home.sqlite3!
+            refreshed_row = bridge.get(".config/gh/hosts.yml")
+            self.assertIsNotNone(refreshed_row)
+            self.assertEqual(refreshed_row["content_blob"], b"fixture:\n  oauth_token: microvm-refreshed-v2\n")
+            self.assertTrue(refreshed_row["is_secret_excluded"])
+            self.assertIsNone(bridge.get("notes.txt"))
+
+            # 4) Read-only status & lens surface unified subject_home without leaking secrets.
+            st = mgr.status("credvm")
+            self.assertEqual(st["subject_home"]["mount_tag"], "shenko_home")
+            self.assertGreaterEqual(st["subject_home"]["db_stats"]["secret_excluded_count"], 2)
+            page = server.render_page(mgr, {"locale": "zh-CN"})
+            _validate_lens_nodes(self, page["nodes"])
+            self.assertNotIn("microvm-refreshed-v2", json.dumps(page))
+            self.assertNotIn("wasi-tok-v1", json.dumps(page))
 
 
 if __name__ == "__main__":

@@ -20,8 +20,7 @@ Supports:
    - Produces:
        (a) Per-VM OpenSSH `ssh_config` used by `microvm.exec` (`vm-ssh`) and compatible with
            `plugins/ssh-hosts` (`Include` or opt-in sync).
-       (b) Exact `ssh-wasi` connection JSON + `wasi.exec:2` network grant tuple so WASI CLI
-           SSH can connect directly to the VM!
+       (b) SSH endpoint metadata. The management key stays in plugin data.
        (c) NoCloud cloud-init seed (`user-data`, `meta-data`, optional raw FAT/ISO seed image)
            that configures the guest user, SSH keys, `/shared` mount, and egress rules.
 """
@@ -34,12 +33,13 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import time
 from pathlib import Path
 from typing import Any
 
-from config import NetworkConfig, PluginConfig, detect_managed_home_dir, detect_shenko_data_dir, read_json, write_json
+from config import NetworkConfig, PluginConfig, resolve_subject_home, resolve_shared_dir, detect_shenko_data_dir, read_json, write_json
 
 DEFAULT_VM_USER = "shenko"
 DEFAULT_BLOCKED_LAN_CIDRS = (
@@ -167,10 +167,64 @@ def _build_cloud_init_user_data(
     host_pub_key: str,
     block_host_lan: bool,
     allow_lan_cidrs: list[str],
+    shared_in_home: bool,
 ) -> str:
     fw_script = _guest_firewall_script(block_host_lan, allow_lan_cidrs)
     indented_priv = "\n".join(f"      {line}" for line in host_priv_key.splitlines())
     indented_fw = "\n".join(f"      {line}" for line in fw_script.splitlines())
+    vm_home = f"/home/{vm_user}"
+    sshd_dropin = (
+        f"# Shenko unified subject home: keep AuthorizedKeysFile outside $HOME so mounting\n"
+        f"# shenko_home onto {vm_home} never breaks SSH StrictModes or key auth.\n"
+        f"AuthorizedKeysFile /etc/ssh/authorized_keys/%u\n"
+        f"SetEnv XDG_CONFIG_HOME={vm_home}/.config GH_CONFIG_DIR={vm_home}/.config/gh SHENKO_HOME={vm_home}\n"
+    )
+    indented_sshd = "\n".join(f"      {line}" for line in sshd_dropin.splitlines())
+    profile_script = (
+        "#!/bin/sh\n"
+        'export XDG_CONFIG_HOME="$HOME/.config"\n'
+        'export GH_CONFIG_DIR="$HOME/.config/gh"\n'
+        'export SHENKO_HOME="$HOME"\n'
+    )
+    indented_profile = "\n".join(f"      {line}" for line in profile_script.splitlines())
+    mount_script = (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        f"VM_USER='{vm_user}'\n"
+        f"VM_HOME='{vm_home}'\n"
+        "mkdir -p /etc/ssh/authorized_keys\n"
+        "chown root:root /etc/ssh/authorized_keys /etc/ssh/authorized_keys/$VM_USER\n"
+        "chmod 0755 /etc/ssh/authorized_keys\n"
+        "chmod 0644 /etc/ssh/authorized_keys/$VM_USER\n"
+        "if [ -f /etc/ssh/sshd_config ]; then\n"
+        "  if ! grep -q '^AuthorizedKeysFile /etc/ssh/authorized_keys/%u' /etc/ssh/sshd_config 2>/dev/null; then\n"
+        "    printf '\\nAuthorizedKeysFile /etc/ssh/authorized_keys/%%u\\n' >> /etc/ssh/sshd_config\n"
+        "  fi\n"
+        "fi\n"
+        "(systemctl reload ssh || systemctl reload sshd || rc-service sshd reload || kill -HUP $(cat /run/sshd.pid /var/run/sshd.pid 2>/dev/null) || true) 2>/dev/null || true\n"
+        'mkdir -p "$VM_HOME"\n'
+        'mount_share() {\n'
+        '  tag=$1 target=$2\n'
+        '  if mount -t 9p -o trans=virtio,version=9p2000.L,cache=none "$tag" "$target" 2>/dev/null; then\n'
+        '    fs=9p opts=trans=virtio,version=9p2000.L,cache=none\n'
+        '  else\n'
+        '    mount -t virtiofs "$tag" "$target" || exit 1\n'
+        '    fs=virtiofs opts=defaults\n'
+        '  fi\n'
+        '  sed -i "/^$tag[[:space:]]/d" /etc/fstab\n'
+        '  printf "%s %s %s %s 0 0\\n" "$tag" "$target" "$fs" "$opts" >> /etc/fstab\n'
+        '}\n'
+        'mount_share shenko_home "$VM_HOME"\n'
+    )
+    if shared_in_home:
+        mount_script += (
+            'mkdir -p "$VM_HOME/vm-shared"\n'
+            'if [ -d /shared ] && [ ! -L /shared ]; then rmdir /shared; fi\n'
+            'ln -sfn "$VM_HOME/vm-shared" /shared\n'
+        )
+    else:
+        mount_script += 'mkdir -p /shared\nmount_share shenko_shared /shared\n'
+    indented_mount = "\n".join(f"      {line}" for line in mount_script.splitlines())
     return (
         "#cloud-config\n"
         f"hostname: {vm_name}\n"
@@ -182,46 +236,86 @@ def _build_cloud_init_user_data(
         f"  ed25519_public: {host_pub_key}\n"
         "users:\n"
         f"  - name: {vm_user}\n"
+        f"    homedir: {vm_home}\n"
+        f"    uid: {os.getuid() or 1000}\n"
         "    shell: /bin/sh\n"
         "    sudo: ALL=(ALL) NOPASSWD:ALL\n"
         "    lock_passwd: true\n"
-        "    ssh_authorized_keys:\n"
-        f"      - {client_pub_key}\n"
         "write_files:\n"
+        f"  - path: /etc/ssh/authorized_keys/{vm_user}\n"
+        "    owner: root:root\n"
+        "    permissions: '0644'\n"
+        "    content: |\n"
+        f"      {client_pub_key}\n"
+        "  - path: /etc/ssh/sshd_config.d/99-shenko-home.conf\n"
+        "    owner: root:root\n"
+        "    permissions: '0644'\n"
+        "    content: |\n"
+        f"{indented_sshd}\n"
+        "  - path: /etc/profile.d/shenko-home.sh\n"
+        "    owner: root:root\n"
+        "    permissions: '0644'\n"
+        "    content: |\n"
+        f"{indented_profile}\n"
+        "  - path: /usr/local/sbin/shenko-mount-home.sh\n"
+        "    owner: root:root\n"
+        "    permissions: '0755'\n"
+        "    content: |\n"
+        f"{indented_mount}\n"
         "  - path: /usr/local/sbin/shenko-egress-guard.sh\n"
         "    permissions: '0755'\n"
         "    content: |\n"
         f"{indented_fw}\n"
         "runcmd:\n"
-        "  - mkdir -p /shared\n"
-        "  - mount -t 9p -o trans=virtio,version=9p2000.L shenko_shared /shared || mount -t virtiofs shenko_shared /shared || true\n"
+        "  - /usr/local/sbin/shenko-mount-home.sh\n"
         "  - /usr/local/sbin/shenko-egress-guard.sh || true\n"
     )
 
 
-def _try_build_nocloud_iso(seed_dir: Path) -> Path | None:
-    """Build a NoCloud ISO if mkisofs/genisoimage/xorriso is present, else return None."""
-    iso_path = seed_dir / "cidata.iso"
-    for tool in ("mkisofs", "genisoimage"):
-        exe = shutil.which(tool)
-        if exe:
-            res = subprocess.run(
-                [exe, "-output", str(iso_path), "-volid", "cidata", "-joliet", "-rock",
-                 str(seed_dir / "user-data"), str(seed_dir / "meta-data")],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            if res.returncode == 0 and iso_path.is_file():
-                return iso_path
-    xorriso = shutil.which("xorriso")
-    if xorriso:
-        res = subprocess.run(
-            [xorriso, "-as", "mkisofs", "-output", str(iso_path), "-V", "cidata", "-J", "-R",
-             str(seed_dir / "user-data"), str(seed_dir / "meta-data")],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        if res.returncode == 0 and iso_path.is_file():
-            return iso_path
-    return None
+def _build_nocloud_seed(seed_dir: Path) -> Path:
+    """生成仅含 user-data 和 meta-data 的 1.44 MiB FAT12 卷，无需挂载或外部制盘工具。"""
+    image = bytearray(2880 * 512)
+    label = b"CIDATA     "
+    # 每簇一个扇区，保留一个引导扇区、两份九扇区 FAT 和 224 项根目录。
+    struct.pack_into("<3s8sHBHBHHBHHHIIBBBI11s8s", image, 0,
+                     b"\xeb\x3c\x90", b"MSDOS5.0", 512, 1, 1, 2, 224, 2880, 0xf0,
+                     9, 18, 2, 0, 0, 0, 0, 0x29, 1, label, b"FAT12   ")
+    image[510:512] = b"\x55\xaa"
+    fat = bytearray(9 * 512)
+    fat[:3] = b"\xf0\xff\xff"
+    root = 19 * 512
+    struct.pack_into("<11sB", image, root, label, 8)
+    cluster = 2
+    for name, short in (("user-data", b"USER-D~1   "), ("meta-data", b"META-D~1   ")):
+        body = (seed_dir / name).read_bytes()
+        count = (len(body) + 511) // 512
+        if not count or cluster + count > 2849:
+            raise NetworkError("invalid NoCloud seed size")
+        # 两个固定文件名分别只需要一项 VFAT 长文件名记录。
+        checksum = 0
+        for byte in short:
+            checksum = (((checksum & 1) << 7) + (checksum >> 1) + byte) & 255
+        long = (name + "\0").encode("utf-16le").ljust(26, b"\xff")
+        root += 32
+        struct.pack_into("<B10sBBB12sH4s", image, root, 0x41, long[:10], 15, 0, checksum,
+                         long[10:22], 0, long[22:])
+        root += 32
+        struct.pack_into("<11sB14xHI", image, root, short, 0x20, cluster, len(body))
+        offset = (33 + cluster - 2) * 512
+        image[offset:offset + len(body)] = body
+        for n in range(cluster, cluster + count):
+            following = n + 1 if n + 1 < cluster + count else 0xfff
+            index = n * 3 // 2
+            value = following << (4 if n % 2 else 0)
+            fat[index] |= value & 255
+            fat[index + 1] = value >> 8
+        cluster += count
+    image[512:19 * 512] = fat * 2
+    path = seed_dir / "cidata.img"
+    with path.open("wb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(image)
+    return path
 
 
 class VirtualNetworkManager:
@@ -295,7 +389,10 @@ class VirtualNetworkManager:
         seed_dir = vm_ssh_dir / "seed"
         seed_dir.mkdir(parents=True, exist_ok=True)
         host_priv_text = Path(host_key_path).read_text(encoding="utf-8")
+        home = Path(resolve_subject_home(self.config, vm_user)["host_path"])
+        shared = Path(resolve_shared_dir(self.config)["host_path"])
         user_data = _build_cloud_init_user_data(
+            shared_in_home=shared == home / "vm-shared",
             vm_name=vm_name,
             vm_user=vm_user,
             client_pub_key=client_pub,
@@ -310,7 +407,7 @@ class VirtualNetworkManager:
             encoding="utf-8",
         )
         os.chmod(seed_dir / "user-data", 0o600)
-        seed_iso = _try_build_nocloud_iso(seed_dir)
+        seed_iso = _build_nocloud_seed(seed_dir)
 
         client_fp = "sha256:" + hashlib.sha256(client_pub.encode()).hexdigest()[:16]
         host_fp = "sha256:" + hashlib.sha256(host_pub.encode()).hexdigest()[:16]
@@ -354,8 +451,7 @@ class VirtualNetworkManager:
             "ssh_host_fingerprint": host_fp,
             "known_hosts_path": str(known_hosts),
             "seed_dir": str(seed_dir),
-            "seed_iso_path": str(seed_iso) if seed_iso else None,
-            "wasm_key_exported_path": None,
+            "seed_iso_path": str(seed_iso),
         }
         write_json(vm_ssh_dir / "endpoint.json", plan, mode=0o600)
         self._rebuild_combined_ssh_config()
@@ -373,35 +469,8 @@ class VirtualNetworkManager:
         os.chmod(combined, 0o600)
         return combined
 
-    def export_wasm_ssh_key(self, vm_name: str, net_plan: dict[str, Any]) -> dict[str, Any]:
-        """Export ONLY this VM's isolated client key into WASM's /home/.ssh/ (excluded from history).
-
-        Never touches host ~/.ssh or other VMs' keys.
-        """
-        managed_home = detect_managed_home_dir(self.config.data_dir)
-        if managed_home is not None:
-            target_dir = managed_home / ".ssh" / "microvm"
-            guest_key_path = f"/home/.ssh/microvm/{vm_name}_ed25519"
-        else:
-            target_dir = self.config.data_dir / "wasm-ssh-keys"
-            guest_key_path = f"/home/.ssh/microvm/{vm_name}_ed25519"
-
-        target_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(target_dir, 0o700)
-        src = Path(net_plan["ssh_private_key_path"])
-        dest = target_dir / f"{vm_name}_ed25519"
-        shutil.copy2(src, dest)
-        os.chmod(dest, 0o600)
-
-        return {
-            "host_key_path": str(dest),
-            "wasm_guest_key_path": guest_key_path,
-            "note": "Only this VM's isolated per-VM Ed25519 key was exported; host secrets remain untouched.",
-        }
-
-    def build_ssh_info(self, vm_name: str, net_plan: dict[str, Any], wasm_export: dict[str, Any] | None = None) -> dict[str, Any]:
+    def build_ssh_info(self, vm_name: str, net_plan: dict[str, Any]) -> dict[str, Any]:
         """Return complete SSH integration details for vm-ssh, plugins/ssh-hosts, and ssh-wasi."""
-        wasm_key = (wasm_export or {}).get("wasm_guest_key_path") or net_plan.get("wasm_key_exported_path")
         ssh_hosts_dir = None
         shenko_root = detect_shenko_data_dir(self.config.data_dir)
         if shenko_root is not None:
@@ -423,9 +492,9 @@ class VirtualNetworkManager:
                 "host": net_plan["ssh_host"],
                 "port": net_plan["ssh_host_port"],
                 "user": net_plan["ssh_user"],
-                "private_key": wasm_key or f"/home/.ssh/microvm/{vm_name}_ed25519",
+                "private_key": None,
                 "host_public_key": net_plan["ssh_host_public_key"],
-                "key_exported": bool(wasm_key),
+                "key_exported": False,
             },
             "wasi_exec_network_grant": {
                 "host": net_plan["ssh_host"],
@@ -439,8 +508,4 @@ class VirtualNetworkManager:
         vm_ssh_dir = self.ssh_root / vm_name
         if vm_ssh_dir.exists():
             shutil.rmtree(vm_ssh_dir, ignore_errors=True)
-        managed_home = detect_managed_home_dir(self.config.data_dir)
-        if managed_home is not None:
-            exported = managed_home / ".ssh" / "microvm" / f"{vm_name}_ed25519"
-            exported.unlink(missing_ok=True)
         self._rebuild_combined_ssh_config()

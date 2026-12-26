@@ -488,7 +488,8 @@ function ProjectionView({ projection, dispatch, demoData, inspectReasoning }: { 
             </InspectContext.Provider>}
           {/* Results of the reader's own acts (copied, rejected stale action…)
               are a quiet status line, not a floating toast. */}
-          <div className="statusline" role="status" aria-live="polite">{[resolveMessage(notice.props.text, projection.locale), conversations.error].filter(Boolean).join(' · ')}</div>
+          <div className="statusline" role="status" aria-live="polite">{[resolveMessage(notice.props.text, projection.locale), conversations.error,
+            nodes.tasks_surface?.props.error && t('tasks.retrying')].filter(Boolean).join(' · ')}</div>
         </main>
       </InspectorLayout>
 

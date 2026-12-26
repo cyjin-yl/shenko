@@ -114,7 +114,7 @@ try {
         identity: { agent_id: 'transport-observer', revision: 1, display_name: 'Transport observer', naming: 'explicit' }, step: 0 });
       else if (url.pathname === '/api/submissions') body = JSON.stringify({ available: true, subject_id: 'transport-observer', items: [], total: 0, has_older: false });
       else if (url.pathname === '/api/conversations') body = JSON.stringify({ available: true, messages: [] });
-      else if (url.pathname === '/api/tasks') body = JSON.stringify({ available: true, tasks: [] });
+      else if (url.pathname === '/api/tasks') body = JSON.stringify({ available: true, subject_id: 'transport-observer', items: [] });
       else if (url.pathname === '/api/playground') body = JSON.stringify({ available: true, artifacts: [] });
       else if (url.pathname === '/api/owner/state') body = JSON.stringify({ claimed: true });
       else if (url.pathname.startsWith('/api/')) body = JSON.stringify({ available: true, entries: [] });
