@@ -21,21 +21,17 @@ import { shadcnTreeRoot, shadcnTreeItem, shadcnTreeGroup } from '@proto.ui/proto
 import { ShadcnTabsRoot as TabsRoot } from '../generated/prototypes/ShadcnTabsRoot';
 import { ShadcnTabsList } from '../generated/prototypes/ShadcnTabsList';
 import { BaseTabsTrigger as TabsTrigger } from '../generated/prototypes/BaseTabsTrigger';
-import {
-  contextMenuRoot,
-  contextMenuTrigger,
-  contextMenuContent,
-  contextMenuItem,
-} from '@proto.ui/prototypes-shadcn/context-menu';
-import {
-  shadcnDropdownRoot,
-  shadcnDropdownTrigger,
-  shadcnDropdownContent,
-  shadcnDropdownItem,
-  dropdownGroup,
-  dropdownLabel,
-  dropdownSeparator,
-} from '@proto.ui/prototypes-shadcn/dropdown';
+import { MenuPanel } from '../generated/prototypes/MenuPanel';
+import { MenuRoot } from '../generated/prototypes/MenuRoot';
+import { MenuItem, type MenuItemHandle } from '../generated/prototypes/MenuItem';
+import { ContextMenuTrigger as ContextTrigger, type ContextMenuTriggerHandle } from '../generated/prototypes/ContextMenuTrigger';
+import { ContextMenuContent as ContextContent } from '../generated/prototypes/ContextMenuContent';
+import { DropdownTrigger as DropTrigger } from '../generated/prototypes/DropdownTrigger';
+import { DropdownContent as DropContent } from '../generated/prototypes/DropdownContent';
+import { DropdownGroup as DropGroup } from '../generated/prototypes/DropdownGroup';
+import { DropdownLabel as DropLabel } from '../generated/prototypes/DropdownLabel';
+import { DropdownSeparator as DropSeparator } from '../generated/prototypes/DropdownSeparator';
+import { bindContextMenuInput, menuSearchKey } from './menu-input';
 import type { ConnectionState } from './projection';
 import { Button as ShenkoButton, type ButtonProps as ShenkoButtonProps } from '../generated/prototypes/Button';
 import { Toggle as ShenkoToggle } from '../generated/prototypes/Toggle';
@@ -147,17 +143,56 @@ export const TreeRoot = adapt(shadcnTreeRoot);
 export const TreeItem = adapt(shadcnTreeItem);
 export const TreeGroup = adapt(shadcnTreeGroup);
 export type InspectorTreeHandle = ReactAdapterHandle<typeof shadcnTreeRoot>;
-export const ContextMenuRoot = adapt(contextMenuRoot);
-export const ContextMenuTrigger = adapt(contextMenuTrigger);
-export const ContextMenuContent = adapt(contextMenuContent);
-export const ContextMenuItem = adapt(contextMenuItem);
-export const DropdownRoot = adapt(shadcnDropdownRoot);
-export const DropdownTrigger = adapt(shadcnDropdownTrigger);
-export const DropdownContent = adapt(shadcnDropdownContent);
-export const DropdownItem = adapt(shadcnDropdownItem);
-export const DropdownGroup = adapt(dropdownGroup);
-export const DropdownLabel = adapt(dropdownLabel);
-export const DropdownSeparator = adapt(dropdownSeparator);
+
+type MenuPart = { styleProfile: 'rhea'; className?: string; children?: React.ReactNode };
+export function ContextMenuRoot({ children }: MenuPart) {
+  return <MenuRoot className="context-menu">{children}</MenuRoot>;
+}
+export function DropdownRoot({ children }: MenuPart) {
+  return <MenuRoot className="dropdown">{children}</MenuRoot>;
+}
+export function ContextMenuTrigger({ children, className }: MenuPart) {
+  const trigger = React.useRef<ContextMenuTriggerHandle>(null);
+  const host = React.useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    const target = host.current?.firstElementChild;
+    if (target instanceof HTMLElement) {
+      return bindContextMenuInput(target, (x, y, keyboard) => trigger.current?.showAt(x, y, keyboard));
+    }
+  }, []);
+  return <div ref={host} style={{ display: 'contents' }}>
+    <ContextTrigger ref={trigger} className={className}>{children}</ContextTrigger>
+  </div>;
+}
+export function DropdownTrigger({ children, className, 'aria-label': label }: MenuPart & { 'aria-label': string }) {
+  return <DropTrigger className={className} a11yLabel={label}>{children}</DropTrigger>;
+}
+function menuBounds({ availableHeight }: { availableHeight: number }) {
+  return { maxHeight: availableHeight > 0 ? `${availableHeight}px` : '100vh' };
+}
+export function ContextMenuContent({ styleProfile, ...props }: MenuPart) {
+  return <ContextContent className="widget-menu-layer" styleProjection={menuBounds}><MenuPanel {...props} /></ContextContent>;
+}
+export function DropdownContent({ styleProfile, align, sideOffset, ...props }: MenuPart & { align: 'end'; sideOffset: number }) {
+  return <DropContent align={align} sideOffset={sideOffset} className="widget-menu-layer" styleProjection={menuBounds}>
+    <MenuPanel {...props} />
+  </DropContent>;
+}
+export function ContextMenuItem({ textValue, styleProfile, ...props }: MenuPart & {
+  value: string; textValue: string; onSelect: () => void;
+}) {
+  const item = React.useRef<MenuItemHandle>(null);
+  return <MenuItem {...props} ref={item} searchKey={menuSearchKey(textValue || props.value)}
+    onPrintable={({ key }) => {
+      if (key.length !== 1) return;
+      const encoded = menuSearchKey(key);
+      item.current?.search(encoded, key.trim() === '', encoded.length > 4);
+    }} />;
+}
+export const DropdownItem = ContextMenuItem;
+export function DropdownGroup({ styleProfile, ...props }: MenuPart) { return <DropGroup {...props} />; }
+export function DropdownLabel({ styleProfile, ...props }: MenuPart) { return <DropLabel {...props} />; }
+export function DropdownSeparator({ className }: MenuPart) { return <DropSeparator className={className} />; }
 
 /** Scope bar backed by Proto-UI shadcn Tabs (roving arrow keys + ARIA tabs). */
 export function ScopeTabs<T extends string>({

@@ -340,12 +340,12 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 （`adapter-react`、`prototypes-shadcn`、`cli`）的版本，以及每一部分怎样实现。
 这里只写规则；历次升级的事实在 Git 历史与 `docs/evidence/`。
 
-**自己的控件。** `own_prototypes` 中的七个文件用 0.4 author API 编写，覆盖按钮、开关、折叠行（root/trigger/content）、消息气泡和连接状态。
+**自己的控件。** `own_prototypes` 中的十七个文件用 0.4 author API 编写，覆盖按钮、开关、折叠行（root/trigger/content）、消息气泡、连接状态和画板菜单。
 
-- 行为来自上游 base（`asButton`、`asToggle`、`asCollapsible*`）：按压、焦点、键盘、
-  无障碍名称与展开状态都由它负责。Shenko 的文件只声明用哪些样式，不重写行为。
+- 按钮、开关和折叠行的行为来自上游 base（`asButton`、`asToggle`、`asCollapsible*`）：按压、焦点、键盘、
+  无障碍名称与展开状态都由它负责。这几个文件只声明样式。
 - 样式是 `web/src/app.css` 里的类名。位置不同的外观用枚举 prop 表达（按钮的 `place`、
-  折叠行的 `kind`）；编译产物不接受任意 `className`。
+  折叠行的 `kind`）。菜单保留 `rhea` 外观与 `widget-menu-*` 类名。
 - `web/build.mjs` 在类型检查和打包之前，用 pin 里的 compiler 把它们编译成 React 源码，
   写到不入库的 `web/generated/prototypes/`。浏览器不导入 compiler；编译产物只带
   上游的小段支持代码（`packages/compiler/src/support`）。
@@ -354,7 +354,9 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 
 **上游 family。** 目标是所有组件都由 0.4 alpha compiler 预编译。Input、Textarea、Card、ToggleGroup、Liquid Glass Button 和 Tabs 已走编译产物。Tabs 的 Root、List 用 shadcn，Trigger 用官方 Base，三者共用同一份 Base 上下文。Root、List 显式选择 `rhea`，Trigger 的外观由 `.scope-item` 与 `aria-selected` 决定。
 
-固定提交上仍无法整组编译的六个家族及首条诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。其中四个本地视口源由 `realisation.adapted_variants` 记录摘要，仍由各自的 ScrollArea 和 MessageScroller 管理。`compiler.runtime_imported` 只表示浏览器没有加载编译器本体，`adoption.runtime` 单独记录浏览器是否导入 React Adapter。同一个 family 的部件不能一半编译、一半走 adapter，因为它们共享上下文。
+**画板菜单。** Playground 的右键菜单与操作下拉菜单都由原生 0.4 组件实现。宿主提供指针与长按坐标、键盘输入和标签的小写 UTF-16 编码。各 Root 独立处理焦点、选择和 400 ms 的键入缓冲。菜单支持首尾、上下方向键、Enter、Escape、Tab 和外部按压。右键菜单使用视口坐标，下拉菜单对齐触发器末端并留出 4 px。两者均保留边界避让和菜单的可访问关系。移植依据见决定 0010 §5。
+
+仍用 Adapter 的四个家族及原始诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。其中四个本地视口源由 `realisation.adapted_variants` 记录摘要，仍由各自的 ScrollArea 和 MessageScroller 管理。`compiler.runtime_imported` 只表示浏览器没有加载编译器本体，`adoption.runtime` 单独记录浏览器是否导入 React Adapter。同一个 family 的部件不能一半编译、一半走 adapter，因为它们共享上下文。
 adapter 的焦点范围只认识 adapter 控件，所以编译控件不放进 adapter 的抽屉或对话框；
 模态面板用浏览器原生 `<dialog>`（`ui-kit.tsx` 的 `Sheet`）：焦点留在面板内、页面不可操作、
 Esc 关闭、焦点归还，都由浏览器负责。

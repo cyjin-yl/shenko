@@ -1,6 +1,9 @@
 {
   "extends": "../tsconfig.json",
   "compilerOptions": {
+    "paths": {
+      "@proto.ui/authoring": ["../node_modules/@proto.ui/compiler/prelude/authoring.d.ts"]
+    },
     "customConditions": [
       "proto"
     ]
