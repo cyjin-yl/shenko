@@ -60,6 +60,37 @@ test('key anchors preserve mounted rows across prepends and keep following the t
   assert.deepEqual(windowFor.resolveWindow(items(['a', 'd', 'e']), anchor), { start: 1, end: 3 });
 });
 
+test('selection endpoints stay mounted as separate segments without mounting the gap', () => {
+  assert.deepEqual(windowFor.windowSegments({ start: 3, end: 5 }, 8, [0, 2, 4, 7, 99, -1, 2.5]), [
+    { start: 0, end: 1 },
+    { start: 2, end: 5 },
+    { start: 7, end: 8 },
+  ]);
+  assert.deepEqual(windowFor.windowSegments({ start: 2, end: 4 }, 5, [3]), [{ start: 2, end: 4 }]);
+  assert.deepEqual(windowFor.windowSegments({ start: 0, end: 0 }, 0, [0]), []);
+  const prefix = windowFor.prefixOffsets([10, 20, 30, 40, 50, 60, 70, 80]);
+  const segments = windowFor.windowSegments({ start: 3, end: 5 }, 8, [0, 2, 7]);
+  assert.deepEqual(windowFor.segmentGaps(prefix, 8, segments), {
+    before: [0, 20, 130],
+    after: 0,
+  });
+  const spaced = windowFor.spacerHeights(prefix, 8, { start: 1, end: 3 });
+  assert.deepEqual(windowFor.segmentGaps(prefix, 8, [{ start: 1, end: 3 }]), {
+    before: [spaced.top],
+    after: spaced.bottom,
+  });
+});
+
+test('reveal adoption keeps an out-of-window target anchored after the request clears', () => {
+  const items = ['a', 'b', 'c', 'd', 'e'].map((key) => ({ key }));
+  const index = new Map(items.map((item, position) => [item.key, position]));
+  const anchor = windowFor.windowAnchor(items, { start: 3, end: 5 });
+  const adopted = windowFor.adoptRevealAnchor(items, anchor, 1, index);
+  assert.deepEqual(adopted, { startKey: 'b', endKey: 'b', tail: false, count: 1 });
+  assert.deepEqual(windowFor.resolveWindow(items, adopted, index), { start: 1, end: 2 });
+  assert.deepEqual(windowFor.adoptRevealAnchor(items, anchor, 4, index), anchor);
+});
+
 test('reveal keeps an out-of-window target mounted and spacers retain total height', () => {
   const prefix = windowFor.prefixOffsets([10, 20, 30, 40, 50]);
   assert.deepEqual(windowFor.includeIndex({ start: 2, end: 4 }, 5, 1), { start: 1, end: 2 });

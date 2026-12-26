@@ -125,11 +125,80 @@ export function windowAnchor(items: readonly KeyedItem[], range: WindowRange): W
   };
 }
 
-/** Keep the target mounted when a reveal request names a row outside the window. */
+/**
+ * Keep the target mounted when a reveal request names a row outside the window.
+ */
 export function includeIndex(range: WindowRange, total: number, index: number): WindowRange {
   if (index < 0 || index >= total) return range;
   if (index >= range.start && index < range.end) return range;
   return { start: index, end: index + 1 };
+}
+
+/**
+ * Adopt an active reveal target as the persistent window anchor. Once the
+ * reveal request clears, the target row stays mounted instead of falling back
+ * to the previous anchor and dropping focus.
+ */
+export function adoptRevealAnchor(
+  items: readonly KeyedItem[],
+  anchor: WindowAnchor | null,
+  index: number,
+  indexByKey?: ReadonlyMap<string, number>,
+): WindowAnchor {
+  const resolved = resolveWindow(items, anchor, indexByKey);
+  return windowAnchor(items, includeIndex(resolved, items.length, index));
+}
+
+/**
+ * Mounted row segments: the visible range plus individually pinned indices
+ * such as active text-selection endpoints. Pinned rows outside the range stay
+ * mounted as separate segments so a selection spanning far-apart rows never
+ * forces every row in between to mount.
+ */
+export function windowSegments(
+  range: WindowRange,
+  total: number,
+  pinned: readonly number[] = [],
+): WindowRange[] {
+  const length = Math.max(0, Math.floor(Number.isFinite(total) ? total : 0));
+  const start = Math.max(0, Math.min(length, Math.floor(Number.isFinite(range.start) ? range.start : 0)));
+  const end = Math.max(start, Math.min(length, Math.floor(Number.isFinite(range.end) ? range.end : start)));
+  const intervals: WindowRange[] = [];
+  if (end > start) intervals.push({ start, end });
+  for (const value of pinned) {
+    if (!Number.isInteger(value) || value < 0 || value >= length) continue;
+    intervals.push({ start: value, end: value + 1 });
+  }
+  intervals.sort((left, right) => left.start - right.start || left.end - right.end);
+  const segments: WindowRange[] = [];
+  for (const interval of intervals) {
+    const last = segments[segments.length - 1];
+    if (last && interval.start <= last.end) {
+      if (interval.end > last.end) last.end = interval.end;
+    } else {
+      segments.push({ ...interval });
+    }
+  }
+  return segments;
+}
+
+/** Vertical spacer heights before each mounted segment and after the last one. */
+export function segmentGaps(
+  prefix: readonly number[],
+  total: number,
+  segments: readonly WindowRange[],
+): { before: number[]; after: number } {
+  const length = Math.max(0, Math.min(total, prefix.length - 1));
+  const before: number[] = [];
+  let cursor = 0;
+  for (const segment of segments) {
+    const start = Math.max(0, Math.min(length, segment.start));
+    const end = Math.max(start, Math.min(length, segment.end));
+    before.push(Math.max(0, (prefix[start] ?? 0) - (prefix[cursor] ?? 0)));
+    cursor = Math.max(cursor, end);
+  }
+  const all = prefix[length] ?? 0;
+  return { before, after: Math.max(0, all - (prefix[cursor] ?? 0)) };
 }
 
 export function spacerHeights(
