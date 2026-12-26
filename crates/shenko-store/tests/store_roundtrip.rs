@@ -6882,14 +6882,15 @@ fn history_lookups_by_agent_and_task_use_indexes() {
 fn cross_step_undisposed_inputs_reuse_single_session_event_row() -> Result<()> {
     use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}};
     let (dir, store, agent) = initialized_subject();
-    let event = |kind, source: &str| InboxEvent {
-        event_id: EntityId::new(), kind, source: source.into(),
+    let user = InboxEvent {
+        event_id: EntityId::new(), kind: InboxEventKind::Message, source: "test-channel".into(),
         payload: serde_json::json!({"text": "facts fixture"}), created_at: chrono::Utc::now(),
     };
-    let user = event(InboxEventKind::Message, "test-channel");
-    let result = event(InboxEventKind::TaskResult, "test-child");
     store.retain_inbox_event(agent, &user)?;
-    store.retain_inbox_event(agent, &result)?;
+    let claim = claimed_native_task(&store, agent);
+    let (operation, _) = native_t2_evidence(&store, &claim)?;
+    let t2 = store.complete_native_task(&claim, &operation)?.context("native T2 result")?;
+    let result = store.inbox_event_original(agent, t2.result_id)?.context("T2 inbox projection")?;
     let inputs = [(&user, "user"), (&result, "tool_result")].map(|(item, kind)| {
         shenko_store::SubjectHistoryInput {
             event_id: item.event_id,
