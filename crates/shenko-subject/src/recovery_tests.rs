@@ -5650,6 +5650,9 @@ fn native_call(
                 arguments["reply_to_message_id"] =
                     serde_json::to_value(&target.reply_to_message_id).ok()?;
             }
+            if tool.parameters["properties"].get("mention_all").is_some() && target.mention_all {
+                arguments["mention_all"] = serde_json::json!(true);
+            }
             Some((tool.name.clone(), arguments))
         }
         shenko_types::output::OutputAction::Delegate {
@@ -10865,6 +10868,7 @@ fn resolve_publication_with_e1(
                 retcode: 0,
                 accepted: true,
                 provider_message_id: Some(provider_msg_id.into()),
+                detail: None,
                 raw: serde_json::json!({"id": provider_msg_id}),
                 observed_at: chrono::Utc::now(),
             },

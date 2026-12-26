@@ -128,6 +128,7 @@ impl EncounterChannel {
                 rich_text: false,
                 message_reference: false,
                 send_image: false,
+                mention_all: false,
                 attachments: false,
                 edit: false,
                 retract: false,
