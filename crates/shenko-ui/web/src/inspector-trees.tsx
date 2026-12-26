@@ -133,18 +133,18 @@ function delegationThreadId(task: TaskSummary): string | undefined {
     : `delegation:${task.task_id}`;
 }
 
-/** Detect any structural defect so invalid graphs pass unchanged to public Tree. */
-function hasGraphDefect(tasks: readonly TaskSummary[]): boolean {
+/** 分组前与渲染前检查同一份原始关系，不能用有限的 DOM 遍历结果判定图有效。 */
+function hasGraphDefect(entries: readonly Pick<HierarchyEntry, 'key' | 'parentKey'>[]): boolean {
   const ids = new Set<string>();
-  for (const task of tasks) {
-    if (!task.task_id || ids.has(task.task_id)) return true;
-    ids.add(task.task_id);
+  for (const entry of entries) {
+    if (!entry.key || ids.has(entry.key)) return true;
+    ids.add(entry.key);
   }
   const parentOf = new Map<string, string>();
-  for (const task of tasks) {
-    if (task.parent_task_id) {
-      if (!ids.has(task.parent_task_id)) return true;
-      parentOf.set(task.task_id, task.parent_task_id);
+  for (const entry of entries) {
+    if (entry.parentKey) {
+      if (!ids.has(entry.parentKey)) return true;
+      parentOf.set(entry.key, entry.parentKey);
     }
   }
   const mark = new Map<string, 1 | 2>();
@@ -179,7 +179,7 @@ function partitionTasksByHorizon(tasks: readonly TaskSummary[], supersededRoots:
     const ts = taskTimestamp(task);
     if (Number.isFinite(ts) && (newestMs === null || ts > newestMs)) newestMs = ts;
   }
-  if (newestMs === null || hasGraphDefect(tasks)) {
+  if (newestMs === null || hasGraphDefect(tasks.map(task => ({ key: task.task_id, parentKey: task.parent_task_id ?? undefined })))) {
     return { recent: [...tasks], dormant: [], newestMs };
   }
   const byId = new Map(tasks.map((task) => [task.task_id, task]));
@@ -348,6 +348,20 @@ function InspectorHierarchy<T extends HierarchyEntry>({
   )], [entries]);
   const expanded = React.useMemo(() => parents.filter(key => !collapsed.has(key)), [parents, collapsed]);
   const presented = React.useMemo(() => presentHierarchy(entries), [entries]);
+  const invalid = React.useMemo(() => hasGraphDefect(entries), [entries]);
+  const { visibleKeys, hiddenBy } = React.useMemo(() => {
+    const visibleKeys: string[] = [];
+    const hiddenBy = new Map<string, string>();
+    const visit = (nodes: PresentedHierarchy<T>[], ancestor: string) => {
+      for (const { entry, children } of nodes) {
+        if (ancestor) hiddenBy.set(entry.key, ancestor);
+        else visibleKeys.push(entry.key);
+        visit(children, ancestor || (collapsed.has(entry.key) ? entry.key : ''));
+      }
+    };
+    if (!invalid) visit(presented, '');
+    return { visibleKeys, hiddenBy };
+  }, [presented, collapsed, invalid]);
   React.useLayoutEffect(() => {
     alive.current = true;
     return () => { alive.current = false; };
@@ -361,38 +375,49 @@ function InspectorHierarchy<T extends HierarchyEntry>({
     if (snapshot.entries.some((item) => item.parentKey === value)) {
       const instance = root.current;
       if (!instance) return;
-      const disclose = () => {
-        const exposes = instance.getExposes();
-        exposes.requestExpanded(value, !exposes.getExpandedKeys().includes(value));
-      };
-      if (instance.invokeInCallbackScope) instance.invokeInCallbackScope(disclose);
-      else disclose();
+      const exposes = instance.getExposes();
+      exposes.requestExpanded(value, !exposes.getExpandedKeys().includes(value));
     }
     snapshot.onActivate(entry);
   };
-  const render = (node: PresentedHierarchy<T>): React.ReactNode => (
+  const render = (nodes: PresentedHierarchy<T>[], level: number): React.ReactNode => nodes.map((node, index) => (
     <React.Fragment key={node.reactKey}>
       <TreeItem
         className="inspector-tree-item"
         styleProfile="rhea"
         appearance="embedded"
         nodeKey={node.entry.key}
-        parentKey={node.entry.parentKey}
-        textValue={node.entry.label}
+        parentKey={node.entry.parentKey ?? ''}
+        relationshipKey={node.reactKey}
+        textValue={node.entry.label || node.entry.key}
+        level={level}
+        hidden={invalid || hiddenBy.has(node.entry.key)}
+        visibleAncestor={hiddenBy.get(node.entry.key) ?? ''}
+        branch={node.children.length > 0}
+        expanded={!collapsed.has(node.entry.key)}
       >
         <span className="inspector-tree-caret" aria-hidden="true">
           {node.children.length ? <Icon name="chevron" size={14} /> : <span />}
         </span>
-        <span className="inspector-tree-label" data-entry-key={node.entry.key}>{renderLabel?.(node.entry) ?? node.entry.label}</span>
+        <span className="inspector-tree-label" data-entry-key={node.entry.key} ref={(label) => {
+          // 0.4 的可访问状态缺少同级序号与总数，叶项也不能声明布尔 expanded。
+          const item = label?.parentElement;
+          if (!item) return;
+          item.setAttribute('aria-posinset', String(index + 1));
+          item.setAttribute('aria-setsize', String(nodes.length));
+          if (node.children.length) item.setAttribute('aria-expanded', String(!collapsed.has(node.entry.key)));
+          else item.removeAttribute('aria-expanded');
+        }}>{renderLabel?.(node.entry) ?? node.entry.label}</span>
         <span className="inspector-tree-meta">{renderMetadata(node.entry)}</span>
       </TreeItem>
       {node.children.length > 0 && (
-        <TreeGroup className="inspector-tree-group" nodeKey={node.entry.key}>
-          {node.children.map(render)}
+        <TreeGroup className="inspector-tree-group" nodeKey={node.reactKey}
+          hidden={invalid || hiddenBy.has(node.entry.key) || collapsed.has(node.entry.key)}>
+          {render(node.children, level + 1)}
         </TreeGroup>
       )}
     </React.Fragment>
-  );
+  ));
   return <section className="inspector-hierarchy" data-tree-domain={domain}>
     <TreeRoot
       ref={root}
@@ -402,14 +427,17 @@ function InspectorHierarchy<T extends HierarchyEntry>({
       a11yLabel={label}
       value=""
       expandedKeys={expanded}
+      invalid={invalid}
+      firstKey={visibleKeys[0] ?? ''}
+      visibleKeys={visibleKeys}
       onValueChange={activate}
-      onExpandedChange={({ expandedKeys }: { expandedKeys: string[] }) => {
+      onExpandedChange={({ expandedKeys }) => {
         if (!alive.current) return;
         const open = new Set(expandedKeys);
         setCollapsed(new Set(parents.filter(key => !open.has(key))));
       }}
     >
-      {presented.map(render)}
+      {render(presented, 1)}
     </TreeRoot>
     <p className="inspector-tree-invalid" role="status">{t('tree.invalid')}</p>
   </section>;

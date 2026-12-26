@@ -10,7 +10,7 @@
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
       "receipt_path": "/work/base/upstream-build.json",
-      "receipt_sha256": "b5f31087b36c3865674954fd44b8ccc27fab957fa0d6584a427803c03cd90b87"
+      "receipt_sha256": "381703e21fa7a5562bb61cb37f302e48f97c629dec1bf31f8ef2585163e49253"
     }
   },
   "packages": [
@@ -22,7 +22,6 @@
     "scroll-area",
     "message-scroller",
     "resizable",
-    "tree",
     "context-menu",
     "dropdown"
   ],
@@ -69,6 +68,24 @@
         "owner": "shenko",
         "source": "prototypes/transport-badge.proto.ts",
         "source_sha256": "0c32ac93bc7848338b3733a3450b4ee8b14033a443f6e35dfda88fdc42330b33"
+      },
+      {
+        "prototype": "tree-root",
+        "owner": "shenko",
+        "source": "prototypes/tree-root.proto.ts",
+        "source_sha256": "c436d1c3bb431f49697f356c58e724f486e9ff19d76158bf6e23da09b5958359"
+      },
+      {
+        "prototype": "tree-item",
+        "owner": "shenko",
+        "source": "prototypes/tree-item.proto.ts",
+        "source_sha256": "39c42eefb35ceb95a22c13b4fc5e66d12bfafc62d40942158100360508a3b199"
+      },
+      {
+        "prototype": "tree-group",
+        "owner": "shenko",
+        "source": "prototypes/tree-group.proto.ts",
+        "source_sha256": "4d3f67a41d75f3f2ebbc7ce7fee1c2f360bebe9fd48986b33d225fe568a24860"
       },
       {
         "prototype": "liquid-glass-button",
@@ -166,9 +183,6 @@
         "family": "resizable"
       },
       {
-        "family": "tree"
-      },
-      {
         "family": "context-menu"
       },
       {
@@ -204,7 +218,7 @@
   },
   "adoption": {
     "runtime": "@proto.ui/adapter-react",
-    "browser_inputs": 630,
+    "browser_inputs": 627,
     "compiled_runtime_inputs": [],
     "style_profile": "rhea (explicit); no Shadow split profile",
     "source_assets": [
@@ -212,7 +226,6 @@
       "packages/prototypes/shadcn/dist/scroll-area/index.js",
       "packages/prototypes/shadcn/dist/message-scroller/index.js",
       "packages/prototypes/shadcn/dist/resizable/index.js",
-      "packages/prototypes/shadcn/dist/tree/index.js",
       "packages/prototypes/shadcn/dist/context-menu/index.js",
       "packages/prototypes/shadcn/dist/dropdown/index.js",
       "packages/cli/bin/proto-ui.js",
@@ -229,7 +242,7 @@
   "compiler": {
     "status": "compiled",
     "runtime_imported": false,
-    "note": "The pinned 0.4 compiler builds Shenko controls, Input, Textarea, Card, ToggleGroup, Tabs (shadcn Root and List, Base Trigger) and Liquid Glass Button. The remaining runtime families are listed in realisation.adapter."
+    "note": "The pinned 0.4 compiler builds Shenko controls and Tree, Input, Textarea, Card, ToggleGroup, Tabs (shadcn Root and List, Base Trigger) and Liquid Glass Button. The remaining runtime families are listed in realisation.adapter."
   },
   "toolchain": {
     "node": "v24.22.1",
@@ -238,16 +251,16 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/work/release/crates/shenko-ui/web",
-  "built_at": "2026-12-26T09:40:07.274Z",
+  "web_root": "/work/tree/crates/shenko-ui/web",
+  "built_at": "2026-12-26T10:57:56.655Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1577156,
-      "sha256": "f6a8b309587e94e184522c2eda4bbb0cf860eaa2595f9ae25a749a0e1f9d129a"
+      "bytes": 1565946,
+      "sha256": "9c957762c74972f57213bc2feb61a6964693de647d038726ca43067ea15609ad"
     },
     "chunks/chunk-736MLLI7.js": {
       "bytes": 84736,
@@ -258,8 +271,8 @@
       "sha256": "a0c038c728156d370a9ae0a27a42104da27e082182df1edac6b108eb3c8c1d04"
     },
     "app.css": {
-      "bytes": 112310,
-      "sha256": "42af0da75a2c5f4bd3a17a2b474a559e3d386c249ce0ea9f8c8ba702b667c368"
+      "bytes": 113207,
+      "sha256": "fcf21dad79895283f1143b638bf2a1c727f1a03e46443b3d886a44016591cb37"
     },
     "proto-ui-style.css": {
       "bytes": 294,
