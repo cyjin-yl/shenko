@@ -1115,10 +1115,20 @@ impl Store {
                 || already_parked(&task, reason, retryable)
             { return Ok(false); }
         }
-        let authority = self.reserve_task_control(task_id, "park", &serde_json::json!({
-            "kind":"native.park", "task_id":task_id, "expected_revision":expected_revision,
-            "reason":reason, "detail":detail, "retryable":retryable,
-        }))?;
+        // 同步 T2 已有持久 claim。只有准入前的主体头推进允许重新准备 park，
+        // 每次仍须消费原任务修订，不能替后来的持有者停放或重试实际写入。
+        let Some(authority) = crate::native_transition::with_current_head(|| {
+            if !self.has_commit_authority() { return self.reserve_authority().map(Some); }
+            let key = format!("task/{task_id}/park/{}", expected_revision.0);
+            let (head, position) = self.task_admission_position(task_id, key)?;
+            if position.expected_tasks.first().is_none_or(|task| task.record_revision != expected_revision) {
+                return Ok(None);
+            }
+            self.reserve_admission(&head, position, &serde_json::json!({
+                "kind":"native.park", "task_id":task_id, "expected_revision":expected_revision,
+                "reason":reason, "detail":detail, "retryable":retryable,
+            })).map(Some)
+        })? else { return Ok(false); };
         authority.with_mutation(&self.ledger,
             || {
                 let mut conn = self.ledger.conn.lock();
