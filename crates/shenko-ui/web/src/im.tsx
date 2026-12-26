@@ -688,7 +688,7 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
   }
 }
 
-export function Messages({ messages, viewer, group, renderAttachment, emit, onOpenInspect }: {
+const MessagesImpl = function Messages({ messages, viewer, group, renderAttachment, emit, onOpenInspect }: {
   messages: ThreadMessage[];
   viewer: string;
   group: boolean;
@@ -731,7 +731,21 @@ export function Messages({ messages, viewer, group, renderAttachment, emit, onOp
     />);
   });
   return <>{out}</>;
-}
+};
+
+/** Skip the list rebuild when a parent update leaves every visible row equal.
+ * Rows that host an attachment node keep rendering so their host callback can
+ * change; ordinary text rows do not read `renderAttachment` at all. */
+export const Messages = React.memo(MessagesImpl, (previous, next) => {
+  if (
+    previous.viewer !== next.viewer
+    || previous.group !== next.group
+    || previous.emit !== next.emit
+    || previous.onOpenInspect !== next.onOpenInspect
+  ) return false;
+  if (previous.messages.some(isNodeOnly) || next.messages.some(isNodeOnly)) return false;
+  return sameThreadMessages(previous.messages, next.messages);
+});
 
 const localTimestamp = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
 
