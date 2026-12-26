@@ -1,9 +1,9 @@
 //! 先逐行计费，所有区间通过后才复用单页的 8 位索引缓冲。
 mod font;
 mod style;
-mod thumbnail;
 #[cfg(test)]
 mod tests;
+mod thumbnail;
 
 use crate::SnapConfig;
 use shenko_context_policy::HistoryImage;
