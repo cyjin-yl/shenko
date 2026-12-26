@@ -16,7 +16,4 @@ export const RESIZABLE = createAnatomyFamily('shenko-resizable', {
 export const SPLIT = createContextKey<{
   primary: number;
   minimum: number;
-  disabled: boolean;
-  extent: number;
-  separatorWidth: number;
 }>('shenko-resizable');

@@ -150,8 +150,6 @@ type ResizeProps = ResizeHost & Pick<ResizableRootProps, 'disabled' | 'onSizesCh
   orientation: 'horizontal';
   sizes: readonly [number, number];
   constraints: readonly ResizablePanelConstraint[];
-  extent: number;
-  separatorWidth: number;
 };
 
 // Inspector 只使用水平双栏，左栏常驻，右栏可折叠至 0。约束取两栏展开区间的交集。
@@ -181,8 +179,10 @@ export function ResizablePanel({ index, hostClassName, children }: ResizeHost & 
     styleProjection={({ size }) => ({ flexBasis: `${size}%` })}>{children}</CompiledResizablePanel>;
 }
 
-export function ResizableHandle({ hostClassName, withHandle }: ResizeHost & { index: 0; withHandle?: boolean }) {
-  return <CompiledResizableHandle className={hostClassName}>
+export function ResizableHandle({ hostClassName, withHandle, disabled, extent, separatorWidth }: ResizeHost & {
+  index: 0; withHandle?: boolean; disabled: boolean; extent: number; separatorWidth: number;
+}) {
+  return <CompiledResizableHandle className={hostClassName} disabled={disabled} extent={extent} separatorWidth={separatorWidth}>
     <span className="resize-hit" aria-hidden="true" />
     {withHandle && <span className="resize-grip" aria-hidden="true" />}
   </CompiledResizableHandle>;

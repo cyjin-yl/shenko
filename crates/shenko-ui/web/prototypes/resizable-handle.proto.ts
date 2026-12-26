@@ -6,10 +6,14 @@ export default definePrototype({
   setup(def) {
     def.anatomy.claim(RESIZABLE, { role: 'handle' });
     const split = def.context.consume(SPLIT);
-    const disabled = def.derive('disabled', (read) => read.get(split).disabled);
-    const extent = def.derive('extent', (read) => read.get(split).extent);
+    // Root 可能先于仍有焦点的 Handle 释放。失焦时轴输入仍会发布几何信息，须从 Handle 自身读取。
+    const props = def.props.define({
+      disabled: { type: 'boolean', default: false },
+      extent: { type: 'number', default: 0 },
+      separatorWidth: { type: 'number', default: 0 },
+    });
     const focus = asFocusable();
-    focus.configure({ disabled });
+    focus.configure({ disabled: props.disabled });
     const a = asAccessible();
     a.role('separator');
     a.name('Resize panels');
@@ -17,24 +21,23 @@ export default definePrototype({
     a.state('valueNow', def.derive('value', (read) => read.get(split).primary));
     a.state('valueMin', def.derive('minimum', (read) => read.get(split).minimum));
     a.state('valueMax', def.derive('maximum', () => 100));
-    a.state('disabled', disabled);
+    a.state('disabled', props.disabled);
     const start = def.state.define<number>('start', { initialize: () => 0 });
     const drag = def.action<[AxisSample], void>('drag', (run, sample) => {
-      const layout = run.get(split);
-      if (layout.disabled || layout.extent <= 0 || sample.phase === 'cancel') return;
+      if (sample.phase === 'cancel' || run.get(props.disabled) || run.get(props.extent) <= 0) return;
       if (sample.phase === 'start') {
-        run.set(start, layout.primary);
+        run.set(start, run.get(split).primary);
         return;
       }
       // 0.4 axis 按输入宿主宽度归一化。用实测分隔条宽度还原位移，再除以两栏净宽。
-      const requested = run.get(start) + sample.totalX * layout.separatorWidth / layout.extent * 100;
+      const requested = run.get(start) + sample.totalX * run.get(props.separatorWidth) / run.get(props.extent) * 100;
       const roots = run.anatomy.order.partsOf(RESIZABLE, 'root');
       if (roots.length > 0) roots.at(0).call('requestSizes', requested, sample.phase === 'end');
     });
-    def.view.axis({ mode: 'horizontal', disabled, epoch: extent, contactBasis: 'cancel-on-extent-change', onSample: drag });
+    def.view.axis({ mode: 'horizontal', disabled: props.disabled, epoch: props.extent, contactBasis: 'cancel-on-extent-change', onSample: drag });
     const resize = def.action<[KeyFacts], void>('resize', (run, event) => {
       const layout = run.get(split);
-      if (!run.get(focus.focused) || layout.disabled || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (!run.get(focus.focused) || run.get(props.disabled) || event.altKey || event.ctrlKey || event.metaKey) return;
       if (event.key !== 'Home' && event.key !== 'End' && event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       const step = event.shiftKey ? 10 : 1;
       const requested = event.key === 'Home' ? layout.minimum : event.key === 'End' ? 100
@@ -48,6 +51,6 @@ export default definePrototype({
     });
     def.rule({ when: (read) => read.get(focus.focusVisible), style: tw('resize-focus-visible') });
     def.expose.state('focusVisible', focus.focusVisible);
-    return (r) => r.el('div', { tabIndex: r.get(disabled) ? -1 : 0 }, [r.slot()]);
+    return (r) => r.el('div', { tabIndex: r.get(props.disabled) ? -1 : 0 }, [r.slot()]);
   },
 });

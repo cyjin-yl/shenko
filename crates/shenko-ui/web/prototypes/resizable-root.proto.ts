@@ -10,15 +10,10 @@ export default definePrototype({
       minimum: { type: 'number', default: 0 },
       maximumExpanded: { type: 'number', default: 100 },
       disabled: { type: 'boolean', default: false },
-      extent: { type: 'number', default: 0 },
-      separatorWidth: { type: 'number', default: 0 },
     });
     def.context.provide(SPLIT, (read) => ({
       primary: read.get(props.primary),
       minimum: read.get(props.minimum),
-      disabled: read.get(props.disabled),
-      extent: read.get(props.extent),
-      separatorWidth: read.get(props.separatorWidth),
     }));
     const sizesChange = def.expose.event<{ sizes: number[] }>('sizesChange');
     const sizesCommit = def.expose.event<{ sizes: number[] }>('sizesCommit');

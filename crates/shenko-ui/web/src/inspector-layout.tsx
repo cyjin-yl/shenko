@@ -202,15 +202,14 @@ export function InspectorLayout({ openId, title, subtitle, inspector, onClose, c
         styleProfile="rhea"
         orientation="horizontal"
         sizes={sizes}
-        extent={layout?.extent ?? 0}
-        separatorWidth={measurement?.separatorWidth ?? 0}
         constraints={wide ? layout?.constraints ?? INITIAL_CONSTRAINTS : INITIAL_CONSTRAINTS}
         disabled={!enabled}
         onSizesChange={change}
         onSizesCommit={commit}
       >
         <ResizablePanel index={0} hostClassName="inspector-stream-pane">{children}</ResizablePanel>
-        <ResizableHandle key={openId ?? 'closed'} index={0} withHandle hostClassName="inspector-resize-handle" />
+        <ResizableHandle key={openId ?? 'closed'} index={0} withHandle hostClassName="inspector-resize-handle"
+          disabled={!enabled} extent={layout?.extent ?? 0} separatorWidth={measurement?.separatorWidth ?? 0} />
         <ResizablePanel index={1} hostClassName="inspector-lens-pane">
           <aside className="lens" hidden={openId === null || collapsed} aria-label={openId === null ? undefined : title}>
             <div className="lens-head">

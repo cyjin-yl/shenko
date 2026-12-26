@@ -92,4 +92,4 @@ Crater 用 Node 24.22.1、pnpm 10.32.1、固定提交 `f947e99011c27538c52c9c0e6
 | `packages/prototypes/base/src/resizable/model.ts` | `2e63e74b7101966b64c98e302f30ae9207f1cdf34ccb739483fc5d28842aac3e` |
 | `packages/prototypes/shadcn/src/resizable/resizable.proto.ts` | `373fe76305173b5a0745d82de7e3c6ab6491e64174f608ffe7122dbea8d0d312` |
 
-左栏常驻，右栏可收至零。两个展开区间的交集与折叠点构成可行位置，恰好等距时选展开位置。固定版本的 Web 编译目标要求 `view.axis` 的输入和测量属于同一个部件。Handle 用实测宽度把 `totalX` 还原为 CSS px，再按两栏净宽换算百分比。净宽作为 `epoch`，分隔条自身尺寸变化由 `cancel-on-extent-change` 处理。取消不发布 `sizesCommit`。按钮内嵌套的 `requestSizes` 入队后保留焦点交还意图，宽度偏好仍只在对应的提交事件中保存。
+左栏常驻，右栏可收至零。两个展开区间的交集与折叠点构成可行位置，恰好等距时选展开位置。固定版本的 Web 编译目标要求 `view.axis` 的输入和测量属于同一个部件。Handle 用实测宽度把 `totalX` 还原为 CSS px，再按两栏净宽换算百分比。净宽作为 `epoch`，分隔条自身尺寸变化由 `cancel-on-extent-change` 处理。取消不发布 `sizesCommit`。Handle 直接接收禁用状态、净宽和分隔条宽度。刷新时 Root 可能先释放上下文，Handle 在失焦清理时仍可从自身属性读取轴输入所需的状态。按钮内嵌套的 `requestSizes` 入队后保留焦点交还意图，宽度偏好仍只在对应的提交事件中保存。
