@@ -124,6 +124,10 @@ const server = createServer(async (request, response) => {
       identity: { agent_id: fixture.subject, revision: fixture.identity, display_name: 'Tree fixture ' + fixture.subject } };
     else if (pathname === '/api/conversations') dto = { available: true, messages: [] };
     else if (pathname === '/api/tasks') dto = { available: true, subject_id: fixture.subject, delegations_complete: true, items: fixture.tasks };
+    else if (pathname === '/api/tasks/beta/trajectory') dto = {
+      task: fixture.tasks.find((task) => task.task_id === 'beta'),
+      brief: null, children: [], tool_results: {}, operations: [],
+    };
     else if (pathname === '/api/playground') dto = { available: true, artifacts: fixture.artifacts, roots: [] };
     else if (pathname === '/api/memory') dto = { items: [] };
     else if (pathname === '/api/config/namespaces') dto = { namespaces: [] };
@@ -270,6 +274,10 @@ async function journey(name, contextOptions, action) {
   try {
     await page.goto(origin, { waitUntil: 'networkidle', timeout: 15000 });
     await page.locator('.stream').waitFor({ state: 'visible', timeout: 5000 });
+    // 关闭的面板会跳过数据更新。依次打开两个面板，让它们读取各自的数据。
+    await openLens(page, 'tasks');
+    await openLens(page, 'artifacts');
+    await page.keyboard.press('Control+0');
     await page.waitForFunction(() => document.querySelectorAll('[data-tree-domain] [role="treeitem"]').length === 10, undefined, { timeout: 5000 });
     await action(page, check, entry);
     check(report.fixtureReads.some((read) => read.case === name && read.path === '/api/conversations' &&
@@ -326,7 +334,7 @@ try {
     await page.keyboard.press('Enter');
     await page.locator('.inspector-tree-details').waitFor({ state: 'visible' });
     const details = await page.locator('.inspector-tree-details').textContent();
-    check(details.includes('beta') && details.includes('shared') && details.includes('delegation') && details.includes('model.child'),
+    check(details.includes('beta') && details.includes('shared') && details.includes('角色委派') && details.includes('model.child'),
       'native activation inspects the actual task record without executing it', details);
     const final = await treeState(page, 'tasks');
     check(final.items.every((item) => item.selected === 'false'), 'controlled-empty App policy does not commit a selected value');

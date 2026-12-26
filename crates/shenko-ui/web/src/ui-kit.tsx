@@ -2,31 +2,25 @@ import { text as t, preferredLocale } from './messages';
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { createReactAdapter, type ReactAdapterHandle } from '@proto.ui/adapter-react';
-import { defineAsHook, definePrototype } from '@proto.ui/core';
-import { asScrollSurface } from '@proto.ui/hooks';
+import verticalScrollViewport from '../prototypes/scroll-viewport-y.proto';
+import horizontalScrollViewport from '../prototypes/scroll-viewport-x.proto';
+import bothScrollViewport from '../prototypes/scroll-viewport-both.proto';
+import readingViewport from '../prototypes/reading-viewport.proto';
 import {
   shadcnScrollAreaRoot,
-  shadcnScrollAreaViewport,
   shadcnScrollAreaScrollbar,
   shadcnScrollAreaThumb,
 } from '@proto.ui/prototypes-shadcn/scroll-area';
-import {
-  shadcnMessageScrollerRoot,
-  shadcnMessageScrollerViewport,
-  type ShadcnMessageScrollerViewportProps,
-  type MessageScrollerViewportExposes,
-} from '@proto.ui/prototypes-shadcn/message-scroller';
+import { shadcnMessageScrollerRoot } from '@proto.ui/prototypes-shadcn/message-scroller';
 import {
   shadcnResizableRoot,
   shadcnResizablePanel,
   shadcnResizableHandle,
 } from '@proto.ui/prototypes-shadcn/resizable';
 import { shadcnTreeRoot, shadcnTreeItem, shadcnTreeGroup } from '@proto.ui/prototypes-shadcn/tree';
-import {
-  shadcnTabsRoot,
-  shadcnTabsList,
-  shadcnTabsTrigger,
-} from '@proto.ui/prototypes-shadcn/tabs';
+import { ShadcnTabsRoot as TabsRoot } from '../generated/prototypes/ShadcnTabsRoot';
+import { ShadcnTabsList } from '../generated/prototypes/ShadcnTabsList';
+import { BaseTabsTrigger as TabsTrigger } from '../generated/prototypes/BaseTabsTrigger';
 import {
   contextMenuRoot,
   contextMenuTrigger,
@@ -66,10 +60,17 @@ export { ShadcnTextareaRoot as ProtoTextarea } from '../generated/prototypes/Sha
 // The pinned focus module looks up the provider once, in each item's ref.
 // React attaches child refs first. In the client-only shell, commit the group
 // before its members so they all register with the generated controller.
-export function ToggleGroupRoot({ children, ...props }: ShadcnToggleGroupRootProps) {
+function useFocusMembers(children: React.ReactNode) {
   const [attached, setAttached] = React.useState(() => typeof document === 'undefined');
   React.useLayoutEffect(() => { setAttached(true); }, []);
-  return <ShadcnToggleGroupRoot {...props}>{attached ? children : null}</ShadcnToggleGroupRoot>;
+  return attached ? children : null;
+}
+export function ToggleGroupRoot({ children, ...props }: ShadcnToggleGroupRootProps) {
+  return <ShadcnToggleGroupRoot {...props}>{useFocusMembers(children)}</ShadcnToggleGroupRoot>;
+}
+export { TabsRoot, TabsTrigger };
+export function TabsList({ children, ...props }: React.ComponentProps<typeof ShadcnTabsList>) {
+  return <ShadcnTabsList {...props}>{useFocusMembers(children)}</ShadcnTabsList>;
 }
 
 // The adopted upstream families run through the official runtime adapter.
@@ -77,34 +78,6 @@ const adapt = createReactAdapter({ ...React, createPortal });
 export const ScrollRoot = adapt(shadcnScrollAreaRoot);
 export const ScrollScrollbar = adapt(shadcnScrollAreaScrollbar);
 export const ScrollThumb = adapt(shadcnScrollAreaThumb);
-const asScrollViewport = defineAsHook(shadcnScrollAreaViewport);
-const verticalScrollViewport = definePrototype({
-  name: 'shenko-scroll-viewport-y',
-  modules: asScrollViewport.modules,
-  setup() {
-    const inherited = asScrollViewport();
-    asScrollSurface().configure({ axes: 'vertical', projection: 'composed' });
-    return inherited.render;
-  },
-});
-const horizontalScrollViewport = definePrototype({
-  name: 'shenko-scroll-viewport-x',
-  modules: asScrollViewport.modules,
-  setup() {
-    const inherited = asScrollViewport();
-    asScrollSurface().configure({ axes: 'horizontal', projection: 'composed' });
-    return inherited.render;
-  },
-});
-const bothScrollViewport = definePrototype({
-  name: 'shenko-scroll-viewport-both',
-  modules: asScrollViewport.modules,
-  setup() {
-    const inherited = asScrollViewport();
-    asScrollSurface().configure({ axes: 'both', projection: 'composed' });
-    return inherited.render;
-  },
-});
 export const ScrollViewportY = adapt(verticalScrollViewport);
 export const ScrollViewportX = adapt(horizontalScrollViewport);
 export const ScrollViewportBoth = adapt(bothScrollViewport);
@@ -154,20 +127,6 @@ export function ScrollBox({
   );
 }
 export const MessageRoot = adapt(shadcnMessageScrollerRoot);
-// Integration boundary: Proto-UI owns follow/depart/resume and its
-// lease. Shenko owns persisted entry keys and selection offsets. Turn off the
-// generic visible anchor so there is exactly one anchor owner, including
-// backfill and the late mounting of compiled message content.
-const asMessageViewport = defineAsHook(shadcnMessageScrollerViewport);
-const readingViewport = definePrototype<ShadcnMessageScrollerViewportProps, MessageScrollerViewportExposes>({
-  name: 'shenko-reading-viewport',
-  modules: asMessageViewport.modules,
-  setup() {
-    const inherited = asMessageViewport();
-    asScrollSurface().configure({ anchor: { mode: 'off' }, projection: 'composed' });
-    return inherited.render;
-  },
-});
 export type ReadingViewportHandle = ReactAdapterHandle<typeof readingViewport>;
 const AdaptedReadingViewport = adapt(readingViewport);
 // The Adapter publishes its imperative ref before its own setup layout
@@ -188,9 +147,6 @@ export const TreeRoot = adapt(shadcnTreeRoot);
 export const TreeItem = adapt(shadcnTreeItem);
 export const TreeGroup = adapt(shadcnTreeGroup);
 export type InspectorTreeHandle = ReactAdapterHandle<typeof shadcnTreeRoot>;
-export const TabsRoot = adapt(shadcnTabsRoot);
-export const TabsList = adapt(shadcnTabsList);
-export const TabsTrigger = adapt(shadcnTabsTrigger);
 export const ContextMenuRoot = adapt(contextMenuRoot);
 export const ContextMenuTrigger = adapt(contextMenuTrigger);
 export const ContextMenuContent = adapt(contextMenuContent);
@@ -230,7 +186,6 @@ export function ScopeTabs<T extends string>({
         {items.map((item) => (
           <TabsTrigger
             key={item.id}
-            styleProfile="rhea"
             value={item.id}
             className={`scope-item scope-id-${item.id}`}
           >
