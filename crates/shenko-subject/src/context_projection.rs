@@ -181,6 +181,10 @@ pub(super) struct FrozenPayloadLayout {
     pub vision_tokens: u32,
     #[serde(default)]
     pub fresh_input_tokens: Option<u32>,
+    /// Images still present after both omission passes. Old seals lack the
+    /// distinction between replaceable history and fresh visuals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retained_fresh_visual: Option<bool>,
     /// 封存时施加的 fresh 输入预算（省略超出剩余空间的最早 fresh 图片）。
     /// 纠错重投影必须沿用同一预算，才能复现父 seal 的省略集合；旧 seal
     /// 没有该字段，读作 `None`。
@@ -1684,6 +1688,9 @@ fn project_payload(
             &mut attachment_tokens,
         );
     }
+    let retained_fresh_visual = emitted_images.iter().any(|&(message, part, _, fresh, _)| {
+        fresh && messages[message].parts[part].is_visual()
+    });
     if counted_fresh.len() != fresh_ids.len() {
         return Err(ShenkoError::conflict(
             "pending raw input image charge differs from its first presentation; no dispatch",
@@ -1712,6 +1719,7 @@ fn project_payload(
             system_sections, step_context_sections: Vec::new(), system_prefix_bytes, history_message_count, idle_message_count,
             contribution_message_count: 0, fresh_turn_boundary: false, require_output_end: false, message_timestamps, native_history_reasoning, native_history_tools,
             vision_tokens,
+            retained_fresh_visual: Some(retained_fresh_visual),
             fresh_input_tokens: Some(fresh_text_tokens.saturating_add(fresh_vision_tokens)),
             max_fresh_input_tokens,
         },
@@ -1964,11 +1972,15 @@ fn preparation_reservation(
     Ok(immutable)
 }
 
-fn history_room(caps: &ModelCaps, immutable: u32) -> ModelCaps {
+fn history_room(caps: &ModelCaps, immutable: u32, retained_fresh_visual: bool) -> ModelCaps {
     let mut preparation_caps = caps.clone();
     preparation_caps.max_context = preparation_caps.max_context.saturating_sub(immutable);
     if let Some(vision) = &mut preparation_caps.vision {
         vision.max_image_context = vision.max_image_context.saturating_sub(immutable);
+        // A text-only window cannot remove an image from the fresh partition.
+        if retained_fresh_visual {
+            preparation_caps.max_context = preparation_caps.max_context.min(vision.max_image_context);
+        }
     }
     preparation_caps
 }
@@ -1999,6 +2011,7 @@ struct WindowRequest<'a> {
     boundary: ContextRecompactionBoundary,
     caps: Option<&'a ModelCaps>,
     immutable: u32,
+    retained_fresh_visual: bool,
     trigger: u32,
     input_limit: Option<u32>,
     additional: bool,
@@ -2018,7 +2031,7 @@ fn select_context_window(
     // result and a new worker's launch. A step that never adopted a window was
     // invisible here, so this is the first thing the subject path reports.
     let _selection = shenko_store::timing::Phase::new("subject.context_select");
-    let WindowRequest { native_history_reasoning, boundary, caps, immutable, trigger: trigger_budget_input_tokens, input_limit, additional } = request;
+    let WindowRequest { native_history_reasoning, boundary, caps, immutable, retained_fresh_visual, trigger: trigger_budget_input_tokens, input_limit, additional } = request;
     let Some(caps) = caps else {
         return Ok(WindowSelection {
             selection: ContextSelection::Unavailable {
@@ -2028,7 +2041,7 @@ fn select_context_window(
             recompactions: 0,
         });
     };
-    let reserved = history_room(caps, immutable);
+    let reserved = history_room(caps, immutable, retained_fresh_visual);
     let mut preparation_caps = reserved.clone();
     if additional && let Some(limit) = input_limit {
         tighten_history_budget(&mut preparation_caps, trigger_budget_input_tokens, immutable, limit);
@@ -2567,6 +2580,7 @@ pub(super) fn prepare_corrected_context(
                     return Err(ShenkoError::conflict("legacy correction fresh-input charge differs from sealed layout; explicit reconciliation required; no dispatch"));
                 }
                 layout.fresh_input_tokens = fresh.payload_layout.fresh_input_tokens;
+                layout.retained_fresh_visual = fresh.payload_layout.retained_fresh_visual;
             }
             let immutable = preparation_reservation(&payload, &layout, declared)?;
             if oversized && immutable >= limit {
@@ -2577,6 +2591,8 @@ pub(super) fn prepare_corrected_context(
             let additional = oversized && (reproject || recompactions > 0);
             let selected = select_context_window(state, &history, &mut window, WindowRequest {
                 native_history_reasoning: parent_layout.native_history_reasoning,
+                retained_fresh_visual: layout.retained_fresh_visual.unwrap_or(
+                    layout.vision_tokens > 0 && !parent_context.source.input_raw_event_ids.is_empty()),
                 boundary, caps: Some(caps), immutable, trigger: budget, input_limit: Some(limit), additional,
             }, recompactions)?;
             selection = selected.selection;
@@ -3110,6 +3126,7 @@ fn prepare_context_inner(
             } else { 0 };
             let additional = limit.is_some() && (adopted || recompactions > 0);
             let selected = match select_context_window(state, &history, &mut window, WindowRequest {
+                retained_fresh_visual: payload_layout.retained_fresh_visual.unwrap_or(false),
                 native_history_reasoning, boundary, caps: caps.as_ref(), immutable, trigger, input_limit: limit, additional,
             }, recompactions) {
                 Err(error @ (ShenkoError::ContextPoliciesMissing { .. } | ShenkoError::Conflict(_))) => { drop_target!(); return Err(error); }

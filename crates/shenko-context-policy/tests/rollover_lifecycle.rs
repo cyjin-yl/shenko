@@ -15,7 +15,10 @@ const CAPS: ModelCaps = ModelCaps { model_id: String::new(), max_context: 1000, 
 
 /// A strategy that always prepares one pointer entry, so the registry contract
 /// — not a real strategy's rendering — is what these cases observe.
-struct Fixture;
+#[derive(Default)]
+struct Fixture {
+    prices: Option<(u32, u32)>,
+}
 
 impl ContextPolicy for Fixture {
     fn manifest(&self) -> PolicyManifest {
@@ -39,7 +42,8 @@ impl ContextPolicy for Fixture {
     fn prepare(&self, input: &ContextInput<'_>) -> Result<PreparedWindow, PolicyError> {
         let note = "fixture stand-in".to_string();
         let to = input.items.last().map_or(input.base.leaf_seq, |item| item.at.seq);
-        let entries = vec![WindowEntry::Pointer { from: 0, to, note: note.clone(), tokens: estimate_tokens(&note) }];
+        let (tokens, reported) = self.prices.unwrap_or_else(|| (estimate_tokens(&note), estimate_tokens(&note)));
+        let entries = vec![WindowEntry::Pointer { from: 0, to, note, tokens }];
         Ok(PreparedWindow {
             base: input.base,
             policy: self.manifest(),
@@ -48,7 +52,7 @@ impl ContextPolicy for Fixture {
             derivatives: Vec::new(),
             cost: CostReport {
                 source_tokens: input.items.iter().map(|item| item.tokens).sum(),
-                window_tokens: estimate_tokens(&note),
+                window_tokens: reported,
                 model_calls: 0,
                 ..CostReport::default()
             },
@@ -159,7 +163,7 @@ fn a_strategy_retired_between_publication_and_adoption_cannot_commit() {
     let history = shenko_context_policy::MemoryHistory::new();
     history.append(shenko_context_policy::ItemKind::User, "hello", 10);
     let registry = registry();
-    let epoch = registry.install(Arc::new(Fixture)).unwrap();
+    let epoch = registry.install(Arc::new(Fixture::default())).unwrap();
     // The genesis window holds nothing, so the automatic gain guard has no
     // ceiling to satisfy; an explicit request is what legitimately cuts a
     // window here.
@@ -183,12 +187,12 @@ fn a_store_free_request_survives_refusal_until_a_window_commits() {
     let history = shenko_context_policy::MemoryHistory::new();
     history.append(shenko_context_policy::ItemKind::User, "hello", 10);
     let registry = registry();
-    registry.install(Arc::new(Fixture)).unwrap();
+    registry.install(Arc::new(Fixture::default())).unwrap();
     let request = registry.request_rollover(registry.ledger().scope_id()).unwrap();
     let candidate = registry.prepare_candidate(&history, &CAPS, 10).unwrap();
     let head_before = registry.ledger().current().unwrap();
 
-    registry.install(Arc::new(Fixture)).unwrap();
+    registry.install(Arc::new(Fixture::default())).unwrap();
     assert!(matches!(
         registry.publish(candidate),
         Err(shenko_context_policy::PublishError::StalePolicy { .. })
@@ -218,7 +222,7 @@ fn preparing_without_publication_keeps_the_explicit_boundary_pending() {
     let history = shenko_context_policy::MemoryHistory::new();
     history.append(shenko_context_policy::ItemKind::User, "hello", 10);
     let registry = registry();
-    registry.install(Arc::new(Fixture)).unwrap();
+    registry.install(Arc::new(Fixture::default())).unwrap();
     let request = registry.request_rollover(registry.ledger().scope_id()).unwrap();
     let head_before = registry.ledger().current().unwrap();
     let candidate = registry.prepare_candidate(&history, &CAPS, 10).unwrap();
@@ -244,7 +248,7 @@ fn recompaction_target_cannot_relax_reserved_room_or_repeat_the_same_cut() {
     let history = shenko_context_policy::MemoryHistory::new();
     history.append(shenko_context_policy::ItemKind::User, "original", 100);
     let registry = registry();
-    registry.install(Arc::new(Fixture)).unwrap();
+    registry.install(Arc::new(Fixture::default())).unwrap();
     let target = ModelCaps { max_context: 1, ..CAPS };
     let small = ModelCaps { max_context: 2, ..CAPS };
     assert!(registry.prepare_candidate_with_target(&history, &small, 100, &target).is_err());
@@ -254,4 +258,34 @@ fn recompaction_target_cannot_relax_reserved_room_or_repeat_the_same_cut() {
     registry.publish(candidate).unwrap();
     registry.adopt_prepared(&history).unwrap().unwrap();
     assert!(registry.prepare_candidate_with_target(&history, &CAPS, 100, &target).is_err());
+}
+
+#[test]
+fn live_tail_uses_reserved_room_for_both_target_and_fallback_windows() {
+    for (cost, tail, accepted) in [(390, 20, true), (401, 20, true), (390, 611, false), (401, 600, false)] {
+        let history = shenko_context_policy::MemoryHistory::new();
+        history.append(shenko_context_policy::ItemKind::User, "original", 2000);
+        let registry = registry();
+        registry.install(Arc::new(Fixture { prices: Some((cost, cost)) })).unwrap();
+        let target = ModelCaps { max_context: 400, ..CAPS };
+        let candidate = registry.prepare_candidate_with_target(&history, &CAPS, 2000, &target).unwrap();
+        registry.publish(candidate).unwrap();
+        history.append(shenko_context_policy::ItemKind::User, "arrived after preparation", tail);
+        assert_eq!(registry.adopt_prepared(&history).unwrap().is_some(), accepted, "{cost} + {tail}");
+    }
+}
+
+#[test]
+fn gain_uses_verified_entry_totals_and_requires_the_full_five_percent() {
+    for (current, cost, reported, accepted) in [(39, 38, 38, false), (40, 38, 38, true), (40, 40, 30, false)] {
+        let history = shenko_context_policy::MemoryHistory::new();
+        history.append(shenko_context_policy::ItemKind::User, "original", current);
+        let registry = registry();
+        registry.install(Arc::new(Fixture { prices: Some((cost, reported)) })).unwrap();
+        for target in [1, 1000] {
+            let goal = ModelCaps { max_context: target, ..CAPS };
+            assert_eq!(registry.prepare_candidate_with_target(&history, &CAPS, current, &goal).is_ok(),
+                accepted, "{current} -> {cost} reported {reported} target {target}");
+        }
+    }
 }
