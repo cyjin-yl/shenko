@@ -10,7 +10,7 @@
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
       "receipt_path": "/work/base/upstream-build.json",
-      "receipt_sha256": "381703e21fa7a5562bb61cb37f302e48f97c629dec1bf31f8ef2585163e49253"
+      "receipt_sha256": "5ee9f8b183c9082b2353780391ff4942104b09ed949a5b4d24d79151b2fb55c9"
     }
   },
   "packages": [
@@ -252,15 +252,15 @@
     "react_dom": "19.3.1"
   },
   "web_root": "/work/resize/crates/shenko-ui/web",
-  "built_at": "2026-12-26T11:15:00.064Z",
+  "built_at": "2026-12-26T12:03:39.761Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1578182,
-      "sha256": "7b4356c3a9f8944a9583a6670c2bf21ce595b10a7c3268d4d239cc2a07c40022"
+      "bytes": 1578217,
+      "sha256": "b767b617c3314b307a567b6ca646a28e07c6f3ffceb92a42b8a343426cb3674d"
     },
     "chunks/chunk-736MLLI7.js": {
       "bytes": 84736,
