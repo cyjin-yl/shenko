@@ -24,7 +24,7 @@ pub mod render;
 
 pub const POLICY_ID: &str = "snapcompact";
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SnapConfig {
     /// Compact once used tokens exceed this share of the image-request limit.
     pub trigger_ratio: f32,
@@ -34,9 +34,13 @@ pub struct SnapConfig {
     pub tail_ratio: f32,
     pub max_tool_output_chars: usize,
     pub max_tool_args_chars: usize,
-    /// Frame width in 8px halfwidth cells; a CJK glyph takes two.
+    /// 抗锯齿字号，10–12 像素。每个全角字占两格。
+    pub font_px: u32,
+    /// 仅显式设置时读取本地字体。不可用或缺字时回退内嵌字体。
+    pub font_path: Option<std::path::PathBuf>,
+    /// 每行的半角格数。
     pub columns: u32,
-    /// Text rows (16px each) per frame.
+    /// 每帧行数，每行另留两个像素的行间距。
     pub rows_per_frame: u32,
     /// Above this share of glyph-less characters in any one record, the frame
     /// is unreadable even after escaping: the record would be read back as
@@ -58,6 +62,8 @@ impl Default for SnapConfig {
             tail_ratio: 0.25,
             max_tool_output_chars: 2000,
             max_tool_args_chars: 500,
+            font_px: 12,
+            font_path: None,
             columns: 160,
             rows_per_frame: 64,
             max_unrenderable_ratio: 0.5,
@@ -87,6 +93,8 @@ impl SnapCompact {
             "tail_ratio": config.tail_ratio,
             "max_tool_output_chars": config.max_tool_output_chars,
             "max_tool_args_chars": config.max_tool_args_chars,
+            "font_px": config.font_px,
+            "font_path": config.font_path,
             "columns": config.columns,
             "rows_per_frame": config.rows_per_frame,
             "max_unrenderable_ratio": config.max_unrenderable_ratio,
@@ -136,6 +144,12 @@ impl SnapCompact {
             tail_ratio: number("tail_ratio", default.tail_ratio)?,
             max_tool_output_chars: bounded("max_tool_output_chars", default.max_tool_output_chars)?,
             max_tool_args_chars: bounded("max_tool_args_chars", default.max_tool_args_chars)?,
+            font_px: unsigned("font_px", default.font_px)?,
+            font_path: match object.get("font_path") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => Some(value.as_str().filter(|s| !s.trim().is_empty())
+                    .ok_or("snapcompact font_path must be a nonempty path or null")?.into()),
+            },
             columns: unsigned("columns", default.columns)?,
             rows_per_frame: unsigned("rows_per_frame", default.rows_per_frame)?,
             max_unrenderable_ratio: number("max_unrenderable_ratio", default.max_unrenderable_ratio)?,
@@ -161,6 +175,9 @@ impl SnapCompact {
         }
         if config.columns < 2 || config.rows_per_frame == 0 {
             return Err("snapcompact frames need at least 2 columns and 1 row".into());
+        }
+        if !(10..=12).contains(&config.font_px) {
+            return Err("snapcompact font_px must be 10..=12".into());
         }
         Ok(config)
     }
@@ -190,11 +207,18 @@ impl SnapCompact {
                 }
                 ItemKind::Other { event_type, role } => (format!("{event_type} (role={role})"), usize::MAX),
             };
-            grid.extend(&format!("[#{} {label}] ", item.at.seq))?;
+            let ink = match item.kind {
+                ItemKind::User => render::Ink::User,
+                ItemKind::Assistant { .. } | ItemKind::AssistantReasoning => render::Ink::Assistant,
+                ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. } => render::Ink::Tool,
+                _ => render::Ink::Meta,
+            };
+            grid.label(&format!("[#{} {label}] ", item.at.seq), ink)?;
+            let mut syntax = render::Syntax::default();
             // Count even the discarded suffix for provenance, but never
             // allocate its normalized copy or a list of marker positions.
             let mut total = 0usize;
-            for c in item.text.chars() {
+            for (offset, c) in item.text.char_indices() {
                 if !c.is_control() && !render::has_glyph(c) {
                     let marker = render::escape(c);
                     if total < limit {
@@ -204,7 +228,8 @@ impl SnapCompact {
                     total += marker.len();
                 } else {
                     if total < limit {
-                        grid.push(if c != '\n' && c.is_control() { ' ' } else { c })?;
+                        let ink = syntax.next(&item.text[offset..], c);
+                        grid.push(if c != '\n' && c.is_control() { ' ' } else { c }, ink)?;
                     }
                     total += 1;
                 }
@@ -213,7 +238,8 @@ impl SnapCompact {
                 grid.extend(&format!(" …[{} chars truncated]", total - limit))?;
                 cost.truncated_chars += (total - limit) as u64;
             }
-            grid.push('\n')?;
+            grid.push('\n', render::Ink::Text)?;
+            for image in &item.images { grid.thumbnail(image)?; }
         }
         Ok(())
     }
@@ -313,7 +339,7 @@ impl ContextPolicy for SnapCompact {
             let archived = &items[first..unit.start];
             let (from, to) = (items[first].at.seq, items[unit.start - 1].at.seq);
             let mut grid = render::Grid::count(
-                self.config.columns, self.config.rows_per_frame, vision.patch_px,
+                &self.config, vision.patch_px,
                 room.saturating_sub(charged),
             ).ok_or_else(|| PolicyError::FrameUnreadable("invalid frame or patch geometry".into()))?;
             self.archive_text(archived, &mut grid, &mut cost)
@@ -321,8 +347,9 @@ impl ContextPolicy for SnapCompact {
                     render::LayoutError::OverBudget(partial) => PolicyError::OverBudget {
                         window: charged.saturating_add(partial), limit: room,
                     },
+                    render::LayoutError::Encoding => PolicyError::FrameUnreadable("PNG encoding failed".into()),
                     render::LayoutError::PageTooLarge => PolicyError::FrameUnreadable(
-                        "frame exceeds the 16 MiB grayscale page limit".into(),
+                        "frame exceeds the 16 MiB indexed page limit".into(),
                     ),
                 })?;
             charged = charged.saturating_add(grid.tokens);
@@ -343,11 +370,11 @@ impl ContextPolicy for SnapCompact {
             }
             let mut note = match unknown_call_pointer_suffix(archived) {
                 Some(suffix) => format!(
-                    "[seq {from}..={to} shown as {} rendered frame(s): a lossy derivative of bounded text, not the raw record{suffix}; read raw events by seq or event id through the history tools]",
+                    "[seq {from}..={to} shown as {} rendered frame(s): a lossy derivative of bounded text and available previews, not the raw record{suffix}; read raw events by seq or event id through the history tools]",
                     grid.frames
                 ),
                 None => format!(
-                    "[seq {from}..={to} shown as {} rendered frame(s): a lossy derivative of bounded text, not the raw record; read raw events by seq or event id through the history tools]",
+                    "[seq {from}..={to} shown as {} rendered frame(s): a lossy derivative of bounded text and available previews, not the raw record; read raw events by seq or event id through the history tools]",
                     grid.frames
                 ),
             };
@@ -382,7 +409,7 @@ impl ContextPolicy for SnapCompact {
         if spans.is_empty() { return Err(PolicyError::NoReduction); }
         let mut entries = Vec::new();
         let mut derivatives = Vec::new();
-        let mut pixels = Vec::new();
+        let mut painter = render::Painter::new(&self.config);
         let mut cursor = 0;
         let verbatim = |item: &HistoryItem| WindowEntry::Verbatim { at: item.at, tokens: item.tokens };
         for (range, pointer) in spans {
@@ -390,11 +417,11 @@ impl ContextPolicy for SnapCompact {
             entries.push(pointer);
             cursor = range.end;
             let (from, to) = (items[range.start].at.seq, items[range.end - 1].at.seq);
-            let mut grid = render::Grid::paint(self.config.columns, self.config.rows_per_frame, &mut pixels)
+            let mut grid = render::Grid::paint(&self.config, &mut painter)
                 .ok_or_else(|| PolicyError::FrameUnreadable("invalid painting geometry".into()))?;
             self.archive_text(&items[range], &mut grid, &mut CostReport::default())
                 .map_err(|_| PolicyError::FrameUnreadable("painting exceeded preflight bounds".into()))?;
-            let frames = grid.finish();
+            let frames = grid.finish().map_err(|_| PolicyError::FrameUnreadable("PNG encoding failed".into()))?;
             cost.unrenderable_chars += frames.unrenderable;
             for frame in frames.pngs {
                 let tokens = frame.width.div_ceil(vision.patch_px) * frame.height.div_ceil(vision.patch_px);
@@ -438,12 +465,12 @@ pub struct SnapCompactPlugin;
 
 /// A config that passed [`SnapCompactPlugin`]'s `prepare`. It is the plugin's
 /// only Cordis Input, so a same-Fiber update cannot skip validation.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ValidSnapConfig(SnapConfig);
 
 impl ValidSnapConfig {
     pub fn config(&self) -> SnapConfig {
-        self.0
+        self.0.clone()
     }
 }
 
@@ -480,11 +507,14 @@ impl Plugin for SnapCompactPlugin {
         {
             return Err(std::io::Error::other("snapcompact ratios must be in range"));
         }
+        if !(10..=12).contains(&config.font_px) {
+            return Err(std::io::Error::other("snapcompact font_px must be 10..=12"));
+        }
         Ok(ValidSnapConfig(config))
     }
 
     async fn apply(&self, ctx: Context, input: &ValidSnapConfig) -> Result<(), std::io::Error> {
-        install_on(&ctx, Arc::new(SnapCompact::new(input.0)))?;
+        install_on(&ctx, Arc::new(SnapCompact::new(input.config())))?;
         Ok(())
     }
 }

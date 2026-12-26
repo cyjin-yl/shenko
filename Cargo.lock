@@ -4584,8 +4584,10 @@ dependencies = [
  "shenko-kernel",
  "shenko-store",
  "shenko-types",
+ "tiny-skia",
  "tokio",
  "tokio-util",
+ "ttf-parser",
  "unifont",
 ]
 
