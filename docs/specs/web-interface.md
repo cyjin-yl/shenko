@@ -339,12 +339,12 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 （`adapter-react`、`prototypes-shadcn`、`cli`）的版本，以及每一部分怎样实现。
 这里只写规则；历次升级的事实在 Git 历史与 `docs/evidence/`。
 
-**自己的控件。** `own_prototypes` 中的十个文件用 0.4 author API 编写，覆盖按钮、开关、折叠行（root/trigger/content）、消息气泡、连接状态和 Resizable（Root、Panel、Handle）。
+**自己的控件。** `own_prototypes` 中的十三个文件用 0.4 author API 编写，覆盖按钮、开关、折叠行（root/trigger/content）、消息气泡、连接状态、Tree（Root、Item、Group）和 Resizable（Root、Panel、Handle）。
 
 - 按钮、开关和折叠行的行为来自上游 base（`asButton`、`asToggle`、`asCollapsible*`）：按压、焦点、键盘、
-  无障碍名称与展开状态都由它负责。这些文件只声明样式。Resizable 的行为按决定 0010 §5 移植。
+  无障碍名称与展开状态都由它负责。这些文件只声明样式。Tree 和 Resizable 的行为按决定 0010 §5 移植。
 - 样式是 `web/src/app.css` 里的类名。位置不同的外观用枚举 prop 表达（按钮的 `place`、
-  折叠行的 `kind`）。Resizable 将 `hostClassName` 映射到编译组件的 `className`，保留 `rhea` 外观。
+  折叠行的 `kind`）。Tree 显式映射 `rhea` 与 `embedded`，沿用 Inspector 外观。Resizable 将 `hostClassName` 映射到编译组件的 `className`，保留 `rhea` 外观。
 - `web/build.mjs` 在类型检查和打包之前，用 pin 里的 compiler 把它们编译成 React 源码，
   写到不入库的 `web/generated/prototypes/`。浏览器不导入 compiler；编译产物只带
   上游的小段支持代码（`packages/compiler/src/support`）。
@@ -353,7 +353,7 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 
 **上游 family。** 目标是所有组件都由 0.4 alpha compiler 预编译。Input、Textarea、Card、ToggleGroup、Liquid Glass Button 和 Tabs 已走编译产物。Tabs 的 Root、List 用 shadcn，Trigger 用官方 Base，三者共用同一份 Base 上下文。Root、List 显式选择 `rhea`，Trigger 的外观由 `.scope-item` 与 `aria-selected` 决定。
 
-仍用 Adapter 的五个家族及原始诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。其中四个本地视口源由 `realisation.adapted_variants` 记录摘要，仍由各自的 ScrollArea 和 MessageScroller 管理。`compiler.runtime_imported` 只表示浏览器没有加载编译器本体，`adoption.runtime` 单独记录浏览器是否导入 React Adapter。同一个 family 的部件不能一半编译、一半走 adapter，因为它们共享上下文。
+仍用 Adapter 的四个家族及原始诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。其中四个本地视口源由 `realisation.adapted_variants` 记录摘要，仍由各自的 ScrollArea 和 MessageScroller 管理。`compiler.runtime_imported` 只表示浏览器没有加载编译器本体，`adoption.runtime` 单独记录浏览器是否导入 React Adapter。同一个 family 的部件不能一半编译、一半走 adapter，因为它们共享上下文。
 adapter 的焦点范围只认识 adapter 控件，所以编译控件不放进 adapter 的抽屉或对话框；
 模态面板用浏览器原生 `<dialog>`（`ui-kit.tsx` 的 `Sheet`）：焦点留在面板内、页面不可操作、
 Esc 关闭、焦点归还，都由浏览器负责。
@@ -1117,11 +1117,9 @@ What the subject sees:
 
 ## Inspector 中的两个 Tree 域（2026-11-23）
 
-Tasks 和 Playground 的层级阅读使用同一个已钉版本的公开
-`@proto.ui/prototypes-shadcn/tree` Root、Item、Group，通过现有 React
-Adapter 工厂接入。每个页面有自己的 Root；父项、展开、逻辑焦点与
-Item/Group 可访问关系由公共 Tree 处理，应用不另写方向键、pointer
-或焦点状态机。
+Tasks 和 Playground 共用 Shenko 的原生 0.4 Tree Root、Item、Group，每个页面有独立的 Root。
+应用投影真实父子关系、可见祖先和同级位置。编译组件负责激活、展开提议、活动项、方向键、
+Home/End、焦点及 Item/Group 关系。宿主保留带音标的前缀比较，补全同级序号、总数和分支展开属性。
 
 任务层级只读取实际 `parent_task_id`。角色、类型、团队、创建步骤
 与名称继续作为记录事实，不能被用来推断父任务。点击或 Enter 激活任务
@@ -1140,8 +1138,8 @@ HTML 产物通过已有 WorkFrame 的 adopted-page 读取路径打开；没有�
 不会悄悄推导新的展开政策。
 
 应用以每条记录的稳定身份组织 DOM，且每条接收到的记录只物化一次。
-重复或空身份、缺失父项、循环关系保留其原始关系输入，交由公共 Tree
-显示无效状态并阻止交互；遍历的 visited 集只防止 React 构造无限递归，
+重复或空身份、缺失父项、循环关系保留其原始关系输入，复用任务分组的图校验，
+由 Tree 显示无效状态并阻止交互；遍历的 visited 集只防止 React 构造无限递归，
 不能把坏图改成有效图。两域的拥有者分别绑定
 `surface_id/source/subject_id`，主体变化会退休旧 Root、回调和物理项，
 而主流宿主及编辑器仍由现有布局拥有。

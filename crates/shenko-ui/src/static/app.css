@@ -1774,7 +1774,21 @@ code.row-sub, code.row-title { font-size: 12px; }
 
 /* Inspector composition: public Tree owns structure, visibility and focus. */
 .inspector-hierarchy { min-width: 0; }
-.inspector-tree-root { display: grid; gap: 1px; }
+.inspector-tree-root.tree-rhea-embedded { display: grid; gap: 1px; direction: ltr; color: var(--pui-foreground); }
+.inspector-tree-root, .inspector-tree-item, .inspector-tree-group { min-width: 0; max-width: 100%; }
+.inspector-tree-group {
+  display: grid; gap: .25rem; margin-left: .625rem; padding-left: .75rem;
+  border-left: 1px solid var(--pui-border);
+}
+.inspector-tree-item.tree-rhea-embedded {
+  display: flex; width: 100%; font-weight: 400; line-height: 1.25rem;
+}
+.inspector-tree-item:not(:focus-visible) { outline: 2px solid transparent; outline-offset: 2px; }
+.inspector-tree-item:focus-visible {
+  box-shadow: 0 0 0 0 var(--pui-background), 0 0 0 3px color-mix(in oklab, var(--pui-ring) 30%, transparent);
+}
+.inspector-tree-item:is(:hover, :focus) { background: color-mix(in oklab, var(--pui-muted-foreground) 10%, transparent); }
+.inspector-tree-group[aria-hidden="true"], .inspector-tree-item[aria-hidden="true"] { display: none; }
 .inspector-tree-item {
   min-height: 30px; padding: 4px 8px; border-radius: var(--r-2); gap: 6px;
   font-size: 12.5px; align-items: center;

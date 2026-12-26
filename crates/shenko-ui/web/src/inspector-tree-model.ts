@@ -55,6 +55,22 @@ export function taskEntries(tasks: readonly TaskSummary[]): TaskEntry[] {
   }));
 }
 
+// 焦点项可能和多级父项一起消失。保留上次提交的父链，仍存在的记录以最新关系为准。
+export function ancestorKeys(active: string, previous: readonly HierarchyEntry[], entries: readonly HierarchyEntry[]): string[] {
+  const parents = new Map(previous.map(entry => [entry.key, entry.parentKey]));
+  for (const entry of entries) parents.set(entry.key, entry.parentKey);
+  const ancestors: string[] = [];
+  let key = active;
+  while (key) {
+    const parent = parents.get(key);
+    if (!parent) break;
+    parents.delete(key);
+    ancestors.push(parent);
+    key = parent;
+  }
+  return ancestors;
+}
+
 /** Arrange authored DOM without repairing the graph. Every received record is
  * materialized once, with its exact original key and parentKey, including
  * duplicate, orphan and cyclic input. Public Tree validates those facts.

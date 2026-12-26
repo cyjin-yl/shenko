@@ -68,6 +68,20 @@ Crater 用 Node 24.22.1、pnpm 10.32.1、固定提交 `f947e99011c27538c52c9c0e6
 
 只修复旧语法不足以完成迁移。固定版本 `packages/compiler/src/producer.ts` 要求 `definePrototype` 解析到 `@proto.ui/core/authoring`，否则报 `PUI_COMPILER_MISSING [producer/authoring-origin]`。隔离副本中修正首批诊断后，Resizable 三个入口与四个视口到达这条拒绝规则。Tree 在更早阶段还会遇到旧 Toggle 读取 `stateHandles` 的类型错误。生产构建不修改 vendor。
 
+移植后共有 25 个编译入口，其中 13 个由 Shenko 编写，12 个来自上游。ScrollArea、MessageScroller、ContextMenu 和 Dropdown 仍使用 Adapter。
+
+### Tree
+
+`tree-root.proto.ts`、`tree-item.proto.ts`、`tree-group.proto.ts` 共用 `tree.ts` 的 family 和 context。以下为固定提交上的行为和样式来源。
+
+| 源文件 | SHA-256 |
+|---|---|
+| `packages/prototypes/base/src/tree/tree.proto.ts` | `86c6b6de37613c5203e5ff316e5eb0caddd6c5eca279a1fc1a79d55ba9b670d4` |
+| `packages/prototypes/base/src/tree/model.ts` | `cfd7f7e76d0fd32416dd7ee9f9a2270b8e2d378822f7e5955b6bed7c9a130818` |
+| `packages/prototypes/shadcn/src/tree/tree.proto.ts` | `7e22e308f45fcebb8aaa00ddbaebbd618326ad39ad7212318e3a87ba7c6dfbb9` |
+
+`matchPrefix` 会经 `foldText` 去除音标。Tree 把可见项标签与当前索引交给宿主按原有 `toLowerCase().startsWith()` 比较，再由编译组件定位。宿主补齐 `aria-posinset`、`aria-setsize` 与分支独有的 `aria-expanded`，后者在 0.4 中只能声明为布尔值，叶项须省略。
+
 ### Resizable
 
 `resizable-root.proto.ts`、`resizable-panel.proto.ts`、`resizable-handle.proto.ts` 用 `resizable.ts` 的同一个 family 和 context 处理 Inspector 的水平双栏。固定上游的对应源文件如下。

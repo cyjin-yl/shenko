@@ -226,6 +226,9 @@ for (const name of pin.own_prototypes) {
   const component = name.split('-').map(part => part[0].toUpperCase() + part.slice(1)).join('');
   if (!inputs[`generated/prototypes/${component}.ts`]) throw new Error(`Missing compiled component: ${name}`);
 }
+if (upstreamPaths.some(path => /^packages\/prototypes\/(base|shadcn)\/dist\/tree\//.test(path))) {
+  throw new Error('Unexpected runtime Tree in browser graph');
+}
 if (upstreamPaths.some(path => /^packages\/prototypes\/(base|shadcn)\/dist\/resizable\//.test(path))) {
   throw new Error('Unexpected runtime Resizable in browser graph');
 }
