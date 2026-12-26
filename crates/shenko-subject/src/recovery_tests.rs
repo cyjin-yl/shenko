@@ -2176,17 +2176,19 @@ fn contribution_final_budget_keeps_image_estimate() -> anyhow::Result<()> {
                     version: "1".into(),
                     ..Default::default()
                 },
-                entries: vec![WindowEntry::Image {
-                    from: leaf,
-                    to: leaf,
-                    derivative: 0,
-                    tokens: 1,
-                }],
+                entries: vec![
+                    WindowEntry::Image { from: leaf, to: leaf, derivative: 0, tokens: 1 },
+                    WindowEntry::Image { from: leaf, to: leaf, derivative: 1, tokens: 2 },
+                ],
                 carried_calls: vec![],
-                derivatives: vec![Derivative::new("image/png", png)],
+                derivatives: vec![
+                    Derivative::new("image/png", png),
+                    Derivative::new("image/png", image_png(2, 1, 7)),
+                ],
                 cost: CostReport {
-                    window_tokens: 1,
-                    vision_tokens_estimate: 1,
+                    window_tokens: 3,
+                    vision_tokens_estimate: 3,
+                    frames: 2,
                     ..Default::default()
                 },
             },
@@ -2196,6 +2198,8 @@ fn contribution_final_budget_keeps_image_estimate() -> anyhow::Result<()> {
     let baseline = crate::context_projection::prepare_context(&mut subject, &[])
         .unwrap()
         .expect("fixture projection must fit");
+    assert_eq!(baseline.context.payload_layout.as_ref().unwrap().vision_tokens, 3,
+        "two frames charge their own patches, never twice the window total");
     assert!(
         baseline
             .payload
@@ -3238,6 +3242,40 @@ async fn oversized_fresh_batch_stays_pending_across_reopen() -> anyhow::Result<(
 /// 图像是不可压缩材料（位于每个策略窗口之外），门必须通过省略超出剩余
 /// 空间的最早 fresh 图像并重新投影来恢复，而不是永久 `no dispatch`。
 #[tokio::test]
+async fn retained_fresh_image_bounds_even_a_text_only_history_candidate() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(65536),
+        vision: Some(shenko_broker::request::ProviderVisionCaps {
+            max_image_context: 12288, patch_px: 14,
+            max_images_per_request: Some(1), video_clip_frames: None,
+        }),
+    };
+    let mut subject = state(store.clone(), agent)?.with_broker(handle)
+        .with_model_capabilities(Some(capabilities));
+    subject.max_tokens = Some(64);
+    store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
+        &serde_json::json!({"v":1,"text":"x".repeat(200_000)}))?;
+    let (policy, offered) = OfferedCapacityPolicy::new();
+    subject.context_registry.install(policy)?;
+    let attachment = store.seal_web_attachment(&image_png(420, 420, 7), "fresh.png", "image/png")?;
+    let mut event = message("new image");
+    event.payload["attachment_refs"] = serde_json::json!([attachment]);
+    admit_web_event(&store, agent, "fresh-room", &event);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert!(crate::context_projection::prepare_context(&mut subject, &[event])?.is_none());
+    crate::context_projection::wait_for_context_preparer(&mut subject, &cancel).await;
+    let prepared = crate::context_projection::prepare_context(&mut subject, &[])?
+        .context("a text window leaves room for the retained fresh picture")?;
+    assert_eq!(prepared.context.payload_layout.as_ref().unwrap().vision_tokens, 900);
+    assert!(prepared.context.budget_input_tokens.unwrap() <= 12288 - 64);
+    assert!(offered.lock().unwrap()[0] <= 12288 - 64 - 900);
+    Ok(())
+}
+
+#[tokio::test]
 async fn immutable_fresh_image_overrun_recovers_by_omitting_oldest_images() -> anyhow::Result<()> {
     let (_dir, store, agent) = fixture();
     let (offline, handle) = shenko_broker::broker::Broker::offline()?;
@@ -3787,24 +3825,15 @@ impl shenko_context_policy::ContextPolicy for MispricedPointerPolicy {
             .lock()
             .unwrap()
             .push(input.caps.max_context);
-        // 固定账目成本模拟策略漏计最终 pointer envelope 与正文；实际渲染
-        // 成本仍由完整 S0 估算发现，不能靠伪造容量检查通过。
-        let (note, tokens) = if call == 0 {
-            let note = "m"
-                .repeat(usize::try_from(self.initial_rendered_tokens.saturating_mul(4)).unwrap());
-            (note, 1)
+        // Keep the estimated window strictly shrinking across re-open while
+        // still underestimating the rendered pointer by a large factor.
+        let tokens = (input.caps.max_context / 16).max(1);
+        let note = if call == 0 {
+            "m".repeat(usize::try_from(self.initial_rendered_tokens.saturating_mul(4)).unwrap())
         } else {
-            let note = "r".repeat(
-                usize::try_from(
-                    input
-                        .caps
-                        .max_context
-                        .saturating_mul(self.recompaction_ratio)
-                        / 100,
-                )
-                .unwrap(),
-            );
-            (note, 1)
+            "r".repeat(usize::try_from(
+                input.caps.max_context.saturating_mul(self.recompaction_ratio) / 100,
+            ).unwrap())
         };
         let entries = vec![shenko_context_policy::WindowEntry::Pointer {
             from: 0,
@@ -4037,6 +4066,51 @@ async fn recompaction_reserves_immutable_input_and_seals_after_second_preparatio
             )
     );
     assert_eq!(projected.events, vec![event]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn recompaction_keeps_pending_call_above_durable_target_within_real_room() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(advertised_for(8192 - 64, 64)),
+        vision: None,
+    };
+    let mut subject = state(store.clone(), agent)?.with_broker(handle)
+        .with_model_capabilities(Some(capabilities));
+    subject.max_tokens = Some(64);
+    subject.context_registry.install(Arc::new(
+        shenko_compact_budget::BudgetCompact::new(Default::default())))?;
+    store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
+        &serde_json::json!({"v":1,"text":"x".repeat(65536)}))?;
+    let call = EntityId::new();
+    subject.store.append_subject_raw_fact(&subject.head, EntityId::new(), "tool_call",
+        &serde_json::json!({"v":1,"text":"x".repeat(4096),"call_id":call,
+            "operation_id":call,"tool":"fixture","args_ref":"fixture"}))?;
+    let mut batch = shenko_types::store::WriteBatch::new();
+    batch.operation_upserts.push(fixture_operation_record(&store, call, subject.head.committed_at)?);
+    store.commit(batch)?;
+    let boundary = shenko_store::ContextRecompactionBoundary {
+        step_id: subject.step.step_id, correction_context_revision: 0,
+    };
+    let window = subject.context_registry.ledger().current()?.id;
+    let (_, target) = subject.store.reserve_subject_context_recompaction(
+        &subject.head, boundary, 0, window, 749, false)?;
+    assert_eq!(target, 749);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
+    crate::context_projection::wait_for_context_preparer(&mut subject, &cancel).await;
+    let prepared = crate::context_projection::prepare_context(&mut subject, &[])?
+        .context("a smaller representation fits despite the durable target")?;
+    assert!(prepared.context.unfinished_call_ids.contains(&call.to_string()));
+    assert!(prepared.context.budget_input_tokens.unwrap() <= 8192 - 64);
+    let current = subject.context_registry.ledger().current()?;
+    assert_ne!(current.id, window);
+    assert!(current.cost.window_tokens > target);
+    assert_eq!(subject.store.subject_context_recompactions(
+        &subject.head.branch_id, boundary.step_id, 0)?, 2);
     Ok(())
 }
 
@@ -5651,6 +5725,9 @@ fn native_call(
             {
                 arguments["reply_to_message_id"] =
                     serde_json::to_value(&target.reply_to_message_id).ok()?;
+            }
+            if tool.parameters["properties"].get("mention_all").is_some() && target.mention_all {
+                arguments["mention_all"] = serde_json::json!(true);
             }
             Some((tool.name.clone(), arguments))
         }
@@ -10867,6 +10944,7 @@ fn resolve_publication_with_e1(
                 retcode: 0,
                 accepted: true,
                 provider_message_id: Some(provider_msg_id.into()),
+                detail: None,
                 raw: serde_json::json!({"id": provider_msg_id}),
                 observed_at: chrono::Utc::now(),
             },

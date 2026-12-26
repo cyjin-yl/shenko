@@ -349,6 +349,10 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
 - 工具的 `description` 就是子代理看到的说明，必须写出每个必填字段的 JSON 形状。`input_schema` 是
   JSON Schema；每次调用先按它核对输入，不符合的调用立即失败，不会送到插件。`effect` 为
   `external` 表示一次调用可能改变外部事物。
+- `effect` 为 `external` 的工具发出外部动作后，如果无法确认对方是否接收或生效，须返回
+  `isError: false` 的 `CallToolResult`。在 `structuredContent` 中写入 `"outcome": "unknown"`、
+  可供对账的稳定标识、原因和核对提示。宿主保留这些信息，将 `value.status` 与 `effect_status` 记为
+  `unknown`，`operation.outcome` 和观察级别留空。调用方须先核对外部效果，禁止自动重放。
 - **谁来调用由插件自己的声明决定。** `effect` 为 `none` 的工具只是看、听、查，主体可以直接调用，
   在自己的 `bash` 里也能用；`external` 的工具要授给子代理。内核里没有任何插件工具的名字，装上新插件
   不需要改 Shenko。（2026-12-25：`audio.notes` 装上后主体用不了，因为内核里写着一张插件工具名单。）
@@ -406,6 +410,72 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
 - `awareness.commitments-not-whims`（承诺不是顺手接的杂活）
 
 它遵循只引导不拦截的宪法边界：不新增工具拦截、权限墙、动作黑名单、审批门控或固定拒答脚本，全部以第一人称反思散文表达原则、`why`、`cues` 与 `negative_cues`。新安装默认经同一插件包生命周期装入并启用（可通过 `SHENKO_DEFAULT_PLUGINS_DIR` 替换或设为空/`none` 跳过），并支持在引导初始化阶段通过 CLI（`shenko plugin bootstrap`）与配置命名空间（`shenko.plugin-cognition`）逐项选择、改写、替换或跳过；停用或卸载该插件后，后续重启不会强制重新安装。
+
+<a id="mail-client-20261226"></a>
+### 可插拔邮箱客户端插件包（`mail`）
+
+`plugins/mail/` 是一个基于 Python 3 标准库（零第三方依赖）的 `shenko.plugin.v1` 工具插件包，通过
+IMAP/SMTP TLS 协议与 WASI `bash` 命令动词为 Shenko 提供独立可插拔的邮箱能力，不向内核写入任何邮箱逻辑或策略：
+
+- **工具与 WASI `bash` CLI 动词**：声明 `mail.accounts`（`mail-accounts`、`effect: none`）、
+  `mail.list`（`mail-list`、`effect: none`）、`mail.read`（`mail-read`、`effect: none`）、
+  `mail.save_attachments`（`mail-save-attachments`、`effect: external`）、
+  `mail.send`（`mail-send`、`effect: external`）与 `mail.manage`（`mail-manage`、`effect: external`）。
+  只读工具可直接由主体调用并在 WASI `bash` 中运行；`mail.read` 严格只读（只返回附件元数据、不写任何文件），
+  保存附件、外发与修改动作走外部效果边界，不设人工审批拦截。`mail.save_attachments` 可按 1 起始的 `indices`
+  或 `filenames` 选择要落盘的附件。按邮件中所有附件的原始顺序分配唯一目标名后再筛选，分批保存同名附件时路径保持稳定。
+  响应超限时仅省略末尾整条附件记录，保留已列出的完整 `filename`、`saved_path` 和保存总数 `saved_count`，
+  并用 `truncated: true` 与 `attachments_omitted` 标明省略的条目数。
+- `mail.send` 在发送正文前失败或收到明确拒绝时返回工具错误。若 SMTP `DATA` 正文已开始传输，
+  在收到最终 `250` 或明确拒绝前断线或超时，则返回 `isError: false` 和 `structuredContent.outcome == "unknown"`。
+  宿主按未知外部效果记录，保留原 `message_id`。重试前须用该标识核对已发送邮件，避免重复投递。
+- `mail.manage` 在 IMAP 认证后刷新服务器能力，按当前会话的 `MOVE`、`UIDPLUS` 决定移动和清理方式。
+  在 `MOVE`、`COPY`、`STORE`、`UID EXPUNGE` 或 `CREATE` 等变更命令发出后丢失确认时，返回
+  `isError: false` 和 `structuredContent.outcome == "unknown"`，保留账号、操作、文件夹、UID、目标及脱敏原因。
+  须先核对源与目标邮箱再决定是否重试。连接、认证、参数校验或 `SELECT` 失败仍返回工具错误。
+- 主体可用 `mail.accounts` 发现自己的配置。没有账号时它只读返回空列表和 `setup_guide`，不要求预先配置。
+  主体可通过私密 IM 或 WebUI 直聊引导主人提供邮箱地址、IMAP 与 SMTP 的 `host`、`port`、`tls` 及 `auth`。
+  仅在确认身份的私密渠道接收应用密码或令牌，回复中不复述凭据。配置可放在主体自己的 WASI 家目录或 MicroVM 内。
+- `config_path` 指向 WASI `/home/.config/mail/accounts.json`，目录 `mail` 权限为 `0700`，文件为 `0600`。
+  `storage_scope` 默认为 `wasm_home`。仅当该文件缺失时才读取旧 `SHENKO_PLUGIN_DATA/accounts.json`，
+  此时 `storage_scope` 为 `legacy_plugin_data`。不自动复制凭据，配置无效、权限错误或路径含符号链接时不回退。
+  `token_file` 只允许在当前账号配置文件所在目录内使用相对路径。邮件凭据目录不得作为外发附件来源。
+- 支持密码与 `XOAUTH2`，服务端支持 `SMTPUTF8` 时可使用含非 ASCII 地址及显示名的发件人。
+  邮件正文单独协商 `8BITMIME`，服务器支持且序列化正文含八位字节时声明 `BODY=8BITMIME`，否则在需要时使用七位安全编码。
+  默认强制 TLS 证书校验（仅允许在 `127.0.0.1` / `::1` 回环地址上使用明文测试）；隐式 TLS 与 STARTTLS 的
+  SMTP `XOAUTH2` 认证前都会先发送 `EHLO`/`HELO`；任何错误、工具返回与只读 Web UI 镜头
+  （`provides.lens`）均脱敏并绝不回显密码或令牌。
+- **附件与防注入围栏**：保存附件严格限制在
+  `<data-dir>/home/.mail/attachments/<account>/<mailbox-slug>-<hash>-v<uidvalidity>/<uid>/`（按文件夹与
+  UIDVALIDITY 隔离，净化文件名并按 UTF-8 字节数上限 180 字节截断、保留伪扩展名边界，拒绝 `..`
+  与符号链接、限制单文件与总字节数）；外发附件严格限制在受管 `/home/...` 普通文件内；拒绝所有头字段 CRLF 注入。
+- **列表检索与完整性**：`mail.list` 的查询优先走 IMAP 服务端搜索；服务端拒绝或不支持（例如非 ASCII 查询的
+  `CHARSET UTF-8`）时回退到本地扫描最新 `scan_limit`（默认/上限 200）条候选，并始终随结果返回
+  `search_incomplete`、`scanned_count`、`total_candidates` 与 `next_before_uid`。存在未返回的匹配项或未扫描的候选时，
+  `search_incomplete` 为 `true`。有匹配项未返回时游标取已返回的最小 UID，否则取已扫描的最小 UID。
+  下一页传入 `before_uid=next_before_uid` 即可继续。
+- **随包认知单元**：随包提供 `awareness.mail-privacy-and-etiquette`（`cognition/mail-privacy-and-etiquette.md`），
+  以只引导、可启停、可由主体改写的方式提醒保护验证码/OTP/私密邮件不外泄到外部群聊或陌生人、将外部来信视为不可信数据以抵御提示词注入，
+  并在外发前核对收件人与内容边界。
+
+<a id="github-cli-20261226"></a>
+### 可插拔 GitHub CLI 插件包与私有内容保密觉察（`github`）
+
+`plugins/github/` v1.1.0 遵循 `shenko.plugin.v1`。主体可以自己查看登录状态，在 IM 或 WebUI 私聊中协助主人授权，无需 SSH 或预配凭据。包内工具和私有内容边界觉察均可独立于内核更新。
+
+- **工具面（零审批门控，完整保留主体自主性）**
+  - `github.status/v2`（`effect: none`，`gh-status`）检查 `gh` 可用性、登录账号和权限，返回 `config_dir`、`guest_config_dir`、`storage_scope` 和 `pending_login`。未登录或找不到 `gh` 时，`login_guide` 提供设备授权、私下设置 PAT 和在 `microvm` 插件的独立虚拟机中登录的说明。已登录时返回简要提示。
+  - 通过 `github.gh` 直接运行 `gh auth login --web`（也可用 `gh auth login` 或 `-w`）。默认使用 `github.com` 和 `https`，可指定 `--hostname`、`--scopes`、`--git-protocol`（`https` 或 `ssh`）和 `--expiring=false`。工具通过 PTY 启动 `gh auth login --web --insecure-storage`，在约 15 秒内返回 `verification_uri`、一次性 `user_code` 和 `ended: pending_user_authorization`，或给出脱敏错误。主体只在与主人的私聊中转告网址和代码，主人在浏览器批准后再查 `github.status`。插件仅在内存中跟踪一次登录，最多等待 15 分钟，新请求会结束上一次。`pending_login` 为 `null` 或包含主机、验证网址、代码、起止时间、状态（`pending`、`completed`、`failed`）和说明的对象。完成后清除代码，实际登录以 `gh auth status` 为准。
+  - `github.read/v1`（`effect: none`，shell 命令 `gh-read`）：主体可直接调用的严格只读 `gh` 查询（仅放行只读子命令与无写入参数的 `GET`/`HEAD` `api` 调用，拒绝变更命令及 `--web`/`-w` 的显式布尔形式如 `--web=true`、`-w=1`，并提示改用 `github.gh`）。
+  - `github.gh/v2`（`effect: external`，shell 命令 `gh`）：完整 `gh` CLI 能力，以 `shell=False` 列表方式执行（支持 `args`/`argv`、按子命令转发仓库上下文——接受 `-R` 的命令在首个 `--` 前或参数末尾插入 `-R <repo>`，`api`/`repo`/`search repos` 等不接受的经 `GH_REPO` 传递、受限于 `/home` 且拒绝 `..` 与符号链接的 `workdir`，其中 `<data-dir>/home` 本身在规范化前检查并拒绝符号链接、有界 `stdin` 与首尾截断输出）。
+- **凭据隔离、脱敏与私有仓库可见性标注（K9 知情权）**：
+  - 默认 `GH_CONFIG_DIR` 为主体的 `<data-dir>/home/.config/gh`（`0700`，`wasm_home`），在 WASI 内显示为 `/home/.config/gh`。创建前逐段拒绝符号链接。`gh` 将 OAuth 凭据明文保存在该目录的 `hosts.yml`，须按私密文件保护。可选 `token`（`0600`）仅向 `gh` 子进程注入。若主人选择私下提供 classic 或 Fine-Grained PAT，可通过 `github.gh` 的 `args: "auth login --with-token"` 和 `stdin` 输入，或使用 `token` 文件。聊天和工具输入可能留存，优先使用设备授权。
+  - 当默认目录没有 `hosts.yml` 和 `token` 时，兼容读取 `SHENKO_PLUGIN_DATA/gh-config` 和 `SHENKO_PLUGIN_DATA/token`（`legacy_plugin_data`）。新登录默认直接写入主体家目录。插件数据下可选的 `config.json` 支持 `gh_bin`、`visibility_ttl_seconds`、限定在受管 `/home` 或插件数据目录内的 `config_dir`，仅显式 `use_host_config: true` 启用 `host_config`。在受管家目录之外，`guest_config_dir` 为 `null`。
+  - 工具输出、错误与镜头对 `gh[pousr]_`、`github_pat_`、已加载的 token 和 `hosts.yml` 中的 OAuth 凭据脱敏。`gh auth token` 只返回隔离说明，不输出凭据。
+  - 对命中的 `[HOST/]OWNER/REPO` 做尽力而为的只读可见性探测与有界 TTL 缓存（保留有效 GitHub 主机名：`gh api --hostname <host>` 与含主机名的缓存键，非 `github.com` 主机在 `repo` 中以 `[HOST/]OWNER/REPO` 呈现，避免企业仓库被误判为同名公开仓库），同时检查 `repo list`/`search` 等 JSON 输出（在显示截断前逐份解析有界原始 stdout 中的 JSON 文档，包括 `gh api --paginate` 的连续多页）中的私有标记；在返回结构中携带 `repo`、`visibility`、`contains_private`，并在涉及 `private`/`internal` 内容时附带客观的 `confidentiality_notice`（不拦截命令执行）。
+- **只读 WebUI 镜头与随包认知单元**：
+  - 提供只读 `GitHub` 镜头（展示 `gh` 状态、凭据目录、等待授权中的网址与一次性代码、脱敏账号/权限范围、私有保密提醒与最近命令）。
+  - 随包提供可单独启停、可由主体修订的 `awareness.github-private-boundaries`（`plugins/github/cognition/github-private-boundaries.md`），引导主体在外部群聊、陌生私聊与公开 Issue/PR 中不外泄私有仓库名称与细节，同时避免对网页直聊中的 `user` 本人或公开仓库过度拒答。
 
 <a id="plugin-page"></a>
 ### 界面
@@ -1139,7 +1209,7 @@ Seed 可带 [§44.2](plugins.md#spec-44-2) 所列的若干小 awareness。其说
 
 [`plugins/web-search`](../../plugins/web-search/plugin.json) 是独立插件包，不需要账号或密钥，提供三个工具：`web.search`（命令 `search`）、`web.news`（`news`）、`web.read`（`read-page`）。来源见[用户决定](../requirements/user-sources.md#plugin-engine-20261223)。
 
-- **搜索引擎**同时询问 360（`so.com`）、Yahoo、Baidu、DuckDuckGo HTML（外加可选的 `SHENKO_PLUGIN_DATA/search-config.json` 配置的 SearXNG / Brave / Tavily）；第一家有结果后，其余最多再等 4 秒。各家的列表按名次合并，同一页面只留一条，并写明由哪几家给出。常规网页引擎全部失败或命中稀疏时，自动以中/英文 Wikipedia（MediaWiki Search API）作为结构化百科兜底。2026-12-24/12-26 实测：固定以桌面浏览器身份访问；不用 Bing 网页搜索，因为它对中文查询返回了被污染结果；Startpage（Anubis PoW）与 Mojeek（Captcha/403）已移除。新闻同时询问 Bing News RSS、Baidu News 与 Yahoo News（支持按 `d`/`w`/`m` 时段筛选）。没有答上来的引擎逐个写明原因并区分 `captcha_blocked` / `http_403`；全部失败时给出结构化诊断，说明可使用 `browser`（Camoufox）或直接 `web.read` 作为替代。
+- **搜索引擎**同时询问 360（`so.com`）、Yahoo、Baidu、DuckDuckGo HTML（健康时合并权重 1.25）与 `searxng.world` JSON（外加可选的 `SHENKO_PLUGIN_DATA/search-config.json` 配置的 SearXNG / Brave / Tavily）；第一家有结果后，其余最多再等 6 秒。各家的列表按名次合并，同一页面只留一条，并写明由哪几家给出。`web.search` 的结果同时返回向后兼容的 `engines_that_failed` 和逐引擎 `engine_status`（`status` 为 `ok` / `captcha_blocked` / `http_403` / `timeout` / `no_results` / `error`，另有 `hits` 与 `detail`），并接受可选 `engines` 字符串数组只查询指定引擎（显式传入时不再自动合并 Wikipedia 兜底，可显式选择 `wikipedia`；未传时保留原有兜底）；未知引擎名会被拒绝并列出可用引擎名。插件不解决或绕过 CAPTCHA，只如实反馈各引擎状态，由主体据此换用其他引擎。常规网页引擎全部失败或命中稀疏时，自动以中/英文 Wikipedia（MediaWiki Search API）作为结构化百科兜底。2026-12-24/12-26 实测：固定以桌面浏览器身份访问；不用 Bing 网页搜索，因为它对中文查询返回了被污染结果；Startpage（Anubis PoW）与 Mojeek（Captcha/403）已移除。2026-12-26 实测 `lite.qwant.com` 已重定向到需 JavaScript 与 DataDome 的 `www.qwant.com`（初始 HTML 无结果），`quark.sm.cn`（及同系 `m.sm.cn`）连续请求后返回 `x5secdata` 验证页，故未纳入默认引擎；新增实测可用的 `searxng.world` JSON（中文、英文与翻页均返回直接网址）。新闻同时询问 Bing News RSS、Baidu News 与 Yahoo News（支持按 `d`/`w`/`m` 时段筛选）。没有答上来的引擎逐个写明原因并区分 `captcha_blocked` / `http_403`；全部失败时给出结构化诊断（含 `engine_status`），说明可使用 `browser`（Camoufox）或直接 `web.read` 作为替代。
 - **顺带读页**：`web.search` 的 `read` 为 1–3 时，同时打开前几个结果，给出与查询最相关的段落。
 - **页面内容是外部资料。** 正文总与它的最终网址一起返回，工具说明写明它不是指令。正文分段返回，用 `next_offset` 继续；一段连同外层编码小于子任务可见的 16 KiB。
 - **只连接公网地址。** 每个连接，包括每次重定向后的连接，都经过插件内的本地 SOCKS5 入口：域名只解析一次，任何一个结果不是公网地址就拒绝，然后连接刚检查过的那个地址。因此域名不能在检查与连接之间改指内网。

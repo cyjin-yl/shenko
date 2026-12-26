@@ -674,6 +674,11 @@ pub struct ChannelReceipt {
     /// The platform's message id, when the platform returned one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_message_id: Option<String>,
+    /// Plugin-supplied human-readable explanation of a documented platform
+    /// refusal (e.g. daily quota exceeded or missing group admin permission),
+    /// kept alongside the untouched `raw` provider frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     /// The untouched provider response frame.
     pub raw: Value,
     /// When this runtime observed the answer.
@@ -799,6 +804,13 @@ pub trait ChannelPlugin: Send + Sync {
     /// The model copies the opaque id out of the staged message header, so
     /// this is the exact round trip of that id.
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget>;
+
+    /// Resolve a model-facing reply id back into a sealed publication target,
+    /// returning a plugin-owned refusal reason when the target is invalid.
+    fn resolve_reply_checked(&self, kind: &str, id: &str) -> Result<PublicationTarget, String> {
+        self.resolve_reply(kind, id)
+            .ok_or_else(|| "渠道无法解析此目标".to_string())
+    }
 
     /// Resolve one management operation into its sealed target.
     ///
@@ -1092,6 +1104,17 @@ impl InstalledChannel {
         Ok(self.plugin.resolve_reply(kind, id))
     }
 
+    /// Resolve a model-facing reply id through the running generation,
+    /// returning the plugin's refusal reason when the target is invalid.
+    pub fn resolve_reply_checked(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> Result<PublicationTarget, String> {
+        self.ensure_bound().map_err(|e| e.to_string())?;
+        self.plugin.resolve_reply_checked(kind, id)
+    }
+
     /// Resolve one management operation into its sealed target. A displaced
     /// generation resolves nothing: the subject gets a correction instead of
     /// an operation against a stale implementation.
@@ -1117,6 +1140,9 @@ impl InstalledChannel {
         }
         if target.image.is_some() && !self.plugin.capabilities().send_image {
             return Err(ChannelError::Rejected { channel: target.channel.clone(), detail: "此渠道不能发送图片".into() });
+        }
+        if target.mention_all && !self.plugin.capabilities().mention_all {
+            return Err(ChannelError::Rejected { channel: target.channel.clone(), detail: "此渠道不支持 @全体成员".into() });
         }
         self.plugin.describe(target, content)
     }
@@ -1909,6 +1935,7 @@ mod tests {
                 rich_text: false,
                 message_reference: false,
                 send_image: false,
+                mention_all: false,
                 attachments: false,
                 edit: false,
                 retract: false,
@@ -1976,6 +2003,7 @@ mod tests {
                     retcode: 0,
                     accepted: true,
                     provider_message_id: None,
+                    detail: None,
                     raw: serde_json::json!({}),
                     observed_at: chrono::Utc::now(),
                 })

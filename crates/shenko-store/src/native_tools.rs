@@ -96,8 +96,11 @@ impl Store {
                     && args["audience"].as_str() == Some(target.kind.as_str()) && args["id"].as_str() == Some(target.id.as_str())
                     && args["reply_to_message_id"].as_str() == target.reply_to_message_id.as_deref()
                     && args["image"].as_str() == target.image.as_deref()
+                    && args["mention_all"].as_bool().unwrap_or(false) == target.mention_all
                     && (target.schema_version == shenko_types::output::STRUCTURED_PUBLICATION_TARGET_VERSION)
-                        == tool.parameters["properties"].get("reply_to_message_id").is_some()
+                        == (tool.parameters["properties"].get("reply_to_message_id").is_some()
+                            || target.image.is_some()
+                            || target.mention_all)
                     && decision.publication_intents.iter().any(|i| i.intent_id == id && i.target == *target && i.content == *text && i.reply_grant_id.is_none()) => { publications.insert(id); }
                 (ToolExecutor::Channel { channel, account, .. }, OutputAction::ChannelOp { target, operation, params })
                     if target.channel == *channel && target.account == *account

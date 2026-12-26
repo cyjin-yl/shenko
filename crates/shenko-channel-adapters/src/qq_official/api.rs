@@ -91,6 +91,20 @@ fn send_refusal(code: i64, body: &Value) -> bool {
     }))
 }
 
+/// Human-readable explanation for documented QQ Official send refusals
+/// where the platform's raw error message alone can be terse or ambiguous.
+pub fn send_refusal_hint(code: i64) -> Option<&'static str> {
+    match code {
+        40034142 => Some(
+            "QQ 平台拒绝了 @全体成员（err_code 40034142）：该群今日 @全体成员 配额已用完，请改发不带 mention_all 的普通消息或明日再试。",
+        ),
+        40034143 => Some(
+            "QQ 平台拒绝了 @全体成员（err_code 40034143）：机器人在该群没有 @全体成员 权限（需要群管理员身份及群主开启 @全体成员 权限），请改发不带 mention_all 的普通消息。",
+        ),
+        _ => None,
+    }
+}
+
 /// Shared by message dispatch and independent OpenAPI acceptance probes.
 /// See the QQ API call guide and the send/DELETE schemas in channel-adapters.md.
 pub fn message_verdict(action: ChannelAction, status: u16, body: &Value) -> MessageVerdict {
@@ -177,6 +191,7 @@ pub fn reevaluate_unknown_send_refusal(
             retcode: code,
             accepted: false,
             provider_message_id: None,
+            detail: send_refusal_hint(code).map(str::to_owned),
             raw: response.raw.clone(),
             observed_at,
         }),
@@ -215,6 +230,9 @@ fn message_receipt(
         accepted,
         provider_message_id: (accepted && action == ChannelAction::Send)
             .then(|| text_field(&body, "id"))
+            .flatten(),
+        detail: (!accepted)
+            .then(|| send_refusal_hint(retcode).map(str::to_owned))
             .flatten(),
         raw: body,
         observed_at: chrono::Utc::now(),
@@ -258,6 +276,7 @@ fn management_receipt(answer: PlatformAnswer) -> Result<ChannelReceipt, QqApiErr
             retcode: 0,
             accepted: true,
             provider_message_id: None,
+            detail: None,
             raw: body,
             observed_at: chrono::Utc::now(),
         }),

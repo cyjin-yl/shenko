@@ -25,12 +25,17 @@ export function submissionStatus(submission: Submission, online: boolean): Submi
   }
 }
 
-/** What the owner can still do with a sent message, in the order shown. */
-export function submissionActions(node: UiNode): Array<{ id: string; label: string }> {
-  const offers = [['retry_action', 'common.retry'], ['edit_action', 'common.edit'],
-    ['withdraw_action', 'common.withdraw'], ['discard_action', 'common.delete']] as const;
-  return offers.flatMap(([prop, label]) => {
+const offers = [['retry_action', 'common.retry'], ['edit_action', 'common.edit'],
+  ['withdraw_action', 'common.withdraw'], ['discard_action', 'common.delete']] as const;
+type SubmissionAction = Readonly<{ id: string; label: string }>;
+const noActions: readonly SubmissionAction[] = [];
+
+/** Snapshot the available actions in display order while projecting the submission. */
+export function submissionActions(node: UiNode): readonly SubmissionAction[] {
+  let actions: SubmissionAction[] | undefined;
+  for (const [prop, label] of offers) {
     const id = node.props[prop];
-    return typeof id === 'string' ? [{ id, label: t(label) }] : [];
-  });
+    if (typeof id === 'string') (actions ??= []).push({ id, label: t(label) });
+  }
+  return actions ?? noActions;
 }

@@ -1,0 +1,16 @@
+{
+  "query": "rust async programming",
+  "results": [
+    {
+      "title": "Introduction - Asynchronous Programming in Rust",
+      "url": "https://rust-lang.github.io/async-book/",
+      "content": "Asynchronous Programming in Rust."
+    },
+    {
+      "title": "Async/await",
+      "url": "https://en.wikipedia.org/wiki/Async/await",
+      "content": "Syntactic feature for asynchronous programming."
+    }
+  ],
+  "unresponsive_engines": []
+}

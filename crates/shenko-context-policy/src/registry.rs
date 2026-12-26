@@ -149,7 +149,12 @@ impl PrepareError {
 /// into an equally large window: it costs a full prefill and buys nothing.
 /// It is not a strategy decision — when to compact at all belongs to the
 /// installed policy.
-pub const MIN_GAIN_RATIO: f32 = 0.05;
+pub const MIN_GAIN_RATIO: f32 = 1.0 / GAIN_DIVISOR as f32;
+const GAIN_DIVISOR: u64 = 20;
+
+fn entry_tokens(entries: &[WindowEntry]) -> u64 {
+    entries.iter().map(|entry| u64::from(entry.tokens())).sum()
+}
 
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_millis() as i64).unwrap_or(0)
@@ -169,14 +174,14 @@ fn raw_items(history: &dyn HistorySource) -> Result<Vec<HistoryItem>, StorageErr
 /// reservation, but that does not make it safe for this public registry API to
 /// commit a window whose own material plus the live tail already exceeds the
 /// candidate's request limit.
-fn tail_tokens(history: &dyn HistorySource, leaf: u64) -> Result<u32, StorageError> {
+fn tail_tokens(history: &dyn HistorySource, leaf: u64) -> Result<u64, StorageError> {
     let Some(current) = history.leaf_seq()? else {
         return Ok(0);
     };
     if current <= leaf {
         return Ok(0);
     }
-    Ok(history.read_range(leaf + 1, current)?.iter().map(|item| item.tokens).sum())
+    Ok(history.read_range(leaf + 1, current)?.iter().map(|item| u64::from(item.tokens)).sum())
 }
 
 #[derive(Default)]
@@ -643,7 +648,7 @@ impl PolicyRegistry {
         caps: &ModelCaps,
         used_tokens: u32,
     ) -> Result<(PreparedWindow, Vec<Attempt>), PrepareError> {
-        self.prepare_for(history, caps, used_tokens, false)
+        self.prepare_for(history, caps, caps, used_tokens, false)
     }
 
     /// Prepare with the explicit-rollover signal the installed strategy may
@@ -657,15 +662,17 @@ impl PolicyRegistry {
         &self,
         history: &dyn HistorySource,
         caps: &ModelCaps,
+        reserved: &ModelCaps,
         used_tokens: u32,
         rollover: bool,
     ) -> Result<(PreparedWindow, Vec<Attempt>), PrepareError> {
         let items = raw_items(history)?;
         let items = &items[..];
         let head = self.ledger.current()?;
-        let current: u32 = self.ledger.effective_entries(&head, history)?.iter().map(WindowEntry::tokens).sum();
-        let ceiling = current - (current as f32 * MIN_GAIN_RATIO) as u32;
+        let current = entry_tokens(&self.ledger.effective_entries(&head, history)?);
+        let ceiling = current - current.div_ceil(GAIN_DIVISOR);
         let mut attempts = Vec::new();
+        let mut reserve_candidate = None;
         for (policy, manifest, epoch) in self.candidates() {
             if let Availability::Unavailable(reason) = policy.availability(caps) {
                 attempts.push(Attempt {
@@ -677,14 +684,33 @@ impl PolicyRegistry {
             let input =
                 ContextInput { base: self.base(items, epoch)?, items, caps, used_tokens, rollover };
             let result = policy.prepare(&input).and_then(|window| {
+                let actual = entry_tokens(&window.entries);
+                if actual != u64::from(window.cost.window_tokens) {
+                    return Err(PolicyError::Other(format!(
+                        "window reports {} tokens but its entries sum to {actual}", window.cost.window_tokens
+                    )));
+                }
                 let limit = if window.derivatives.is_empty() {
                     caps.max_context
                 } else {
                     caps.image_request_context().unwrap_or(0)
                 };
                 if window.cost.window_tokens > limit {
-                    Err(PolicyError::OverBudget { window: window.cost.window_tokens, limit })
-                } else if !rollover && window.cost.window_tokens > ceiling {
+                    let cost = window.cost.window_tokens;
+                    let room = if window.derivatives.is_empty() {
+                        reserved.max_context
+                    } else {
+                        reserved.image_request_context().unwrap_or(0)
+                    };
+                    // A proportional target describes the previous rendering.
+                    // A different representation can fit the actual reservation
+                    // even when its indivisible units exceed that target. Keep
+                    // the first such result, but prefer any target-fitting cut.
+                    if reserve_candidate.is_none() && cost <= room && actual < current && actual <= ceiling {
+                        reserve_candidate = Some(window);
+                    }
+                    Err(PolicyError::OverBudget { window: cost, limit })
+                } else if !rollover && (actual >= current || actual > ceiling) {
                     Err(PolicyError::NoReduction)
                 } else {
                     Ok(window)
@@ -698,6 +724,10 @@ impl PolicyRegistry {
                 Err(error) => attempts.push(Attempt { policy: manifest.id, outcome: Err(error) }),
             }
         }
+        if let Some(window) = reserve_candidate {
+            attempts.push(Attempt { policy: window.policy.id.clone(), outcome: Ok(()) });
+            return Ok((window, attempts));
+        }
         Err(PrepareError::NoUsablePolicy { attempts })
     }
 
@@ -710,12 +740,29 @@ impl PolicyRegistry {
         caps: &ModelCaps,
         used_tokens: u32,
     ) -> Result<PreparedCandidate, PrepareError> {
+        self.prepare_candidate_with_target(history, caps, used_tokens, caps)
+    }
+
+    /// The caller has already reserved all material outside history. A smaller
+    /// durable re-compaction target guides selection within that hard limit.
+    pub fn prepare_candidate_with_target(
+        &self,
+        history: &dyn HistorySource,
+        caps: &ModelCaps,
+        used_tokens: u32,
+        target: &ModelCaps,
+    ) -> Result<PreparedCandidate, PrepareError> {
+        let mut offered = caps.clone();
+        offered.max_context = offered.max_context.min(target.max_context);
+        if let (Some(vision), Some(goal)) = (&mut offered.vision, target.vision) {
+            vision.max_image_context = vision.max_image_context.min(goal.max_image_context);
+        }
         // The committed window answers an explicit request, not preparation.
         // Keep it pending even without a journal and while a worker is in
         // flight, so the request path still enters adoption below the size
         // trigger. A cancelled or stale preparation consumes nothing.
         let rollover = self.state.lock().rollover.is_some();
-        let (window, attempts) = self.prepare_for(history, caps, used_tokens, rollover)?;
+        let (window, attempts) = self.prepare_for(history, &offered, caps, used_tokens, rollover)?;
         let binding = PreparationBinding {
             scope_id: self.ledger.scope_id(),
             source_window: window.base.source_window,
@@ -836,14 +883,9 @@ impl PolicyRegistry {
     /// next preparation starts from the current revisions; the request then
     /// keeps the window it already has.
     ///
-    /// The capacity check runs under the exact limits the candidate was
-    /// prepared for: the window itself must fit them. The raw events that
-    /// arrived after the preparation read the history are not part of the
-    /// window — the caller charges them, together with the immutable
-    /// material it keeps outside the window, in its own full-payload
-    /// check. Adding them here as well would charge the same live tail
-    /// against a capacity that already reserved it, and refuse a window
-    /// whose sealed payload fits.
+    /// Count the candidate and the raw tail since its leaf against the
+    /// reserved history room. The smaller selection target never binds the
+    /// tail. The subject separately checks the complete rendered payload.
     pub fn adopt_prepared(
         &self,
         history: &dyn HistorySource,
@@ -870,10 +912,10 @@ impl PolicyRegistry {
         // subject separately reserves immutable material before preparation;
         // this check is the registry's atomic public API guarantee and does
         // not commit a candidate that already exceeds its own request limit.
-        let window: u32 = candidate.window.entries.iter().map(WindowEntry::tokens).sum();
+        let window = entry_tokens(&candidate.window.entries);
         let total = window.saturating_add(tail_tokens(history, candidate.binding.leaf_seq)?);
         let limit = candidate.request_limit();
-        if total > limit {
+        if total > u64::from(limit) {
             let detail = format!("materialized window of {total} tokens exceeds the {limit}-token limit");
             self.drop_candidate(&candidate, PreparationOutcome::Refused, detail);
             return Ok(None);

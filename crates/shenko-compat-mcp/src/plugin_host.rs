@@ -869,23 +869,35 @@ impl ToolHandler {
                 Ok(_opened) => active.process.call(&tool.mcp_tool, Duration::from_secs(tool.timeout_secs), input, handler.cancelled(&invocation)).await,
             },
         };
-        let changed = if tool.effect == Effect::External { EffectStatus::Complete } else { EffectStatus::None };
+        let (value, outcome, effect, level) = Self::observation(store, tool.effect, ending)?;
+        call.observe(store, value, outcome, effect, level)
+    }
+
+    fn observation(store: &Store, effect: Effect, ending: Ending)
+        -> Result<(Value, Option<OperationOutcome>, EffectStatus, Option<ObservationLevel>)> {
+        let changed = if effect == Effect::External { EffectStatus::Complete } else { EffectStatus::None };
         let answered = Some(ObservationLevel::RemoteCompleted);
-        let (value, outcome, effect, level) = match ending {
+        Ok(match ending {
             Ending::Answer(result) => {
-                let failed = result.is_error == Some(true);
                 let mut value = readable(store, &result)?;
-                value["status"] = if failed { "error" } else { "ok" }.into();
-                (value, Some(if failed { OperationOutcome::Failed } else { OperationOutcome::Succeeded }), changed, answered)
+                if effect == Effect::External && result.structured_content.as_ref()
+                    .and_then(|s| s.get("outcome")).and_then(Value::as_str) == Some("unknown")
+                {
+                    value["status"] = "unknown".into();
+                    (value, None, EffectStatus::Unknown, None)
+                } else {
+                    let failed = result.is_error == Some(true);
+                    value["status"] = if failed { "error" } else { "ok" }.into();
+                    (value, Some(if failed { OperationOutcome::Failed } else { OperationOutcome::Succeeded }), changed, answered)
+                }
             }
             Ending::Rejected(reason) => (json!({"status": "error", "reason": reason}), Some(OperationOutcome::Failed), changed, answered),
             Ending::Cancelled(reason) => (json!({"status": "cancelled", "reason": format!("{reason}; the plugin did not receive this call")}),
                 Some(OperationOutcome::Cancelled), EffectStatus::None, None),
-            Ending::NoAnswer { sent: true, reason, .. } if tool.effect == Effect::External => (json!({"status": "unknown", "reason": reason,
+            Ending::NoAnswer { sent: true, reason, .. } if effect == Effect::External => (json!({"status": "unknown", "reason": reason,
                 "note": "the plugin received this call, so it may have taken effect; check before repeating it"}), None, EffectStatus::Unknown, None),
             Ending::NoAnswer { reason, .. } => (json!({"status": "error", "reason": reason}), Some(OperationOutcome::Failed), EffectStatus::None, None),
-        };
-        call.observe(store, value, outcome, effect, level)
+        })
     }
 
     /// Resolves with the reason when the task, its caller or the host stops.
@@ -1732,6 +1744,23 @@ mod tests {
         let safe = synthesized_shell_command(&builtin_manifest, &builtin_manifest.tools[0]).context("safe")?;
         assert_eq!(safe.name, "mcp-grep");
         safe.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn external_unknown_structured_outcome_records_unknown_and_preserves_message_id() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().join("shenko.db"), root.path().join("cas"))?;
+        let structured = json!({"outcome": "unknown", "message_id": "<unknown-outcome-123@example.test>"});
+        let answer = || Ending::Answer(CallToolResult::structured(structured.clone()));
+        let (value, outcome, effect, level) = ToolHandler::observation(&store, Effect::External, answer())?;
+        ensure!(outcome.is_none() && effect == EffectStatus::Unknown && level.is_none());
+        ensure!(value["status"] == "unknown");
+        let payload: Value = serde_json::from_str(value["text"].as_str().context("missing answer text")?)?;
+        ensure!(payload == structured, "lost reconciliation data: {payload}");
+
+        let (value, outcome, effect, _) = ToolHandler::observation(&store, Effect::None, answer())?;
+        ensure!(value["status"] == "ok" && outcome == Some(OperationOutcome::Succeeded) && effect == EffectStatus::None);
         Ok(())
     }
 }

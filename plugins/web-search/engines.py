@@ -12,6 +12,7 @@ import html
 import json
 import queue
 import re
+import socket
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -25,10 +26,11 @@ from page import parse, title
 class NoAnswer(Exception):
     """An engine gave no usable result. The text says what it gave instead."""
 
-    def __init__(self, message, *, reason=None, engines_that_failed=None):
+    def __init__(self, message, *, reason=None, engines_that_failed=None, engine_status=None):
         super().__init__(message)
         self.reason = reason
         self.engines_that_failed = dict(engines_that_failed) if engines_that_failed else {}
+        self.engine_status = dict(engine_status) if engine_status else {}
 
 
 _CAPTCHA_TITLE_PATTERNS = re.compile(
@@ -46,7 +48,7 @@ _CAPTCHA_BODY_PATTERNS = re.compile(
 )
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
 _SO360_SKIP_HOSTS = frozenset({"ai.so.com", "image.so.com", "video.so.com", "map.360.cn"})
-_WIKI_HEADERS = {"Api-User-Agent": "ShenkoWebSearch/1.2.0"}
+_WIKI_HEADERS = {"Api-User-Agent": "ShenkoWebSearch/1.3.0"}
 
 
 def _text(node):
@@ -506,13 +508,33 @@ def bing_news(web, query, period):
     return bing_news_results(reply.text)
 
 
-SEARCH = {"yahoo": yahoo, "so360": so360, "baidu": baidu, "duckduckgo": duckduckgo}
+def searxng_world(web, query, page):
+    text = _open_json(
+        web,
+        "searxng-world",
+        "GET",
+        "https://searxng.world/search",
+        params={"q": query, "format": "json", "pageno": str(page)},
+        headers={"Accept": "application/json"},
+    )
+    return searxng_results(text)
+
+
+SEARCH = {
+    "yahoo": yahoo,
+    "so360": so360,
+    "baidu": baidu,
+    "duckduckgo": duckduckgo,
+    "searxng-world": searxng_world,
+}
+# DuckDuckGo gives broad, high-quality results where its network is reachable, so rank it higher when healthy.
+ENGINE_WEIGHTS = {"duckduckgo": 1.25}
 SEARCH_FALLBACK = {"wikipedia": wikipedia}
 NEWS = {"bing-news": bing_news, "baidu-news": baidu_news, "yahoo-news": yahoo_news}
 
 
 # How long the other engines still have once one has answered, and all of them together.
-MORE_SECONDS = 4
+MORE_SECONDS = 6
 ALL_SECONDS = 40
 FALLBACK_SECONDS = 12
 # A result far down one list still counts when others name it too.
@@ -527,6 +549,23 @@ def same_page(url):
     return host, parts.path.rstrip("/"), urlencode(sorted(query))
 
 
+_TIMEOUT_TEXT = re.compile(r"timed?\s*out|timeout", re.I)
+
+
+def _timeout_failure(error, message):
+    """Whether an engine failure should be reported as a request timeout."""
+    seen = set()
+    current = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (TimeoutError, socket.timeout)):
+            return True
+        if _TIMEOUT_TEXT.search(f"{current}"):
+            return True
+        current = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
+    return bool(_TIMEOUT_TEXT.search(message))
+
+
 def _asked(name, engine, open_web, query, argument, answers):
     web = None
     try:
@@ -537,72 +576,91 @@ def _asked(name, engine, open_web, query, argument, answers):
                 if re.match("https?://", item["url"]) and item["title"] and len(item["url"]) <= 1000
             ]
         if found:
-            why = None
+            answers.put((name, found, None, None))
         else:
             page_title = getattr(web, "title", "") or "no title"
             body_head = getattr(web, "body_head", "") or ""
-            blocked, _ = _block_reason(200, page_title, body_head, query=query)
+            blocked, block_reason = _block_reason(200, page_title, body_head, query=query)
             why = blocked or f"its answer held no results (page title: {page_title})"
-        answers.put((name, found, why))
+            answers.put((name, [], why, block_reason or "no_results"))
     except Exception as error:  # one engine refusing is normal; the others are asked too
-        answers.put((name, [], f"{error}"[:160] or type(error).__name__))
+        why = f"{error}"[:160] or type(error).__name__
+        reason = getattr(error, "reason", None) or ("timeout" if _timeout_failure(error, why) else "error")
+        answers.put((name, [], why, reason))
+
+
+_FAILURE_STATUSES = frozenset({"captcha_blocked", "http_403", "timeout", "no_results"})
+
+
+def _engine_status_entry(found, why, reason=None):
+    if why is None:
+        return {"status": "ok", "hits": len(found), "detail": ""}
+    status = reason if reason in _FAILURE_STATUSES else "error"
+    return {"status": status, "hits": len(found), "detail": why}
 
 
 def _collect(engines, open_web, query, argument, total_seconds, more_seconds):
     answers, waiting = queue.Queue(), dict.fromkeys(engines)
     for name, engine in engines.items():
         threading.Thread(target=_asked, args=(name, engine, open_web, query, argument, answers), daemon=True).start()
-    lists, failed = {}, {}
+    lists, failed, status = {}, {}, {}
     until = time.monotonic() + total_seconds
     while waiting:
         try:
-            name, found, why = answers.get(timeout=max(0, until - time.monotonic()))
+            name, found, why, reason = answers.get(timeout=max(0, until - time.monotonic()))
         except queue.Empty:
             break
         del waiting[name]
+        status[name] = _engine_status_entry(found, why, reason)
         if why:
             failed[name] = why
             continue
         if not lists:
             until = min(until, time.monotonic() + more_seconds)
         lists[name] = found
-    failed |= dict.fromkeys(waiting, "it had not answered in time")
-    return lists, failed
+    for name in waiting:
+        failed[name] = "it had not answered in time"
+        status[name] = _engine_status_entry([], failed[name], "timeout")
+    ordered_failed = {name: failed[name] for name in engines if name in failed}
+    ordered_status = {name: status[name] for name in engines if name in status}
+    return lists, ordered_failed, ordered_status
 
 
-def _merge_into(merged, names, lists, weight=1.0):
+def _merge_into(merged, names, lists, weight=1.0, weights=None):
     for name in names:
         ranked = {}
         for item in lists.get(name, []):
             ranked.setdefault(same_page(item["url"]), item)
+        engine_weight = (weights or {}).get(name, weight)
         for rank, (page_key, item) in enumerate(ranked.items()):
             kept = merged.setdefault(page_key, item | {"engines": [], "score": 0.0})
             if name not in kept["engines"]:
                 kept["engines"].append(name)
-            kept["score"] += weight / (RANK_OFFSET + rank)
+            kept["score"] += engine_weight / (RANK_OFFSET + rank)
             if len(item["snippet"]) > len(kept["snippet"]):
                 kept["snippet"] = item["snippet"]
 
 
 def ask(engines, open_web, query, argument, count, *, fallback=None):
     """One list from every engine that answers in time, best first, or why none did."""
-    lists, failed = _collect(engines, open_web, query, argument, ALL_SECONDS, MORE_SECONDS)
+    lists, failed, status = _collect(engines, open_web, query, argument, ALL_SECONDS, MORE_SECONDS)
     merged = {}
-    _merge_into(merged, engines, lists, weight=1.0)
+    _merge_into(merged, engines, lists, weights=ENGINE_WEIGHTS)
 
     if fallback and (not merged or len(merged) < min(count, 3)):
-        fb_lists, fb_failed = _collect(fallback, open_web, query, argument, FALLBACK_SECONDS, MORE_SECONDS)
+        fb_lists, fb_failed, fb_status = _collect(fallback, open_web, query, argument, FALLBACK_SECONDS, MORE_SECONDS)
         failed |= fb_failed
+        status |= fb_status
         _merge_into(merged, fallback, fb_lists, weight=0.25)
 
     if not merged:
         summary = "; ".join(f"{name}: {why}" for name, why in failed.items())
-        primary_reasons = [failed[name] for name in engines if name in failed]
-        all_blocked = bool(primary_reasons) and all(
-            "captcha_blocked" in why or "http_403" in why for why in primary_reasons
+        primary_statuses = [status[name]["status"] for name in engines if name in failed]
+        all_blocked = bool(primary_statuses) and all(
+            item in ("captcha_blocked", "http_403") for item in primary_statuses
         )
         if all_blocked:
-            has_captcha = any("captcha_blocked" in why for why in primary_reasons)
+            has_captcha = any(item == "captcha_blocked" for item in primary_statuses)
             reason = "captcha_blocked" if has_captcha else "http_403"
             prefix = "captcha_blocked" if has_captcha else "http_403 (captcha_blocked / access denied)"
             raise NoAnswer(
@@ -610,12 +668,14 @@ def ask(engines, open_web, query, argument, count, *, fallback=None):
                 "The browser tool (Camoufox) or direct web.read on a known URL remains available as an alternative.",
                 reason=reason,
                 engines_that_failed=failed,
+                engine_status=status,
             )
         raise NoAnswer(
             f"{summary}. No search engine answered this tool. "
             "Other terms, the browser tool (Camoufox), or direct web.read on a known URL may still work.",
             engines_that_failed=failed,
+            engine_status=status,
         )
 
     best = sorted(merged.values(), key=lambda item: -item.pop("score"))
-    return {"results": best[:count], "engines_that_failed": failed}
+    return {"results": best[:count], "engines_that_failed": failed, "engine_status": status}
