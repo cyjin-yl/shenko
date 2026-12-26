@@ -3548,35 +3548,44 @@ async fn execute_step_with_hooks(
             // The correction names the event the subject named AND the exact
             // selectable IDs of this step so the subject never has to guess.
             let (reason, named_key, named) = match &control.action {
-                OutputAction::Dispose { spec }
-                    if !input.events.iter().any(|event| event.event_id == spec.event_id) =>
-                {
-                    let is_real_event = state
-                        .store
-                        .inbox_event_original(state.agent_id, spec.event_id)?
-                        .is_some();
-                    // 不在受注意力过滤、数量受限的 pending 页面中，不等于已结算。
-                    // 必须查询事件精确的 disposition commit；DND 和分页都可能
-                    // 把真正 pending 的事件藏在该页面之外。
-                    if is_real_event
-                        && state
+                OutputAction::Dispose { spec } => {
+                    let mut outside = None;
+                    for event_id in spec.target_event_ids() {
+                        if input.events.iter().any(|event| event.event_id == event_id) {
+                            continue;
+                        }
+                        let is_real_event = state
                             .store
-                            .event_disposition_commit(state.agent_id, spec.event_id)?
-                            .is_some()
-                    {
-                        unrecorded_dispositions.push(spec.event_id);
-                        info!(
-                            seq,
-                            event_id = %spec.event_id,
-                            "ignoring redundant [dispose] for already-settled historical event"
-                        );
-                        continue;
+                            .inbox_event_original(state.agent_id, event_id)?
+                            .is_some();
+                        // 不在受注意力过滤、数量受限的 pending 页面中，不等于已结算。
+                        // 必须查询事件精确的 disposition commit；DND 和分页都可能
+                        // 把真正 pending 的事件藏在该页面之外。
+                        if is_real_event
+                            && state
+                                .store
+                                .event_disposition_commit(state.agent_id, event_id)?
+                                .is_some()
+                        {
+                            unrecorded_dispositions.push(event_id);
+                            info!(
+                                seq,
+                                event_id = %event_id,
+                                "ignoring redundant [dispose] for already-settled historical event"
+                            );
+                            continue;
+                        }
+                        outside = Some(event_id);
+                        break;
                     }
-                    (
-                        "disposition names an event that was not selected into this step",
-                        "event_id",
-                        serde_json::json!(spec.event_id),
-                    )
+                    match outside {
+                        None => continue,
+                        Some(event_id) => (
+                            "disposition names an event that was not selected into this step",
+                            "event_id",
+                            serde_json::json!(event_id),
+                        ),
+                    }
                 }
                 OutputAction::Obligation { spec } if input.offered_tools.is_none() => {
                     let Some(origin) = spec.origin_event_id else { continue };
@@ -4045,18 +4054,25 @@ async fn execute_step_with_hooks(
     // 沿用本轮普通延后复查的时间窗。只补齐有优先级的待复查输入，保留原始控制和显式时刻。
     let review_at = chrono::Utc::now() + chrono::Duration::seconds(20);
     for (_action_id, spec) in &disposition_specs {
-        authored.insert(
-            spec.event_id,
-            EventDisposition {
-                event_id: spec.event_id,
-                disposition: spec.disposition,
-                reason: spec.reason.clone(),
-                priority: spec.priority,
-                review_after: spec.review_after.or_else(|| {
-                    (spec.disposition == Disposition::Deferred && spec.priority.is_some()).then_some(review_at)
-                }),
-            },
-        );
+        let reason = match spec.reason.as_deref().map(str::trim).filter(|text| !text.is_empty()) {
+            Some(_) => spec.reason.clone(),
+            None if spec.disposition != Disposition::Acknowledged => Some("no action needed".to_owned()),
+            None => spec.reason.clone(),
+        };
+        for event_id in spec.target_event_ids() {
+            authored.insert(
+                event_id,
+                EventDisposition {
+                    event_id,
+                    disposition: spec.disposition,
+                    reason: reason.clone(),
+                    priority: spec.priority,
+                    review_after: spec.review_after.or_else(|| {
+                        (spec.disposition == Disposition::Deferred && spec.priority.is_some()).then_some(review_at)
+                    }),
+                },
+            );
+        }
     }
     // When this step issued outbound publications (`[reply]`), give external
     // channels a short settlement window (20s) before system-auto-deferred

@@ -64,8 +64,12 @@ fn parse_json<T: serde::de::DeserializeOwned>(
 /// one input event selected into this step's S0.
 pub(super) fn parse_disposition(value: &str, line_no: impl ControlLocation) -> Result<DispositionSpec, ShenkoError> {
     let spec: DispositionSpec = parse_json(value, line_no, "dispose")?;
-    if spec.event_id == EntityId::nil() {
-        return Err(invalid(line_no, "dispose requires the durable event id"));
+    let targets = spec.target_event_ids();
+    if targets.is_empty() {
+        return Err(invalid(line_no, "dispose requires event_id or a non-empty event_ids array"));
+    }
+    if targets.iter().any(|id| *id == EntityId::nil()) {
+        return Err(invalid(line_no, "dispose requires real durable event ids, not nil"));
     }
     // `observed` is read-only history: sealed decisions written before the
     // disposition language was fixed recorded an unhandled input that way.
@@ -78,14 +82,9 @@ pub(super) fn parse_disposition(value: &str, line_no: impl ControlLocation) -> R
             "obsolete disposition observed; name acknowledged, deferred, delegated or ignored",
         ));
     }
-    if spec.reason.as_deref().unwrap_or("").trim().is_empty()
-        && spec.disposition != Disposition::Acknowledged
-    {
-        return Err(invalid(
-            line_no,
-            "dispose requires a reason unless the event is acknowledged",
-        ));
-    }
+    // `reason` is optional for every disposition. The spec is kept verbatim
+    // so sealed call arguments round-trip; the neutral default reason is
+    // written into the durable EventDisposition at S1 assembly.
     Ok(spec)
 }
 
