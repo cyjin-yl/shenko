@@ -3645,6 +3645,26 @@ async fn execute_step_with_hooks(
                     })
                 }
                 OutputAction::DelegateModel { spec } => {
+                    // 缺少必要答复在封存决定前走原有纠错路径。读取证据失败仍保留原步。
+                    let valid_answer = match (spec.continue_task_id, spec.owner_answer.as_deref()) {
+                        (Some(id), None) => {
+                            let previous = store.get_task(id).map_err(|e| ShenkoError::storage(e.to_string()))?;
+                            match previous {
+                                Some(task) if task.agent_id == state.agent_id => store.model_child_answer_optional(&task)?,
+                                _ => false,
+                            }
+                        }
+                        (None, Some(_)) => false,
+                        _ => true,
+                    };
+                    if !valid_answer {
+                        return Err(ShenkoError::Protocol(ProtocolError::new(
+                            "CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision,
+                        ).with_details(serde_json::json!({
+                            "line": control.spans.first().map(|span| span.line),
+                            "reason": "continue_task_id 与 owner_answer 需成对提供，只有让出推理且回执明确允许时才可省略答复",
+                        }))));
+                    }
                     let prepared = input.provider_binding.as_ref()
                         .ok_or_else(|| anyhow::anyhow!("model child requires a sealed provider transport"))
                         .and_then(|binding| crate::model_child::prepare_model_delegation(

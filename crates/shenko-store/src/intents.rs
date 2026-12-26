@@ -677,6 +677,26 @@ impl Store {
         }
     }
 
+    /// 只有让出推理后明确允许无答复续跑的原始终态回执才是例外。
+    /// S1 使用事务内读到的任务，不能再次取得 ledger 锁或改用当前运行时的配置。
+    pub fn model_child_answer_optional(&self, previous: &TaskRecord) -> Result<bool, ShenkoError> {
+        let TaskState::Terminal { outcome_ref } = &previous.state else { return Ok(false) };
+        if previous.kind != crate::external::MODEL_CHILD_KIND
+            || previous.abort_request.is_some()
+            || !previous.memos.contains_key(crate::child::NATIVE_GENERATION_YIELD)
+            || outcome_ref.codec.name != "model-child-result" || outcome_ref.codec.major != 1
+        {
+            return Ok(false);
+        }
+        let result = self.read_model_child_object(outcome_ref).map_err(crate::store::storage_error)?;
+        let id = serde_json::to_value(previous.task_id)?;
+        Ok(result["schema_version"] == 1 && result["task_id"] == id
+            && result["termination"] == "cancelled"
+            && result.get("question").is_some_and(serde_json::Value::is_null)
+            && result["continuation"]["continue_task_id"] == id
+            && result["continuation"]["owner_answer_required"] == false)
+    }
+
     fn validate_model_child_intent(
         &self, tx: &Transaction<'_>, head: &SubjectBranchHead, step: &SubjectStep,
         decision: &StepDecision, intent: &DelegationIntent, commit: CommitRef,
@@ -773,9 +793,10 @@ impl Store {
             {
                 return Err(invalid());
             }
-            if spec.owner_answer.as_ref().map(|answer| answer.trim().is_empty()).unwrap_or(true)
-            {
-                return Err(invalid());
+            match spec.owner_answer.as_deref() {
+                Some(answer) if answer.trim().is_empty() => return Err(invalid()),
+                None if !self.model_child_answer_optional(&previous)? => return Err(invalid()),
+                _ => {}
             }
             continuation = Some(previous);
         } else if spec.owner_answer.is_some() {
