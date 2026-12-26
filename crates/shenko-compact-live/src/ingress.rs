@@ -13,6 +13,7 @@ use std::sync::LazyLock;
 const EXCLUDED: &[&str] = &[
     "live_compact_context",
     "history.query",
+    "history.inspect",
     "context_read",
     "edit",
     "write",

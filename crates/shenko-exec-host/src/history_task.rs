@@ -19,6 +19,8 @@ use shenko_types::{
     task::{ImplementationRef, TaskRecord},
 };
 use std::sync::Arc;
+use crate::history_inspect_task::{DESCRIPTION, InspectInput};
+use serde_json::{Value, json};
 
 const CONTRACT: &[u8] = b"shenko.history.query/v1: own-subject raw session and retained obligation reads; no external effects; bounded previews and keyset obligation pages";
 pub(crate) const MAX_QUERY_BYTES: usize = 4096;
@@ -62,6 +64,11 @@ struct HistoryInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum FrozenQuery {
+    Inspect {
+        agent_id: EntityId,
+        request: InspectInput,
+        through: i64,
+    },
     Search {
         query: String,
         filter: SessionEventFilter,
@@ -89,15 +96,38 @@ struct FrozenInput {
 }
 
 pub struct HistoryHandler {
-    store: Arc<Store>,
+    pub(crate) store: Arc<Store>,
+    pub(crate) inspect: bool,
 }
 
 impl HistoryHandler {
     pub fn new(store: Arc<Store>) -> Self {
-        Self { store }
+        Self {
+            store,
+            inspect: false,
+        }
     }
 
-    fn plugin_id() -> EntityId {
+    fn kind(&self) -> &'static str {
+        if self.inspect {
+            "history.inspect"
+        } else {
+            "history.query"
+        }
+    }
+
+    fn operation(&self) -> &'static str {
+        if self.inspect {
+            "history.inspect.v1"
+        } else {
+            "history.query.v1"
+        }
+    }
+
+    fn plugin_id(&self) -> EntityId {
+        if self.inspect {
+            return EntityId::derived("shenko.history.inspect.v1", b"native");
+        }
         "8f0dc86b-19b4-46f7-a3a5-cb7235bdcf2a"
             .parse()
             .expect("fixed history plugin UUID")
@@ -124,6 +154,22 @@ impl HistoryHandler {
     }
 
     fn freeze(&self, value: serde_json::Value, session_id: EntityId, agent_id: EntityId) -> Result<FrozenInput> {
+        if self.inspect {
+            let request = InspectInput::parse(value)?;
+            return Ok(FrozenInput {
+                schema_version: 1,
+                session_id,
+                query: FrozenQuery::Inspect {
+                    agent_id,
+                    request,
+                    through: self
+                        .store
+                        .branch_history_leaf_seq(session_id)?
+                        .unwrap_or(-1),
+                },
+                head_commit_seq: None,
+            });
+        }
         let HistoryInput {
             op,
             obligation_id,
@@ -278,17 +324,26 @@ impl HistoryHandler {
             &"re-read only the frozen immutable range under the original armed attempt; never arm again",
             "history-query-retry",
         )?;
-        let contract_digest = Digest::blake3(CONTRACT);
+        let contract_digest = Digest::blake3(if self.inspect {
+            b"shenko.history.inspect/v1: local subject lineage read"
+        } else {
+            CONTRACT
+        });
+        let schema = if self.inspect {
+            "history-inspect-observation-v1"
+        } else {
+            "history-query-observation-v1"
+        };
         let version = VersionRef {
             artifact: ArtifactRef {
                 digest: shenko_kernel::native_artifact::native_artifact_digest()?,
-                locator: "builtin:history-query-v1".into(),
+                locator: format!("builtin:{}-v1", self.kind().replace('.', "-")),
             },
-            symbol: "history.query.execute".into(),
+            symbol: format!("{}.execute", self.kind()),
             schema: SchemaRef {
-                name: "history-query-observation-v1".into(),
+                name: schema.into(),
                 major: 1,
-                digest: shenko_kernel::native_artifact::native_schema_digest("history-query-observation-v1", 1),
+                digest: shenko_kernel::native_artifact::native_schema_digest(schema, 1),
             },
         };
         let zero = CommitRef::new(EntityId::nil(), LedgerSeq::ZERO);
@@ -298,13 +353,13 @@ impl HistoryHandler {
             record_revision: RecordRevision(0),
             task_id: invocation.task_invocation.task_id,
             logical_key: "native-handler".into(),
-            operation_name: "history.query.v1".into(),
+            operation_name: self.operation().into(),
             input_schema_version: 1,
             output_schema_version: 1,
             input_digest: input_ref.digest.clone(),
             final_input_ref: input_ref,
             contract_ref: OperationContractRef {
-                plugin_id: Self::plugin_id(),
+                plugin_id: self.plugin_id(),
                 artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
                 contract_digest,
                 receipt_reader_ref: version.clone(),
@@ -347,9 +402,24 @@ impl HistoryHandler {
     }
 
     fn query(&self, frozen: &FrozenInput) -> Result<(serde_json::Value, OperationOutcome)> {
+        ensure!(
+            self.inspect == matches!(frozen.query, FrozenQuery::Inspect { .. }),
+            "history_reader_mismatch"
+        );
         match &frozen.query {
-            FrozenQuery::Obligations { agent_id, after, limit } => {
-                let page = self.store.subject_obligations_page(*agent_id, after.as_ref(), *limit)?;
+            FrozenQuery::Inspect {
+                agent_id,
+                request,
+                through,
+            } => request.query(&self.store, *agent_id, frozen.session_id, *through),
+            FrozenQuery::Obligations {
+                agent_id,
+                after,
+                limit,
+            } => {
+                let page =
+                    self.store
+                        .subject_obligations_page(*agent_id, after.as_ref(), *limit)?;
                 // A page is a bounded directory; complete retained bodies
                 // have their exact read operation. Long commitments cannot
                 // make the default listing exceed native result delivery.
@@ -381,11 +451,13 @@ impl HistoryHandler {
                     effective.to_seq = head;
                 }
                 let mut result = if let FrozenQuery::Search { query, .. } = &frozen.query {
-                    let events = self.store.search_branch_history(frozen.session_id, query, &effective)?;
-                    collection_result("search", frozen.session_id, &effective, events, Some(query))
+                    let events =
+                        self.store
+                            .recent_branch_matches(frozen.session_id, query, &effective)?;
+                    self.collection(frozen.session_id, &effective, events, Some(query))?
                 } else {
                     let events = self.store.list_branch_history(frozen.session_id, &effective)?;
-                    collection_result("list", frozen.session_id, &effective, events, None)
+                    self.collection(frozen.session_id, &effective, events, None)?
                 };
                 if filter.from_seq > head {
                     result["effective_from_seq"] = effective.from_seq.into();
@@ -421,6 +493,37 @@ impl HistoryHandler {
         }
     }
 
+    fn collection(
+        &self,
+        branch: EntityId,
+        filter: &SessionEventFilter,
+        events: Vec<StoredSessionEvent>,
+        query: Option<&str>,
+    ) -> Result<Value> {
+        let mut result = collection_result(
+            if query.is_some() { "search" } else { "list" },
+            branch,
+            filter,
+            &events,
+            query,
+        );
+        for (index, event) in events.iter().enumerate() {
+            let (time, step) = self.store.history_coordinates(branch, event)?;
+            result["events"][index]["created_at"] = time.into();
+            result["events"][index]["step_id"] = json!(step);
+        }
+        if query.is_some() {
+            result["order"] = "newest_first".into();
+            if events.len() == filter.limit
+                && let Some(last) = events.last()
+                && last.seq > filter.from_seq
+            {
+                result["next_cursor"] = json!({"to_seq": last.seq-1});
+            }
+        }
+        Ok(result)
+    }
+
     fn observe(
         &self,
         operation: &OperationRecord,
@@ -429,7 +532,14 @@ impl HistoryHandler {
     ) -> Result<OperationRecord> {
         let (result, mut outcome) = self.query(frozen)?;
         let bytes = serde_json::to_vec(&result)?;
-        let raw = self.seal_bytes(&bytes, "history-query-observation")?;
+        let raw = self.seal_bytes(
+            &bytes,
+            if self.inspect {
+                "history-inspect-observation"
+            } else {
+                "history-query-observation"
+            },
+        )?;
         let normalized = if bytes.len() <= MAX_NORMALIZED_BYTES {
             raw.clone()
         } else {
@@ -452,7 +562,7 @@ impl HistoryHandler {
             receipt_id: EntityId::new(),
             operation_id: Some(operation.operation_id),
             attempt_id: Some(attempt.attempt_id),
-            source_id: "history.query.v1".into(),
+            source_id: self.operation().into(),
             source_instance_id: attempt.node_id.to_string(),
             source_event_key: Some(format!("raw-history:{}", attempt.attempt_id)),
             producer_epoch: Some(attempt.epoch.0),
@@ -476,9 +586,15 @@ impl HistoryHandler {
 
     async fn run(&self, mut invocation: NativeTaskInvocation) -> Result<OperationRecord> {
         ensure!(
-            invocation.task.kind == "history.query" && invocation.task.definition_version == 1,
+            invocation.task.kind == self.kind() && invocation.task.definition_version == 1,
             "history_task_identity_mismatch"
         );
+        if self.inspect {
+            ensure!(
+                self.store.get_existing_agent_id()? == Some(invocation.task.agent_id),
+                "仅能查询本地主体"
+            );
+        }
         let (head, _) = self.store.load_subject(invocation.task.agent_id)?;
         let step_id = invocation
             .task
@@ -491,7 +607,14 @@ impl HistoryHandler {
             std::mem::take(&mut invocation.input), EntityId(head.branch_id.0), head.agent_id,
         ).map_err(shenko_kernel::task::NativeInputError::invalid)?;
         frozen.head_commit_seq = Some(head.committed_at.seq);
-        let input_ref = self.seal(&frozen, "history-query-frozen-input")?;
+        let input_ref = self.seal(
+            &frozen,
+            if self.inspect {
+                "history-inspect-frozen-input"
+            } else {
+                "history-query-frozen-input"
+            },
+        )?;
         let (mut operation, mut attempt) =
             self.operation_parts(&invocation, frozen.session_id, input_ref)?;
         if let Some(existing) = self.store.arm_external_operation(
@@ -508,10 +631,27 @@ impl HistoryHandler {
 #[async_trait]
 impl NativeTaskHandler for HistoryHandler {
     fn input_schema(&self) -> serde_json::Value {
-        shenko_types::tool::parameters_for::<HistoryInput>()
+        if self.inspect {
+            let mut schema = shenko_types::tool::parameters_for::<InspectInput>();
+            // 模型预校验和封存检查使用相同的单一坐标约束。
+            schema["allOf"] = json!([{
+                "if":{"properties":{"op":{"const":"step"}}},
+                "then":{"oneOf":[
+                    {"required":["step_id"],"properties":{"step_id":{"type":"string"}}},
+                    {"required":["event_id"],"properties":{"event_id":{"type":"string"}}},
+                    {"required":["seq"],"properties":{"seq":{"type":"integer"}}}
+                ]}
+            }]);
+            schema
+        } else {
+            shenko_types::tool::parameters_for::<HistoryInput>()
+        }
     }
 
     fn shell_command(&self) -> Option<ShellCommand> {
+        if self.inspect {
+            return None;
+        }
         Some(ShellCommand {
             name: "history".into(),
             positional: vec!["op".into(), "query".into()],
@@ -520,23 +660,37 @@ impl NativeTaskHandler for HistoryHandler {
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         Ok(NativeTaskDescriptor {
-            kind: "history.query".into(),
+            kind: self.kind().into(),
             definition_version: 1,
             implementation_ref: ImplementationRef {
-                plugin_id: Self::plugin_id(),
+                plugin_id: self.plugin_id(),
                 artifact_digest: shenko_kernel::native_artifact::native_artifact_digest()?,
                 registry_revision: 0,
             },
             role_revision: "native-history-reader/1".into(),
-            authority_refs: vec!["store.session_events.read.own_subject/v1".into(), "store.subject_obligations.read.own_subject/v1".into()],
-            prompt_section: Some(
-                "history.query/v1 是已安装的只读原始历史 child。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；列事件用 op=list；按搜索结果重读用 op=read 且只给一个 event_id 或 seq。可选 event_types/roles 数组过滤。结果按 seq 升序，经后续真实 task_result 返回；search/list 只有有界 data_preview，search 尽量展示匹配位置，截断标志和起始位置说明预览并非全文；起点是原始 data 的 Unicode 标量位置，不是字节或 UTF-16 偏移。预览没显示某内容不证明原文没有；需要完整正文时使用 read。义务全集分页：{\"op\":\"obligations\",\"limit\":20}，每项为有界preview，按返回page.next原样作为after继续；全文与当前状态：{\"op\":\"read_obligation\",\"obligation_id\":\"...\"}，返回的结构化义务引用会进入下一轮工作前沿。分页是实时读取，期间完成的旧项不会导致keyset漏项。不得把尚未返回的回忆当成已核实事实。"
+            authority_refs: if self.inspect {
+                vec![
+                    "store.session_events.read.own_subject/v1".into(),
+                    "store.subject_steps.read.own_subject/v1".into(),
+                ]
+            } else {
+                vec![
+                    "store.session_events.read.own_subject/v1".into(),
+                    "store.subject_obligations.read.own_subject/v1".into(),
+                ]
+            },
+            prompt_section: if self.inspect {
+                Some(DESCRIPTION.into())
+            } else {
+                Some(
+                "history.query/v1 是已安装的只读原始历史 child。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；列事件用 op=list；按搜索结果重读用 op=read 且只给一个 event_id 或 seq。可选 event_types/roles 数组过滤。查自己过去思考与决策起因请优先用 history.inspect。search 最新优先，用 next_cursor.to_seq 查更早的记录，list 按 seq 升序，经后续真实 task_result 返回；search/list 只有有界 data_preview，search 尽量展示匹配位置，截断标志和起始位置说明预览并非全文；起点是可读正文的 Unicode 标量位置，不是字节或 UTF-16 偏移。预览没显示某内容不证明原文没有；需要完整正文时使用 read。义务全集分页：{\"op\":\"obligations\",\"limit\":20}，每项为有界preview，按返回page.next原样作为after继续；全文与当前状态：{\"op\":\"read_obligation\",\"obligation_id\":\"...\"}，返回的结构化义务引用会进入下一轮工作前沿。分页是实时读取，期间完成的旧项不会导致keyset漏项。不得把尚未返回的回忆当成已核实事实。"
                     .into(),
-            ),
+            )
+            },
         })
     }
 
-    /// effect contract of `history.query.v1`.
+    /// 两个只读历史工具共用无外部效果契约。
     ///
     /// The definition only reads the caller's own committed raw session and obligations. It
     /// has no external effect, so none of the five actions applies: a read is
@@ -545,33 +699,55 @@ impl NativeTaskHandler for HistoryHandler {
     /// operation's guarantee.
     fn effect_contracts(&self) -> Result<Vec<EffectContract>> {
         let descriptor = self.descriptor()?;
-        Ok(vec![EffectContractBuilder::new(
-            descriptor.implementation_ref.plugin_id,
-            descriptor.implementation(),
-            "history.query.v1",
-            descriptor.definition_version,
-        )
-        .resource("store_raw_session", "own_subject", ResourceAccess::Read)
-        .resource("store_subject_obligations", "own_subject", ResourceAccess::Read)
-        .idempotency(IdempotencyGuarantee::BestEffort)
-        .checkpoint(CheckpointContract {
-            capturable: Vec::new(),
-            excluded: vec!["committed session events".into(), "retained obligations".into()],
-            coordinated: false,
-            consistency: "none".into(),
-        })
-        .lifecycle(LifecycleContract {
-            on_upgrade: "an in-flight read is not repeated; its result stays queryable".into(),
-            on_uninstall: "the definition is withdrawn; committed history stays readable".into(),
-            on_crash: "a read has no effect to reconcile; the attempt stays queryable".into(),
-            receipt_readable_after_removal: true,
-        })
-        .basis(GuaranteeBasis::ClaimOnly)
-        .build()])
+        Ok(vec![
+            EffectContractBuilder::new(
+                descriptor.implementation_ref.plugin_id,
+                descriptor.implementation(),
+                self.operation(),
+                descriptor.definition_version,
+            )
+            .resource("store_raw_session", "own_subject", ResourceAccess::Read)
+            .resource(
+                if self.inspect {
+                    "store_subject_steps"
+                } else {
+                    "store_subject_obligations"
+                },
+                "own_subject",
+                ResourceAccess::Read,
+            )
+            .idempotency(IdempotencyGuarantee::BestEffort)
+            .checkpoint(CheckpointContract {
+                capturable: Vec::new(),
+                excluded: vec![
+                    "committed session events".into(),
+                    "retained obligations".into(),
+                ],
+                coordinated: false,
+                consistency: "none".into(),
+            })
+            .lifecycle(LifecycleContract {
+                on_upgrade: "an in-flight read is not repeated; its result stays queryable".into(),
+                on_uninstall: "the definition is withdrawn; committed history stays readable"
+                    .into(),
+                on_crash: "a read has no effect to reconcile; the attempt stays queryable".into(),
+                receipt_readable_after_removal: true,
+            })
+            .basis(GuaranteeBasis::ClaimOnly)
+            .build(),
+        ])
     }
 
     /// The capability this definition offers while it is installed.
     fn capabilities(&self) -> Vec<NativeCapabilityDeclaration> {
+        if self.inspect {
+            return vec![NativeCapabilityDeclaration {
+                capability_id: "native.history.inspect".into(),
+                version: "1".into(),
+                description: "只读查询自己的历史思考、触发输入、工具参数和回执".into(),
+                usage: Some(r#"delegate:history.inspect:1 {"op":"search","query":"..."}"#.into()),
+            }];
+        }
         vec![NativeCapabilityDeclaration {
             capability_id: "native.history.query".into(),
             version: "1".into(),
@@ -591,7 +767,7 @@ impl NativeTaskHandler for HistoryHandler {
     ) -> Result<OperationRecord> {
         let operation = self.store.external_operation(operation_id)?;
         ensure!(
-            operation.task_id == task.task_id && operation.operation_name == "history.query.v1",
+            operation.task_id == task.task_id && operation.operation_name == self.operation(),
             "original_operation_contract_mismatch"
         );
         if operation.state == OperationState::Resolved {
@@ -650,18 +826,93 @@ pub(crate) fn ascii_match_offset(text: &str, query: &str) -> Option<usize> {
     None
 }
 
+pub(crate) fn message_text(data: &Value) -> &str {
+    let payload = data.pointer("/inbox_event/payload").unwrap_or(data);
+    [
+        "/content/text",
+        "/content",
+        "/message",
+        "/text",
+        "/visible_output",
+    ]
+    .iter()
+    .find_map(|path| payload.pointer(path).and_then(Value::as_str))
+    .or_else(|| payload.as_str())
+    .or_else(|| data["text"].as_str())
+    .unwrap_or_default()
+}
+
+pub(crate) fn result_text(data: &Value) -> String {
+    let parsed = data["text"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+    let root = data
+        .get("evidence")
+        .filter(|v| !v.is_null())
+        .or(parsed.as_ref())
+        .unwrap_or(data);
+    let mut parts = Vec::new();
+    for path in [
+        "",
+        "/result",
+        "/receipt",
+        "/receipt/result",
+        "/result/result",
+        "/task_result/result",
+        "/output",
+        "/error",
+        "/result/error",
+    ] {
+        if let Some(value) = root.pointer(path) {
+            if let Some(text) = value.as_str() {
+                parts.push(text.to_owned());
+            }
+            for field in [
+                "status", "outcome", "text", "answer", "error", "reason", "message", "stdout",
+                "stderr",
+            ] {
+                if let Some(text) = value[field].as_str().filter(|s| !s.is_empty()) {
+                    parts.push(text.to_owned());
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        return "回执未提供可读摘要，可按事件 ID 读取原件".into();
+    }
+    parts.join(" · ")
+}
+
 pub(crate) fn event_summary(event: &StoredSessionEvent, query: Option<&str>) -> serde_json::Value {
+    let value = serde_json::from_str::<Value>(&event.data)
+        .unwrap_or_else(|_| Value::String(event.data.clone()));
+    let tool = value["tool"].as_str();
+    let role = value
+        .pointer("/inbox_event/payload/actor/display_name")
+        .and_then(Value::as_str)
+        .unwrap_or(&event.role);
+    let body = match event.event_type.as_str() {
+        "user" => message_text(&value).to_owned(),
+        "assistant" => match message_text(&value) {
+            "" => "本步无可见正文，可用 history.inspect 读取思考和行动".into(),
+            text => text.to_owned(),
+        },
+        "tool_call" => format!("{} {}", tool.unwrap_or_default(), message_text(&value)),
+        "tool_result" => result_text(&value),
+        _ => event.data.clone(),
+    };
     // The store can return FTS matches without a byte-identical substring.
     // Center only a literal (or ASCII case-insensitive) match we can locate;
     // otherwise retain the prefix and explicitly report that no match is shown.
     let matched_byte = query.filter(|query| !query.is_empty()).and_then(|query| {
-        event.data.find(query).or_else(|| ascii_match_offset(&event.data, query))
+        body.find(query)
+            .or_else(|| ascii_match_offset(&body, query))
     });
-    let matched_char = matched_byte.map(|offset| event.data[..offset].chars().count());
+    let matched_char = matched_byte.map(|offset| body[..offset].chars().count());
     let query_chars = query.map_or(0, |query| query.chars().count());
-    let left_context = MAX_PREVIEW_CHARS.saturating_sub(query_chars).min(100);
+    let left_context = MAX_PREVIEW_CHARS.saturating_sub(query_chars).min(180);
     let start = matched_char.map_or(0, |offset| offset.saturating_sub(left_context));
-    let mut chars = event.data.chars().skip(start);
+    let mut chars = body.chars().skip(start);
     let preview: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
     let truncated_before = start > 0;
     let truncated_after = chars.next().is_some();
@@ -674,7 +925,8 @@ pub(crate) fn event_summary(event: &StoredSessionEvent, query: Option<&str>) -> 
         "session_id": event.session_id,
         "seq": event.seq,
         "event_type": event.event_type,
-        "role": event.role,
+        "role": role,
+        "tool": tool,
         "data_preview": preview,
         "data_preview_start_char": start,
         "data_preview_truncated": truncated_before || truncated_after,
@@ -688,7 +940,7 @@ pub(crate) fn collection_result(
     op: &str,
     session_id: EntityId,
     filter: &SessionEventFilter,
-    events: Vec<StoredSessionEvent>,
+    events: &[StoredSessionEvent],
     query: Option<&str>,
 ) -> serde_json::Value {
     serde_json::json!({
@@ -747,12 +999,200 @@ pub(crate) fn read_result(
 }
 
 #[cfg(test)]
+#[path = "../tests/support/causal.rs"]
+mod causal;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use shenko_types::task::TaskInvocation;
     use shenko_types::agent::CallContext;
     use shenko_types::store::{RawSession, RawSessionEvent, WriteBatch};
     use shenko_types::task::{DispatchEligibility, RunMode, TaskOwner, TaskState};
+
+    #[test]
+    fn history_newest_readable_search() -> Result<()> {
+        use serde_json::json;
+        let (dir, store, agent, _, _) = crate::test_fixture::store_with_subject("recent")?;
+        let (head, _) = store.load_subject(agent)?;
+        let branch = EntityId(head.branch_id.0);
+        for n in 1..=4 {
+            store.append_subject_raw_fact(&head, EntityId::new(), "user", &json!({"v":1,"args_ref":"noise","intent_id":EntityId::new(),"inbox_event":{"payload":{"actor":{"display_name":"小松"},"content":{"text":format!("实验 BOT {n}")}}}}))?;
+        }
+        let handler = HistoryHandler::new(store);
+        for query in ["实验", "bot"] {
+            let (page, _) = handler.query(&handler.freeze(
+                json!({"op":"search","query":query,"limit":2}),
+                branch,
+                agent,
+            )?)?;
+            assert_eq!(page["events"][0]["data_preview"], "实验 BOT 4");
+            assert_eq!(page["events"][1]["data_preview"], "实验 BOT 3");
+            assert_eq!(page["events"][0]["role"], "小松");
+            assert_eq!(page["order"], "newest_first");
+            let older = handler.freeze(json!({"op":"search", "query":query, "limit":2, "to_seq":page["next_cursor"]["to_seq"]}), branch, agent)?;
+            assert_eq!(
+                handler.query(&older)?.0["events"][0]["data_preview"],
+                "实验 BOT 2"
+            );
+        }
+        drop(handler);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn history_causal_search_and_step() -> Result<()> {
+        use serde_json::json;
+        let (dir, store, agent, _, _) = crate::test_fixture::store_with_subject("causal")?;
+        let (mut head, _) = store.load_subject(agent)?;
+        let branch = EntityId(head.branch_id.0);
+        let reason = format!(
+            "{}做这个实验是为了钓出复读 bot，凤尾鱼编号九四七二{}",
+            "前".repeat(500),
+            "后".repeat(9000)
+        );
+        let ids = causal::past(
+            &store,
+            &dir.join("shenko.db"),
+            &mut head,
+            3,
+            "我们要测一下群里的 bot",
+            &reason,
+        )?;
+        let input = json!({"op":"search","query":"凤尾鱼编号九四七二"});
+        assert!(
+            store
+                .search_branch_history(
+                    branch,
+                    "凤尾鱼编号九四七二",
+                    &SessionEventFilter::default()
+                )?
+                .is_empty()
+        );
+        let handler = HistoryHandler::inspect(store);
+        let query =
+            |input| -> Result<_> { Ok(handler.query(&handler.freeze(input, branch, agent)?)?.0) };
+        let page = query(input)?;
+        assert!(page.to_string().contains("凤尾鱼编号九四七二"), "{page}");
+        assert_eq!(page["matches"][0]["step_id"], json!(ids[1]));
+        assert_eq!(page["matches"][0]["matched_in"], "reasoning");
+        let step = query(json!({"op":"step","step_id":ids[1]}))?;
+        assert!(
+            step["reasoning"]
+                .as_str()
+                .context("思考原文")?
+                .contains("做这个实验是为了钓出复读 bot")
+        );
+        assert_eq!(step["model"], "fixture");
+        assert_eq!(step["inputs"][0]["role"], "小松");
+        assert_eq!(
+            query(json!({"op":"step", "step_id":ids[1], "reasoning_offset":1}))?["status"],
+            "invalid_offset"
+        );
+        assert_eq!(step["inputs"][0]["text"], "我们要测一下群里的 bot");
+        assert_eq!(step["actions"][0]["arguments"]["goal"], "试探回应");
+        assert!(step["results"][0].to_string().contains("已经送达"));
+        assert_eq!(step["navigation"]["prev_step_id"], json!(ids[0]));
+        assert_eq!(step["navigation"]["next_step_id"], json!(ids[2]));
+        assert_eq!(step["reasoning_truncated"], true);
+        let more = query(
+            json!({"op":"step","seq":page["matches"][0]["seq"],"reasoning_offset":step["next_reasoning_offset"]}),
+        )?;
+        assert_eq!(
+            format!(
+                "{}{}",
+                step["reasoning"].as_str().context("首页")?,
+                more["reasoning"].as_str().context("续页")?
+            ),
+            reason
+        );
+        assert_eq!(
+            query(json!({"op":"search","query":"试探回应"}))?["matches"][0]["matched_in"],
+            "tool_args"
+        );
+        assert_eq!(
+            query(json!({"op":"search","query":"群里的 BOT","include_reasoning":false}))?["matches"]
+                [0]["matched_in"],
+            "input_message"
+        );
+        let event = handler.store.branch_history_range(branch, 3, 3)?.remove(0);
+        assert_eq!(
+            query(json!({"op":"step","event_id":event.event_id}))?["step_id"],
+            json!(ids[1])
+        );
+        drop(handler);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn history_inspect_limits_schema_and_subject_boundary() -> Result<()> {
+        use shenko_types::tool::{OfferedTool, ToolExecutor};
+        let (dir, store, agent, _, _) = crate::test_fixture::store_with_subject("inspect-bounds")?;
+        let (mut head, _) = store.load_subject(agent)?;
+        let branch = EntityId(head.branch_id.0);
+        let ids = causal::past(
+            &store,
+            &dir.join("shenko.db"),
+            &mut head,
+            164,
+            "测一下",
+            "仅在旧页",
+        )?;
+        let other = EntityId::new();
+        let foreign = EntityId::new();
+        let conn = rusqlite::Connection::open(dir.join("shenko.db"))?;
+        conn.execute("INSERT INTO subject_steps(step_id,branch_id,step_no,state,data,updated_commit_seq) VALUES(?1,?2,1,'committed','{}',1)",rusqlite::params![foreign.to_string(),other.to_string()])?;
+        drop(conn);
+        let handler = HistoryHandler::inspect(store);
+        let offered = OfferedTool {
+            name: "history.inspect".into(),
+            description: String::new(),
+            parameters: handler.input_schema(),
+            executor: ToolExecutor::Subject {
+                artifact: Digest::blake3(b"inspect"),
+            },
+        };
+        let input = json!({"op":"search","query":"仅在旧页"});
+        assert!(offered.arguments(&input.to_string()).is_ok());
+        assert!(
+            offered
+                .arguments(&json!({"op":"step","step_id":ids[1]}).to_string())
+                .is_ok()
+        );
+        for bad in [
+            json!({"op":"step"}),
+            json!({"op":"step","seq":1,"step_id":ids[1]}),
+            json!({"op":"search","query":"x","limit":41}),
+            json!({"op":"step","step_id":ids[1],"agent_id":other}),
+            json!({"op":"search","query":""}),
+        ] {
+            assert!(offered.arguments(&bad.to_string()).is_err());
+            assert!(handler.freeze(bad, branch, agent).is_err());
+        }
+        let query = |v| -> Result<_> { Ok(handler.query(&handler.freeze(v, branch, agent)?)?.0) };
+        assert_eq!(
+            query(json!({"op":"step","step_id":foreign}))?["status"],
+            "not_found"
+        );
+        assert!(
+            handler
+                .query(&handler.freeze(input.clone(), branch, other)?)
+                .is_err()
+        );
+        let page = query(input)?;
+        assert_eq!(page["search_budget_exhausted"], true);
+        assert_eq!(page["cas_objects"], 160);
+        assert!(page["cas_bytes_charged"].as_u64().context("解压预算")? <= 32 * 1024 * 1024);
+        let next = query(
+            json!({"op":"search","query":"仅在旧页","before_seq":page["next_cursor"]["before_seq"]}),
+        )?;
+        assert_eq!(next["matches"][0]["step_id"], json!(ids[1]));
+        drop(handler);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 
     #[test]
     fn search_preview_exposes_late_match_and_preserves_raw_read() {
@@ -783,7 +1223,16 @@ mod tests {
         assert_eq!(event["seq"], 1);
         assert!(preview.contains("青铜仪器编号 P6O0-l1I-283"));
         assert!(preview.chars().count() <= MAX_PREVIEW_CHARS);
-        assert_eq!(preview, data.chars().skip(start).take(MAX_PREVIEW_CHARS).collect::<String>());
+        assert_eq!(
+            preview,
+            serde_json::from_str::<Value>(&data).unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .skip(start)
+                .take(MAX_PREVIEW_CHARS)
+                .collect::<String>()
+        );
         assert_eq!(event["data_preview_match_visible"], true);
         assert_eq!(event["data_preview_truncated_before"], true);
         assert_eq!(event["data_preview_truncated_after"], true);

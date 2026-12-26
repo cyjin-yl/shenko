@@ -47,6 +47,13 @@ impl SyncedLink {
 /// Retained program files. They are large, so they are never held in memory.
 pub(crate) const EXECUTABLE_FAMILY: &str = "native-implementation/native-executable";
 
+/// 按实际文件和解压后的长度计费。差量对象的每层基底共用同一预算。
+#[derive(Clone, Copy, Debug)]
+pub struct CasReadBudget {
+    pub objects: usize,
+    pub bytes: u64,
+}
+
 pub struct ContentStore {
     base: PathBuf,
     /// Payload bytes this handle's closure/fingerprint read paths have read
@@ -570,6 +577,73 @@ impl ContentStore {
             .read_to_end(&mut prefix)
             .map_err(|e| ShenkoError::storage(format!("cas read {digest}: {e}")))?;
         Ok(prefix)
+    }
+
+    /// 返回 None 表示预算不足。只接受本地 digest，分配与解压前核对长度。
+    pub fn read_budgeted(
+        &self,
+        object: &ObjectRef,
+        budget: &mut CasReadBudget,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.read_budgeted_frame(&object.digest, Some(object.bytes), budget, 0)
+    }
+
+    fn read_budgeted_frame(
+        &self,
+        digest: &Digest,
+        expected: Option<u64>,
+        budget: &mut CasReadBudget,
+        depth: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        if budget.objects == 0 {
+            return Ok(None);
+        }
+        budget.objects -= 1;
+        let path = self.object_path(digest).map_err(io::Error::other)?;
+        let (file, header, bytes) = match open_regular(&path) {
+            Ok(file) => {
+                let bytes = file.metadata()?.len();
+                (file, None, bytes)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut file = open_regular(&compact_path(&path))?;
+                let header = cas_delta::read_header(&mut file)?;
+                let bytes = header.bytes;
+                (file, Some(header), bytes)
+            }
+            Err(e) => return Err(e),
+        };
+        if expected.is_some_and(|n| n != bytes) {
+            return Err(mismatch());
+        }
+        // decode_to 对损坏的帧多读一字节确认 EOF，预留该字节。
+        let charge = bytes.saturating_add(u64::from(header.is_some()));
+        if charge > budget.bytes {
+            return Ok(None);
+        }
+        budget.bytes -= charge;
+        let mut data = Vec::new();
+        if let Some(header) = header {
+            let base = if let Some(base) = &header.base {
+                if depth >= cas_delta::MAX_DEPTH {
+                    return Err(mismatch());
+                }
+                let Some(base) = self.read_budgeted_frame(base, None, budget, depth + 1)? else {
+                    return Ok(None);
+                };
+                base
+            } else {
+                Vec::new()
+            };
+            cas_delta::decode_to(file, &header, &base, &mut data)?;
+            budget.bytes += 1;
+        } else {
+            file.take(bytes).read_to_end(&mut data)?;
+        }
+        if data.len() as u64 != bytes || Digest::blake3(&data) != *digest {
+            return Err(mismatch());
+        }
+        Ok(Some(data))
     }
 
     pub fn read_object(&self, digest: &Digest) -> Result<Vec<u8>, ShenkoError> {
@@ -1528,6 +1602,19 @@ mod tests {
             assert_eq!(cas.read_prefix(&object.digest, 32)?, bytes[..32]);
             cas.verify_object(object)?;
         }
+        // 帧自身能放下、基底放不下时必须在解压前停止，不能只对末帧计费。
+        let mut budget = CasReadBudget {
+            objects: 160,
+            bytes: sealed[1].bytes + 1,
+        };
+        assert!(cas.read_budgeted(&sealed[1], &mut budget)?.is_none());
+        assert_eq!(budget.bytes, 0);
+        let mut budget = CasReadBudget {
+            objects: 160,
+            bytes: 32 * 1024 * 1024,
+        };
+        assert_eq!(cas.read_budgeted(&sealed[1], &mut budget)?, Some(plan(1)));
+        assert!(budget.objects <= 158);
         assert_eq!(plain, 0);
         assert!(stored * 20 < logical, "stored {stored} of {logical} bytes");
         let mut digests: Vec<Digest> = sealed.iter().map(|object| object.digest.clone()).collect();

@@ -122,6 +122,11 @@ pub(crate) async fn install_native_definitions(
     let _native_history_plugin = supervisor
         .spawn(shenko_subject::NativeTaskHandlerPlugin, history_handler)
         .await?;
+    let inspect: Arc<dyn shenko_kernel::task::NativeTaskHandler> =
+        Arc::new(shenko_exec_host::HistoryHandler::inspect(Arc::clone(store)));
+    let _native_inspect_plugin = supervisor
+        .spawn(shenko_subject::NativeTaskHandlerPlugin, inspect)
+        .await?;
     let learning_node = Arc::new(parking_lot::Mutex::new(node_sync::open_node(
         data_dir, store,
     )?));
