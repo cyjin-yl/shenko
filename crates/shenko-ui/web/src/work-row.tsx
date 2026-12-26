@@ -3,6 +3,19 @@ import type { ThreadWork } from './threads';
 import { Icon } from './icons';
 import { DisclosureRoot, DisclosureTrigger, DisclosureContent } from './ui-kit';
 
+function sameWork(a: ThreadWork, b: ThreadWork): boolean {
+  if (a === b) return true;
+  if (a.kind !== b.kind || a.title !== b.title || a.hint !== b.hint
+    || a.state !== b.state || a.failed !== b.failed) return false;
+  if (a.blocks.length !== b.blocks.length) return false;
+  for (let index = 0; index < a.blocks.length; index += 1) {
+    const left = a.blocks[index];
+    const right = b.blocks[index];
+    if (left.label !== right.label || left.text !== right.text) return false;
+  }
+  return true;
+}
+
 /// A thought, a call or a note, wherever it is read. It stays one line until
 /// it is opened, and only then puts its text on the page. `live` keeps it open
 /// while the text is still being written, until the reader decides otherwise.
@@ -35,5 +48,5 @@ export const WorkRow = React.memo(function WorkRow({ work, rowKey, live = false,
       </DisclosureContent>
     </DisclosureRoot></div>
   );
-}, (previous, next) => previous.live === next.live && previous.children === next.children
-  && JSON.stringify(previous.work) === JSON.stringify(next.work));
+}, (previous, next) => previous.rowKey === next.rowKey && previous.live === next.live
+  && previous.children === next.children && sameWork(previous.work, next.work));
