@@ -8,6 +8,25 @@
     "@proto.ui/prototypes-shadcn@0.4.0-alpha.0",
     "@proto.ui/cli@0.4.0-alpha.0"
   ],
+  "compiled_families": [
+    "button",
+    "toggle",
+    "disclosure",
+    "message-bubble",
+    "transport-badge",
+    "tree",
+    "resizable",
+    "message-scroller",
+    "context-menu",
+    "dropdown",
+    "liquid-glass-button",
+    "input",
+    "textarea",
+    "card",
+    "tabs",
+    "toggle-group",
+    "scroll-area"
+  ],
   "adopted_families": [],
   "adapted_variants": {},
   "own_prototypes": [

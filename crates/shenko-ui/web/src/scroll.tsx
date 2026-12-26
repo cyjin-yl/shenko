@@ -1,7 +1,4 @@
 import * as React from 'react';
-import {
-  createWebScrollSurfaceHost, type ScrollSurfaceHostAttachment, type WebScrollSurfaceHostOptions,
-} from '@proto.ui/module-scroll';
 import { ShadcnScrollAreaScrollbar } from '../generated/prototypes/ShadcnScrollAreaScrollbar';
 import { ScrollThumb as Thumb, type ScrollThumbProps } from '../generated/prototypes/ScrollThumb';
 import { ScrollViewportY as Vertical } from '../generated/prototypes/ScrollViewportY';
@@ -16,50 +13,9 @@ export function ScrollScrollbar({ orientation = 'vertical', className, ...props 
   return <ShadcnScrollAreaScrollbar {...props} orientation={orientation} className={`sk-track-${orientation} ${className ?? ''}`} />;
 }
 
-// view.axis 负责捕获、取消和指针所有权。将起点及相对于按下时滑块的位移还原成
-// 宿主坐标，轨道内边距、抓取点、双轴交角和 RTL 均由 module-scroll 计算。
+// 编译后的 view.axis 持有指针。位移按按下时的滑块长度归一化。
 type Drag = NonNullable<ScrollThumbProps['onDrag']>;
 const drags = new WeakMap<HTMLElement, Drag>();
-const moveGestureHost: WebScrollSurfaceHostOptions['moveGestureHost'] = {
-  attach(binding) {
-    const thumb = binding.target;
-    if (!(thumb instanceof HTMLElement)) throw new Error('Expected a scroll thumb');
-    let start: { x: number; y: number; width: number; height: number } | undefined;
-    drags.set(thumb, (event) => {
-      if (event.phase === 'cancel') {
-        if (start) binding.onCancel('host-cancel');
-        start = undefined;
-        return;
-      }
-      if (event.phase === 'start') {
-        const { left, top, width, height } = thumb.getBoundingClientRect();
-        start = { x: left + event.ratioX * width, y: top + event.ratioY * height, width, height };
-      }
-      if (!start) return;
-      const totalDelta = { x: event.totalX * start.width, y: event.totalY * start.height };
-      const sample = {
-        input: 'unknown' as const, timestamp: performance.now(), totalDelta,
-        position: { x: start.x + totalDelta.x, y: start.y + totalDelta.y },
-        delta: { x: event.deltaX * start.width, y: event.deltaY * start.height },
-      };
-      if (event.phase === 'start') {
-        if (binding.shouldStart?.(sample) === false) start = undefined;
-        else binding.onStart(sample);
-      } else if (event.phase === 'end') {
-        start = undefined;
-        binding.onEnd(sample);
-      } else binding.onMove(sample);
-    });
-    return {
-      update(next) { binding = next; },
-      dispose() {
-        drags.delete(thumb);
-        if (start) binding.onCancel('disposed');
-      },
-    };
-  },
-};
-
 export function ScrollThumb({ children, ...props }: Omit<ScrollThumbProps, 'onDrag'>) {
   const marker = React.useRef<HTMLTemplateElement>(null);
   return <Thumb {...props} onDrag={event => {
@@ -68,30 +24,59 @@ export function ScrollThumb({ children, ...props }: Omit<ScrollThumbProps, 'onDr
   }}>{children}<template ref={marker} /></Thumb>;
 }
 
-type Facts = Parameters<ScrollSurfaceHostAttachment['onFacts']>[0];
 type View = typeof Vertical | typeof Horizontal | typeof Both | typeof Reading;
-
 type Policy = React.ComponentRef<typeof Vertical> | React.ComponentRef<typeof Horizontal>
   | React.ComponentRef<typeof Both> | React.ComponentRef<typeof Reading>;
 
 function attach(viewport: HTMLElement, policy: Policy, setScrollable: (value: boolean) => void) {
-  const root = viewport.parentElement!;
-  const controls = Array.from(root.querySelectorAll<HTMLElement>(':scope > :is(.sk-track-horizontal, .sk-track-vertical)'), track => ({
-    trackTarget: track,
-    thumbTarget: track.querySelector(':scope > .sk-native-thumb'),
-    getAxis: () => track.classList.contains('sk-track-horizontal') ? 'horizontal' as const : 'vertical' as const,
-  }));
-  let facts: Facts;
-  let scrollable = false;
+  const axes = policy.scrollAxes;
+  const reading = 'endFollow' in policy && policy.endFollow === 'while-at-end';
+  // view.scroll 已绑定主轴。双轴共享同一个元素，不额外嵌套滚动容器。
+  viewport.style.overflowX = axes === 'vertical' ? 'hidden' : 'auto';
+  viewport.style.overflowY = axes === 'horizontal' ? 'hidden' : 'auto';
+  viewport.dataset.puiScrollProjection = 'composed';
+  const tracks = viewport.parentElement!.querySelectorAll<HTMLElement>(':scope > :is(.sk-track-horizontal, .sk-track-vertical)');
+  const controls = Array.from(tracks, track => {
+    const thumb = track.querySelector<HTMLElement>(':scope > .sk-native-thumb')!;
+    const x = track.classList.contains('sk-track-horizontal');
+    const offset = x ? 'scrollLeft' : 'scrollTop';
+    const extent = x ? 'scrollWidth' : 'scrollHeight';
+    const size = x ? 'clientWidth' : 'clientHeight';
+    const dimension = x ? 'width' : 'height';
+    let start: { offset: number; scale: number } | undefined;
+    let scale = 0;
+    drags.set(thumb, event => {
+      if (event.phase === 'start') start = { offset: viewport[offset], scale };
+      if (start && event.phase !== 'cancel') viewport[offset] = start.offset + (x ? event.totalX : event.totalY) * start.scale;
+      if (event.phase === 'cancel' || event.phase === 'end') start = undefined;
+    });
+    return { thumb, track, update() {
+      const range = viewport[extent] - viewport[size];
+      track.style.visibility = range > 0 ? 'visible' : 'hidden';
+      if (range <= 0) return;
+      const style = getComputedStyle(track);
+      const padding = x ? parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
+        : parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+      const available = Math.max(0, track[size] - padding);
+      const length = Math.min(available, Math.max(18, available * viewport[size] / viewport[extent]));
+      const travel = available - length;
+      const rtl = x && getComputedStyle(viewport).direction === 'rtl';
+      const position = Math.max(0, Math.min(1, (rtl ? -1 : 1) * viewport[offset] / range));
+      const delta = travel * position * (rtl ? -1 : 1);
+      scale = travel ? range * length / travel : 0;
+      thumb.style[dimension] = `${length}px`;
+      thumb.style.transform = `translate${x ? 'X' : 'Y'}(${delta}px)`;
+    } };
+  });
   const listeners = new Set<() => void>();
   const notify = () => listeners.forEach(changed => changed());
-  function observe<T>(read: (value: Facts) => T) {
+  function observe<T>(read: () => T) {
     return {
-      get: () => read(facts),
+      get: read,
       subscribe(listener: (event: { type: 'next'; prev: T; next: T }) => void) {
-        let previous = read(facts);
+        let previous = read();
         const changed = () => {
-          const next = read(facts);
+          const next = read();
           if (next === previous) return;
           const prev = previous;
           previous = next;
@@ -103,58 +88,87 @@ function attach(viewport: HTMLElement, policy: Policy, setScrollable: (value: bo
       unsubscribe(off: () => void) { off(); },
     };
   }
-  const axes = policy.scrollAxes;
-  const connection: ScrollSurfaceHostAttachment = {
-    config: {
-      axes, projection: 'composed',
-      endFollow: 'endFollow' in policy ? { mode: policy.endFollow, axis: policy.scrollAxes } : { mode: 'off' },
-      anchor: { mode: 'anchor' in policy ? policy.anchor : 'off' },
-    },
-    projection: 'composed', composedChrome: { scope: root, controls },
-    onFacts(next) {
-      facts = next;
-      const { horizontal: x, vertical: y } = next;
-      const enabled = (axes !== 'vertical' && (x.canScrollBefore || x.canScrollAfter))
-        || (axes !== 'horizontal' && (y.canScrollBefore || y.canScrollAfter));
-      if (enabled !== scrollable) {
-        scrollable = enabled;
-        setScrollable(enabled);
-      }
-      viewport.toggleAttribute('data-scrolling', next.scrolling);
-      notify();
-    },
+  let following: 'pending' | 'following' | 'paused' | 'off' = reading ? 'pending' : 'off';
+  let requestStatus: 'idle' | 'applied' | 'rejected' = 'idle';
+  let idle: number | undefined;
+  const atEnd = () => viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 1;
+  const pauseFollowing = () => {
+    if (reading) following = 'paused';
+    notify();
+    return { kind: 'dispatched' } as const;
   };
-  const lease = createWebScrollSurfaceHost(viewport, { moveGestureHost }).attach(connection);
+  const jumpToEnd = () => {
+    if (reading) following = 'following';
+    viewport.scrollTop = viewport.scrollHeight;
+    requestStatus = atEnd() ? 'applied' : 'rejected';
+    notify();
+    return { kind: 'dispatched' } as const;
+  };
+  const paint = () => {
+    for (const control of controls) control.update();
+    setScrollable((axes !== 'horizontal' && viewport.scrollHeight > viewport.clientHeight)
+      || (axes !== 'vertical' && viewport.scrollWidth > viewport.clientWidth));
+    notify();
+  };
+  const onScroll = () => {
+    if (reading) following = atEnd() ? 'following' : 'paused';
+    viewport.toggleAttribute('data-scrolling', true);
+    window.clearTimeout(idle);
+    idle = window.setTimeout(() => { viewport.removeAttribute('data-scrolling'); notify(); }, 150);
+    paint();
+  };
+  const update = () => {
+    // 阅读历史时由时间线和 IM 按稳定键恢复偏移，禁止再次补偿前插高度。
+    if (following === 'pending' || following === 'following') jumpToEnd();
+    paint();
+  };
+  const resize = new ResizeObserver(update);
+  function watch() {
+    resize.disconnect();
+    resize.observe(viewport);
+    for (const child of viewport.children) resize.observe(child);
+    for (const { track } of controls) resize.observe(track);
+  }
+  const children = new MutationObserver(() => { watch(); update(); });
+  children.observe(viewport, { childList: true });
+  watch();
+  viewport.addEventListener('scroll', onScroll);
   viewport.addEventListener('focus', notify);
   viewport.addEventListener('blur', notify);
+  const methods = {
+    scrollTo: viewport.scrollTo.bind(viewport), scrollBy: viewport.scrollBy.bind(viewport),
+    getScrollElement: () => viewport, getViewport: () => viewport,
+  };
   const exposed = {
+    ...methods,
     focused: observe(() => viewport.matches(':focus')),
     focusVisible: observe(() => viewport.matches(':focus-visible')),
-    scrollAxes: observe(value => value.axes),
-    scrolling: observe(value => value.scrolling),
-    scrollProjection: observe(value => value.projection),
-    scrollXPosition: observe(value => value.horizontal.position),
-    scrollXVisibleRatio: observe(value => value.horizontal.visibleRatio),
-    canScrollLeft: observe(value => value.horizontal.canScrollBefore),
-    canScrollRight: observe(value => value.horizontal.canScrollAfter),
-    scrollYPosition: observe(value => value.vertical.position),
-    scrollYVisibleRatio: observe(value => value.vertical.visibleRatio),
-    canScrollUp: observe(value => value.vertical.canScrollBefore),
-    canScrollDown: observe(value => value.vertical.canScrollAfter),
-    following: observe(value => value.endFollow.state),
-    requestStatus: observe(value => value.endFollow.requestStatus),
-    atEnd: observe(value => value.vertical.atEnd),
-    pauseFollowing: () => lease.pauseFollowing?.()
-      ? { kind: 'dispatched' } as const : { kind: 'rejected', reason: 'unavailable' } as const,
-    jumpToEnd: () => lease.request({ kind: 'to-end', axis: 'vertical' }),
+    scrollAxes: observe(() => axes),
+    scrolling: observe(() => viewport.hasAttribute('data-scrolling')),
+    scrollProjection: observe(() => 'composed' as const),
+    scrollXPosition: observe(() => Math.abs(viewport.scrollLeft) / Math.max(1, viewport.scrollWidth - viewport.clientWidth)),
+    scrollXVisibleRatio: observe(() => viewport.clientWidth / (viewport.scrollWidth || 1)),
+    canScrollLeft: observe(() => viewport.scrollLeft > 0),
+    canScrollRight: observe(() => viewport.scrollLeft + viewport.clientWidth < viewport.scrollWidth),
+    scrollYPosition: observe(() => viewport.scrollTop / Math.max(1, viewport.scrollHeight - viewport.clientHeight)),
+    scrollYVisibleRatio: observe(() => viewport.clientHeight / (viewport.scrollHeight || 1)),
+    canScrollUp: observe(() => viewport.scrollTop > 0),
+    canScrollDown: observe(() => !atEnd()),
+    following: observe(() => following),
+    requestStatus: observe(() => requestStatus),
+    atEnd: observe(atEnd), pauseFollowing, jumpToEnd,
   };
   return {
-    handle: { getExposes: () => exposed, update: () => lease.update(connection) },
+    handle: { ...methods, getExposes: () => exposed, update },
     dispose() {
+      children.disconnect();
+      resize.disconnect();
+      window.clearTimeout(idle);
+      for (const { thumb } of controls) drags.delete(thumb);
       listeners.clear();
+      viewport.removeEventListener('scroll', onScroll);
       viewport.removeEventListener('focus', notify);
       viewport.removeEventListener('blur', notify);
-      lease.dispose();
     },
   };
 }
@@ -169,12 +183,20 @@ function viewport(Viewport: View) {
     const marker = React.useRef<HTMLTemplateElement>(null);
     const session = React.useRef<ReturnType<typeof attach> | null>(null);
     // 编译器只公开原型的 ref。用不参与布局的 slot 标记定位同一个滚动节点，
-    // 在子组件提交后接入宿主，再向时间线和 IM 发布已可暂停的句柄。
+    // 子组件提交后向时间线和 IM 发布已可暂停的句柄。
     React.useLayoutEffect(() => {
       const current = attach(marker.current!.parentElement!, policy.current!, setScrollable);
       session.current = current;
       return () => { session.current = null; current.dispose(); };
     }, []);
+    // 固定 React 目标拒绝在同一个根节点同时声明 scroll 和 accessible。
+    React.useLayoutEffect(() => {
+      const element = marker.current?.parentElement;
+      if (element && policy.current && 'label' in policy.current) {
+        element.setAttribute('role', 'region');
+        element.setAttribute('aria-label', policy.current.label);
+      }
+    });
     React.useImperativeHandle(ref, () => session.current!.handle, []);
     const bind = React.useCallback((value: Policy | null) => { policy.current = value; }, []);
     const onUserScrollIntent = () => {

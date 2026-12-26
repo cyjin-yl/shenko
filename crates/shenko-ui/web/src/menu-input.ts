@@ -52,7 +52,9 @@ export function bindContextMenuInput(target: HTMLElement, show: (x: number, y: n
   doc.defaultView?.addEventListener('blur', reset, { signal });
   function keyboard() {
     const bounds = target.getBoundingClientRect();
-    show(bounds.left, bounds.bottom, true);
+    // 卡片可比视口更高。定位层按锚点计算上下可用高度，先收回屏幕外的坐标。
+    const { clientWidth, clientHeight } = doc.documentElement;
+    show(Math.max(0, Math.min(bounds.left, clientWidth)), Math.max(0, Math.min(bounds.bottom, clientHeight)), true);
   }
   target.addEventListener('keydown', (e) => {
     if (e.defaultPrevented || e.repeat || !(e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) return;

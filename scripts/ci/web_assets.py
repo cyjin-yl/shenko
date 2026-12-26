@@ -226,7 +226,7 @@ def differences(expected, actual, path='manifest'):
 
 
 def own_prototypes(web, pin, manifest, upstream):
-    """Shenko's own and pinned upstream Prototypes are compiled; adapted families use the adapter.
+    """Shenko's own and pinned upstream Prototypes must all be compiled.
 
     The manifest must say so for exactly the pinned sets, and name the source
     bytes that were compiled.
@@ -254,24 +254,25 @@ def own_prototypes(web, pin, manifest, upstream):
                          'source_sha256': record(inside(upstream, source))['sha256']})
     if manifest['realisation']['compiled'] != expected:
         raise ValueError('The compiled Prototypes differ from the pinned sources')
-    adapters = pin['adopted_families']
-    if manifest['realisation']['adapter'] != [{'family': family} for family in adapters]:
-        raise ValueError('The adapted families differ from the pin')
-    variants = []
-    for name, family in pin['adapted_variants'].items():
-        source = f'prototypes/{name}.proto.ts'
-        if family not in adapters or name in sources:
-            raise ValueError(f'Unexpected adapted variant: {source}')
-        sources[name] = record(inside(web, source))
-        variants.append({'prototype': name, 'family': family, 'source': source,
-                         'source_sha256': sources[name]['sha256']})
-    if variants != manifest['realisation']['adapted_variants']:
-        raise ValueError('The adapted variants differ from the pinned sources')
-    if set(adapters).intersection(entry['family'] for entry in pin['upstream_prototypes']):
-        raise ValueError('A Prototype family cannot mix compiled and adapted parts')
-    if (manifest['adoption']['runtime'] != ('@proto.ui/adapter-react' if adapters else None)
-            or manifest['adoption']['compiled_runtime_inputs']):
-        raise ValueError('The browser runtime graph differs from the declared realisation')
+    # 清单中的家族名供设置面板展示。共享的菜单部件和四个滚动变体已在上面逐项验源。
+    families = {entry['family'] for entry in pin['upstream_prototypes']}
+    for name in pin['own_prototypes']:
+        if name.startswith(('menu-', 'scroll-')):
+            continue
+        if name in ('message-root', 'reading-viewport'):
+            families.add('message-scroller')
+        else:
+            families.add(re.sub(r'-(?:root|trigger|content|handle|panel|item|group|label|separator)$', '', name))
+    if (sorted(pin['compiled_families']) != sorted(families)
+            or manifest['compiled_families'] != pin['compiled_families']):
+        raise ValueError('The compiled families differ from the pinned Prototypes')
+    # 迁移后只接受全量编译。独立重建同时检查 pin 与清单，避免两边一起退回解释器。
+    if (pin['adopted_families'] != [] or pin['adapted_variants'] != {}
+            or manifest['adopted_families'] != [] or manifest['realisation']['adapter'] != []
+            or manifest['realisation']['adapted_variants'] != []
+            or manifest['adoption']['runtime'] is not None
+            or manifest['adoption']['compiled_runtime_inputs'] != []):
+        raise ValueError('All Proto-UI families must be compiled without the runtime adapter')
     return sources
 
 

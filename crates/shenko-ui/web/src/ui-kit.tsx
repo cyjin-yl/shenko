@@ -180,7 +180,7 @@ export function TreeItem({ styleProfile, appearance, className, ...props }: Tree
   return <CompiledTreeItem {...props} ref={item} className={`${className ?? ''} tree-${styleProfile}-${appearance}`}
     onSearch={({ key, index, labels }) => {
       // 0.4 的 matchPrefix 会去音标。保留原 Tree 的单 UTF-16 单元、小写前缀和回绕顺序。
-      if ([...key].length !== 1) return;
+      if (key.length !== 1) return;
       const prefix = key.toLowerCase();
       for (let step = 1; step <= labels.length; step++) {
         const next = (index + step) % labels.length;
@@ -227,11 +227,14 @@ export function DropdownContent({ styleProfile, align, sideOffset, ...props }: M
     <MenuPanel {...props} />
   </DropContent>;
 }
-export function ContextMenuItem({ textValue, styleProfile, ...props }: MenuPart & {
+export function ContextMenuItem({ textValue, phonetic, disabled, hidden, 'aria-disabled': ariaDisabled, styleProfile, ...props }: MenuPart & {
+  phonetic?: string; disabled?: boolean; hidden?: boolean; 'aria-disabled'?: React.AriaAttributes['aria-disabled'];
   value: string; textValue: string; onSelect: () => void;
 }) {
   const item = React.useRef<MenuItemHandle>(null);
-  return <MenuItem {...props} ref={item} searchKey={menuSearchKey(textValue || props.value)}
+  if (hidden) return null;
+  return <MenuItem {...props} ref={item} disabled={disabled || ariaDisabled === true || ariaDisabled === 'true'}
+    searchKey={menuSearchKey(textValue || props.value)} phonetic={menuSearchKey(phonetic ?? '')}
     onPrintable={({ key }) => {
       if ([...key].length !== 1) return;
       const encoded = menuSearchKey(key);

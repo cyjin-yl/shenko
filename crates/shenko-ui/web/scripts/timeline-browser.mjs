@@ -279,6 +279,24 @@ try {
   await page.waitForFunction(height => document.querySelector('.sk-scrollbar-y .sk-scroll-thumb').getBoundingClientRect().height > height, y.height);
   report.observations.twoAxes = { x, y, offsets };
   report.cases.push({ name: '双轴横拖保持纵向位置，内容变窄收起横条，高度变化时重算滑块', passed: true });
+  const handles = await page.evaluate(() => {
+    const ref = window.readingRef;
+    const exposed = ref.getExposes();
+    const viewport = ref.getScrollElement();
+    if (viewport !== ref.getViewport() || viewport !== exposed.getScrollElement() || viewport !== exposed.getViewport()) return [];
+    exposed.pauseFollowing();
+    ref.scrollTo({ top: 43 });
+    const first = viewport.scrollTop;
+    exposed.scrollBy(0, 17);
+    const second = viewport.scrollTop;
+    exposed.scrollTo(0, 82);
+    ref.scrollBy({ top: -20 });
+    const third = viewport.scrollTop;
+    exposed.jumpToEnd();
+    return [first, second, third, exposed.atEnd.get(), exposed.requestStatus.get()];
+  });
+  assert.deepEqual(handles, [43, 60, 62, true, 'applied']);
+  report.cases.push({ name: '阅读视口 ref 和公开方法操作同一 DOM', passed: true });
   assert.deepEqual(report.pageErrors, []);
   report.passed = true;
 } catch (error) {

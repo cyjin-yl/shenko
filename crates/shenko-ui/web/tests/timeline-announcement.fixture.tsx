@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { createRoot } from 'react-dom/client';
-import { ScrollBox } from '../src/ui-kit';
+import { ScrollBox, MessageRoot, ReadingViewport, type ReadingViewportHandle } from '../src/ui-kit';
 import { TimelineSurface } from '../src/timeline-surface';
 import type { TimelinePart, UiNode, UiProjection } from '../src/projection';
 import '../../src/static/proto-ui-style.css';
@@ -9,6 +9,7 @@ import '../src/app.css';
 declare global {
   interface Window {
     renderTimeline: (entries: UiNode[]) => void;
+    readingRef: ReadingViewportHandle | null;
   }
 }
 
@@ -101,6 +102,11 @@ function Fixture({ entries }: { entries: UiNode[] }) {
     />
     <div style={{ width: 320, height: 160 }}>
       <ScrollBox orientation="both"><div style={{ width: 960, height: 480 }} /></ScrollBox>
+    </div>
+    <div style={{ position: 'fixed', left: -500, width: 200, height: 100 }}>
+      <MessageRoot><ReadingViewport ref={value => { window.readingRef = value; }}>
+        <div style={{ height: 800 }} />
+      </ReadingViewport></MessageRoot>
     </div>
   </>;
 }

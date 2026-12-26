@@ -353,15 +353,15 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 
 **上游 family。** 目标是所有组件都由 0.4 alpha compiler 预编译。Input、Textarea、Card、ToggleGroup、Liquid Glass Button 和 Tabs 已走编译产物。Tabs 的 Root、List 用 shadcn，Trigger 用官方 Base，三者共用同一份 Base 上下文。Root、List 显式选择 `rhea`，Trigger 的外观由 `.scope-item` 与 `aria-selected` 决定。
 
-固定提交上旧入口的编译诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。ScrollArea 的 Root、Scrollbar 直接编译 shadcn 源码，Thumb 用 `view.axis`，四个视口和 MessageRoot 均由 `realisation.compiled` 记录。`view.scroll` 只接受单轴，无法声明 `endFollow`。因此视口按原型公开的轴和跟随策略接入 `@proto.ui/module-scroll` 的 `createWebScrollSurfaceHost`。消息视口设 `anchor: off`，时间线与 IM 按稳定键恢复位置，宿主只管跟随与滚动条。
+固定提交上旧入口的编译诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。ScrollArea 的 Root、Scrollbar 直接编译 shadcn 源码，Thumb 用 `view.axis`，四个视口和 MessageRoot 均由 `realisation.compiled` 记录。`view.scroll` 只接受单轴，无法声明 `endFollow`。四个视口都用 `view.scroll` 绑定主轴。双轴视口在同一节点开放横向滚动。`scroll.tsx` 依据实际尺寸更新滑块，在离底后暂停跟随。消息视口设 `anchor: off`，时间线与 IM 按稳定键恢复位置。
 
-**画板菜单。** Playground 的右键菜单与操作下拉菜单都由原生 0.4 组件实现。宿主提供指针与长按坐标、键盘输入和标签的小写 UTF-16 编码。各 Root 独立处理焦点、选择和 400 ms 的键入缓冲。菜单支持首尾、上下方向键、Enter、Escape、Tab 和外部按压。右键菜单使用视口坐标，下拉菜单对齐触发器末端并留出 4 px。两者均保留边界避让和菜单的可访问关系。移植依据见决定 0010 §5。
+**画板菜单。** Playground 的右键菜单与操作下拉菜单都由原生 0.4 组件实现。宿主提供指针与长按坐标、键盘输入和标签的小写 UTF-16 编码。各 Root 独立处理焦点、选择和 400 ms 的键入缓冲。按 Unicode 码点接收输入，中文画板菜单也接受拼音前缀，跳过隐藏和禁用项。菜单支持首尾、上下方向键、Enter、Escape、Tab 和外部按压。右键菜单使用视口坐标，下拉菜单对齐触发器末端并留出 4 px。两者均保留边界避让和菜单的可访问关系。移植依据见决定 0010 §5。
 
 构建检查整个浏览器依赖图。`realisation.adapter` 为空，`adoption.runtime` 为 `null`，编译器本体仅在构建时运行。
 模态面板用浏览器原生 `<dialog>`（`ui-kit.tsx` 的 `Sheet`）：焦点留在面板内、页面不可操作、
 Esc 关闭、焦点归还，都由浏览器负责。
 
-**实测（2026-12-24，上游候选提交 `61b006cf`，早于现在固定的 `1d91810f`，之后没有重测，React 19.3.1 production，headless Chromium）。**
+**实测（2026-12-24，上游候选提交 `61b006cf`，早于现在固定的 `f947e990`，之后没有重测，React 19.3.1 production，headless Chromium）。**
 一行含一个气泡、一组折叠行和一个按钮，共 40 行：
 
 | | 挂载 | 更新 | 卸载 |
@@ -370,7 +370,7 @@ Esc 关闭、焦点归还，都由浏览器负责。
 | 编译产物 | 23 ms | 7.5 ms | 12 ms |
 
 真实界面（demo 数据）从对话切到 Inspect：220 ms 降到 114 ms。`app.js` 从 1.45 MB 变为
-1.51 MB，因为 0.4 的 adapter 本身变大；体积要等 adapter 上的 family 迁走才会下降。
+1.51 MB，因为 0.4 的 adapter 本身变大；本次整合后的体积见构建清单。
 
 **构建。** `PROTO_UI_SOURCE` 指向 pin 的真实检出，`PROTO_UI_BUILD_RECEIPT` 指向该提交
 `scripts/build/public-packages.mjs` 的完整回执；缺任何一个都在写入静态产物之前失败。
@@ -433,7 +433,7 @@ Esc 关闭、焦点归还，都由浏览器负责。
 
 若最新主线导致必要功能失败，保留上一健康运行版本，明确升级阻断与修复计划，不能伪写“已升级”。“每次追主线”是开发与更新管理要求，运行中的自主升级仍走候选 generation、验证和原子激活。
 
-应用的领域模型、交互状态、无障碍语义和设计 token 与 renderer 分开；UiProjection 提供语义组件、事件、布局约束和资源引用。当前由 React 与预编译的组件实现投影。只允许边界层依赖不稳定 compiler API；不在各页面散布其内部实现细节。
+应用的领域模型、交互状态、无障碍语义和设计 token 与 renderer 分开；UiProjection 提供语义组件、事件、布局约束和资源引用。当前 React/runtime adapter 实现投影，未来 compiler adapter 接收同一应用语义并返回编译产物。只允许边界层依赖不稳定 compiler API；不在各页面散布其内部实现细节。
 
 compiler 迁移门槛包括状态一致、事件/焦点、SSR/离线静态部署需求、插件 UI、CSP、无障碍、国际化与主题回归。不能假设 compiler 必然更快更小，届时比较实际构建和运行成本。
 

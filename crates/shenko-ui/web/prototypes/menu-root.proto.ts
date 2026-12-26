@@ -23,7 +23,7 @@ export default definePrototype({
     // portal 完成定位才有可聚焦的行。滚动、缩放触发的后续测量不重置焦点。
     const enter = def.action('enter', (run) => {
       if (!run.get(open) || !run.get(entering)) return;
-      const items = run.anatomy.order.partsOf(MENU, 'item');
+      const items = run.anatomy.order.partsOf(MENU, 'item').where('disabled', false);
       if (items.length === 0) return;
       run.set(entering, false);
       const target = run.get(last) ? items.length - 1 : 0;
@@ -48,7 +48,7 @@ export default definePrototype({
     const search = def.action<[string, boolean, boolean], void>('search', (run, key, space, expanded) => {
       const previous = run.get(buffer);
       if (!run.get(open) || (previous === '' && space)) return;
-      const items = run.anatomy.order.partsOf(MENU, 'item');
+      const items = run.anatomy.order.partsOf(MENU, 'item').where('disabled', false);
       const current = items.indexOfState('focused', true);
       if (current < 0) return;
       const query = previous + key;
@@ -56,10 +56,13 @@ export default definePrototype({
       run.start(reset);
       // 编码前的小写长度决定是否包含当前行，单个 İ 也会展开为两个单元。
       const multi = previous !== '' || expanded;
-      const match = items.matchPrefix('searchKey', query, multi ? current : current + 1);
+      const from = multi ? current : current + 1;
+      const label = items.matchPrefix('searchKey', query, from);
+      const match = label >= 0 ? label : items.matchPrefix('phonetic', query, from);
       if (match >= 0) items.at(match).focusSelf({ reason: 'keyboard' });
       else if (multi) {
-        const single = items.matchPrefix('searchKey', key, current + 1);
+        const fallback = items.matchPrefix('searchKey', key, current + 1);
+        const single = fallback >= 0 ? fallback : items.matchPrefix('phonetic', key, current + 1);
         if (single >= 0) {
           run.set(buffer, key);
           items.at(single).focusSelf({ reason: 'keyboard' });

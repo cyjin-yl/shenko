@@ -112,6 +112,36 @@ try {
   const clamped = await menu.boundingBox();
   assert.ok(Math.abs(clamped.x + clamped.width - edge.x) < 1 && clamped.x >= 0);
   await key('Escape'); await menu.waitFor({ state: 'hidden' });
+  // 同一张卡片的底边已在屏幕外。禁止 focus 自动滚动掩盖键盘锚点越界。
+  await page.setViewportSize({ width: 1440, height: 320 });
+  await context.evaluate(el => el.focus({ preventScroll: true }));
+  const card = await context.boundingBox();
+  assert.ok(card.y < 320 && card.y + card.height > 320, JSON.stringify(card));
+  await key('Shift+F10'); await menu.waitFor(); await focus(items.first());
+  await key('End'); await focus(items.last());
+  await page.waitForTimeout(300);
+  const last = await items.last().boundingBox();
+  assert.ok(last.y >= 0 && last.y + last.height <= 320, JSON.stringify(last));
+  console.log('键盘菜单末项', last);
+  await key('Escape'); await menu.waitFor({ state: 'hidden' }); await focus(context);
+  const zh = await browser.newPage({ viewport: { width: 1440, height: 920 }, locale: 'zh-CN' });
+  zh.on('pageerror', error => errors.push(error.message));
+  await zh.goto(page.url(), { waitUntil: 'networkidle' });
+  await zh.keyboard.press('Control+3');
+  const firstCard = zh.locator('.widget-slot:visible').first();
+  await firstCard.hover();
+  await firstCard.locator('.widget-menu-trigger').click();
+  const selected = zh.locator('[role="menuitem"]:focus');
+  await selected.waitFor();
+  await zh.keyboard.type('fang');
+  assert.match(await selected.innerText(), /方卡/);
+  await zh.keyboard.press('Escape');
+  await zh.locator('.widget-menu-content:visible').waitFor({ state: 'hidden' });
+  await zh.keyboard.press('Enter');
+  await selected.waitFor();
+  await selected.evaluate(el => el.dispatchEvent(new KeyboardEvent('keydown', { key: '宽', bubbles: true })));
+  assert.match(await selected.innerText(), /宽卡/);
+  await zh.close();
   assert.deepEqual(errors, []);
   console.log('菜单交互通过', browser.version());
 } finally {

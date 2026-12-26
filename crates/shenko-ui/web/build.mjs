@@ -281,6 +281,7 @@ const manifest = {
     build_receipt: upstreamBuild,
   },
   packages: pin.packages,
+  compiled_families: pin.compiled_families,
   adopted_families: pin.adopted_families,
   // Which way each piece of the UI is realised (decision 0010).
   realisation: {

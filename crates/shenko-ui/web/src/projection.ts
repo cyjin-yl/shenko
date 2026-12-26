@@ -1,13 +1,7 @@
 import { message as m, preferredLocale, text as t, type LocalizedText, type UiLocale } from './messages';
 
-/**
- * Shenko's stable application-semantic UI boundary.
- *
- * This is deliberately not Proto-UI's private PrototypeIR: Shenko's own
- * Prototype *source* (web/prototypes) runs through the upstream React adapter,
- * while server projections keep their own schema. Pages and service DTOs
- * never expose IR.
- */
+// web/prototypes 在构建时编译为 React 组件。服务端投影保留自己的 schema，
+// 页面和服务 DTO 都不暴露 Proto-UI 的私有 PrototypeIR。
 export const UI_PROJECTION_SCHEMA = 'shenko.ui-projection/v2' as const;
 export const UI_INTENT_SCHEMA = 'shenko.ui-intent/v1' as const;
 
@@ -571,7 +565,7 @@ export interface BuildManifest {
   schema_version: 1;
   upstream: { repository: string; commit: string; lock_sha256: string };
   packages: string[];
-  adopted_families: string[];
+  compiled_families: string[];
   compiler: BuildCompilerFacts;
 }
 

@@ -10,7 +10,7 @@ export const MENU = createAnatomyFamily('shenko-widget-menu', {
     trigger: { focusSelf: true },
     layer: {},
     content: {},
-    item: { states: { focused: 'boolean', searchKey: 'string' }, focusSelf: true },
+    item: { states: { focused: 'boolean', disabled: 'boolean', searchKey: 'string', phonetic: 'string' }, focusSelf: true },
   },
   cardinality: {
     root: { min: 1, max: 1 }, trigger: { min: 1, max: 1 }, layer: { min: 1, max: 1 }, content: { min: 1, max: 1 }, item: { min: 0, max: '*' },
