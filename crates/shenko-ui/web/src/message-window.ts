@@ -87,13 +87,21 @@ export function visibleWindow(
 }
 
 /** Resolve the mounted keys against a changed item list (prepends keep the same rows). */
-export function resolveWindow(items: readonly KeyedItem[], anchor: WindowAnchor | null): WindowRange {
+export function resolveWindow(
+  items: readonly KeyedItem[],
+  anchor: WindowAnchor | null,
+  indexByKey?: ReadonlyMap<string, number>,
+): WindowRange {
   const total = items.length;
   if (total === 0) return { start: 0, end: 0 };
   if (!anchor) return initialWindow(total);
   const count = Math.max(1, Math.floor(Number.isFinite(anchor.count) ? anchor.count : MESSAGE_WINDOW_INITIAL));
-  let start = anchor.startKey === undefined ? -1 : items.findIndex((item) => item.key === anchor.startKey);
-  let endIndex = anchor.endKey === undefined ? -1 : items.findIndex((item) => item.key === anchor.endKey);
+  const find = (key: string | undefined) => {
+    if (key === undefined) return -1;
+    return indexByKey ? (indexByKey.get(key) ?? -1) : items.findIndex((item) => item.key === key);
+  };
+  let start = find(anchor.startKey);
+  let endIndex = find(anchor.endKey);
   if (start < 0 && endIndex < 0) return initialWindow(total);
   if (start < 0) start = Math.max(0, endIndex - count + 1);
   let end: number;

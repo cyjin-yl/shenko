@@ -445,6 +445,7 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
   private readingAnchor: MessageAnchor | null = null;
   private lastScrollTop = 0;
   private resizeObserver: ResizeObserver | null = null;
+  private scrollSurface: HTMLElement | null = null;
 
   componentDidMount() {
     this.active = true;
@@ -470,6 +471,7 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
     this.offFollowing = undefined;
     this.viewport = null;
     this.resizeObserver?.disconnect();
+    this.scrollSurface = null;
   }
 
   beginBackfill = () => {
@@ -542,6 +544,7 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
     this.offFollowing?.();
     this.offFollowing = undefined;
     this.viewport = viewport;
+    this.scrollSurface = null;
     const epoch = ++this.epoch;
     if (!viewport) return;
     const exposed = viewport.getExposes();
@@ -556,12 +559,19 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
   };
 
   private surface(): HTMLElement | null {
-    const viewport = this.element.current?.querySelector<HTMLElement>('.im-scroll');
+    const host = this.element.current;
+    const cached = this.scrollSurface;
+    if (cached && cached.isConnected && host?.contains(cached)) return cached;
+    const viewport = host?.querySelector<HTMLElement>('.im-scroll');
     if (!viewport) return null;
-    return [viewport, ...Array.from(viewport.querySelectorAll<HTMLElement>('*'))].find((element) => {
+    for (const element of [viewport, ...Array.from(viewport.querySelectorAll<HTMLElement>('*'))]) {
       const overflow = getComputedStyle(element).overflowY;
-      return overflow === 'auto' || overflow === 'scroll';
-    }) ?? viewport;
+      if (overflow === 'auto' || overflow === 'scroll') {
+        this.scrollSurface = element;
+        return element;
+      }
+    }
+    return viewport;
   }
 
   getSnapshotBeforeUpdate(): MessageAnchor | null {
@@ -750,16 +760,28 @@ export function Messages({ messages, revealKey, viewer, group, renderAttachment,
     [items, heightVersion],
   );
   const prefix = React.useMemo(() => prefixOffsets(itemHeights), [itemHeights]);
-  const resolved = resolveWindow(items, anchor);
+  const keyIndex = React.useMemo(() => {
+    const map = new Map<string, number>();
+    items.forEach((item, index) => {
+      if (!map.has(item.key)) map.set(item.key, index);
+    });
+    return map;
+  }, [items]);
+  const resolved = resolveWindow(items, anchor, keyIndex);
   const revealIndex = revealKey === undefined
     ? -1
     : items.findIndex((item) => item.kind !== 'day' && item.message.key === revealKey);
   const range = includeIndex(resolved, items.length, revealIndex);
 
+  const scrollSurfaceRef = React.useRef<HTMLElement | null>(null);
   const sync = React.useCallback(() => {
     const parent = marker.current?.parentElement;
     if (!parent || items.length === 0) return;
-    const surface = findScrollSurface(parent);
+    let surface = scrollSurfaceRef.current;
+    if (!surface || !surface.isConnected || !surface.contains(parent)) {
+      surface = findScrollSurface(parent);
+      scrollSurfaceRef.current = surface;
+    }
     if (!surface) return;
     const paddingTop = Number.parseFloat(getComputedStyle(parent).paddingTop) || 0;
     const surfaceRect = surface.getBoundingClientRect();
@@ -767,12 +789,12 @@ export function Messages({ messages, revealKey, viewer, group, renderAttachment,
     const scrollStart = surfaceRect.top - (parentRect.top + paddingTop);
     const next = visibleWindow(prefix, scrollStart, surfaceRect.height);
     setAnchor((previous) => {
-      const current = resolveWindow(items, previous);
+      const current = resolveWindow(items, previous, keyIndex);
       if (current.start === next.start && current.end === next.end
         && previous?.tail === (next.end >= items.length)) return previous;
       return windowAnchor(items, next);
     });
-  }, [items, prefix]);
+  }, [items, prefix, keyIndex]);
   syncRef.current = sync;
 
   React.useEffect(() => {
@@ -853,6 +875,7 @@ export function Messages({ messages, revealKey, viewer, group, renderAttachment,
     itemObserver.current?.disconnect();
     itemObserver.current = null;
     observed.current.clear();
+    scrollSurfaceRef.current = null;
   }, []);
   React.useEffect(() => { syncRef.current(); }, [items, prefix]);
 

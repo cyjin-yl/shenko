@@ -48,6 +48,9 @@ test('key anchors preserve mounted rows across prepends and keep following the t
     start: 3,
     end: 5,
   });
+  const after = items(['a', 'b', 'c', 'd', 'e']);
+  const index = new Map(after.map((item, index) => [item.key, index]));
+  assert.deepEqual(windowFor.resolveWindow(after, anchor, index), { start: 3, end: 5 });
   const middle = windowFor.windowAnchor(items(['a', 'b', 'c', 'd', 'e']), { start: 1, end: 3 });
   assert.equal(middle.tail, false);
   assert.deepEqual(windowFor.resolveWindow(items(['a', 'b', 'c', 'd', 'e', 'f']), middle), {
