@@ -1,0 +1,45 @@
+{
+  "item": 533,
+  "date_utc": "2026-12-26",
+  "crater_job": "sg-jincy26-261226-d06d7",
+  "resources": "8 CPU, 16 GiB",
+  "toolchain": "1.98.1-x86_64-unknown-linux-gnu",
+  "build": "CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_INCREMENTAL=false CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo build --offline --locked -j8 -p shenko --example snap_memory --bin shenko",
+  "measure": "/usr/bin/time -v <target>/debug/examples/snap_memory",
+  "fixture": "bin/shenko/examples/snap_memory.rs",
+  "input": {"ascii_bytes": 192153600, "used_tokens": 11024693, "patch_px": 28, "target": 26, "reserved": 4393, "notes_window_tokens": 4393},
+  "method": "每个进程执行两次完整的 prepare_candidate_with_target。RSS 是整个进程的最大驻留集，包含原始历史和临时副本。两边使用同一基准源码，基线只额外放入测量示例。首对进程紧随各自构建运行，单列保留。其余六个进程在构建、测试和文档检查结束后按列出的次序串行运行。",
+  "previous_reference": {"pr": 741, "source": "8b72045b", "peak_kib": 378732, "prepare_ms": [112.814, 112.780], "note": "历史记录来自另一作业，硬件与历史分段未保证一致。以本作业的同机基线比较差异。"},
+  "baseline": {
+    "source": "6ff98ba44fe8d4b5b297a0c0c3f9b8c8c687c006",
+    "shenko_bytes": 201033216,
+    "shenko_sha256": "2cfa6ce0b6f5408e56b4a61400530c43c94eba32356680543dcfc52fc3850e75",
+    "render_frame_example_bytes": 5715272,
+    "first_rejected_window_tokens": 4424,
+    "median_peak_kib": 379124,
+    "median_prepare_ms": [389.241247, 131.056419]
+  },
+  "enabled": {
+    "source": "326131586c134f990aa6eac273b75e0d96a7f83e",
+    "shenko_bytes": 202235648,
+    "shenko_sha256": "5fba14f8a42f92c813ea5868694bcafb024210d1783520657d7d3d3f2d94f87d",
+    "render_frame_example_bytes": 7139768,
+    "first_rejected_window_tokens": 4418,
+    "median_peak_kib": 379768,
+    "median_prepare_ms": [392.072076, 126.180174]
+  },
+  "immediate_after_build": [
+    {"arm": "baseline", "peak_kib": 379272, "prepare_ms": [394.202212, 131.971800]},
+    {"arm": "enabled", "peak_kib": 379772, "prepare_ms": [400.474941, 132.166308]}
+  ],
+  "paired_runs": [
+    {"arm": "baseline", "peak_kib": 379112, "prepare_ms": [389.241247, 130.472507]},
+    {"arm": "enabled", "peak_kib": 379768, "prepare_ms": [396.196256, 126.180174]},
+    {"arm": "enabled", "peak_kib": 379828, "prepare_ms": [392.072076, 125.683660]},
+    {"arm": "baseline", "peak_kib": 379124, "prepare_ms": [401.972469, 132.349821]},
+    {"arm": "baseline", "peak_kib": 379192, "prepare_ms": [385.681455, 131.056419]},
+    {"arm": "enabled", "peak_kib": 379652, "prepare_ms": [390.277947, 130.882978]}
+  ],
+  "checks": {"shenko-compact-snap": 12, "shenko-context-policy": 51, "added_tests": 5, "docs": "passed", "docs-migration": "passed", "replayed_identical_candidate_pngs": 80},
+  "scope": "两边均在预检拒绝 snapcompact 并采纳 notes-rollover-compact，结果无图像派生物。测量覆盖超预算路径，不代表成功绘制大量页、生产进程 RSS、发布版文件大小或推理延迟。"
+}
