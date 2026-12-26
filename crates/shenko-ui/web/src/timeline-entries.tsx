@@ -1,6 +1,7 @@
 import { text as t, resolveMessage } from './messages';
 import * as React from 'react';
 import { RichDocument, type DocumentNodeView } from './document-view';
+import { DocumentDraftContext, documentDraftScope } from './document-drafts';
 import { partState, timelinePartTime, type ActionReceiptView, type ConnectionState, type DegradedDocument, type DocumentErrorView, type StepInspectDto, type Submission, type TimelinePart, type UiNode, type WorkView } from './projection';
 import { Icon } from './icons';
 import { Markdown } from './markdown';
@@ -368,7 +369,13 @@ const ACTION_STAGE_LABELS: Record<ActionReceiptView['stage'], string> = {
 };
 
 export function SemanticDocumentView({ node, emit }: { node: UiNode; emit: Emit }) {
+  const draftStore = React.useContext(DocumentDraftContext);
   const document = node.props.document as DegradedDocument;
+  const draftScope = documentDraftScope(node.node_id, document.document_id);
+  const submit = (actionRef: string) => {
+    draftStore?.clear(draftScope);
+    emit(node.node_id, actionRef);
+  };
   const receipts = (node.props.receipts ?? []) as ActionReceiptView[];
   const latest = (actionId: string): ActionReceiptView | undefined => receipts
     .filter((row) => row.document_id === document.document_id
@@ -388,8 +395,11 @@ export function SemanticDocumentView({ node, emit }: { node: UiNode; emit: Emit 
               nodes={document.nodes as DocumentNodeView[]}
               options={document.options}
               actionRefs={node.action_refs ?? []}
-              onAction={(actionRef) => emit(node.node_id, actionRef)}
+              onAction={submit}
               renderMarkdown={(markdown) => <Markdown text={markdown} />}
+              draftStore={draftStore}
+              draftScope={draftScope}
+              draftRevision={document.revision}
             />
           )}
           {document.options.length > 0 && (
@@ -403,7 +413,7 @@ export function SemanticDocumentView({ node, emit }: { node: UiNode; emit: Emit 
                       type="button"
                       className="doc-option"
                       disabled={pending || !node.action_refs[index]}
-                      onClick={() => emit(node.node_id, node.action_refs[index])}
+                      onClick={() => submit(node.action_refs[index])}
                     >
                       <span className="doc-option-label">{option.label}</span>
                       {receipt && (
