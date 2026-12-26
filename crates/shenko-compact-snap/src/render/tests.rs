@@ -91,11 +91,11 @@ fn thumbnail_preflight_and_oversize_never_read_the_original() {
         panic!("不应读取超限图片")
     });
     let mut count = Grid::count(&config, 28, 47).unwrap();
-    assert_eq!(count.thumbnail(&image), Err(LayoutError::OverBudget(48)));
+    assert_eq!(count.thumbnail(&image, 7), Err(LayoutError::OverBudget(48)));
     assert!(count.pixels.is_none() && count.output.pngs.is_empty());
     let mut painter = Painter::new(&config);
     let mut grid = Grid::paint(&config, &mut painter).unwrap();
-    grid.thumbnail(&image).unwrap();
+    grid.thumbnail(&image, 7).unwrap();
     let pixels = grid.pixels.as_ref().unwrap();
     assert_eq!(pixels.len(), 336 * 112);
     assert!(pixels[..336 * 14].iter().any(|&v| v > Ink::Meta.index(0)));

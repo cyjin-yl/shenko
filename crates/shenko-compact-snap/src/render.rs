@@ -251,7 +251,7 @@ impl<'a> Grid<'a> {
         }
     }
 
-    pub(crate) fn thumbnail(&mut self, image: &HistoryImage) -> Result<(), LayoutError> {
+    pub(crate) fn thumbnail(&mut self, image: &HistoryImage, seq: u64) -> Result<(), LayoutError> {
         // 预检只预留固定区域。即使绘制时原件不可读，分页和计费也完全一致。
         let rows = (thumbnail::HEIGHT / self.height).min(self.rows);
         let height = rows * self.height;
@@ -259,7 +259,8 @@ impl<'a> Grid<'a> {
         if self.pixels.is_none() {
             return Ok(());
         }
-        if let Some(preview) = thumbnail::decode(image, self.width, height) {
+        let caption;
+        let label = if let Some(preview) = thumbnail::decode(image, self.width, height) {
             if let Some(pixels) = &mut self.pixels {
                 let start = ((self.lines - rows) * self.height * self.width) as usize;
                 for (line, src) in pixels[start..]
@@ -269,19 +270,28 @@ impl<'a> Grid<'a> {
                     line[..preview.width].copy_from_slice(src);
                 }
             }
-        } else {
-            // 复用已计费的第一行，窄页也不能挤出额外一页。
-            for c in "[image unavailable]".chars().take(self.columns as usize) {
-                self.paint_cell(
-                    c,
-                    unifont::get_glyph(c).unwrap_or(&MISSING),
-                    Ink::Meta,
-                    self.lines - rows,
-                );
-                self.used += 1;
+            // 图片可能与正文分页。只在旁边能放下完整来源时标注，绝不覆盖图片。
+            caption = format!("[#{seq} image]");
+            let column = (preview.width as u32).div_ceil(self.cell) + 1;
+            if column + caption.len() as u32 > self.columns {
+                return Ok(());
             }
-            self.used = 0;
+            self.used = column;
+            caption.as_str()
+        } else {
+            "[image unavailable]"
+        };
+        // 复用已计费的第一行，窄页也不能挤出额外一页。
+        for c in label.chars().take((self.columns - self.used) as usize) {
+            self.paint_cell(
+                c,
+                unifont::get_glyph(c).unwrap_or(&MISSING),
+                Ink::Meta,
+                self.lines - rows,
+            );
+            self.used += 1;
         }
+        self.used = 0;
         Ok(())
     }
 

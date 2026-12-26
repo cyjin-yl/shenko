@@ -380,6 +380,9 @@ fn sealed_attachment_occurs_only_in_its_archived_record_and_keeps_coverage() {
     assert_eq!(red.len(), 192*64);
     assert_eq!(red[0], 336*14);
     assert_eq!(red.last(), Some(&(336*(14+63)+191)));
+    let rows = pixels.as_chunks::<{ 336 * 3 }>().0;
+    assert!(rows[14..28].iter().any(|row| row[198*3..].iter().any(|&v| v < 100)));
+    assert!(rows[28..126].iter().all(|row| row[192*3..].iter().all(|&v| v == 255)));
     assert!(pixels[336*126*3..].iter().any(|&v| v < 100));
     drop((items, history, store));
     std::fs::remove_dir_all(dir).unwrap();

@@ -239,7 +239,7 @@ impl SnapCompact {
                 cost.truncated_chars += (total - limit) as u64;
             }
             grid.push('\n', render::Ink::Text)?;
-            for image in &item.images { grid.thumbnail(image)?; }
+            for image in &item.images { grid.thumbnail(image, item.at.seq)?; }
         }
         Ok(())
     }
