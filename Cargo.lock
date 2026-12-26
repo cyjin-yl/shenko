@@ -4558,6 +4558,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "shenko-compact-live"
+version = "0.1.0"
+dependencies = [
+ "cordis-core",
+ "regex",
+ "serde",
+ "serde_json",
+ "shenko-context-policy",
+ "shenko-types",
+]
+
+[[package]]
 name = "shenko-compact-rollover"
 version = "0.1.0"
 dependencies = [
