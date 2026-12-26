@@ -1,0 +1,42 @@
+{
+  "item": 533,
+  "model": "qwen4-35b-a3b-cyber",
+  "model_card_source": "GET /v1/models",
+  "models_response_sha256": "22b9cb35b9410efc399451d3d638c3d6bf61b3ae793c0f26b4da9cd2e517fc00",
+  "baseline": "6ff98ba44fe8d4b5b297a0c0c3f9b8c8c687c006",
+  "samples_per_scenario_per_arm": 16,
+  "threshold": 0.85,
+  "gate": "每轮候选每类至少 14/16，普通文本对照不得倒退。低于门槛的轮次单独留存，不合并计分。",
+  "method": "每轮预先声明种子。相同合成 Store 事件由真实策略生成 672×448 帧，按 28px 计 384 个 patch。串行独占锁，间隔 1 秒。只去掉回答首尾空白后逐字比较，逐样本原文与请求摘要见各轮文件。",
+  "scenario_order": ["code", "number", "detail", "image", "control"],
+  "rounds": [
+    {
+      "seed": 53320261226,
+      "file": "snapcompact-recall-2026-12-26-diagnostic.json",
+      "baseline_hits": [16, 0, 16, 0, 16],
+      "enabled_hits": [16, 0, 16, 16, 16],
+      "passed": false,
+      "below_threshold": ["number"],
+      "observation": "数字回答复制了加粗星号。"
+    },
+    {
+      "seed": 53320261227,
+      "file": "snapcompact-recall-2026-12-26-diagnostic-2.json",
+      "baseline_hits": [16, 0, 16, 0, 16],
+      "enabled_hits": [16, 13, 16, 16, 16],
+      "passed": false,
+      "below_threshold": ["number"],
+      "observation": "配对星号留白后三次回答仍包含站点等额外文字。"
+    },
+    {
+      "seed": 53320261228,
+      "file": "snapcompact-recall-2026-12-26-diagnostic-3.json",
+      "baseline_hits": [16, 0, 16, 0, 16],
+      "enabled_hits": [15, 16, 13, 14, 16],
+      "passed": false,
+      "below_threshold": ["detail"],
+      "observation": "标题和加粗均加浅金底。三次地名识别有误，另有一次变量名错误，两次橙色回答超出格式。不同种子无法单独归因于颜色。"
+    }
+  ],
+  "next_confirmation": {"seed": 53320261229, "change": "仅保留加粗内容的浅金底，标题恢复白底深暖色。问题、判据、帧和输出预算不变。"}
+}

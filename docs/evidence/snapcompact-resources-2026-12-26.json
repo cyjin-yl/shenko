@@ -41,5 +41,40 @@
     {"arm": "enabled", "peak_kib": 379652, "prepare_ms": [390.277947, 130.882978]}
   ],
   "checks": {"shenko-compact-snap": 12, "shenko-context-policy": 51, "added_tests": 5, "docs": "passed", "docs-migration": "passed", "replayed_identical_candidate_pngs": 80},
+  "remeasurement": {
+    "crater_job": "sg-jincy26-261226-d7ede",
+    "method": "沿用上述基准、工具链、构建参数和输入，复用本作业中同一个基线二进制。每版构建和测试结束后各跑三对独立进程，按列出的次序串行测量。两边的首次拒绝下界仍分别为 4424 和 4418。",
+    "baseline": {"source": "6ff98ba44fe8d4b5b297a0c0c3f9b8c8c687c006", "shenko_bytes": 201033216, "shenko_sha256": "2cfa6ce0b6f5408e56b4a61400530c43c94eba32356680543dcfc52fc3850e75"},
+    "diagnostic_2": {
+      "source": "4187cb2240fc69e1a43d6147e76325c829c6452e",
+      "shenko_bytes": 202243680,
+      "shenko_sha256": "c1be2f7a0502375fe30cf06897d02b9383b5afcb53204c8397e99cda8f3142ef",
+      "paired_runs": [
+        {"arm": "baseline", "peak_kib": 379240, "prepare_ms": [386.818797, 131.261687]},
+        {"arm": "enabled", "peak_kib": 379776, "prepare_ms": [402.318083, 136.052403]},
+        {"arm": "enabled", "peak_kib": 379720, "prepare_ms": [388.670754, 131.546450]},
+        {"arm": "baseline", "peak_kib": 379136, "prepare_ms": [380.026788, 130.268506]},
+        {"arm": "baseline", "peak_kib": 379188, "prepare_ms": [381.136478, 131.597945]},
+        {"arm": "enabled", "peak_kib": 379656, "prepare_ms": [388.441253, 134.696366]}
+      ]
+    },
+    "round_3": {
+      "source": "63dd526e172d4e31d959930c3f06c7bee27b0feb",
+      "shenko_bytes": 202244064,
+      "shenko_delta_bytes": 1210848,
+      "shenko_sha256": "5a02afe415835d6188f91a4fdb260b07fd176bfcf77ef3c045190ed15be134ac",
+      "checks": {"shenko-compact-snap": 13, "shenko-context-policy": 51, "added_tests": 6, "clippy_all_targets_no_deps": "passed"},
+      "baseline_median": {"peak_kib": 379120, "prepare_ms": [383.502183, 131.012877]},
+      "enabled_median": {"peak_kib": 379584, "prepare_ms": [385.187734, 132.049049]},
+      "paired_runs": [
+        {"arm": "baseline", "peak_kib": 379120, "prepare_ms": [391.288189, 131.217146]},
+        {"arm": "enabled", "peak_kib": 379560, "prepare_ms": [385.570966, 130.758431]},
+        {"arm": "enabled", "peak_kib": 379584, "prepare_ms": [384.753788, 132.707256]},
+        {"arm": "baseline", "peak_kib": 379120, "prepare_ms": [381.979418, 129.908192]},
+        {"arm": "baseline", "peak_kib": 379244, "prepare_ms": [383.502183, 131.012877]},
+        {"arm": "enabled", "peak_kib": 379768, "prepare_ms": [385.187734, 132.049049]}
+      ]
+    }
+  },
   "scope": "两边均在预检拒绝 snapcompact 并采纳 notes-rollover-compact，结果无图像派生物。测量覆盖超预算路径，不代表成功绘制大量页、生产进程 RSS、发布版文件大小或推理延迟。"
 }
