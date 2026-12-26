@@ -216,7 +216,7 @@ async fn send_media_and_guild_channel_endpoints_match_official_paths() {
     let recorded_server = Arc::clone(&recorded);
 
     let server = tokio::spawn(async move {
-        for _ in 0..6 {
+        for index in 0..7 {
             let (mut stream, _) = listener.accept().await.expect("accept");
             let mut buf = vec![0u8; 8192];
             let n = stream.read(&mut buf).await.expect("read");
@@ -231,6 +231,8 @@ async fn send_media_and_guild_channel_endpoints_match_official_paths() {
 
             let body = if path == "/app/getAppAccessToken" {
                 r#"{"code":0,"access_token":"mock-qq-token","expires_in":7200}"#
+            } else if path.ends_with("/files") && index == 1 {
+                r#"{"err_code":40034003}"#
             } else if path.ends_with("/files") {
                 r#"{"file_info":"fi-123","ttl":3600}"#
             } else if path.ends_with("/typing") {
@@ -255,7 +257,9 @@ async fn send_media_and_guild_channel_endpoints_match_official_paths() {
 
     let group_scope = crate::qq_official::api::MediaScope::Group("g1".to_string());
     let uploaded = api
-        .upload_media(&group_scope, b"png-bytes", "shot.png", 1)
+        .upload_url_with_fallback(&group_scope, "https://example.org/image", 1, "shot.png", async {
+            Ok(b"png-bytes".to_vec())
+        })
         .await
         .expect("upload_media");
     assert_eq!(uploaded.file_info, "fi-123");
@@ -283,6 +287,7 @@ async fn send_media_and_guild_channel_endpoints_match_official_paths() {
         paths,
         vec![
             "POST /app/getAppAccessToken",
+            "POST /v2/groups/g1/files",
             "POST /v2/groups/g1/files",
             "POST /v2/groups/g1/messages",
             "POST /v2/users/u1/messages",
@@ -386,18 +391,57 @@ fn the_operation_table_is_internally_consistent() {
             [
                 QQ_OFFICIAL_KIND_GROUP_ADMIN,
                 QQ_OFFICIAL_KIND_USER_ADMIN,
-                QQ_OFFICIAL_KIND_STRATEGY_ADMIN
+                QQ_OFFICIAL_KIND_STRATEGY_ADMIN,
+                crate::qq_official::operations::AUDIENCE
             ]
             .contains(&operation.audience),
             "{} addresses a declared management audience",
             operation.name
         );
-        operation
-            .validate_params(&serde_json::json!({}))
-            .ok();
+        use crate::qq_official::operations::{Effect, effect};
+        let read = matches!(operation.name,
+            "user_info"
+            | "group_info"
+            | "bot_state"
+            | "member_list"
+            | "member_info"
+            | "blacklist_list"
+            | "join_requests"
+            | "restrict_chat_status"
+            | "announce_list"
+            | "strategy_list"
+            | "menu_get"
+            | "panels_list"
+            | "panel_get"
+            | "bot_me"
+            | "guilds_list"
+            | "guild_info"
+            | "guild_channels"
+            | "channel_info"
+            | "guild_members"
+            | "guild_member"
+            | "guild_roles"
+            | "guild_role_members"
+            | "guild_message_setting"
+            | "guild_permissions"
+            | "channel_member_permissions"
+            | "channel_role_permissions"
+            | "channel_online"
+            | "channel_message_get"
+            | "reaction_users"
+            | "channel_pins_list"
+            | "channel_schedules_list"
+            | "channel_threads_list"
+            | "channel_thread_get"
+            | "media_images_list");
+        assert_eq!(effect(operation.name), if read { Effect::None } else { Effect::External }, "{}", operation.name);
         let validator = jsonschema::validator_for(&operation.params)
             .unwrap_or_else(|error| panic!("{} params schema compiles: {error}", operation.name));
-        let _ = validator;
+        if operation.name == "send_stream_message" {
+            assert!(!validator.is_valid(&serde_json::json!({
+                "user_openid":"peer", "content":"续片", "msg_type":2, "stream":{"state":10,"index":1}
+            })));
+        }
         if operation.id_param.is_empty() {
             continue;
         }
@@ -626,18 +670,16 @@ async fn management_endpoints_match_official_paths_and_settle_platform_answers()
     let refusal = api
         .batch_remove_members("g1", &["m1".to_string()])
         .await
-        .expect_err("the platform refused with its own code");
-    match refusal {
-        QqApiError::Rejected { code, message, .. } => {
-            assert_eq!(code, Some(40103012));
-            assert!(message.contains("removal switch"), "{message}");
-        }
-        other => panic!("a business error is a rejection that keeps its code: {other:?}"),
-    }
+        .expect("平台拒绝是可封存的真实回执");
+    assert!(!refusal.accepted);
+    assert_eq!(refusal.status, "400");
+    assert_eq!(refusal.retcode, 40103012);
+    assert_eq!(refusal.raw["message"], "owner closed the removal switch");
     assert!(matches!(
         api.set_member_mute("g1", &serde_json::json!([{"op": "del", "member_openid": "m1"}]))
             .await,
-        Err(QqApiError::Unknown(_))
+        Err(QqApiError::UncertainResponse { response, .. })
+            if response.http_status == 503 && response.raw["message"] == "try later"
     ));
     assert!(
         api.update_join_approval_strategy("st1", &serde_json::json!({"is_enable": "off"}))
@@ -667,4 +709,19 @@ async fn management_endpoints_match_official_paths_and_settle_platform_answers()
             "DELETE /v2/groups/join_approval_strategy/st1",
         ]
     );
+}
+
+#[test]
+fn media_sources_require_public_https_before_dispatch() {
+    use crate::qq_official::api::{private_or_reserved_ip, validate_media_url};
+    use std::net::{Ipv4Addr, Ipv6Addr};
+    for address in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED,
+        Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(169, 254, 0, 0)] {
+        assert!(private_or_reserved_ip(address.into()));
+        assert!(validate_media_url(&format!("https://{address}/image")).is_err());
+        assert!(validate_media_url(&format!("https://[{}]/image", address.to_ipv6_mapped())).is_err());
+    }
+    assert!(private_or_reserved_ip(Ipv6Addr::LOCALHOST.into()));
+    assert!(validate_media_url("http://example.org/image").is_err());
+    assert!(validate_media_url("https://example.org/image").is_ok());
 }

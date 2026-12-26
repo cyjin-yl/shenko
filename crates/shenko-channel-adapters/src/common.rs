@@ -465,7 +465,7 @@ impl PlatformHttp {
     }
 
     /// Execute a prepared request and classify the answer.
-    async fn send(&self, request: reqwest::RequestBuilder) -> PlatformAnswer {
+    pub(crate) async fn send(&self, request: reqwest::RequestBuilder) -> PlatformAnswer {
         let response = match request.send().await {
             Ok(response) => response,
             Err(error) => {

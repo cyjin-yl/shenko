@@ -475,7 +475,9 @@ impl QqGatewaySession {
                 }
             }
         };
-        if let Some(target) = &envelope.reply_target {
+        // 互动 ID 只能作为 event_id 或用于回应，不能覆盖普通消息的 msg_id。
+        if frame["t"] != super::events::QQ_OFFICIAL_EVENT_INTERACTION_CREATE
+            && let Some(target) = &envelope.reply_target {
             let conversation = target.conversation.as_ref().unwrap_or(&target.id);
             self.replies.record_ordered(
                 conversation,

@@ -28,6 +28,9 @@ pub const DEFAULT_TOKEN_BASE: &str = "https://bots.qq.com";
 /// `GROUP_AND_C2C_EVENT` — group and single-chat messages.
 pub const INTENT_GROUP_AND_C2C: u32 = 1 << 25;
 
+/// 消息按钮和快捷菜单回调。
+pub const INTENT_INTERACTION: u32 = 1 << 26;
+
 /// `PUBLIC_GUILD_MESSAGES` — messages that mention the bot in a channel.
 pub const INTENT_PUBLIC_GUILD_MESSAGES: u32 = 1 << 30;
 
@@ -44,7 +47,7 @@ pub const INTENT_GUILD_MESSAGES: u32 = 1 << 9;
 /// The default intent set: the platform's basic permissions plus the message
 /// families a conversational agent needs.
 pub const DEFAULT_INTENTS: u32 =
-    INTENT_GUILDS | INTENT_DIRECT_MESSAGE | INTENT_GROUP_AND_C2C | INTENT_PUBLIC_GUILD_MESSAGES;
+    INTENT_GUILDS | INTENT_DIRECT_MESSAGE | INTENT_GROUP_AND_C2C | INTENT_PUBLIC_GUILD_MESSAGES | INTENT_INTERACTION;
 
 /// Default passive reply context retention window (60 minutes), matching
 /// the official platform's 60-minute passive reply window for private and
