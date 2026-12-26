@@ -12,7 +12,6 @@
     "scroll-area",
     "message-scroller",
     "resizable",
-    "tree",
     "context-menu",
     "dropdown"
   ],
@@ -29,7 +28,10 @@
     "disclosure-trigger",
     "disclosure-content",
     "message-bubble",
-    "transport-badge"
+    "transport-badge",
+    "tree-root",
+    "tree-item",
+    "tree-group"
   ],
   "upstream_prototypes": [
     {
@@ -107,6 +109,6 @@
   ],
   "compiler": {
     "status": "compiled",
-    "note": "The pinned 0.4 compiler builds Shenko controls, Input, Textarea, Card, ToggleGroup, Tabs (shadcn Root and List, Base Trigger) and Liquid Glass Button. The remaining runtime families are listed in realisation.adapter."
+    "note": "The pinned 0.4 compiler builds Shenko controls and Tree, Input, Textarea, Card, ToggleGroup, Tabs (shadcn Root and List, Base Trigger) and Liquid Glass Button. The remaining runtime families are listed in realisation.adapter."
   }
 }

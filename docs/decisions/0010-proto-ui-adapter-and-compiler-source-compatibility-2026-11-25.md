@@ -1,6 +1,6 @@
 # 0010 继续使用 Adapter；上游 compiler 须原样编译这些源文件
 
-2026-11-25 的决定保留为历史依据。2026-12-24 和 2026-12-26 的 owner 决定已取代 §1 的过渡目标，见文末。本文补充 [0008 §1](0008-files-encounters-attachments-2026-11-19.md#1-界面proto-ui-compiler-与-imessage-质感) 与 [web-interface §6](../specs/web-interface.md)，不减损既有义务。
+2026-11-25 的决定保留为历史依据。2026-12-24 和 2026-12-26 的 owner 决定已取代 §1 的过渡目标。§2 同源限制的调整见文末。本文补充 [0008 §1](0008-files-encounters-attachments-2026-11-19.md#1-界面proto-ui-compiler-与-imessage-质感) 与 [web-interface §6](../specs/web-interface.md)，不减损既有义务。
 
 ## 来源（逐字）
 
@@ -61,3 +61,21 @@ Crater 用 Node 24.22.1、pnpm 10.32.1、固定提交 `f947e99011c27538c52c9c0e6
 | Dropdown | Trigger、Group、Label、Separator | Root、Content、Item 同样在 `use-typeahead-navigation.ts:35` 报 `PUI_TEXT_API`。 |
 
 最终 19 个编译入口中 7 个来自 Shenko、12 个来自上游。后六组仍用 Adapter，保证每组上下文与公开 ref 完整。`reading-viewport` 继续关闭通用锚点，由 Proto-UI 维护跟随状态和租约，Shenko 保留持久化条目键与选区偏移。升级 pin 时重测以上入口和交互。
+
+## 5 2026-12-26 原生 0.4 移植
+
+协调员授权按家族放开 §2 的同源限制。固定 §4 的提交和锁摘要，允许 Shenko 在 `web/prototypes` 下用 `@proto.ui/core/authoring` 新建 `.proto.ts`，逐族替换旧实现。迁移要保留应用实际使用的交互、可访问关系和公开接口，分别核对编译输入、独立重建、Chromium 行为与截图。同一家族整体切换，未迁移的家族仍逐一登记。
+
+只修复旧语法不足以完成迁移。固定版本 `packages/compiler/src/producer.ts` 要求 `definePrototype` 解析到 `@proto.ui/core/authoring`，否则报 `PUI_COMPILER_MISSING [producer/authoring-origin]`。隔离副本中修正首批诊断后，Resizable 三个入口与四个视口到达这条拒绝规则。Tree 在更早阶段还会遇到旧 Toggle 读取 `stateHandles` 的类型错误。生产构建不修改 vendor。
+
+### Tree
+
+`tree-root.proto.ts`、`tree-item.proto.ts`、`tree-group.proto.ts` 共用 `tree.ts` 的 family 和 context。以下为固定提交上的行为和样式来源。
+
+| 源文件 | SHA-256 |
+|---|---|
+| `packages/prototypes/base/src/tree/tree.proto.ts` | `86c6b6de37613c5203e5ff316e5eb0caddd6c5eca279a1fc1a79d55ba9b670d4` |
+| `packages/prototypes/base/src/tree/model.ts` | `cfd7f7e76d0fd32416dd7ee9f9a2270b8e2d378822f7e5955b6bed7c9a130818` |
+| `packages/prototypes/shadcn/src/tree/tree.proto.ts` | `7e22e308f45fcebb8aaa00ddbaebbd618326ad39ad7212318e3a87ba7c6dfbb9` |
+
+`matchPrefix` 会经 `foldText` 去除音标。Tree 把可见项标签与当前索引交给宿主按原有 `toLowerCase().startsWith()` 比较，再由编译组件定位。宿主补齐 `aria-posinset`、`aria-setsize` 与分支独有的 `aria-expanded`，后者在 0.4 中只能声明为布尔值，叶项须省略。

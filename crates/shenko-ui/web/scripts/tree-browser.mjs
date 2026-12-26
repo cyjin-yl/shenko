@@ -52,7 +52,9 @@ assert.deepEqual(sourceBefore, buildReceipt.sourceAfter, 'observe only the exact
 assert.equal(pin.commit, buildReceipt.upstreamCandidate);
 assert.equal(pin.commit, manifest.upstream.commit);
 assert.equal(pin.lock_sha256, hash(await readFile(path.join(upstream, 'pnpm-lock.yaml'))));
-assert.equal(manifest.realisation.adapter.some((item) => item.family === 'tree'), true);
+assert.equal(manifest.realisation.adapter.some((item) => item.family === 'tree'), false);
+for (const prototype of ['tree-root', 'tree-item', 'tree-group'])
+  assert.ok(manifest.realisation.compiled.some((item) => item.prototype === prototype), prototype);
 assert.equal(manifest.realisation.compiled.some((item) => item.prototype === 'button'), true);
 assert.equal(manifest.compiler.runtime_imported, false);
 for (const [name, artifact] of Object.entries(manifest.artifacts))
@@ -232,6 +234,7 @@ async function treeState(page, domain) {
   });
 }
 function proveRelations(state, check) {
+  check(state.groups.length === state.items.filter(item => item.controls).length, 'each branch controls a group');
   for (const item of state.items) if (item.controls) {
     const group = state.groups.find((group) => group.id === item.controls);
     check(Boolean(group), 'controls resolves in the same Tree domain: ' + item.key);
@@ -330,7 +333,11 @@ try {
     await page.keyboard.press('ArrowRight'); await expectedExpanded(task(page, 'alpha'), true);
     await page.keyboard.press('Home'); await expectedFocus(page, 'task:shared');
     await page.keyboard.press('End'); await expectedFocus(page, 'task:peer');
+    await page.keyboard.press('ArrowUp'); await expectedFocus(page, 'task:beta');
+    await page.keyboard.press('End'); await expectedFocus(page, 'task:peer');
     await page.keyboard.press('b'); await expectedFocus(page, 'task:beta');
+    const stops = (await treeState(page, 'tasks')).items.filter(item => item.tabIndex === 0);
+    check(stops.length === 1 && stops[0].key === 'task:beta', '焦点所在项是唯一的 Tab 入口');
     await page.keyboard.press('Enter');
     await page.locator('.inspector-tree-details').waitFor({ state: 'visible' });
     const details = await page.locator('.inspector-tree-details').textContent();
@@ -339,6 +346,61 @@ try {
     const final = await treeState(page, 'tasks');
     check(final.items.every((item) => item.selected === 'false'), 'controlled-empty App policy does not commit a selected value');
     check(JSON.stringify(await treeState(page, 'artifacts')) === JSON.stringify(other), 'task navigation and expansion leave the artifact domain unchanged');
+  });
+  await journey('keyboard-default-actions', {}, async (page, check) => {
+    await openLens(page, 'tasks');
+    await task(page, 'shared').focus();
+    await page.evaluate(() => {
+      window.addEventListener('keydown', event => { window.__treeKey = event; });
+    });
+    const press = async (key, target, prevented) => {
+      await page.keyboard.press(key);
+      await expectedFocus(page, 'task:' + target);
+      const actual = await page.evaluate(() => ({ key: window.__treeKey.key, prevented: window.__treeKey.defaultPrevented }));
+      check(actual.key === key && actual.prevented === prevented, `${key} → ${target}, defaultPrevented=${prevented}`, actual);
+    };
+    await press('ArrowUp', 'shared', false);
+    await press('ArrowDown', 'alpha', true);
+    await press('ArrowUp', 'shared', true);
+    await press('ArrowLeft', 'shared', true);
+    await expectedExpanded(task(page, 'shared'), false);
+    await press('ArrowLeft', 'shared', true);
+    await press('ArrowRight', 'shared', true);
+    await expectedExpanded(task(page, 'shared'), true);
+    await press('ArrowRight', 'alpha', true);
+    await press('End', 'peer', true);
+    await press('ArrowDown', 'peer', false);
+    await press('ArrowRight', 'peer', true);
+    await press('z', 'peer', false);
+    await press('b', 'beta', true);
+    await press('b', 'beta', true);
+    await press('Home', 'shared', true);
+  });
+  await journey('removed-focus-follows-nearest-ancestor', {}, async (page, check) => {
+    await openLens(page, 'tasks');
+    const [b, c, d, , a] = tasks();
+    for (const [remaining, target] of [[[a, b], b], [[a, b, c], c]]) {
+      fixture.tasks = [a, b, c, d];
+      await refreshReadModels(page);
+      await task(page, 'beta').waitFor({ state: 'detached' });
+      await task(page, d.task_id).waitFor({ state: 'visible' });
+      await task(page, c.task_id).focus();
+      await page.keyboard.press('ArrowRight');
+      await expectedFocus(page, 'task:' + d.task_id);
+      fixture.tasks = remaining;
+      await refreshReadModels(page);
+      await task(page, d.task_id).waitFor({ state: 'detached' });
+      await expectedFocus(page, 'task:' + target.task_id);
+      const items = (await treeState(page, 'tasks')).items;
+      const stops = items.filter(item => item.tabIndex === 0);
+      check(items[0].key === 'task:' + a.task_id && stops.length === 1 && stops[0].key === 'task:' + target.task_id,
+        '删除焦点项后最近的可见祖先成为唯一 Tab 入口', items);
+    }
+    await page.locator('.composer-input').first().focus();
+    fixture.tasks = [a, b];
+    await refreshReadModels(page);
+    await task(page, c.task_id).waitFor({ state: 'detached' });
+    check(await page.locator('.composer-input').first().evaluate(el => document.activeElement === el), '树外焦点不被刷新夺走');
   });
   await journey('artifacts-desktop', {}, async (page, check, entry) => {
     await openLens(page, 'artifacts');
@@ -401,13 +463,19 @@ try {
     check((await treeState(page, 'artifacts')).invalid === 'false', 'invalid tasks do not invalidate artifacts');
     fixture.tasks = tasks();
     fixture.tasks[2] = { ...fixture.tasks[2], parent_task_id: 'shared' };
-    fixture.tasks.splice(3, 0, { ...tasks()[4], task_id: 'new', parent_task_id: 'alpha', name: 'New 新任务' });
+    fixture.tasks.splice(3, 0, { ...tasks()[4], task_id: 'new', parent_task_id: 'alpha', name: 'Équipe 新任务' });
     await refreshReadModels(page);
     await page.waitForFunction(() => document.querySelector('[data-tree-domain="tasks"] [role="tree"]')?.getAttribute('aria-invalid') === 'false', undefined, { timeout: 1000 });
     const recovered = await treeState(page, 'tasks'); entry.recovered = recovered;
     check(recovered.items.length === 6 && recovered.items.find((item) => item.key === 'task:tool')?.level === '2'
       && recovered.items.find((item) => item.key === 'task:new')?.level === '3', 'actual read refresh admits insertion and explicit reparenting');
     proveRelations(recovered, check);
+    await task(page, 'beta').click();
+    await page.keyboard.press('e'); await expectedFocus(page, 'task:beta');
+    const cdp = await page.context().newCDPSession(page);
+    for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key: 'é', code: 'KeyE' });
+    await cdp.detach();
+    await expectedFocus(page, 'task:new');
     check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), 'phone Inspector has no horizontal page overflow');
     check(initialArtifacts.items.map((item) => item.key).join() === (await treeState(page, 'artifacts')).items.map((item) => item.key).join(),
       'invalid/recovery cycle preserves the other domain records');
@@ -450,7 +518,7 @@ try {
       active: document.activeElement?.outerHTML,
     }));
   });
-  assert.equal(report.cases.length, 4);
+  assert.equal(report.cases.length, 6);
   assert.equal(report.writes.length, 0, 'tree read/navigation does not emit business writes');
   assert.equal(report.pageErrors.length, 0, 'no page errors');
 } catch (error) {

@@ -17,7 +17,8 @@ import {
   shadcnResizablePanel,
   shadcnResizableHandle,
 } from '@proto.ui/prototypes-shadcn/resizable';
-import { shadcnTreeRoot, shadcnTreeItem, shadcnTreeGroup } from '@proto.ui/prototypes-shadcn/tree';
+import { TreeRoot as CompiledTreeRoot, type TreeRootHandle, type TreeRootProps } from '../generated/prototypes/TreeRoot';
+import { TreeItem as CompiledTreeItem, type TreeItemHandle, type TreeItemProps } from '../generated/prototypes/TreeItem';
 import { ShadcnTabsRoot as TabsRoot } from '../generated/prototypes/ShadcnTabsRoot';
 import { ShadcnTabsList } from '../generated/prototypes/ShadcnTabsList';
 import { BaseTabsTrigger as TabsTrigger } from '../generated/prototypes/BaseTabsTrigger';
@@ -143,10 +144,54 @@ export const ResizableRoot = adapt(shadcnResizableRoot);
 export const ResizablePanel = adapt(shadcnResizablePanel);
 export const ResizableHandle = adapt(shadcnResizableHandle);
 export type InspectorResizeHandle = ReactAdapterHandle<typeof shadcnResizableRoot>;
-export const TreeRoot = adapt(shadcnTreeRoot);
-export const TreeItem = adapt(shadcnTreeItem);
-export const TreeGroup = adapt(shadcnTreeGroup);
-export type InspectorTreeHandle = ReactAdapterHandle<typeof shadcnTreeRoot>;
+export { TreeGroup } from '../generated/prototypes/TreeGroup';
+
+export interface InspectorTreeHandle {
+  getExposes(): {
+    getActiveKey(): string;
+    reconcile(ancestors: string[], lostFocus: boolean): void;
+    getExpandedKeys(): string[];
+    requestExpanded(key: string, open: boolean): boolean;
+  };
+}
+
+type TreeStyle = { styleProfile: 'rhea'; appearance: 'embedded' };
+export function TreeRoot({ ref, styleProfile, appearance, className, ...props }:
+  Omit<TreeRootProps, 'ref'> & TreeStyle & { ref?: React.Ref<InspectorTreeHandle> }) {
+  const root = React.useRef<TreeRootHandle>(null);
+  React.useImperativeHandle(ref, () => ({
+    getExposes: () => ({
+      getActiveKey: () => root.current?.active ?? '',
+      reconcile: (ancestors, lostFocus) => { root.current?.reconcile(ancestors, lostFocus); },
+      getExpandedKeys: () => [...(root.current?.expandedKeys ?? [])],
+      requestExpanded(key, open) {
+        const result = root.current?.requestExpanded(key, open);
+        // 在 valueChange 回调里，内层 action 先入队，外层返回前才会发出 expandedChange。
+        return result?.status === 'queued' || (result?.status === 'committed' && result.value);
+      },
+    }),
+  }), []);
+  return <CompiledTreeRoot {...props} ref={root} className={`${className ?? ''} tree-${styleProfile}-${appearance}`} />;
+}
+
+export function TreeItem({ styleProfile, appearance, className, ...props }: TreeItemProps & TreeStyle) {
+  const item = React.useRef<TreeItemHandle>(null);
+  return <CompiledTreeItem {...props} ref={item} className={`${className ?? ''} tree-${styleProfile}-${appearance}`}
+    onSearch={({ key, index, labels }) => {
+      // 0.4 的 matchPrefix 会去音标。保留原 Tree 的单 UTF-16 单元、小写前缀和回绕顺序。
+      if (key.length !== 1) return;
+      const prefix = key.toLowerCase();
+      for (let step = 1; step <= labels.length; step++) {
+        const next = (index + step) % labels.length;
+        if (labels[next].toLowerCase().startsWith(prefix)) {
+          props.onNavigate?.({ key });
+          item.current?.focusAt(next);
+          return;
+        }
+      }
+    }} />;
+}
+
 export const ContextMenuRoot = adapt(contextMenuRoot);
 export const ContextMenuTrigger = adapt(contextMenuTrigger);
 export const ContextMenuContent = adapt(contextMenuContent);
