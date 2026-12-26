@@ -3,7 +3,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use anyhow::{Context, Result};
 use shenko_identity::IdentityService;
-use shenko_types::identity::{IdentityChange, IdentitySource};
+use shenko_types::identity::{IdentityChange, IdentityProvenance, IdentitySource};
 use tracing::info;
 
 use crate::Command;
@@ -453,6 +453,7 @@ pub(crate) async fn dispatch(
             set_name,
             set_soul,
             set_personality,
+            restore,
             expected_revision,
             history,
         } => {
@@ -469,7 +470,37 @@ pub(crate) async fn dispatch(
                 set_personality.map(IdentityChange::Personality),
             ];
             let changes: Vec<_> = changes.into_iter().flatten().collect();
-            if !changes.is_empty() {
+            if let Some(target_revision) = restore {
+                let expected = expected_revision.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "restoring requires --expected-revision from the profile you read"
+                    )
+                })?;
+                anyhow::ensure!(
+                    current.revision == expected,
+                    "IDENTITY_REVISION_CONFLICT: expected {expected}, actual {}",
+                    current.revision
+                );
+                let target = store
+                    .identity_at_revision(agent_id, target_revision)?
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("identity revision {target_revision} does not exist")
+                    })?;
+                let provenance = IdentityProvenance {
+                    trigger_channels: vec!["operator-cli".into()],
+                    trigger_event_ids: Vec::new(),
+                    restored_from_revision: Some(target_revision),
+                };
+                if let Some(next) = shenko_identity::DefaultIdentityPolicy::restore_to(
+                    &current,
+                    &target,
+                    IdentitySource::Operator,
+                    Some(provenance),
+                ) {
+                    store.append_identity(&next, expected)?;
+                    current = next;
+                }
+            } else if !changes.is_empty() {
                 let expected = expected_revision.ok_or_else(|| {
                     anyhow::anyhow!(
                         "editing requires --expected-revision from the profile you read"
@@ -487,9 +518,14 @@ pub(crate) async fn dispatch(
                         .check_change(change)
                         .map_err(|rejection| anyhow::anyhow!("IDENTITY_EDIT_REJECTED: {rejection}"))?;
                 }
-                if let Some(next) =
+                if let Some(mut next) =
                     identity_service.revise(&current, &changes, IdentitySource::Operator)
                 {
+                    next.provenance = Some(IdentityProvenance {
+                        trigger_channels: vec!["operator-cli".into()],
+                        trigger_event_ids: Vec::new(),
+                        restored_from_revision: None,
+                    });
                     store.append_identity(&next, expected)?;
                     current = next;
                 }
