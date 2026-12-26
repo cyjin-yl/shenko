@@ -182,15 +182,15 @@
     "react_dom": "19.3.1"
   },
   "web_root": "/home/ezra/projects/shenko-proto04-20261226/crates/shenko-ui/web",
-  "built_at": "2026-12-26T02:47:00.772Z",
+  "built_at": "2026-12-26T02:50:39.206Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1531259,
-      "sha256": "28badaf00473dde6605b68837500b8ede080a8d83d1c3b8a44b651779d440610"
+      "bytes": 1531924,
+      "sha256": "54d78d6612721502407bd7a79d452affccd9a35e800529a74012ba22333ae0ba"
     },
     "chunks/chunk-QMYSRANW.js": {
       "bytes": 84575,

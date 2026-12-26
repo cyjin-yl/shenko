@@ -3,7 +3,7 @@ import type { ThreadWork } from './threads';
 import { Icon } from './icons';
 import { DisclosureRoot, DisclosureTrigger, DisclosureContent } from './ui-kit';
 
-function sameWork(a: ThreadWork, b: ThreadWork): boolean {
+export function sameWork(a: ThreadWork, b: ThreadWork): boolean {
   if (a === b) return true;
   if (a.kind !== b.kind || a.title !== b.title || a.hint !== b.hint
     || a.state !== b.state || a.failed !== b.failed) return false;

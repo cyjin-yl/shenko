@@ -1,7 +1,7 @@
 import { text as t } from './messages';
 import * as React from 'react';
 import { Icon } from './icons';
-import { WorkRow } from './work-row';
+import { WorkRow, sameWork } from './work-row';
 import { Markdown } from './markdown';
 import { submissionActions } from './submission-status';
 import type { Thread, ThreadMessage, ThreadWork, Participant } from './threads';
@@ -346,6 +346,30 @@ function shortWhen(value: string | undefined): string {
 /// How often an open thread reads a child that is still working.
 const RUNNING_THREAD_MS = 4000;
 
+function sameThreadMessage(a: ThreadMessage, b: ThreadMessage): boolean {
+  if (a === b) return true;
+  // A node-only row always renders its host, matching MessageRow's memo rule.
+  if (isNodeOnly(a) || isNodeOnly(b)) return false;
+  if (a.key !== b.key || a.kind !== b.kind || a.text !== b.text || a.at !== b.at
+    || a.tone !== b.tone || a.meta !== b.meta || a.tag !== b.tag
+    || a.status?.label !== b.status?.label || a.status?.detail !== b.status?.detail
+    || a.link?.label !== b.link?.label || a.link?.target !== b.link?.target
+    || a.from.id !== b.from.id || a.from.name !== b.from.name || a.from.role !== b.from.role
+    || a.node?.node_id !== b.node?.node_id
+    || !sameAttachments(a.attachments, b.attachments) || !sameParts(a.parts, b.parts)) return false;
+  if (!a.work !== !b.work) return false;
+  return !a.work || !b.work || sameWork(a.work, b.work);
+}
+
+function sameThreadMessages(a: ThreadMessage[], b: ThreadMessage[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (!sameThreadMessage(a[index], b[index])) return false;
+  }
+  return true;
+}
+
 function ThreadView({ thread, revealRequest, onRevealComplete, composer, renderAttachment, emit, onOpenInspect, historyControl, demo, onBack }: {
   onBack: () => void;
   thread: Thread;
@@ -367,7 +391,10 @@ function ThreadView({ thread, revealRequest, onRevealComplete, composer, renderA
     // Steps of a running child do not change the task list, so an open thread
     // reads them itself until the child is done.
     const read = () => thread.load!()
-      .then((messages) => { if (live) { setLoaded(messages); setError(null); } })
+      .then((messages) => { if (live) {
+        setLoaded((previous) => previous && sameThreadMessages(previous, messages) ? previous : messages);
+        setError(null);
+      } })
       .catch((reason) => { if (live) setError(String(reason?.message ?? reason)); })
       .finally(() => { if (live && thread.active) timer = setTimeout(read, RUNNING_THREAD_MS); });
     void read();
