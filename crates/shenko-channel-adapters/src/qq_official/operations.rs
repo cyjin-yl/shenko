@@ -1,6 +1,66 @@
 //! 腾讯 OpenAPI v2 操作表。每项的 HTTP 方法和路径同时约束 schema、寻址和实际请求。
 //! 路径只来自静态声明。路径参数从请求体移除，其余 GET 参数按查询串编码。
 //! 来源 https://bot.q.qq.com/wiki/develop/api-v2/ 和腾讯 botpy/api.py。
+//!
+//! - `interaction_ack` → `PUT /interactions/{interaction_id}`
+//! - `generate_url_link` → `POST /v2/generate_url_link`
+//! - `menu_get` → `GET /v2/menu`
+//! - `menu_set` → `PUT /v2/menu`
+//! - `panels_list` → `GET /v2/panels`
+//! - `panel_create` → `POST /v2/panels`
+//! - `panel_get` → `GET /v2/panels/{panel_id}`
+//! - `panel_update` → `PUT /v2/panels/{panel_id}`
+//! - `panel_delete` → `DELETE /v2/panels/{panel_id}`
+//! - `panel_target_update` → `PUT /v2/panels/{panel_id}/target`
+//! - `bot_me` → `GET /users/@me`
+//! - `guilds_list` → `GET /users/@me/guilds`
+//! - `guild_info` → `GET /guilds/{guild_id}`
+//! - `guild_channels` → `GET /guilds/{guild_id}/channels`
+//! - `channel_info` → `GET /channels/{channel_id}`
+//! - `channel_update` → `PATCH /channels/{channel_id}`
+//! - `channel_create` → `POST /guilds/{guild_id}/channels`
+//! - `channel_delete` → `DELETE /channels/{channel_id}`
+//! - `guild_members` → `GET /guilds/{guild_id}/members`
+//! - `guild_member` → `GET /guilds/{guild_id}/members/{user_id}`
+//! - `guild_member_remove` → `DELETE /guilds/{guild_id}/members/{user_id}`
+//! - `guild_roles` → `GET /guilds/{guild_id}/roles`
+//! - `guild_role_create` → `POST /guilds/{guild_id}/roles`
+//! - `guild_role_update` → `PATCH /guilds/{guild_id}/roles/{role_id}`
+//! - `guild_role_delete` → `DELETE /guilds/{guild_id}/roles/{role_id}`
+//! - `guild_role_members` → `GET /guilds/{guild_id}/roles/{role_id}/members`
+//! - `guild_role_add` → `PUT /guilds/{guild_id}/members/{user_id}/roles/{role_id}`
+//! - `guild_role_remove` → `DELETE /guilds/{guild_id}/members/{user_id}/roles/{role_id}`
+//! - `guild_mute` → `PATCH /guilds/{guild_id}/mute` 或 `PATCH /guilds/{guild_id}/members/{user_id}/mute`
+//! - `guild_message_setting` → `GET /guilds/{guild_id}/message/setting`
+//! - `guild_permissions` → `GET /guilds/{guild_id}/api_permission`
+//! - `guild_permission_demand` → `POST /guilds/{guild_id}/api_permission/demand`
+//! - `channel_member_permissions` → `GET /channels/{channel_id}/members/{user_id}/permissions`
+//! - `channel_member_permissions_set` → `PUT /channels/{channel_id}/members/{user_id}/permissions`
+//! - `channel_role_permissions` → `GET /channels/{channel_id}/roles/{role_id}/permissions`
+//! - `channel_role_permissions_set` → `PUT /channels/{channel_id}/roles/{role_id}/permissions`
+//! - `channel_online` → `GET /channels/{channel_id}/online_nums`
+//! - `channel_message_get` → `GET /channels/{channel_id}/messages/{message_id}`
+//! - `reaction_add` → `PUT /channels/{channel_id}/messages/{message_id}/reactions/{type}/{id}`
+//! - `reaction_remove` → `DELETE /channels/{channel_id}/messages/{message_id}/reactions/{type}/{id}`
+//! - `reaction_users` → `GET /channels/{channel_id}/messages/{message_id}/reactions/{type}/{id}`
+//! - `channel_pins_list` → `GET /channels/{channel_id}/pins`
+//! - `channel_pin_add` → `PUT /channels/{channel_id}/pins/{message_id}`
+//! - `channel_pin_remove` → `DELETE /channels/{channel_id}/pins/{message_id}`
+//! - `channel_schedules_list` → `GET /channels/{channel_id}/schedules`
+//! - `channel_schedule_create` → `POST /channels/{channel_id}/schedules`
+//! - `channel_schedule_delete` → `DELETE /channels/{channel_id}/schedules/{schedule_id}`
+//! - `channel_threads_list` → `GET /channels/{channel_id}/threads`
+//! - `channel_thread_get` → `GET /channels/{channel_id}/threads/{thread_id}`
+//! - `channel_thread_create` → `PUT /channels/{channel_id}/threads`
+//! - `channel_thread_delete` → `DELETE /channels/{channel_id}/threads/{thread_id}`
+//! - `channel_audio` → `POST /channels/{channel_id}/audio`
+//! - `channel_mic_on` → `PUT /channels/{channel_id}/mic`
+//! - `channel_mic_off` → `DELETE /channels/{channel_id}/mic`
+//! - `dms_create` → `POST /users/@me/dms`
+//! - `dms_send` → `POST /dms/{guild_id}/messages`
+//! - `dms_retract` → `DELETE /dms/{guild_id}/messages/{message_id}`
+//! - `media_images_list` → `GET /v2/media-images`
+//! - `media_image_delete` → `DELETE /v2/media-images/{image_id}/delete`
 
 use serde_json::{Value, json};
 use shenko_types::channel::ChannelOperation;

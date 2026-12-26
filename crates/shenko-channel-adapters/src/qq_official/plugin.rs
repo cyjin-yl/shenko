@@ -617,6 +617,10 @@ impl QqOfficialChannel {
         if route.scope == OutboundScope::Channel {
             return Err(rejected("频道会话不能发送图片，消息未发送".into()));
         }
+        self.media_source(conversation, image)
+    }
+
+    fn media_source(&self, conversation: &str, image: &str) -> Result<ChannelAttachment, ChannelError> {
         let mut attachment = ChannelAttachment {
             attachment_id: "image".into(), kind: "image".into(), name: None, mime: None, bytes: None, hash: None,
             locator: shenko_types::channel::AttachmentLocator {
@@ -834,13 +838,8 @@ impl QqOfficialChannel {
                 }
             }
         } else if operation == "media_image_upload" {
-            let route = SEND_ROUTES
-                .iter()
-                .find(|r| r.scope == OutboundScope::Private)
-                .ok_or_else(|| rejected("缺少媒体上传路由"))?;
             attachments.push(
-                self.outbound_image(
-                    route,
+                self.media_source(
                     &target.id,
                     params["source"]
                         .as_str()

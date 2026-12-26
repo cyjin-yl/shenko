@@ -42,8 +42,7 @@ impl Drop for LocalCopy {
     }
 }
 
-/// Load the image a described message carries. `None` when there is none, or
-/// when the platform fetches it itself.
+/// 解析待发送的本地媒体并封存。没有附件或由平台下载时返回 None。
 pub(crate) fn load(
     store: &shenko_store::Store,
     home: &Path,
@@ -75,10 +74,10 @@ pub(crate) fn load(
                 .params
                 .as_ref()
                 .and_then(|params| params["digest"].as_str())
-                .ok_or("图片引用缺少对象编号，消息未发送")?;
+                .ok_or("媒体引用缺少对象编号，消息未发送")?;
             let digest = Digest(digest_str.to_owned());
             if digest.canonical_blake3_hex().is_none() {
-                return Err("图片对象编号格式无效，消息未发送".into());
+                return Err("媒体对象编号格式无效，消息未发送".into());
             }
             let len = store
                 .cas
@@ -152,13 +151,23 @@ pub(crate) fn load(
         attachment.name = attachment.name.take().or(source_hint);
     } else {
         attachment.name = Some(upload_filename(
-            source_hint.as_deref(),
+            attachment.name.as_deref().or(source_hint.as_deref()),
             mime,
             rasterized_svg,
         ));
     }
-    let copy = LocalCopy(std::env::temp_dir().join(format!("shenko-image-{intent_id}")));
-    std::fs::write(&copy.0, &bytes).map_err(|error| format!("图片临时副本写入失败：{error}"))?;
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("shenko-media-{intent_id}-{}", EntityId::new()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path).map_err(|error| format!("媒体临时副本创建失败：{error}"))?;
+    let copy = LocalCopy(path);
+    file.write_all(&bytes).map_err(|error| format!("媒体临时副本写入失败：{error}"))?;
     Ok(Some(copy))
 }
 

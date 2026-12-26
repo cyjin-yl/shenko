@@ -592,9 +592,7 @@ fn verdict_conflict(outcome: &LiveOutcome, verdict: &PluginVerdict) -> Option<St
     None
 }
 
-/// The probes produced by the shipped plugin; a refusal or a lost answer there
-/// is an acceptance failure, while the two platform-only probes are
-/// measurements.
+/// 插件路径上的拒绝或回执丢失均为验收失败。直接调用平台的探测仅作测量。
 fn shipped_path_failures(document: &LiveDocument) -> Vec<String> {
     let mut failures = Vec::new();
     for receipt in &document.receipts {
@@ -1036,7 +1034,7 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         receipts.push(LiveReceipt::from_parts(
             ProbeParts {
                 probe: "single_chat_stream",
-                platform_action: "stream_private_message".to_string(),
+                platform_action: "send_stream_message".to_string(),
                 adapter_path: "absent",
                 endpoint: api_base_provenance.clone(),
                 basis: "not_attempted",

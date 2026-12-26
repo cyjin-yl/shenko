@@ -65,7 +65,7 @@ pub(super) fn operations() -> Vec<ChannelOperation> {
             "send_embed",
             "embed",
             embed,
-            "发送 Embed。官方仅支持文字子频道和频道私信，群和单聊请求可能被拒绝。",
+            "向文字子频道发送 Embed。频道私信请用 dms_send。",
         ),
         ("send_card", "card", card, "发送群或单聊图文卡片（tuwen）。"),
         (
@@ -81,6 +81,8 @@ pub(super) fn operations() -> Vec<ChannelOperation> {
         let mut required = vec!["scope", "target_id", field];
         if matches!(name, "send_card" | "send_media") {
             props["scope"]["enum"] = json!(["private", "group"]);
+        } else if name == "send_embed" {
+            props["scope"]["enum"] = json!(["channel"]);
         } else {
             props["keyboard"] = keyboard.clone();
         }
@@ -107,7 +109,7 @@ pub(super) fn operations() -> Vec<ChannelOperation> {
         json!({"user_openid":id(),"content":{"type":"string"},"msg_type":{"type":"integer","enum":[0,2]},
             "msg_id":id(),"event_id":id(),"msg_seq":{"type":"integer","minimum":1},
             "input_mode":{"enum":["append","replace"]},"is_wakeup":{"type":"boolean"},
-            "suggest_prompt":{"type":"array","maxItems":3,"items":object(json!({"text":id()}), &["text"])},
+            "suggest_prompt":{"type":"array","minItems":1,"maxItems":3,"items":object(json!({"text":{"type":"string","pattern":"\\S","maxLength":20}}), &["text"])},
             "stream":{"type":"object","required":["index","state"],"additionalProperties":false,
                 "properties":{"state":{"enum":[1,10,11,20]},"index":{"type":"integer","minimum":0},"id":id()},
                 "if":{"properties":{"index":{"minimum":1}}},"then":{"required":["id"]}}
@@ -115,6 +117,8 @@ pub(super) fn operations() -> Vec<ChannelOperation> {
         &["user_openid", "content", "msg_type", "stream"],
     );
     params["not"] = json!({"required":["msg_id","event_id"]});
+    params["if"] = json!({"required":["suggest_prompt"]});
+    params["then"] = json!({"properties":{"stream":{"properties":{"state":{"const":20}}}}});
     ops.push(ChannelOperation{name:"send_stream_message",audience:AUDIENCE,id_param:"user_openid",params,
         description:"单聊流式分片。msg_type 0 文本、2 Markdown。stream.index 从 0 递增，续片带首片返回的 id，state 1 生成中、10 结束、11 建议中、20 完成。"});
     ops.push(ChannelOperation{name:"retract_message",audience:AUDIENCE,id_param:"target_id",

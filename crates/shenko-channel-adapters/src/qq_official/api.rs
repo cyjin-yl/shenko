@@ -240,6 +240,24 @@ fn message_receipt(
     })
 }
 
+/// 平台要求临时预览链接不得落盘。仅在素材接口的响应边界去除短效签名。
+fn media_answer(mut answer: PlatformAnswer) -> PlatformAnswer {
+    let body = match &mut answer {
+        PlatformAnswer::Answered { body, .. } | PlatformAnswer::Rejected { body, .. } => body,
+        PlatformAnswer::Unknown { .. } => return answer,
+    };
+    if let Some(fields) = body.as_object_mut() {
+        fields.remove("preview_url");
+        fields.remove("presigned_url");
+        if let Some(images) = fields.get_mut("images").and_then(Value::as_array_mut) {
+            for image in images.iter_mut().filter_map(Value::as_object_mut) {
+                image.remove("preview_url");
+            }
+        }
+    }
+    answer
+}
+
 /// The platform's answer to one group-management call.
 ///
 /// Management endpoints answer with their own data or an empty object on
@@ -339,7 +357,7 @@ pub fn platform_error_hint(code: i64) -> Option<&'static str> {
             "富媒体文件上传超时（外部 URL 下载超时，可改用有界 file_data/base64 上传） / remote media fetch timed out; use a bounded file_data upload",
         ),
         40034142 => {
-            Some("消息发送失败：今日 @全体成员 次数已用完 / daily @everyone quota exhausted")
+            Some("消息发送失败：@全体成员 次数已用完 / @everyone quota exhausted")
         }
         40034143 => Some(
             "消息发送失败：@全体成员 需要群管理员权限 / @everyone requires group admin permission",
@@ -785,6 +803,7 @@ impl QqOfficialApi {
     }
 
     /// Retract one message of a group.
+    /// `DELETE /v2/groups/{group_openid}/messages/{message_id}`。
     pub async fn retract_group(
         &self,
         group_openid: &str,
@@ -1117,6 +1136,7 @@ impl QqOfficialApi {
             Delete => self.delete_raw_authorized(&url).await?,
         };
         match endpoint.operation.name {
+            "media_images_list" => management_receipt(media_answer(answer)),
             "dms_send" => message_receipt(ChannelAction::Send, answer),
             "dms_retract" => message_receipt(ChannelAction::Retract, answer),
             _ => management_receipt(answer),
@@ -1176,13 +1196,13 @@ impl QqOfficialApi {
         {
             return Err(QqApiError::Incomplete("素材上传未确认或 ETag 不符".into()));
         }
-        management_receipt(
+        management_receipt(media_answer(
             self.post_authorized(
                 &format!("{base}/v2/media-images/complete"),
                 &json!({"upload_id":upload_id,"md5":md5}),
             )
             .await?,
-        )
+        ))
     }
 
     /// Upload media and return the platform's `file_info`.
@@ -1227,14 +1247,27 @@ impl QqOfficialApi {
 
     /// Let the platform fetch a public media URL itself.
     ///
-    /// Official: `POST /v2/{users|groups}/{openid}/files` with `file_type`,
-    /// `url` and `srv_send_msg: false`.
+    /// `POST /v2/users/{user_openid}/files` 或 `POST /v2/groups/{group_openid}/files`，
+    /// 指定 `file_type`、`url` 和 `srv_send_msg: false`。
     pub(super) async fn upload_url(
         &self,
         scope: &MediaScope,
         url: &str,
         file_type: u8,
         file_name: &str,
+    ) -> Result<UploadedMedia, QqApiError> {
+        self.upload_url_with_fallback(scope, url, file_type, file_name,
+            fetch_public_media_bounded(url, MEDIA_HARD_LIMIT)).await
+    }
+
+    /// 仅在腾讯明确拒绝 URL 上传后才启动下载，其他结果均不轮询下载任务。
+    pub(super) async fn upload_url_with_fallback(
+        &self,
+        scope: &MediaScope,
+        url: &str,
+        file_type: u8,
+        file_name: &str,
+        download: impl Future<Output = Result<Vec<u8>, String>>,
     ) -> Result<UploadedMedia, QqApiError> {
         validate_media_url(url).map_err(QqApiError::Incomplete)?;
         let mut body = json!({"file_type":file_type,"url":url,"srv_send_msg":false});
@@ -1247,7 +1280,7 @@ impl QqOfficialApi {
                 status,
                 ..
             }) if (200..500).contains(&status) => {
-                let bytes = fetch_public_media_bounded(url, MEDIA_HARD_LIMIT)
+                let bytes = download
                     .await
                     .map_err(|reason| QqApiError::rejected(status, Some(40034003), reason))?;
                 self.upload_media(scope, &bytes, file_name, file_type).await
@@ -1271,7 +1304,9 @@ impl QqOfficialApi {
         })
     }
 
-    /// Start the chunked upload and push every part to its pre-signed URL.
+    /// `POST /v2/groups/{group_openid}/upload_prepare` 或 `POST /v2/users/{user_openid}/upload_prepare`。
+    /// 每片预签名 PUT 后调用 `POST /v2/groups/{group_openid}/upload_part_finish`
+    /// 或 `POST /v2/users/{user_openid}/upload_part_finish`。
     async fn prepare_upload(
         &self,
         scope: &MediaScope,
@@ -1302,7 +1337,10 @@ impl QqOfficialApi {
             .filter(|parts| parts.len() == bytes.len().div_ceil(block_size))
             .ok_or_else(invalid)?;
         for (index, (part, chunk)) in parts.iter().zip(bytes.chunks(block_size)).enumerate() {
-            if integer_field(part, "index") != Some(index as i64) {
+            if integer_field(part, "index") != Some(index as i64)
+                || (part.get("block_size").is_some()
+                    && integer_field(part, "block_size") != Some(chunk.len() as i64))
+            {
                 return Err(invalid());
             }
             let presigned = part["presigned_url"].as_str().ok_or_else(invalid)?;
@@ -1407,7 +1445,7 @@ impl PreparedMessage<'_> {
     }
 }
 
-/// The largest payload the platform accepts in the direct `file_data` upload.
+/// 所有富媒体的硬上限。超过直接上传阈值时使用分片。
 pub const MEDIA_HARD_LIMIT: u64 = 200 * 1024 * 1024;
 pub const DIRECT_UPLOAD_LIMIT: usize = 5 * 1024 * 1024;
 
@@ -1479,6 +1517,27 @@ pub fn sha1_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod reevaluate_tests {
     use super::*;
+
+    #[test]
+    fn refusal_hints_preserve_the_platform_code_and_body() {
+        for (code, reason) in [(40012010, "权限"), (40034003, "超时"),
+            (40034142, "次数"), (40034143, "管理员")] {
+            let raw = json!({"err_code":code});
+            let answer = || PlatformAnswer::Answered { status: 400, body: raw.clone() };
+            let error = management_receipt(answer()).unwrap_err();
+            assert!(error.to_string().contains(reason));
+            let result = message_receipt(ChannelAction::Send, answer());
+            if code == 40034003 {
+                // 上传阶段的拒绝不能拿来判定已派发消息的效果。
+                assert!(matches!(result, Err(QqApiError::UncertainResponse { .. })));
+                continue;
+            }
+            let receipt = result.unwrap();
+            assert!(!receipt.accepted);
+            assert_eq!(receipt.retcode, code);
+            assert_eq!(receipt.raw, raw);
+        }
+    }
 
     #[test]
     fn reevaluate_unknown_send_refusal_settles_only_conclusive_send_refusals() {
