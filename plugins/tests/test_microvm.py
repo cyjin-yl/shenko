@@ -900,7 +900,7 @@ sys.exit(1)
         bridge = home_db.HomeDbBridge(db_path, managed_home)
 
         # 1) WASI / plugin writes gh & mail credentials + notes into authoritative home.sqlite3.
-        bridge.put_file(".config/gh/hosts.yml", b"fixture:\n  oauth_token: wasi-tok-v1\n", mode=0o600)
+        bridge.put_file(".config/gh/hosts.yml", b"fixture:\n  oauth_token: sample-v1\n", mode=0o600)
         bridge.put_file(".config/mail/accounts.json", b'{"user":"agent-demo"}\n', mode=0o600)
         bridge.put_file("notes.txt", b"shared-note-v1\n", mode=0o644)
         self.assertTrue(bridge.get(".config/gh/hosts.yml")["is_secret_excluded"])
@@ -940,7 +940,7 @@ sys.exit(1)
         fake_ssh = bin_dir / "ssh"
         fake_ssh.write_text(
             f"""#!/usr/bin/python3
-import pathlib, sys, time
+import os, pathlib, sys
 home = pathlib.Path({str(managed_home)!r})
 cmd = sys.argv[-1]
 log_path = sys.argv[sys.argv.index("-E") + 1]
@@ -953,8 +953,10 @@ with open(log_path, "a", encoding="utf-8") as log:
         before = gh_file.read_text(encoding="utf-8")
         mail = mail_file.read_text(encoding="utf-8")
         print("BEFORE=" + before.strip().replace("\\n", "|") + ";MAIL=" + mail.strip())
-        time.sleep(0.02)
-        gh_file.write_text("fixture:\\n  oauth_token: microvm-refreshed-v2\\n", encoding="utf-8")
+        original = gh_file.stat()
+        gh_file.write_text("fixture:\\n  oauth_token: sample-v2\\n", encoding="utf-8")
+        assert gh_file.stat().st_size == original.st_size
+        os.utime(gh_file, ns=(original.st_atime_ns, original.st_mtime_ns))
         notes_file.unlink()
     print("debug1: client_input_channel_req: channel 0 rtype exit-status reply 0", file=log)
 sys.exit(0)
@@ -981,13 +983,13 @@ sys.exit(0)
             res = mgr.exec_ssh({"name": "credvm", "command": "check-and-refresh-gh"})
             self.assertEqual(res["ended"], "exited")
             self.assertEqual(res["exit_code"], 0)
-            self.assertIn("wasi-tok-v1", res["stdout"])
+            self.assertIn("sample-v1", res["stdout"])
             self.assertIn("agent-demo", res["stdout"])
 
             # 3) MicroVM's refresh and deletion are immediately persisted back in home.sqlite3!
             refreshed_row = bridge.get(".config/gh/hosts.yml")
             self.assertIsNotNone(refreshed_row)
-            self.assertEqual(refreshed_row["content_blob"], b"fixture:\n  oauth_token: microvm-refreshed-v2\n")
+            self.assertEqual(refreshed_row["content_blob"], b"fixture:\n  oauth_token: sample-v2\n")
             self.assertTrue(refreshed_row["is_secret_excluded"])
             self.assertIsNone(bridge.get("notes.txt"))
 
@@ -997,8 +999,8 @@ sys.exit(0)
             self.assertGreaterEqual(st["subject_home"]["db_stats"]["secret_excluded_count"], 2)
             page = server.render_page(mgr, {"locale": "zh-CN"})
             _validate_lens_nodes(self, page["nodes"])
-            self.assertNotIn("microvm-refreshed-v2", json.dumps(page))
-            self.assertNotIn("wasi-tok-v1", json.dumps(page))
+            self.assertNotIn("sample-v2", json.dumps(page))
+            self.assertNotIn("sample-v1", json.dumps(page))
 
 
 if __name__ == "__main__":
