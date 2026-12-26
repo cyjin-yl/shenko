@@ -851,14 +851,21 @@ pub(crate) fn validate_branch_rows(rows: &[crate::cognition_archive::CognitionRo
     }
     for raw in events.values_mut() { raw.sort_by_key(|event| event.seq); }
     let raw_by_id: HashMap<_, _> = events.values().flatten().map(|event| (event.event_id, event)).collect();
-    let mut original_selections = HashSet::new();
+    let mut original_selections: HashMap<EntityId, EntityId> = HashMap::new();
     for link in links.values() {
         let raw = raw_by_id.get(&link.raw_event_id).context("selected input original missing")?;
         let step = steps.get(&link.source_step_id).context("input selection step missing")?;
         ensure!(raw.session_id == link.session_id && raw.seq == link.seq,
             "input selection changed its raw source coordinates");
         if step.branch_id.0 == link.session_id.0 {
-            ensure!(original_selections.insert(link.raw_event_id), "raw input has multiple original selections");
+            if let Some(&existing_source) = original_selections.get(&link.raw_event_id) {
+                ensure!(
+                    existing_source == link.source_event_id,
+                    "raw input has multiple original selections with different sources"
+                );
+            } else {
+                original_selections.insert(link.raw_event_id, link.source_event_id);
+            }
         } else {
             let fork = forks.get(&EntityId(step.branch_id.0)).context("input crossed branches without a fork")?;
             ensure!(step.step_id == fork.first_step_id && fork.inherited_inputs.iter().any(|input|

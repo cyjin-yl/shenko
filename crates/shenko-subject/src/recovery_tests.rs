@@ -1558,8 +1558,10 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
     assert_eq!(prepared.context.source.input_raw_event_ids.len(), 1);
     let restaged = store
         .session_event(prepared.context.source.input_raw_event_ids[0])?
-        .context("the deferred original has a restaged raw event")?;
-    assert_ne!(restaged.event_id, first.event_id);
+        .context("the deferred original reuses its staged raw event")?;
+    // A deferred input carried into a later step references the original raw
+    // row instead of appending a duplicate `session_events` copy.
+    assert_eq!(restaged.event_id, first.event_id);
     assert_eq!(restaged.data, first.data);
     assert_eq!(
         store

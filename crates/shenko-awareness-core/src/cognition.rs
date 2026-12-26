@@ -441,9 +441,18 @@ pub fn parse_cognition_entry(content: &str, entry_path: &Path) -> Result<Cogniti
     })
 }
 
-/// Shipped seed versions whose text teaches a call form that no longer exists.
-/// A child told to write its calls as text lines calls nothing.
-pub const RETIRED_SEEDS: [(&str, &str); 1] = [("subject.child-frame", "0.1.0")];
+/// Shipped seed versions whose text is retired on upgrade (for example,
+/// teaching a call form that no longer exists, or an earlier idle/rest seed
+/// superseded by richer self-directed guidance). Installations still running an
+/// unmodified retired revision upgrade cleanly on restart, while any
+/// subject-edited or newer revision is preserved untouched.
+pub const RETIRED_SEEDS: &[(&str, &str)] = &[
+    ("subject.child-frame", "0.1.0"),
+    ("subject.idle", "0.1.0"),
+    ("subject.idle", "0.2.0"),
+    ("awareness.own-time", "0.1.0"),
+    ("awareness.rest", "0.1.0"),
+];
 
 /// The built-in seed units shipped with this installation.
 ///

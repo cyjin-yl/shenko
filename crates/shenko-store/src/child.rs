@@ -16,7 +16,7 @@ use shenko_types::{
     task::*,
 };
 use shenko_types::error::ShenkoError;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Low-water mark of a ready-native-result scan on one head branch. Opaque:
 /// it is derived again from dispositions whenever the head branch changes.
@@ -1743,15 +1743,12 @@ impl Store {
     ) -> Result<TaskCancellation> {
         let (selected, mut summary) = {
             let conn = self.ledger.conn.lock();
-            let all = read_all_tasks(&conn)?;
-            let by_id: HashMap<_, _> = all.iter().map(|task| (task.task_id, task.clone())).collect();
-            let target = by_id.get(&task_id).context("task_not_found")?;
+            let target = read_task(&conn, task_id)?.context("task_not_found")?;
             let head = read_head(&conn, target.agent_id)?;
-            ensure!(task_in_current_branch(&conn, target, &head)?, "cancellation target belongs to another branch");
+            ensure!(task_in_current_branch(&conn, &target, &head)?, "cancellation target belongs to another branch");
             let mut summary = TaskCancellation::default();
             let mut selected = Vec::new();
-            for task in all {
-                if !in_cancel_scope(&by_id, task.task_id, task_id, scope) { continue; }
+            for task in collect_cancel_scope(&conn, target, scope)? {
                 if task.is_terminal() { summary.already_terminal.push(task.task_id); continue; }
                 if task.abort_request.is_none() { selected.push(task); }
             }
@@ -2510,41 +2507,41 @@ pub(crate) fn ensure_owner_active(
     Ok(())
 }
 
-fn in_cancel_scope(
-    tasks: &HashMap<EntityId, TaskRecord>,
-    candidate: EntityId,
-    target: EntityId,
+const CHILDREN_BY_OWNER_SQL: &str =
+    "SELECT data FROM tasks WHERE json_extract(data,'$.owner.kind')='task' AND json_extract(data,'$.owner.id')=?1";
+
+fn collect_cancel_scope(
+    conn: &rusqlite::Connection,
+    target: TaskRecord,
     scope: AbortScope,
-) -> bool {
-    if candidate == target {
-        return true;
-    }
+) -> Result<Vec<TaskRecord>> {
+    let target_id = target.task_id;
+    let mut visited = HashSet::from([target_id]);
+    let mut out = vec![target];
     if scope == AbortScope::Task {
-        return false;
+        return Ok(out);
     }
-    let mut current = candidate;
-    let mut seen = HashSet::new();
-    for _ in 0..64 {
-        let Some(task) = tasks.get(&current) else {
-            return false;
-        };
-        if scope == AbortScope::SubtreeOrdinary && task.background {
-            return false;
+    let mut frontier = vec![(target_id, 0usize)];
+    let mut stmt = conn.prepare_cached(CHILDREN_BY_OWNER_SQL)?;
+    while let Some((parent_id, depth)) = frontier.pop() {
+        if depth >= 64 {
+            continue;
         }
-        match task.owner {
-            TaskOwner::Conversation { .. } => return false,
-            TaskOwner::Task { id } => {
-                if id == target {
-                    return true;
-                }
-                if !seen.insert(id) {
-                    return false;
-                }
-                current = id;
+        let rows = stmt
+            .query_map([parent_id.to_string()], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for raw in rows {
+            let child: TaskRecord = serde_json::from_str(&raw)?;
+            if scope == AbortScope::SubtreeOrdinary && child.background {
+                continue;
+            }
+            if visited.insert(child.task_id) {
+                frontier.push((child.task_id, depth + 1));
+                out.push(child);
             }
         }
     }
-    false
+    Ok(out)
 }
 
 pub(crate) fn native_claim_ids(task: &TaskRecord) -> (EntityId, EntityId, EntityId) {
@@ -2726,16 +2723,6 @@ fn abandoned_tasks(conn: &rusqlite::Connection, held: &HashSet<String>, limit: u
         if found.len() == limit { break; }
     }
     Ok((subject, found))
-}
-
-fn read_all_tasks(conn: &rusqlite::Connection) -> Result<Vec<TaskRecord>> {
-    let mut query = conn.prepare("SELECT data FROM tasks")?;
-    let rows = query
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    rows.into_iter()
-        .map(|data| serde_json::from_str(&data).map_err(Into::into))
-        .collect()
 }
 
 pub(crate) fn read_task(conn: &rusqlite::Connection, id: EntityId) -> Result<Option<TaskRecord>> {

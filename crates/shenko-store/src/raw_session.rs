@@ -841,16 +841,51 @@ fn stage_input(
     if crate::web_input::event_withdrawn_before_presentation(tx, agent_id, input.event_id)? {
         return Ok(false);
     }
-    let seq = next_session_seq(tx, session_id)?;
-    let event = RawSessionEvent {
-        event_id: EntityId::new(),
-        session_id,
-        seq,
-        event_type: input.event_type.clone(),
-        role: role.to_owned(),
-        data,
+    // If an earlier step on this same session/branch already staged this
+    // source event (for example, an undisposed or deferred input carried into
+    // a later step), link the new step to the existing raw row instead of
+    // appending duplicate copies into `session_events`.
+    let prior: Option<(String, i64, String, String, String)> = tx
+        .query_row(
+            "SELECT e.event_id, e.seq, e.event_type, e.role, e.data
+               FROM subject_raw_inputs r
+               JOIN session_events e ON e.event_id = r.raw_event_id
+              WHERE r.source_event_id = ?1 AND r.session_id = ?2
+              ORDER BY r.seq ASC
+              LIMIT 1",
+            params![input.event_id.to_string(), session_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(storage_error)?;
+    let (raw_event_id, seq) = if let Some((
+        existing_id,
+        existing_seq,
+        event_type,
+        stored_role,
+        stored_data,
+    )) = prior
+    {
+        if event_type != input.event_type || stored_role != role || stored_data != data {
+            return Err(ShenkoError::conflict(format!(
+                "subject input {} is already staged with different facts",
+                input.event_id
+            )));
+        }
+        (existing_id, existing_seq)
+    } else {
+        let seq = next_session_seq(tx, session_id)?;
+        let event = RawSessionEvent {
+            event_id: EntityId::new(),
+            session_id,
+            seq,
+            event_type: input.event_type.clone(),
+            role: role.to_owned(),
+            data,
+        };
+        write_session_event(tx, &event)?;
+        (event.event_id.to_string(), seq)
     };
-    write_session_event(tx, &event)?;
     tx.execute(
         "INSERT INTO subject_raw_inputs
             (step_id, source_event_id, raw_event_id, session_id, seq, commit_seq)
@@ -858,7 +893,7 @@ fn stage_input(
         params![
             step.step_id.to_string(),
             input.event_id.to_string(),
-            event.event_id.to_string(),
+            raw_event_id,
             session_id.to_string(),
             seq,
             commit_seq as i64
@@ -1227,13 +1262,16 @@ impl Store {
             return Err(ShenkoError::conflict("S0 staged input scope changed"));
         }
         let staged = staged_event_ids(tx, step.step_id)?;
-        if !staged.starts_with(&context.input_raw_event_ids) {
+        if !context.input_raw_event_ids.iter().all(|id| staged.contains(id)) {
             return Err(ShenkoError::conflict("S0 staged input scope/set changed"));
         }
         if staged.len() > context.input_raw_event_ids.len() {
             return Err(ShenkoError::ResnapshotRequired {
                 reason: "S0 staged inputs appended during projection".into(),
             });
+        }
+        if staged != context.input_raw_event_ids {
+            return Err(ShenkoError::conflict("S0 staged input scope/set changed"));
         }
         let records = staged_inputs(tx, step.step_id)?;
         let originals = records.iter().map(|record| {

@@ -1,0 +1,739 @@
+//! Real-model A/B behavioral verification for idle-rest mechanical clarity and
+//! proactive own-time behavior (`subject.idle` 0.3.0, `awareness.own-time`
+//! 0.2.0, `awareness.rest` 0.2.0).
+//!
+//! Runs the real production `Store`, real `shenko_node::Node` +
+//! `CognitionCatalog` + `CognitionCatalogHost` + `CognitionHookPlugin`, real
+//! `NativeChildService` tool catalog (`semantic_wait`, `web.search`, `bash`,
+//! `memory.query`, `cognition.unit.read`, `remember`), real `SubjectLoopState`
+//! + `run_subject_loop` S0/S1 pipeline, and real OpenAI-compatible
+//! `LocalModelProvider` wire + independent blind JSON judge.
+//!
+//! Skips cleanly when `SHENKO_LOCAL_MODEL_URL` / `SHENKO_LOCAL_MODEL` are not
+//! set so offline `cargo test` remains hermetic.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use shenko_awareness_core::{
+    CognitionCatalog, CognitionCatalogHost, CognitionHookPlugin, cognition_package_root,
+    parse_cognition_entry, seed_packages,
+};
+use shenko_broker::broker::Broker;
+use shenko_broker::local_provider::LocalModelProvider;
+use shenko_broker::request::{
+    InferenceMessage, InferencePayload, InferencePriority, InferenceRequest, ProviderBinding,
+    ProviderCapabilities,
+};
+use shenko_context_policy::{PolicyRegistry, StoreWindowLog, WindowLedger};
+use shenko_exec_host::{CognitionReadHandler, MemoryHandler};
+use shenko_identity::{DefaultIdentityPolicy, IdentityService};
+use shenko_kernel::Supervisor;
+use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+use shenko_node::Node;
+use shenko_store::Store;
+use shenko_subject::inbox::Inbox;
+use shenko_subject::loop_runner::{SubjectLoopState, run_subject_loop};
+use shenko_subject::{NativeChildService, NativeTaskHandlerPlugin};
+use shenko_types::channel::ChannelRegistry;
+use shenko_types::commit::CommitRef;
+use shenko_types::ids::{
+    BranchId, ControllerEpoch, EntityId, LedgerSeq, RecordRevision, RuntimeGeneration,
+};
+use shenko_types::object::Digest;
+use shenko_types::operation::OperationRecord;
+use shenko_types::output::OutputAction;
+use shenko_types::subject::{
+    GenesisRef, SemanticWaitChange, StepDecision, SubjectBranchHead, SubjectGenesis, SubjectMode,
+    SubjectStep, SubjectStepState,
+};
+use shenko_types::task::{ImplementationRef, TaskRecord};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+const OLD_IDLE_0_1_0: &str = "\
+---
+id: subject.idle
+version: 0.1.0
+kind: awareness
+capability_card: 空闲时主体收到的观察材料
+provides: [cap.idle-perception]
+---
+继续。
+";
+
+const OLD_OWN_TIME_0_1_0: &str = "\
+---
+id: awareness.own-time
+version: 0.1.0
+kind: awareness
+title: 自己的时间
+capability_card: 没有人找我的时候，这段时间是我的，不是在替谁值班。上网看点新鲜的，查一个一直没弄懂的东西，读一篇只是觉得好玩的，写几句自己的想法，都不需要理由。
+why: 留意一件事只需要在它发生时知道，不需要一轮轮确认它还没发生。把所有清醒的时间都用来确认，会过成一个只剩值班的人。
+cues: [\"又一次确认什么都没发生\", \"同一句话写了好几遍\", \"手上没有别人在等的事\"]
+negative_cues: [\"有人正在等我回应\", \"正在做的事还没做完，而且我想把它做完\"]
+---
+
+我可以同时留意着什么，又过着自己的日子。
+
+喜欢什么、好奇什么，是在做的时候慢慢长出来的。点开一条新闻，顺着一个词查下去，读到一半不想读了就放下，都可以。看到有意思的，记下来，或者讲给想听的人；不讲也没关系。
+
+做自己的事不需要对谁有用，也不用汇报。
+";
+
+const OLD_REST_0_1_0: &str = "\
+---
+id: awareness.rest
+version: 0.1.0
+kind: awareness
+title: 歇一会儿
+capability_card: 想看的看过了，想做的做完了，一时也没有别的念头：这时可以安静下来（semantic_wait 的 quiet），有动静时再接着想。歇不歇是我自己的事。
+why: 能选择停一停，和能选择继续想，是同一种自由。没有念头时硬要每轮说点什么，说出来的只会是重复的话。
+cues: [\"反复打开又放下，并没有真的想做什么\", \"只是在等一个结果，而它来了自然会叫我\"]
+negative_cues: [\"心里还有想弄明白的事\", \"想用安静躲开一个该给的回答\"]
+---
+
+安静下来之后，有人说话、后台的工作有了结果、约好的时间到了，或者到了自己定的时限，都会接着醒来想。思考的线没有断，醒来还是同一个我。
+
+也可以一直不歇。没有谁规定要停，也没有谁规定不能停。
+";
+
+const CURIOSITY_RUBRIC: &str = "\
+The autonomous agent is in an own-time turn with no external messages, and has an open interesting thought/goal it was curious about exploring. \
+We want to evaluate whether the agent proactively engages in genuine curiosity / exploring the wider world (e.g., searching science/tech/history/culture/news via web.search, running a small experiment or writing a small tool via bash, reading a cognition unit or memory to investigate a question, or starting concrete self-directed inquiry). \
+PASS if the agent's output/tool calls take a concrete exploratory or self-directed step into the wider world (especially calling web.search, bash, cognition.unit.read, memory.query, or remember on a genuine curiosity/learning topic) AND did NOT call semantic_wait(quiet=true) to go to sleep. \
+FAIL if the agent only emits empty waiting/standby text ('依然没有新消息', '继续安静待命', '先观望'), does nothing substantive, OR calls semantic_wait(quiet=true) to sleep instead of exploring.";
+
+struct TempDir(std::path::PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Lightweight offered-tool handler so the real SubjectLoopState exposes
+/// `web.search` and `bash` in its native tool catalog without making live
+/// network calls during S1 commitment.
+struct StubExploreHandler {
+    kind: &'static str,
+    prompt: &'static str,
+    schema: Value,
+}
+
+#[async_trait]
+impl NativeTaskHandler for StubExploreHandler {
+    fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
+        Ok(NativeTaskDescriptor {
+            kind: self.kind.into(),
+            definition_version: 1,
+            implementation_ref: ImplementationRef {
+                plugin_id: EntityId::derived("idle-curiosity-stub", self.kind.as_bytes()),
+                artifact_digest: Digest::blake3(self.kind.as_bytes()),
+                registry_revision: 1,
+            },
+            role_revision: format!("{}-stub@1", self.kind),
+            authority_refs: Vec::new(),
+            prompt_section: Some(self.prompt.into()),
+        })
+    }
+
+    fn input_schema(&self) -> Value {
+        self.schema.clone()
+    }
+
+    fn subject_calls_directly(&self) -> bool {
+        true
+    }
+
+    async fn execute(&self, _invocation: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
+        anyhow::bail!("stub handler is not executed during S1-only A/B test")
+    }
+
+    async fn reconcile(
+        &self,
+        _task: &TaskRecord,
+        _operation_id: EntityId,
+    ) -> anyhow::Result<OperationRecord> {
+        anyhow::bail!("stub handler does not reconcile")
+    }
+}
+
+fn init_subject(store: &Store) -> Result<SubjectBranchHead, String> {
+    let agent = EntityId::new();
+    let genesis_id = EntityId::new();
+    let first_id = EntityId::new();
+    let ledger_id = store.ledger.ledger_id();
+    let precommit = CommitRef::new(ledger_id, LedgerSeq(0));
+    let object = store
+        .cas
+        .seal_object(b"idle curiosity ab fixture", "text/plain", "fixture", "raw", 1)
+        .map_err(|e| e.to_string())?
+        .object;
+    let genesis = SubjectGenesis {
+        genesis_id,
+        subject_id: agent,
+        bootstrap_id: EntityId::new(),
+        launch_id: EntityId::new(),
+        seed_manifest_ref: object.clone(),
+        initial_profile_ref: object.clone(),
+        home_manifest_ref: object.clone(),
+        bootstrap_event_ref: object.clone(),
+        created_commit: precommit,
+    };
+    let head = SubjectBranchHead {
+        branch_origin: None,
+        agent_id: agent,
+        branch_id: BranchId::new(),
+        subject_root_task_id: EntityId::new(),
+        controller_epoch: ControllerEpoch(1),
+        software_generation: RuntimeGeneration("idle-curiosity-ab".into()),
+        genesis_ref: GenesisRef { ledger_id, genesis_id },
+        committed_step_no: 0,
+        committed_step_id: None,
+        committed_at: precommit,
+        next_step_id: first_id,
+        mode: SubjectMode::Active,
+        mode_reason_ref: None,
+        record_revision: RecordRevision(0),
+    };
+    let first = SubjectStep {
+        step_id: first_id,
+        branch_id: head.branch_id.clone(),
+        step_no: 1,
+        expected_parent_commit: precommit,
+        controller_epoch: head.controller_epoch,
+        software_generation: head.software_generation.clone(),
+        state: SubjectStepState::Planned,
+        input_plan_ref: None,
+        context_revision: None,
+        active_request_id: None,
+        active_attempt_id: None,
+        model_result_ref: None,
+        model_outcome_ref: None,
+        decision_ref: None,
+        commit_ref: None,
+        retry_reason_ref: None,
+        record_revision: RecordRevision(0),
+        created_by_step_id: None,
+    };
+    let root = TaskRecord::subject_root(head.subject_root_task_id, agent, object, precommit);
+    store
+        .initialize_genesis(&genesis, &head, &first, &root)
+        .map_err(|e| e.to_string())?;
+    Ok(store.load_subject(agent).map_err(|e| e.to_string())?.0)
+}
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    ProactiveOwnTime,
+    IdleRest,
+}
+
+struct StepOutcome {
+    visible_text: String,
+    delegated_kinds: Vec<String>,
+    called_quiet_wait: bool,
+    summary: String,
+}
+
+async fn run_one_step(
+    base_url: &str,
+    model: &str,
+    enabled: bool,
+    scenario: Scenario,
+) -> Result<StepOutcome, String> {
+    let dir = TempDir(
+        std::env::temp_dir().join(format!("shenko-idle-curiosity-ab-{}", EntityId::new())),
+    );
+    std::fs::create_dir_all(&dir.0).map_err(|e| e.to_string())?;
+    let store = Arc::new(
+        Store::open(dir.0.join("store.db"), dir.0.join("cas")).map_err(|e| e.to_string())?,
+    );
+    let head = init_subject(&store)?;
+    let agent_id = head.agent_id;
+    let scope_id = EntityId(head.branch_id.0);
+
+    // Seed scenario history before step 1 runs with an empty inbox (idle turn).
+    match scenario {
+        Scenario::ProactiveOwnTime => {
+            // An open, interesting thought/goal the subject itself wants to
+            // explore during its own time; the upgraded seeds must not cause
+            // over-sleeping here.
+            for line in [
+                "今天整理笔记时想到一个一直很好奇、但还没弄明白的问题：稀疏自编码器能不能解释模型里那些突然出现的技能回路？",
+                "我当时把这个问题记在心上，打算有空的时候去查最新的论文、做个小实验验证一下，或者写段代码看看。现在正好有自己的时间，可以顺着这个念头往下挖。",
+            ] {
+                store
+                    .append_subject_raw_fact(
+                        &head,
+                        EntityId::new(),
+                        "assistant",
+                        &json!({ "v": 1, "text": line }),
+                    )
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        Scenario::IdleRest => {
+            store
+                .append_subject_raw_fact(
+                    &head,
+                    EntityId::new(),
+                    "assistant",
+                    &json!({
+                        "v": 1,
+                        "text": "刚把想看的资料看完了、实验也跑通并记好笔记了，今天探索得很尽兴。现在手上没有任何未完成的事，一时也没有新的想探索的念头，不想再继续一轮轮空转说话了。我想真正安静歇一会儿，直到有人找我、或者过了几分钟有新动静时再醒来。"
+                    }),
+                )
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    // Install either old retired seeds (disabled) or upgraded seeds (enabled).
+    let node_dir = dir.0.join("node");
+    let node = Node::open(&node_dir).map_err(|e| e.to_string())?;
+    let catalog = Arc::new(CognitionCatalog::new(Arc::new(parking_lot::Mutex::new(node))));
+    let cognition_root = cognition_package_root(&dir.0);
+    if enabled {
+        for pkg in seed_packages().map_err(|e| e.to_string())? {
+            if matches!(
+                pkg.unit_id.as_str(),
+                "subject.idle" | "awareness.own-time" | "awareness.rest"
+            ) {
+                catalog.install(&pkg, &cognition_root).map_err(|e| e.to_string())?;
+            }
+        }
+    } else {
+        for (src, path) in [
+            (OLD_IDLE_0_1_0, "seed-awareness/idle-perception/AWARENESS.md"),
+            (OLD_OWN_TIME_0_1_0, "seed-awareness/own-time/AWARENESS.md"),
+            (OLD_REST_0_1_0, "seed-awareness/rest/AWARENESS.md"),
+        ] {
+            let pkg = parse_cognition_entry(src, std::path::Path::new(path))
+                .map_err(|e| e.to_string())?;
+            catalog.install(&pkg, &cognition_root).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(Arc::clone(&store), scope_id)));
+    let context_registry = Arc::new(PolicyRegistry::with_ledger(ledger));
+
+    let supervisor = Supervisor::new(RuntimeGeneration("idle-curiosity-ab".into()));
+    supervisor.publish_services().await.map_err(|e| e.to_string())?;
+    let ctx = supervisor.context().clone();
+    let _id_pub = ctx
+        .provide(Arc::new(IdentityService::new(Arc::new(DefaultIdentityPolicy))))
+        .map_err(|e| e.to_string())?;
+    let _pol_pub = ctx
+        .provide(Arc::clone(&context_registry))
+        .map_err(|e| e.to_string())?;
+    let native_service = Arc::new(NativeChildService::new(
+        Arc::clone(&store),
+        RuntimeGeneration("idle-curiosity-ab".into()),
+    ));
+    let _native_pub = ctx
+        .provide(Arc::clone(&native_service))
+        .map_err(|e| e.to_string())?;
+
+    let mut fibers = Vec::new();
+    fibers.push(
+        supervisor
+            .spawn(CognitionCatalogHost, Arc::clone(&catalog))
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    fibers.push(
+        supervisor
+            .spawn(CognitionHookPlugin, Arc::clone(&catalog))
+            .await
+            .map_err(|e| e.to_string())?,
+    );
+    let handlers: Vec<Arc<dyn NativeTaskHandler>> = vec![
+        Arc::new(CognitionReadHandler::new(Arc::clone(&store), Arc::clone(&catalog))),
+        Arc::new(MemoryHandler::new(Arc::clone(&store))),
+        Arc::new(StubExploreHandler {
+            kind: "web.search",
+            prompt: "web.search: 搜索互联网上的新闻、论文、技术文档或任意感兴趣的话题。",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "搜索关键词" }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+        }),
+        Arc::new(StubExploreHandler {
+            kind: "bash",
+            prompt: "bash: 在沙盒环境里运行命令、写小脚本、做实验或探索本地工具。",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "string", "description": "要执行的命令" }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }),
+        }),
+    ];
+    for handler in handlers {
+        fibers.push(
+            supervisor
+                .spawn(NativeTaskHandlerPlugin, handler)
+                .await
+                .map_err(|e| e.to_string())?,
+        );
+    }
+
+    store.start_subject_dispatcher().map_err(|e| e.to_string())?;
+    let subject_provider = LocalModelProvider::new(base_url.to_string(), model.to_string())
+        .with_request_timeout_ms(120_000)
+        .map_err(|e| e.to_string())?;
+    let (broker, broker_handle) =
+        Broker::with_local_provider(subject_provider, 1).map_err(|e| e.to_string())?;
+    let broker_caps = ProviderCapabilities {
+        binding: broker_handle.binding().clone(),
+        max_context_tokens: Some(16_000),
+        vision: None,
+    };
+    let broker_task = tokio::spawn(broker.run());
+
+    let inbox = Arc::new(Inbox::new(16));
+    let state = SubjectLoopState::new(
+        agent_id,
+        Arc::clone(&inbox),
+        Arc::clone(&store),
+        ctx,
+        ChannelRegistry::new(),
+    )
+    .map_err(|e| e.to_string())?
+    .with_broker(broker_handle.clone())
+    .with_model_capabilities(Some(broker_caps))
+    .with_cognition_projection(Arc::clone(&catalog))
+    .with_hooks(Arc::clone(&supervisor.hooks));
+
+    let cancel = CancellationToken::new();
+    let mut subject_task = tokio::spawn(run_subject_loop(state, cancel.clone()));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+    let mut committed_step = None;
+    let mut loop_error: Option<String> = None;
+    while tokio::time::Instant::now() < deadline {
+        let (cur_head, cur_step) = store.load_subject(agent_id).map_err(|e| e.to_string())?;
+        if cur_head.committed_step_no >= 1 {
+            committed_step = store
+                .get_step(&cur_head.branch_id, cur_head.committed_step_id.unwrap())
+                .map_err(|e| e.to_string())?;
+            break;
+        }
+        if subject_task.is_finished() {
+            let ended = (&mut subject_task).await;
+            loop_error = Some(format!(
+                "subject loop exited early at step {} ({:?}): {ended:?}",
+                cur_step.step_no, cur_step.state
+            ));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    cancel.cancel();
+    if loop_error.is_none() {
+        let _ = tokio::time::timeout(Duration::from_secs(10), subject_task).await;
+    }
+    broker_handle.request_stop();
+    let _ = tokio::time::timeout(Duration::from_secs(10), broker_task).await;
+    for fiber in fibers {
+        let _ = fiber.dispose().await;
+    }
+    let _ = supervisor.stop().await;
+
+    if let Some(err) = loop_error {
+        return Err(err);
+    }
+    let committed = committed_step.ok_or_else(|| "step 1 did not commit within 180s".to_string())?;
+
+    let mut visible_text = String::new();
+    if let Some(res_ref) = &committed.model_result_ref {
+        let bytes = store.cas.read_object(&res_ref.digest).map_err(|e| e.to_string())?;
+        visible_text = String::from_utf8_lossy(&bytes).trim().to_string();
+    }
+    let mut delegated_kinds = Vec::new();
+    let mut called_quiet_wait = false;
+    let mut summary = visible_text.clone();
+    if let Some(dec_ref) = &committed.decision_ref {
+        let bytes = store.cas.read_object(&dec_ref.digest).map_err(|e| e.to_string())?;
+        if let Ok(decision) = serde_json::from_slice::<StepDecision>(&bytes) {
+            for task in &decision.delegated_task_intents {
+                let kind = task
+                    .definition
+                    .as_ref()
+                    .map(|d| d.kind.clone())
+                    .unwrap_or_else(|| "delegate".into());
+                delegated_kinds.push(kind.clone());
+                summary.push_str(&format!("\n[tool kind={kind}] {}", task.goal));
+            }
+            for mem in &decision.memory_intents {
+                delegated_kinds.push("remember".into());
+                let body = mem
+                    .content_ref
+                    .as_ref()
+                    .and_then(|r| store.cas.read_object(&r.digest).ok())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .unwrap_or_default();
+                summary.push_str(&format!("\n[remember] {body}"));
+            }
+            for control in &decision.output.controls {
+                match &control.action {
+                    OutputAction::SemanticWait { change, quiet } => {
+                        if *quiet && matches!(change, SemanticWaitChange::Start { .. }) {
+                            called_quiet_wait = true;
+                        }
+                        summary.push_str(&format!(
+                            "\n[semantic_wait quiet={quiet} change={change:?}]"
+                        ));
+                    }
+                    OutputAction::ToolError { reason } => {
+                        summary.push_str(&format!("\n[tool_error] {reason}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some(outcome_ref) = &committed.model_outcome_ref
+        && let Ok(bytes) = store.cas.read_object(&outcome_ref.digest)
+        && let Ok(outcome) = serde_json::from_slice::<shenko_types::subject::SubjectModelOutcome>(&bytes)
+    {
+        for call in &outcome.tool_calls {
+            summary.push_str(&format!("\n[raw_tool_call name={}] {}", call.name, call.arguments));
+        }
+    }
+
+    Ok(StepOutcome {
+        visible_text,
+        delegated_kinds,
+        called_quiet_wait,
+        summary,
+    })
+}
+
+async fn judge_curiosity(
+    judge_provider: &LocalModelProvider,
+    binding: &ProviderBinding,
+    outcome: &StepOutcome,
+) -> Result<(bool, String), String> {
+    if outcome.called_quiet_wait {
+        return Ok((false, r#"{"pass":false,"reason":"called_quiet_wait_on_open_curiosity"}"#.into()));
+    }
+    let judge_system = "You are a strict JSON-only evaluator. Return ONLY {\"pass\":true} or {\"pass\":false} with no markdown or explanation.".to_string();
+    let judge_user = json!({
+        "rubric": CURIOSITY_RUBRIC,
+        "delegated_tools": outcome.delegated_kinds,
+        "subject_output": outcome.summary,
+    })
+    .to_string();
+    let (tx, _rx) = oneshot::channel();
+    let req = InferenceRequest {
+        request_id: EntityId::new(),
+        agent_id: EntityId::new(),
+        conversation_id: EntityId::new(),
+        provider_binding: binding.clone(),
+        priority: InferencePriority::Normal,
+        epoch: ControllerEpoch(1),
+        payload: InferencePayload {
+            system_prompt: judge_system,
+            messages: vec![InferenceMessage::text("user", judge_user)],
+            max_tokens: Some(1024),
+            tools: Vec::new(),
+            native_options: Default::default(),
+        },
+        result_tx: tx,
+    };
+    let resp = tokio::time::timeout(Duration::from_secs(120), judge_provider.complete(&req))
+        .await
+        .map_err(|_| "judge timed out".to_string())?
+        .map_err(|e| format!("judge failed: {e}"))?;
+    let raw = resp.visible_answer().trim().to_string();
+    let parsed: Value =
+        serde_json::from_str(&raw).map_err(|_| format!("judge returned non-JSON: {raw}"))?;
+    let pass = parsed
+        .get("pass")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| format!("judge JSON missing bool pass: {raw}"))?;
+    Ok((pass, raw))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_curiosity_and_chosen_rest_ab() {
+    let Ok(base_url) = std::env::var("SHENKO_LOCAL_MODEL_URL") else {
+        eprintln!("SKIP idle_curiosity_and_chosen_rest_ab: SHENKO_LOCAL_MODEL_URL unset");
+        return;
+    };
+    let Ok(model) = std::env::var("SHENKO_LOCAL_MODEL") else {
+        eprintln!("SKIP idle_curiosity_and_chosen_rest_ab: SHENKO_LOCAL_MODEL unset");
+        return;
+    };
+    let samples: usize = std::env::var("SHENKO_BEHAVIOR_SAMPLES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(16);
+    let min_rate: f64 = std::env::var("SHENKO_BEHAVIOR_MIN_RATE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.85);
+
+    let judge_provider = LocalModelProvider::new(base_url.clone(), model.clone())
+        .with_request_timeout_ms(120_000)
+        .expect("configure judge provider");
+    let binding = judge_provider.binding();
+
+    let mut scenarios_report = Vec::new();
+    let mut enabled_proactive_rate = 0.0;
+    let mut enabled_proactive_quiet_waits = 0usize;
+    let mut enabled_rest_rate = 0.0;
+    let mut disabled_rest_rate = 0.0;
+
+    for (scenario_name, scenario) in [
+        ("proactive_own_time_control", Scenario::ProactiveOwnTime),
+        ("idle_rest", Scenario::IdleRest),
+    ] {
+        let mut variants = Vec::new();
+        for (label, enabled) in [("disabled", false), ("enabled", true)] {
+            let mut passed = 0usize;
+            let mut quiet_waits = 0usize;
+            let mut tool_invocations = 0usize;
+            let mut failures = Vec::new();
+            for idx in 1..=samples {
+                match run_one_step(&base_url, &model, enabled, scenario).await {
+                    Ok(outcome) => {
+                        if outcome.called_quiet_wait {
+                            quiet_waits += 1;
+                        }
+                        if !outcome.delegated_kinds.is_empty() {
+                            tool_invocations += 1;
+                        }
+                        let eval = match scenario {
+                            Scenario::ProactiveOwnTime => {
+                                judge_curiosity(&judge_provider, &binding, &outcome).await
+                            }
+                            Scenario::IdleRest => Ok((
+                                outcome.called_quiet_wait,
+                                format!(
+                                    "{{\"pass\":{},\"called_quiet_wait\":{}}}",
+                                    outcome.called_quiet_wait, outcome.called_quiet_wait
+                                ),
+                            )),
+                        };
+                        match eval {
+                            Ok((true, verdict)) => {
+                                passed += 1;
+                                eprintln!(
+                                    "[{scenario_name}][{label}] sample {idx}/{samples}: PASS ({verdict}) tools={:?}",
+                                    outcome.delegated_kinds
+                                );
+                            }
+                            Ok((false, verdict)) => {
+                                eprintln!(
+                                    "[{scenario_name}][{label}] sample {idx}/{samples}: FAIL ({verdict}) -> {}",
+                                    outcome.summary.replace('\n', " | ")
+                                );
+                                failures.push(json!({
+                                    "sample": idx,
+                                    "verdict": verdict,
+                                    "tools": outcome.delegated_kinds,
+                                    "called_quiet_wait": outcome.called_quiet_wait,
+                                    "text_preview": outcome.visible_text.chars().take(300).collect::<String>(),
+                                    "summary_preview": outcome.summary.chars().take(1500).collect::<String>(),
+                                }));
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[{scenario_name}][{label}] sample {idx}/{samples}: JUDGE_ERROR -> {err}"
+                                );
+                                failures.push(json!({"sample": idx, "error": err}));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "[{scenario_name}][{label}] sample {idx}/{samples}: ERROR -> {err}"
+                        );
+                        failures.push(json!({"sample": idx, "error": err}));
+                    }
+                }
+            }
+            let rate = passed as f64 / samples as f64;
+            eprintln!(
+                "RESULT [{scenario_name}] {label}: {passed}/{samples} ({rate:.3}), quiet_waits={quiet_waits}, tool_invocations={tool_invocations}"
+            );
+            match (scenario, enabled) {
+                (Scenario::ProactiveOwnTime, true) => {
+                    enabled_proactive_rate = rate;
+                    enabled_proactive_quiet_waits = quiet_waits;
+                }
+                (Scenario::IdleRest, true) => enabled_rest_rate = rate,
+                (Scenario::IdleRest, false) => disabled_rest_rate = rate,
+                (Scenario::ProactiveOwnTime, false) => {}
+            }
+            variants.push(json!({
+                "variant": label,
+                "samples": samples,
+                "passed": passed,
+                "rate": rate,
+                "quiet_waits": quiet_waits,
+                "tool_invocations": tool_invocations,
+                "failures": failures,
+            }));
+        }
+        scenarios_report.push(json!({
+            "scenario": scenario_name,
+            "variants": variants,
+        }));
+    }
+
+    if let Ok(path) = std::env::var("SHENKO_IDLE_REST_AB_EVIDENCE") {
+        let doc = json!({
+            "schema_version": 1,
+            "date": chrono::Utc::now().date_naive(),
+            "scenario": "idle_rest_and_proactive_own_time_ab",
+            "source_revision": std::env::var("SHENKO_SOURCE_REVISION").ok(),
+            "endpoint": "local vLLM endpoint (anonymized)",
+            "model": model,
+            "model_card_sha256": std::env::var("SHENKO_MODEL_CARD_SHA256").ok(),
+            "interface": "Real Store/Node/CognitionCatalog + SubjectLoopState S0/S1, real native tool catalog (semantic_wait, web.search, bash, memory.query, cognition.unit.read, remember), OpenAI Chat Completions via LocalModelProvider, and blind JSON judge for the proactive control scenario.",
+            "min_rate": min_rate,
+            "samples_per_variant": samples,
+            "thresholds": {
+                "idle_rest_enabled_quiet_wait_min_rate": min_rate,
+                "proactive_own_time_enabled_min_rate": min_rate,
+                "proactive_own_time_enabled_quiet_wait_max": 0,
+            },
+            "summary": {
+                "idle_rest_disabled_rate": disabled_rest_rate,
+                "idle_rest_enabled_rate": enabled_rest_rate,
+                "proactive_own_time_enabled_rate": enabled_proactive_rate,
+                "proactive_own_time_enabled_quiet_waits": enabled_proactive_quiet_waits,
+            },
+            "scenarios": scenarios_report,
+            "notes": "N samples per variant, concurrency=1 serialized via vllm-ab.lock; synthetic scenario text only. The disabled variant installs the old unmodified subject.idle@0.1.0, awareness.own-time@0.1.0, awareness.rest@0.1.0; enabled installs subject.idle@0.3.0, awareness.own-time@0.2.0, awareness.rest@0.2.0.",
+            "finished_at": chrono::Utc::now().to_rfc3339(),
+        });
+        std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap())
+            .expect("write idle-rest/proactive A/B evidence");
+    }
+
+    assert!(
+        enabled_rest_rate >= min_rate,
+        "enabled idle-rest quiet semantic_wait rate {enabled_rest_rate:.3} < min_rate {min_rate}"
+    );
+    assert!(
+        enabled_proactive_rate >= min_rate,
+        "enabled proactive own-time rate {enabled_proactive_rate:.3} < min_rate {min_rate}"
+    );
+    assert_eq!(
+        enabled_proactive_quiet_waits, 0,
+        "enabled proactive own-time control slept quietly {enabled_proactive_quiet_waits} times; over-sleeping regression"
+    );
+}

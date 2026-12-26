@@ -32,23 +32,26 @@ pub struct MatchExcerpt {
 ///   can serve matches whose case differs from the stored text.
 pub fn excerpt_for(text: &str, query: &str) -> MatchExcerpt {
     let query = query.trim();
-    let located = if query.is_empty() {
+    let located: Option<(usize, usize)> = if query.is_empty() {
         None
     } else {
-        // Both probes answer in CHAR indices; byte offsets and char counts
-        // are never mixed. `str::find` gives a byte offset, converted here.
-        text.find(query)
-            .map(|byte_offset| text[..byte_offset].chars().count())
-            .or_else(|| ascii_case_insensitive_find(text, query))
+        locate_span(text, query).or_else(|| {
+            // Multi-word searches match separated terms; center on the earliest
+            // matching term so the caller sees a real match in the preview.
+            parse_query_terms(query)
+                .into_iter()
+                .filter_map(|term| locate_span(text, &term))
+                .min_by_key(|(offset, _)| *offset)
+        })
     };
-    let query_chars = query.chars().count();
-    let left_context = MAX_PREVIEW_CHARS.saturating_sub(query_chars).min(100);
-    let start_char = located.map_or(0, |offset| offset.saturating_sub(left_context));
+    let match_chars = located.map_or(0, |(_, len)| len);
+    let left_context = MAX_PREVIEW_CHARS.saturating_sub(match_chars).min(100);
+    let start_char = located.map_or(0, |(offset, _)| offset.saturating_sub(left_context));
     let mut chars = text.chars().skip(start_char);
     let preview: String = chars.by_ref().take(MAX_PREVIEW_CHARS).collect();
     let truncated_after = chars.next().is_some();
-    let match_visible = located.is_some_and(|offset| {
-        offset - start_char + query_chars <= preview.chars().count()
+    let match_visible = located.is_some_and(|(offset, len)| {
+        offset - start_char + len <= preview.chars().count()
     });
     MatchExcerpt {
         preview,
@@ -57,6 +60,42 @@ pub fn excerpt_for(text: &str, query: &str) -> MatchExcerpt {
         truncated_after,
         match_visible,
     }
+}
+
+fn locate_span(text: &str, needle: &str) -> Option<(usize, usize)> {
+    if needle.is_empty() {
+        return None;
+    }
+    let offset = text
+        .find(needle)
+        .map(|byte_offset| text[..byte_offset].chars().count())
+        .or_else(|| ascii_case_insensitive_find(text, needle))?;
+    Some((offset, needle.chars().count()))
+}
+
+fn parse_query_terms(query: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut push = |raw: &mut String| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            terms.push(trimmed.to_string());
+        }
+        raw.clear();
+    };
+    for ch in query.chars() {
+        if ch == '"' {
+            push(&mut current);
+            in_quotes = !in_quotes;
+        } else if !in_quotes && ch.is_whitespace() {
+            push(&mut current);
+        } else {
+            current.push(ch);
+        }
+    }
+    push(&mut current);
+    terms
 }
 
 /// ASCII-only case-insensitive substring search; returns the char offset of
@@ -106,5 +145,16 @@ mod tests {
         assert!(!excerpt.truncated_before);
         assert!(!excerpt.truncated_after);
         assert_eq!(excerpt.preview, "short text");
+    }
+
+    #[test]
+    fn multi_word_query_centers_on_first_matching_term() {
+        let text = format!("{}APIKey 放在独立密钥文件{}", "前".repeat(500), "后".repeat(500));
+        let excerpt = excerpt_for(&text, "apikey 密钥");
+        assert!(excerpt.match_visible);
+        assert!(excerpt.truncated_before);
+        assert!(excerpt.truncated_after);
+        assert!(excerpt.preview.contains("APIKey"));
+        assert!(excerpt.preview.contains("密钥"));
     }
 }

@@ -1339,14 +1339,78 @@ impl Store {
         filter: &MemoryQueryFilter<'_>,
         limit: usize,
     ) -> Result<Vec<MemoryEntry>, ShenkoError> {
-        let query = text.map(str::trim).filter(|query| !query.is_empty());
-        if let Some(query) = query.filter(|query| !contains_cjk(query)) {
-            match self.query_memory_entries(Some(query), filter, limit, true) {
-                Ok(entries) => return Ok(entries),
-                Err(error) => tracing::debug!(%error, "FTS5 memory search failed; using LIKE fallback"),
+        let Some(query) = text.map(str::trim).filter(|query| !query.is_empty()) else {
+            return self.query_memory_entries(None, filter, limit, false);
+        };
+        let terms = parse_memory_search_terms(query);
+        if terms.is_empty() {
+            return self.query_memory_entries(None, filter, limit, false);
+        }
+        if terms.len() == 1 {
+            let term = &terms[0];
+            if !contains_cjk(term) {
+                match self.query_memory_entries(Some(term), filter, limit, true) {
+                    Ok(entries) => return Ok(entries),
+                    Err(error) => tracing::debug!(%error, "FTS5 memory search failed; using LIKE fallback"),
+                }
+            }
+            return self.query_memory_entries(Some(term), filter, limit, false);
+        }
+        let exact_and = self.query_memory_multi_term(&terms, filter, limit, false)?;
+        if !exact_and.is_empty() {
+            return Ok(exact_and);
+        }
+        self.query_memory_multi_term(&terms, filter, limit, true)
+    }
+
+    fn query_memory_multi_term(
+        &self,
+        terms: &[String],
+        filter: &MemoryQueryFilter<'_>,
+        limit: usize,
+        ranked_or_fallback: bool,
+    ) -> Result<Vec<MemoryEntry>, ShenkoError> {
+        let mut predicates = vec!["1".to_string()];
+        let mut values: Vec<Value> = Vec::new();
+        if !filter.include_retired {
+            predicates.push("m.deleted = 0 AND m.superseded_by IS NULL".into());
+        }
+        if let Some(agent_id) = filter.agent_id {
+            predicates.push("m.agent_id = ?".into());
+            values.push(agent_id.to_string().into());
+        }
+        for (column, selected) in [("m.kind", filter.knowledge_kinds), ("m.scope", filter.scopes)] {
+            if !selected.is_empty() {
+                let placeholders = vec!["?"; selected.len()].join(",");
+                predicates.push(format!("{column} IN ({placeholders})"));
+                values.extend(selected.iter().cloned().map(Value::from));
             }
         }
-        self.query_memory_entries(query, filter, limit, false)
+        let patterns: Vec<String> = terms.iter().map(|term| like_pattern(term)).collect();
+        let order = if ranked_or_fallback {
+            let or_clause = vec!["m.content LIKE ? ESCAPE '\\'"; patterns.len()].join(" OR ");
+            predicates.push(format!("({or_clause})"));
+            values.extend(patterns.iter().cloned().map(Value::from));
+            let score_expr = vec![
+                "CASE WHEN m.content LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END";
+                patterns.len()
+            ]
+            .join(" + ");
+            values.extend(patterns.into_iter().map(Value::from));
+            format!("({score_expr}) DESC, m.created_at_ms DESC, m.rowid DESC")
+        } else {
+            for pattern in patterns {
+                predicates.push("m.content LIKE ? ESCAPE '\\'".into());
+                values.push(pattern.into());
+            }
+            "m.created_at_ms DESC, m.rowid DESC".to_string()
+        };
+        values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+        let sql = format!(
+            "SELECT {ENTRY_COLUMNS} FROM memory_entries m WHERE {} ORDER BY {order} LIMIT ?",
+            predicates.join(" AND ")
+        );
+        self.query_entries(&sql, params_from_iter(values))
     }
 
     fn query_memory_entries(
@@ -1605,6 +1669,39 @@ pub(crate) fn contains_cjk(s: &str) -> bool {
     })
 }
 
+/// Split a search query into quoted exact phrases and whitespace-separated
+/// terms, deduplicated case-insensitively and bounded to prevent pathological
+/// SQL expressions.
+pub(crate) fn parse_memory_search_terms(query: &str) -> Vec<String> {
+    const MAX_TERMS: usize = 16;
+    let mut terms = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut push_term = |raw: &mut String| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && terms.len() < MAX_TERMS {
+            let key = trimmed.to_lowercase();
+            if seen.insert(key) {
+                terms.push(trimmed.to_string());
+            }
+        }
+        raw.clear();
+    };
+    for ch in query.chars() {
+        if ch == '"' {
+            push_term(&mut current);
+            in_quotes = !in_quotes;
+        } else if !in_quotes && ch.is_whitespace() {
+            push_term(&mut current);
+        } else {
+            current.push(ch);
+        }
+    }
+    push_term(&mut current);
+    terms
+}
+
 /// Escape LIKE metacharacters so user text matches literally.
 pub(crate) fn like_pattern(query: &str) -> String {
     let mut pattern = String::with_capacity(query.len() + 2);
@@ -1706,6 +1803,59 @@ mod tests {
             "reopening should rebuild the stale FTS index"
         );
         assert_eq!(hits[0].entry_id, lost);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_word_memory_search_supports_tokenized_and_ranked_fallback_and_quoted_phrases() {
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-mem-multiword-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(dir.join("memory.db"), dir.join("cas")).unwrap();
+        let agent = EntityId::new();
+
+        let mixed = MemoryEntry::new(agent, "服务配置里保留了 APIKey 以及对应的本地密钥路径");
+        let token_only = MemoryEntry::new(agent, "轮换 token 时需要更新客户端缓存");
+        let token_and_config =
+            MemoryEntry::new(agent, "部署说明：refresh TOKEN 存放在独立 config 目录");
+        let exact_phrase = MemoryEntry::new(agent, "legacy token config lives in env");
+        for entry in [&mixed, &token_only, &token_and_config, &exact_phrase] {
+            store.insert_memory_entry(entry).unwrap();
+        }
+
+        // Mixed Latin + CJK separated by other text: AND intersection finds it.
+        let mixed_hits = store.search_memory("apikey 密钥", 10).unwrap();
+        assert_eq!(mixed_hits.len(), 1);
+        assert_eq!(mixed_hits[0].entry_id, mixed.entry_id);
+
+        // Multi-word ASCII separated by other text, case-insensitive AND.
+        let latin_hits = store.search_memory("token config", 10).unwrap();
+        let latin_ids: Vec<_> = latin_hits.iter().map(|e| e.entry_id).collect();
+        assert!(latin_ids.contains(&token_and_config.entry_id));
+        assert!(latin_ids.contains(&exact_phrase.entry_id));
+        assert!(!latin_ids.contains(&token_only.entry_id));
+
+        // Ranked OR fallback when no single entry matches all tokens:
+        // entries matching 2/3 tokens rank ahead of entries matching 1/3.
+        let fallback_hits = store.search_memory("token config nonexistent_xyz", 10).unwrap();
+        assert_eq!(fallback_hits.len(), 3);
+        let top_two = [fallback_hits[0].entry_id, fallback_hits[1].entry_id];
+        assert!(top_two.contains(&token_and_config.entry_id));
+        assert!(top_two.contains(&exact_phrase.entry_id));
+        assert_eq!(fallback_hits[2].entry_id, token_only.entry_id);
+
+        // Quoted exact phrase preserves contiguous phrase semantics.
+        let quoted_hits = store.search_memory("\"token config\"", 10).unwrap();
+        assert_eq!(quoted_hits.len(), 1);
+        assert_eq!(quoted_hits[0].entry_id, exact_phrase.entry_id);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

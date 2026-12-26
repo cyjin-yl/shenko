@@ -154,25 +154,7 @@ pub(crate) async fn install(
         Arc::clone(&cognition_node),
     ));
     let cognition_root = shenko_awareness_core::cognition_package_root(data_dir);
-    // A shipped seed is bootstrap material, not authority over this
-    // installation. A unit that is already installed keeps its own
-    // version, its enable state and its observations. Only a shipped text
-    // that describes a call form the program no longer has is replaced.
-    let installed_units: std::collections::HashMap<String, String> = cognition
-        .units()?
-        .into_iter()
-        .map(|unit| (unit.unit_id, unit.revision))
-        .collect();
-    for package in shenko_awareness_core::seed_packages()? {
-        if installed_units.get(&package.unit_id).is_some_and(|revision| {
-            !shenko_awareness_core::RETIRED_SEEDS.contains(&(package.unit_id.as_str(), revision.as_str()))
-        }) {
-            info!(unit = %package.unit_id, revision = %package.revision, "cognition seed already installed; keeping the installation's own version");
-            continue;
-        }
-        cognition.install(&package, &cognition_root)?;
-        info!(unit = %package.unit_id, revision = %package.revision, "cognition seed installed");
-    }
+    install_seed_packages(&cognition, &cognition_root)?;
     for unit in shenko_awareness_core::install_dir(&cognition, &cognition_root)? {
         info!(unit = %unit, "cognition unit installed");
     }
@@ -339,4 +321,90 @@ pub(crate) async fn install(
         }
     }
     Ok(cognition)
+}
+
+/// Install shipped cognition seeds while respecting existing installations:
+/// already-installed units keep their own version and enable state unless the
+/// installed revision is explicitly listed in [`shenko_awareness_core::RETIRED_SEEDS`].
+pub(crate) fn install_seed_packages(
+    cognition: &shenko_awareness_core::CognitionCatalog,
+    cognition_root: &Path,
+) -> Result<()> {
+    let installed_units: std::collections::HashMap<String, (String, bool)> = cognition
+        .units()?
+        .into_iter()
+        .map(|unit| (unit.unit_id, (unit.revision, unit.enabled)))
+        .collect();
+    for mut package in shenko_awareness_core::seed_packages()? {
+        if let Some((revision, was_enabled)) = installed_units.get(&package.unit_id) {
+            if !shenko_awareness_core::RETIRED_SEEDS
+                .contains(&(package.unit_id.as_str(), revision.as_str()))
+            {
+                info!(
+                    unit = %package.unit_id,
+                    revision = %revision,
+                    "cognition seed already installed; keeping the installation's own version"
+                );
+                continue;
+            }
+            package.enabled = *was_enabled;
+        }
+        cognition.install(&package, cognition_root)?;
+        info!(unit = %package.unit_id, revision = %package.revision, "cognition seed installed");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod seed_upgrade_tests {
+    use super::install_seed_packages;
+    use std::sync::Arc;
+
+    #[test]
+    fn retired_seeds_auto_upgrade_while_custom_revisions_are_preserved() {
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-seed-upgrade-{}",
+            shenko_types::ids::EntityId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(
+            shenko_store::Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap(),
+        );
+        let node = Arc::new(parking_lot::Mutex::new(
+            crate::node_sync::open_node(&dir, &store).unwrap(),
+        ));
+        let cognition = shenko_awareness_core::CognitionCatalog::new(Arc::clone(&node));
+        let root = shenko_awareness_core::cognition_package_root(&dir);
+
+        // Simulate an older installation with unmodified retired `subject.idle 0.1.0`
+        // and a subject-edited custom revision `awareness.rest 0.1.1`.
+        let old_idle = shenko_awareness_core::parse_cognition_entry(
+            "---\nid: subject.idle\nversion: 0.1.0\nkind: awareness\ncapability_card: old\nprovides: [cap.idle-perception]\n---\n继续。\n",
+            std::path::Path::new("seed-awareness/idle-perception/AWARENESS.md"),
+        )
+        .unwrap();
+        let custom_rest = shenko_awareness_core::parse_cognition_entry(
+            "---\nid: awareness.rest\nversion: 0.1.1\nkind: awareness\ncapability_card: custom rest\n---\n自定义休息策略。\n",
+            std::path::Path::new("seed-awareness/rest/AWARENESS.md"),
+        )
+        .unwrap();
+        cognition.install(&old_idle, &root).unwrap();
+        cognition.install(&custom_rest, &root).unwrap();
+
+        install_seed_packages(&cognition, &root).unwrap();
+
+        let units: std::collections::HashMap<_, _> = cognition
+            .units()
+            .unwrap()
+            .into_iter()
+            .map(|u| (u.unit_id.clone(), u))
+            .collect();
+        assert_eq!(units["subject.idle"].revision, "0.3.0");
+        assert_eq!(units["awareness.own-time"].revision, "0.2.0");
+        assert_eq!(
+            units["awareness.rest"].revision, "0.1.1",
+            "subject-edited revision must be preserved on startup"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

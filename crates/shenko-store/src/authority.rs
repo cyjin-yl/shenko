@@ -356,7 +356,7 @@ impl AuthorityReservation {
             }
         } else {
             tx.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at)
-                VALUES(?1,?2,'system_event','commit-authority',0,?3,?4)",
+                VALUES(?1,?2,'system_event','commit-authority',1,?3,?4)",
                 params![event.event_id.to_string(), admission.subject_id.to_string(),
                     serde_json::to_string(&event)?, created_at.to_rfc3339()]).map_err(storage_error)?;
         }
@@ -386,7 +386,7 @@ impl AuthorityReservation {
                     "grant": self.grant, "committed_at": commit}),
             };
             tx.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
-                VALUES(?1,?2,'system_event','commit-authority',0,?3)",
+                VALUES(?1,?2,'system_event','commit-authority',1,?3)",
                 params![event_id.to_string(), admission.subject_id.to_string(), serde_json::to_string(&event)?],
             ).map_err(storage_error)?;
         }
@@ -884,7 +884,7 @@ impl Store {
                 payload: serde_json::json!({"kind": "authority.bound", "previous": prior,
                     "previous_boundary": previous_boundary, "binding": binding}) };
             tx.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
-                VALUES(?1,?2,'system_event','commit-authority',0,?3)",
+                VALUES(?1,?2,'system_event','commit-authority',1,?3)",
                 params![event.event_id.to_string(), head.agent_id.to_string(), serde_json::to_string(&event)?])
                 .map_err(storage_error)?;
             self.ledger.record_commit(&tx, seq, 5)?;

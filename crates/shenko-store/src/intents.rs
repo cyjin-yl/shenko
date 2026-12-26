@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS subject_intents(
  state TEXT NOT NULL, owner TEXT, revision INTEGER NOT NULL DEFAULT 0,
  created_seq INTEGER NOT NULL, updated_seq INTEGER NOT NULL, result_ref TEXT);
 CREATE INDEX IF NOT EXISTS subject_intents_ready ON subject_intents(state,kind,created_seq,intent_id);
+CREATE INDEX IF NOT EXISTS idx_subject_intents_step ON subject_intents(step_id);
 CREATE INDEX IF NOT EXISTS subject_intents_agent_revision ON subject_intents(agent_id,updated_seq);
 CREATE INDEX IF NOT EXISTS subject_intents_publication ON subject_intents(agent_id,intent_id) WHERE kind='publication';
 CREATE INDEX IF NOT EXISTS subject_intents_continued_child ON subject_intents(kind,json_extract(payload,'$.definition.kind'),json_extract(payload,'$.definition.input.continued_from'));
