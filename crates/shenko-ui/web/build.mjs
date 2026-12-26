@@ -18,6 +18,7 @@ import {
 } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { appendCompiledStyles } from './scripts/compiled-styles.mjs';
 
 const webRoot = dirname(fileURLToPath(import.meta.url));
 // Read the same pin as CI before loading build dependencies or changing any
@@ -82,6 +83,9 @@ const sourceAssets = [
   'packages/adapters/react/dist/index.js',
   ...pin.adopted_families.map((family) => `packages/prototypes/shadcn/dist/${family}/index.js`),
   'packages/cli/bin/proto-ui.js',
+  'packages/cli/dist/services/proto-style-css.js',
+  'packages/cli/src/generated/draft-family-style-tokens.ts',
+  'packages/prototypes/liquid-glass/src/theme.ts',
 ];
 for (const relative of sourceAssets) {
   if (!existsSync(join(sourceRoot, relative))) throw new Error(`Missing audited upstream artifact: ${relative}`);
@@ -213,6 +217,7 @@ run(process.execPath, [join(sourceRoot, 'packages/cli/bin/proto-ui.js'), 'shadcn
   cwd: webRoot,
   stdio: 'inherit',
 });
+await appendCompiledStyles(webRoot, sourceRoot, staticDir);
 copyFileSync(join(webRoot, 'src', 'app.css'), join(staticDir, 'app.css'));
 copyFileSync(join(webRoot, 'src', 'theme-bootstrap.js'), join(staticDir, 'theme-bootstrap.js'));
 const licenseDir = join(staticDir, 'licenses');

@@ -28,6 +28,12 @@
   ],
   "upstream_prototypes": [
     {
+      "family": "liquid-glass-button",
+      "prototype": "liquid-glass-button",
+      "component": "LiquidGlassButton",
+      "source": "packages/prototypes/liquid-glass/src/button/button.proto.ts"
+    },
+    {
       "family": "input",
       "prototype": "shadcn-input-root",
       "component": "ShadcnInputRoot",
@@ -78,6 +84,6 @@
   ],
   "compiler": {
     "status": "compiled",
-    "note": "Shenko's own Prototypes (web/prototypes) and the pinned upstream shadcn Input, Textarea, Card and ToggleGroup parts are written with the 0.4 author API and compiled to React by the pinned upstream compiler before every check and build. The remaining adopted families still run through adapter-react, because the upstream compiler does not compile all their parts yet."
+    "note": "The pinned 0.4 compiler builds Shenko's controls, the shadcn Input, Textarea, Card and ToggleGroup parts and the standalone Liquid Glass Button from source. The IM jump button uses the public viewport action. MessageScroller and the other adapted families retain their runtime owners."
   }
 }

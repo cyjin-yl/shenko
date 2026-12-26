@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { appendCompiledStyles } from './compiled-styles.mjs';
 
 const webRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const staticDir = join(webRoot, '..', 'src', 'static');
@@ -25,6 +26,7 @@ const cli = spawnSync(process.execPath, [
   '--styles-dir', out,
 ], { cwd: webRoot, encoding: 'utf8', timeout: 120000 });
 if (cli.status !== 0) throw new Error(cli.stderr || cli.stdout || 'style generation failed');
+await appendCompiledStyles(webRoot, upstream, out);
 
 const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 const pairs = [

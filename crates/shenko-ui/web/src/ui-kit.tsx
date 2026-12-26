@@ -50,6 +50,7 @@ import { TransportBadge as TransportStatus } from '../generated/prototypes/Trans
 // Shenko's own controls are Prototypes in ../prototypes, compiled to React by
 // the pinned upstream compiler (decision 0010). They carry no runtime.
 export { MessageBubble } from '../generated/prototypes/MessageBubble';
+export { LiquidGlassButton } from '../generated/prototypes/LiquidGlassButton';
 export { DisclosureRoot } from '../generated/prototypes/DisclosureRoot';
 export { DisclosureTrigger } from '../generated/prototypes/DisclosureTrigger';
 export { DisclosureContent } from '../generated/prototypes/DisclosureContent';
@@ -337,9 +338,9 @@ const dayFormats = new Map<string, Intl.DateTimeFormat>();
 const dayLabels = new Map<string, string>();
 let labelledToday = '';
 
-export function dayLabel(value: string | null): string {
+export function dayLabel(value: string | Date | null): string {
   if (value === null) return t('time.unknown');
-  const date = new Date(value);
+  const date = typeof value === 'string' ? new Date(value) : value;
   if (Number.isNaN(date.getTime())) return t('time.unknown');
   const now = new Date();
   const locale = preferredLocale();

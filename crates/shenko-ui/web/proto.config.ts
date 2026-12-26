@@ -7,12 +7,12 @@ const pin = JSON.parse(
   upstream_prototypes: { source: string; component: string }[];
 };
 
-const upstreamPackage = 'node_modules/@proto.ui/prototypes-shadcn/';
-const upstreamPrefix = 'packages/prototypes/shadcn/';
-for (const entry of pin.upstream_prototypes) {
-  if (!entry.source.startsWith(upstreamPrefix)) {
-    throw new Error(`Unexpected upstream Prototype source: ${entry.source}`);
+function upstreamSource(source: string) {
+  const match = /^packages\/prototypes\/(shadcn|liquid-glass)\/(src\/(?:[\w-]+\/)+[\w-]+\.proto\.ts)$/.exec(source);
+  if (!match || (match[1] === 'liquid-glass' && match[2] !== 'src/button/button.proto.ts')) {
+    throw new Error(`Unexpected upstream Prototype source: ${source}`);
   }
+  return `node_modules/@proto.ui/prototypes-${match[1]}/${match[2]}`;
 }
 
 /** Shenko's own and selected upstream Prototypes, compiled to React before each check and build. */
@@ -24,7 +24,7 @@ export default {
   components: [
     ...pin.own_prototypes.map((name) => ({ source: `prototypes/${name}.proto.ts` })),
     ...pin.upstream_prototypes.map(({ source, component }) => ({
-      source: `${upstreamPackage}${source.slice(upstreamPrefix.length)}`,
+      source: upstreamSource(source),
       name: component,
     })),
   ],

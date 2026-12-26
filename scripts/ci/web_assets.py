@@ -244,7 +244,8 @@ def own_prototypes(web, pin, manifest, upstream):
                          'source_sha256': value['sha256']})
     for entry in pin['upstream_prototypes']:
         source = entry['source']
-        if not source.startswith('packages/prototypes/shadcn/'):
+        if not (re.fullmatch(r'packages/prototypes/shadcn/src/(?:[\w-]+/)+[\w-]+\.proto\.ts', source, re.ASCII)
+                or source == 'packages/prototypes/liquid-glass/src/button/button.proto.ts'):
             raise ValueError(f'Unexpected upstream Prototype source: {source}')
         expected.append({'prototype': entry['prototype'], 'owner': 'proto-ui',
                          'family': entry['family'], 'source': source,
