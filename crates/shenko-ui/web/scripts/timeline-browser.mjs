@@ -297,6 +297,74 @@ try {
   });
   assert.deepEqual(handles, [43, 60, 62, true, 'applied']);
   report.cases.push({ name: '阅读视口 ref 和公开方法操作同一 DOM', passed: true });
+  const frames = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  await frames();
+  // 让旧位置的 scroll 先派发，再在同一个任务中写到底部并追加内容。
+  await page.evaluate(() => {
+    const ref = window.readingRef;
+    ref.getExposes().pauseFollowing();
+    ref.scrollTo(0, 50);
+  });
+  await frames();
+  const automatic = await page.evaluate(async () => {
+    const exposed = window.readingRef.getExposes();
+    const view = exposed.getViewport();
+    const states = [];
+    const off = exposed.following.subscribe(event => states.push(event.next));
+    exposed.jumpToEnd();
+    const written = view.scrollTop;
+    view.firstElementChild.style.height = '1250px';
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    off();
+    return { states, written, top: view.scrollTop, atEnd: exposed.atEnd.get() };
+  });
+  report.observations.automatic = automatic;
+
+  const anchor = { entry_key: 'row-13', entry_index: 13, offset: -30, scroll_top: 2200 };
+  await page.evaluate(value => window.savePlace(value), anchor);
+  await page.reload({ waitUntil: 'networkidle' });
+  await page.addStyleTag({ content: '.timeline { height: 480px }' });
+  await render(messages.slice(0, 14));
+  await bottom(); await frames();
+  const temporary = await sample();
+  const persisted = await page.evaluate(() => window.readPlace());
+  await render(messages);
+  await page.locator('[data-entry-key="row-19"]').waitFor(); await frames();
+  const restored = await sample();
+  const savedAfterReplay = await page.evaluate(() => window.readPlace());
+  const replayReading = await page.locator('.timeline-capture').getAttribute('data-reading');
+  report.observations.reload = { temporary, persisted, restored, savedAfterReplay, replayReading };
+
+  await surface.hover();
+  await page.mouse.wheel(0, restored.extent);
+  await bottom(); await frames();
+  const initial = await thumb.boundingBox();
+  const cx = initial.x + initial.width / 2;
+  await page.mouse.move(cx, initial.y + initial.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(cx, initial.y - 120, { steps: 4 });
+  await reading('reading_history');
+  const during = await sample();
+  await render([older, ...messages, stream(1800)]);
+  await page.waitForFunction(extent => document.querySelector('.timeline-viewport').scrollHeight > extent, during.extent);
+  await page.mouse.move(cx, initial.y + initial.height, { steps: 6 });
+  await page.mouse.up(); await frames();
+  const end = await sample();
+  const finalReading = await page.locator('.timeline-capture').getAttribute('data-reading');
+  report.observations.growingDrag = { during, end, finalReading };
+
+  assert.deepEqual(persisted, anchor);
+  assert.deepEqual(savedAfterReplay, anchor);
+  assert.equal(restored.key, anchor.entry_key);
+  assert.ok(Math.abs(restored.offset - anchor.offset) <= 1);
+  assert.equal(replayReading, 'reading_history');
+  report.cases.push({ name: '刷新后部分回放暂时触底仍保留持久锚点，后续内容到齐恢复原偏移', passed: true });
+  assert.deepEqual(automatic.states, ['following']);
+  assert.ok(automatic.atEnd && automatic.top > automatic.written);
+  report.cases.push({ name: '自动回底后立即增长，不因延迟的 scroll 暂停跟随', passed: true });
+  assert.ok(end.extent > during.extent && end.extent - end.top - end.height <= 1);
+  assert.equal(finalReading, 'following_latest');
+  report.cases.push({ name: '按住滑块期间流式增长，拖到底到达新末尾并恢复跟随', passed: true });
   assert.deepEqual(report.pageErrors, []);
   report.passed = true;
 } catch (error) {

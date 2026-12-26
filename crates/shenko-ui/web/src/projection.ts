@@ -565,7 +565,7 @@ export interface BuildManifest {
   schema_version: 1;
   upstream: { repository: string; commit: string; lock_sha256: string };
   packages: string[];
-  compiled_families: string[];
+  compiled_families?: string[];
   compiler: BuildCompilerFacts;
 }
 

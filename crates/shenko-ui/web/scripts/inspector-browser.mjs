@@ -214,6 +214,38 @@ try {
   report.actualBrowserCommandLine = (await browserCDP.send('Browser.getBrowserCommandLine')).arguments;
   await browserCDP.detach();
 
+  // 独立页面用真实按下建立捕获，再在同一 JS 任务内派发移动、回拖和释放，
+  // 确保受控属性来不及重绘。下方常规场景仍逐条要求全部输入可信。
+  const rapid = await browser.newPage({ viewport: { width: 1440, height: 920 }, locale: 'en-US' });
+  rapid.on('pageerror', error => report.pageErrors.push({ name: 'rapid-return', error: error.message }));
+  try {
+    await rapid.goto(url, { waitUntil: 'networkidle' });
+    await open(rapid);
+    const before = await geometry(rapid);
+    const handle = rapid.locator(selector);
+    const box = await handle.boundingBox();
+    await rapid.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await handle.evaluate(el => el.addEventListener('pointerdown', e => { window.resizeStart = e; }, { once: true }));
+    await rapid.mouse.down();
+    await handle.evaluate(el => {
+      const start = window.resizeStart;
+      for (const [type, dx] of [['pointermove', 80], ['pointermove', 0], ['pointerup', 0]]) {
+        el.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: start.pointerId,
+          pointerType: start.pointerType, isPrimary: true, buttons: type === 'pointerup' ? 0 : 1,
+          clientX: start.clientX + dx, clientY: start.clientY }));
+      }
+    });
+    await rapid.mouse.up();
+    await settle(rapid);
+    const after = await geometry(rapid);
+    report.sameTaskReturn = { input: 'native down, synthetic move/move/up', before, after };
+    near(Number(after.stored), before.lens.width, '快速回拖后保存原宽度');
+    near(after.lens.width, Number(after.stored), '释放后的 DOM 与持久宽度一致');
+    await rapid.reload({ waitUntil: 'networkidle' });
+    await open(rapid);
+    report.sameTaskReturn.restored = await expectWidth(rapid, after.lens.width, '刷新后宽度不回跳');
+  } finally { await rapid.close(); }
+
   await runCase('desktop-public-pointer-keyboard-and-pixel-bounds', async (page, item) => {
     await open(page);
     await page.locator('.lens-body').getByText('启动时序对照表', { exact: true }).waitFor();

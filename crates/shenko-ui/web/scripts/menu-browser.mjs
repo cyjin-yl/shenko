@@ -99,6 +99,37 @@ try {
     await snapshot('hold');
     assert.equal(await context.getAttribute('aria-controls'), await menu.getAttribute('id'));
     await key('Escape'); await menu.waitFor({ state: 'hidden' });
+
+    await slot.hover();
+    const more = await trigger.boundingBox();
+    const finger = { ...point, x: Math.floor(more.x + more.width / 2), y: Math.floor(more.y + more.height / 2) };
+    await slot.evaluate(el => {
+      window.menuOpens = [];
+      for (const name of ['widget-cm-trigger', 'widget-menu-trigger']) {
+        const button = el.querySelector('.' + name);
+        new MutationObserver(records => {
+          for (const record of records) if (record.oldValue !== 'true' && button.getAttribute('aria-expanded') === 'true') window.menuOpens.push(name);
+        }).observe(button, { attributeFilter: ['aria-expanded'], attributeOldValue: true });
+      }
+    });
+    const press = () => touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [finger] });
+    const release = () => touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    await press();
+    await page.waitForTimeout(650);
+    assert.equal(await context.getAttribute('aria-expanded'), 'true');
+    await release();
+    await page.waitForTimeout(150);
+    const opens = await page.evaluate(() => window.menuOpens);
+    console.log('长按更多后松手', opens, await menu.count());
+    assert.deepEqual(opens, ['widget-cm-trigger']);
+    assert.equal(await menu.count(), 1);
+    assert.equal(await context.getAttribute('aria-controls'), await menu.getAttribute('id'));
+    await key('Escape'); await menu.waitFor({ state: 'hidden' });
+    await slot.hover(); await press(); await release();
+    await menu.waitFor();
+    assert.equal(await trigger.getAttribute('aria-controls'), await menu.getAttribute('id'));
+    assert.deepEqual(await page.evaluate(() => window.menuOpens), ['widget-cm-trigger', 'widget-menu-trigger']);
+    await key('Escape'); await menu.waitFor({ state: 'hidden' });
   } finally { await touch.detach(); }
 
   const edge = await page.locator('.widget-head-bar:visible').evaluateAll(nodes => {

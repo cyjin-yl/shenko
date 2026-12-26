@@ -43,27 +43,38 @@ function attach(viewport: HTMLElement, policy: Policy, setScrollable: (value: bo
     const extent = x ? 'scrollWidth' : 'scrollHeight';
     const size = x ? 'clientWidth' : 'clientHeight';
     const dimension = x ? 'width' : 'height';
-    let start: { offset: number; scale: number } | undefined;
-    let scale = 0;
+    const measure = () => {
+      const range = Math.max(0, viewport[extent] - viewport[size]);
+      const style = getComputedStyle(track);
+      const inset = parseFloat(x ? style.paddingLeft : style.paddingTop);
+      const available = Math.max(0, track[size] - inset - parseFloat(x ? style.paddingRight : style.paddingBottom));
+      const length = Math.min(available, Math.max(18, available * viewport[size] / (viewport[extent] || 1)));
+      const rtl = x && getComputedStyle(viewport).direction === 'rtl';
+      return { range, inset, length, travel: available - length, rtl };
+    };
+    let start: { pointer: number; length: number; grip: number } | undefined;
     drags.set(thumb, event => {
-      if (event.phase === 'start') start = { offset: viewport[offset], scale };
-      if (start && event.phase !== 'cancel') viewport[offset] = start.offset + (x ? event.totalX : event.totalY) * start.scale;
+      if (event.phase === 'start') {
+        const box = thumb.getBoundingClientRect();
+        const length = box[dimension];
+        const grip = x ? event.ratioX : event.ratioY;
+        start = { pointer: (x ? box.left : box.top) + grip * length, length, grip };
+      } else if (start && event.phase !== 'cancel') {
+        // 输入位移基于按下时的尺寸。内容可在两次采样之间增长，按当前轨道和抓取点重新定位。
+        const { range, inset, length, travel, rtl } = measure();
+        const box = track.getBoundingClientRect();
+        const pointer = start.pointer + (x ? event.totalX : event.totalY) * start.length;
+        const left = pointer - (x ? box.left : box.top) - inset - start.grip * length;
+        if (travel > 0) viewport[offset] = (rtl ? left - travel : left) * range / travel;
+      }
       if (event.phase === 'cancel' || event.phase === 'end') start = undefined;
     });
     return { thumb, track, update() {
-      const range = viewport[extent] - viewport[size];
+      const { range, length, travel, rtl } = measure();
       track.style.visibility = range > 0 ? 'visible' : 'hidden';
       if (range <= 0) return;
-      const style = getComputedStyle(track);
-      const padding = x ? parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
-        : parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
-      const available = Math.max(0, track[size] - padding);
-      const length = Math.min(available, Math.max(18, available * viewport[size] / viewport[extent]));
-      const travel = available - length;
-      const rtl = x && getComputedStyle(viewport).direction === 'rtl';
       const position = Math.max(0, Math.min(1, (rtl ? -1 : 1) * viewport[offset] / range));
       const delta = travel * position * (rtl ? -1 : 1);
-      scale = travel ? range * length / travel : 0;
       thumb.style[dimension] = `${length}px`;
       thumb.style.transform = `translate${x ? 'X' : 'Y'}(${delta}px)`;
     } };
@@ -97,9 +108,22 @@ function attach(viewport: HTMLElement, policy: Policy, setScrollable: (value: bo
     notify();
     return { kind: 'dispatched' } as const;
   };
+  // 浏览器会合并同一帧的滚动通知。只认最近一次程序写入后实际落到的位置，
+  // 后续手势改变了位置时仍按用户滚动处理。内容增长会改变底部，不能用它识别写入。
+  let writtenTop: number | undefined;
+  function programmatic(method: HTMLElement['scrollTo']): HTMLElement['scrollTo'] {
+    return (leftOrOptions?: number | ScrollToOptions, top?: number) => {
+      const before = viewport.scrollTop;
+      if (typeof leftOrOptions === 'number') method(leftOrOptions, top!);
+      else method(leftOrOptions);
+      if (reading && viewport.scrollTop !== before) writtenTop = viewport.scrollTop;
+    };
+  }
+  const scrollTo = programmatic(viewport.scrollTo.bind(viewport));
+  const scrollBy = programmatic(viewport.scrollBy.bind(viewport));
   const jumpToEnd = () => {
     if (reading) following = 'following';
-    viewport.scrollTop = viewport.scrollHeight;
+    scrollTo({ top: viewport.scrollHeight });
     requestStatus = atEnd() ? 'applied' : 'rejected';
     notify();
     return { kind: 'dispatched' } as const;
@@ -111,7 +135,8 @@ function attach(viewport: HTMLElement, policy: Policy, setScrollable: (value: bo
     notify();
   };
   const onScroll = () => {
-    if (reading) following = atEnd() ? 'following' : 'paused';
+    if (reading && viewport.scrollTop !== writtenTop) following = atEnd() ? 'following' : 'paused';
+    writtenTop = undefined;
     viewport.toggleAttribute('data-scrolling', true);
     window.clearTimeout(idle);
     idle = window.setTimeout(() => { viewport.removeAttribute('data-scrolling'); notify(); }, 150);
@@ -136,7 +161,7 @@ function attach(viewport: HTMLElement, policy: Policy, setScrollable: (value: bo
   viewport.addEventListener('focus', notify);
   viewport.addEventListener('blur', notify);
   const methods = {
-    scrollTo: viewport.scrollTo.bind(viewport), scrollBy: viewport.scrollBy.bind(viewport),
+    scrollTo, scrollBy,
     getScrollElement: () => viewport, getViewport: () => viewport,
   };
   const exposed = {

@@ -25,6 +25,9 @@ export function bindContextMenuInput(target: HTMLElement, show: (x: number, y: n
   function openContact(point: NonNullable<typeof contact>) {
     cancel();
     if (!target.isConnected) return;
+    // 把本次接触从嵌套按钮交给上下文触发器。按钮收到 lostpointercapture
+    // 或目标外的 pointerup 后正常取消按压，不会提交第二个菜单。
+    target.setPointerCapture(point.id);
     show(point.x, point.y, false);
     suppress = { id: point.id, click: true, context: true };
   }

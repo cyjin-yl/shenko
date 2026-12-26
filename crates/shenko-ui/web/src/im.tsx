@@ -562,7 +562,7 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
         if (target === row) row.tabIndex = -1;
         const bounds = target.getBoundingClientRect();
         const viewportBounds = surface.getBoundingClientRect();
-        surface.scrollTop += bounds.top - viewportBounds.top - Math.max(0, (surface.clientHeight - bounds.height) / 2);
+        this.viewport.scrollBy({ top: bounds.top - viewportBounds.top - Math.max(0, (surface.clientHeight - bounds.height) / 2) });
         target.focus({ preventScroll: true });
         this.readingAnchor = this.captureAnchor();
         this.lastScrollTop = surface.scrollTop;
@@ -691,9 +691,9 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
         && snapshot.node?.dataset.messageKey === snapshot.key
         ? snapshot.node : snapshot.key === undefined ? undefined : this.messageByKey(snapshot.key);
       if (target && snapshot.offset !== undefined) {
-        element.scrollTop += target.getBoundingClientRect().top
-          - element.getBoundingClientRect().top - snapshot.offset;
-      } else element.scrollTop = snapshot.scrollTop;
+        this.viewport?.scrollBy({ top: target.getBoundingClientRect().top
+          - element.getBoundingClientRect().top - snapshot.offset });
+      } else this.viewport?.scrollTo({ top: snapshot.scrollTop });
     }
     this.lastScrollTop = element.scrollTop;
   }

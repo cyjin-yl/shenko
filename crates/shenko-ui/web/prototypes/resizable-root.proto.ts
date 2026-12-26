@@ -25,7 +25,8 @@ export default definePrototype({
       // 与上游按距离比较的运算顺序一致，直接计算中点会在边界舍入到另一侧。
       const next = requested - high > 100 - requested ? 100
         : requested < low ? low : requested > high ? high : requested;
-      if (next !== run.get(props.primary)) run.emit(sizesChange, { sizes: [next, 100 - next] });
+      // 同帧回拖时受控值可能仍是起点，提交前必须覆盖已排队的中间提案。
+      if (commit || next !== run.get(props.primary)) run.emit(sizesChange, { sizes: [next, 100 - next] });
       if (commit) run.emit(sizesCommit, { sizes: [next, 100 - next] });
       return true;
     });

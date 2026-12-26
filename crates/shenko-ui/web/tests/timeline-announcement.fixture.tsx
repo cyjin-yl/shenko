@@ -2,13 +2,17 @@ import * as React from 'react';
 import { createRoot } from 'react-dom/client';
 import { ScrollBox, MessageRoot, ReadingViewport, type ReadingViewportHandle } from '../src/ui-kit';
 import { TimelineSurface } from '../src/timeline-surface';
-import type { TimelinePart, UiNode, UiProjection } from '../src/projection';
+import { readDisplayState, saveReadingAnchor } from '../src/reading-state';
+import { applyDisplayIntent, ReadingPlace } from '../src/ui-preferences';
+import type { ReadingAnchor, TimelinePart, UiNode, UiProjection, UiState } from '../src/projection';
 import '../../src/static/proto-ui-style.css';
 import '../src/app.css';
 
 declare global {
   interface Window {
     renderTimeline: (entries: UiNode[]) => void;
+    savePlace: (anchor: ReadingAnchor) => void;
+    readPlace: () => ReadingAnchor | null | undefined;
     readingRef: ReadingViewportHandle | null;
   }
 }
@@ -87,16 +91,18 @@ function projection(node: UiNode): UiProjection {
 }
 
 function Fixture({ entries }: { entries: UiNode[] }) {
-  const [reading, setReading] = React.useState('following_latest');
+  const [reading, setReading] = React.useState(state.display.reading);
   const node = timelineNode(entries, reading);
+  node.props.anchor = state.display.anchor;
   return <>
     <button id="focus-anchor" type="button">Focus anchor</button>
     <TimelineSurface
       node={node}
       projection={projection(node)}
       emit={(_, action, payload) => {
-        if (action === 'timeline.reading' && typeof payload?.state === 'string') setReading(payload.state);
-        if (action === 'timeline.latest') setReading('following_latest');
+        if (action === 'timeline.reading' || action === 'timeline.latest') {
+          applyDisplayIntent(state, action, payload ?? {}, () => setReading(state.display.reading), place);
+        }
       }}
       onOpenWork={() => {}}
     />
@@ -115,5 +121,10 @@ function render(entries: UiNode[]) {
   root.render(<Fixture entries={entries} />);
 }
 
+const saved = readDisplayState(localStorage);
+const state = { display: { reading: saved.reading, anchor: saved.anchor ?? undefined, new_count: 0, scroll_request: 0 } } as UiState;
+const place = new ReadingPlace(() => {}, () => {});
+window.savePlace = anchor => { place.settle(); saveReadingAnchor(localStorage, anchor); };
+window.readPlace = () => readDisplayState(localStorage).anchor;
 window.renderTimeline = render;
 render([]);
