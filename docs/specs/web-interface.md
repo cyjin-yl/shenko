@@ -339,7 +339,7 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 （`adapter-react`、`prototypes-shadcn`、`cli`）的版本，以及每一部分怎样实现。
 这里只写规则；历次升级的事实在 Git 历史与 `docs/evidence/`。
 
-**自己的控件。** `own_prototypes` 中的十三个文件用 0.4 author API 编写，覆盖按钮、开关、折叠行（root/trigger/content）、消息气泡、连接状态、Tree（Root、Item、Group）和 Resizable（Root、Panel、Handle）。
+**自己的控件。** `own_prototypes` 中的文件用 0.4 author API 编写，覆盖按钮、开关、折叠行（root/trigger/content）、消息气泡、连接状态、Tree（Root、Item、Group）、Resizable（Root、Panel、Handle）、消息容器、滑块和四个滚动视口。
 
 - 按钮、开关和折叠行的行为来自上游 base（`asButton`、`asToggle`、`asCollapsible*`）：按压、焦点、键盘、
   无障碍名称与展开状态都由它负责。这些文件只声明样式。Tree 和 Resizable 的行为按决定 0010 §5 移植。
@@ -353,7 +353,7 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 
 **上游 family。** 目标是所有组件都由 0.4 alpha compiler 预编译。Input、Textarea、Card、ToggleGroup、Liquid Glass Button 和 Tabs 已走编译产物。Tabs 的 Root、List 用 shadcn，Trigger 用官方 Base，三者共用同一份 Base 上下文。Root、List 显式选择 `rhea`，Trigger 的外观由 `.scope-item` 与 `aria-selected` 决定。
 
-仍用 Adapter 的四个家族及原始诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。其中四个本地视口源由 `realisation.adapted_variants` 记录摘要，仍由各自的 ScrollArea 和 MessageScroller 管理。`compiler.runtime_imported` 只表示浏览器没有加载编译器本体，`adoption.runtime` 单独记录浏览器是否导入 React Adapter。同一个 family 的部件不能一半编译、一半走 adapter，因为它们共享上下文。
+固定提交上旧入口的编译诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。ScrollArea 的 Root、Scrollbar 直接编译 shadcn 源码，Thumb 用 `view.axis`，四个视口和 MessageRoot 均由 `realisation.compiled` 记录。`view.scroll` 只接受单轴，无法声明 `endFollow`。因此视口按原型公开的轴和跟随策略接入 `@proto.ui/module-scroll` 的 `createWebScrollSurfaceHost`。消息视口设 `anchor: off`，时间线与 IM 按稳定键恢复位置，宿主只管跟随与滚动条。其余 Adapter 家族以 `realisation.adapter` 为准。`compiler.runtime_imported` 只表示浏览器没有加载编译器本体，`adoption.runtime` 单独记录浏览器是否导入 React Adapter。同一个 family 的部件不能一半编译、一半走 adapter，因为它们共享上下文。
 adapter 的焦点范围只认识 adapter 控件，所以编译控件不放进 adapter 的抽屉或对话框；
 模态面板用浏览器原生 `<dialog>`（`ui-kit.tsx` 的 `Sheet`）：焦点留在面板内、页面不可操作、
 Esc 关闭、焦点归还，都由浏览器负责。

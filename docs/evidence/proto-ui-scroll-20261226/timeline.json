@@ -1,0 +1,119 @@
+{
+  "scope": "Real TimelineSurface in Chromium with controlled committed and streamed props; no model, AT or long-run claim.",
+  "upstreamCommit": "f947e99011c27538c52c9c0e695da574ff7b63d3",
+  "command": "/work/node/bin/node /work/node/bin/node /work/source/crates/shenko-ui/web/scripts/timeline-browser.mjs",
+  "browserVersion": "159.0.8154.112",
+  "cases": [
+    {
+      "name": "committed content produces one bounded announcement",
+      "passed": true
+    },
+    {
+      "name": "streamed tokens do not expand or replace the live announcement and do not steal focus",
+      "passed": true
+    },
+    {
+      "name": "a new committed round updates the bounded announcement without stealing focus",
+      "passed": true
+    },
+    {
+      "name": "repeated committed identity is coalesced without another live-region mutation",
+      "passed": true
+    },
+    {
+      "name": "滚轮离底后追加、流式增长与前插保留阅读锚点，回底恢复跟随",
+      "passed": true
+    },
+    {
+      "name": "键盘翻页、End、滑块拖拽和回到最新",
+      "passed": true
+    },
+    {
+      "name": "触摸翻阅历史后继续流入不抢回底部",
+      "passed": true
+    },
+    {
+      "name": "双轴横拖保持纵向位置，内容变窄收起横条，高度变化时重算滑块",
+      "passed": true
+    }
+  ],
+  "observations": {
+    "firstAnnouncement": "Committed content from round 1",
+    "secondAnnouncement": "Committed content from round 2",
+    "announcementLengths": [
+      30,
+      30
+    ],
+    "repeatedIdentityMutations": 0,
+    "focusAfterUpdates": "focus-anchor",
+    "fixtureJsSha256": "759a6d29ec51e6e95af2e86066e453e044521c92bdda1d55c6e22323a3f69099",
+    "fixtureCssSha256": "ab28e7755d631661a1145d999dde362fa06ed1f87fe991c1035be1e0dd1cc49c",
+    "fixtureHtmlSha256": "9f73e5eb6d334b11f3208a308128dcdf6c0f13da6d7f86ea7a9371fa14c22818",
+    "observerSha256": "e4b344013445e24180d1476a5ebe368af60b6ef7cfce68ed0809e7a653ebcafc",
+    "reading": {
+      "held": {
+        "key": "row-13",
+        "offset": -93,
+        "top": 2358,
+        "extent": 3488,
+        "height": 480
+      },
+      "appended": {
+        "key": "row-13",
+        "offset": -93,
+        "top": 2358,
+        "extent": 3843,
+        "height": 480
+      },
+      "grown": {
+        "key": "row-13",
+        "offset": -93,
+        "top": 2358,
+        "extent": 4394,
+        "height": 480
+      },
+      "prepended": {
+        "key": "row-13",
+        "offset": -92.75,
+        "top": 2765,
+        "extent": 4801,
+        "height": 480
+      }
+    },
+    "dragged": {
+      "key": "row-16",
+      "offset": 14.25,
+      "top": 3171,
+      "extent": 5353,
+      "height": 480
+    },
+    "touched": {
+      "key": "stream",
+      "offset": -698.75,
+      "top": 4568,
+      "extent": 5641,
+      "height": 480
+    },
+    "twoAxes": {
+      "x": {
+        "x": 2,
+        "y": 661,
+        "width": 102.328125,
+        "height": 4
+      },
+      "y": {
+        "x": 314,
+        "y": 509,
+        "width": 4,
+        "height": 49
+      },
+      "offsets": [
+        313,
+        0
+      ]
+    }
+  },
+  "pageErrors": [],
+  "cleanupErrors": [],
+  "passed": true
+}
