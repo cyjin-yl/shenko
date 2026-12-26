@@ -8,10 +8,7 @@
     "@proto.ui/prototypes-shadcn@0.4.0-alpha.0",
     "@proto.ui/cli@0.4.0-alpha.0"
   ],
-  "adopted_families": [
-    "context-menu",
-    "dropdown"
-  ],
+  "adopted_families": [],
   "adapted_variants": {},
   "own_prototypes": [
     "button",
@@ -32,7 +29,17 @@
     "scroll-viewport-y",
     "scroll-viewport-x",
     "scroll-viewport-both",
-    "reading-viewport"
+    "reading-viewport",
+    "menu-root",
+    "menu-panel",
+    "menu-item",
+    "context-menu-trigger",
+    "context-menu-content",
+    "dropdown-trigger",
+    "dropdown-content",
+    "dropdown-group",
+    "dropdown-label",
+    "dropdown-separator"
   ],
   "upstream_prototypes": [
     {
@@ -122,6 +129,6 @@
   ],
   "compiler": {
     "status": "compiled",
-    "note": "The pinned 0.4 compiler builds Shenko controls, Tree, Resizable, Input, Textarea, Card, ToggleGroup, Tabs (shadcn Root and List, Base Trigger), Liquid Glass Button, ScrollArea and MessageScroller. The remaining runtime families are listed in realisation.adapter."
+    "note": "All Shenko and upstream Prototypes are compiled by the pinned 0.4 compiler. No browser family uses the runtime adapter."
   }
 }

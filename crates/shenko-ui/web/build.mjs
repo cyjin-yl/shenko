@@ -79,8 +79,6 @@ const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest(
 const actualLock = sha256(join(sourceRoot, 'pnpm-lock.yaml'));
 if (actualLock !== pin.lock_sha256) throw new Error('Proto-UI pnpm-lock.yaml does not match the reviewed pin');
 const sourceAssets = [
-  'packages/adapters/react/dist/index.js',
-  ...pin.adopted_families.map((family) => `packages/prototypes/shadcn/dist/${family}/index.js`),
   'packages/cli/bin/proto-ui.js',
   'packages/cli/dist/services/proto-style-css.js',
   'packages/cli/src/generated/draft-family-style-tokens.ts',
@@ -198,49 +196,34 @@ const upstreamPath = (file) => relative(sourceRoot, resolve(webRoot, file)).spli
 const upstreamPaths = Object.keys(inputs).map(upstreamPath);
 const upstreamSourceInputs = upstreamPaths.filter((relativeInput) => {
   // Compiled Prototypes import the compiler's small support modules, which
-  // upstream publishes as source. They share no state with the adapter's core.
+  // upstream publishes as source.
   return /^packages\/(?:[^/]+\/)+src\//.test(relativeInput)
     && !relativeInput.startsWith('packages/compiler/src/support/');
 });
 if (upstreamSourceInputs.length) {
   throw new Error(`Browser graph bypassed the pinned public package exports: ${upstreamSourceInputs.join(', ')}`);
 }
-// 从实际模块图核对编译边界。编译后的组件及其依赖不得加载解释器，
-// 只有 pin 逐一列出的未迁移家族还能通过应用入口使用 adapter。
-const isRuntime = (file) => /^packages\/(?:adapters\/react|runtime)\//.test(upstreamPath(file))
-  || /(?:^|\/)node_modules\/@proto\.ui\/(?:adapter-react|runtime)\//.test(file);
-// 同时覆盖视口的宿主绑定，防止通过手势包间接带回解释器。
-const compiledInputs = new Set(Object.keys(inputs).filter((file) =>
-  file.startsWith('generated/prototypes/') || file === 'src/scroll.tsx'));
-for (const file of compiledInputs) {
-  for (const dependency of inputs[file].imports) {
-    // support 及其宿主模块从 core 导入工具函数，生成组件本身不应直接导入 core。
-    if (file.startsWith('generated/prototypes/') && dependency.original === '@proto.ui/core') {
-      throw new Error(`Unexpected core import from compiled component: ${file}`);
-    }
-    if (!dependency.external) compiledInputs.add(dependency.path);
-  }
+// 入口来自 pin。所有家族都已迁移，因此整个浏览器图中的解释器输入数必须为零，
+// 包括应用包装组件、分块和间接依赖，不能只检查 generated 的直接导入。
+if (pin.adopted_families.length || Object.keys(pin.adapted_variants).length) {
+  throw new Error('All Proto-UI families must be compiled');
 }
-const compiledRuntimeInputs = [...compiledInputs].filter(isRuntime);
-const forbidden = pin.adopted_families.length ? compiledRuntimeInputs : Object.keys(inputs).filter(isRuntime);
-if (forbidden.length) throw new Error(`Unexpected Proto-UI runtime in browser graph: ${forbidden.join(', ')}`);
-for (const name of pin.own_prototypes) {
-  const component = name.split('-').map(part => part[0].toUpperCase() + part.slice(1)).join('');
-  if (!inputs[`generated/prototypes/${component}.ts`]) throw new Error(`Missing compiled component: ${name}`);
-}
-if (upstreamPaths.some(path => /^packages\/prototypes\/(base|shadcn)\/dist\/tree\//.test(path))) {
-  throw new Error('Unexpected runtime Tree in browser graph');
-}
-if (upstreamPaths.some(path => /^packages\/prototypes\/(base|shadcn)\/dist\/resizable\//.test(path))) {
-  throw new Error('Unexpected runtime Resizable in browser graph');
-}
-if (upstreamPaths.some(path => /^packages\/prototypes\/(base|shadcn)\/dist\/(scroll-area|message-scroller)\//.test(path))) {
-  throw new Error('Unexpected runtime ScrollArea or MessageScroller in browser graph');
-}
-for (const { family, component } of pin.upstream_prototypes) {
-  if (!inputs[`generated/prototypes/${component}.ts`] || upstreamPaths.some((path) =>
-    path.startsWith(`packages/prototypes/shadcn/dist/${family}/`))) {
-    throw new Error(`Expected only compiled browser inputs for ${family}/${component}`);
+const compiledRuntimeInputs = Object.keys(inputs).filter(file =>
+  /^packages\/(?:adapters|runtime)\//.test(upstreamPath(file)) ||
+  /(?:^|\/)node_modules\/@proto\.ui\/(?:adapter-[^/]+|runtime)\//.test(file));
+if (compiledRuntimeInputs.length) throw new Error(`Unexpected Proto-UI runtime: ${compiledRuntimeInputs.join(', ')}`);
+// 旧版 Base、shadcn 组件入口会绕过生成代码。支持模块不属于这些组件包。
+const legacy = upstreamPaths.filter(path => /^packages\/prototypes\/(?:base|shadcn)\/dist\//.test(path));
+if (legacy.length) throw new Error(`Unexpected legacy prototype inputs: ${legacy.join(', ')}`);
+const components = [
+  ...pin.own_prototypes.map(name => name.split('-').map(part => part[0].toUpperCase() + part.slice(1)).join('')),
+  ...pin.upstream_prototypes.map(({ component }) => component),
+];
+for (const component of components) {
+  const input = inputs[`generated/prototypes/${component}.ts`];
+  if (!input) throw new Error(`Missing compiled component: ${component}`);
+  if (input.imports.some(dep => /^@proto\.ui\/(?:core|hooks)$/.test(dep.original))) {
+    throw new Error(`Unexpected core or hooks import from compiled component: ${component}`);
   }
 }
 const modules = Object.keys(bundle.metafile.outputs)
@@ -316,17 +299,11 @@ const manifest = {
         source_sha256: sha256(join(sourceRoot, source)),
       })),
     ],
-    adapter: pin.adopted_families.map((family) => ({ family })),
-    adapted_variants: Object.entries(pin.adapted_variants).map(([prototype, family]) => {
-      const source = `prototypes/${prototype}.proto.ts`;
-      if (!inputs[source] || !pin.adopted_families.includes(family)) {
-        throw new Error(`Unexpected adapted viewport: ${source}`);
-      }
-      return { prototype, family, source, source_sha256: sha256(join(webRoot, source)) };
-    }),
+    adapter: [],
+    adapted_variants: [],
   },
   adoption: {
-    runtime: upstreamPaths.includes('packages/adapters/react/dist/index.js') ? '@proto.ui/adapter-react' : null,
+    runtime: null,
     browser_inputs: Object.keys(inputs).length,
     compiled_runtime_inputs: compiledRuntimeInputs,
     style_profile: 'rhea (explicit); no Shadow split profile',

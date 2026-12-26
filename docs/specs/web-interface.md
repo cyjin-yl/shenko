@@ -333,13 +333,13 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 用 adapter 放进上表的 slot，同一份界面可被不同宿主渲染。
 
 <a id="6-compiler-mode"></a>
-## 6. Proto-UI 0.4 预编译与剩余运行时依赖
+## 6. Proto-UI 0.4 原生预编译
 
 `web/upstream-pin.json` 记录当前采用的 Proto-UI 提交、锁文件摘要、三个公开入口
 （`adapter-react`、`prototypes-shadcn`、`cli`）的版本，以及每一部分怎样实现。
 这里只写规则；历次升级的事实在 Git 历史与 `docs/evidence/`。
 
-**自己的控件。** `own_prototypes` 中的文件用 0.4 author API 编写，覆盖按钮、开关、折叠行（root/trigger/content）、消息气泡、连接状态、Tree（Root、Item、Group）、Resizable（Root、Panel、Handle）、消息容器、滑块和四个滚动视口。
+**自己的控件。** `own_prototypes` 中的文件用 0.4 author API 编写，覆盖按钮、开关、折叠行（root/trigger/content）、消息气泡、连接状态、Tree（Root、Item、Group）、Resizable（Root、Panel、Handle）、消息容器、滑块、四个滚动视口和画板菜单。
 
 - 按钮、开关和折叠行的行为来自上游 base（`asButton`、`asToggle`、`asCollapsible*`）：按压、焦点、键盘、
   无障碍名称与展开状态都由它负责。这些文件只声明样式。Tree 和 Resizable 的行为按决定 0010 §5 移植。
@@ -353,8 +353,11 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 
 **上游 family。** 目标是所有组件都由 0.4 alpha compiler 预编译。Input、Textarea、Card、ToggleGroup、Liquid Glass Button 和 Tabs 已走编译产物。Tabs 的 Root、List 用 shadcn，Trigger 用官方 Base，三者共用同一份 Base 上下文。Root、List 显式选择 `rhea`，Trigger 的外观由 `.scope-item` 与 `aria-selected` 决定。
 
-固定提交上旧入口的编译诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。ScrollArea 的 Root、Scrollbar 直接编译 shadcn 源码，Thumb 用 `view.axis`，四个视口和 MessageRoot 均由 `realisation.compiled` 记录。`view.scroll` 只接受单轴，无法声明 `endFollow`。因此视口按原型公开的轴和跟随策略接入 `@proto.ui/module-scroll` 的 `createWebScrollSurfaceHost`。消息视口设 `anchor: off`，时间线与 IM 按稳定键恢复位置，宿主只管跟随与滚动条。其余 Adapter 家族以 `realisation.adapter` 为准。`compiler.runtime_imported` 只表示浏览器没有加载编译器本体，`adoption.runtime` 单独记录浏览器是否导入 React Adapter。同一个 family 的部件不能一半编译、一半走 adapter，因为它们共享上下文。
-adapter 的焦点范围只认识 adapter 控件，所以编译控件不放进 adapter 的抽屉或对话框；
+固定提交上旧入口的编译诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。ScrollArea 的 Root、Scrollbar 直接编译 shadcn 源码，Thumb 用 `view.axis`，四个视口和 MessageRoot 均由 `realisation.compiled` 记录。`view.scroll` 只接受单轴，无法声明 `endFollow`。因此视口按原型公开的轴和跟随策略接入 `@proto.ui/module-scroll` 的 `createWebScrollSurfaceHost`。消息视口设 `anchor: off`，时间线与 IM 按稳定键恢复位置，宿主只管跟随与滚动条。
+
+**画板菜单。** Playground 的右键菜单与操作下拉菜单都由原生 0.4 组件实现。宿主提供指针与长按坐标、键盘输入和标签的小写 UTF-16 编码。各 Root 独立处理焦点、选择和 400 ms 的键入缓冲。菜单支持首尾、上下方向键、Enter、Escape、Tab 和外部按压。右键菜单使用视口坐标，下拉菜单对齐触发器末端并留出 4 px。两者均保留边界避让和菜单的可访问关系。移植依据见决定 0010 §5。
+
+构建检查整个浏览器依赖图。`realisation.adapter` 为空，`adoption.runtime` 为 `null`，编译器本体仅在构建时运行。
 模态面板用浏览器原生 `<dialog>`（`ui-kit.tsx` 的 `Sheet`）：焦点留在面板内、页面不可操作、
 Esc 关闭、焦点归还，都由浏览器负责。
 
@@ -430,7 +433,7 @@ Esc 关闭、焦点归还，都由浏览器负责。
 
 若最新主线导致必要功能失败，保留上一健康运行版本，明确升级阻断与修复计划，不能伪写“已升级”。“每次追主线”是开发与更新管理要求，运行中的自主升级仍走候选 generation、验证和原子激活。
 
-应用的领域模型、交互状态、无障碍语义和设计 token 与 renderer 分开；UiProjection 提供语义组件、事件、布局约束和资源引用。当前 React/runtime adapter 实现投影，未来 compiler adapter 接收同一应用语义并返回编译产物。只允许边界层依赖不稳定 compiler API；不在各页面散布其内部实现细节。
+应用的领域模型、交互状态、无障碍语义和设计 token 与 renderer 分开；UiProjection 提供语义组件、事件、布局约束和资源引用。当前由 React 与预编译的组件实现投影。只允许边界层依赖不稳定 compiler API；不在各页面散布其内部实现细节。
 
 compiler 迁移门槛包括状态一致、事件/焦点、SSR/离线静态部署需求、插件 UI、CSP、无障碍、国际化与主题回归。不能假设 compiler 必然更快更小，届时比较实际构建和运行成本。
 

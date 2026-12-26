@@ -68,7 +68,7 @@ Crater 用 Node 24.22.1、pnpm 10.32.1、固定提交 `f947e99011c27538c52c9c0e6
 
 只修复旧语法不足以完成迁移。固定版本 `packages/compiler/src/producer.ts` 要求 `definePrototype` 解析到 `@proto.ui/core/authoring`，否则报 `PUI_COMPILER_MISSING [producer/authoring-origin]`。隔离副本中修正首批诊断后，Resizable 三个入口与四个视口到达这条拒绝规则。Tree 在更早阶段还会遇到旧 Toggle 读取 `stateHandles` 的类型错误。生产构建不修改 vendor。
 
-移植后共有 25 个编译入口，其中 13 个由 Shenko 编写，12 个来自上游。ScrollArea、MessageScroller、ContextMenu 和 Dropdown 仍使用 Adapter。
+整合后共有 43 个编译入口，其中 29 个由 Shenko 编写，14 个来自上游。浏览器依赖图禁止引入 Adapter、runtime 和旧版 Base、shadcn 组件。
 
 ### Tree
 
@@ -93,3 +93,33 @@ Crater 用 Node 24.22.1、pnpm 10.32.1、固定提交 `f947e99011c27538c52c9c0e6
 | `packages/prototypes/shadcn/src/resizable/resizable.proto.ts` | `373fe76305173b5a0745d82de7e3c6ab6491e64174f608ffe7122dbea8d0d312` |
 
 左栏常驻，右栏可收至零。两个展开区间的交集与折叠点构成可行位置，恰好等距时选展开位置。固定版本的 Web 编译目标要求 `view.axis` 的输入和测量属于同一个部件。Handle 用实测宽度把 `totalX` 还原为 CSS px，再按两栏净宽换算百分比。净宽作为 `epoch`，分隔条自身尺寸变化由 `cancel-on-extent-change` 处理。取消不发布 `sizesCommit`。Handle 直接接收禁用状态、净宽和分隔条宽度。刷新时 Root 可能先释放上下文，Handle 在失焦清理时仍可从自身属性读取轴输入所需的状态。按钮内嵌套的 `requestSizes` 入队后保留焦点交还意图，宽度偏好仍只在对应的提交事件中保存。
+
+### Playground 的 ContextMenu 和 Dropdown
+
+`playground-widgets.tsx` 使用四个 ContextMenu 部件和七个 Dropdown 部件。两个菜单共用 `menu-root`、`menu-item` 和 `menu-panel`，各自实例隔离。固定编译器的 `SURFACE_ROOT` 不允许定位层同时声明 `accessible` 或 `style-rule`，因此两个 Content 用外层处理 portal、碰撞和关闭边界，内层 MenuPanel 声明菜单角色、方向、关联与进入退出样式。两组 Trigger 分别接收上下文意图和常规按压。Dropdown 的尺寸分组使用独立的 Group 与 Label 关系。应用没有子菜单、受控打开状态或公开菜单 ref 调用。
+
+固定包没有独立发布 `@proto.ui/authoring`。菜单使用这一导入名，原型项目的 `paths` 直接指向同一固定编译器的 `prelude/authoring.d.ts`，与 `@proto.ui/core/authoring` 解析到同一声明，满足 `producer/authoring-origin`。不改上游源码，不引入运行时模块。
+
+0.4 的 `PointerFacts` 不含坐标和指针编号。`menu-input.ts` 把右键、键盘与触摸或笔的长按转换为坐标和输入来源，保留 600 ms 长按、10 px 移动容差及释放后 800 ms 的兼容事件抑制。编译组件决定菜单开关、首尾焦点、方向键、选择、焦点交还、定位和关闭。指针靠右时先翻到左侧，再限制在视口内。
+
+原型中的 `toLowerCase()` 会报 `proto/typescript-capability`。直接用 `matchPrefix` 搜索标签会经 `foldText` 去音标。宿主按原规则将整条标签和每个输入键分别小写化，再逐 UTF-16 单元编码成四位十六进制，保留组合字符、空白和音标差异。定长编码保持前缀关系，匹配器的规范化不会改变编码后的字符。编译 Root 按当前顺序回绕查找，多单元查询包含当前项，失败时再试末键，`latest` 任务从最后一次有效键入起计 400 ms 清空缓冲。
+
+以下是 §4 固定提交上的行为与样式来源。路径相对 `packages/`。
+
+| 源文件 | SHA-256 |
+|---|---|
+| `prototypes/base/src/behaviors/use-typeahead-navigation.ts` | `14f64a6337046da2d55b1180d4735127681b76a0c4f89b814f31b62651c4db06` |
+| `modules/positioning/src/web/context-menu-input-host.ts` | `fed21b4bfcb84ee8fce071c9424f3aba66a368c6f8db384635fc0e63d83a5adb` |
+| `prototypes/base/src/context-menu/root.proto.ts` | `dcdbf29a528372e3fb4569ded600d5bc02874b65edcb6c39c399c9eb9d4e09d3` |
+| `prototypes/base/src/context-menu/trigger.proto.ts` | `f87f2684557d4c9cbcc41282ebe9765e2adc40be2b6473e4ee7bf7f213eedec7` |
+| `prototypes/base/src/context-menu/content.proto.ts` | `cc51e7c998c4c9f41a361d7d36f961176260594d806330f93002c0f3c1281fc9` |
+| `prototypes/base/src/context-menu/item.proto.ts` | `26d9781b7c489a60548c25e20aa5cb9409c88ed5b876bfe68bc4459b6c2aa575` |
+| `prototypes/base/src/dropdown/root.proto.ts` | `e8ac11b43b7ceb2e1e42127974ca7d7f031fee3fc3dbe9ebf522188f38bef452` |
+| `prototypes/base/src/dropdown/trigger.proto.ts` | `8a1a5e926b4b1e9c9ac1638eff838ca12c4a6eafd904350eece1ebe6e2e5d789` |
+| `prototypes/base/src/dropdown/content.proto.ts` | `72f432eee06b72194fc05a82e46d9cb1f93025c72e553ed09496bc511b41c1e7` |
+| `prototypes/base/src/dropdown/item.proto.ts` | `cc8113d4c45401bcd3e29f9df55fb56f474a7a58a4c269997a0c63e191e8dbfa` |
+| `prototypes/base/src/dropdown/group.proto.ts` | `364ab1487b7ea897872668da37b0e765687a3bb7565408e5331f534e7afa4b27` |
+| `prototypes/base/src/dropdown/label.proto.ts` | `69b92d8e7133a5c98bc8f0df3f0f201a0eb3dbe15ae79dd17dd28f956833a52f` |
+| `prototypes/base/src/dropdown/separator.proto.ts` | `5a703ed0158acf206d1d708d0517eaf46b1a326c0c19348a29c0ba05ccb4900a` |
+| `prototypes/shadcn/src/dropdown/visual.ts` | `793766dbff896071fdd189755f7efcc4f644142048c2da7060e8350eb29fd2b4` |
+| `prototypes/shadcn/src/dropdown/trigger.proto.ts` | `49f4963e60324d8705c09212cfde62bb764c58e1effb2d2604d2a96e3bd6114f` |
