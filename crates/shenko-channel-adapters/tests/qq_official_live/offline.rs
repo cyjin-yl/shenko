@@ -808,6 +808,86 @@ async fn round_trip(
 }
 
 #[tokio::test]
+async fn listen_matches_rich_and_media_publications_without_reinterpreting_plain_replies() {
+    use shenko_types::inbox::{InboxEvent, InboxEventKind};
+    use shenko_types::output::{ParticipationSpec, ParticipationState};
+    let http = listener().await;
+    let adapters = cold_start(&http, &listener().await);
+    let plugin = adapters.qq.as_ref().unwrap();
+    let dir = adapters.ingress()[0]
+        .path()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_owned();
+    let raw = json!({"op":0,"s":1,"t":"GROUP_AT_MESSAGE_CREATE","d":{
+        "id":"quiet","group_openid":"room","author":{"member_openid":"peer"},"content":"请暂时停发"}});
+    let event = InboxEvent {
+        event_id: shenko_types::ids::EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: json!(plugin.classify(QQ_OFFICIAL_SOURCE, &raw).unwrap()),
+        created_at: chrono::Utc::now(),
+        source: QQ_OFFICIAL_SOURCE.into(),
+    };
+    let listen = ParticipationSpec {
+        event_id: event.event_id,
+        state: ParticipationState::Listen,
+        reason: "群内要求停发".into(),
+    }
+    .target(&event)
+    .unwrap();
+    for (name, params) in [
+        (
+            "send_markdown",
+            json!({"scope":"group","target_id":"room","markdown":{"content":"**通知**"}}),
+        ),
+        (
+            "send_media",
+            json!({"scope":"group","target_id":"room","media_type":"file","source":"/home/notice"}),
+        ),
+    ] {
+        let op = plugin
+            .operations()
+            .iter()
+            .find(|op| op.name == name)
+            .unwrap();
+        let target = plugin.resolve_operation(op, &params).unwrap();
+        // 与 Store::publication_admission 的停发键完全一致。
+        assert_eq!(
+            (
+                &target.channel,
+                &target.account,
+                &target.tenant,
+                &target.kind,
+                &target.id
+            ),
+            (
+                &listen.channel,
+                &listen.account,
+                &listen.tenant,
+                &listen.kind,
+                &listen.id
+            )
+        );
+        let content = shenko_types::channel::channel_operation_content(name, &params);
+        let dispatch = plugin.describe(&target, &content).unwrap();
+        assert_eq!(dispatch.platform_action, name);
+        assert_eq!(dispatch.conversation.as_deref(), Some("room"));
+        let plain = plugin
+            .resolve_reply(QQ_OFFICIAL_KIND_GROUP, "room")
+            .unwrap();
+        let reply = plugin.describe(&plain, &content).unwrap();
+        assert_ne!(reply.platform_action, name);
+        assert!(reply.attachments.is_empty());
+        let mut stale = target;
+        stale.kind = "qqo-platform".into();
+        assert!(plugin.describe(&stale, &content).is_err());
+    }
+    drop(adapters);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn interactive_messages_and_stream_keep_the_platform_reply_context() {
     let http = listener().await;
     let adapters = installed(&http, &listener().await).await;
@@ -1054,6 +1134,22 @@ async fn media_upload_precedes_exactly_one_message_and_stops_on_refusal() {
         );
         assert!(result.is_err());
         assert_eq!(body["file_size"], bytes.len().to_string());
+        let abnormal = r#"{"code":0,"err_code":1,"parts":[{"index":0,"presigned_url":"https://example.org/hidden"}],"message":"see https://example.org/?q-signature=hidden","access_token":"hidden"}"#;
+        let (result, _) = tokio::join!(
+            plugin.api().upload_media(&scope, &bytes, "doc.bin", 4),
+            respond(
+                &http,
+                "POST /v2/groups/dest/upload_prepare",
+                Some((202, abnormal))
+            )
+        );
+        let error = result.unwrap_err();
+        assert!(!format!("{error:?}").contains("hidden"));
+        let QqApiError::UncertainResponse { response, .. } = error else {
+            panic!("应保留未知回执")
+        };
+        assert_eq!(response.http_status, 202);
+        assert_eq!(response.raw["parts"][0], json!({"index":0}));
         assert!(futures::FutureExt::now_or_never(http.accept()).is_none());
         drop(adapters);
         std::fs::remove_dir_all(dir).unwrap();
@@ -1222,6 +1318,42 @@ async fn platform_operations_keep_path_query_and_payload_separate() {
     );
     assert!(matches!(read_failure, Err(ChannelError::Rejected { .. })));
     assert!(matches!(write_failure, Err(ChannelError::Unknown { .. })));
+    for (status, raw) in [
+        (408, r#"{"message":"timeout"}"#),
+        (400, r#"{"code":0}"#),
+        (503, r#"{"err_code":123}"#),
+    ] {
+        let (result, _) = tokio::join!(
+            plugin.dispatch(&write, ""),
+            respond(&http, "PUT /v2/menu", Some((status, raw)))
+        );
+        let Err(ChannelError::Unknown {
+            response: Some(response),
+            ..
+        }) = result
+        else {
+            panic!("HTTP {status} 不能确定写入结果")
+        };
+        assert_eq!(response.http_status, status);
+        assert_eq!(response.raw, serde_json::from_str::<Value>(raw).unwrap());
+    }
+    let (result, _) = tokio::join!(
+        plugin.dispatch(&write, ""),
+        respond(
+            &http,
+            "PUT /v2/menu",
+            Some((
+                400,
+                r#"{"err_code":40012010,"message":"denied","token":"hidden"}"#
+            ))
+        )
+    );
+    let refusal = result.unwrap();
+    assert!(!refusal.accepted);
+    assert_eq!(refusal.status, "400");
+    assert_eq!(refusal.retcode, 40012010);
+    assert_eq!(refusal.raw, json!({"err_code":40012010,"message":"denied"}));
+
     drop(adapters);
     std::fs::remove_dir_all(dir).unwrap();
 }

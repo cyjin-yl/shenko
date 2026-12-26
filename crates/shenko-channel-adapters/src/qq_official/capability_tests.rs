@@ -670,18 +670,16 @@ async fn management_endpoints_match_official_paths_and_settle_platform_answers()
     let refusal = api
         .batch_remove_members("g1", &["m1".to_string()])
         .await
-        .expect_err("the platform refused with its own code");
-    match refusal {
-        QqApiError::Rejected { code, message, .. } => {
-            assert_eq!(code, Some(40103012));
-            assert!(message.contains("removal switch"), "{message}");
-        }
-        other => panic!("a business error is a rejection that keeps its code: {other:?}"),
-    }
+        .expect("平台拒绝是可封存的真实回执");
+    assert!(!refusal.accepted);
+    assert_eq!(refusal.status, "400");
+    assert_eq!(refusal.retcode, 40103012);
+    assert_eq!(refusal.raw["message"], "owner closed the removal switch");
     assert!(matches!(
         api.set_member_mute("g1", &serde_json::json!([{"op": "del", "member_openid": "m1"}]))
             .await,
-        Err(QqApiError::Unknown(_))
+        Err(QqApiError::UncertainResponse { response, .. })
+            if response.http_status == 503 && response.raw["message"] == "try later"
     ));
     assert!(
         api.update_join_approval_strategy("st1", &serde_json::json!({"is_enable": "off"}))

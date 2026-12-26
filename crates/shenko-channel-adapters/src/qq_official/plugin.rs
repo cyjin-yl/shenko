@@ -100,9 +100,8 @@ pub const QQ_OFFICIAL_REPLY_KINDS: &[ReplyKind] = &[
 /// The management audience kinds of this plugin.
 ///
 /// They are never replyable: they do not appear in [`QQ_OFFICIAL_REPLY_KINDS`]
-/// and the send tool never offers them. They name the target of a channel
-/// management operation, so a sealed intent and its receipt carry the same
-/// audience the operation declared.
+/// and the send tool never offers them. 会话发送按参数解析为真实受众，
+/// 只有非会话操作保留这里的管理类型。
 pub const QQ_OFFICIAL_ADMIN_KINDS: &[&str] = &[
     QQ_OFFICIAL_KIND_GROUP_ADMIN,
     QQ_OFFICIAL_KIND_USER_ADMIN,
@@ -787,8 +786,8 @@ impl QqOfficialChannel {
     /// Describe one sealed management operation.
     ///
     /// The intent's content is the canonical operation document; the
-    /// declared operation must exist and its audience must be the target's
-    /// kind. The platform's own exclusivity rule (a strategy addresses
+    /// resolved audience and operation must match the sealed target.
+    /// The platform's own exclusivity rule (a strategy addresses
     /// groups by OpenID or by group number, never both and never neither)
     /// is checked here, so a wrong call is refused before the platform sees
     /// it and the subject gets the reason on the next turn.
@@ -810,21 +809,21 @@ impl QqOfficialChannel {
             .iter()
             .find(|op| op.name == operation)
             .ok_or_else(|| rejected(&format!("unknown management operation {operation}")))?;
-        if declared.audience != target.kind {
-            return Err(ChannelError::UnsupportedTarget {
-                channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
-                kind: target.kind.clone(),
-            });
-        }
         let params = &envelope["params"];
         if !params.is_object() {
             return Err(rejected("management operation carries no params object"));
         }
         declared.validate_params(params).map_err(|e| rejected(&e))?;
-        if self
+        let resolved = self
             .resolve_operation(declared, params)
-            .is_none_or(|resolved| resolved.id != target.id)
-        {
+            .ok_or_else(|| rejected("操作目标无效"))?;
+        if resolved.kind != target.kind {
+            return Err(ChannelError::UnsupportedTarget {
+                channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                kind: target.kind.clone(),
+            });
+        }
+        if resolved.id != target.id || resolved.conversation != target.conversation {
             return Err(rejected("操作目标与参数不符"));
         }
         let mut attachments = vec![];
@@ -1092,20 +1091,30 @@ impl ChannelPlugin for QqOfficialChannel {
         {
             return None;
         }
-        Some(PublicationTarget::new(
-            QQ_OFFICIAL_CHANNEL_ID,
-            operation.audience,
-            id,
-            self.account_scope(),
-        )
-        .with_scope(None, Some(id.to_string())))
+        // 停发约定以真实受众为键。操作名只封入插件的会话命名空间，
+        // 派发时再与操作参数交叉核对，普通回复的正文不参与路由判断。
+        let (kind, conversation) = match SendRoute::for_operation(operation.name, params) {
+            Some(route) => (route.kind, format!("op/{}/{id}", operation.name)),
+            None => (operation.audience, id.to_owned()),
+        };
+        Some(PublicationTarget::new(QQ_OFFICIAL_CHANNEL_ID, kind, id, self.account_scope())
+            .with_scope(None, Some(conversation)))
     }
 
     fn describe(&self, target: &PublicationTarget, content: &str) -> Result<ChannelDispatch, ChannelError> {
         let scope = self.config.account_scope();
-        if target.channel != QQ_OFFICIAL_CHANNEL_ID || target.tenant.is_some()
+        let operation = target
+            .conversation
+            .as_deref()
+            .is_some_and(|key| key != target.id && key.starts_with("op/"));
+        if target.channel != QQ_OFFICIAL_CHANNEL_ID
+            || target.tenant.is_some()
             || (!target.account.is_empty() && target.account != scope)
-            || target.conversation.as_ref().is_some_and(|id| id != &target.id)
+            || (!operation
+                && target
+                    .conversation
+                    .as_ref()
+                    .is_some_and(|id| id != &target.id))
         {
             return Err(ChannelError::UnsupportedTarget {
                 channel: target.channel.clone(),
@@ -1118,7 +1127,7 @@ impl ChannelPlugin for QqOfficialChannel {
                 id: target.id.clone(),
             });
         }
-        if QQ_OFFICIAL_ADMIN_KINDS.contains(&target.kind.as_str()) {
+        if operation || QQ_OFFICIAL_ADMIN_KINDS.contains(&target.kind.as_str()) {
             return self.describe_admin(target, content);
         }
         if matches!(target.kind.as_str(), QQ_OFFICIAL_KIND_RETRACT) {

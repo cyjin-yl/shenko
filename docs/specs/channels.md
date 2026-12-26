@@ -361,15 +361,16 @@ WebUI 通道的 `PublicationTarget` 指向浏览器会话而非外部 IM 平台�
 
 `op_qq_official` 在已安装的机器人账号下按操作名、目标和参数描述一次调用。操作表中的路径来自[腾讯 OpenAPI v2](https://bot.q.qq.com/wiki/develop/api-v2/)。注册操作不代表机器人获得了平台权限。调用者须区分 QQ 群、单聊、文字子频道和频道私信，不能混用标识。
 
+- 会话操作与普通回复使用同一账号、租户、受众类型和会话 ID。群、单聊、子频道的 `listen` 停发约定同样约束富消息、媒体、输入状态与流式消息。操作名随插件的会话命名空间封存，描述请求时复核受众、操作名和目标。普通文本即使是完整操作 JSON 也按普通回复处理。
 - `send_text` 和 `send_markdown` 可为单聊附加建议。`is_wakeup` 用于单聊互动召回，消耗平台额度，不与被动回复同时使用。`send_input_notify` 单独发送 1 至 60 秒的单聊输入中状态，不改变撤回目标。
 - `send_markdown` 接受 `markdown.content` 或模板 `custom_template_id` 与 `params`，可携带模板键盘 `keyboard.id` 或内联 `keyboard.content.rows`。正文可使用 `<qqbot-at-user id="…" />`、`<qqbot-at-everyone />`、链接及图片。`send_ark` 传模板、键值和嵌套对象。`send_embed` 面向文字子频道，频道私信用 `dms_send`。`send_card` 面向群和单聊。
 - `msg_id` 与 `event_id` 二选一，按需传 `msg_seq` 和 `message_reference`。这里使用平台原始标识。`retract_message` 按 `scope`、`target_id` 和 `message_id` 明确撤回，只有成功撤回同一条消息才清除最近消息缓存。
 - `send_stream_message` 用 `user_openid` 指定单聊对象。`msg_type` 为 0 或 2，分别映射为 `text` 和 `markdown`。`stream.index` 从 0 递增，续片的 `stream.id` 使用上一片返回的 `id`。`stream.state` 的 1、10、11、20 分别表示生成中、正文结束、建议生成中、发送完成。带建议时跳过 10，只在 20 传 `suggest_prompt`。每次调用只发送一片。
 - 默认订阅 `INTERACTION_CREATE`（`1 << 26`）。互动按互动 ID 去重，保留场景、聊天类型、用户、群、频道及 `data.resolved`，不覆盖被动回复所用的消息 ID。`interaction_ack` 用 `interaction_id` 回应。返回码 0 至 5 依次表示成功、失败、频繁、重复、无权限、仅管理员可操作。
 - `send_media` 用 `media_type` 选择图片、视频、语音或文件，对应 `file_type` 1 至 4。`source` 支持家园 `/home/`、`blake3:` 或 `/objects/` 对象和公网 HTTPS。可提供 `file_name`、`caption` 和 `reply_to`。本地内容先封存，派发时复核摘要。图片保留 20 MiB 限制及 SVG 转 PNG，其他文件上限为 200 MiB。5 MiB 以内的字节直接上传，更大文件先预上传，逐片 PUT、确认实际大小，再合并。取得 `file_info` 后才用 `msg_type=7` 发消息。上传本身不发消息。
-- 只有平台明确以 `40034003` 拒绝 URL 上传时才尝试一次有界下载。下载和预签名 PUT 均使用独立 HTTPS 客户端，禁用代理、重定向及自动重试，不携带机器人授权。拒绝本地、私有和特殊用途地址，域名解析后检查全部结果并绑定到本次连接。`media_image_upload` 单独上传不超过 10 MiB 的 Markdown 素材，临时预览签名不入账。
+- 只有平台明确以 `40034003` 拒绝 URL 上传时才尝试一次有界下载。下载和预签名 PUT 均使用独立 HTTPS 客户端，禁用代理、重定向及自动重试，不携带机器人授权。拒绝本地、私有和特殊用途地址，域名解析后检查全部结果并绑定到本次连接。`media_image_upload` 单独上传不超过 10 MiB 的 Markdown 素材，预签名地址仅供上传过程使用。封存回执和异常证据前递归移除临时预览地址、签名和凭据。
 - 菜单、指令面板和关联对象、机器人、频道、成员、身份组、权限、禁言、消息读取、表态、精华、话题、音频和私信均按登记的请求方法和参数访问。频道日程列表、创建和删除仅保留已下线的历史路径。群公告仅有 `announce_list` 可核实。群成员禁言由 `set_member_mute` 调用 `POST /v2/groups/{group_openid}/restrict_chat_setting`。未核实群公告创建和删除、群精华写入或独立的全群禁言接口，不借用频道接口。
-- 适配器将只读查询标为 `Effect::None`，写入标为 `Effect::External`。写入超时、断连或回执矛盾保留未知，不能据此重发。消息仍需平台消息 ID 和时间戳才能确认受理。`40012010` 表示应用无接口权限，`40034142` 表示全体提及次数超限，`40034143` 表示需要管理员权限。提示不改写平台错误码。
+- 适配器将只读查询标为 `Effect::None`，写入标为 `Effect::External`。写入超时、断连、HTTP 202、408、5xx 或回执矛盾（如 HTTP 400 同时报告成功码 0）保留未知，不能据此重发。收到响应时保留 HTTP 状态和清理后的原始响应。平台明确拒绝时记录未受理回执和平台业务码，缺少业务码时以 HTTP 状态作为返回码。消息仍需平台消息 ID 和时间戳才能确认受理。`40012010` 表示应用无接口权限，`40034142` 表示全体提及次数超限，`40034143` 表示需要管理员权限。提示不改写平台错误码。
 
 <a id="qq-official-mention-all-and-target-guard"></a>
 ### QQ 官方：出站 `@全体成员` 与网页伪目标校验（2026-12-26）

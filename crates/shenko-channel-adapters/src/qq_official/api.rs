@@ -219,12 +219,14 @@ fn message_receipt(
     action: ChannelAction,
     answer: PlatformAnswer,
 ) -> Result<ChannelReceipt, QqApiError> {
-    let (status, body) = match answer {
+    let (status, mut body) = match answer {
         PlatformAnswer::Answered { status, body }
         | PlatformAnswer::Rejected { status, body, .. } => (status, body),
-        PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(detail)),
+        PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(safe_detail(detail))),
     };
-    let (accepted, retcode) = match message_verdict(action, status, &body) {
+    let verdict = message_verdict(action, status, &body);
+    clean_evidence(&mut body, !matches!(verdict, MessageVerdict::Accepted { .. }));
+    let (accepted, retcode) = match verdict {
         // ChannelReceipt requires a normalized return code. Only raw records
         // whether QQ actually supplied one.
         MessageVerdict::Accepted { .. } => (true, 0),
@@ -255,56 +257,113 @@ fn message_receipt(
     })
 }
 
-/// 平台要求临时预览链接不得落盘。仅在素材接口的响应边界去除短效签名。
-fn media_answer(mut answer: PlatformAnswer) -> PlatformAnswer {
-    let body = match &mut answer {
-        PlatformAnswer::Answered { body, .. } | PlatformAnswer::Rejected { body, .. } => body,
-        PlatformAnswer::Unknown { .. } => return answer,
-    };
-    if let Some(fields) = body.as_object_mut() {
-        fields.remove("preview_url");
-        fields.remove("presigned_url");
-        if let Some(images) = fields.get_mut("images").and_then(Value::as_array_mut) {
-            for image in images.iter_mut().filter_map(Value::as_object_mut) {
-                image.remove("preview_url");
-            }
-        }
-    }
-    answer
+/// 响应会封存并可能投影给主体。整段丢弃含签名的文本，避免错误信息
+/// 回显地址、编码后的查询串或无法安全解析的二进制正文。
+fn sensitive_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "presigned",
+        "preview_url",
+        "signature",
+        "q-sign",
+        "x-amz-",
+        "x-cos-",
+        "token",
+        "bearer ",
+        "authorization",
+        "secret=",
+        "sig=",
+        "sig%3d",
+        "sign=",
+        "credential=",
+        "ossaccesskeyid",
+        "access_key_id",
+        "accesskeyid",
+        "key-pair-id",
+        "x-oss-",
+        "x-goog-",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+        || lower.contains("%3f")
 }
 
-/// The platform's answer to one group-management call.
-///
-/// Management endpoints answer with their own data or an empty object on
-/// success, and with the platform's error fields on refusal. A 2xx answer
-/// carrying a nonzero business code is the platform's own refusal; a 5xx
-/// answer leaves the effect unknown, because the request may have been
-/// executed even when the answer was lost. The body is kept verbatim
-/// either way.
-fn management_receipt(answer: PlatformAnswer) -> Result<ChannelReceipt, QqApiError> {
-    let (status, body) = match answer {
+fn clean_evidence(value: &mut Value, abnormal: bool) {
+    match value {
+        Value::Object(fields) => fields.retain(|key, item| {
+            let name = key.to_ascii_lowercase().replace(['-', '_'], "");
+            if matches!(
+                name.as_str(),
+                "previewurl"
+                    | "presignedurl"
+                    | "rawbase64"
+                    | "authorization"
+                    | "credential"
+                    | "sig"
+                    | "sign"
+                    | "fileinfo"
+                    | "filedata"
+                    | "accesskey"
+                    | "secretkey"
+                    | "qkeytime"
+                    | "qak"
+            ) || name.ends_with("token")
+                || name.ends_with("secret")
+                || name.ends_with("signature")
+                || name.starts_with("xamz")
+                || name.starts_with("xcos")
+                || name.starts_with("qsign")
+                || sensitive_text(key)
+            {
+                return false;
+            }
+            clean_evidence(item, abnormal);
+            true
+        }),
+        Value::Array(items) => items.iter_mut().for_each(|item| clean_evidence(item, abnormal)),
+        Value::String(text) if sensitive_text(text) || (abnormal && text.contains("://")) => *value = Value::Null,
+        _ => {}
+    }
+}
+
+fn safe_detail(detail: String) -> String {
+    if sensitive_text(&detail) || detail.contains("://") {
+        "平台返回的信息含临时凭据，已省略".into()
+    } else {
+        detail
+    }
+}
+
+/// 只有确定成功的中间上传结果可在内存中保留预签名地址。
+enum ManagementResult {
+    Accepted(u16, Value),
+    Refused {
+        status: u16,
+        code: Option<i64>,
+        receipt: ChannelReceipt,
+    },
+}
+
+fn management_result(answer: PlatformAnswer) -> Result<ManagementResult, QqApiError> {
+    let (status, mut body) = match answer {
         PlatformAnswer::Answered { status, body }
         | PlatformAnswer::Rejected { status, body, .. } => (status, body),
-        PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(detail)),
+        PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(safe_detail(detail))),
     };
-    let refusal = |code| {
-        QqApiError::rejected(
-            status,
-            code,
-            text_field(&body, "message")
-                .or_else(|| text_field(&body, "msg"))
-                .unwrap_or_default(),
-        )
-    };
-    if (300..400).contains(&status)
-        || status == 202
+    let err = integer_field(&body, "err_code");
+    let code = integer_field(&body, "code");
+    let business = err.or(code);
+    let success = (200..300).contains(&status);
+    if !matches!(status, 200..=299 | 400..=499)
+        || matches!(status, 202 | 408)
+        || (!success && business == Some(0))
         || body.get("raw_text").is_some()
         || body.get("raw_base64").is_some()
-        || ["err_code", "code"]
-            .iter()
-            .any(|key| body.get(key).is_some() && integer_field(&body, key).is_none())
-        || matches!((integer_field(&body,"err_code"),integer_field(&body,"code")),(Some(a),Some(b)) if a!=b)
+        || (body.get("err_code").is_some() && err.is_none())
+        || (body.get("code").is_some() && code.is_none())
+        || matches!((err, code), (Some(a), Some(b)) if a != b)
     {
+        clean_evidence(&mut body, true);
         return Err(QqApiError::UncertainResponse {
             detail: format!("HTTP {status} 未给出确定的管理操作结果"),
             response: Box::new(UnknownChannelResponse {
@@ -314,27 +373,45 @@ fn management_receipt(answer: PlatformAnswer) -> Result<ChannelReceipt, QqApiErr
             }),
         });
     }
-    if status >= 500 {
-        return Err(QqApiError::Unknown(format!(
-            "management call HTTP {status}: the platform may have executed it"
-        )));
+    if success && matches!(business, Some(0) | None) {
+        return Ok(ManagementResult::Accepted(status, body));
     }
-    if !(200..300).contains(&status) {
-        return Err(refusal(
-            integer_field(&body, "err_code").or_else(|| integer_field(&body, "code")),
-        ));
-    }
-    match integer_field(&body, "err_code").or_else(|| integer_field(&body, "code")) {
-        Some(0) | None => Ok(ChannelReceipt {
-            status: status.to_string(),
-            retcode: 0,
-            accepted: true,
-            provider_message_id: None,
-            detail: None,
-            raw: body,
-            observed_at: chrono::Utc::now(),
-        }),
-        Some(code) => Err(refusal(Some(code))),
+    clean_evidence(&mut body, true);
+    let message = text_field(&body, "message")
+        .or_else(|| text_field(&body, "msg"))
+        .unwrap_or_default();
+    let detail = attach_error_hint(message, business);
+    let receipt = ChannelReceipt {
+        status: status.to_string(),
+        retcode: business.unwrap_or(i64::from(status)),
+        accepted: false,
+        provider_message_id: None,
+        detail: (!detail.is_empty()).then_some(detail),
+        raw: body,
+        observed_at: chrono::Utc::now(),
+    };
+    Ok(ManagementResult::Refused {
+        status,
+        code: business,
+        receipt,
+    })
+}
+
+fn management_receipt(answer: PlatformAnswer) -> Result<ChannelReceipt, QqApiError> {
+    match management_result(answer)? {
+        ManagementResult::Refused { receipt, .. } => Ok(receipt),
+        ManagementResult::Accepted(status, mut body) => {
+            clean_evidence(&mut body, false);
+            Ok(ChannelReceipt {
+                status: status.to_string(),
+                retcode: 0,
+                accepted: true,
+                provider_message_id: None,
+                detail: None,
+                raw: body,
+                observed_at: chrono::Utc::now(),
+            })
+        }
     }
 }
 
@@ -410,7 +487,7 @@ impl QqApiError {
         Self::Rejected {
             status,
             code,
-            message: attach_error_hint(message, code),
+            message: attach_error_hint(safe_detail(message), code),
         }
     }
 }
@@ -679,7 +756,7 @@ impl QqOfficialApi {
             } => {
                 return Err(QqApiError::rejected(status, code, message));
             }
-            PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(detail)),
+            PlatformAnswer::Unknown { detail } => return Err(QqApiError::Unknown(safe_detail(detail))),
         };
         // Token acquisition requires a nonempty access_token.
         let code = integer_field(&body, "code").unwrap_or(0);
@@ -1131,7 +1208,6 @@ impl QqOfficialApi {
             Delete => self.delete_raw_authorized(&url).await?,
         };
         match endpoint.operation.name {
-            "media_images_list" => management_receipt(media_answer(answer)),
             "dms_send" => message_receipt(ChannelAction::Send, answer),
             "dms_retract" => message_receipt(ChannelAction::Retract, answer),
             _ => management_receipt(answer),
@@ -1163,9 +1239,13 @@ impl QqOfficialApi {
         let base = self.config.api_base();
         let md5 = md5_hex(&bytes);
         let body = json!({"file_name":attachment.name,"file_size":bytes.len(),"content_type":mime,"md5":md5,"sha1":sha1_hex(&bytes)});
-        let prepared = self
-            .post_upload(&format!("{base}/v2/media-images/prepare"), &body)
+        let answer = self
+            .post_authorized(&format!("{base}/v2/media-images/prepare"), &body)
             .await?;
+        let prepared = match management_result(answer)? {
+            ManagementResult::Accepted(_, data) => data,
+            ManagementResult::Refused { receipt, .. } => return Ok(receipt),
+        };
         let upload_id = prepared["upload_id"]
             .as_str()
             .ok_or_else(|| QqApiError::Incomplete("缺少 upload_id".into()))?;
@@ -1191,13 +1271,13 @@ impl QqOfficialApi {
         {
             return Err(QqApiError::Incomplete("素材上传未确认或 ETag 不符".into()));
         }
-        management_receipt(media_answer(
+        management_receipt(
             self.post_authorized(
                 &format!("{base}/v2/media-images/complete"),
                 &json!({"upload_id":upload_id,"md5":md5}),
             )
             .await?,
-        ))
+        )
     }
 
     /// Upload media and return the platform's `file_info`.
@@ -1412,7 +1492,18 @@ impl QqOfficialApi {
     }
 
     async fn post_upload(&self, url: &str, body: &Value) -> Result<Value, QqApiError> {
-        management_receipt(self.post_authorized(url, body).await?).map(|receipt| receipt.raw)
+        match management_result(self.post_authorized(url, body).await?)? {
+            ManagementResult::Accepted(_, data) => Ok(data),
+            ManagementResult::Refused {
+                status,
+                code,
+                receipt,
+            } => Err(QqApiError::rejected(
+                status,
+                code,
+                receipt.detail.unwrap_or_default(),
+            )),
+        }
     }
 
     async fn delete_authorized(&self, url: &str) -> Result<ChannelReceipt, QqApiError> {
@@ -1515,12 +1606,27 @@ mod reevaluate_tests {
 
     #[test]
     fn refusal_hints_preserve_the_platform_code_and_body() {
-        for (code, reason) in [(40012010, "权限"), (40034003, "超时"),
-            (40034142, "配额"), (40034143, "管理员")] {
+        for (code, reason) in [
+            (40012010, "权限"),
+            (40034003, "超时"),
+            (40034142, "配额"),
+            (40034143, "管理员"),
+        ] {
             let raw = json!({"err_code":code});
-            let answer = || PlatformAnswer::Answered { status: 400, body: raw.clone() };
-            let error = management_receipt(answer()).unwrap_err();
-            assert!(error.to_string().contains(reason));
+            let answer = || PlatformAnswer::Answered {
+                status: 400,
+                body: raw.clone(),
+            };
+            let rejected = management_receipt(answer()).unwrap();
+            assert!(!rejected.accepted);
+            assert_eq!(rejected.retcode, code);
+            assert_eq!(rejected.raw, raw);
+            assert!(
+                rejected
+                    .detail
+                    .as_deref()
+                    .is_some_and(|text| text.contains(reason))
+            );
             let result = message_receipt(ChannelAction::Send, answer());
             if code == 40034003 {
                 // 上传阶段的拒绝不能拿来判定已派发消息的效果。
@@ -1530,7 +1636,12 @@ mod reevaluate_tests {
             let receipt = result.unwrap();
             assert!(!receipt.accepted);
             assert_eq!(receipt.retcode, code);
-            assert!(receipt.detail.as_deref().is_some_and(|detail| detail.contains(reason)));
+            assert!(
+                receipt
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains(reason))
+            );
             assert_eq!(receipt.raw, raw);
         }
     }
