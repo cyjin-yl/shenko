@@ -242,6 +242,9 @@ pub struct PublicationTarget {
     /// 随消息发送的一张图片，按主体写下的原样保存：本会话消息的 ID、https 地址或 `/home` 下的路径。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// 是否在群聊或频道中触发 `@全体成员` 提醒。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mention_all: bool,
 }
 
 impl PublicationTarget {
@@ -262,6 +265,7 @@ impl PublicationTarget {
             conversation: None,
             reply_to_message_id: None,
             image: None,
+            mention_all: false,
         }
     }
 
@@ -289,6 +293,15 @@ impl PublicationTarget {
             self.schema_version = STRUCTURED_PUBLICATION_TARGET_VERSION;
         }
         self.image = image;
+        self
+    }
+
+    /// 标记是否触发 `@全体成员`。只用于结构化目标。
+    pub fn with_mention_all(mut self, mention_all: bool) -> Self {
+        if mention_all {
+            self.schema_version = STRUCTURED_PUBLICATION_TARGET_VERSION;
+        }
+        self.mention_all = mention_all;
         self
     }
 
@@ -330,6 +343,7 @@ impl PublicationTarget {
             conversation: None,
             reply_to_message_id: None,
             image: None,
+            mention_all: false,
                 })
     }
 }
@@ -355,6 +369,8 @@ impl<'de> Deserialize<'de> for PublicationTarget {
             reply_to_message_id: Option<String>,
             #[serde(default)]
             image: Option<String>,
+            #[serde(default)]
+            mention_all: bool,
         }
         let repr = Repr::deserialize(deserializer)?;
         if !matches!(repr.schema_version, PUBLICATION_TARGET_SCHEMA_VERSION | STRUCTURED_PUBLICATION_TARGET_VERSION) {
@@ -372,6 +388,12 @@ impl<'de> Deserialize<'de> for PublicationTarget {
             || repr.schema_version != STRUCTURED_PUBLICATION_TARGET_VERSION || repr.account.is_empty()) {
             return Err(serde::de::Error::custom("invalid scoped message reference"));
         }
+        if repr.mention_all
+            && (repr.schema_version != STRUCTURED_PUBLICATION_TARGET_VERSION
+                || repr.account.is_empty())
+        {
+            return Err(serde::de::Error::custom("invalid scoped mention_all"));
+        }
         Ok(Self {
             schema_version: repr.schema_version,
             channel: repr.channel,
@@ -382,6 +404,7 @@ impl<'de> Deserialize<'de> for PublicationTarget {
             conversation: repr.conversation,
             reply_to_message_id: repr.reply_to_message_id,
             image: repr.image,
+            mention_all: repr.mention_all,
         })
     }
 }

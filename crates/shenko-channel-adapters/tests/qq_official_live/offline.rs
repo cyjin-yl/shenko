@@ -758,3 +758,155 @@ async fn a_quote_and_a_picture_reach_the_wire() {
         std::fs::remove_dir_all(dir).unwrap();
     }).await.unwrap();
 }
+
+#[tokio::test]
+async fn mention_all_reaches_group_wire_rejects_private_and_enriches_platform_refusals() {
+    timeout(Duration::from_secs(5), async {
+        let http = listener().await;
+        let adapters = installed(&http, &listener().await).await;
+        let plugin = adapters.qq.as_ref().unwrap();
+        assert!(plugin.capabilities().mention_all);
+
+        // 1. Group send with mention_all=true renders <qqbot-at-everyone /> in wire content (msg_type=0)
+        //    and never leaks internal mention_all flag onto the QQ wire JSON.
+        let group_target = plugin
+            .resolve_reply(QQ_OFFICIAL_KIND_GROUP, "room")
+            .unwrap()
+            .with_mention_all(true);
+        let group_dispatch = plugin.describe(&group_target, "**通知** 明天开会").unwrap();
+        let (sent, wire) = tokio::join!(
+            plugin.dispatch(&group_dispatch, "**通知** 明天开会"),
+            respond(
+                &http,
+                "POST /v2/groups/room/messages",
+                Some((200, r#"{"id":"out-all","timestamp":"2026-07-21T10:00:00+08:00"}"#))
+            )
+        );
+        assert!(sent.unwrap().accepted);
+        assert_eq!(wire["msg_type"], 0);
+        assert_eq!(wire["content"], "<qqbot-at-everyone /> 通知 明天开会");
+        assert!(wire.get("mention_all").is_none());
+
+        // 2. Group image send with mention_all=true preserves <qqbot-at-everyone /> in media caption.
+        let media_target = plugin
+            .resolve_reply(QQ_OFFICIAL_KIND_GROUP, "room")
+            .unwrap()
+            .with_image(Some("https://example.com/notice.png".into()))
+            .with_mention_all(true);
+        let media_dispatch = plugin.describe(&media_target, "请看附件").unwrap();
+        let (sent, (_upload, media_wire)) = tokio::join!(
+            plugin.dispatch(&media_dispatch, "请看附件"),
+            async {
+                let upload = respond(&http, "POST /v2/groups/room/files", Some((200, r#"{"file_info":"fi-all"}"#))).await;
+                (
+                    upload,
+                    respond(
+                        &http,
+                        "POST /v2/groups/room/messages",
+                        Some((200, r#"{"id":"out-media-all","timestamp":"2026-07-21T10:00:01+08:00"}"#))
+                    ).await,
+                )
+            }
+        );
+        assert!(sent.unwrap().accepted);
+        assert_eq!(media_wire["msg_type"], 7);
+        assert_eq!(media_wire["content"], "<qqbot-at-everyone /> 请看附件");
+
+        // 3. Private chat rejects mention_all=true cleanly without touching HTTP.
+        let private_target = plugin
+            .resolve_reply(QQ_OFFICIAL_KIND_PRIVATE, "user")
+            .unwrap()
+            .with_mention_all(true);
+        let err = plugin.describe(&private_target, "hello").unwrap_err();
+        match err {
+            ChannelError::Rejected { detail, .. } => {
+                assert!(detail.contains("私聊没有全体成员"), "{detail}");
+            }
+            other => panic!("expected Rejected for private mention_all, got {other:?}"),
+        }
+        let mut forged_private = plugin
+            .describe(&plugin.resolve_reply(QQ_OFFICIAL_KIND_PRIVATE, "user").unwrap(), "hello")
+            .unwrap();
+        forged_private.params["mention_all"] = json!(true);
+        let dispatch_err = plugin.dispatch(&forged_private, "hello").await.unwrap_err();
+        assert!(matches!(dispatch_err, ChannelError::Rejected { ref detail, .. } if detail.contains("私聊没有全体成员")));
+        assert!(futures::FutureExt::now_or_never(http.accept()).is_none());
+
+        // 4. Platform refusals 40034142 (daily quota) and 40034143 (missing permission)
+        //    keep untouched raw body and attach clear Chinese diagnostic detail.
+        for (code, expected_phrase) in [
+            (40034142_i64, "配额已用完"),
+            (40034143_i64, "没有 @全体成员 权限"),
+        ] {
+            let body = json!({"err_code": code, "message": "platform refusal"});
+            let text = body.to_string();
+            let (result, _) = tokio::join!(
+                plugin.dispatch(&group_dispatch, "测试通知"),
+                respond(&http, "POST /v2/groups/room/messages", Some((400, &text)))
+            );
+            let receipt = result.unwrap();
+            assert!(!receipt.accepted);
+            assert_eq!(receipt.retcode, code);
+            assert_eq!(receipt.raw, body);
+            let detail = receipt.detail.as_deref().expect("enriched refusal hint");
+            assert!(detail.contains(expected_phrase), "{code}: {detail}");
+        }
+
+        let dir = adapters.ingress()[0].path().unwrap().parent().unwrap().to_owned();
+        drop(adapters);
+        std::fs::remove_dir_all(dir).unwrap();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn web_pseudo_targets_are_rejected_with_webui_guidance_without_http() {
+    timeout(Duration::from_secs(5), async {
+        let http = listener().await;
+        let adapters = installed(&http, &listener().await).await;
+        let plugin = adapters.qq.as_ref().unwrap();
+
+        for bad_id in ["web", "WEB", "webui", "owner", "local", "ui"] {
+            assert!(
+                plugin.resolve_reply(QQ_OFFICIAL_KIND_PRIVATE, bad_id).is_none(),
+                "{bad_id} must not resolve"
+            );
+            let reason = plugin
+                .resolve_reply_checked(QQ_OFFICIAL_KIND_PRIVATE, bad_id)
+                .unwrap_err();
+            assert!(
+                reason.contains("不是 QQ 用户的 OpenID") && reason.contains("网页直聊回复不需要调用"),
+                "{bad_id}: {reason}"
+            );
+
+            let forged = shenko_types::output::PublicationTarget::new(
+                QQ_OFFICIAL_CHANNEL_ID,
+                QQ_OFFICIAL_KIND_PRIVATE,
+                bad_id,
+                plugin.account_scope(),
+            )
+            .with_scope(None, Some(bad_id.to_string()));
+            let describe_err = plugin.describe(&forged, "你好").unwrap_err();
+            assert!(
+                matches!(describe_err, ChannelError::Rejected { ref detail, .. } if detail.contains("网页直聊回复不需要调用")),
+                "{bad_id}: {describe_err:?}"
+            );
+        }
+
+        // Dispatch also blocks forged id="web" before any network call.
+        let mut forged_dispatch = plugin
+            .describe(&plugin.resolve_reply(QQ_OFFICIAL_KIND_PRIVATE, "user").unwrap(), "你好")
+            .unwrap();
+        forged_dispatch.params["user_openid"] = json!("web");
+        forged_dispatch.conversation = Some("web".into());
+        let dispatch_err = plugin.dispatch(&forged_dispatch, "你好").await.unwrap_err();
+        assert!(matches!(
+            dispatch_err,
+            ChannelError::Rejected { ref detail, .. } if detail.contains("不是 QQ 用户的 OpenID")
+        ));
+        assert!(futures::FutureExt::now_or_never(http.accept()).is_none());
+
+        let dir = adapters.ingress()[0].path().unwrap().parent().unwrap().to_owned();
+        drop(adapters);
+        std::fs::remove_dir_all(dir).unwrap();
+    }).await.unwrap();
+}

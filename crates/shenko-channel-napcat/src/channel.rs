@@ -382,6 +382,7 @@ impl ChannelPlugin for NapCatChannel {
             rich_text: false,
             message_reference: true,
             send_image: true,
+            mention_all: false,
             attachments: true,
             edit: false,
             retract: false,
@@ -832,6 +833,7 @@ impl ChannelPlugin for NapCatChannel {
                             .data
                             .get("message_id")
                             .and_then(platform_id),
+                        detail: None,
                         raw: serde_json::to_value(&receipt).unwrap_or(Value::Null),
                         observed_at: chrono::Utc::now(),
                     })
