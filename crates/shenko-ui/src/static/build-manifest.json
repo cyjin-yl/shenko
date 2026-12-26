@@ -10,7 +10,7 @@
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
       "receipt_path": "/home/ezra/projects/proto-ui-public-closure-364c.json",
-      "receipt_sha256": "bd010ec0aec67ec706c4fe1ad7385979d63e389880a08d935077f7cea5e4b25e"
+      "receipt_sha256": "99f15485542706c08d98e25eb7db516c0b9f4f37307c41085067bc776c857ee2"
     }
   },
   "packages": [
@@ -182,15 +182,15 @@
     "react_dom": "19.3.1"
   },
   "web_root": "/home/ezra/projects/shenko-proto04-20261226/crates/shenko-ui/web",
-  "built_at": "2026-12-26T01:50:38.991Z",
+  "built_at": "2026-12-26T02:41:31.954Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1530074,
-      "sha256": "4e95a58a241c3d8f564bd4b515b8352da8a353c06a0e52b0e0f2a38dbc50a535"
+      "bytes": 1530966,
+      "sha256": "deb9f8a61885b1f2b798e3222b85e583761adb78da94a655639647f1d0db0189"
     },
     "chunks/chunk-QMYSRANW.js": {
       "bytes": 84575,

@@ -424,6 +424,7 @@ function ThreadView({ thread, revealRequest, onRevealComplete, composer, renderA
 
 interface MessageAnchor {
   key?: string;
+  node?: HTMLElement;
   offset?: number;
   scrollTop: number;
 }
@@ -433,6 +434,7 @@ interface MessageAnchor {
 class MessageViewport extends React.Component<{ children: React.ReactNode; sent?: string }, { paused: boolean; jumpFocused: boolean }> {
   state = { paused: false, jumpFocused: false };
   private element = React.createRef<HTMLDivElement>();
+  private surfaceElement: HTMLElement | null = null;
   private viewport: ReadingViewportHandle | null = null;
   private offFollowing: (() => void) | undefined;
   private active = false;
@@ -447,6 +449,7 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
   }
 
   private bindContent = (content: HTMLDivElement | null) => {
+    this.surfaceElement = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     if (!content) return;
@@ -464,6 +467,7 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
     this.offFollowing?.();
     this.offFollowing = undefined;
     this.viewport = null;
+    this.surfaceElement = null;
     this.resizeObserver?.disconnect();
   }
 
@@ -537,6 +541,7 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
     this.offFollowing?.();
     this.offFollowing = undefined;
     this.viewport = viewport;
+    this.surfaceElement = null;
     const epoch = ++this.epoch;
     if (!viewport) return;
     const exposed = viewport.getExposes();
@@ -551,12 +556,16 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
   };
 
   private surface(): HTMLElement | null {
+    if (this.surfaceElement?.isConnected) return this.surfaceElement;
+    this.surfaceElement = null;
     const viewport = this.element.current?.querySelector<HTMLElement>('.im-scroll');
     if (!viewport) return null;
-    return [viewport, ...Array.from(viewport.querySelectorAll<HTMLElement>('*'))].find((element) => {
+    const found = [viewport, ...Array.from(viewport.querySelectorAll<HTMLElement>('*'))].find((element) => {
       const overflow = getComputedStyle(element).overflowY;
       return overflow === 'auto' || overflow === 'scroll';
     }) ?? viewport;
+    this.surfaceElement = found;
+    return found;
   }
 
   getSnapshotBeforeUpdate(): MessageAnchor | null {
@@ -586,11 +595,13 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
       // An unpaired-round summary becomes real messages when history loads.
       // Anchor the visible message that survives that classification change.
       if (row.classList.contains('im-msg')) return {
+        node: row,
         key: row.dataset.messageKey, offset: bounds.top - viewport.top, scrollTop: element.scrollTop,
       };
       summary ??= row;
     }
     if (summary) return {
+      node: summary,
       key: summary.dataset.messageKey,
       offset: summary.getBoundingClientRect().top - viewport.top,
       scrollTop: element.scrollTop,
@@ -602,8 +613,10 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
     const element = this.surface();
     if (!element) return;
     if (!this.isFollowing() && snapshot) {
-      let target: HTMLElement | undefined;
-      if (snapshot.key) for (const row of element.querySelectorAll<HTMLElement>('[data-message-key]')) {
+      // The anchored row is normally the same DOM node after React updates;
+      // keep its identity so a streaming resize does not rescan every row.
+      let target = snapshot.node?.isConnected ? snapshot.node : undefined;
+      if (!target && snapshot.key) for (const row of element.querySelectorAll<HTMLElement>('[data-message-key]')) {
         if (row.dataset.messageKey === snapshot.key) { target = row; break; }
       }
       if (target && snapshot.offset !== undefined) {
@@ -709,6 +722,38 @@ interface MessageRowProps {
 /** A message that is only its UI node, such as a document. */
 const isNodeOnly = (message: ThreadMessage) => message.text === '' && message.node !== undefined;
 
+function sameAttachmentRef(a: WebAttachmentRef, b: WebAttachmentRef): boolean {
+  return a.digest === b.digest && a.name === b.name
+    && a.media_type === b.media_type && a.bytes === b.bytes;
+}
+
+function sameAttachments(a: WebAttachmentRef[] | undefined, b: WebAttachmentRef[] | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    if (!sameAttachmentRef(a[index], b[index])) return false;
+  }
+  return true;
+}
+
+function sameParts(a: ThreadMessage['parts'], b: ThreadMessage['parts']): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    const left = a[index];
+    const right = b[index];
+    if (left.kind === 'text') {
+      if (right.kind !== 'text' || left.text !== right.text) return false;
+    } else if (left.kind === 'attachment') {
+      if (right.kind !== 'attachment' || left.id !== right.id
+        || !sameAttachmentRef(left.file, right.file)) return false;
+    } else if (right.kind !== 'unavailable' || left.id !== right.id || left.name !== right.name) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Compares what the row shows. Submissions change in place, so the node behind
  * a message proves nothing; a node-only row always renders again. */
 function sameMessageRow(previous: MessageRowProps, next: MessageRowProps): boolean {
@@ -717,7 +762,7 @@ function sameMessageRow(previous: MessageRowProps, next: MessageRowProps): boole
   return !isNodeOnly(a) && !isNodeOnly(b)
     && a.text === b.text && a.tone === b.tone && a.meta === b.meta && a.status?.label === b.status?.label && a.status?.detail === b.status?.detail && a.tag === b.tag && a.at === b.at
     && a.from.id === b.from.id && a.from.name === b.from.name && a.from.role === b.from.role
-    && a.attachments === b.attachments && a.parts === b.parts && a.node?.node_id === b.node?.node_id
+    && sameAttachments(a.attachments, b.attachments) && sameParts(a.parts, b.parts) && a.node?.node_id === b.node?.node_id
     && previous.self === next.self && previous.group === next.group
     && previous.first === next.first && previous.tail === next.tail
     && previous.emit === next.emit
