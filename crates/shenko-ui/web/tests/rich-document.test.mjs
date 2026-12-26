@@ -25,7 +25,7 @@ mkdirSync(cacheRoot, { recursive: true });
 const bundlePath = join(mkdtempSync(join(cacheRoot, 'shenko-document-')), 'consumer.mjs');
 await build({
   stdin: {
-    contents: "export { RichDocument } from '../src/document-view.tsx'; export { SemanticDocumentView } from '../src/timeline-entries.tsx'; export { Messages } from '../src/im.tsx'; export { buildProjection } from '../src/projection.ts'; export { initialState } from '../src/live-state.ts'; export { collectThreads } from '../src/threads.ts';",
+    contents: "export { RichDocument } from '../src/document-view.tsx'; export { SemanticDocumentView } from '../src/timeline-entries.tsx'; export { Messages } from '../src/im.tsx'; export { createDocumentDraftStore, DocumentDraftContext, documentDraftFieldKey, documentDraftScope } from '../src/document-drafts.ts'; export { buildProjection } from '../src/projection.ts'; export { initialState } from '../src/live-state.ts'; export { collectThreads } from '../src/threads.ts';",
     resolveDir: join(webRoot, 'tests'),
     sourcefile: 'document-view-consumer.mjs',
   },
@@ -36,7 +36,10 @@ await build({
   jsx: 'automatic',
   external: ['react', 'react-dom', 'react/jsx-runtime'],
 });
-const { RichDocument, SemanticDocumentView, Messages, buildProjection, initialState, collectThreads } = await import(pathToFileURL(bundlePath).href);
+const {
+  RichDocument, SemanticDocumentView, Messages, createDocumentDraftStore, DocumentDraftContext,
+  documentDraftFieldKey, documentDraftScope, buildProjection, initialState, collectThreads,
+} = await import(pathToFileURL(bundlePath).href);
 
 test('a revised decision remains actionable while earlier admitted receipts retain their own revision', () => {
   const receipt = { submission_id: 'choice-1', document_id: 'decision', action_id: 'review', revision: 'r1', stage: 'accepted' };
@@ -147,6 +150,39 @@ test('an unknown kind is named and readable, never dumped', () => {
   assert.match(markup, /sunburst/, 'the kind is named');
   assert.match(markup, /一段正文/, 'the node keeps its own text');
   assert.doesNotMatch(markup, /&quot;kind&quot;/, 'no JSON dump');
+});
+
+test('semantic document form drafts survive remounts and stay bound to their document revision', () => {
+  const store = createDocumentDraftStore();
+  const scope = documentDraftScope('document.form', 'form-doc');
+  const field = documentDraftFieldKey('email', 'Email');
+  store.write(scope, field, 'r1', 'draft@example.com');
+  const nodeFor = (revision) => ({
+    node_id: 'document.form',
+    action_refs: ['document.form.submit'],
+    props: {
+      document: {
+        document_id: 'form-doc', revision, mode: 'rich', summary: 'Edit profile',
+        options: [{ action_id: 'submit', nonce: `n-${revision}`, revision, label: 'Submit' }],
+        nodes: [{
+          node_id: 'form-1', kind: 'form',
+          props: { fields: [{ name: 'email', label: 'Email', type: 'text', value: 'base@example.com' }] },
+          action: { action_id: 'submit' },
+        }],
+      },
+      receipts: [],
+    },
+  });
+  const markup = (revision) => renderToStaticMarkup(createElement(DocumentDraftContext.Provider, { value: store },
+    createElement(SemanticDocumentView, { node: nodeFor(revision), emit: () => {} })));
+  assert.match(markup('r1'), /value="draft@example.com"/, 'the draft is restored after a row remounts');
+  assert.match(markup('r2'), /value="base@example.com"/, 'another revision does not inherit a stale draft');
+  const other = documentDraftScope('document.other', 'form-doc');
+  assert.equal(store.read(other, field, 'r1'), undefined, 'different documents do not share drafts');
+  store.write(other, field, 'r1', 'other@example.com');
+  store.clear(scope);
+  assert.equal(store.read(scope, field, 'r1'), undefined);
+  assert.equal(store.read(other, field, 'r1'), 'other@example.com', 'clearing one document leaves another alone');
 });
 
 test("a node's action submits the document's own action identity", () => {
