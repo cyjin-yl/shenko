@@ -2082,7 +2082,11 @@ impl Store {
                     OutputAction::Delegate { .. } | OutputAction::DelegateModel { .. } | OutputAction::Reply { .. }
                     | OutputAction::ChannelOp { .. } | OutputAction::Remember { .. } => continue,
                     OutputAction::ToolError { reason } => serde_json::json!({"status":"rejected", "reason":reason}),
-                    OutputAction::Dispose { spec } => serde_json::json!({"commit":step.commit_ref, "disposition":decision.event_dispositions.iter().find(|d| d.event_id == spec.event_id)}),
+                    OutputAction::Dispose { spec } => {
+                        let disposition = decision.event_dispositions.iter().find(|d| d.event_id == spec.event_id);
+                        serde_json::json!({"commit":step.commit_ref, "disposition":disposition,
+                            "review_at":disposition.and_then(|d| d.review_after)})
+                    }
                     OutputAction::Reconcile { spec } => {
                         if let Some(ack) = decision
                             .unknown_acknowledgements

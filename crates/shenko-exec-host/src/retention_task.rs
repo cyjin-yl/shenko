@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use shenko_store::Store;
 use shenko_store::research::{ArchiveMoveRecord, RetentionTombstone};
-use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+use shenko_kernel::task::{NativeInputError, NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
 use shenko_types::effect::{
     CancelContract, CheckpointContract, EffectActionKind, EffectContract,
     EffectContractBuilder, ExternalEffect, GuaranteeBasis, IdempotencyGuarantee,
@@ -37,7 +37,8 @@ const MAX_TARGETS: usize = 64;
 struct RetentionInput {
     request_id: EntityId,
     mechanism: MechanismInput,
-    target_refs: Vec<ObjectRef>,
+    /// 对象引用或本主体唯一指向一份原始观察的 operation / receipt UUID。
+    target_refs: Vec<TargetInput>,
     reason: String,
     /// Archive-move target, required only for mechanism=archive_move.
     target: Option<ArchiveTargetInput>,
@@ -45,6 +46,13 @@ struct RetentionInput {
     manifest_ref: Option<String>,
     /// Verification the caller performed on the archive target.
     verified: Option<ArchiveVerificationInput>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+enum TargetInput {
+    Object(ObjectRef),
+    Id(EntityId),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
@@ -103,7 +111,7 @@ impl RetentionApplyHandler {
             .expect("fixed built-in retention plugin UUID")
     }
 
-    fn freeze(&self, input: &serde_json::Value) -> Result<FrozenRetention> {
+    fn validate(input: &serde_json::Value) -> Result<RetentionInput> {
         let input = RetentionInput::deserialize(input)?;
         ensure!(
             !input.target_refs.is_empty(),
@@ -140,11 +148,31 @@ impl RetentionApplyHandler {
         if input.target.is_some() && !matches!(input.mechanism, MechanismInput::ArchiveMove) {
             anyhow::bail!("target is only accepted for archive_move");
         }
+        Ok(input)
+    }
+
+    fn freeze(&self, input: &serde_json::Value, agent: EntityId) -> Result<FrozenRetention> {
+        let input = Self::validate(input).map_err(NativeInputError::invalid)?;
+        let mut target_refs = Vec::with_capacity(input.target_refs.len());
+        for target in input.target_refs {
+            let object = match target {
+                TargetInput::Object(object) => object,
+                TargetInput::Id(id) => {
+                    let refs = self.store.subject_observation_refs(agent, id, false)?;
+                    let [object] = refs.as_slice() else {
+                        return Err(NativeInputError::invalid(format!("{id} 无法唯一定位本主体的原始观察，请提供完整 ObjectRef 或对应的 receipt UUID")).into());
+                    };
+                    self.store.cas.verify_object(object)?;
+                    object.clone()
+                }
+            };
+            target_refs.push(object);
+        }
         Ok(FrozenRetention {
             schema_version: 1,
             request_id: input.request_id,
             mechanism: input.mechanism,
-            target_refs: input.target_refs,
+            target_refs,
             reason: input.reason,
             target: input.target,
             manifest_ref: input.manifest_ref,
@@ -368,7 +396,7 @@ impl NativeTaskHandler for RetentionApplyHandler {
     }
 
     async fn execute(&self, invocation: NativeTaskInvocation) -> Result<OperationRecord> {
-        let frozen = self.freeze(&invocation.input)?;
+        let frozen = self.freeze(&invocation.input, invocation.task.agent_id)?;
         run_recorded(
             &self.store,
             &invocation,

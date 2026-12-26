@@ -372,7 +372,8 @@ impl Store {
                     if let Some(plan) = &native_plan {
                         let name = decision.output.controls.iter().find(|c| c.action_id == intent.intent_id)
                             .and_then(|c| c.tool_call.as_ref()).map(|c| c.name.as_str());
-                        let executor = plan.offered_tools.iter().find(|t| Some(t.name.as_str()) == name).map(|t| &t.executor);
+                        let executor = name.and_then(|name| shenko_types::tool::resolve_tool(&plan.offered_tools, name).ok())
+                            .map(|t| &t.executor);
                         let Some(shenko_types::tool::ToolExecutor::Native { kind, definition_version, implementation }) = executor else {
                             return Err(ShenkoError::conflict("native delegation requires its S0 implementation"));
                         };

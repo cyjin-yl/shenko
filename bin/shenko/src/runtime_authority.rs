@@ -49,17 +49,21 @@ impl std::fmt::Display for AuthorityRecoveryRequired {
 impl std::error::Error for AuthorityRecoveryRequired {}
 
 #[derive(Debug)]
-struct RuntimeObservationFailure;
+struct RuntimeServiceFailure(&'static str);
 
-impl std::fmt::Display for RuntimeObservationFailure {
+impl std::fmt::Display for RuntimeServiceFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("owned runtime observation failed")
+        f.write_str(self.0)
     }
 }
-impl std::error::Error for RuntimeObservationFailure {}
+impl std::error::Error for RuntimeServiceFailure {}
 
 pub(crate) fn observation_failure(error: anyhow::Error) -> anyhow::Error {
-    error.context(RuntimeObservationFailure)
+    error.context(RuntimeServiceFailure("owned runtime observation failed"))
+}
+
+pub(crate) fn consumer_failure(error: anyhow::Error) -> anyhow::Error {
+    error.context(RuntimeServiceFailure("owned runtime consumer failed"))
 }
 
 pub(crate) fn has_storage_failure(error: &anyhow::Error) -> bool {
@@ -75,7 +79,7 @@ pub(crate) fn has_storage_failure(error: &anyhow::Error) -> bool {
 
 pub(crate) fn requires_reconstruction(error: &anyhow::Error) -> bool {
     error.downcast_ref::<AuthorityRecoveryRequired>().is_some()
-        && error.downcast_ref::<RuntimeObservationFailure>().is_none()
+        && error.downcast_ref::<RuntimeServiceFailure>().is_none()
         && !has_storage_failure(error)
 }
 
@@ -198,6 +202,7 @@ impl RuntimeAuthority {
             _ => 0,
         };
         let mut settled = None;
+        let mut retained_through = None;
         // An action of another subject is not examined here, so the record
         // stops before it.
         let mut skipped = false;
@@ -209,18 +214,28 @@ impl RuntimeAuthority {
             let current_branch = grant.admission.branch_id.0 == snapshot.identity.branch_id.0;
             let outcome = match store.settled_control_recovery(&grant)? {
                 Some(outcome) => outcome,
+                // follower 不接管旧计划，也不把当前分支的债务当成终局。
+                // 已持久化的同一笔债务留给当选者复核，避免反复读取整份闭包。
+                None if !allow_preparation && current_branch && store.control_reconciliation_retained(&grant)? => {
+                    shenko_store::ControlRecoveryOutcome::ReconciliationRequired
+                }
                 None => match store.reconcile_unreplayable_control_admission(&grant) {
                     Ok(Some(outcome)) => outcome,
                     Ok(None) | Err(_) => match node.admission_objects(&grant.admission.payload_ref) {
-                        Ok(objects) => store.recover_control_admission(&grant, &objects, selected_here && current_branch)?,
+                        Ok(objects) => store.recover_control_admission(&grant, &objects, allow_preparation && selected_here && current_branch)?,
                         Err(error) => store.retain_unreadable_control_admission(&grant, error)?,
                     },
                 },
             };
-            if outcome == shenko_store::ControlRecoveryOutcome::ReconciliationRequired && current_branch {
-                unresolved.get_or_insert(grant.grant_id);
-            } else if unresolved.is_none() && !skipped {
-                settled = Some((index, grant.grant_id));
+            if current_branch && outcome == shenko_store::ControlRecoveryOutcome::ReconciliationRequired {
+                unresolved.get_or_insert_with(|| grant.grant_id.clone());
+            }
+            if !skipped {
+                if unresolved.is_none() {
+                    settled = Some((index, grant.grant_id));
+                } else {
+                    retained_through = Some((index, grant.grant_id));
+                }
             }
             Ok(())
         })?;
@@ -300,6 +315,10 @@ impl RuntimeAuthority {
                     .branch_origin
                     .context("recovery fork receipt missing")?,
             })?;
+            // 只有 Store fork 和 Node 分支投影都已落盘，原分支的债务才可越过。
+            if let Some((index, grant_id)) = retained_through {
+                store.record_control_recovery_progress(index, &grant_id)?;
+            }
             return Ok(true);
         }
         Ok(false)
@@ -343,7 +362,7 @@ impl RuntimeAuthority {
         }
         if result.as_ref().err().is_some_and(|error| {
             has_storage_failure(error)
-                || error.downcast_ref::<RuntimeObservationFailure>().is_some()
+                || error.downcast_ref::<RuntimeServiceFailure>().is_some()
         }) {
             return result;
         }
@@ -374,7 +393,7 @@ impl RuntimeAuthority {
                 | ControlAdmissionError::RecoveryRequired { .. },
             ) => true,
             Some(ControlAdmissionError::ExistingAdmission { original }) => {
-                // A preceding authority's chosen action must be recovered.
+                // Node 已验证原授权的动作或决策位置。共享前驱只会返回 Superseded。
                 // Conflicting payloads produced by this same authority remain
                 // errors: restarting must not hide a malformed proposal.
                 serde_json::from_value::<ControlEntry>(original.proof.clone())

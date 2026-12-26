@@ -80,7 +80,7 @@ impl Store {
                 if reason.trim().is_empty() { return Err(invalid()); }
                 continue;
             }
-            let tool = catalog.get(call.name.as_str()).ok_or_else(invalid)?;
+            let tool = shenko_types::tool::resolve_tool(&plan.offered_tools, &call.name).map_err(|_| invalid())?;
             let args = tool.arguments(&call.arguments).map_err(|_| invalid())?;
             match (&tool.executor, &control.action) {
                 (ToolExecutor::Native { kind, definition_version, .. }, OutputAction::Delegate { definition: Some(def), .. })

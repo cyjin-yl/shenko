@@ -591,7 +591,11 @@ pub(crate) async fn start(
                 Err(error) => Err(error),
             }
         }
-        _ = cancel.cancelled() => Err(anyhow::anyhow!("runtime stopped after connector failure; reopen for recovery")),
+        _ = cancel.cancelled() => {
+            // 真实的重建原因由 finish_result 在所有写入者退出后统一上报。
+            if authority_runtime.recovery_required().is_some() { Ok(()) }
+            else { Err(anyhow::anyhow!("runtime stopped after connector failure; reopen for recovery")) }
+        },
     } };
     live.set_wired(false);
     // Signal expected delivery shutdown before closing the receiver.
@@ -618,8 +622,13 @@ pub(crate) async fn start(
                 subject_task.await
             }
         };
-        let settled = joined.map_err(anyhow::Error::from)
-            .and_then(|result| result.map_err(anyhow::Error::from));
+        let settled = match joined {
+            Ok(Err(error)) if shenko_store::authority::is_authority_stop(&error, store.capabilities().incarnation) => {
+                tracing::warn!(%error, "subject stopped at authority fence; durable step retained for recovery");
+                Ok(())
+            }
+            other => other.map_err(anyhow::Error::from).and_then(|result| result.map_err(anyhow::Error::from)),
+        };
         crate::runtime_host::with_cleanup(runtime_result, settled, "subject settlement")
     } else { runtime_result };
     // S1 has settled or left a durable unresolved step. Do not drop the

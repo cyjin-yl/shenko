@@ -167,28 +167,23 @@ pub async fn run_committed_dispatcher(
                         continue;
                     }
                     let claim_needs_recovery = error.is::<crate::child::NativeClaimNeedsRecovery>();
-                    // Capture saw a newer same-authority row BEFORE ordering
-                    // this action. End this pass and re-read durable work on
-                    // the normal tick; never retry a chosen image, an old
-                    // permit, an external effect, or an arbitrary Conflict.
-                    if !claim_needs_recovery && error.downcast_ref::<shenko_types::error::ShenkoError>()
-                        .is_some_and(|error| error.is_control_preparation_changed_for(agent_id))
+                    let refusal = error.downcast_ref::<shenko_types::error::ShenkoError>();
+                    // 必须在向上报告失败并取消运行时之前判断，避免用自身造成的取消掩盖故障。
+                    if (subject_stopping.is_cancelled() || cancel.is_cancelled())
+                        && refusal.is_some_and(|cause| shenko_store::authority::is_authority_stop(
+                            cause, store.capabilities().incarnation))
+                    {
+                        tracing::warn!(%agent_id, %error, claim_needs_recovery,
+                            "dispatcher stopped at authority fence; durable work retained for recovery");
+                        return Ok(());
+                    }
+                    if !claim_needs_recovery && refusal.is_some_and(|cause|
+                        cause.is_control_preparation_changed_for(agent_id)
+                            || shenko_store::authority::is_superseded_plan(cause))
                     {
                         tracing::debug!(%agent_id, %error, "fresh control preparation changed; re-evaluate durable work on the next dispatcher pass");
-                        // A slow snapshot may have missed ticks. Do not
-                        // burst through them as immediate preparation retries.
                         tick.reset();
                         continue;
-                    }
-                    // Graceful stop revokes new authority admissions while a
-                    // dispatcher pass can still be finishing. That precise
-                    // refusal leaves the work durable for reopen; another
-                    // authority conflict or a storage failure remains an error.
-                    if !claim_needs_recovery && subject_stopping.is_cancelled()
-                        && error.downcast_ref::<shenko_types::error::ShenkoError>()
-                            .is_some_and(|error| error.is_runtime_admission_closed_for(store.capabilities().incarnation))
-                    {
-                        return Ok(());
                     }
                     store.journal_runtime_error(
                         agent_id,

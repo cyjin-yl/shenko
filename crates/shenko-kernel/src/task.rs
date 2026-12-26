@@ -195,6 +195,17 @@ pub trait ChildToolRuntime: Send + Sync + 'static {
     ) -> anyhow::Result<ChildToolOutcome>;
 }
 
+/// 插件在执行前明确识别的调用参数错误。只标注参数解析和校验，不能覆盖存储或执行失败。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct NativeInputError(pub String);
+
+impl NativeInputError {
+    pub fn invalid(error: impl std::fmt::Display) -> Self {
+        Self(error.to_string())
+    }
+}
+
 /// A transient local admission refusal before any external operation was armed.
 /// The runtime must confirm that the invocation's stable operation ID has no
 /// record before parking it for retry. This is neither an operation outcome

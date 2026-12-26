@@ -20,7 +20,7 @@ use shenko_awareness_core::{
 };
 use shenko_node::{AdoptionDecision, AdoptionEvidence, AdoptionMethod, UnitKind};
 use shenko_store::Store;
-use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
+use shenko_kernel::task::{NativeInputError, NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
 use shenko_types::{
     commit::CommitRef,
     evidence::{DecodeStatus, EvidenceReceipt},
@@ -243,13 +243,11 @@ struct WriteInput {
     judgement: Option<Judgement>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct SupersedesInput {
-    revision: String,
-    artifact_digest: String,
-    #[serde(default)]
-    reason: Option<String>,
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(untagged, deny_unknown_fields)]
+enum SupersedesInput {
+    Revision(String),
+    Version { revision: String, artifact_digest: Option<String>, reason: Option<String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,7 +276,7 @@ struct FrozenWrite {
     derived_from: Option<DerivedFrom>,
     body: String,
     enabled: Option<bool>,
-    supersedes: Vec<SupersedesInput>,
+    supersedes: Vec<SupersedesRef>,
     judgement: Option<Judgement>,
 }
 
@@ -360,16 +358,16 @@ impl CognitionReadHandler {
     }
 
     fn freeze(&self, value: serde_json::Value) -> Result<FrozenRead> {
-        let input: ReadInput = serde_json::from_value(value)?;
+        let input: ReadInput = serde_json::from_value(value).map_err(NativeInputError::invalid)?;
         let unit_id = input.unit_id.trim().to_string();
-        ensure!(!unit_id.is_empty() && unit_id.len() <= 128, "unit_id must be 1..=128 characters");
+        ensure!(!unit_id.is_empty() && unit_id.len() <= 128, NativeInputError::invalid("unit_id must be 1..=128 characters"));
         let requested = input.revision.as_deref().map(str::trim).unwrap_or("");
         let revision = if requested.is_empty() || matches!(requested, "current" | "latest") {
             self.catalog
                 .current_revision(&unit_id)?
                 .unwrap_or_else(|| "current".to_owned())
         } else {
-            ensure!(requested.len() <= 64, "revision must be 1..=64 characters");
+            ensure!(requested.len() <= 64, NativeInputError::invalid("revision must be 1..=64 characters"));
             requested.to_owned()
         };
         Ok(FrozenRead {
@@ -701,8 +699,88 @@ impl CognitionWriteHandler {
             .expect("fixed cognition-write plugin UUID")
     }
 
-    fn freeze(&self, value: serde_json::Value) -> Result<FrozenWrite> {
-        let input: WriteInput = serde_json::from_value(value)?;
+    fn resolve_source(&self, agent: EntityId, source: &mut DerivedFrom) -> Result<()> {
+        if source.kind.trim() != "cas_object" { return Ok(()); }
+        let reference = source.reference.trim();
+        let actual = if let Some(id) = reference.strip_prefix("operation:") {
+            let id = id.parse().map_err(NativeInputError::invalid)?;
+            let refs = self.store.subject_observation_refs(agent, id, true)?;
+            match refs.as_slice() {
+                [] if source.digest.is_none() => return Ok(()), // 无可核实的观察，仍可写成声称。
+                [] => return Err(NativeInputError::invalid("operation 没有本主体可核实的原始观察，可省略 digest 保留为声称").into()),
+                [object] => {
+                    self.store.cas.verify_object(object)?;
+                    object.digest.0.clone()
+                }
+                _ => return Err(NativeInputError::invalid("operation 有多份原始观察，请用具体的 CAS 对象引用").into()),
+            }
+        } else {
+            let digest = Digest(reference.strip_prefix("cas:").unwrap_or(reference).to_owned());
+            if digest.canonical_blake3_hex().is_none() { return Ok(()); }
+            if self.store.cas.object_len(&digest)?.is_none() && source.digest.is_none() { return Ok(()); }
+            digest.0
+        };
+        if source.digest.as_ref().is_some_and(|given| given != &actual) {
+            return Err(NativeInputError::invalid(format!("derived_from.digest 与 {reference} 不符，实际摘要为 {actual}，可省略 digest")).into());
+        }
+        source.digest = Some(actual);
+        Ok(())
+    }
+
+    fn resolve_versions(&self, unit: &str, requested: Vec<SupersedesInput>) -> Result<Vec<SupersedesRef>> {
+        if requested.is_empty() { return Ok(Vec::new()); }
+        let versions = self.catalog.versions(unit)?;
+        requested.into_iter().map(|request| {
+            let (revision, given, reason) = match request {
+                SupersedesInput::Revision(revision) => (revision, None, None),
+                SupersedesInput::Version { revision, artifact_digest, reason } => (revision, artifact_digest, reason),
+            };
+            let mut matches = versions.iter().filter(|v| v.revision == revision);
+            let artifact_digest = match (matches.next(), matches.next(), given) {
+                (Some(v), None, given) => {
+                    if given.as_ref().is_some_and(|given| given != &v.artifact_digest) {
+                        return Err(NativeInputError::invalid(format!("{unit}@{revision} 的实际 artifact_digest 为 {}，可省略该字段", v.artifact_digest)).into());
+                    }
+                    v.artifact_digest.clone()
+                }
+                (None, _, Some(digest)) => digest,
+                (_, _, Some(digest)) if versions.iter().any(|v| v.revision == revision && v.artifact_digest == digest) => digest,
+                _ => return Err(NativeInputError::invalid(format!("本机无法唯一定位 {unit}@{revision}，请核对修订号或引用完整的已知版本")).into()),
+            };
+            Ok(SupersedesRef { revision, artifact_digest, reason })
+        }).collect()
+    }
+
+    fn freeze(&self, value: serde_json::Value, agent: EntityId) -> Result<FrozenWrite> {
+        let mut input = Self::validate_write(value).map_err(NativeInputError::invalid)?;
+        if let Some(source) = &mut input.derived_from {
+            self.resolve_source(agent, source)?;
+        }
+        let supersedes = self.resolve_versions(&input.unit_id, input.supersedes)?;
+        Ok(FrozenWrite {
+            schema_version: 1,
+            unit_id: input.unit_id,
+            revision: input.revision,
+            kind: input.kind,
+            title: input.title,
+            capability_card: input.capability_card,
+            why: input.why,
+            cues: input.cues,
+            negative_cues: input.negative_cues,
+            applicability: input.applicability,
+            knowledge: input.knowledge,
+            provenance_refs: input.provenance_refs,
+            provides: input.provides,
+            derived_from: input.derived_from,
+            body: input.body,
+            enabled: input.enabled,
+            supersedes,
+            judgement: input.judgement,
+        })
+    }
+
+    fn validate_write(value: serde_json::Value) -> Result<WriteInput> {
+        let mut input: WriteInput = serde_json::from_value(value)?;
         let unit_id = input.unit_id.trim().to_string();
         let revision = input.revision.trim().to_string();
         ensure!(!unit_id.is_empty() && unit_id.len() <= 128, "unit_id must be 1..=128 characters");
@@ -721,27 +799,12 @@ impl CognitionWriteHandler {
             input.cues.len() <= MAX_LIST && input.negative_cues.len() <= MAX_LIST,
             "too many cues"
         );
-        let provides = normalize_provides(input.provides)?;
-        Ok(FrozenWrite {
-            schema_version: 1,
-            unit_id,
-            revision,
-            kind: kind.to_string(),
-            title: input.title,
-            capability_card: input.capability_card,
-            why: input.why,
-            cues: input.cues,
-            negative_cues: input.negative_cues,
-            applicability: input.applicability,
-            knowledge: input.knowledge,
-            provenance_refs: input.provenance_refs,
-            provides,
-            derived_from: input.derived_from,
-            body,
-            enabled: input.enabled,
-            supersedes: input.supersedes,
-            judgement: input.judgement,
-        })
+        input.provides = normalize_provides(input.provides)?;
+        input.unit_id = unit_id;
+        input.revision = revision;
+        input.kind = kind.to_owned();
+        input.body = body;
+        Ok(input)
     }
 
     fn frozen(&self, operation: &OperationRecord) -> Result<FrozenWrite> {
@@ -940,15 +1003,7 @@ impl CognitionWriteHandler {
             knowledge: frozen.knowledge.clone(),
             provenance_refs: frozen.provenance_refs.clone(),
             learning: self.learning_record(&frozen.unit_id, &frozen.derived_from),
-            supersedes: frozen
-                .supersedes
-                .iter()
-                .map(|relation| SupersedesRef {
-                    revision: relation.revision.clone(),
-                    artifact_digest: relation.artifact_digest.clone(),
-                    reason: relation.reason.clone(),
-                })
-                .collect(),
+            supersedes: frozen.supersedes.clone(),
             provides: frozen.provides.clone(),
             dependencies: Vec::new(),
             body: frozen.body.clone(),
@@ -1246,7 +1301,7 @@ impl CognitionWriteHandler {
             "cognition_write_task_identity_mismatch"
         );
         let agent_id = invocation.task.agent_id;
-        let frozen = self.freeze(std::mem::take(&mut invocation.input))?;
+        let frozen = self.freeze(std::mem::take(&mut invocation.input), agent_id)?;
         let input_ref = seal_cognition_json(&self.store, &frozen, "cognition-write-frozen-input")?;
         let (mut operation, mut attempt) = self.operation_parts(&invocation, input_ref)?;
         if let Some(existing) = self.store.arm_external_operation(
@@ -1278,7 +1333,7 @@ impl NativeTaskHandler for CognitionWriteHandler {
             role_revision: "native-cognition-writer/1".into(),
             authority_refs: vec!["cognition_unit.write/v1".into()],
             prompt_section: Some(
-                "cognition.unit.write/v1 把一条你确实学到的东西写成一个可独立安装的单元。未采纳候选的参数如 {\"unit_id\":\"...\",\"revision\":\"...\",\"kind\":\"awareness\",\"title\":\"...\",\"capability_card\":\"...\",\"body\":\"...\",\"derived_from\":{\"kind\":\"cas_object\",\"reference\":\"operation:...\",\"digest\":\"blake3:...\"},\"enabled\":false}。若单元声明能力或主题，附加 provides 数组，例如 \"provides\":[\"cap.child-role-frame\"]；名称只参与安装后的能力解析。回执提供 learning_source 时，derived_from 使用它的完整对象：kind、reference、digest 的值各自原样保留；reference 是来源标识，digest 是内容摘要。仅保存未采纳候选时省略 judgement 或设为 null；candidate 是学习状态，不是 judgement.decision。只有作出采纳、拒绝或退役判断时才提供 judgement，decision 只接受 adopt、reject、retire；例如有真实沙箱比较证据时可附加 \"judgement\":{\"decision\":\"adopt\",\"method\":\"sandbox_comparison\",\"evidence\":[{\"kind\":\"trial_attempt\",\"attempt_id\":\"...\"}]}。正文写原则与理由，不写具体动作脚本；来源要指向真实发生过的观察（derived_from.kind 写 cas_object 时给 digest，写 observation 时给本机登记的观测 digest；无法核实的来源会保持“声称”，单元也就只是候选）。判断与证据由你给出：evidence 只能引用本机真实存在的记录——cognition.unit.trial 跑出来的 attempt_id，或 cognition.unit.evidence 读到的观测 digest；内核只记录并核对，不会替你编造证据。"
+                "cognition.unit.write/v1 把一条你确实学到的东西写成一个可独立安装的单元。未采纳候选的参数如 {\"unit_id\":\"...\",\"revision\":\"...\",\"kind\":\"awareness\",\"title\":\"...\",\"capability_card\":\"...\",\"body\":\"...\",\"derived_from\":{\"kind\":\"cas_object\",\"reference\":\"operation:...\"},\"enabled\":false}。若单元声明能力或主题，附加 provides 数组，例如 \"provides\":[\"cap.child-role-frame\"]；名称只参与安装后的能力解析。引用 learning_source 时原样保留 kind 和 reference。operation 或 CAS 引用能定位的 digest 由本机补齐。supersedes 可用本机唯一的修订号，不必计算 artifact_digest。仅保存未采纳候选时省略 judgement 或设为 null；candidate 是学习状态，不是 judgement.decision。只有作出采纳、拒绝或退役判断时才提供 judgement，decision 只接受 adopt、reject、retire；例如有真实沙箱比较证据时可附加 \"judgement\":{\"decision\":\"adopt\",\"method\":\"sandbox_comparison\",\"evidence\":[{\"kind\":\"trial_attempt\",\"attempt_id\":\"...\"}]}。正文写原则与理由，不写具体动作脚本；来源要指向真实发生过的观察（写 observation 时给本机登记的观测 digest；无法核实的来源会保持“声称”，单元也就只是候选）。判断与证据由你给出：evidence 只能引用本机真实存在的记录——cognition.unit.trial 跑出来的 attempt_id，或 cognition.unit.evidence 读到的观测 digest；内核只记录并核对，不会替你编造证据。"
                     .into(),
             ),
         })
@@ -1382,6 +1437,19 @@ mod tests {
         };
         catalog.install(&package, &dir.join("packages"))?;
         let handler = CognitionReadHandler::new(Arc::clone(&store), Arc::clone(&catalog));
+
+        let writer = CognitionWriteHandler::new(store.clone(), catalog.clone(), dir.join("packages"), None);
+        let object = seal_cognition_bytes(&store, b"source", "fixture")?;
+        let mut input = serde_json::json!({"unit_id":"awareness.sample", "revision":"0.3.0", "kind":"awareness",
+            "title":"Sample", "capability_card":"card", "body":"Body", "supersedes":["0.2.0"],
+            "derived_from":{"kind":"cas_object", "reference":object.digest}});
+        let frozen = writer.freeze(input.clone(), EntityId::new())?;
+        assert_eq!(frozen.derived_from.unwrap().digest.as_deref(), Some(object.digest.0.as_str()));
+        assert_eq!(frozen.supersedes[0].artifact_digest, catalog.versions("awareness.sample")?[0].artifact_digest);
+        input["derived_from"]["digest"] = "mismatch".into();
+        let error = writer.freeze(input, EntityId::new()).unwrap_err();
+        assert!(error.is::<NativeInputError>() && error.to_string().contains(&object.digest.0));
+        drop(writer);
 
         let omitted = handler.freeze(serde_json::json!({"unit_id": "awareness.sample"}))?;
         assert_eq!(omitted.revision, "0.2.0");

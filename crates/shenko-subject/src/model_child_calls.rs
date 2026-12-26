@@ -173,10 +173,7 @@ fn text(value: String, field: &str) -> Result<String, String> {
 
 impl DecodedCalls {
     fn admit(&mut self, name: &str, original: &str, offered: &[OfferedTool], scope: &str) -> Result<ModelChildAction, String> {
-        let tool = offered
-            .iter()
-            .find(|tool| tool.name == name)
-            .ok_or_else(|| format!("本次请求没有名为 {name} 的工具"))?;
+        let tool = crate::tool_lookup::resolve_offered_tool(offered, name).map_err(|error| error.to_string())?;
         let value = tool.arguments(original).map_err(|error| {
             let quoted: String = original.chars().take(400).collect();
             format!("参数不符合 {name} 的要求：{error}。收到的参数：{quoted}")
