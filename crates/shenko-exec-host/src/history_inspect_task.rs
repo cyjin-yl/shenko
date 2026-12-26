@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shenko_store::{CasReadBudget, Store};
+use shenko_store::{CasReadBudget, Store, history_inspect::HistoryCandidatesQuery};
 use shenko_types::{ids::EntityId, operation::OperationOutcome, subject::SubjectModelOutcome};
 use std::sync::Arc;
 
@@ -191,15 +191,15 @@ impl InspectInput {
                         cursor = Some(hi.saturating_add(1));
                         break;
                     }
-                    let page = store.history_candidates(
+                    let page = store.history_candidates(HistoryCandidatesQuery {
                         branch,
-                        lo,
-                        hi,
-                        start.as_deref(),
-                        end.as_deref(),
-                        40,
-                        (800 - scanned).min(512),
-                    )?;
+                        from: lo,
+                        through: hi,
+                        start: start.as_deref(),
+                        end: end.as_deref(),
+                        limit: 40,
+                        scan_limit: (800 - scanned).min(512),
+                    })?;
                     if page.rows_scanned == 0 {
                         break;
                     }

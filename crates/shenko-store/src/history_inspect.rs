@@ -20,6 +20,18 @@ pub struct HistoryCandidate {
     pub text: String,
 }
 
+/// 候选扫描窗口与预算参数。
+#[derive(Clone, Copy, Debug)]
+pub struct HistoryCandidatesQuery<'a> {
+    pub branch: EntityId,
+    pub from: i64,
+    pub through: i64,
+    pub start: Option<&'a str>,
+    pub end: Option<&'a str>,
+    pub limit: usize,
+    pub scan_limit: usize,
+}
+
 /// 一页有界候选扫描结果。游标对应实际检查过的最后一条原始事件，而不是过滤后的命中数。
 pub struct HistoryCandidatesPage {
     pub candidates: Vec<HistoryCandidate>,
@@ -71,14 +83,9 @@ impl Store {
     /// 原始行数不超过 scan_limit，不受时间过滤未命中的影响；候选上限达到时也停止扫描。
     pub fn history_candidates(
         &self,
-        branch: EntityId,
-        from: i64,
-        through: i64,
-        start: Option<&str>,
-        end: Option<&str>,
-        limit: usize,
-        scan_limit: usize,
+        query: HistoryCandidatesQuery<'_>,
     ) -> Result<HistoryCandidatesPage> {
+        let HistoryCandidatesQuery { branch, from, through, start, end, limit, scan_limit } = query;
         let mut candidates = Vec::new();
         let mut rows_scanned = 0usize;
         let mut last_examined_seq = None;

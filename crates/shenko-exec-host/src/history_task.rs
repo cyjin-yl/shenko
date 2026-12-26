@@ -1550,7 +1550,7 @@ mod tests {
         )?;
         let mut step: shenko_types::subject::SubjectStep = serde_json::from_str(&data)?;
         edit(&mut step);
-        let state: String = serde_json::to_value(&step.state)?
+        let state: String = serde_json::to_value(step.state)?
             .as_str()
             .unwrap_or("committed")
             .to_owned();
@@ -1624,7 +1624,7 @@ mod tests {
                 "SELECT data FROM subject_steps WHERE step_id=?1", [sid.to_string()], |r| r.get(0),
             )?;
             let step: shenko_types::subject::SubjectStep = serde_json::from_str(&data)?;
-            let request_id = step.active_request_id.unwrap_or_else(EntityId::new);
+            let request_id = step.active_request_id.unwrap_or_default();
             let outcome = SubjectModelOutcome {
                 schema_version: 3, request_id, result_ref: result_ref.clone(),
                 stop_reason: "stop".into(), tool_calls: vec![], usage: None,
@@ -1841,7 +1841,7 @@ mod tests {
             "SELECT data FROM subject_steps WHERE step_id=?1", [ids[0].to_string()], |r| r.get(0),
         )?;
         let old_step: shenko_types::subject::SubjectStep = serde_json::from_str(&old_data)?;
-        let old_req = old_step.active_request_id.unwrap_or_else(EntityId::new);
+        let old_req = old_step.active_request_id.unwrap_or_default();
         let old_result = old_step.model_result_ref.clone().unwrap();
         let old_outcome = SubjectModelOutcome {
             schema_version: 3, request_id: old_req, result_ref: old_result.clone(),
