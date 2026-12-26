@@ -571,6 +571,7 @@ pub(crate) fn prepare_model_delegation(
     child_provider_bindings: Option<&[ProviderBinding]>,
     generation: &RuntimeGeneration,
 ) -> Result<DelegationIntent> {
+    spec.validate_continuation()?;
     let mut resolved_spec = spec.clone();
     if resolved_spec.tools.is_none()
         && let Some(previous_id) = resolved_spec.continue_task_id

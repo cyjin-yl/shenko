@@ -681,12 +681,22 @@ impl Store {
         &self, tx: &Transaction<'_>, head: &SubjectBranchHead, step: &SubjectStep,
         decision: &StepDecision, intent: &DelegationIntent, commit: CommitRef,
     ) -> Result<(), shenko_types::error::ShenkoError> {
-        use shenko_types::{error::ShenkoError, output::ModelChildBudget, output::OutputAction};
-        let invalid = || ShenkoError::conflict("model child is not bound to its authored control and exact S0 transport/budget");
+        use shenko_types::{
+            error::{ErrorScope, ProtocolError, RetryStrategy},
+            output::{ModelChildBudget, ModelChildContinuationError},
+        };
+        let reject = |reason: &str| ShenkoError::Protocol(ProtocolError::new(
+            "CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision,
+        ).with_details(serde_json::json!({"intent_id": intent.intent_id, "reason": reason})));
+        let invalid = || reject("binding_mismatch");
         let spec = decision.output.controls.iter().find_map(|control| {
             if control.action_id != intent.intent_id { return None; }
             match &control.action { OutputAction::DelegateModel { spec } => Some(spec.as_ref()), _ => None }
         }).ok_or_else(invalid)?;
+        spec.validate_continuation().map_err(|error| reject(match error {
+            ModelChildContinuationError::MissingAnswer => "owner_answer_required_for_continuation",
+            ModelChildContinuationError::MissingTask => "owner_answer_without_continue_task_id",
+        }))?;
         let plan: serde_json::Value = serde_json::from_slice(&self.cas.read_object(&decision.input_plan_ref.digest)?)?;
         let plan_schema = plan.get("schema_version").and_then(serde_json::Value::as_u64);
         let frozen_routes = if matches!(plan_schema, Some(15..=20)) {
@@ -708,10 +718,10 @@ impl Store {
         let selected = match spec.profile_id.as_deref() {
             Some(profile_id) => {
                 if profile_id.trim().is_empty() || profile_id.len() > 512
-                    || profile_id.chars().any(char::is_control) { return Err(invalid()); }
-                frozen_routes.ok_or_else(invalid)?.iter()
+                    || profile_id.chars().any(char::is_control) { return Err(reject("profile_id_invalid")); }
+                frozen_routes.ok_or_else(|| reject("profile_not_in_frozen_routes"))?.iter()
                     .find(|binding| child_binding_profile_id(binding) == Some(profile_id))
-                    .ok_or_else(invalid)?
+                    .ok_or_else(|| reject("profile_not_in_frozen_routes"))?
             }
             None => plan.get("provider_binding").ok_or_else(invalid)?,
         };
@@ -725,22 +735,8 @@ impl Store {
         // Defaults do not cap an authored child request. Check its finite
         // budget here; actual provider/resource admission belongs to the broker.
         let budget = ModelChildBudget::resolve(spec);
-        if !budget.is_finite() || spec.max_tokens == 0 {
-            return Err(invalid());
-        }
-        if budget.max_total_tokens < spec.max_tokens {
-            return Err(invalid());
-        }
-        for tool in spec.tools_slice() {
-            if tool.kind.is_empty()
-                || tool.kind.len() > 128
-                || !tool.kind.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-                })
-                || tool.definition_version == 0
-            {
-                return Err(invalid());
-            }
+        if !budget.is_finite() || spec.max_tokens == 0 || budget.max_total_tokens < spec.max_tokens {
+            return Err(reject("child_budget_invalid"));
         }
         let definition = intent.definition.as_ref().ok_or_else(invalid)?;
         let input = &definition.input;
@@ -760,27 +756,17 @@ impl Store {
         // A continued run may only continue a FINISHED model child of the
         // same subject. Its recorded transcript is reused, so the owner
         // answers a real question instead of starting a second discussion.
-        let mut continuation = None;
-        if let Some(continued) = spec.continue_task_id {
-            // S1 already holds ledger.conn. Read within its transaction;
-            // external_task would re-lock the same non-reentrant mutex.
+        let continuation = if let Some(continued) = spec.continue_task_id {
+            // S1 已持有账本锁，沿用当前事务读取，避免重新入锁。
             let previous = crate::child::read_task(tx, continued)
-                .map_err(|_| invalid())?
-                .ok_or_else(invalid)?;
-            if previous.kind != crate::external::MODEL_CHILD_KIND
-                || previous.agent_id != head.agent_id
-                || !previous.is_terminal()
-            {
-                return Err(invalid());
-            }
-            if spec.owner_answer.as_ref().map(|answer| answer.trim().is_empty()).unwrap_or(true)
-            {
-                return Err(invalid());
-            }
-            continuation = Some(previous);
-        } else if spec.owner_answer.is_some() {
-            return Err(invalid());
-        }
+                .map_err(crate::store::storage_error)?
+                .filter(|task| task.kind == crate::external::MODEL_CHILD_KIND
+                    && task.agent_id == head.agent_id && task.is_terminal())
+                .ok_or_else(|| reject("continue_target_not_terminal_model_child"))?;
+            Some(previous)
+        } else {
+            None
+        };
         let mut resolved_spec = spec.clone();
         if resolved_spec.tools.is_none()
             && let Some(previous) = continuation.as_ref()
@@ -800,7 +786,7 @@ impl Store {
                 })
                 || tool.definition_version == 0
             {
-                return Err(invalid());
+                return Err(reject("tool_kind_invalid"));
             }
         }
         // The outbound authority of a child is exactly what the delegator
@@ -827,11 +813,11 @@ impl Store {
                         != grant.reply_to_event_id.unwrap_or_else(EntityId::nil)
                     || bound.grant_id == EntityId::nil()
                 {
-                    return Err(invalid());
+                    return Err(reject("reply_grant_mismatch"));
                 }
                 Some(bound.clone())
             }
-            _ => return Err(invalid()),
+            _ => return Err(reject("reply_grant_mismatch")),
         };
         let granted_value = serde_json::to_value(granted)?;
         // The FrozenStepInput plan reader follows the Subject's coordinated
@@ -869,16 +855,17 @@ impl Store {
             let mut usage = self.model_child_budget_usage_tx(tx, &previous)
                 .map_err(crate::store::storage_error)?;
             usage.charge(&original_budget, budget.max_total_tokens, budget.max_tool_calls)
-                .map_err(|error| ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
-                    "CONTROL_PROTOCOL_INVALID", shenko_types::error::ErrorScope::Request,
-                    shenko_types::error::RetryStrategy::NewRevision,
+                .map_err(|error| ShenkoError::Protocol(ProtocolError::new(
+                    "CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision,
                 ).with_details(serde_json::json!({
                     "intent_id": intent.intent_id, "continue_task_id": previous.task_id,
-                    "reason": error.to_string(),
+                    "reason": "continuation_budget_exceeded", "message": error.to_string(),
                 }))))?;
             let mut reservations = self.model_child_continuation_reservations_tx(tx, &previous)
                 .map_err(crate::store::storage_error)?;
-            if reservations.insert(intent.intent_id, budget).is_some() { return Err(invalid()); }
+            if reservations.insert(intent.intent_id, budget).is_some() {
+                return Err(reject("continuation_already_reserved"));
+            }
             previous.memos.insert(crate::model_child_budget::CONTINUATION_RESERVATIONS.into(),
                 serde_json::to_value(reservations)?);
             previous.record_revision = previous.record_revision.next();

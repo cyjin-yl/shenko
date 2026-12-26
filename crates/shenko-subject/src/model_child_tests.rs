@@ -20,6 +20,9 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+#[path = "model_child_continuation_tests.rs"]
+mod continuation;
+
 /// Answer native metadata probes without consuming a scripted generation.
 async fn read_wire(listener: &TcpListener) -> (TcpStream, serde_json::Value) {
     const MAX_HEADER_BYTES: usize = 64 * 1024;
