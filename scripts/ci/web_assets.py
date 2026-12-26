@@ -225,8 +225,8 @@ def differences(expected, actual, path='manifest'):
     return [] if expected == actual else [f'{path}: {expected!r} != {actual!r}']
 
 
-def own_prototypes(web, pin, manifest):
-    """Shenko's own Prototypes are compiled; adopted families use the adapter.
+def own_prototypes(web, pin, manifest, upstream):
+    """Shenko's own and pinned upstream Prototypes are compiled; adapted families use the adapter.
 
     The manifest must say so for exactly the pinned sets, and name the source
     bytes that were compiled.
@@ -234,9 +234,22 @@ def own_prototypes(web, pin, manifest):
     if manifest['compiler'] != {'status': pin['compiler']['status'], 'runtime_imported': False,
                                 'note': pin['compiler']['note']}:
         raise ValueError('The rebuilt manifest misstates the compiler facts')
-    sources = {name: record(inside(web, f'prototypes/{name}.proto.ts')) for name in pin['own_prototypes']}
-    compiled = {entry['prototype']: entry['source_sha256'] for entry in manifest['realisation']['compiled']}
-    if compiled != {name: value['sha256'] for name, value in sources.items()}:
+    sources = {}
+    expected = []
+    for name in pin['own_prototypes']:
+        source = f'prototypes/{name}.proto.ts'
+        value = record(inside(web, source))
+        sources[name] = value
+        expected.append({'prototype': name, 'owner': 'shenko', 'source': source,
+                         'source_sha256': value['sha256']})
+    for entry in pin['upstream_prototypes']:
+        source = entry['source']
+        if not source.startswith('packages/prototypes/shadcn/'):
+            raise ValueError(f'Unexpected upstream Prototype source: {source}')
+        expected.append({'prototype': entry['prototype'], 'owner': 'proto-ui',
+                         'family': entry['family'], 'source': source,
+                         'source_sha256': record(inside(upstream, source))['sha256']})
+    if manifest['realisation']['compiled'] != expected:
         raise ValueError('The compiled Prototypes differ from the pinned sources')
     if [entry['family'] for entry in manifest['realisation']['adapter']] != pin['adopted_families']:
         raise ValueError('The adapted families differ from the pin')
@@ -287,7 +300,7 @@ def check(output):
     actual = read_json(rebuilt / 'build-manifest.json')
     expected = read_json(output / 'committed/build-manifest.json')
     validate_static(rebuilt, actual)
-    verified = own_prototypes(web, state['pin'], actual)
+    verified = own_prototypes(web, state['pin'], actual, upstream)
     if actual['upstream']['build_receipt']['receipt_sha256'] != sha256(output / 'upstream-build.json'):
         raise ValueError('The rebuilt manifest does not bind the actual upstream receipt')
     errors = differences(stable_manifest(expected), stable_manifest(actual))
