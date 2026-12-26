@@ -157,6 +157,7 @@ class MicroVmManager:
         self.pty = PtySessionManager()
         self.recent: deque[tuple[float, str, str, str]] = deque(maxlen=30)
         self._children: dict[str, subprocess.Popen] = {}
+        self._fileservers: dict[str, list[subprocess.Popen]] = {}
         self._home_sync_lock = threading.Lock()
         self._home_sync_stop = threading.Event()
         self._home_sync_thread = threading.Thread(
@@ -225,6 +226,39 @@ class MicroVmManager:
         proc = self._children.get(vm_name)
         if proc is not None and proc.poll() is not None:
             self._children.pop(vm_name, None)
+            self._stop_fileservers(vm_name)
+
+    def _stop_fileservers(self, vm_name: str) -> None:
+        for proc in self._fileservers.pop(vm_name, []):
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+    @contextlib.contextmanager
+    def _start_fileservers(self, vm_name, exports, log):
+        # 不更改宿主权限。若本机不支持非特权 virtiofsd，明确报告启动失败。
+        try:
+            for sock, directory in exports.items():
+                sock.unlink(missing_ok=True)
+                proc = subprocess.Popen(
+                    [self._probe_cache["binaries"]["virtiofsd"], f"--socket-path={sock}",
+                     f"--shared-dir={directory}", "--cache=never"],
+                    stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
+                )
+                self._fileservers.setdefault(vm_name, []).append(proc)
+                deadline = time.monotonic() + 5
+                while not sock.is_socket():
+                    if proc.poll() is not None or time.monotonic() > deadline:
+                        raise MicroVmError("virtiofsd failed to provide the guest filesystem socket")
+                    time.sleep(0.05)
+            yield
+        except BaseException:
+            self._stop_fileservers(vm_name)
+            raise
 
     def _reconcile_vm_state(self, vm: dict[str, Any]) -> dict[str, Any]:
         """Truthfully reconcile running state against actual OS PID liveness."""
@@ -448,6 +482,7 @@ class MicroVmManager:
 
     def start(self, vm_name: str) -> dict[str, Any]:
         vm_name = validate_vm_name(vm_name)
+        self.config = PluginConfig.load(self.data_dir)
         shared = resolve_shared_dir(self.config)
         subject_home = resolve_subject_home(self.config)
         self.sync_subject_home()
@@ -462,7 +497,6 @@ class MicroVmManager:
             if vm["state"] == "running":
                 already_running = True
             else:
-                self.config = PluginConfig.load(self.data_dir)
                 self._probe_cache = probe_host(self.data_dir)
                 running_mem = self._running_vms_allocated_mem(state, exclude_vm=vm_name)
                 try:
@@ -485,8 +519,10 @@ class MicroVmManager:
                 runtime_dir = self.runtime_root / vm_name
                 runtime_dir.mkdir(parents=True, exist_ok=True)
                 seed_iso = Path(vm["network"]["seed_iso_path"]) if vm["network"].get("seed_iso_path") else None
+                if vm["network"].get("wasm_key_exported_path"):
+                    raise MicroVmError("legacy VM has an exported management key; rotate it before sharing home")
                 if seed_iso and not seed_iso.is_file():
-                    seed_iso = None
+                    raise MicroVmError("missing NoCloud seed")
 
                 spec = driver.build_launch_spec(
                     vm=vm,
@@ -503,7 +539,9 @@ class MicroVmManager:
                     Path(cfg_path).write_text(content, encoding="utf-8")
 
                 log_path = runtime_dir / "hypervisor.log"
-                with open(log_path, "ab") as log_file:
+                with open(log_path, "ab") as log_file, self._start_fileservers(
+                    vm_name, spec.virtiofs_exports, log_file
+                ):
                     proc = subprocess.Popen(
                         spec.argv,
                         stdin=subprocess.DEVNULL,
@@ -516,6 +554,7 @@ class MicroVmManager:
                 time.sleep(0.15)
                 exited = proc.poll()
                 if exited is not None:
+                    self._stop_fileservers(vm_name)
                     tail = ""
                     with contextlib.suppress(OSError):
                         tail = log_path.read_text(encoding="utf-8", errors="replace")[-400:].strip()
@@ -717,9 +756,7 @@ class MicroVmManager:
         if not ssh_config.is_file():
             raise MicroVmError(f"SSH config missing for VM {vm_name!r}: {ssh_config}")
 
-        # Materialize any WASI / plugin DB writes before executing in the MicroVM.
-        with contextlib.suppress(Exception):
-            self.sync_subject_home()
+        self.sync_subject_home()
 
         options = [word for opt in SSH_OPTIONS for word in ("-o", opt)]
         with tempfile.NamedTemporaryFile("r", encoding="utf-8", errors="replace") as log:
@@ -773,9 +810,11 @@ class MicroVmManager:
                 break
             length = length * 3 // 4
 
-        # Persist any MicroVM $HOME writes (e.g. gh token refresh) into home.sqlite3 immediately.
-        with contextlib.suppress(Exception):
+        # 同步失败不能抹掉命令已经产生的效果，也不能暗示应当重试命令。
+        try:
             self.sync_subject_home()
+        except Exception:
+            answer["home_sync"] = "failed"
 
         result_tag = f"exit {answer['exit_code']}" if ended == "exited" else ended
         self._record_activity(vm_name, f"ssh: {command[:80]}", result_tag)

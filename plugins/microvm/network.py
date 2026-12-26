@@ -20,8 +20,7 @@ Supports:
    - Produces:
        (a) Per-VM OpenSSH `ssh_config` used by `microvm.exec` (`vm-ssh`) and compatible with
            `plugins/ssh-hosts` (`Include` or opt-in sync).
-       (b) Exact `ssh-wasi` connection JSON + `wasi.exec:2` network grant tuple so WASI CLI
-           SSH can connect directly to the VM!
+       (b) SSH endpoint metadata. The management key stays in plugin data.
        (c) NoCloud cloud-init seed (`user-data`, `meta-data`, optional raw FAT/ISO seed image)
            that configures the guest user, SSH keys, `/shared` mount, and egress rules.
 """
@@ -34,6 +33,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import time
 from pathlib import Path
@@ -237,6 +237,7 @@ def _build_cloud_init_user_data(
         "users:\n"
         f"  - name: {vm_user}\n"
         f"    homedir: {vm_home}\n"
+        f"    uid: {os.getuid() or 1000}\n"
         "    shell: /bin/sh\n"
         "    sudo: ALL=(ALL) NOPASSWD:ALL\n"
         "    lock_passwd: true\n"
@@ -271,29 +272,50 @@ def _build_cloud_init_user_data(
     )
 
 
-def _try_build_nocloud_iso(seed_dir: Path) -> Path | None:
-    """Build a NoCloud ISO if mkisofs/genisoimage/xorriso is present, else return None."""
-    iso_path = seed_dir / "cidata.iso"
-    for tool in ("mkisofs", "genisoimage"):
-        exe = shutil.which(tool)
-        if exe:
-            res = subprocess.run(
-                [exe, "-output", str(iso_path), "-volid", "cidata", "-joliet", "-rock",
-                 str(seed_dir / "user-data"), str(seed_dir / "meta-data")],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            if res.returncode == 0 and iso_path.is_file():
-                return iso_path
-    xorriso = shutil.which("xorriso")
-    if xorriso:
-        res = subprocess.run(
-            [xorriso, "-as", "mkisofs", "-output", str(iso_path), "-V", "cidata", "-J", "-R",
-             str(seed_dir / "user-data"), str(seed_dir / "meta-data")],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        if res.returncode == 0 and iso_path.is_file():
-            return iso_path
-    return None
+def _build_nocloud_seed(seed_dir: Path) -> Path:
+    """生成仅含 user-data 和 meta-data 的 1.44 MiB FAT12 卷，无需挂载或外部制盘工具。"""
+    image = bytearray(2880 * 512)
+    label = b"CIDATA     "
+    # 每簇一个扇区，保留一个引导扇区、两份九扇区 FAT 和 224 项根目录。
+    struct.pack_into("<3s8sHBHBHHBHHHIIBBBI11s8s", image, 0,
+                     b"\xeb\x3c\x90", b"MSDOS5.0", 512, 1, 1, 2, 224, 2880, 0xf0,
+                     9, 18, 2, 0, 0, 0, 0, 0x29, 1, label, b"FAT12   ")
+    image[510:512] = b"\x55\xaa"
+    fat = bytearray(9 * 512)
+    fat[:3] = b"\xf0\xff\xff"
+    root = 19 * 512
+    struct.pack_into("<11sB", image, root, label, 8)
+    cluster = 2
+    for name, short in (("user-data", b"USER-D~1   "), ("meta-data", b"META-D~1   ")):
+        body = (seed_dir / name).read_bytes()
+        count = (len(body) + 511) // 512
+        if not count or cluster + count > 2849:
+            raise NetworkError("invalid NoCloud seed size")
+        # 两个固定文件名分别只需要一项 VFAT 长文件名记录。
+        checksum = 0
+        for byte in short:
+            checksum = (((checksum & 1) << 7) + (checksum >> 1) + byte) & 255
+        long = (name + "\0").encode("utf-16le").ljust(26, b"\xff")
+        root += 32
+        struct.pack_into("<B10sBBB12sH4s", image, root, 0x41, long[:10], 15, 0, checksum,
+                         long[10:22], 0, long[22:])
+        root += 32
+        struct.pack_into("<11sB14xHI", image, root, short, 0x20, cluster, len(body))
+        offset = (33 + cluster - 2) * 512
+        image[offset:offset + len(body)] = body
+        for n in range(cluster, cluster + count):
+            following = n + 1 if n + 1 < cluster + count else 0xfff
+            index = n * 3 // 2
+            value = following << (4 if n % 2 else 0)
+            fat[index] |= value & 255
+            fat[index + 1] = value >> 8
+        cluster += count
+    image[512:19 * 512] = fat * 2
+    path = seed_dir / "cidata.img"
+    with path.open("wb") as stream:
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(image)
+    return path
 
 
 class VirtualNetworkManager:
@@ -385,7 +407,7 @@ class VirtualNetworkManager:
             encoding="utf-8",
         )
         os.chmod(seed_dir / "user-data", 0o600)
-        seed_iso = _try_build_nocloud_iso(seed_dir)
+        seed_iso = _build_nocloud_seed(seed_dir)
 
         client_fp = "sha256:" + hashlib.sha256(client_pub.encode()).hexdigest()[:16]
         host_fp = "sha256:" + hashlib.sha256(host_pub.encode()).hexdigest()[:16]
@@ -429,7 +451,7 @@ class VirtualNetworkManager:
             "ssh_host_fingerprint": host_fp,
             "known_hosts_path": str(known_hosts),
             "seed_dir": str(seed_dir),
-            "seed_iso_path": str(seed_iso) if seed_iso else None,
+            "seed_iso_path": str(seed_iso),
         }
         write_json(vm_ssh_dir / "endpoint.json", plan, mode=0o600)
         self._rebuild_combined_ssh_config()

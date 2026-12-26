@@ -498,10 +498,11 @@ class MicroVmPluginTests(unittest.TestCase):
             self.assertEqual(started["vm"]["state"], "running")
             self.assertEqual(started["vm"]["acceleration"], "software_tcg")
 
-            # Verify launch argv mounts ONLY bounded /home/vm-shared and pins SSH to 127.0.0.1.
+            # 默认传输目录随家园一次挂入，SSH 仍绑定到回环。
             console_log = plugin_data / "runtime" / "trial" / "console.log"
             argv = json.loads(console_log.read_text(encoding="utf-8"))
-            self.assertTrue(any("mount_tag=shenko_shared" in a for a in argv))
+            self.assertTrue(any("mount_tag=shenko_home" in a for a in argv))
+            self.assertFalse(any("mount_tag=shenko_shared" in a for a in argv))
             self.assertTrue(any("hostfwd=tcp:127.0.0.1:" in a for a in argv))
             self.assertFalse(any("0.0.0.0" in a for a in argv))
 
@@ -860,6 +861,7 @@ sys.exit(1)
             network_plan=plan,
         )
         self.assertTrue(any("tag=shenko_home" in a for a in ch_spec.argv))
+        self.assertEqual(ch_spec.virtiofs_exports, {rt_dir / "virtiofs-home.sock": home_path})
 
         vf_spec = backends.MacosVirtualizationBackend().build_launch_spec(
             vm=vm_rec,
@@ -889,7 +891,7 @@ sys.exit(1)
         self.assertIn({"host": str(home_path), "guest": "/home/shenko"}, avf_cfg["shared_paths"])
 
     def test_cross_env_bidirectional_home_db_credential_reuse(self):
-        """End-to-end bidirectional reuse: WASI DB -> MicroVM $HOME -> token refresh -> DB & WASI."""
+        """模拟 SSH 命令，核对调用前后同步与凭据隔离。"""
         import home_db
 
         shenko_root, plugin_data = self._make_shenko_tree()
@@ -898,7 +900,7 @@ sys.exit(1)
         bridge = home_db.HomeDbBridge(db_path, managed_home)
 
         # 1) WASI / plugin writes gh & mail credentials + notes into authoritative home.sqlite3.
-        bridge.put_file(".config/gh/hosts.yml", b"github.com:\n  oauth_token: wasi-tok-v1\n", mode=0o600)
+        bridge.put_file(".config/gh/hosts.yml", b"fixture:\n  oauth_token: wasi-tok-v1\n", mode=0o600)
         bridge.put_file(".config/mail/accounts.json", b'{"user":"agent-demo"}\n', mode=0o600)
         bridge.put_file("notes.txt", b"shared-note-v1\n", mode=0o644)
         self.assertTrue(bridge.get(".config/gh/hosts.yml")["is_secret_excluded"])
@@ -952,7 +954,7 @@ with open(log_path, "a", encoding="utf-8") as log:
         mail = mail_file.read_text(encoding="utf-8")
         print("BEFORE=" + before.strip().replace("\\n", "|") + ";MAIL=" + mail.strip())
         time.sleep(0.02)
-        gh_file.write_text("github.com:\\n  oauth_token: microvm-refreshed-v2\\n", encoding="utf-8")
+        gh_file.write_text("fixture:\\n  oauth_token: microvm-refreshed-v2\\n", encoding="utf-8")
         notes_file.unlink()
     print("debug1: client_input_channel_req: channel 0 rtype exit-status reply 0", file=log)
 sys.exit(0)
@@ -985,7 +987,7 @@ sys.exit(0)
             # 3) MicroVM's refresh and deletion are immediately persisted back in home.sqlite3!
             refreshed_row = bridge.get(".config/gh/hosts.yml")
             self.assertIsNotNone(refreshed_row)
-            self.assertEqual(refreshed_row["content_blob"], b"github.com:\n  oauth_token: microvm-refreshed-v2\n")
+            self.assertEqual(refreshed_row["content_blob"], b"fixture:\n  oauth_token: microvm-refreshed-v2\n")
             self.assertTrue(refreshed_row["is_secret_excluded"])
             self.assertIsNone(bridge.get("notes.txt"))
 

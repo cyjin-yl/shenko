@@ -338,6 +338,8 @@ def resolve_subject_home(config: PluginConfig, vm_user: str = "shenko") -> dict[
     candidate = base / ("home" if shenko_root else "subject-home")
     db_path = base / "home.sqlite3"
     source = "managed_home" if shenko_root else "plugin_data"
+    if shenko_root is not None and not candidate.is_dir():
+        raise ConfigError("managed home missing, recover it before mounting")
     if candidate.is_symlink() or db_path.is_symlink():
         raise ConfigError("subject home and home database must not be symlinks")
     if config.subject_home_dir is not None:

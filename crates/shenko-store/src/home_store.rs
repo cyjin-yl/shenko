@@ -1530,7 +1530,7 @@ mod tests {
 
         // 1. Secret paths are flagged is_secret_excluded = 1 while regular files are 0.
         let now = now_unix_ms();
-        db.put_file(".config/gh/hosts.yml", b"github.com:\n  oauth_token: tok-v1\n", 0o600, now)?;
+        db.put_file(".config/gh/hosts.yml", b"fixture:\n  oauth_token: tok-v1\n", 0o600, now)?;
         db.put_file(".config/mail/accounts.json", b"{\"user\":\"demo\"}\n", 0o600, now)?;
         db.put_file("notes.txt", b"hello-home\n", 0o644, now)?;
         assert!(db.get(".config/gh/hosts.yml")?.unwrap().is_secret_excluded);
@@ -1548,7 +1548,7 @@ mod tests {
         assert!(r1.pulled_to_disk >= 4);
         assert_eq!(
             std::fs::read_to_string(home_dir.join(".config/gh/hosts.yml"))?,
-            "github.com:\n  oauth_token: tok-v1\n"
+            "fixture:\n  oauth_token: tok-v1\n"
         );
         let r_noop = db.sync_bidirectional(&home_dir)?;
         assert_eq!(r_noop, HomeSyncReport::default());
@@ -1578,7 +1578,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         std::fs::write(
             home_dir.join(".config/gh/hosts.yml"),
-            b"github.com:\n  oauth_token: tok-v2-refreshed\n",
+            b"fixture:\n  oauth_token: tok-v2-refreshed\n",
         )?;
         std::fs::remove_file(home_dir.join("notes.txt"))?;
 
@@ -1587,7 +1587,7 @@ mod tests {
         assert_eq!(r2.deleted_from_db, 1);
         assert_eq!(
             db.get(".config/gh/hosts.yml")?.unwrap().content_blob.as_deref(),
-            Some(b"github.com:\n  oauth_token: tok-v2-refreshed\n".as_slice())
+            Some(b"fixture:\n  oauth_token: tok-v2-refreshed\n".as_slice())
         );
         assert!(db.get("notes.txt")?.is_none());
         #[cfg(unix)]
@@ -1605,7 +1605,7 @@ mod tests {
         let db_path = tmp.path().join(HOME_DB_FILENAME);
         let mut db = HomeDb::open(&db_path)?;
         let now = now_unix_ms();
-        db.put_file(".config/gh/hosts.yml", b"github.com:\n  user: bot\n", 0o600, now)?;
+        db.put_file(".config/gh/hosts.yml", b"fixture:\n  user: bot\n", 0o600, now)?;
         db.put_file("bin/run.sh", b"#!/bin/sh\necho ok\n", 0o755, now)?;
 
         let fresh_home = tmp.path().join("home");
@@ -1614,7 +1614,7 @@ mod tests {
         assert!(report.pulled_to_disk >= 2);
         assert_eq!(
             std::fs::read_to_string(fresh_home.join(".config/gh/hosts.yml"))?,
-            "github.com:\n  user: bot\n"
+            "fixture:\n  user: bot\n"
         );
         #[cfg(unix)]
         {

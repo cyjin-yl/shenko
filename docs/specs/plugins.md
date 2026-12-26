@@ -592,14 +592,8 @@ Shenko 自己的工具或另一个插件相同，命令名也不能与另一个�
     `ssh -F <ssh_config> -tt` 运行非阻塞后台交互会话（`pty_start` / `pty_read` / `pty_write` / `pty_signal` /
     `pty_stop` / `pty_list`），将 stdout/stderr 写入有界环形缓冲并提供增量字节游标（`offset` → `next_offset`），
     支持立即读取 OAuth 登录链接、写入 stdin、发送信号、自动空闲回收，并在 MicroVM 只读 WebUI 镜头中展示会话状态。
-  - `microvm.status/v2` 与 `microvm.exec/v2` 接入统一 DB 后端主体家园（见 [WASM 家园合同](wasm-home.md#unified-db-home-20261226)）：
-    所有本地后端（QEMU KVM/TCG、Cloud-Hypervisor、macOS vfkit、Android AVF/crosvm）均以 `shenko_home` 挂载受管 `/home`
-    至 guest `$HOME`（`/home/<vm_user>`，9p 采用 `cache=none` 以消除凭据缓存漂移），cloud-init 将 `sshd` 的
-    `AuthorizedKeysFile` 移至 `/etc/ssh/authorized_keys/%u`（`root:root`，位于 `$HOME` 之外，避免 `StrictModes` 冲突），
-    导出 `XDG_CONFIG_HOME` / `GH_CONFIG_DIR` / `SHENKO_HOME`，并将 `/shared` 符号链接到 `$HOME/vm-shared`；插件主进程经
-    `home_db.py` 与 `<data-dir>/home.sqlite3` 双向同步，确保 `gh`、`mail` 等适配 WASM `/home` 的插件登录状态在 WASI
-    与 MicroVM 之间实时互通，同时严禁暴露宿主 `/`、宿主 `$HOME`、`shenko.db`、`node.sqlite3`、`home.sqlite3`、`cas/`、
-    `plugins/` 或宿主密钥目录。
+  - `microvm.status/v2`、`microvm.manage/v2` 和 `microvm.exec/v2` 使用[统一主体家园](wasm-home.md#unified-db-home-20261226)。WASI `/home`、宿主插件与 guest `$HOME` 共用 `<data-dir>/home` 和独立的 `home.sqlite3`。`gh` 与 `mail` 的家园凭据可双向复用。按决定 0015 §8 排除凭据的检查点内容。**只运行可信镜像和工作负载，guest 可以读取及修改主体的全部家园凭据。** 管理 SSH 私钥保留在插件数据目录，不再支持导出到家园。
+  - 新建虚机通过 NoCloud 种子配置 `AuthorizedKeysFile /etc/ssh/authorized_keys/%u` 和家园环境变量。QEMU 使用 `shenko_home` 和 9p `cache=none`。Cloud-Hypervisor 需要本机可运行的 `virtiofsd`，vfkit 使用原生共享目录，其他平台的启动规格不等于已在该平台验证挂载。默认 `/shared` 链接到 `$HOME/vm-shared`，显式配置的独立目录另挂载。SSH 命令边界与后台同步将 guest 修改持久化，`home_sync=failed` 表示已执行的命令未确认完成同步，不应自动重放。具体后端、镜像、SSH 和 guest 挂载状态需分别核实。
 
 ## 内核边界失败进入同一个 Store 日志（[§45.14](cognition-units.md#spec-45-14)）
 

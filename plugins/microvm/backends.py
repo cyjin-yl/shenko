@@ -21,6 +21,7 @@ class LaunchSpec:
     hardware_accelerated: bool
     argv: list[str]
     config_files: dict[str, str] = field(default_factory=dict)
+    virtiofs_exports: dict[Path, Path] = field(default_factory=dict)
     qmp_socket: str | None = None
     api_socket: str | None = None
     vsock_uds: str | None = None
@@ -136,11 +137,12 @@ def _build_qemu_argv(
             "-device", "virtio-9p-pci,fsdev=fs_home,mount_tag=shenko_home",
         ]
 
-    # Backward-compatible bounded shared transfer mount (`shenko_shared` -> `/shared` fallback).
-    argv += [
-        "-fsdev", f"local,id=fs_shared,path={shared_dir},security_model=mapped-xattr",
-        "-device", "virtio-9p-pci,fsdev=fs_shared,mount_tag=shenko_shared",
-    ]
+    # 默认传输目录已在家园内，避免再次通过可变的子路径打开它。
+    if subject_home_dir is None or shared_dir != subject_home_dir / "vm-shared":
+        argv += [
+            "-fsdev", f"local,id=fs_shared,path={shared_dir},security_model=mapped-xattr",
+            "-device", "virtio-9p-pci,fsdev=fs_shared,mount_tag=shenko_shared",
+        ]
 
     # Network uplink + isolated loopback SSH & declared MCP HTTP forwards.
     net_mode = network_plan["mode"]
@@ -330,6 +332,8 @@ class CloudHypervisorBackend(BackendDriver):
             return False, hw.get("reason") or "/dev/kvm not accessible"
         if not probe.get("binaries", {}).get("cloud-hypervisor"):
             return False, "cloud-hypervisor binary not found on PATH or plugin bin/"
+        if not probe["binaries"].get("virtiofsd"):
+            return False, "virtiofsd required for shared home"
         return True, "Cloud-Hypervisor KVM backend available"
 
     def build_launch_spec(self, **kwargs) -> LaunchSpec:
@@ -358,14 +362,17 @@ class CloudHypervisorBackend(BackendDriver):
             argv += ["--kernel", str(kernel_path)]
         if initrd_path is not None:
             argv += ["--initramfs", str(initrd_path)]
-        notes = ["Cloud-Hypervisor KVM with vsock SSH bridge"]
-        if probe.get("binaries", {}).get("virtiofsd"):
-            if kwargs.get("subject_home_dir") is not None:
-                virtiofs_home_sock = runtime_dir / "virtiofs-home.sock"
-                argv += ["--fs", f"tag=shenko_home,socket={virtiofs_home_sock}"]
-                notes.append("virtiofsd mounts unified DB-backed subject home (shenko_home -> $HOME)")
+        if kwargs.get("seed_path"):
+            argv += ["--disk", f"path={kwargs['seed_path']},readonly=on"]
+        exports = {}
+        home = kwargs.get("subject_home_dir")
+        if home is not None:
+            home_socket = runtime_dir / "virtiofs-home.sock"
+            argv += ["--fs", f"tag=shenko_home,socket={home_socket}"]
+            exports[home_socket] = home
+        if home is None or kwargs["shared_dir"] != home / "vm-shared":
             argv += ["--fs", f"tag=shenko_shared,socket={virtiofs_sock}"]
-            notes.append("virtiofsd mounts bounded /shared transfer directory")
+            exports[virtiofs_sock] = kwargs["shared_dir"]
         return LaunchSpec(
             backend=self.name,
             acceleration="kvm",
@@ -373,8 +380,9 @@ class CloudHypervisorBackend(BackendDriver):
             argv=argv,
             api_socket=str(api_sock),
             vsock_uds=str(vsock_uds),
+            virtiofs_exports=exports,
             shared_mount_protocol="virtiofs",
-            notes=notes,
+            notes=["Cloud-Hypervisor with virtiofsd"],
         )
 
 
@@ -421,10 +429,11 @@ class MacosVirtualizationBackend(BackendDriver):
             ]
             if subject_home_dir is not None:
                 argv += ["--device", f"virtio-fs,sharedDir={subject_home_dir},mountTag=shenko_home"]
-            argv += [
-                "--device", f"virtio-fs,sharedDir={shared_dir},mountTag=shenko_shared",
-                "--device", "virtio-net,nat",
-            ]
+            if subject_home_dir is None or shared_dir != subject_home_dir / "vm-shared":
+                argv += ["--device", f"virtio-fs,sharedDir={shared_dir},mountTag=shenko_shared"]
+            if kwargs.get("seed_path"):
+                argv += ["--device", f"virtio-blk,path={kwargs['seed_path']},readonly"]
+            argv += ["--device", "virtio-net,nat"]
             if kernel_path is not None:
                 boot = f"linux,kernel={kernel_path},cmdline=console=hvc0 root=/dev/vda rw"
                 if initrd_path is not None:
@@ -489,7 +498,9 @@ class AndroidAvfBackend(BackendDriver):
 
         if bins.get("vm"):
             cfg_path = runtime_dir / "avf-vm-config.json"
-            shared_paths = [{"host": str(shared_dir), "guest": "/shared"}]
+            shared_paths = []
+            if subject_home_dir is None or shared_dir != subject_home_dir / "vm-shared":
+                shared_paths.append({"host": str(shared_dir), "guest": "/shared"})
             if subject_home_dir is not None:
                 shared_paths.insert(0, {"host": str(subject_home_dir), "guest": f"/home/{vm_user}"})
             avf_cfg = {
@@ -519,10 +530,11 @@ class AndroidAvfBackend(BackendDriver):
         ]
         if subject_home_dir is not None:
             argv += ["--shared-dir", f"{subject_home_dir}:shenko_home:type=fs"]
-        argv += [
-            "--shared-dir", f"{shared_dir}:shenko_shared:type=fs",
-            str(kernel_path or (runtime_dir / "Image")),
-        ]
+        if subject_home_dir is None or shared_dir != subject_home_dir / "vm-shared":
+            argv += ["--shared-dir", f"{shared_dir}:shenko_shared:type=fs"]
+        if kwargs.get("seed_path"):
+            argv += ["--disk", str(kwargs["seed_path"])]
+        argv.append(str(kernel_path or (runtime_dir / "Image")))
         return LaunchSpec(
             backend=self.name,
             acceleration="avf",

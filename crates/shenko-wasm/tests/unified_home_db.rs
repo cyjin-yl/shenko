@@ -53,7 +53,7 @@ const WRITE_CREDS_AND_NOTES_WAT: &str = r#"
   (data (i32.const 200) ".config/mail/accounts.json")
   (data (i32.const 240) "notes.txt")
 
-  (data (i32.const 300) "github.com:\n  oauth_token: demo-wasi-v1\n")
+  (data (i32.const 300) "fixture:\n  oauth_token: demo-wasi-v1\n")
   (data (i32.const 360) "{\"account\":\"demo-user\"}\n")
   (data (i32.const 400) "subject-note-v1\n")
 
@@ -81,7 +81,7 @@ const WRITE_CREDS_AND_NOTES_WAT: &str = r#"
     (drop (call $mkdir (i32.const 3) (i32.const 100) (i32.const 7)))
     (drop (call $mkdir (i32.const 3) (i32.const 120) (i32.const 10)))
     (drop (call $mkdir (i32.const 3) (i32.const 140) (i32.const 12)))
-    (call $write_file (i32.const 160) (i32.const 20) (i32.const 300) (i32.const 40))
+    (call $write_file (i32.const 160) (i32.const 20) (i32.const 300) (i32.const 37))
     (call $write_file (i32.const 200) (i32.const 26) (i32.const 360) (i32.const 24))
     (call $write_file (i32.const 240) (i32.const 9)  (i32.const 400) (i32.const 16))
   )
@@ -149,7 +149,7 @@ fn wasi_writes_persist_to_home_db_and_reflect_external_updates() -> Result<()> {
     ensure!(mail.is_secret_excluded, ".config/mail/accounts.json must be secret-excluded");
     ensure!(!notes.is_secret_excluded, "notes.txt must not be secret-excluded");
     ensure!(
-        gh.content_blob.as_deref() == Some(b"github.com:\n  oauth_token: demo-wasi-v1\n".as_slice())
+        gh.content_blob.as_deref() == Some(b"fixture:\n  oauth_token: demo-wasi-v1\n".as_slice())
     );
 
     let refreshed = b"refreshed";
@@ -195,7 +195,7 @@ fn checkpoint_excludes_secret_paths_and_restore_preserves_live_credentials() -> 
     fs::create_dir_all(home_dir.join(".config/gh"))?;
     fs::create_dir_all(home_dir.join(".config/mail"))?;
     fs::create_dir_all(home_dir.join(".ssh"))?;
-    let gh_secret = b"github.com:\n  oauth_token: live-secret-never-in-cas\n";
+    let gh_secret = b"fixture:\n  oauth_token: live-secret-never-in-cas\n";
     let ssh_secret = b"PRIVATE-KEY-NEVER-IN-CAS\n";
     fs::write(home_dir.join(".config/gh/hosts.yml"), gh_secret)?;
     fs::write(home_dir.join(".config/mail/accounts.json"), b"{\"pass\":\"secret\"}\n")?;
@@ -239,7 +239,7 @@ fn checkpoint_excludes_secret_paths_and_restore_preserves_live_credentials() -> 
     // Mutate non-secret notes AND update live gh token after baseline.
     fs::write(home_dir.join("notes.txt"), b"corrupted-note\n")?;
     fs::write(home_dir.join("extra.txt"), b"should-be-removed\n")?;
-    let updated_gh_secret = b"github.com:\n  oauth_token: refreshed-after-baseline\n";
+    let updated_gh_secret = b"fixture:\n  oauth_token: refreshed-after-baseline\n";
     fs::write(home_dir.join(".config/gh/hosts.yml"), updated_gh_secret)?;
     home_db.sync_bidirectional(&home_dir)?;
 
