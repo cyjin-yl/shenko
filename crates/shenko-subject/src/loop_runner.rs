@@ -4313,6 +4313,11 @@ async fn execute_step_with_hooks(
 
             Ok(Some(receipt.commit_ref))
         }
+        Err(ShenkoError::Protocol(error)) if error.code == "CONTROL_PROTOCOL_INVALID" => {
+            // 仅局部候选 step 已标记 Committed。R0 使用 state.step 中原封不动的 ResultRecorded。
+            replace_rejected_output(state, input, model_output.as_deref().unwrap_or(""), error, cancel, hooks_ref).await?;
+            Ok(None)
+        }
         Err(e) => {
             warn!(seq, err=%e, "S1 commit failed");
             Err(e)

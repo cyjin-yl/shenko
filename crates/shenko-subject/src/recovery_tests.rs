@@ -35,6 +35,11 @@ fn fixture() -> (PathBuf, Arc<Store>, EntityId) {
     let dir = std::env::temp_dir().join(format!("shenko-recovery-{}", EntityId::new()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+    let agent = initialize_subject(&store);
+    (dir, store, agent)
+}
+
+fn initialize_subject(store: &Store) -> EntityId {
     let agent = EntityId::new();
     let genesis_id = EntityId::new();
     let first_id = EntityId::new();
@@ -104,7 +109,7 @@ fn fixture() -> (PathBuf, Arc<Store>, EntityId) {
     store
         .initialize_genesis(&genesis, &head, &first, &root_task)
         .unwrap();
-    (dir, store, agent)
+    agent
 }
 
 fn state(
