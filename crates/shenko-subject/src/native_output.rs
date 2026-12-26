@@ -162,16 +162,20 @@ enum WaitAction {
 struct WaitToolInput {
     action: WaitAction,
     /// start/replace 必填。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
     condition: Option<String>,
     /// start/replace 必填（1–600）。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
     max_wait_secs: Option<u64>,
     /// start/continue/replace 可选。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
     quiet: Option<bool>,
     /// 仅 end/replace 必填。
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
     reason: Option<String>,
 }
 
@@ -473,27 +477,23 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                         WaitAction::Start => {
                             let condition = text(input.condition.ok_or_else(|| "semantic_wait start 需要 condition".to_owned())?)?;
                             let max_wait_secs = secs(input.max_wait_secs.ok_or_else(|| "semantic_wait start 需要 max_wait_secs（1 至 600）".to_owned())?)?;
-                            if wait.is_none() {
-                                (SemanticWaitChange::Start { condition, max_wait_secs }, input.quiet.unwrap_or(false))
-                            } else {
-                                if let Some(active_id) = wait {
-                                    if let Ok(Some(active)) = ctx.store.semantic_wait_by_id(active_id) {
-                                        let remaining = (active.deadline_at - chrono::Utc::now()).num_seconds().max(0);
-                                        let summary: String = active.condition.chars().take(80).collect();
-                                        return Err(format!(
-                                            "已有活动的语义等待（wait_id={}，截止 {} UTC，剩余约 {} 秒，条件：{}）。不能重复 start；请用 action=\"continue\" 继续当前等待，action=\"replace\"（需 condition、max_wait_secs、reason）更换条件，或 action=\"end\"（需 reason）结束它。",
-                                            active.wait_id,
-                                            active.deadline_at.format("%H:%M:%S"),
-                                            remaining,
-                                            summary,
-                                        ));
-                                    }
+                            if let Some(active_id) = wait {
+                                if let Ok(Some(active)) = ctx.store.semantic_wait_by_id(active_id) {
+                                    let remaining = (active.deadline_at - chrono::Utc::now()).num_seconds().max(0);
+                                    let summary: String = active.condition.chars().take(80).collect();
                                     return Err(format!(
-                                        "已有活动的语义等待（wait_id={active_id}）；不能重复 start，请改用 action=\"continue\"、action=\"replace\"（需 condition、max_wait_secs、reason）或 action=\"end\"（需 reason）"
+                                        "已有活动的语义等待（wait_id={}，截止 {} UTC，剩余约 {} 秒，条件：{}）。不能重复 start；请用 action=\"continue\" 继续当前等待，action=\"replace\"（需 condition、max_wait_secs、reason）更换条件，或 action=\"end\"（需 reason）结束它。",
+                                        active.wait_id,
+                                        active.deadline_at.format("%H:%M:%S"),
+                                        remaining,
+                                        summary,
                                     ));
                                 }
-                                return Err("已有活动的语义等待；不能重复 start，请改用 action=\"continue\"、action=\"replace\"（需 condition、max_wait_secs、reason）或 action=\"end\"（需 reason）".into());
+                                return Err(format!(
+                                    "已有活动的语义等待（wait_id={active_id}）；不能重复 start，请改用 action=\"continue\"、action=\"replace\"（需 condition、max_wait_secs、reason）或 action=\"end\"（需 reason）"
+                                ));
                             }
+                            (SemanticWaitChange::Start { condition, max_wait_secs }, input.quiet.unwrap_or(false))
                         }
                         WaitAction::Continue => {
                             if input.condition.is_some() || input.max_wait_secs.is_some() || input.reason.is_some() {

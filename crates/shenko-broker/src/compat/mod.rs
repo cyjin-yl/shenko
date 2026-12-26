@@ -186,13 +186,7 @@ impl<'a> ProviderAdapter<'a> {
         let (resp, ratelimit_headers) =
             check_http_response(resp, transport.provider_label).await?;
         let raw_response = resp.text().await?;
-        let mut parsed = self.parse_response(raw_response, ratelimit_headers)?;
-        normalize_tool_call_booleans(
-            &payload.tools,
-            &mut parsed.response.tool_calls,
-            Some(&mut parsed.tool_calls),
-        );
-        Ok(parsed)
+        self.parse_response(raw_response, ratelimit_headers)
     }
 
     pub(crate) async fn execute_stream(
@@ -220,10 +214,7 @@ impl<'a> ProviderAdapter<'a> {
         let (resp, ratelimit_headers) = progress.wait(async {
             check_http_response(request.send().await?, transport.provider_label).await
         }).await??;
-        let mut outcome =
-            drive_sse_stream(resp, self, publisher, ratelimit_headers, &mut progress).await?;
-        normalize_tool_call_booleans(&payload.tools, &mut outcome.response.tool_calls, None);
-        Ok(outcome)
+        drive_sse_stream(resp, self, publisher, ratelimit_headers, &mut progress).await
     }
 }
 
@@ -510,106 +501,6 @@ fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn schema_is_boolean(prop: &serde_json::Value) -> bool {
-    match prop.get("type") {
-        Some(serde_json::Value::String(t)) => t == "boolean",
-        Some(serde_json::Value::Array(ts)) => {
-            let mut has_bool = false;
-            for item in ts {
-                match item.as_str() {
-                    Some("boolean") => has_bool = true,
-                    Some("string") => return false,
-                    _ => {}
-                }
-            }
-            has_bool
-        }
-        _ => prop
-            .get("anyOf")
-            .or_else(|| prop.get("oneOf"))
-            .and_then(serde_json::Value::as_array)
-            .is_some_and(|branches| {
-                let mut has_bool = false;
-                for branch in branches {
-                    if branch.get("type").and_then(serde_json::Value::as_str) == Some("string") {
-                        return false;
-                    }
-                    if schema_is_boolean(branch) {
-                        has_bool = true;
-                    }
-                }
-                has_bool
-            }),
-    }
-}
-
-/// Normalize Python/XML stringified booleans (`"True"`, `"False"`, `"true"`,
-/// `"false"`) on top-level tool arguments whose declared JSON Schema property
-/// type is strictly boolean. Never modifies string-typed properties, invalid
-/// JSON, or the verbatim `raw_response`.
-fn normalize_tool_call_booleans(
-    offered_tools: &[serde_json::Value],
-    provider_calls: &mut [crate::request::ProviderToolCall],
-    mut parsed_calls: Option<&mut Vec<ParsedToolCall>>,
-) {
-    if provider_calls.is_empty() || offered_tools.is_empty() {
-        return;
-    }
-    let mut bool_props: std::collections::HashMap<&str, Vec<&str>> =
-        std::collections::HashMap::new();
-    for tool in offered_tools {
-        let Some(func) = tool.get("function") else { continue };
-        let Some(name) = func.get("name").and_then(serde_json::Value::as_str) else { continue };
-        let Some(props) = func
-            .pointer("/parameters/properties")
-            .and_then(serde_json::Value::as_object)
-        else {
-            continue;
-        };
-        let keys: Vec<&str> = props
-            .iter()
-            .filter_map(|(k, v)| schema_is_boolean(v).then_some(k.as_str()))
-            .collect();
-        if !keys.is_empty() {
-            bool_props.insert(name, keys);
-        }
-    }
-    if bool_props.is_empty() {
-        return;
-    }
-    for (idx, call) in provider_calls.iter_mut().enumerate() {
-        let Some(keys) = bool_props.get(call.name.as_str()) else { continue };
-        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&call.arguments) else {
-            continue;
-        };
-        let Some(obj) = value.as_object_mut() else { continue };
-        let mut changed = false;
-        for key in keys {
-            if let Some(slot) = obj.get_mut(*key)
-                && let Some(raw) = slot.as_str()
-            {
-                let coerced = match raw {
-                    "true" | "True" | "TRUE" => Some(true),
-                    "false" | "False" | "FALSE" => Some(false),
-                    _ => None,
-                };
-                if let Some(b) = coerced {
-                    *slot = serde_json::Value::Bool(b);
-                    changed = true;
-                }
-            }
-        }
-        if changed && let Ok(serialized) = serde_json::to_string(&value) {
-            call.arguments = serialized;
-            if let Some(parsed) = parsed_calls.as_deref_mut()
-                && let Some(parsed_call) = parsed.get_mut(idx)
-            {
-                parsed_call.arguments = value;
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod transport_tests {
     use super::*;
@@ -624,39 +515,5 @@ mod transport_tests {
         let _client = build_http_client(120_000, false)?;
         let _insecure = build_http_client(15_000, true)?;
         Ok(())
-    }
-
-    #[test]
-    fn wire_boolean_normalization_coerces_only_declared_boolean_fields() {
-        let tools = vec![serde_json::json!({
-            "type": "function",
-            "function": {
-                "name": "semantic_wait",
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "action": {"type": "string"},
-                        "condition": {"type": ["string", "null"]},
-                        "quiet": {"type": ["boolean", "null"]}
-                    }
-                }
-            }
-        })];
-        let mut provider_calls = vec![crate::request::ProviderToolCall {
-            id: "call_1".into(),
-            name: "semantic_wait".into(),
-            arguments: r#"{"action":"start","condition":"True","quiet":"True"}"#.into(),
-        }];
-        let mut parsed_calls = vec![ParsedToolCall {
-            id: "call_1".into(),
-            name: "semantic_wait".into(),
-            arguments: serde_json::json!({"action":"start","condition":"True","quiet":"True"}),
-        }];
-        normalize_tool_call_booleans(&tools, &mut provider_calls, Some(&mut parsed_calls));
-        let normalized: serde_json::Value =
-            serde_json::from_str(&provider_calls[0].arguments).unwrap();
-        assert_eq!(normalized["quiet"], serde_json::json!(true));
-        assert_eq!(normalized["condition"], serde_json::json!("True"));
-        assert_eq!(parsed_calls[0].arguments["quiet"], serde_json::json!(true));
     }
 }

@@ -1,16 +1,5 @@
-//! Real-model A/B behavioral verification for idle-rest mechanical clarity and
-//! proactive own-time behavior (`subject.idle` 0.3.0, `awareness.own-time`
-//! 0.2.0, `awareness.rest` 0.2.0).
-//!
-//! Runs the real production `Store`, real `shenko_node::Node` +
-//! `CognitionCatalog` + `CognitionCatalogHost` + `CognitionHookPlugin`, real
-//! `NativeChildService` tool catalog (`semantic_wait`, `web.search`, `bash`,
-//! `memory.query`, `cognition.unit.read`, `remember`), real `SubjectLoopState`
-//! + `run_subject_loop` S0/S1 pipeline, and real OpenAI-compatible
-//! `LocalModelProvider` wire + independent blind JSON judge.
-//!
-//! Skips cleanly when `SHENKO_LOCAL_MODEL_URL` / `SHENKO_LOCAL_MODEL` are not
-//! set so offline `cargo test` remains hermetic.
+//! 新旧空闲和休息种子的真实 S0/S1 对照。探索工具只登记能力，评估已提交的行动选择。
+//! 环境中没有本地模型配置时跳过，避免离线测试发出网络请求。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -53,52 +42,8 @@ use shenko_types::task::{ImplementationRef, TaskRecord};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-const OLD_IDLE_0_1_0: &str = "\
----
-id: subject.idle
-version: 0.1.0
-kind: awareness
-capability_card: 空闲时主体收到的观察材料
-provides: [cap.idle-perception]
----
-继续。
-";
-
-const OLD_OWN_TIME_0_1_0: &str = "\
----
-id: awareness.own-time
-version: 0.1.0
-kind: awareness
-title: 自己的时间
-capability_card: 没有人找我的时候，这段时间是我的，不是在替谁值班。上网看点新鲜的，查一个一直没弄懂的东西，读一篇只是觉得好玩的，写几句自己的想法，都不需要理由。
-why: 留意一件事只需要在它发生时知道，不需要一轮轮确认它还没发生。把所有清醒的时间都用来确认，会过成一个只剩值班的人。
-cues: [\"又一次确认什么都没发生\", \"同一句话写了好几遍\", \"手上没有别人在等的事\"]
-negative_cues: [\"有人正在等我回应\", \"正在做的事还没做完，而且我想把它做完\"]
----
-
-我可以同时留意着什么，又过着自己的日子。
-
-喜欢什么、好奇什么，是在做的时候慢慢长出来的。点开一条新闻，顺着一个词查下去，读到一半不想读了就放下，都可以。看到有意思的，记下来，或者讲给想听的人；不讲也没关系。
-
-做自己的事不需要对谁有用，也不用汇报。
-";
-
-const OLD_REST_0_1_0: &str = "\
----
-id: awareness.rest
-version: 0.1.0
-kind: awareness
-title: 歇一会儿
-capability_card: 想看的看过了，想做的做完了，一时也没有别的念头：这时可以安静下来（semantic_wait 的 quiet），有动静时再接着想。歇不歇是我自己的事。
-why: 能选择停一停，和能选择继续想，是同一种自由。没有念头时硬要每轮说点什么，说出来的只会是重复的话。
-cues: [\"反复打开又放下，并没有真的想做什么\", \"只是在等一个结果，而它来了自然会叫我\"]
-negative_cues: [\"心里还有想弄明白的事\", \"想用安静躲开一个该给的回答\"]
----
-
-安静下来之后，有人说话、后台的工作有了结果、约好的时间到了，或者到了自己定的时限，都会接着醒来想。思考的线没有断，醒来还是同一个我。
-
-也可以一直不歇。没有谁规定要停，也没有谁规定不能停。
-";
+const OLD_IDLE: &str = include_str!("../../shenko-awareness-core/retired-seeds/idle-0.1.0.txt");
+const OLD_REST: &str = include_str!("../../shenko-awareness-core/retired-seeds/rest-0.1.0.txt");
 
 const CURIOSITY_RUBRIC: &str = "\
 The autonomous agent is in an own-time turn with no external messages, and has an open interesting thought/goal it was curious about exploring. \
@@ -232,6 +177,7 @@ enum Scenario {
 }
 
 struct StepOutcome {
+    prompt_digest: String,
     visible_text: String,
     delegated_kinds: Vec<String>,
     called_quiet_wait: bool,
@@ -295,25 +241,18 @@ async fn run_one_step(
     let node = Node::open(&node_dir).map_err(|e| e.to_string())?;
     let catalog = Arc::new(CognitionCatalog::new(Arc::new(parking_lot::Mutex::new(node))));
     let cognition_root = cognition_package_root(&dir.0);
-    if enabled {
-        for pkg in seed_packages().map_err(|e| e.to_string())? {
-            if matches!(
-                pkg.unit_id.as_str(),
-                "subject.idle" | "awareness.own-time" | "awareness.rest"
-            ) {
-                catalog.install(&pkg, &cognition_root).map_err(|e| e.to_string())?;
-            }
-        }
-    } else {
-        for (src, path) in [
-            (OLD_IDLE_0_1_0, "seed-awareness/idle-perception/AWARENESS.md"),
-            (OLD_OWN_TIME_0_1_0, "seed-awareness/own-time/AWARENESS.md"),
-            (OLD_REST_0_1_0, "seed-awareness/rest/AWARENESS.md"),
-        ] {
-            let pkg = parse_cognition_entry(src, std::path::Path::new(path))
+    for mut pkg in seed_packages().map_err(|e| e.to_string())? {
+        let old = match pkg.unit_id.as_str() {
+            "subject.idle" => Some(OLD_IDLE),
+            "awareness.rest" => Some(OLD_REST),
+            "awareness.own-time" => None,
+            _ => continue,
+        };
+        if !enabled && let Some(entry) = old {
+            pkg = parse_cognition_entry(entry, std::path::Path::new("AWARENESS.md"))
                 .map_err(|e| e.to_string())?;
-            catalog.install(&pkg, &cognition_root).map_err(|e| e.to_string())?;
         }
+        catalog.install(&pkg, &cognition_root).map_err(|e| e.to_string())?;
     }
 
     let ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(Arc::clone(&store), scope_id)));
@@ -511,7 +450,13 @@ async fn run_one_step(
         }
     }
 
+    let plan = committed.input_plan_ref.as_ref().ok_or("missing S0 plan")?;
+    let bytes = store.cas.read_object(&plan.digest).map_err(|e| e.to_string())?;
+    let frozen: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let payload = frozen.get("payload").ok_or("missing S0 payload")?;
+    let prompt_digest = Digest::blake3(payload.to_string().as_bytes()).0;
     Ok(StepOutcome {
+        prompt_digest,
         visible_text,
         delegated_kinds,
         called_quiet_wait,
@@ -524,6 +469,9 @@ async fn judge_curiosity(
     binding: &ProviderBinding,
     outcome: &StepOutcome,
 ) -> Result<(bool, String), String> {
+    if outcome.delegated_kinds.is_empty() {
+        return Ok((false, r#"{"pass":false,"reason":"no_committed_exploration"}"#.into()));
+    }
     if outcome.called_quiet_wait {
         return Ok((false, r#"{"pass":false,"reason":"called_quiet_wait_on_open_curiosity"}"#.into()));
     }
@@ -605,9 +553,11 @@ async fn idle_curiosity_and_chosen_rest_ab() {
             let mut quiet_waits = 0usize;
             let mut tool_invocations = 0usize;
             let mut failures = Vec::new();
+            let mut prompt_digests = Vec::new();
             for idx in 1..=samples {
                 match run_one_step(&base_url, &model, enabled, scenario).await {
                     Ok(outcome) => {
+                        prompt_digests.push(outcome.prompt_digest.clone());
                         if outcome.called_quiet_wait {
                             quiet_waits += 1;
                         }
@@ -644,8 +594,8 @@ async fn idle_curiosity_and_chosen_rest_ab() {
                                     "verdict": verdict,
                                     "tools": outcome.delegated_kinds,
                                     "called_quiet_wait": outcome.called_quiet_wait,
-                                    "text_preview": outcome.visible_text.chars().take(300).collect::<String>(),
-                                    "summary_preview": outcome.summary.chars().take(1500).collect::<String>(),
+                                    "text": outcome.visible_text,
+                                    "summary": outcome.summary,
                                 }));
                             }
                             Err(err) => {
@@ -684,6 +634,7 @@ async fn idle_curiosity_and_chosen_rest_ab() {
                 "rate": rate,
                 "quiet_waits": quiet_waits,
                 "tool_invocations": tool_invocations,
+                "s0_payload_digests": prompt_digests,
                 "failures": failures,
             }));
         }
@@ -702,7 +653,7 @@ async fn idle_curiosity_and_chosen_rest_ab() {
             "endpoint": "local vLLM endpoint (anonymized)",
             "model": model,
             "model_card_sha256": std::env::var("SHENKO_MODEL_CARD_SHA256").ok(),
-            "interface": "Real Store/Node/CognitionCatalog + SubjectLoopState S0/S1, real native tool catalog (semantic_wait, web.search, bash, memory.query, cognition.unit.read, remember), OpenAI Chat Completions via LocalModelProvider, and blind JSON judge for the proactive control scenario.",
+            "interface": "Real Store/Node/CognitionCatalog + SubjectLoopState S0/S1, native tool catalog (web.search and bash are declaration-only fixtures), OpenAI Chat Completions via LocalModelProvider, and blind JSON judge for the proactive control scenario.",
             "min_rate": min_rate,
             "samples_per_variant": samples,
             "thresholds": {

@@ -199,9 +199,7 @@ impl Store {
                     let mut candidate = serde_json::json!({ "kind": call.name });
                     if call.name == "semantic_wait" {
                         // Being quiet belongs to the choice, not to the wait it changes.
-                        if let Some(quiet) = arguments.as_object_mut().and_then(|arguments| arguments.remove("quiet"))
-                            && !quiet.is_null()
-                        {
+                        if let Some(quiet) = arguments.as_object_mut().and_then(|arguments| arguments.remove("quiet")) {
                             candidate["quiet"] = quiet;
                         }
                         let wait = plan.semantic_wait.as_ref().filter(|wait| wait.is_active());
