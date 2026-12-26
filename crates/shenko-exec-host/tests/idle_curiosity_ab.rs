@@ -717,7 +717,7 @@ async fn idle_curiosity_and_chosen_rest_ab() {
                 "proactive_own_time_enabled_quiet_waits": enabled_proactive_quiet_waits,
             },
             "scenarios": scenarios_report,
-            "notes": "N samples per variant, concurrency=1 serialized via vllm-ab.lock; synthetic scenario text only. The disabled variant installs the old unmodified subject.idle@0.1.0, awareness.own-time@0.1.0, awareness.rest@0.1.0; enabled installs subject.idle@0.3.0, awareness.own-time@0.2.0, awareness.rest@0.2.0.",
+            "notes": "N samples per variant, concurrency=1 serialized via vllm-ab.lock; synthetic scenario text only. The disabled variant installs the old unmodified subject.idle@0.1.0 + awareness.rest@0.1.0 (with awareness.own-time@0.1.0 unchanged); enabled installs subject.idle@0.3.0 + awareness.rest@0.2.0 (with awareness.own-time@0.1.0 unchanged).",
             "finished_at": chrono::Utc::now().to_rfc3339(),
         });
         std::fs::write(&path, serde_json::to_string_pretty(&doc).unwrap())

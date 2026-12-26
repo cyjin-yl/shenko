@@ -451,7 +451,6 @@ pub const RETIRED_SEEDS: &[(&str, &str)] = &[
     ("subject.child-frame", "0.1.0"),
     ("subject.idle", "0.1.0"),
     ("subject.idle", "0.2.0"),
-    ("awareness.own-time", "0.1.0"),
     ("awareness.rest", "0.1.0"),
 ];
 

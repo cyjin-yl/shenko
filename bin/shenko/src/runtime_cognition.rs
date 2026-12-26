@@ -400,7 +400,6 @@ mod seed_upgrade_tests {
             .map(|u| (u.unit_id.clone(), u))
             .collect();
         assert_eq!(units["subject.idle"].revision, "0.3.0");
-        assert_eq!(units["awareness.own-time"].revision, "0.2.0");
         assert_eq!(
             units["awareness.rest"].revision, "0.1.1",
             "subject-edited revision must be preserved on startup"
