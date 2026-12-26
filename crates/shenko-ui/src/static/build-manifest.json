@@ -10,7 +10,7 @@
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
       "receipt_path": "/work/base/upstream-build.json",
-      "receipt_sha256": "b5f31087b36c3865674954fd44b8ccc27fab957fa0d6584a427803c03cd90b87"
+      "receipt_sha256": "381703e21fa7a5562bb61cb37f302e48f97c629dec1bf31f8ef2585163e49253"
     }
   },
   "packages": [
@@ -21,7 +21,6 @@
   "adopted_families": [
     "scroll-area",
     "message-scroller",
-    "resizable",
     "tree",
     "context-menu",
     "dropdown"
@@ -69,6 +68,24 @@
         "owner": "shenko",
         "source": "prototypes/transport-badge.proto.ts",
         "source_sha256": "0c32ac93bc7848338b3733a3450b4ee8b14033a443f6e35dfda88fdc42330b33"
+      },
+      {
+        "prototype": "resizable-root",
+        "owner": "shenko",
+        "source": "prototypes/resizable-root.proto.ts",
+        "source_sha256": "e46b111ab0b2747568caca8100f47d248813df41a9023a97e8b787cac8870e78"
+      },
+      {
+        "prototype": "resizable-panel",
+        "owner": "shenko",
+        "source": "prototypes/resizable-panel.proto.ts",
+        "source_sha256": "895f4ab42755f7789005e047e7a5a00db64e106b6dff43632772ace1d22e4cb0"
+      },
+      {
+        "prototype": "resizable-handle",
+        "owner": "shenko",
+        "source": "prototypes/resizable-handle.proto.ts",
+        "source_sha256": "d1edaa2b5e091b9289f15a86ea2dffc085b3c11e87d62ec0f03d59e45b9c45ae"
       },
       {
         "prototype": "liquid-glass-button",
@@ -163,9 +180,6 @@
         "family": "message-scroller"
       },
       {
-        "family": "resizable"
-      },
-      {
         "family": "tree"
       },
       {
@@ -204,14 +218,13 @@
   },
   "adoption": {
     "runtime": "@proto.ui/adapter-react",
-    "browser_inputs": 630,
+    "browser_inputs": 631,
     "compiled_runtime_inputs": [],
     "style_profile": "rhea (explicit); no Shadow split profile",
     "source_assets": [
       "packages/adapters/react/dist/index.js",
       "packages/prototypes/shadcn/dist/scroll-area/index.js",
       "packages/prototypes/shadcn/dist/message-scroller/index.js",
-      "packages/prototypes/shadcn/dist/resizable/index.js",
       "packages/prototypes/shadcn/dist/tree/index.js",
       "packages/prototypes/shadcn/dist/context-menu/index.js",
       "packages/prototypes/shadcn/dist/dropdown/index.js",
@@ -229,7 +242,7 @@
   "compiler": {
     "status": "compiled",
     "runtime_imported": false,
-    "note": "The pinned 0.4 compiler builds Shenko controls, Input, Textarea, Card, ToggleGroup, Tabs (shadcn Root and List, Base Trigger) and Liquid Glass Button. The remaining runtime families are listed in realisation.adapter."
+    "note": "The pinned 0.4 compiler builds Shenko controls, Resizable, Input, Textarea, Card, ToggleGroup, Tabs (shadcn Root and List, Base Trigger) and Liquid Glass Button. The remaining runtime families are listed in realisation.adapter."
   },
   "toolchain": {
     "node": "v24.22.1",
@@ -238,16 +251,16 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/work/release/crates/shenko-ui/web",
-  "built_at": "2026-12-26T09:40:07.274Z",
+  "web_root": "/work/resize/crates/shenko-ui/web",
+  "built_at": "2026-12-26T11:15:00.064Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1577156,
-      "sha256": "f6a8b309587e94e184522c2eda4bbb0cf860eaa2595f9ae25a749a0e1f9d129a"
+      "bytes": 1578182,
+      "sha256": "7b4356c3a9f8944a9583a6670c2bf21ce595b10a7c3268d4d239cc2a07c40022"
     },
     "chunks/chunk-736MLLI7.js": {
       "bytes": 84736,
@@ -258,8 +271,8 @@
       "sha256": "a0c038c728156d370a9ae0a27a42104da27e082182df1edac6b108eb3c8c1d04"
     },
     "app.css": {
-      "bytes": 112310,
-      "sha256": "42af0da75a2c5f4bd3a17a2b474a559e3d386c249ce0ea9f8c8ba702b667c368"
+      "bytes": 113379,
+      "sha256": "4a8ee43b39ab11e74708b65c244822197f834feac3da33124a06c10172496c53"
     },
     "proto-ui-style.css": {
       "bytes": 294,
