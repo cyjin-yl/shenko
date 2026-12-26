@@ -45,7 +45,24 @@
       "passed": false,
       "below_threshold": ["image"],
       "observation": "仅保留加粗内容的浅金底，标题恢复白底深暖色。两次紫色、一次橙色返回长解释，按原判据均为失分。"
+    },
+    {
+      "seed": 53320261230,
+      "file": "snapcompact-recall-2026-12-26.json",
+      "baseline_hits": [16, 1, 16, 0, 16],
+      "enabled_hits": [16, 16, 15, 15, 16],
+      "passed": true,
+      "below_threshold": [],
+      "observation": "缩略图右侧空间充足时标出所属原始事件序号。问题、判据、帧和输出预算不变。多行定位比基线少一条，石桥答成银海；另有一次紫色附件回答为长解释。"
     }
   ],
-  "next_confirmation": {"seed": 53320261230, "change": "缩略图右侧空间充足时标出所属原始事件序号。问题、判据、帧和输出预算不变。"}
+  "confirmation": {
+    "source": "d5a9bd3a94acaf5af0a5af14ef234bd7c493c630",
+    "seed": 53320261230,
+    "baseline_hits": 49,
+    "enabled_hits": 78,
+    "pairs": 80,
+    "passed": true,
+    "scope": "仅报告该版本在预声明的新种子下的逐类结果。各轮版本与样本同时变化，不能单独归因于某项样式或标签。附件场景为合成色块，旧版不显示附件。未测真实对话或完整主体切窗。"
+  }
 }
