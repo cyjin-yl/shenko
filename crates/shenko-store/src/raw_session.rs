@@ -2436,10 +2436,11 @@ pub(crate) fn recent_reply_in_chat_hint_on(
             )
             .optional()
             .map_err(storage_error)?;
-        if let Some((Some(kind), Some(chat_id))) = row {
-            if !chat_id.is_empty() && !chats.iter().any(|(k, c)| k == &kind && c == &chat_id) {
-                chats.push((kind, chat_id));
-            }
+        if let Some((Some(kind), Some(chat_id))) = row
+            && !chat_id.is_empty()
+            && !chats.iter().any(|(k, c)| k == &kind && c == &chat_id)
+        {
+            chats.push((kind, chat_id));
         }
     }
     for (kind, chat_id) in chats {
@@ -2463,20 +2464,20 @@ pub(crate) fn recent_reply_in_chat_hint_on(
             )
             .optional()
             .map_err(storage_error)?;
-        if let Some((payload, minutes_ago, has_newer_inbound)) = found {
-            if !has_newer_inbound {
-                let content = serde_json::from_str::<serde_json::Value>(&payload)
-                    .ok()
-                    .and_then(|v| v.get("content").and_then(|c| c.as_str()).map(str::to_owned))
-                    .unwrap_or_default();
-                let preview: String = content.chars().take(80).collect();
-                return Ok(Some(serde_json::json!({
-                    "chat_id": chat_id,
-                    "minutes_ago": minutes_ago,
-                    "preview": preview,
-                    "note": "你在 10 分钟内刚对同一会话回复过，且此后该会话没有新的入站消息；这只是中性事实提示，不会拦截或改写任何回复，是否再次表达由你判断。",
-                })));
-            }
+        if let Some((payload, minutes_ago, has_newer_inbound)) = found
+            && !has_newer_inbound
+        {
+            let content = serde_json::from_str::<serde_json::Value>(&payload)
+                .ok()
+                .and_then(|v| v.get("content").and_then(|c| c.as_str()).map(str::to_owned))
+                .unwrap_or_default();
+            let preview: String = content.chars().take(80).collect();
+            return Ok(Some(serde_json::json!({
+                "chat_id": chat_id,
+                "minutes_ago": minutes_ago,
+                "preview": preview,
+                "note": "你在 10 分钟内刚对同一会话回复过，且此后该会话没有新的入站消息；这只是中性事实提示，不会拦截或改写任何回复，是否再次表达由你判断。",
+            })));
         }
     }
     Ok(None)

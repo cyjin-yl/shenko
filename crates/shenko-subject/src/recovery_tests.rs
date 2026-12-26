@@ -6864,7 +6864,7 @@ async fn quiet_wake_filter_controls_wakeup_and_never_overrides_deadline() -> any
     let events = store.session_events_range(EntityId(branch.0), 0, i64::MAX)?;
     let wait_receipt = events.iter().filter(|e| e.event_type == "tool_result")
         .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
-        .filter(|row| row["tool"] == "semantic_wait").last().unwrap();
+        .filter(|row| row["tool"] == "semantic_wait").next_back().unwrap();
     assert_eq!(wait_receipt["is_error"], false);
     let rule_text = wait_receipt["evidence"]["effective_wakeup_rule"].as_str().unwrap_or_default();
     assert!(rule_text.contains("任何待处置入站消息") && rule_text.contains("wake_filter") && rule_text.contains("不参与自动匹配"), "{rule_text}");
@@ -6878,7 +6878,7 @@ async fn quiet_wake_filter_controls_wakeup_and_never_overrides_deadline() -> any
     let deadline_before = subject.semantic_wait.as_ref().unwrap().deadline_at;
     let dispose_noise1 = serde_json::json!({"event_id":noise1.event_id,"disposition":"ignored"});
     let cont_filter = serde_json::json!({"action":"continue","quiet":true,"wake_filter":{"mentions_only":true}});
-    commit_tools(&store, &mut subject, 2, &[noise1.clone()], "只想被@叫醒。",
+    commit_tools(&store, &mut subject, 2, std::slice::from_ref(&noise1), "只想被@叫醒。",
         &[("dispose", dispose_noise1), ("semantic_wait", cont_filter)]).await;
     let wait = subject.semantic_wait.as_ref().unwrap();
     assert_eq!(wait.deadline_at, deadline_before);
@@ -6886,7 +6886,7 @@ async fn quiet_wake_filter_controls_wakeup_and_never_overrides_deadline() -> any
     let events = store.session_events_range(EntityId(branch.0), 0, i64::MAX)?;
     let wait_receipt = events.iter().filter(|e| e.event_type == "tool_result")
         .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
-        .filter(|row| row["tool"] == "semantic_wait").last().unwrap();
+        .filter(|row| row["tool"] == "semantic_wait").next_back().unwrap();
     assert_eq!(wait_receipt["is_error"], false);
     assert!(wait_receipt["evidence"]["effective_wakeup_rule"].as_str().unwrap_or_default().contains("mentions_only=true"));
     assert!(stay_quiet(&mut subject).await?, "quiet begins");
@@ -6908,7 +6908,7 @@ async fn quiet_wake_filter_controls_wakeup_and_never_overrides_deadline() -> any
     store.retain_inbox_event(agent, &at_me)?;
     assert!(!stay_quiet(&mut subject).await?, "@self mention wakes mentions_only");
     let dispose_at_me = serde_json::json!({"event_id":at_me.event_id,"disposition":"acknowledged"});
-    commit_tools(&store, &mut subject, 3, &[at_me.clone()], "继续安静。",
+    commit_tools(&store, &mut subject, 3, std::slice::from_ref(&at_me), "继续安静。",
         &[("dispose", dispose_at_me), ("semantic_wait", serde_json::json!({"action":"continue","quiet":true}))]).await;
     assert!(subject.semantic_wait.as_ref().unwrap().wake_filter.as_ref().is_some_and(|f| f.mentions_only),
         "continue without wake_filter preserves the active filter");
@@ -6919,7 +6919,7 @@ async fn quiet_wake_filter_controls_wakeup_and_never_overrides_deadline() -> any
     // 4. Deadline always wakes even when a filter excludes every pending input.
     let dispose_dm = serde_json::json!({"event_id":dm.event_id,"disposition":"ignored"});
     let cont_exclude = serde_json::json!({"action":"continue","quiet":true,"wake_filter":{"exclude_chat_ids":["9002"]}});
-    commit_tools(&store, &mut subject, 4, &[dm.clone()], "继续安静。",
+    commit_tools(&store, &mut subject, 4, std::slice::from_ref(&dm), "继续安静。",
         &[("dispose", dispose_dm), ("semantic_wait", cont_exclude)]).await;
     assert!(stay_quiet(&mut subject).await?, "noise2 is excluded by exclude_chat_ids");
     let mut expired = subject.semantic_wait.clone().unwrap();
@@ -6951,7 +6951,7 @@ async fn dispose_reason_optional_and_batch_commit_with_honest_receipts() -> anyh
     let events = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?;
     let batch_receipt = events.iter().filter(|e| e.event_type == "tool_result")
         .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
-        .filter(|row| row["tool"] == "dispose").last().unwrap();
+        .filter(|row| row["tool"] == "dispose").next_back().unwrap();
     assert_eq!(batch_receipt["is_error"], false, "{batch_receipt}");
     assert_eq!(batch_receipt["evidence"]["disposed_count"], 2);
     let rows = batch_receipt["evidence"]["dispositions"].as_array().unwrap();
@@ -6964,11 +6964,11 @@ async fn dispose_reason_optional_and_batch_commit_with_honest_receipts() -> anyh
     let m4 = message("第三条单独处置");
     store.retain_inbox_event(agent, &m4)?;
     let single = serde_json::json!({"event_id":m4.event_id, "disposition":"deferred"});
-    commit_tools(&store, &mut subject, 2, &[m4.clone()], "", &[("dispose", single)]).await;
+    commit_tools(&store, &mut subject, 2, std::slice::from_ref(&m4), "", &[("dispose", single)]).await;
     let events = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?;
     let single_receipt = events.iter().filter(|e| e.event_type == "tool_result")
         .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
-        .filter(|row| row["tool"] == "dispose").last().unwrap();
+        .filter(|row| row["tool"] == "dispose").next_back().unwrap();
     assert_eq!(single_receipt["is_error"], false);
     assert_eq!(single_receipt["evidence"]["disposition"]["reason"], "no action needed");
 

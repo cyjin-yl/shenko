@@ -219,10 +219,10 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> std::io::Resul
             let head = String::from_utf8_lossy(&buf[..pos]).to_string();
             let mut clen = 0usize;
             for line in head.split("\r\n").skip(1) {
-                if let Some((k, v)) = line.split_once(':') {
-                    if k.eq_ignore_ascii_case("content-length") {
-                        clen = v.trim().parse().unwrap_or(0);
-                    }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    clen = v.trim().parse().unwrap_or(0);
                 }
             }
             let total = pos + 4 + clen;
@@ -358,7 +358,7 @@ async fn run_one_sample(
     }
     let ctx = cordis_core::Context::new();
     let identity = Arc::new(IdentityService::new(Arc::new(DefaultIdentityPolicy)));
-    ctx.provide(Arc::clone(&identity)).map_err(|e| e.to_string()).unwrap();
+    let _identity_pub = ctx.provide(Arc::clone(&identity)).map_err(|e| e.to_string()).unwrap();
     let (head, _) = store.load_subject(agent).unwrap();
     let first_step_id = head.next_step_id;
     let branch_id = head.branch_id.clone();
@@ -393,7 +393,7 @@ async fn run_one_sample(
 
     let cancel = tokio_util::sync::CancellationToken::new();
     let first = std::cell::Cell::new(true);
-    let mut task = tokio::spawn(run_subject_loop_retaining_inbox(subject, cancel.clone(), move || first.replace(false)));
+    let task = tokio::spawn(run_subject_loop_retaining_inbox(subject, cancel.clone(), move || first.replace(false)));
     let timeout_secs = std::env::var("SHENKO_BEHAVIOR_STEP_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -403,10 +403,10 @@ async fn run_one_sample(
             if task.is_finished() {
                 break;
             }
-            if let Ok(Some(step)) = store.get_step(&branch_id, first_step_id) {
-                if step.state == SubjectStepState::Committed {
-                    break;
-                }
+            if let Ok(Some(step)) = store.get_step(&branch_id, first_step_id)
+                && step.state == SubjectStepState::Committed
+            {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
