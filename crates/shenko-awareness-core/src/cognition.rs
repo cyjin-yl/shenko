@@ -630,7 +630,7 @@ impl CognitionCatalog {
         providers.sort_by(|left, right| left.unit_id.cmp(&right.unit_id));
         let mut chapters = Vec::with_capacity(providers.len());
         for unit in providers {
-            let read = self.read(&unit.unit_id, &unit.revision)?;
+            let body = self.read_full_body(&unit.unit_id, &unit.revision)?;
             let pinned = unit
                 .provides
                 .iter()
@@ -640,11 +640,41 @@ impl CognitionCatalog {
                 revision: unit.revision.clone(),
                 title: unit.title.clone(),
                 capability_card: unit.capability_card.clone(),
-                body: read.body,
+                body,
                 pinned,
             });
         }
         Ok(chapters)
+    }
+
+    /// Read one unit's complete authored body up to [`MAX_ENTRY_BYTES`] without
+    /// applying the 16 KiB [`MAX_BODY_BYTES`] tool-response truncation bound.
+    fn read_full_body(&self, unit_id: &str, revision: &str) -> Result<String> {
+        let node = self.node.lock();
+        let facts = node.retained_unit_facts(unit_id)?;
+        let has_revision = facts.iter().any(|fact| fact.revision == revision);
+        if !has_revision {
+            if facts.is_empty() {
+                anyhow::bail!("unit '{unit_id}' is not installed (no retained revisions)");
+            }
+            let mut available = Vec::new();
+            for item in &facts {
+                if !available.contains(&item.revision.as_str()) {
+                    available.push(item.revision.as_str());
+                }
+            }
+            anyhow::bail!(
+                "unit '{unit_id}' has no retained revision '{revision}' (available revisions: {})",
+                available.join(", ")
+            );
+        }
+        let content = node.unit_content(unit_id, revision, None)?;
+        ensure!(
+            content.bytes.len() <= MAX_ENTRY_BYTES,
+            "unit '{unit_id}@{revision}' exceeds the {MAX_ENTRY_BYTES}-byte entry bound"
+        );
+        let entry_text = String::from_utf8_lossy(&content.bytes);
+        Ok(strip_frontmatter(&entry_text))
     }
 }
 
@@ -2156,5 +2186,46 @@ mod tests {
         assert!(rotated.contains(last), "rotation must expose the formerly hidden card");
         assert_eq!(rotated, catalog.disclosure_at((cards.len() - 1) as u64).unwrap());
         assert!(rotated.contains(&format!("起点 {}", cards.len() - 1)));
+    }
+
+    #[test]
+    fn constitution_chapters_preserve_full_body_over_16kib() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-constitution-full-body-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let node = Arc::new(Mutex::new(Node::open(&dir.join("node"))?));
+        let catalog = CognitionCatalog::new(node);
+
+        let repeated =
+            "这是一段用于验证完整宪法章节超过十六千字节时不会被静默截断的正文。\n".repeat(260);
+        let tail_marker = "CONSTITUTION_TAIL_MARKER_END_OF_CHAPTER";
+        let full_body = format!("{repeated}{tail_marker}");
+        assert!(
+            full_body.len() > MAX_BODY_BYTES,
+            "fixture body ({} bytes) must exceed MAX_BODY_BYTES ({MAX_BODY_BYTES})",
+            full_body.len()
+        );
+        let entry = format!(
+            "---\nid: constitution.99-long-chapter\nversion: 0.2.0\nkind: awareness\ntitle: 扩展宪法章\ncapability_card: 超过 16 KiB 的修订章节。\nprovides: [\"{CAP_SUBJECT_CONSTITUTION}\"]\n---\n\n{full_body}\n"
+        );
+        assert!(entry.len() <= MAX_ENTRY_BYTES);
+        let pkg = parse_cognition_entry(&entry, Path::new("99-long-chapter.md"))?;
+        catalog.install(&pkg, &dir.join("cognition"))?;
+
+        let chapters = catalog.constitution_chapters()?;
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].unit_id, "constitution.99-long-chapter");
+        assert_eq!(chapters[0].body, full_body);
+        assert!(chapters[0].body.ends_with(tail_marker));
+
+        // Tool-facing `read()` retains its 16 KiB MAX_BODY_BYTES bound.
+        let tool_read = catalog.read("constitution.99-long-chapter", "0.2.0")?;
+        assert!(tool_read.body_truncated);
+        assert!(tool_read.body.len() <= MAX_BODY_BYTES);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
