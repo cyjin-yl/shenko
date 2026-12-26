@@ -8,19 +8,27 @@
     "@proto.ui/prototypes-shadcn@0.4.0-alpha.0",
     "@proto.ui/cli@0.4.0-alpha.0"
   ],
-  "adopted_families": [
-    "scroll-area",
-    "message-scroller",
+  "compiled_families": [
+    "button",
+    "toggle",
+    "disclosure",
+    "message-bubble",
+    "transport-badge",
+    "tree",
     "resizable",
+    "message-scroller",
     "context-menu",
-    "dropdown"
+    "dropdown",
+    "liquid-glass-button",
+    "input",
+    "textarea",
+    "card",
+    "tabs",
+    "toggle-group",
+    "scroll-area"
   ],
-  "adapted_variants": {
-    "scroll-viewport-y": "scroll-area",
-    "scroll-viewport-x": "scroll-area",
-    "scroll-viewport-both": "scroll-area",
-    "reading-viewport": "message-scroller"
-  },
+  "adopted_families": [],
+  "adapted_variants": {},
   "own_prototypes": [
     "button",
     "toggle",
@@ -31,7 +39,26 @@
     "transport-badge",
     "tree-root",
     "tree-item",
-    "tree-group"
+    "tree-group",
+    "resizable-root",
+    "resizable-panel",
+    "resizable-handle",
+    "message-root",
+    "scroll-thumb",
+    "scroll-viewport-y",
+    "scroll-viewport-x",
+    "scroll-viewport-both",
+    "reading-viewport",
+    "menu-root",
+    "menu-panel",
+    "menu-item",
+    "context-menu-trigger",
+    "context-menu-content",
+    "dropdown-trigger",
+    "dropdown-content",
+    "dropdown-group",
+    "dropdown-label",
+    "dropdown-separator"
   ],
   "upstream_prototypes": [
     {
@@ -105,10 +132,22 @@
       "prototype": "shadcn-toggle-group-item",
       "component": "ShadcnToggleGroupItem",
       "source": "packages/prototypes/shadcn/src/toggle-group/item.proto.ts"
+    },
+    {
+      "family": "scroll-area",
+      "prototype": "shadcn-scroll-area-root",
+      "component": "ShadcnScrollAreaRoot",
+      "source": "packages/prototypes/shadcn/src/scroll-area/root.proto.ts"
+    },
+    {
+      "family": "scroll-area",
+      "prototype": "shadcn-scroll-area-scrollbar",
+      "component": "ShadcnScrollAreaScrollbar",
+      "source": "packages/prototypes/shadcn/src/scroll-area/scrollbar.proto.ts"
     }
   ],
   "compiler": {
     "status": "compiled",
-    "note": "The pinned 0.4 compiler builds Shenko controls and Tree, Input, Textarea, Card, ToggleGroup, Tabs (shadcn Root and List, Base Trigger) and Liquid Glass Button. The remaining runtime families are listed in realisation.adapter."
+    "note": "All Shenko and upstream Prototypes are compiled by the pinned 0.4 compiler. No browser family uses the runtime adapter."
   }
 }

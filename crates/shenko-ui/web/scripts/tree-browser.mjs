@@ -121,7 +121,9 @@ const server = createServer(async (request, response) => {
       response.writeHead(405).end(); return;
     }
     let dto;
-    if (pathname === '/api/config') dto = {};
+    if (pathname === '/assets/build-manifest.json' && ['legacy-manifest', 'malformed-manifest'].includes(fixture.name)) {
+      dto = { ...manifest, compiled_families: fixture.name === 'legacy-manifest' ? undefined : 'invalid' };
+    } else if (pathname === '/api/config') dto = {};
     else if (pathname === '/api/self') dto = { subject_id: fixture.subject, step: fixture.step, status: 'running',
       identity: { agent_id: fixture.subject, revision: fixture.identity, display_name: 'Tree fixture ' + fixture.subject } };
     else if (pathname === '/api/conversations') dto = { available: true, messages: [] };
@@ -518,7 +520,16 @@ try {
       active: document.activeElement?.outerHTML,
     }));
   });
-  assert.equal(report.cases.length, 6);
+  for (const name of ['legacy-manifest', 'malformed-manifest']) {
+    await journey(name, {}, async (page, check) => {
+      await page.locator('.lensbar .lens-item').filter({ hasText: '配置' }).click();
+      await page.getByText('运行环境与前端构建', { exact: true }).click();
+      await page.getByText(pin.commit, { exact: true }).waitFor();
+      const families = page.locator('.fact').filter({ hasText: '采用的 family' }).locator('dd');
+      check(await families.innerText() === '未知', '正常展示提交，缺失或非数组的编译家族保持未知');
+    });
+  }
+  assert.equal(report.cases.length, 8);
   assert.equal(report.writes.length, 0, 'tree read/navigation does not emit business writes');
   assert.equal(report.pageErrors.length, 0, 'no page errors');
 } catch (error) {

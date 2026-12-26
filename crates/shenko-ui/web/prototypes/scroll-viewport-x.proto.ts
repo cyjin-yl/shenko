@@ -1,14 +1,11 @@
-import { defineAsHook, definePrototype } from '@proto.ui/core';
-import { asScrollSurface } from '@proto.ui/hooks';
-import { shadcnScrollAreaViewport } from '@proto.ui/prototypes-shadcn/scroll-area';
+import { definePrototype } from '@proto.ui/core/authoring';
 
-const asScrollViewport = defineAsHook(shadcnScrollAreaViewport);
 export default definePrototype({
   name: 'shenko-scroll-viewport-x',
-  modules: asScrollViewport.modules,
-  setup() {
-    const inherited = asScrollViewport();
-    asScrollSurface().configure({ axes: 'horizontal', projection: 'composed' });
-    return inherited.render;
+  setup(def) {
+    const props = def.props.define({ scrollable: { type: 'boolean', default: false } });
+    def.view.scroll({ mode: 'horizontal', preserveAnchor: false });
+    def.expose.state('scrollAxes', def.derive<'horizontal'>('axes', () => 'horizontal'));
+    return (r) => r.el('div', { tabIndex: r.get(props.scrollable) ? 0 : -1 }, [r.slot()]);
   },
 });

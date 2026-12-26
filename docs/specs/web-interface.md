@@ -184,10 +184,9 @@ loop：每个已提交轮次是线上的一个实心点，未提交的流式内�
 镜头由 `web/src/slots.ts` 的贡献注册表提供：外壳自己的页面与外部贡献走同一个
 `registerLens()`，卸载即移除，不存在“内置导航 + 二等扩展”。
 
-**可选桌面分栏。** 从 1100 CSS px 起，主视图与当前镜头由固定上游源码的公开
-`@proto.ui/prototypes-shadcn/resizable` Root、两个 Panel 和一个 Handle 组成。
-鼠标、键盘、接触所有权和取消仍由公开组件处理；应用只把布局与偏好转换成完整的
-`sizes` 和 `constraints`。镜头保留原 400–680 px 与初始 42vw 策略。
+**可选桌面分栏。** 从 1100 CSS px 起，主视图与当前镜头由 Shenko 原生 0.4
+Resizable Root、两个 Panel 和一个 Handle 组成。编译组件处理鼠标、触摸、键盘、
+接触所有权和取消。应用提供 `sizes`、`constraints`、两栏净宽及分隔条实测宽度。镜头保留原 400–680 px 与初始 42vw 策略。
 主视图下限显式取 638 px：这是原 1100 px 桌面边界扣除 42vw 镜头后的阅读宽度。
 比例分母是实际两个 Panel 的总宽度，排除固定分隔条；因此 1100 px 和 1 px
 分隔条时，最大镜头为 461 px，主视图仍为 638 px。
@@ -334,18 +333,18 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 用 adapter 放进上表的 slot，同一份界面可被不同宿主渲染。
 
 <a id="6-compiler-mode"></a>
-## 6. Proto-UI 0.4 预编译与剩余运行时依赖
+## 6. Proto-UI 0.4 原生预编译
 
 `web/upstream-pin.json` 记录当前采用的 Proto-UI 提交、锁文件摘要、三个公开入口
 （`adapter-react`、`prototypes-shadcn`、`cli`）的版本，以及每一部分怎样实现。
 这里只写规则；历次升级的事实在 Git 历史与 `docs/evidence/`。
 
-**自己的控件。** `own_prototypes` 中的十个文件用 0.4 author API 编写，覆盖按钮、开关、折叠行（root/trigger/content）、消息气泡、连接状态和 Tree（Root、Item、Group）。
+**自己的控件。** `own_prototypes` 中的文件用 0.4 author API 编写，覆盖按钮、开关、折叠行（root/trigger/content）、消息气泡、连接状态、Tree（Root、Item、Group）、Resizable（Root、Panel、Handle）、消息容器、滑块、四个滚动视口和画板菜单。
 
 - 按钮、开关和折叠行的行为来自上游 base（`asButton`、`asToggle`、`asCollapsible*`）：按压、焦点、键盘、
-  无障碍名称与展开状态都由它负责。这些文件只声明样式。Tree 的行为按决定 0010 §5 移植。
+  无障碍名称与展开状态都由它负责。这些文件只声明样式。Tree 和 Resizable 的行为按决定 0010 §5 移植。
 - 样式是 `web/src/app.css` 里的类名。位置不同的外观用枚举 prop 表达（按钮的 `place`、
-  折叠行的 `kind`）。Tree 显式映射 `rhea` 与 `embedded`，沿用 Inspector 外观。
+  折叠行的 `kind`）。Tree 显式映射 `rhea` 与 `embedded`，沿用 Inspector 外观。Resizable 将 `hostClassName` 映射到编译组件的 `className`，保留 `rhea` 外观。
 - `web/build.mjs` 在类型检查和打包之前，用 pin 里的 compiler 把它们编译成 React 源码，
   写到不入库的 `web/generated/prototypes/`。浏览器不导入 compiler；编译产物只带
   上游的小段支持代码（`packages/compiler/src/support`）。
@@ -354,12 +353,15 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 
 **上游 family。** 目标是所有组件都由 0.4 alpha compiler 预编译。Input、Textarea、Card、ToggleGroup、Liquid Glass Button 和 Tabs 已走编译产物。Tabs 的 Root、List 用 shadcn，Trigger 用官方 Base，三者共用同一份 Base 上下文。Root、List 显式选择 `rhea`，Trigger 的外观由 `.scope-item` 与 `aria-selected` 决定。
 
-仍用 Adapter 的五个家族及原始诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。其中四个本地视口源由 `realisation.adapted_variants` 记录摘要，仍由各自的 ScrollArea 和 MessageScroller 管理。`compiler.runtime_imported` 只表示浏览器没有加载编译器本体，`adoption.runtime` 单独记录浏览器是否导入 React Adapter。同一个 family 的部件不能一半编译、一半走 adapter，因为它们共享上下文。
-adapter 的焦点范围只认识 adapter 控件，所以编译控件不放进 adapter 的抽屉或对话框；
+固定提交上旧入口的编译诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。ScrollArea 的 Root、Scrollbar 直接编译 shadcn 源码，Thumb 用 `view.axis`，四个视口和 MessageRoot 均由 `realisation.compiled` 记录。`view.scroll` 只接受单轴，无法声明 `endFollow`。四个视口都用 `view.scroll` 绑定主轴。双轴视口在同一节点开放横向滚动。`scroll.tsx` 依据实际尺寸更新滑块，在离底后暂停跟随。消息视口设 `anchor: off`，时间线与 IM 按稳定键恢复位置。
+
+**画板菜单。** Playground 的右键菜单与操作下拉菜单都由原生 0.4 组件实现。宿主提供指针与长按坐标、键盘输入和标签的小写 UTF-16 编码。各 Root 独立处理焦点、选择和 400 ms 的键入缓冲。按 Unicode 码点接收输入，中文画板菜单也接受拼音前缀，跳过隐藏和禁用项。菜单支持首尾、上下方向键、Enter、Escape、Tab 和外部按压。右键菜单使用视口坐标，下拉菜单对齐触发器末端并留出 4 px。两者均保留边界避让和菜单的可访问关系。移植依据见决定 0010 §5。
+
+构建检查整个浏览器依赖图。`realisation.adapter` 为空，`adoption.runtime` 为 `null`，编译器本体仅在构建时运行。
 模态面板用浏览器原生 `<dialog>`（`ui-kit.tsx` 的 `Sheet`）：焦点留在面板内、页面不可操作、
 Esc 关闭、焦点归还，都由浏览器负责。
 
-**实测（2026-12-24，上游候选提交 `61b006cf`，早于现在固定的 `1d91810f`，之后没有重测，React 19.3.1 production，headless Chromium）。**
+**实测（2026-12-24，上游候选提交 `61b006cf`，早于现在固定的 `f947e990`，之后没有重测，React 19.3.1 production，headless Chromium）。**
 一行含一个气泡、一组折叠行和一个按钮，共 40 行：
 
 | | 挂载 | 更新 | 卸载 |
@@ -368,7 +370,7 @@ Esc 关闭、焦点归还，都由浏览器负责。
 | 编译产物 | 23 ms | 7.5 ms | 12 ms |
 
 真实界面（demo 数据）从对话切到 Inspect：220 ms 降到 114 ms。`app.js` 从 1.45 MB 变为
-1.51 MB，因为 0.4 的 adapter 本身变大；体积要等 adapter 上的 family 迁走才会下降。
+1.51 MB，因为 0.4 的 adapter 本身变大；本次整合后的体积见构建清单。
 
 **构建。** `PROTO_UI_SOURCE` 指向 pin 的真实检出，`PROTO_UI_BUILD_RECEIPT` 指向该提交
 `scripts/build/public-packages.mjs` 的完整回执；缺任何一个都在写入静态产物之前失败。

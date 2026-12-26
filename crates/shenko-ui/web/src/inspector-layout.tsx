@@ -176,11 +176,8 @@ export function InspectorLayout({ openId, title, subtitle, inspector, onClose, c
   const request = (sizes: readonly number[]) => {
     if (liveLease.current !== lease || !enabled || !owner.current) return;
     const instance = owner.current;
-    let accepted = false;
     focusAfterChange.current = 'separator';
-    const invoke = () => { accepted = instance.getExposes().requestSizes(sizes, true); };
-    if (instance.invokeInCallbackScope) instance.invokeInCallbackScope(invoke);
-    else invoke();
+    const accepted = instance.getExposes().requestSizes(sizes, true);
     if (!accepted) focusAfterChange.current = null;
   };
   const close = () => {
@@ -211,7 +208,8 @@ export function InspectorLayout({ openId, title, subtitle, inspector, onClose, c
         onSizesCommit={commit}
       >
         <ResizablePanel index={0} hostClassName="inspector-stream-pane">{children}</ResizablePanel>
-        <ResizableHandle key={openId ?? 'closed'} index={0} withHandle hostClassName="inspector-resize-handle" />
+        <ResizableHandle key={openId ?? 'closed'} index={0} withHandle hostClassName="inspector-resize-handle"
+          disabled={!enabled} extent={layout?.extent ?? 0} separatorWidth={measurement?.separatorWidth ?? 0} />
         <ResizablePanel index={1} hostClassName="inspector-lens-pane">
           <aside className="lens" hidden={openId === null || collapsed} aria-label={openId === null ? undefined : title}>
             <div className="lens-head">

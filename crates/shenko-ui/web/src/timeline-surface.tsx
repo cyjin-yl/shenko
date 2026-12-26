@@ -240,12 +240,12 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
         .find((entry) => entry.dataset.entryKey === snapshot.key);
       if (anchor && typeof snapshot.offset === 'number') {
         const nextOffset = anchor.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-        scroller.scrollTop += nextOffset - snapshot.offset;
+        this.viewport?.scrollBy({ top: nextOffset - snapshot.offset });
         this.placedAt = scroller.scrollTop;
         return;
       }
     }
-    scroller.scrollTop = snapshot.scrollTop;
+    this.viewport?.scrollTo({ top: snapshot.scrollTop });
     this.placedAt = scroller.scrollTop;
   }
 
@@ -266,10 +266,10 @@ export class TimelineSurface extends React.Component<TimelineSurfaceProps, { ann
     if (resolved) {
       const target = entries[resolved.index].element;
       const nextOffset = target.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-      scroller.scrollTop += nextOffset - anchor.offset;
+      this.viewport?.scrollBy({ top: nextOffset - anchor.offset });
       return entries[resolved.index].entry_key === anchor.entry_key ? 'matched' : 'fallback';
     }
-    scroller.scrollTop = anchor.scroll_top;
+    this.viewport?.scrollTo({ top: anchor.scroll_top });
     return 'fallback';
   }
 
