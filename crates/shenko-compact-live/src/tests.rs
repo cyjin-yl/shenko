@@ -194,7 +194,7 @@ fn long_reads_and_checkpoints_are_barriers_except_for_oversized_pairs()
     let cfg: LiveCompactConfig = serde_json::from_str(r#"{"trigger_ratio":0.5}"#)?;
     assert_eq!(cfg.keep_rounds, 3);
     let p = LiveCompactPolicy::new(cfg)?;
-    assert_eq!(p.manifest().contract, 6);
+    assert_eq!(p.manifest().contract, shenko_context_policy::CONTRACT_VERSION);
     let small = ModelCaps {
         max_context: 32_000,
         ..caps()
