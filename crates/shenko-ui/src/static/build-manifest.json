@@ -5,12 +5,12 @@
     "commit": "f947e99011c27538c52c9c0e695da574ff7b63d3",
     "previous_reviewed_commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
-    "source_checkout": "/home/ezra/orca/tb-builds/gh734-prep-2/proto-ui",
+    "source_checkout": "/home/ezra/orca/tb-builds/gh734-gen-3/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/home/ezra/orca/tb-builds/gh734-prep-2/upstream-build.json",
-      "receipt_sha256": "94110c810d77e7b8e2ea46d72e43039fda6fb23e88c81182b7dd09cde8cdb657"
+      "receipt_path": "/home/ezra/orca/tb-builds/gh734-gen-3/upstream-build.json",
+      "receipt_sha256": "d15d5f4d461f2f9e0b21103341becfb58b365d31f69db2849b708b9328e37087"
     }
   },
   "packages": [
@@ -70,6 +70,13 @@
         "owner": "shenko",
         "source": "prototypes/transport-badge.proto.ts",
         "source_sha256": "0c32ac93bc7848338b3733a3450b4ee8b14033a443f6e35dfda88fdc42330b33"
+      },
+      {
+        "prototype": "liquid-glass-button",
+        "owner": "proto-ui",
+        "family": "liquid-glass-button",
+        "source": "packages/prototypes/liquid-glass/src/button/button.proto.ts",
+        "source_sha256": "8276c95b7dd0fa60f74877ebc1d7dedca7a68edb50c4e82cb7c3f5830173f052"
       },
       {
         "prototype": "shadcn-input-root",
@@ -165,7 +172,10 @@
       "packages/prototypes/shadcn/dist/tabs/index.js",
       "packages/prototypes/shadcn/dist/context-menu/index.js",
       "packages/prototypes/shadcn/dist/dropdown/index.js",
-      "packages/cli/bin/proto-ui.js"
+      "packages/cli/bin/proto-ui.js",
+      "packages/cli/dist/services/proto-style-css.js",
+      "packages/cli/src/generated/draft-family-style-tokens.ts",
+      "packages/prototypes/liquid-glass/src/theme.ts"
     ],
     "shadcn_provenance": {
       "rhea_luma": "shadcn-ui/ui@25af02b1b467fcd53b63e0c6d6d324c57c16ef18",
@@ -176,7 +186,7 @@
   "compiler": {
     "status": "compiled",
     "runtime_imported": false,
-    "note": "Shenko's own Prototypes (web/prototypes) and the pinned upstream shadcn Input, Textarea, Card and ToggleGroup parts are written with the 0.4 author API and compiled to React by the pinned upstream compiler before every check and build. The remaining adopted families still run through adapter-react, because the upstream compiler does not compile all their parts yet."
+    "note": "The pinned 0.4 compiler builds Shenko's controls, the shadcn Input, Textarea, Card and ToggleGroup parts and the standalone Liquid Glass Button from source. The IM jump button uses the public viewport action. MessageScroller and the other adapted families retain their runtime owners."
   },
   "toolchain": {
     "node": "v24.22.1",
@@ -185,16 +195,16 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/home/ezra/orca/tb-builds/gh734-prep-2/source/web",
-  "built_at": "2026-12-26T05:04:44.586Z",
+  "web_root": "/home/ezra/orca/tb-builds/gh734-gen-3/source/web",
+  "built_at": "2026-12-26T05:45:02.555Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1552398,
-      "sha256": "467b6084688c084f3aa99abe0349a89928547460961bafe135a7633505078edb"
+      "bytes": 1576515,
+      "sha256": "d0d5ee8fa988484999aec3c4b1a05e81968901db1f115099f6d8242107c06e47"
     },
     "chunks/chunk-QMYSRANW.js": {
       "bytes": 84575,
@@ -205,16 +215,16 @@
       "sha256": "a919340c10b9bc1d42ad433d38621867a301184039cdd4f18108889f42df6d3e"
     },
     "app.css": {
-      "bytes": 111982,
-      "sha256": "e7cbc5c161bc88e2f80a0ec84213e36f7d180343dfd9f87d4daf7a86b23a060c"
+      "bytes": 112153,
+      "sha256": "e58f44675cb8d6571287eb77f37b568f0f40504085fbe0f3765b87d20295a1c0"
     },
     "proto-ui-style.css": {
       "bytes": 294,
       "sha256": "446d2249e0672bdee7ddf77de55c7a8f2140adfb60c41d13ec0183d5f7199d88"
     },
     "proto-ui-tokens.generated.css": {
-      "bytes": 180804,
-      "sha256": "4d3e8dc56f4a63f1316dac2b61c5795ff960529f79090537aa581494775bc4ef"
+      "bytes": 192694,
+      "sha256": "f2e29c52b3711e28af5bf746f4f5d6d5757e6302d27e361a1d7a0294aec702f9"
     },
     "shadcn-theme.css": {
       "bytes": 6473,

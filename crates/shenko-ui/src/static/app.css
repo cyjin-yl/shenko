@@ -934,6 +934,9 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 
 .jump-latest { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 4; }
 .jump-latest .sk-button { border-radius: var(--r-4); font-size: 12.5px; }
+.jump-latest .im-latest {
+  box-shadow: var(--pui-ring-offset-shadow, 0 0 transparent), var(--pui-ring-shadow, 0 0 transparent), var(--pui-shadow, var(--shadow-float));
+}
 
 /* ── Composer ──────────────────────────────────────────────────────────── */
 
