@@ -228,6 +228,17 @@ impl StoreHistory {
         self
     }
 
+    /// 返回该分支截至投影叶子的执行依赖，包括祖先、可能需要恢复的压缩区间，
+    /// 以及尚未写入执行证据的调用。共享索引可被准备线程推进到更晚的叶子。
+    pub fn execution_bindings(&self, through: u64) -> Result<BTreeSet<String>, StorageError> {
+        let mut index = self.cache.inner.lock();
+        self.advance(&mut index, through)?;
+        Ok(index.by_binding.iter()
+            .filter(|(_, seqs)| seqs.first().is_some_and(|seq| *seq <= through))
+            .map(|(binding, _)| binding.clone())
+            .collect())
+    }
+
     /// Bring the shared call index up to `through` and refresh the statuses
     /// whose bindings changed since the last read. A failed read can leave a
     /// page half-indexed (occurrences and unit components past `leaf`), so
@@ -287,8 +298,12 @@ impl StoreHistory {
                 payload.evidence = None;
                 item.text = String::new();
                 item.tokens = 0;
-                if let Some(binding) = payload.intent_id.as_ref().or(payload.operation_id.as_ref()) {
-                    index.by_binding.entry(binding.clone()).or_default().push(item.at.seq);
+                // 与 call_status 的读取顺序一致。意图同时是任务键，operations
+                // 触发器会同时标记任务键和操作键。提供者的 call_id 只用于配对。
+                if let Some(binding) = payload.intent_id.as_ref().or(payload.operation_id.as_ref())
+                    .and_then(|id| id.parse::<EntityId>().ok())
+                {
+                    index.by_binding.entry(binding.to_string()).or_default().push(item.at.seq);
                 }
                 index.index_occurrence(&item);
                 index.calls.insert(item.at.seq, IndexedCall { scope, payload, item });
