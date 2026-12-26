@@ -242,6 +242,10 @@ pub(crate) fn with_cleanup(result: Result<()>, cleanup: Result<()>, label: &str)
         Ok(()) => result,
         Err(cleanup) => Err(match result {
             Ok(()) => cleanup.context(label.to_owned()),
+            Err(error) if crate::runtime_authority::has_storage_failure(&cleanup)
+                && !crate::runtime_authority::has_storage_failure(&error) => {
+                    cleanup.context(format!("{label} failed after: {error:#}"))
+                }
             Err(error) => error.context(format!("{label} also failed: {cleanup:#}")),
         }),
     }

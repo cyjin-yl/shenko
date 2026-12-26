@@ -449,6 +449,66 @@ fn runtime_log(root: &Path, label: &str) -> String {
 }
 
 #[test]
+fn fenced_dispatcher_park_reopens_the_same_process() -> Result<()> {
+    use shenko_types::task::{DispatchEligibility, TaskOwner, TaskState};
+    let root = std::env::temp_dir().join(format!("shenko-park-{}", EntityId::new()));
+    fs::create_dir(&root)?;
+    let data = root.join("installation");
+    let mut observer = Observer::new(&root)?;
+    let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+    let mut runtime = start(&root, &data, port, None, observer.address, "park")?;
+    let identity = ready(&mut runtime, port)?;
+    observer.requests.recv_timeout(Duration::from_secs(90))?;
+    let agent = identity["subject_id"].as_str().context("subject")?.parse()?;
+    let store = shenko_store::Store::open(data.join("shenko.db"), data.join("cas"))?;
+    let (head, _) = store.load_subject(agent)?;
+    let mut task = store.get_task(head.subject_root_task_id)?.context("root task")?;
+    task.task_id = EntityId::new();
+    task.owner = TaskOwner::Task { id: head.subject_root_task_id };
+    task.kind = "fixture.uninstalled".into();
+    task.state = TaskState::Pending { checkpoint_ref: None };
+    task.dispatch_eligibility = DispatchEligibility::Ready;
+    task.memos.clear();
+    // 仅在隔离库注入一条待 park 的任务。进程恢复执行时旧任期已失效。
+    let node_dir = data.join("node");
+    let guard = shenko_node::Node::open(&node_dir)?.reserve_authority()?;
+    let mut conn = rusqlite::Connection::open(data.join("shenko.db"))?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    runtime.pause()?;
+    tx.execute("INSERT INTO tasks(task_id,record_revision,data,updated_commit_seq) VALUES(?1,?2,?3,?4)",
+        rusqlite::params![task.task_id.to_string(), task.record_revision.0, serde_json::to_string(&task)?, task.updated_commit.seq.0])?;
+    tx.commit()?;
+    drop(guard);
+    shenko_node::Node::open(&node_dir)?.campaign()?;
+    runtime.signal_group(libc::SIGCONT)?;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let log = runtime_log(&root, "park");
+        ensure!(runtime.0.try_wait()?.is_none(), "runtime exited: {log}");
+        if log.split_once("reconstructing runtime from durable authority")
+            .is_some_and(|(_, after)| after.contains("subject loop started"))
+            && store.external_task(task.task_id)?.memos.contains_key("native_park")
+        {
+            ensure!(log.contains("runtime_authority_fenced") && !log.contains("consumer teardown also failed"), "{log}");
+            break;
+        }
+        ensure!(Instant::now() < deadline, "dispatcher did not recover: {log}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut ui = TcpStream::connect(("127.0.0.1", port))?;
+    ui.set_read_timeout(Some(Duration::from_secs(5)))?;
+    ui.write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")?;
+    let mut response = Vec::new();
+    ui.read_to_end(&mut response)?;
+    ensure!(response.starts_with(b"HTTP/1.1 200 "));
+    runtime.stop()?;
+    observer.finish()?;
+    drop(store);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn public_start_pause_survives_process_reopen_and_resume_alone_admits_inference() -> Result<()> {
     let root: PathBuf =
         std::env::temp_dir().join(format!("shenko-start-boundary-{}", EntityId::new()));

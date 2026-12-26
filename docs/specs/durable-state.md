@@ -465,12 +465,11 @@ recovered node replays the same units instead of re-streaming.
   dispatcher preserves as failure even if its cause is preparation drift or
   ordinary admission closure. The same guard covers a fresh claim refused
   before a managed worker takes ownership; managed-worker teardown is unchanged.
-- 原生 T2 在捕获前驱之后、进入准备事务时，仍按相同的任务身份、授权和修订条件识别
-  `ControlPreparationChanged`。若排序时授权源明确拒绝已消耗的读前驱，普通 claim 和
-  封存的 T2 均返回 `ControlAdmissionSuperseded`，封存计划须先成功清理。尚未领取的任务
-  保持原状态，已提交且无人接管的同步 claim 必须按原修订持久挂起。dispatcher 在正常节拍
-  重读，保留原 operation、attempt 和 E1。挂起失败、获选后获取授权失败或读集变化、
-  授权失效及结果未知仍走原有失败与恢复路径。
+- 捕获前驱后、提交排序前，准备事务仍按相同的身份、授权和修订条件识别任务或祖先的
+  `ControlPreparationChanged`。只有授权源在 `prepare` 明确拒绝已消耗的读前驱，才可
+  清理对应封存计划并返回 `is_superseded_plan` 识别的冲突。若之后 `acquire` 报告同名
+  拒绝，Store 保留原计划并返回授权围栏错误，供恢复时核对。已排序或恢复中的计划
+  仍须严格校验读集。原生结算重读时保留原 operation、attempt 和 E1。
 - A native task parked `reconciling` is queried again when its wait ends. Each
   query without a settlement doubles the wait, from 1 second up to 60; a claim
   starts the count again. The current wait is `retry_after_secs` in the task's

@@ -5548,7 +5548,7 @@ fn native_t2_keeps_chosen_plan_when_acquire_reports_superseded() -> Result<()> {
     let (operation, evidence) = native_t2_evidence(&fixture.store, &fixture.parent)?;
     fixture.state.lock().supersede_on_acquire = true;
     let error = fixture.store.complete_native_task(&fixture.parent, &operation).unwrap_err();
-    assert!(error.downcast_ref().is_some_and(shenko_types::authority::is_admission_superseded), "{error:#}");
+    assert!(error.downcast_ref().is_some_and(shenko_types::authority::is_authority_fenced), "{error:#}");
     let task = fixture.parent.task.task_id;
     assert!(fixture.store.native_task_result(task)?.is_none());
     let reopened = fixture.reopen()?;
@@ -5684,9 +5684,8 @@ fn a_superseded_plan_is_dropped_and_never_blocks_its_action_or_the_next_start() 
     let live = arm_dispatch_probe(&fixture.store, ctx, "superseded-while-running");
     let position = format!("attempt/{}/dispatch", live.1);
     fixture.state.lock().supersede = true;
-    let refused = fixture.store.commit_native_dispatch(ctx, live.0, live.1).unwrap_err();
-    assert!(matches!(refused.downcast_ref::<shenko_types::error::ShenkoError>(),
-        Some(shenko_types::error::ShenkoError::ControlAdmissionSuperseded { subject_id, .. }) if *subject_id == fixture.agent), "{refused:#}");
+    let refused = fixture.store.commit_native_dispatch(ctx, live.0, live.1);
+    assert!(matches!(&refused, Err(error) if error.to_string().contains("changed before its authority plan was ordered")), "{refused:#?}");
     assert_eq!(prepared(&position)?, 0);
     assert_eq!(fixture.store.commit_native_dispatch(ctx, live.0, live.1)?, Won, "a new plan is a first send");
 

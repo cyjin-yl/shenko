@@ -1325,16 +1325,19 @@ test('the timeline opens at the newest page and adds older pages above it withou
 test('断线、任务读取失败与部分页面保留委派，重连补读并在主体切换时隔离', async (t) => {
   const { sockets } = environment(t);
   const original = globalThis.fetch;
-  const child = { task_id: 'camera', role: 'delegation', kind: 'model.child', state: 'planned', name: '截图员' };
+  const root = { task_id: 'root', role: 'subject_root', kind: 'subject', state: 'running' };
+  const child = { task_id: 'camera', role: 'delegation', kind: 'model.child', parent_task_id: root.task_id, state: 'planned', name: '截图员' };
   const tool = { task_id: 'capture', role: 'tool', parent_task_id: child.task_id, kind: 'browser', state: 'running' };
+  const inspectOnly = { task_id: 'notes', role: 'delegation', kind: 'context.notebook', parent_task_id: root.task_id, state: 'terminal' };
   let subject = 'fixture-subject';
-  let page = [child, tool];
+  let page = [root, child, tool];
+  let complete;
   let selfReads = 0;
   globalThis.fetch = async (path) => {
     if (path === '/api/self') { selfReads++; return { ok: true, json: async () => ({ subject_id: subject }) }; }
     if (path !== '/api/tasks') return original(path);
     if (page === undefined) throw new Error('offline');
-    return { ok: true, json: async () => ({ available: page !== null, subject_id: subject, items: page ?? [] }) };
+    return { ok: true, json: async () => ({ available: page !== null, subject_id: subject, items: page ?? [], delegations_complete: complete }) };
   };
   const controller = createLiveController();
   t.after(() => controller.dispose());
@@ -1359,24 +1362,39 @@ test('断线、任务读取失败与部分页面保留委派，重连补读并�
   t.mock.timers.tick(5000);
   await setImmediate();
   assert.equal(tasks().data, before);
-  page = [tool];
-  t.mock.timers.tick(5000);
-  await setImmediate();
-  assert.deepEqual(threads().map(thread => thread.id), ['delegation:camera']);
-  assert.equal(tasks().error, true);
+  for (const partial of [[root], [child]]) {
+    page = partial;
+    t.mock.timers.tick(5000);
+    await setImmediate();
+    assert.equal(tasks().data, before, '缺委派或缺父节点时保留整棵树');
+    assert.equal(tasks().error, true);
+    assert.deepEqual(threads().map(thread => thread.id), ['delegation:camera']);
+  }
   sockets[0].close();
   const reads = selfReads;
   t.mock.timers.tick(1500);
-  page = [{ ...child, state: 'awaiting_model' }];
+  const waiting = { ...child, state: 'awaiting_model' };
+  page = [waiting, root, inspectOnly];
   hello();
   await setImmediate();
   assert.ok(selfReads > reads);
   assert.equal(tasks().error, false);
-  assert.deepEqual(tasks().data.items.map(task => task.state), ['awaiting_model']);
+  const restored = tasks().data;
+  assert.deepEqual(restored.items.map(task => task.task_id), ['camera', 'root', 'notes']);
+  assert.equal(restored.items[0].state, 'awaiting_model');
+  assert.deepEqual(threads().map(thread => thread.id), ['delegation:camera']);
   assert.equal(threads()[0].active, true);
-  page = [{ ...child, state: 'terminal', terminal_at: '2026-12-26T06:00:00Z' }];
+  page = [waiting, root];
   t.mock.timers.tick(2500);
   await setImmediate();
+  assert.equal(tasks().data, restored, '部分响应也不能撤下仅在 Inspect 可见的委派');
+  assert.equal(tasks().error, true);
+  complete = true;
+  page = [{ ...child, state: 'terminal', terminal_at: '2026-12-26T06:00:00Z' }, root];
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  assert.equal(tasks().error, false);
+  assert.deepEqual(tasks().data.items.map(task => task.task_id), ['camera', 'root']);
   assert.equal(threads()[0].id, 'delegation:camera');
   assert.equal(threads()[0].active, false);
   assert.equal(threads()[0].updated_at, page[0].terminal_at);

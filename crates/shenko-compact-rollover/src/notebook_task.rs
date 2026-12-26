@@ -77,7 +77,7 @@ struct NotebookInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum FrozenOp {
-    Read,
+    Read { #[serde(default, skip_serializing_if = "Option::is_none")] expected_revision: Option<u64> },
     Replace { expected_revision: u64, text: String },
     Append { expected_revision: u64, text: String, rollover: bool },
     UpsertSection { expected_revision: u64, section: String, text: String, rollover: bool },
@@ -133,13 +133,12 @@ impl ContextNotebookHandler {
         let op = match op {
             NotebookOp::Read => {
                 ensure!(
-                    matches!(expected_revision, None | Some(0))
-                        && section.as_deref().is_none_or(str::is_empty)
+                    section.as_deref().is_none_or(str::is_empty)
                         && text.as_deref().is_none_or(str::is_empty)
                         && rollover.is_none_or(|v| !v),
-                    "read accepts no expected_revision, section, text or rollover"
+                    "read accepts no section, text or rollover"
                 );
-                FrozenOp::Read
+                FrozenOp::Read { expected_revision: expected_revision.filter(|r| *r != 0) }
             }
             NotebookOp::Replace => {
                 ensure!(section.is_none(), "replace accepts no section; use op=upsert_section for section-level updates");
@@ -276,7 +275,7 @@ impl ContextNotebookHandler {
         // one a later write is compared against.
         let page = self.notes.revisions(1)?;
         let head = page.first().cloned();
-        let result = serde_json::json!({
+        let mut result = serde_json::json!({
             "schema_version": 1,
             "status": "ok",
             "op": "read",
@@ -287,6 +286,13 @@ impl ContextNotebookHandler {
             "journal_page": page.iter().map(Self::note_view).collect::<Vec<_>>(),
             "raw_history": "original raw events of this branch stay readable through history.query by seq or event_id",
         });
+        if let FrozenOp::Read { expected_revision: Some(expected) } = &frozen.op
+            && result["revision"].as_u64() != Some(*expected)
+        {
+            result["expected_revision"] = (*expected).into();
+            result["revision_changed"] = true.into();
+            result["message"] = "笔记本版本已变化，返回的是当前版本和内容。".into();
+        }
         Ok((result, OperationOutcome::Succeeded))
     }
 
@@ -427,7 +433,7 @@ impl ContextNotebookHandler {
 
     fn query(&self, frozen: &FrozenInput) -> Result<(serde_json::Value, OperationOutcome, EffectStatus)> {
         match &frozen.op {
-            FrozenOp::Read => {
+            FrozenOp::Read { .. } => {
                 let (result, outcome) = self.read(frozen)?;
                 Ok((result, outcome, EffectStatus::None))
             }
@@ -690,7 +696,8 @@ impl ContextNotebookHandler {
         self.store
             .get_step(&head.branch_id, step_id)?
             .context("notebook_task_origin_is_outside_current_subject_branch")?;
-        let frozen = self.freeze(std::mem::take(&mut invocation.input), EntityId(head.branch_id.0))?;
+        let frozen = self.freeze(std::mem::take(&mut invocation.input), EntityId(head.branch_id.0))
+            .map_err(shenko_kernel::task::NativeInputError::invalid)?;
         let input_ref = self.seal(&frozen, "notebook-frozen-input")?;
         let (mut operation, mut attempt) =
             self.operation_parts(&invocation, &frozen, input_ref)?;
@@ -803,7 +810,7 @@ impl NativeTaskHandler for ContextNotebookHandler {
         }
         let frozen = self.frozen(&operation)?;
         match frozen.op {
-            FrozenOp::Read | FrozenOp::Rollover => self.observe(&operation, &attempt, &frozen),
+            FrozenOp::Read { .. } | FrozenOp::Rollover => self.observe(&operation, &attempt, &frozen),
             FrozenOp::Replace { .. }
             | FrozenOp::Append { .. }
             | FrozenOp::UpsertSection { .. }
@@ -829,11 +836,13 @@ mod tests {
         let handler = ContextNotebookHandler::new(
             Arc::clone(&store),
             Arc::new(StoreNotesJournal::new(Arc::clone(&store), scope)),
-            Arc::new(PolicyRegistry::new()),
+            Arc::new(PolicyRegistry::with_ledger(shenko_context_policy::WindowLedger::new(Arc::new(
+                shenko_context_policy::StoreWindowLog::new(Arc::clone(&store), scope),
+            )))),
         );
         assert!(matches!(
             handler.freeze(serde_json::json!({"op":"read","expected_revision":0,"text":""}), scope)?.op,
-            FrozenOp::Read
+            FrozenOp::Read { expected_revision: None }
         ));
         assert!(matches!(
             handler.freeze(serde_json::json!({"op":"rollover","expected_revision":0}), scope)?.op,
@@ -843,7 +852,15 @@ mod tests {
             handler.freeze(serde_json::json!({"op":"clear","expected_revision":1,"text":""}), scope)?.op,
             FrozenOp::Clear { expected_revision: 1 }
         ));
-        assert!(handler.freeze(serde_json::json!({"op":"read","expected_revision":2}), scope).is_err());
+        handler.notes.replace(0, "第一版", NoteSource::Tool)?;
+        let current = handler.freeze(serde_json::json!({"op":"read","expected_revision":1}), scope)?;
+        assert!(handler.read(&current)?.0.get("revision_changed").is_none());
+        let stale = handler.freeze(serde_json::json!({"op":"read","expected_revision":2}), scope)?;
+        let (result, outcome) = handler.read(&stale)?;
+        assert_eq!(outcome, OperationOutcome::Succeeded);
+        assert_eq!(result["revision"], 1);
+        assert_eq!(result["visible"]["text"], "第一版");
+        assert_eq!(result["revision_changed"], true);
         assert!(handler.freeze(serde_json::json!({"op":"read","text":"non-empty"}), scope).is_err());
         drop(handler);
         drop(store);
