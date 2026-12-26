@@ -8,6 +8,16 @@
 //! too high to read back as text is refused instead of shipped as if legible.
 const CELL_W: u32 = 8;
 const CELL_H: u32 = 16;
+// A large vision patch can make even a multi-GiB bitmap look cheap.
+// Bound the actual grayscale page independently of token accounting.
+const MAX_PAGE_PIXELS: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum LayoutError {
+    PageTooLarge,
+    OverBudget(u32),
+}
+
 const MISSING: unifont::Glyph = unifont::Glyph::Halfwidth([
     0xFF, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0xFF,
 ]);
@@ -47,10 +57,13 @@ pub fn is_png(bytes: &[u8]) -> bool {
 
 /// Wrap `text` at `columns` halfwidth cells and paginate into frames of
 /// `rows` text rows. A fullwidth glyph never straddles a line end.
+/// An oversized page refuses the entire input without returning partial frames.
 pub fn render(text: &str, columns: u32, rows: u32) -> Rendered {
     let mut pixels = Vec::new();
     let mut grid = Grid::paint(columns, rows, &mut pixels);
-    grid.extend(text).expect("painting a pre-sized page has no selection limit");
+    if grid.extend(text).is_err() {
+        return Rendered { pngs: Vec::new(), unrenderable: text.chars().count() as u64 };
+    }
     grid.finish()
 }
 
@@ -73,7 +86,6 @@ impl<'a> Grid<'a> {
     pub(crate) fn count(columns: u32, rows: u32, patch: u32, room: u32) -> Option<Self> {
         if columns < 2 || rows == 0 || patch == 0 { return None; }
         columns.checked_mul(CELL_W)?;
-        rows.checked_mul(CELL_H)?;
         Some(Self {
             columns, rows, patch, room, used: 0, lines: 0, frames: 0, tokens: 0,
             pixels: None, output: Rendered { pngs: Vec::new(), unrenderable: 0 },
@@ -87,12 +99,12 @@ impl<'a> Grid<'a> {
         grid
     }
 
-    pub(crate) fn extend(&mut self, text: &str) -> Result<(), u32> {
+    pub(crate) fn extend(&mut self, text: &str) -> Result<(), LayoutError> {
         for c in text.chars() { self.push(c)?; }
         Ok(())
     }
 
-    pub(crate) fn push(&mut self, c: char) -> Result<(), u32> {
+    pub(crate) fn push(&mut self, c: char) -> Result<(), LayoutError> {
         if c == '\n' {
             self.used = 0;
             return Ok(());
@@ -104,17 +116,21 @@ impl<'a> Grid<'a> {
         let cells = glyph.get_width() as u32 / CELL_W;
         if self.used == 0 || self.used + cells > self.columns {
             if self.lines == self.rows { self.end_page(); }
+            let page_pixels = u64::from(self.columns * CELL_W) * (u64::from(self.lines) + 1) * u64::from(CELL_H);
+            if page_pixels > MAX_PAGE_PIXELS {
+                return Err(LayoutError::PageTooLarge);
+            }
             if self.lines == 0 { self.frames += 1; }
             if let Some(pixels) = &mut self.pixels {
                 // Reuse the allocation while clearing every row to white.
-                pixels.resize((self.lines + 1) as usize * CELL_H as usize * (self.columns * CELL_W) as usize, 0xff);
+                pixels.resize(page_pixels as usize, 0xff);
             } else {
                 let across = (self.columns * CELL_W).div_ceil(self.patch);
                 let before = (self.lines * CELL_H).div_ceil(self.patch);
                 let after = ((self.lines + 1) * CELL_H).div_ceil(self.patch);
                 let charge = u64::from(self.tokens) + u64::from(across) * u64::from(after - before);
                 if charge > u64::from(self.room) {
-                    return Err(u32::try_from(charge).unwrap_or(u32::MAX));
+                    return Err(LayoutError::OverBudget(u32::try_from(charge).unwrap_or(u32::MAX)));
                 }
                 self.tokens = charge as u32;
             }
@@ -165,7 +181,7 @@ fn partial_pages_charge_exactly_and_grayscale_pixels_match_unifont() {
     let mut grid = Grid::count(2, 3, 28, 3).unwrap();
     grid.extend(text).unwrap();
     assert_eq!((grid.frames, grid.tokens), (2, 3));
-    assert_eq!(grid.push('x'), Err(4));
+    assert_eq!(grid.push('x'), Err(LayoutError::OverBudget(4)));
     assert!(grid.pixels.is_none() && grid.output.pngs.is_empty());
     let pages = render(text, 2, 3).pngs;
     assert_eq!(pages.len(), 2);
@@ -182,4 +198,16 @@ fn partial_pages_charge_exactly_and_grayscale_pixels_match_unifont() {
             assert_eq!(bytes[(16 + y) * 16 + x] == 0, glyph.get_pixel(x, y));
         }
     }
+}
+
+#[test]
+fn actual_page_size_is_bounded_even_when_patches_are_cheap() {
+    let mut short = Grid::count(160, u32::MAX, 28, 46).unwrap();
+    short.extend("a").unwrap();
+    assert_eq!(short.tokens, 46);
+    assert_eq!(render("a", 160, u32::MAX).pngs[0].height, 16);
+    let mut wide = Grid::count(524288, 64, 1024, 4096).unwrap();
+    assert_eq!(wide.push('a'), Err(LayoutError::PageTooLarge));
+    assert!(wide.pixels.is_none() && wide.output.pngs.is_empty());
+    assert!(render("a", 524288, 64).pngs.is_empty());
 }

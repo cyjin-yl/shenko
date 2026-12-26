@@ -172,7 +172,7 @@ impl SnapCompact {
     /// frame stays legible and names what it could not draw, so a few emoji
     /// in an old record never make the record unreadable. Only a record that
     /// is *mostly* glyph-less is refused, by the per-record ratio in `flush`.
-    fn archive_text(&self, items: &[HistoryItem], grid: &mut render::Grid<'_>, cost: &mut CostReport) -> Result<(), u32> {
+    fn archive_text(&self, items: &[HistoryItem], grid: &mut render::Grid<'_>, cost: &mut CostReport) -> Result<(), render::LayoutError> {
         for item in items {
             let (label, limit) = match &item.kind {
                 ItemKind::System => ("system".to_string(), usize::MAX),
@@ -317,8 +317,13 @@ impl ContextPolicy for SnapCompact {
                 room.saturating_sub(charged),
             ).ok_or_else(|| PolicyError::FrameUnreadable("invalid frame or patch geometry".into()))?;
             self.archive_text(archived, &mut grid, &mut cost)
-                .map_err(|partial| PolicyError::OverBudget {
-                    window: charged.saturating_add(partial), limit: room,
+                .map_err(|error| match error {
+                    render::LayoutError::OverBudget(partial) => PolicyError::OverBudget {
+                        window: charged.saturating_add(partial), limit: room,
+                    },
+                    render::LayoutError::PageTooLarge => PolicyError::FrameUnreadable(
+                        "frame exceeds the 16 MiB grayscale page limit".into(),
+                    ),
                 })?;
             charged = charged.saturating_add(grid.tokens);
             // Judged per record: long tool output must not dilute an unreadable
