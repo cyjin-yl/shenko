@@ -222,6 +222,13 @@ for (const file of compiledInputs) {
 const compiledRuntimeInputs = [...compiledInputs].filter(isRuntime);
 const forbidden = pin.adopted_families.length ? compiledRuntimeInputs : Object.keys(inputs).filter(isRuntime);
 if (forbidden.length) throw new Error(`Unexpected Proto-UI runtime in browser graph: ${forbidden.join(', ')}`);
+for (const name of pin.own_prototypes) {
+  const component = name.split('-').map(part => part[0].toUpperCase() + part.slice(1)).join('');
+  if (!inputs[`generated/prototypes/${component}.ts`]) throw new Error(`Missing compiled component: ${name}`);
+}
+if (upstreamPaths.some(path => /^packages\/prototypes\/(base|shadcn)\/dist\/resizable\//.test(path))) {
+  throw new Error('Unexpected runtime Resizable in browser graph');
+}
 for (const { family, component } of pin.upstream_prototypes) {
   if (!inputs[`generated/prototypes/${component}.ts`] || upstreamPaths.some((path) =>
     path.startsWith(`packages/prototypes/shadcn/dist/${family}/`))) {

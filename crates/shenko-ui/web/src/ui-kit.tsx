@@ -12,11 +12,10 @@ import {
   shadcnScrollAreaThumb,
 } from '@proto.ui/prototypes-shadcn/scroll-area';
 import { shadcnMessageScrollerRoot } from '@proto.ui/prototypes-shadcn/message-scroller';
-import {
-  shadcnResizableRoot,
-  shadcnResizablePanel,
-  shadcnResizableHandle,
-} from '@proto.ui/prototypes-shadcn/resizable';
+import type { ResizablePanelConstraint } from '@proto.ui/prototypes-shadcn/resizable';
+import { ResizableRoot as CompiledResizableRoot, type ResizableRootHandle, type ResizableRootProps } from '../generated/prototypes/ResizableRoot';
+import { ResizablePanel as CompiledResizablePanel } from '../generated/prototypes/ResizablePanel';
+import { ResizableHandle as CompiledResizableHandle } from '../generated/prototypes/ResizableHandle';
 import { shadcnTreeRoot, shadcnTreeItem, shadcnTreeGroup } from '@proto.ui/prototypes-shadcn/tree';
 import { ShadcnTabsRoot as TabsRoot } from '../generated/prototypes/ShadcnTabsRoot';
 import { ShadcnTabsList } from '../generated/prototypes/ShadcnTabsList';
@@ -139,10 +138,55 @@ export const ReadingViewport = React.forwardRef<ReadingViewportHandle, React.Com
     return <AdaptedReadingViewport {...props} ref={child} />;
   },
 );
-export const ResizableRoot = adapt(shadcnResizableRoot);
-export const ResizablePanel = adapt(shadcnResizablePanel);
-export const ResizableHandle = adapt(shadcnResizableHandle);
-export type InspectorResizeHandle = ReactAdapterHandle<typeof shadcnResizableRoot>;
+export interface InspectorResizeHandle {
+  getExposes(): { requestSizes(sizes: readonly number[], commit?: boolean): boolean };
+}
+
+type ResizeHost = { hostClassName: string; children?: React.ReactNode };
+type ResizeProps = ResizeHost & Pick<ResizableRootProps, 'disabled' | 'onSizesChange' | 'onSizesCommit'> & {
+  ref?: React.Ref<InspectorResizeHandle>;
+  styleProfile: 'rhea';
+  orientation: 'horizontal';
+  sizes: readonly [number, number];
+  constraints: readonly ResizablePanelConstraint[];
+  extent: number;
+  separatorWidth: number;
+};
+
+// Inspector 只使用水平双栏，左栏常驻，右栏可折叠至 0。约束取两栏展开区间的交集。
+export function ResizableRoot({ ref, hostClassName, styleProfile, orientation, sizes, constraints, ...props }: ResizeProps) {
+  const root = React.useRef<ResizableRootHandle>(null);
+  React.useImperativeHandle(ref, () => ({
+    getExposes: () => ({
+      requestSizes(next, commit = false) {
+        if (props.disabled || next.length !== 2 || !Number.isFinite(next[0]) || !Number.isFinite(next[1]) || next[0] < 0 || next[1] < 0) return false;
+        const total = next[0] + next[1];
+        if (!Number.isFinite(total) || total <= 0) return false;
+        const result = root.current?.requestSizes(next[0] / total * 100, commit);
+        // 编译按钮回调中嵌套的 action 会在外层返回前出队。已接收的请求不能清掉焦点交还意图。
+        return result?.status === 'queued' || (result?.status === 'committed' && result.value);
+      },
+    }),
+  }), [props.disabled]);
+  const [left, right] = constraints;
+  return <CompiledResizableRoot {...props} ref={root}
+    className={`${hostClassName} resize-${styleProfile}-${orientation}`}
+    primary={sizes[0]} minimum={Math.max(left.min ?? 0, 100 - (right.max ?? 100))}
+    maximumExpanded={Math.min(left.max ?? 100, 100 - (right.min ?? 0))} />;
+}
+
+export function ResizablePanel({ index, hostClassName, children }: ResizeHost & { index: 0 | 1 }) {
+  return <CompiledResizablePanel className={hostClassName} index={index}
+    styleProjection={({ size }) => ({ flexBasis: `${size}%` })}>{children}</CompiledResizablePanel>;
+}
+
+export function ResizableHandle({ hostClassName, withHandle }: ResizeHost & { index: 0; withHandle?: boolean }) {
+  return <CompiledResizableHandle className={hostClassName}>
+    <span className="resize-hit" aria-hidden="true" />
+    {withHandle && <span className="resize-grip" aria-hidden="true" />}
+  </CompiledResizableHandle>;
+}
+
 export const TreeRoot = adapt(shadcnTreeRoot);
 export const TreeItem = adapt(shadcnTreeItem);
 export const TreeGroup = adapt(shadcnTreeGroup);

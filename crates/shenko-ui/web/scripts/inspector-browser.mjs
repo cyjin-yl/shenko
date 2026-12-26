@@ -52,7 +52,9 @@ assert.deepEqual(sourceBefore, buildReceipt.sourceAfter, 'observe only the exact
 assert.equal(pin.commit, buildReceipt.upstreamCandidate);
 assert.equal(pin.commit, manifest.upstream.commit);
 assert.equal(pin.lock_sha256, hash(await readFile(path.join(upstream, 'pnpm-lock.yaml'))));
-assert.equal(manifest.realisation.adapter.some((item) => item.family === 'resizable'), true);
+assert.equal(manifest.realisation.adapter.some((item) => item.family === 'resizable'), false);
+for (const prototype of ['resizable-root', 'resizable-panel', 'resizable-handle'])
+  assert.ok(manifest.realisation.compiled.some((item) => item.prototype === prototype), prototype);
 assert.equal(manifest.realisation.compiled.some((item) => item.prototype === 'button'), true);
 assert.equal(manifest.compiler.runtime_imported, false);
 for (const [name, artifact] of Object.entries(manifest.artifacts))
@@ -118,7 +120,7 @@ async function geometry(page) {
       value: Number(handle.getAttribute('aria-valuenow')), min: Number(handle.getAttribute('aria-valuemin')),
       max: Number(handle.getAttribute('aria-valuemax')), active: document.activeElement?.className,
       stored: localStorage.getItem('shenko.inspector.width.v1'),
-      focusVisible: handle.hasAttribute('data-focus-visible'),
+      focusVisible: handle.classList.contains('resize-focus-visible'),
       outlineWidth: style.outlineWidth, outlineStyle: style.outlineStyle, boxShadow: style.boxShadow,
       horizontalOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
     };
