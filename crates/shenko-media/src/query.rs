@@ -423,7 +423,7 @@ impl NativeTaskHandler for MediaReadHandler {
             authority_refs: vec!["store.media.read.own_subject/v1".into()],
             prompt_section: Some(
                 "media.read/v1 读取你自己的实时语音流（例如通话）已提交的事实。聊天里别人发来的语音、视频和文件不在这里。\
-                 [delegate:media.read:1] {\"op\":\"transcript\",\"provider\":\"…\",\"account\":\"…\",\"stream_id\":\"…\"} 给出流的有效转写与缺口；\
+                 参数如 {\"op\":\"transcript\",\"provider\":\"…\",\"account\":\"…\",\"stream_id\":\"…\"} 给出流的有效转写与缺口；\
                  op=recording 需 recording_id，给出录音状态与已封存音频用量；op=priority 给出该流的优先输入（打断/停止播放/插话）。\
                  结果只含元数据与文本，不含音频字节；原始音频是 CAS 对象，按摘要取用。说话人是提供方声纹 claim（未知保持未知，confidence 是模型信号）。"
                     .into(),

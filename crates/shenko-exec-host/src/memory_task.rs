@@ -519,7 +519,7 @@ impl NativeTaskHandler for MemoryHandler {
             role_revision: "native-memory-reader/1".into(),
             authority_refs: vec!["store.memory_entries.read.own_subject/v1".into()],
             prompt_section: Some(
-                "memory.query/v1 是已安装的只读自有记忆 child。搜索：[delegate:memory.query:1] {\"op\":\"search\",\"query\":\"深刻\"}；读全文用 op=read 且给 entry_id；查修正链用 op=lineage 且给 entry_id。可加 knowledge_kinds/scopes 数组过滤、include_retired=true 查看已遗忘与被取代条目。search 结果带以匹配为中心的预览、截断标志与 match_visible；预览没显示某内容不证明原文没有，需要完整正文时使用 read。不得把尚未返回的回忆当成已核实事实。"
+                "memory.query/v1 是已安装的只读自有记忆 child。搜索：{\"op\":\"search\",\"query\":\"深刻\"}；读全文用 op=read 且给 entry_id；查修正链用 op=lineage 且给 entry_id。可加 knowledge_kinds/scopes 数组过滤、include_retired=true 查看已遗忘与被取代条目。search 结果带以匹配为中心的预览、截断标志与 match_visible；预览没显示某内容不证明原文没有，需要完整正文时使用 read。不得把尚未返回的回忆当成已核实事实。"
                     .into(),
             ),
         })
