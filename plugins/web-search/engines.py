@@ -582,26 +582,20 @@ def _asked(name, engine, open_web, query, argument, answers):
             body_head = getattr(web, "body_head", "") or ""
             blocked, block_reason = _block_reason(200, page_title, body_head, query=query)
             why = blocked or f"its answer held no results (page title: {page_title})"
-            answers.put((name, [], why, block_reason))
+            answers.put((name, [], why, block_reason or "no_results"))
     except Exception as error:  # one engine refusing is normal; the others are asked too
         why = f"{error}"[:160] or type(error).__name__
-        reason = getattr(error, "reason", None) or ("timeout" if _timeout_failure(error, why) else None)
+        reason = getattr(error, "reason", None) or ("timeout" if _timeout_failure(error, why) else "error")
         answers.put((name, [], why, reason))
+
+
+_FAILURE_STATUSES = frozenset({"captcha_blocked", "http_403", "timeout", "no_results"})
 
 
 def _engine_status_entry(found, why, reason=None):
     if why is None:
         return {"status": "ok", "hits": len(found), "detail": ""}
-    if why == "it had not answered in time" or reason == "timeout":
-        status = "timeout"
-    elif reason == "captcha_blocked" or "captcha_blocked" in why:
-        status = "captcha_blocked"
-    elif reason == "http_403" or "http_403" in why:
-        status = "http_403"
-    elif "its answer held no results" in why:
-        status = "no_results"
-    else:
-        status = "error"
+    status = reason if reason in _FAILURE_STATUSES else "error"
     return {"status": status, "hits": len(found), "detail": why}
 
 
@@ -661,12 +655,12 @@ def ask(engines, open_web, query, argument, count, *, fallback=None):
 
     if not merged:
         summary = "; ".join(f"{name}: {why}" for name, why in failed.items())
-        primary_reasons = [failed[name] for name in engines if name in failed]
-        all_blocked = bool(primary_reasons) and all(
-            "captcha_blocked" in why or "http_403" in why for why in primary_reasons
+        primary_statuses = [status[name]["status"] for name in engines if name in failed]
+        all_blocked = bool(primary_statuses) and all(
+            item in ("captcha_blocked", "http_403") for item in primary_statuses
         )
         if all_blocked:
-            has_captcha = any("captcha_blocked" in why for why in primary_reasons)
+            has_captcha = any(item == "captcha_blocked" for item in primary_statuses)
             reason = "captcha_blocked" if has_captcha else "http_403"
             prefix = "captcha_blocked" if has_captcha else "http_403 (captcha_blocked / access denied)"
             raise NoAnswer(

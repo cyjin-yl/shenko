@@ -433,6 +433,24 @@ class WebSearch(unittest.TestCase):
                 self.assertIn("its answer held no results", why)
                 self.assertNotIn("captcha_blocked", why)
 
+        # An HTTP 200 empty page whose title literally contains captcha_blocked/http_403
+        # is still no_results, not a blocked engine.
+        literal_title = "captcha_blocked http_403 - Search"
+        with self.assertRaises(engines.NoAnswer) as caught:
+            engines.ask(
+                engines.SEARCH,
+                lambda: EmptyEchoWeb(literal_title, "xyznonexistent"),
+                "xyznonexistent",
+                1,
+                5,
+                fallback=engines.SEARCH_FALLBACK,
+            )
+        literal_error = caught.exception
+        self.assertIsNone(literal_error.reason)
+        for engine_name in engines.SEARCH:
+            self.assertEqual(literal_error.engine_status[engine_name]["status"], "no_results", engine_name)
+        self.assertTrue(all(item["status"] == "no_results" for item in literal_error.engine_status.values()))
+
     def test_engine_status_engines_selection_and_ddg_priority(self):
         def one(*urls):
             return lambda *_: [{"title": url, "url": url, "snippet": ""} for url in urls]
