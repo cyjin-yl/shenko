@@ -248,7 +248,6 @@ struct FileHandle {
     append: bool,
     readable: bool,
     writable: bool,
-    dirty: bool,
 }
 
 enum FdEntry {
@@ -293,6 +292,20 @@ struct HomeDbBridge {
     home_dir: PathBuf,
     db: shenko_store::HomeDb,
     last_data_version: i64,
+}
+
+impl HomeDbBridge {
+    fn record_entry(&mut self, rel: &Path) -> Result<()> {
+        if let Some(key) = shenko_store::home_store::normalize_rel_from_path(rel)? {
+            self.db.record_disk_entry(&self.home_dir, &key)?;
+        }
+        Ok(())
+    }
+}
+
+// 文件系统操作已经发生，数据库提交失败时不可把它报告成可安全重试的普通 I/O 错误。
+fn home_persistence_error(error: ::anyhow::Error) -> types::Error {
+    types::Error::trap(anyhow!("home projection changed, persistence unconfirmed: {error:#}"))
 }
 
 /// The complete preview1 host state for one run.
@@ -435,81 +448,54 @@ impl P1Host {
         }
     }
 
-    fn home_db_record_entry(&mut self, mount: usize, rel: &Path) {
-        let Some(bridge) = self.home_db.as_mut() else {
-            return;
-        };
-        if bridge.mount_index != mount {
-            return;
-        }
-        let Ok(Some(key)) = shenko_store::home_store::normalize_rel_from_path(rel) else {
-            return;
-        };
-        if let Err(error) = bridge.db.record_disk_entry(&bridge.home_dir, &key) {
-            tracing::warn!(path = %key, %error, "home.sqlite3 write-through record failed");
-        }
-    }
-
-    fn home_db_record_delete(&mut self, mount: usize, rel: &Path) {
-        let Some(bridge) = self.home_db.as_mut() else {
-            return;
-        };
-        if bridge.mount_index != mount {
-            return;
-        }
-        let Ok(Some(key)) = shenko_store::home_store::normalize_rel_from_path(rel) else {
-            return;
-        };
-        if let Err(error) = bridge.db.record_disk_delete(&key) {
-            tracing::warn!(path = %key, %error, "home.sqlite3 write-through delete failed");
-        }
-    }
-
-    fn home_db_record_rename(&mut self, mount: usize, old_rel: &Path, new_rel: &Path) {
-        let Some(bridge) = self.home_db.as_mut() else {
-            return;
-        };
-        if bridge.mount_index != mount {
-            return;
-        }
-        let (Ok(Some(old_key)), Ok(Some(new_key))) = (
-            shenko_store::home_store::normalize_rel_from_path(old_rel),
-            shenko_store::home_store::normalize_rel_from_path(new_rel),
-        ) else {
-            return;
-        };
-        if let Err(error) = bridge
-            .db
-            .record_disk_rename(&bridge.home_dir, &old_key, &new_key)
+    fn home_db_record_entry(&mut self, mount: usize, rel: &Path) -> Result<(), types::Error> {
+        if let Some(bridge) = &mut self.home_db
+            && bridge.mount_index == mount
         {
-            tracing::warn!(
-                old = %old_key,
-                new = %new_key,
-                %error,
-                "home.sqlite3 write-through rename failed"
-            );
+            bridge.record_entry(rel).map_err(home_persistence_error)?;
         }
+        Ok(())
     }
 
-    fn flush_dirty_home_files(&mut self) {
-        if self.home_db.is_none() {
-            return;
+    fn home_db_record_delete(&mut self, mount: usize, rel: &Path) -> Result<(), types::Error> {
+        if let Some(bridge) = &mut self.home_db
+            && bridge.mount_index == mount
+            && let Some(key) = shenko_store::home_store::normalize_rel_from_path(rel)
+                .map_err(home_persistence_error)?
+        {
+            bridge.db.record_disk_delete(&key).map_err(home_persistence_error)?;
         }
-        let mut dirty: Vec<(usize, PathBuf)> = Vec::new();
-        for slot in &mut self.fds {
-            if let Some(FdEntry::File(handle)) = slot.as_mut()
-                && handle.dirty
-            {
-                let _ = handle.file.flush();
-                handle.dirty = false;
-                if let Some(rel) = handle.rel.clone() {
-                    dirty.push((handle.mount, rel));
-                }
-            }
+        Ok(())
+    }
+
+    fn home_db_record_rename(
+        &mut self,
+        mount: usize,
+        old_rel: &Path,
+        new_rel: &Path,
+    ) -> Result<(), types::Error> {
+        if let Some(bridge) = &mut self.home_db
+            && bridge.mount_index == mount
+            && let Some(old_key) = shenko_store::home_store::normalize_rel_from_path(old_rel)
+                .map_err(home_persistence_error)?
+            && let Some(new_key) = shenko_store::home_store::normalize_rel_from_path(new_rel)
+                .map_err(home_persistence_error)?
+        {
+            bridge.db.record_disk_rename(&bridge.home_dir, &old_key, &new_key)
+                .map_err(home_persistence_error)?;
         }
-        for (mount, rel) in dirty {
-            self.home_db_record_entry(mount, &rel);
+        Ok(())
+    }
+
+    fn persist_home_fd(&mut self, fd: types::Fd) -> Result<(), types::Error> {
+        if let Some(bridge) = &mut self.home_db
+            && let Some(Some(FdEntry::File(handle))) = self.fds.get(u32::from(fd) as usize)
+            && handle.mount == bridge.mount_index
+            && let Some(path) = &handle.rel
+        {
+            bridge.record_entry(path).map_err(home_persistence_error)?;
         }
+        Ok(())
     }
 
     fn binding(&self, mount: usize) -> Result<&MountBinding, types::Error> {
@@ -1601,14 +1587,7 @@ impl P1Host {
             return Ok(());
         }
         result.map_err(errno_from_io)?;
-        self.home_db_record_entry(parent.mount, &rel);
-        Ok(())
-    }
-}
-
-impl Drop for P1Host {
-    fn drop(&mut self) {
-        self.flush_dirty_home_files();
+        self.home_db_record_entry(parent.mount, &rel)
     }
 }
 
@@ -1873,33 +1852,25 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
             handle.file.set_len(want).map_err(|e| {
                 types::Error::trap(anyhow!("fd_allocate set_len: {e}"))
             })?;
-            handle.dirty = true;
         }
         if let Some(guard) = guard {
             guard.commit();
+        }
+        if want > current {
+            self.persist_home_fd(fd)?;
         }
         Ok(())
     }
 
     fn fd_close(&mut self, _memory: &mut GuestMemory<'_>, fd: types::Fd) -> Result<(), types::Error> {
         let index = u32::from(fd) as usize;
-        let closed = match self.fds.get_mut(index) {
-            Some(slot) if slot.is_some() => slot.take(),
-            _ => return Err(types::Errno::Badf.into()),
-        };
-        if let Some(FdEntry::File(mut handle)) = closed {
-            let dirty_target = if handle.dirty {
-                let _ = handle.file.flush();
-                handle.rel.take().map(|rel| (handle.mount, rel))
-            } else {
-                None
-            };
-            drop(handle);
-            if let Some((mount, rel)) = dirty_target {
-                self.home_db_record_entry(mount, &rel);
+        match self.fds.get_mut(index) {
+            Some(slot) if slot.is_some() => {
+                *slot = None;
+                Ok(())
             }
+            _ => Err(types::Errno::Badf.into()),
         }
-        Ok(())
     }
 
     fn fd_datasync(&mut self, memory: &mut GuestMemory<'_>, fd: types::Fd) -> Result<(), types::Error> {
@@ -2041,11 +2012,10 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
         handle.file.set_len(size).map_err(|e| {
             types::Error::trap(anyhow!("fd_filestat_set_size: {e}"))
         })?;
-        handle.dirty = true;
         if let Some(guard) = guard {
             guard.commit();
         }
-        Ok(())
+        self.persist_home_fd(fd)
     }
 
     fn fd_filestat_set_times(
@@ -2092,7 +2062,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
         }
         file.set_times(times)
             .map_err(|e| types::Error::trap(anyhow!("set_times: {e}")))?;
-        Ok(())
+        self.persist_home_fd(fd)
     }
 
     fn fd_read(
@@ -2229,7 +2199,6 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
                 };
                 let n = Self::write_file_at(&mut handle.file, handle.cursor, handle.append, &data)
                     .map_err(errno_from_io)?;
-                handle.dirty = true;
                 if let Some(guard) = guard {
                     guard.commit();
                 }
@@ -2240,6 +2209,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
             }
             _ => return Err(types::Errno::Badf.into()),
         };
+        self.persist_home_fd(fd)?;
         Ok(n as types::Size)
     }
 
@@ -2269,7 +2239,6 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
                 };
                 let n = Self::write_file_at(&mut handle.file, offset, false, &data)
                     .map_err(errno_from_io)?;
-                handle.dirty = true;
                 if let Some(guard) = guard {
                     guard.commit();
                 }
@@ -2277,6 +2246,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
             }
             _ => return Err(types::Errno::Spipe.into()),
         };
+        self.persist_home_fd(fd)?;
         Ok(n as types::Size)
     }
 
@@ -2376,24 +2346,13 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
     }
 
     fn fd_sync(&mut self, _memory: &mut GuestMemory<'_>, fd: types::Fd) -> Result<(), types::Error> {
-        let synced_target = match self.fd_mut(fd)? {
-            FdEntry::File(handle) => {
-                handle
-                    .file
-                    .sync_all()
-                    .map_err(|e| types::Error::trap(anyhow!("fd_sync: {e}")))?;
-                if handle.dirty {
-                    handle.dirty = false;
-                    handle.rel.clone().map(|rel| (handle.mount, rel))
-                } else {
-                    None
-                }
-            }
-            FdEntry::Dir(_) => None,
+        match self.fd_mut(fd)? {
+            FdEntry::File(handle) => handle
+                .file
+                .sync_all()
+                .map_err(|e| types::Error::trap(anyhow!("fd_sync: {e}")))?,
+            FdEntry::Dir(_) => {}
             _ => return Err(types::Errno::Badf.into()),
-        };
-        if let Some((mount, rel)) = synced_target {
-            self.home_db_record_entry(mount, &rel);
         }
         Ok(())
     }
@@ -2620,7 +2579,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
         }
         file.set_times(times)
             .map_err(|e| types::Error::trap(anyhow!("path_filestat_set_times: {e}")))?;
-        Ok(())
+        self.home_db_record_entry(parent.mount, &parent.rel.join(name))
     }
 
     fn path_link(
@@ -2680,8 +2639,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
             .ok_or_else(|| types::Error::trap(anyhow!("direct layer missing")))?;
         root.hard_link(src_parent.rel.join(&src_name), &root, &rel)
             .map_err(errno_from_io)?;
-        self.home_db_record_entry(target_parent.mount, &rel);
-        Ok(())
+        self.home_db_record_entry(target_parent.mount, &rel)
     }
 
     fn path_open(
@@ -2779,7 +2737,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
         )?;
         let rel = parent.rel.join(&name);
         if (create || truncate) && !self.is_cow(parent.mount)? {
-            self.home_db_record_entry(parent.mount, &rel);
+            self.home_db_record_entry(parent.mount, &rel)?;
         }
         let fd = self.alloc_fd(FdEntry::File(FileHandle {
             mount: parent.mount,
@@ -2789,7 +2747,6 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
             append,
             readable,
             writable,
-            dirty: create || truncate,
         }));
         self.record_open(open_request.as_bytes(), fd)?;
         Ok(fd)
@@ -2895,8 +2852,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
             .direct_layer(parent.mount)?
             .ok_or_else(|| types::Error::trap(anyhow!("direct layer missing")))?;
         root.remove_dir(&rel).map_err(errno_from_io)?;
-        self.home_db_record_delete(parent.mount, &rel);
-        Ok(())
+        self.home_db_record_delete(parent.mount, &rel)
     }
 
     fn path_rename(
@@ -3026,8 +2982,34 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
             .direct_layer(mount)?
             .ok_or_else(|| types::Error::trap(anyhow!("direct layer missing")))?;
         root.rename(&src_rel, &root, &dest_rel).map_err(errno_from_io)?;
-        self.home_db_record_rename(mount, &src_rel, &dest_rel);
-        Ok(())
+        // 已打开的描述符仍指向原 inode。重命名后不要向旧路径或被替换的文件写穿。
+        let renamed = |path: &Path| {
+            let suffix = path.strip_prefix(&src_rel).ok()?;
+            Some(if suffix.as_os_str().is_empty() {
+                dest_rel.clone()
+            } else {
+                dest_rel.join(suffix)
+            })
+        };
+        for entry in self.fds.iter_mut().flatten() {
+            match entry {
+                FdEntry::File(handle) if handle.mount == mount => {
+                    let Some(path) = &handle.rel else { continue };
+                    if let Some(new_path) = renamed(path) {
+                        handle.rel = Some(new_path);
+                    } else if path.starts_with(&dest_rel) {
+                        handle.rel = None;
+                    }
+                }
+                FdEntry::Dir(handle) if handle.mount == mount => {
+                    if let Some(new_path) = renamed(&handle.rel) {
+                        handle.rel = new_path;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.home_db_record_rename(mount, &src_rel, &dest_rel)
     }
 
     fn path_symlink(
@@ -3064,8 +3046,7 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
             .direct_layer(parent.mount)?
             .ok_or_else(|| types::Error::trap(anyhow!("direct layer missing")))?;
         root.symlink(&src_path, &rel).map_err(errno_from_io)?;
-        self.home_db_record_entry(parent.mount, &rel);
-        Ok(())
+        self.home_db_record_entry(parent.mount, &rel)
     }
 
     fn path_unlink_file(
@@ -3121,8 +3102,15 @@ impl wasi_snapshot_preview1::WasiSnapshotPreview1 for P1Host {
             .direct_layer(parent.mount)?
             .ok_or_else(|| types::Error::trap(anyhow!("direct layer missing")))?;
         root.remove_file(&rel).map_err(errno_from_io)?;
-        self.home_db_record_delete(parent.mount, &rel);
-        Ok(())
+        for entry in self.fds.iter_mut().flatten() {
+            if let FdEntry::File(handle) = entry
+                && handle.mount == parent.mount
+                && handle.rel.as_ref() == Some(&rel)
+            {
+                handle.rel = None;
+            }
+        }
+        self.home_db_record_delete(parent.mount, &rel)
     }
 
     fn poll_oneoff(
@@ -3531,6 +3519,57 @@ mod tests {
         (0..ENTRY_COUNT)
             .map(|i| format!("entry-{i:04}.txt").into_bytes())
             .collect()
+    }
+
+    #[test]
+    fn open_home_fd_writes_through_across_literal_directory_rename() -> Result<()> {
+        let root = temp_dir("write-through")?;
+        let home = root.join("home");
+        fs::create_dir_all(home.join("a_%"))?;
+        fs::create_dir(home.join("aXy"))?;
+        fs::write(home.join("aXy/data"), b"sibling")?;
+        let spec = MountSpec::new(home.clone(), crate::HOME_GUEST_PATH, MountMode::ReadWrite, true, false);
+        let mut host = P1Host::new(
+            admit_mounts(&[spec], &home)?,
+            StdioStreams {
+                stdin: Box::new(std::io::empty()),
+                stdout: Box::new(std::io::sink()),
+                stderr: Box::new(std::io::sink()),
+            },
+            Vec::new(),
+            Vec::new(),
+        )?;
+        host.attach_default_home_db(&home)?;
+        let db = shenko_store::HomeDb::open_existing_readonly(root.join(shenko_store::HOME_DB_FILENAME))?
+            .context("missing home database")?;
+        // 独立连接在 fd 仍打开时读回，不经过 close、sync 或宿主析构。
+        let mut bytes = [0u8; 32];
+        bytes[..8].copy_from_slice(b"a_%/data");
+        bytes[8..13].copy_from_slice(b"moved");
+        bytes[16..20].copy_from_slice(&24u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&2u32.to_le_bytes());
+        bytes[24..26].copy_from_slice(b"v1");
+        let mut memory = GuestMemory::Unshared(&mut bytes);
+        let dir = types::Fd::from(3);
+        let error = |e: types::Error| ::anyhow::anyhow!("{e:?}");
+        let fd = host.path_open(
+            &mut memory, dir, types::Lookupflags::empty(), GuestPtr::new((0, 8)),
+            types::Oflags::CREAT, types::Rights::FD_WRITE, types::Rights::empty(),
+            types::Fdflags::empty(),
+        ).map_err(error)?;
+        let iov = GuestPtr::new((16, 1));
+        host.fd_write(&mut memory, fd, iov).map_err(error)?;
+        assert_eq!(db.get("a_%/data")?.unwrap().content_blob.as_deref(), Some(&b"v1"[..]));
+        host.path_rename(&mut memory, dir, GuestPtr::new((0, 3)), dir, GuestPtr::new((8, 5)))
+            .map_err(error)?;
+        host.fd_pwrite(&mut memory, fd, iov, 2).map_err(error)?;
+        assert!(db.get("a_%/data")?.is_none());
+        assert_eq!(db.get("moved/data")?.unwrap().content_blob.as_deref(), Some(&b"v1v1"[..]));
+        assert_eq!(db.get("aXy/data")?.unwrap().content_blob.as_deref(), Some(&b"sibling"[..]));
+        drop(db);
+        drop(host);
+        fs::remove_dir_all(root)?;
+        Ok(())
     }
 
     /// A guest opens a mount root as ".", and paths count from the directory
