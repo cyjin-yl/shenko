@@ -663,7 +663,7 @@ impl Node {
             let payload: ControlAdmissionPayload =
                 serde_json::from_value(accepted.entry.payload.clone())?;
             ensure!(
-                Self::admission_conflict_index(tx, &payload.admission)?.is_none(),
+                Self::admission_identity_index(tx, &payload.admission)?.is_none(),
                 "admission position, predecessor or action already committed; replay the original grant instead of accepting another slot"
             );
             Self::validate_admission_reads(tx, &payload.admission, Some(accepted.entry.index))?;
@@ -1056,30 +1056,18 @@ pub struct ControlAdmissionOutcome {
 }
 
 impl Node {
-    pub(crate) fn admission_conflict_index(
+    // 只有动作和决策位置标识原授权。别名只表示已消费的写前驱。
+    pub(crate) fn admission_identity_index(
         conn: &Connection,
         admission: &shenko_types::authority::CommitAdmission,
     ) -> Result<Option<u64>> {
-        let mut first: Option<u64> = conn
-            .query_row(
-                "SELECT idx FROM node_control_admissions WHERE action_id=?1",
-                [admission.action_id.to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        for key in std::iter::once(&admission.conflict_key).chain(&admission.conflict_aliases) {
-            let index: Option<u64> = conn
-                .query_row(
-                    "SELECT idx FROM node_control_admission_keys WHERE conflict_key=?1",
-                    [key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(index) = index {
-                first = Some(first.map_or(index, |old| old.min(index)));
-            }
-        }
-        Ok(first)
+        let mut query = conn.prepare_cached(
+            "SELECT idx FROM node_control_admissions WHERE action_id=?1 OR conflict_key=?2",
+        )?;
+        let mut rows = query.query(params![admission.action_id.to_string(), admission.conflict_key])?;
+        let index = rows.next()?.map(|row| row.get(0)).transpose()?;
+        ensure!(rows.next()?.is_none(), "action and decision position name different grants");
+        Ok(index)
     }
 
     pub(crate) fn validate_admission_reads(
@@ -1087,19 +1075,19 @@ impl Node {
         admission: &shenko_types::authority::CommitAdmission,
         prior_to: Option<u64>,
     ) -> Result<()> {
-        for key in &admission.required_unconsumed {
-            let consumed: Option<u64> = conn
-                .query_row(
-                    "SELECT idx FROM node_control_admission_keys WHERE conflict_key=?1",
-                    [key],
-                    |row| row.get(0),
-                )
-                .optional()?;
+        let mut lookup = conn.prepare_cached(
+            "SELECT idx FROM node_control_admission_keys WHERE conflict_key=?1",
+        )?;
+        for key in std::iter::once(&admission.conflict_key)
+            .chain(&admission.conflict_aliases)
+            .chain(&admission.required_unconsumed)
+        {
+            let consumed: Option<u64> = lookup.query_row([key], |row| row.get(0)).optional()?;
             if let Some(index) = consumed
                 && prior_to.is_none_or(|frontier| index < frontier)
             {
                 return Err(ControlAdmissionError::Superseded(format!(
-                    "read predecessor {key} was consumed at control index {index}"
+                    "position {key} was consumed at control index {index}"
                 ))
                 .into());
             }
@@ -1113,11 +1101,9 @@ impl Node {
     pub(crate) fn validate_admission_current_conn(
         conn: &Connection,
         admission: &shenko_types::authority::CommitAdmission,
+        index: u64,
     ) -> Result<()> {
-        Self::committed_admission_conn(conn, admission)?
-            .context("admission has no committed grant")?;
-        let index = Self::admission_conflict_index(conn, admission)?
-            .context("committed admission index missing")?;
+        // 此处已有 chosen，后续祖先撤销只能围栏并恢复，不能按未获准的计划丢弃。
         for key in &admission.required_unconsumed {
             let consumed: Option<u64> = conn
                 .query_row(
@@ -1146,22 +1132,12 @@ impl Node {
         payload.verify()?;
         Self::store_admission_objects_tx(tx, &payload.objects)?;
         Self::verify_admission_closure_tx(tx, &payload.admission.payload_ref)?;
-        Self::validate_admission_reads(tx, &payload.admission, Some(entry.index))?;
         let admission = payload.admission;
-        if let Some(index) = Self::admission_conflict_index(tx, &admission)? {
-            let raw: String = tx.query_row(
-                "SELECT data FROM node_control_admissions WHERE idx=?1",
-                [i64::try_from(index)?],
-                |row| row.get(0),
-            )?;
-            ensure!(
-                index == entry.index
-                    && serde_json::from_str::<shenko_types::authority::CommitAdmission>(&raw)?
-                        == admission,
-                "an admission position, predecessor or action already has another committed grant"
-            );
+        if let Some((index, _)) = Self::committed_admission_conn(tx, &admission)? {
+            ensure!(index == entry.index, "a chosen action cannot occupy a second control slot");
             return Ok(());
         }
+        Self::validate_admission_reads(tx, &admission, Some(entry.index))?;
         for key in std::iter::once(&admission.conflict_key).chain(&admission.conflict_aliases) {
             tx.execute(
                 "INSERT INTO node_control_admission_keys(conflict_key,idx) VALUES(?1,?2)",
@@ -1176,8 +1152,8 @@ impl Node {
     pub(crate) fn committed_admission_conn(
         conn: &Connection,
         admission: &shenko_types::authority::CommitAdmission,
-    ) -> Result<Option<shenko_types::authority::CommitAuthorityGrant>> {
-        let Some(index) = Self::admission_conflict_index(conn, admission)? else {
+    ) -> Result<Option<(u64, shenko_types::authority::CommitAuthorityGrant)>> {
+        let Some(index) = Self::admission_identity_index(conn, admission)? else {
             return Ok(None);
         };
         let raw: String = conn.query_row(
@@ -1193,6 +1169,12 @@ impl Node {
             entry.durability.is_some(),
             "legacy control data is not a quorum admission"
         );
+        ensure!(
+            (original.action_id == admission.action_id || original.conflict_key == admission.conflict_key)
+                && entry.kind == ControlKind::Admission && entry.index == index
+                && serde_json::from_value::<ControlAdmissionPayload>(entry.payload.clone())?.admission == original,
+            "admission projection does not match its committed control value"
+        );
         let grant = shenko_types::authority::CommitAuthorityGrant {
             admission: original,
             grant_id: format!("control:{}:{}", index, control_value_digest(&entry)?.0),
@@ -1205,14 +1187,14 @@ impl Node {
             }
             .into());
         }
-        Ok(Some(grant))
+        Ok(Some((index, grant)))
     }
 
     pub fn committed_admission(
         &self,
         admission: &shenko_types::authority::CommitAdmission,
     ) -> Result<Option<shenko_types::authority::CommitAuthorityGrant>> {
-        Self::committed_admission_conn(&self.conn, admission)
+        Ok(Self::committed_admission_conn(&self.conn, admission)?.map(|(_, grant)| grant))
     }
 
     /// Ordered immutable grants, including their frozen plan/object closure.
@@ -1254,9 +1236,10 @@ impl Node {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         }).optional()? {
             let admission = serde_json::from_str(&raw)?;
-            let grant = Self::committed_admission_conn(&self.conn, &admission)?
+            let (stored_index, grant) = Self::committed_admission_conn(&self.conn, &admission)?
                 .context("committed admission projection vanished")?;
-            visit(u64::try_from(index)?, grant)?;
+            ensure!(stored_index == u64::try_from(index)?, "admission projection index changed");
+            visit(stored_index, grant)?;
             cursor = index;
         }
         Ok(())
@@ -1284,7 +1267,7 @@ impl Node {
         let started = std::time::Instant::now();
         let tx = crate::installation::begin_write(&mut self.conn, self.installation.as_ref())?;
         let begun = started.elapsed();
-        if let Some(grant) = Self::committed_admission_conn(&tx, admission)? {
+        if let Some((_, grant)) = Self::committed_admission_conn(&tx, admission)? {
             tx.commit()?;
             return Ok(ControlAdmissionOutcome {
                 grant: Some(grant),
@@ -1346,7 +1329,7 @@ impl Node {
             .into());
         }
         let outcome = Self::commit_control_tx(&tx, &prepared)?;
-        let mut grant = Self::committed_admission_conn(&tx, admission)?;
+        let mut grant = Self::committed_admission_conn(&tx, admission)?.map(|(_, grant)| grant);
         if let Some(grant) = &mut grant {
             grant.replayed = !freshly_prepared;
         }
