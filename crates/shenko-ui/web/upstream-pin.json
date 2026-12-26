@@ -13,10 +13,15 @@
     "message-scroller",
     "resizable",
     "tree",
-    "tabs",
     "context-menu",
     "dropdown"
   ],
+  "adapted_variants": {
+    "scroll-viewport-y": "scroll-area",
+    "scroll-viewport-x": "scroll-area",
+    "scroll-viewport-both": "scroll-area",
+    "reading-viewport": "message-scroller"
+  },
   "own_prototypes": [
     "button",
     "toggle",
@@ -70,6 +75,24 @@
       "source": "packages/prototypes/shadcn/src/card/footer.proto.ts"
     },
     {
+      "family": "tabs",
+      "prototype": "shadcn-tabs-root",
+      "component": "ShadcnTabsRoot",
+      "source": "packages/prototypes/shadcn/src/tabs/root.proto.ts"
+    },
+    {
+      "family": "tabs",
+      "prototype": "shadcn-tabs-list",
+      "component": "ShadcnTabsList",
+      "source": "packages/prototypes/shadcn/src/tabs/list.proto.ts"
+    },
+    {
+      "family": "tabs",
+      "prototype": "base-tabs-trigger",
+      "component": "BaseTabsTrigger",
+      "source": "packages/prototypes/base/src/tabs/trigger.proto.ts"
+    },
+    {
       "family": "toggle-group",
       "prototype": "shadcn-toggle-group-root",
       "component": "ShadcnToggleGroupRoot",
@@ -84,6 +107,6 @@
   ],
   "compiler": {
     "status": "compiled",
-    "note": "The pinned 0.4 compiler builds Shenko's controls, the shadcn Input, Textarea, Card and ToggleGroup parts and the standalone Liquid Glass Button from source. The IM jump button uses the public viewport action. MessageScroller and the other adapted families retain their runtime owners."
+    "note": "The pinned 0.4 compiler builds Shenko controls, Input, Textarea, Card, ToggleGroup, Tabs (shadcn Root and List, Base Trigger) and Liquid Glass Button. The remaining runtime families are listed in realisation.adapter."
   }
 }

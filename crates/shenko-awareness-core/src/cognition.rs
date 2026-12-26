@@ -442,9 +442,30 @@ pub fn parse_cognition_entry(content: &str, entry_path: &Path) -> Result<Cogniti
     })
 }
 
-/// Shipped seed versions whose text teaches a call form that no longer exists.
-/// A child told to write its calls as text lines calls nothing.
-pub const RETIRED_SEEDS: [(&str, &str); 1] = [("subject.child-frame", "0.1.0")];
+/// 仅淘汰发行过的种子，版本号相同的本地修订仍归安装者所有。
+pub const RETIRED_SEEDS: &[(&str, &str)] = &[
+    ("subject.child-frame", "0.1.0"),
+    ("subject.idle", "0.1.0"),
+    ("subject.idle", "0.2.0"),
+    ("awareness.rest", "0.1.0"),
+];
+
+pub fn is_retired_seed(unit: &CognitionUnit) -> bool {
+    let key = (unit.unit_id.as_str(), unit.revision.as_str());
+    if !RETIRED_SEEDS.contains(&key) {
+        return false;
+    }
+    let matches = |entry: &[u8]| Digest::blake3(entry).0 == unit.artifact_digest;
+    match key {
+        // 文档迁移只改了 provenance，两个发行版本都保留了同一版本号。
+        ("subject.idle", "0.1.0") => matches(include_bytes!("../retired-seeds/idle-0.1.0-original.txt"))
+            || matches(include_bytes!("../retired-seeds/idle-0.1.0.txt")),
+        ("subject.idle", "0.2.0") => matches(include_bytes!("../retired-seeds/idle-0.2.0.txt")),
+        ("awareness.rest", "0.1.0") => matches(include_bytes!("../retired-seeds/rest-0.1.0.txt")),
+        // 原有 child-frame 迁移淘汰了已无法执行的文本调用协议。
+        _ => true,
+    }
+}
 
 /// The built-in seed units shipped with this installation.
 ///

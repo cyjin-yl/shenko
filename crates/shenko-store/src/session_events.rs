@@ -243,8 +243,9 @@ impl Store {
 
     /// Search the raw payload without making the derived index a truth source.
     /// CJK and mixed queries use literal substring matching because unicode61
-    /// does not segment Han text. Other queries use FTS5, with the same raw
-    /// substring fallback if the index is unavailable or damaged.
+    /// does not segment Han text. Multi-word queries use tokenized case-insensitive
+    /// AND intersection with a ranked OR fallback (preserving quoted exact phrases).
+    /// Single non-CJK terms use FTS5, with raw substring fallback if damaged.
     pub fn search_session_events(
         &self,
         session_id: EntityId,
@@ -255,16 +256,33 @@ impl Store {
         if query.is_empty() {
             return Ok(vec![]);
         }
-        if crate::memory::contains_cjk(query) {
-            return self.search_session_events_like(session_id, query, filter);
+        let terms = crate::memory::search_terms(query);
+        if terms.is_empty() {
+            return Ok(vec![]);
         }
-        match self.search_session_events_fts(session_id, query, filter) {
-            Ok(events) => Ok(events),
-            Err(error) => {
-                tracing::debug!(%error, "raw history FTS failed; using raw substring fallback");
-                self.search_session_events_like(session_id, query, filter)
+        if terms.len() == 1 {
+            let term = terms[0];
+            if crate::memory::contains_cjk(term) || query.contains('"') {
+                return self.search_session_events_like(session_id, term, filter);
             }
+            return match self.search_session_events_fts(session_id, term, filter) {
+                Ok(events) => Ok(events),
+                Err(error) => {
+                    tracing::debug!(%error, "raw history FTS failed; using raw substring fallback");
+                    self.search_session_events_like(session_id, term, filter)
+                }
+            };
         }
+        let (types, roles, limit) = filter_json(filter)?;
+        let ranked = crate::memory::ranked_matches("session_events e", "e.rowid", "e.data",
+            "e.session_id = ?1 AND e.seq BETWEEN ?2 AND ?3
+             AND (json_array_length(?4) = 0 OR e.event_type IN (SELECT value FROM json_each(?4)))
+             AND (json_array_length(?5) = 0 OR e.role IN (SELECT value FROM json_each(?5)))");
+        let sql = format!("{ranked} SELECT {ALIASED_COLUMNS} FROM matches
+            JOIN session_events e ON e.rowid = matches.id
+            ORDER BY matches.score DESC, e.seq LIMIT ?");
+        self.query_events(&sql, params![session_id.to_string(), filter.from_seq, filter.to_seq,
+            types, roles, crate::memory::search_patterns(&terms)?, limit])
     }
 
     fn search_session_events_fts(

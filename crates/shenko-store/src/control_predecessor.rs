@@ -235,6 +235,25 @@ fn preparation_failure(error: anyhow::Error) -> ShenkoError {
     }
 }
 
+/// 快照捕获和准备事务必须用相同的身份与授权条件判定普通进展。
+pub(crate) fn task_preparation_change(
+    subject: EntityId, task: &TaskRecord, observed: &TaskRecord,
+) -> Option<ShenkoError> {
+    (observed.record_revision > task.record_revision
+        && observed.record_schema_version == task.record_schema_version
+        && observed.task_id == task.task_id && observed.agent_id == subject
+        && observed.agent_id == task.agent_id && observed.task_revision == task.task_revision
+        && observed.conversation_id == task.conversation_id && observed.owner == task.owner
+        && observed.background == task.background && observed.kind == task.kind
+        && observed.definition_version == task.definition_version
+        && observed.implementation_ref == task.implementation_ref && observed.input_ref == task.input_ref
+        && observed.created_by_step_id == task.created_by_step_id && observed.created_commit == task.created_commit)
+        .then_some(ShenkoError::ControlPreparationChanged {
+            subject_id: subject, record: ControlPreparationRecord::Task, record_id: task.task_id,
+            expected_revision: task.record_revision.0, actual_revision: observed.record_revision.0,
+        })
+}
+
 fn preparation_changed(
     subject_id: EntityId, record: ControlPreparationRecord, record_id: EntityId,
     expected_revision: u64, actual_revision: u64,
@@ -357,18 +376,8 @@ impl Store {
             let actual: serde_json::Value = serde_json::from_str(actual)?;
             if actual != serde_json::to_value(task)? {
                 let observed: TaskRecord = serde_json::from_value(actual)?;
-                if observed.record_revision > task.record_revision
-                    && observed.record_schema_version == task.record_schema_version
-                    && observed.task_id == task.task_id && observed.agent_id == head.agent_id
-                    && observed.agent_id == task.agent_id && observed.task_revision == task.task_revision
-                    && observed.conversation_id == task.conversation_id && observed.owner == task.owner
-                    && observed.background == task.background && observed.kind == task.kind
-                    && observed.definition_version == task.definition_version
-                    && observed.implementation_ref == task.implementation_ref && observed.input_ref == task.input_ref
-                    && observed.created_by_step_id == task.created_by_step_id && observed.created_commit == task.created_commit
-                {
-                    return Err(preparation_changed(head.agent_id, ControlPreparationRecord::Task,
-                        task.task_id, task.record_revision.0, observed.record_revision.0));
+                if let Some(change) = task_preparation_change(head.agent_id, task, &observed) {
+                    return Err(change.into());
                 }
                 anyhow::bail!("task or ancestor changed before snapshot capture");
             }

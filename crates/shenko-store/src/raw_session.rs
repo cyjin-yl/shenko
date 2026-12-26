@@ -500,6 +500,9 @@ pub struct SubjectContextRef {
     // `null` would read as a changed seal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_revision: Option<u64>,
+    /// 有界历史中依赖的执行键。空集合表示没有依赖，缺字段的旧计划仍校验全局时钟。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_bindings: Option<std::collections::BTreeSet<String>>,
 }
 
 /// The canonical runtime feedback for a rejected control result.
@@ -841,16 +844,51 @@ fn stage_input(
     if crate::web_input::event_withdrawn_before_presentation(tx, agent_id, input.event_id)? {
         return Ok(false);
     }
-    let seq = next_session_seq(tx, session_id)?;
-    let event = RawSessionEvent {
-        event_id: EntityId::new(),
-        session_id,
-        seq,
-        event_type: input.event_type.clone(),
-        role: role.to_owned(),
-        data,
+    // If an earlier step on this same session/branch already staged this
+    // source event (for example, an undisposed or deferred input carried into
+    // a later step), link the new step to the existing raw row instead of
+    // appending duplicate copies into `session_events`.
+    let prior: Option<(String, i64, String, String, String)> = tx
+        .query_row(
+            "SELECT e.event_id, e.seq, e.event_type, e.role, e.data
+               FROM subject_raw_inputs r
+               JOIN session_events e ON e.event_id = r.raw_event_id
+              WHERE r.source_event_id = ?1 AND r.session_id = ?2
+              ORDER BY r.seq ASC
+              LIMIT 1",
+            params![input.event_id.to_string(), session_id.to_string()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .map_err(storage_error)?;
+    let (raw_event_id, seq) = if let Some((
+        existing_id,
+        existing_seq,
+        event_type,
+        stored_role,
+        stored_data,
+    )) = prior
+    {
+        if event_type != input.event_type || stored_role != role || stored_data != data {
+            return Err(ShenkoError::conflict(format!(
+                "subject input {} is already staged with different facts",
+                input.event_id
+            )));
+        }
+        (existing_id, existing_seq)
+    } else {
+        let seq = next_session_seq(tx, session_id)?;
+        let event = RawSessionEvent {
+            event_id: EntityId::new(),
+            session_id,
+            seq,
+            event_type: input.event_type.clone(),
+            role: role.to_owned(),
+            data,
+        };
+        write_session_event(tx, &event)?;
+        (event.event_id.to_string(), seq)
     };
-    write_session_event(tx, &event)?;
     tx.execute(
         "INSERT INTO subject_raw_inputs
             (step_id, source_event_id, raw_event_id, session_id, seq, commit_seq)
@@ -858,7 +896,7 @@ fn stage_input(
         params![
             step.step_id.to_string(),
             input.event_id.to_string(),
-            event.event_id.to_string(),
+            raw_event_id,
             session_id.to_string(),
             seq,
             commit_seq as i64
@@ -1008,6 +1046,33 @@ impl Store {
         Self::first_input_through(&conn, branch, source_event_id, i64::MAX)
     }
 
+    /// 历史工具返回原始事件 ID，输入投影还会给出收件 ID。两者都必须在
+    /// 本次封存的分支前缀中存在，不能借此重新投递输入或引用分叉后的事件。
+    pub fn obligation_origin_in_history(&self, source: &SubjectContextRef, id: EntityId)
+        -> Result<bool, ShenkoError>
+    {
+        Self::obligation_origin_in_history_on(&self.ledger.conn.lock(), source, id)
+    }
+
+    pub(crate) fn obligation_origin_in_history_on(
+        conn: &rusqlite::Connection, source: &SubjectContextRef, id: EntityId,
+    ) -> Result<bool, ShenkoError> {
+        let Some(leaf) = source.leaf_seq else { return Ok(false) };
+        let through = i64::try_from(leaf).map_err(storage_error)?;
+        for (scope, lower, upper) in crate::subject_branches::history_segments(conn, source.scope_id, 0, through)? {
+            let found: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_events
+                    WHERE event_id=?1 AND session_id=?2 AND seq BETWEEN ?3 AND ?4)
+                 OR EXISTS(SELECT 1 FROM subject_raw_inputs i JOIN session_events e ON e.event_id=i.raw_event_id
+                    WHERE i.source_event_id=?1 AND i.session_id=?2 AND i.seq BETWEEN ?3 AND ?4
+                      AND e.session_id=i.session_id AND e.seq=i.seq)",
+                params![id.to_string(), scope.to_string(), lower, upper], |row| row.get(0),
+            ).map_err(storage_error)?;
+            if found { return Ok(true); }
+        }
+        Ok(false)
+    }
+
     /// 只读取这次 S0 之前在该分支实际呈现过的原件。读历史不会重新投递它。
     pub fn input_in_frozen_history(&self, source: &SubjectContextRef, id: EntityId)
         -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError>
@@ -1101,7 +1166,7 @@ impl Store {
             let found: Option<(String, i64)> = conn.query_row(
                 "SELECT raw_event_id, commit_seq FROM subject_raw_inputs
                  WHERE session_id=?1 AND source_event_id=?2 AND seq BETWEEN ?3 AND ?4
-                 ORDER BY seq LIMIT 1",
+                 ORDER BY seq, commit_seq LIMIT 1",
                 params![scope.to_string(), source_event_id.to_string(), lower, upper],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional().map_err(storage_error)?;
@@ -1197,16 +1262,16 @@ impl Store {
             input.pointer("/context/source").cloned()
                 .ok_or_else(|| ShenkoError::conflict("S0 context source missing"))?
         )?;
-        // Admission watermark: plans sealed by this binary carry the
-        // execution-clock revision their projection started from. Any binding
-        // changed since then is stale execution evidence; a sealed revision
-        // above the live clock is a rollback and fails closed inside the tx
-        // read. Plans from older binaries carry None and keep the legacy
-        // global commit-log equation, which is never looser.
+        // 即使依赖集合为空也要先在 CAS 事务内检查回滚。旧计划按封存时的
+        // 信息分别保留全局执行时钟或全局提交序号校验。
         match context.execution_revision {
             Some(revision) => {
-                let (current, _) = self.context_execution_changes_tx(tx, Some(revision))?;
-                if current != revision {
+                let (current, changed) = self.context_execution_changes_tx(tx, Some(revision))?;
+                let stale = match &context.execution_bindings {
+                    Some(bindings) => changed.iter().any(|id| bindings.contains(id)),
+                    None => current != revision,
+                };
+                if stale {
                     return Err(ShenkoError::ResnapshotRequired {
                         reason: format!("S0 execution facts changed since projection ({revision} to {current})"),
                     });
@@ -1227,13 +1292,16 @@ impl Store {
             return Err(ShenkoError::conflict("S0 staged input scope changed"));
         }
         let staged = staged_event_ids(tx, step.step_id)?;
-        if !staged.starts_with(&context.input_raw_event_ids) {
-            return Err(ShenkoError::conflict("S0 staged input scope/set changed"));
-        }
-        if staged.len() > context.input_raw_event_ids.len() {
+        // 后加入的原件可能沿用更早的 seq，须重投影，不能假设新链接只追加在尾部。
+        if staged.len() > context.input_raw_event_ids.len()
+            && context.input_raw_event_ids.iter().all(|id| staged.contains(id))
+        {
             return Err(ShenkoError::ResnapshotRequired {
                 reason: "S0 staged inputs appended during projection".into(),
             });
+        }
+        if staged != context.input_raw_event_ids {
+            return Err(ShenkoError::conflict("S0 staged input scope/set changed"));
         }
         let records = staged_inputs(tx, step.step_id)?;
         let originals = records.iter().map(|record| {
@@ -1834,6 +1902,20 @@ impl Store {
         )?;
         tx.commit().map_err(storage_error)?;
         Ok(fact)
+    }
+
+    /// 按分支和原请求查找观察记录，避免重启期间其他任务的诊断挤掉原始原因。
+    pub fn broker_observation(&self, branch: &BranchId, request: EntityId) -> Result<Option<String>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        conn.query_row(
+            "SELECT json_extract(data,'$.message') FROM session_events
+             WHERE session_id=?1 AND event_type='runtime_error'
+               AND json_extract(data,'$.kind')='inference_broker'
+               AND json_extract(data,'$.extra.request_id')=?2
+             ORDER BY seq DESC LIMIT 1",
+            params![branch.0.to_string(), request.to_string()],
+            |row| row.get(0),
+        ).optional().map_err(storage_error)
     }
 
     /// 按请求限定的动作身份读取原始调用。阶段输入还必须能从本分支的固定历史前缀看到它。

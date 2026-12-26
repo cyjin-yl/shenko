@@ -148,13 +148,35 @@ fn management_tool_description(
     lines.join("\n")
 }
 
+#[derive(Deserialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum WaitAction {
+    Start,
+    Continue,
+    End,
+    Replace,
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
-#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
-enum Wait {
-    Start { condition: String, max_wait_secs: u64, #[serde(default)] quiet: bool },
-    Continue { #[serde(default)] quiet: bool },
-    End { reason: String },
-    Replace { condition: String, max_wait_secs: u64, reason: String, #[serde(default)] quiet: bool },
+#[serde(deny_unknown_fields)]
+struct WaitToolInput {
+    action: WaitAction,
+    /// start/replace 必填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    condition: Option<String>,
+    /// start/replace 必填（1–600）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
+    max_wait_secs: Option<u64>,
+    /// start/continue/replace 可选。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    quiet: Option<bool>,
+    /// 仅 end/replace 必填。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    reason: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq)]
@@ -207,7 +229,7 @@ pub fn catalog_for(
     let mut tools = vec![
         subject_tool::<Remember>("remember", "保存一条个人记忆。可用 knowledge_kind、applicability、sources 标明它的类型、适用范围和出处；supersedes_entry_id 指向被替换的旧条目。", &artifact),
         subject_tool::<DispositionSpec>("dispose", "按本轮 event_id 处置输入。deferred、delegated、ignored 必须给 reason。", &artifact),
-        subject_tool::<ObligationSpec>("obligation", "记下要持续跟进的义务，可绑定本轮输入。", &artifact),
+        subject_tool::<ObligationSpec>("obligation", "记下要持续跟进的义务，可绑定本轮或本分支历史中的输入事件。", &artifact),
         subject_tool::<ObligationTerminalChange>("obligation_terminal", "完成或取消本轮展示的义务，并说明原因。", &artifact),
         subject_tool::<DialogueSpec>("dialogue", "向正在运行的子任务发送消息。", &artifact),
         subject_tool::<ParticipationSpec>("participation", "引用真实发言的 event_id，记录该会话的参与约定。listen 可依据此前已读的原话，停止对外发送并继续接收。speak 依据本轮的新邀请恢复发言。约定跨轮有效，持续到新的决定。请求安静时，保持安静本身就可以是完整的回应。", &artifact),
@@ -215,7 +237,7 @@ pub fn catalog_for(
         subject_tool::<SteerSpec>("steer", "采用本轮已接纳的实时插入。", &artifact),
         subject_tool::<PolicySpec>("policy", "记录对运行政策的请求。", &artifact),
         subject_tool::<ReconcileSpec>("reconcile", "基于本轮列出的收据接受一项仍未知的外部效果。", &artifact),
-        subject_tool::<Wait>("semantic_wait", "留意一件事，最长 600 秒；也可以继续、结束或换一件。留意不占用你，期间照样想、照样做别的。quiet 为 true 时你先安静下来，不用一轮轮回应：有人说话、后台工作有了结果、约好的时间到了，或者到了时限，你会接着想。安不安静由你选。继续和替换都不能延长原截止时间。", &artifact),
+        subject_tool::<WaitToolInput>("semantic_wait", "留意一件事，最长 600 秒；也可以继续、结束或换一件。留意不占用你，期间照样想、照样做别的。quiet 为 true 时你先安静下来，不用一轮轮回应：有人说话、后台工作有了结果、约好的时间到了，或者到了时限，你会接着想。安不安静由你选。继续和替换都不能延长原截止时间。", &artifact),
         subject_tool::<TaskCancelSpec>("task_cancel", "取消一个真实子任务。取消只阻止新工作，不撤销已开始的效果，也不删除原始回执。", &artifact),
     ];
     if identity.is_some() {
@@ -283,8 +305,9 @@ fn argument<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
-/// The frozen facts one native-output decode may consult.
+/// 解析依据封存的工具表。当前子能力清单只用于解释拒绝，不能据此调用。
 pub struct DecisionContext<'a> {
+    pub child_only: &'a [(String, u32)],
     pub channels: &'a ChannelRegistry,
     pub wait: Option<EntityId>,
     pub events: &'a [shenko_types::inbox::InboxEvent],
@@ -451,9 +474,11 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                 "semantic_wait" => {
                     let wait_id = || wait.ok_or_else(|| "本轮没有活动的语义等待。如需开始等待，可用 action=\"start\" 并提供 condition、max_wait_secs（1 至 600 秒）。".to_owned());
                     let secs = |n: u64| if (1..=SemanticWait::MAX_WAIT_SECS).contains(&n) { Ok(n) } else { Err("等待时长须为 1 至 600 秒".to_owned()) };
-                    let (change, quiet) = match argument(value)? {
-                        Wait::Start { condition, max_wait_secs, quiet } if wait.is_none() => (SemanticWaitChange::Start { condition:text(condition)?, max_wait_secs:secs(max_wait_secs)? }, quiet),
-                        Wait::Start { .. } => {
+                    let input: WaitToolInput = argument(value)?;
+                    let (change, quiet) = match input.action {
+                        WaitAction::Start => {
+                            let condition = text(input.condition.ok_or_else(|| "semantic_wait start 需要 condition".to_owned())?)?;
+                            let max_wait_secs = secs(input.max_wait_secs.ok_or_else(|| "semantic_wait start 需要 max_wait_secs（1 至 600）".to_owned())?)?;
                             if let Some(active_id) = wait {
                                 if let Ok(Some(active)) = ctx.store.semantic_wait_by_id(active_id) {
                                     let remaining = (active.deadline_at - chrono::Utc::now()).num_seconds().max(0);
@@ -470,11 +495,27 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                                     "已有活动的语义等待（wait_id={active_id}）；不能重复 start，请改用 action=\"continue\"、action=\"replace\"（需 condition、max_wait_secs、reason）或 action=\"end\"（需 reason）"
                                 ));
                             }
-                            return Err("已有活动的语义等待；不能重复 start，请改用 action=\"continue\"、action=\"replace\"（需 condition、max_wait_secs、reason）或 action=\"end\"（需 reason）".into());
+                            (SemanticWaitChange::Start { condition, max_wait_secs }, input.quiet.unwrap_or(false))
                         }
-                        Wait::Continue { quiet } => (SemanticWaitChange::Continue { wait_id: wait_id()? }, quiet),
-                        Wait::End { reason } => (SemanticWaitChange::End { wait_id:wait_id()?, reason:text(reason)? }, false),
-                        Wait::Replace { condition, max_wait_secs, reason, quiet } => (SemanticWaitChange::Replace { wait_id:wait_id()?, condition:text(condition)?, max_wait_secs:secs(max_wait_secs)?, reason:text(reason)? }, quiet),
+                        WaitAction::Continue => {
+                            if input.condition.is_some() || input.max_wait_secs.is_some() || input.reason.is_some() {
+                                return Err("semantic_wait continue 只接受可选参数 quiet".into());
+                            }
+                            (SemanticWaitChange::Continue { wait_id: wait_id()? }, input.quiet.unwrap_or(false))
+                        }
+                        WaitAction::End => {
+                            if input.condition.is_some() || input.max_wait_secs.is_some() || input.quiet.is_some() {
+                                return Err("semantic_wait end 只接受 reason".into());
+                            }
+                            let reason = text(input.reason.ok_or_else(|| "semantic_wait end 需要 reason".to_owned())?)?;
+                            (SemanticWaitChange::End { wait_id: wait_id()?, reason }, false)
+                        }
+                        WaitAction::Replace => {
+                            let condition = text(input.condition.ok_or_else(|| "semantic_wait replace 需要 condition".to_owned())?)?;
+                            let max_wait_secs = secs(input.max_wait_secs.ok_or_else(|| "semantic_wait replace 需要 max_wait_secs（1 至 600）".to_owned())?)?;
+                            let reason = text(input.reason.ok_or_else(|| "semantic_wait replace 需要 reason".to_owned())?)?;
+                            (SemanticWaitChange::Replace { wait_id: wait_id()?, condition, max_wait_secs, reason }, input.quiet.unwrap_or(false))
+                        }
                     };
                     Ok(OutputAction::SemanticWait { change, quiet })
                 }
@@ -482,6 +523,27 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
             }
         }
     }
+}
+
+pub(crate) fn unoffered_tool_hint(requested: &str, tools: &[OfferedTool], child_only: &[(String, u32)]) -> Option<String> {
+    // 仅识别子能力的原名或带版本的供应商名称。错误的摘要不能成为调用授权。
+    let mut matches = child_only.iter().filter(|(kind, version)| {
+        if requested == kind { return true; }
+        let name = shenko_types::tool::provider_tool_name("task", kind, *version);
+        let Some((prefix, _)) = name.rsplit_once('_') else { return false; };
+        requested.rsplit_once('_').is_some_and(|(base, digest)| base == prefix
+            && (10..=16).contains(&digest.len()) && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    });
+    if let Some((kind, version)) = matches.next() && matches.next().is_none() {
+        let delegate = tools.iter().find(|tool| matches!(&tool.executor,
+            ToolExecutor::Native { kind, .. } if kind == crate::model_child::MODEL_CHILD_KIND));
+        let grant = json!({"kind":kind, "definition_version":version});
+        return Some(match delegate {
+            Some(tool) => format!("`{kind}` 仅供子任务使用。请用 `{}` 委派 model.child，并在 tools 中加入 {grant}。", tool.name),
+            None => format!("`{kind}` 仅供子任务使用。本轮未提供 model.child，委派时需在 tools 中加入 {grant}。"),
+        });
+    }
+    None
 }
 
 pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &shenko_types::subject::SubjectModelOutcome,
@@ -507,7 +569,14 @@ pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &she
             return Err(ProtocolError::new("CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision)
                 .with_details(json!({"reason":"工具调用缺少唯一的原始 ID，本轮没有执行任何动作。", "tool_call_id":call.id})).into());
         }
-        let decoded = crate::tool_lookup::resolve_offered_tool(tools, &call.name).map_err(|error| error.to_string())
+        let decoded = crate::tool_lookup::resolve_offered_tool(tools, &call.name)
+            .map_err(|error| {
+                let mut reason = error.to_string();
+                if let Some(hint) = unoffered_tool_hint(&call.name, tools, ctx.child_only) {
+                    reason.push_str(&hint);
+                }
+                reason
+            })
             .and_then(|tool| decode(call, tool, ctx));
         let action = match decoded {
             Ok(action) => {
@@ -527,6 +596,11 @@ pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &she
                             "obligation_id":change.obligation_id})).into());
                 }
                 match action {
+                    OutputAction::Obligation { ref spec }
+                        if let Some(origin) = spec.origin_event_id
+                            && !ctx.events.iter().any(|event| event.event_id == origin)
+                            && !ctx.store.obligation_origin_in_history(ctx.source, origin)? =>
+                        OutputAction::ToolError { reason: format!("origin_event_id {origin} 不在本轮或本分支已封存历史中。请使用真实事件 ID 或省略此字段。") },
                     OutputAction::Participation { target: Some(target), .. }
                         if !conversations.insert((target.channel.clone(), target.account.clone(), target.tenant.clone(), target.kind.clone(), target.id.clone())) =>
                         OutputAction::ToolError { reason: "本轮已为同一会话提交了参与决定".to_owned() },

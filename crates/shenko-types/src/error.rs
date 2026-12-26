@@ -123,11 +123,9 @@ pub enum ShenkoError {
     #[error("runtime admission closed by shutdown of writer {writer_incarnation}")]
     RuntimeAdmissionClosed { writer_incarnation: EntityId },
 
-    /// Fresh snapshot capture observed a newer revision under the same
-    /// identity and authority. No admission for this preparation was ordered.
-    /// Inspection/application of prepared or chosen actions and uncertain
-    /// writes never emit this; it says nothing about earlier action choices.
-    #[error("ordered action preparation changed before snapshot capture: {record:?} {record_id} for subject {subject_id}, revision {expected_revision} -> {actual_revision}")]
+    /// 捕获前驱或准备事务时，同一身份与授权下的记录已推进。此时尚未排序，
+    /// 已获选动作的应用、恢复和结果未知的写入都不能据此重试。
+    #[error("ordered action preparation changed before admission: {record:?} {record_id} for subject {subject_id}, revision {expected_revision} -> {actual_revision}")]
     ControlPreparationChanged {
         subject_id: EntityId,
         record: ControlPreparationRecord,

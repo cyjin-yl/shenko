@@ -750,7 +750,32 @@ pub struct ModelChildSpec {
     pub team: Option<String>,
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum ModelChildContinuationError {
+    #[error("continue_task_id 续传需要非空 owner_answer（若任务没有提问，请重新发起 model.child 或补充续传说明）")]
+    MissingAnswer,
+    #[error("owner_answer 只能与 continue_task_id 一起使用")]
+    MissingTask,
+}
+
 impl ModelChildSpec {
+    /// 仅供新委派预检和 S1 准入使用，历史契约仍按封存时的规则解码。
+    pub fn validate_continuation(&self) -> Result<(), ModelChildContinuationError> {
+        self.validate_continuation_with(false)
+    }
+
+    /// 与 validate_continuation 同规则；仅当原任务终态回执明确允许无答复续跑时允许省略。
+    pub fn validate_continuation_with(&self, allow_missing_answer: bool) -> Result<(), ModelChildContinuationError> {
+        match (self.continue_task_id, self.owner_answer.as_deref()) {
+            (Some(_), Some(answer)) if answer.trim().is_empty() => Err(ModelChildContinuationError::MissingAnswer),
+            (Some(_), None) if !allow_missing_answer => {
+                Err(ModelChildContinuationError::MissingAnswer)
+            }
+            (None, Some(_)) => Err(ModelChildContinuationError::MissingTask),
+            _ => Ok(()),
+        }
+    }
+
     /// Bound for a child name or a team label.
     pub const MAX_LABEL_CHARS: usize = 64;
 

@@ -791,9 +791,15 @@ pub(super) async fn wait_for_context_preparer_bounded(
 /// Bound the append-only source before selecting/projecting a window. A later
 /// append is rejected by the final Store S0 CAS, never silently added here.
 #[derive(Clone, Copy)]
-struct BoundedHistory<'a> {
+pub(super) struct BoundedHistory<'a> {
     history: &'a StoreHistory,
     leaf: Option<u64>,
+}
+
+impl<'a> BoundedHistory<'a> {
+    pub(super) fn capture(history: &'a StoreHistory) -> Result<Self, ShenkoError> {
+        Ok(Self { history, leaf: history.leaf_seq().map_err(storage)? })
+    }
 }
 
 impl HistorySource for BoundedHistory<'_> {
@@ -1511,6 +1517,22 @@ fn project_payload(
             projection.extend(fresh_items.range(from..=to).map(|(_, item)| Projected::Event(item.clone())));
         }
     }
+    // Cross-step deduplication reuses an undisposed input's original raw row.
+    // If a compaction/rollover window starts strictly after that original seq
+    // without a covering note/frame, surface the pending raw item explicitly so
+    // it remains visible until disposed.
+    let mut projected_ids: std::collections::HashSet<_> = projection
+        .iter()
+        .filter_map(|item| match item {
+            Projected::Event(event) => Some(event.at.event_id),
+            _ => None,
+        })
+        .collect();
+    for item in fresh_items.values() {
+        if projected_ids.insert(item.at.event_id) {
+            projection.push(Projected::Event(item.clone()));
+        }
+    }
     let projection = crate::own_time::fold_repeated_waiting(fold_runtime_error_facts(projection), fresh_ids);
     let fresh_set: std::collections::HashSet<_> = fresh_ids.iter().copied().collect();
     let mut missing = fresh_set.clone();
@@ -1859,12 +1881,13 @@ fn budget_tokens(current: u32, previous: Option<(u32, u32)>) -> u32 {
 }
 
 pub(super) struct StableProjection {
-    payload: InferencePayload,
+    pub(super) payload: InferencePayload,
     unfinished_call_ids: Vec<String>,
     source_commit_seq: u64,
     /// Execution-clock revision captured before projection; the admission
     /// watermark sealed into SubjectContextRef.
     execution_revision: u64,
+    execution_bindings: std::collections::BTreeSet<String>,
     payload_layout: FrozenPayloadLayout,
 }
 
@@ -1872,13 +1895,12 @@ pub(super) fn project_payload_stable(
     store: &Store,
     scope: EntityId,
     window: (&CommittedWindow, &WindowLedger),
-    history: &dyn HistorySource,
+    history: &BoundedHistory<'_>,
     base_system_prompt: String,
     fresh_ids: &[EntityId],
     options: PayloadProjectionOptions<'_>,
 ) -> Result<StableProjection, ShenkoError> {
-    // Preserve the global sequence as provenance. Only execution movement
-    // invalidates the projection here and at admission.
+    // 水位线必须早于所有投影读取，准入时从同一点复查直到 CAS 事务。
     let source_commit_seq = store.current_commit_seq()?;
     let (execution_revision, _) = store.context_execution_changes(None)?;
     let ProjectedPayload {
@@ -1894,7 +1916,12 @@ pub(super) fn project_payload_stable(
         fresh_ids,
         options,
     )?;
-    if store.context_execution_changes(None)?.0 != execution_revision {
+    let execution_bindings = match history.leaf {
+        Some(leaf) => history.history.execution_bindings(leaf).map_err(storage)?,
+        None => Default::default(),
+    };
+    let (current, changed) = store.context_execution_changes(Some(execution_revision))?;
+    if current < execution_revision || changed.iter().any(|id| execution_bindings.contains(id)) {
         return Err(ShenkoError::ResnapshotRequired {
             reason: "execution facts changed during projection".into(),
         });
@@ -1904,6 +1931,7 @@ pub(super) fn project_payload_stable(
         unfinished_call_ids,
         source_commit_seq,
         execution_revision,
+        execution_bindings,
         payload_layout,
     })
 }
@@ -2975,7 +3003,7 @@ fn prepare_context_inner(
     let scope_id = EntityId(state.head.branch_id.0);
     let source = StoreHistory::with_cache(Arc::clone(&state.store), scope_id, Arc::new(estimate_tokens),
         Arc::clone(&state.context_history_cache)).with_native_reasoning(native_history_reasoning);
-    let history = BoundedHistory { leaf: source.leaf_seq().map_err(storage)?, history: &source };
+    let history = BoundedHistory::capture(&source)?;
     if caps.as_ref().is_some_and(|caps| caps.max_context == 0) {
         return Err(ShenkoError::conflict("output reservation leaves no input context"));
     }
@@ -3039,9 +3067,9 @@ fn prepare_context_inner(
     let mut immutable_stall = None;
     let (payload, estimated_input_tokens, selected_budget_input_tokens,
         budget_provenance, unfinished_call_ids, source_commit_seq, execution_revision,
-        payload_layout) = loop {
+        execution_bindings, payload_layout) = loop {
         let StableProjection { mut payload, unfinished_call_ids,
-            source_commit_seq, execution_revision, mut payload_layout } = project_payload_stable(
+            source_commit_seq, execution_revision, execution_bindings, mut payload_layout } = project_payload_stable(
             &state.store, scope_id, (&window, registry.ledger()), &history, stable.text.clone(), &input_raw_event_ids,
             PayloadProjectionOptions { caps: caps.as_ref(), max_tokens, idle_text: recovered.is_empty().then_some(idle_text.as_str()), message_timestamps: true, native_history_reasoning, native_history_tools: true, max_fresh_input_tokens },
         )?;
@@ -3153,7 +3181,7 @@ fn prepare_context_inner(
         let mut sections = stable.sections;
         sections.append(&mut payload_layout.system_sections);
         payload_layout.system_sections = sections;
-        break (payload, Some(final_estimate), budget, provenance, unfinished_call_ids, source_commit_seq, execution_revision, payload_layout);
+        break (payload, Some(final_estimate), budget, provenance, unfinished_call_ids, source_commit_seq, execution_revision, execution_bindings, payload_layout);
     };
     Ok(Some(PreparedContextInput {
         offered_tools,
@@ -3167,7 +3195,7 @@ fn prepare_context_inner(
             source: SubjectContextRef { scope_id, source_commit_seq,
                 leaf_seq: history.leaf, input_raw_event_ids,
                 window_id: window.id, window_generation: window.generation, model_generation,
-                execution_revision: Some(execution_revision) },
+                execution_revision: Some(execution_revision), execution_bindings: Some(execution_bindings) },
             obligation_frontier_digest: Some(obligation_frontier_digest),
             profile_digest, capabilities: state.context_model_capabilities().clone(),
             observed_input_tokens,

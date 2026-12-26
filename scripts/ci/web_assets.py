@@ -245,15 +245,33 @@ def own_prototypes(web, pin, manifest, upstream):
     for entry in pin['upstream_prototypes']:
         source = entry['source']
         if not (re.fullmatch(r'packages/prototypes/shadcn/src/(?:[\w-]+/)+[\w-]+\.proto\.ts', source, re.ASCII)
-                or source == 'packages/prototypes/liquid-glass/src/button/button.proto.ts'):
+                or source == 'packages/prototypes/liquid-glass/src/button/button.proto.ts'
+                or (entry['family'] == 'tabs' and entry['prototype'] == 'base-tabs-trigger'
+                    and source == 'packages/prototypes/base/src/tabs/trigger.proto.ts')):
             raise ValueError(f'Unexpected upstream Prototype source: {source}')
         expected.append({'prototype': entry['prototype'], 'owner': 'proto-ui',
                          'family': entry['family'], 'source': source,
                          'source_sha256': record(inside(upstream, source))['sha256']})
     if manifest['realisation']['compiled'] != expected:
         raise ValueError('The compiled Prototypes differ from the pinned sources')
-    if [entry['family'] for entry in manifest['realisation']['adapter']] != pin['adopted_families']:
+    adapters = pin['adopted_families']
+    if manifest['realisation']['adapter'] != [{'family': family} for family in adapters]:
         raise ValueError('The adapted families differ from the pin')
+    variants = []
+    for name, family in pin['adapted_variants'].items():
+        source = f'prototypes/{name}.proto.ts'
+        if family not in adapters or name in sources:
+            raise ValueError(f'Unexpected adapted variant: {source}')
+        sources[name] = record(inside(web, source))
+        variants.append({'prototype': name, 'family': family, 'source': source,
+                         'source_sha256': sources[name]['sha256']})
+    if variants != manifest['realisation']['adapted_variants']:
+        raise ValueError('The adapted variants differ from the pinned sources')
+    if set(adapters).intersection(entry['family'] for entry in pin['upstream_prototypes']):
+        raise ValueError('A Prototype family cannot mix compiled and adapted parts')
+    if (manifest['adoption']['runtime'] != ('@proto.ui/adapter-react' if adapters else None)
+            or manifest['adoption']['compiled_runtime_inputs']):
+        raise ValueError('The browser runtime graph differs from the declared realisation')
     return sources
 
 

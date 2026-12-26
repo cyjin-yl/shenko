@@ -14,7 +14,9 @@ use crate::notes::NoteSource;
 ///
 /// Version 6 requires ContextInput::reserved alongside the selection target.
 /// This changes plugin construction only, leaving committed bodies intact.
-pub const CONTRACT_VERSION: u32 = 6;
+///
+/// v7 为 HistoryItem 增加只读图片引用。窗口仍只封存原有的 PNG 派生物。
+pub const CONTRACT_VERSION: u32 = 7;
 
 /// Body format version of a committed window (the store keeps the body
 /// opaquely). A body written by an older version still decodes; a body

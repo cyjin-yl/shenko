@@ -1,0 +1,114 @@
+{
+  "item": 533,
+  "date_utc": "2026-12-26",
+  "crater_job": "sg-jincy26-261226-d06d7",
+  "resources": "8 CPU, 16 GiB",
+  "toolchain": "1.98.1-x86_64-unknown-linux-gnu",
+  "build": "CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_DEV_INCREMENTAL=false CARGO_PROFILE_DEV_OPT_LEVEL=1 cargo build --offline --locked -j8 -p shenko --example snap_memory --bin shenko",
+  "measure": "/usr/bin/time -v <target>/debug/examples/snap_memory",
+  "fixture": "bin/shenko/examples/snap_memory.rs",
+  "input": {"ascii_bytes": 192153600, "used_tokens": 11024693, "patch_px": 28, "target": 26, "reserved": 4393, "notes_window_tokens": 4393},
+  "method": "每个进程执行两次完整的 prepare_candidate_with_target。RSS 是整个进程的最大驻留集，包含原始历史和临时副本。两边使用同一基准源码，基线只额外放入测量示例。首对进程紧随各自构建运行，单列保留。其余六个进程在构建、测试和文档检查结束后按列出的次序串行运行。",
+  "previous_reference": {"pr": 741, "source": "8b72045b", "peak_kib": 378732, "prepare_ms": [112.814, 112.780], "note": "历史记录来自另一作业，硬件与历史分段未保证一致。以本作业的同机基线比较差异。"},
+  "baseline": {
+    "source": "6ff98ba44fe8d4b5b297a0c0c3f9b8c8c687c006",
+    "shenko_bytes": 201033216,
+    "shenko_sha256": "2cfa6ce0b6f5408e56b4a61400530c43c94eba32356680543dcfc52fc3850e75",
+    "render_frame_example_bytes": 5715272,
+    "first_rejected_window_tokens": 4424,
+    "median_peak_kib": 379124,
+    "median_prepare_ms": [389.241247, 131.056419]
+  },
+  "enabled": {
+    "source": "326131586c134f990aa6eac273b75e0d96a7f83e",
+    "shenko_bytes": 202235648,
+    "shenko_sha256": "5fba14f8a42f92c813ea5868694bcafb024210d1783520657d7d3d3f2d94f87d",
+    "render_frame_example_bytes": 7139768,
+    "first_rejected_window_tokens": 4418,
+    "median_peak_kib": 379768,
+    "median_prepare_ms": [392.072076, 126.180174]
+  },
+  "immediate_after_build": [
+    {"arm": "baseline", "peak_kib": 379272, "prepare_ms": [394.202212, 131.971800]},
+    {"arm": "enabled", "peak_kib": 379772, "prepare_ms": [400.474941, 132.166308]}
+  ],
+  "paired_runs": [
+    {"arm": "baseline", "peak_kib": 379112, "prepare_ms": [389.241247, 130.472507]},
+    {"arm": "enabled", "peak_kib": 379768, "prepare_ms": [396.196256, 126.180174]},
+    {"arm": "enabled", "peak_kib": 379828, "prepare_ms": [392.072076, 125.683660]},
+    {"arm": "baseline", "peak_kib": 379124, "prepare_ms": [401.972469, 132.349821]},
+    {"arm": "baseline", "peak_kib": 379192, "prepare_ms": [385.681455, 131.056419]},
+    {"arm": "enabled", "peak_kib": 379652, "prepare_ms": [390.277947, 130.882978]}
+  ],
+  "checks": {"shenko-compact-snap": 12, "shenko-context-policy": 51, "added_tests": 5, "docs": "passed", "docs-migration": "passed", "replayed_identical_candidate_pngs": 80},
+  "remeasurement": {
+    "crater_job": "sg-jincy26-261226-d7ede",
+    "method": "沿用上述基准、工具链、构建参数和输入，复用本作业中同一个基线二进制。每版构建和测试结束后各跑三对独立进程，按列出的次序串行测量。两边的首次拒绝下界仍分别为 4424 和 4418。",
+    "baseline": {"source": "6ff98ba44fe8d4b5b297a0c0c3f9b8c8c687c006", "shenko_bytes": 201033216, "shenko_sha256": "2cfa6ce0b6f5408e56b4a61400530c43c94eba32356680543dcfc52fc3850e75"},
+    "diagnostic_2": {
+      "source": "4187cb2240fc69e1a43d6147e76325c829c6452e",
+      "shenko_bytes": 202243680,
+      "shenko_sha256": "c1be2f7a0502375fe30cf06897d02b9383b5afcb53204c8397e99cda8f3142ef",
+      "paired_runs": [
+        {"arm": "baseline", "peak_kib": 379240, "prepare_ms": [386.818797, 131.261687]},
+        {"arm": "enabled", "peak_kib": 379776, "prepare_ms": [402.318083, 136.052403]},
+        {"arm": "enabled", "peak_kib": 379720, "prepare_ms": [388.670754, 131.546450]},
+        {"arm": "baseline", "peak_kib": 379136, "prepare_ms": [380.026788, 130.268506]},
+        {"arm": "baseline", "peak_kib": 379188, "prepare_ms": [381.136478, 131.597945]},
+        {"arm": "enabled", "peak_kib": 379656, "prepare_ms": [388.441253, 134.696366]}
+      ]
+    },
+    "round_3": {
+      "source": "63dd526e172d4e31d959930c3f06c7bee27b0feb",
+      "shenko_bytes": 202244064,
+      "shenko_delta_bytes": 1210848,
+      "shenko_sha256": "5a02afe415835d6188f91a4fdb260b07fd176bfcf77ef3c045190ed15be134ac",
+      "checks": {"shenko-compact-snap": 13, "shenko-context-policy": 51, "added_tests": 6, "clippy_all_targets_no_deps": "passed"},
+      "baseline_median": {"peak_kib": 379120, "prepare_ms": [383.502183, 131.012877]},
+      "enabled_median": {"peak_kib": 379584, "prepare_ms": [385.187734, 132.049049]},
+      "paired_runs": [
+        {"arm": "baseline", "peak_kib": 379120, "prepare_ms": [391.288189, 131.217146]},
+        {"arm": "enabled", "peak_kib": 379560, "prepare_ms": [385.570966, 130.758431]},
+        {"arm": "enabled", "peak_kib": 379584, "prepare_ms": [384.753788, 132.707256]},
+        {"arm": "baseline", "peak_kib": 379120, "prepare_ms": [381.979418, 129.908192]},
+        {"arm": "baseline", "peak_kib": 379244, "prepare_ms": [383.502183, 131.012877]},
+        {"arm": "enabled", "peak_kib": 379768, "prepare_ms": [385.187734, 132.049049]}
+      ]
+    },
+    "round_4": {
+      "source": "ad86ebcf0009a68a62cff43f72863e544e9e44d2",
+      "shenko_bytes": 202244096,
+      "shenko_delta_bytes": 1210880,
+      "shenko_sha256": "ac0d7ec6fd300d491fb56576dd376e37633f51642afd575c51bcac7157700df4",
+      "checks": {"shenko-compact-snap": 13, "shenko-context-policy": 51, "added_tests": 6, "clippy_all_targets_no_deps": "passed"},
+      "baseline_median": {"peak_kib": 379296, "prepare_ms": [382.403543, 130.400920]},
+      "enabled_median": {"peak_kib": 379644, "prepare_ms": [384.480081, 131.593906]},
+      "paired_runs": [
+        {"arm": "baseline", "peak_kib": 379296, "prepare_ms": [391.108365, 131.975667]},
+        {"arm": "enabled", "peak_kib": 379644, "prepare_ms": [384.480081, 132.069193]},
+        {"arm": "enabled", "peak_kib": 379708, "prepare_ms": [384.631014, 125.736129]},
+        {"arm": "baseline", "peak_kib": 379312, "prepare_ms": [382.403543, 125.907135]},
+        {"arm": "baseline", "peak_kib": 379152, "prepare_ms": [380.625890, 130.400920]},
+        {"arm": "enabled", "peak_kib": 379604, "prepare_ms": [380.576511, 131.593906]}
+      ]
+    },
+    "round_5": {
+      "source": "d5a9bd3a94acaf5af0a5af14ef234bd7c493c630",
+      "shenko_bytes": 202246208,
+      "shenko_delta_bytes": 1212992,
+      "shenko_sha256": "8e2fd0828b16fe03bc321bb8d84273f7fd10c410f136c197a662b49217770a6b",
+      "checks": {"shenko-compact-snap": 13, "shenko-context-policy": 51, "added_tests": 6, "clippy_all_targets_no_deps": "passed"},
+      "baseline_median": {"peak_kib": 379252, "prepare_ms": [387.866452, 131.423197]},
+      "enabled_median": {"peak_kib": 379740, "prepare_ms": [384.973361, 132.452508]},
+      "paired_runs": [
+        {"arm": "baseline", "peak_kib": 379296, "prepare_ms": [385.705728, 130.140078]},
+        {"arm": "enabled", "peak_kib": 379848, "prepare_ms": [394.863008, 132.544160]},
+        {"arm": "enabled", "peak_kib": 379740, "prepare_ms": [384.916488, 131.673986]},
+        {"arm": "baseline", "peak_kib": 379120, "prepare_ms": [387.866452, 132.222972]},
+        {"arm": "baseline", "peak_kib": 379252, "prepare_ms": [392.198555, 131.423197]},
+        {"arm": "enabled", "peak_kib": 379676, "prepare_ms": [384.973361, 132.452508]}
+      ]
+    }
+  },
+  "scope": "两边均在预检拒绝 snapcompact 并采纳 notes-rollover-compact，结果无图像派生物。测量覆盖超预算路径，不代表成功绘制大量页、生产进程 RSS、发布版文件大小或推理延迟。"
+}

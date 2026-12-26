@@ -9,6 +9,9 @@ license.workspace = true
 shenko-context-policy = { path = "../shenko-context-policy" }
 cordis-core = { workspace = true }
 png = { workspace = true }
+jpeg-decoder = { version = "0.3.2", default-features = false }
+tiny-skia = { version = "0.11.4", default-features = false, features = ["std"] }
+ttf-parser = { version = "0.25.1", default-features = false, features = ["std"] }
 unifont = { workspace = true }
 serde_json = { workspace = true }
 

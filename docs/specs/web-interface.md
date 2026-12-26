@@ -334,14 +334,13 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 用 adapter 放进上表的 slot，同一份界面可被不同宿主渲染。
 
 <a id="6-compiler-mode"></a>
-## 6. Proto-UI：自己的控件编译，上游 family 经 adapter
+## 6. Proto-UI 0.4 预编译与剩余运行时依赖
 
 `web/upstream-pin.json` 记录当前采用的 Proto-UI 提交、锁文件摘要、三个公开入口
 （`adapter-react`、`prototypes-shadcn`、`cli`）的版本，以及每一部分怎样实现。
 这里只写规则；历次升级的事实在 Git 历史与 `docs/evidence/`。
 
-**自己的控件。** `web/prototypes/*.proto.ts` 用 0.4 author API 编写：按钮、开关、
-折叠行（root/trigger/content）、消息气泡、连接状态。规则：
+**自己的控件。** `own_prototypes` 中的七个文件用 0.4 author API 编写，覆盖按钮、开关、折叠行（root/trigger/content）、消息气泡和连接状态。
 
 - 行为来自上游 base（`asButton`、`asToggle`、`asCollapsible*`）：按压、焦点、键盘、
   无障碍名称与展开状态都由它负责。Shenko 的文件只声明用哪些样式，不重写行为。
@@ -353,8 +352,9 @@ anatomy 以 family/role 声明结构与顺序，context 承载数据；插件界
 - `build-manifest.json` 的 `realisation.compiled` 记下每个原型源文件的摘要，
   CI 用独立重建核对。
 
-**上游 family。** 其余已采用的 shadcn family 经运行时 adapter，直到上游 compiler 能编译
-它们的全部部件。同一个 family 的部件不能一半编译、一半走 adapter，因为它们共享上下文。
+**上游 family。** 目标是所有组件都由 0.4 alpha compiler 预编译。Input、Textarea、Card、ToggleGroup、Liquid Glass Button 和 Tabs 已走编译产物。Tabs 的 Root、List 用 shadcn，Trigger 用官方 Base，三者共用同一份 Base 上下文。Root、List 显式选择 `rhea`，Trigger 的外观由 `.scope-item` 与 `aria-selected` 决定。
+
+固定提交上仍无法整组编译的六个家族及首条诊断见 [决定 0010](../decisions/0010-proto-ui-adapter-and-compiler-source-compatibility-2026-11-25.md)。其中四个本地视口源由 `realisation.adapted_variants` 记录摘要，仍由各自的 ScrollArea 和 MessageScroller 管理。`compiler.runtime_imported` 只表示浏览器没有加载编译器本体，`adoption.runtime` 单独记录浏览器是否导入 React Adapter。同一个 family 的部件不能一半编译、一半走 adapter，因为它们共享上下文。
 adapter 的焦点范围只认识 adapter 控件，所以编译控件不放进 adapter 的抽屉或对话框；
 模态面板用浏览器原生 `<dialog>`（`ui-kit.tsx` 的 `Sheet`）：焦点留在面板内、页面不可操作、
 Esc 关闭、焦点归还，都由浏览器负责。

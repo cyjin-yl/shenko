@@ -75,7 +75,7 @@ const report = {
 const playwright = process.env.PUI_PLAYWRIGHT_MODULE
   ? await import(pathToFileURL(process.env.PUI_PLAYWRIGHT_MODULE).href)
   : createRequire(path.join(upstream, 'apps/www/package.json'))('playwright-core');
-const launchOptions = { executablePath, headless: true, chromiumSandbox: true };
+const launchOptions = { executablePath, headless: true, chromiumSandbox: true, args: ['--enable-automation'] };
 report.launchOptions = launchOptions;
 const server = createServer(async (request, response) => {
   try {
@@ -181,7 +181,7 @@ async function runCase(name, action, options = {}) {
     });
     await page.goto(url, { waitUntil: 'networkidle' });
     await page.locator('.shell[data-source="demo"]').waitFor();
-    await page.locator('[data-pui-style~="shenko-status-chip"]').waitFor();
+    await page.locator('.shenko-status-chip').waitFor({ state: 'attached' });
     const started = performance.now();
     await action(page, item);
     item.durationMs = performance.now() - started;

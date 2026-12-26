@@ -1067,7 +1067,16 @@ impl Bridge<'_> {
             .iter()
             .any(|tool| tool.kind == call.kind && tool.definition_version == call.version);
         if !granted {
-            let reason = format!("this child was not granted {}:{}", call.kind, call.version);
+            let installed = self.runtime.installed_tools();
+            let mut reason = format!("this child was not granted {}:{}", call.kind, call.version);
+            if let Some(tool) = installed.iter().filter(|tool| tool.kind == call.kind && tool.kind != MODEL_CHILD_KIND)
+                .max_by_key(|tool| tool.definition_version == call.version)
+            {
+                let grant = json!({"kind":tool.kind, "definition_version":tool.definition_version});
+                reason.push_str(&format!("。该能力已安装，委派 model.child 时在 tools 中加入 {grant}，通过 shell 调用还需授予 bash:1。"));
+            } else {
+                reason.push_str("。请核对已安装的工具和版本，委派 model.child 时在 tools 中显式授权。");
+            }
             return Ok(("not_allowed".into(), json!({"reason": reason})));
         }
         // The same command line makes the same calls in the same order, so the
@@ -2120,6 +2129,99 @@ mod tests {
         // Timeout bound check: spinning local wasm stops within bash timeout.
         let (result, outcome, _) = run("spin", 2).await?;
         assert_ne!(outcome, OperationOutcome::Succeeded, "{result}");
+        fixture.finish().await
+    }
+
+    #[tokio::test]
+    async fn bash_wasi_large_redirection_sed_inplace_and_not_allowed_hint() -> Result<()> {
+        let fixture = fixture("bash-redir-sed-hint", 3).await?;
+        // 1. `not_allowed` on an installed but ungranted capability returns an actionable delegation hint.
+        let bridge = Bridge {
+            store: &fixture.store,
+            runtime: fixture.invocation.child_tools.clone().unwrap(),
+            invocation: &fixture.invocation,
+            granted: &[],
+            mounts: &fixture.handler.mounts,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+            cancellation: CancellationToken::new(),
+            answered: AtomicU64::new(0),
+            images: std::sync::Mutex::new(Vec::new()),
+        };
+        let (outcome, payload) = bridge
+            .answer(GuestCall {
+                id: 1,
+                kind: "test.echo".into(),
+                version: 1,
+                input: json!({"text": "hi"}),
+            })
+            .await?;
+        assert_eq!(outcome, "not_allowed");
+        let reason = payload["reason"].as_str().unwrap_or_default();
+        assert!(
+            reason.contains("model.child") && reason.contains("test.echo"),
+            "expected actionable model.child delegation hint, got: {reason}"
+        );
+
+        // 2. End-to-end inside real bash.wasm (when SHENKO_BASH_WASM is set, as in CI):
+        //    (a) >8MB cumulative file & /dev/null redirections succeed without maxOutputSize exit 126;
+        //    (b) `sed -i -E` with ERE address regex and BSD `sed -i ""` persist cleanly across runs.
+        if let Ok(path) = std::env::var("SHENKO_BASH_WASM") {
+            let module = Arc::new(PreparedModule::new(&std::fs::read(path)?)?);
+            let run = async |command: &str, timeout_secs: u64| {
+                let runtime = fixture.invocation.child_tools.clone().context("child_tools")?;
+                let tools = vec![ModelChildTool { kind: "test.echo".into(), definition_version: 1 }];
+                let mounts = fixture.handler.mounts.clone();
+                let request = guest_request(
+                    command,
+                    &mounts,
+                    &runtime.shell_tools(&tools),
+                    &[],
+                    timeout_secs,
+                    fixture.child,
+                );
+                let prepared = Prepared {
+                    frozen: FrozenInput {
+                        command: command.into(),
+                        timeout_secs,
+                        shell: Digest::blake3(b""),
+                        mounts,
+                        child_task_id: Some(fixture.child),
+                        tools,
+                    },
+                    module: Arc::clone(&module),
+                    request: serde_json::to_vec(&request)?,
+                    objects: None,
+                    inbox: None,
+                };
+                let mut invocation = fixture.invocation();
+                invocation.operation_id = EntityId::new();
+                fixture.handler.run_shell(&invocation, runtime, prepared).await
+            };
+
+            let (redir_res, redir_outcome, _) = run(
+                "chunk=$(printf '%0102400d' 0); for i in $(seq 1 90); do printf '%s' \"$chunk\" > /home/big.tmp; done; printf '%s' \"$chunk\" > /dev/null; rm -f /home/big.tmp; echo REDIR_OK",
+                60,
+            )
+            .await?;
+            assert_eq!(redir_outcome, OperationOutcome::Succeeded, "{redir_res}");
+            assert_eq!(redir_res["stdout"], "REDIR_OK\n", "{redir_res}");
+
+            std::fs::write(
+                fixture.dir.join("home/edit.sh"),
+                "HAIRC=(#FFD54F #E8A24C)\necho \"${HAIRC[0]} old_val\"\n",
+            )?;
+            let (sed_res, sed_outcome, _) = run(
+                r##"sed -i -E '/^(HAIRC|SKINC)=/ s/#([0-9A-Fa-f]{6})/"#\1"/g' /home/edit.sh && sed -i "" 's/old_val/new_val/' /home/edit.sh && bash /home/edit.sh"##,
+                30,
+            )
+            .await?;
+            assert_eq!(sed_outcome, OperationOutcome::Succeeded, "{sed_res}");
+            assert_eq!(sed_res["stdout"], "#FFD54F new_val\n", "{sed_res}");
+
+            let (verify_res, verify_outcome, _) = run("bash /home/edit.sh", 30).await?;
+            assert_eq!(verify_outcome, OperationOutcome::Succeeded, "{verify_res}");
+            assert_eq!(verify_res["stdout"], "#FFD54F new_val\n", "{verify_res}");
+        }
         fixture.finish().await
     }
 }

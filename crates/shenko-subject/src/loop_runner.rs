@@ -1795,13 +1795,14 @@ async fn run_subject_loop_owned(
             }
         };
         if let Some((pacing, attempts)) = retry {
-            let reason = match &outcome {
-                Err(error) => error.to_string(),
-                Ok(_) => "recorded retry evidence scheduled another attempt".to_string(),
-            };
+            let reason = retry_reason_summary(&state, retry_seal_at_entry.as_ref())
+                .unwrap_or_else(|| outcome.as_ref().err().map_or_else(
+                    || "retry scheduled without a readable cause".to_owned(), ToString::to_string));
             let started = retry_streak.as_ref().map_or_else(chrono::Utc::now, |streak| streak.0);
             retry_streak = Some((started, reason.clone(), attempts));
-            if !retry_journaled {
+            // 已按原请求记录停机观察。继续跟踪重试，只有确实没有接续时才另记错误。
+            let shutdown_observed = outcome.is_ok() && reason.starts_with("INFERENCE_OBSERVATION_STOPPED:");
+            if !retry_journaled && !shutdown_observed {
                 retry_journaled = true;
                 state.store.journal_runtime_error(
                     state.agent_id,
@@ -1878,9 +1879,42 @@ async fn run_subject_loop_owned(
     result
 }
 
+/// 自动核对不会覆盖原始观察。只沿同一请求的封存引用回读一次。
+fn retry_reason_summary(state: &SubjectLoopState, seal_at_entry: Option<&ObjectRef>) -> Option<String> {
+    let read = |seal| serde_json::from_slice::<SubjectRetryEvidence>(&read_sealed(&state.store, seal).ok()?).ok();
+    let evidence = state.step.retry_reason_ref.as_ref().and_then(read).or_else(|| seal_at_entry.and_then(read))?;
+    let reason = match evidence.fact {
+        InferenceRetryFact::NeverDispatched => "previous attempt was never dispatched".into(),
+        InferenceRetryFact::ProviderRejected { http_status } => format!("provider rejected previous attempt with HTTP {http_status}"),
+        InferenceRetryFact::DispatchLost { reason } => reason,
+        InferenceRetryFact::OperatorReconciled { reason } => format!("operator reconciled previous attempt: {reason}"),
+        InferenceRetryFact::RuntimeReconciled { dispatch_lost_ref, .. } => {
+            let lost = read(&dispatch_lost_ref)?;
+            if lost.request_id != evidence.request_id { return None; }
+            let InferenceRetryFact::DispatchLost { reason } = lost.fact else { return None };
+            reason
+        }
+    };
+    let reason = reason.trim();
+    (!reason.is_empty()).then(|| reason.chars().take(512).collect())
+}
+
+/// 同号步骤可能来自其他恢复路径。必须由原步骤退役时的封存记录证明接续关系。
+fn inference_replanned(state: &SubjectLoopState, step_no: u64, original: EntityId, replacement: EntityId) -> bool {
+    let Ok(Some(retired)) = state.store.get_step(&state.head.branch_id, original) else { return false };
+    if retired.state != SubjectStepState::Retired || retired.step_no != step_no { return false; }
+    let Some(seal) = retired.retry_reason_ref else { return false };
+    if seal.codec.name != "SubjectInferenceReselection" { return false; }
+    let Ok(bytes) = read_sealed(&state.store, &seal) else { return false };
+    #[derive(serde::Deserialize)]
+    struct Reselection { step_id: EntityId, next_step_id: EntityId }
+    serde_json::from_slice::<Reselection>(&bytes).is_ok_and(|r| r.step_id == original && r.next_step_id == replacement)
+}
+
 /// 记录重试的封存步骤如何结束。只有 execute 返回的真实 CommitRef，或持久
-/// head 精确推进到该 step，才能证明已提交；`Ok(None)` 和未提交的错误即使在
-/// 下一次尝试前取消，也仍保持未提交。head 无法读取时只记录 unconfirmed。
+/// head 精确推进到该 step，才能证明已提交；被干净退役并由同步骤号替换步骤
+/// 接续的重启恢复按正常重规划记录，不误报为红色未提交告警；`Ok(None)` 和未
+/// 提交的错误在没有替换步骤或提交时仍保持未提交。head 无法读取时只记录 unconfirmed。
 fn journal_retry_settlement(
     state: &SubjectLoopState,
     step_no: u64,
@@ -1890,6 +1924,7 @@ fn journal_retry_settlement(
 ) {
     enum Settlement {
         Committed(CommitRef),
+        Replanned { replacement_step_id: EntityId },
         Uncommitted,
     }
     let Some((started, last_reason, attempts)) = retry else {
@@ -1907,6 +1942,14 @@ fn journal_retry_settlement(
             {
                 Settlement::Committed(head.committed_at)
             }
+            Ok((head, active)) if outcome.is_ok() && head.branch_id == state.head.branch_id
+                && active.step_no == step_no && active.state == SubjectStepState::Planned
+                && inference_replanned(state, step_no, executed_step_id, active.step_id) =>
+                Settlement::Replanned { replacement_step_id: active.step_id },
+            Ok((head, _)) if outcome.is_ok() && head.branch_id == state.head.branch_id
+                && head.committed_step_no == step_no && let Some(id) = head.committed_step_id
+                && inference_replanned(state, step_no, executed_step_id, id) =>
+                Settlement::Replanned { replacement_step_id: id },
             Ok(_) => Settlement::Uncommitted,
             Err(error) => {
                 state.store.journal_runtime_error(
@@ -1944,6 +1987,18 @@ fn journal_retry_settlement(
             Some(commit_ref.to_string()),
             Some(true),
         ),
+        Settlement::Replanned { replacement_step_id } => {
+            info!(
+                step_no,
+                retired_step_id = %executed_step_id,
+                %replacement_step_id,
+                attempts,
+                waited_secs,
+                reason = %last_reason,
+                "interrupted subject step retired cleanly into same-step replacement"
+            );
+            return;
+        }
         Settlement::Uncommitted => (
             "subject_retry_uncommitted",
             format!(
@@ -2363,19 +2418,11 @@ pub(super) fn append_step_context(
     }
     prompt.finish_section("资源政策回执", "Store · settled_resource_policy_receipts");
 
-    let task_cancel_receipts = state
-        .store
-        .committed_intents(Some("task_cancel"), None, 8)
-        .unwrap_or_default();
+    let task_cancel_receipts = state.store.projected_task_cancellations(&state.head, 8).unwrap_or_default();
     if !task_cancel_receipts.is_empty() {
         prompt.text.push_str("\n\n任务取消意图与回执（settled 表示取消请求已接受，blocked 表示未执行）：\n");
-        for intent in task_cancel_receipts {
-            prompt.text.push_str(&format!(
-                "- {} / {}：{}\n",
-                intent.intent_id,
-                intent.state,
-                intent.result_ref.as_deref().unwrap_or("pending")
-            ));
+        for (id, status, result) in task_cancel_receipts {
+            prompt.text.push_str(&format!("- {id} / {status}：{}\n", result.as_deref().unwrap_or("pending")));
         }
     }
 
@@ -3431,9 +3478,14 @@ async fn execute_step_with_hooks(
                 "reason": if input.offered_tools.is_some() { "本轮只有思考。请在 content 中写出完整回答，或调用本轮提供的工具。" } else { "本轮没有收到可见正文。请在 content 中直接写下完整结论与自己选择的控制行。原生思考已经保留。" }
             }))))
         } else if let Some(tools) = &input.offered_tools {
+            let child_only = state
+                .plugin_context
+                .try_service::<crate::NativeChildService>()
+                .map(|service| service.child_only_tools())
+                .unwrap_or_default();
             crate::native_output::parse(step_id, outcome.result_ref.clone(), visible, &outcome, tools,
                 &crate::native_output::DecisionContext { channels: &state.channels, events: &input.events, store: &store,
-                    source: &input.context.source, wait: input.semantic_wait.as_ref().filter(|wait| wait.is_active()).map(|wait| wait.wait_id) },
+                    child_only: &child_only, source: &input.context.source, wait: input.semantic_wait.as_ref().filter(|wait| wait.is_active()).map(|wait| wait.wait_id) },
                 input.context.payload_layout.as_ref().is_some_and(|layout| layout.require_output_end))
                 .map(|mut output| { output.direct_input_ids.clone_from(&input.direct_input_ids); output })
         } else {
@@ -3485,10 +3537,8 @@ async fn execute_step_with_hooks(
                 })?;
             }
         }
-        // Dispositions and obligation origins may only name events this step
-        // actually selected, except that a redundant `[dispose]` targeting a
-        // real historical inbox event that is ALREADY settled on this agent is
-        // tolerated as a no-op instead of rejecting the entire step.
+        // dispose 仍须命中本轮输入，已经处置的历史事件可幂等忽略。
+        // 原生 obligation 已按调用核验来源，旧控制行也须遵守相同的历史边界。
         let selected_event_ids: Vec<String> = input
             .events
             .iter()
@@ -3528,11 +3578,12 @@ async fn execute_step_with_hooks(
                         serde_json::json!(spec.event_id),
                     )
                 }
-                OutputAction::Obligation { spec }
-                    if spec.origin_event_id.is_some_and(|origin|
-                        !input.events.iter().any(|event| event.event_id == origin)) =>
-                    ("obligation names an input event that was not selected into this step",
-                     "origin_event_id", serde_json::json!(spec.origin_event_id)),
+                OutputAction::Obligation { spec } if input.offered_tools.is_none() => {
+                    let Some(origin) = spec.origin_event_id else { continue };
+                    if input.events.iter().any(|event| event.event_id == origin)
+                        || store.obligation_origin_in_history(&input.context.source, origin)? { continue; }
+                    ("obligation origin is outside the sealed branch history", "origin_event_id", serde_json::json!(origin))
+                }
                 _ => continue,
             };
             let mut details = serde_json::Map::new();
@@ -3645,12 +3696,23 @@ async fn execute_step_with_hooks(
                     })
                 }
                 OutputAction::DelegateModel { spec } => {
+                    // 仅让出推理且终态回执明确允许时省略答复；读取证据失败仍保留原步。
+                    let allow_missing_answer = match (spec.continue_task_id, spec.owner_answer.as_deref()) {
+                        (Some(id), None) => {
+                            let previous = store.get_task(id).map_err(|e| ShenkoError::storage(e.to_string()))?;
+                            match previous {
+                                Some(task) if task.agent_id == state.agent_id => store.model_child_answer_optional(&task)?,
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
                     let prepared = input.provider_binding.as_ref()
                         .ok_or_else(|| anyhow::anyhow!("model child requires a sealed provider transport"))
                         .and_then(|binding| crate::model_child::prepare_model_delegation(
-                            &store, control.action_id, step_id, spec.as_ref(), binding,
+                            &store, control.action_id, &step, spec.as_ref(), binding,
                             input.child_provider_bindings.as_deref(),
-                            &step.software_generation,
+                            allow_missing_answer,
                         ));
                     Some(prepared.map_err(|error| ShenkoError::Protocol(
                         shenko_types::error::ProtocolError::new(
@@ -4099,6 +4161,10 @@ async fn execute_step_with_hooks(
         evidence_refs: vec![],
         successor_step_id: next_step_id,
     };
+    #[cfg(test)]
+    if let Ok(inject) = S1_DELEGATION_FAULT.try_get() {
+        inject(&mut decision.delegated_task_intents[0]);
+    }
     let decision_bytes = serde_json::to_vec(&decision)?;
     step.decision_ref = Some(seal_step_object(
         &store,
@@ -4313,11 +4379,22 @@ async fn execute_step_with_hooks(
 
             Ok(Some(receipt.commit_ref))
         }
+        Err(ShenkoError::Protocol(error)) if error.code == "CONTROL_PROTOCOL_INVALID" => {
+            // 仅局部候选 step 已标记 Committed。R0 使用 state.step 中原封不动的 ResultRecorded。
+            replace_rejected_output(state, input, model_output.as_deref().unwrap_or(""), error, cancel, hooks_ref).await?;
+            Ok(None)
+        }
         Err(e) => {
             warn!(seq, err=%e, "S1 commit failed");
             Err(e)
         }
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    // 只在当前 execute_step 封存决定前改变派生委派，保留已记录的模型结果。
+    static S1_DELEGATION_FAULT: fn(&mut shenko_types::subject::DelegationIntent);
 }
 
 #[cfg(test)]
@@ -4489,6 +4566,20 @@ fn reselect_unbindable(state: &mut SubjectLoopState, step: &SubjectStep, error: 
     reselect_inference(state, InferenceReselection::RejectedInput)
 }
 
+/// 本地观察只补充诊断，不能把 Unknown 改写为提供者的终局。
+fn record_lost_observation(state: &mut SubjectLoopState, evidence: &str) -> Result<(), ShenkoError> {
+    let request = state.step.active_request_id.ok_or_else(|| ShenkoError::conflict("missing retry request"))?;
+    let reason = match state.store.broker_observation(&state.head.branch_id, request) {
+        Ok(Some(message)) => format!("{message} ({evidence})"),
+        Ok(None) => evidence.to_owned(),
+        Err(error) => {
+            tracing::warn!(%request, %error, "broker observation unavailable; retaining request evidence");
+            evidence.to_owned()
+        }
+    };
+    record_retry(state, InferenceRetryFact::DispatchLost { reason })
+}
+
 fn record_retry(state: &mut SubjectLoopState, fact: InferenceRetryFact) -> Result<(), ShenkoError> {
     let request_id = state
         .step
@@ -4614,9 +4705,7 @@ fn admit_model_result(
         InferenceStatus::Failed if result.termination.kind == TerminationKind::Unknown => {
             // 本地观察已结束，远端结果仍未知；保留原始观察证据，恢复时重新核对该请求的回执。
             let evidence = result.unknown_outcome_evidence();
-            record_retry(state, InferenceRetryFact::DispatchLost {
-                reason: format!("local observation ended without a conclusive provider outcome: {evidence}"),
-            })?;
+            record_lost_observation(state, &evidence)?;
             return Err(ShenkoError::other(format!(
                 "model outcome unknown ({evidence}); this step's output is not applied and its inputs stay pending until the original dispatch is reconciled"
             )));
@@ -4828,18 +4917,15 @@ fn recover_awaiting_model(
             state.step = step.clone();
             return Ok(AwaitingRecovery::Adopted { output, stop_reason });
         }
+        record_lost_observation(state, &result.unknown_outcome_evidence())?;
+        return Ok(AwaitingRecovery::RetryRecorded);
     }
     // Only an Armed row proves the dispatch boundary never passed. Terminal
     // records carrying Unknown remain uncertain, just like Dispatched rows.
     if attempt.state != SubjectRequestState::Armed {
         // The outcome is unknown. The spent send stays armed and unsettled,
         // and the next attempt gets a NEW request identity.
-        record_retry(
-            state,
-            InferenceRetryFact::DispatchLost {
-                reason: "the original request left the process without terminal evidence".into(),
-            },
-        )?;
+        record_lost_observation(state, "the original request left the process without terminal evidence")?;
         return Ok(AwaitingRecovery::RetryRecorded);
     }
     // The request provably never dispatched: the send boundary never

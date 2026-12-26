@@ -30,9 +30,9 @@ fn previous_error(store: &Store, channels: &ChannelRegistry, native: &Arc<Native
             arguments: json!({"op":"list","limit":4}).to_string() }], raw_response: "{}".into(), usage: None,
     };
     let source = SubjectContextRef { scope_id, source_commit_seq: 0, leaf_seq: None, input_raw_event_ids: vec![],
-        window_id: EntityId::new(), window_generation: 0, model_generation: 0, execution_revision: None };
+        window_id: EntityId::new(), window_generation: 0, model_generation: 0, execution_revision: None, execution_bindings: None };
     let output = native_output::parse(EntityId::new(), raw, "", &outcome, &tools,
-        &DecisionContext { channels, wait: None, events: &[], store, source: &source }, false)?;
+        &DecisionContext { channels, child_only: &native.child_only_tools(), wait: None, events: &[], store, source: &source }, false)?;
     let OutputAction::ToolError { reason } = &output.controls[0].action else { anyhow::bail!("失效名称发生了调用") };
     Ok(reason.clone())
 }

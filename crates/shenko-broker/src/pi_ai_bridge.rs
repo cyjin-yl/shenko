@@ -459,7 +459,10 @@ impl PiAiBridgeProvider {
             .take()
             .ok_or_else(|| anyhow!("pi-ai bridge stderr pipe unavailable"))?;
 
-        let mut progress = crate::compat::StreamProgressDeadline::new(Some(Duration::from_millis(self.config.timeout_ms)));
+        let window = Duration::from_millis(self.config.timeout_ms);
+        let mut progress = crate::compat::StreamProgressDeadline::new(if publisher.is_some() {
+            crate::compat::stream_idle_window(Some(window))
+        } else { window });
         progress.wait(async {
             stdin.write_all(serialized_request.as_bytes()).await?;
             stdin.write_all(b"\n").await?;

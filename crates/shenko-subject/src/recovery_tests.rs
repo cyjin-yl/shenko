@@ -35,6 +35,11 @@ fn fixture() -> (PathBuf, Arc<Store>, EntityId) {
     let dir = std::env::temp_dir().join(format!("shenko-recovery-{}", EntityId::new()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+    let agent = initialize_subject(&store);
+    (dir, store, agent)
+}
+
+fn initialize_subject(store: &Store) -> EntityId {
     let agent = EntityId::new();
     let genesis_id = EntityId::new();
     let first_id = EntityId::new();
@@ -104,7 +109,7 @@ fn fixture() -> (PathBuf, Arc<Store>, EntityId) {
     store
         .initialize_genesis(&genesis, &head, &first, &root_task)
         .unwrap();
-    (dir, store, agent)
+    agent
 }
 
 fn state(
@@ -1558,8 +1563,10 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
     assert_eq!(prepared.context.source.input_raw_event_ids.len(), 1);
     let restaged = store
         .session_event(prepared.context.source.input_raw_event_ids[0])?
-        .context("the deferred original has a restaged raw event")?;
-    assert_ne!(restaged.event_id, first.event_id);
+        .context("the deferred original reuses its staged raw event")?;
+    // A deferred input carried into a later step references the original raw
+    // row instead of appending a duplicate `session_events` copy.
+    assert_eq!(restaged.event_id, first.event_id);
     assert_eq!(restaged.data, first.data);
     assert_eq!(
         store
@@ -2818,36 +2825,110 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     Ok(())
 }
 
+fn project_with_counter(
+    store: &Arc<Store>,
+    scope: EntityId,
+    count: impl Fn(&str) -> u32 + Send + Sync + 'static,
+) -> Result<crate::context_projection::StableProjection, ShenkoError> {
+    use crate::context_projection::{BoundedHistory, IDLE_CONTINUATION_PROMPT, PayloadProjectionOptions, project_payload_stable};
+    use shenko_context_policy::{CommittedWindow, StoreHistory, WindowLedger};
+    let history = StoreHistory::new(store.clone(), scope, Arc::new(count));
+    project_payload_stable(store, scope, (&CommittedWindow::genesis(), &WindowLedger::default()),
+        &BoundedHistory::capture(&history)?, "fixture".into(), &[], PayloadProjectionOptions {
+            caps: None, max_tokens: Some(10), idle_text: Some(IDLE_CONTINUATION_PROMPT),
+            message_timestamps: true, native_history_reasoning: false, native_history_tools: false,
+            max_fresh_input_tokens: None,
+        })
+}
+
+#[tokio::test]
+async fn unrelated_execution_writes_allow_projection_and_s0() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let scope = EntityId(subject.head.branch_id.0);
+    let referenced = EntityId::new();
+    store.append_subject_raw_fact(&subject.head, EntityId::new(), "tool_call", &serde_json::json!({
+        "v":1, "text":"pending", "call_id":"provider-id", "intent_id":referenced, "tool":"fixture"
+    }))?;
+    let other = EntityId::new();
+    let task = EntityId::new();
+    let operation = EntityId::new();
+    let path = dir.join("store.db");
+    let conn = rusqlite::Connection::open(&path)?;
+    conn.execute("INSERT INTO subject_intents(intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,created_seq,updated_seq)
+        VALUES(?1,?2,?3,'delegation','fixture','{}','fixture','ready',1,1)",
+        [task.to_string(), EntityId::new().to_string(), other.to_string()])?;
+    conn.execute("INSERT INTO tasks(task_id,data,updated_commit_seq) VALUES(?1,'{}',1)", [task.to_string()])?;
+    conn.execute("INSERT INTO operations(operation_id,data,updated_commit_seq) VALUES(?1,?2,1)",
+        [operation.to_string(), serde_json::json!({"task_id":task}).to_string()])?;
+    conn.execute("INSERT INTO task_results(result_id,task_id,agent_id,kind,data,commit_seq) VALUES(?1,?2,?3,'native_child','{}',1)",
+        [EntityId::new().to_string(), task.to_string(), other.to_string()])?;
+    let advance = move || {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        for _ in 0..8 {
+            for sql in [
+                "UPDATE subject_intents SET revision=revision+1 WHERE intent_id=?1",
+                "UPDATE tasks SET record_revision=record_revision+1 WHERE task_id=?1",
+                "UPDATE operations SET record_revision=record_revision+1 WHERE json_extract(data,'$.task_id')=?1",
+                "UPDATE task_results SET commit_seq=commit_seq+1 WHERE task_id=?1",
+            ] {
+                assert_eq!(conn.execute(sql, [task.to_string()]).unwrap(), 1);
+            }
+        }
+    };
+    // 在读取原件时交错写入，避免依赖线程调度或投影耗时。
+    let quiet = project_with_counter(&store, scope, shenko_context_policy::estimate_tokens)?;
+    let before = store.context_execution_changes(None)?.0;
+    let write = advance.clone();
+    let racing = project_with_counter(&store, scope, move |text| {
+        write();
+        shenko_context_policy::estimate_tokens(text)
+    });
+    assert!(store.context_execution_changes(None)?.0 >= before + 32);
+    let step = sealed_preparing_step(&mut subject, &[], false);
+    advance();
+    let admission = store.upsert_step(&step, &subject.head, RecordRevision(0));
+    assert!(racing.is_ok() && admission.is_ok(), "projection={:?}, S0={admission:?}", racing.as_ref().err());
+    assert_eq!(serde_json::to_vec(&quiet.payload)?, serde_json::to_vec(&racing?.payload)?);
+    subject.step = step;
+    commit_output(&store, &mut subject, 1, &[], "完成。").await;
+    assert_eq!(store.load_subject(agent)?.0.committed_step_no, 1);
+    Ok(())
+}
+
+#[test]
+fn newly_bound_intent_and_legacy_watermark_reject_stale_s0() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let intent = EntityId::new();
+    store.append_subject_raw_fact(&subject.head, EntityId::new(), "tool_call", &serde_json::json!({
+        "v":1, "call_id":"provider-id", "intent_id":intent, "tool":"fixture"
+    }))?;
+    let step = sealed_preparing_step(&mut subject, &[], false);
+    let mut legacy = super::frozen_input(&store, &step)?;
+    assert_eq!(legacy.context.source.execution_bindings.take(), Some([intent.to_string()].into()));
+    let mut old_step = step.clone();
+    old_step.input_plan_ref = Some(super::seal_step_object(&store, step.step_no,
+        &serde_json::to_vec(&legacy)?, "application/json", "input_plans", "subject_step_input", 14)?);
+    // 只有水位线的旧计划仍必须拒绝无关的执行写入。
+    let mut batch = shenko_types::store::WriteBatch::new();
+    batch.operation_upserts.push(fixture_operation_record(&store, EntityId::new(), subject.head.committed_at)?);
+    store.commit(batch)?;
+    assert!(matches!(store.upsert_step(&old_step, &subject.head, RecordRevision(0)),
+        Err(ShenkoError::ResnapshotRequired { reason }) if reason.contains("execution facts")));
+    // 首次写入的新操作通过 task_id 命中已投影的意图，operation_id 和提供者 ID 均不同。
+    let mut operation = fixture_operation_record(&store, EntityId::new(), subject.head.committed_at)?;
+    operation.task_id = intent;
+    let mut batch = shenko_types::store::WriteBatch::new();
+    batch.operation_upserts.push(operation);
+    store.commit(batch)?;
+    assert!(matches!(store.upsert_step(&step, &subject.head, RecordRevision(0)),
+        Err(ShenkoError::ResnapshotRequired { reason }) if reason.contains("execution facts")));
+    Ok(())
+}
+
 #[test]
 fn execution_commit_during_projection_is_rejected() {
-    struct MutatingHistory {
-        inner: shenko_context_policy::StoreHistory,
-        store: Arc<Store>,
-        mutation: std::sync::Mutex<Option<shenko_types::store::WriteBatch>>,
-    }
-    impl shenko_context_policy::HistorySource for MutatingHistory {
-        fn read_range(
-            &self,
-            from: u64,
-            to: u64,
-        ) -> Result<Vec<shenko_context_policy::HistoryItem>, shenko_context_policy::StorageError>
-        {
-            if let Some(batch) = self.mutation.lock().unwrap().take() {
-                self.store.commit(batch).unwrap();
-            }
-            self.inner.read_range(from, to)
-        }
-        fn read_event(
-            &self,
-            id: EntityId,
-        ) -> Result<Option<shenko_context_policy::HistoryItem>, shenko_context_policy::StorageError>
-        {
-            self.inner.read_event(id)
-        }
-        fn leaf_seq(&self) -> Result<Option<u64>, shenko_context_policy::StorageError> {
-            self.inner.leaf_seq()
-        }
-    }
     let (_dir, store, agent) = fixture();
     let (head, _) = store.load_subject(agent).unwrap();
     let scope = EntityId(head.branch_id.0);
@@ -2878,34 +2959,17 @@ fn execution_commit_during_projection_is_rejected() {
     store.commit(batch).unwrap();
     let before = store.current_commit_seq().unwrap();
     let revision = store.context_execution_changes(None).unwrap().0;
-    let history = MutatingHistory {
-        inner: shenko_context_policy::StoreHistory::new(
-            store.clone(),
-            scope,
-            Arc::new(shenko_context_policy::estimate_tokens),
-        ),
-        store: store.clone(),
-        mutation: std::sync::Mutex::new(Some(shenko_types::store::WriteBatch::new())),
+    let project = |batch| {
+        let mutation = std::sync::Mutex::new(Some(batch));
+        let writer = store.clone();
+        project_with_counter(&store, scope, move |text| {
+            if let Some(batch) = mutation.lock().unwrap().take() {
+                writer.commit(batch).unwrap();
+            }
+            shenko_context_policy::estimate_tokens(text)
+        })
     };
-    let window = shenko_context_policy::CommittedWindow::genesis();
-    let project = || crate::context_projection::project_payload_stable(
-        &store,
-        scope,
-        (&window, &shenko_context_policy::WindowLedger::default()),
-        &history,
-        "fixture".into(),
-        &[],
-        crate::context_projection::PayloadProjectionOptions {
-            caps: None,
-            max_tokens: Some(10),
-            idle_text: Some(crate::context_projection::IDLE_CONTINUATION_PROMPT),
-            message_timestamps: true,
-            native_history_reasoning: false,
-            native_history_tools: false,
-            max_fresh_input_tokens: None,
-        },
-    );
-    project().expect("a concurrent log-only commit must not invalidate the projection");
+    project(shenko_types::store::WriteBatch::new()).expect("a concurrent log-only commit must not invalidate the projection");
     assert_eq!(store.current_commit_seq().unwrap(), before + 1);
     assert_eq!(store.context_execution_changes(None).unwrap().0, revision);
 
@@ -2920,8 +2984,7 @@ fn execution_commit_during_projection_is_rejected() {
     operation.outcome = Some(shenko_types::operation::OperationOutcome::Succeeded);
     operation.effect_status = shenko_types::operation::EffectStatus::Complete;
     batch.operation_upserts.push(operation);
-    *history.mutation.lock().unwrap() = Some(batch);
-    let error = project().err().expect("the referenced call resolved mid-projection");
+    let error = project(batch).err().expect("the referenced call resolved mid-projection");
     assert!(matches!(error, ShenkoError::ResnapshotRequired { .. }));
     // The mutation really landed: both the log and the clock advanced.
     assert_eq!(store.current_commit_seq().unwrap(), before + 1);
@@ -3060,6 +3123,7 @@ fn legacy_plan_without_watermark_keeps_the_global_equation() {
     // Downgrade the sealed plan to the legacy shape: no execution watermark.
     let mut legacy = serde_json::to_value(super::frozen_input(&store, &step).unwrap()).unwrap();
     legacy["context"].as_object_mut().unwrap().remove("obligation_frontier_digest");
+    legacy["context"]["source"].as_object_mut().unwrap().remove("execution_bindings");
     legacy["context"]["source"]
         .as_object_mut()
         .unwrap()
@@ -4530,6 +4594,7 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         let mut legacy_parent = serde_json::to_value(&parent)?;
         legacy_parent["context"].as_object_mut().unwrap().remove("obligation_frontier_digest");
         legacy_parent["context"]["source"].as_object_mut().unwrap().remove("execution_revision");
+        legacy_parent["context"]["source"].as_object_mut().unwrap().remove("execution_bindings");
         legacy_parent["context"]["payload_layout"].as_object_mut().unwrap().remove("fresh_input_tokens");
         legacy_parent["context"]["capabilities"]["max_context_tokens"] =
             serde_json::json!(advertised_for(legacy_limit, 64));
@@ -5922,6 +5987,7 @@ pub(super) fn assert_native_result_retains(
             .as_deref()
             .expect("a native step seals the tools it offered"),
         &crate::native_output::DecisionContext {
+            child_only: &[],
             channels: &subject.channels,
             events: &input.events,
             store,
@@ -5971,6 +6037,7 @@ fn recorded_decision_output(
         &outcome,
         input.offered_tools.as_deref().unwrap(),
         &crate::native_output::DecisionContext {
+            child_only: &[],
             channels: &subject.channels,
             events: &input.events,
             store,
@@ -6177,7 +6244,7 @@ async fn unselected_disposition_preserves_evidence_and_reopens_a_correction() {
 }
 
 #[tokio::test]
-async fn unselected_obligation_origin_preserves_evidence_and_reopens_correction() {
+async fn unknown_disposition_preserves_evidence_and_reopens_correction() {
     let (dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent).unwrap();
     let cancelled = tokio_util::sync::CancellationToken::new();
@@ -6186,9 +6253,8 @@ async fn unselected_obligation_origin_preserves_evidence_and_reopens_correction(
         .await
         .unwrap();
     let raw = format!(
-        "[remember] this rejected decision must not save memory\n[obligation] {}",
-        serde_json::json!({"description":"Wait for the original task result",
-            "origin_event_id":EntityId::new()})
+        "[remember] this rejected decision must not save memory\n[dispose] {}",
+        serde_json::json!({"event_id":EntityId::new(),"disposition":"acknowledged"})
     );
     let rejected_id = record_result(&store, &mut subject, &raw);
     let rejected = subject.step.clone();
@@ -6983,6 +7049,92 @@ impl shenko_kernel::task::NativeTaskHandler for GatedHandler {
         );
         Ok(operation)
     }
+}
+
+#[tokio::test]
+async fn dispatcher_reconciles_superseded_native_completion_without_replaying_e1() -> anyhow::Result<()> {
+    use shenko_types::authority::*;
+    use tokio_util::sync::CancellationToken;
+
+    struct RacingAuthority {
+        stamp: CommitAuthorityStamp,
+        completions: parking_lot::Mutex<Vec<CommitAdmission>>,
+        displaced_claim: std::sync::atomic::AtomicBool,
+    }
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    impl CommitAuthorityProvider for RacingAuthority {
+        fn source_id(&self) -> &str { &self.stamp.source_id }
+        fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+            let mut completions = self.completions.lock();
+            // 执行线程留下已有 E1 的任务。同步恢复时，先让普通 claim 失效，
+            // 再让已封存的 T2 失效，最后一次结算才能成功。
+            if admission.conflict_key.contains("/claim/") && !completions.is_empty()
+                && !self.displaced_claim.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(admission_superseded("settlement claim lost its predecessor"));
+            }
+            if admission.conflict_key.contains("/complete/") {
+                completions.push(admission.clone());
+                if completions.len() <= 2 {
+                    return Err(admission_superseded("ancestor revision was consumed"));
+                }
+            }
+            Ok(None)
+        }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(Guard(self.stamp.clone())))
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let service = Arc::new(crate::NativeChildService::new(store.clone(), subject.head.software_generation.clone()));
+    service.install(Arc::new(GatedHandler { store: store.clone(), started: Default::default(),
+        release: Default::default(), hold_reconcile: false }))?;
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    commit_output(&store, &mut subject, 1, &[], "[delegate:cognition.unit.read:1] {}\n委派。").await;
+    let task = store.native_task_candidates_after(None, 1)?[0].1.task_id;
+    let head = store.load_subject(agent)?.0;
+    let source = Arc::new(RacingAuthority {
+        stamp: CommitAuthorityStamp {
+            source_id: "completion race".into(), holder_id: EntityId::new(), subject_id: agent,
+            branch_id: head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"race"),
+        },
+        completions: Default::default(), displaced_claim: Default::default(),
+    });
+    store.attach_commit_authority(source.clone())?;
+    store.activate_runtime_authority(&head)?;
+    store.start_subject_dispatcher()?;
+    let cancel = CancellationToken::new();
+    let dispatcher = crate::dispatch::run_committed_dispatcher(store.clone(), service, agent,
+        None, CancellationToken::new(), cancel.clone(), || true);
+    let observe = async {
+        loop {
+            if let Some(result) = store.native_task_result(task)? {
+                cancel.cancel();
+                return anyhow::Ok(result);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        }
+    };
+    let ((), result) = tokio::time::timeout(std::time::Duration::from_secs(12), async {
+        tokio::try_join!(dispatcher, observe)
+    }).await??;
+    assert!(source.displaced_claim.load(std::sync::atomic::Ordering::SeqCst));
+    let completions = source.completions.lock();
+    assert_eq!(completions.len(), 3);
+    assert_ne!(completions[1].action_id, completions[2].action_id);
+    assert_eq!(completions[0].operation_id, Some(result.operation_id));
+    let attempts = store.external_operation_attempts(result.operation_id)?;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(completions[0].attempt_id, Some(attempts[0].attempt_id));
+    let receipts = store.external_operation_evidence(result.operation_id)?;
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].receipt_id, result.receipt_id);
+    Ok(())
 }
 
 #[tokio::test]
@@ -11819,6 +11971,7 @@ async fn participation_speak_accepts_post_listen_history_invitation_and_rejects_
     let sealed = super::frozen_input(&store, &subject.step).unwrap();
     let tools = crate::native_output::catalog(&subject).unwrap();
     let ctx = crate::native_output::DecisionContext {
+        child_only: &[],
         channels: &subject.channels,
         wait: None,
         events: &sealed.events,
@@ -11922,6 +12075,7 @@ async fn semantic_wait_start_rejection_discloses_active_wait_details() {
     let sealed = super::frozen_input(&store, &subject.step).unwrap();
     let tools = crate::native_output::catalog(&subject).unwrap();
     let ctx = crate::native_output::DecisionContext {
+        child_only: &[],
         channels: &subject.channels,
         wait: Some(active.wait_id),
         events: &sealed.events,
@@ -12311,5 +12465,103 @@ async fn identity_tool_full_echo_provenance_history_and_restore_non_blocking() {
     assert_eq!(
         restore_result["evidence"]["current"]["personality"],
         serde_json::json!("温和直接")
+    );
+}
+
+#[tokio::test]
+async fn obligation_branch_history_scoped_refusal_child_hints_and_cancel_cleanup() {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher().unwrap();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let service = Arc::new(crate::NativeChildService::new(
+        store.clone(),
+        subject.head.software_generation.clone(),
+    ));
+    service
+        .install(Arc::new(GatedHandler {
+            store: store.clone(),
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            hold_reconcile: false,
+        }))
+        .unwrap();
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let open = tokio_util::sync::CancellationToken::new();
+
+    // Step 1 commits with an incoming user event `historical` and delegates one child task.
+    let historical = message("please check logs later");
+    execute_step(1, std::slice::from_ref(&historical), &mut subject, &cancelled)
+        .await
+        .unwrap();
+    let delegate_tool = shenko_types::tool::provider_tool_name("task", "cognition.unit.read", 1);
+    let step1_body = chat_body(
+        "Noted.",
+        &[
+            (
+                "dispose",
+                serde_json::json!({"event_id": historical.event_id, "disposition": "acknowledged"}),
+            ),
+            (&delegate_tool, serde_json::json!({"hold": true})),
+        ],
+    );
+    record_result_with_response(&store, &mut subject, "Noted.", &step1_body);
+    execute_step(1, std::slice::from_ref(&historical), &mut subject, &open)
+        .await
+        .unwrap();
+    let delegated_task_id = store
+        .native_task_candidates_after(None, 8)
+        .unwrap()
+        .pop()
+        .expect("delegated child task")
+        .1
+        .task_id;
+
+    // 历史原件和源收件 ID 都可以引用。无效的第三项不能撤销同批义务和取消操作。
+    execute_step(2, &[], &mut subject, &cancelled).await.unwrap();
+    let frozen = super::frozen_input(&store, &subject.step).unwrap();
+    let raw = store.first_subject_input(agent, historical.event_id).unwrap().unwrap();
+    let bad_origin = EntityId::new();
+    let cancel_step_id = subject.step.step_id;
+    let body = chat_body("继续。", &[
+        ("obligation", serde_json::json!({"description":"核对原话", "origin_event_id":raw.event_id})),
+        ("obligation", serde_json::json!({"description":"后续跟进", "origin_event_id":historical.event_id})),
+        ("obligation", serde_json::json!({"description":"无效来源", "origin_event_id":bad_origin})),
+        ("task_cancel", serde_json::json!({"task_id":delegated_task_id, "reason":"已不需要"})),
+    ]);
+    assert!(!store.obligation_origin_in_history(&shenko_store::raw_session::SubjectContextRef {
+        leaf_seq: None, ..frozen.context.source.clone()
+    }, raw.event_id).unwrap());
+    record_result_with_response(&store, &mut subject, "继续。", &body);
+    execute_step(2, &[], &mut subject, &open).await.unwrap();
+    let obligations = store.open_subject_obligations(agent).unwrap();
+    assert_eq!(obligations.len(), 2);
+    for id in [raw.event_id, historical.event_id] {
+        assert!(obligations.iter().any(|o| o.origin_event_id == Some(id)));
+    }
+    let events = store.session_events_range(frozen.context.source.scope_id, 0, i64::MAX).unwrap();
+    assert!(events.iter().any(|e| e.event_type == "tool_result" && e.data.contains(&bad_origin.to_string())));
+    let hint = crate::native_output::unoffered_tool_hint("task_fixture_read_2_c6996434629b6490",
+        &[], &[("fixture.read".into(), 2)]).expect("child-only grant hint");
+    assert!(hint.contains("model.child") && hint.contains("fixture.read") && hint.contains("definition_version"));
+    let cancel_intent = store
+        .committed_intents(Some("task_cancel"), Some("settled"), 8)
+        .unwrap()
+        .pop()
+        .expect("settled task_cancel intent");
+    assert_eq!(subject.head.committed_step_id, Some(cancel_step_id));
+    // Step 3 (immediately after cancel step): settled receipt shown once.
+    let prompt_step3 = super::build_system_prompt(&subject, &[], &[]);
+    assert!(prompt_step3.contains(&cancel_intent.intent_id.to_string()));
+    // Commit step 3, then on step 4 the settled cancel intent no longer lingers in prompt.
+    execute_step(3, &[], &mut subject, &cancelled).await.unwrap();
+    let step3_body = chat_body("Moving on.", &[]);
+    record_result_with_response(&store, &mut subject, "Moving on.", &step3_body);
+    execute_step(3, &[], &mut subject, &open).await.unwrap();
+    let prompt_step4 = super::build_system_prompt(&subject, &[], &[]);
+    assert!(
+        !prompt_step4.contains(&cancel_intent.intent_id.to_string()),
+        "settled cancel intent must not linger in projected prompt: {prompt_step4}"
     );
 }

@@ -27,7 +27,7 @@ use shenko_types::ids::EntityId;
 use shenko_types::object::ObjectRef;
 
 use crate::history::{
-    CallBaseline, CallComparison, CallStatus, HistoryItem, HistorySource, ItemKind, ItemRef, NativeExchange,
+    CallBaseline, CallComparison, CallStatus, HistoryImage, HistoryItem, HistorySource, ItemKind, ItemRef, NativeExchange,
     NativeToolFact, StorageError, restore_spans,
 };
 use crate::notes::{
@@ -228,6 +228,17 @@ impl StoreHistory {
         self
     }
 
+    /// 返回该分支截至投影叶子的执行依赖，包括祖先、可能需要恢复的压缩区间，
+    /// 以及尚未写入执行证据的调用。共享索引可被准备线程推进到更晚的叶子。
+    pub fn execution_bindings(&self, through: u64) -> Result<BTreeSet<String>, StorageError> {
+        let mut index = self.cache.inner.lock();
+        self.advance(&mut index, through)?;
+        Ok(index.by_binding.iter()
+            .filter(|(_, seqs)| seqs.first().is_some_and(|seq| *seq <= through))
+            .map(|(binding, _)| binding.clone())
+            .collect())
+    }
+
     /// Bring the shared call index up to `through` and refresh the statuses
     /// whose bindings changed since the last read. A failed read can leave a
     /// page half-indexed (occurrences and unit components past `leaf`), so
@@ -287,8 +298,12 @@ impl StoreHistory {
                 payload.evidence = None;
                 item.text = String::new();
                 item.tokens = 0;
-                if let Some(binding) = payload.intent_id.as_ref().or(payload.operation_id.as_ref()) {
-                    index.by_binding.entry(binding.clone()).or_default().push(item.at.seq);
+                // 与 call_status 的读取顺序一致。意图同时是任务键，operations
+                // 触发器会同时标记任务键和操作键。提供者的 call_id 只用于配对。
+                if let Some(binding) = payload.intent_id.as_ref().or(payload.operation_id.as_ref())
+                    .and_then(|id| id.parse::<EntityId>().ok())
+                {
+                    index.by_binding.entry(binding.to_string()).or_default().push(item.at.seq);
                 }
                 index.index_occurrence(&item);
                 index.calls.insert(item.at.seq, IndexedCall { scope, payload, item });
@@ -362,6 +377,62 @@ impl StoreHistory {
         })
     }
 
+    // 只接受原始事件的结构化附件，不解释对话文字中的 URL、路径或摘要。
+    fn images(&self, kind: &ItemKind, inbox: Option<&serde_json::Value>) -> Vec<HistoryImage> {
+        use shenko_store::web_attachment::{MAX_WEB_ATTACHMENTS, WebAttachment};
+        use shenko_types::channel::ChannelEnvelope;
+        let Some(event) = inbox else { return Vec::new() };
+        let Some(payload) = event.get("payload") else { return Vec::new() };
+        let mut images = Vec::new();
+        let mut add = |reference: WebAttachment| {
+            if images.len() == MAX_WEB_ATTACHMENTS { return; }
+            let store = self.store.clone();
+            images.push(HistoryImage::new(reference.digest.clone(), reference.bytes,
+                move |limit| store.web_attachment_prefix(&reference, limit).ok()));
+        };
+        if matches!(kind, ItemKind::User)
+            && event.get("source").and_then(|v| v.as_str()) == Some(shenko_store::web_input::WEB_INPUT_SOURCE)
+        {
+            if let Some(refs) = payload.get("attachment_refs").and_then(|v| v.as_array()) {
+                for value in refs.iter().take(MAX_WEB_ATTACHMENTS) {
+                    if let Ok(reference) = WebAttachment::deserialize(value)
+                        && reference.validate().is_ok() && reference.is_image() { add(reference); }
+                }
+            }
+            return images;
+        }
+        let mut object = |o: ObjectRef| add(WebAttachment {
+            digest: o.digest, bytes: o.bytes, name: String::new(), media_type: o.media_type,
+        });
+        match kind {
+            ItemKind::User if payload.get("attachments").is_some() => {
+                if let Ok(envelope) = ChannelEnvelope::deserialize(payload) {
+                    for attachment in envelope.attachments.into_iter().take(MAX_WEB_ATTACHMENTS) {
+                        let Some(original) = attachment.object else { continue };
+                        if !attachment.perceived.is_empty() {
+                            for image in attachment.perceived.into_iter().flat_map(|p| p.images).take(MAX_WEB_ATTACHMENTS) {
+                                object(image);
+                            }
+                        } else if attachment.kind.eq_ignore_ascii_case("image")
+                            || attachment.mime.as_deref().unwrap_or(&original.media_type).starts_with("image/") {
+                            object(original);
+                        }
+                    }
+                }
+            }
+            ItemKind::ToolResult { .. } => {
+                if let Some(refs) = payload.pointer("/result/observation/images")
+                    .or_else(|| payload.pointer("/result/images")).and_then(|v| v.as_array()) {
+                    for value in refs.iter().take(MAX_WEB_ATTACHMENTS) {
+                        if let Ok(image) = ObjectRef::deserialize(value) { object(image); }
+                    }
+                }
+            }
+            _ => {}
+        }
+        images
+    }
+
     fn item(&self, event: StoredSessionEvent) -> Result<HistoryItem, StorageError> {
         let seq = u64::try_from(event.seq)
             .map_err(|_| StorageError(format!("event {} has negative seq", event.event_id)))?;
@@ -369,6 +440,7 @@ impl StoreHistory {
             let text = runtime_error_projection(&event.data);
             let tokens = (self.count)(&text);
             return Ok(HistoryItem {
+                images: Vec::new(),
                 native_tool: None,
                 assistant_request: None,
                 operation_id: None,
@@ -385,6 +457,7 @@ impl StoreHistory {
         // raw data verbatim under a versioned Other kind.
         if let Some(v) = payload.v.filter(|v| *v > PAYLOAD_VERSION) {
             return Ok(HistoryItem {
+                images: Vec::new(),
                 native_tool: None, assistant_request: None, operation_id: None,
                 conversation_key: None,
                 at: ItemRef { seq, event_id: event.event_id },
@@ -452,6 +525,7 @@ impl StoreHistory {
         };
         let tokens = (self.count)(&text);
         Ok(HistoryItem {
+            images: self.images(&kind, payload.inbox_event.as_ref()),
             native_tool, assistant_request, operation_id, conversation_key,
             at: ItemRef { seq, event_id: event.event_id },
             kind,
@@ -1830,7 +1904,7 @@ mod projection_index_tests {
             } else {
                 ItemKind::ToolResult { call_id, status }
             };
-            let item = HistoryItem { native_tool: None, assistant_request: None, operation_id: None,
+            let item = HistoryItem { images: Vec::new(), native_tool: None, assistant_request: None, operation_id: None,
                 conversation_key: None,
                 at: ItemRef { seq, event_id: EntityId::new() }, kind, text: String::new(), tokens: 0 };
             index.index_occurrence(&item);

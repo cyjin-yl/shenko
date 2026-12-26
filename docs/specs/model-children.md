@@ -78,7 +78,13 @@ child 运行永远有界，三条预算同时生效（`ModelChildBudget`）：
 | `budget` | 本运行的有限预算 | 可空；缺省 = 由 `max_tokens` 推导 |
 | `reply_grant` | 外发授权（目标、消息类型、有效期） | 可空；缺省 = 该 child 完全不能外发 |
 | `continue_task_id` | 继续先前某次 child 运行 | 可空；见 [§6](subject-runtime.md#spec-6) |
-| `owner_answer` | owner 对该 child 提问的回答 | 与 `continue_task_id` 同时出现 |
+| `owner_answer` | owner 对该 child 提问的回答 | 回答问题时与 `continue_task_id` 同时出现。让出推理后的例外见下文 |
+
+让出推理后，若同一主体的原任务有让出记录且没有撤销请求，原任务的封存终态为
+`cancelled`、没有待答问题，并且 `continuation` 指向原任务且明确给出
+`owner_answer_required=false`，续跑可以省略 `owner_answer`。主体预检和 S1 都核对这份回执。
+旧步从 `result_recorded` 继续使用原调用和 S0，仍按原任务的剩余额度一次扣账。
+`needs_decision` 仍须提供非空答复。
 
 **输出预算不是主体单步上限的函数。** 主体某一步的 `max_tokens`（S0 payload 的
 输出预算）不限制 child 的每步预算；`default_max_tokens` 只是未指定时的默认值，不是
@@ -313,7 +319,10 @@ child 的 `reply` 只有在它**确实被授予** `reply_grant` 时才会外发�
 的连接器账号；`ModelChildReplyGrant.account` 可以显式给出同一个账号，缺省（或空串）
 时用目标自己的账号。audience kind（`group`/`private`/`feishu-chat` …）只是"这个平台
 id 属于哪一类受众"，**永远不是账号**；把它当账号会让授权记录与实际投递账号不一致。
-显式账号与目标账号同时存在且不相等时，授权在冻结阶段被拒绝，不靠猜测定夺。
+显式账号与目标账号同时存在且不相等时，冻结阶段拒绝该调用，由模型自纠。
+S1 按原控制核对派生的 `reply_grant`。多出或缺少授权，或授权标识、任务、目的地、
+消息类型、回复事件、有效期任一绑定不一致时，S1 返回 `Conflict`，保留原 `ResultRecorded`
+和分支头，不退役原步、不创建委派、不扣续跑额度。
 
 授权里的目标是**版本化**的：`schema_version` 固定 2，`id` 是平台不透明字符串，`account`
 是账号命名空间（未知时留空字符串）。主体看到的委派语法给出的就是这个形状；未版本化

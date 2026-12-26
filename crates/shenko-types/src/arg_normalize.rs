@@ -74,6 +74,9 @@ fn visit(value: &mut Value, schema: &Value, depth: usize) {
                     *value = parsed;
                 }
             }
+            // 父对象已解包或恢复嵌套，只在此字段唯一的非空类型为布尔值时转换。
+            Some("boolean") if text.trim().eq_ignore_ascii_case("true") => *value = Value::Bool(true),
+            Some("boolean") if text.trim().eq_ignore_ascii_case("false") => *value = Value::Bool(false),
             Some("integer" | "number") => {
                 if let Ok(Value::Number(n)) = serde_json::from_str(text.trim())
                     && (n.is_u64() || n.is_i64() || (ty == Some("number") && text.contains(['.', 'e', 'E'])))
@@ -112,6 +115,8 @@ mod tests {
     fn unique_encodings_preserve_fields_and_precision() {
         let unit = json!({"type":"object","required":["id"],"properties":{
             "id":{"type":"integer"},"score":{"type":["null","number"]},
+            "quiet":{"type":"boolean"},"enabled":{"type":["null","boolean"]},
+            "literal":{"type":["boolean","string"]},
             "tags":{"type":"array","items":{"anyOf":[{"type":"string"},{"type":"integer"}]}}
         }});
         let schema = json!({"type":"object","properties":{"unit":unit}});
@@ -123,11 +128,14 @@ mod tests {
             normalize(&mut wrapped, &schema);
             assert_eq!(wrapped, json!({"unit":{"id":20,"tags":[1,2]}}));
         }
+        let mut flags = json!({"quiet":"True","enabled":"false","literal":"True"});
+        normalize(&mut flags, &unit);
+        assert_eq!(flags, json!({"quiet":true,"enabled":false,"literal":"True"}));
         let mut ambiguous = json!({"id":"20"});
         normalize(&mut ambiguous, &json!({"type":"object","properties":{"a":unit,"b":unit}}));
         assert_eq!(ambiguous, json!({"id":"20"}));
         for original in [json!({"id":"18446744073709551616"}), json!({"id":"1.2"}), json!({"id":"01"}),
-            json!({"input":{"unknown":true}}),json!({"id":3,"tags":false})] {
+            json!({"quiet":"1","enabled":"yes"}), json!({"input":{"unknown":true}}),json!({"id":3,"tags":false})] {
             let mut actual = original.clone();
             normalize(&mut actual, &unit);
             assert_eq!(actual, original);

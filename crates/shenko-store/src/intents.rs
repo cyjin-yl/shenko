@@ -33,6 +33,11 @@ CREATE TABLE IF NOT EXISTS subject_dispatch_owner(singleton INTEGER PRIMARY KEY 
 pub const RESOURCE_SHARE_CONTRACT: &str = "shenko.policy/resource-share/1";
 pub const TASK_CANCEL_CONTRACT: &str = "shenko.task-cancel/1";
 
+/// 冻结和 S1 核验使用同一授权身份，不能仅凭两个派生副本相等就接纳。
+pub fn model_child_reply_grant_id(task_id: EntityId, target_kind: &str) -> EntityId {
+    crate::derived_id("shenko.model-child.reply-grant", &[&task_id.to_string(), target_kind])
+}
+
 /// Read the selector identity without replacing any of the frozen transport,
 /// credential, revision or physical-resource fields. The broker owns the typed
 /// provider contract; Store compares the complete admitted JSON binding.
@@ -677,12 +682,50 @@ impl Store {
         }
     }
 
+    /// 只有让出推理后明确允许无答复续跑的原始终态回执才是例外。
+    /// S1 使用事务内读到的任务，不能再次取得 ledger 锁或改用当前运行时的配置。
+    pub fn model_child_answer_optional(&self, previous: &TaskRecord) -> Result<bool, ShenkoError> {
+        let TaskState::Terminal { outcome_ref } = &previous.state else { return Ok(false) };
+        if previous.kind != crate::external::MODEL_CHILD_KIND
+            || previous.abort_request.is_some()
+            || !previous.memos.contains_key(crate::child::NATIVE_GENERATION_YIELD)
+            || outcome_ref.codec.name != "model-child-result" || outcome_ref.codec.major != 1
+        {
+            return Ok(false);
+        }
+        let result = self.read_model_child_object(outcome_ref).map_err(crate::store::storage_error)?;
+        let id = serde_json::to_value(previous.task_id)?;
+        // model-child-result 在 termination != NeedsDecision 时顶层 question 恒为 null：
+        // 必须额外核对最后一步没有未投递的 ask、没有未结算或已送达未读对话，避免把问题吞掉。
+        let last_record_has_question = result["step_records"].as_array()
+            .and_then(|rows| rows.last())
+            .and_then(|row| row.get("question"))
+            .is_some_and(|q| !q.is_null());
+        let dialogue_clean = result["dialogue"]["undelivered"].as_array().is_some_and(|a| a.is_empty())
+            && result["dialogue"]["unsettled"].as_array().is_some_and(|a| a.is_empty());
+        Ok(result["schema_version"] == 1 && result["task_id"] == id
+            && result["termination"] == "cancelled"
+            && result.get("question").is_some_and(serde_json::Value::is_null)
+            && !last_record_has_question
+            && dialogue_clean
+            && result["continuation"]["continue_task_id"] == id
+            && result["continuation"]["owner_answer_required"] == false)
+    }
+
     fn validate_model_child_intent(
         &self, tx: &Transaction<'_>, head: &SubjectBranchHead, step: &SubjectStep,
         decision: &StepDecision, intent: &DelegationIntent, commit: CommitRef,
     ) -> Result<(), shenko_types::error::ShenkoError> {
-        use shenko_types::{error::ShenkoError, output::ModelChildBudget, output::OutputAction};
-        let invalid = || ShenkoError::conflict("model child is not bound to its authored control and exact S0 transport/budget");
+        use shenko_types::{
+            error::{ErrorScope, ProtocolError, RetryStrategy},
+            output::{ModelChildBudget, ModelChildContinuationError},
+        };
+        let reject = |reason: &str| ShenkoError::Protocol(ProtocolError::new(
+            "CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision,
+        ).with_details(serde_json::json!({"intent_id": intent.intent_id, "reason": reason})));
+        // 冻结契约内部不一致属于完整性/绑定异常，不是模型可自纠的参数错误：
+        // 保持严格 Conflict，不退役原步、不触发重新生成（避免确定性失配无限重烧 token）。
+        let invalid = || ShenkoError::conflict("model child frozen contract binding mismatch");
         let spec = decision.output.controls.iter().find_map(|control| {
             if control.action_id != intent.intent_id { return None; }
             match &control.action { OutputAction::DelegateModel { spec } => Some(spec.as_ref()), _ => None }
@@ -708,10 +751,10 @@ impl Store {
         let selected = match spec.profile_id.as_deref() {
             Some(profile_id) => {
                 if profile_id.trim().is_empty() || profile_id.len() > 512
-                    || profile_id.chars().any(char::is_control) { return Err(invalid()); }
-                frozen_routes.ok_or_else(invalid)?.iter()
+                    || profile_id.chars().any(char::is_control) { return Err(reject("profile_id_invalid")); }
+                frozen_routes.ok_or_else(|| reject("profile_not_in_frozen_routes"))?.iter()
                     .find(|binding| child_binding_profile_id(binding) == Some(profile_id))
-                    .ok_or_else(invalid)?
+                    .ok_or_else(|| reject("profile_not_in_frozen_routes"))?
             }
             None => plan.get("provider_binding").ok_or_else(invalid)?,
         };
@@ -725,22 +768,8 @@ impl Store {
         // Defaults do not cap an authored child request. Check its finite
         // budget here; actual provider/resource admission belongs to the broker.
         let budget = ModelChildBudget::resolve(spec);
-        if !budget.is_finite() || spec.max_tokens == 0 {
-            return Err(invalid());
-        }
-        if budget.max_total_tokens < spec.max_tokens {
-            return Err(invalid());
-        }
-        for tool in spec.tools_slice() {
-            if tool.kind.is_empty()
-                || tool.kind.len() > 128
-                || !tool.kind.bytes().all(|byte| {
-                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-')
-                })
-                || tool.definition_version == 0
-            {
-                return Err(invalid());
-            }
+        if !budget.is_finite() || spec.max_tokens == 0 || budget.max_total_tokens < spec.max_tokens {
+            return Err(reject("child_budget_invalid"));
         }
         let definition = intent.definition.as_ref().ok_or_else(invalid)?;
         let input = &definition.input;
@@ -760,27 +789,25 @@ impl Store {
         // A continued run may only continue a FINISHED model child of the
         // same subject. Its recorded transcript is reused, so the owner
         // answers a real question instead of starting a second discussion.
-        let mut continuation = None;
-        if let Some(continued) = spec.continue_task_id {
-            // S1 already holds ledger.conn. Read within its transaction;
-            // external_task would re-lock the same non-reentrant mutex.
+        let continuation = if let Some(continued) = spec.continue_task_id {
+            // S1 已持有账本锁，沿用当前事务读取，避免重新入锁。
             let previous = crate::child::read_task(tx, continued)
-                .map_err(|_| invalid())?
-                .ok_or_else(invalid)?;
-            if previous.kind != crate::external::MODEL_CHILD_KIND
-                || previous.agent_id != head.agent_id
-                || !previous.is_terminal()
-            {
-                return Err(invalid());
-            }
-            if spec.owner_answer.as_ref().map(|answer| answer.trim().is_empty()).unwrap_or(true)
-            {
-                return Err(invalid());
-            }
-            continuation = Some(previous);
-        } else if spec.owner_answer.is_some() {
-            return Err(invalid());
-        }
+                .map_err(crate::store::storage_error)?
+                .filter(|task| task.kind == crate::external::MODEL_CHILD_KIND
+                    && task.agent_id == head.agent_id && task.is_terminal())
+                .ok_or_else(|| reject("continue_target_not_terminal_model_child"))?;
+            Some(previous)
+        } else {
+            None
+        };
+        let allow_missing_answer = match continuation.as_ref() {
+            Some(previous) => self.model_child_answer_optional(previous)?,
+            None => false,
+        };
+        spec.validate_continuation_with(allow_missing_answer).map_err(|error| reject(match error {
+            ModelChildContinuationError::MissingAnswer => "owner_answer_required_for_continuation",
+            ModelChildContinuationError::MissingTask => "owner_answer_without_continue_task_id",
+        }))?;
         let mut resolved_spec = spec.clone();
         if resolved_spec.tools.is_none()
             && let Some(previous) = continuation.as_ref()
@@ -800,15 +827,19 @@ impl Store {
                 })
                 || tool.definition_version == 0
             {
-                return Err(invalid());
+                return Err(reject("tool_kind_invalid"));
             }
         }
         // The outbound authority of a child is exactly what the delegator
         // granted in the authored control. The contract binds it to the
         // child's own task identity.
-        let granted = match (&spec.reply_grant, &intent.reply_grant) {
-            (None, None) => None,
+        match (&spec.reply_grant, &intent.reply_grant) {
+            (None, None) => {}
             (Some(grant), Some(bound)) => {
+                // 只有作者给出的账号自相矛盾才可自纠。派生授权错配须保留原步。
+                if contract_schema != 2 && grant.contradicts_target_account() {
+                    return Err(reject("reply_grant_mismatch"));
+                }
                 let granted_account = match contract_schema {
                     2 => grant
                         .account
@@ -816,8 +847,7 @@ impl Store {
                         .unwrap_or_else(|| grant.target.kind.clone()),
                     _ => grant.account_namespace().to_string(),
                 };
-                if (contract_schema != 2 && grant.contradicts_target_account())
-                    || bound.task_id != intent.intent_id
+                if bound.task_id != intent.intent_id
                     || bound.target_provider != grant.target.channel
                     || bound.target_account != granted_account
                     || bound.target_conversation != grant.target.id.to_string()
@@ -825,15 +855,14 @@ impl Store {
                     || bound.expires_at != grant.expires_at
                     || bound.reply_to_event_id
                         != grant.reply_to_event_id.unwrap_or_else(EntityId::nil)
-                    || bound.grant_id == EntityId::nil()
+                    || bound.grant_id != model_child_reply_grant_id(intent.intent_id, &grant.target.kind)
                 {
                     return Err(invalid());
                 }
-                Some(bound.clone())
             }
             _ => return Err(invalid()),
-        };
-        let granted_value = serde_json::to_value(granted)?;
+        }
+        let granted_value = serde_json::to_value(&intent.reply_grant)?;
         // The FrozenStepInput plan reader follows the Subject's coordinated
         // schema cutover (11 -> 12). This line moves with it.
         if !crate::store::admitted_input_plan_schema(
@@ -859,7 +888,6 @@ impl Store {
             || intent.budget_hint.as_ref().and_then(|budget| budget.max_tokens) != Some(spec.max_tokens)
             || intent.budget_hint.as_ref().and_then(|budget| budget.max_duration_secs).is_some()
             || !intent.capabilities.is_empty()
-            || serde_json::to_value(&intent.reply_grant)? != granted_value
         {
             return Err(invalid());
         }
@@ -869,16 +897,17 @@ impl Store {
             let mut usage = self.model_child_budget_usage_tx(tx, &previous)
                 .map_err(crate::store::storage_error)?;
             usage.charge(&original_budget, budget.max_total_tokens, budget.max_tool_calls)
-                .map_err(|error| ShenkoError::Protocol(shenko_types::error::ProtocolError::new(
-                    "CONTROL_PROTOCOL_INVALID", shenko_types::error::ErrorScope::Request,
-                    shenko_types::error::RetryStrategy::NewRevision,
+                .map_err(|error| ShenkoError::Protocol(ProtocolError::new(
+                    "CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision,
                 ).with_details(serde_json::json!({
                     "intent_id": intent.intent_id, "continue_task_id": previous.task_id,
-                    "reason": error.to_string(),
+                    "reason": "continuation_budget_exceeded", "message": error.to_string(),
                 }))))?;
             let mut reservations = self.model_child_continuation_reservations_tx(tx, &previous)
                 .map_err(crate::store::storage_error)?;
-            if reservations.insert(intent.intent_id, budget).is_some() { return Err(invalid()); }
+            if reservations.insert(intent.intent_id, budget).is_some() {
+                return Err(reject("continuation_already_reserved"));
+            }
             previous.memos.insert(crate::model_child_budget::CONTINUATION_RESERVATIONS.into(),
                 serde_json::to_value(reservations)?);
             previous.record_revision = previous.record_revision.next();
@@ -1123,6 +1152,20 @@ impl Store {
             ORDER BY i.created_seq DESC,i.intent_id LIMIT ?3")?;
         let rows = query.query_map(params![branch.0.to_string(), RESOURCE_SHARE_CONTRACT, limit],
             |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 在分页之前限定分支及终态回执的展示范围，避免旧回执挤掉新请求。
+    pub fn projected_task_cancellations(&self, head: &shenko_types::subject::SubjectBranchHead, limit: u32)
+        -> Result<Vec<(String, String, Option<String>)>>
+    {
+        let conn = self.ledger.conn.lock();
+        let mut query = conn.prepare_cached("SELECT i.intent_id,i.state,i.result_ref FROM subject_intents i
+            JOIN subject_steps s ON s.step_id=i.step_id
+            WHERE s.branch_id=?1 AND i.kind='task_cancel' AND (i.state!='settled' OR i.step_id=?2)
+            ORDER BY i.created_seq DESC,i.intent_id LIMIT ?3")?;
+        let rows = query.query_map(params![head.branch_id.0.to_string(), head.committed_step_id.map(|id| id.to_string()), limit],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 

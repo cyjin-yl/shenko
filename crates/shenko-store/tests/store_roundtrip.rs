@@ -5543,6 +5543,49 @@ fn canonical_native_dispatch_retains_one_live_permit_through_prepare_learn_and_r
 }
 
 #[test]
+fn native_t2_keeps_chosen_plan_when_acquire_reports_superseded() -> Result<()> {
+    let fixture = NativeT2Fixture::new(false)?;
+    let (operation, evidence) = native_t2_evidence(&fixture.store, &fixture.parent)?;
+    fixture.state.lock().supersede_on_acquire = true;
+    let error = fixture.store.complete_native_task(&fixture.parent, &operation).unwrap_err();
+    assert!(error.downcast_ref().is_some_and(shenko_types::authority::is_authority_fenced), "{error:#}");
+    let task = fixture.parent.task.task_id;
+    assert!(fixture.store.native_task_result(task)?.is_none());
+    let reopened = fixture.reopen()?;
+    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.applied, 1);
+    assert_eq!(reopened.native_task_result(task)?.context("recovered T2")?.receipt_id, evidence.receipt_id);
+    Ok(())
+}
+
+#[test]
+fn native_t2_defers_ancestor_progress_only_before_choice() -> Result<()> {
+    use shenko_types::{error::ShenkoError, ids::EntityId};
+    let fixture = NativeT2Fixture::new(true)?;
+    let child = fixture.child.as_ref().context("child claim")?;
+    let (operation, evidence) = native_t2_evidence(&fixture.store, child)?;
+    let advance = |task| {
+        let store = Arc::clone(&fixture.store);
+        Box::new(move || {
+            assert!(store.request_native_generation_yield(task, EntityId::new(), "concurrent yield")?);
+            Ok(())
+        })
+    };
+    fixture.state.lock().before_prepare = Some(advance(fixture.parent.task.task_id));
+    let error = fixture.store.complete_native_task(child, &operation).unwrap_err();
+    assert!(error.downcast_ref::<ShenkoError>().is_some_and(|e| e.is_control_preparation_changed_for(fixture.agent)), "{error:#}");
+    assert!(fixture.store.native_task_result(child.task.task_id)?.is_none());
+
+    // 同样的版本变化若发生在获选之后，必须保留原计划供恢复，不能交给 dispatcher 重做。
+    fixture.state.lock().before_materialize = Some(advance(child.task.task_id));
+    let error = fixture.store.complete_native_task(child, &operation).unwrap_err();
+    assert!(matches!(error.downcast_ref::<ShenkoError>(), Some(ShenkoError::Conflict(_))), "{error:#}");
+    assert!(fixture.state.lock().grants.values().any(|grant| grant.admission.conflict_key.contains("/complete/")));
+    assert!(fixture.store.native_task_result(child.task.task_id)?.is_none());
+    assert_eq!(fixture.store.external_evidence(evidence.receipt_id)?, evidence);
+    Ok(())
+}
+
+#[test]
 fn canonical_native_t2_keeps_original_e1_through_settlement_restart_and_foreign_debt() -> Result<()> {
     use shenko_store::{ControlRecoveryOutcome, cognition::CognitionImportOptions};
     use shenko_types::{authority::CommitAuthorityGrant, ids::EntityId, object::ObjectRef, task::DispatchEligibility};
@@ -6848,10 +6891,72 @@ fn history_lookups_by_agent_and_task_use_indexes() {
         for index in expected {
             assert!(plan.contains(index), "{sql}\n  missing {index} in plan: {plan}");
         }
+        assert!(plan.contains("SEARCH "), "{sql}\n  expected indexed SEARCH: {plan}");
         assert!(!plan.contains("SCAN"), "{sql}\n  unexpected SCAN in plan: {plan}");
         assert!(!plan.contains("TEMP B-TREE"), "{sql}\n  unexpected sort in plan: {plan}");
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cross_step_undisposed_inputs_reuse_single_session_event_row() -> Result<()> {
+    use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}};
+    let (dir, store, agent) = initialized_subject();
+    let user = InboxEvent {
+        event_id: EntityId::new(), kind: InboxEventKind::Message, source: "test-channel".into(),
+        payload: serde_json::json!({"text": "facts fixture"}), created_at: chrono::Utc::now(),
+    };
+    store.retain_inbox_event(agent, &user)?;
+    let claim = claimed_native_task(&store, agent);
+    let (operation, _) = native_t2_evidence(&store, &claim)?;
+    let t2 = store.complete_native_task(&claim, &operation)?.context("native T2 result")?;
+    let result = store.inbox_event_original(agent, t2.result_id)?.context("T2 inbox projection")?;
+    let inputs = [(&user, "user"), (&result, "tool_result")].map(|(item, kind)| {
+        shenko_store::SubjectHistoryInput {
+            event_id: item.event_id,
+            event_type: kind.into(),
+            data: serde_json::json!({"v": 1, "inbox_event": item, "text": "facts fixture"}),
+        }
+    });
+    let mut first = None;
+    for _ in 0..3 {
+        let (head, step) = store.load_subject(agent)?;
+        let pending = store.pending_inbox_events(agent, 8)?;
+        for item in [&user, &result] {
+            assert!(pending.iter().any(|(id, _)| *id == item.event_id));
+        }
+        let staged = store.stage_subject_inputs(&head, &step, &inputs)?;
+        assert_eq!(staged.len(), 2);
+        assert_eq!(&staged, first.get_or_insert_with(|| staged.clone()));
+        // 再次选择同一消息，验证步内幂等，并把该步全部暂存项封入 S0。
+        commit_step_selecting_event(&store, EntityId(head.branch_id.0), &head, step, &user, b"reuse")?;
+    }
+    let (head, _) = store.load_subject(agent)?;
+    // 分支归档保留同一原件被不同步骤引用的所有链接。
+    let _export = store.export_cognition(&Default::default())?;
+
+    let branch_id = head.branch_id.0.to_string();
+    drop(store);
+    let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+    let user_rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM session_events WHERE session_id=?1 AND event_type='user'",
+        [&branch_id],
+        |r| r.get(0),
+    )?;
+    let tool_rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM session_events WHERE session_id=?1 AND event_type='tool_result'",
+        [&branch_id],
+        |r| r.get(0),
+    )?;
+    let link_rows: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM subject_raw_inputs WHERE session_id=?1",
+        [&branch_id],
+        |r| r.get(0),
+    )?;
+    assert_eq!(user_rows, 1, "undisposed user message must produce exactly 1 session_events row across 3 steps");
+    assert_eq!(tool_rows, 1, "undisposed task_result must produce exactly 1 session_events row across 3 steps");
+    assert_eq!(link_rows, 6, "all 3 steps should retain subject_raw_inputs links to both inputs");
+    Ok(())
 }
 
 #[test]
