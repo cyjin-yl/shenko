@@ -1213,7 +1213,7 @@ impl NativeTaskHandler for PersonDirectoryHandler {
             authority_refs: vec!["person.directory.read/v1".into(), "person.directory.write/v1".into()],
             prompt_section: Some(
                 "person.directory/v1 是已安装的联系人目录 child，负责稳定的人 ID、平台账号、别名、关系及其修订历史。\
-                 查人：[delegate:person.directory:1] {\"op\":\"lookup\",\"alias\":\"小王\"}（也可按 person_id 或 platform_account 查）；\
+                 查人：{\"op\":\"lookup\",\"alias\":\"小王\"}（也可按 person_id 或 platform_account 查）；\
                  列人用 op=list；记一条用 op=record：新建人 {\"op\":\"record\",\"what\":{\"what\":\"create\",\"display_name\":\"…\"}}，\
                  给人加别名/账号/关系/记忆或任务锚点时在 what 外加 person_id。账号绑定与说话人线索都以候选置信记录，\
                  已验证绑定只能来自平台侧；合并用 op=merge、撤销合并用 op=split。\

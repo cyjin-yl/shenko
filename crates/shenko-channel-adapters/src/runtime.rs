@@ -38,7 +38,7 @@ use crate::ingress::{AdapterIngress, SharedAdapterIngress};
 use crate::qq_official::api::QqOfficialApi;
 use crate::qq_official::events::QQ_OFFICIAL_CHANNEL_ID;
 use crate::qq_official::gateway::{QqGatewaySession, cursor_path as qq_cursor_path};
-use crate::qq_official::{QqOfficialChannel, QqOfficialConfig};
+use crate::qq_official::{GroupNameCache, QqOfficialChannel, QqOfficialConfig};
 
 /// The plain inputs the adapters need. No Store, no runtime handles: only
 /// configuration and where to keep the durable cursors and ingress ledgers.
@@ -237,13 +237,17 @@ impl Adapters {
             let api = QqOfficialApi::new(config.clone(), http);
             let ledger = open_ledger(&deps.data_dir, QQ_OFFICIAL_CHANNEL_ID, &account)?;
             ledger.index_reply_targets()?;
-            let plugin = Arc::new(QqOfficialChannel::new(
-                config.clone(),
-                api.clone(),
-                health.clone(),
-                replies.clone(),
-                ledger.clone(),
-            ));
+            let group_names = GroupNameCache::new();
+            let plugin = Arc::new(
+                QqOfficialChannel::new(
+                    config.clone(),
+                    api.clone(),
+                    health.clone(),
+                    replies.clone(),
+                    ledger.clone(),
+                )
+                .with_group_names(group_names.clone()),
+            );
             observations.push(AdapterObservation {
                 channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
                 account: account.clone(),
@@ -252,9 +256,10 @@ impl Adapters {
             });
             ledgers.push(ledger.clone());
             let cursor = qq_cursor_path(&deps.data_dir, &account);
-            ingress.push(Ingress::Qq(Arc::new(QqGatewaySession::new(
-                config, api, health, replies, cursor, ledger,
-            ))));
+            ingress.push(Ingress::Qq(Arc::new(
+                QqGatewaySession::new(config, api, health, replies, cursor, ledger)
+                    .with_group_names(group_names),
+            )));
             qq = Some(plugin);
         }
 

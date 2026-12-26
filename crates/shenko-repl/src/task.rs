@@ -1595,7 +1595,7 @@ impl NativeTaskHandler for ReplSessionHandler {
              entries = 本机真实安装的绑定及其 artifact 状态；列目录只核对长度，真正执行前会重新核对摘要）。\
              重启后先 {\"op\":\"list_sessions\"} 看本机真实存续的会话（只校验 manifest，不开解释器、不修复 journal），\
              再用返回的 session_id 继续 inspect/restore。\
-             安装绑定：[delegate:repl.session:1] {\"op\":\"install_kernel\",\"entry\":\"python-3.13\",\
+             安装绑定：{\"op\":\"install_kernel\",\"entry\":\"python-3.13\",\
              \"target\":\"python-wasi|quickjs-wasm|python-native-host|node-native-host|bun-native-host\",\
              \"module\":\"<data>/repl/kernels 下的解释器路径\",\"stdlib\":\"可选 <data>/repl/kernels 下的标准库目录\",\
              \"replace\":false}；同名已有绑定需显式 replace，旧绑定在新清单持久后才退场。\
@@ -1881,7 +1881,7 @@ impl NativeTaskHandler for ReplCellHandler {
     fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> {
         self.core.descriptor(
             "repl.cell/v1 在一个已创建的 REPL 会话上执行一个 cell（真实解释器进程内，变量跨 cell 保留；WASI 会话经帧协议，原生会话同名协议）：\
-             [delegate:repl.cell:1] {\"op\":\"execute\",\"session_id\":\"...\",\"source_b64\":\"...\",\"cell_kind\":\"pure|declared_effect|unknown\"}。\
+             参数如 {\"op\":\"execute\",\"session_id\":\"...\",\"source_b64\":\"...\",\"cell_kind\":\"pure|declared_effect|unknown\"}。\
              cell_kind 是调用方声明的重放边界：pure 可在恢复时重放重建状态，declared_effect 永不重放（只保留凭据），unknown 是诚实的默认值。\
              返回 cell 序号、流摘要与驱动报告（可序列化绑定的 R1 边界）；会话不可用返回显式 REPL_* 拒绝。"
                 .into(),
