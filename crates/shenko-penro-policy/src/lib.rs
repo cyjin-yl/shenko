@@ -18,7 +18,9 @@ pub mod structure_view;
 mod tests;
 
 pub use estimators::{Compaction, CompactionKind, Pool, SessionEstimators};
-pub use fold::{FoldReject, FoldValidationInput, ValidatedFoldPlan, validate_fold_changes};
+pub use fold::{
+    FoldReject, FoldValidationInput, ValidatedFold, ValidatedFoldPlan, validate_fold_changes,
+};
 pub use policy::{
     Decision, DecisionInput, DecisionOutput, Node, NodeKind, PolicyConfig, PolicyController,
 };

@@ -104,16 +104,17 @@ pub struct ModelTier {
 }
 
 pub fn resolve_model_conservatism(model: &str, setting: Conservatism) -> ModelTier {
-    static LIGHT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?-u)\b(?:flash|lite|mini|haiku|nano|small|step-5)\b").unwrap()
-    });
-    let model = model.to_ascii_lowercase();
+    static LIGHT: LazyLock<Result<Regex, regex::Error>> =
+        LazyLock::new(|| Regex::new(r"(?-u)\b(?:flash|lite|mini|haiku|nano|small|step-5)\b"));
+    let model = crate::rates::normalize_model_id(model);
+    // 模式不可用时，自动分档采用保守系数，显式设置始终优先。
+    let light = match &*LIGHT {
+        Ok(pattern) => pattern.is_match(&model),
+        Err(_) => true,
+    };
     let lambda = match setting {
         Conservatism::Light => 2.,
-        Conservatism::Auto
-            if LIGHT.is_match(&model)
-                || (model.contains("deepseek") && model.contains("flash")) =>
-        {
+        Conservatism::Auto if light || (model.contains("deepseek") && model.contains("flash")) => {
             2.
         }
         Conservatism::Lambda(v) if v.is_finite() && v > 0. => v,

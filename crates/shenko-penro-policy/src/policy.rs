@@ -125,7 +125,8 @@ pub struct Inventory {
     pub active_total_tokens: f64,
     pub summary_tokens: f64,
     pub summary_count: usize,
-    pub post_done_non_work_tokens: f64,
+    pub post_done_suffix_tokens: f64,
+    pub post_work_suffix_tokens: f64,
     pub post_summary_suffix_tokens: f64,
 }
 fn tokens(nodes: &[Node]) -> f64 {
@@ -141,31 +142,28 @@ pub fn inventory_context(nodes: &[Node]) -> Inventory {
         .rposition(|n| n.kind == NodeKind::User)
         .unwrap_or(0);
     let mut inv = Inventory::default();
-    let mut start = user;
+    // 从第一次实际改写起计费。未完成的组始终保留，即使它属于正在折叠的类型。
     for (i, node) in nodes.iter().enumerate() {
-        if !inv.summary_nodes.is_empty() && node.kind != NodeKind::Summary {
+        let summary = node.complete && node.kind == NodeKind::Summary;
+        let work = node.complete && node.kind == NodeKind::Work;
+        let done = work && i < user;
+        if !inv.summary_nodes.is_empty() && !summary {
             inv.post_summary_suffix_tokens += node.tokens as f64;
         }
-        if !node.complete {
-            continue;
+        if !inv.completed_nodes.is_empty() && !done {
+            inv.post_done_suffix_tokens += node.tokens as f64;
         }
-        match node.kind {
-            NodeKind::Summary => inv.summary_nodes.push(node.clone()),
-            NodeKind::Work if i < user => {
-                if inv.completed_nodes.is_empty() {
-                    start = i + 1;
-                }
-                inv.completed_nodes.push(node.clone());
-            }
-            NodeKind::Work => inv.active_work_nodes.push(node.clone()),
-            _ => (),
+        if (!inv.completed_nodes.is_empty() || !inv.active_work_nodes.is_empty()) && !work {
+            inv.post_work_suffix_tokens += node.tokens as f64;
+        }
+        if summary {
+            inv.summary_nodes.push(node.clone());
+        } else if done {
+            inv.completed_nodes.push(node.clone());
+        } else if work {
+            inv.active_work_nodes.push(node.clone());
         }
     }
-    inv.post_done_non_work_tokens = nodes[start..]
-        .iter()
-        .filter(|n| n.kind != NodeKind::Work)
-        .map(|n| n.tokens as f64)
-        .sum();
     inv.completed_tokens = tokens(&inv.completed_nodes);
     inv.active_total_tokens = tokens(&inv.active_work_nodes);
     inv.summary_tokens = tokens(&inv.summary_nodes);
@@ -213,6 +211,13 @@ pub struct DecisionOutput {
     pub allowed_up_to_id: Option<String>,
     pub protected_tail_start_id: Option<String>,
     pub notice: String,
+    cooldown: Option<Cooldown>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+enum Cooldown {
+    Urgent(f64),
+    Cliff(f64),
 }
 
 // 上游 toFixed 对精确中点向上取整。融合乘加保留十进制缩放前的二进制误差。
@@ -308,9 +313,7 @@ pub struct PolicyController {
     last_urgent_headroom: Option<f64>,
     last_cliff_headroom: Option<f64>,
     active_split_unlocked: bool,
-    fold_authorized: bool,
     fold_only_latch: bool,
-    emergency_tail_start_id: Option<String>,
 }
 
 /// 选中的工作前缀由 completed + active[..end] 唯一确定。单独折叠摘要时 end 无效。
@@ -318,16 +321,14 @@ pub struct PolicyController {
 struct Choice {
     mode: Decision,
     end: usize,
-    unlock: bool,
     piggyback: bool,
     relaxed: bool,
 }
 impl Choice {
-    fn work(mode: Decision, end: usize, unlock: bool, piggyback: bool) -> Self {
+    fn work(mode: Decision, end: usize, piggyback: bool) -> Self {
         Self {
             mode,
             end,
-            unlock,
             piggyback,
             relaxed: false,
         }
@@ -371,9 +372,7 @@ impl PolicyController {
             last_urgent_headroom: None,
             last_cliff_headroom: None,
             active_split_unlocked: false,
-            fold_authorized: false,
             fold_only_latch: false,
-            emergency_tail_start_id: None,
         })
     }
     pub fn config(&self) -> &PolicyConfig {
@@ -456,13 +455,20 @@ impl PolicyController {
     fn reset_active(&mut self) {
         self.rent_active = 0.;
         self.active_split_unlocked = false;
-        self.emergency_tail_start_id = None;
     }
     fn reset_folds(&mut self) {
         self.rent_summary = 0.;
         self.rent_mixed = 0.;
-        self.fold_authorized = false;
         self.fold_only_latch = false;
+    }
+    /// 仅在整批提交成功后调用一次。转移组只学习一次，净变化也只校正一次。
+    pub fn on_fold_committed(&mut self, batch: &crate::ValidatedFold) {
+        let mut delta = 0.;
+        for ev in &batch.observations {
+            self.on_compacted(ev);
+            delta += ev.summary_tokens as f64 - ev.removed_tokens as f64;
+        }
+        self.on_surface_delta(delta);
     }
     pub fn on_compacted(&mut self, ev: &Compaction) {
         self.just_compacted = true;
@@ -588,9 +594,10 @@ impl PolicyController {
             self.reset_folds();
         }
 
-        let suffix_done =
-            SUFFIX_TEXT_TOKENS + inv.post_done_non_work_tokens + inv.active_total_tokens;
-        let suffix_active = SUFFIX_TEXT_TOKENS + tokens(&inv.active_work_nodes[best_k..]);
+        let suffix_done = SUFFIX_TEXT_TOKENS + inv.post_done_suffix_tokens;
+        let suffix_active = SUFFIX_TEXT_TOKENS
+            + inv.post_work_suffix_tokens
+            + tokens(&inv.active_work_nodes[best_k..]);
         let fixed = |out, suffix| compute_fixed_compaction_cost(cfg.rates, cw, latest, out, suffix);
         let done_base = fixed(compact_out, suffix_done);
         let fixed_done = lambda * done_base;
@@ -665,14 +672,13 @@ impl PolicyController {
         let k = e.best_k;
         let summaries = inv.summary_count >= 2;
         if e.net_done >= needed {
-            return Choice::work(Decision::Urgent, 0, false, false);
+            return Choice::work(Decision::Urgent, 0, false);
         }
         if e.net_both >= needed {
-            return Choice::work(Decision::Urgent, k, true, false);
+            return Choice::work(Decision::Urgent, k, false);
         }
-        let unlock = tokens(&inv.active_work_nodes[..k]) > 0.;
         if e.net_both > 0. && summaries && e.net_both + e.mixed_net >= needed {
-            return Choice::work(Decision::Urgent, k, unlock, true);
+            return Choice::work(Decision::Urgent, k, true);
         }
         // 先尝试合并摘要，再按需放宽尾部保护，最后一步永远保留。
         let active = &inv.active_work_nodes;
@@ -690,14 +696,13 @@ impl PolicyController {
             let mut choice = Choice::work(
                 Decision::Urgent,
                 end,
-                true,
                 emergency < needed && summaries && e.mixed_net > 0.,
             );
             choice.relaxed = true;
             return choice;
         }
         if e.net_both > 0. {
-            return Choice::work(Decision::Urgent, k, unlock, summaries && e.mixed_net > 0.);
+            return Choice::work(Decision::Urgent, k, summaries && e.mixed_net > 0.);
         }
         if summaries && e.net_fold > 0. {
             return Choice::fold();
@@ -706,13 +711,13 @@ impl PolicyController {
     }
 
     fn choose(
-        &mut self,
+        &self,
         inv: &Inventory,
         e: &Economics,
         latest: f64,
         margin: f64,
         stats: StepStats,
-    ) -> (Choice, bool) {
+    ) -> (Choice, bool, Option<Cooldown>) {
         let window = self.cfg.usable_window as f64;
         let headroom = window - latest;
         let trigger_step = USER_TURN_PADDING.max(round(stats.g_p90));
@@ -730,8 +735,7 @@ impl PolicyController {
                     .max(latest - (window - margin) + USER_TURN_PADDING),
             );
             if choice.mode != Decision::None {
-                self.last_urgent_headroom = Some(headroom);
-                return (choice, true);
+                return (choice, true, Some(Cooldown::Urgent(headroom)));
             }
         }
         if let Some(cliff) = self.cfg.cliff
@@ -750,30 +754,57 @@ impl PolicyController {
                     saved > 0. && saved / stats.g_mean.max(1.) * delta >= cost
                 };
                 let choice = if pays(e.net_done, e.fixed_done) {
-                    Choice::work(Decision::Cliff, 0, false, false)
+                    Choice::work(Decision::Cliff, 0, false)
                 } else if pays(e.net_both, e.active_cost) {
-                    Choice::work(Decision::Cliff, e.best_k, true, false)
+                    Choice::work(Decision::Cliff, e.best_k, false)
                 } else if inv.summary_count >= 2 && pays(e.net_fold, e.fold_cost) {
                     Choice::fold()
                 } else {
                     Choice::default()
                 };
                 if choice.mode != Decision::None {
-                    self.last_cliff_headroom = Some(left);
-                    return (choice, urgent);
+                    return (choice, urgent, Some(Cooldown::Cliff(left)));
                 }
             }
         }
         let choice = if e.done_due {
-            Choice::work(Decision::Done, 0, false, e.piggy_done)
+            Choice::work(Decision::Done, 0, e.piggy_done)
         } else if e.active_due {
-            Choice::work(Decision::Active, e.best_k, true, e.piggy_active)
+            Choice::work(Decision::Active, e.best_k, e.piggy_active)
         } else if e.fold_due {
             Choice::fold()
         } else {
             Choice::default()
         };
-        (choice, urgent)
+        (choice, urgent, None)
+    }
+
+    // 计租与步长跟随请求。冷却、核销和解锁只跟随真正生成的通知。
+    pub(crate) fn on_notice_rendered(
+        &mut self,
+        d: &DecisionOutput,
+        grant: &crate::fold::FoldGrant,
+    ) {
+        match d.cooldown {
+            Some(Cooldown::Urgent(left)) => self.last_urgent_headroom = Some(left),
+            Some(Cooldown::Cliff(left)) => self.last_cliff_headroom = Some(left),
+            None => (),
+        }
+        let shown: std::collections::HashSet<_> =
+            grant.entries.iter().flatten().map(|g| &g.id).collect();
+        let includes = |nodes: &[Node]| nodes.iter().any(|n| shown.contains(&n.id));
+        if includes(&d.inventory.completed_nodes) {
+            self.rent_done = 0.;
+        }
+        if includes(&d.inventory.active_work_nodes) {
+            self.rent_active = 0.;
+            self.active_split_unlocked = true;
+        }
+        if includes(&d.inventory.summary_nodes) {
+            self.rent_summary = 0.;
+            self.rent_mixed = 0.;
+        }
+        self.fold_only_latch = d.fold_only_authorized;
     }
 
     pub fn decide(&mut self, input: &DecisionInput) -> Result<DecisionOutput, &'static str> {
@@ -805,20 +836,13 @@ impl PolicyController {
         let margin = self
             .est
             .get_braking_margin(self.cfg.usable_window as f64, cap);
-        let (choice, urgent) = self.choose(&inv, &e, latest, margin, self.est.get_step_stats());
+        let (choice, urgent, cooldown) =
+            self.choose(&inv, &e, latest, margin, self.est.get_step_stats());
         let mode = choice.mode;
         let active = &inv.active_work_nodes;
         let tail = |end: usize| active.get(end).map(|n| n.id.clone());
         let work = !matches!(mode, Decision::None | Decision::Fold);
         let (removable, candidate_ids) = if work {
-            self.rent_done = 0.;
-            if choice.unlock || (mode == Decision::Urgent && choice.piggyback) {
-                self.rent_active = 0.;
-            }
-            self.active_split_unlocked |= choice.unlock;
-            if choice.relaxed {
-                self.emergency_tail_start_id = tail(choice.end);
-            }
             let prefix = &active[..choice.end];
             let candidates = inv
                 .completed_nodes
@@ -832,44 +856,39 @@ impl PolicyController {
         } else {
             (0., Vec::new())
         };
-        if mode == Decision::Fold || choice.piggyback {
-            self.fold_authorized = true;
-            self.rent_summary = 0.;
-            self.rent_mixed = 0.;
-        }
-        if mode != Decision::None {
-            self.fold_only_latch = mode == Decision::Fold;
-        }
         let should_notify = !candidate_ids.is_empty() && removable > 0.;
         let candidate_ids = if should_notify { candidate_ids } else { vec![] };
-        let protected = &active[e.best_k..];
-        let protected_tail_start_id = if should_notify && work {
-            tail(choice.end)
-        } else if self.active_split_unlocked {
-            self.emergency_tail_start_id
-                .clone()
-                .or_else(|| tail(e.best_k))
+        // 历史解锁只影响迟滞，不扩大这次决策的工作前缀。
+        let end = if should_notify && work { choice.end } else { 0 };
+        let protected = &active[end..];
+        let protected_tail_start_id = tail(end);
+        let fold_only_authorized =
+            mode == Decision::Fold || (!should_notify && self.fold_only_latch);
+        let authorized_work_ids = if fold_only_authorized {
+            Vec::new()
         } else {
-            tail(0)
+            inv.completed_nodes
+                .iter()
+                .chain(&active[..end])
+                .map(|node| node.id.clone())
+                .collect()
         };
-        let mut authorized_work_ids = Vec::new();
-        if !self.fold_only_latch {
-            authorized_work_ids = ids(&inv.completed_nodes);
-            if self.active_split_unlocked {
-                let extra = self
-                    .emergency_tail_start_id
-                    .as_ref()
-                    .and_then(|id| protected.iter().position(|n| &n.id == id))
-                    .unwrap_or(0);
-                authorized_work_ids.extend(ids(&active[..e.best_k + extra]));
-            }
-        }
-        let authorized_summary_ids = if self.fold_authorized && inv.summary_count >= 2 {
-            ids(&inv.summary_nodes)
-        } else {
-            vec![]
-        };
-        let authorized_ids = [&authorized_summary_ids[..], &authorized_work_ids[..]].concat();
+        let authorized_summary_ids =
+            if (fold_only_authorized || choice.piggyback) && inv.summary_count >= 2 {
+                ids(&inv.summary_nodes)
+            } else {
+                vec![]
+            };
+        let allowed: std::collections::HashSet<_> = authorized_summary_ids
+            .iter()
+            .chain(&authorized_work_ids)
+            .collect();
+        let authorized_ids: Vec<_> = input
+            .nodes
+            .iter()
+            .filter(|n| allowed.contains(&n.id))
+            .map(|n| n.id.clone())
+            .collect();
         let allowed_up_to_id = if should_notify {
             candidate_ids.last()
         } else {
@@ -886,14 +905,15 @@ impl PolicyController {
             braking_margin: margin,
             protected_count: protected.len(),
             protected_tokens: tokens(protected),
-            active_older_tokens: tokens(&active[..e.best_k]),
+            active_older_tokens: tokens(&active[..end]),
             inventory: inv,
             removable_tokens: if should_notify { removable } else { 0. },
             candidate_ids,
             authorized_ids,
             authorized_work_ids,
             authorized_summary_ids,
-            fold_only_authorized: self.fold_only_latch,
+            fold_only_authorized,
+            cooldown,
             allowed_up_to_id,
             protected_tail_start_id,
             notice: String::new(),

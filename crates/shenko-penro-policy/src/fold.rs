@@ -5,7 +5,7 @@
 //! 纯计划校验。宿主在提交前应以当前 surface 重新校验，并核对调用身份和代际。
 use crate::{Compaction, CompactionKind, Decision, DecisionOutput, Node, NodeKind, Pool, Preset};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 pub const MAX_FOLD_CHANGES: usize = 8;
@@ -73,9 +73,15 @@ pub struct FoldGroup {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GrantedGroup {
+    pub id: String,
+    pub seqs: Vec<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct FoldGrant {
-    /// 只包含通知实际列出的组。排序取当前 surface 的顺序，数字后缀可能乱序。
-    pub authorized_ids: BTreeMap<String, Vec<u64>>,
+    /// 外层是展示顺序，每个内层序列是不可拆分的一个通知条目。
+    pub entries: Vec<Vec<GrantedGroup>>,
     pub fold_only_authorized: bool,
 }
 
@@ -112,6 +118,13 @@ pub struct ValidatedFoldPlan {
     pub override_summary: bool,
 }
 
+/// 宿主按 plans 写入，整体提交后才用 observations 更新控制器。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ValidatedFold {
+    pub plans: Vec<ValidatedFoldPlan>,
+    pub observations: Vec<Compaction>,
+}
+
 fn valid_id(s: &str) -> bool {
     s.len() >= 7
         && matches!(s.as_bytes()[0], b'r' | b'x')
@@ -146,11 +159,13 @@ fn sequence_error(allowed: &[&str], requested: &[&str], kind: &str) -> Option<St
         };
         indices.push(index);
     }
-    indices.sort_unstable();
     for pair in indices.windows(2) {
         let prev = pair[0];
         if pair[1] == prev {
             return Some(format!("Duplicate {kind} group: {}", allowed[prev]));
+        }
+        if pair[1] < prev {
+            return Some(format!("Use the listed order for {kind} groups"));
         }
         if pair[1] != prev + 1 {
             return Some(format!(
@@ -175,9 +190,13 @@ fn boundary(summaries: &[&str], work: &[&str], requested: &[&str]) -> Option<Str
 }
 
 pub fn deletion_boundary_error(decision: &DecisionOutput, requested: &[String]) -> Option<String> {
-    let authorized: HashSet<_> = decision.authorized_ids.iter().collect();
-    if let Some(id) = requested.iter().find(|id| !authorized.contains(id)) {
-        return Some(format!("Protected or unlisted fold range {id}"));
+    let mut ordered = decision.authorized_ids.iter();
+    for id in requested {
+        if !ordered.any(|allowed| allowed == id) {
+            return Some(format!(
+                "Protected, unlisted or out-of-order fold range {id}"
+            ));
+        }
     }
     let summaries = decision
         .authorized_summary_ids
@@ -260,7 +279,7 @@ fn revives_todo(updates: &[TodoUpdate], removed: impl Fn(usize) -> bool) -> bool
                 .is_some_and(|u| u.open))
 }
 
-fn check_saving(plans: &[&ValidatedFoldPlan]) -> Result<(), FoldReject> {
+fn check_saving(plans: &[&ValidatedFoldPlan]) -> Result<(u64, u64), FoldReject> {
     let removed: u64 = plans.iter().map(|p| p.observation.removed_tokens).sum();
     let retained: u64 = plans.iter().map(|p| p.observation.summary_tokens).sum();
     let minimum = minimum_saving(removed);
@@ -274,43 +293,52 @@ fn check_saving(plans: &[&ValidatedFoldPlan]) -> Result<(), FoldReject> {
             "Insufficient net saving for {spans}: removed {removed}, retained {retained}, minimumSaving {minimum}"
         )));
     }
-    Ok(())
+    Ok((removed, retained))
 }
 
-fn validate_savings(plans: &[ValidatedFoldPlan], preset: Preset) -> Result<(), FoldReject> {
-    let primary = plans.iter().position(|p| p.text.is_some());
-    let mut transfer = Vec::new();
-    if preset != Preset::PaperV1
-        && let Some(first) = primary
-    {
-        let selected: Vec<_> = plans
-            .iter()
-            .enumerate()
-            .filter(|(i, p)| *i == first || p.text.is_none())
-            .map(|(_, p)| p)
-            .collect();
-        if selected.len() > 1
-            && selected
-                .iter()
-                .all(|p| p.observation.pool == Some(Pool::Fold))
-        {
-            // 组内的非缩减重写也必须由同组删除实际抵偿。
-            check_saving(&selected)?;
-            transfer = selected;
-        }
-    }
+fn validate_savings(
+    plans: &[ValidatedFoldPlan],
+    preset: Preset,
+) -> Result<Vec<Compaction>, FoldReject> {
+    let mut observations = Vec::new();
+    let mut pending = Vec::new();
     for plan in plans {
-        if !plan.override_summary && !transfer.contains(&plan) {
+        if preset != Preset::PaperV1 && plan.observation.pool == Some(Pool::Fold) {
+            // 先删除的摘要转移到下一个重写的摘要。工作条目不参与抵偿或反馈。
+            if plan.text.is_none() {
+                pending.push(plan);
+                continue;
+            }
+            if !pending.is_empty() {
+                pending.push(plan);
+                let (removed, retained) = check_saving(&pending)?;
+                let mut group = plan.observation.clone();
+                group.removed_tokens = removed;
+                group.removed_summary_tokens = Some(group.removed_tokens);
+                group.removed_summary_count = pending
+                    .iter()
+                    .map(|p| p.observation.removed_summary_count)
+                    .sum();
+                group.summary_tokens = retained;
+                observations.push(group);
+                pending.clear();
+                continue;
+            }
+        }
+        if !plan.override_summary {
             check_saving(&[plan])?;
         }
+        observations.push(plan.observation.clone());
     }
-    Ok(())
+    for deletion in pending {
+        check_saving(&[deletion])?;
+        observations.push(deletion.observation.clone());
+    }
+    Ok(observations)
 }
 
 /// 只返回可整体应用的计划。失败时不消费授权，不写入任何存储。
-pub fn validate_fold_changes(
-    input: &FoldValidationInput,
-) -> Result<Vec<ValidatedFoldPlan>, FoldReject> {
+pub fn validate_fold_changes(input: &FoldValidationInput) -> Result<ValidatedFold, FoldReject> {
     let count = input.changes.len();
     if !(1..=MAX_FOLD_CHANGES).contains(&count) {
         return Err(FoldReject::new(format!(
@@ -323,8 +351,6 @@ pub fn validate_fold_changes(
         ));
     }
     let mut order = HashMap::new();
-    let mut work = Vec::new();
-    let mut summaries = Vec::new();
     let mut last_user = None;
     for (i, g) in input.groups.iter().enumerate() {
         let id = g.node.id.as_str();
@@ -339,26 +365,29 @@ pub fn validate_fold_changes(
                 "Ambiguous duplicate surface ID {id}"
             )));
         }
-        if input.grant.authorized_ids.contains_key(id) {
-            if g.node.kind == NodeKind::Summary {
-                summaries.push(id);
-            } else {
-                work.push(id);
+    }
+    // 授权顺序来自已展示的通知。当前 surface 只能验证它，不能重新定义它。
+    let mut listed = HashMap::new();
+    let mut previous = None;
+    for (index, entry) in input.grant.entries.iter().enumerate() {
+        for group in entry {
+            let id = group.id.as_str();
+            let Some(&at) = order.get(id) else {
+                return Err(FoldReject::new(format!(
+                    "Stale grant: listed group {id} is missing from the current surface"
+                )));
+            };
+            if previous.is_some_and(|prev| prev >= at) {
+                return Err(FoldReject::new(format!(
+                    "Stale grant: listed order changed at {id}"
+                )));
             }
+            listed.insert(id, index);
+            previous = Some(at);
         }
     }
-    // 若通知中的中间项已消失，不能把原来不相邻的两项视作连续。
-    if let Some(id) = input
-        .grant
-        .authorized_ids
-        .keys()
-        .find(|id| !order.contains_key(id.as_str()))
-    {
-        return Err(FoldReject::new(format!(
-            "Stale grant: listed group {id} is missing from the current surface"
-        )));
-    }
-    let mut used = HashMap::new();
+    let mut previous_entry = None;
+    let mut last_by_kind = HashMap::new();
     let mut removed = HashSet::new();
     let mut plans = Vec::with_capacity(count);
     for (change, &retained) in input.changes.iter().zip(&input.retained_tokens) {
@@ -379,6 +408,37 @@ pub fn validate_fold_changes(
         }
         let text = check_text(change)?;
         let span = &input.groups[i..=j];
+        let Some(&index) = listed.get(first) else {
+            return Err(FoldReject::new(format!(
+                "{label} crosses unlisted group {first}"
+            )));
+        };
+        let entry = &input.grant.entries[index];
+        if !span
+            .iter()
+            .map(|g| &g.node.id)
+            .eq(entry.iter().map(|g| &g.id))
+        {
+            return Err(FoldReject::new(format!(
+                "{label} must match one entire listed entry"
+            )));
+        }
+        if previous_entry == Some(index) {
+            return Err(FoldReject::new(format!("Overlapping ranges at {label}")));
+        }
+        if previous_entry.is_some_and(|prev| prev > index) {
+            return Err(FoldReject::new(format!("Use the listed order at {label}")));
+        }
+        previous_entry = Some(index);
+        let prefix = first.as_bytes()[0];
+        if let Some(prev) = last_by_kind.insert(prefix, index)
+            && let Some(skipped) = input.grant.entries[prev + 1..index]
+                .iter()
+                .filter_map(|e| e.first())
+                .find(|g| g.id.as_bytes().first() == Some(&prefix))
+        {
+            return Err(FoldReject::new(format!("{label} skips {}", skipped.id)));
+        }
         let override_summary = change.override_summary == Some(true);
         if input.preset != Preset::Experimental
             && (change.correction.is_some() || change.override_summary.is_some())
@@ -399,19 +459,9 @@ pub fn validate_fold_changes(
         let mut gross = 0u64;
         let mut summary = 0u64;
         let mut summary_count = 0;
-        for group in span {
+        for (group, granted) in span.iter().zip(entry) {
             let node = &group.node;
             let id = node.id.as_str();
-            if let Some(other) = used.insert(id, label.clone()) {
-                return Err(FoldReject::new(format!(
-                    "Overlapping ranges {other} and {label} both use {id}"
-                )));
-            }
-            let Some(granted) = input.grant.authorized_ids.get(id) else {
-                return Err(FoldReject::new(format!(
-                    "{label} crosses unlisted group {id}. Submit separate changes for separate listed entries"
-                )));
-            };
             if input.grant.fold_only_authorized && node.kind != NodeKind::Summary {
                 return Err(FoldReject::new(format!(
                     "Summary-only grant excludes work group {id} in {label}"
@@ -424,7 +474,8 @@ pub fn validate_fold_changes(
                 )
                 || !node.complete
                 || group.seqs.is_empty()
-                || granted != &group.seqs
+                || node.kind != span[0].node.kind
+                || granted.seqs != group.seqs
                 || group.seqs.iter().any(|s| *s >= input.outer_seq)
             {
                 return Err(FoldReject::new(format!(
@@ -493,9 +544,9 @@ pub fn validate_fold_changes(
             "Combined fold would remove or revive an open todo list",
         ));
     }
-    validate_savings(&plans, input.preset)?;
-    if let Some(error) = boundary(&summaries, &work, &used.keys().copied().collect::<Vec<_>>()) {
-        return Err(FoldReject::new(error));
-    }
-    Ok(plans)
+    let observations = validate_savings(&plans, input.preset)?;
+    Ok(ValidatedFold {
+        plans,
+        observations,
+    })
 }

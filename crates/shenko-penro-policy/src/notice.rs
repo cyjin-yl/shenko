@@ -5,7 +5,7 @@
 //! DSH 的工具通知和对应的最小授权。策略本身的短通知见 policy::render_decision_notice。
 use crate::{
     DecisionOutput, NodeKind, Preset,
-    fold::{FoldGrant, FoldGroup, MAX_FOLD_CHANGES, minimum_saving},
+    fold::{FoldGrant, FoldGroup, GrantedGroup, MAX_FOLD_CHANGES, minimum_saving},
     presets::FIDELITY_CONTRACT,
     round,
 };
@@ -114,6 +114,7 @@ fn render(shown: &[Entry<'_>], d: &DecisionOutput, options: &NoticeOptions) -> S
 
 /// 先合并相邻同类组再估价，最后一项与上游一样即使超出预算也保留。
 pub fn render_fold_notice(
+    controller: &mut crate::PolicyController,
     d: &DecisionOutput,
     groups: &[FoldGroup],
     options: &NoticeOptions,
@@ -149,16 +150,23 @@ pub fn render_fold_notice(
         shown.pop();
         text = render(&shown, d, options);
     }
-    let authorized_ids = shown
+    let entries = shown
         .iter()
-        .flat_map(|r| r.groups)
-        .map(|g| (g.node.id.clone(), g.seqs.clone()))
+        .map(|entry| {
+            entry
+                .groups
+                .iter()
+                .map(|g| GrantedGroup {
+                    id: g.node.id.clone(),
+                    seqs: g.seqs.clone(),
+                })
+                .collect()
+        })
         .collect();
-    Some(FoldNotice {
-        text,
-        grant: FoldGrant {
-            authorized_ids,
-            fold_only_authorized: d.fold_only_authorized,
-        },
-    })
+    let grant = FoldGrant {
+        entries,
+        fold_only_authorized: d.fold_only_authorized,
+    };
+    controller.on_notice_rendered(d, &grant);
+    Some(FoldNotice { text, grant })
 }

@@ -24,19 +24,22 @@ fn card(key: &str) -> Option<([f64; 3], Option<u64>)> {
 }
 
 pub fn normalize_model_id(model: &str) -> String {
-    static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
+    static SUFFIX: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| {
         let month = "(?:0[1-9]|1[0-2])";
         let day = "(?:0[1-9]|[12][0-9]|3[01])";
         Regex::new(&format!(
             "-(?:(?:20[0-9]{{2}}|preview|exp)-{month}-{day}|(?:20[0-9]{{2}})?{month}{day})$"
         ))
-        .unwrap()
     });
     let bare = model.rsplit('/').next().unwrap_or_default().to_lowercase();
     if card(&bare).is_some() {
         bare
     } else {
-        SUFFIX.replace(&bare, "").into_owned()
+        match &*SUFFIX {
+            Ok(pattern) => pattern.replace(&bare, "").into_owned(),
+            // 模式不可用时保留完整型号，以免误匹配另一张价卡。
+            Err(_) => bare,
+        }
     }
 }
 

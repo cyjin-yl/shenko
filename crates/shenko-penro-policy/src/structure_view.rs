@@ -6,6 +6,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
+const PARTS: &str = "@@body-parts ";
 const LAYOUT: &str = "@@json-layout ";
 const LITERAL: &str = "@@literal-body ";
 const CONTINUED: &str = "@@continued ";
@@ -47,7 +48,7 @@ fn lex(text: &str) -> impl Iterator<Item = (usize, &str)> {
 }
 
 pub fn pretty(text: &str) -> String {
-    if text.starts_with(LAYOUT) || text.starts_with(LITERAL) {
+    if text.starts_with(PARTS) || text.starts_with(LAYOUT) || text.starts_with(LITERAL) {
         return format!("{LITERAL}{}", Value::String(text.into()));
     }
     if !text.trim_start().starts_with(['[', '{']) || serde_json::from_str::<Value>(text).is_err() {
@@ -104,19 +105,30 @@ pub fn render(content: &Value) -> String {
         return pretty(&as_text(content));
     };
     let formatted = |v: &Value| serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string());
-    blocks
-        .iter()
-        .map(|block| match block["type"].as_str() {
-            Some("text") => pretty(&as_text(&block["text"])),
+    let mut parts = Vec::new();
+    for block in blocks {
+        match block["type"].as_str() {
+            Some("text") => parts.push(pretty(&as_text(&block["text"]))),
             Some("tool-call" | "tool_call") => {
                 let args = &block["arguments"];
-                let body = args.as_str().map_or_else(|| formatted(args), pretty);
-                format!("tool: {}\n{body}", as_text(&block["name"]))
+                parts.push(format!("tool: {}", as_text(&block["name"])));
+                parts.push(args.as_str().map_or_else(|| formatted(args), pretty));
             }
-            _ => formatted(block),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+            _ => parts.push(formatted(block)),
+        }
+    }
+    let body = parts.join("\n");
+    if parts.len() > 1
+        && parts
+            .iter()
+            .any(|s| s.starts_with(LAYOUT) || s.starts_with(LITERAL))
+    {
+        // 先还原归档续行，再按各块的逻辑行数分派布局。正文里的标记不充当分隔符。
+        let lengths: Vec<_> = parts.iter().map(|s| s.split('\n').count()).collect();
+        format!("{PARTS}{}\n{body}", serde_json::json!(lengths))
+    } else {
+        body
+    }
 }
 
 fn reserved(line: &str) -> bool {
@@ -198,8 +210,33 @@ pub fn recover_body(view: &str) -> Result<String, String> {
             lines.push(line.to_owned());
         }
     }
+    let Some(header) = lines[0].strip_prefix(PARTS) else {
+        return recover_part(&lines);
+    };
+    let lengths: Vec<usize> = serde_json::from_str(header).map_err(|e| e.to_string())?;
+    let mut rest = &lines[1..];
+    let mut parts = Vec::new();
+    for len in lengths {
+        if len == 0 || len > rest.len() {
+            return Err("Invalid archive block length".into());
+        }
+        parts.push(recover_part(&rest[..len])?);
+        rest = &rest[len..];
+    }
+    if !rest.is_empty() || parts.is_empty() {
+        return Err("Invalid archive block count".into());
+    }
+    Ok(parts.join("\n"))
+}
+
+fn recover_part(lines: &[String]) -> Result<String, String> {
     if let Some(literal) = lines[0].strip_prefix(LITERAL) {
-        lines[0] = serde_json::from_str(literal).map_err(|e| e.to_string())?;
+        let mut decoded: String = serde_json::from_str(literal).map_err(|e| e.to_string())?;
+        for line in &lines[1..] {
+            decoded.push('\n');
+            decoded.push_str(line);
+        }
+        return Ok(decoded);
     } else if let Some(metadata) = lines[0]
         .strip_prefix(LAYOUT)
         .filter(|m| m.starts_with('[') && m.ends_with(']'))
