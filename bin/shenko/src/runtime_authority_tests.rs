@@ -270,6 +270,63 @@ fn prepared_fixture_step(store: &Arc<Store>, agent: EntityId)
 
 
 #[test]
+fn admission_alias_reopen_discards_only_the_unordered_arm() -> Result<()> {
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let (task, event) = pending(&store, agent, None)?;
+    store.admit_native_task(&task, &event)?;
+    let authority = runtime(&fixture.0, &store)?;
+    let claim = store.claim_native_task(task.task_id, task.implementation_ref.clone(), false)?
+        .context("missing claim")?;
+    // 断在计划已封存、尚未交给 Node 的边界，随后 park 消费同一任务修订。
+    let (entered, release) = pausing(&store, authority.clone(), PausePoint::BeforeNativeArmOrder(task.task_id))?;
+    drop(release);
+    assert!(crate::recovery_integration_tests::arm_simulated_native_operation(
+        &store, &claim, task.implementation_ref, "fixture.native").is_err());
+    entered.try_recv()?;
+    let prepared = || -> Result<Option<CommitAdmission>> {
+        use rusqlite::OptionalExtension;
+        let raw: Option<String> = rusqlite::Connection::open(fixture.0.join("shenko.db"))?.query_row(
+            "SELECT admission FROM control_prepared_transitions WHERE json_extract(admission,'$.conflict_key') LIKE ?1",
+            [format!("task/{}/operation/%", task.task_id)], |row| row.get(0)).optional()?;
+        Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
+    };
+    let arm = prepared()?.context("unapplied arm missing")?;
+    assert!(store.park_native_task(task.task_id, claim.task.record_revision, "reconciling", "interrupted", true)?);
+    let node = crate::node_sync::open_node(&fixture.0, &store)?;
+    let grants = node.committed_admissions(0)?;
+    let park = grants.last().context("park grant missing")?;
+    assert!(park.admission.conflict_aliases.iter().any(|key| arm.conflict_aliases.contains(key)));
+    let term = node.current_term()?;
+    drop((node, authority, store));
+
+    let store = fixture.open()?;
+    let cancel = CancellationToken::new();
+    let mut node = crate::node_sync::open_node(&fixture.0, &store)?;
+    node.campaign()?;
+    assert!(node.current_term()? > term && !node.is_primary()?);
+    let follower = RuntimeAuthority::attach(&fixture.0, &store, cancel.clone())?;
+    follower.recover_before_following()?;
+    follower.recover_before_following()?;
+    assert_eq!(prepared()?.as_ref(), Some(&arm));
+    assert!(follower.recovery_required().is_none() && !cancel.is_cancelled());
+    assert_eq!(store.control_recovery_progress()?.context("settled prefix")?.1, park.grant_id);
+    observe_fixture_model(&fixture.0, &store)?;
+    crate::node_sync::establish_primary(&fixture.0, &store, &cancel)?.context("selected primary")?;
+    let primary = RuntimeAuthority::attach(&fixture.0, &store, cancel.clone())?;
+    assert!(!primary.recover_before_consumers()?);
+    assert!(!primary.recover_before_consumers()?);
+    assert!(prepared()?.is_none());
+    primary.activate()?;
+    let error = primary.prepare(&arm).unwrap_err();
+    assert!(shenko_types::authority::is_admission_superseded(&error), "{error}");
+    assert!(primary.recovery_required().is_none() && !cancel.is_cancelled());
+    assert_eq!(node.committed_admissions(0)?.len(), grants.len());
+    assert!(store.external_operation_attempts(claim.operation_id)?.is_empty());
+    assert!(store.pending_control_reconciliations(agent)?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     use shenko_store::child::{NATIVE_DISPATCH, NativeDispatchTransition};
     use shenko_types::{object::ObjectRef, operation::AttemptDispatchStage,
@@ -538,6 +595,7 @@ async fn dispatcher_preparation_preserves_unrelated_and_compound_failures() -> R
     ).unwrap_err();
     let failure = stop(compound).await.unwrap_err();
     assert!(format!("{failure:#}").contains("ledger failed"));
+    assert!(has_storage_failure(&failure));
     let authority = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
     authority.cancel.cancel();
     let failure = crate::runtime_start::await_dispatcher_preparation(
@@ -807,6 +865,14 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     assert_eq!(status.code(), Some(71));
     let store = fixture.open()?;
     let cancel = CancellationToken::new();
+    let mut waiting = crate::node_sync::open_node(&fixture.0, &store)?;
+    waiting.campaign()?;
+    let follower = RuntimeAuthority::attach(&fixture.0, &store, cancel.clone())?;
+    follower.recover_before_following()?;
+    follower.recover_before_following()?;
+    assert!(store.control_recovery_progress()?.is_none());
+    assert_eq!(store.pending_control_reconciliations(agent)?.len(), 1);
+    assert!(follower.recovery_required().is_none() && !cancel.is_cancelled());
     observe_fixture_model(&fixture.0, &store)?;
     crate::node_sync::establish_primary(&fixture.0, &store, &cancel)?.context("selected primary")?;
     let runtime = RuntimeAuthority::attach(&fixture.0, &store, cancel)?;
@@ -823,6 +889,7 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     let debts = store.pending_control_reconciliations(agent)?;
     assert_eq!(debts.len(), 1);
     assert_eq!(debts[0].payload["reason"], "selected-plan recovery unavailable");
+    assert_eq!(store.control_recovery_progress()?.context("fork progress")?.1, debts[0].payload["grant_id"]);
     assert_eq!(debts[0].payload["original_branch"], serde_json::to_value(&parent.branch_id)?);
     let grant: CommitAuthorityGrant = serde_json::from_value(debts[0].payload["grant"].clone())?;
     assert!(grant.replayed);
@@ -918,6 +985,8 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
     drop(revoked);
     assert!(runtime.recovery_required().is_some());
     assert!(requires_reconstruction(&runtime.finish_result(Ok(())).unwrap_err()));
+    assert!(!requires_reconstruction(&runtime.finish_result(Err(consumer_failure(
+        anyhow::anyhow!("dispatcher panicked")))).unwrap_err()));
     assert!(!requires_reconstruction(&runtime.finish_result(Err(observation_failure(
         anyhow::anyhow!("heartbeat failed")))).unwrap_err()));
     let successor = fixture.open()?;

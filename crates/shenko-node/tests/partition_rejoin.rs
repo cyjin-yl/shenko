@@ -1035,6 +1035,66 @@ fn admission_fixture(
 }
 
 #[test]
+fn admission_alias_is_a_consumed_position_across_terms() -> Result<()> {
+    use shenko_node::ControlAdmissionError;
+    let root = tempfile::tempdir()?;
+    let process = NodeProcess::join(root.path(), "owner", Identity {
+        agent_id: EntityId::new(),
+        branch_id: EntityId::new(),
+        origin_proof: Digest::blake3(b"admission alias"),
+    })?;
+    elect(&process, &[])?;
+    let (mut original, objects) = admission_fixture(&process.identity)?;
+    let task = EntityId::new();
+    let revision = format!("task/{task}/revision/6");
+    original.conflict_key = format!("task/{task}/complete/6");
+    original.conflict_aliases = vec![revision.clone()];
+    original.required_unconsumed = vec![revision.clone()];
+    let grant = Node::open(&process.dir)?.propose_admission(&original, &objects)?
+        .grant.context("missing original grant")?;
+    elect(&process, &[])?;
+    let mut node = Node::open(&process.dir)?;
+    ensure!(node.current_term()? > grant.proof["term"].as_u64().context("term")?);
+    let replay = node.propose_admission(&original, &[])?.grant.context("replay")?;
+    assert!(replay.replayed && replay.grant_id == grant.grant_id && replay.proof == grant.proof);
+    let mut competing = original.clone();
+    competing.attempt_id = Some(EntityId::new());
+    let refused = node.propose_admission(&competing, &[]).unwrap_err();
+    assert!(matches!(refused.downcast_ref(), Some(ControlAdmissionError::ExistingAdmission { .. })));
+    let mut same_action = original.clone();
+    same_action.conflict_key = format!("attempt/{}/dispatch", original.action_id);
+    assert!(node.propose_admission(&same_action, &[]).is_err());
+    competing.action_id = EntityId::new();
+    assert!(node.propose_admission(&competing, &[]).is_err());
+    competing.conflict_key = format!("attempt/{}/dispatch", competing.action_id);
+    for key in [revision.clone(), original.conflict_key.clone()] {
+        competing.conflict_aliases = vec![key];
+        let refused = node.propose_admission(&competing, &[]).unwrap_err();
+        assert!(matches!(refused.downcast_ref(), Some(ControlAdmissionError::Superseded(_))), "{refused:#}");
+        assert!(node.committed_admission(&competing)?.is_none());
+        competing.required_unconsumed.clear();
+    }
+    competing.conflict_aliases.clear();
+    competing.conflict_key = revision;
+    let refused = node.propose_admission(&competing, &[]).unwrap_err();
+    assert!(matches!(refused.downcast_ref(), Some(ControlAdmissionError::Superseded(_))));
+    // 两个动作可读取同一祖先，各自只能消费自己的修订。
+    let ancestor = format!("task/{}/revision/1", EntityId::new());
+    for index in 0..2 {
+        competing.action_id = EntityId::new();
+        competing.conflict_key = format!("task/{task}/complete/{}", index + 7);
+        let own = format!("task/{task}/revision/{}", index + 7);
+        competing.conflict_aliases = vec![own.clone()];
+        competing.required_unconsumed = vec![ancestor.clone(), own];
+        let fresh = node.propose_admission(&competing, &[])?.grant.context("fresh grant")?;
+        assert!(!fresh.replayed);
+        Node::open(&process.dir)?.reserve_authority()?.validate_admission_grant(&fresh)?;
+    }
+    assert_eq!(node.committed_admissions(0)?.len(), 3);
+    Ok(())
+}
+
+#[test]
 fn lost_acceptance_reply_recovers_the_chosen_value_before_new_authority() -> Result<()> {
     let root = tempfile::tempdir()?;
     let (a, b, c) = control_domain(root.path())?;

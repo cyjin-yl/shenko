@@ -1766,7 +1766,8 @@ impl NativeChildService {
                 return Err(error);
             }
             Err(error) if error.downcast_ref::<shenko_types::error::ShenkoError>()
-                .is_some_and(|error| error.is_control_preparation_changed_for(claim.task.agent_id)) =>
+                .is_some_and(|error| error.is_control_preparation_changed_for(claim.task.agent_id)
+                    || shenko_store::authority::is_superseded_plan(error)) =>
             {
                 // The current T2 was not chosen, but its preceding claim WAS
                 // committed. Return that exact claim to durable reconciliation
@@ -1818,6 +1819,13 @@ fn park_managed(store: &Store, task: &TaskRecord, reason: &str, detail: &str, re
         return;
     }
     if let Err(error) = park_or_report(store, task.task_id, task.record_revision, reason, detail, retry) {
+        // 旧授权已关闭时不能再用刷新后的修订覆盖新的持有者。保留原 claim 供恢复。
+        if reason == "reconciling" && error.downcast_ref::<shenko_types::error::ShenkoError>()
+            .is_some_and(|cause| shenko_store::authority::is_authority_stop(cause, store.capabilities().incarnation))
+        {
+            tracing::warn!(task_id=%task.task_id, %error, reason, "managed park fenced; recovery decides");
+            return;
+        }
         // A rejected park CAS is itself a runtime error the subject can read.
         store.journal_runtime_error(
             task.agent_id,
@@ -2148,7 +2156,8 @@ async fn drive_execution(
 fn retry_unarmed(error: &anyhow::Error, agent_id: EntityId) -> bool {
     error.is::<NativeTaskDeferred>()
         || error.downcast_ref::<shenko_types::error::ShenkoError>()
-            .is_some_and(|error| error.is_control_preparation_changed_for(agent_id))
+            .is_some_and(|error| error.is_control_preparation_changed_for(agent_id)
+                || shenko_store::authority::is_superseded_plan(error))
 }
 
 /// Give the owner a definite failure for a claim that armed no operation.

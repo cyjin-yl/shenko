@@ -182,8 +182,25 @@ impl AuthorityRuntime {
     }
 }
 
+const SUPERSEDED_PLAN: &str = "task or ancestor changed before its authority plan was ordered";
+const FROZEN_TASK_CHANGED: &str = "task or ancestor changed after its authority plan was frozen";
+
 fn superseded_plan() -> ShenkoError {
-    ShenkoError::conflict("task or ancestor changed before its authority plan was ordered")
+    ShenkoError::conflict(SUPERSEDED_PLAN)
+}
+
+/// 只允许尚未获准的旧计划重新规划。保留 Store 对外的 Conflict 契约。
+pub fn is_superseded_plan(error: &ShenkoError) -> bool {
+    is_admission_superseded(error)
+        || matches!(error, ShenkoError::Conflict(reason) if reason == SUPERSEDED_PLAN)
+}
+
+/// 仅供停止中的消费者判定，不能据此推断操作未发送或已完成。
+pub fn is_authority_stop(error: &ShenkoError, incarnation: EntityId) -> bool {
+    error.is_runtime_admission_closed_for(incarnation)
+        || shenko_types::authority::is_authority_fenced(error)
+        || is_superseded_plan(error)
+        || matches!(error, ShenkoError::Conflict(reason) if reason == FROZEN_TASK_CHANGED)
 }
 
 /// A failed acquisition never constructs a reservation, so Drop cannot
@@ -303,7 +320,7 @@ impl AuthorityReservation {
                 [expected.task_id.to_string()], |row| row.get(0)).map_err(storage_error)?;
             let current: TaskRecord = serde_json::from_str(&raw)?;
             if serde_json::to_value(&current)? != serde_json::to_value(expected)? {
-                return Err(ShenkoError::conflict("task or ancestor changed after its authority plan was frozen"));
+                return Err(ShenkoError::conflict(FROZEN_TASK_CHANGED));
             }
         }
         for expected in &self.expected_steps {
