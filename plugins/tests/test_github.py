@@ -44,12 +44,28 @@ if args[:2] == ["auth", "token"]:
     print("gho_SHOULD_NEVER_BE_RETURNED_1234567890")
     sys.exit(0)
 
+if args[:1] == ["api"] and any(a in ("-R", "--repo") or a.startswith("--repo=") for a in args[1:]):
+    print("unknown shorthand flag: 'R' in -R", file=sys.stderr)
+    sys.exit(1)
+
 if args[:1] == ["api"] and len(args) >= 2 and args[1].startswith("repos/") and "--jq" in args:
+    host = "github.com"
+    for idx, tok in enumerate(args):
+        if tok == "--hostname" and idx + 1 < len(args):
+            host = args[idx + 1].lower()
+        elif tok.startswith("--hostname="):
+            host = tok.split("=", 1)[1].lower()
     if counter_file:
         p = Path(counter_file)
         n = int(p.read_text()) if p.exists() else 0
         p.write_text(str(n + 1))
     repo = args[1][len("repos/"):]
+    if host != "github.com":
+        if repo in ("acme/shared-repo", "acme/ent-private"):
+            print(json.dumps({"private": True, "visibility": "private"}))
+            sys.exit(0)
+        print("Not Found", file=sys.stderr)
+        sys.exit(1)
     if repo == "acme/secret-core":
         print(json.dumps({"private": True, "visibility": "private"}))
         sys.exit(0)
@@ -59,8 +75,15 @@ if args[:1] == ["api"] and len(args) >= 2 and args[1].startswith("repos/") and "
     if repo == "acme/public-docs":
         print(json.dumps({"private": False, "visibility": "public"}))
         sys.exit(0)
+    if repo == "acme/shared-repo":
+        print(json.dumps({"private": False, "visibility": "public"}))
+        sys.exit(0)
     print("Not Found", file=sys.stderr)
     sys.exit(1)
+
+if args[:1] == ["api"]:
+    print(f"API argv={args!r} gh_repo={os.environ.get('GH_REPO', '')}")
+    sys.exit(0)
 
 if args[:2] == ["repo", "list"]:
     print(json.dumps([
@@ -92,7 +115,7 @@ if args[:2] == ["pr", "checks"] and "slow" in args:
     print("finished late")
     sys.exit(0)
 
-print(f"OK argv={args!r}")
+print(f"OK argv={args!r} gh_repo={os.environ.get('GH_REPO', '')}")
 sys.exit(0)
 """
 
@@ -206,11 +229,82 @@ class GitHubPluginTests(unittest.TestCase):
                 "api --input body.json repos/acme/public-docs/issues",
                 "api -iXPOST repos/acme/public-docs/issues",
                 "pr view 12 --web",
+                "pr view 12 --web=true",
+                "pr view 12 --web=1",
+                "pr view 12 --web=false",
+                "pr view 12 -w=true",
+                "pr view 12 -w=1",
+                "repo view acme/public-docs --web=true",
                 "-R acme/public-docs pr view 12",
             ):
                 with self.assertRaises(server.Refused, msg=f"expected refusal for {bad}") as ctx:
                     server.github_read({"args": bad})
                 self.assertIn("github.gh", str(ctx.exception))
+
+    def test_repo_forwarding_uses_gh_repo_for_subcommands_without_repo_flag(self):
+        with mock.patch.object(server, "DATA_DIR", self.plugin_data), mock.patch.dict(os.environ, self._env_patch(), clear=False):
+            # `gh api` rejects -R; repository context must travel via GH_REPO.
+            api_res = server.github_gh({"args": "api repos/acme/public-docs/issues", "repo": "acme/public-docs"})
+            self.assertEqual(api_res["ended"], "exited")
+            self.assertEqual(api_res["exit_code"], 0)
+            self.assertIn("gh_repo=acme/public-docs", api_res["stdout"])
+            self.assertNotIn("'-R'", api_res["stdout"])
+            self.assertEqual(api_res["repo"], "acme/public-docs")
+
+            read_api = server.github_read({"args": "api repos/acme/public-docs/issues", "repo": "acme/public-docs"})
+            self.assertEqual(read_api["ended"], "exited")
+            self.assertEqual(read_api["exit_code"], 0)
+            self.assertIn("gh_repo=acme/public-docs", read_api["stdout"])
+            self.assertNotIn("'-R'", read_api["stdout"])
+
+            # `gh repo view` also does not accept -R; use GH_REPO instead.
+            repo_view = server.github_gh({"args": "repo view", "repo": "acme/public-docs"})
+            self.assertEqual(repo_view["exit_code"], 0)
+            self.assertNotIn("'-R'", repo_view["stdout"])
+            self.assertIn("gh_repo=acme/public-docs", repo_view["stdout"])
+
+            # Repo-scoped subcommands that support -R keep using it.
+            pr_view = server.github_read({"args": "pr view 3", "repo": "acme/public-docs"})
+            self.assertEqual(pr_view["exit_code"], 0)
+            self.assertIn("'-R', 'acme/public-docs'", pr_view["stdout"])
+
+    def test_enterprise_host_visibility_and_host_scoped_cache(self):
+        counter = self.root / "ent-vis-count.txt"
+        with mock.patch.object(server, "DATA_DIR", self.plugin_data), mock.patch.dict(
+            os.environ, self._env_patch({"MOCK_GH_VIS_COUNTER": str(counter)}), clear=False
+        ):
+            # Same owner/repo name on Enterprise is private; github.com version is public.
+            ent = server.github_read({"args": "pr view 1 -R ghe.example.com/acme/shared-repo"})
+            self.assertEqual(ent["repo"], "ghe.example.com/acme/shared-repo")
+            self.assertEqual(ent["visibility"], "private")
+            self.assertTrue(ent["contains_private"])
+            self.assertIsNotNone(ent["confidentiality_notice"])
+            self.assertEqual(int(counter.read_text()), 1)
+
+            hostless = server.github_read({"args": "pr view 2 -R acme/shared-repo"})
+            self.assertEqual(hostless["repo"], "acme/shared-repo")
+            self.assertEqual(hostless["visibility"], "public")
+            self.assertFalse(hostless["contains_private"])
+            self.assertIsNone(hostless["confidentiality_notice"])
+            # Host is part of the cache key, so this is a distinct lookup.
+            self.assertEqual(int(counter.read_text()), 2)
+
+            # Repeating the Enterprise lookup reuses its own cache entry.
+            ent_again = server.github_read({"args": "pr view 3 -R ghe.example.com/acme/shared-repo"})
+            self.assertEqual(ent_again["visibility"], "private")
+            self.assertEqual(int(counter.read_text()), 2)
+
+            # `gh api --hostname` preserves the host for both target and visibility.
+            api_ent = server.github_read({"args": "api repos/acme/ent-private/issues --hostname ghe.example.com"})
+            self.assertEqual(api_ent["repo"], "ghe.example.com/acme/ent-private")
+            self.assertEqual(api_ent["visibility"], "private")
+            self.assertTrue(api_ent["contains_private"])
+
+            # Positional `repo view HOST/OWNER/REPO` preserves the host too.
+            repo_ent = server.github_read({"args": "repo view ghe.example.com/acme/ent-private"})
+            self.assertEqual(repo_ent["repo"], "ghe.example.com/acme/ent-private")
+            self.assertEqual(repo_ent["visibility"], "private")
+            self.assertTrue(repo_ent["contains_private"])
 
     def test_gh_execution_timeout_truncation_and_secret_protection(self):
         token_file = self.plugin_data / "token"
@@ -321,6 +415,19 @@ class GitHubPluginTests(unittest.TestCase):
             ):
                 with self.assertRaises(server.Refused, msg=f"expected refusal for workdir={bad_wd}"):
                     server.github_read({"args": "pr view 1 -R acme/public-docs", "workdir": bad_wd})
+
+    def test_symlinked_managed_home_root_is_rejected_before_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "plugins" / "github" / "data"
+            data_dir.mkdir(parents=True)
+            outside = root / "outside"
+            (outside / "project").mkdir(parents=True)
+            (root / "home").symlink_to(outside, target_is_directory=True)
+            with mock.patch.object(server, "DATA_DIR", data_dir):
+                with self.assertRaises(server.Refused) as ctx:
+                    server.resolve_workdir("/home/project")
+                self.assertIn("symlink", str(ctx.exception))
 
     def test_manifest_and_cognition_unit_bounds(self):
         plugin_dir = Path(__file__).resolve().parents[1] / "github"

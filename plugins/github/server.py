@@ -18,7 +18,7 @@ import threading
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 # Base directory for plugin runtime state (patched in tests).
 DATA_DIR = Path(os.environ.get("SHENKO_PLUGIN_DATA", ""))
@@ -39,7 +39,26 @@ _VISIBILITY_CACHE: dict[str, tuple[str, float]] = {}
 
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 API_REPO_RE = re.compile(r"^/?repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$|\?)")
-GITHUB_URL_REPO_RE = re.compile(r"^https?://[^/\s]+/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$|\?)")
+API_URL_REPO_RE = re.compile(
+    r"^https?://([^/\s]+)/(?:api/v3/)?repos/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$|\?)"
+)
+GITHUB_URL_TARGET_RE = re.compile(
+    r"^https?://([^/\s]+)/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/|$|\?)"
+)
+DEFAULT_GH_HOST = "github.com"
+
+
+class RepoTarget(NamedTuple):
+    host: str
+    repo: str
+
+    @property
+    def display(self) -> str:
+        return self.repo if self.host == DEFAULT_GH_HOST else f"{self.host}/{self.repo}"
+
+    @property
+    def cache_key(self) -> str:
+        return f"{self.host.lower()}/{self.repo.lower()}"
 
 # Token redaction patterns.
 GH_TOKEN_PATTERNS = (
@@ -75,6 +94,10 @@ READ_ONLY_ONE_WORD = frozenset({"status", "version"})
 ALLOWED_API_READ_METHODS = frozenset({"GET", "HEAD"})
 MUTATING_API_LONG_FLAGS = frozenset({"--field", "--raw-field", "--input"})
 WEB_FLAGS = frozenset({"-w", "--web"})
+# gh subcommands that accept the inherited `-R/--repo` flag. Commands outside
+# this set (e.g. `api`, `repo`, `gist`, `project`, `status`, `auth`, `search repos`)
+# receive repository context via the GH_REPO environment variable instead.
+REPO_FLAG_COMMANDS = frozenset({"issue", "pr", "run", "workflow", "release", "label"})
 
 
 class Refused(Exception):
@@ -198,15 +221,17 @@ def redact_secrets(text: str, extra_secrets: list[str] | tuple[str, ...] = ()) -
 
 def _detect_managed_home() -> Path | None:
     if MANAGED_HOME_OVERRIDE is not None:
-        return MANAGED_HOME_OVERRIDE.resolve()
+        return MANAGED_HOME_OVERRIDE
     if not str(DATA_DIR):
         return None
     resolved = DATA_DIR.resolve()
     parts = resolved.parts
     if len(parts) >= 4 and resolved.name == "data" and resolved.parent.parent.name == "plugins":
         candidate = resolved.parents[2] / "home"
-        if candidate.is_dir():
-            return candidate.resolve()
+        # Do not canonicalize here: resolve_workdir() must still see whether
+        # <data-dir>/home itself is a symlink and refuse it.
+        if candidate.is_symlink() or candidate.is_dir():
+            return candidate
     return None
 
 
@@ -223,13 +248,14 @@ def resolve_workdir(raw: str | None) -> Path | None:
         raise Refused("managed /home directory is unavailable for workdir")
     if managed_home.is_symlink():
         raise Refused("managed /home must not be a symlink")
+    managed_root = managed_home.resolve()
 
     # Only accept virtual /home paths; reject host paths and relative escapes.
     if raw != "/home" and not raw.startswith("/home/"):
         raise Refused(f"workdir {raw!r} must stay under /home")
 
     sub = raw[len("/home"):].lstrip("/")
-    current = managed_home
+    current = managed_root
     if sub:
         for segment in sub.split("/"):
             if segment == "" or segment == ".":
@@ -245,7 +271,7 @@ def resolve_workdir(raw: str | None) -> Path | None:
         raise Refused(f"workdir {raw!r} is not a directory")
     resolved = current.resolve()
     try:
-        resolved.relative_to(managed_home)
+        resolved.relative_to(managed_root)
     except ValueError:
         raise Refused(f"workdir {raw!r} escapes /home") from None
     return resolved
@@ -298,6 +324,17 @@ def _has_repo_flag(argv: list[str]) -> bool:
     return False
 
 
+def _supports_repo_flag(argv: list[str]) -> bool:
+    """Whether this gh subcommand accepts the inherited `-R/--repo` flag."""
+    if not argv:
+        return False
+    if argv[0] in REPO_FLAG_COMMANDS:
+        return True
+    if argv[0] == "search":
+        return len(argv) >= 2 and argv[1] != "repos"
+    return False
+
+
 def _is_auth_token_command(argv: list[str]) -> bool:
     return len(argv) >= 2 and argv[0] == "auth" and argv[1] == "token"
 
@@ -311,11 +348,12 @@ def validate_read_only_argv(argv: list[str]) -> None:
         )
     first = argv[0]
 
-    # Never launch a host browser from a read-only call.
+    # Never launch a host browser from a read-only call (including explicit
+    # boolean forms such as --web=true / -w=1).
     for tok in argv[1:]:
         if tok == "--":
             break
-        if tok in WEB_FLAGS:
+        if tok in WEB_FLAGS or tok.startswith("--web=") or tok.startswith("-w="):
             raise Refused("github.read refuses --web/-w (external browser effect); use github.gh (`gh`) instead")
 
     if first in READ_ONLY_ONE_WORD:
@@ -402,82 +440,141 @@ def _validate_read_only_api(rest: list[str]) -> None:
         i += 1
 
 
-def extract_target_repo(argv: list[str], explicit_repo: str | None) -> str | None:
-    if explicit_repo:
-        return explicit_repo
+def _normalize_host(raw: str | None) -> str:
+    host = (raw or "").strip().lower().rstrip(".")
+    return host or DEFAULT_GH_HOST
+
+
+def _extract_repo_flag(argv: list[str]) -> RepoTarget | None:
+    """Extract the target from an explicit `-R/--repo [HOST/]OWNER/REPO` flag in argv."""
     i = 0
     while i < len(argv):
         tok = argv[i]
         if tok == "--":
             break
         if tok in {"-R", "--repo"} and i + 1 < len(argv):
-            cand = _normalize_repo_candidate(argv[i + 1])
+            cand = _parse_repo_spec(argv[i + 1])
             if cand:
                 return cand
             i += 2
             continue
         if tok.startswith("--repo="):
-            cand = _normalize_repo_candidate(tok.split("=", 1)[1])
+            cand = _parse_repo_spec(tok.split("=", 1)[1])
             if cand:
                 return cand
         elif tok.startswith("-R") and len(tok) > 2:
-            cand = _normalize_repo_candidate(tok[2:])
+            cand = _parse_repo_spec(tok[2:])
             if cand:
                 return cand
         i += 1
+    return None
 
-    if not argv:
-        return None
-    if argv[0] == "api":
+
+def _api_hostname(argv: list[str]) -> str:
+    """Effective GitHub hostname for `gh api` calls (`--hostname`, default github.com)."""
+    i = 1
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            break
+        if tok == "--hostname" and i + 1 < len(argv):
+            return _normalize_host(argv[i + 1])
+        if tok.startswith("--hostname="):
+            return _normalize_host(tok.split("=", 1)[1])
+        i += 1
+    return DEFAULT_GH_HOST
+
+
+def extract_target(argv: list[str], explicit_repo: str | None) -> RepoTarget | None:
+    """Resolve the effective repository target, preserving non-default GitHub hosts."""
+    flag_target = _extract_repo_flag(argv)
+    if flag_target:
+        return flag_target
+    explicit_target = _parse_repo_spec(explicit_repo) if explicit_repo else None
+
+    if argv and argv[0] == "api":
+        host = _api_hostname(argv)
         for tok in argv[1:]:
             if tok == "--":
                 continue
             if tok.startswith("-"):
                 continue
+            if explicit_target and ("{owner}" in tok or "{repo}" in tok):
+                return RepoTarget(host, explicit_target.repo)
             match = API_REPO_RE.match(tok)
             if match:
-                return _normalize_repo_candidate(match.group(1))
-    if len(argv) >= 3 and argv[0] == "repo" and argv[1] in {"view", "clone", "edit", "delete", "archive", "fork"}:
+                parsed = _parse_repo_spec(match.group(1), default_host=host)
+                if parsed:
+                    return parsed
+            url_match = API_URL_REPO_RE.match(tok)
+            if url_match:
+                parsed = _parse_repo_spec(f"{url_match.group(1)}/{url_match.group(2)}")
+                if parsed:
+                    return parsed
+        if explicit_target:
+            return RepoTarget(host, explicit_target.repo)
+        return None
+
+    if len(argv) >= 3 and argv[0] == "repo" and argv[1] in {
+        "view",
+        "clone",
+        "edit",
+        "delete",
+        "archive",
+        "fork",
+        "rename",
+    }:
         for tok in argv[2:]:
             if tok.startswith("-"):
                 continue
-            cand = _normalize_repo_candidate(tok)
+            cand = _parse_repo_spec(tok)
             if cand:
                 return cand
             break
     for tok in argv[1:]:
-        match = GITHUB_URL_REPO_RE.match(tok)
-        if match:
-            cand = _normalize_repo_candidate(match.group(1))
+        if GITHUB_URL_TARGET_RE.match(tok):
+            cand = _parse_repo_spec(tok)
             if cand:
                 return cand
-    return None
+    return explicit_target
 
 
-def _normalize_repo_candidate(raw: str) -> str | None:
-    val = raw.strip().removesuffix(".git")
-    url_match = GITHUB_URL_REPO_RE.match(val)
+def _parse_repo_spec(raw: str, default_host: str = DEFAULT_GH_HOST) -> RepoTarget | None:
+    """Parse `[HOST/]OWNER/REPO`, `OWNER/REPO`, or a GitHub URL into a RepoTarget."""
+    val = raw.strip().split("?", 1)[0].split("#", 1)[0].strip()
+    if not val:
+        return None
+    url_match = re.match(r"^https?://([^/\s]+)/(.+)$", val)
     if url_match:
-        val = url_match.group(1).removesuffix(".git")
-    elif val.count("/") == 2 and "." in val.split("/", 1)[0]:
-        # HOST/OWNER/REPO form
-        _, rest = val.split("/", 1)
-        val = rest
-    if REPO_RE.fullmatch(val):
-        owner, name = val.split("/", 1)
-        if owner not in {".", ".."} and name not in {".", ".."}:
-            return f"{owner}/{name}"
-    return None
+        host = _normalize_host(url_match.group(1))
+        rest = url_match.group(2).removesuffix(".git").strip("/")
+        parts = rest.split("/")
+        if len(parts) < 2:
+            return None
+        val = f"{parts[0]}/{parts[1]}"
+    else:
+        host = _normalize_host(default_host)
+        val = val.removesuffix(".git").strip("/")
+        if val.count("/") == 2:
+            host_part, owner, name = val.split("/")
+            host = _normalize_host(host_part)
+            val = f"{owner}/{name}"
+    if not REPO_RE.fullmatch(val):
+        return None
+    owner, name = val.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."}:
+        return None
+    return RepoTarget(host, f"{owner}/{name}")
 
 
 def lookup_repo_visibility(
     gh_bin: str,
-    repo: str,
+    target: RepoTarget,
     env: dict[str, str],
     ttl: int,
 ) -> str:
     """Best-effort cached lookup of repo visibility ('private'|'internal'|'public'|'unknown')."""
-    key = repo.lower()
+    key = target.cache_key
     now = time.monotonic()
     with _VISIBILITY_LOCK:
         cached = _VISIBILITY_CACHE.get(key)
@@ -486,8 +583,11 @@ def lookup_repo_visibility(
 
     visibility = "unknown"
     try:
+        cmd = [gh_bin, "api", f"repos/{target.repo}", "--jq", "{private:.private,visibility:.visibility}"]
+        if target.host != DEFAULT_GH_HOST:
+            cmd += ["--hostname", target.host]
         proc = subprocess.run(
-            [gh_bin, "api", f"repos/{repo}", "--jq", "{private:.private,visibility:.visibility}"],
+            cmd,
             env=env,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -767,14 +867,19 @@ def _execute_gh(arguments: dict[str, Any], *, read_only: bool) -> dict[str, Any]
             stdin_text = ""
         tool_name = "github.gh"
 
-    if explicit_repo and not _has_repo_flag(argv):
-        argv = [*argv, "-R", explicit_repo]
-
     limit = max(1, min(int(arguments.get("timeout_seconds", default_timeout)), max_timeout))
     config = _load_config()
     env, secrets = _child_env(config)
+    if explicit_repo and not _has_repo_flag(argv):
+        if _supports_repo_flag(argv):
+            argv = [*argv, "-R", explicit_repo]
+        else:
+            # Commands such as `api`, `repo view`, and `search repos` do not
+            # accept -R; carry the repository via GH_REPO instead.
+            env["GH_REPO"] = explicit_repo
     display_cmd = redact_secrets("gh " + shlex.join(argv), secrets)
-    target_repo = extract_target_repo(argv, explicit_repo)
+    target = extract_target(argv, explicit_repo)
+    target_repo = target.display if target else None
 
     # Never dump raw token bytes into receipts or CAS via `gh auth token`.
     if _is_auth_token_command(argv):
@@ -846,8 +951,8 @@ def _execute_gh(arguments: dict[str, Any], *, read_only: bool) -> dict[str, Any]
 
     # Best-effort repo visibility lookup (never blocks or fails the main command).
     visibility = "unknown"
-    if target_repo:
-        visibility = lookup_repo_visibility(gh_bin, target_repo, env, _visibility_ttl(config))
+    if target:
+        visibility = lookup_repo_visibility(gh_bin, target, env, _visibility_ttl(config))
 
     raw_stdout_full = out.text(KEPT * 2)
     json_private, json_vis = inspect_json_for_privacy(raw_stdout_full)
