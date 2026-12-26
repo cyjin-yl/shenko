@@ -197,6 +197,7 @@ fn parse_wait_replace(value: &str, line_no: u64, wait_id: EntityId) -> Result<Se
 pub(crate) const SUBJECT_DELEGABLE_KINDS: &[&str] = &[
     "memory.query",
     "history.query",
+    "history.inspect",
     "errors.read",
     "issue.submit",
     "self.knowledge.query",
@@ -593,7 +594,7 @@ mod delegation_boundary_tests {
 
     #[test]
     fn subject_can_directly_delegate_only_named_reads_and_policies() {
-        for kind in ["history.query", "memory.query", "errors.read", "cognition.unit.read", "message.filter", "config.manage", "context.notebook", "bash"] {
+        for kind in ["history.query", "history.inspect", "memory.query", "errors.read", "cognition.unit.read", "message.filter", "config.manage", "context.notebook", "bash"] {
             let parsed = parse(&format!("[delegate:{kind}:1] {{}}\n")).unwrap();
             let shenko_types::output::OutputAction::Delegate { definition: Some(definition), .. } = &parsed.controls[0].action else {
                 panic!("expected native delegation");

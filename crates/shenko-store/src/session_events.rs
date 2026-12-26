@@ -218,20 +218,56 @@ impl Store {
 
     /// List the history that a branch sees: its own events and those of the
     /// branches it was forked from, up to each fork.
-    pub fn list_branch_history(&self, branch: EntityId, filter: &SessionEventFilter) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
-        self.over_branch_history(branch, filter, |scope, filter| self.list_session_events(scope, filter))
+    pub fn list_branch_history(
+        &self,
+        branch: EntityId,
+        filter: &SessionEventFilter,
+    ) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
+        self.over_branch_history(branch, filter, false, |scope, filter| {
+            self.list_session_events(scope, filter)
+        })
     }
 
     /// Search the same history as `list_branch_history`.
-    pub fn search_branch_history(&self, branch: EntityId, query: &str, filter: &SessionEventFilter) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
-        self.over_branch_history(branch, filter, |scope, filter| self.search_session_events(scope, query, filter))
+    pub fn search_branch_history(
+        &self,
+        branch: EntityId,
+        query: &str,
+        filter: &SessionEventFilter,
+    ) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
+        self.over_branch_history(branch, filter, false, |scope, filter| {
+            self.search_session_events(scope, query, filter)
+        })
+    }
+
+    /// 从当前分支往祖先翻页，每段在 LIMIT 前按序号倒排。
+    pub fn recent_branch_matches(
+        &self,
+        branch: EntityId,
+        query: &str,
+        filter: &SessionEventFilter,
+    ) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
+        self.over_branch_history(branch, filter, true, |scope, filter| {
+            self.ordered_matches(scope, query, filter, true)
+        })
     }
 
     fn over_branch_history(
-        &self, branch: EntityId, filter: &SessionEventFilter,
+        &self,
+        branch: EntityId,
+        filter: &SessionEventFilter,
+        newest: bool,
         read: impl Fn(EntityId, &SessionEventFilter) -> Result<Vec<StoredSessionEvent>, ShenkoError>,
     ) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
-        let segments = crate::subject_branches::history_segments(&self.ledger.conn.lock(), branch, filter.from_seq, filter.to_seq)?;
+        let mut segments = crate::subject_branches::history_segments(
+            &self.ledger.conn.lock(),
+            branch,
+            filter.from_seq,
+            filter.to_seq,
+        )?;
+        if newest {
+            segments.reverse();
+        }
         let mut events = Vec::new();
         for (scope, from_seq, to_seq) in segments {
             let limit = filter.limit.saturating_sub(events.len());
@@ -252,6 +288,21 @@ impl Store {
         query: &str,
         filter: &SessionEventFilter,
     ) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
+        self.ordered_matches(session_id, query, filter, false)
+    }
+
+    fn ordered_matches(
+        &self,
+        session_id: EntityId,
+        query: &str,
+        filter: &SessionEventFilter,
+        newest: bool,
+    ) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
+        let order = if newest {
+            "e.seq DESC"
+        } else {
+            "matches.score DESC, e.seq"
+        };
         let query = query.trim();
         if query.is_empty() {
             return Ok(vec![]);
@@ -263,13 +314,13 @@ impl Store {
         if terms.len() == 1 {
             let term = terms[0];
             if crate::memory::contains_cjk(term) || query.contains('"') {
-                return self.search_session_events_like(session_id, term, filter);
+                return self.search_session_events_like(session_id, term, filter, newest);
             }
-            return match self.search_session_events_fts(session_id, term, filter) {
+            return match self.search_session_events_fts(session_id, term, filter, newest) {
                 Ok(events) => Ok(events),
                 Err(error) => {
                     tracing::debug!(%error, "raw history FTS failed; using raw substring fallback");
-                    self.search_session_events_like(session_id, term, filter)
+                    self.search_session_events_like(session_id, term, filter, newest)
                 }
             };
         }
@@ -280,9 +331,20 @@ impl Store {
              AND (json_array_length(?5) = 0 OR e.role IN (SELECT value FROM json_each(?5)))");
         let sql = format!("{ranked} SELECT {ALIASED_COLUMNS} FROM matches
             JOIN session_events e ON e.rowid = matches.id
-            ORDER BY matches.score DESC, e.seq LIMIT ?");
-        self.query_events(&sql, params![session_id.to_string(), filter.from_seq, filter.to_seq,
-            types, roles, crate::memory::search_patterns(&terms)?, limit])
+            ORDER BY {order} LIMIT ?"
+        );
+        self.query_events(
+            &sql,
+            params![
+                session_id.to_string(),
+                filter.from_seq,
+                filter.to_seq,
+                types,
+                roles,
+                crate::memory::search_patterns(&terms)?,
+                limit
+            ],
+        )
     }
 
     fn search_session_events_fts(
@@ -290,7 +352,9 @@ impl Store {
         session_id: EntityId,
         query: &str,
         filter: &SessionEventFilter,
+        newest: bool,
     ) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
+        let direction = if newest { "DESC" } else { "ASC" };
         let (types, roles, limit) = filter_json(filter)?;
         let quoted = format!("\"{}\"", query.replace('"', "\"\""));
         let sql = format!(
@@ -303,7 +367,7 @@ impl Store {
                     (SELECT value FROM json_each(?5)))
                AND (json_array_length(?6) = 0 OR e.role IN
                     (SELECT value FROM json_each(?6)))
-             ORDER BY e.seq LIMIT ?7"
+             ORDER BY e.seq {direction} LIMIT ?7"
         );
         self.query_events(
             &sql,
@@ -324,7 +388,9 @@ impl Store {
         session_id: EntityId,
         query: &str,
         filter: &SessionEventFilter,
+        newest: bool,
     ) -> Result<Vec<StoredSessionEvent>, ShenkoError> {
+        let direction = if newest { "DESC" } else { "ASC" };
         let (types, roles, limit) = filter_json(filter)?;
         let sql = format!(
             "SELECT {ALIASED_COLUMNS} FROM session_events e
@@ -334,7 +400,7 @@ impl Store {
                     (SELECT value FROM json_each(?5)))
                AND (json_array_length(?6) = 0 OR e.role IN
                     (SELECT value FROM json_each(?6)))
-             ORDER BY e.seq LIMIT ?7"
+             ORDER BY e.seq {direction} LIMIT ?7"
         );
         self.query_events(
             &sql,

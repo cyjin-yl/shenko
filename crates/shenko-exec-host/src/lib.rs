@@ -23,6 +23,7 @@ pub use computer_use::*;
 pub mod browser;
 pub use browser::*;
 
+mod history_inspect_task;
 pub mod history_task;
 pub use history_task::*;
 

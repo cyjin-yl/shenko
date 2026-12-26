@@ -128,6 +128,14 @@ pub struct StepInspect {
     pub reasoning: Option<String>,
     pub visible_output: Option<String>,
     pub usage: Option<Value>,
+    // 模型侧可复用同一次已校验的回执解码，保持 Web Inspect 的序列化形状。
+    #[serde(skip)]
+    pub tool_calls: Vec<shenko_types::output::ProviderToolCall>,
+    #[serde(skip)]
+    pub model: Option<String>,
+    /// 模型回执超过 4 MiB 详情上限而未解码；调用方不得把空思考当作完整结果返回。
+    #[serde(skip)]
+    pub outcome_oversized: bool,
     pub inputs: Vec<StepPerturbation>,
     pub system_prompts: Vec<StepSystemPrompt>,
     pub controls: Vec<Value>,
@@ -1158,7 +1166,11 @@ impl Store {
         };
 
         // 1. Model outcome -> stop_reason, usage, verbatim reasoning (separate from prose).
-        let (stop_reason, usage, reasoning, reasoning_only) = step
+        let outcome_oversized = step
+            .model_outcome_ref
+            .as_ref()
+            .is_some_and(|reference| reference.bytes > 4 * 1024 * 1024);
+        let (stop_reason, usage, reasoning, reasoning_only, tool_calls, model) = step
             .model_outcome_ref
             .as_ref()
             .and_then(|reference| self.read_cas_verified(reference, 4 * 1024 * 1024))
@@ -1166,9 +1178,24 @@ impl Store {
             .map(|outcome| {
                 let reasoning = outcome.extract_reasoning();
                 let reasoning_only = reasoning.is_some() && outcome.chat_reasoning_only();
-                (Some(outcome.stop_reason), outcome.usage, reasoning, reasoning_only)
+                #[derive(Deserialize)]
+                struct ModelName {
+                    model: String,
+                }
+                let model = outcome.raw_response.lines().find_map(|line| {
+                    let raw = line.strip_prefix("data:").unwrap_or(line).trim();
+                    serde_json::from_str::<ModelName>(raw).ok().map(|v| v.model)
+                });
+                (
+                    Some(outcome.stop_reason),
+                    outcome.usage,
+                    reasoning,
+                    reasoning_only,
+                    outcome.tool_calls,
+                    model,
+                )
             })
-            .unwrap_or((None, None, None, false));
+            .unwrap_or_default();
 
         // 2. Decision or model_result -> visible output & structured controls.
         let (visible_output, controls) = if let Some(decision_ref) = step.decision_ref.as_ref()
@@ -1231,6 +1258,9 @@ impl Store {
             reasoning,
             visible_output: if reasoning_only { Some(String::new()) } else { visible_output },
             usage,
+            tool_calls,
+            model,
+            outcome_oversized,
             inputs,
             system_prompts,
             controls,

@@ -155,6 +155,7 @@ pub mod plugin_lifecycle;
 pub mod content_stream;
 pub mod runtime_hygiene;
 pub mod trajectory;
+pub mod history_inspect;
 pub use runtime_hygiene::{
     ActiveBackgroundTask, ActiveBackgroundTasksSummary, OutboundPublicationRecord,
     OutboundPublicationStatus, OutboundPublicationSummary,
