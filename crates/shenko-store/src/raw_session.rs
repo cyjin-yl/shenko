@@ -1562,15 +1562,51 @@ impl Store {
     pub fn quiet_subject_has_news(
         &self, agent_id: EntityId, branch: &BranchId, after_seq: u64, since: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, ShenkoError> {
+        self.quiet_subject_has_news_with_filter(agent_id, branch, after_seq, since, None)
+    }
+
+    /// Same quiet wakeup rule as `quiet_subject_has_news`, with an optional
+    /// subject-chosen `wake_filter` over pending input rows. When `wake_filter`
+    /// is `None` (or unconstrained), the SQL and verdict are byte-for-byte the
+    /// original rule. Deadline expiry is owned by the caller and never gated
+    /// by the filter.
+    pub fn quiet_subject_has_news_with_filter(
+        &self, agent_id: EntityId, branch: &BranchId, after_seq: u64, since: chrono::DateTime<chrono::Utc>,
+        wake_filter: Option<&shenko_types::subject::WakeFilter>,
+    ) -> Result<bool, ShenkoError> {
         self.apply_message_filters(agent_id)?;
         let conn = self.ledger.conn.lock();
-        let input: bool = conn.prepare_cached(&format!("{PENDING_INBOX_ELIGIBLE}
-            SELECT EXISTS(SELECT 1 FROM eligible e JOIN effective_disp d ON d.event_id=e.event_id
-                WHERE d.commit_seq IS NULL
-                   OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4))"))
-            .and_then(|mut stmt| stmt.query_row(
-                params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]", since.to_rfc3339()], |row| row.get(0)))
-            .map_err(storage_error)?;
+        let input: bool = match wake_filter.filter(|f| !f.is_unconstrained()) {
+            None => conn.prepare_cached(&format!("{PENDING_INBOX_ELIGIBLE}
+                SELECT EXISTS(SELECT 1 FROM eligible e JOIN effective_disp d ON d.event_id=e.event_id
+                    WHERE d.commit_seq IS NULL
+                       OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4))"))
+                .and_then(|mut stmt| stmt.query_row(
+                    params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]", since.to_rfc3339()], |row| row.get(0)))
+                .map_err(storage_error)?,
+            Some(filter) => {
+                let mut stmt = conn.prepare_cached(&format!("{PENDING_INBOX_ELIGIBLE}
+                    SELECT e.source, i.data FROM eligible e
+                    JOIN effective_disp d ON d.event_id=e.event_id
+                    JOIN inbox_events i ON i.event_id=e.event_id
+                    WHERE d.commit_seq IS NULL
+                       OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4)"))
+                    .map_err(storage_error)?;
+                let mut rows = stmt.query(
+                    params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]", since.to_rfc3339()])
+                    .map_err(storage_error)?;
+                let mut matched = false;
+                while let Some(row) = rows.next().map_err(storage_error)? {
+                    let source: String = row.get(0).map_err(storage_error)?;
+                    let data: String = row.get(1).map_err(storage_error)?;
+                    if wake_event_matches_filter(filter, &source, &data) {
+                        matched = true;
+                        break;
+                    }
+                }
+                matched
+            }
+        };
         if input { return Ok(true); }
         conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id=?1 AND seq>?2
                 AND (event_type='runtime_error' OR (event_type='tool_result'
@@ -2127,9 +2163,37 @@ impl Store {
                     | OutputAction::ChannelOp { .. } | OutputAction::Remember { .. } => continue,
                     OutputAction::ToolError { reason } => serde_json::json!({"status":"rejected", "reason":reason}),
                     OutputAction::Dispose { spec } => {
-                        let disposition = decision.event_dispositions.iter().find(|d| d.event_id == spec.event_id);
-                        serde_json::json!({"commit":step.commit_ref, "disposition":disposition,
-                            "review_at":disposition.and_then(|d| d.review_after)})
+                        let targets = spec.target_event_ids();
+                        let dispositions: Vec<_> = targets.iter()
+                            .filter_map(|id| decision.event_dispositions.iter().find(|d| d.event_id == *id))
+                            .collect();
+                        let mut receipt = if targets.len() == 1 {
+                            let disposition = dispositions.first().copied();
+                            serde_json::json!({"commit":step.commit_ref, "disposition":disposition,
+                                "review_at":disposition.and_then(|d| d.review_after)})
+                        } else {
+                            serde_json::json!({"commit":step.commit_ref, "disposed_count":dispositions.len(),
+                                "dispositions":dispositions, "target_event_ids":targets})
+                        };
+                        if let Some(hint) = recent_reply_in_chat_hint_on(tx, head.agent_id, step.step_id, &targets)? {
+                            receipt["recent_reply_in_chat"] = hint;
+                        }
+                        receipt
+                    }
+                    OutputAction::SemanticWait { change, quiet } => {
+                        let (state, reference): (String, Option<String>) = tx.query_row("SELECT state,result_ref FROM subject_intents WHERE intent_id=?1", [action.to_string()], |r| Ok((r.get(0)?, r.get(1)?))).map_err(storage_error)?;
+                        let filter = match change {
+                            shenko_types::subject::SemanticWaitChange::Start { wake_filter, .. }
+                            | shenko_types::subject::SemanticWaitChange::Continue { wake_filter, .. }
+                            | shenko_types::subject::SemanticWaitChange::Replace { wake_filter, .. } => wake_filter.as_ref(),
+                            shenko_types::subject::SemanticWaitChange::End { .. } => None,
+                        };
+                        serde_json::json!({
+                            "status":state,
+                            "receipt":reference.map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))),
+                            "quiet": quiet,
+                            "effective_wakeup_rule": shenko_types::subject::wakeup_rule_note(*quiet, filter),
+                        })
                     }
                     OutputAction::Reconcile { spec } => {
                         if let Some(ack) = decision
@@ -2230,7 +2294,7 @@ impl Store {
                         }
                         receipt
                     }
-                    OutputAction::SemanticWait { .. } | OutputAction::ObligationTerminal { .. }
+                    OutputAction::ObligationTerminal { .. }
                     | OutputAction::Dialogue { .. } | OutputAction::Policy { .. } | OutputAction::Participation { .. } => {
                         let (state, reference): (String, Option<String>) = tx.query_row("SELECT state,result_ref FROM subject_intents WHERE intent_id=?1", [action.to_string()], |r| Ok((r.get(0)?, r.get(1)?))).map_err(storage_error)?;
                         serde_json::json!({"status":state,"receipt":reference.map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s)))})
@@ -2296,6 +2360,126 @@ impl Store {
         // stores the outcome in the typed wait receipt and intent rows.
         Ok(())
     }
+}
+
+/// Whether one pending inbox original wakes a quiet subject under its chosen
+/// `wake_filter`. Missing or unclassifiable metadata conservatively falls back
+/// to the original rule (wakes), never to sleeping through an unknown event.
+pub(crate) fn wake_event_matches_filter(
+    filter: &shenko_types::subject::WakeFilter,
+    source: &str,
+    data_json: &str,
+) -> bool {
+    if !filter.sources.is_empty() && !filter.sources.iter().any(|s| s == source) {
+        return false;
+    }
+    let data: serde_json::Value = match serde_json::from_str(data_json) {
+        Ok(value) => value,
+        Err(_) => return true,
+    };
+    let payload = &data["payload"];
+    let chat_id = payload
+        .pointer("/reply_target/id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    if let Some(cid) = chat_id {
+        if filter.exclude_chat_ids.iter().any(|excluded| excluded == cid) {
+            return false;
+        }
+        if !filter.include_chat_ids.is_empty() && !filter.include_chat_ids.iter().any(|inc| inc == cid) {
+            return false;
+        }
+    }
+    if !filter.mentions_only {
+        return true;
+    }
+    if source == shenko_types::inbox::WEB_INPUT_SOURCE {
+        return true;
+    }
+    let shape = payload.pointer("/reply_target/shape").and_then(|v| v.as_str());
+    let target_kind = payload.pointer("/reply_target/kind").and_then(|v| v.as_str());
+    if shape == Some("one_to_one") || target_kind == Some("private") {
+        return true;
+    }
+    if shape == Some("group") || target_kind == Some("group") {
+        let account = payload.get("account").and_then(|v| v.as_str()).unwrap_or("");
+        let bot_id = account.rsplit_once(':').map(|(_, id)| id).unwrap_or(account);
+        return match payload.pointer("/content/mentions") {
+            Some(serde_json::Value::Array(mentions)) => mentions
+                .iter()
+                .filter_map(|m| m.as_str())
+                .any(|m| m == "all" || (!bot_id.is_empty() && m == bot_id)),
+            _ => false,
+        };
+    }
+    true
+}
+
+/// Non-blocking fact for a `dispose` receipt: a recent prior reply to the same
+/// conversation within 10 minutes after which no new non-own inbound arrived.
+/// It never rejects or rewrites a reply; it is purely advisory text in the
+/// tool result the subject reads.
+pub(crate) fn recent_reply_in_chat_hint_on(
+    tx: &Transaction<'_>,
+    agent_id: EntityId,
+    current_step_id: EntityId,
+    target_event_ids: &[EntityId],
+) -> Result<Option<serde_json::Value>, ShenkoError> {
+    let mut chats = Vec::new();
+    for event_id in target_event_ids {
+        let row: Option<(Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT json_extract(data,'$.payload.reply_target.kind'), json_extract(data,'$.payload.reply_target.id')
+                 FROM inbox_events WHERE event_id=?1",
+                params![event_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        if let Some((Some(kind), Some(chat_id))) = row {
+            if !chat_id.is_empty() && !chats.iter().any(|(k, c)| k == &kind && c == &chat_id) {
+                chats.push((kind, chat_id));
+            }
+        }
+    }
+    for (kind, chat_id) in chats {
+        let found: Option<(String, i64, bool)> = tx
+            .query_row(
+                "SELECT si.payload,
+                        MAX(0, CAST((julianday('now') - julianday(s.created_at)) * 1440 AS INTEGER)),
+                        EXISTS(SELECT 1 FROM inbox_events i WHERE i.agent_id=?1
+                            AND json_extract(i.data,'$.payload.reply_target.id')=?2
+                            AND COALESCE(json_extract(i.data,'$.payload.actor.own_account'),0) != 1
+                            AND julianday(i.created_at) > julianday(s.created_at))
+                 FROM subject_intents si JOIN subject_steps s ON s.step_id=si.step_id
+                 WHERE si.agent_id=?1 AND si.kind='publication'
+                   AND json_extract(si.payload,'$.target.id')=?2
+                   AND json_extract(si.payload,'$.target.kind')=?3
+                   AND si.step_id<>?4
+                   AND julianday(s.created_at) >= julianday('now','-10 minutes')
+                 ORDER BY si.created_seq DESC LIMIT 1",
+                params![agent_id.to_string(), chat_id, kind, current_step_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .map_err(storage_error)?;
+        if let Some((payload, minutes_ago, has_newer_inbound)) = found {
+            if !has_newer_inbound {
+                let content = serde_json::from_str::<serde_json::Value>(&payload)
+                    .ok()
+                    .and_then(|v| v.get("content").and_then(|c| c.as_str()).map(str::to_owned))
+                    .unwrap_or_default();
+                let preview: String = content.chars().take(80).collect();
+                return Ok(Some(serde_json::json!({
+                    "chat_id": chat_id,
+                    "minutes_ago": minutes_ago,
+                    "preview": preview,
+                    "note": "你在 10 分钟内刚对同一会话回复过，且此后该会话没有新的入站消息；这只是中性事实提示，不会拦截或改写任何回复，是否再次表达由你判断。",
+                })));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn identity_snapshot_json(profile: &shenko_types::identity::IdentityProfile) -> serde_json::Value {
@@ -2369,6 +2553,70 @@ mod pending_page_plan {
         assert!(plan.iter().filter(|line| line.contains("SEARCH i ")).all(|line|
             line.contains("inbox_selectable (agent_id=?)") || line.contains("(event_id=?)")), "{plan:#?}");
         assert!(plan.iter().any(|line| line.contains("idx_subject_event_dispositions_deferred")), "{plan:#?}");
+    }
+
+    #[test]
+    fn wake_filter_and_recent_reply_hint_handle_missing_metadata_and_boundaries() {
+        use shenko_types::subject::WakeFilter;
+        use super::{recent_reply_in_chat_hint_on, wake_event_matches_filter};
+
+        let mentions_only = WakeFilter { mentions_only: true, ..Default::default() };
+        let group_with_mentions = |mentions: serde_json::Value| serde_json::json!({
+            "payload": {"account":"qq:10000", "reply_target":{"kind":"group","id":"9001","shape":"group"},
+                "content":{"mentions": mentions}}
+        });
+        assert!(!wake_event_matches_filter(&mentions_only, "napcat", &group_with_mentions(serde_json::json!(["20003"])).to_string()));
+        assert!(wake_event_matches_filter(&mentions_only, "napcat", &group_with_mentions(serde_json::json!(["10000"])).to_string()));
+        assert!(wake_event_matches_filter(&mentions_only, "napcat", &group_with_mentions(serde_json::json!(["all"])).to_string()));
+        assert!(!wake_event_matches_filter(&mentions_only, "napcat", &group_with_mentions(serde_json::json!([])).to_string()));
+        // Missing mentions key on a group envelope -> no positive self mention -> filtered.
+        let no_mentions_key = serde_json::json!({"payload":{"account":"qq:10000","reply_target":{"kind":"group","id":"9001","shape":"group"},"content":{}}}).to_string();
+        assert!(!wake_event_matches_filter(&mentions_only, "napcat", &no_mentions_key));
+        // Private, web private, missing reply_target and malformed JSON all conservatively wake.
+        let private_msg = serde_json::json!({"payload":{"reply_target":{"kind":"private","id":"30001","shape":"one_to_one"}}}).to_string();
+        assert!(wake_event_matches_filter(&mentions_only, "napcat", &private_msg));
+        assert!(wake_event_matches_filter(&mentions_only, "web_ui", &serde_json::json!({"payload":{"content":"网页私聊"}}).to_string()));
+        assert!(wake_event_matches_filter(&mentions_only, "napcat", &serde_json::json!({"payload":{"content":"no target"}}).to_string()));
+        assert!(wake_event_matches_filter(&mentions_only, "napcat", "not json at all"));
+
+        // Real SQLite rows for recent_reply_in_chat_hint_on: recent prior reply,
+        // suppression on newer inbound, 10-minute cutoff, and missing ids.
+        let dir = std::env::temp_dir().join(format!("shenko-recent-reply-hint-{}", shenko_types::ids::EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent = shenko_types::ids::EntityId::new();
+        let store = crate::Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap();
+        drop(store);
+        let mut conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
+        let e1 = shenko_types::ids::EntityId::new();
+        let s1 = shenko_types::ids::EntityId::new();
+        conn.execute("INSERT INTO subject_steps(step_id,branch_id,step_no,state,data,updated_commit_seq,created_at) VALUES(?1,'b',1,'committed','{}',1,datetime('now','-1 minute'))",
+            rusqlite::params![s1.to_string()]).unwrap();
+        conn.execute("INSERT INTO subject_intents(intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,created_seq,updated_seq) VALUES(?1,?2,?3,'publication','c',?4,'{}','settled',10,10)",
+            rusqlite::params![shenko_types::ids::EntityId::new().to_string(), s1.to_string(), agent.to_string(),
+                serde_json::json!({"target":{"kind":"group","id":"9001"},"content":"刚才已经回复过的那句原话"}).to_string()]).unwrap();
+        conn.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at) VALUES(?1,?2,'message','napcat',0,?3,datetime('now','-2 minutes'))",
+            rusqlite::params![e1.to_string(), agent.to_string(),
+                serde_json::json!({"payload":{"reply_target":{"kind":"group","id":"9001"}}}).to_string()]).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            let hint = recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[e1]).unwrap().expect("recent reply hint");
+            assert_eq!(hint["chat_id"], "9001");
+            assert_eq!(hint["minutes_ago"], 1);
+            assert!(hint["preview"].as_str().unwrap_or_default().contains("刚才已经回复过"));
+            // Unknown / missing chat metadata ids never panic and yield no hint.
+            assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[shenko_types::ids::EntityId::new(), shenko_types::ids::EntityId::nil()]).unwrap().is_none());
+            tx.commit().unwrap();
+        }
+        // A newer non-own inbound in the same chat suppresses the hint.
+        conn.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at) VALUES(?1,?2,'message','napcat',0,?3,datetime('now'))",
+            rusqlite::params![shenko_types::ids::EntityId::new().to_string(), agent.to_string(),
+                serde_json::json!({"payload":{"reply_target":{"kind":"group","id":"9001"}}}).to_string()]).unwrap();
+        {
+            let tx = conn.transaction().unwrap();
+            assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[e1]).unwrap().is_none());
+            tx.commit().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The real-time lane compares UTC seconds from both SQLite datetime and

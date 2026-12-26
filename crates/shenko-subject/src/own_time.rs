@@ -117,13 +117,18 @@ pub(super) fn wait_text(wait: &SemanticWait, now: DateTime<Utc>) -> String {
     match &wait.status {
         SemanticWaitStatus::Active => {
             let remaining_secs = (wait.deadline_at - now).num_seconds().max(0);
-            format!(
+            let mut text = format!(
                 "\n\n你在留意一件事，从 {} 到 {}（UTC，剩余约 {} 秒）：{condition}\n\
                  留意不占用你，不用每一轮回报，这期间想做别的都可以做。它发生了，或者你不想再留意了，用 semantic_wait 的 end 结束；想换成别的用 replace；保持同一件事用 continue（不需要再次 start）。截止时间不会变。\n",
                 wait.started_at.format("%H:%M"),
                 wait.deadline_at.format("%H:%M"),
                 remaining_secs,
-            )
+            );
+            if wait.wake_filter.is_some() {
+                text.push_str(&shenko_types::subject::wakeup_rule_note(true, wait.wake_filter.as_ref()));
+                text.push('\n');
+            }
+            text
         }
         // An ended wait is news once, not a standing fact about the present.
         _ if now - wait.last_observed_at > TimeDelta::minutes(ENDED_MENTION_MINUTES) => String::new(),
@@ -153,7 +158,10 @@ impl Quiet {
 pub(super) async fn stay_quiet(state: &mut SubjectLoopState) -> Result<bool, ShenkoError> {
     let Some(quiet) = &state.quiet else { return Ok(false); };
     let left = quiet.at_most.saturating_sub(quiet.began.elapsed());
-    let news = state.store.quiet_subject_has_news(state.agent_id, &state.head.branch_id, quiet.read_up_to, quiet.since)?;
+    let wake_filter = state.semantic_wait.as_ref().and_then(|wait| wait.wake_filter.as_ref());
+    let news = state.store.quiet_subject_has_news_with_filter(
+        state.agent_id, &state.head.branch_id, quiet.read_up_to, quiet.since, wake_filter,
+    )?;
     if news || left.is_zero() || state.inbox.is_closing() {
         tracing::info!(news, quiet_ms = quiet.began.elapsed().as_millis() as u64, "the subject thinks again after the quiet it chose");
         state.quiet = None;

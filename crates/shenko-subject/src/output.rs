@@ -37,7 +37,7 @@ child 是多步有界运行：可用所授 tools 调用已注册能力；有 rep
 关注改变、决定换一个条件时，用 [wait:replace] {\"condition\":\"新退出条件\",\"max_wait_secs\":120,\"reason\":\"为什么改变\"} 同笔切换；切换后的截止时间不超过原等待的截止时间。若要新的独立期限，先结束当前等待，再基于当时上下文另作新决定，不得靠重复条件续期。\n\
 语义等待不是事件阻塞也不是新建任务：仍在同一条思考流里用同一个模型结合前文与新上下文持续轮询，直到条件成立、你的判断改变或期限到达；\n\
 等待最长 600 秒，继续等待不会延长原截止时间；新消息不会被框架自动当成结束，但你应判断它是否满足原条件或使你改变关注；不要用相同条件反复新建等待来绕过上限。\n\
-输入处置用 [dispose] {\"event_id\":\" durable 事件 uuid\",\"disposition\":\"acknowledged|deferred|delegated|ignored\",\"reason\":\"你的理由\",\"priority\":\"low|normal|high\",\"review_after\":\"RFC3339 时间\"}；除 acknowledged 外必须给 reason。\n\
+输入处置用 [dispose] {\"event_id\":\" durable 事件 uuid\",\"disposition\":\"acknowledged|deferred|delegated|ignored\",\"reason\":\"可选理由\",\"priority\":\"low|normal|high\",\"review_after\":\"RFC3339 时间\"}；reason 可选，也可用 event_ids 批量。\n\
 本轮已选入却没有显式 dispose 的事件，系统记录为 deferred 并保留待复查，之后会再次呈现（本步发出了 reply 时约 20 秒后），再次呈现时会标明；没有写处置不表示 acknowledged 或 ignored，也不能自行当作已完成、已忽略。\n\
 持久义务用 [obligation] {\"description\":\"要做什么\",\"depends_on_task_id\":\"uuid 可选\",\"resume_condition\":\"恢复条件 可选\",\"origin_event_id\":\"对应的输入事件 uuid 可选\",\"due_at\":\"RFC3339 可选\"}；义务持续保存在账本中直到完成或取消。每轮输入只展示有界的一部分待办，未展示的义务仍然开放。\n\
 通过已安装的 [delegate:history.query:1] {\"op\":\"obligations\",\"limit\":20} 可分页读取完整义务目录：page.total_open 是总数，page.obligations 是摘要，续页把 page.next 原样放入 after。读取一项完整内容用 {\"op\":\"read_obligation\",\"obligation_id\":\"uuid\"}；摘要截断不等于原义务内容丢失。\n\
@@ -105,6 +105,8 @@ fn generation_refused(
 struct WaitStartBody {
     condition: String,
     max_wait_secs: u64,
+    #[serde(default)]
+    wake_filter: Option<shenko_types::subject::WakeFilter>,
 }
 
 /// An explicit change of attention while a wait is active.
@@ -114,6 +116,8 @@ struct WaitReplaceBody {
     condition: String,
     max_wait_secs: u64,
     reason: String,
+    #[serde(default)]
+    wake_filter: Option<shenko_types::subject::WakeFilter>,
 }
 
 /// The exact control prefixes of the semantic wait protocol.
@@ -147,6 +151,7 @@ fn parse_wait_start(value: &str, line_no: u64) -> Result<SemanticWaitChange, She
     Ok(SemanticWaitChange::Start {
         condition: condition.to_owned(),
         max_wait_secs: body.max_wait_secs,
+        wake_filter: body.wake_filter,
     })
 }
 
@@ -155,7 +160,7 @@ fn parse_wait_continue(value: &str, line_no: u64, wait_id: EntityId) -> Result<S
     if !value.trim().is_empty() {
         return Err(invalid(line_no, "semantic wait continue takes no body"));
     }
-    Ok(SemanticWaitChange::Continue { wait_id })
+    Ok(SemanticWaitChange::Continue { wait_id, wake_filter: None })
 }
 
 /// Parse the end of the semantic wait the model was shown.
@@ -183,6 +188,7 @@ fn parse_wait_replace(value: &str, line_no: u64, wait_id: EntityId) -> Result<Se
         condition: condition.to_owned(),
         max_wait_secs: body.max_wait_secs,
         reason: reason.to_owned(),
+        wake_filter: body.wake_filter,
     })
 }
 
@@ -706,6 +712,62 @@ mod delegation_boundary_tests {
             assert!(schema.contains(value), "{value} missing from {schema}");
         }
         assert!(!schema.contains("observed"), "legacy disposition offered to models: {schema}");
+    }
+
+    #[test]
+    fn wake_filter_and_dispose_schemas_keep_new_controls_optional_and_explain_rules() {
+        let tools = crate::native_output::catalog_for(&ChannelRegistry::default(), None, Vec::new())
+            .expect("standing subject tool catalog");
+        let wait = tools.iter().find(|t| t.name == "semantic_wait").expect("semantic_wait offered");
+        assert!(wait.parameters.pointer("/properties/wake_filter").is_some(), "wake_filter missing: {}", wait.parameters);
+        let wait_required = wait.parameters.get("required").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        for field in ["wake_filter", "condition", "quiet"] {
+            assert!(!wait_required.iter().any(|v| v == field), "{field} must stay optional");
+        }
+        assert!(wait.description.contains("不参与自动唤醒匹配") && wait.description.contains("wake_filter"));
+        let wf_desc = wait.parameters.pointer("/properties/wake_filter/description").and_then(|v| v.as_str()).unwrap_or_default();
+        assert!(wf_desc.contains("mentions_only") && wf_desc.contains("include_chat_ids") && wf_desc.contains("max_wait_secs"));
+
+        let dispose = tools.iter().find(|t| t.name == "dispose").expect("dispose offered");
+        assert!(dispose.parameters.pointer("/properties/event_ids").is_some());
+        let required = dispose.parameters.get("required").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        for field in ["event_id", "event_ids", "reason"] {
+            assert!(!required.iter().any(|v| v == field), "dispose {field} must be optional: {required:?}");
+        }
+
+        // Legacy SemanticWait JSON without wake_filter still deserializes to None.
+        let now = chrono::Utc::now();
+        let digest = shenko_types::object::Digest::blake3(b"ctx");
+        let wait = shenko_types::subject::SemanticWait {
+            wait_id: EntityId::new(),
+            condition: "旧等待".into(),
+            started_at: now,
+            deadline_at: now + chrono::TimeDelta::minutes(1),
+            context_ref: shenko_types::object::ObjectRef {
+                digest: digest.clone(),
+                bytes: 3,
+                media_type: "application/json".into(),
+                store_namespace: "input_plans".into(),
+                locator: "memory://input".into(),
+                codec: shenko_types::object::SchemaRef {
+                    name: "subject_step_input".into(),
+                    major: 10,
+                    digest: digest.clone(),
+                },
+            },
+            model_binding_digest: digest,
+            status: shenko_types::subject::SemanticWaitStatus::Active,
+            last_observed_at: now,
+            created_step_id: EntityId::new(),
+            updated_commit: shenko_types::commit::CommitRef::new(EntityId::new(), shenko_types::ids::LedgerSeq(1)),
+            wake_filter: Some(shenko_types::subject::WakeFilter { mentions_only: true, ..Default::default() }),
+        };
+        let mut legacy = serde_json::to_value(&wait).expect("wait serializes");
+        legacy.as_object_mut().expect("object").remove("wake_filter");
+        let restored: shenko_types::subject::SemanticWait =
+            serde_json::from_value(legacy).expect("legacy wait without wake_filter deserializes");
+        assert!(restored.wake_filter.is_none());
+        assert!(serde_json::to_value(&restored).expect("restored serializes").get("wake_filter").is_none());
     }
 }
 
