@@ -1,15 +1,17 @@
 """GitHub CLI (gh) MCP plugin for Shenko on stdio.
 
-Credentials live inside SHENKO_PLUGIN_DATA (isolated GH_CONFIG_DIR and optional
-0600 token file), strictly outside /home, memory-git, and CAS snapshots.
-Tokens are always redacted from outputs and error messages.
+凭据默认保存在主体的 WASI /home/.config/gh。工具回执和镜头只展示脱敏信息。
 """
 
 from __future__ import annotations
 
+import atexit
+import errno
 import json
 import os
+import pty
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -108,7 +110,7 @@ class Refused(Exception):
 
 
 def _load_config() -> dict[str, Any]:
-    if not str(DATA_DIR):
+    if not DATA_DIR.is_absolute():
         return {}
     path = DATA_DIR / "config.json"
     try:
@@ -119,7 +121,7 @@ def _load_config() -> dict[str, Any]:
 
 
 def _use_host_config(config: dict[str, Any]) -> bool:
-    return bool(config.get("use_host_config", False))
+    return config.get("use_host_config") is True
 
 
 def _visibility_ttl(config: dict[str, Any]) -> int:
@@ -130,39 +132,94 @@ def _visibility_ttl(config: dict[str, Any]) -> int:
     return max(10, min(raw, 3600))
 
 
-def _gh_config_dir() -> Path:
-    return DATA_DIR / "gh-config"
+class Storage(NamedTuple):
+    directory: Path
+    token_file: Path | None
+    scope: str
+    guest: str | None
+
+    @property
+    def display(self) -> str:
+        return self.guest or str(self.directory)
 
 
-def _ensure_gh_config_dir() -> Path:
-    cfg_dir = _gh_config_dir()
-    if str(DATA_DIR):
-        cfg_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(cfg_dir, 0o700)
-        except OSError:
-            pass
-    return cfg_dir
+def _check_path(root: Path, directory: Path) -> None:
+    # 逐段检查原路径，不能先 resolve 再判断符号链接。
+    current = root
+    for segment in (".", *directory.relative_to(root).parts):
+        current /= segment
+        if segment == ".." or current.is_symlink():
+            raise Refused("GitHub config path must not contain '..' or a symlink")
+    for name in ("hosts.yml", "config.yml", "token"):
+        path = directory / name
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise Refused(f"{name} must be a regular file, not a symlink")
 
 
-def _token_file_path() -> Path:
-    return DATA_DIR / "token"
+def _storage(config: dict[str, Any], *, login: bool = False) -> Storage:
+    if _use_host_config(config):
+        base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
+        return Storage(Path(base) / "gh", None, "host_config", None)
+    home = _detect_managed_home()
+    custom = config.get("config_dir")
+    if custom is not None:
+        if not isinstance(custom, str) or not custom.strip() or "\0" in custom:
+            raise Refused("invalid config_dir")
+        directory = Path(custom)
+        if not directory.is_absolute():
+            directory = DATA_DIR / directory
+        if DATA_DIR.is_absolute() and directory.is_relative_to(DATA_DIR):
+            _check_path(DATA_DIR, directory)
+            return Storage(directory, directory / "token", "legacy_plugin_data", None)
+        if home and not directory.is_relative_to(home) and directory.is_relative_to("/home"):
+            directory = home / directory.relative_to("/home")
+        if not home or not directory.is_relative_to(home) or directory == home:
+            raise Refused("config_dir must stay inside /home or SHENKO_PLUGIN_DATA")
+    elif home:
+        directory = home / ".config/gh"
+
+    if home:
+        _check_path(home, directory)
+        guest = str(Path("/home") / directory.relative_to(home))
+        managed = Storage(directory, directory / "token", "wasm_home", guest)
+        if custom or login or any((directory / name).exists() for name in ("hosts.yml", "token")):
+            return managed
+
+    legacy = DATA_DIR / "gh-config"
+    token = DATA_DIR / "token"
+    if DATA_DIR.is_absolute() and (legacy.exists() or token.exists()):
+        _check_path(DATA_DIR, legacy)
+        if token.is_symlink():
+            raise Refused("legacy token must not be a symlink")
+        return Storage(legacy, token, "legacy_plugin_data", None)
+    if not home:
+        raise Refused("managed /home unavailable for GitHub credentials")
+    return managed
 
 
-def _load_token_file() -> str | None:
-    if not str(DATA_DIR):
+def _load_token_file(storage: Storage) -> str | None:
+    path = storage.token_file
+    if not path or not path.is_file():
         return None
-    path = _token_file_path()
-    try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        for line in path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped and not stripped.startswith("#"):
-                return stripped
-    except OSError:
-        return None
+    if path.is_symlink() or (storage.scope == "wasm_home" and path.stat().st_mode & 0o777 != 0o600):
+        raise Refused("GitHub token must be a private regular file (0600)")
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if line.strip() and not line.strip().startswith("#"):
+            return line.strip()
     return None
+
+
+# gh 的 hosts.yml 中主机和 users 下均可能有凭据，兼顾引号与刷新令牌。
+_HOST_TOKEN = re.compile(r'''^\s*(?:oauth_token|oauth_refresh_token|refresh_token|access_token|token):\s*["']?([^\s"'#]+)''', re.MULTILINE)
+
+
+def _host_secrets(storage: Storage) -> list[str]:
+    path = storage.directory / "hosts.yml"
+    if path.is_symlink():
+        raise Refused("hosts.yml must not be a symlink")
+    if not path.is_file():
+        return []
+    return _HOST_TOKEN.findall(path.read_text(encoding="utf-8"))
 
 
 def _find_gh_bin(config: dict[str, Any]) -> str | None:
@@ -179,13 +236,7 @@ def _find_gh_bin(config: dict[str, Any]) -> str | None:
     return shutil.which("gh")
 
 
-def _active_secrets() -> list[str]:
-    token = _load_token_file()
-    return [token] if token else []
-
-
-def _child_env(config: dict[str, Any]) -> tuple[dict[str, str], list[str]]:
-    """Build subprocess env with isolated GH_CONFIG_DIR and optional token file."""
+def _child_env(storage: Storage, *, login: bool = False) -> tuple[dict[str, str], list[str]]:
     env = {
         key: value
         for key, value in os.environ.items()
@@ -197,14 +248,18 @@ def _child_env(config: dict[str, Any]) -> tuple[dict[str, str], list[str]]:
     env["GH_PAGER"] = "cat"
     env["PAGER"] = "cat"
 
-    if not _use_host_config(config):
-        cfg_dir = _ensure_gh_config_dir()
-        if str(DATA_DIR):
-            env["GH_CONFIG_DIR"] = str(cfg_dir)
+    if storage.scope != "host_config":
+        if storage.scope == "wasm_home" or login:
+            storage.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            storage.directory.chmod(0o700)
+        env["GH_CONFIG_DIR"] = str(storage.directory)
 
-    secrets = _active_secrets()
-    if secrets:
-        env["GH_TOKEN"] = secrets[0]
+    secrets = _host_secrets(storage)
+    token = _load_token_file(storage)
+    if token:
+        secrets.append(token)
+        if not login:
+            env["GH_TOKEN"] = token
     return env, secrets
 
 
@@ -212,29 +267,23 @@ def redact_secrets(text: str, extra_secrets: list[str] | tuple[str, ...] = ()) -
     if not text:
         return text
     result = text
-    for secret in extra_secrets:
-        if secret and len(secret) >= 8:
+    for secret in sorted(set(extra_secrets), key=len, reverse=True):
+        if secret:
             result = result.replace(secret, REDACTED)
     result = GH_TOKEN_PATTERNS[0].sub(REDACTED, result)
     result = GH_TOKEN_PATTERNS[1].sub(REDACTED, result)
     result = GH_TOKEN_PATTERNS[2].sub(r"\1" + REDACTED, result)
     result = GH_TOKEN_PATTERNS[3].sub(r"\1" + REDACTED, result)
-    return result
+    return re.sub(r"(?im)^(\s*-\s*Token:\s*)\S+", r"\1" + REDACTED, result)
 
 
 def _detect_managed_home() -> Path | None:
     if MANAGED_HOME_OVERRIDE is not None:
         return MANAGED_HOME_OVERRIDE
-    if not str(DATA_DIR):
+    if not DATA_DIR.is_absolute():
         return None
-    resolved = DATA_DIR.resolve()
-    parts = resolved.parts
-    if len(parts) >= 4 and resolved.name == "data" and resolved.parent.parent.name == "plugins":
-        candidate = resolved.parents[2] / "home"
-        # Do not canonicalize here: resolve_workdir() must still see whether
-        # <data-dir>/home itself is a symlink and refuse it.
-        if candidate.is_symlink() or candidate.is_dir():
-            return candidate
+    if DATA_DIR.name == "data" and DATA_DIR.parent.parent.name == "plugins":
+        return DATA_DIR.parents[2] / "home"
     return None
 
 
@@ -632,90 +681,99 @@ def clear_visibility_cache() -> None:
         _VISIBILITY_CACHE.clear()
 
 
-def inspect_json_for_privacy(stdout_text: str) -> tuple[bool, str | None]:
-    """Inspect JSON output (e.g. repo list / search / api) for private or internal repos."""
-    stripped = stdout_text.strip()
-    if not stripped or stripped[0] not in "{[":
-        return False, None
-    try:
-        data = json.loads(stripped)
-    except ValueError:
-        return False, None
-
-    found_private = False
-    found_internal = False
-    found_public = False
-    visited = 0
-    stack: list[Any] = [data]
-    while stack and visited < 2000:
-        node = stack.pop()
-        visited += 1
-        if isinstance(node, dict):
-            is_priv = node.get("isPrivate")
-            if is_priv is None:
-                is_priv = node.get("private")
-            vis_raw = node.get("visibility")
-            vis = vis_raw.strip().lower() if isinstance(vis_raw, str) else ""
-            if vis == "internal":
-                found_internal = True
-                found_private = True
-            elif vis == "private" or is_priv is True:
-                found_private = True
-            elif vis == "public" or is_priv is False:
-                found_public = True
-            for value in node.values():
-                if isinstance(value, (dict, list)):
-                    stack.append(value)
-        elif isinstance(node, list):
-            for item in node[:200]:
-                if isinstance(item, (dict, list)):
-                    stack.append(item)
-
-    if found_internal:
-        return True, "internal"
-    if found_private:
-        return True, "private"
-    if found_public and isinstance(data, dict):
-        return False, "public"
-    return False, None
+def inspect_json_for_privacy(text: str, *, buffer: bytearray | None = None) -> tuple[bool, str | None]:
+    """汇总所有完整文档的可见性。流式读取时仅在缓冲区中保留未完成的最后一页。"""
+    decoder = json.JSONDecoder()
+    pos = 0
+    visibility = None
+    while pos < len(text):
+        if text[pos].isspace():
+            pos += 1
+            continue
+        try:
+            data, pos = decoder.raw_decode(text, pos)
+        except (ValueError, RecursionError):
+            # 最后一页可能还在传输，保留已解析的页面。
+            break
+        stack = [data]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, dict):
+                is_priv = node.get("isPrivate")
+                if is_priv is None:
+                    is_priv = node.get("private")
+                raw = node.get("visibility")
+                vis = raw.strip().lower() if isinstance(raw, str) else ""
+                if vis == "internal":
+                    visibility = "internal"
+                elif vis == "private" or is_priv is True:
+                    visibility = "private" if visibility != "internal" else visibility
+                elif vis == "public" or is_priv is False:
+                    visibility = visibility or "public"
+                stack.extend(node.values())
+            elif isinstance(node, list):
+                stack.extend(node)
+    if buffer is not None and pos:
+        del buffer[:len(text[:pos].encode("utf-8"))]
+    return visibility in {"private", "internal"}, visibility
 
 
 class Kept:
     """The beginning, a bounded raw scan window, and the end of a stream of any length."""
 
-    def __init__(self, stream):
-        self.head, self.tail, self.scan, self.size = b"", b"", bytearray(), 0
+    def __init__(self, stream, *, inspect_json=False):
+        self.head, self.tail, self.size = b"", b"", 0
+        self.scan = bytearray() if inspect_json else None
+        self.visibility = None
         self.reader = threading.Thread(target=self._read, args=(stream,), daemon=True)
         self.reader.start()
+
+    def _inspect(self):
+        text = self.scan.decode("utf-8", errors="replace")
+        size = len(self.scan)
+        _, visibility = inspect_json_for_privacy(text, buffer=self.scan)
+        if visibility == "internal" or (visibility == "private" and self.visibility != "internal"):
+            self.visibility = visibility
+        elif not self.visibility:
+            self.visibility = visibility
+        if len(self.scan) == size:
+            # 非 JSON 或单份文档超出上限，停止累积，避免无界内存或重复解析。
+            self.scan = None
 
     def _read(self, stream):
         try:
             while piece := stream.read1(65536):
                 self.size += len(piece)
-                room = KEPT - len(self.head)
+                # 为截断边缘多保留一段，先脱敏完整凭据再取可见首尾。
+                room = KEPT * 2 - len(self.head)
                 self.head, rest = self.head + piece[:room], piece[room:]
-                self.tail = (self.tail + rest)[-KEPT:]
-                scan_room = PRIVACY_SCAN_BYTES - len(self.scan)
-                if scan_room > 0:
-                    self.scan.extend(piece[:scan_room])
+                self.tail = (self.tail + rest)[-KEPT * 2:]
+                if self.scan is not None:
+                    self.scan.extend(piece)
+                    if len(self.scan) >= PRIVACY_SCAN_BYTES:
+                        self._inspect()
+            if self.scan:
+                self._inspect()
         finally:
             try:
                 stream.close()
             except OSError:
                 pass
 
-    def scan_text(self) -> str:
-        """Raw stream bytes (up to PRIVACY_SCAN_BYTES) before any display truncation."""
-        return bytes(self.scan).decode("utf-8", errors="replace")
-
-    def text(self, limit: int) -> str:
-        half = limit // 2
+    def text(self, limit: int, secrets: list[str]) -> str:
         whole = self.head + self.tail
-        if self.size <= limit and len(whole) == self.size:
-            return whole.decode("utf-8", errors="replace")
-        head, tail = self.head[:half], whole[-half:]
-        left = self.size - len(head) - len(tail)
-        return f"{head.decode('utf-8', errors='replace')}\n…[{left} bytes left out here]…\n{tail.decode('utf-8', errors='replace')}"
+        if self.size == len(whole):
+            clean = redact_secrets(whole.decode(errors="replace"), secrets).encode()
+            if len(clean) <= limit:
+                return clean.decode()
+            start = end = clean
+        else:
+            start = redact_secrets(self.head.decode(errors="replace"), secrets).encode()
+            end = redact_secrets(self.tail.decode(errors="replace"), secrets).encode()
+        half = limit // 2
+        head, tail = start[:half], end[-half:]
+        left = max(0, self.size - len(head) - len(tail))
+        return f"{head.decode(errors='replace')}\n…[{left} bytes left out here]…\n{tail.decode(errors='replace')}"
 
 
 def _feed(stream, text: str) -> None:
@@ -771,28 +829,238 @@ def _parse_auth_status(text: str) -> tuple[bool, list[dict[str, Any]]]:
     return logged_in, accounts
 
 
+LOGIN_SECONDS = 15 * 60
+_LOGIN_LOCK = threading.Lock()
+_login: DeviceLogin | None = None
+_HOST_LABEL = re.compile(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
+_DEVICE_CODE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4}\b")
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+
+
+def _prepare_login(argv: list[str], arguments: dict[str, Any]) -> str | None:
+    # WASI 将未加引号的长选项交给 input_schema，其余参数保留在 args/argv 中。
+    end = argv.index("--") if "--" in argv else len(argv)
+    flags = argv[2:end]
+    for name in ("web", "with_token", "skip_ssh_key", "insecure_storage"):
+        if arguments.get(name):
+            flags.append("--" + name.replace("_", "-"))
+    for name in ("hostname", "git_protocol", "scopes"):
+        if name in arguments:
+            flags.extend(["--" + name.replace("_", "-"), arguments[name]])
+    if "expiring" in arguments:
+        flags.append("--expiring=" + str(arguments["expiring"]).lower())
+
+    names = {flag.split("=", 1)[0] for flag in flags}
+    if "--insecure-storage" not in names:
+        flags.append("--insecure-storage")
+    host = None
+    protocol = None
+    for index, flag in enumerate(flags):
+        key, _, value = flag.partition("=")
+        if key not in {"--hostname", "-h", "--git-protocol", "-p", "--scopes", "-s"}:
+            if flag[:2] not in {"-h", "-p", "-s"}:
+                continue
+            key, value = flag[:2], flag[2:]
+        elif "=" not in flag:
+            value = flags[index + 1] if index + 1 < len(flags) else ""
+        if key in {"--hostname", "-h"}:
+            if len(value) > 253 or not all(_HOST_LABEL.fullmatch(s) for s in value.split(".")):
+                raise Refused("invalid GitHub hostname")
+            host = value.lower()
+        elif key in {"--git-protocol", "-p"}:
+            if value not in ("https", "ssh"):
+                raise Refused("expected git protocol https or ssh")
+            protocol = value
+        elif not all(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_:.-]{0,63}", scope) for scope in value.split(",")):
+            raise Refused("invalid GitHub scopes")
+    if "--with-token" in flags or "--with-token=true" in flags:
+        argv[2:end] = flags
+        return None
+    if not names.intersection(WEB_FLAGS):
+        flags.append("--web")
+    if "--skip-ssh-key" not in names:
+        flags.append("--skip-ssh-key")
+    if protocol is None:
+        flags.extend(["--git-protocol", "https"])
+    if host is None:
+        host = DEFAULT_GH_HOST
+        flags.extend(["--hostname", host])
+    argv[2:end] = flags
+    return host
+
+
+class DeviceLogin:
+    """启动阶段由调用线程读取 PTY，拿到设备码后由唯一的监视线程接管。"""
+
+    def __init__(self, host: str, cmd: list[str], env: dict[str, str], cwd: Path | None):
+        self.deadline = time.monotonic() + LOGIN_SECONDS
+        started = int(time.time())
+        self.info = {
+            "host": host, "verification_uri": f"https://{host}/login/device",
+            "user_code": None, "started_at": started, "expires_at": started + LOGIN_SECONDS,
+            "state": "pending", "detail": "Waiting for browser authorization",
+        }
+        self.monitor = threading.Thread(target=self._wait, daemon=True)
+        self.fd, slave = pty.openpty()
+        try:
+            os.set_blocking(self.fd, False)
+            self.process = subprocess.Popen(cmd, env=env, cwd=cwd, stdin=slave, stdout=slave, stderr=slave)
+        except Exception:
+            os.close(self.fd)
+            raise
+        finally:
+            os.close(slave)
+
+    def _read(self, deadline: float) -> bytes:
+        while (remaining := deadline - time.monotonic()) > 0:
+            if not select.select([self.fd], [], [], min(remaining, 0.5))[0]:
+                if self.process.poll() is not None:
+                    return b""
+                continue
+            try:
+                return os.read(self.fd, 4096)
+            except BlockingIOError:
+                continue
+            except OSError as error:
+                if error.errno == errno.EIO:
+                    return b""
+                raise
+        raise TimeoutError
+
+    def start(self) -> str:
+        deadline = min(self.deadline, time.monotonic() + 15)
+        output = ""
+        entered = False
+        try:
+            while chunk := self._read(deadline):
+                output = _ANSI.sub("", output + chunk.decode(errors="replace"))[-8192:]
+                if not entered and "press enter to open" in output.lower():
+                    os.write(self.fd, b"\n")
+                    entered = True
+                code = _DEVICE_CODE.search(output)
+                if code and self.info["verification_uri"] in output:
+                    self.info["user_code"] = code.group()
+                    self.monitor.start()
+                    return code.group()
+            # 原始 PTY 可能含有刚签发的凭据，错误也只返回固定诊断。
+            if "unknown flag" in output.lower():
+                raise Refused("gh does not support the requested login flags. Check gh --version.")
+            raise Refused("gh exited before providing a device code. Check the hostname and network access.")
+        except TimeoutError:
+            raise Refused("gh did not provide a device code and matching URL within 15 seconds") from None
+        finally:
+            if self.monitor.ident is None:
+                self._close()
+
+    def _close(self) -> None:
+        try:
+            if self.process.poll() is None:
+                self.process.kill()
+            self.process.wait()
+        finally:
+            os.close(self.fd)
+
+    def _wait(self) -> None:
+        state, detail = "failed", "gh login failed. Check github.status before retrying."
+        try:
+            while self._read(self.deadline):
+                pass
+            if self.process.wait(timeout=max(0, self.deadline - time.monotonic())) == 0:
+                state, detail = "completed", "gh login completed"
+        except (TimeoutError, subprocess.TimeoutExpired):
+            detail = "Device authorization timed out"
+        except OSError:
+            detail = "Device login interrupted"
+        finally:
+            self._close()
+            self.info = {**self.info, "state": state, "detail": detail, "user_code": None}
+
+    def stop(self) -> None:
+        if self.monitor.is_alive():
+            self.process.kill()
+            self.monitor.join()
+
+
+@atexit.register
+def _stop_login() -> None:
+    global _login
+    with _LOGIN_LOCK:
+        if _login:
+            _login.stop()
+            _login = None
+
+
+def _device_login(host: str, cmd: list[str], env: dict[str, str], cwd: Path | None) -> dict[str, Any]:
+    global _login
+    with _LOGIN_LOCK:
+        if _login:
+            _login.stop()
+            _login = None
+        env.update(BROWSER="/bin/true", GH_BROWSER="/bin/true")
+        try:
+            login = DeviceLogin(host, cmd, env, cwd)
+            code = login.start()
+        except Refused as error:
+            reason = str(error)
+        except (OSError, subprocess.SubprocessError):
+            reason = "Could not run gh auth login on a PTY"
+        else:
+            _login = login
+            uri = login.info["verification_uri"]
+            return {
+                "ended": "pending_user_authorization", "hostname": host,
+                "verification_uri": uri, "user_code": code,
+                "stdout": f"Open {uri} and enter {code} to authorize GitHub CLI.", "stderr": "",
+                "message": "Send the URL and one-time code only to the owner in private IM/WebUI. Check github.status after approval.",
+            }
+        return {"ended": "error", "reason": reason, "stdout": "", "stderr": reason}
+
+
+def _login_guide(config: dict[str, Any], found: bool) -> dict[str, str]:
+    destination = _storage(config, login=True).display
+    return {
+        "summary": ("" if found else "未找到 gh，请先安装 GitHub CLI 或设置 gh_bin。")
+                   + "登录由你管理，主人可以在 IM 或 WebUI 私聊中完成授权，无需预先配置凭据。",
+        "recommended_im_flow": (
+            "若 pending_login.state 为 pending，沿用有效代码。否则用 github.gh 运行 gh auth login --web（args 为 auth login --web）。"
+            "仅在与主人的私聊中发送返回的 verification_uri（默认 https://github.com/login/device）"
+            f"和一次性 user_code。主人在浏览器批准后，调用 github.status 核实。登录目录为 {destination}。"
+        ),
+        "token_flow": (
+            '主人也可在可信私聊中提供 classic 或 Fine-Grained PAT，注意聊天和工具输入可能留存。'
+            '通过 github.gh 传入 {"args":"auth login --with-token","stdin":"<token>\\n"}，'
+            f'或将 PAT 存入 {destination}/token（0600，适合 Fine-Grained PAT）。永远不要复述令牌。'
+        ),
+        "microvm_alternative": "需要虚拟机级隔离时，可在自己的 MicroVM（microvm 插件）内登录 gh，凭据只留在该虚拟机。",
+    }
+
+
 def github_status(_arguments: dict[str, Any]) -> dict[str, Any]:
     config = _load_config()
     gh_bin = _find_gh_bin(config)
-    use_host = _use_host_config(config)
-    cfg_dir = _gh_config_dir()
-    token_present = _load_token_file() is not None
-    env, secrets = _child_env(config)
-
+    storage = _storage(config)
+    env, secrets = _child_env(storage)
+    login = _login
+    pending = login.info.copy() if login and time.time() < login.info["expires_at"] + 300 else None
+    result = {
+        "ready": False,
+        "gh_found": bool(gh_bin),
+        "gh_bin": redact_secrets(gh_bin, secrets) if gh_bin else None,
+        "gh_version": None,
+        "logged_in": False,
+        "accounts": [],
+        "config_dir": redact_secrets(storage.display, secrets),
+        "guest_config_dir": storage.guest,
+        "storage_scope": storage.scope,
+        "config_dir_exists": storage.directory.is_dir(),
+        "use_host_config": _use_host_config(config),
+        "token_file_present": "GH_TOKEN" in env,
+        "pending_login": pending,
+        "login_guide": _login_guide(config, bool(gh_bin)),
+        "auth_summary": "gh binary not found (install GitHub CLI or set gh_bin in plugin config.json)",
+    }
     if not gh_bin:
-        return {
-            "ready": False,
-            "gh_found": False,
-            "gh_bin": None,
-            "gh_version": None,
-            "logged_in": False,
-            "accounts": [],
-            "config_dir": str(cfg_dir),
-            "config_dir_exists": bool(str(DATA_DIR)) and cfg_dir.is_dir(),
-            "use_host_config": use_host,
-            "token_file_present": token_present,
-            "auth_summary": "gh binary not found (install GitHub CLI or set gh_bin in plugin config.json)",
-        }
+        return result
 
     gh_version: str | None = None
     try:
@@ -802,7 +1070,7 @@ def github_status(_arguments: dict[str, Any]) -> dict[str, Any]:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=10,
+            timeout=3,
             check=False,
         )
         ver_text = (ver_proc.stdout or ver_proc.stderr).decode("utf-8", errors="replace").strip()
@@ -832,25 +1100,18 @@ def github_status(_arguments: dict[str, Any]) -> dict[str, Any]:
             )
             if part
         )
+        secrets.extend(_host_secrets(storage))
         auth_summary = redact_secrets(combined, secrets)[:2000]
         parsed_logged_in, accounts = _parse_auth_status(auth_summary)
         logged_in = auth_proc.returncode == 0 and (parsed_logged_in or bool(accounts))
     except (OSError, subprocess.SubprocessError) as err:
         auth_summary = redact_secrets(f"failed to run gh auth status: {err}", secrets)[:900]
 
-    return {
-        "ready": bool(gh_bin and logged_in),
-        "gh_found": True,
-        "gh_bin": gh_bin,
-        "gh_version": gh_version,
-        "logged_in": logged_in,
-        "accounts": accounts,
-        "config_dir": str(cfg_dir),
-        "config_dir_exists": cfg_dir.is_dir(),
-        "use_host_config": use_host,
-        "token_file_present": token_present,
-        "auth_summary": auth_summary,
-    }
+    if logged_in:
+        result["login_guide"] = {"summary": "已登录。可通过 github.status 核实当前账号与权限。"}
+    result.update(ready=logged_in, logged_in=logged_in, accounts=accounts, auth_summary=auth_summary,
+                  gh_version=redact_secrets(gh_version, secrets) if gh_version else None)
+    return result
 
 
 def _execute_gh(arguments: dict[str, Any], *, read_only: bool) -> dict[str, Any]:
@@ -879,17 +1140,33 @@ def _execute_gh(arguments: dict[str, Any], *, read_only: bool) -> dict[str, Any]
 
     limit = max(1, min(int(arguments.get("timeout_seconds", default_timeout)), max_timeout))
     config = _load_config()
-    env, secrets = _child_env(config)
+    login = argv[:2] == ["auth", "login"] and "--help" not in argv
+    if not login:
+        end = argv.index("--") if "--" in argv else len(argv)
+        if arguments.get("web") or any(arg.split("=", 1)[0] in WEB_FLAGS for arg in argv[:end]):
+            raise Refused("browser launch is only supported for gh auth login")
+        if "hostname" in arguments:
+            argv[end:end] = ["--hostname", arguments["hostname"]]
+        if any(name in arguments for name in ("scopes", "git_protocol", "expiring", "with_token", "skip_ssh_key", "insecure_storage")):
+            raise Refused("use args or argv for login flags outside auth login")
+    device_host = _prepare_login(argv, arguments) if login else None
+    storage = _storage(config, login=login)
+    env, secrets = _child_env(storage, login=login)
+    if login:
+        secrets.append(stdin_text.strip())
+        if not device_host:
+            _stop_login()
     if explicit_repo and not _has_repo_flag(argv):
         if _supports_repo_flag(argv):
-            argv = [*argv, "-R", explicit_repo]
+            pos = argv.index("--") if "--" in argv else len(argv)
+            argv[pos:pos] = ["-R", explicit_repo]
         else:
             # Commands such as `api`, `repo view`, and `search repos` do not
             # accept -R; carry the repository via GH_REPO instead.
             env["GH_REPO"] = explicit_repo
     display_cmd = redact_secrets("gh " + shlex.join(argv), secrets)
     target = extract_target(argv, explicit_repo)
-    target_repo = target.display if target else None
+    target_repo = redact_secrets(target.display, secrets) if target else None
 
     # Never dump raw token bytes into receipts or CAS via `gh auth token`.
     if _is_auth_token_command(argv):
@@ -900,7 +1177,7 @@ def _execute_gh(arguments: dict[str, Any], *, read_only: bool) -> dict[str, Any]
             "stdout": "",
             "stderr": "",
             "note": (
-                "Raw GitHub tokens remain strictly confined inside the GitHub plugin data "
+                "Raw GitHub tokens remain strictly confined inside the GitHub configuration "
                 "directory and are never printed to tool output, receipts, or CAS."
             ),
             "repo": target_repo,
@@ -928,6 +1205,15 @@ def _execute_gh(arguments: dict[str, Any], *, read_only: bool) -> dict[str, Any]
         RECENT.appendleft((started, tool_name, display_cmd, target_repo, "unknown", "not_found", None))
         return answer
 
+    if device_host:
+        result = _device_login(device_host, [gh_bin, *argv], env, cwd)
+        RECENT.appendleft((started, tool_name, display_cmd, None, "unknown", result["ended"], None))
+        return {
+            "command": display_cmd, "exit_code": None, "config_dir": storage.display,
+            "repo": None, "visibility": "unknown", "contains_private": False,
+            "confidentiality_notice": None, **result,
+        }
+
     process = subprocess.Popen(
         [gh_bin, *argv],
         cwd=str(cwd) if cwd is not None else None,
@@ -936,7 +1222,7 @@ def _execute_gh(arguments: dict[str, Any], *, read_only: bool) -> dict[str, Any]
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    out, err = Kept(process.stdout), Kept(process.stderr)
+    out, err = Kept(process.stdout, inspect_json=True), Kept(process.stderr)
     threading.Thread(target=_feed, args=(process.stdin, stdin_text), daemon=True).start()
     try:
         process.wait(limit)
@@ -964,23 +1250,20 @@ def _execute_gh(arguments: dict[str, Any], *, read_only: bool) -> dict[str, Any]
     if target:
         visibility = lookup_repo_visibility(gh_bin, target, env, _visibility_ttl(config))
 
-    # Inspect privacy metadata on the original bounded stream BEFORE display
-    # truncation can insert an omission marker and invalidate JSON.
-    raw_stdout_scan = out.scan_text()
-    json_private, json_vis = inspect_json_for_privacy(raw_stdout_scan)
-    if visibility == "unknown" and json_vis is not None:
-        visibility = json_vis
-    contains_private = visibility in {"private", "internal"} or json_private
+    if visibility == "unknown" and out.visibility:
+        visibility = out.visibility
+    contains_private = visibility in {"private", "internal"} or out.visibility in {"private", "internal"}
     notice = CONFIDENTIALITY_NOTICE if contains_private else None
 
+    secrets.extend(_host_secrets(storage))
     length = KEPT * 2
     while True:
         answer = {
             "command": display_cmd[:400],
             "ended": ended,
             "exit_code": exit_code,
-            "stdout": redact_secrets(out.text(length), secrets),
-            "stderr": redact_secrets(err.text(length), secrets),
+            "stdout": out.text(length, secrets),
+            "stderr": err.text(length, secrets),
             "note": redact_secrets(note, secrets)[:900],
             "repo": target_repo,
             "visibility": visibility,
@@ -1026,13 +1309,17 @@ WORDS = {
         "ready": "就绪",
         "gh_bin": "gh 路径",
         "gh_version": "gh 版本",
-        "config_dir": "隔离配置目录",
+        "config_dir": "凭据目录",
+        "scope": "存储位置",
+        "device": "请在浏览器打开 {} 并输入一次性代码 {}。",
         "use_host_config": "使用宿主配置",
         "token_file": "独立 token 文件",
         "missing_gh": "未找到 gh 可执行文件",
-        "not_logged_in": "尚未在隔离目录中登录 GitHub CLI。可在宿主机执行：",
-        "privacy_note": "所有 private / internal 仓库的内容、名称、Issue、PR、代码与未公开计划仅限主人与授权私密上下文使用，不在外部群聊、陌生私聊或公开仓库中随意转述或引用；凭据仅留在插件数据目录内，永不输出到回执。",
+        "not_logged_in": "尚未登录。请在 IM 或 WebUI 私聊中让我用 gh auth login --web 发起设备授权。",
+        "privacy_note": "所有 private / internal 仓库的内容、名称、Issue、PR、代码与未公开计划仅限主人与授权私密上下文使用，不在外部群聊、陌生私聊或公开仓库中随意转述或引用；凭据默认由我保管在 WASI /home/.config/gh，永不输出到回执。",
         "none": "这次启动后还没有运行过命令。",
+        "pending_user_authorization": "等待浏览器授权",
+        "error": "登录失败",
         "exited": "完成",
         "code": "退出码 {}",
         "timed_out": "超时",
@@ -1061,13 +1348,17 @@ WORDS = {
         "ready": "Ready",
         "gh_bin": "gh binary",
         "gh_version": "gh version",
-        "config_dir": "Isolated config dir",
+        "config_dir": "Credential directory",
+        "scope": "Storage scope",
+        "device": "Open {} in your browser and enter the one-time code {}.",
         "use_host_config": "Use host config",
         "token_file": "Token file present",
         "missing_gh": "gh binary not found",
-        "not_logged_in": "Not logged in inside the isolated directory. Authenticate on the host with:",
-        "privacy_note": "Private and internal GitHub repository names, code, issues, PRs, and unpublished plans stay strictly within authorized owner/private contexts and must not be casually quoted or disclosed in external group chats, stranger DMs, or public issues/PRs. Credentials remain confined to the plugin data directory and are never emitted in receipts.",
+        "not_logged_in": "Ask me in a private IM or WebUI chat to start device login with gh auth login --web.",
+        "privacy_note": "Private and internal GitHub repository names, code, issues, PRs, and unpublished plans stay strictly within authorized owner/private contexts and must not be casually quoted or disclosed in external group chats, stranger DMs, or public issues/PRs. Credentials default to my WASI /home/.config/gh and are never emitted in receipts.",
         "none": "No command since the plugin started.",
+        "pending_user_authorization": "Awaiting browser approval",
+        "error": "Login failed",
         "exited": "Done",
         "code": "Exit code {}",
         "timed_out": "Timed out",
@@ -1090,6 +1381,7 @@ def page(arguments: dict[str, Any]) -> dict[str, Any]:
         [word["gh_bin"], st["gh_bin"] or word["missing_gh"]],
         [word["gh_version"], st["gh_version"] or "-"],
         [word["config_dir"], st["config_dir"] or "-"],
+        [word["scope"], st["storage_scope"]],
         [word["use_host_config"], word["yes"] if st["use_host_config"] else word["no"]],
         [word["token_file"], word["yes"] if st["token_file_present"] else word["no"]],
     ]
@@ -1112,13 +1404,15 @@ def page(arguments: dict[str, Any]) -> dict[str, Any]:
             rows=acct_rows,
         )
     else:
-        login_cmd = f"GH_CONFIG_DIR={st['config_dir']} gh auth login"
-        accounts_node = node(
-            "accounts-help",
-            "text",
-            [node("accounts-cmd", "code", language="sh", code=login_cmd)],
-            text=word["not_logged_in"],
-        )
+        hint = word["not_logged_in"] if st["gh_found"] else word["missing_gh"]
+        accounts_node = node("accounts-help", "text", text=hint)
+    account_nodes = [accounts_node]
+    pending = st["pending_login"]
+    if pending and pending["state"] == "pending":
+        if not st["accounts"]:
+            account_nodes.clear()
+        text = word["device"].format(pending["verification_uri"], pending["user_code"])
+        account_nodes.insert(0, node("device-login", "text", text=text))
 
     privacy_node = node("privacy-note", "text", text=word["privacy_note"])
 
@@ -1149,7 +1443,7 @@ def page(arguments: dict[str, Any]) -> dict[str, Any]:
     return {
         "nodes": [
             node("status", "section", [status_table], title=word["status"]),
-            node("accounts", "section", [accounts_node], title=word["accounts"]),
+            node("accounts", "section", account_nodes, title=word["accounts"]),
             node("privacy", "section", [privacy_node], title=word["privacy"]),
             node("recent", "section", [recent_node], title=word["recent"]),
         ]
@@ -1165,10 +1459,14 @@ TOOLS = {
 
 
 def _call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-    secrets = _active_secrets()
     try:
         answer, failed = TOOLS[name](arguments), False
     except Exception as error:
+        try:
+            storage = _storage(_load_config())
+            secrets = [*_host_secrets(storage), _load_token_file(storage) or ""]
+        except (OSError, ValueError, Refused):
+            secrets = []
         msg = redact_secrets(f"{error}" or type(error).__name__, secrets)[:900]
         answer, failed = {"error": msg}, True
     result = {"content": [{"type": "text", "text": json.dumps(answer, ensure_ascii=False)}], "isError": failed}

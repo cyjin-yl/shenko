@@ -1,7 +1,7 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "github",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "GitHub CLI (gh) plugin for Shenko with isolated credential storage, strict secret redaction, private repository visibility tagging, a read-only WebUI lens, and bundled private-content confidentiality awareness.",
   "run": {
     "program": "/usr/bin/python3",
@@ -11,9 +11,9 @@
   "tools": [
     {
       "kind": "github.status",
-      "version": 1,
+      "version": 2,
       "mcp_tool": "github_status",
-      "description": "github.status/v1 inspects GitHub CLI (gh) availability, version, authentication status, and isolated credential directory without making changes. Input {}. Answer {\"ready\":bool,\"gh_found\":bool,\"gh_bin\":string|null,\"gh_version\":string|null,\"logged_in\":bool,\"accounts\":[{\"host\",\"account\",\"active\",\"scopes\"}],\"config_dir\":string,\"config_dir_exists\":bool,\"use_host_config\":bool,\"token_file_present\":bool,\"auth_summary\":string}. All tokens are strictly redacted and remain confined inside the plugin data directory. In your shell this tool is `gh-status`.",
+      "description": "github.status/v2 (gh-status) checks gh_found, gh_version, ready, logged_in, accounts, auth_summary, config_dir, guest_config_dir, storage_scope, token_file_present and pending_login. Input {}. Credentials default to your WASI /home/.config/gh. Use login_guide to help your owner authenticate privately over IM/WebUI with gh auth login --web via github.gh. Never repeat tokens or share device codes outside the owner's private conversation.",
       "input_schema": {
         "type": "object",
         "properties": {},
@@ -56,7 +56,7 @@
       "kind": "github.gh",
       "version": 1,
       "mcp_tool": "github_gh",
-      "description": "github.gh/v1 runs any GitHub CLI (gh) subcommand (issue/pr create, edit, comment, review, merge, close, release, workflow run, repo, api, gist, etc.) with isolated credentials and zero confirmation gates. Input {\"args\":\"pr comment 12 --body 'LGTM'\" (or \"argv\":[\"pr\",\"comment\",\"12\",\"--body\",\"LGTM\"]),\"repo\":\"owner/repo\" (optional; forwarded as -R for repo-scoped subcommands or via GH_REPO for api/repo/search repos),\"workdir\":\"/home/...\" (optional, strictly confined under /home),\"stdin\":\"text\" (optional),\"timeout_seconds\":1-160 (default 60)}. Answer {\"command\",\"ended\":\"exited\"|\"timed_out\"|\"not_found\"|\"confined\",\"exit_code\",\"stdout\",\"stderr\",\"repo\" (owner/repo, or [HOST/]OWNER/REPO for non-github.com hosts),\"visibility\":\"private\"|\"internal\"|\"public\"|\"unknown\",\"contains_private\":bool,\"confidentiality_notice\":string|null}. Raw tokens are strictly redacted and `auth token` never dumps credentials into receipts; after timed_out check remote state before repeating. In your shell this tool is `gh 'args'`.",
+      "description": "github.gh/v1 runs any GitHub CLI (gh) subcommand (issue/pr create, edit, comment, review, merge, close, release, workflow run, repo, api, gist, etc.) with isolated credentials and zero confirmation gates. Input {\"args\":\"pr comment 12 --body 'LGTM'\" (or \"argv\":[\"pr\",\"comment\",\"12\",\"--body\",\"LGTM\"]),\"repo\":\"owner/repo\" (optional; forwarded as -R for repo-scoped subcommands or via GH_REPO for api/repo/search repos),\"workdir\":\"/home/...\" (optional, strictly confined under /home),\"stdin\":\"text\" (optional),\"timeout_seconds\":1-160 (default 60)}. Answer {\"command\",\"ended\":\"exited\"|\"timed_out\"|\"not_found\"|\"confined\"|\"pending_user_authorization\"|\"error\",\"exit_code\",\"stdout\",\"stderr\",\"repo\" (owner/repo, or [HOST/]OWNER/REPO for non-github.com hosts),\"visibility\":\"private\"|\"internal\"|\"public\"|\"unknown\",\"contains_private\":bool,\"confidentiality_notice\":string|null}. For device login run gh auth login --web (args: auth login --web). When ended=pending_user_authorization, send verification_uri and user_code only to your owner in private IM/WebUI and check github.status after browser approval. Raw tokens are strictly redacted and `auth token` never dumps credentials into receipts; after timed_out check remote state before repeating. In your shell this tool is `gh 'args'`.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -70,6 +70,14 @@
           "repo": {"type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$"},
           "workdir": {"type": "string", "minLength": 1, "maxLength": 512},
           "stdin": {"type": "string", "maxLength": 262144},
+          "web": {"type": "boolean", "description": "auth login --web"},
+          "with_token": {"type": "boolean", "description": "auth login --with-token (read PAT from stdin)"},
+          "hostname": {"type": "string", "maxLength": 253},
+          "git_protocol": {"type": "string", "enum": ["https", "ssh"]},
+          "scopes": {"type": "string", "description": "Comma-separated GitHub login scopes"},
+          "expiring": {"type": "boolean"},
+          "skip_ssh_key": {"type": "boolean"},
+          "insecure_storage": {"type": "boolean"},
           "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 160}
         },
         "anyOf": [

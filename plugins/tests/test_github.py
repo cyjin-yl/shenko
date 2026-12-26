@@ -7,6 +7,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,7 +30,36 @@ if args == ["--version"]:
     print("gh version 2.106.1 (2026-12-04)")
     sys.exit(0)
 
+cfg = Path(os.environ.get("GH_CONFIG_DIR", "."))
+hosts = cfg / "hosts.yml"
+if args[:2] == ["auth", "login"]:
+    if "--with-token" in args:
+        assert "--insecure-storage" in args
+        print(sys.stdin.read(), file=sys.stderr)
+        sys.exit(0)
+    assert sys.stdin.isatty() and sys.stderr.isatty()
+    assert os.environ["BROWSER"] == "/bin/true" and "GH_TOKEN" not in os.environ
+    assert ("--web" in args or "-w" in args) and "--skip-ssh-key" in args and "--insecure-storage" in args
+    if "offline.example.com" in args:
+        print("network unavailable", os.environ["MOCK_SECRET"], file=sys.stderr)
+        sys.exit(1)
+    if "--scopes" in args:
+        assert args[args.index("--scopes") + 1] == "repo,read:org,gist"
+        assert "--expiring=false" in args and "https" in args
+    print("First copy your one-time code: \\x1b[1mABCD-1234\\x1b[0m", file=sys.stderr)
+    input("Press Enter to open https://github.com/login/device in your browser... ")
+    while not (cfg / "approved").exists():
+        time.sleep(0.01)
+    secret = os.environ["MOCK_SECRET"]
+    hosts.write_text(f'github.com:\\n    oauth_token: "{secret}"\\n')
+    print(secret, file=sys.stderr)
+    sys.exit(0)
+
 if args[:2] == ["auth", "status"]:
+    if os.environ.get("MOCK_SECRET"):
+        if not hosts.exists():
+            sys.exit(1)
+        print(os.environ["MOCK_SECRET"], file=sys.stderr)
     if os.environ.get("MOCK_GH_LOGGED_OUT") == "1":
         print("You are not logged into any GitHub hosts.", file=sys.stderr)
         sys.exit(1)
@@ -80,6 +110,12 @@ if args[:1] == ["api"] and len(args) >= 2 and args[1].startswith("repos/") and "
         sys.exit(0)
     print("Not Found", file=sys.stderr)
     sys.exit(1)
+
+if args == ["api", "user/repos", "--paginate"]:
+    print(json.dumps([{"private": False, "description": "x" * 16000}]))
+    print(json.dumps([{"private": True}]), end="")
+    print(json.dumps([{"private": False, "description": "y" * 16000}]))
+    sys.exit(0)
 
 if args[:1] == ["api"]:
     print(f"API argv={args!r} gh_repo={os.environ.get('GH_REPO', '')}")
@@ -140,6 +176,7 @@ class GitHubPluginTests(unittest.TestCase):
         self.plugin_data.mkdir(parents=True, exist_ok=True)
         self.managed_home = self.root / "home"
         self.managed_home.mkdir(parents=True, exist_ok=True)
+        self.gh_dir = self.managed_home / ".config/gh"
         self.project_dir = self.managed_home / "workspace"
         self.project_dir.mkdir(parents=True, exist_ok=True)
         self.outside_dir = self.root / "outside"
@@ -158,6 +195,7 @@ class GitHubPluginTests(unittest.TestCase):
         server.RECENT.clear()
 
     def tearDown(self):
+        server._stop_login()
         server.clear_visibility_cache()
         server.RECENT.clear()
         self._tmp.cleanup()
@@ -181,7 +219,7 @@ class GitHubPluginTests(unittest.TestCase):
             self.assertEqual(st["accounts"][0]["scopes"], ["gist", "read:org", "repo"])
             self.assertNotIn("gho_FAKE_TEST_TOKEN", st["auth_summary"])
             self.assertIn(server.REDACTED, st["auth_summary"])
-            cfg_dir = self.plugin_data / "gh-config"
+            cfg_dir = self.gh_dir
             self.assertTrue(cfg_dir.is_dir())
             self.assertEqual(stat.S_IMODE(cfg_dir.stat().st_mode), 0o700)
 
@@ -196,6 +234,89 @@ class GitHubPluginTests(unittest.TestCase):
             # English lens also works.
             lens_en = server._call("page", {"locale": "en-US"})
             self.assertEqual(lens_en["structuredContent"]["nodes"][0]["props"]["title"], "GitHub CLI Status")
+
+    def test_storage_selection_and_login_guide(self):
+        env = self._env_patch({"MOCK_GH_LOGGED_OUT": "1"})
+        with mock.patch.object(server, "DATA_DIR", self.plugin_data), mock.patch.dict(os.environ, env):
+            status = server.github_status({})
+            self.assertEqual(status["config_dir"], "/home/.config/gh")
+            self.assertEqual(status["guest_config_dir"], status["config_dir"])
+            self.assertEqual(status["storage_scope"], "wasm_home")
+            self.assertFalse(status["logged_in"])
+            self.assertIsNone(status["pending_login"])
+            guide = status["login_guide"]
+            self.assertIn("gh auth login --web", guide["recommended_im_flow"])
+            self.assertIn("auth login --with-token", guide["token_flow"])
+            self.assertIn("microvm", guide["microvm_alternative"])
+            with mock.patch.object(server, "_find_gh_bin", return_value=None):
+                missing = server.github_status({})
+                self.assertFalse(missing["gh_found"])
+                self.assertIn("gh_bin", missing["login_guide"]["summary"])
+
+            legacy = self.plugin_data / "gh-config"
+            legacy.mkdir()
+            self.assertEqual(server.github_status({})["storage_scope"], "legacy_plugin_data")
+            old = self.plugin_data / "token"
+            old.write_text("legacy-placeholder")
+            old.chmod(0o600)
+            self.assertIn("has_token=True", server.github_read({"args": "pr view 1"})["stdout"])
+            token = self.gh_dir / "token"
+            token.write_text("new-placeholder")
+            token.chmod(0o600)
+            self.assertEqual(server.github_status({})["storage_scope"], "wasm_home")
+            self.assertNotIn("new-placeholder", str(server.github_read({"args": "pr diff leak"})))
+            pat = "example-stdin-placeholder"
+            self.assertNotIn(pat, str(server.github_gh({"args": "auth login --with-token", "stdin": pat + "\n"})))
+            self.assertEqual(server._storage({"config_dir": "/home/custom"}).directory, self.managed_home / "custom")
+            self.assertEqual(server._storage({"use_host_config": True}).scope, "host_config")
+            with self.assertRaises(server.Refused):
+                server._storage({"config_dir": "/home/../outside"})
+            token.unlink()
+            self.gh_dir.rmdir()
+            self.gh_dir.symlink_to(self.outside_dir)
+            with self.assertRaises(server.Refused):
+                server.github_status({})
+            self.assertEqual(list(self.outside_dir.iterdir()), [])
+
+    def test_device_login_pty_and_status(self):
+        secret = "opaque-placeholder-for-test"
+        with mock.patch.object(server, "DATA_DIR", self.plugin_data), mock.patch.dict(
+            os.environ, self._env_patch({"MOCK_SECRET": secret})
+        ):
+            with self.assertRaises(server.Refused):
+                server.github_gh({"args": "pr view --web"})
+            failure = server.github_gh({"args": "auth login --hostname offline.example.com"})
+            self.assertEqual(failure["ended"], "error")
+            self.assertNotIn(secret, str(failure))
+            self.assertEqual(server.github_gh({"args": "auth login -w"})["ended"], "pending_user_authorization")
+            previous = server._login
+            started = time.monotonic()
+            # WASI shell 把长选项投影为独立属性。
+            result = server.github_gh({"args": "auth login", "web": True, "scopes": "repo,read:org,gist", "expiring": False})
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertFalse(previous.monitor.is_alive())
+            self.assertIsNotNone(previous.process.returncode)
+            self.assertEqual(result["ended"], "pending_user_authorization")
+            self.assertEqual(result["user_code"], "ABCD-1234")
+            self.assertEqual(result["verification_uri"], "https://github.com/login/device")
+            self.assertEqual(result["config_dir"], "/home/.config/gh")
+            status = server.github_status({})
+            self.assertFalse(status["logged_in"])
+            self.assertEqual(status["pending_login"]["state"], "pending")
+            lens = str(server.page({}))
+            self.assertIn(result["user_code"], lens)
+            self.assertIn(result["verification_uri"], lens)
+            (self.gh_dir / "approved").touch()
+            server._login.monitor.join(timeout=5)
+            self.assertTrue((self.gh_dir / "hosts.yml").is_file())
+            status = server.github_status({})
+            self.assertTrue(status["logged_in"])
+            self.assertEqual(status["pending_login"]["state"], "completed")
+            self.assertNotIn(secret, str(status))
+            self.assertNotIn(secret, str(server.github_read({"args": "auth status"})))
+            self.assertNotIn(secret, str(server._call("github_read", {"args": secret})))
+            self.assertNotIn(result["user_code"], str(server.page({})))
+            self.assertNotIn(secret, str(server.page({})))
 
     def test_read_allowlist_and_mutation_refusal(self):
         with mock.patch.object(server, "DATA_DIR", self.plugin_data), mock.patch.dict(os.environ, self._env_patch(), clear=False):
@@ -279,6 +400,9 @@ class GitHubPluginTests(unittest.TestCase):
             pr_view = server.github_read({"args": "pr view 3", "repo": "acme/public-docs"})
             self.assertEqual(pr_view["exit_code"], 0)
             self.assertIn("'-R', 'acme/public-docs'", pr_view["stdout"])
+
+            search = server.github_read({"args": "search issues -- '-label:bug'", "repo": "acme/project"})
+            self.assertIn("['search', 'issues', '-R', 'acme/project', '--', '-label:bug']", search["stdout"])
 
     def test_enterprise_host_visibility_and_host_scoped_cache(self):
         counter = self.root / "ent-vis-count.txt"
@@ -412,6 +536,13 @@ class GitHubPluginTests(unittest.TestCase):
             self.assertIn("bytes left out", large["stdout"])
             self.assertLessEqual(server._size(large), server.ANSWER_BYTES)
 
+            with mock.patch.object(server, "PRIVACY_SCAN_BYTES", 20000):
+                pages = server.github_read({"args": "api user/repos --paginate"})
+            self.assertTrue(pages["contains_private"])
+            self.assertEqual(pages["visibility"], "private")
+            self.assertIn("bytes left out", pages["stdout"])
+            self.assertIsNotNone(pages["confidentiality_notice"])
+
     def test_workdir_home_confinement_symlink_and_managed_home_root(self):
         escape_link = self.managed_home / "escape-link"
         escape_link.symlink_to(self.outside_dir)
@@ -422,7 +553,7 @@ class GitHubPluginTests(unittest.TestCase):
             ok = server.github_read({"args": "pr view 1 -R acme/public-docs", "workdir": "/home/workspace"})
             self.assertEqual(ok["ended"], "exited")
             self.assertIn(f"cwd={self.project_dir.resolve()}", ok["stdout"])
-            self.assertIn(f"cfg={self.plugin_data / 'gh-config'}", ok["stdout"])
+            self.assertIn(f"cfg={self.gh_dir}", ok["stdout"])
 
             for bad_wd in (
                 "/etc",
@@ -457,7 +588,10 @@ class GitHubPluginTests(unittest.TestCase):
         manifest = json.loads((plugin_dir / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["schema"], "shenko.plugin.v1")
         self.assertEqual(manifest["id"], "github")
-        self.assertEqual([t["kind"] for t in manifest["tools"]], ["github.status", "github.read", "github.gh"])
+        self.assertEqual(manifest["version"], "1.1.0")
+        self.assertEqual([(t["kind"], t["version"]) for t in manifest["tools"]], [
+            ("github.status", 2), ("github.read", 1), ("github.gh", 1)
+        ])
         self.assertEqual(manifest["provides"]["cognition"], ["cognition/github-private-boundaries.md"])
 
         unit_text = (plugin_dir / "cognition" / "github-private-boundaries.md").read_text(encoding="utf-8")
