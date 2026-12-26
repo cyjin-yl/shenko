@@ -309,6 +309,8 @@ ContextContribution { key, slot, source, scope, input_revision, lifetime,
 | summary + recent | 模型形成语义摘要，保留近期原事件 | 作为可选策略；摘要 child 走全局 broker，记录遗漏、失真与额外调用成本 |
 | OMP snapcompact | 本地把有界历史文字序列化、规范化并渲染为密集 PNG，具视觉能力的模型再读回；渲染不调用摘要 LLM | 正式 snapcompact 插件，按需安装并按真实视觉能力启用；计入渲染/内存、图像字节、视觉编码/token、prefill 与阅读正确率，不当作 VM/进程/KV 快照 |
 
+Snapcompact 以扣除必留材料后的真实图像余量约束排版。按每页宽度、行高、每帧行数和 patch 尺寸计算还能容纳的整行数，逐页向上取整，跨历史区间扣除已生成的帧。无法容纳下一行时立即放弃该候选并继续其他策略，不生成截断帧，不改写原件或调用状态。额外轮次较小的选材目标不单独否决能装入真实余量的候选。该约束限制排版和编码开销，读取原始历史仍有独立的内存成本。
+
 两个插件共同使用版本化的历史引用、窗口准备/提交、未完成执行状态和成本报告接口，各自实现上下文表示、触发条件与适用能力声明。snapcompact 的字体、渲染器、帧格式和视觉依赖由插件及其依赖管理；模型或后端暂不支持时应报告 unavailable/degraded，交由当前策略或主体选择 budget compact 等可用路线。未启用不等于没有实现，不能把视觉限制作为取消该插件交付的理由。插件升级/卸载在切窗安全边界交接；已提交窗口保留其解码版本、源事件引用与必要派生物，旧 generation 不能晚提交覆盖新窗口；历史可恢复性不依赖原插件进程仍然存活。
 
 Codex 固定 `a3d93e1e692f1144cf8685175a5d1f6bf7294f57` 的 history-notes 有窗口/条目列举、读取和搜索等能力，但 extension 的启用涉及特定 provider/backend 条件，接口也有 eventually-consistent 提示。这里参考它的心智与接口，不宣称复制工具名即可本地运行；本产品需明确本地已提交事件的读取一致性。[budget 路径](https://github.com/openai/codex/blob/a3d93e1e692f1144cf8685175a5d1f6bf7294f57/codex-rs/core/src/compact_token_budget.rs)、[history tools](https://github.com/openai/codex/blob/a3d93e1e692f1144cf8685175a5d1f6bf7294f57/codex-rs/ext/history-notes/src/tools.rs)、[extension 条件](https://github.com/openai/codex/blob/a3d93e1e692f1144cf8685175a5d1f6bf7294f57/codex-rs/ext/history-notes/src/extension.rs)

@@ -678,7 +678,7 @@ impl PolicyRegistry {
                 continue;
             }
             let input =
-                ContextInput { base: self.base(items, epoch)?, items, caps, used_tokens, rollover };
+                ContextInput { base: self.base(items, epoch)?, items, reserved, caps, used_tokens, rollover };
             let result = policy.prepare(&input).and_then(|window| {
                 let limit = if window.derivatives.is_empty() {
                     caps.max_context

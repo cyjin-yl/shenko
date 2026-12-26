@@ -94,7 +94,7 @@ fn prepare_against(
     let input = ContextInput {
         base,
         items: &items,
-        caps: &CAPS,
+        reserved: &CAPS, caps: &CAPS,
         used_tokens: items.iter().map(|item| item.tokens).sum(),
         rollover,
     };

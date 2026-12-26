@@ -130,7 +130,7 @@ async fn a_few_non_bmp_characters_are_escaped_and_keep_the_strategy_usable() {
             model_generation: 0,
             policy_epoch: 0,
         },
-        items: &mostly, caps: &VISION, used_tokens: used, rollover: false,
+        items: &mostly, reserved: &VISION, caps: &VISION, used_tokens: used, rollover: false,
     }).unwrap_err();
     assert!(matches!(error, PolicyError::FrameUnreadable(detail)
         if detail.starts_with(&format!("{missing} of {present}"))));
@@ -194,7 +194,7 @@ async fn snapcompact_renders_frames_and_uninstalls_independently() {
             policy_epoch: 0,
         };
         let input =
-            ContextInput { base, items: &raw, caps: &VISION, used_tokens: used, rollover: false };
+            ContextInput { base, items: &raw, reserved: &VISION, caps: &VISION, used_tokens: used, rollover: false };
         SnapCompact::new(config).prepare(&input).unwrap()
     };
     let a = ledger.commit(cut(2000, ledger.current().unwrap().id, 0), &h).unwrap();
@@ -307,7 +307,7 @@ fn snapcompact_compacts_unknown_calls_with_recoverable_pointer_note() {
                 policy_epoch: 0,
             },
             items: &items,
-            caps: &VISION,
+            reserved: &VISION, caps: &VISION,
             used_tokens: used,
             rollover: false,
         })
@@ -319,4 +319,20 @@ fn snapcompact_compacts_unknown_calls_with_recoverable_pointer_note() {
         _ => None,
     }).expect("frame pointer carries recoverable Unknown call reference");
     assert!(pointer.contains(&format!("seq={unknown_seq}")) && pointer.contains("status=Unknown"), "{pointer}");
+}
+
+#[test]
+fn degraded_layout_stops_at_hard_room_but_not_the_selection_target() {
+    let registry = PolicyRegistry::new();
+    registry.install(Arc::new(SnapCompact::new(SnapConfig::default()))).unwrap();
+    let history = history(|n| format!("step {n}"));
+    let target = ModelCaps { max_context: 26, ..VISION };
+    let error = registry.prepare_candidate(&history, &target, 11_024_693).unwrap_err();
+    assert!(matches!(&error.attempts()[0].outcome, Err(PolicyError::Other(reason))
+        if reason.contains("frame layout exceeds 26 reserved image tokens")));
+    let candidate = registry.prepare_candidate_with_target(&history, &VISION, 11_024_693, &target).unwrap();
+    assert_eq!(candidate.policy.id, "snapcompact");
+    assert!(!candidate.window.derivatives.is_empty());
+    assert!(candidate.window.cost.window_tokens > target.max_context);
+    assert!(candidate.window.cost.window_tokens <= VISION.image_request_context().unwrap());
 }

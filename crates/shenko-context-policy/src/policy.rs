@@ -118,6 +118,9 @@ pub struct WindowBase {
 pub struct ContextInput<'a> {
     pub base: WindowBase,
     pub items: &'a [HistoryItem],
+    /// Hard room after reserving non-history material. The selection target
+    /// in `caps` may be smaller on subsequent preparation rounds.
+    pub reserved: &'a ModelCaps,
     pub caps: &'a ModelCaps,
     pub used_tokens: u32,
     /// Whether this preparation answers an explicit request for a new window
