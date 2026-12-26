@@ -252,6 +252,20 @@ try {
     item.editorReadOnly = await editor.evaluate((element) => element.readOnly);
   });
 
+  await runCase('minimum-width-survives-reload', async (page, item) => {
+    await open(page);
+    await expectWidth(page, 604.8, '1440px 视口的默认宽度');
+    await drag(page, 215);
+    const minimum = await expectWidth(page, 400, '拖过展开下限后停在 400px');
+    item.samples.push({ step: 'minimum-commit', ...minimum });
+    item.inputDocuments.push(await page.evaluate(() => window.__inspectorInputs));
+    await page.reload({ waitUntil: 'networkidle' });
+    await open(page);
+    const restored = await expectWidth(page, 400, '刷新后保持下限宽度，不回落到 42vw');
+    item.samples.push({ step: 'minimum-reload', ...restored });
+    assert.equal(Number(minimum.stored), 400, '持久化的下限值必须能通过严格的读回校验');
+  }, { viewport: { width: 1440, height: 900 } });
+
   await runCase('collapse-restore-focus-and-width-preference', async (page, item) => {
     const opener = await page.locator('.lensbar .lens-item').filter({ hasText: 'Playground' }).elementHandle();
     await open(page);
@@ -418,7 +432,7 @@ try {
   report.finishedAt = new Date().toISOString();
   report.passed = !report.failure && report.sourceStable === true && report.pageErrors.length === 0
     && report.webSockets.length === 0 && report.cleanupErrors.length === 0
-    && report.cases.length === 4 && report.cases.every((item) => item.status === 'passed');
+    && report.cases.length === 5 && report.cases.every((item) => item.status === 'passed');
   await writeFile(path.join(evidence, 'receipt.json'), JSON.stringify(report, null, 2) + '\n');
   console.log(JSON.stringify({ passed: report.passed, cases: report.cases.map(({ name, status, error }) =>
     ({ name, status, error })), failure: report.failure }, null, 2));
