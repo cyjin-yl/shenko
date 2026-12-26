@@ -5,12 +5,12 @@
     "commit": "f947e99011c27538c52c9c0e695da574ff7b63d3",
     "previous_reviewed_commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
-    "source_checkout": "/work/base/proto-ui",
+    "source_checkout": "/work/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/work/base/upstream-build.json",
-      "receipt_sha256": "b5f31087b36c3865674954fd44b8ccc27fab957fa0d6584a427803c03cd90b87"
+      "receipt_path": "/work/build.json",
+      "receipt_sha256": "e483ef7bf5bc580ab0ca765036d2f8a6d5147bacaa29d6b34db1c93975714db4"
     }
   },
   "packages": [
@@ -19,8 +19,6 @@
     "@proto.ui/cli@0.4.0-alpha.0"
   ],
   "adopted_families": [
-    "scroll-area",
-    "message-scroller",
     "resizable",
     "tree",
     "context-menu",
@@ -69,6 +67,42 @@
         "owner": "shenko",
         "source": "prototypes/transport-badge.proto.ts",
         "source_sha256": "0c32ac93bc7848338b3733a3450b4ee8b14033a443f6e35dfda88fdc42330b33"
+      },
+      {
+        "prototype": "message-root",
+        "owner": "shenko",
+        "source": "prototypes/message-root.proto.ts",
+        "source_sha256": "0fd65fc8924b1e98af28a014d453d1995b24b6ee601b5b2f0ac67882f1daeb1b"
+      },
+      {
+        "prototype": "scroll-thumb",
+        "owner": "shenko",
+        "source": "prototypes/scroll-thumb.proto.ts",
+        "source_sha256": "0dd4fbf8cd87d177bc2b6ac48259282f197ed69cf209f839ef76ef497e8e7d8b"
+      },
+      {
+        "prototype": "scroll-viewport-y",
+        "owner": "shenko",
+        "source": "prototypes/scroll-viewport-y.proto.ts",
+        "source_sha256": "d52783fc97b4b54bba51d1a1beadfc6e84a21087c1198ef83103bcd1b7966a05"
+      },
+      {
+        "prototype": "scroll-viewport-x",
+        "owner": "shenko",
+        "source": "prototypes/scroll-viewport-x.proto.ts",
+        "source_sha256": "5e15531e26fa715373b5708edbf42b2520f2ced1c510bca6a872f0e51f7a9675"
+      },
+      {
+        "prototype": "scroll-viewport-both",
+        "owner": "shenko",
+        "source": "prototypes/scroll-viewport-both.proto.ts",
+        "source_sha256": "ec51d399a5eaea9af393b95bcc0f681dbb8908e091459420cba8e6866a0cfce7"
+      },
+      {
+        "prototype": "reading-viewport",
+        "owner": "shenko",
+        "source": "prototypes/reading-viewport.proto.ts",
+        "source_sha256": "61d1b4f4e72c918ad24893e5cc01d352436999276c2904a1397a5800c8dfb9fe"
       },
       {
         "prototype": "liquid-glass-button",
@@ -153,15 +187,23 @@
         "family": "toggle-group",
         "source": "packages/prototypes/shadcn/src/toggle-group/item.proto.ts",
         "source_sha256": "61294fcf542b82adf217e34c2729ac4865bd360caf4fd02fbc8447b56b2c7bab"
+      },
+      {
+        "prototype": "shadcn-scroll-area-root",
+        "owner": "proto-ui",
+        "family": "scroll-area",
+        "source": "packages/prototypes/shadcn/src/scroll-area/root.proto.ts",
+        "source_sha256": "aca8a0c2f6488cd7074d9c2207965f6ba17ca8ef52a54effef2813a8acc58970"
+      },
+      {
+        "prototype": "shadcn-scroll-area-scrollbar",
+        "owner": "proto-ui",
+        "family": "scroll-area",
+        "source": "packages/prototypes/shadcn/src/scroll-area/scrollbar.proto.ts",
+        "source_sha256": "8e2d295e76c2d572380a96da949b068f0e53eb2561bc088765fd90bcf0788f6b"
       }
     ],
     "adapter": [
-      {
-        "family": "scroll-area"
-      },
-      {
-        "family": "message-scroller"
-      },
       {
         "family": "resizable"
       },
@@ -175,42 +217,15 @@
         "family": "dropdown"
       }
     ],
-    "adapted_variants": [
-      {
-        "prototype": "scroll-viewport-y",
-        "family": "scroll-area",
-        "source": "prototypes/scroll-viewport-y.proto.ts",
-        "source_sha256": "da76d27d5bc45d8e4b93549cdcf15f0e0a1ec144ff2ef4447c089dc4eaa16a96"
-      },
-      {
-        "prototype": "scroll-viewport-x",
-        "family": "scroll-area",
-        "source": "prototypes/scroll-viewport-x.proto.ts",
-        "source_sha256": "8df3ffbd3c11e9b8b6578032e0e5a042b4e3170eb6d7ed7ea4a1c298952e6185"
-      },
-      {
-        "prototype": "scroll-viewport-both",
-        "family": "scroll-area",
-        "source": "prototypes/scroll-viewport-both.proto.ts",
-        "source_sha256": "fb3791b6fb358535a0ea2174dfd6da2791382c30eacb1c349b81423e2964399e"
-      },
-      {
-        "prototype": "reading-viewport",
-        "family": "message-scroller",
-        "source": "prototypes/reading-viewport.proto.ts",
-        "source_sha256": "7dce4d37df8ec08fbd11c9d69c9c39b414be0b343ffe8d380d27ea0aa57c7ea3"
-      }
-    ]
+    "adapted_variants": []
   },
   "adoption": {
     "runtime": "@proto.ui/adapter-react",
-    "browser_inputs": 630,
+    "browser_inputs": 618,
     "compiled_runtime_inputs": [],
     "style_profile": "rhea (explicit); no Shadow split profile",
     "source_assets": [
       "packages/adapters/react/dist/index.js",
-      "packages/prototypes/shadcn/dist/scroll-area/index.js",
-      "packages/prototypes/shadcn/dist/message-scroller/index.js",
       "packages/prototypes/shadcn/dist/resizable/index.js",
       "packages/prototypes/shadcn/dist/tree/index.js",
       "packages/prototypes/shadcn/dist/context-menu/index.js",
@@ -229,7 +244,7 @@
   "compiler": {
     "status": "compiled",
     "runtime_imported": false,
-    "note": "The pinned 0.4 compiler builds Shenko controls, Input, Textarea, Card, ToggleGroup, Tabs (shadcn Root and List, Base Trigger) and Liquid Glass Button. The remaining runtime families are listed in realisation.adapter."
+    "note": "The pinned 0.4 compiler builds Shenko controls, Input, Textarea, Card, ToggleGroup, Tabs (shadcn Root and List, Base Trigger), Liquid Glass Button, ScrollArea and MessageScroller. The remaining runtime families are listed in realisation.adapter."
   },
   "toolchain": {
     "node": "v24.22.1",
@@ -238,16 +253,16 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/work/release/crates/shenko-ui/web",
-  "built_at": "2026-12-26T09:40:07.274Z",
+  "web_root": "/work/source/crates/shenko-ui/web",
+  "built_at": "2026-12-26T11:58:33.004Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1577156,
-      "sha256": "f6a8b309587e94e184522c2eda4bbb0cf860eaa2595f9ae25a749a0e1f9d129a"
+      "bytes": 1587856,
+      "sha256": "ba79d71636976adfeaa72b927b2d3d8c2bad663c9aca66f321dea4c3df18d70a"
     },
     "chunks/chunk-736MLLI7.js": {
       "bytes": 84736,
@@ -258,8 +273,8 @@
       "sha256": "a0c038c728156d370a9ae0a27a42104da27e082182df1edac6b108eb3c8c1d04"
     },
     "app.css": {
-      "bytes": 112310,
-      "sha256": "42af0da75a2c5f4bd3a17a2b474a559e3d386c249ce0ea9f8c8ba702b667c368"
+      "bytes": 113009,
+      "sha256": "25bbecb3c1a6dfefcb6f942aa5d59441e6f18341367e785b89ce1b3aec7ee465"
     },
     "proto-ui-style.css": {
       "bytes": 294,

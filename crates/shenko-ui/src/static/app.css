@@ -656,12 +656,14 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 
 /* ── Proto-UI Composed Scroll Areas (Zero Native Scrollbars) ──────────── */
 
-/* The scroller writes these on every scroll step. Nothing below it reads them,
-   and an inherited property would restyle the whole transcript each time. */
-@property --pui-scroll-vertical-position { syntax: "*"; inherits: false; }
-@property --pui-scroll-vertical-visible-ratio { syntax: "*"; inherits: false; }
-@property --pui-scroll-horizontal-position { syntax: "*"; inherits: false; }
-@property --pui-scroll-horizontal-visible-ratio { syntax: "*"; inherits: false; }
+/* 编译后的轨道仍使用 shadcn 的交角留白，滑块长度和偏移由 scroll 宿主写入。 */
+.sk-message-root { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; width: 100%; height: 100%; overflow: hidden; }
+.sk-message-root > [role="region"] { width: 100%; min-width: 0; min-height: 0; }
+.sk-track-vertical, .sk-track-horizontal { position: absolute; display: flex; touch-action: none; user-select: none; }
+.sk-track-vertical { top: 0; right: 0; height: calc(100% - var(--proto-ui-scroll-track-end-inset, 0px)); border-left: 1px solid transparent; }
+.sk-track-horizontal { bottom: 0; left: 0; width: calc(100% - var(--proto-ui-scroll-track-end-inset, 0px)); flex-direction: column; border-top: 1px solid transparent; }
+.sk-native-thumb { position: relative; width: 100%; height: 100%; touch-action: none; }
+@media (forced-colors: active) { .sk-native-thumb { border: 1px solid currentColor; } }
 
 [data-pui-scroll-projection="composed"] { scrollbar-width: none; }
 [data-pui-scroll-projection="composed"]::-webkit-scrollbar { display: none; width: 0; height: 0; }
@@ -669,7 +671,8 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 .sk-scroll-root { position: relative; min-width: 0; min-height: 0; width: 100%; height: 100%; overflow: hidden; }
 .sk-scroll-root.is-horizontal { height: auto; }
 .sk-scroll-viewport { width: 100%; height: 100%; min-width: 0; min-height: 0; overscroll-behavior: contain; }
-.sk-scroll-viewport:focus-visible { outline: none; }
+.sk-scroll-viewport:focus-visible { outline: 2px solid transparent; outline-offset: -2px; box-shadow: inset 0 0 0 3px color-mix(in oklab, var(--pui-ring) 50%, transparent); }
+.sk-message-root > [role="region"]:focus-visible { outline: 2px solid transparent; outline-offset: -2px; box-shadow: inset 0 0 0 2px var(--pui-ring); }
 /* Native macOS overlay scrollbar feel: hidden at rest, fades in on scroll,
    hover, or thumb drag — while native browser scrollbars stay hidden everywhere. */
 .sk-scrollbar, .timeline-scrollbar { z-index: 5; transition: opacity 220ms ease; opacity: 0; }
@@ -701,7 +704,6 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 .timeline-capture { position: relative; min-height: 0; display: grid; }
 .timeline-root { min-height: 0; height: 100%; }
 .timeline-viewport { height: 100%; overscroll-behavior: contain; overflow-anchor: none; }
-.timeline-viewport:focus-visible { outline: none; }
 .timeline-column { max-width: calc(var(--column) + 78px); margin: 0 auto; padding: 28px 24px 40px; }
 
 /* The spine is the subject's one continuous loop: every committed round is

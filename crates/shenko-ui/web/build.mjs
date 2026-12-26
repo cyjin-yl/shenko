@@ -209,7 +209,9 @@ if (upstreamSourceInputs.length) {
 // 只有 pin 逐一列出的未迁移家族还能通过应用入口使用 adapter。
 const isRuntime = (file) => /^packages\/(?:adapters\/react|runtime)\//.test(upstreamPath(file))
   || /(?:^|\/)node_modules\/@proto\.ui\/(?:adapter-react|runtime)\//.test(file);
-const compiledInputs = new Set(Object.keys(inputs).filter((file) => file.startsWith('generated/prototypes/')));
+// 同时覆盖视口的宿主绑定，防止通过手势包间接带回解释器。
+const compiledInputs = new Set(Object.keys(inputs).filter((file) =>
+  file.startsWith('generated/prototypes/') || file === 'src/scroll.tsx'));
 for (const file of compiledInputs) {
   for (const dependency of inputs[file].imports) {
     // support 及其宿主模块从 core 导入工具函数，生成组件本身不应直接导入 core。
@@ -222,6 +224,13 @@ for (const file of compiledInputs) {
 const compiledRuntimeInputs = [...compiledInputs].filter(isRuntime);
 const forbidden = pin.adopted_families.length ? compiledRuntimeInputs : Object.keys(inputs).filter(isRuntime);
 if (forbidden.length) throw new Error(`Unexpected Proto-UI runtime in browser graph: ${forbidden.join(', ')}`);
+for (const name of pin.own_prototypes) {
+  const component = name.split('-').map(part => part[0].toUpperCase() + part.slice(1)).join('');
+  if (!inputs[`generated/prototypes/${component}.ts`]) throw new Error(`Missing compiled component: ${name}`);
+}
+if (upstreamPaths.some(path => /^packages\/prototypes\/(base|shadcn)\/dist\/(scroll-area|message-scroller)\//.test(path))) {
+  throw new Error('Unexpected runtime ScrollArea or MessageScroller in browser graph');
+}
 for (const { family, component } of pin.upstream_prototypes) {
   if (!inputs[`generated/prototypes/${component}.ts`] || upstreamPaths.some((path) =>
     path.startsWith(`packages/prototypes/shadcn/dist/${family}/`))) {

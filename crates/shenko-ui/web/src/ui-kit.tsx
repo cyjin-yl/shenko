@@ -2,16 +2,9 @@ import { text as t, preferredLocale } from './messages';
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { createReactAdapter, type ReactAdapterHandle } from '@proto.ui/adapter-react';
-import verticalScrollViewport from '../prototypes/scroll-viewport-y.proto';
-import horizontalScrollViewport from '../prototypes/scroll-viewport-x.proto';
-import bothScrollViewport from '../prototypes/scroll-viewport-both.proto';
-import readingViewport from '../prototypes/reading-viewport.proto';
-import {
-  shadcnScrollAreaRoot,
-  shadcnScrollAreaScrollbar,
-  shadcnScrollAreaThumb,
-} from '@proto.ui/prototypes-shadcn/scroll-area';
-import { shadcnMessageScrollerRoot } from '@proto.ui/prototypes-shadcn/message-scroller';
+import { ScrollRoot, ScrollScrollbar, ScrollThumb, ScrollViewportY, ScrollViewportX, ScrollViewportBoth } from './scroll';
+export { ScrollRoot, ScrollScrollbar, ScrollThumb, ScrollViewportY, ScrollViewportX, ScrollViewportBoth,
+  MessageRoot, ReadingViewport, type ReadingViewportHandle } from './scroll';
 import {
   shadcnResizableRoot,
   shadcnResizablePanel,
@@ -73,15 +66,6 @@ export function TabsList({ children, ...props }: React.ComponentProps<typeof Sha
   return <ShadcnTabsList {...props}>{useFocusMembers(children)}</ShadcnTabsList>;
 }
 
-// The adopted upstream families run through the official runtime adapter.
-const adapt = createReactAdapter({ ...React, createPortal });
-export const ScrollRoot = adapt(shadcnScrollAreaRoot);
-export const ScrollScrollbar = adapt(shadcnScrollAreaScrollbar);
-export const ScrollThumb = adapt(shadcnScrollAreaThumb);
-export const ScrollViewportY = adapt(verticalScrollViewport);
-export const ScrollViewportX = adapt(horizontalScrollViewport);
-export const ScrollViewportBoth = adapt(bothScrollViewport);
-
 /** Proto-UI composed scroll container: hides native browser scrollbars everywhere. */
 export function ScrollBox({
   orientation = 'vertical',
@@ -94,15 +78,6 @@ export function ScrollBox({
   viewportClassName?: string;
   children: React.ReactNode;
 }) {
-  if (typeof document === 'undefined') {
-    return (
-      <div className={['sk-scroll-root', `is-${orientation}`, className].filter(Boolean).join(' ')}>
-        <div className={['sk-scroll-viewport', viewportClassName].filter(Boolean).join(' ')}>
-          {children}
-        </div>
-      </div>
-    );
-  }
   const Viewport = orientation === 'vertical'
     ? ScrollViewportY
     : orientation === 'horizontal'
@@ -126,19 +101,9 @@ export function ScrollBox({
     </ScrollRoot>
   );
 }
-export const MessageRoot = adapt(shadcnMessageScrollerRoot);
-export type ReadingViewportHandle = ReactAdapterHandle<typeof readingViewport>;
-const AdaptedReadingViewport = adapt(readingViewport);
-// The Adapter publishes its imperative ref before its own setup layout
-// effect. Publish the bridge ref in the parent layout effect, after that
-// child has installed its public exposes, including on StrictMode replay.
-export const ReadingViewport = React.forwardRef<ReadingViewportHandle, React.ComponentPropsWithoutRef<typeof AdaptedReadingViewport>>(
-  function ReadingViewport(props, ref) {
-    const child = React.useRef<ReadingViewportHandle>(null);
-    React.useImperativeHandle(ref, () => child.current!, []);
-    return <AdaptedReadingViewport {...props} ref={child} />;
-  },
-);
+
+// The adopted upstream families run through the official runtime adapter.
+const adapt = createReactAdapter({ ...React, createPortal });
 export const ResizableRoot = adapt(shadcnResizableRoot);
 export const ResizablePanel = adapt(shadcnResizablePanel);
 export const ResizableHandle = adapt(shadcnResizableHandle);

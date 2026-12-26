@@ -1,7 +1,9 @@
 import * as React from 'react';
 import { createRoot } from 'react-dom/client';
+import { ScrollBox } from '../src/ui-kit';
 import { TimelineSurface } from '../src/timeline-surface';
 import type { TimelinePart, UiNode, UiProjection } from '../src/projection';
+import '../../src/static/proto-ui-style.css';
 import '../src/app.css';
 
 declare global {
@@ -45,11 +47,11 @@ function subjectPart(
   };
 }
 
-function timelineNode(entries: UiNode[]): UiNode {
+function timelineNode(entries: UiNode[], reading: string): UiNode {
   return {
     node_id: 'timeline-fixture',
     kind: 'timeline',
-    props: { entries, reading: 'following_latest', new_count: 0 },
+    props: { entries, reading, new_count: 0 },
     a11y: {},
     layout: {},
     action_refs: [],
@@ -83,19 +85,28 @@ function projection(node: UiNode): UiProjection {
   };
 }
 
+function Fixture({ entries }: { entries: UiNode[] }) {
+  const [reading, setReading] = React.useState('following_latest');
+  const node = timelineNode(entries, reading);
+  return <>
+    <button id="focus-anchor" type="button">Focus anchor</button>
+    <TimelineSurface
+      node={node}
+      projection={projection(node)}
+      emit={(_, action, payload) => {
+        if (action === 'timeline.reading' && typeof payload?.state === 'string') setReading(payload.state);
+        if (action === 'timeline.latest') setReading('following_latest');
+      }}
+      onOpenWork={() => {}}
+    />
+    <div style={{ width: 320, height: 160 }}>
+      <ScrollBox orientation="both"><div style={{ width: 960, height: 480 }} /></ScrollBox>
+    </div>
+  </>;
+}
+
 function render(entries: UiNode[]) {
-  const node = timelineNode(entries);
-  root.render(
-    <>
-      <button id="focus-anchor" type="button">Focus anchor</button>
-      <TimelineSurface
-        node={node}
-        projection={projection(node)}
-        emit={() => {}}
-        onOpenWork={() => {}}
-      />
-    </>,
-  );
+  root.render(<Fixture entries={entries} />);
 }
 
 window.renderTimeline = render;

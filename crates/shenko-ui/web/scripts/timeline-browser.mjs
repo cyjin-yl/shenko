@@ -164,6 +164,121 @@ try {
     fixtureHtmlSha256: hash(readFileSync(join(out, 'index.html'))),
     observerSha256: hash(readFileSync(fileURLToPath(import.meta.url))),
   };
+  // 把真实时间线放在有限高度内，阅读状态只由组件发出的事件驱动。
+  await page.addStyleTag({ content: '.timeline { height: 480px }' });
+  const surface = page.locator('.timeline-viewport');
+  const reading = (state) => page.locator(`.timeline-capture[data-reading="${state}"]`).waitFor();
+  const bottom = () => page.waitForFunction(() => {
+    const el = document.querySelector('.timeline-viewport');
+    return el.scrollTop > 0 && el.scrollHeight - el.clientHeight - el.scrollTop <= 1;
+  });
+  const sample = () => surface.evaluate((el) => {
+    const top = el.getBoundingClientRect().top;
+    const row = [...el.querySelectorAll('[data-entry-key]')].find(item => item.getBoundingClientRect().bottom > top + 8);
+    return { key: row.dataset.entryKey, offset: row.getBoundingClientRect().top - top,
+      top: el.scrollTop, extent: el.scrollHeight, height: el.clientHeight };
+  });
+  const messages = Array.from({ length: 20 }, (_, i) => part(`row-${i}`, i + 2, `第 ${i + 2} 轮。${'阅读中保持同一条消息和偏移。'.repeat(12)}`, true));
+  await render(messages);
+  await page.locator('[data-entry-key="row-19"]').waitFor();
+  await bottom();
+  await surface.hover();
+  await page.mouse.wheel(0, -650);
+  await reading('reading_history');
+  const held = await sample();
+  assert.ok(held.top + held.height < held.extent);
+  assert.equal(await surface.evaluate(el => getComputedStyle(el).overflowAnchor), 'none');
+  const stable = async (entries) => {
+    const previous = await sample();
+    await render(entries);
+    await page.waitForFunction(extent => document.querySelector('.timeline-viewport').scrollHeight > extent, previous.extent);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    const current = await sample();
+    assert.equal(current.key, held.key);
+    assert.ok(Math.abs(current.offset - held.offset) <= 1, JSON.stringify({ held, current }));
+    return current;
+  };
+  const stream = count => part('stream', 22, '持续输出。'.repeat(count), false, true);
+  const appended = await stable([...messages, stream(100)]);
+  const grown = await stable([...messages, stream(300)]);
+  assert.equal(grown.top, held.top);
+  const older = part('older', 1, '历史消息。'.repeat(120), true);
+  const prepended = await stable([older, ...messages, stream(300)]);
+  assert.ok(prepended.top > grown.top);
+  report.observations.reading = { held, appended, grown, prepended };
+  await surface.screenshot({ path: join(out, 'reading.png') });
+  await page.mouse.wheel(0, prepended.extent);
+  await reading('following_latest');
+  await bottom();
+  await render([older, ...messages, stream(500)]);
+  await page.waitForFunction(extent => document.querySelector('.timeline-viewport').scrollHeight > extent, prepended.extent);
+  await bottom();
+  report.cases.push({ name: '滚轮离底后追加、流式增长与前插保留阅读锚点，回底恢复跟随', passed: true });
+
+  await surface.focus();
+  await page.keyboard.press('PageUp');
+  await reading('reading_history');
+  await page.keyboard.press('End');
+  await bottom();
+  await reading('following_latest');
+  const thumb = page.locator('.timeline-thumb');
+  const box = await thumb.boundingBox();
+  assert.ok(box && box.height > 0 && box.height < held.height && box.width > 0);
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2, box.y - 130, { steps: 8 });
+  await page.mouse.up();
+  await reading('reading_history');
+  assert.ok((await thumb.boundingBox()).y < box.y - 100);
+  const dragged = await sample();
+  assert.ok(dragged.top + dragged.height < dragged.extent);
+  await page.locator('.timeline-root').screenshot({ path: join(out, 'dragged.png') });
+  await page.locator('.jump-latest [role="button"]').click();
+  await bottom();
+  await reading('following_latest');
+  report.observations.dragged = dragged;
+  report.cases.push({ name: '键盘翻页、End、滑块拖拽和回到最新', passed: true });
+  // 通过浏览器发送原生触摸序列，避免合成 DOM 事件绕过滚动引擎。
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: true });
+  const touch = (type, y) => cdp.send('Input.dispatchTouchEvent', {
+    type, touchPoints: y === undefined ? [] : [{ x: 540, y }],
+  });
+  await touch('touchStart', 160);
+  for (let y = 180; y <= 380; y += 20) await touch('touchMove', y);
+  await touch('touchEnd');
+  await reading('reading_history');
+  await cdp.send('Emulation.setTouchEmulationEnabled', { enabled: false });
+  await cdp.detach();
+  await render([older, ...messages, stream(600)]);
+  await page.waitForFunction(extent => document.querySelector('.timeline-viewport').scrollHeight > extent, dragged.extent);
+  const touched = await sample();
+  assert.ok(touched.top + touched.height < touched.extent);
+  report.observations.touched = touched;
+  report.cases.push({ name: '触摸翻阅历史后继续流入不抢回底部', passed: true });
+
+  const both = page.locator('.sk-scroll-root.is-both');
+  const horizontal = both.locator('.sk-scrollbar-x .sk-scroll-thumb');
+  const vertical = both.locator('.sk-scrollbar-y .sk-scroll-thumb');
+  const x = await horizontal.boundingBox();
+  const y = await vertical.boundingBox();
+  assert.ok(x && y && x.width > 90 && y.height > 40);
+  await page.mouse.move(x.x + x.width / 2, x.y + x.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(x.x + x.width / 2 + 100, x.y + x.height / 2, { steps: 5 });
+  await page.mouse.up();
+  const xy = both.locator('.sk-scroll-viewport');
+  const offsets = await xy.evaluate(el => [el.scrollLeft, el.scrollTop]);
+  assert.ok(offsets[0] > 200 && offsets[1] === 0);
+  await xy.evaluate(el => { el.firstElementChild.style.width = '100%'; });
+  await horizontal.waitFor({ state: 'hidden' });
+  await vertical.waitFor({ state: 'visible' });
+  // 两条轨道仍挂载，交角留白不变。只有内容高度变化才应改变纵向滑块长度。
+  assert.equal((await vertical.boundingBox()).height, y.height);
+  await xy.evaluate(el => { el.firstElementChild.style.height = '240px'; });
+  await page.waitForFunction(height => document.querySelector('.sk-scrollbar-y .sk-scroll-thumb').getBoundingClientRect().height > height, y.height);
+  report.observations.twoAxes = { x, y, offsets };
+  report.cases.push({ name: '双轴横拖保持纵向位置，内容变窄收起横条，高度变化时重算滑块', passed: true });
   assert.deepEqual(report.pageErrors, []);
   report.passed = true;
 } catch (error) {
