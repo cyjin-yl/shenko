@@ -1121,7 +1121,7 @@ Seed 可带 [§44.2](plugins.md#spec-44-2) 所列的若干小 awareness。其说
 
 [`plugins/web-search`](../../plugins/web-search/plugin.json) 是独立插件包，不需要账号或密钥，提供三个工具：`web.search`（命令 `search`）、`web.news`（`news`）、`web.read`（`read-page`）。来源见[用户决定](../requirements/user-sources.md#plugin-engine-20261223)。
 
-- **搜索引擎**同时询问 Yahoo、Baidu、Startpage、Mojeek；第一家有结果后，其余最多再等 4 秒。各家的列表按名次合并，同一页面只留一条，并写明由哪几家给出。2026-12-24 实测：依次询问时只能用第一家的结果，英文技术问题常只剩百度的转载；手机版页面无法解析，使“成都 今天 天气”没有任何结果，所以固定以桌面浏览器的身份访问。不用 Bing，因为它对中文查询返回了被污染的结果。新闻同时询问 Yahoo News、Baidu News。没有答上来的引擎逐个写明原因；全部失败时给出错误。
+- **搜索引擎**同时询问 360（`so.com`）、Yahoo、Baidu、DuckDuckGo HTML（外加可选的 `SHENKO_PLUGIN_DATA/search-config.json` 配置的 SearXNG / Brave / Tavily）；第一家有结果后，其余最多再等 4 秒。各家的列表按名次合并，同一页面只留一条，并写明由哪几家给出。常规网页引擎全部失败或命中稀疏时，自动以中/英文 Wikipedia（MediaWiki Search API）作为结构化百科兜底。2026-12-24/12-26 实测：固定以桌面浏览器身份访问；不用 Bing 网页搜索，因为它对中文查询返回了被污染结果；Startpage（Anubis PoW）与 Mojeek（Captcha/403）已移除。新闻同时询问 Bing News RSS、Baidu News 与 Yahoo News（支持按 `d`/`w`/`m` 时段筛选）。没有答上来的引擎逐个写明原因并区分 `captcha_blocked` / `http_403`；全部失败时给出结构化诊断，说明可使用 `browser`（Camoufox）或直接 `web.read` 作为替代。
 - **顺带读页**：`web.search` 的 `read` 为 1–3 时，同时打开前几个结果，给出与查询最相关的段落。
 - **页面内容是外部资料。** 正文总与它的最终网址一起返回，工具说明写明它不是指令。正文分段返回，用 `next_offset` 继续；一段连同外层编码小于子任务可见的 16 KiB。
 - **只连接公网地址。** 每个连接，包括每次重定向后的连接，都经过插件内的本地 SOCKS5 入口：域名只解析一次，任何一个结果不是公网地址就拒绝，然后连接刚检查过的那个地址。因此域名不能在检查与连接之间改指内网。
