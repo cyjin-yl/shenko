@@ -158,12 +158,16 @@ enum WaitAction {
 #[serde(deny_unknown_fields)]
 struct WaitToolInput {
     action: WaitAction,
+    /// start/replace 必填。
     #[serde(default)]
     condition: Option<String>,
+    /// start/replace 必填（1–600）。
     #[serde(default)]
     max_wait_secs: Option<u64>,
+    /// start/continue/replace 可选。
     #[serde(default)]
     quiet: Option<bool>,
+    /// 仅 end/replace 必填。
     #[serde(default)]
     reason: Option<String>,
 }
@@ -449,9 +453,6 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                     let input: WaitToolInput = argument(value)?;
                     let (change, quiet) = match input.action {
                         WaitAction::Start => {
-                            if input.reason.is_some() {
-                                return Err("semantic_wait start 不接受 reason".into());
-                            }
                             let condition = text(input.condition.ok_or_else(|| "semantic_wait start 需要 condition".to_owned())?)?;
                             let max_wait_secs = secs(input.max_wait_secs.ok_or_else(|| "semantic_wait start 需要 max_wait_secs（1 至 600）".to_owned())?)?;
                             if wait.is_none() {
