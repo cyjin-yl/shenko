@@ -74,6 +74,23 @@
         {"arm": "baseline", "peak_kib": 379244, "prepare_ms": [383.502183, 131.012877]},
         {"arm": "enabled", "peak_kib": 379768, "prepare_ms": [385.187734, 132.049049]}
       ]
+    },
+    "round_4": {
+      "source": "ad86ebcf0009a68a62cff43f72863e544e9e44d2",
+      "shenko_bytes": 202244096,
+      "shenko_delta_bytes": 1210880,
+      "shenko_sha256": "ac0d7ec6fd300d491fb56576dd376e37633f51642afd575c51bcac7157700df4",
+      "checks": {"shenko-compact-snap": 13, "shenko-context-policy": 51, "added_tests": 6, "clippy_all_targets_no_deps": "passed"},
+      "baseline_median": {"peak_kib": 379296, "prepare_ms": [382.403543, 130.400920]},
+      "enabled_median": {"peak_kib": 379644, "prepare_ms": [384.480081, 131.593906]},
+      "paired_runs": [
+        {"arm": "baseline", "peak_kib": 379296, "prepare_ms": [391.108365, 131.975667]},
+        {"arm": "enabled", "peak_kib": 379644, "prepare_ms": [384.480081, 132.069193]},
+        {"arm": "enabled", "peak_kib": 379708, "prepare_ms": [384.631014, 125.736129]},
+        {"arm": "baseline", "peak_kib": 379312, "prepare_ms": [382.403543, 125.907135]},
+        {"arm": "baseline", "peak_kib": 379152, "prepare_ms": [380.625890, 130.400920]},
+        {"arm": "enabled", "peak_kib": 379604, "prepare_ms": [380.576511, 131.593906]}
+      ]
     }
   },
   "scope": "两边均在预检拒绝 snapcompact 并采纳 notes-rollover-compact，结果无图像派生物。测量覆盖超预算路径，不代表成功绘制大量页、生产进程 RSS、发布版文件大小或推理延迟。"

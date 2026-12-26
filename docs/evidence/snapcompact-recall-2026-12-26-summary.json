@@ -36,7 +36,16 @@
       "passed": false,
       "below_threshold": ["detail"],
       "observation": "标题和加粗均加浅金底。三次地名识别有误，另有一次变量名错误，两次橙色回答超出格式。不同种子无法单独归因于颜色。"
+    },
+    {
+      "seed": 53320261229,
+      "file": "snapcompact-recall-2026-12-26-diagnostic-4.json",
+      "baseline_hits": [16, 0, 16, 0, 16],
+      "enabled_hits": [16, 15, 15, 13, 16],
+      "passed": false,
+      "below_threshold": ["image"],
+      "observation": "仅保留加粗内容的浅金底，标题恢复白底深暖色。两次紫色、一次橙色返回长解释，按原判据均为失分。"
     }
   ],
-  "next_confirmation": {"seed": 53320261229, "change": "仅保留加粗内容的浅金底，标题恢复白底深暖色。问题、判据、帧和输出预算不变。"}
+  "next_confirmation": {"seed": 53320261230, "change": "缩略图右侧空间充足时标出所属原始事件序号。问题、判据、帧和输出预算不变。"}
 }
