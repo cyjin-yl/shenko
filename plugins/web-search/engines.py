@@ -25,10 +25,11 @@ from page import parse, title
 class NoAnswer(Exception):
     """An engine gave no usable result. The text says what it gave instead."""
 
-    def __init__(self, message, *, reason=None, engines_that_failed=None):
+    def __init__(self, message, *, reason=None, engines_that_failed=None, engine_status=None):
         super().__init__(message)
         self.reason = reason
         self.engines_that_failed = dict(engines_that_failed) if engines_that_failed else {}
+        self.engine_status = dict(engine_status) if engine_status else {}
 
 
 _CAPTCHA_TITLE_PATTERNS = re.compile(
@@ -46,7 +47,7 @@ _CAPTCHA_BODY_PATTERNS = re.compile(
 )
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
 _SO360_SKIP_HOSTS = frozenset({"ai.so.com", "image.so.com", "video.so.com", "map.360.cn"})
-_WIKI_HEADERS = {"Api-User-Agent": "ShenkoWebSearch/1.2.0"}
+_WIKI_HEADERS = {"Api-User-Agent": "ShenkoWebSearch/1.3.0"}
 
 
 def _text(node):
@@ -506,13 +507,33 @@ def bing_news(web, query, period):
     return bing_news_results(reply.text)
 
 
-SEARCH = {"yahoo": yahoo, "so360": so360, "baidu": baidu, "duckduckgo": duckduckgo}
+def searxng_world(web, query, page):
+    text = _open_json(
+        web,
+        "searxng-world",
+        "GET",
+        "https://searxng.world/search",
+        params={"q": query, "format": "json", "pageno": str(page)},
+        headers={"Accept": "application/json"},
+    )
+    return searxng_results(text)
+
+
+SEARCH = {
+    "yahoo": yahoo,
+    "so360": so360,
+    "baidu": baidu,
+    "duckduckgo": duckduckgo,
+    "searxng-world": searxng_world,
+}
+# DuckDuckGo gives broad, high-quality results where its network is reachable, so rank it higher when healthy.
+ENGINE_WEIGHTS = {"duckduckgo": 1.25}
 SEARCH_FALLBACK = {"wikipedia": wikipedia}
 NEWS = {"bing-news": bing_news, "baidu-news": baidu_news, "yahoo-news": yahoo_news}
 
 
 # How long the other engines still have once one has answered, and all of them together.
-MORE_SECONDS = 4
+MORE_SECONDS = 6
 ALL_SECONDS = 40
 FALLBACK_SECONDS = 12
 # A result far down one list still counts when others name it too.
@@ -548,11 +569,27 @@ def _asked(name, engine, open_web, query, argument, answers):
         answers.put((name, [], f"{error}"[:160] or type(error).__name__))
 
 
+def _engine_status_entry(found, why):
+    if why is None:
+        return {"status": "ok", "hits": len(found), "detail": ""}
+    if why == "it had not answered in time":
+        status = "timeout"
+    elif "captcha_blocked" in why:
+        status = "captcha_blocked"
+    elif "http_403" in why:
+        status = "http_403"
+    elif "its answer held no results" in why:
+        status = "no_results"
+    else:
+        status = "error"
+    return {"status": status, "hits": len(found), "detail": why}
+
+
 def _collect(engines, open_web, query, argument, total_seconds, more_seconds):
     answers, waiting = queue.Queue(), dict.fromkeys(engines)
     for name, engine in engines.items():
         threading.Thread(target=_asked, args=(name, engine, open_web, query, argument, answers), daemon=True).start()
-    lists, failed = {}, {}
+    lists, failed, status = {}, {}, {}
     until = time.monotonic() + total_seconds
     while waiting:
         try:
@@ -560,39 +597,46 @@ def _collect(engines, open_web, query, argument, total_seconds, more_seconds):
         except queue.Empty:
             break
         del waiting[name]
+        status[name] = _engine_status_entry(found, why)
         if why:
             failed[name] = why
             continue
         if not lists:
             until = min(until, time.monotonic() + more_seconds)
         lists[name] = found
-    failed |= dict.fromkeys(waiting, "it had not answered in time")
-    return lists, failed
+    for name in waiting:
+        failed[name] = "it had not answered in time"
+        status[name] = _engine_status_entry([], failed[name])
+    ordered_failed = {name: failed[name] for name in engines if name in failed}
+    ordered_status = {name: status[name] for name in engines if name in status}
+    return lists, ordered_failed, ordered_status
 
 
-def _merge_into(merged, names, lists, weight=1.0):
+def _merge_into(merged, names, lists, weight=1.0, weights=None):
     for name in names:
         ranked = {}
         for item in lists.get(name, []):
             ranked.setdefault(same_page(item["url"]), item)
+        engine_weight = (weights or {}).get(name, weight)
         for rank, (page_key, item) in enumerate(ranked.items()):
             kept = merged.setdefault(page_key, item | {"engines": [], "score": 0.0})
             if name not in kept["engines"]:
                 kept["engines"].append(name)
-            kept["score"] += weight / (RANK_OFFSET + rank)
+            kept["score"] += engine_weight / (RANK_OFFSET + rank)
             if len(item["snippet"]) > len(kept["snippet"]):
                 kept["snippet"] = item["snippet"]
 
 
 def ask(engines, open_web, query, argument, count, *, fallback=None):
     """One list from every engine that answers in time, best first, or why none did."""
-    lists, failed = _collect(engines, open_web, query, argument, ALL_SECONDS, MORE_SECONDS)
+    lists, failed, status = _collect(engines, open_web, query, argument, ALL_SECONDS, MORE_SECONDS)
     merged = {}
-    _merge_into(merged, engines, lists, weight=1.0)
+    _merge_into(merged, engines, lists, weights=ENGINE_WEIGHTS)
 
     if fallback and (not merged or len(merged) < min(count, 3)):
-        fb_lists, fb_failed = _collect(fallback, open_web, query, argument, FALLBACK_SECONDS, MORE_SECONDS)
+        fb_lists, fb_failed, fb_status = _collect(fallback, open_web, query, argument, FALLBACK_SECONDS, MORE_SECONDS)
         failed |= fb_failed
+        status |= fb_status
         _merge_into(merged, fallback, fb_lists, weight=0.25)
 
     if not merged:
@@ -610,12 +654,14 @@ def ask(engines, open_web, query, argument, count, *, fallback=None):
                 "The browser tool (Camoufox) or direct web.read on a known URL remains available as an alternative.",
                 reason=reason,
                 engines_that_failed=failed,
+                engine_status=status,
             )
         raise NoAnswer(
             f"{summary}. No search engine answered this tool. "
             "Other terms, the browser tool (Camoufox), or direct web.read on a known URL may still work.",
             engines_that_failed=failed,
+            engine_status=status,
         )
 
     best = sorted(merged.values(), key=lambda item: -item.pop("score"))
-    return {"results": best[:count], "engines_that_failed": failed}
+    return {"results": best[:count], "engines_that_failed": failed, "engine_status": status}

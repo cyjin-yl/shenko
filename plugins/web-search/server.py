@@ -55,10 +55,28 @@ def _look_into(result, query, limit):
         result["not_read"] = f"{error}"[:160] or type(error).__name__
 
 
+def _selected_engines(arguments, available):
+    chosen = arguments.get("engines")
+    if chosen is None:
+        return available
+    names = [name.strip() for name in chosen if isinstance(name, str)] if isinstance(chosen, list) else []
+    if not names or len(names) != len(chosen) or not all(names):
+        raise client.Refused(
+            f"engines must be a non-empty list of engine names; available engines: {', '.join(sorted(available))}"
+        )
+    deduped = list(dict.fromkeys(names))
+    unknown = [name for name in deduped if name not in available]
+    if unknown:
+        raise client.Refused(
+            f"unknown engine(s): {', '.join(unknown)}; available engines: {', '.join(sorted(available))}"
+        )
+    return {name: available[name] for name in deduped}
+
+
 def web_search(arguments):
-    search_engines = engines.SEARCH | engines.load_configured_engines(DATA)
+    available = engines.SEARCH | engines.load_configured_engines(DATA)
     found = _find(
-        search_engines,
+        _selected_engines(arguments, available),
         arguments,
         max(1, int(arguments.get("page", 1))),
         fallback=engines.SEARCH_FALLBACK,
@@ -159,6 +177,8 @@ def _call(name, arguments):
             answer["reason"] = error.reason
         if error.engines_that_failed:
             answer["engines_that_failed"] = error.engines_that_failed
+        if error.engine_status:
+            answer["engine_status"] = error.engine_status
         failed = True
     except Exception as error:
         answer, failed = {"error": (f"{error}" or type(error).__name__)[:900]}, True
