@@ -1643,6 +1643,22 @@ impl Store {
         Ok(serde_json::from_str(&data)?)
     }
 
+    /// 只读取当前主体的原始观察。显式 operation 引用不跨到同号 receipt，裸 ID 则检查两者。
+    /// 两个不同的对象已足以判定歧义，不能靠行顺序选择某一次观察。
+    pub fn subject_observation_refs(&self, agent: EntityId, id: EntityId, operation_only: bool)
+        -> Result<Vec<shenko_types::object::ObjectRef>>
+    {
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT json_extract(e.data,'$.raw_ref') FROM evidence_receipts e
+             JOIN operations o ON e.operation_id=o.operation_id
+             JOIN tasks t ON t.task_id=json_extract(o.data,'$.task_id')
+             WHERE (e.operation_id=?1 OR e.receipt_id=?2)
+               AND json_extract(t.data,'$.agent_id')=?3 LIMIT 2")?;
+        let rows = stmt.query_map(params![id.to_string(), (!operation_only).then(|| id.to_string()), agent.to_string()], |r| r.get::<_, String>(0))?;
+        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+
     pub fn external_operation_evidence(&self, id: EntityId) -> Result<Vec<EvidenceReceipt>> {
         let c = self.ledger.conn.lock();
         let mut q =

@@ -36,6 +36,27 @@ impl ToolExecutor {
     }
 }
 
+/// S0、S1 和任务绑定共享同一解析规则。别名只适用于已提供的 Native 实现。
+pub fn resolve_tool<'a>(offered: &'a [OfferedTool], name: &str) -> Result<&'a OfferedTool, Vec<&'a OfferedTool>> {
+    if let Some(exact) = offered.iter().find(|t| t.name == name) { return Ok(exact); }
+    let matches: Vec<_> = offered.iter().filter(|tool| {
+        let ToolExecutor::Native { kind, definition_version, .. } = &tool.executor else { return false };
+        let slug = tool_slug(kind);
+        name == kind || name == slug || name == format!("{slug}_{definition_version}")
+            || tool.name.split_once('_').is_some_and(|(prefix, suffix)| {
+                suffix == name && tool.name == provider_tool_name(prefix, kind, *definition_version)
+            })
+    }).collect();
+    match matches.as_slice() {
+        [only] => Ok(only),
+        _ => Err(matches),
+    }
+}
+
+pub fn tool_slug(kind: &str) -> String {
+    kind.bytes().map(|b| if b.is_ascii_alphanumeric() { b as char } else { '_' }).collect()
+}
+
 impl OfferedTool {
     pub fn declaration(&self) -> Value {
         json!({"type":"function", "function":{
@@ -53,6 +74,9 @@ impl OfferedTool {
             }
         })?;
         let validator = jsonschema::validator_for(&self.parameters).map_err(|error| error.to_string())?;
+        if validator.is_valid(&value) { return Ok(value); }
+        let mut value = value;
+        crate::arg_normalize::normalize(&mut value, &self.parameters);
         if let Err(error) = validator.validate(&value) {
             let message = error.to_string();
             if value_has_xml_param_markup(&value) {
@@ -99,7 +123,8 @@ fn value_has_xml_param_markup(value: &Value) -> bool {
 /// 名称须符合各家函数工具的共同字符集；完整注册身份永久保存在 executor。
 /// 长名字保留可读前缀，摘要使点号、下划线等归一化后的名字仍可区分。
 pub fn provider_tool_name(prefix: &str, kind: &str, version: u32) -> String {
-    let slug: String = kind.bytes().take(33).map(|b| if b.is_ascii_alphanumeric() { b as char } else { '_' }).collect();
+    let mut slug = tool_slug(kind);
+    slug.truncate(33);
     let digest = Digest::blake3(kind.as_bytes());
     format!("{prefix}_{slug}_{version}_{}", &digest.hex()[..10])
 }

@@ -16,6 +16,7 @@ pub mod outbox;
 mod own_time;
 pub mod model_child;
 mod model_child_calls;
+mod tool_lookup;
 pub mod intervention;
 mod quota_gate;
 mod resource_policy;

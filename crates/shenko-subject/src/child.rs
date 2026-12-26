@@ -1390,7 +1390,7 @@ impl NativeChildService {
             Ok(operation) => operation,
             Err(error) => {
                 let current = self.store.external_task(claim.task.task_id)?;
-                if self.store.get_operation(claim.operation_id)?.is_some() {
+                if self.store.find_external_operation(claim.operation_id)?.is_some() {
                     park_managed(&self.store, &current, "reconciling",
                         &format!("tool handler did not produce a settled result: {error}"), true);
                     return Ok(unavailable("unknown".into(), serde_json::json!({
@@ -1405,7 +1405,9 @@ impl NativeChildService {
                         "reason": error.to_string(), "kind": call.kind, "retry_pending": true,
                     })));
                 }
-                let reason = format!("tool handler failed: {error:#}");
+                let reason = if error.is::<shenko_kernel::task::NativeInputError>() {
+                    error.to_string()
+                } else { format!("tool handler failed: {error:#}") };
                 let settled = settle_not_executed(&self.store, &claim, authority.clone(), &reason);
                 return Ok(ChildToolOutcome {
                     evidence_ref: settled.map(|result| result.evidence_ref),
@@ -1951,7 +1953,7 @@ async fn drive_execution(
                 }) {
                 Ok(operation) => operation,
                 Err(error) => {
-                    let has_operation = match store.get_operation(claim.operation_id) {
+                    let has_operation = match store.find_external_operation(claim.operation_id) {
                         Ok(operation) => operation.is_some(),
                         Err(read_error) => {
                             tracing::warn!(task_id=%task_id, %read_error,
@@ -1967,6 +1969,11 @@ async fn drive_execution(
                             // an actual operation always uses Settle.
                             park_managed(&store, &current, "reconciling", &error.to_string(), true);
                         }
+                        return;
+                    }
+                    // 只有能证明从未启动的参数错误才能直接结算，已有操作仍须记录并对账。
+                    if !has_operation && error.is::<shenko_kernel::task::NativeInputError>() {
+                        settle_not_executed(&store, &claim, authority, &error.to_string());
                         return;
                     }
                     // the handler failure is also a runtime fact
