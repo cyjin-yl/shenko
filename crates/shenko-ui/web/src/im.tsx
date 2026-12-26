@@ -12,6 +12,10 @@ import {
   ScrollBox, ScrollScrollbar, ScrollThumb, Button, MessageBubble, dayLabel, formatTime,
   type Emit, type ReadingViewportHandle,
 } from './ui-kit';
+import {
+  includeIndex, prefixOffsets, resolveWindow, spacerHeights, visibleWindow, windowAnchor,
+  type WindowAnchor,
+} from './message-window';
 
 type ImScope = 'all' | 'chats' | 'agents';
 const IM_DORMANT_MS = 7 * 86_400_000;
@@ -409,6 +413,7 @@ function ThreadView({ thread, revealRequest, onRevealComplete, composer, renderA
           {messages.length === 0 && !thread.load && <p className="im-system">{t('common.messagesEmpty')}</p>}
           <Messages
             messages={messages}
+            revealKey={revealRequest?.messageKey}
             viewer={thread.viewer}
             group={group}
             renderAttachment={renderAttachment}
@@ -648,49 +653,229 @@ class MessageViewport extends React.Component<{ children: React.ReactNode; sent?
   }
 }
 
-export function Messages({ messages, viewer, group, renderAttachment, emit, onOpenInspect }: {
+interface MessageWindowItem {
+  key: string;
+  kind: 'day' | 'work' | 'system' | 'message';
+  message: ThreadMessage;
+  messageIndex: number;
+  day?: string;
+  work?: ThreadWork;
+  estimate: number;
+}
+
+const MESSAGE_ESTIMATE = { day: 34, work: 36, system: 38, message: 72, node: 180 } as const;
+
+function findScrollSurface(element: HTMLElement | null): HTMLElement | null {
+  for (let parent = element?.parentElement ?? null; parent; parent = parent.parentElement) {
+    const overflow = getComputedStyle(parent).overflowY;
+    if (overflow === 'auto' || overflow === 'scroll') return parent;
+  }
+  return null;
+}
+
+function findWindowItemElement(parent: HTMLElement, item: MessageWindowItem): Element | null {
+  const attribute = item.kind === 'day' ? 'data-window-key' : 'data-message-key';
+  const key = item.kind === 'day' ? item.key : item.message.key;
+  for (const element of parent.querySelectorAll(`[${attribute}]`)) {
+    if (element.getAttribute(attribute) === key) return element;
+  }
+  return null;
+}
+
+export function Messages({ messages, revealKey, viewer, group, renderAttachment, emit, onOpenInspect }: {
   messages: ThreadMessage[];
+  revealKey?: string;
   viewer: string;
   group: boolean;
   renderAttachment: (message: ThreadMessage) => React.ReactNode;
   emit: Emit;
   onOpenInspect: () => void;
 }) {
+  const today = new Date().toDateString();
+  const items = React.useMemo<MessageWindowItem[]>(() => {
+    const out: MessageWindowItem[] = [];
+    let lastDay = '';
+    messages.forEach((message, index) => {
+      if (message.kind === 'message' && message.at && Number.isFinite(Date.parse(message.at))) {
+        const day = dayLabel(message.at);
+        if (day !== lastDay) {
+          out.push({
+            key: `day:${message.key}`, kind: 'day', message, messageIndex: index, day,
+            estimate: MESSAGE_ESTIMATE.day,
+          });
+        }
+        lastDay = day;
+      }
+      if (message.work) {
+        out.push({
+          key: `work:${message.key}`, kind: 'work', message, messageIndex: index,
+          work: message.work, estimate: MESSAGE_ESTIMATE.work,
+        });
+        return;
+      }
+      if (message.kind === 'system') {
+        out.push({
+          key: `system:${message.key}`, kind: 'system', message, messageIndex: index,
+          estimate: MESSAGE_ESTIMATE.system,
+        });
+        return;
+      }
+      out.push({
+        key: `message:${message.key}`, kind: 'message', message, messageIndex: index,
+        estimate: message.text === '' && message.node !== undefined
+          ? MESSAGE_ESTIMATE.node
+          : MESSAGE_ESTIMATE.message,
+      });
+    });
+    return out;
+  }, [messages, today]);
+
+  const heights = React.useRef(new Map<string, number>());
+  const [heightVersion, setHeightVersion] = React.useState(0);
+  const marker = React.useRef<HTMLSpanElement>(null);
+  const [anchor, setAnchor] = React.useState<WindowAnchor | null>(null);
+  const itemObserver = React.useRef<ResizeObserver | null>(null);
+  const observed = React.useRef(new Map<Element, string>());
+  const syncRef = React.useRef<() => void>(() => {});
+  const itemHeights = React.useMemo(
+    () => items.map((item) => heights.current.get(item.key) ?? item.estimate),
+    [items, heightVersion],
+  );
+  const prefix = React.useMemo(() => prefixOffsets(itemHeights), [itemHeights]);
+  const resolved = resolveWindow(items, anchor);
+  const revealIndex = revealKey === undefined
+    ? -1
+    : items.findIndex((item) => item.kind !== 'day' && item.message.key === revealKey);
+  const range = includeIndex(resolved, items.length, revealIndex);
+
+  const sync = React.useCallback(() => {
+    const parent = marker.current?.parentElement;
+    if (!parent || items.length === 0) return;
+    const surface = findScrollSurface(parent);
+    if (!surface) return;
+    const paddingTop = Number.parseFloat(getComputedStyle(parent).paddingTop) || 0;
+    const surfaceRect = surface.getBoundingClientRect();
+    const parentRect = parent.getBoundingClientRect();
+    const scrollStart = surfaceRect.top - (parentRect.top + paddingTop);
+    const next = visibleWindow(prefix, scrollStart, surfaceRect.height);
+    setAnchor((previous) => {
+      const current = resolveWindow(items, previous);
+      if (current.start === next.start && current.end === next.end
+        && previous?.tail === (next.end >= items.length)) return previous;
+      return windowAnchor(items, next);
+    });
+  }, [items, prefix]);
+  syncRef.current = sync;
+
+  React.useEffect(() => {
+    const parent = marker.current?.parentElement;
+    if (!parent) return;
+    const surface = findScrollSurface(parent);
+    if (!surface) return;
+    const onScroll = () => syncRef.current();
+    surface.addEventListener('scroll', onScroll, { passive: true });
+    const resize = new ResizeObserver(() => syncRef.current());
+    resize.observe(surface);
+    resize.observe(parent);
+    return () => { surface.removeEventListener('scroll', onScroll); resize.disconnect(); };
+  }, []);
+
+  const measure = React.useCallback((element: Element, key: string) => {
+    const rect = element.getBoundingClientRect();
+    if (!(rect.height > 0)) return false;
+    const style = getComputedStyle(element);
+    const height = rect.height + (Number.parseFloat(style.marginTop) || 0)
+      + (Number.parseFloat(style.marginBottom) || 0);
+    const previous = heights.current.get(key);
+    if (previous !== undefined && Math.abs(previous - height) < 0.5) return false;
+    heights.current.set(key, height);
+    return true;
+  }, []);
+
+  React.useLayoutEffect(() => {
+    const parent = marker.current?.parentElement;
+    if (!parent) return;
+    let observer = itemObserver.current;
+    if (!observer) {
+      observer = new ResizeObserver((entries) => {
+        let changed = false;
+        for (const entry of entries) {
+          const key = observed.current.get(entry.target);
+          if (key && measure(entry.target, key)) changed = true;
+        }
+        if (changed) setHeightVersion((version) => version + 1);
+      });
+      itemObserver.current = observer;
+    }
+    const current = new Map<Element, string>();
+    let changed = false;
+    for (let index = range.start; index < range.end; index++) {
+      const item = items[index];
+      if (!item) continue;
+      const element = findWindowItemElement(parent, item);
+      if (!element) continue;
+      current.set(element, item.key);
+      if (!observed.current.has(element)) observer.observe(element);
+      if (measure(element, item.key)) changed = true;
+    }
+    for (const element of observed.current.keys()) {
+      if (!current.has(element)) observer.unobserve(element);
+    }
+    observed.current = current;
+    if (changed) setHeightVersion((version) => version + 1);
+  });
+
+  React.useEffect(() => () => {
+    itemObserver.current?.disconnect();
+    itemObserver.current = null;
+    observed.current.clear();
+  }, []);
+  React.useEffect(() => { syncRef.current(); }, [items, prefix]);
+
+  const { top, bottom } = spacerHeights(prefix, items.length, range);
   const out: React.ReactNode[] = [];
-  let lastDay = '';
-  messages.forEach((message, index) => {
-    if (message.kind === 'message' && message.at && Number.isFinite(Date.parse(message.at))) {
-      const day = dayLabel(message.at);
-      if (day !== lastDay) out.push(<p className="im-time" key={`day-${message.key}`}>{day}</p>);
-      lastDay = day;
-    }
-    if (message.work) {
-      out.push(<WorkRow key={message.key} rowKey={message.key} work={message.work} />);
-      return;
-    }
-    if (message.kind === 'system') {
+  for (let index = range.start; index < range.end; index++) {
+    const item = items[index];
+    if (!item) continue;
+    const message = item.message;
+    if (item.kind === 'day') {
       out.push(
-        <p className="im-system" key={message.key} data-message-key={message.key}>
+        <p className="im-time" key={item.key} data-window-key={item.key}>{item.day}</p>,
+      );
+      continue;
+    }
+    if (item.kind === 'work') {
+      if (item.work) out.push(<WorkRow key={item.key} rowKey={message.key} work={item.work} />);
+      continue;
+    }
+    if (item.kind === 'system') {
+      out.push(
+        <p className="im-system" key={item.key} data-message-key={message.key}>
           {message.text}
           {message.link && <button type="button" className="im-link" onClick={onOpenInspect}>{message.link.label}</button>}
         </p>,
       );
-      return;
+      continue;
     }
     const same = (other?: ThreadMessage) => other && other.kind === 'message' && other.from.id === message.from.id;
     out.push(<MessageRow
-      key={message.key}
+      key={item.key}
       message={message}
       self={message.from.id === viewer}
       group={group}
-      first={!same(messages[index - 1])}
-      tail={!same(messages[index + 1])}
+      first={!same(messages[item.messageIndex - 1])}
+      tail={!same(messages[item.messageIndex + 1])}
       actions={messageActions(message)}
       renderAttachment={renderAttachment}
       emit={emit}
     />);
-  });
-  return <>{out}</>;
+  }
+  return <>
+    <span ref={marker} hidden />
+    {top > 0 && <div className="im-window-spacer" aria-hidden="true" style={{ height: top, flex: 'none' }} />}
+    {out}
+    {bottom > 0 && <div className="im-window-spacer" aria-hidden="true" style={{ height: bottom, flex: 'none' }} />}
+  </>;
 }
 
 const localTimestamp = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'medium' });
