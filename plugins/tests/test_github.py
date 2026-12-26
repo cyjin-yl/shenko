@@ -590,7 +590,7 @@ class GitHubPluginTests(unittest.TestCase):
         self.assertEqual(manifest["id"], "github")
         self.assertEqual(manifest["version"], "1.1.0")
         self.assertEqual([(t["kind"], t["version"]) for t in manifest["tools"]], [
-            ("github.status", 2), ("github.read", 1), ("github.gh", 1)
+            ("github.status", 2), ("github.read", 1), ("github.gh", 2)
         ])
         self.assertEqual(manifest["provides"]["cognition"], ["cognition/github-private-boundaries.md"])
 
