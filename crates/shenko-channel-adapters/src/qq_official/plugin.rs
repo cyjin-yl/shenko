@@ -1211,7 +1211,7 @@ impl ChannelPlugin for QqOfficialChannel {
                             .validate_params(&dispatch.params)
                             .map_err(rejected)?;
                     }
-                    let key = if rich_route.is_some() && name != "send_stream_message" {
+                    let key = if rich_route.is_some() && dispatch.params.get("target_id").is_some() {
                         "target_id"
                     } else {
                         route.parameter
@@ -1297,6 +1297,9 @@ impl ChannelPlugin for QqOfficialChannel {
                     // New ingress may have committed during upload or token renewal.
                     // No asynchronous work remains between this check and the POST.
                     route.validate(&ledger, id)?;
+                    if name == "send_input_notify" {
+                        return message.post().await.map_err(|error| map_api_error(&dispatch.channel, error));
+                    }
                     let previous = if route.scope == OutboundScope::Channel {
                         None
                     } else {

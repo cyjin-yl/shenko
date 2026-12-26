@@ -361,6 +361,7 @@ WebUI 通道的 `PublicationTarget` 指向浏览器会话而非外部 IM 平台�
 
 `op_qq_official` 在已安装的机器人账号下按操作名、目标和参数描述一次调用。操作表中的路径来自[腾讯 OpenAPI v2](https://bot.q.qq.com/wiki/develop/api-v2/)。注册操作不代表机器人获得了平台权限。调用者须区分 QQ 群、单聊、文字子频道和频道私信，不能混用标识。
 
+- `send_text` 和 `send_markdown` 可为单聊附加建议。`is_wakeup` 用于单聊互动召回，消耗平台额度，不与被动回复同时使用。`send_input_notify` 单独发送 1 至 60 秒的单聊输入中状态，不改变撤回目标。
 - `send_markdown` 接受 `markdown.content` 或模板 `custom_template_id` 与 `params`，可携带模板键盘 `keyboard.id` 或内联 `keyboard.content.rows`。正文可使用 `<qqbot-at-user id="…" />`、`<qqbot-at-everyone />`、链接及图片。`send_ark` 传模板、键值和嵌套对象。`send_embed` 面向文字子频道，频道私信用 `dms_send`。`send_card` 面向群和单聊。
 - `msg_id` 与 `event_id` 二选一，按需传 `msg_seq` 和 `message_reference`。这里使用平台原始标识。`retract_message` 按 `scope`、`target_id` 和 `message_id` 明确撤回，只有成功撤回同一条消息才清除最近消息缓存。
 - `send_stream_message` 用 `user_openid` 指定单聊对象。`msg_type` 为 0 或 2，分别映射为 `text` 和 `markdown`。`stream.index` 从 0 递增，续片的 `stream.id` 使用上一片返回的 `id`。`stream.state` 的 1、10、11、20 分别表示生成中、正文结束、建议生成中、发送完成。带建议时跳过 10，只在 20 传 `suggest_prompt`。每次调用只发送一片。

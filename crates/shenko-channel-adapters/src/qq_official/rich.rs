@@ -47,8 +47,15 @@ pub(super) fn operations() -> Vec<ChannelOperation> {
         "url":link,"pic_url":link}), &["title","description","url","pic_url"])}),
         &["type", "content"],
     );
+    let suggest = json!({"type":"array","minItems":1,"maxItems":3,"items":object(json!({"text":{"type":"string","pattern":"\\S","maxLength":20}}), &["text"])});
     let mut ops = Vec::new();
     for (name, field, payload, description) in [
+        (
+            "send_text",
+            "content",
+            id(),
+            "发送结构化文本，可附键盘。单聊可带建议，is_wakeup 发送互动召回并消耗额度。",
+        ),
         (
             "send_markdown",
             "markdown",
@@ -81,10 +88,16 @@ pub(super) fn operations() -> Vec<ChannelOperation> {
         let mut required = vec!["scope", "target_id", field];
         if matches!(name, "send_card" | "send_media") {
             props["scope"]["enum"] = json!(["private", "group"]);
-        } else if name == "send_embed" {
-            props["scope"]["enum"] = json!(["channel"]);
         } else {
             props["keyboard"] = keyboard.clone();
+        }
+        if name == "send_embed" {
+            props["scope"]["enum"] = json!(["channel"]);
+        } else {
+            props["is_wakeup"] = json!({"type":"boolean"});
+        }
+        if matches!(name, "send_text" | "send_markdown") {
+            props["suggest_prompt"] = suggest.clone();
         }
         if name == "send_media" {
             props["media_type"] = json!({"type":"string","enum":["image","video","voice","file"]});
@@ -97,6 +110,11 @@ pub(super) fn operations() -> Vec<ChannelOperation> {
         let mut params = object(props, &required);
         params["not"] = json!({"anyOf":[{"required":["msg_id","event_id"]},{"required":["reply_to","event_id"]},
             {"required":["msg_id","reply_to"]},{"required":["caption","content"]}]});
+        params["if"] =
+            json!({"anyOf":[{"required":["is_wakeup"]},{"required":["suggest_prompt"]}]});
+        params["then"] = json!({"properties":{"scope":{"const":"private"}},
+            "if":{"required":["is_wakeup"],"properties":{"is_wakeup":{"const":true}}},
+            "then":{"not":{"anyOf":[{"required":["msg_id"]},{"required":["event_id"]},{"required":["reply_to"]}]}}});
         ops.push(ChannelOperation {
             name,
             description,
@@ -105,11 +123,18 @@ pub(super) fn operations() -> Vec<ChannelOperation> {
             params,
         });
     }
+    ops.push(ChannelOperation {
+        name: "send_input_notify",
+        audience: AUDIENCE,
+        id_param: "user_openid",
+        description: "单独发送单聊输入中状态，持续 1 至 60 秒，不替换最近可撤回消息。",
+        params: object(json!({"user_openid":id(),"input_second":{"type":"integer","minimum":1,"maximum":60},"msg_id":id(),"msg_seq":{"type":"integer","minimum":1}}), &["user_openid","input_second"]),
+    });
     let mut params = object(
         json!({"user_openid":id(),"content":{"type":"string"},"msg_type":{"type":"integer","enum":[0,2]},
             "msg_id":id(),"event_id":id(),"msg_seq":{"type":"integer","minimum":1},
             "input_mode":{"enum":["append","replace"]},"is_wakeup":{"type":"boolean"},
-            "suggest_prompt":{"type":"array","minItems":1,"maxItems":3,"items":object(json!({"text":{"type":"string","pattern":"\\S","maxLength":20}}), &["text"])},
+            "suggest_prompt":suggest,
             "stream":{"type":"object","required":["index","state"],"additionalProperties":false,
                 "properties":{"state":{"enum":[1,10,11,20]},"index":{"type":"integer","minimum":0},"id":id()},
                 "if":{"properties":{"index":{"minimum":1}}},"then":{"required":["id"]}}
@@ -120,7 +145,7 @@ pub(super) fn operations() -> Vec<ChannelOperation> {
     params["if"] = json!({"required":["suggest_prompt"]});
     params["then"] = json!({"properties":{"stream":{"properties":{"state":{"const":20}}}}});
     ops.push(ChannelOperation{name:"send_stream_message",audience:AUDIENCE,id_param:"user_openid",params,
-        description:"单聊流式分片。msg_type 0 文本、2 Markdown。stream.index 从 0 递增，续片带首片返回的 id，state 1 生成中、10 结束、11 建议中、20 完成。"});
+        description:"单聊流式分片。msg_type 0 文本、2 Markdown。stream.index 从 0 递增，续片带上一片返回的 id，state 1 生成中、10 结束、11 建议中、20 完成。"});
     ops.push(ChannelOperation{name:"retract_message",audience:AUDIENCE,id_param:"target_id",
         description:"按平台消息 ID 撤回群、单聊或子频道消息。hidetip 仅用于子频道。",
         params:object(json!({"scope":{"type":"string","enum":["group","private","channel"]},"target_id":id(),"message_id":id(),"hidetip":{"type":"boolean"}}), &["scope","target_id","message_id"])});
@@ -138,12 +163,13 @@ pub(super) fn operations() -> Vec<ChannelOperation> {
 }
 
 pub(super) fn scope(name: &str, p: &Value) -> Option<&'static str> {
-    if name == "send_stream_message" {
+    if matches!(name, "send_stream_message" | "send_input_notify") {
         return Some("private");
     }
     if !matches!(
         name,
-        "send_markdown"
+        "send_text"
+            | "send_markdown"
             | "send_ark"
             | "send_embed"
             | "send_card"
@@ -177,7 +203,10 @@ pub(super) fn body(name: &str, p: &Value) -> Value {
             body[key] = value.clone();
         }
     }
-    if name == "send_stream_message" {
+    if name == "send_input_notify" {
+        body["msg_type"] = json!(6);
+        body["input_notify"] = json!({"input_type":1,"input_second":p["input_second"]});
+    } else if name == "send_stream_message" {
         body["content_raw"] = p["content"].clone();
         body["content_type"] = json!(if p["msg_type"] == 2 {
             "markdown"
@@ -198,7 +227,13 @@ pub(super) fn body(name: &str, p: &Value) -> Value {
             body["content"] = caption.clone();
         }
     } else {
-        for (field, kind) in [("markdown", 2), ("ark", 3), ("embed", 4), ("card", 8)] {
+        for (field, kind) in [
+            ("content", 0),
+            ("markdown", 2),
+            ("ark", 3),
+            ("embed", 4),
+            ("card", 8),
+        ] {
             if let Some(value) = p.get(field) {
                 body[field] = value.clone();
                 if p["scope"] != "channel" {

@@ -883,6 +883,27 @@ async fn interactive_messages_and_stream_keep_the_platform_reply_context() {
         .await,
         json!({"content_raw":"甲","content_type":"markdown","input_state":10,"index":1,"stream_msg_id":"sent","msg_id":"orig","msg_seq":2})
     );
+    let notify = operation(
+        plugin,
+        "send_input_notify",
+        json!({"user_openid":"peer","input_second":5}),
+    );
+    let (receipt, body) = tokio::join!(
+        plugin.dispatch(&notify, ""),
+        respond(
+            &http,
+            "POST /v2/users/peer/messages",
+            Some((
+                200,
+                r#"{"id":"indicator","timestamp":"2026-07-21T10:00:00+08:00"}"#
+            ))
+        )
+    );
+    assert!(receipt.unwrap().accepted);
+    assert_eq!(
+        body,
+        json!({"msg_type":6,"input_notify":{"input_type":1,"input_second":5}})
+    );
     let retract = plugin
         .resolve_reply(QQ_OFFICIAL_KIND_RETRACT, "peer")
         .unwrap();

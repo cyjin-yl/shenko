@@ -22,7 +22,7 @@
 //! * A lost answer is `unknown`: the request may have reached the platform. It
 //!   is never reported as delivered, and it is never followed by a blind
 //!   retry.
-//! * 单聊流式探测走实际操作接口。互动召回仍为单独的平台探测。
+//! * 单聊流式和互动召回探测都走实际操作接口。
 //!
 //! Run it deliberately:
 //!
@@ -70,10 +70,9 @@ use shenko_channel_adapters::qq_official::config::{
 use shenko_channel_adapters::qq_official::events::{
     QQ_OFFICIAL_CHANNEL_ID, QQ_OFFICIAL_KIND_PRIVATE, QQ_OFFICIAL_KIND_RETRACT, QQ_OFFICIAL_SOURCE,
 };
-use shenko_channel_adapters::qq_official::outbound::{OutboundScope, build_outbound};
 use shenko_channel_adapters::qq_official::plugin::QqOfficialChannel;
 use shenko_channel_adapters::{
-    HealthState, PlatformAnswer, PlatformHttp, ReplyContext, ReplyContextCache,
+    HealthState, PlatformHttp, ReplyContext, ReplyContextCache,
 };
 use shenko_types::channel::{ChannelAction, ChannelError, ChannelPlugin, ChannelReceipt};
 
@@ -278,9 +277,7 @@ struct PluginVerdict {
 struct ProbeParts {
     probe: &'static str,
     platform_action: String,
-    /// `plugin-dispatch` when the shipped plugin produced the call, `absent`
-    /// when the harness reached the documented platform path the plugin does
-    /// not produce.
+    /// 实际派发为 `plugin-dispatch`，跳过探测时为 `absent`。
     adapter_path: &'static str,
     endpoint: String,
     /// `platform_response` for status and body (possibly empty),
@@ -371,23 +368,6 @@ fn document_of(
         interaction,
         environment: ENVIRONMENT.to_vec(),
         receipts,
-    }
-}
-
-/// Decide one probe from a raw platform answer.
-fn classify_answer(answer: &PlatformAnswer) -> (LiveOutcome, Option<Value>) {
-    match answer {
-        PlatformAnswer::Answered { status, body }
-        | PlatformAnswer::Rejected { status, body, .. } => (
-            classify_body(ChannelAction::Send, *status, body),
-            Some(body.clone()),
-        ),
-        PlatformAnswer::Unknown { detail } => (
-            LiveOutcome::Unknown {
-                detail: detail.clone(),
-            },
-            None,
-        ),
     }
 }
 
@@ -592,13 +572,13 @@ fn verdict_conflict(outcome: &LiveOutcome, verdict: &PluginVerdict) -> Option<St
     None
 }
 
-/// 插件路径上的拒绝或回执丢失均为验收失败。直接调用平台的探测仅作测量。
+/// 插件路径上的拒绝或回执丢失均为验收失败。
 fn shipped_path_failures(document: &LiveDocument) -> Vec<String> {
     let mut failures = Vec::new();
     for receipt in &document.receipts {
         if !matches!(
             receipt.probe,
-            "single_chat_send" | "single_chat_stream" | "single_chat_retract"
+            "single_chat_send" | "single_chat_stream" | "interaction_recall" | "single_chat_retract"
         ) {
             continue;
         }
@@ -912,8 +892,6 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         return Ok(());
     };
 
-    let authorization = format!("QQBot {token}");
-
     // ── probe: single_chat_send (the shipped plugin's own path) ────────────
     let send_target = channel
         .resolve_reply(&interaction.kind, &interaction.audience)
@@ -985,19 +963,42 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
         send_verdict,
     ));
 
-    // 使用同一套 schema、派发和回执判定。
-    if interaction.single_chat() {
-        // 独立的最近消息缓存，避免把撤回探测的目标换成流式消息。
-        let channel = make_channel();
-        let mut params = json!({"user_openid":interaction.audience,"content":send_content,"msg_type":0,"stream":{"index":0,"state":10},"msg_seq":2});
-        if let Some(id) = &interaction.message_id {
-            params["msg_id"] = json!(id);
+    // 使用独立的最近消息缓存，避免改变撤回探测的目标。
+    let mut stream = json!({"user_openid":interaction.audience,"content":send_content,"msg_type":0,
+        "stream":{"index":0,"state":10},"msg_seq":2});
+    if let Some(id) = &interaction.message_id {
+        stream["msg_id"] = json!(id);
+    }
+    let recall = json!({"scope":"private","target_id":interaction.audience,"is_wakeup":true,
+        "content":format!("shenko live acceptance {run_id} / interaction recall")});
+    for (probe, name, params) in [
+        ("single_chat_stream", "send_stream_message", stream),
+        ("interaction_recall", "send_text", recall),
+    ] {
+        if !interaction.single_chat() {
+            receipts.push(LiveReceipt::from_parts(
+                ProbeParts {
+                    probe,
+                    platform_action: name.to_string(),
+                    adapter_path: "absent",
+                    endpoint: api_base_provenance.clone(),
+                    basis: "not_attempted",
+                },
+                json!({"kind": interaction.kind}),
+                LiveOutcome::Skipped {
+                    reason: "此探测仅支持单聊".into(),
+                },
+                None,
+                None,
+            ));
+            continue;
         }
+        let channel = make_channel();
         let op = channel
             .operations()
             .iter()
-            .find(|op| op.name == "send_stream_message")
-            .ok_or("缺少流式操作")?;
+            .find(|op| op.name == name)
+            .ok_or("缺少单聊操作")?;
         let target = channel
             .resolve_operation(op, &params)
             .ok_or("无法定位单聊")?;
@@ -1009,13 +1010,13 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
                 Err(ChannelError::Unknown {
                     channel: QQ_OFFICIAL_CHANNEL_ID.into(),
                     response: None,
-                    detail: "流式请求超时".into(),
+                    detail: format!("{name} 请求超时"),
                 })
             });
         let (outcome, raw, verdict) = classify_dispatch(dispatch.action, result);
         receipts.push(LiveReceipt::from_parts(
             ProbeParts {
-                probe: "single_chat_stream",
+                probe,
                 platform_action: dispatch.platform_action,
                 adapter_path: "plugin-dispatch",
                 endpoint: api_base_provenance.clone(),
@@ -1029,92 +1030,6 @@ async fn official_qq_live_acceptance() -> Result<(), Box<dyn std::error::Error>>
             outcome,
             raw,
             verdict,
-        ));
-    } else {
-        receipts.push(LiveReceipt::from_parts(
-            ProbeParts {
-                probe: "single_chat_stream",
-                platform_action: "send_stream_message".to_string(),
-                adapter_path: "absent",
-                endpoint: api_base_provenance.clone(),
-                basis: "not_attempted",
-            },
-            json!({"kind": interaction.kind.clone()}),
-            LiveOutcome::Skipped {
-                reason: "the platform does not stream group messages; this probe is single-chat \
-                         only"
-                    .to_string(),
-            },
-            None,
-            None,
-        ));
-    }
-
-    // ── probe: interaction_recall (documented `is_wakeup`, not produced here)
-    if interaction.single_chat() {
-        let mut body = build_outbound(
-            &format!("shenko live acceptance {run_id} / interaction recall"),
-            OutboundScope::Private,
-        )
-        .wire_body();
-        body["is_wakeup"] = json!(true);
-        let url = format!(
-            "{}/v2/users/{}/messages",
-            config.api_base(),
-            interaction.audience
-        );
-        let answer = tokio::time::timeout(
-            env.timeout,
-            api.http().post_json_with_headers(
-                &url,
-                &[("Authorization".to_string(), authorization.clone())],
-                &body,
-            ),
-        )
-        .await;
-        let (outcome, raw) = match answer {
-            Ok(answer) => classify_answer(&answer),
-            Err(_) => (
-                LiveOutcome::Unknown {
-                    detail: format!(
-                        "the interaction-recall request did not answer within {}s; the platform \
-                         may have delivered it",
-                        env.timeout.as_secs()
-                    ),
-                },
-                None,
-            ),
-        };
-        receipts.push(LiveReceipt::from_parts(
-            ProbeParts {
-                probe: "interaction_recall",
-                platform_action: "send_private_wakeup".to_string(),
-                adapter_path: "absent",
-                endpoint: endpoint_provenance(&url),
-                basis: "platform_response",
-            },
-            body,
-            outcome,
-            raw,
-            None,
-        ));
-    } else {
-        receipts.push(LiveReceipt::from_parts(
-            ProbeParts {
-                probe: "interaction_recall",
-                platform_action: "send_private_wakeup".to_string(),
-                adapter_path: "absent",
-                endpoint: api_base_provenance.clone(),
-                basis: "not_attempted",
-            },
-            json!({"kind": interaction.kind.clone()}),
-            LiveOutcome::Skipped {
-                reason: "the interaction-recall message is a single-chat path; this interaction \
-                         is not one"
-                    .to_string(),
-            },
-            None,
-            None,
         ));
     }
 
@@ -1497,25 +1412,20 @@ fn the_classifier_requires_action_evidence_and_preserves_optional_codes() {
 
 #[test]
 fn a_lost_answer_is_never_an_acceptance() {
-    let (outcome, answer) = classify_answer(&PlatformAnswer::Unknown {
-        detail: "connection reset by peer".to_string(),
-    });
-    assert_eq!(
-        outcome,
-        LiveOutcome::Unknown {
-            detail: "connection reset by peer".to_string()
-        }
+    let (outcome, answer, verdict) = classify_dispatch(
+        ChannelAction::Send,
+        Err(ChannelError::Unknown {
+            channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+            detail: "connection reset by peer".to_string(),
+            response: None,
+        }),
     );
-    assert!(answer.is_none(), "a lost answer leaves no body to read");
-
-    let (outcome, answer) = classify_answer(&PlatformAnswer::Rejected {
-        status: 401,
-        code: Some(11244),
-        message: "token invalid".to_string(),
-        body: json!({"code": 11244}),
-    });
     assert!(matches!(outcome, LiveOutcome::Unknown { .. }));
-    assert_eq!(answer, Some(json!({"code": 11244})));
+    assert!(answer.is_none() && verdict.is_none());
+    assert!(matches!(
+        classify_body(ChannelAction::Send, 401, &json!({"code":11244})),
+        LiveOutcome::Unknown { .. }
+    ));
 }
 
 #[test]
