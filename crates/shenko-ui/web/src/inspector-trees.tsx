@@ -100,7 +100,8 @@ interface TopicItem {
 }
 
 function taskTimestamp(task: TaskSummary): number {
-  return task.created_at ? Date.parse(task.created_at) : NaN;
+  const time = task.terminal_at ?? task.created_at;
+  return time ? Date.parse(time) : NaN;
 }
 
 /** Identify superseded ancestor-branch `subject_root` rows (explicit flag or older duplicate roots). */
@@ -340,9 +341,12 @@ function InspectorHierarchy<T extends HierarchyEntry>({
   const root = React.useRef<InspectorTreeHandle>(null);
   const alive = React.useRef(false);
   const current = React.useRef({ entries, onActivate });
-  const [expanded, setExpanded] = React.useState<string[]>(() => [...new Set(
+  // 新出现的父节点默认展开。刷新列表时保留读者明确收起的分支。
+  const [collapsed, setCollapsed] = React.useState<ReadonlySet<string>>(() => new Set());
+  const parents = React.useMemo(() => [...new Set(
     entries.flatMap((entry) => entry.parentKey === undefined ? [] : [entry.parentKey]),
-  )]);
+  )], [entries]);
+  const expanded = React.useMemo(() => parents.filter(key => !collapsed.has(key)), [parents, collapsed]);
   const presented = React.useMemo(() => presentHierarchy(entries), [entries]);
   React.useLayoutEffect(() => {
     alive.current = true;
@@ -400,7 +404,9 @@ function InspectorHierarchy<T extends HierarchyEntry>({
       expandedKeys={expanded}
       onValueChange={activate}
       onExpandedChange={({ expandedKeys }: { expandedKeys: string[] }) => {
-        if (alive.current) setExpanded([...expandedKeys]);
+        if (!alive.current) return;
+        const open = new Set(expandedKeys);
+        setCollapsed(new Set(parents.filter(key => !open.has(key))));
       }}
     >
       {presented.map(render)}

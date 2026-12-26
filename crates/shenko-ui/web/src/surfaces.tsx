@@ -90,7 +90,7 @@ export function TasksSurface({ node, ownerKey, onOpenThread, pendingDecision, lo
   const items: TaskSummary[] = Array.isArray(data?.items) ? data.items : [];
   return (
     <Page title={t('config.tasks')} lead={t('config.tasksLead')} hidden={node.props.hidden}>
-      {node.props.error
+      {node.props.error && !items.length
         ? <Note tone="error" text={t('config.tasksUnavailable')} />
         : data?.available === false
           ? <Note text={data?.note || t('config.tasksMissing')} />

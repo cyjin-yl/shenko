@@ -123,7 +123,7 @@ const server = createServer(async (request, response) => {
     else if (pathname === '/api/self') dto = { subject_id: fixture.subject, step: fixture.step, status: 'running',
       identity: { agent_id: fixture.subject, revision: fixture.identity, display_name: 'Tree fixture ' + fixture.subject } };
     else if (pathname === '/api/conversations') dto = { available: true, messages: [] };
-    else if (pathname === '/api/tasks') dto = { available: true, items: fixture.tasks };
+    else if (pathname === '/api/tasks') dto = { available: true, subject_id: fixture.subject, delegations_complete: true, items: fixture.tasks };
     else if (pathname === '/api/playground') dto = { available: true, artifacts: fixture.artifacts, roots: [] };
     else if (pathname === '/api/memory') dto = { items: [] };
     else if (pathname === '/api/config/namespaces') dto = { namespaces: [] };

@@ -792,7 +792,7 @@ async fn submissions_handler(
     })
 }
 
-/// `GET /api/tasks` → `{ items: [{task_id, kind, state, created_at}] }`.
+/// `GET /api/tasks` 返回主体、最近一页、所有委派及页外祖先。
 /// Empty table → `items: []`; no store handle → `available: false`.
 async fn tasks_handler(
     State(state): State<ApiState>,
@@ -806,9 +806,13 @@ async fn tasks_handler(
         .clamp(1, crate::config_namespaces::MAX_PAGE_LIMIT);
     match state.reads.clone() {
         Some(store) => match tokio::task::spawn_blocking(move || {
-            local_subject_id(&store).and_then(|agent| store.list_task_summaries_with_delegations(agent, limit))
+            local_subject_id(&store).and_then(|agent| {
+                store.list_task_summaries_with_delegations(agent, limit).map(|items| (agent, items))
+            })
         }).await.unwrap_or_else(|error| Err(anyhow::anyhow!("task read did not complete: {error}"))) {
-            Ok(items) => Json(json!({ "available": true, "items": items })),
+            Ok((agent, items)) => Json(json!({
+                "available": true, "subject_id": agent, "delegations_complete": true, "items": items,
+            })),
             Err(e) => Json(json!({
                 "available": false,
                 "items": [],
@@ -1940,14 +1944,17 @@ mod file_boundary_tests {
         let state = ApiState::new().with_store(Arc::clone(&store));
         let Json(page) = tasks_handler(State(state), Query(TasksQuery { limit: None })).await;
         assert_eq!(page["available"], true);
+        assert_eq!(page["subject_id"], agent.to_string());
+        assert_eq!(page["delegations_complete"], true);
         let items = page["items"].as_array().context("items array")?;
-        assert_eq!(items.len(), 51, "newest page keeps 50 and the older delegation is still attached");
+        assert_eq!(items.len(), 52, "保留最近 50 项，补回更早的委派和父节点");
         let branch = items.iter().find(|task| task["task_id"] == delegation_id.to_string())
             .context("older delegation branch must survive the page bound")?;
         assert_eq!(branch["role"], "delegation");
         assert_eq!(branch["created_by_step_id"], step.step_id.to_string());
-        assert!(!items.iter().any(|task| task["task_id"] == head.subject_root_task_id.to_string()),
-            "a non-delegation task older than the page stays excluded");
+        assert_eq!(branch["parent_task_id"], head.subject_root_task_id.to_string());
+        assert!(items.iter().any(|task| task["task_id"] == branch["parent_task_id"] && task["role"] == "subject_root"));
+        assert!(!items.iter().any(|task| task["task_id"] == fillers[0].to_string()), "无关的旧任务仍留在页外");
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

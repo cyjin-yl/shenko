@@ -288,8 +288,9 @@ export function isSubjectRootTask(task: { role?: unknown; kind?: unknown }): boo
 }
 
 export function isAttentionTask(task: { role?: unknown; kind?: unknown; state?: unknown }): boolean {
-  return !isSubjectRootTask(task)
-    && ['running', 'pending', 'waiting', 'queued'].includes(String(task.state));
+  if (isSubjectRootTask(task)) return false;
+  return ['running', 'pending', 'waiting', 'queued'].includes(String(task.state))
+    || (isDelegation(task) && ['planned', 'awaiting_model', 'sleeping', 'completing'].includes(String(task.state)));
 }
 
 const TASK_STATES = ['pending', 'running', 'waiting', 'sleeping', 'completing', 'terminal', 'succeeded', 'failed', 'cancelled', 'superseded'] as const;
@@ -615,7 +616,7 @@ registerThreadSource({
         subtitle: t('delegation.teamSubtitle', { count: people.length, running: running ? t('delegation.teamRunning', { count: running }) : '' }),
         participants: [subject, ...people], viewer: subject.id, active: running > 0,
         preview: people.map((person) => person.name).join('、'),
-        updated_at: members.map((task) => task.created_at).sort().pop(),
+        updated_at: members.map((task) => task.terminal_at ?? task.created_at).sort().pop(),
         messages: demo ? teamMessages(members.map((task) => demo.trajectory(task.task_id)), subject) : [],
         composer: false,
         note: t('delegation.teamReadonly'),
@@ -635,7 +636,7 @@ registerThreadSource({
         title: task.name || task.goal || child.name,
         subtitle: t('delegation.label'), participants: [subject, child], viewer: subject.id,
         preview: task.name && task.goal ? task.goal : t('delegation.preview', { state: taskStateLabel(task.state) }),
-        updated_at: String(task.created_at ?? ''),
+        updated_at: String(task.terminal_at ?? task.created_at ?? ''),
         messages: demo ? trajectoryMessages(demo.trajectory(id), subject) : [],
         composer: false, state: taskStateLabel(task.state), active: isAttentionTask(task),
         note: t('delegation.readonly'),

@@ -58,7 +58,7 @@ const server = createServer(async (request, response) => {
     else if (url.pathname === '/api/submissions') body = JSON.stringify({ available: true, subject_id: currentSubject,
       items: Array.from({ length: newest }, (_, i) => submission(newest - i)), total: newest, has_older: false });
     else if (url.pathname === '/api/conversations') body = JSON.stringify({ available: true, messages: [] });
-    else if (url.pathname === '/api/tasks') body = JSON.stringify({ available: true, tasks: [] });
+    else if (url.pathname === '/api/tasks') body = JSON.stringify({ available: true, subject_id: currentSubject, items: [] });
     else if (url.pathname === '/api/playground') body = JSON.stringify({ available: true, artifacts: [] });
     else if (url.pathname === '/api/owner/state') body = JSON.stringify({ claimed: true });
     else if (url.pathname.startsWith('/api/')) body = JSON.stringify({ available: true, entries: [] });

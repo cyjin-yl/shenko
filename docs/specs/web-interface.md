@@ -80,6 +80,11 @@ Inspect 持有的已提交步骤始终是一段连续的历史：从 `floor` 到
 `tasks_changed` 带有 `works_revision`（作品记录最近一次变更的账本位置）。客户端只在它变化时重读
 `/api/playground`。同一视图的读取同时最多一个，期间的多次刷新合并为其后的一次。
 
+每次收到 `hello` 后，客户端重读 `/api/self` 和 `/api/tasks`，补上断线期间的变化。
+`/api/tasks` 成功响应的 `subject_id` 标明所属主体。`items` 包含最近一页任务、所有委派及其同主体祖先，
+`delegations_complete: true` 表示这次读取覆盖了全部委派。只有完整快照能撤下同一主体已确认的委派。
+读取失败时保留上次确认的任务树和旁观会话，提示重试。切换主体时清除旧主体的任务快照。
+
 <a id="web-durable-input"></a>
 ## 2. 持久输入与撤回（[§41.18](web-interface.md#spec-41-18)）
 

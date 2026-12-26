@@ -648,7 +648,7 @@ export interface UiState {
   config_drafts?: Record<string, string>;
   self?: SelfView;
   self_error: boolean;
-  tasks?: { available?: boolean; items?: TaskSummary[]; note?: string };
+  tasks?: { available?: boolean; subject_id?: string; items?: TaskSummary[]; note?: string };
   tasks_error: boolean;
   conversations_revision: number;
   steps_inspect: Record<string, StepInspectDto>;
