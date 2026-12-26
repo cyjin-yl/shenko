@@ -407,6 +407,23 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
 
 它遵循只引导不拦截的宪法边界：不新增工具拦截、权限墙、动作黑名单、审批门控或固定拒答脚本，全部以第一人称反思散文表达原则、`why`、`cues` 与 `negative_cues`。新安装默认经同一插件包生命周期装入并启用（可通过 `SHENKO_DEFAULT_PLUGINS_DIR` 替换或设为空/`none` 跳过），并支持在引导初始化阶段通过 CLI（`shenko plugin bootstrap`）与配置命名空间（`shenko.plugin-cognition`）逐项选择、改写、替换或跳过；停用或卸载该插件后，后续重启不会强制重新安装。
 
+<a id="github-cli-20261226"></a>
+### 可插拔 GitHub CLI 插件包与私有内容保密觉察（`github`）
+
+`plugins/github/` 是一个遵循 `shenko.plugin.v1` 的独立工具与认知插件包，在不改动内核或数据库 schema 的前提下提供 GitHub CLI（`gh`）能力与私有内容边界觉察：
+
+- **工具面（零审批门控，完整保留主体自主性）**：
+  - `github.status/v1`（`effect: none`，shell 命令 `gh-status`）：只读检查 `gh` 可执行文件、版本、登录账号/权限范围（严格脱敏）与隔离凭据目录状态。
+  - `github.read/v1`（`effect: none`，shell 命令 `gh-read`）：主体可直接调用的严格只读 `gh` 查询（仅放行只读子命令与无写入参数的 `GET`/`HEAD` `api` 调用，拒绝变更命令及 `--web`/`-w` 的显式布尔形式如 `--web=true`、`-w=1`，并提示改用 `github.gh`）。
+  - `github.gh/v1`（`effect: external`，shell 命令 `gh`）：完整 `gh` CLI 能力，以 `shell=False` 列表方式执行（支持 `args`/`argv`、按子命令转发仓库上下文——接受 `-R` 的命令追加 `-R`，`api`/`repo`/`search repos` 等不接受的经 `GH_REPO` 传递、受限于 `/home` 且拒绝 `..` 与符号链接的 `workdir`，其中 `<data-dir>/home` 本身在规范化前检查并拒绝符号链接、有界 `stdin` 与首尾截断输出）。
+- **凭据隔离、脱敏与私有仓库可见性标注（K9 知情权）**：
+  - 默认始终使用 `<data-dir>/plugins/github/data/gh-config`（`0700`）作为 `GH_CONFIG_DIR`，并支持插件数据目录下的 `token` 文件（`0600`）仅向 `gh` 子进程环境注入；除非在 `config.json` 中显式设置 `"use_host_config": true`，绝不静默回退到宿主 `~/.config/gh`。
+  - 所有输出与错误信息均自动擦除 `gh[pousr]_`、`github_pat_` 与已加载 token 原文；调用 `gh auth token` 不输出原始凭据，只返回凭据已隔离的说明。
+  - 对命中的 `[HOST/]OWNER/REPO` 做尽力而为的只读可见性探测与有界 TTL 缓存（保留有效 GitHub 主机名：`gh api --hostname <host>` 与含主机名的缓存键，非 `github.com` 主机在 `repo` 中以 `[HOST/]OWNER/REPO` 呈现，避免企业仓库被误判为同名公开仓库），同时检查 `repo list`/`search` 等 JSON 输出（在显示截断前对有界原始 stdout 流进行解析）中的私有标记；在返回结构中携带 `repo`、`visibility`、`contains_private`，并在涉及 `private`/`internal` 内容时附带客观的 `confidentiality_notice`（不拦截命令执行）。
+- **只读 WebUI 镜头与随包认知单元**：
+  - 提供只读 `GitHub` 镜头（展示 `gh` 状态、脱敏账号/权限范围、私有保密提醒与最近命令）。
+  - 随包提供可单独启停、可由主体修订的 `awareness.github-private-boundaries`（`plugins/github/cognition/github-private-boundaries.md`），引导主体在外部群聊、陌生私聊与公开 Issue/PR 中不外泄私有仓库名称与细节，同时避免对网页直聊中的 `user` 本人或公开仓库过度拒答。
+
 <a id="plugin-page"></a>
 ### 界面
 
