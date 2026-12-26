@@ -1,7 +1,7 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "github",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "GitHub CLI (gh) plugin for Shenko with isolated credential storage, strict secret redaction, private repository visibility tagging, a read-only WebUI lens, and bundled private-content confidentiality awareness.",
   "run": {
     "program": "/usr/bin/python3",
