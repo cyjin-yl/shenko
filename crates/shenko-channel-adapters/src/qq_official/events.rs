@@ -128,11 +128,11 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
                 Some(peer.clone()),
                 Some(ChannelReplyTarget {
                     kind: QQ_OFFICIAL_KIND_PRIVATE.to_string(),
-                    id: peer,
+                    id: peer.clone(),
                     label: format!("单聊 {platform_id}"),
                     account: account.clone(),
                     tenant: None,
-                    conversation: None,
+                    conversation: Some(peer),
                     shape: Some(AudienceShape::OneToOne),
                 }),
             )
@@ -287,7 +287,7 @@ fn classify_interaction(config: &QqOfficialConfig, raw: &Value) -> Option<Channe
             label: format!("{label} {id}"),
             account: account.clone(),
             tenant: None,
-            conversation: (kind != QQ_OFFICIAL_KIND_PRIVATE).then(|| id.clone()),
+            conversation: Some(id.clone()),
             id,
             shape: Some(shape),
         })

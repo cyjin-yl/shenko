@@ -829,13 +829,22 @@ async fn listen_matches_rich_and_media_publications_without_reinterpreting_plain
         created_at: chrono::Utc::now(),
         source: QQ_OFFICIAL_SOURCE.into(),
     };
-    let listen = ParticipationSpec {
+    let spec = ParticipationSpec {
         event_id: event.event_id,
         state: ParticipationState::Listen,
-        reason: "群内要求停发".into(),
-    }
-    .target(&event)
-    .unwrap();
+        reason: "本会话要求停发".into(),
+    };
+    let listen = spec.target(&event).unwrap();
+    let private = json!({"op":0,"t":"C2C_MESSAGE_CREATE","d":{
+        "id":"quiet-private","author":{"user_openid":"peer"},"content":"请暂时停发"}});
+    let private_target = spec.target(&InboxEvent {
+        payload: json!(plugin.classify(QQ_OFFICIAL_SOURCE, &private).unwrap()),
+        ..event
+    }).unwrap();
+    let stream = plugin.operations().iter().find(|op| op.name == "send_stream_message").unwrap();
+    let stream_target = plugin.resolve_operation(stream, &json!({"user_openid":"peer"})).unwrap();
+    assert_eq!(stream_target.kind, private_target.kind);
+    assert_eq!(stream_target.id, private_target.id);
     for (name, params) in [
         (
             "send_markdown",
@@ -1040,6 +1049,7 @@ async fn interaction_replays_once_without_replacing_msg_id() {
         assert_eq!(pending.len(), 2);
         let event = &pending[1].envelope;
         assert_eq!(event.message_id, "interaction:button-event");
+        assert_eq!(event.conversation, event.reply_target.as_ref().unwrap().conversation);
         assert_eq!(event.actor.platform_id, "peer");
         let segment: Value =
             serde_json::from_str(event.content.segments[0].text.as_deref().unwrap()).unwrap();
