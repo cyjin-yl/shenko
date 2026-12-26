@@ -371,6 +371,14 @@ WebUI 通道的 `PublicationTarget` 指向浏览器会话而非外部 IM 平台�
 - 菜单、指令面板和关联对象、机器人、频道、成员、身份组、权限、禁言、消息读取、表态、精华、话题、音频和私信均按登记的请求方法和参数访问。频道日程列表、创建和删除仅保留已下线的历史路径。群公告仅有 `announce_list` 可核实。群成员禁言由 `set_member_mute` 调用 `POST /v2/groups/{group_openid}/restrict_chat_setting`。未核实群公告创建和删除、群精华写入或独立的全群禁言接口，不借用频道接口。
 - 适配器将只读查询标为 `Effect::None`，写入标为 `Effect::External`。写入超时、断连或回执矛盾保留未知，不能据此重发。消息仍需平台消息 ID 和时间戳才能确认受理。`40012010` 表示应用无接口权限，`40034142` 表示全体提及次数超限，`40034143` 表示需要管理员权限。提示不改写平台错误码。
 
+<a id="qq-official-mention-all-and-target-guard"></a>
+### QQ 官方：出站 `@全体成员` 与网页伪目标校验（2026-12-26）
+
+- `ChannelCapabilities.mention_all` 为 `true` 的渠道在发送工具参数表中暴露可选布尔字段 `mention_all`（默认 `false`），`PublicationTarget.mention_all` 随之封存并在 S1 核验；不具备该能力的渠道不暴露该参数。
+- QQ 官方插件在群聊与频道发送时将 `mention_all: true`（或正文开头 `@全体成员` / `@all` / `@everyone` / `<qqbot-at-everyone />`）归一化为官方 OpenAPI v2 标记 `<qqbot-at-everyone />`（去重且保持纯文本 `msg_type: 0`，附带图片时保留在 `content` 说明文字中）；单聊（`qqo-private`）与撤回在发往平台前直接拒绝 `mention_all: true`。
+- 当平台返回 `40034142`（群内今日 `@全体成员` 配额用完）或 `40034143`（机器人缺少群管理员 `@全体成员` 权限）时，保留未改动的原始回执 `raw` 并在 `ChannelReceipt.detail` 附带明确中文说明。
+- QQ 官方插件在解析与发送前拒绝 `web` / `webui` / `owner` / `local` / `ui` 等非 QQ 伪目标，明确提示网页直聊回复只需直接输出可见正文，不需要调用外部渠道发送工具。
+
 <a id="spec-57-15"></a>
 <!-- migrated-contract: SPEC:57.15 -->
 ## 57.15 通道优先级的现行读法（2026-11-09）

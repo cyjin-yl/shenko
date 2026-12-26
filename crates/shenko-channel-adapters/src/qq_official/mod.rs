@@ -17,5 +17,8 @@ pub mod plugin;
 
 pub use config::QqOfficialConfig;
 pub use group_names::GroupNameCache;
-pub use outbound::{OfficialOutbound, OutboundScope, build_outbound};
+pub use outbound::{
+    OfficialOutbound, OutboundScope, build_outbound, build_outbound_with_options,
+    caption_with_options,
+};
 pub use plugin::QqOfficialChannel;

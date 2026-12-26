@@ -14,7 +14,7 @@ use shenko_store::{Store, raw_session::SubjectContextRef};
 use shenko_subject::native_output::{DecisionContext, catalog_for, parse as parse_native};
 use shenko_subject::{canonical_system_prompt, staged_message_text};
 use shenko_types::channel::{
-    BoxFuture, ChannelAction, ChannelDispatch, ChannelEnvelope, ChannelError, ChannelPlugin,
+    BoxFuture, ChannelDispatch, ChannelEnvelope, ChannelError, ChannelPlugin,
     ChannelReceipt, ChannelRegistry, ChannelReplyTarget, ReplyKind,
 };
 use shenko_types::ids::EntityId;
@@ -137,6 +137,7 @@ impl ChannelPlugin for StubChannel {
             rich_text: false,
             message_reference: false,
             send_image: false,
+            mention_all: false,
             attachments: false,
             edit: false,
             retract: false,
@@ -683,4 +684,388 @@ fn a_channel_op_tool_call_decodes_to_a_channel_operation() {
     )
     .expect("decode");
     assert_eq!(tool_error(&parsed), "该工具未在本请求中提供");
+}
+
+/// `mention_all` is capability-gated in offered schemas, decodes into
+/// `PublicationTarget`, rejects `id="web"` with WebUI guidance at decode time,
+/// and round-trips through S0/S1 `Store::commit_step_and_advance_head`.
+#[test]
+fn mention_all_is_capability_gated_in_catalog_decode_and_s1_roundtrip() {
+    use shenko_types::ids::RecordRevision;
+    use shenko_types::subject::{
+        PublicationIntent, StepDecision, SubjectStepState,
+    };
+
+    // 1. Schema gating: qq-official exposes mention_all; stub & napcat omit it.
+    let qqo_channels = qq_admin_registry();
+    let qqo_send = send_tool(&qqo_channels, QQ_OFFICIAL_CHANNEL_ID);
+    let qqo_catalog = catalog_for(&qqo_channels, None, Vec::new()).expect("qq-official catalog");
+    let qqo_tool = qqo_catalog.iter().find(|t| t.name == qqo_send).expect("qq-official send tool");
+    assert!(
+        qqo_tool.parameters["properties"].get("mention_all").is_some(),
+        "capabilities.mention_all=true exposes mention_all"
+    );
+    assert!(
+        qqo_tool.description.contains("mention_all=true")
+            && qqo_tool.description.contains("网页直聊"),
+        "description documents mention_all and WebUI boundary: {}",
+        qqo_tool.description
+    );
+
+    for (channels, chan_id) in [(stub_registry(), "relay"), (qq_test_registry(), QQ_CHANNEL_ID)] {
+        let name = send_tool(&channels, chan_id);
+        let cat = catalog_for(&channels, None, Vec::new()).expect("catalog");
+        let tool = cat.iter().find(|t| t.name == name).expect("send tool");
+        assert!(
+            tool.parameters["properties"].get("mention_all").is_none(),
+            "{chan_id} has mention_all=false so mention_all is absent from schema"
+        );
+    }
+
+    // Passing mention_all to a channel with capabilities.mention_all=false is rejected.
+    let stub = stub_registry();
+    let refused = parse(
+        "",
+        &[(&send_tool(&stub, "relay"), serde_json::json!({"audience":"room","id":"42","text":"hi","mention_all":true}))],
+        &stub,
+    )
+    .expect("decode");
+    assert!(!tool_error(&refused).is_empty());
+
+    // 2. id="web" is refused at decode time with clear WebUI guidance.
+    let web_misroute = parse(
+        "",
+        &[(&qqo_send, serde_json::json!({"audience":"qqo-private","id":"web","text":"你好"}))],
+        &qqo_channels,
+    )
+    .expect("decode");
+    let web_reason = tool_error(&web_misroute);
+    assert!(
+        web_reason.contains("不是 QQ 用户的 OpenID") && web_reason.contains("网页直聊回复不需要调用"),
+        "{web_reason}"
+    );
+
+    // 3. PublicationTarget JSON round-trip and backward compatibility.
+    let parsed = parse(
+        "",
+        &[(&qqo_send, serde_json::json!({"audience":"qqo-group","id":"group-1","text":"开会了","mention_all":true}))],
+        &qqo_channels,
+    )
+    .expect("decode");
+    let OutputAction::Reply { target, text } = &parsed.controls[0].action else {
+        panic!("expected Reply, got {:?}", parsed.controls[0].action);
+    };
+    assert!(target.mention_all);
+    assert_eq!(target.schema_version, shenko_types::output::STRUCTURED_PUBLICATION_TARGET_VERSION);
+    assert_eq!(text, "开会了");
+    let json_bytes = serde_json::to_string(target).expect("serialize");
+    assert_eq!(serde_json::from_str::<PublicationTarget>(&json_bytes).expect("deserialize"), *target);
+    // Old serialized target without mention_all deserializes cleanly as mention_all=false.
+    let legacy_v3 = serde_json::json!({
+        "schema_version": 3,
+        "channel": "qq-official",
+        "kind": "qqo-group",
+        "id": "group-1",
+        "account": "qq:app-1",
+        "tenant": null,
+        "conversation": "group-1"
+    });
+    let deserialized: PublicationTarget = serde_json::from_value(legacy_v3).expect("old v3 target");
+    assert!(!deserialized.mention_all);
+
+    // 4. Full S0/S1 Store::commit_step_and_advance_head round-trip validates mention_all.
+    let dir = std::env::temp_dir().join(format!("shenko-mention-all-s1-{}", EntityId::new()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).expect("open store"));
+    let agent = EntityId::new();
+    let branch_id = shenko_types::ids::BranchId::new();
+    let genesis_id = EntityId::new();
+    let first_step_id = EntityId::new();
+    let ledger_id = store.ledger.ledger_id();
+    let dummy_ref = store
+        .cas
+        .seal_object(b"seed", "application/json", "test", "raw", 1)
+        .expect("seed")
+        .object;
+    let genesis_commit = shenko_types::commit::CommitRef::new(ledger_id, shenko_types::ids::LedgerSeq(0));
+    let genesis = shenko_types::subject::SubjectGenesis {
+        genesis_id,
+        subject_id: agent,
+        bootstrap_id: EntityId::new(),
+        launch_id: EntityId::new(),
+        seed_manifest_ref: dummy_ref.clone(),
+        initial_profile_ref: dummy_ref.clone(),
+        home_manifest_ref: dummy_ref.clone(),
+        bootstrap_event_ref: dummy_ref.clone(),
+        created_commit: genesis_commit,
+    };
+    let head = shenko_types::subject::SubjectBranchHead {
+        branch_origin: None,
+        agent_id: agent,
+        branch_id: branch_id.clone(),
+        subject_root_task_id: EntityId::new(),
+        controller_epoch: shenko_types::ids::ControllerEpoch(1),
+        software_generation: shenko_types::ids::RuntimeGeneration::default(),
+        genesis_ref: shenko_types::subject::GenesisRef { ledger_id, genesis_id },
+        committed_step_no: 0,
+        committed_step_id: None,
+        committed_at: genesis_commit,
+        next_step_id: first_step_id,
+        mode: shenko_types::subject::SubjectMode::Active,
+        mode_reason_ref: None,
+        record_revision: RecordRevision(0),
+    };
+    let first_step = shenko_types::subject::SubjectStep {
+        step_id: first_step_id,
+        branch_id,
+        step_no: 1,
+        expected_parent_commit: genesis_commit,
+        controller_epoch: shenko_types::ids::ControllerEpoch(1),
+        software_generation: shenko_types::ids::RuntimeGeneration::default(),
+        state: SubjectStepState::Planned,
+        input_plan_ref: None,
+        context_revision: None,
+        active_request_id: None,
+        active_attempt_id: None,
+        model_result_ref: None,
+        model_outcome_ref: None,
+        decision_ref: None,
+        commit_ref: None,
+        retry_reason_ref: None,
+        record_revision: RecordRevision(0),
+        created_by_step_id: None,
+    };
+    let root_task = shenko_types::task::TaskRecord::subject_root(
+        head.subject_root_task_id,
+        agent,
+        dummy_ref,
+        genesis_commit,
+    );
+    store
+        .initialize_genesis_with(&genesis, &head, &first_step, &root_task, None)
+        .expect("init genesis");
+    let (head, mut step) = store.load_subject(agent).expect("load");
+    let ledger = shenko_context_policy::WindowLedger::new(Arc::new(
+        shenko_context_policy::StoreWindowLog::new(Arc::clone(&store), EntityId(head.branch_id.0)),
+    ));
+    let profile = Digest::blake3(b"channel-boundary-profile");
+    ledger.rebind_model(1, &profile.0).expect("rebind model");
+    let window = ledger.current().expect("window");
+    let request_id = EntityId::new();
+    let call = ProviderToolCall {
+        id: "call_mention_all".into(),
+        name: qqo_send.clone(),
+        arguments: serde_json::json!({
+            "audience": "qqo-group",
+            "id": "group-1",
+            "text": "全体通知",
+            "mention_all": true
+        })
+        .to_string(),
+    };
+    let wire_tools: Vec<_> = qqo_catalog.iter().map(|t| t.declaration()).collect();
+    let source = SubjectContextRef {
+        scope_id: EntityId(head.branch_id.0),
+        source_commit_seq: store.current_commit_seq().expect("commit seq"),
+        leaf_seq: store.session_leaf_seq(EntityId(head.branch_id.0)).expect("leaf seq").map(|n| n as u64),
+        input_raw_event_ids: Vec::new(),
+        window_id: window.id,
+        window_generation: window.generation,
+        model_generation: 1,
+        execution_revision: None,
+    };
+    let plan_bytes = serde_json::to_vec(&serde_json::json!({
+        "schema_version": 17,
+        "reconciliation_docket": [],
+        "step_id": step.step_id,
+        "step_no": step.step_no,
+        "events": [],
+        "direct_input_ids": [],
+        "provider_selection": {
+            "schema_version": 1, "binding": null, "model": null, "profile_id": null,
+            "profile_revision": null, "credential_fingerprint": null,
+            "resource_domain_id": null, "serializer_revision": null
+        },
+        "request_id": request_id,
+        "provider_binding": null,
+        "semantic_wait": null,
+        "identity": null,
+        "identity_provider_revision": "shenko.identity/default@1",
+        "offered_tools": qqo_catalog,
+        "context": {
+            "source": source,
+            "profile_digest": profile,
+            "estimated_input_tokens": null,
+            "budget_input_tokens": null,
+            "trigger_budget_input_tokens": null,
+            "budget_provenance": "channel boundary fixture",
+            "reserved_output_tokens": 4096,
+            "unfinished_call_ids": [],
+            "capabilities": null,
+            "observed_input_tokens": null,
+            "token_counter": "heuristic:cjk-1-other-4@1; not a provider tokenizer",
+            "policy_contract": shenko_context_policy::CONTRACT_VERSION,
+            "selection": {"outcome": "unavailable", "reason": "channel_boundary_fixture"},
+        },
+        "payload": {
+            "system_prompt": "channel boundary fixture",
+            "messages": [],
+            "max_tokens": 4096,
+            "tools": wire_tools,
+        },
+    }))
+    .expect("plan json");
+    let input_plan_ref = store
+        .cas
+        .seal_object(&plan_bytes, "application/json", "input_plans", "subject_step_input", 17)
+        .expect("seal plan")
+        .object;
+    let raw_ref = store
+        .cas
+        .seal_object(b"", "text/plain", "model_results", "text", 1)
+        .expect("seal raw")
+        .object;
+    let outcome = SubjectModelOutcome {
+        schema_version: 3,
+        request_id,
+        result_ref: raw_ref.clone(),
+        stop_reason: "tool_use".into(),
+        tool_calls: vec![call],
+        raw_response: "{}".into(),
+        usage: None,
+    };
+    let outcome_ref = store
+        .cas
+        .seal_object(
+            &serde_json::to_vec(&outcome).expect("outcome json"),
+            "application/json",
+            "model_outcomes",
+            "SubjectModelOutcome",
+            3,
+        )
+        .expect("seal outcome")
+        .object;
+    let rev = step.record_revision;
+    step.state = SubjectStepState::Preparing;
+    step.input_plan_ref = Some(input_plan_ref.clone());
+    step.record_revision = RecordRevision(rev.0 + 1);
+    store.upsert_step(&step, &head, rev).expect("upsert Preparing");
+
+    let rev = step.record_revision;
+    step.state = SubjectStepState::AwaitingModel;
+    step.active_request_id = Some(request_id);
+    step.record_revision = RecordRevision(rev.0 + 1);
+    store.upsert_step(&step, &head, rev).expect("upsert AwaitingModel");
+
+    let rev = step.record_revision;
+    step.state = SubjectStepState::ResultRecorded;
+    step.model_result_ref = Some(raw_ref.clone());
+    step.model_outcome_ref = Some(outcome_ref);
+    step.record_revision = RecordRevision(rev.0 + 1);
+    store.upsert_step(&step, &head, rev).expect("upsert ResultRecorded");
+
+    let decoded = parse_native(
+        step.step_id,
+        raw_ref.clone(),
+        "",
+        &outcome,
+        &qqo_catalog,
+        &DecisionContext {
+            channels: &qqo_channels,
+            wait: None,
+            events: &[],
+            store: &store,
+            source: &source,
+        },
+        false,
+    )
+    .expect("parse native S1");
+    let action_id = decoded.controls[0].action_id;
+    let OutputAction::Reply { target: decoded_target, text: decoded_text } = &decoded.controls[0].action else {
+        panic!("expected Reply");
+    };
+    assert!(decoded_target.mention_all);
+    let next_step_id = EntityId::new();
+    let make_decision = |target: PublicationTarget| StepDecision {
+        schema_version: 9,
+        step_id: step.step_id,
+        input_plan_ref: input_plan_ref.clone(),
+        identity_intent: None,
+        model_result_ref: Some(raw_ref.clone()),
+        applied_steering_refs: Vec::new(),
+        event_dispositions: Vec::new(),
+        output: ParsedOutput {
+            controls: vec![shenko_types::output::OutputControl {
+                action: OutputAction::Reply {
+                    target: target.clone(),
+                    text: decoded_text.clone(),
+                },
+                ..decoded.controls[0].clone()
+            }],
+            ..decoded.clone()
+        },
+        publication_intents: vec![PublicationIntent {
+            intent_id: action_id,
+            target,
+            content: decoded_text.clone(),
+            reply_grant_id: None,
+        }],
+        delegated_task_intents: Vec::new(),
+        memory_intents: Vec::new(),
+        policy_intents: Vec::new(),
+        child_dialogue_intents: Vec::new(),
+        pending_obligations: Vec::new(),
+        unknown_acknowledgements: Vec::new(),
+        attention_policy: None,
+        evidence_refs: Vec::new(),
+        successor_step_id: next_step_id,
+    };
+
+    // Tampering with mention_all (dropping true -> false) MUST fail S1 validation.
+    let mut tampered_target = decoded_target.clone();
+    tampered_target.mention_all = false;
+    let tampered_ref = store
+        .cas
+        .seal_object(
+            &serde_json::to_vec(&make_decision(tampered_target)).expect("tampered json"),
+            "application/json",
+            "step_decisions",
+            "StepDecision",
+            9,
+        )
+        .expect("seal tampered")
+        .object;
+    let mut tampered_step = step.clone();
+    tampered_step.state = SubjectStepState::Committed;
+    tampered_step.decision_ref = Some(tampered_ref);
+    tampered_step.record_revision = RecordRevision(step.record_revision.0 + 1);
+    let tampered_err = store
+        .commit_step_and_advance_head(&tampered_step, &head, next_step_id)
+        .expect_err("S1 must reject a decision whose target.mention_all contradicts the sealed tool call");
+    assert!(
+        tampered_err.to_string().contains("native decision differs"),
+        "expected native decision mismatch error, got {tampered_err}"
+    );
+
+    // Matching mention_all=true commits cleanly through S1.
+    let valid_ref = store
+        .cas
+        .seal_object(
+            &serde_json::to_vec(&make_decision(decoded_target.clone())).expect("valid json"),
+            "application/json",
+            "step_decisions",
+            "StepDecision",
+            9,
+        )
+        .expect("seal valid")
+        .object;
+    let mut valid_step = step.clone();
+    valid_step.state = SubjectStepState::Committed;
+    valid_step.decision_ref = Some(valid_ref);
+    valid_step.record_revision = RecordRevision(step.record_revision.0 + 1);
+    store
+        .commit_step_and_advance_head(&valid_step, &head, next_step_id)
+        .expect("S1 commit with mention_all=true succeeds");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

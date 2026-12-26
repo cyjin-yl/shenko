@@ -38,7 +38,7 @@ use super::events::{
 };
 
 use super::group_names::{GroupNameCache, group_name_from_label};
-use super::outbound::{OutboundScope, build_outbound};
+use super::outbound::{OutboundScope, build_outbound_with_options, caption_with_options};
 use super::{operations, rich};
 
 /// The platform action of a single-chat send.
@@ -485,6 +485,27 @@ const SEND_ROUTES: &[SendRoute] = &[
     },
 ];
 
+const PRIVATE_MENTION_ALL_ERROR: &str =
+    "私聊没有全体成员，不能使用 mention_all；仅群聊或频道支持 @全体成员。";
+
+fn reject_pseudo_target_id(id: &str) -> Option<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Some(
+            "目标 id 不能为空；请填写真实的 QQ 群 OpenID、用户 OpenID 或频道 ID。".into(),
+        );
+    }
+    if matches!(
+        trimmed.to_ascii_lowercase().as_str(),
+        "web" | "webui" | "web-ui" | "web_ui" | "owner" | "local" | "ui"
+    ) {
+        return Some(format!(
+            "`id=\"{trimmed}\"` 不是 QQ 用户的 OpenID；网页直聊回复不需要调用 `send_qq_official`，直接输出正常正文即可。"
+        ));
+    }
+    None
+}
+
 impl SendRoute {
     fn for_operation(name: &str, p: &Value) -> Option<&'static Self> {
         let scope = match rich::scope(name, p)? {
@@ -500,6 +521,9 @@ impl SendRoute {
             channel: QQ_OFFICIAL_CHANNEL_ID.into(),
             detail,
         };
+        if let Some(detail) = reject_pseudo_target_id(id) {
+            return Err(reject(detail));
+        }
         if matches!(id, "" | "." | "..") || id.chars().any(char::is_whitespace)
             || id.contains(['/', '?', '#', '%', '\\'])
         {
@@ -935,6 +959,7 @@ impl ChannelPlugin for QqOfficialChannel {
             rich_text: true,
             message_reference: true,
             send_image: true,
+            mention_all: true,
             attachments: true,
             // The official platform has no message-edit endpoint: its API
             // index offers send, retract and media upload for private and
@@ -963,6 +988,7 @@ impl ChannelPlugin for QqOfficialChannel {
                 "the official OpenAPI v2 has no endpoint to rename a group or to grant group admin; the adapter does not pretend otherwise".to_string(),
                 "the member blacklist, join request list and approval strategy endpoints are whitelist-gated on the platform side: error 11253 when the app lacks the interface permission".to_string(),
                 "member mute is capped at 30 days and 20 members per call; batch removal and blacklist operations are capped at 20 members per call; strategy execution is asynchronous (about 10 minutes) and a bot holds at most 20 strategies".to_string(),
+                "group and channel sends support mention_all=true (wire markup <qqbot-at-everyone />), subject to group admin permission and platform daily quota (refused with 40034142 quota exceeded or 40034143 missing permission); private chats reject mention_all".to_string(),
             ],
         }
     }
@@ -1021,14 +1047,24 @@ impl ChannelPlugin for QqOfficialChannel {
     }
 
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget> {
-        if id.is_empty() {
-            return None;
+        self.resolve_reply_checked(kind, id).ok()
+    }
+
+    fn resolve_reply_checked(&self, kind: &str, id: &str) -> Result<PublicationTarget, String> {
+        if let Some(detail) = reject_pseudo_target_id(id) {
+            return Err(detail);
         }
         if kind != QQ_OFFICIAL_KIND_RETRACT {
-            let route = SEND_ROUTES.iter().find(|route| route.kind == kind)?;
-            route.validate(&self.ledger, id).ok()?;
+            let route = SEND_ROUTES
+                .iter()
+                .find(|route| route.kind == kind)
+                .ok_or_else(|| format!("不支持的 QQ 受众类型 {kind}"))?;
+            route.validate(&self.ledger, id).map_err(|error| match error {
+                ChannelError::Rejected { detail, .. } => detail,
+                other => other.to_string(),
+            })?;
         }
-        Some(PublicationTarget::new(QQ_OFFICIAL_CHANNEL_ID, kind, id, self.account_scope())
+        Ok(PublicationTarget::new(QQ_OFFICIAL_CHANNEL_ID, kind, id, self.account_scope())
             .with_scope(None, Some(id.to_string())))
     }
 
@@ -1086,6 +1122,11 @@ impl ChannelPlugin for QqOfficialChannel {
             return self.describe_admin(target, content);
         }
         if matches!(target.kind.as_str(), QQ_OFFICIAL_KIND_RETRACT) {
+            if target.mention_all {
+                return Err(rejected(
+                    "撤回消息不能使用 mention_all；仅群聊或频道发送支持 @全体成员。".into(),
+                ));
+            }
             let conversation = target
                 .conversation
                 .clone()
@@ -1144,7 +1185,13 @@ impl ChannelPlugin for QqOfficialChannel {
                 kind: target.kind.clone(),
             })?;
         route.validate(&self.ledger, &target.id)?;
+        if target.mention_all && route.scope == OutboundScope::Private {
+            return Err(rejected(PRIVATE_MENTION_ALL_ERROR.into()));
+        }
         let mut params = json!({ (route.parameter): target.id });
+        if target.mention_all {
+            params["mention_all"] = json!(true);
+        }
         if let Some(context) = self.replies.get(&target.id) {
             // The platform drops a repeated msg_id and msg_seq pair.
             let msg_seq = self.ledger.next_reply_number(&context.message_id).map_err(|detail| {
@@ -1231,6 +1278,10 @@ impl ChannelPlugin for QqOfficialChannel {
                     // Admission can race a new inbound fact. Check again after T1,
                     // before touching the previous retract target or doing any I/O.
                     route.validate(&ledger, id)?;
+                    let mention_all = dispatch.params["mention_all"].as_bool().unwrap_or(false);
+                    if mention_all && route.scope == OutboundScope::Private {
+                        return Err(rejected(PRIVATE_MENTION_ALL_ERROR.into()));
+                    }
                     let reply_to = if rich_route.is_none() {
                         dispatch.params["msg_id"].as_str()
                     } else {
@@ -1270,7 +1321,7 @@ impl ChannelPlugin for QqOfficialChannel {
                         let mut body = if rich_route.is_some() {
                             rich::body(name, &dispatch.params)
                         } else {
-                            let caption = super::outbound::caption(&content, route.scope);
+                            let caption = caption_with_options(&content, route.scope, mention_all);
                             let mut body = json!({"msg_type":7});
                             if !caption.is_empty() {
                                 body["content"] = json!(caption);
@@ -1282,7 +1333,7 @@ impl ChannelPlugin for QqOfficialChannel {
                     } else if rich_route.is_some() {
                         rich::body(name, &dispatch.params)
                     } else {
-                        build_outbound(&content, route.scope).wire_body()
+                        build_outbound_with_options(&content, route.scope, mention_all).wire_body()
                     };
                     if let Some(reference) = dispatch.params.get("message_reference") {
                         body["message_reference"] = reference.clone();
@@ -1724,9 +1775,9 @@ fn is_expired_statement(detail: &str) -> bool {
 /// Map an API failure onto the channel error vocabulary.
 pub fn map_api_error(channel: &str, error: QqApiError) -> ChannelError {
     match error {
-        QqApiError::Rejected { message, .. } => ChannelError::Rejected {
+        QqApiError::Rejected { code, message, .. } => ChannelError::Rejected {
             channel: channel.to_string(),
-            detail: message,
+            detail: super::api::attach_error_hint(message, code),
         },
         QqApiError::Unknown(detail) => ChannelError::Unknown {
             channel: channel.to_string(),

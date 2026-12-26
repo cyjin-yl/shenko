@@ -304,6 +304,7 @@ impl PlatformAnswer {
             retcode,
             accepted,
             provider_message_id: id,
+            detail: None,
             raw: body,
             observed_at: Utc::now(),
         })

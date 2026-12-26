@@ -105,6 +105,22 @@ fn send_refusal(code: i64, body: &Value) -> bool {
     }))
 }
 
+/// Human-readable explanation for documented QQ Official send refusals
+/// where the platform's raw error message alone can be terse or ambiguous.
+pub fn send_refusal_hint(code: i64) -> Option<&'static str> {
+    match code {
+        40012010 => Some("应用无该接口访问权限，请到开放平台申请权限，不要重试。"),
+        40034003 => Some("富媒体文件上传超时，外部 URL 下载超时可改用有界 file_data 上传。"),
+        40034142 => Some(
+            "QQ 平台拒绝了 @全体成员（err_code 40034142）：该群今日 @全体成员 配额已用完，请改发不带 mention_all 的普通消息或明日再试。",
+        ),
+        40034143 => Some(
+            "QQ 平台拒绝了 @全体成员（err_code 40034143）：机器人在该群没有 @全体成员 权限（需要群管理员身份及群主开启 @全体成员 权限），请改发不带 mention_all 的普通消息。",
+        ),
+        _ => None,
+    }
+}
+
 /// Shared by message dispatch and independent OpenAPI acceptance probes.
 /// See the QQ API call guide and the send/DELETE schemas in channel-adapters.md.
 pub fn message_verdict(action: ChannelAction, status: u16, body: &Value) -> MessageVerdict {
@@ -191,6 +207,7 @@ pub fn reevaluate_unknown_send_refusal(
             retcode: code,
             accepted: false,
             provider_message_id: None,
+            detail: send_refusal_hint(code).map(str::to_owned),
             raw: response.raw.clone(),
             observed_at,
         }),
@@ -211,12 +228,7 @@ fn message_receipt(
         // ChannelReceipt requires a normalized return code. Only raw records
         // whether QQ actually supplied one.
         MessageVerdict::Accepted { .. } => (true, 0),
-        MessageVerdict::Refused(code) => {
-            if let Some(hint) = platform_error_hint(code) {
-                tracing::warn!(code, %hint, "QQ 拒绝消息");
-            }
-            (false, code)
-        }
+        MessageVerdict::Refused(code) => (false, code),
         MessageVerdict::Unknown(reason) => {
             return Err(QqApiError::UncertainResponse {
                 detail: format!("{action:?} HTTP {status}: {reason}"),
@@ -234,6 +246,9 @@ fn message_receipt(
         accepted,
         provider_message_id: (accepted && action == ChannelAction::Send)
             .then(|| text_field(&body, "id"))
+            .flatten(),
+        detail: (!accepted)
+            .then(|| send_refusal_hint(retcode).map(str::to_owned))
             .flatten(),
         raw: body,
         observed_at: chrono::Utc::now(),
@@ -315,6 +330,7 @@ fn management_receipt(answer: PlatformAnswer) -> Result<ChannelReceipt, QqApiErr
             retcode: 0,
             accepted: true,
             provider_message_id: None,
+            detail: None,
             raw: body,
             observed_at: chrono::Utc::now(),
         }),
@@ -343,42 +359,21 @@ fn list_query(cursor: Option<&str>, limit: Option<i64>) -> String {
     }
 }
 
-/// A deterministic, human-readable hint for the official error codes the
-/// operator and the subject act on.
-///
-/// The platform's own `message` may change at any time; the code is the
-/// stable contract. A hint never changes the verdict or the retry policy.
-pub fn platform_error_hint(code: i64) -> Option<&'static str> {
-    match code {
-        40012010 => Some(
-            "应用无该接口访问权限（请到开放平台申请/开通接口权限，不要重试） / the app lacks permission for this endpoint; do not retry",
-        ),
-        40034003 => Some(
-            "富媒体文件上传超时（外部 URL 下载超时，可改用有界 file_data/base64 上传） / remote media fetch timed out; use a bounded file_data upload",
-        ),
-        40034142 => {
-            Some("消息发送失败：@全体成员 次数已用完 / @everyone quota exhausted")
-        }
-        40034143 => Some(
-            "消息发送失败：@全体成员 需要群管理员权限 / @everyone requires group admin permission",
-        ),
-        _ => None,
-    }
-}
-
 /// Attach the stable error-code hint to the platform's own message, keeping
 /// the message verbatim and both the code and the hint readable.
 pub fn attach_error_hint(message: String, code: Option<i64>) -> String {
     let Some(code) = code else {
         return message;
     };
-    let Some(hint) = platform_error_hint(code) else {
+    let Some(hint) = send_refusal_hint(code) else {
         return message;
     };
-    if message.trim().is_empty() {
-        format!("hint (err_code {code}): {hint}")
+    if message.contains(hint) {
+        message
+    } else if message.trim().is_empty() {
+        hint.to_owned()
     } else {
-        format!("{message}; hint (err_code {code}): {hint}")
+        format!("{hint}（平台返回：{message}）")
     }
 }
 
@@ -1521,7 +1516,7 @@ mod reevaluate_tests {
     #[test]
     fn refusal_hints_preserve_the_platform_code_and_body() {
         for (code, reason) in [(40012010, "权限"), (40034003, "超时"),
-            (40034142, "次数"), (40034143, "管理员")] {
+            (40034142, "配额"), (40034143, "管理员")] {
             let raw = json!({"err_code":code});
             let answer = || PlatformAnswer::Answered { status: 400, body: raw.clone() };
             let error = management_receipt(answer()).unwrap_err();
@@ -1535,6 +1530,7 @@ mod reevaluate_tests {
             let receipt = result.unwrap();
             assert!(!receipt.accepted);
             assert_eq!(receipt.retcode, code);
+            assert!(receipt.detail.as_deref().is_some_and(|detail| detail.contains(reason)));
             assert_eq!(receipt.raw, raw);
         }
     }
