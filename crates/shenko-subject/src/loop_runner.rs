@@ -3696,12 +3696,24 @@ async fn execute_step_with_hooks(
                     })
                 }
                 OutputAction::DelegateModel { spec } => {
+                    // 仅让出推理且终态回执明确允许时省略答复；读取证据失败仍保留原步。
+                    let allow_missing_answer = match (spec.continue_task_id, spec.owner_answer.as_deref()) {
+                        (Some(id), None) => {
+                            let previous = store.get_task(id).map_err(|e| ShenkoError::storage(e.to_string()))?;
+                            match previous {
+                                Some(task) if task.agent_id == state.agent_id => store.model_child_answer_optional(&task)?,
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    };
                     let prepared = input.provider_binding.as_ref()
                         .ok_or_else(|| anyhow::anyhow!("model child requires a sealed provider transport"))
                         .and_then(|binding| crate::model_child::prepare_model_delegation(
                             &store, control.action_id, step_id, spec.as_ref(), binding,
                             input.child_provider_bindings.as_deref(),
                             &step.software_generation,
+                            allow_missing_answer,
                         ));
                     Some(prepared.map_err(|error| ShenkoError::Protocol(
                         shenko_types::error::ProtocolError::new(

@@ -678,6 +678,26 @@ impl Store {
         }
     }
 
+    /// 只有让出推理后明确允许无答复续跑的原始终态回执才是例外。
+    /// S1 使用事务内读到的任务，不能再次取得 ledger 锁或改用当前运行时的配置。
+    pub fn model_child_answer_optional(&self, previous: &TaskRecord) -> Result<bool, ShenkoError> {
+        let TaskState::Terminal { outcome_ref } = &previous.state else { return Ok(false) };
+        if previous.kind != crate::external::MODEL_CHILD_KIND
+            || previous.abort_request.is_some()
+            || !previous.memos.contains_key(crate::child::NATIVE_GENERATION_YIELD)
+            || outcome_ref.codec.name != "model-child-result" || outcome_ref.codec.major != 1
+        {
+            return Ok(false);
+        }
+        let result = self.read_model_child_object(outcome_ref).map_err(crate::store::storage_error)?;
+        let id = serde_json::to_value(previous.task_id)?;
+        Ok(result["schema_version"] == 1 && result["task_id"] == id
+            && result["termination"] == "cancelled"
+            && result.get("question").is_some_and(serde_json::Value::is_null)
+            && result["continuation"]["continue_task_id"] == id
+            && result["continuation"]["owner_answer_required"] == false)
+    }
+
     fn validate_model_child_intent(
         &self, tx: &Transaction<'_>, head: &SubjectBranchHead, step: &SubjectStep,
         decision: &StepDecision, intent: &DelegationIntent, commit: CommitRef,
@@ -694,10 +714,6 @@ impl Store {
             if control.action_id != intent.intent_id { return None; }
             match &control.action { OutputAction::DelegateModel { spec } => Some(spec.as_ref()), _ => None }
         }).ok_or_else(invalid)?;
-        spec.validate_continuation().map_err(|error| reject(match error {
-            ModelChildContinuationError::MissingAnswer => "owner_answer_required_for_continuation",
-            ModelChildContinuationError::MissingTask => "owner_answer_without_continue_task_id",
-        }))?;
         let plan: serde_json::Value = serde_json::from_slice(&self.cas.read_object(&decision.input_plan_ref.digest)?)?;
         let plan_schema = plan.get("schema_version").and_then(serde_json::Value::as_u64);
         let frozen_routes = if matches!(plan_schema, Some(15..=20)) {
@@ -768,6 +784,14 @@ impl Store {
         } else {
             None
         };
+        let allow_missing_answer = match continuation.as_ref() {
+            Some(previous) => self.model_child_answer_optional(previous)?,
+            None => false,
+        };
+        spec.validate_continuation_with(allow_missing_answer).map_err(|error| reject(match error {
+            ModelChildContinuationError::MissingAnswer => "owner_answer_required_for_continuation",
+            ModelChildContinuationError::MissingTask => "owner_answer_without_continue_task_id",
+        }))?;
         let mut resolved_spec = spec.clone();
         if resolved_spec.tools.is_none()
             && let Some(previous) = continuation.as_ref()

@@ -78,7 +78,13 @@ child 运行永远有界，三条预算同时生效（`ModelChildBudget`）：
 | `budget` | 本运行的有限预算 | 可空；缺省 = 由 `max_tokens` 推导 |
 | `reply_grant` | 外发授权（目标、消息类型、有效期） | 可空；缺省 = 该 child 完全不能外发 |
 | `continue_task_id` | 继续先前某次 child 运行 | 可空；见 [§6](subject-runtime.md#spec-6) |
-| `owner_answer` | owner 对该 child 提问的回答 | 与 `continue_task_id` 同时出现 |
+| `owner_answer` | owner 对该 child 提问的回答 | 回答问题时与 `continue_task_id` 同时出现。让出推理后的例外见下文 |
+
+让出推理后，若同一主体的原任务有让出记录且没有撤销请求，原任务的封存终态为
+`cancelled`、没有待答问题，并且 `continuation` 指向原任务且明确给出
+`owner_answer_required=false`，续跑可以省略 `owner_answer`。主体预检和 S1 都核对这份回执。
+旧步从 `result_recorded` 继续使用原调用和 S0，仍按原任务的剩余额度一次扣账。
+`needs_decision` 仍须提供非空答复。
 
 **输出预算不是主体单步上限的函数。** 主体某一步的 `max_tokens`（S0 payload 的
 输出预算）不限制 child 的每步预算；`default_max_tokens` 只是未指定时的默认值，不是
