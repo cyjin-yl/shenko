@@ -1,6 +1,6 @@
 import { message as m, resolveMessage, type LocalizedText } from './messages';
 import { compareSubmissionOrder, type BuildManifest, type ConfigEntryView, type IdentityView, type OwnerState, type StepInspectDto, type Submission, type SubmissionCursor, type SubmissionPayload, type TaskSummary, type UiState } from './projection';
-import { isAttentionTask } from './threads';
+import { isAttentionTask, isDelegation } from './threads';
 import { isObject, validRevision } from './live-validation';
 import { singleFlight } from './single-flight';
 import { UiApi } from './ui-api';
@@ -232,16 +232,32 @@ export class LiveReadModels {
     this.state.identity = identity;
   }
 
+  setSubject(subject: string | null): void {
+    if (this.state.subject_id === subject) return;
+    this.state.subject_id = subject;
+    if (this.state.tasks && this.state.tasks.subject_id !== subject) {
+      this.state.tasks = undefined;
+      this.lastTaskSignature = '';
+      this.state.tasks_error = false;
+      this.scheduleActiveTaskPoll([]);
+    }
+  }
+
   private async readSelf(): Promise<void> {
+    const subject = this.state.subject_id;
     try {
       const data = await this.api.get('/api/self');
+      if (subject !== this.state.subject_id) return;
       if (!isObject(data)) throw new Error('invalid self');
       if (this.disposed) return;
       const self = data as UiState['self'];
       this.state.self = self;
       this.state.self_error = false;
       this.applyIdentity(self?.identity);
-      if (typeof self?.subject_id === 'string' && self.subject_id) this.state.subject_id = self.subject_id;
+      if (typeof self?.subject_id === 'string' && self.subject_id && self.subject_id !== subject) {
+        this.setSubject(self.subject_id);
+        if (subject) void this.loadTasks();
+      }
       if (validRevision(self?.step)) {
         this.state.step = this.state.step === null ? self.step : Math.max(this.state.step, self.step);
       }
@@ -301,38 +317,54 @@ export class LiveReadModels {
     void this.loadPlayground();
   }
 
-  private scheduleActiveTaskPoll(items: readonly TaskSummary[]): void {
+  private scheduleActiveTaskPoll(items: readonly TaskSummary[], retry = false): void {
     const clearTimer = typeof window === 'undefined' ? clearTimeout : window.clearTimeout.bind(window);
     if (this.activeTaskPoll !== undefined) {
       clearTimer(this.activeTaskPoll);
       this.activeTaskPoll = undefined;
     }
-    if (this.disposed || !items.some(isAttentionTask)) return;
+    if (this.disposed || (!retry && !items.some(isAttentionTask))) return;
     const setTimer = typeof window === 'undefined' ? setTimeout : window.setTimeout.bind(window);
     this.activeTaskPoll = setTimer(() => {
       this.activeTaskPoll = undefined;
       if (!this.disposed) void this.loadTasks();
-    }, 2500) as unknown as number;
+    }, retry ? 5000 : 2500) as unknown as number;
   }
 
   private async readTasks(): Promise<void> {
+    const subject = this.state.subject_id;
     try {
       const data = await this.api.get('/api/tasks');
-      if (!isObject(data)) throw new Error('invalid tasks');
-      const next = data as UiState['tasks'];
-      const items = Array.isArray(next?.items) ? next.items : [];
+      if (this.disposed || (subject && subject !== this.state.subject_id)) return;
+      if (!isObject(data) || data.available !== true || typeof data.subject_id !== 'string' || !data.subject_id
+        || (this.state.subject_id && data.subject_id !== this.state.subject_id)
+        || !Array.isArray(data.items) || !data.items.every((row) => isObject(row) && typeof row.task_id === 'string'
+          && typeof row.role === 'string' && typeof row.kind === 'string' && typeof row.state === 'string')) {
+        throw new Error('invalid tasks');
+      }
+      // 普通任务随页更替，只有完整的委派快照才能撤下旧会话。
+      const previous = this.state.tasks?.subject_id === data.subject_id ? this.state.tasks.items ?? [] : [];
+      const children = new Map(previous.filter(isDelegation).map(task => [task.task_id, task]));
+      const items = (data.items as TaskSummary[]).map(row => {
+        const child = children.get(row.task_id);
+        if (!child || row.role !== child.role || row.kind !== child.kind) return row;
+        children.delete(row.task_id);
+        // 冻结输入暂时无法读取时，保持原团队与会话标识，状态仍从新行取。
+        return { ...row, team: row.team ?? child.team, name: row.name ?? child.name, goal: row.goal ?? child.goal };
+      });
+      if (children.size && data.delegations_complete !== true) throw new Error('incomplete delegations');
       const sig = items.map((item) => `${item.task_id}:${item.state}:${item.terminal_at ?? ''}`).join('|');
       if (this.lastTaskSignature && sig !== this.lastTaskSignature) {
         this.state.conversations_revision += 1;
       }
       this.lastTaskSignature = sig;
-      this.state.tasks = next;
+      this.state.tasks = { available: true, subject_id: data.subject_id, items };
       this.state.tasks_error = false;
       this.scheduleActiveTaskPoll(items);
-    } catch (error) {
-      if (this.disposed || (error instanceof DOMException && error.name === 'AbortError')) return;
-      this.state.tasks = undefined;
+    } catch {
+      if (this.disposed || (subject && subject !== this.state.subject_id)) return;
       this.state.tasks_error = true;
+      this.scheduleActiveTaskPoll([], true);
     }
     if (!this.disposed) this.emit();
   }

@@ -5,12 +5,12 @@
     "commit": "f947e99011c27538c52c9c0e695da574ff7b63d3",
     "previous_reviewed_commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
-    "source_checkout": "/__w/shenko/shenko/.ci/web/proto-ui",
+    "source_checkout": "/tmp/proto-new",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/__w/shenko/shenko/.ci/web/upstream-build.json",
-      "receipt_sha256": "320fcc11160aeeda7f425844890126c453a2d32b243ccd79122258290336865d"
+      "receipt_path": "/tmp/upstream734-build.json",
+      "receipt_sha256": "6d53f14bd0575f81da70500eeddc49a000b08f50441dc0187937176cd6631e98"
     }
   },
   "packages": [
@@ -195,24 +195,24 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/__w/shenko/shenko/.ci/web/source/web",
-  "built_at": "2026-12-26T06:04:42.066Z",
+  "web_root": "/tmp/webui/crates/shenko-ui/web",
+  "built_at": "2026-12-26T06:53:14.947Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1576686,
-      "sha256": "d749ac8892867d013d32964ede8ce91ad067bd70230b768b938f2b4cd2dda4f1"
+      "bytes": 1578161,
+      "sha256": "216e404feae6782898646765f6c4a81cd2a4e03215293685047419b3204e19b4"
     },
-    "chunks/chunk-QMYSRANW.js": {
-      "bytes": 84575,
-      "sha256": "59d8d5bf6b629fdf69d438f51a27a664a776c391fd3a7adc2c047566ad0f739f"
+    "chunks/chunk-736MLLI7.js": {
+      "bytes": 84736,
+      "sha256": "62d7f727905e384673b179ae86ce579be77ddd8bd8915179e8f8cde4be712f68"
     },
-    "chunks/demo-controller-2AVHPFQC.js": {
+    "chunks/demo-controller-NWNNUG7K.js": {
       "bytes": 32043,
-      "sha256": "a919340c10b9bc1d42ad433d38621867a301184039cdd4f18108889f42df6d3e"
+      "sha256": "a0c038c728156d370a9ae0a27a42104da27e082182df1edac6b108eb3c8c1d04"
     },
     "app.css": {
       "bytes": 112250,

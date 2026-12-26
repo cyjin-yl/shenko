@@ -58,7 +58,8 @@ function environment(t) {
     WebSocket: TestSocket,
     fetch: async (path) => ({
       ok: true,
-      json: async () => path === '/api/self' ? { subject_id: 'fixture-subject' } : {},
+      json: async () => path === '/api/self' ? { subject_id: 'fixture-subject' }
+        : path === '/api/tasks' ? { available: true, subject_id: 'fixture-subject', items: [] } : {},
     }),
   };
   const previous = new Map();
@@ -1321,6 +1322,74 @@ test('the timeline opens at the newest page and adds older pages above it withou
   assert.equal(window().floor, undefined);
 });
 
+test('断线、任务读取失败与部分页面保留委派，重连补读并在主体切换时隔离', async (t) => {
+  const { sockets } = environment(t);
+  const original = globalThis.fetch;
+  const child = { task_id: 'camera', role: 'delegation', kind: 'model.child', state: 'planned', name: '截图员' };
+  const tool = { task_id: 'capture', role: 'tool', parent_task_id: child.task_id, kind: 'browser', state: 'running' };
+  let subject = 'fixture-subject';
+  let page = [child, tool];
+  let selfReads = 0;
+  globalThis.fetch = async (path) => {
+    if (path === '/api/self') { selfReads++; return { ok: true, json: async () => ({ subject_id: subject }) }; }
+    if (path !== '/api/tasks') return original(path);
+    if (page === undefined) throw new Error('offline');
+    return { ok: true, json: async () => ({ available: page !== null, subject_id: subject, items: page ?? [] }) };
+  };
+  const controller = createLiveController();
+  t.after(() => controller.dispose());
+  const tasks = () => controller.projection().nodes.find(node => node.node_id === 'tasks').props;
+  const threads = () => collectThreads({ projection: controller.projection(), tasks: tasks().data?.items ?? [],
+    conversations: [] }).filter(thread => thread.kind === 'delegation');
+  const hello = () => {
+    sockets.at(-1).open();
+    sockets.at(-1).receive({ schema_version: 2, type: 'hello', subject_id: subject, branch_id: 'branch' });
+  };
+  hello();
+  await setImmediate();
+  assert.deepEqual(threads().map(thread => thread.id), ['delegation:camera']);
+  assert.equal(threads()[0].active, true);
+  const before = tasks().data;
+  page = undefined;
+  t.mock.timers.tick(2500);
+  await setImmediate();
+  assert.equal(tasks().error, true);
+  assert.equal(tasks().data, before);
+  page = null;
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  assert.equal(tasks().data, before);
+  page = [tool];
+  t.mock.timers.tick(5000);
+  await setImmediate();
+  assert.deepEqual(threads().map(thread => thread.id), ['delegation:camera']);
+  assert.equal(tasks().error, true);
+  sockets[0].close();
+  const reads = selfReads;
+  t.mock.timers.tick(1500);
+  page = [{ ...child, state: 'awaiting_model' }];
+  hello();
+  await setImmediate();
+  assert.ok(selfReads > reads);
+  assert.equal(tasks().error, false);
+  assert.deepEqual(tasks().data.items.map(task => task.state), ['awaiting_model']);
+  assert.equal(threads()[0].active, true);
+  page = [{ ...child, state: 'terminal', terminal_at: '2026-12-26T06:00:00Z' }];
+  t.mock.timers.tick(2500);
+  await setImmediate();
+  assert.equal(threads()[0].id, 'delegation:camera');
+  assert.equal(threads()[0].active, false);
+  assert.equal(threads()[0].updated_at, page[0].terminal_at);
+  subject = 'another';
+  page = [];
+  sockets.at(-1).close();
+  t.mock.timers.tick(3000);
+  hello();
+  assert.deepEqual(threads(), []);
+  await setImmediate();
+  assert.deepEqual(tasks().data.items, []);
+});
+
 test('change notices share one read per view and only a moved work reloads the works list', async (t) => {
   const { sockets } = environment(t);
   const requests = [];
@@ -1336,12 +1405,12 @@ test('change notices share one read per view and only a moved work reloads the w
   for (let index = 0; index < 5; index += 1) sockets[0].receive(changed);
   assert.equal(reads('/api/tasks').length, 1);
   assert.equal(reads('/api/playground').length, 1);
-  reads('/api/tasks')[0].answer({ items: [] });
+  reads('/api/tasks')[0].answer({ available: true, subject_id: 'fixture-subject', items: [] });
   reads('/api/playground')[0].answer(works);
   await setImmediate();
   assert.equal(reads('/api/tasks').length, 2);
   assert.equal(reads('/api/playground').length, 2);
-  reads('/api/tasks')[1].answer({ items: [] });
+  reads('/api/tasks')[1].answer({ available: true, subject_id: 'fixture-subject', items: [] });
   reads('/api/playground')[1].answer(works);
   await setImmediate();
   sockets[0].receive(committedPart('step-1', 1, 'one'));

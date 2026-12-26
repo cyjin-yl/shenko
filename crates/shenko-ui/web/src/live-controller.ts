@@ -767,7 +767,7 @@ class LiveController implements ProjectionController {
           streaming: capabilities.streaming === true,
         };
         if (data.subject_id === null || typeof data.subject_id === 'string' && data.subject_id.length > 0) {
-          this.state.subject_id = data.subject_id;
+          this.readModels.setSubject(data.subject_id);
         }
         const replayEpoch = typeof data.replay_epoch === 'string' ? data.replay_epoch : '';
         if (replayEpoch !== this.replayEpoch) this.forgetReplayPosition();
@@ -808,6 +808,9 @@ class LiveController implements ProjectionController {
         // Streaming is real only when the server advertises a durable sink;
         // the client never fabricates a typewriter from this flag alone.
         this.state.streaming = caps.streaming;
+        // 服务端在 hello 前取变更坐标，离线期间的变更不会再触发 tasks_changed。
+        void this.readModels.loadTasks();
+        void this.readModels.loadSelf();
         this.state.conversations_revision += 1;
         this.refreshSubmissions();
         void this.readModels.loadSubmissionHistory().then(() => this.coverWindowInputs());

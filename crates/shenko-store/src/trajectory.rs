@@ -760,8 +760,7 @@ impl Store {
         self.task_summaries(agent_id, limit, false)
     }
 
-    /// The newest page plus every delegation task, for views such as Inspect
-    /// whose delegation branches must not disappear past the page bound.
+    /// 最近一页、所有委派及其真实祖先。页外的父节点仍是 Tree 的关系依据。
     pub fn list_task_summaries_with_delegations(&self, agent_id: EntityId, limit: usize) -> Result<Vec<TaskSummary>> {
         self.task_summaries(agent_id, limit, true)
     }
@@ -784,11 +783,19 @@ impl Store {
                  LEFT JOIN subject_intents i ON i.intent_id=t.task_id AND i.agent_id=json_extract(t.data,'$.agent_id') \
                  LEFT JOIN task_results tr ON tr.task_id=t.task_id \
                  WHERE json_extract(t.data,'$.agent_id')=?1 \
-                   AND (t.task_id IN (SELECT task_id FROM tasks WHERE json_extract(data,'$.agent_id')=?1 \
-                         ORDER BY created_at DESC, task_id DESC LIMIT ?2) \
-                        OR (?3<>0 AND i.kind='delegation' AND json_extract(t.data,'$.owner') IS NOT NULL \
-                            AND json_extract(t.data,'$.record_schema_version')=1 \
-                            AND json_extract(t.data,'$.task_id')=t.task_id)) \
+                   AND t.task_id IN (
+                     WITH RECURSIVE visible(id) AS (
+                       SELECT task_id FROM (SELECT task_id FROM tasks WHERE json_extract(data,'$.agent_id')=?1
+                                             ORDER BY created_at DESC, task_id DESC LIMIT ?2)
+                       UNION
+                       SELECT d.task_id FROM tasks d JOIN subject_intents intent ON intent.intent_id=d.task_id
+                        WHERE ?3<>0 AND intent.agent_id=?1 AND intent.kind='delegation'
+                          AND json_extract(d.data,'$.agent_id')=?1 AND json_extract(d.data,'$.owner') IS NOT NULL
+                          AND json_extract(d.data,'$.record_schema_version')=1 AND json_extract(d.data,'$.task_id')=d.task_id
+                       UNION
+                       SELECT json_extract(child.data,'$.owner.id') FROM visible v JOIN tasks child ON child.task_id=v.id
+                        WHERE ?3<>0 AND json_extract(child.data,'$.agent_id')=?1 AND json_extract(child.data,'$.owner.kind')='task'
+                     ) SELECT id FROM visible)
                  ORDER BY t.created_at DESC, t.task_id DESC",
             )?;
             let mapped = stmt.query_map(
@@ -813,12 +820,9 @@ impl Store {
             mapped.collect::<rusqlite::Result<Vec<_>>>()?
         };
         let mut out = Vec::with_capacity(rows.len());
-        for (index, (id, data, created_at, root, intent, extras)) in rows.into_iter().enumerate() {
+        for (id, data, created_at, root, intent, extras) in rows {
             let mut row = summary_with_extras(id, &data, created_at, root, intent, Some(extras))?;
             self.delegate_labels(&mut row, &data);
-            if index >= limit && row.role != TaskRole::Delegation {
-                continue;
-            }
             out.push((row, data));
         }
         let conn = self.ledger.conn.lock();
