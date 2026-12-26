@@ -166,6 +166,11 @@ impl AuthorityRuntime {
         }
         let guard = match acquire_ordered(ledger, provider.as_ref(), grant.as_ref()) {
             Ok(guard) => guard,
+            // 只有 prepare 明确拒绝才证明计划未获选。此处可能已有 grant，
+            // acquire 返回同名错误也不能触发准备清理或让 dispatcher 重新领取。
+            Err(error) if is_admission_superseded(&error) => {
+                return Err(authority_fenced(format!("authority acquisition failed for {}: {error}", admission.action_id)));
+            }
             Err(error) => {
                 if deferred.is_none() && is_model_evidence_fenced(&error)
                     && let Some((request_id, predecessor)) = arm
@@ -320,6 +325,13 @@ impl AuthorityReservation {
                 [expected.task_id.to_string()], |row| row.get(0)).map_err(storage_error)?;
             let current: TaskRecord = serde_json::from_str(&raw)?;
             if serde_json::to_value(&current)? != serde_json::to_value(expected)? {
+                // 只有准备事务通过 with_read_conditions 持有尚未排序的读集。
+                // 已提交给授权源的计划（包括没有 grant 的隔离分支）必须严格拒绝。
+                if self.admission.is_none() && self.grant.is_none() && !self.recovery
+                    && let Some(change) = crate::control_predecessor::task_preparation_change(head.agent_id, expected, &current)
+                {
+                    return Err(change);
+                }
                 return Err(ShenkoError::conflict(FROZEN_TASK_CHANGED));
             }
         }
