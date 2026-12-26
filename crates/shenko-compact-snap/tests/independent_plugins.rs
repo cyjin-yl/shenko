@@ -376,7 +376,7 @@ fn sealed_attachment_occurs_only_in_its_archived_record_and_keeps_coverage() {
     let mut reader = decoder.read_info().unwrap();
     let mut pixels = vec![0; reader.output_buffer_size()];
     reader.next_frame(&mut pixels).unwrap();
-    let red: Vec<_> = pixels.chunks_exact(3).enumerate().filter_map(|(i,p)| (p == [255,0,0]).then_some(i)).collect();
+    let red: Vec<_> = pixels.as_chunks::<3>().0.iter().enumerate().filter_map(|(i,p)| (*p == [255,0,0]).then_some(i)).collect();
     assert_eq!(red.len(), 192*64);
     assert_eq!(red[0], 336*14);
     assert_eq!(red.last(), Some(&(336*(14+63)+191)));

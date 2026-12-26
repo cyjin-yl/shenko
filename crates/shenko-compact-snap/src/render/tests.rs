@@ -53,7 +53,9 @@ fn small_font_and_missing_file_preserve_fallback_and_page_reuse() {
     assert!(second.iter().any(|&v| v > 0));
     assert!(
         second
-            .chunks_exact(20)
+            .as_chunks::<20>()
+            .0
+            .iter()
             .all(|row| row[10..].iter().all(|&v| v == 0))
     );
     assert_eq!(grid.finish().unwrap().unrenderable, 0);
@@ -79,4 +81,18 @@ fn thumbnail_preflight_and_oversize_never_read_the_original() {
     assert_eq!(pixels.len(), 336 * 112);
     assert!(pixels[..336 * 14].iter().any(|&v| v > Ink::Meta.index(0)));
     assert!(pixels[336 * 14..].iter().all(|&v| v == 0));
+}
+
+#[test]
+fn sequential_jpeg_is_reduced_to_a_bounded_color_preview() {
+    // 384×224 的纯蓝顺序 JPEG，解码器先以 1/2 尺寸做 IDCT。
+    let data = include_bytes!("../../tests/fixtures/blue.jpg");
+    let image = HistoryImage::new(Digest::blake3(data), data.len() as u64, move |limit| {
+        assert_eq!(limit, data.len() + 1);
+        Some(data.to_vec())
+    });
+    let preview = thumbnail::decode(&image, 960, 896).unwrap();
+    assert_eq!(preview.width, 192);
+    assert_eq!(preview.pixels.len(), 192 * 112);
+    assert!(preview.pixels.iter().all(|&v| v == style::PHOTO + 4));
 }
