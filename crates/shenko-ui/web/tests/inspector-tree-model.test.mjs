@@ -7,7 +7,7 @@ const compiled = await build({
   entryPoints: [path.resolve(import.meta.dirname, '../src/inspector-tree-model.ts')],
   bundle: true, write: false, format: 'esm', platform: 'node', target: 'es2022',
 });
-const { artifactEntries, taskEntries, presentHierarchy } = await import(
+const { ancestorKeys, artifactEntries, taskEntries, presentHierarchy } = await import(
   'data:text/javascript;base64,' + Buffer.from(compiled.outputFiles[0].text).toString('base64')
 );
 const flattened = (nodes) => nodes.flatMap((node) => [node.entry, ...flattened(node.children)]);
@@ -51,6 +51,16 @@ test('task parents come only from explicit parent_task_id and remain separate fr
   assert.equal(entries[1].task, records[1]);
   assert.equal(entries[0].key === artifactEntries([{ artifact_id: 'same' }])[1].key, false);
   assert.equal(entries[1].label, '整理员');
+});
+
+test('多级删除保留从近到远的祖先顺序，仍在树中的节点优先采用新父项', () => {
+  const a = { key: 'A' }, b = { key: 'B' };
+  const c = { key: 'C', parentKey: 'B' }, d = { key: 'D', parentKey: 'C' };
+  const previous = [a, b, c, d];
+  assert.deepEqual(ancestorKeys('D', previous, [a, b]), ['C', 'B']);
+  assert.deepEqual(ancestorKeys('D', previous, [a, b, c]), ['C', 'B']);
+  assert.deepEqual(ancestorKeys('D', previous, [a, b, { ...c, parentKey: 'A' }]), ['C', 'A']);
+  assert.deepEqual(ancestorKeys('D', previous, [a, b, { key: 'C' }]), ['C']);
 });
 
 test('presentation preserves stable record keys through authored insert, reorder, removal and reparent', () => {
