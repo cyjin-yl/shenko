@@ -148,31 +148,22 @@ fn management_tool_description(
 #[derive(Deserialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum WaitAction {
-    /// 发起新的语义等待（需提供 condition 和 max_wait_secs，可选 quiet）。
     Start,
-    /// 继续当前活动的语义等待（可选 quiet，不延长原截止时间）。
     Continue,
-    /// 结束当前活动的语义等待（需提供 reason）。
     End,
-    /// 替换当前等待条件（需提供 condition、max_wait_secs 和 reason，可选 quiet，不延长原截止时间）。
     Replace,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct WaitToolInput {
-    /// 等待动作："start" 发起新等待；"continue" 继续当前等待；"end" 结束当前等待；"replace" 更换条件。
     action: WaitAction,
-    /// 在等什么（action 为 "start" 或 "replace" 时必填）。
     #[serde(default)]
     condition: Option<String>,
-    /// 最长等待秒数，1 至 600（action 为 "start" 或 "replace" 时必填）。
     #[serde(default)]
     max_wait_secs: Option<u64>,
-    /// 是否安静暂停循环：true 时暂停连续循环，直到有人说话、后台任务有结果、约好的时间到了或到达时限再醒来；省略时默认 false。
     #[serde(default)]
     quiet: Option<bool>,
-    /// 结束或替换当前等待的原因（action 为 "end" 或 "replace" 时必填）。
     #[serde(default)]
     reason: Option<String>,
 }

@@ -1110,7 +1110,8 @@ CREATE TABLE IF NOT EXISTS inbox_events (
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_inbox_agent ON inbox_events(agent_id, consumed, created_at);
-CREATE INDEX IF NOT EXISTS idx_inbox_agent_source_kind ON inbox_events(agent_id, source, kind);
+CREATE INDEX IF NOT EXISTS idx_inbox_agent_source_kind ON inbox_events(agent_id, source, kind)
+    WHERE kind='system_event';
 -- Input a step can still select. Control-log facts are never selected and are
 -- most of the table. The WHERE must stay implied by PENDING_INBOX_ELIGIBLE.
 CREATE INDEX IF NOT EXISTS inbox_selectable ON inbox_events(agent_id, event_id)
