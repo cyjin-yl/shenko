@@ -51,17 +51,23 @@ class Site(http.server.BaseHTTPRequestHandler):
 class WebSearch(unittest.TestCase):
     def test_each_engine_page_gives_results(self):
         found = {
+            "so360": engines.so360_results(saved("so360")),
             "yahoo": engines.yahoo_results(saved("yahoo")),
             "baidu": engines.baidu_results(saved("baidu")),
-            "startpage": engines.startpage_results(saved("startpage")),
-            "mojeek": engines.mojeek_results(saved("mojeek")),
+            "duckduckgo": engines.duckduckgo_results(saved("duckduckgo")),
             "yahoo_news": engines.yahoo_news_results(saved("yahoo_news")),
         }
         found = {name: list(results) for name, results in found.items()}
+        self.assertEqual(
+            found["so360"],
+            [
+                {"title": "Rust 异步编程 async/await | 菜鸟教程", "url": "https://www.runoob.com/rust/rust-async-await.html", "snippet": "异步编程是一种处理非阻塞操作的方式。"},
+                {"title": "Rust 异步指南", "url": "https://example.cn/blog/async", "snippet": "详细介绍异步运行时。"},
+            ],
+        )
         self.assertEqual(found["yahoo"], [{"title": "Asynchronous Programming in Rust", "url": "https://rust-lang.github.io/async-book/?a=1", "snippet": "2 days ago A book about async & await"}])
         self.assertEqual(found["baidu"], [{"title": "噗噗是什么", "url": "https://example.cn/a?x=1&y=2", "snippet": "一段摘要文字"}])
-        self.assertEqual(found["startpage"], [{"title": "The Guide", "url": "https://doc.example.org/guide", "snippet": "How it works."}])
-        self.assertEqual(found["mojeek"], [{"title": "Rust Language", "url": "https://www.rust-lang.org/", "snippet": "Reliable and efficient software."}])
+        self.assertEqual(found["duckduckgo"], [{"title": "Async Book", "url": "https://doc.rust-lang.org/book/async.html", "snippet": "Learn async and await in Rust."}])
         news = {item["url"]: item for item in found["yahoo_news"]}["https://news.example.com/story.html?guccounter=1"]
         self.assertEqual((news["title"], news["source"], news["snippet"]), ("Big story", "Example Times", "What happened."))
         self.assertRegex(news["date"], r"^\d{4}-\d\d-\d\dT")
@@ -128,7 +134,7 @@ class WebSearch(unittest.TestCase):
         self.assertIn("噗噗的生日是十二月一日。", found)
         self.assertNotIn("别的内容", found)
         self.assertLessEqual(len(found), 300)
-        with self.assertRaisesRegex(engines.NoAnswer, "yahoo: .*baidu: .*startpage: .*mojeek: "):
+        with self.assertRaisesRegex(engines.NoAnswer, "yahoo: .*so360: .*baidu: .*duckduckgo: "):
             engines.ask(engines.SEARCH, mock.Mock(side_effect=client.Refused("refused")), "q", 1, 5)
         with tempfile.TemporaryDirectory() as data:
             asked = [
@@ -153,6 +159,7 @@ class WebSearch(unittest.TestCase):
             process.stdout.close()
         self.assertEqual(replies[0]["error"]["code"], -32601)
         self.assertEqual(replies[1]["result"]["serverInfo"]["name"], "web-search")
+        self.assertEqual(replies[1]["result"]["serverInfo"]["version"], "1.2.0")
         self.assertEqual([tool["name"] for tool in replies[2]["result"]["tools"]], ["web_search", "web_news", "web_read"])
         self.assertTrue(replies[3]["result"]["isError"])
 
@@ -247,6 +254,220 @@ class WebSearch(unittest.TestCase):
                 )["content"][0]["text"])
                 self.assertEqual(past_end["text_from_the_site"], "")
                 self.assertIsNone(past_end["next_offset"])
+
+    def test_captcha_classification_and_wikipedia_fallback(self):
+        class FakeWeb:
+            def __init__(self, responses):
+                self.responses = responses
+                self.title = ""
+                self.body_head = ""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def request(self, method, url, **options):
+                for prefix, response in self.responses.items():
+                    if url.startswith(prefix):
+                        return response
+                raise AssertionError(f"unexpected url: {url}")
+
+        zh_wiki_json = json.dumps({
+            "query": {
+                "search": [
+                    {"title": "量子计算机", "snippet": "<span class=\"searchmatch\">量子计算</span>的基本原理。"},
+                    {"title": "量子力学", "snippet": "研究微观粒子运动规律的物理学分支。"},
+                ]
+            }
+        })
+        en_wiki_json = json.dumps({
+            "query": {
+                "search": [
+                    {"title": "Async/await", "snippet": "Syntactic feature for asynchronous programming."},
+                ]
+            }
+        })
+
+        # 1) All primary engines hit CAPTCHA / 403 -> Wikipedia fallback rescues Chinese query.
+        blocked_responses = {
+            "https://www.so.com/s": mock.Mock(status=403, text="<html><title>Forbidden</title><body>Access Denied</body></html>"),
+            "https://search.yahoo.com/search": mock.Mock(status=403, text="<html><title>Forbidden</title><body>403</body></html>"),
+            "https://www.baidu.com/s": mock.Mock(status=200, text="<html><title>安全验证码-独立验证</title><body>请完成验证</body></html>"),
+            "https://html.duckduckgo.com/html/": mock.Mock(status=202, text="<html><title>DuckDuckGo</title><body>anomaly-modal</body></html>"),
+            "https://zh.wikipedia.org/w/api.php": mock.Mock(status=200, text=zh_wiki_json),
+            "https://en.wikipedia.org/w/api.php": mock.Mock(status=200, text=en_wiki_json),
+        }
+        cn_found = engines.ask(
+            engines.SEARCH, lambda: FakeWeb(blocked_responses), "量子计算 原理", 1, 5, fallback=engines.SEARCH_FALLBACK
+        )
+        self.assertEqual([r["title"] for r in cn_found["results"]], ["量子计算机", "量子力学"])
+        self.assertEqual(cn_found["results"][0]["engines"], ["wikipedia"])
+        self.assertIn("zh.wikipedia.org/wiki/", cn_found["results"][0]["url"])
+        self.assertIn("http_403", cn_found["engines_that_failed"]["so360"])
+        self.assertIn("http_403", cn_found["engines_that_failed"]["yahoo"])
+        self.assertIn("captcha_blocked", cn_found["engines_that_failed"]["baidu"])
+        self.assertIn("captcha_blocked", cn_found["engines_that_failed"]["duckduckgo"])
+
+        # 2) English query falls back to en.wikipedia.org.
+        en_found = engines.ask(
+            engines.SEARCH, lambda: FakeWeb(blocked_responses), "rust async programming", 1, 5, fallback=engines.SEARCH_FALLBACK
+        )
+        self.assertEqual(en_found["results"][0]["url"], "https://en.wikipedia.org/wiki/Async/await")
+
+        # 3) A normal results page whose query/title mentions "验证码" is NOT false-positive blocked,
+        # and sparse hits (1 primary hit < 3) are topped up by Wikipedia while keeping primary first.
+        normal_captcha_topic = (
+            '<html><head><title>验证码 原理_360搜索</title></head><body><ul class="result">'
+            '<li class="res-list"><h3 class="res-title"><a data-mdurl="https://example.cn/captcha-guide">验证码设计原理</a></h3>'
+            '<p class="res-desc"><span data-result-summary>图灵测试与图形验证码原理。</span></p></li></ul></body></html>'
+        )
+        sparse_responses = dict(blocked_responses, **{"https://www.so.com/s": mock.Mock(status=200, text=normal_captcha_topic)})
+        sparse_found = engines.ask(
+            engines.SEARCH, lambda: FakeWeb(sparse_responses), "验证码 原理", 1, 5, fallback=engines.SEARCH_FALLBACK
+        )
+        self.assertEqual(sparse_found["results"][0]["url"], "https://example.cn/captcha-guide")
+        self.assertEqual(sparse_found["results"][0]["engines"], ["so360"])
+        self.assertIn("wikipedia", sparse_found["results"][1]["engines"])
+
+    def test_all_engines_captcha_blocked_returns_structured_diagnostic(self):
+        class BlockedWeb:
+            def __init__(self):
+                self.title = ""
+                self.body_head = ""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def request(self, method, url, **options):
+                if "wikipedia.org" in url:
+                    return mock.Mock(status=200, text='{"query": {"search": []}}')
+                if "baidu.com" in url:
+                    return mock.Mock(status=200, text="<html><title>安全验证码-独立验证</title></html>")
+                if "duckduckgo.com" in url:
+                    return mock.Mock(status=202, text="<html><title>DuckDuckGo</title></html>")
+                return mock.Mock(status=403, text="<html><title>Forbidden</title></html>")
+
+        with tempfile.TemporaryDirectory() as data, \
+             mock.patch.object(server, "DATA", Path(data)), \
+             mock.patch.object(client, "Browser", lambda *_: BlockedWeb()):
+            reply = server._call("web_search", {"query": "不存在的词条 xyz"})
+        self.assertTrue(reply["isError"])
+        payload = json.loads(reply["content"][0]["text"])
+        self.assertEqual(payload["reason"], "captcha_blocked")
+        self.assertIn("captcha_blocked", payload["error"])
+        self.assertIn("Camoufox", payload["error"])
+        self.assertIn("web.read", payload["error"])
+        self.assertIn("captcha_blocked", payload["engines_that_failed"]["baidu"])
+        self.assertIn("http_403", payload["engines_that_failed"]["so360"])
+
+    def test_empty_http_200_echoing_captcha_query_is_not_misclassified(self):
+        class EmptyEchoWeb:
+            def __init__(self, page_title, query):
+                self.page_title = page_title
+                self.query = query
+                self.title = ""
+                self.body_head = ""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                pass
+
+            def request(self, method, url, **options):
+                if "wikipedia.org" in url:
+                    return mock.Mock(status=200, text='{"query": {"search": []}}')
+                body = (
+                    f'<html><head><title>{self.page_title}</title></head>'
+                    f'<body><input name="q" value="{self.query}"><p>No results for {self.query}.</p></body></html>'
+                )
+                return mock.Mock(status=200, text=body)
+
+        for query, page_title in (
+            ("captcha xyznonexistent", "captcha xyznonexistent - Search"),
+            ("验证码 xyznonexistent", "验证码 xyznonexistent - 360搜索"),
+        ):
+            with self.assertRaises(engines.NoAnswer) as caught:
+                engines.ask(
+                    engines.SEARCH,
+                    lambda q=query, t=page_title: EmptyEchoWeb(t, q),
+                    query,
+                    1,
+                    5,
+                    fallback=engines.SEARCH_FALLBACK,
+                )
+            error = caught.exception
+            self.assertIsNone(error.reason)
+            self.assertNotIn("captcha_blocked", str(error))
+            for engine_name in engines.SEARCH:
+                why = error.engines_that_failed[engine_name]
+                self.assertIn("its answer held no results", why)
+                self.assertNotIn("captcha_blocked", why)
+
+    def test_optional_configured_search_providers(self):
+        with tempfile.TemporaryDirectory() as data:
+            data_dir = Path(data)
+            self.assertEqual(engines.load_configured_engines(data_dir), {})
+
+            # Malformed JSON is ignored safely without breaking zero-config search.
+            (data_dir / "search-config.json").write_text("{not valid json", encoding="utf-8")
+            self.assertEqual(engines.load_configured_engines(data_dir), {})
+
+            secret_brave = "BSA-secret-token-xyz"
+            secret_tavily = "tvly-secret-token-abc"
+            (data_dir / "search-config.json").write_text(json.dumps({
+                "searxng_url": "https://searx.example.org/",
+                "brave_api_key": secret_brave,
+                "tavily_api_key": secret_tavily,
+            }), encoding="utf-8")
+            configured = engines.load_configured_engines(data_dir)
+            self.assertEqual(set(configured), {"searxng", "brave", "tavily"})
+
+            class FakeApiWeb:
+                def __init__(self, fail_brave=False):
+                    self.fail_brave = fail_brave
+                    self.title = ""
+                    self.body_head = ""
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    pass
+
+                def request(self, method, url, **options):
+                    if url.startswith("https://searx.example.org/search"):
+                        return mock.Mock(status=200, text=json.dumps({
+                            "results": [{"title": "SearX Hit", "url": "https://example.org/sx", "content": "From SearXNG"}]
+                        }))
+                    if url.startswith("https://api.search.brave.com/"):
+                        assert options["headers"]["X-Subscription-Token"] == secret_brave
+                        if self.fail_brave:
+                            return mock.Mock(status=403, text="Forbidden")
+                        return mock.Mock(status=200, text=json.dumps({
+                            "web": {"results": [{"title": "Brave Hit", "url": "https://example.org/br", "description": "From Brave"}]}
+                        }))
+                    if url.startswith("https://api.tavily.com/search"):
+                        assert options["headers"]["Authorization"] == f"Bearer {secret_tavily}"
+                        return mock.Mock(status=200, text=json.dumps({
+                            "results": [{"title": "Tavily Hit", "url": "https://example.org/tv", "content": "From Tavily"}]
+                        }))
+                    raise AssertionError(f"unexpected url: {url}")
+
+            found = engines.ask(configured, lambda: FakeApiWeb(), "test query", 1, 6)
+            self.assertEqual({r["url"] for r in found["results"]}, {
+                "https://example.org/sx", "https://example.org/br", "https://example.org/tv",
+            })
+
+            # Failed API provider reports http_403 and never leaks the API key.
+            partial = engines.ask(configured, lambda: FakeApiWeb(fail_brave=True), "test query", 1, 6)
+            self.assertIn("http_403", partial["engines_that_failed"]["brave"])
+            self.assertNotIn(secret_brave, json.dumps(partial))
 
 
 if __name__ == "__main__":
