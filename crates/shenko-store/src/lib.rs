@@ -87,8 +87,15 @@ pub mod output_parts;
 mod stream_packs;
 pub mod config;
 pub mod artifacts;
+/// Unified DB-backed subject home store (`home.sqlite3`) shared by WASI `/home`,
+/// host plugins, and MicroVM `$HOME`.
+pub mod home_store;
 
 pub use store::*;
+pub use home_store::{
+    HOME_DB_FILENAME, HomeDb, HomeFileEntry, HomeFileKind, HomeSyncReport,
+    is_secret_excluded_path,
+};
 pub use activation::*;
 pub use cas::*;
 pub use roots::*;

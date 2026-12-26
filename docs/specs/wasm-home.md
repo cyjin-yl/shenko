@@ -202,3 +202,23 @@ WASM 空间里还要有[一个真正的 shell](../decisions/0015-unified-wasm-sp
 `/memory` 继续与实际安装绑定，默认提供 [主体维护的文档树](memory.md#document-first-memory-20261214)。身份文件（如 `/home/SOUL.md`，若安装提供）与普通工作区在 `/home` 下；`/memory` 与目标中的 `/skills`、`/tools`、`/history` 是[形状相同的文件树](../decisions/0015-unified-wasm-space-2026-12-23.md#shape)。安装、历史与记忆的事实权威仍各归原来的账本，这些树不是第二份可写事实，也不虚构宿主根。目录树和名称由主体组织，首启种子不强制固定分类。
 
 主体编辑使用已有受管目录/文件能力和记忆提交边界，候选工作副本的普通写入不是正式认知发布。`/memory` 今天仍以直接 RW 挂入。版本化文档提交已经存在，但常驻记忆 worker 会把在该目录观察到的改动当作主体的改动发布，与[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md#publication)不符，是待修缺口；迁移必须隔离直接可写副本与已提交版本，验证 preopen、目录句柄、COW 或等价原子树发布，不能允许裸文件变化绕过正式权威。普通 owner 即使浏览了 RW guest mount，也只有读权；极端维护复用 [维护权威](self-update.md#cognitive-maintenance-20261214)，不扩大所有者对其它挂载、节点、网络根的访问。普通外部文件或未经验证的 Git 修改不自动成为当前认知。检查点、复制和恢复保留实际文档树、原件、未提交候选及来源；恢复不能因缺文件而重新 seed 覆盖既有记忆。
+
+<a id="unified-db-home-20261226"></a>
+## 统一 DB 后端主体家园（2026-12-26）
+
+WASI `/home`、使用家园的宿主插件与 MicroVM `$HOME` 读写同一个受管目录。`gh` 的 `.config/gh/hosts.yml`、`mail` 的 `.config/mail/accounts.json` 和普通文件由同一个 SQLite 后端持久化。选择显式宿主配置或旧插件私有目录的账号不在该范围内。
+
+### 持久化与可见性
+
+- [HomeDb](../../crates/shenko-store/src/home_store.rs) 使用 `<data-dir>/home.sqlite3`，与 `shenko.db` 同级且位于挂载树外。独立的 WAL 和写事务避免竞争账本写锁，打开旧安装无需改动或扫描 `shenko.db`。`home_files` 按路径保存 `(path, kind, mode, mtime_ms, size, content_sha256, content_blob, is_secret_excluded, updated_at_ms)`。`home_projection_state` 保存同一份 POSIX 投影上一次同步的基线，`home_tombstones` 记录删除。两者都不保存第二份文件内容。凭据以明文保存在本机私有文件和数据库中，应保护数据目录及其备份。
+- [WASI preview1](../../crates/shenko-wasm/src/p1.rs) 的可写直接挂载先同步，再在写入、关闭、重命名和删除等操作时写穿数据库。读路径通过 `PRAGMA data_version` 探测其他连接的提交。只读调用使用已有投影，不创建或更新数据库。宿主工具调用前后同步同一目录。
+- [MicroVM 同步桥](../../plugins/microvm/home_db.py) 在启动、SSH 命令和 PTY 边界同步，存活虚机另有约一秒一次的后台同步。两个执行环境直接看到同一目录的变化。guest 文件系统写入和 SQLite 提交是两个步骤，后台写入到入库之间存在窗口。中断后按磁盘、数据库和上次投影三方核对，双侧同时改动时较新的修改时间胜出，同毫秒冲突优先数据库。扫描失败或超过深度、条目限制时回滚，不推断删除。大于 16 MiB 的文件和独立 COW `workspaces` 留在磁盘，不能依赖此库恢复这些内容。数据库事务不提供跨文件系统的原子快照。
+- [检查点](../../crates/shenko-wasm/src/checkpoint.rs) 遵循[决定 0015 §8](../decisions/0015-unified-wasm-space-2026-12-23.md#secrets)。`.ssh`、`.gnupg`、`.aws`、`.kube`、`.netrc`、`.git-credentials`、`.npmrc`、`.pypirc`、`.docker/config.json`、`.config/gh`、`.config/mail`、`.config/gcloud`、`.config/shenko/secrets`、`.local/share/keyrings` 和自定义排除前缀标记为 `is_secret_excluded = 1`。新家园检查点只在 `excluded_secret_paths` 列名，不封存这些内容。恢复旧检查点前先按当前清单排除写入、删除及会覆盖存活凭据的祖先替换。此机制按路径生效，不追踪复制到其他普通路径的内容，也不重写既有历史。
+
+### guest 的信任与挂载
+
+安装并启用此插件意味着信任所启动的镜像和工作负载。**guest 能读写主体的登录凭据**，其中的程序可使用、修改或外传这些凭据。检查点排除只限制历史保留，不限制 guest 访问。不能把共享家园的虚机当作运行不受信任代码的凭据隔离环境。
+
+QEMU 将 `shenko_home` 以 `9p`、`trans=virtio,version=9p2000.L,cache=none` 挂至 `/home/<vm_user>`，宿主进程无需执行挂载。支持 virtiofs 的后端使用其各自的目录设备。cloud-init 将实际挂载类型及参数写入 guest 的 `/etc/fstab`，把 `AuthorizedKeysFile` 指向 `/etc/ssh/authorized_keys/%u`（目录和文件由 root 持有，分别为 `0755`、`0644`），并设置 `XDG_CONFIG_HOME`、`GH_CONFIG_DIR` 与 `SHENKO_HOME`。默认 `/shared` 指向 `$HOME/vm-shared`，独立传输目录仍用 `shenko_shared`。不向 guest 提供宿主根、宿主家目录、管理 SSH 私钥、账本、家园数据库、`cas/` 或 `plugins/`。已有 guest 盘可能已执行过一次性 cloud-init，升级插件不会自动重跑初始化，应核验实际挂载和 SSH 配置。
+
+Linux 环境可设置 `SHENKO_QEMU_HOME_E2E=1` 运行 `unified_home_db` 集成测试。它使用可读的本机内核及其模块、BusyBox 和 cpio 启动无网络的临时 guest，核对 WASI 写入、9p 读写、SQLite 入库、GitHub 插件寻址和 WASI 读回。该检查不使用真实账号，也不验证云镜像的 SSH 服务。

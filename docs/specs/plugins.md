@@ -587,11 +587,13 @@ Shenko 自己的工具或另一个插件相同，命令名也不能与另一个�
   - `import_skill` 从 `/home/...` 读取带 YAML frontmatter（`name`/`description`）的标准 `SKILL.md` 文件或目录，
     经路径围栏与大小上限校验后导入 `CognitionCatalog` 为可启停、可由主体修订的 `UnitKind::Skill` 单元；
     不修改内核提示词，默认拒绝静默覆盖已有单元（显式 `update: true` 与新版本号才发布新修订），`toggle_skill` 切换启停。
-- **MicroVM 交互式后台 PTY（`plugins/microvm/` `1.1.0`）**：
+- **MicroVM 交互式后台 PTY 与统一主体家园（`plugins/microvm/` `1.2.0`）**：
   - `microvm.pty/v1`（`vm-pty`）与只读 `microvm.pty_read/v1`（`vm-pty-read`）在目标 MicroVM 内通过隔离的
     `ssh -F <ssh_config> -tt` 运行非阻塞后台交互会话（`pty_start` / `pty_read` / `pty_write` / `pty_signal` /
     `pty_stop` / `pty_list`），将 stdout/stderr 写入有界环形缓冲并提供增量字节游标（`offset` → `next_offset`），
     支持立即读取 OAuth 登录链接、写入 stdin、发送信号、自动空闲回收，并在 MicroVM 只读 WebUI 镜头中展示会话状态。
+  - `microvm.status/v2`、`microvm.manage/v2` 和 `microvm.exec/v2` 使用[统一主体家园](wasm-home.md#unified-db-home-20261226)。WASI `/home`、宿主插件与 guest `$HOME` 共用 `<data-dir>/home` 和独立的 `home.sqlite3`。`gh` 与 `mail` 的家园凭据可双向复用。按决定 0015 §8 排除凭据的检查点内容。**只运行可信镜像和工作负载，guest 可以读取及修改主体的全部家园凭据。** 管理 SSH 私钥保留在插件数据目录，不再支持导出到家园。
+  - 新建虚机通过 NoCloud 种子配置 `AuthorizedKeysFile /etc/ssh/authorized_keys/%u` 和家园环境变量。QEMU 使用 `shenko_home` 和 9p `cache=none`。Cloud-Hypervisor 需要本机可运行的 `virtiofsd`，vfkit 使用原生共享目录，其他平台的启动规格不等于已在该平台验证挂载。默认 `/shared` 链接到 `$HOME/vm-shared`，显式配置的独立目录另挂载。SSH 命令边界与后台同步将 guest 修改持久化，`home_sync=failed` 表示已执行的命令未确认完成同步，不应自动重放。具体后端、镜像、SSH 和 guest 挂载状态需分别核实。
 
 ## 内核边界失败进入同一个 Store 日志（[§45.14](cognition-units.md#spec-45-14)）
 
