@@ -162,7 +162,8 @@ export function TreeRoot({ ref, styleProfile, appearance, className, ...props }:
       getExpandedKeys: () => [...(root.current?.expandedKeys ?? [])],
       requestExpanded(key, open) {
         const result = root.current?.requestExpanded(key, open);
-        return result?.status === 'committed' && result.value;
+        // 在 valueChange 回调里，内层 action 先入队，外层返回前才会发出 expandedChange。
+        return result?.status === 'queued' || (result?.status === 'committed' && result.value);
       },
     }),
   }), []);
