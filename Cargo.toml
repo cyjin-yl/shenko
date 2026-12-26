@@ -26,6 +26,7 @@ members = [
     "crates/shenko-context-policy",
     "crates/shenko-quota",
     "crates/shenko-compact-budget",
+    "crates/shenko-compact-live",
     "crates/shenko-compact-snap",
     "crates/shenko-compact-rollover",
     "crates/shenko-awareness-core",

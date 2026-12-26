@@ -1,0 +1,16 @@
+[package]
+name = "shenko-compact-live"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+cordis-core.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+shenko-context-policy = { path = "../shenko-context-policy" }
+
+[dev-dependencies]
+shenko-types = { path = "../shenko-types" }

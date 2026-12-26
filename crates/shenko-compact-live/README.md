@@ -1,0 +1,15 @@
+# shenko-compact-live
+
+本 crate 将 [DSH Live Compact v1.3.1](https://github.com/Tranquillitatis-Lab/dsh-live-compact/tree/06db77a5) 的入站预览和确定性小切移植到 Shenko `ContextPolicy` 合同 v6。它不调用模型、不执行文件或网络 I/O，也不自行启用。宿主可以通过 Cordis 加载 `LiveCompactPlugin`，或用 `LiveCompactPolicy::new(config)` 构造策略。注册、归档与读权限属于宿主。
+
+## 接入约定
+
+- `preview(&IngressInput)` 只计算候选。宿主提供结果原文、经核实的前台退出码、估算函数（可用 `shenko_context_policy::estimate_tokens`）以及不可变归档地址。仅当原文已成功归档且可按该地址回读时，宿主才可替换文本，保留原始错误状态和非文本内容。无候选、写入失败或地址冲突均保留原文。`seq:42` 或 `42` 表示 `history.query` 的原始事件序号。使用 CAS 地址时需由宿主提供对应的 `context_read` 解析服务。
+- `workspace.read`、`media.read`、只读 PTC 等在 12000 tokens 起考虑预览。编辑、写入和历史回读排除在外。非读默认使用上游无定价卡时的相对价格 `[10, 1, 50]`、10 步携带和 0.1 回读先验，可经 `ingress` 配置覆盖。错误或非零退出至少保留到 8000 tokens。只有成功搜索或退出码确定为零的前台 shell 才能因窗口压力提前预览。宿主应排除中止、嵌套、封存或仍在执行的结果，不能把未知退出状态填成零。
+- `read_page` 只接收已经获准读取的内存字符串。行从 1 开始，列从 0 开始按 Unicode 标量计数。每页最多 500 行，每行最多 16000 个字符，含 JSON 开销不超过估算 3900 tokens。`query` 是在整行上匹配的字面量，超过 512 字符会返回 `invalid_query`。按 `next_offset` 和 `next_column` 续读，同行分片直接拼接，恢复不同原始行时用 LF 连接。
+- `LiveCompactConfig` 支持部分 JSON 配置。默认触发比例为 0.85，历史起点为 20000 tokens，一次选一个 1000 至 32000 tokens 的平衡区间，用户与系统正文不计入可节省量。默认保留最近 3 个已结束工具轮，`keep_rounds = 0` 可关闭此项。始终保留领先原文、系统项、末条用户消息、待处理或配对不完整的工具单元、独立思考字段和既有检查点。只对成功且独立的超长工具对使用 `Pointer`。
+- 文本扫描限定于一个候选区间，最多 256 个事件、512 KiB 正文，每次工具结果最多分析 16384 个不同的非空行。卡片上限 8000 字符，失败诊断共用 2400 字符。预算不足、需要截断关键证据、未决助手决策、未覆盖散文达到 20000 字符或占比达到 20% 时，返回 `NoReduction` 让注册表尝试其它策略。实际保留区仍超出硬预算时返回 `OverBudget`。前缀复用由窗口账本在提交时核算。
+
+## 来源与许可证
+
+以各文件的 SPDX 声明为准。`src/cut.rs`、`src/card.rs`、`src/plan.rs` 来源于 Merkyor 的 `plan.js`，沿用 [MIT](LICENSES/MIT.txt)。`src/ingress.rs`、`src/ingress_econ.rs` 和 `src/readback.rs` 分别改写自 `penro-ingress.js`、`penro-policy.js` 及其先验参数、`penro-vault.js`，沿用 [Apache-2.0](LICENSES/Apache-2.0.txt)，归属与修改见 [NOTICE](NOTICE)。其余新增 Rust 代码按 `MIT OR Apache-2.0` 提供。移植不包含上游宿主、存储、会话学习或模型压缩逻辑。
