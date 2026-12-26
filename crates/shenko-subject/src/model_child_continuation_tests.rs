@@ -74,6 +74,7 @@ async fn fresh_missing_answer_is_rejected_before_target_lookup() -> anyhow::Resu
 // 用真实委派和终态回执创建可续传任务，保留其冻结路由和剩余额度。
 async fn recorded_continuation(
     foreign: bool,
+    configure: impl FnOnce(&mut serde_json::Value),
 ) -> anyhow::Result<(std::path::PathBuf, SubjectLoopState, TaskRecord)> {
     let (dir, store, owner) = fixture();
     store.start_subject_dispatcher()?;
@@ -127,7 +128,9 @@ async fn recorded_continuation(
     let stop = CancellationToken::new();
     stop.cancel();
     execute_step(subject.step.step_no, &[], &mut subject, &stop).await?;
-    record_result(&store, &mut subject, &format!("[delegate] {args}"));
+    configure(&mut args);
+    let body = super::super::chat_body("", &[(&tool_name("model.child"), args)]);
+    super::super::record_result_with_response(&store, &mut subject, "", &body);
     assert_eq!(
         store.load_subject(subject.agent_id)?.1.state,
         SubjectStepState::ResultRecorded
@@ -135,9 +138,103 @@ async fn recorded_continuation(
     Ok((dir, subject, previous))
 }
 
+fn with_grant(args: &mut serde_json::Value) {
+    args["owner_answer"] = "继续核对".into();
+    args["reply_grant"] = serde_json::json!({
+        "target":{"schema_version":2,"channel":"qq","kind":"group","id":"12345","account":"qq:9"},
+        "allowed_message_types":["text"],"expires_at":chrono::Utc::now()+chrono::Duration::hours(1)
+    });
+}
+
+#[tokio::test]
+async fn contradictory_authored_account_still_requests_correction() -> anyhow::Result<()> {
+    let (_dir, mut subject, previous) = recorded_continuation(false, |args| {
+        with_grant(args);
+        args["reply_grant"]["account"] = "qq:10".into();
+    }).await?;
+    let original = subject.step.step_id;
+    let before = subject.store.model_child_budget_usage(previous.task_id)?;
+    assert!(execute_step(2, &[], &mut subject, &CancellationToken::new()).await?.is_none());
+    assert_eq!(subject.store.model_child_budget_usage(previous.task_id)?, before);
+    assert_replaced(&subject, original, "reply grant account contradicts")
+}
+
+#[tokio::test]
+async fn derived_reply_grant_conflicts_preserve_recorded_step_on_reopen() -> anyhow::Result<()> {
+    use shenko_types::subject::{DelegationIntent, ReplyGrant};
+    type Fault = fn(&mut DelegationIntent);
+    let extra: Fault = |intent| {
+        intent.reply_grant = Some(ReplyGrant {
+            grant_id: EntityId::new(), task_id: intent.intent_id,
+            target_provider: "qq".into(), target_account: "qq:9".into(),
+            target_conversation: "12345".into(), reply_to_event_id: EntityId::nil(),
+            allowed_message_types: vec!["text".into()],
+            expires_at: chrono::Utc::now() + chrono::Duration::hours(1),
+        });
+    };
+    let missing: Fault = |intent| intent.reply_grant = None;
+    let wrong_task: Fault = |intent| intent.reply_grant.as_mut().unwrap().task_id = EntityId::new();
+    let redirected: Fault = |intent| {
+        intent.reply_grant.as_mut().unwrap().target_conversation = "other".into();
+    };
+    let wrong_id: Fault = |intent| {
+        // 即使两个派生副本一致，也必须能由原任务和目标重新推导出授权标识。
+        let id = EntityId::new();
+        intent.reply_grant.as_mut().unwrap().grant_id = id;
+        intent.definition.as_mut().unwrap().input["reply_grant"]["grant_id"] = serde_json::json!(id);
+    };
+    for (granted, faults) in [
+        (false, &[extra][..]),
+        (true, &[missing, wrong_task, redirected, wrong_id][..]),
+    ] {
+        let (dir, subject, previous) = recorded_continuation(false, |args| {
+            if granted { with_grant(args); } else { args["owner_answer"] = "继续核对".into(); }
+        }).await?;
+        let agent = subject.agent_id;
+        let head = subject.head.clone();
+        let original = subject.step.clone();
+        let child = recorded_decision_output(&subject.store, &subject).controls[0].action_id;
+        let before = subject.store.model_child_budget_usage(previous.task_id)?;
+        drop(subject);
+        let reopen = || Store::open(dir.join("store.db"), dir.join("cas")).map(Arc::new);
+        let mut resumed = state(reopen()?, agent)?;
+        for &fault in faults {
+            let outcome = crate::loop_runner::S1_DELEGATION_FAULT.scope(
+                fault, execute_step(2, &[], &mut resumed, &CancellationToken::new()),
+            ).await;
+            drop(resumed);
+            let store = reopen()?;
+            resumed = state(store.clone(), agent)?;
+            assert!(matches!(outcome, Err(ShenkoError::Conflict(_))), "{outcome:?}, {:?}",
+                store.get_step(&head.branch_id, original.step_id)?.unwrap().state);
+            assert_eq!(serde_json::to_value(&resumed.head)?, serde_json::to_value(&head)?);
+            assert_eq!(serde_json::to_value(&resumed.step)?, serde_json::to_value(&original)?);
+            assert!(store.committed_intent(child)?.is_none());
+            assert!(store.get_task(child)?.is_none());
+            assert_eq!(store.external_task(previous.task_id)?.record_revision, previous.record_revision);
+            assert_eq!(store.model_child_budget_usage(previous.task_id)?, before);
+        }
+        // 同一原步去掉故障后能直接提交，避免由不相关的冲突让负例通过。
+        assert!(execute_step(2, &[], &mut resumed, &CancellationToken::new()).await?.is_some());
+        assert_eq!(resumed.head.committed_step_id, Some(original.step_id));
+        let committed = resumed.store.get_step(&head.branch_id, original.step_id)?.unwrap();
+        let decision: shenko_types::subject::StepDecision = serde_json::from_slice(
+            &read_sealed(&resumed.store, committed.decision_ref.as_ref().unwrap())?,
+        )?;
+        let grant = &decision.delegated_task_intents[0].reply_grant;
+        assert_eq!(grant.is_some(), granted);
+        if let Some(grant) = grant {
+            assert_eq!(grant.task_id, child);
+            assert_eq!(grant.target_account, "qq:9");
+            assert_eq!(grant.target_conversation, "12345");
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn store_s1_missing_answer_rolls_back_continuation() -> anyhow::Result<()> {
-    let (_dir, subject, previous) = recorded_continuation(false).await?;
+    let (_dir, subject, previous) = recorded_continuation(false, |_| {}).await?;
     let store = &subject.store;
     let before = store.model_child_continuation_remaining_budget(previous.task_id)?;
     let mut step = subject.step.clone();
@@ -214,7 +311,7 @@ async fn store_s1_missing_answer_rolls_back_continuation() -> anyhow::Result<()>
 #[tokio::test]
 async fn recorded_continuation_reopens_replaces_and_commits_correction() -> anyhow::Result<()> {
     for foreign in [false, true] {
-        let (dir, subject, previous) = recorded_continuation(foreign).await?;
+        let (dir, subject, previous) = recorded_continuation(foreign, |_| {}).await?;
         let agent = subject.agent_id;
         let original = subject.step.step_id;
         let seq = subject.step.step_no;
