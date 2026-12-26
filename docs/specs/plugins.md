@@ -461,18 +461,20 @@ IMAP/SMTP TLS 协议与 WASI `bash` 命令动词为 Shenko 提供独立可插拔
 <a id="github-cli-20261226"></a>
 ### 可插拔 GitHub CLI 插件包与私有内容保密觉察（`github`）
 
-`plugins/github/` 是一个遵循 `shenko.plugin.v1` 的独立工具与认知插件包，在不改动内核或数据库 schema 的前提下提供 GitHub CLI（`gh`）能力与私有内容边界觉察：
+`plugins/github/` v1.1.0 遵循 `shenko.plugin.v1`。主体可以自己查看登录状态，在 IM 或 WebUI 私聊中协助主人授权，无需 SSH 或预配凭据。包内工具和私有内容边界觉察均可独立于内核更新。
 
-- **工具面（零审批门控，完整保留主体自主性）**：
-  - `github.status/v1`（`effect: none`，shell 命令 `gh-status`）：只读检查 `gh` 可执行文件、版本、登录账号/权限范围（严格脱敏）与隔离凭据目录状态。
+- **工具面（零审批门控，完整保留主体自主性）**
+  - `github.status/v2`（`effect: none`，`gh-status`）检查 `gh` 可用性、登录账号和权限，返回 `config_dir`、`guest_config_dir`、`storage_scope` 和 `pending_login`。未登录或找不到 `gh` 时，`login_guide` 提供设备授权、私下设置 PAT 和在 `microvm` 插件的独立虚拟机中登录的说明。已登录时返回简要提示。
+  - 通过 `github.gh` 直接运行 `gh auth login --web`（也可用 `gh auth login` 或 `-w`）。默认使用 `github.com` 和 `https`，可指定 `--hostname`、`--scopes`、`--git-protocol`（`https` 或 `ssh`）和 `--expiring=false`。工具通过 PTY 启动 `gh auth login --web --insecure-storage`，在约 15 秒内返回 `verification_uri`、一次性 `user_code` 和 `ended: pending_user_authorization`，或给出脱敏错误。主体只在与主人的私聊中转告网址和代码，主人在浏览器批准后再查 `github.status`。插件仅在内存中跟踪一次登录，最多等待 15 分钟，新请求会结束上一次。`pending_login` 为 `null` 或包含主机、验证网址、代码、起止时间、状态（`pending`、`completed`、`failed`）和说明的对象。完成后清除代码，实际登录以 `gh auth status` 为准。
   - `github.read/v1`（`effect: none`，shell 命令 `gh-read`）：主体可直接调用的严格只读 `gh` 查询（仅放行只读子命令与无写入参数的 `GET`/`HEAD` `api` 调用，拒绝变更命令及 `--web`/`-w` 的显式布尔形式如 `--web=true`、`-w=1`，并提示改用 `github.gh`）。
-  - `github.gh/v1`（`effect: external`，shell 命令 `gh`）：完整 `gh` CLI 能力，以 `shell=False` 列表方式执行（支持 `args`/`argv`、按子命令转发仓库上下文——接受 `-R` 的命令追加 `-R`，`api`/`repo`/`search repos` 等不接受的经 `GH_REPO` 传递、受限于 `/home` 且拒绝 `..` 与符号链接的 `workdir`，其中 `<data-dir>/home` 本身在规范化前检查并拒绝符号链接、有界 `stdin` 与首尾截断输出）。
+  - `github.gh/v2`（`effect: external`，shell 命令 `gh`）：完整 `gh` CLI 能力，以 `shell=False` 列表方式执行（支持 `args`/`argv`、按子命令转发仓库上下文——接受 `-R` 的命令在首个 `--` 前或参数末尾插入 `-R <repo>`，`api`/`repo`/`search repos` 等不接受的经 `GH_REPO` 传递、受限于 `/home` 且拒绝 `..` 与符号链接的 `workdir`，其中 `<data-dir>/home` 本身在规范化前检查并拒绝符号链接、有界 `stdin` 与首尾截断输出）。
 - **凭据隔离、脱敏与私有仓库可见性标注（K9 知情权）**：
-  - 默认始终使用 `<data-dir>/plugins/github/data/gh-config`（`0700`）作为 `GH_CONFIG_DIR`，并支持插件数据目录下的 `token` 文件（`0600`）仅向 `gh` 子进程环境注入；除非在 `config.json` 中显式设置 `"use_host_config": true`，绝不静默回退到宿主 `~/.config/gh`。
-  - 所有输出与错误信息均自动擦除 `gh[pousr]_`、`github_pat_` 与已加载 token 原文；调用 `gh auth token` 不输出原始凭据，只返回凭据已隔离的说明。
-  - 对命中的 `[HOST/]OWNER/REPO` 做尽力而为的只读可见性探测与有界 TTL 缓存（保留有效 GitHub 主机名：`gh api --hostname <host>` 与含主机名的缓存键，非 `github.com` 主机在 `repo` 中以 `[HOST/]OWNER/REPO` 呈现，避免企业仓库被误判为同名公开仓库），同时检查 `repo list`/`search` 等 JSON 输出（在显示截断前对有界原始 stdout 流进行解析）中的私有标记；在返回结构中携带 `repo`、`visibility`、`contains_private`，并在涉及 `private`/`internal` 内容时附带客观的 `confidentiality_notice`（不拦截命令执行）。
+  - 默认 `GH_CONFIG_DIR` 为主体的 `<data-dir>/home/.config/gh`（`0700`，`wasm_home`），在 WASI 内显示为 `/home/.config/gh`。创建前逐段拒绝符号链接。`gh` 将 OAuth 凭据明文保存在该目录的 `hosts.yml`，须按私密文件保护。可选 `token`（`0600`）仅向 `gh` 子进程注入。若主人选择私下提供 classic 或 Fine-Grained PAT，可通过 `github.gh` 的 `args: "auth login --with-token"` 和 `stdin` 输入，或使用 `token` 文件。聊天和工具输入可能留存，优先使用设备授权。
+  - 当默认目录没有 `hosts.yml` 和 `token` 时，兼容读取 `SHENKO_PLUGIN_DATA/gh-config` 和 `SHENKO_PLUGIN_DATA/token`（`legacy_plugin_data`）。新登录默认直接写入主体家目录。插件数据下可选的 `config.json` 支持 `gh_bin`、`visibility_ttl_seconds`、限定在受管 `/home` 或插件数据目录内的 `config_dir`，仅显式 `use_host_config: true` 启用 `host_config`。在受管家目录之外，`guest_config_dir` 为 `null`。
+  - 工具输出、错误与镜头对 `gh[pousr]_`、`github_pat_`、已加载的 token 和 `hosts.yml` 中的 OAuth 凭据脱敏。`gh auth token` 只返回隔离说明，不输出凭据。
+  - 对命中的 `[HOST/]OWNER/REPO` 做尽力而为的只读可见性探测与有界 TTL 缓存（保留有效 GitHub 主机名：`gh api --hostname <host>` 与含主机名的缓存键，非 `github.com` 主机在 `repo` 中以 `[HOST/]OWNER/REPO` 呈现，避免企业仓库被误判为同名公开仓库），同时检查 `repo list`/`search` 等 JSON 输出（在显示截断前逐份解析有界原始 stdout 中的 JSON 文档，包括 `gh api --paginate` 的连续多页）中的私有标记；在返回结构中携带 `repo`、`visibility`、`contains_private`，并在涉及 `private`/`internal` 内容时附带客观的 `confidentiality_notice`（不拦截命令执行）。
 - **只读 WebUI 镜头与随包认知单元**：
-  - 提供只读 `GitHub` 镜头（展示 `gh` 状态、脱敏账号/权限范围、私有保密提醒与最近命令）。
+  - 提供只读 `GitHub` 镜头（展示 `gh` 状态、凭据目录、等待授权中的网址与一次性代码、脱敏账号/权限范围、私有保密提醒与最近命令）。
   - 随包提供可单独启停、可由主体修订的 `awareness.github-private-boundaries`（`plugins/github/cognition/github-private-boundaries.md`），引导主体在外部群聊、陌生私聊与公开 Issue/PR 中不外泄私有仓库名称与细节，同时避免对网页直聊中的 `user` 本人或公开仓库过度拒答。
 
 <a id="plugin-page"></a>
