@@ -75,6 +75,8 @@ sha2 = "0.10"
 
 # Snapcompact frame rendering
 png = "0.17"
+# Pure-Rust SVG rasterizer (no C/system binary dependency; works on Linux and Android).
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "raster-images"] }
 # GNU Unifont 15.1.05 glyphs (OFL-1.1 or GPL-2+ with font exception); crate MIT.
 unifont = "=1.1.0"
 

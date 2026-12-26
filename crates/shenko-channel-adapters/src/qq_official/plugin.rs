@@ -19,7 +19,9 @@ use shenko_types::capabilities::ChannelCapabilities;
 use shenko_types::channel::{
     AttachmentError, BoxFuture, ChannelAction, ChannelAttachment, ChannelDispatch, ChannelEnvelope,
     ChannelError, ChannelOperation, ChannelPlugin, ChannelReceipt, ChannelRegistry,
-    ChannelRegistryError, ReplyKind, ResolvedAttachment, ADMITTED_ATTACHMENT_LOCATOR, SUBJECT_FILE_LOCATOR,
+    ChannelRegistryError, ReplyKind, ResolvedAttachment, ADMITTED_ATTACHMENT_LOCATOR,
+    STORED_OBJECT_LOCATOR, SUBJECT_FILE_LOCATOR, is_stored_object_prefix,
+    parse_stored_object_digest,
 };
 use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
@@ -29,6 +31,7 @@ use crate::ingress::{SharedAdapterIngress, StoredAdapterEvent};
 
 use super::api::{MediaScope, QqApiError, QqOfficialApi};
 use super::config::QqOfficialConfig;
+use super::group_names::{GroupNameCache, group_name_from_label};
 use super::outbound::{OutboundScope, build_outbound};
 use super::events::{
     QQ_OFFICIAL_CHANNEL_ID, QQ_OFFICIAL_KIND_CHANNEL, QQ_OFFICIAL_KIND_GROUP,
@@ -513,6 +516,9 @@ pub struct QqOfficialChannel {
     /// retract addresses. The platform edits and retracts by message id, and
     /// the bot may only touch its own message.
     own: Arc<parking_lot::Mutex<std::collections::HashMap<String, OwnMessage>>>,
+    /// Bounded TTL cache resolving opaque group OpenIDs to human-readable
+    /// group names for staged message headers.
+    group_names: GroupNameCache,
 }
 
 fn rejected(detail: String) -> ChannelError {
@@ -548,7 +554,19 @@ impl QqOfficialChannel {
             replies,
             ledger,
             own: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
+            group_names: GroupNameCache::new(),
         }
+    }
+
+    /// Share a group-name cache with the gateway ingress session.
+    pub fn with_group_names(mut self, group_names: GroupNameCache) -> Self {
+        self.group_names = group_names;
+        self
+    }
+
+    /// The bounded TTL cache of resolved group names.
+    pub fn group_names(&self) -> &GroupNameCache {
+        &self.group_names
     }
 
     /// The message of this conversation the subject named by its short id.
@@ -597,6 +615,13 @@ impl QqOfficialChannel {
         } else if image.starts_with("/home/") {
             attachment.locator.kind = SUBJECT_FILE_LOCATOR.into();
             attachment.locator.path = Some(image.into());
+        } else if let Some(digest) = parse_stored_object_digest(image) {
+            attachment.locator.kind = STORED_OBJECT_LOCATOR.into();
+            attachment.locator.params = Some(json!({"digest": digest.0}));
+        } else if is_stored_object_prefix(image) {
+            return Err(rejected(
+                "对象编号无效：需要 blake3:<64位十六进制> 或 /objects/<64位十六进制>，消息未发送".into(),
+            ));
         } else {
             let named = self.named_message(conversation, image)?;
             let original = named.envelope.attachments.iter().find(|item| item.kind == "image")
@@ -889,8 +914,17 @@ impl ChannelPlugin for QqOfficialChannel {
 
     fn staged_text(&self, envelope: &ChannelEnvelope) -> String {
         let audience = envelope.reply_target.as_ref().map(|target| {
-            self.kinds().iter().find(|kind| kind.tag == target.kind)
-                .map_or(target.label.as_str(), |kind| kind.audience)
+            let base = self.kinds().iter().find(|kind| kind.tag == target.kind)
+                .map_or(target.label.as_str(), |kind| kind.audience);
+            if target.kind == QQ_OFFICIAL_KIND_GROUP
+                && let Some(name) = self
+                    .group_names
+                    .get(&target.id)
+                    .or_else(|| group_name_from_label(&target.label))
+            {
+                return format!("{base}「{name}」");
+            }
+            base.to_owned()
         });
         // The platform's own id is over a hundred characters long; the start
         // of the event id names the same message.
@@ -1060,6 +1094,7 @@ impl ChannelPlugin for QqOfficialChannel {
         let content = content.to_string();
         let own = Arc::clone(&self.own);
         let ledger = Arc::clone(&self.ledger);
+        let group_names = self.group_names.clone();
         let own_window = chrono::Duration::seconds(self.config.reply_window_seconds.max(1) as i64);
         Box::pin(async move {
             if dispatch.channel != QQ_OFFICIAL_CHANNEL_ID {
@@ -1252,7 +1287,15 @@ impl ChannelPlugin for QqOfficialChannel {
                             api.user_info(params["user_openid"].as_str().ok_or_else(unsupported)?)
                                 .await
                         }
-                        "group_info" => api.group_info(conversation).await,
+                        "group_info" => {
+                            let res = api.group_info(conversation).await;
+                            if let Ok(ref receipt) = res
+                                && receipt.accepted
+                            {
+                                group_names.observe_group_info(conversation, &receipt.raw);
+                            }
+                            res
+                        }
                         "bot_state" => api.group_bot_state(conversation).await,
                         "member_list" => {
                             api.group_members(

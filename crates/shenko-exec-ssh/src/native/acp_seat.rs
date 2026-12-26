@@ -310,7 +310,7 @@ impl NativeTaskHandler for SeatAcpHandler {
             role_revision: "native-seat-acp/1".into(),
             authority_refs: vec!["seat.acp.session/v1".into()],
             prompt_section: Some(
-                "seat.acp/v1 提供纯 ACP（优先 v2、兼容 v1 协商）长连接会话控制接口。通过 [delegate:seat.acp:1] 传入 {\"op\":\"open\"|\"resume\"|\"prompt\"|\"list_sessions\"|\"cancel\"|\"close\", ...}：open 需 command/cwd/seat_id(或 supersedes_seat_id)/lease_id/lease_epoch/fence_capability 及可选 mcp_servers；prompt 需 location_id/text 及可选 idempotency_key；resume 支持在现有 location_id 或新进程上续接 session_id；list_sessions/cancel/close 按 location_id 操作。与 seat.observe:1、seat.respond:1、seat.fleet:1 共享同一 SeatRuntime 与 v2 写者租约。unknown 表示传输/确认不确定，reconcile 只读原回执。"
+                "seat.acp/v1 提供纯 ACP（优先 v2、兼容 v1 协商）长连接会话控制接口。传入 {\"op\":\"open\"|\"resume\"|\"prompt\"|\"list_sessions\"|\"cancel\"|\"close\", ...}：open 需 command/cwd/seat_id(或 supersedes_seat_id)/lease_id/lease_epoch/fence_capability 及可选 mcp_servers；prompt 需 location_id/text 及可选 idempotency_key；resume 支持在现有 location_id 或新进程上续接 session_id；list_sessions/cancel/close 按 location_id 操作。与 seat.observe:1、seat.respond:1、seat.fleet:1 共享同一 SeatRuntime 与 v2 写者租约。unknown 表示传输/确认不确定，reconcile 只读原回执。"
                     .into(),
             ),
         })

@@ -39,6 +39,38 @@ class Media(unittest.TestCase):
             media.download("http://site.example/a.mp4", Path(home, "a"))
         self.assertEqual(connect.call_count, 1)
 
+    def test_look_image_reads_local_png_directly_and_rejects_svg(self):
+        import base64
+        import json
+        import struct
+        import zlib
+
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+        ihdr = struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0)
+        idat = zlib.compress(b"\x00" + b"\xff\x00\x00" * 2 + b"\x00" + b"\x00\xff\x00" * 2)
+        png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+        with tempfile.TemporaryDirectory() as home:
+            data_dir = Path(home) / "data"
+            data_dir.mkdir()
+            pic = Path(home) / "cat.png"
+            pic.write_bytes(png)
+            svg = Path(home) / "cat.svg"
+            svg.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>')
+
+            runner = media.Media(data_dir)
+            parts = runner.look_image(str(pic))
+            meta = json.loads(parts[0]["text"])
+            self.assertEqual(meta["mime"], "image/png")
+            self.assertEqual(meta["size"], [2, 2])
+            self.assertEqual(parts[1]["type"], "image")
+            self.assertEqual(base64.b64decode(parts[1]["data"]), png)
+
+            with self.assertRaisesRegex(Trouble, "svg2png"):
+                runner.look_image(str(svg))
+
 
 if __name__ == "__main__":
     unittest.main()

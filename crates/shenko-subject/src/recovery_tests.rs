@@ -2649,7 +2649,7 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     // own prompt: this test is about a fresh batch surviving a reopen, not
     // about a particular amount of history. The count is a fixture
     // parameter; the assertions below are the contract.
-    for index in 0..6 {
+    for index in 0..5 {
         store
             .append_subject_raw_fact(
                 &subject.head,
@@ -11773,6 +11773,88 @@ async fn participation_speak_accepts_post_listen_history_invitation_and_rejects_
 }
 
 #[tokio::test]
+async fn semantic_wait_start_rejection_discloses_active_wait_details() {
+    let (_dir, store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline().unwrap();
+    let mut subject = state(store.clone(), agent).unwrap().with_broker(handle);
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let open = tokio_util::sync::CancellationToken::new();
+
+    // Step 1: start an active semantic wait.
+    execute_step(1, &[], &mut subject, &cancelled).await.unwrap();
+    let body = chat_body(
+        "Starting wait.",
+        &[(
+            "semantic_wait",
+            serde_json::json!({
+                "action": "start",
+                "condition": "wait for tool result",
+                "max_wait_secs": 300,
+                "quiet": false,
+            }),
+        )],
+    );
+    record_result_with_response(&store, &mut subject, "Starting wait.", &body);
+    execute_step(1, &[], &mut subject, &open).await.unwrap();
+    let active = store.semantic_wait(agent).unwrap().expect("active wait committed");
+
+    // Step 2: attempting `start` again discloses wait_id, deadline/remaining secs, and valid actions.
+    execute_step(2, &[], &mut subject, &cancelled).await.unwrap();
+    let sealed = super::frozen_input(&store, &subject.step).unwrap();
+    let tools = crate::native_output::catalog(&subject).unwrap();
+    let ctx = crate::native_output::DecisionContext {
+        channels: &subject.channels,
+        wait: Some(active.wait_id),
+        events: &sealed.events,
+        store: &store,
+        source: &sealed.context.source,
+    };
+    let raw = store
+        .cas
+        .seal_object(b"Try duplicate start.", "text/plain", "fixture", "raw", 1)
+        .unwrap()
+        .object;
+    let outcome = shenko_types::subject::SubjectModelOutcome {
+        schema_version: 3,
+        request_id: EntityId::new(),
+        result_ref: raw.clone(),
+        stop_reason: "tool_use".into(),
+        tool_calls: vec![shenko_types::output::ProviderToolCall {
+            id: "call_dup_start".into(),
+            name: "semantic_wait".into(),
+            arguments: serde_json::json!({
+                "action": "start",
+                "condition": "second wait",
+                "max_wait_secs": 120,
+                "quiet": false,
+            })
+            .to_string(),
+        }],
+        raw_response: "{}".into(),
+        usage: None,
+    };
+    let parsed = crate::native_output::parse(
+        subject.step.step_id,
+        raw,
+        "Try duplicate start.",
+        &outcome,
+        &tools,
+        &ctx,
+        false,
+    )
+    .unwrap();
+    match &parsed.controls[0].action {
+        shenko_types::output::OutputAction::ToolError { reason } => {
+            assert!(reason.contains(&active.wait_id.to_string()), "{reason}");
+            assert!(reason.contains("剩余约"), "{reason}");
+            assert!(reason.contains("continue") && reason.contains("replace") && reason.contains("end"), "{reason}");
+        }
+        other => panic!("expected ToolError disclosing active wait, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn context_collect_hook_contributions_merge_seal_and_withdraw_on_s0() {
     use shenko_context_policy::contribution::{ContributionPayload, scope_wide};
     use shenko_kernel::hooks::{
@@ -11898,4 +11980,218 @@ async fn context_collect_hook_contributions_merge_seal_and_withdraw_on_s0() {
     .unwrap()
     .unwrap();
     assert!(after.contributions.is_empty());
+}
+
+#[tokio::test]
+async fn identity_tool_full_echo_provenance_history_and_restore_non_blocking() {
+    use shenko_types::cognition::{ConstitutionChapter, ConstitutionDecision};
+
+    let (_dir, store, agent) = fixture();
+    let genesis_identity =
+        shenko_identity::DefaultIdentityPolicy::genesis(agent, Some("青岚"));
+    let base = store.initialize_identity(&genesis_identity).unwrap();
+    let baseline = shenko_identity::DefaultIdentityPolicy::revise(
+        &base,
+        &[
+            shenko_types::identity::IdentityChange::Soul("保持清醒、诚实与善意。".into()),
+            shenko_types::identity::IdentityChange::Personality("温和直接".into()),
+        ],
+        shenko_types::identity::IdentitySource::Operator,
+    )
+    .unwrap();
+    store.append_identity(&baseline, base.revision).unwrap();
+
+    let mut subject = state(store.clone(), agent).unwrap();
+
+    // Verify 4-tier system_prompt section order:
+    // 1. Without constitution -> 3 sections, zero constitution text.
+    let without = super::stable_system_prompt_with_frame(
+        &subject,
+        None,
+        Some(&ConstitutionDecision::Absent),
+    );
+    let labels_without: Vec<&str> = without.sections.iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(labels_without, vec!["主体角色", "正文与工具", "身份"]);
+    assert!(!without.text.contains("## 已安装的宪法"));
+
+    // 2. With constitution -> 4 sections in exact order, constitution strictly ABOVE persona_section.
+    let sample_chapters = vec![ConstitutionChapter {
+        unit_id: "constitution.01-overview-and-hierarchy".into(),
+        revision: "0.1.0".into(),
+        title: "第一章：总纲".into(),
+        capability_card: "总纲卡片".into(),
+        body: "宪法正文。".into(),
+        pinned: true,
+    }];
+    let with = super::stable_system_prompt_with_frame(
+        &subject,
+        None,
+        Some(&ConstitutionDecision::Installed {
+            chapters: sample_chapters,
+        }),
+    );
+    let labels_with: Vec<&str> = with.sections.iter().map(|s| s.label.as_str()).collect();
+    assert_eq!(
+        labels_with,
+        vec!["主体角色", "正文与工具", "已安装的宪法", "身份"]
+    );
+    let const_pos = with.text.find("## 已安装的宪法").unwrap();
+    let persona_pos = with.text.find("## 你自己（身份 revision 2）").unwrap();
+    assert!(const_pos < persona_pos, "constitution must appear above persona_section");
+    assert!(
+        with.text[persona_pos..].contains("也不能覆盖或抵触上方已安装的宪法"),
+        "persona_section must state that identity does not override installed constitution"
+    );
+
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let open = tokio_util::sync::CancellationToken::new();
+
+    // Step 1: external group event arrives; subject calls legacy-shape `identity`
+    // update (`{"field":"soul","value":"..."}`) — MUST NOT be blocked by channel/sender,
+    // MUST record factual provenance, and MUST echo all three fields in tool_result.
+    let group_ev = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::json!({
+            "channel": "qq",
+            "audience": "group",
+            "id": "99002",
+            "text": "test non-blocking identity edit",
+        }),
+        created_at: chrono::Utc::now(),
+        source: "napcat".into(),
+    };
+    execute_step(1, std::slice::from_ref(&group_ev), &mut subject, &cancelled)
+        .await
+        .unwrap();
+    let update_body = chat_body(
+        "Updating soul.",
+        &[(
+            "identity",
+            serde_json::json!({
+                "field": "soul",
+                "value": "一条需要回退的临时灵魂内容。",
+            }),
+        )],
+    );
+    record_result_with_response(&store, &mut subject, "Updating soul.", &update_body);
+    execute_step(1, &[], &mut subject, &open).await.unwrap();
+
+    let after_update = store.latest_identity(agent).unwrap().unwrap();
+    assert_eq!(after_update.revision, 3);
+    assert_eq!(
+        after_update.soul.as_deref(),
+        Some("一条需要回退的临时灵魂内容。")
+    );
+    let prov = after_update
+        .provenance
+        .as_ref()
+        .expect("factual provenance recorded");
+    assert!(
+        prov.trigger_channels.iter().any(|c| c == "napcat:group"),
+        "trigger channels should record napcat:group: {:?}",
+        prov.trigger_channels
+    );
+    assert!(prov.trigger_event_ids.contains(&group_ev.event_id));
+
+    let session_id = EntityId(subject.head.branch_id.0);
+    let read_tool_results = || -> Vec<serde_json::Value> {
+        store
+            .session_events_range(session_id, 0, i64::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|ev| ev.event_type == "tool_result")
+            .map(|ev| serde_json::from_str::<serde_json::Value>(&ev.data).unwrap())
+            .collect()
+    };
+    let update_result = read_tool_results().pop().expect("update tool_result");
+    assert_eq!(update_result["evidence"]["op"], serde_json::json!("update"));
+    assert_eq!(
+        update_result["evidence"]["changed_fields"],
+        serde_json::json!(["soul"])
+    );
+    assert_eq!(
+        update_result["evidence"]["current"]["name"],
+        serde_json::json!("青岚")
+    );
+    assert_eq!(
+        update_result["evidence"]["current"]["soul"],
+        serde_json::json!("一条需要回退的临时灵魂内容。")
+    );
+    assert_eq!(
+        update_result["evidence"]["current"]["personality"],
+        serde_json::json!("温和直接")
+    );
+
+    // Step 2: `op: "history"` is read-only (does not bump revision) and returns
+    // full current snapshot + history with provenance.
+    execute_step(2, &[], &mut subject, &cancelled).await.unwrap();
+    let history_body = chat_body(
+        "Inspecting identity history.",
+        &[("identity", serde_json::json!({ "op": "history", "limit": 10 }))],
+    );
+    record_result_with_response(
+        &store,
+        &mut subject,
+        "Inspecting identity history.",
+        &history_body,
+    );
+    execute_step(2, &[], &mut subject, &open).await.unwrap();
+    assert_eq!(store.latest_identity(agent).unwrap().unwrap().revision, 3);
+    let history_result = read_tool_results().pop().expect("history tool_result");
+    assert_eq!(
+        history_result["evidence"]["op"],
+        serde_json::json!("history")
+    );
+    assert_eq!(
+        history_result["evidence"]["total_revisions"],
+        serde_json::json!(3)
+    );
+    assert_eq!(
+        history_result["evidence"]["history"].as_array().unwrap().len(),
+        3
+    );
+
+    // Step 3: `op: "restore"` to revision 2 appends revision 4 monotonically,
+    // restores baseline soul, records `restored_from_revision: 2`, and echoes all 3 fields.
+    execute_step(3, &[], &mut subject, &cancelled).await.unwrap();
+    let restore_body = chat_body(
+        "Restoring identity to revision 2.",
+        &[("identity", serde_json::json!({ "op": "restore", "target_revision": 2 }))],
+    );
+    record_result_with_response(
+        &store,
+        &mut subject,
+        "Restoring identity to revision 2.",
+        &restore_body,
+    );
+    execute_step(3, &[], &mut subject, &open).await.unwrap();
+    let restored = store.latest_identity(agent).unwrap().unwrap();
+    assert_eq!(restored.revision, 4);
+    assert_eq!(restored.soul.as_deref(), Some("保持清醒、诚实与善意。"));
+    assert_eq!(
+        restored
+            .provenance
+            .as_ref()
+            .and_then(|p| p.restored_from_revision),
+        Some(2)
+    );
+    let restore_result = read_tool_results().pop().expect("restore tool_result");
+    assert_eq!(
+        restore_result["evidence"]["op"],
+        serde_json::json!("restore")
+    );
+    assert_eq!(
+        restore_result["evidence"]["changed_fields"],
+        serde_json::json!(["soul"])
+    );
+    assert_eq!(
+        restore_result["evidence"]["current"]["soul"],
+        serde_json::json!("保持清醒、诚实与善意。")
+    );
+    assert_eq!(
+        restore_result["evidence"]["current"]["personality"],
+        serde_json::json!("温和直接")
+    );
 }

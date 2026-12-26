@@ -425,54 +425,73 @@ fn plugin_cognition_namespace_discovers_toggles_and_customizes_units() -> Result
     std::fs::create_dir_all(&root)?;
     let store = Arc::new(Store::open(root.join("shenko.db"), root.join("cas"))?);
     let installed = crate::plugins::install_default_plugins(&root, &store)?;
-    ensure!(installed == vec!["values-compass".to_string()]);
+    ensure!(installed == vec!["shenko-constitution".to_string()]);
 
     let service = ConfigService::new(Arc::clone(&store));
     register_bootstrap_cognition_namespace(&service, &store, &root);
+    service.register(Arc::new(SubjectRuntimeNamespace::open(Arc::clone(&store))));
+
+    let mode_before = service.read(SUBJECT_NAMESPACE, CONSTITUTION_MODE_KEY)?;
+    ensure!(mode_before.current_value == Some(json!("auto")));
+    let mode_layered = service.apply(request(
+        SUBJECT_NAMESPACE,
+        CONSTITUTION_MODE_KEY,
+        json!("layered"),
+        0,
+    ))?;
+    ensure!(mode_layered.change.state == "applied");
+    ensure!(
+        service.read(SUBJECT_NAMESPACE, CONSTITUTION_MODE_KEY)?.current_value
+            == Some(json!("layered"))
+    );
 
     let ns = service
         .discover()
         .into_iter()
         .find(|ns| ns.namespace == PLUGIN_COGNITION_NAMESPACE)
         .context("shenko.plugin-cognition namespace must be discoverable")?;
-    ensure!(ns.logical_keys.iter().any(|k| k == "awareness.own-dignity"));
+    ensure!(ns.logical_keys.iter().any(|k| k == "constitution.01-overview-and-hierarchy"));
 
-    let before = service.read(PLUGIN_COGNITION_NAMESPACE, "awareness.own-dignity")?;
+    let before = service.read(PLUGIN_COGNITION_NAMESPACE, "constitution.01-overview-and-hierarchy")?;
     ensure!(before.current_value.as_ref().and_then(|v| v["enabled"].as_bool()) == Some(true));
 
-    // Toggle unit off during bootstrap customization.
+    // Toggle chapter off during bootstrap customization.
     let disabled = service.apply(request(
         PLUGIN_COGNITION_NAMESPACE,
-        "awareness.own-dignity",
+        "constitution.01-overview-and-hierarchy",
         json!({ "enabled": false }),
         0,
     ))?;
     ensure!(disabled.change.state == "applied");
-    let after_disable = service.read(PLUGIN_COGNITION_NAMESPACE, "awareness.own-dignity")?;
+    let after_disable = service.read(PLUGIN_COGNITION_NAMESPACE, "constitution.01-overview-and-hierarchy")?;
     ensure!(after_disable.current_value.as_ref().and_then(|v| v["enabled"].as_bool()) == Some(false));
 
-    // Customize title, card, and body and re-enable; preserves immutable history.
+    // Customize title, card, and body and re-enable; preserves immutable history and `provides`.
     let customized = service.apply(request(
         PLUGIN_COGNITION_NAMESPACE,
-        "awareness.own-dignity",
+        "constitution.01-overview-and-hierarchy",
         json!({
             "enabled": true,
-            "title": "自定义尊严边界",
-            "capability_card": "用户自定义的尊严觉察卡片。",
-            "body": "这是用户在引导阶段改写的反思正文。"
+            "title": "自定义总纲章节",
+            "capability_card": "用户自定义的宪法总纲卡片。",
+            "body": "这是用户在引导阶段改写的宪法总纲正文。"
         }),
         1,
     ))?;
     ensure!(customized.change.state == "applied");
-    let after_edit = service.read(PLUGIN_COGNITION_NAMESPACE, "awareness.own-dignity")?;
+    let after_edit = service.read(PLUGIN_COGNITION_NAMESPACE, "constitution.01-overview-and-hierarchy")?;
     let current = after_edit.current_value.context("current value present")?;
     ensure!(current["enabled"] == json!(true));
-    ensure!(current["title"] == json!("自定义尊严边界"));
+    ensure!(current["title"] == json!("自定义总纲章节"));
     ensure!(current["revision"] == json!("custom-r2"));
 
     let node = Arc::new(parking_lot::Mutex::new(crate::node_sync::open_node(&root, &store)?));
     let catalog = shenko_awareness_core::CognitionCatalog::new(node);
-    ensure!(catalog.versions("awareness.own-dignity")?.len() >= 2, "original bundled version must be retained");
+    ensure!(catalog.versions("constitution.01-overview-and-hierarchy")?.len() >= 2, "original bundled version must be retained");
+    let chapters = catalog.constitution_chapters()?;
+    let edited = chapters.iter().find(|c| c.unit_id == "constitution.01-overview-and-hierarchy").context("customized chapter must keep cap.subject-constitution")?;
+    ensure!(edited.pinned, "customized pinned chapter must keep cap.subject-constitution.pinned");
+    ensure!(edited.title == "自定义总纲章节");
 
     drop(catalog);
     drop(service);

@@ -32,6 +32,7 @@ fn the_capability_table_only_lists_reachable_actions() {
     let capabilities = plugin.capabilities();
     assert!(capabilities.direct, "private chats are reachable");
     assert!(capabilities.group, "group chats are reachable");
+    assert!(capabilities.send_image, "image sending is supported");
     assert!(capabilities.attachments, "the plugin resolves what it receives");
     assert!(capabilities.proactive, "the platform accepts an unsolicited send");
     assert!(!capabilities.edit, "this plugin never edits a message");
@@ -72,6 +73,27 @@ fn a_declared_action_describes_to_a_real_platform_action() {
         assert_eq!(dispatch.action, ChannelAction::Send);
         assert_eq!(dispatch.platform_action, action);
         assert_eq!(dispatch.account, plugin.account_scope());
+    }
+    let hex = "b".repeat(64);
+    for (img, expected_kind) in [
+        ("https://example.com/p.png", "url"),
+        ("/home/cat.svg", shenko_types::channel::SUBJECT_FILE_LOCATOR),
+        (&format!("blake3:{hex}"), shenko_types::channel::STORED_OBJECT_LOCATOR),
+        (&format!("/objects/{hex}"), shenko_types::channel::STORED_OBJECT_LOCATOR),
+        ("998877", "onebot_message_image"),
+    ] {
+        let target = PublicationTarget::new(QQ_CHANNEL_ID, "group", "12345", plugin.account_scope())
+            .with_scope(None, Some("12345".into()))
+            .with_image(Some(img.into()));
+        let dispatch = plugin.describe(&target, "").unwrap();
+        assert_eq!(dispatch.attachments.len(), 1);
+        assert_eq!(dispatch.attachments[0].locator.kind, expected_kind, "{img}");
+    }
+    for bad in ["blake3:bad", "/objects/../etc/passwd", "not-a-valid-source"] {
+        let target = PublicationTarget::new(QQ_CHANNEL_ID, "group", "12345", plugin.account_scope())
+            .with_scope(None, Some("12345".into()))
+            .with_image(Some(bad.into()));
+        assert!(plugin.describe(&target, "").is_err(), "{bad}");
     }
 }
 

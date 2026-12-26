@@ -19,11 +19,12 @@ use shenko_store::subject_request::{InferenceReselection, SubjectRequestAttempt,
 use shenko_types::commit::CommitRef;
 use shenko_types::cognition::{
     CAP_ATTENTION_POLICY, CAP_IDLE_PERCEPTION, CAP_SUBJECT_FRAME, CapabilityDecision,
-    CognitionProjection,
+    CognitionProjection, ConstitutionChapter, ConstitutionDecision, ConstitutionProjectionMode,
 };
 use shenko_types::error::{ErrorScope, ProtocolError, RetryStrategy, ShenkoError};
 use shenko_types::identity::{
-    IdentityIntent, IdentityOutcome, IdentityProfile, IdentityReceipt, IdentitySource,
+    IdentityIntent, IdentityOutcome, IdentityProfile, IdentityProvenance, IdentityReceipt,
+    IdentitySource,
 };
 use shenko_types::ids::{EntityId, LedgerSeq, RecordRevision};
 use shenko_types::inbox::InboxEvent;
@@ -1101,6 +1102,10 @@ pub struct SubjectLoopState {
     pub(super) context_preparer_watchdog: crate::observability::ContextPreparerWatchdog,
     pub(super) context_preparer_backoff: std::time::Duration,
     pub(super) recent_rounds: crate::own_time::RecentRounds,
+    /// Optional explicit override for constitution projection mode. When `None`,
+    /// the subject reads the latest adopted `shenko.subject/constitution_mode`
+    /// configuration from Store and defaults to `Auto`.
+    pub(super) constitution_mode: Option<ConstitutionProjectionMode>,
     /// Set by a committed step that chose to be quiet, for that wait only.
     pub(super) quiet: Option<crate::own_time::Quiet>,
 }
@@ -1207,6 +1212,7 @@ impl SubjectLoopState {
             context_preparer_watchdog: crate::observability::ContextPreparerWatchdog::from_env(),
             context_preparer_backoff: std::time::Duration::ZERO,
             recent_rounds: crate::own_time::RecentRounds::default(),
+            constitution_mode: None,
             quiet: None,
         };
         state.refresh_contributions()?;
@@ -1288,6 +1294,42 @@ impl SubjectLoopState {
     pub fn with_hooks(mut self, registry: Arc<HookRegistry>) -> Self {
         self.hooks = Some(registry);
         self
+    }
+
+    /// Override how installed constitution chapters are projected into the
+    /// static `system_prompt` prefix (`auto`, `full`, or `layered`).
+    pub fn with_constitution_mode(mut self, mode: ConstitutionProjectionMode) -> Self {
+        self.constitution_mode = Some(mode);
+        self
+    }
+
+    pub(super) fn effective_constitution_mode(&self) -> ConstitutionProjectionMode {
+        if let Some(mode) = self.constitution_mode {
+            return mode;
+        }
+        let Ok(adoptions) = self.store.config_adoptions("shenko.subject", "constitution_mode") else {
+            return ConstitutionProjectionMode::Auto;
+        };
+        let Some(adoption) = adoptions
+            .into_iter()
+            .find(|a| a.consumer_id == "shenko-subject.constitution")
+        else {
+            return ConstitutionProjectionMode::Auto;
+        };
+        let Ok(Some(change)) = self.store.config_change_at_revision(
+            "shenko.subject",
+            "constitution_mode",
+            adoption.adopted_revision,
+        ) else {
+            return ConstitutionProjectionMode::Auto;
+        };
+        let Some(reference) = change.desired_patch_ref.as_ref() else {
+            return ConstitutionProjectionMode::Auto;
+        };
+        let Ok(bytes) = self.store.cas.read_object(&reference.digest) else {
+            return ConstitutionProjectionMode::Auto;
+        };
+        serde_json::from_slice::<ConstitutionProjectionMode>(&bytes).unwrap_or_default()
     }
 
     /// Attach the plugin-provided cognition read model. Every installed unit's
@@ -1982,6 +2024,41 @@ fn journal_subject_loop_error(
     );
 }
 
+/// Record lightweight factual trigger provenance for an identity revision:
+/// which input channels/sources were selected in the authoring step and any
+/// restored revision number. Purely factual metadata; never blocks edits.
+fn step_identity_provenance(
+    events: &[InboxEvent],
+    restored_from_revision: Option<u64>,
+) -> IdentityProvenance {
+    let mut channels = std::collections::BTreeSet::new();
+    let mut event_ids = Vec::with_capacity(events.len());
+    for event in events {
+        event_ids.push(event.event_id);
+        let audience = event
+            .payload
+            .get("audience")
+            .or_else(|| event.payload.get("kind"))
+            .and_then(|v| v.as_str());
+        match audience {
+            Some(aud) if !aud.trim().is_empty() => {
+                channels.insert(format!("{}:{}", event.source, aud.trim()));
+            }
+            _ => {
+                channels.insert(event.source.clone());
+            }
+        }
+    }
+    if channels.is_empty() {
+        channels.insert("idle".to_string());
+    }
+    IdentityProvenance {
+        trigger_channels: channels.into_iter().collect(),
+        trigger_event_ids: event_ids,
+        restored_from_revision,
+    }
+}
+
 /// The engineering default: one subject step selects at most this
 /// many input events (live wake and durable drain together).
 const MAX_STEP_EVENTS: usize = 64;
@@ -2049,26 +2126,121 @@ impl SystemPrompt {
 }
 
 pub(super) fn stable_system_prompt(state: &SubjectLoopState) -> SystemPrompt {
-    stable_system_prompt_with_frame(state, None)
+    stable_system_prompt_with_frame(state, None, None)
 }
 
-/// The stable prefix with the subject's own role frame. The frame is content,
-/// not a compiled constant: the installed unit that provides
-/// `cap.subject-frame` speaks for the subject, and the subject may revise it.
-/// The compiled text stays as the fallback when nothing provides the
-/// capability or when two distinct units both provide it (ambiguity is
-/// reported, not silently resolved).
+/// Render installed constitution chapters for the static prefix of
+/// `system_prompt` immediately above `persona_section`.
+///
+/// Returns `None` when `chapters` is empty so the constitution slot is
+/// completely omitted when no constitution unit is installed or enabled
+/// (zero hardcoded morality in kernel).
+pub fn render_constitution_section(
+    chapters: &[ConstitutionChapter],
+    mode: ConstitutionProjectionMode,
+    max_context_tokens: Option<u32>,
+) -> Option<(String, String)> {
+    if chapters.is_empty() {
+        return None;
+    }
+    let estimated_full_tokens = chapters
+        .iter()
+        .map(|chapter| shenko_context_policy::estimate_tokens(&chapter.body).saturating_add(32))
+        .fold(0_u32, u32::saturating_add);
+    let use_full = match mode {
+        ConstitutionProjectionMode::Full => true,
+        ConstitutionProjectionMode::Layered => false,
+        ConstitutionProjectionMode::Auto => match max_context_tokens {
+            None => true,
+            Some(window) if window < 32_768 => false,
+            Some(window) => estimated_full_tokens <= window / 3,
+        },
+    };
+    let mut text = String::new();
+    if use_full {
+        text.push_str("## 已安装的宪法\n");
+        for chapter in chapters {
+            text.push_str(&format!(
+                "\n### {}（{}@{}）\n{}\n",
+                chapter.title,
+                chapter.unit_id,
+                chapter.revision,
+                chapter.body.trim(),
+            ));
+        }
+        let source = format!(
+            "cap.subject-constitution · full ({} chapters)",
+            chapters.len()
+        );
+        Some((source, text.trim_end().to_owned()))
+    } else {
+        text.push_str("## 已安装的宪法（分层投影：核心章节全文 + 完整章节索引）\n");
+        let has_pinned = chapters.iter().any(|chapter| chapter.pinned);
+        for (idx, chapter) in chapters.iter().enumerate() {
+            if chapter.pinned || (!has_pinned && idx == 0) {
+                text.push_str(&format!(
+                    "\n### {}（{}@{}）\n{}\n",
+                    chapter.title,
+                    chapter.unit_id,
+                    chapter.revision,
+                    chapter.body.trim(),
+                ));
+            }
+        }
+        text.push_str(
+            "\n### 完整宪法章节索引（按需使用 cognition.unit.read 读取各章全文）\n",
+        );
+        for chapter in chapters {
+            let marker = if chapter.pinned { " [已展开]" } else { "" };
+            text.push_str(&format!(
+                "- {}（{}@{}）{}：{}\n",
+                chapter.title,
+                chapter.unit_id,
+                chapter.revision,
+                marker,
+                chapter.capability_card.trim(),
+            ));
+        }
+        let source = format!(
+            "cap.subject-constitution · layered ({} chapters)",
+            chapters.len()
+        );
+        Some((source, text.trim_end().to_owned()))
+    }
+}
+
+/// The stable prefix with the subject's own role frame and optional installed
+/// constitution slot. Exact section order:
+/// 1. `主体角色` (`SUBJECT_CONTRACT` / `cap.subject-frame`)
+/// 2. `正文与工具` (`native_output::CONTRACT`)
+/// 3. `[OPTIONAL] 已安装的宪法` (omitted when no constitution unit is enabled)
+/// 4. `身份` (`persona_section`: `name` / `soul` / `personality`)
 pub(super) fn stable_system_prompt_with_frame(
     state: &SubjectLoopState,
-    decision: Option<&CapabilityDecision>,
+    frame_decision: Option<&CapabilityDecision>,
+    constitution_decision: Option<&ConstitutionDecision>,
 ) -> SystemPrompt {
-    let (source, frame) = state.subject_frame_with(decision).unwrap_or_else(||
+    let (source, frame) = state.subject_frame_with(frame_decision).unwrap_or_else(||
         ("shenko-subject · SUBJECT_CONTRACT".into(), SUBJECT_CONTRACT.into()));
     let mut prompt = SystemPrompt { text: frame, sections: Vec::new() };
     prompt.finish_section("主体角色", source);
     prompt.text.push_str("\n\n");
     prompt.text.push_str(crate::native_output::CONTRACT);
     prompt.finish_section("正文与工具", "shenko-subject · native_output");
+    if let Some(ConstitutionDecision::Installed { chapters }) = constitution_decision {
+        let mode = state.effective_constitution_mode();
+        let max_context = state
+            .context_model_capabilities()
+            .as_ref()
+            .and_then(|caps| caps.max_context_tokens);
+        if let Some((constitution_source, rendered)) =
+            render_constitution_section(chapters, mode, max_context)
+        {
+            prompt.text.push_str("\n\n");
+            prompt.text.push_str(&rendered);
+            prompt.finish_section("已安装的宪法", constitution_source);
+        }
+    }
     if let Some(identity) = &state.identity {
         prompt.text.push_str("\n\n");
         prompt.text.push_str(&state.identity_service.persona_section(identity));
@@ -3560,6 +3732,7 @@ async fn execute_step_with_hooks(
     let mut policy_intents = vec![];
     let mut identity_changes = vec![];
     let mut identity_action_ids = vec![];
+    let mut identity_restore: Option<(EntityId, u64)> = None;
     let mut disposition_specs = vec![];
     let mut obligation_intents: Vec<PendingObligation> = vec![];
     let mut dialogue_intents: Vec<DialogueIntent> = vec![];
@@ -3621,6 +3794,9 @@ async fn execute_step_with_hooks(
             OutputAction::Identity { change } => {
                 identity_changes.push(change.clone());
                 identity_action_ids.push(control.action_id);
+            }
+            OutputAction::IdentityRestore { target_revision } => {
+                identity_restore = Some((control.action_id, *target_revision));
             }
             OutputAction::SemanticWait { change, .. } => {
                 policy_intents.push(PolicyIntent {
@@ -3740,7 +3916,35 @@ async fn execute_step_with_hooks(
             _ => {}
         }
     }
-    let identity_intent = if identity_changes.is_empty() {
+    let identity_intent = if let Some((action_id, target_revision)) = identity_restore {
+        let current = input_identity.as_ref().ok_or_else(|| {
+            ShenkoError::conflict("identity restore requires initialized S0 profile")
+        })?;
+        let target = store
+            .identity_at_revision(state.agent_id, target_revision)?
+            .ok_or_else(|| {
+                ShenkoError::conflict(format!(
+                    "identity restore target revision {target_revision} does not exist"
+                ))
+            })?;
+        let provenance = step_identity_provenance(&input.events, Some(target_revision));
+        shenko_identity::DefaultIdentityPolicy::restore_to(
+            current,
+            &target,
+            IdentitySource::Subject {
+                step_id,
+                step_no: seq,
+            },
+            Some(provenance),
+        )
+        .map(|proposed| IdentityIntent {
+            intent_id: action_id,
+            action_ids: vec![action_id],
+            expected_revision: current.revision,
+            provider_revision: state.identity_service.revision().into(),
+            proposed,
+        })
+    } else if identity_changes.is_empty() {
         None
     } else {
         let current = input_identity.as_ref().ok_or_else(|| {
@@ -3756,12 +3960,15 @@ async fn execute_step_with_hooks(
                     step_no: seq,
                 },
             )
-            .map(|proposed| IdentityIntent {
-                intent_id: identity_action_ids[0],
-                action_ids: identity_action_ids,
-                expected_revision: current.revision,
-                provider_revision: state.identity_service.revision().into(),
-                proposed,
+            .map(|mut proposed| {
+                proposed.provenance = Some(step_identity_provenance(&input.events, None));
+                IdentityIntent {
+                    intent_id: identity_action_ids[0],
+                    action_ids: identity_action_ids,
+                    expected_revision: current.revision,
+                    provider_revision: state.identity_service.revision().into(),
+                    proposed,
+                }
             })
     };
 
