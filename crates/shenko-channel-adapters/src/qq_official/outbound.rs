@@ -193,14 +193,6 @@ pub fn build_outbound_with_options(
         }
     }
 
-    if prepend_mention_all && let Some(markup) = scope.mention_all_markup() {
-        text = if text.is_empty() {
-            markup.to_string()
-        } else {
-            format!("{markup} {text}")
-        };
-    }
-
     // A body that mentions somebody (or everyone) is sent as text: the
     // platform documents mention markup for message CONTENT (`msg_type: 0`),
     // and the Markdown document does not carry it, so a mention inside a
@@ -226,7 +218,17 @@ pub fn build_outbound_with_options(
         },
         None => OfficialOutbound {
             msg_type: 0,
-            content: downgrade_markdown(&text),
+            content: {
+                // 围栏必须位于行首，先降级正文，再添加全体提及。
+                let mut content = downgrade_markdown(&text);
+                if prepend_mention_all && let Some(markup) = scope.mention_all_markup() {
+                    if !content.is_empty() {
+                        content.insert(0, ' ');
+                    }
+                    content.insert_str(0, markup);
+                }
+                content
+            },
             markdown: None,
             quote,
             mentions,
@@ -606,6 +608,11 @@ mod tests {
             explicit.wire_body()["content"],
             "<qqbot-at-everyone /> 重要 明天九点开会"
         );
+
+        let fenced = "```rust\nlet sample = \"**raw**\";\n```\n**结束**";
+        let expected = "<qqbot-at-everyone /> let sample = \"**raw**\";\n结束";
+        assert_eq!(build_outbound_with_options(fenced, OutboundScope::Group, true).content, expected);
+        assert_eq!(caption_with_options(fenced, OutboundScope::Group, true), expected);
 
         // Inline leading @all / @everyone / @全体成员 (case-insensitive) normalize cleanly without duplication.
         for (input, flag) in [

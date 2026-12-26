@@ -11,7 +11,10 @@ use crate::notes::NoteSource;
 /// and [`Projected::WorkingNote`](crate::Projected::WorkingNote). A strategy
 /// compiled against version 4 matches window entries exhaustively and would
 /// silently drop the new form, so the contract had to move.
-pub const CONTRACT_VERSION: u32 = 5;
+///
+/// Version 6 requires ContextInput::reserved alongside the selection target.
+/// This changes plugin construction only, leaving committed bodies intact.
+pub const CONTRACT_VERSION: u32 = 6;
 
 /// Body format version of a committed window (the store keeps the body
 /// opaquely). A body written by an older version still decodes; a body
@@ -118,6 +121,9 @@ pub struct WindowBase {
 pub struct ContextInput<'a> {
     pub base: WindowBase,
     pub items: &'a [HistoryItem],
+    /// Hard room after reserving non-history material. The selection target
+    /// in `caps` may be smaller on subsequent preparation rounds.
+    pub reserved: &'a ModelCaps,
     pub caps: &'a ModelCaps,
     pub used_tokens: u32,
     /// Whether this preparation answers an explicit request for a new window

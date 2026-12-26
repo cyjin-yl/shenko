@@ -172,8 +172,7 @@ impl SnapCompact {
     /// frame stays legible and names what it could not draw, so a few emoji
     /// in an old record never make the record unreadable. Only a record that
     /// is *mostly* glyph-less is refused, by the per-record ratio in `flush`.
-    fn archive_text(&self, items: &[HistoryItem], truncated: &mut u64, substituted: &mut u64) -> String {
-        let mut out = String::new();
+    fn archive_text(&self, items: &[HistoryItem], grid: &mut render::Grid<'_>, cost: &mut CostReport) -> Result<(), render::LayoutError> {
         for item in items {
             let (label, limit) = match &item.kind {
                 ItemKind::System => ("system".to_string(), usize::MAX),
@@ -191,32 +190,32 @@ impl SnapCompact {
                 }
                 ItemKind::Other { event_type, role } => (format!("{event_type} (role={role})"), usize::MAX),
             };
-            let mut normalized = String::new();
-            let mut substituted_positions = Vec::new();
+            grid.extend(&format!("[#{} {label}] ", item.at.seq))?;
+            // Count even the discarded suffix for provenance, but never
+            // allocate its normalized copy or a list of marker positions.
+            let mut total = 0usize;
             for c in item.text.chars() {
-                if c == '\n' || (!c.is_control() && render::has_glyph(c)) {
-                    normalized.push(c);
-                } else if !c.is_control() {
-                    substituted_positions.push(normalized.chars().count());
-                    normalized.push_str(&render::escape(c));
+                if !c.is_control() && !render::has_glyph(c) {
+                    let marker = render::escape(c);
+                    if total < limit {
+                        cost.unrenderable_chars += 1;
+                        grid.extend(&marker[..marker.len().min(limit - total)])?;
+                    }
+                    total += marker.len();
                 } else {
-                    normalized.push(' ');
+                    if total < limit {
+                        grid.push(if c != '\n' && c.is_control() { ' ' } else { c })?;
+                    }
+                    total += 1;
                 }
             }
-            let total = normalized.chars().count();
-            out.push_str(&format!("[#{} {label}] ", item.at.seq));
-            let kept = total.min(limit);
-            *substituted += substituted_positions.iter().take_while(|position| **position < kept).count() as u64;
             if total > limit {
-                out.extend(normalized.chars().take(limit));
-                out.push_str(&format!(" …[{} chars truncated]", total - limit));
-                *truncated += (total - limit) as u64;
-            } else {
-                out.push_str(&normalized);
+                grid.extend(&format!(" …[{} chars truncated]", total - limit))?;
+                cost.truncated_chars += (total - limit) as u64;
             }
-            out.push('\n');
+            grid.push('\n')?;
         }
-        out
+        Ok(())
     }
 }
 
@@ -258,6 +257,8 @@ impl ContextPolicy for SnapCompact {
                 input.caps.model_id
             )));
         };
+        let room = input.reserved.image_request_context()
+            .ok_or_else(|| PolicyError::Unavailable("no reserved image context".into()))?;
         let items = input.items;
         let units = units(items);
         let unresolved = unresolved_calls(items);
@@ -289,26 +290,48 @@ impl ContextPolicy for SnapCompact {
         }
 
         let started = Instant::now();
-        let mut entries = Vec::new();
-        let mut derivatives = Vec::new();
+        // Account for all retained units before any image work. The target
+        // guides tail selection; the hard reservation bounds the entire cut.
+        let keep = |index: usize, unit: &std::ops::Range<usize>| {
+            index < head_end || index >= tail_start
+                || unit_is_unfinished(&items[unit.clone()], &unresolved)
+        };
+        let mut charged = units.iter().enumerate().filter(|(i, u)| keep(*i, u))
+            .fold(0u32, |sum, (_, unit)| sum.saturating_add(tokens_of(unit)));
         let mut cost = CostReport::default();
-        let mut span: Vec<usize> = Vec::new();
-        let flush = |span: &mut Vec<usize>,
-                         entries: &mut Vec<WindowEntry>,
-                         derivatives: &mut Vec<Derivative>,
-                         cost: &mut CostReport|
-         -> Result<(), PolicyError> {
-            let (Some(&first), Some(&last)) = (span.first(), span.last()) else {
-                return Ok(());
-            };
-            let archived: Vec<HistoryItem> = span.iter().map(|&i| items[i].clone()).collect();
-            let (from, to) = (items[first].at.seq, items[last].at.seq);
+        let mut spans = Vec::new();
+        let mut start = None;
+        // A span ends at each retained unit. Borrow the original items and
+        // stream normalized glyphs through a count-only layout. No page is
+        // painted until every span and pointer has passed the budget gate.
+        for (index, unit) in units.iter().enumerate() {
+            if !keep(index, unit) {
+                start.get_or_insert(unit.start);
+                continue;
+            }
+            let Some(first) = start.take() else { continue };
+            let archived = &items[first..unit.start];
+            let (from, to) = (items[first].at.seq, items[unit.start - 1].at.seq);
+            let mut grid = render::Grid::count(
+                self.config.columns, self.config.rows_per_frame, vision.patch_px,
+                room.saturating_sub(charged),
+            ).ok_or_else(|| PolicyError::FrameUnreadable("invalid frame or patch geometry".into()))?;
+            self.archive_text(archived, &mut grid, &mut cost)
+                .map_err(|error| match error {
+                    render::LayoutError::OverBudget(partial) => PolicyError::OverBudget {
+                        window: charged.saturating_add(partial), limit: room,
+                    },
+                    render::LayoutError::PageTooLarge => PolicyError::FrameUnreadable(
+                        "frame exceeds the 16 MiB grayscale page limit".into(),
+                    ),
+                })?;
+            charged = charged.saturating_add(grid.tokens);
             // Judged per record: long tool output must not dilute an unreadable
             // user message below the threshold. Every glyph-less character
             // below the threshold is escaped by `archive_text`, so the frame
             // stays legible; above it the record is mostly markers and is
             // refused instead of shipped as if readable.
-            for item in &archived {
+            for item in archived {
                 let total = item.text.chars().filter(|c| !c.is_whitespace()).count().max(1);
                 let missing = item.text.chars().filter(|&c| !c.is_whitespace() && !render::has_glyph(c)).count();
                 if missing as f32 / total as f32 > self.config.max_unrenderable_ratio {
@@ -318,21 +341,14 @@ impl ContextPolicy for SnapCompact {
                     )));
                 }
             }
-            let mut substituted = 0;
-            let text = self.archive_text(&archived, &mut cost.truncated_chars, &mut substituted);
-            let frames = render::render(&text, self.config.columns, self.config.rows_per_frame);
-            cost.unrenderable_chars += frames.unrenderable;
-            // Glyph-less characters replaced by explicit markers: the frame
-            // names what it could not draw instead of boxing it silently.
-            cost.unrenderable_chars += substituted;
-            let mut note = match unknown_call_pointer_suffix(&archived) {
+            let mut note = match unknown_call_pointer_suffix(archived) {
                 Some(suffix) => format!(
                     "[seq {from}..={to} shown as {} rendered frame(s): a lossy derivative of bounded text, not the raw record{suffix}; read raw events by seq or event id through the history tools]",
-                    frames.pngs.len()
+                    grid.frames
                 ),
                 None => format!(
                     "[seq {from}..={to} shown as {} rendered frame(s): a lossy derivative of bounded text, not the raw record; read raw events by seq or event id through the history tools]",
-                    frames.pngs.len()
+                    grid.frames
                 ),
             };
             let base_tokens = estimate_tokens(&note);
@@ -348,7 +364,7 @@ impl ContextPolicy for SnapCompact {
                     max_chars: self.config.handoff_digest_max_chars.min((digest_cap as usize) * 2),
                     ..HandoffDigestConfig::default()
                 };
-                if let Some(digest) = compaction_handoff_digest(&archived, &digest_cfg) {
+                if let Some(digest) = compaction_handoff_digest(archived, &digest_cfg) {
                     let candidate = format!("{note}\n{digest}");
                     if estimate_tokens(&candidate).saturating_sub(base_tokens) <= digest_cap {
                         note = candidate;
@@ -356,7 +372,30 @@ impl ContextPolicy for SnapCompact {
                 }
             }
             let tokens = estimate_tokens(&note);
-            entries.push(WindowEntry::Pointer { from, to, note, tokens });
+            charged = charged.saturating_add(tokens);
+            if charged > room {
+                return Err(PolicyError::OverBudget { window: charged, limit: room });
+            }
+            spans.push((first..unit.start, WindowEntry::Pointer { from, to, note, tokens }));
+        }
+        // The most recent unit is always retained, so every span was closed.
+        if spans.is_empty() { return Err(PolicyError::NoReduction); }
+        let mut entries = Vec::new();
+        let mut derivatives = Vec::new();
+        let mut pixels = Vec::new();
+        let mut cursor = 0;
+        let verbatim = |item: &HistoryItem| WindowEntry::Verbatim { at: item.at, tokens: item.tokens };
+        for (range, pointer) in spans {
+            entries.extend(items[cursor..range.start].iter().map(verbatim));
+            entries.push(pointer);
+            cursor = range.end;
+            let (from, to) = (items[range.start].at.seq, items[range.end - 1].at.seq);
+            let mut grid = render::Grid::paint(self.config.columns, self.config.rows_per_frame, &mut pixels)
+                .ok_or_else(|| PolicyError::FrameUnreadable("invalid painting geometry".into()))?;
+            self.archive_text(&items[range], &mut grid, &mut CostReport::default())
+                .map_err(|_| PolicyError::FrameUnreadable("painting exceeded preflight bounds".into()))?;
+            let frames = grid.finish();
+            cost.unrenderable_chars += frames.unrenderable;
             for frame in frames.pngs {
                 let tokens = frame.width.div_ceil(vision.patch_px) * frame.height.div_ceil(vision.patch_px);
                 // A frame is a real image or it is not a frame: the PNG
@@ -374,28 +413,8 @@ impl ContextPolicy for SnapCompact {
                 derivatives.push(Derivative::new("image/png", frame.png));
                 entries.push(WindowEntry::Image { from, to, derivative: derivatives.len() - 1, tokens });
             }
-            span.clear();
-            Ok(())
-        };
-        for (index, unit) in units.iter().enumerate() {
-            let keep = index < head_end
-                || index >= tail_start
-                || unit_is_unfinished(&items[unit.start..unit.end], &unresolved);
-            if keep {
-                flush(&mut span, &mut entries, &mut derivatives, &mut cost)?;
-                entries.extend(
-                    items[unit.start..unit.end]
-                        .iter()
-                        .map(|i| WindowEntry::Verbatim { at: i.at, tokens: i.tokens }),
-                );
-            } else {
-                span.extend(unit.clone());
-            }
         }
-        flush(&mut span, &mut entries, &mut derivatives, &mut cost)?;
-        if derivatives.is_empty() {
-            return Err(PolicyError::NoReduction);
-        }
+        entries.extend(items[cursor..].iter().map(verbatim));
         cost.render_micros = started.elapsed().as_micros() as u64;
         cost.source_tokens = items.iter().map(|i| i.tokens).sum();
         cost.window_tokens = entries.iter().map(WindowEntry::tokens).sum();
