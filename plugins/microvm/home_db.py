@@ -20,7 +20,7 @@ import json
 import os
 import sqlite3
 import stat
-import tempfile
+import secrets
 import time
 from pathlib import Path
 from typing import Any
@@ -96,6 +96,12 @@ def is_secret_excluded_path(rel: str, custom_prefixes: list[str] | tuple[str, ..
 
 def _connect(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(db_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        if os.fstat(fd).st_mode & 0o077:
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
     conn = sqlite3.connect(str(db_path), timeout=5.0, isolation_level=None)
     conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA synchronous = NORMAL")
@@ -147,13 +153,10 @@ def _read_custom_excludes(conn: sqlite3.Connection) -> list[str]:
     ).fetchone()
     if not row:
         return []
-    try:
-        parsed = json.loads(row[0])
-        if isinstance(parsed, list):
-            return [str(x) for x in parsed if isinstance(x, str)]
-    except ValueError:
-        pass
-    return []
+    parsed = json.loads(row[0])
+    if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
+        raise ValueError("invalid home exclusions")
+    return parsed
 
 
 def _ensure_parent_dirs(conn: sqlite3.Connection, rel: str, now_ms: int, custom: list[str]) -> None:
@@ -174,183 +177,103 @@ def _ensure_parent_dirs(conn: sqlite3.Connection, rel: str, now_ms: int, custom:
         conn.execute("DELETE FROM home_tombstones WHERE path = ?", (prefix,))
 
 
-def _walk_disk_dir(home_dir: Path) -> dict[str, dict[str, Any]]:
-    """Walk `home_dir` without ever following symbolic links."""
-    entries: dict[str, dict[str, Any]] = {}
+@contextlib.contextmanager
+def _directory(name: str | Path, parent: int | None = None):
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
 
-    def _walk(cur_dir: Path, prefix: str, depth: int) -> None:
-        if depth > MAX_WALK_DEPTH or len(entries) >= MAX_WALK_ENTRIES:
-            return
-        try:
-            with os.scandir(cur_dir) as it:
-                items = list(it)
-        except OSError:
-            return
-        for item in items:
-            rel = f"{prefix}/{item.name}" if prefix else item.name
-            if _is_internal_projection_entry(rel):
-                continue
-            if len(entries) >= MAX_WALK_ENTRIES:
-                break
-            try:
-                st = item.stat(follow_symlinks=False)
-            except OSError:
-                continue
-            mode = stat.S_IMODE(st.st_mode) & 0o777
-            mtime_ms = int(st.st_mtime_ns // 1_000_000)
-            if stat.S_ISLNK(st.st_mode):
-                try:
-                    target = os.readlink(item.path)
-                    size = len(target.encode("utf-8", errors="surrogateescape"))
-                except OSError:
-                    continue
-                entries[rel] = {"kind": "symlink", "mode": 0o777, "mtime_ms": mtime_ms, "size": size}
-            elif stat.S_ISDIR(st.st_mode):
-                entries[rel] = {"kind": "dir", "mode": mode, "mtime_ms": mtime_ms, "size": 0}
-                _walk(Path(item.path), rel, depth + 1)
-            elif stat.S_ISREG(st.st_mode):
-                if st.st_size > MAX_DB_FILE_BYTES:
-                    continue
-                entries[rel] = {"kind": "file", "mode": mode, "mtime_ms": mtime_ms, "size": st.st_size}
 
-    _walk(home_dir, "", 0)
+@contextlib.contextmanager
+def _parent(root: int, rel: str, *, create: bool = False):
+    parts = normalize_home_rel_path(rel).split("/")
+    with contextlib.ExitStack() as stack:
+        fd = root
+        for part in parts[:-1]:
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o700, dir_fd=fd)
+            fd = stack.enter_context(_directory(part, fd))
+        yield fd, parts[-1]
+
+
+def _walk_disk_dir(root: int) -> dict[str, os.stat_result]:
+    # 目录枚举不完整时必须回滚，不能把未观察到的项当作删除。
+    entries: dict[str, os.stat_result] = {}
+
+    def walk(fd: int, prefix: str, depth: int) -> None:
+        if depth > MAX_WALK_DEPTH:
+            raise OSError("incomplete home scan: depth limit")
+        with os.scandir(fd) as items:
+            for item in items:
+                rel = prefix + item.name
+                if _is_internal_projection_entry(rel):
+                    continue
+                if len(entries) >= MAX_WALK_ENTRIES:
+                    raise OSError("incomplete home scan: entry limit")
+                st = os.stat(item.name, dir_fd=fd, follow_symlinks=False)
+                entries[rel] = st
+                if stat.S_ISDIR(st.st_mode):
+                    with _directory(item.name, fd) as sub:
+                        walk(sub, rel + "/", depth + 1)
+
+    walk(root, "", 0)
     return entries
 
 
-def _safe_target_path(home_dir: Path, rel: str) -> Path:
-    """Resolve `rel` component-by-component ensuring no intermediate symlink escapes `home_dir`."""
-    cur = home_dir
-    parts = normalize_home_rel_path(rel).split("/")
-    for seg in parts[:-1]:
-        cur = cur / seg
-        if cur.is_symlink():
-            raise OSError(f"refusing to traverse symlink component {cur}")
-    return cur / parts[-1]
-
-
-def _read_disk_payload(home_dir: Path, rel: str) -> tuple[str, int, int, int, str, bytes | None] | None:
-    try:
-        target = _safe_target_path(home_dir, rel)
-        st = os.lstat(target)
-    except OSError:
-        return None
-    mode = stat.S_IMODE(st.st_mode) & 0o777
-    mtime_ms = int(st.st_mtime_ns // 1_000_000)
-    if stat.S_ISLNK(st.st_mode):
-        try:
-            link_target = os.readlink(target).encode("utf-8")
-        except (OSError, UnicodeEncodeError):
-            return None
-        return ("symlink", 0o777, mtime_ms, len(link_target), _sha256_hex(link_target), link_target)
+def _read_disk_payload(root: int, rel: str, st: os.stat_result):
+    mode = st.st_mode & 0o777
+    mtime = st.st_mtime_ns // 1_000_000
     if stat.S_ISDIR(st.st_mode):
-        return ("dir", mode, mtime_ms, 0, "", None)
-    if stat.S_ISREG(st.st_mode):
-        if st.st_size > MAX_DB_FILE_BYTES:
+        return ("dir", mode, mtime, 0, "", None)
+    with _parent(root, rel) as (fd, name):
+        if stat.S_ISLNK(st.st_mode):
+            data = os.readlink(name, dir_fd=fd).encode("utf-8")
+            return ("symlink", 0o777, mtime, len(data), _sha256_hex(data), data)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_DB_FILE_BYTES:
             return None
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(target, flags)
-        except OSError:
-            return None
-        try:
-            with os.fdopen(fd, "rb") as fh:
-                data = fh.read(MAX_DB_FILE_BYTES + 1)
-        except OSError:
-            return None
-        if len(data) > MAX_DB_FILE_BYTES:
-            return None
-        return ("file", mode, mtime_ms, len(data), _sha256_hex(data), data)
-    return None
+        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+        with os.fdopen(os.open(name, flags, dir_fd=fd), "rb") as file:
+            opened = os.fstat(file.fileno())
+            if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(st, opened):
+                raise OSError("home entry replaced during scan")
+            data = file.read(MAX_DB_FILE_BYTES + 1)
+            if len(data) != st.st_size or st.st_ctime_ns != os.fstat(file.fileno()).st_ctime_ns:
+                raise OSError("home entry changed during scan")
+        return ("file", mode, mtime, len(data), _sha256_hex(data), data)
 
 
-def _materialize_entry(home_dir: Path, entry: dict[str, Any]) -> None:
-    rel = entry["path"]
-    target = _safe_target_path(home_dir, rel)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    kind = entry["kind"]
-    mode = int(entry["mode"]) & 0o777
-    mtime_ms = int(entry["mtime_ms"])
-
-    if kind == "dir":
-        if target.is_symlink() or (target.exists() and not target.is_dir()):
-            target.unlink(missing_ok=True)
-        target.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            os.chmod(target, mode)
-    elif kind == "symlink":
-        if target.is_dir() and not target.is_symlink():
-            import shutil
-            shutil.rmtree(target, ignore_errors=True)
-        elif target.exists() or target.is_symlink():
-            target.unlink(missing_ok=True)
-        link_text = (entry["content_blob"] or b"").decode("utf-8", errors="replace")
-        os.symlink(link_text, target)
-    elif kind == "file":
-        if target.is_dir() and not target.is_symlink():
-            import shutil
-            shutil.rmtree(target, ignore_errors=True)
-        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".shenko-proj-{target.name}-")
-        try:
-            with os.fdopen(fd, "wb") as fh:
-                blob = entry["content_blob"]
-                if blob:
-                    fh.write(blob)
-                fh.flush()
-                os.fsync(fh.fileno())
-            with contextlib.suppress(OSError):
-                os.chmod(tmp_name, mode)
-            if mtime_ms > 0:
-                sec = mtime_ms / 1000.0
-                with contextlib.suppress(OSError):
-                    os.utime(tmp_name, (sec, sec))
-            os.replace(tmp_name, target)
-        except Exception:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_name)
-            raise
-
-
-def _remove_disk_entry(home_dir: Path, rel: str) -> None:
-    try:
-        target = _safe_target_path(home_dir, rel)
-        st = os.lstat(target)
-    except OSError:
-        return
-    if stat.S_ISDIR(st.st_mode):
-        with contextlib.suppress(OSError):
-            os.rmdir(target)
-    else:
-        with contextlib.suppress(OSError):
-            os.unlink(target)
-
-
-def _upsert_projection_from_disk(
-    conn: sqlite3.Connection, home_dir: Path, path: str, entry: dict[str, Any], now_ms: int
-) -> None:
-    try:
-        st = os.lstat(_safe_target_path(home_dir, path))
-        mode = 0o777 if entry["kind"] == "symlink" else (stat.S_IMODE(st.st_mode) & 0o777)
-        mtime_ms = int(st.st_mtime_ns // 1_000_000)
-        size = st.st_size if entry["kind"] == "file" else int(entry["size"])
-    except OSError:
-        mode = int(entry["mode"]) & 0o777
-        mtime_ms = int(entry["mtime_ms"])
-        size = int(entry["size"])
-    conn.execute(
-        """
-        INSERT INTO home_projection_state
-            (path, kind, mode, mtime_ms, size, content_sha256, projected_at_ms)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(path) DO UPDATE SET
-            kind = excluded.kind,
-            mode = excluded.mode,
-            mtime_ms = excluded.mtime_ms,
-            size = excluded.size,
-            content_sha256 = excluded.content_sha256,
-            projected_at_ms = excluded.projected_at_ms
-        """,
-        (path, entry["kind"], mode, mtime_ms, size, entry["content_sha256"], now_ms),
-    )
+def _materialize_entry(root: int, path: str, entry, blob: bytes | None):
+    kind, mode, mtime, size, sha = entry
+    with _parent(root, path, create=True) as (fd, name):
+        if kind == "dir":
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(name, 0o700, dir_fd=fd)
+            with _directory(name, fd) as child:
+                os.fchmod(child, mode)
+        else:
+            tmp = ".shenko-proj-" + secrets.token_hex(16)
+            if kind == "symlink":
+                os.symlink(blob.decode("utf-8"), tmp, dir_fd=fd)
+                file_fd = None
+            else:
+                file_fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
+            try:
+                if file_fd is not None:
+                    with os.fdopen(file_fd, "wb") as file:
+                        file.write(blob or b"")
+                        file.flush()
+                        os.fchmod(file.fileno(), mode)
+                        os.utime(file.fileno(), ns=(mtime * 1_000_000,) * 2)
+                        os.fsync(file.fileno())
+                os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+            finally:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(tmp, dir_fd=fd)
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        return (kind, mode, st.st_mtime_ns // 1_000_000, size, sha)
 
 
 class HomeDbBridge:
@@ -477,270 +400,8 @@ class HomeDbBridge:
         try:
             conn.execute("BEGIN IMMEDIATE")
             custom = _read_custom_excludes(conn)
-            db_rows: dict[str, dict[str, Any]] = {}
-            for row in conn.execute(
-                """
-                SELECT path, kind, mode, mtime_ms, size, content_sha256, content_blob,
-                       is_secret_excluded, updated_at_ms
-                FROM home_files ORDER BY path ASC
-                """
-            ):
-                db_rows[row[0]] = {
-                    "path": row[0],
-                    "kind": row[1],
-                    "mode": int(row[2]) & 0o777,
-                    "mtime_ms": int(row[3]),
-                    "size": int(row[4]),
-                    "content_sha256": row[5],
-                    "content_blob": bytes(row[6]) if row[6] is not None else None,
-                    "is_secret_excluded": bool(row[7]),
-                    "updated_at_ms": int(row[8]),
-                }
-
-            prev_rows: dict[str, dict[str, Any]] = {}
-            for row in conn.execute(
-                "SELECT path, kind, mode, mtime_ms, size, content_sha256, projected_at_ms FROM home_projection_state"
-            ):
-                prev_rows[row[0]] = {
-                    "kind": row[1],
-                    "mode": int(row[2]) & 0o777,
-                    "mtime_ms": int(row[3]),
-                    "size": int(row[4]),
-                    "content_sha256": row[5],
-                    "projected_at_ms": int(row[6]),
-                }
-
-            tombstones: dict[str, int] = {
-                row[0]: int(row[1])
-                for row in conn.execute("SELECT path, deleted_at_ms FROM home_tombstones")
-            }
-
-            disk_entries = _walk_disk_dir(self.home_dir)
-            all_paths = sorted(set(db_rows.keys()) | set(disk_entries.keys()))
-            now_ms = _now_unix_ms()
-
-            disk_deletes: list[str] = []
-            db_deletes: list[str] = []
-
-            for path in all_paths:
-                db = db_rows.get(path)
-                disk = disk_entries.get(path)
-                prev = prev_rows.get(path)
-                tomb = tombstones.get(path)
-
-                if db is not None and disk is None:
-                    deleted_on_disk = prev is not None and db["updated_at_ms"] <= prev["projected_at_ms"]
-                    if deleted_on_disk:
-                        db_deletes.append(path)
-                    else:
-                        _materialize_entry(self.home_dir, db)
-                        _upsert_projection_from_disk(conn, self.home_dir, path, db, now_ms)
-                        report["pulled_to_disk"] += 1
-                elif db is None and disk is not None:
-                    deleted_in_db = (
-                        tomb is not None
-                        and prev is not None
-                        and prev["kind"] == disk["kind"]
-                        and prev["size"] == disk["size"]
-                        and prev["mtime_ms"] == disk["mtime_ms"]
-                    )
-                    if deleted_in_db:
-                        disk_deletes.append(path)
-                    else:
-                        payload = _read_disk_payload(self.home_dir, path)
-                        if payload is not None:
-                            kind, mode, mtime_ms, size, sha, blob = payload
-                            secret = 1 if is_secret_excluded_path(path, custom) else 0
-                            conn.execute(
-                                """
-                                INSERT INTO home_files
-                                    (path, kind, mode, mtime_ms, size, content_sha256, content_blob, is_secret_excluded, updated_at_ms)
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                ON CONFLICT(path) DO UPDATE SET
-                                    kind = excluded.kind,
-                                    mode = excluded.mode,
-                                    mtime_ms = excluded.mtime_ms,
-                                    size = excluded.size,
-                                    content_sha256 = excluded.content_sha256,
-                                    content_blob = excluded.content_blob,
-                                    is_secret_excluded = excluded.is_secret_excluded,
-                                    updated_at_ms = excluded.updated_at_ms
-                                """,
-                                (
-                                    path,
-                                    kind,
-                                    mode,
-                                    mtime_ms,
-                                    size,
-                                    sha,
-                                    sqlite3.Binary(blob) if blob is not None else None,
-                                    secret,
-                                    now_ms,
-                                ),
-                            )
-                            conn.execute(
-                                """
-                                INSERT INTO home_projection_state
-                                    (path, kind, mode, mtime_ms, size, content_sha256, projected_at_ms)
-                                VALUES (?, ?, ?, ?, ?, ?, ?)
-                                ON CONFLICT(path) DO UPDATE SET
-                                    kind = excluded.kind,
-                                    mode = excluded.mode,
-                                    mtime_ms = excluded.mtime_ms,
-                                    size = excluded.size,
-                                    content_sha256 = excluded.content_sha256,
-                                    projected_at_ms = excluded.projected_at_ms
-                                """,
-                                (path, kind, mode, mtime_ms, size, sha, now_ms),
-                            )
-                            conn.execute("DELETE FROM home_tombstones WHERE path = ?", (path,))
-                            report["pushed_to_db"] += 1
-                elif db is not None and disk is not None:
-                    disk_changed = (
-                        prev is None
-                        or prev["kind"] != disk["kind"]
-                        or prev["size"] != disk["size"]
-                        or prev["mtime_ms"] != disk["mtime_ms"]
-                        or prev["mode"] != disk["mode"]
-                    )
-                    db_changed = (
-                        prev is None
-                        or db["updated_at_ms"] > prev["projected_at_ms"]
-                        or db["kind"] != prev["kind"]
-                        or db["content_sha256"] != prev["content_sha256"]
-                        or db["mode"] != prev["mode"]
-                    )
-                    if not disk_changed and not db_changed:
-                        continue
-                    if db_changed and not disk_changed:
-                        _materialize_entry(self.home_dir, db)
-                        _upsert_projection_from_disk(conn, self.home_dir, path, db, now_ms)
-                        report["pulled_to_disk"] += 1
-                    elif disk_changed and not db_changed:
-                        payload = _read_disk_payload(self.home_dir, path)
-                        if payload is not None:
-                            kind, mode, mtime_ms, size, sha, blob = payload
-                            same = kind == db["kind"] and mode == db["mode"] and sha == db["content_sha256"]
-                            if not same:
-                                secret = 1 if is_secret_excluded_path(path, custom) else 0
-                                conn.execute(
-                                    """
-                                    UPDATE home_files SET
-                                        kind = ?, mode = ?, mtime_ms = ?, size = ?,
-                                        content_sha256 = ?, content_blob = ?,
-                                        is_secret_excluded = ?, updated_at_ms = ?
-                                    WHERE path = ?
-                                    """,
-                                    (
-                                        kind,
-                                        mode,
-                                        mtime_ms,
-                                        size,
-                                        sha,
-                                        sqlite3.Binary(blob) if blob is not None else None,
-                                        secret,
-                                        now_ms,
-                                        path,
-                                    ),
-                                )
-                                report["pushed_to_db"] += 1
-                            conn.execute(
-                                """
-                                INSERT INTO home_projection_state
-                                    (path, kind, mode, mtime_ms, size, content_sha256, projected_at_ms)
-                                VALUES (?, ?, ?, ?, ?, ?, ?)
-                                ON CONFLICT(path) DO UPDATE SET
-                                    kind = excluded.kind,
-                                    mode = excluded.mode,
-                                    mtime_ms = excluded.mtime_ms,
-                                    size = excluded.size,
-                                    content_sha256 = excluded.content_sha256,
-                                    projected_at_ms = excluded.projected_at_ms
-                                """,
-                                (path, kind, mode, mtime_ms, size, sha, now_ms),
-                            )
-                    else:
-                        payload = _read_disk_payload(self.home_dir, path)
-                        if payload is not None:
-                            kind, mode, mtime_ms, size, sha, blob = payload
-                            if kind == db["kind"] and mode == db["mode"] and sha == db["content_sha256"]:
-                                conn.execute(
-                                    """
-                                    INSERT INTO home_projection_state
-                                        (path, kind, mode, mtime_ms, size, content_sha256, projected_at_ms)
-                                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                                    ON CONFLICT(path) DO UPDATE SET
-                                        kind = excluded.kind,
-                                        mode = excluded.mode,
-                                        mtime_ms = excluded.mtime_ms,
-                                        size = excluded.size,
-                                        content_sha256 = excluded.content_sha256,
-                                        projected_at_ms = excluded.projected_at_ms
-                                    """,
-                                    (path, kind, mode, mtime_ms, size, sha, now_ms),
-                                )
-                            elif mtime_ms > db["mtime_ms"]:
-                                secret = 1 if is_secret_excluded_path(path, custom) else 0
-                                conn.execute(
-                                    """
-                                    UPDATE home_files SET
-                                        kind = ?, mode = ?, mtime_ms = ?, size = ?,
-                                        content_sha256 = ?, content_blob = ?,
-                                        is_secret_excluded = ?, updated_at_ms = ?
-                                    WHERE path = ?
-                                    """,
-                                    (
-                                        kind,
-                                        mode,
-                                        mtime_ms,
-                                        size,
-                                        sha,
-                                        sqlite3.Binary(blob) if blob is not None else None,
-                                        secret,
-                                        now_ms,
-                                        path,
-                                    ),
-                                )
-                                conn.execute(
-                                    """
-                                    INSERT INTO home_projection_state
-                                        (path, kind, mode, mtime_ms, size, content_sha256, projected_at_ms)
-                                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                                    ON CONFLICT(path) DO UPDATE SET
-                                        kind = excluded.kind,
-                                        mode = excluded.mode,
-                                        mtime_ms = excluded.mtime_ms,
-                                        size = excluded.size,
-                                        content_sha256 = excluded.content_sha256,
-                                        projected_at_ms = excluded.projected_at_ms
-                                    """,
-                                    (path, kind, mode, mtime_ms, size, sha, now_ms),
-                                )
-                                report["pushed_to_db"] += 1
-                            else:
-                                _materialize_entry(self.home_dir, db)
-                                _upsert_projection_from_disk(conn, self.home_dir, path, db, now_ms)
-                                report["pulled_to_disk"] += 1
-
-            disk_deletes.sort(key=lambda p: (p.count("/"), p), reverse=True)
-            for path in disk_deletes:
-                _remove_disk_entry(self.home_dir, path)
-                conn.execute("DELETE FROM home_projection_state WHERE path = ?", (path,))
-                report["deleted_from_disk"] += 1
-
-            db_deletes.sort(key=lambda p: (p.count("/"), p), reverse=True)
-            for path in db_deletes:
-                conn.execute("DELETE FROM home_files WHERE path = ?", (path,))
-                conn.execute("DELETE FROM home_projection_state WHERE path = ?", (path,))
-                conn.execute(
-                    """
-                    INSERT INTO home_tombstones (path, deleted_at_ms) VALUES (?, ?)
-                    ON CONFLICT(path) DO UPDATE SET deleted_at_ms = excluded.deleted_at_ms
-                    """,
-                    (path, now_ms),
-                )
-                report["deleted_from_db"] += 1
-
+            with _directory(self.home_dir) as root:
+                self._sync(conn, root, custom, report)
             conn.execute("COMMIT")
             return report
         except Exception:
@@ -749,3 +410,63 @@ class HomeDbBridge:
             raise
         finally:
             conn.close()
+
+    @staticmethod
+    def _sync(conn, root: int, custom: list[str], report: dict[str, int]) -> None:
+        # 每次只读取一个文件的内容。毫秒时间戳和大小相同也要比较摘要。
+        fields = "path, kind, mode, mtime_ms, size, content_sha256"
+        database = {row[0]: row[1:] for row in conn.execute(f"SELECT {fields}, updated_at_ms FROM home_files")}
+        previous = {row[0]: row[1:] for row in conn.execute(f"SELECT {fields}, projected_at_ms FROM home_projection_state")}
+        tombstones = {row[0] for row in conn.execute("SELECT path FROM home_tombstones")}
+        entries = _walk_disk_dir(root)
+        now = _now_unix_ms()
+        deletions = []
+        for path in sorted(database.keys() | previous.keys() | entries.keys()):
+            db = database.get(path)
+            prev = previous.get(path)
+            st = entries.get(path)
+            payload = _read_disk_payload(root, path, st) if st is not None else None
+            if st is not None and payload is None:
+                continue
+            disk = payload[:5] if payload else None
+            db_changed = db and (not prev or db[5] > prev[5] or db[:2] != prev[:2] or db[4] != prev[4])
+            disk_changed = disk and (not prev or disk != prev[:5])
+            if db is None and disk is None:
+                conn.execute("DELETE FROM home_projection_state WHERE path = ?", (path,))
+                continue
+            if not disk and not db_changed:
+                conn.execute("DELETE FROM home_files WHERE path = ?", (path,))
+                conn.execute("DELETE FROM home_projection_state WHERE path = ?", (path,))
+                conn.execute("INSERT OR REPLACE INTO home_tombstones VALUES (?, ?)", (path, now))
+                report["deleted_from_db"] += 1
+                continue
+            if not db and path in tombstones and not disk_changed:
+                deletions.append(path)
+                continue
+            if db and disk and not disk_changed and not db_changed:
+                continue
+            if db and disk and db[:2] == disk[:2] and db[4] == disk[4]:
+                projected = disk
+            elif db and (not disk or (db_changed and (not disk_changed or disk[2] <= db[2]))):
+                blob = conn.execute("SELECT content_blob FROM home_files WHERE path = ?", (path,)).fetchone()[0]
+                projected = _materialize_entry(root, path, db[:5], blob)
+                report["pulled_to_disk"] += 1
+            else:
+                conn.execute(
+                    f"INSERT OR REPLACE INTO home_files ({fields}, content_blob, is_secret_excluded, updated_at_ms) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (path, *payload, int(is_secret_excluded_path(path, custom)), now),
+                )
+                conn.execute("DELETE FROM home_tombstones WHERE path = ?", (path,))
+                report["pushed_to_db"] += 1
+                projected = disk
+            conn.execute(
+                f"INSERT OR REPLACE INTO home_projection_state ({fields}, projected_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (path, *projected, now),
+            )
+        for path in reversed(deletions):
+            with _parent(root, path) as (fd, name):
+                remove = os.rmdir if stat.S_ISDIR(entries[path].st_mode) else os.unlink
+                remove(name, dir_fd=fd)
+            conn.execute("DELETE FROM home_projection_state WHERE path = ?", (path,))
+            report["deleted_from_disk"] += 1

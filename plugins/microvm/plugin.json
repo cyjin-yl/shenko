@@ -27,9 +27,9 @@
     },
     {
       "kind": "microvm.manage",
-      "version": 1,
+      "version": 2,
       "mcp_tool": "microvm_manage",
-      "description": "microvm.manage/v1 manages local Shenko MicroVMs, self-managed SHA-256 images, LayerFS CoW snapshots/rollbacks, virtual network uplinks, and isolated per-VM SSH provisioning. Input {\"action\":\"status\"|\"probe\"|\"create\"|\"start\"|\"stop\"|\"restart\"|\"destroy\"|\"snapshot\"|\"rollback\"|\"snapshots\"|\"images\"|\"image_pull\"|\"image_rollback\"|\"ssh_info\"|\"ssh_provision\"|\"network_info\",\"name\":\"vm-name\" (for VM actions),\"vcpus\":1-16,\"memory_mib\":128-32768,\"disk_mib\":256-131072,\"storage_mode\":\"layerfs\"|\"persistent\",\"network_mode\":\"user_nat\"|\"host_bridge\"|\"isolated\",\"bridge\":\"owner-configured-bridge-name\",\"backend\":\"auto\"|\"qemu-kvm\"|\"firecracker\"|\"cloud-hypervisor\"|\"apple-vf\"|\"android-avf\"|\"qemu-tcg\",\"image\":\"image-id\",\"url\":\"https://...\",\"sha256\":\"64-hex\",\"arch\":\"x86_64\"|\"aarch64\",\"label\":\"snapshot label\",\"snapshot_id\":\"snap-...\",\"force\":false,\"export_wasm_key\":false}. Quotas are enforced against live host CPU/RAM/disk headroom and running VMs. Persistent disk VMs honestly report rollback_supported=false and refuse snapshot/rollback; overlay_tree fallback or raw-disk backends report rollback_supported=false for VM root disk. Guest-side block_host_lan nftables is best-effort without host-side firewall enforcement. In your shell this tool is `vm <action> [name]`.",
+      "description": "microvm.manage/v2 manages local Shenko MicroVMs, self-managed SHA-256 images, LayerFS CoW snapshots/rollbacks, virtual network uplinks, and isolated per-VM SSH provisioning. Only use trusted guest images and workloads. Guests have read/write access to the subject home including live login credentials. Management SSH keys stay outside the guest home. Input {\"action\":\"status\"|\"probe\"|\"create\"|\"start\"|\"stop\"|\"restart\"|\"destroy\"|\"snapshot\"|\"rollback\"|\"snapshots\"|\"images\"|\"image_pull\"|\"image_rollback\"|\"ssh_info\"|\"ssh_provision\"|\"network_info\",\"name\":\"vm-name\" (for VM actions),\"vcpus\":1-16,\"memory_mib\":128-32768,\"disk_mib\":256-131072,\"storage_mode\":\"layerfs\"|\"persistent\",\"network_mode\":\"user_nat\"|\"host_bridge\"|\"isolated\",\"bridge\":\"owner-configured-bridge-name\",\"backend\":\"auto\"|\"qemu-kvm\"|\"firecracker\"|\"cloud-hypervisor\"|\"apple-vf\"|\"android-avf\"|\"qemu-tcg\",\"image\":\"image-id\",\"url\":\"https://...\",\"sha256\":\"64-hex\",\"arch\":\"x86_64\"|\"aarch64\",\"label\":\"snapshot label\",\"snapshot_id\":\"snap-...\",\"force\":false}. Quotas are enforced against live host CPU/RAM/disk headroom and running VMs. Persistent disk VMs honestly report rollback_supported=false and refuse snapshot/rollback; overlay_tree fallback or raw-disk backends report rollback_supported=false for VM root disk. Guest-side block_host_lan nftables is best-effort without host-side firewall enforcement. In your shell this tool is `vm <action> [name]`.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -71,8 +71,7 @@
           "arch": {"type": "string", "enum": ["x86_64", "aarch64"]},
           "label": {"type": "string", "maxLength": 128},
           "snapshot_id": {"type": "string", "minLength": 1, "maxLength": 64},
-          "force": {"type": "boolean"},
-          "export_wasm_key": {"type": "boolean"}
+          "force": {"type": "boolean"}
         },
         "required": ["action"],
         "additionalProperties": false

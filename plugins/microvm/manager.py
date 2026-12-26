@@ -178,10 +178,11 @@ class MicroVmManager:
 
     def _home_sync_loop(self) -> None:
         while not self._home_sync_stop.wait(1.0):
-            if not self._children:
-                continue
             with contextlib.suppress(Exception):
-                self.sync_subject_home()
+                state = self._load_vms()
+                if any(self._reconcile_vm_state(vm).get("state") == "running"
+                       for vm in state["vms"].values()):
+                    self.sync_subject_home()
 
     def _record_activity(self, vm_name: str, action: str, outcome: str) -> None:
         self.recent.appendleft((time.time(), vm_name, action, outcome))
@@ -663,22 +664,10 @@ class MicroVmManager:
                 raise MicroVmError(f"VM {vm_name!r} does not exist")
         return self.network.build_ssh_info(vm_name, vm["network"])
 
-    def ssh_provision(self, vm_name: str, export_wasm_key: bool = False) -> dict[str, Any]:
-        vm_name = validate_vm_name(vm_name)
-        with file_lock(self.lock_path):
-            state = self._load_vms()
-            vm = state["vms"].get(vm_name)
-            if vm is None:
-                raise MicroVmError(f"VM {vm_name!r} does not exist")
-            exported = None
-            if export_wasm_key:
-                exported = self.network.export_wasm_ssh_key(vm_name, vm["network"])
-                vm["network"]["wasm_key_exported_path"] = exported["wasm_guest_key_path"]
-                state["vms"][vm_name] = vm
-                self._save_vms(state)
-            info = self.network.build_ssh_info(vm_name, vm["network"], wasm_export=exported)
-        self._record_activity(vm_name, "ssh_provision", "wasm_key_exported" if export_wasm_key else "refreshed")
-        return {"outcome": "provisioned", "ssh": info, "wasm_export": exported}
+    def ssh_provision(self, vm_name: str) -> dict[str, Any]:
+        info = self.ssh_info(vm_name)
+        self._record_activity(vm_name, "ssh_provision", "refreshed")
+        return {"outcome": "provisioned", "ssh": info}
 
     def network_info(self, vm_name: str | None = None) -> dict[str, Any]:
         with file_lock(self.lock_path, shared=True):
@@ -925,7 +914,7 @@ class MicroVmManager:
         if action == "ssh_info":
             return self.ssh_info(str(name or ""))
         if action == "ssh_provision":
-            return self.ssh_provision(str(name or ""), export_wasm_key=bool(arguments.get("export_wasm_key", False)))
+            return self.ssh_provision(str(name or ""))
         if action == "network_info":
             return self.network_info(name=name)
         raise MicroVmError(f"unknown action {action!r}")

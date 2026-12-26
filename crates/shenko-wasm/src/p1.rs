@@ -409,8 +409,8 @@ impl P1Host {
             return Ok(());
         };
         let mut db = shenko_store::HomeDb::open(&db_path)?;
-        db.sync_bidirectional(home_dir)?;
         let last_data_version = db.data_version()?;
+        db.sync_bidirectional(home_dir)?;
         self.home_db = Some(HomeDbBridge {
             mount_index,
             home_dir: home_dir.to_path_buf(),
@@ -447,8 +447,6 @@ impl P1Host {
         };
         if let Err(error) = bridge.db.record_disk_entry(&bridge.home_dir, &key) {
             tracing::warn!(path = %key, %error, "home.sqlite3 write-through record failed");
-        } else if let Ok(ver) = bridge.db.data_version() {
-            bridge.last_data_version = ver;
         }
     }
 
@@ -464,8 +462,6 @@ impl P1Host {
         };
         if let Err(error) = bridge.db.record_disk_delete(&key) {
             tracing::warn!(path = %key, %error, "home.sqlite3 write-through delete failed");
-        } else if let Ok(ver) = bridge.db.data_version() {
-            bridge.last_data_version = ver;
         }
     }
 
@@ -492,8 +488,6 @@ impl P1Host {
                 %error,
                 "home.sqlite3 write-through rename failed"
             );
-        } else if let Ok(ver) = bridge.db.data_version() {
-            bridge.last_data_version = ver;
         }
     }
 

@@ -39,7 +39,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from config import NetworkConfig, PluginConfig, detect_managed_home_dir, detect_shenko_data_dir, read_json, write_json
+from config import NetworkConfig, PluginConfig, resolve_subject_home, resolve_shared_dir, detect_shenko_data_dir, read_json, write_json
 
 DEFAULT_VM_USER = "shenko"
 DEFAULT_BLOCKED_LAN_CIDRS = (
@@ -167,6 +167,7 @@ def _build_cloud_init_user_data(
     host_pub_key: str,
     block_host_lan: bool,
     allow_lan_cidrs: list[str],
+    shared_in_home: bool,
 ) -> str:
     fw_script = _guest_firewall_script(block_host_lan, allow_lan_cidrs)
     indented_priv = "\n".join(f"      {line}" for line in host_priv_key.splitlines())
@@ -202,18 +203,27 @@ def _build_cloud_init_user_data(
         "fi\n"
         "(systemctl reload ssh || systemctl reload sshd || rc-service sshd reload || kill -HUP $(cat /run/sshd.pid /var/run/sshd.pid 2>/dev/null) || true) 2>/dev/null || true\n"
         'mkdir -p "$VM_HOME"\n'
-        'if mount -t 9p -o trans=virtio,version=9p2000.L,cache=none shenko_home "$VM_HOME" 2>/dev/null || mount -t virtiofs shenko_home "$VM_HOME" 2>/dev/null; then\n'
-        '  mkdir -p "$VM_HOME/vm-shared"\n'
-        '  if [ -d /shared ] && [ ! -L /shared ]; then rmdir /shared 2>/dev/null || rm -rf /shared; fi\n'
-        '  ln -sfn "$VM_HOME/vm-shared" /shared\n'
-        '  if ! grep -q "shenko_home $VM_HOME" /etc/fstab 2>/dev/null; then\n'
-        '    printf "shenko_home %s 9p trans=virtio,version=9p2000.L,cache=none,nofail 0 0\\n" "$VM_HOME" >> /etc/fstab\n'
-        "  fi\n"
-        "else\n"
-        "  mkdir -p /shared\n"
-        "  mount -t 9p -o trans=virtio,version=9p2000.L,cache=none shenko_shared /shared || mount -t virtiofs shenko_shared /shared || true\n"
-        "fi\n"
+        'mount_share() {\n'
+        '  tag=$1 target=$2\n'
+        '  if mount -t 9p -o trans=virtio,version=9p2000.L,cache=none "$tag" "$target" 2>/dev/null; then\n'
+        '    fs=9p opts=trans=virtio,version=9p2000.L,cache=none\n'
+        '  else\n'
+        '    mount -t virtiofs "$tag" "$target" || exit 1\n'
+        '    fs=virtiofs opts=defaults\n'
+        '  fi\n'
+        '  sed -i "/^$tag[[:space:]]/d" /etc/fstab\n'
+        '  printf "%s %s %s %s 0 0\\n" "$tag" "$target" "$fs" "$opts" >> /etc/fstab\n'
+        '}\n'
+        'mount_share shenko_home "$VM_HOME"\n'
     )
+    if shared_in_home:
+        mount_script += (
+            'mkdir -p "$VM_HOME/vm-shared"\n'
+            'if [ -d /shared ] && [ ! -L /shared ]; then rmdir /shared; fi\n'
+            'ln -sfn "$VM_HOME/vm-shared" /shared\n'
+        )
+    else:
+        mount_script += 'mkdir -p /shared\nmount_share shenko_shared /shared\n'
     indented_mount = "\n".join(f"      {line}" for line in mount_script.splitlines())
     return (
         "#cloud-config\n"
@@ -357,7 +367,10 @@ class VirtualNetworkManager:
         seed_dir = vm_ssh_dir / "seed"
         seed_dir.mkdir(parents=True, exist_ok=True)
         host_priv_text = Path(host_key_path).read_text(encoding="utf-8")
+        home = Path(resolve_subject_home(self.config, vm_user)["host_path"])
+        shared = Path(resolve_shared_dir(self.config)["host_path"])
         user_data = _build_cloud_init_user_data(
+            shared_in_home=shared == home / "vm-shared",
             vm_name=vm_name,
             vm_user=vm_user,
             client_pub_key=client_pub,
@@ -417,7 +430,6 @@ class VirtualNetworkManager:
             "known_hosts_path": str(known_hosts),
             "seed_dir": str(seed_dir),
             "seed_iso_path": str(seed_iso) if seed_iso else None,
-            "wasm_key_exported_path": None,
         }
         write_json(vm_ssh_dir / "endpoint.json", plan, mode=0o600)
         self._rebuild_combined_ssh_config()
@@ -435,35 +447,8 @@ class VirtualNetworkManager:
         os.chmod(combined, 0o600)
         return combined
 
-    def export_wasm_ssh_key(self, vm_name: str, net_plan: dict[str, Any]) -> dict[str, Any]:
-        """Export ONLY this VM's isolated client key into WASM's /home/.ssh/ (excluded from history).
-
-        Never touches host ~/.ssh or other VMs' keys.
-        """
-        managed_home = detect_managed_home_dir(self.config.data_dir)
-        if managed_home is not None:
-            target_dir = managed_home / ".ssh" / "microvm"
-            guest_key_path = f"/home/.ssh/microvm/{vm_name}_ed25519"
-        else:
-            target_dir = self.config.data_dir / "wasm-ssh-keys"
-            guest_key_path = f"/home/.ssh/microvm/{vm_name}_ed25519"
-
-        target_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(target_dir, 0o700)
-        src = Path(net_plan["ssh_private_key_path"])
-        dest = target_dir / f"{vm_name}_ed25519"
-        shutil.copy2(src, dest)
-        os.chmod(dest, 0o600)
-
-        return {
-            "host_key_path": str(dest),
-            "wasm_guest_key_path": guest_key_path,
-            "note": "Only this VM's isolated per-VM Ed25519 key was exported; host secrets remain untouched.",
-        }
-
-    def build_ssh_info(self, vm_name: str, net_plan: dict[str, Any], wasm_export: dict[str, Any] | None = None) -> dict[str, Any]:
+    def build_ssh_info(self, vm_name: str, net_plan: dict[str, Any]) -> dict[str, Any]:
         """Return complete SSH integration details for vm-ssh, plugins/ssh-hosts, and ssh-wasi."""
-        wasm_key = (wasm_export or {}).get("wasm_guest_key_path") or net_plan.get("wasm_key_exported_path")
         ssh_hosts_dir = None
         shenko_root = detect_shenko_data_dir(self.config.data_dir)
         if shenko_root is not None:
@@ -485,9 +470,9 @@ class VirtualNetworkManager:
                 "host": net_plan["ssh_host"],
                 "port": net_plan["ssh_host_port"],
                 "user": net_plan["ssh_user"],
-                "private_key": wasm_key or f"/home/.ssh/microvm/{vm_name}_ed25519",
+                "private_key": None,
                 "host_public_key": net_plan["ssh_host_public_key"],
-                "key_exported": bool(wasm_key),
+                "key_exported": False,
             },
             "wasi_exec_network_grant": {
                 "host": net_plan["ssh_host"],
@@ -501,8 +486,4 @@ class VirtualNetworkManager:
         vm_ssh_dir = self.ssh_root / vm_name
         if vm_ssh_dir.exists():
             shutil.rmtree(vm_ssh_dir, ignore_errors=True)
-        managed_home = detect_managed_home_dir(self.config.data_dir)
-        if managed_home is not None:
-            exported = managed_home / ".ssh" / "microvm" / f"{vm_name}_ed25519"
-            exported.unlink(missing_ok=True)
         self._rebuild_combined_ssh_config()

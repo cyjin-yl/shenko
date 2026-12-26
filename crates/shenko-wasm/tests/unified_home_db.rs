@@ -152,10 +152,18 @@ fn wasi_writes_persist_to_home_db_and_reflect_external_updates() -> Result<()> {
         gh.content_blob.as_deref() == Some(b"github.com:\n  oauth_token: demo-wasi-v1\n".as_slice())
     );
 
-    // 3. Simulate a MicroVM token refresh committed directly to home.sqlite3.
-    let refreshed = b"github.com:\n  oauth_token: demo-microvm-v2\n";
-    let future_ms = gh.mtime_ms + 5_000;
-    db.put_file(".config/gh/hosts.yml", refreshed, 0o600, future_ms)?;
+    let refreshed = b"refreshed";
+    if std::env::var_os("SHENKO_QEMU_HOME_E2E").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/tests/qemu_home_roundtrip.py");
+        let status = std::process::Command::new("python3")
+            .args(["-I", "-B"]).arg(fixture).arg(&data_dir).status()?;
+        ensure!(status.success(), "QEMU home roundtrip failed");
+        let row = db.get(".config/gh/hosts.yml")?.expect("guest refresh in DB");
+        ensure!(row.is_secret_excluded && row.content_blob.as_deref() == Some(refreshed.as_slice()));
+    } else {
+        db.put_file(".config/gh/hosts.yml", refreshed, 0o600, gh.mtime_ms + 5_000)?;
+    }
 
     // 4. Next WASI run immediately observes the refreshed token through /home preopen.
     let mut reader = WasmRuntime::with_mounts(vec![home_mount()])?;
@@ -167,8 +175,7 @@ fn wasi_writes_persist_to_home_db_and_reflect_external_updates() -> Result<()> {
     ensure!(read_outcome == WasiRunOutcome::Exited(0), "reader exited {read_outcome:?}");
     ensure!(
         stdout.contents().as_ref() == refreshed,
-        "WASI guest did not observe DB-refreshed credentials: {:?}",
-        String::from_utf8_lossy(&stdout.contents())
+        "WASI guest did not observe DB-refreshed credentials"
     );
 
     fs::remove_dir_all(&data_dir).ok();
@@ -208,7 +215,10 @@ fn checkpoint_excludes_secret_paths_and_restore_preserves_live_credentials() -> 
             ("/memory".to_string(), memory_dir.clone()),
         ],
     )?;
+    fs::write(home_dir.join("later-private"), b"old")?;
     let baseline = store.capture("baseline with live credentials")?;
+    home_db.add_secret_exclude_prefix("later-private")?;
+    fs::write(home_dir.join("later-private"), b"live")?;
     let home_tree = &baseline.manifest.mounts[HOME_GUEST_PATH];
 
     // Decision 0015 §8: secrets are listed by path name only and NEVER sealed into entries/CAS.
@@ -237,6 +247,7 @@ fn checkpoint_excludes_secret_paths_and_restore_preserves_live_credentials() -> 
     store.restore(&baseline.manifest, "revert non-secret notes")?;
     ensure!(fs::read(home_dir.join("notes.txt"))? == b"baseline-note\n");
     ensure!(!home_dir.join("extra.txt").exists());
+    ensure!(fs::read(home_dir.join("later-private"))? == b"live");
     ensure!(
         fs::read(home_dir.join(".config/gh/hosts.yml"))? == updated_gh_secret,
         "restore must never delete or overwrite live excluded gh credentials"

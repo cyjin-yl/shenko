@@ -415,7 +415,7 @@ class MicroVmPluginTests(unittest.TestCase):
         # Cloud-init seeds authorized_keys, pinned host key, /shared mount, and host-LAN nftables guard.
         user_data = (Path(plan["seed_dir"]) / "user-data").read_text(encoding="utf-8")
         self.assertIn(plan["ssh_public_key"], user_data)
-        self.assertIn("shenko_shared /shared", user_data)
+        self.assertIn("mount_share shenko_home", user_data)
         self.assertIn("10.0.0.0/8", user_data)
         self.assertIn("100.64.0.0/10", user_data)
 
@@ -423,12 +423,9 @@ class MicroVmPluginTests(unittest.TestCase):
         kh = Path(plan["known_hosts_path"]).read_text(encoding="utf-8")
         self.assertIn(f"[127.0.0.1]:{plan['ssh_host_port']} {plan['ssh_host_public_key']}", kh)
 
-        # Exporting WASM key puts ONLY this VM's key in managed /home/.ssh/microvm/ with mode 0600.
-        exported = net.export_wasm_ssh_key("devbox", plan)
-        self.assertTrue(Path(exported["host_key_path"]).is_file())
-        self.assertEqual(os.stat(exported["host_key_path"]).st_mode & 0o777, 0o600)
-        self.assertEqual(exported["wasm_guest_key_path"], "/home/.ssh/microvm/devbox_ed25519")
-        info = net.build_ssh_info("devbox", plan, wasm_export=exported)
+        info = net.build_ssh_info("devbox", plan)
+        self.assertFalse(info["ssh_wasi_connection"]["key_exported"])
+        self.assertIsNone(info["ssh_wasi_connection"]["private_key"])
         self.assertEqual(info["wasi_exec_network_grant"]["host"], "127.0.0.1")
         self.assertEqual(info["wasi_exec_network_grant"]["port"], plan["ssh_host_port"])
         self.assertEqual(info["ssh_wasi_connection"]["host_public_key"], plan["ssh_host_public_key"])
@@ -795,6 +792,7 @@ sys.exit(1)
             shenko_root / "node.sqlite3",
             shenko_root / "home.sqlite3",
             symlink_home,
+            shenko_root / "second-projection",
         ]
         if os.environ.get("HOME"):
             host_home = Path(os.environ["HOME"]).resolve()
@@ -811,7 +809,15 @@ sys.exit(1)
         user_data = (Path(plan["seed_dir"]) / "user-data").read_text(encoding="utf-8")
         self.assertIn("AuthorizedKeysFile /etc/ssh/authorized_keys/%u", user_data)
         self.assertIn("/etc/ssh/authorized_keys/shenko", user_data)
-        self.assertIn("cache=none shenko_home", user_data)
+        self.assertIn("version=9p2000.L,cache=none", user_data)
+        self.assertIn("fs=virtiofs opts=defaults", user_data)
+        self.assertIn('"$fs" "$opts" >> /etc/fstab', user_data)
+        cfg.shared_dir = shenko_root / "transfer"
+        separate = net.provision_vm_network(vm_name="separate", network_mode="isolated", bridge=None, used_ports=set())
+        separate_seed = (Path(separate["seed_dir"]) / "user-data").read_text()
+        self.assertIn("mount_share shenko_shared /shared", separate_seed)
+        self.assertNotIn("ln -sfn", separate_seed)
+        cfg.shared_dir = None
         self.assertIn("/etc/profile.d/shenko-home.sh", user_data)
         self.assertIn("GH_CONFIG_DIR=", user_data)
         self.assertIn("XDG_CONFIG_HOME=", user_data)
@@ -898,6 +904,29 @@ sys.exit(1)
         self.assertTrue(bridge.get(".config/gh/hosts.yml")["is_secret_excluded"])
         self.assertTrue(bridge.get(".config/mail/accounts.json")["is_secret_excluded"])
         self.assertFalse(bridge.get("notes.txt")["is_secret_excluded"])
+
+        bridge.sync_bidirectional()
+        notes = managed_home / "notes.txt"
+        before = notes.stat().st_mtime_ns
+        notes.write_bytes(b"shared-note-v2\n")
+        os.utime(notes, ns=(before, before))
+        bridge.sync_bidirectional()
+        self.assertEqual(bridge.get("notes.txt")["content_blob"], b"shared-note-v2\n")
+        with mock.patch.object(home_db, "MAX_WALK_ENTRIES", 1), self.assertRaises(OSError):
+            bridge.sync_bidirectional()
+        self.assertIsNotNone(bridge.get(".config/gh/hosts.yml"))
+        with mock.patch.object(home_db, "MAX_DB_FILE_BYTES", 1):
+            bridge.sync_bidirectional()
+        self.assertIsNotNone(bridge.get("notes.txt"))
+        outside = shenko_root / "outside"
+        outside.mkdir()
+        (outside / "entry").write_bytes(b"outside")
+        (managed_home / "link").symlink_to(outside, target_is_directory=True)
+        bridge.sync_bidirectional()
+        self.assertIsNone(bridge.get("link/entry"))
+        with home_db._directory(managed_home) as root, self.assertRaises(OSError):
+            with home_db._parent(root, "link/entry"):
+                self.fail("unexpected traversal")
 
         # Fake ssh simulating a MicroVM mounting managed_home as $HOME: reads gh token & refreshes it!
         bin_dir = plugin_data / "bin"

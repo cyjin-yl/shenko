@@ -229,6 +229,16 @@ impl HomeDb {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("create parent dir for {}", path.display()))?;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            ensure!(!path.is_symlink(), "refusing symlink home database");
+            let file = std::fs::OpenOptions::new()
+                .create(true).append(true).mode(0o600).open(&path)?;
+            if file.metadata()?.permissions().mode() & 0o077 != 0 {
+                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+        }
         let conn = Connection::open(&path)
             .with_context(|| format!("open home db {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -242,9 +252,10 @@ impl HomeDb {
     /// Open an existing `home.sqlite3` read-only without creating or mutating it.
     pub fn open_existing_readonly(path: impl AsRef<Path>) -> Result<Option<Self>> {
         let path = path.as_ref().to_path_buf();
-        if !path.is_file() {
+        if !path.try_exists()? {
             return Ok(None);
         }
+        ensure!(path.is_file() && !path.is_symlink(), "invalid home database");
         let conn = Connection::open_with_flags(
             &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -288,11 +299,10 @@ impl HomeDb {
             )?;
         }
         // Re-tag any existing rows matching the new prefix.
-        let pattern = format!("{normalized}/%");
         tx.execute(
             "UPDATE home_files SET is_secret_excluded = 1
-             WHERE path = ?1 OR path LIKE ?2",
-            params![normalized, pattern],
+             WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
+            params![normalized],
         )?;
         tx.commit()?;
         Ok(())
@@ -409,26 +419,22 @@ impl HomeDb {
     pub fn delete_path(&mut self, rel: &str) -> Result<()> {
         let rel = normalize_home_rel_path(rel)?;
         let now = now_unix_ms();
-        let pattern = format!("{rel}/%");
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut to_tombstone = vec![rel.clone()];
         {
-            let mut stmt = tx.prepare("SELECT path FROM home_files WHERE path LIKE ?1")?;
-            let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+            let mut stmt = tx.prepare("SELECT path FROM home_files WHERE path >= ?1 || '/' AND path < ?1 || '0'")?;
+            let rows = stmt.query_map(params![rel], |row| row.get::<_, String>(0))?;
             for row in rows {
                 to_tombstone.push(row?);
             }
         }
         tx.execute(
-            "DELETE FROM home_files WHERE path = ?1 OR path LIKE ?2",
-            params![rel, pattern],
+            "DELETE FROM home_files WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
+            params![rel],
         )?;
-        tx.execute(
-            "DELETE FROM home_projection_state WHERE path = ?1 OR path LIKE ?2",
-            params![rel, pattern],
-        )?;
+        // 保留投影基线，下一次同步才能区分数据库删除和磁盘新写入。
         for dead in to_tombstone {
             tx.execute(
                 "INSERT INTO home_tombstones (path, deleted_at_ms) VALUES (?1, ?2)
@@ -479,13 +485,13 @@ impl HomeDb {
             return Ok(());
         }
         let dir = open_confined_home_dir(home_dir)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let Some((kind, mode, mtime_ms, size, sha, blob)) = read_disk_payload(&dir, &rel)? else {
             return Ok(());
         };
         let now = now_unix_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let custom = read_custom_excludes(&tx)?;
         ensure_parent_dirs_in_tx(&tx, &rel, now, &custom)?;
         let secret = i64::from(is_secret_excluded_with_custom(&rel, &custom));
@@ -549,7 +555,6 @@ impl HomeDb {
             return Ok(());
         }
         let now = now_unix_ms();
-        let old_pattern = format!("{old_rel}/%");
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -560,20 +565,20 @@ impl HomeDb {
             let mut stmt = tx.prepare(
                 "SELECT path, kind, mode, mtime_ms, size, content_sha256, content_blob,
                         is_secret_excluded, updated_at_ms
-                 FROM home_files WHERE path = ?1 OR path LIKE ?2 ORDER BY path ASC",
+                 FROM home_files WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0') ORDER BY path ASC",
             )?;
-            let rows = stmt.query_map(params![old_rel, old_pattern], row_to_entry)?;
+            let rows = stmt.query_map(params![old_rel], row_to_entry)?;
             for row in rows {
                 moved_entries.push(row?);
             }
         }
         tx.execute(
-            "DELETE FROM home_files WHERE path = ?1 OR path LIKE ?2",
-            params![old_rel, old_pattern],
+            "DELETE FROM home_files WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
+            params![old_rel],
         )?;
         tx.execute(
-            "DELETE FROM home_projection_state WHERE path = ?1 OR path LIKE ?2",
-            params![old_rel, old_pattern],
+            "DELETE FROM home_projection_state WHERE path = ?1 OR (path >= ?1 || '/' AND path < ?1 || '0')",
+            params![old_rel],
         )?;
         tx.execute(
             "INSERT INTO home_tombstones (path, deleted_at_ms) VALUES (?1, ?2)
@@ -581,7 +586,7 @@ impl HomeDb {
             params![old_rel, now],
         )?;
         for entry in &moved_entries {
-            let suffix = entry.path.strip_prefix(&old_rel).unwrap_or("");
+            let suffix = entry.path.strip_prefix(&old_rel).context("invalid home rename prefix")?;
             let mapped = format!("{new_rel}{suffix}");
             ensure_parent_dirs_in_tx(&tx, &mapped, now, &custom)?;
             let secret = i64::from(is_secret_excluded_with_custom(&mapped, &custom));
@@ -643,7 +648,7 @@ impl HomeDb {
         tx.commit()?;
         if moved_entries.is_empty() {
             // Source was not yet indexed; capture the renamed entry directly.
-            let _ = self.record_disk_entry(home_dir, &new_rel);
+            self.record_disk_entry(home_dir, &new_rel)?;
         }
         Ok(())
     }
@@ -667,6 +672,7 @@ impl HomeDb {
         let mut all_paths: BTreeSet<String> = BTreeSet::new();
         all_paths.extend(db_rows.keys().cloned());
         all_paths.extend(disk_entries.keys().cloned());
+        all_paths.extend(prev_rows.keys().cloned());
 
         let now = now_unix_ms();
         let mut report = HomeSyncReport::default();
@@ -679,16 +685,20 @@ impl HomeDb {
             let db = db_rows.get(path);
             let disk = disk_entries.get(path);
             let prev = prev_rows.get(path);
+            if disk.is_some_and(|entry| entry.size > MAX_DB_FILE_BYTES as u64) {
+                continue;
+            }
             let tomb = tombstones.get(path).copied();
 
             match (db, disk) {
                 (Some(db_entry), None) => {
                     let deleted_on_disk =
-                        prev.is_some_and(|p| db_entry.updated_at_ms <= p.projected_at_ms);
+                        prev.is_some_and(|p| db_entry.updated_at_ms <= p.projected_at_ms
+                            && db_entry.content_sha256 == p.content_sha256 && db_entry.kind == p.kind);
                     if deleted_on_disk {
                         db_deletes.push(path.clone());
                     } else {
-                        materialize_entry_to_disk(&dir, db_entry)?;
+                        materialize_entry_to_disk(&tx, &dir, db_entry)?;
                         upsert_projection_from_disk(&tx, &dir, path, db_entry, now)?;
                         report.pulled_to_disk += 1;
                     }
@@ -699,6 +709,8 @@ impl HomeDb {
                             p.kind == disk_entry.kind
                                 && p.size == disk_entry.size
                                 && p.mtime_ms == disk_entry.mtime_ms
+                        }) && read_disk_payload(&dir, path)?.is_some_and(|payload| {
+                            prev.is_some_and(|p| payload.4 == p.content_sha256)
                         });
                     if deleted_in_db {
                         disk_deletes.push(path.clone());
@@ -756,6 +768,9 @@ impl HomeDb {
                                 || p.size != disk_entry.size
                                 || p.mtime_ms != disk_entry.mtime_ms
                                 || p.mode != disk_entry.mode
+                                || (p.kind != HomeFileKind::Dir
+                                    && read_disk_payload(&dir, path)?
+                                        .is_none_or(|payload| payload.4 != p.content_sha256))
                         }
                     };
                     let db_changed = match prev {
@@ -772,7 +787,7 @@ impl HomeDb {
                         continue;
                     }
                     if db_changed && !disk_changed {
-                        materialize_entry_to_disk(&dir, db_entry)?;
+                        materialize_entry_to_disk(&tx, &dir, db_entry)?;
                         upsert_projection_from_disk(&tx, &dir, path, db_entry, now)?;
                         report.pulled_to_disk += 1;
                     } else if disk_changed && !db_changed {
@@ -873,13 +888,15 @@ impl HomeDb {
                             )?;
                             report.pushed_to_db += 1;
                         } else {
-                            materialize_entry_to_disk(&dir, db_entry)?;
+                            materialize_entry_to_disk(&tx, &dir, db_entry)?;
                             upsert_projection_from_disk(&tx, &dir, path, db_entry, now)?;
                             report.pulled_to_disk += 1;
                         }
                     }
                 }
-                (None, None) => {}
+                (None, None) => {
+                    tx.execute("DELETE FROM home_projection_state WHERE path = ?1", params![path])?;
+                }
             }
         }
 
@@ -918,7 +935,7 @@ impl HomeDb {
             return Ok(false);
         }
         self.sync_bidirectional(home_dir)?;
-        *last_data_version = self.data_version()?;
+        *last_data_version = current;
         Ok(true)
     }
 
@@ -1064,7 +1081,7 @@ fn read_custom_excludes(conn: &Connection) -> Result<Vec<String>> {
     let Some(raw) = raw else {
         return Ok(Vec::new());
     };
-    let parsed: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    let parsed: Vec<String> = serde_json::from_str(&raw)?;
     Ok(parsed)
 }
 
@@ -1122,7 +1139,7 @@ fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<HomeFileEntry> {
 
 fn load_all_files(conn: &Connection) -> Result<BTreeMap<String, HomeFileEntry>> {
     let mut stmt = conn.prepare(
-        "SELECT path, kind, mode, mtime_ms, size, content_sha256, content_blob,
+        "SELECT path, kind, mode, mtime_ms, size, content_sha256, NULL,
                 is_secret_excluded, updated_at_ms
          FROM home_files ORDER BY path ASC",
     )?;
@@ -1200,9 +1217,7 @@ fn walk_disk_dir(
     depth: usize,
     out: &mut BTreeMap<String, DiskEntry>,
 ) -> Result<()> {
-    if depth > MAX_WALK_DEPTH {
-        return Ok(());
-    }
+    ensure!(depth <= MAX_WALK_DEPTH, "incomplete home scan: depth limit");
     for entry in dir.entries().context("list home projection dir")? {
         let entry = entry.context("read home projection entry")?;
         let name_os = entry.file_name();
@@ -1217,12 +1232,8 @@ fn walk_disk_dir(
         if is_internal_projection_entry(&rel) {
             continue;
         }
-        if out.len() >= MAX_WALK_ENTRIES {
-            break;
-        }
-        let Ok(meta) = dir.symlink_metadata(name) else {
-            continue;
-        };
+        ensure!(out.len() < MAX_WALK_ENTRIES, "incomplete home scan: entry limit");
+        let meta = dir.symlink_metadata(name)?;
         let ft = meta.file_type();
         let mtime_ms = metadata_mtime_ms(&meta);
         if ft.is_symlink() {
@@ -1250,13 +1261,9 @@ fn walk_disk_dir(
                     size: 0,
                 },
             );
-            if let Ok(child) = dir.open_dir(name) {
-                walk_disk_dir(&child, &rel, depth + 1, out)?;
-            }
+            let child = dir.open_dir(name)?;
+            walk_disk_dir(&child, &rel, depth + 1, out)?;
         } else if ft.is_file() {
-            if meta.len() > MAX_DB_FILE_BYTES as u64 {
-                continue;
-            }
             out.insert(
                 rel,
                 DiskEntry {
@@ -1325,7 +1332,12 @@ fn read_disk_payload(dir: &Dir, rel: &str) -> Result<Option<DiskPayload>> {
     Ok(None)
 }
 
-fn materialize_entry_to_disk(dir: &Dir, entry: &HomeFileEntry) -> Result<()> {
+fn materialize_entry_to_disk(conn: &Connection, dir: &Dir, entry: &HomeFileEntry) -> Result<()> {
+    // 只有确实需要回写磁盘时才取出对应内容，避免一次装入整个家园。
+    let blob: Option<Vec<u8>> = conn.query_row(
+        "SELECT content_blob FROM home_files WHERE path = ?1",
+        params![entry.path], |row| row.get(0),
+    )?;
     if let Some(parent) = Path::new(&entry.path)
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1346,12 +1358,12 @@ fn materialize_entry_to_disk(dir: &Dir, entry: &HomeFileEntry) -> Result<()> {
         HomeFileKind::Symlink => {
             if let Ok(meta) = dir.symlink_metadata(&entry.path) {
                 if meta.file_type().is_dir() {
-                    dir.remove_dir_all(&entry.path)?;
+                    dir.remove_dir(&entry.path)?;
                 } else {
                     dir.remove_file(&entry.path)?;
                 }
             }
-            let target = String::from_utf8_lossy(entry.content_blob.as_deref().unwrap_or(b""))
+            let target = String::from_utf8_lossy(blob.as_deref().unwrap_or(b""))
                 .into_owned();
             dir.symlink_contents(&target, &entry.path)?;
         }
@@ -1359,7 +1371,7 @@ fn materialize_entry_to_disk(dir: &Dir, entry: &HomeFileEntry) -> Result<()> {
             if let Ok(meta) = dir.symlink_metadata(&entry.path)
                 && meta.file_type().is_dir()
             {
-                dir.remove_dir_all(&entry.path)?;
+                dir.remove_dir(&entry.path)?;
             }
             let name = Path::new(&entry.path)
                 .file_name()
@@ -1375,7 +1387,7 @@ fn materialize_entry_to_disk(dir: &Dir, entry: &HomeFileEntry) -> Result<()> {
             };
             {
                 let mut file = dir.create(&tmp_rel)?;
-                if let Some(bytes) = &entry.content_blob {
+                if let Some(bytes) = &blob {
                     file.write_all(bytes)?;
                 }
                 file.sync_all()?;
@@ -1543,6 +1555,22 @@ mod tests {
 
         // 3. Projection edits (e.g. MicroVM token refresh) & deletions flow back to DB;
         //    symlinks are stored verbatim without following outside /home.
+        for name in ["a_%", "aXy", "A_%"] {
+            db.put_file(&format!("{name}/data"), b"v1", 0o600, now)?;
+        }
+        db.sync_bidirectional(&home_dir)?;
+        db.add_secret_exclude_prefix("a_%")?;
+        std::fs::rename(home_dir.join("a_%"), home_dir.join("moved"))?;
+        db.record_disk_rename(&home_dir, "a_%", "moved")?;
+        assert!(db.get("moved/data")?.is_some());
+        assert!(!db.get("aXy/data")?.unwrap().is_secret_excluded);
+        assert!(db.get("A_%/data")?.is_some());
+        let path = home_dir.join("aXy/data");
+        let modified = path.metadata()?.modified()?;
+        std::fs::write(&path, b"v2")?;
+        std::fs::File::options().write(true).open(&path)?.set_modified(modified)?;
+        db.sync_bidirectional(&home_dir)?;
+        assert_eq!(db.get("aXy/data")?.unwrap().content_blob.as_deref(), Some(&b"v2"[..]));
         let outside = tmp.path().join("outside-secret.txt");
         std::fs::write(&outside, b"HOST_PRIVATE_SECRET")?;
         #[cfg(unix)]

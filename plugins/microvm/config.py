@@ -237,7 +237,10 @@ def resolve_shared_dir(config: PluginConfig) -> dict[str, Any]:
     shenko_root = detect_shenko_data_dir(config.data_dir)
 
     if config.shared_dir is not None:
-        candidate = config.shared_dir.expanduser().resolve()
+        raw = config.shared_dir.expanduser()
+        if raw.is_symlink() or raw.absolute() != raw.resolve():
+            raise ConfigError("configured transfer directory cannot traverse symlinks")
+        candidate = raw.resolve()
         source = "config"
         wasm_guest_path = (
             "/home/" + str(candidate.relative_to(managed_home))
@@ -245,7 +248,9 @@ def resolve_shared_dir(config: PluginConfig) -> dict[str, Any]:
             else None
         )
     elif managed_home is not None:
-        candidate = (managed_home / "vm-shared").resolve()
+        candidate = managed_home / "vm-shared"
+        if candidate.is_symlink():
+            raise ConfigError("managed transfer directory must not be a symlink")
         source = "managed_home"
         wasm_guest_path = "/home/vm-shared"
     else:
@@ -309,9 +314,7 @@ def resolve_shared_dir(config: PluginConfig) -> dict[str, Any]:
     if candidate.is_symlink():
         raise ConfigError(f"refused shared transfer directory {candidate}: symlinks are not allowed")
 
-    candidate.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(candidate, 0o750)
+    candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     return {
         "host_path": str(candidate),
@@ -331,33 +334,16 @@ def resolve_subject_home(config: PluginConfig, vm_user: str = "shenko") -> dict[
     host `$HOME`, and host `.ssh`/`.gnupg`/`.aws` strictly outside the guest boundary.
     """
     shenko_root = detect_shenko_data_dir(config.data_dir)
-    plugin_fallback = (config.data_dir / "subject-home").resolve()
-
+    base = shenko_root or config.data_dir.resolve()
+    candidate = base / ("home" if shenko_root else "subject-home")
+    db_path = base / "home.sqlite3"
+    source = "managed_home" if shenko_root else "plugin_data"
+    if candidate.is_symlink() or db_path.is_symlink():
+        raise ConfigError("subject home and home database must not be symlinks")
     if config.subject_home_dir is not None:
-        raw_candidate = config.subject_home_dir.expanduser()
-        if raw_candidate.is_symlink():
-            raise ConfigError(f"refused subject home directory {raw_candidate}: symlinks are not allowed")
-        candidate = raw_candidate.resolve()
+        if config.subject_home_dir.expanduser().absolute() != candidate:
+            raise ConfigError("subject_home_dir must match the managed home projection")
         source = "config"
-        db_path = (
-            (shenko_root / "home.sqlite3").resolve()
-            if shenko_root is not None
-            else (candidate.parent / "home.sqlite3").resolve()
-        )
-    elif shenko_root is not None:
-        raw_candidate = shenko_root / "home"
-        if raw_candidate.is_symlink():
-            raise ConfigError(f"refused subject home directory {raw_candidate}: symlinks are not allowed")
-        candidate = raw_candidate.resolve()
-        source = "managed_home"
-        db_path = (shenko_root / "home.sqlite3").resolve()
-    else:
-        raw_candidate = config.data_dir / "subject-home"
-        if raw_candidate.is_symlink():
-            raise ConfigError(f"refused subject home directory {raw_candidate}: symlinks are not allowed")
-        candidate = raw_candidate.resolve()
-        source = "plugin_data"
-        db_path = (config.data_dir / "home.sqlite3").resolve()
 
     home_env = os.environ.get("HOME")
     forbidden_exact = {Path("/").resolve()}
@@ -389,10 +375,7 @@ def resolve_subject_home(config: PluginConfig, vm_user: str = "shenko") -> dict[
         for protected_name in ("shenko.db", "node.sqlite3", "home.sqlite3", "cas", "plugins"):
             protected = (shenko_root / protected_name).resolve()
             if _is_same_or_ancestor(candidate, protected) or _is_same_or_ancestor(protected, candidate):
-                if not (protected_name == "plugins" and source == "plugin_data" and candidate == plugin_fallback):
-                    raise ConfigError(
-                        f"refused subject home directory {candidate}: overlaps Shenko {protected_name}"
-                    )
+                raise ConfigError(f"refused subject home directory: overlaps Shenko {protected_name}")
 
     if _is_same_or_ancestor(candidate, db_path):
         raise ConfigError(
@@ -406,9 +389,7 @@ def resolve_subject_home(config: PluginConfig, vm_user: str = "shenko") -> dict[
             f"refused subject home directory {candidate}: directory contains Shenko database files"
         )
 
-    candidate.mkdir(parents=True, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(candidate, 0o750)
+    candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     return {
         "host_path": str(candidate),
