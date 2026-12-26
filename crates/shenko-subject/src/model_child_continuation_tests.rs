@@ -153,11 +153,11 @@ async fn store_s1_missing_answer_rolls_back_continuation() -> anyhow::Result<()>
     let mut intent = crate::model_child::prepare_model_delegation(
         store,
         control.action_id,
-        step.step_id,
+        &step,
         &paired,
         input.provider_binding.as_ref().unwrap(),
         input.child_provider_bindings.as_deref(),
-        &step.software_generation,
+        false,
     )?;
     intent.definition.as_mut().unwrap().input["spec"] = serde_json::to_value(spec)?;
     let mut decision = store

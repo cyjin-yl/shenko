@@ -761,8 +761,14 @@ pub enum ModelChildContinuationError {
 impl ModelChildSpec {
     /// 仅供新委派预检和 S1 准入使用，历史契约仍按封存时的规则解码。
     pub fn validate_continuation(&self) -> Result<(), ModelChildContinuationError> {
+        self.validate_continuation_with(false)
+    }
+
+    /// 与 validate_continuation 同规则；仅当原任务终态回执明确允许无答复续跑时允许省略。
+    pub fn validate_continuation_with(&self, allow_missing_answer: bool) -> Result<(), ModelChildContinuationError> {
         match (self.continue_task_id, self.owner_answer.as_deref()) {
-            (Some(_), answer) if answer.is_none_or(|text| text.trim().is_empty()) => {
+            (Some(_), Some(answer)) if answer.trim().is_empty() => Err(ModelChildContinuationError::MissingAnswer),
+            (Some(_), None) if !allow_missing_answer => {
                 Err(ModelChildContinuationError::MissingAnswer)
             }
             (None, Some(_)) => Err(ModelChildContinuationError::MissingTask),

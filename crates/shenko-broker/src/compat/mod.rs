@@ -210,7 +210,7 @@ impl<'a> ProviderAdapter<'a> {
         )
         .header("content-type", "application/json")
         .json(&projected.body);
-        let mut progress = StreamProgressDeadline::new(idle_window);
+        let mut progress = StreamProgressDeadline::new(stream_idle_window(idle_window));
         let (resp, ratelimit_headers) = progress.wait(async {
             check_http_response(request.send().await?, transport.provider_label).await
         }).await??;
@@ -422,34 +422,41 @@ async fn read_bounded_error_body(mut response: reqwest::Response) -> Option<Stri
     }
 }
 
+/// 流式观察有独立的空闲上限，保留提供者更短的期限。超时只终止本地观察。
+pub(crate) fn stream_idle_window(provider: Option<Duration>) -> Duration {
+    let configured = std::env::var("SHENKO_STREAM_IDLE_TIMEOUT_MS").ok();
+    idle_window(provider, configured.as_deref())
+}
+
+fn idle_window(provider: Option<Duration>, configured: Option<&str>) -> Duration {
+    let ms = configured.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|ms| (1..=900_000).contains(ms)).unwrap_or(240_000);
+    let ceiling = Duration::from_millis(ms);
+    provider.map_or(ceiling, |timeout| timeout.min(ceiling))
+}
+
 /// The same absolute deadline covers headers, prefill and all bytes up to the
 /// first decoded model output. Framing and keepalives never move that deadline.
-pub(crate) struct StreamProgressDeadline(Option<(Duration, Instant)>);
+pub(crate) struct StreamProgressDeadline { window: Duration, deadline: Instant }
 
 #[derive(Debug, thiserror::Error)]
 #[error("no new model output for {} ms", .0.as_millis())]
 pub(crate) struct StreamIdleTimeout(Duration);
 
 impl StreamProgressDeadline {
-    pub(crate) fn new(window: Option<Duration>) -> Self {
-        Self(window.map(|window| (window, Instant::now() + window)))
+    pub(crate) fn new(window: Duration) -> Self {
+        Self { window, deadline: Instant::now() + window }
     }
 
     pub(crate) fn renew(&mut self) {
-        if let Some((window, deadline)) = &mut self.0 {
-            *deadline = Instant::now() + *window;
-        }
+        self.deadline = Instant::now() + self.window;
     }
 
     pub(crate) async fn wait<F: Future>(&self, operation: F) -> Result<F::Output, StreamIdleTimeout> {
-        if let Some((window, deadline)) = self.0 {
-            tokio::select! {
-                biased;
-                _ = tokio::time::sleep_until(deadline) => Err(StreamIdleTimeout(window)),
-                _result = operation => Ok(_result),
-            }
-        } else {
-            Ok(operation.await)
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(self.deadline) => Err(StreamIdleTimeout(self.window)),
+            _result = operation => Ok(_result),
         }
     }
 }
@@ -514,6 +521,26 @@ mod transport_tests {
         // Real reqwest::Client builds cleanly with keep-alive + connect timeout + no redirects.
         let _client = build_http_client(120_000, false)?;
         let _insecure = build_http_client(15_000, true)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stream_idle_watchdog_times_out_stalled_sse_and_renews_on_progress() -> Result<()> {
+        let long = Some(Duration::from_secs(1800));
+        for invalid in [None, Some("0"), Some("oops"), Some("900001")] {
+            assert_eq!(idle_window(long, invalid), Duration::from_secs(240));
+        }
+        assert_eq!(idle_window(Some(Duration::from_secs(1)), Some("5000")), Duration::from_secs(1));
+        let mut deadline = StreamProgressDeadline::new(idle_window(None, Some("25")));
+        let initial = deadline.deadline;
+        deadline.wait(std::future::ready(())).await?;
+        deadline.renew();
+        assert!(deadline.deadline >= initial);
+        let err = deadline
+            .wait(std::future::pending::<()>())
+            .await
+            .expect_err("stalled stream must hit idle timeout");
+        assert!(err.to_string().contains("no new model output"), "{err}");
         Ok(())
     }
 }

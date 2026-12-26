@@ -74,10 +74,9 @@ fn visit(value: &mut Value, schema: &Value, depth: usize) {
                     *value = parsed;
                 }
             }
-            // 部分提供方把布尔参数序列化为 "True" / "False"。只接受明确的
-            // 布尔字面量，不推断数字、开关词或允许字符串的联合类型。
-            Some("boolean") if text.eq_ignore_ascii_case("true") => *value = Value::Bool(true),
-            Some("boolean") if text.eq_ignore_ascii_case("false") => *value = Value::Bool(false),
+            // 父对象已解包或恢复嵌套，只在此字段唯一的非空类型为布尔值时转换。
+            Some("boolean") if text.trim().eq_ignore_ascii_case("true") => *value = Value::Bool(true),
+            Some("boolean") if text.trim().eq_ignore_ascii_case("false") => *value = Value::Bool(false),
             Some("integer" | "number") => {
                 if let Ok(Value::Number(n)) = serde_json::from_str(text.trim())
                     && (n.is_u64() || n.is_i64() || (ty == Some("number") && text.contains(['.', 'e', 'E'])))

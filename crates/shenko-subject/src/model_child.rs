@@ -56,7 +56,7 @@ use shenko_types::{
     output::{
         ModelChildBudget, ModelChildSpec, ModelChildTool, PublicationTarget,
     },
-    subject::{BudgetHint, DelegationIntent, PublicationIntent, ReplyGrant},
+    subject::{BudgetHint, DelegationIntent, PublicationIntent, ReplyGrant, SubjectStep},
     task::*,
     tool::{OfferedTool, ToolExecutor, provider_tool_name},
 };
@@ -565,13 +565,13 @@ enum ModelChildTermination {
 pub(crate) fn prepare_model_delegation(
     store: &Store,
     task_id: EntityId,
-    step_id: EntityId,
+    step: &SubjectStep,
     spec: &ModelChildSpec,
     transport: &ProviderBinding,
     child_provider_bindings: Option<&[ProviderBinding]>,
-    generation: &RuntimeGeneration,
+    allow_missing_answer: bool,
 ) -> Result<DelegationIntent> {
-    spec.validate_continuation()?;
+    spec.validate_continuation_with(allow_missing_answer)?;
     let mut resolved_spec = spec.clone();
     if resolved_spec.tools.is_none()
         && let Some(previous_id) = resolved_spec.continue_task_id
@@ -582,11 +582,11 @@ pub(crate) fn prepare_model_delegation(
     }
     let frozen = FrozenModelChild::new(
         task_id,
-        step_id,
+        step.step_id,
         resolved_spec,
         transport,
         child_provider_bindings,
-        generation.clone(),
+        step.software_generation.clone(),
         spec.continue_task_id,
     )?;
     Ok(DelegationIntent {

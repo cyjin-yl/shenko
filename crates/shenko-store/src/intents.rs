@@ -22,7 +22,6 @@ CREATE TABLE IF NOT EXISTS subject_intents(
  state TEXT NOT NULL, owner TEXT, revision INTEGER NOT NULL DEFAULT 0,
  created_seq INTEGER NOT NULL, updated_seq INTEGER NOT NULL, result_ref TEXT);
 CREATE INDEX IF NOT EXISTS subject_intents_ready ON subject_intents(state,kind,created_seq,intent_id);
-CREATE INDEX IF NOT EXISTS idx_subject_intents_step ON subject_intents(step_id);
 CREATE INDEX IF NOT EXISTS subject_intents_agent_revision ON subject_intents(agent_id,updated_seq);
 CREATE INDEX IF NOT EXISTS subject_intents_publication ON subject_intents(agent_id,intent_id) WHERE kind='publication';
 CREATE INDEX IF NOT EXISTS subject_intents_continued_child ON subject_intents(kind,json_extract(payload,'$.definition.kind'),json_extract(payload,'$.definition.input.continued_from'));
@@ -678,6 +677,36 @@ impl Store {
         }
     }
 
+    /// 只有让出推理后明确允许无答复续跑的原始终态回执才是例外。
+    /// S1 使用事务内读到的任务，不能再次取得 ledger 锁或改用当前运行时的配置。
+    pub fn model_child_answer_optional(&self, previous: &TaskRecord) -> Result<bool, ShenkoError> {
+        let TaskState::Terminal { outcome_ref } = &previous.state else { return Ok(false) };
+        if previous.kind != crate::external::MODEL_CHILD_KIND
+            || previous.abort_request.is_some()
+            || !previous.memos.contains_key(crate::child::NATIVE_GENERATION_YIELD)
+            || outcome_ref.codec.name != "model-child-result" || outcome_ref.codec.major != 1
+        {
+            return Ok(false);
+        }
+        let result = self.read_model_child_object(outcome_ref).map_err(crate::store::storage_error)?;
+        let id = serde_json::to_value(previous.task_id)?;
+        // model-child-result 在 termination != NeedsDecision 时顶层 question 恒为 null：
+        // 必须额外核对最后一步没有未投递的 ask、没有未结算或已送达未读对话，避免把问题吞掉。
+        let last_record_has_question = result["step_records"].as_array()
+            .and_then(|rows| rows.last())
+            .and_then(|row| row.get("question"))
+            .is_some_and(|q| !q.is_null());
+        let dialogue_clean = result["dialogue"]["undelivered"].as_array().is_some_and(|a| a.is_empty())
+            && result["dialogue"]["unsettled"].as_array().is_some_and(|a| a.is_empty());
+        Ok(result["schema_version"] == 1 && result["task_id"] == id
+            && result["termination"] == "cancelled"
+            && result.get("question").is_some_and(serde_json::Value::is_null)
+            && !last_record_has_question
+            && dialogue_clean
+            && result["continuation"]["continue_task_id"] == id
+            && result["continuation"]["owner_answer_required"] == false)
+    }
+
     fn validate_model_child_intent(
         &self, tx: &Transaction<'_>, head: &SubjectBranchHead, step: &SubjectStep,
         decision: &StepDecision, intent: &DelegationIntent, commit: CommitRef,
@@ -689,15 +718,13 @@ impl Store {
         let reject = |reason: &str| ShenkoError::Protocol(ProtocolError::new(
             "CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision,
         ).with_details(serde_json::json!({"intent_id": intent.intent_id, "reason": reason})));
-        let invalid = || reject("binding_mismatch");
+        // 冻结契约内部不一致属于完整性/绑定异常，不是模型可自纠的参数错误：
+        // 保持严格 Conflict，不退役原步、不触发重新生成（避免确定性失配无限重烧 token）。
+        let invalid = || ShenkoError::conflict("model child frozen contract binding mismatch");
         let spec = decision.output.controls.iter().find_map(|control| {
             if control.action_id != intent.intent_id { return None; }
             match &control.action { OutputAction::DelegateModel { spec } => Some(spec.as_ref()), _ => None }
         }).ok_or_else(invalid)?;
-        spec.validate_continuation().map_err(|error| reject(match error {
-            ModelChildContinuationError::MissingAnswer => "owner_answer_required_for_continuation",
-            ModelChildContinuationError::MissingTask => "owner_answer_without_continue_task_id",
-        }))?;
         let plan: serde_json::Value = serde_json::from_slice(&self.cas.read_object(&decision.input_plan_ref.digest)?)?;
         let plan_schema = plan.get("schema_version").and_then(serde_json::Value::as_u64);
         let frozen_routes = if matches!(plan_schema, Some(15..=20)) {
@@ -768,6 +795,14 @@ impl Store {
         } else {
             None
         };
+        let allow_missing_answer = match continuation.as_ref() {
+            Some(previous) => self.model_child_answer_optional(previous)?,
+            None => false,
+        };
+        spec.validate_continuation_with(allow_missing_answer).map_err(|error| reject(match error {
+            ModelChildContinuationError::MissingAnswer => "owner_answer_required_for_continuation",
+            ModelChildContinuationError::MissingTask => "owner_answer_without_continue_task_id",
+        }))?;
         let mut resolved_spec = spec.clone();
         if resolved_spec.tools.is_none()
             && let Some(previous) = continuation.as_ref()
@@ -1111,6 +1146,20 @@ impl Store {
             ORDER BY i.created_seq DESC,i.intent_id LIMIT ?3")?;
         let rows = query.query_map(params![branch.0.to_string(), RESOURCE_SHARE_CONTRACT, limit],
             |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// 在分页之前限定分支及终态回执的展示范围，避免旧回执挤掉新请求。
+    pub fn projected_task_cancellations(&self, head: &shenko_types::subject::SubjectBranchHead, limit: u32)
+        -> Result<Vec<(String, String, Option<String>)>>
+    {
+        let conn = self.ledger.conn.lock();
+        let mut query = conn.prepare_cached("SELECT i.intent_id,i.state,i.result_ref FROM subject_intents i
+            JOIN subject_steps s ON s.step_id=i.step_id
+            WHERE s.branch_id=?1 AND i.kind='task_cancel' AND (i.state!='settled' OR i.step_id=?2)
+            ORDER BY i.created_seq DESC,i.intent_id LIMIT ?3")?;
+        let rows = query.query_map(params![head.branch_id.0.to_string(), head.committed_step_id.map(|id| id.to_string()), limit],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
