@@ -33,6 +33,7 @@ pub async fn run_committed_dispatcher(
     // Low-water mark of ready native results on the current head branch:
     // settled history is not re-decided on every pass.
     let mut native_cursor = None;
+    let mut first_pass = true;
     loop {
         tokio::select! { biased;
             _=cancel.cancelled()=>return Ok(()),
@@ -51,6 +52,10 @@ pub async fn run_committed_dispatcher(
                 // ordinary progress is re-read on a later tick; real failures
                 // remain durable runtime facts and propagate.
                 let pass: anyhow::Result<()> = async {
+                    // 启动准备已完成一次账本结算。优先让原执行器核对遗留任务，
+                    // 避免在首个调度周期重复等待远端提交后才开始恢复。
+                    let recovering = std::mem::take(&mut first_pass);
+                    if recovering { native.run_once().await?; }
                     // Both settle through commit admission, which can wait
                     // on a replication peer: keep that off the async workers.
                     let settling = Arc::clone(&store);
@@ -61,7 +66,7 @@ pub async fn run_committed_dispatcher(
                     })
                     .await
                     .map_err(|error| anyhow::anyhow!("dispatcher settlement did not complete: {error}"))??;
-                    native.run_once().await?;
+                    if !recovering { native.run_once().await?; }
 
                     // With no subject model, results stay durable for the later
                     // subject to consume. Do not fill an undrained in-memory inbox.

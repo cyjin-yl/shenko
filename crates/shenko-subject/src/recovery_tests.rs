@@ -5922,6 +5922,7 @@ pub(super) fn assert_native_result_retains(
             .as_deref()
             .expect("a native step seals the tools it offered"),
         &crate::native_output::DecisionContext {
+            child_only: &[],
             channels: &subject.channels,
             events: &input.events,
             store,
@@ -5971,6 +5972,7 @@ fn recorded_decision_output(
         &outcome,
         input.offered_tools.as_deref().unwrap(),
         &crate::native_output::DecisionContext {
+            child_only: &[],
             channels: &subject.channels,
             events: &input.events,
             store,
@@ -6177,7 +6179,7 @@ async fn unselected_disposition_preserves_evidence_and_reopens_a_correction() {
 }
 
 #[tokio::test]
-async fn unselected_obligation_origin_preserves_evidence_and_reopens_correction() {
+async fn unknown_disposition_preserves_evidence_and_reopens_correction() {
     let (dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent).unwrap();
     let cancelled = tokio_util::sync::CancellationToken::new();
@@ -6186,9 +6188,8 @@ async fn unselected_obligation_origin_preserves_evidence_and_reopens_correction(
         .await
         .unwrap();
     let raw = format!(
-        "[remember] this rejected decision must not save memory\n[obligation] {}",
-        serde_json::json!({"description":"Wait for the original task result",
-            "origin_event_id":EntityId::new()})
+        "[remember] this rejected decision must not save memory\n[dispose] {}",
+        serde_json::json!({"event_id":EntityId::new(),"disposition":"acknowledged"})
     );
     let rejected_id = record_result(&store, &mut subject, &raw);
     let rejected = subject.step.clone();
@@ -11779,6 +11780,7 @@ async fn participation_speak_accepts_post_listen_history_invitation_and_rejects_
     let sealed = super::frozen_input(&store, &subject.step).unwrap();
     let tools = crate::native_output::catalog(&subject).unwrap();
     let ctx = crate::native_output::DecisionContext {
+        child_only: &[],
         channels: &subject.channels,
         wait: None,
         events: &sealed.events,
@@ -11882,6 +11884,7 @@ async fn semantic_wait_start_rejection_discloses_active_wait_details() {
     let sealed = super::frozen_input(&store, &subject.step).unwrap();
     let tools = crate::native_output::catalog(&subject).unwrap();
     let ctx = crate::native_output::DecisionContext {
+        child_only: &[],
         channels: &subject.channels,
         wait: Some(active.wait_id),
         events: &sealed.events,
@@ -12271,5 +12274,103 @@ async fn identity_tool_full_echo_provenance_history_and_restore_non_blocking() {
     assert_eq!(
         restore_result["evidence"]["current"]["personality"],
         serde_json::json!("温和直接")
+    );
+}
+
+#[tokio::test]
+async fn obligation_branch_history_scoped_refusal_child_hints_and_cancel_cleanup() {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher().unwrap();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let service = Arc::new(crate::NativeChildService::new(
+        store.clone(),
+        subject.head.software_generation.clone(),
+    ));
+    service
+        .install(Arc::new(GatedHandler {
+            store: store.clone(),
+            started: Arc::new(tokio::sync::Notify::new()),
+            release: Arc::new(tokio::sync::Notify::new()),
+            hold_reconcile: false,
+        }))
+        .unwrap();
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let open = tokio_util::sync::CancellationToken::new();
+
+    // Step 1 commits with an incoming user event `historical` and delegates one child task.
+    let historical = message("please check logs later");
+    execute_step(1, std::slice::from_ref(&historical), &mut subject, &cancelled)
+        .await
+        .unwrap();
+    let delegate_tool = shenko_types::tool::provider_tool_name("task", "cognition.unit.read", 1);
+    let step1_body = chat_body(
+        "Noted.",
+        &[
+            (
+                "dispose",
+                serde_json::json!({"event_id": historical.event_id, "disposition": "acknowledged"}),
+            ),
+            (&delegate_tool, serde_json::json!({"hold": true})),
+        ],
+    );
+    record_result_with_response(&store, &mut subject, "Noted.", &step1_body);
+    execute_step(1, std::slice::from_ref(&historical), &mut subject, &open)
+        .await
+        .unwrap();
+    let delegated_task_id = store
+        .native_task_candidates_after(None, 8)
+        .unwrap()
+        .pop()
+        .expect("delegated child task")
+        .1
+        .task_id;
+
+    // 历史原件和源收件 ID 都可以引用。无效的第三项不能撤销同批义务和取消操作。
+    execute_step(2, &[], &mut subject, &cancelled).await.unwrap();
+    let frozen = super::frozen_input(&store, &subject.step).unwrap();
+    let raw = store.first_subject_input(agent, historical.event_id).unwrap().unwrap();
+    let bad_origin = EntityId::new();
+    let cancel_step_id = subject.step.step_id;
+    let body = chat_body("继续。", &[
+        ("obligation", serde_json::json!({"description":"核对原话", "origin_event_id":raw.event_id})),
+        ("obligation", serde_json::json!({"description":"后续跟进", "origin_event_id":historical.event_id})),
+        ("obligation", serde_json::json!({"description":"无效来源", "origin_event_id":bad_origin})),
+        ("task_cancel", serde_json::json!({"task_id":delegated_task_id, "reason":"已不需要"})),
+    ]);
+    assert!(!store.obligation_origin_in_history(&shenko_store::raw_session::SubjectContextRef {
+        leaf_seq: None, ..frozen.context.source.clone()
+    }, raw.event_id).unwrap());
+    record_result_with_response(&store, &mut subject, "继续。", &body);
+    execute_step(2, &[], &mut subject, &open).await.unwrap();
+    let obligations = store.open_subject_obligations(agent).unwrap();
+    assert_eq!(obligations.len(), 2);
+    for id in [raw.event_id, historical.event_id] {
+        assert!(obligations.iter().any(|o| o.origin_event_id == Some(id)));
+    }
+    let events = store.session_events_range(frozen.context.source.scope_id, 0, i64::MAX).unwrap();
+    assert!(events.iter().any(|e| e.event_type == "tool_result" && e.data.contains(&bad_origin.to_string())));
+    let hint = crate::native_output::unoffered_tool_hint("task_fixture_read_2_c6996434629b6490",
+        &[], &[("fixture.read".into(), 2)]);
+    assert!(hint.contains("model.child") && hint.contains("fixture.read") && hint.contains("definition_version"));
+    let cancel_intent = store
+        .committed_intents(Some("task_cancel"), Some("settled"), 8)
+        .unwrap()
+        .pop()
+        .expect("settled task_cancel intent");
+    assert_eq!(subject.head.committed_step_id, Some(cancel_step_id));
+    // Step 3 (immediately after cancel step): settled receipt shown once.
+    let prompt_step3 = super::build_system_prompt(&subject, &[], &[]);
+    assert!(prompt_step3.contains(&cancel_intent.intent_id.to_string()));
+    // Commit step 3, then on step 4 the settled cancel intent no longer lingers in prompt.
+    execute_step(3, &[], &mut subject, &cancelled).await.unwrap();
+    let step3_body = chat_body("Moving on.", &[]);
+    record_result_with_response(&store, &mut subject, "Moving on.", &step3_body);
+    execute_step(3, &[], &mut subject, &open).await.unwrap();
+    let prompt_step4 = super::build_system_prompt(&subject, &[], &[]);
+    assert!(
+        !prompt_step4.contains(&cancel_intent.intent_id.to_string()),
+        "settled cancel intent must not linger in projected prompt: {prompt_step4}"
     );
 }

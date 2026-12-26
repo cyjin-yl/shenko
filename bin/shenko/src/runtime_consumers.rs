@@ -51,9 +51,12 @@ impl RuntimeConsumers {
             let native = Arc::clone(native);
             let result = tokio::task::spawn_blocking(move || -> Result<()> {
                 store.start_subject_dispatcher()?;
+                let recovered = native.recover()?;
+                if recovered > 0 {
+                    tracing::info!(recovered, "recovered orphaned native tasks for reconciliation");
+                }
                 store.settle_subject_memory()?;
                 crate::runtime_publications::settle_reconciled_publications(&store)?;
-                native.recover()?;
                 Ok(())
             }).await?;
             if !result.as_ref().is_err_and(|error| error.downcast_ref::<shenko_types::error::ShenkoError>()

@@ -59,6 +59,8 @@ SSE 心跳、空增量和 usage 帧都不能续期。非流式请求使用同一
 
 生产 pi-ai 桥使用 `scripts/providers/package-lock.json` 固定的 SDK。工具调用的参数增量、终局的调用 ID 和名称、原始 HTTP 响应各自留存。历史调用及工具回执以 `toolCall`、`toolResult` 交给 SDK。桥禁用 SDK 自动重试，重试次数与未知结果沿用 Shenko 原请求的账本。`SHENKO_PI_AI_TIMEOUT_MS` 可覆盖本地观察窗口，正文、思考和有效工具增量都会续期。
 
+HTTP SSE 和 pi-ai 流式调用还受进程的 `SHENKO_STREAM_IDLE_TIMEOUT_MS` 限制。每次开始流式观察时读取，取该上限和提供者观察期限中较短的一项。可设为 1 到 900,000 毫秒，未设置或超出范围时使用 240,000 毫秒。该上限覆盖首个有效增量之前的等待，续期条件同上。到期记录 `INFERENCE_TRANSPORT_TIMEOUT`，原请求仍按 `Unknown` 对账。非流式请求沿用各自原有期限。
+
 ### 停机与本地观察所有权
 
 运行时停机先关闭 broker 新提交，随后通知主体等待点、有限 child 和 provider 的

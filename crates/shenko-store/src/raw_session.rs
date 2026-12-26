@@ -1008,6 +1008,33 @@ impl Store {
         Self::first_input_through(&conn, branch, source_event_id, i64::MAX)
     }
 
+    /// 历史工具返回原始事件 ID，输入投影还会给出收件 ID。两者都必须在
+    /// 本次封存的分支前缀中存在，不能借此重新投递输入或引用分叉后的事件。
+    pub fn obligation_origin_in_history(&self, source: &SubjectContextRef, id: EntityId)
+        -> Result<bool, ShenkoError>
+    {
+        Self::obligation_origin_in_history_on(&self.ledger.conn.lock(), source, id)
+    }
+
+    pub(crate) fn obligation_origin_in_history_on(
+        conn: &rusqlite::Connection, source: &SubjectContextRef, id: EntityId,
+    ) -> Result<bool, ShenkoError> {
+        let Some(leaf) = source.leaf_seq else { return Ok(false) };
+        let through = i64::try_from(leaf).map_err(storage_error)?;
+        for (scope, lower, upper) in crate::subject_branches::history_segments(conn, source.scope_id, 0, through)? {
+            let found: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session_events
+                    WHERE event_id=?1 AND session_id=?2 AND seq BETWEEN ?3 AND ?4)
+                 OR EXISTS(SELECT 1 FROM subject_raw_inputs i JOIN session_events e ON e.event_id=i.raw_event_id
+                    WHERE i.source_event_id=?1 AND i.session_id=?2 AND i.seq BETWEEN ?3 AND ?4
+                      AND e.session_id=i.session_id AND e.seq=i.seq)",
+                params![id.to_string(), scope.to_string(), lower, upper], |row| row.get(0),
+            ).map_err(storage_error)?;
+            if found { return Ok(true); }
+        }
+        Ok(false)
+    }
+
     /// 只读取这次 S0 之前在该分支实际呈现过的原件。读历史不会重新投递它。
     pub fn input_in_frozen_history(&self, source: &SubjectContextRef, id: EntityId)
         -> Result<Option<shenko_types::inbox::InboxEvent>, ShenkoError>
@@ -1834,6 +1861,20 @@ impl Store {
         )?;
         tx.commit().map_err(storage_error)?;
         Ok(fact)
+    }
+
+    /// 按分支和原请求查找观察记录，避免重启期间其他任务的诊断挤掉原始原因。
+    pub fn broker_observation(&self, branch: &BranchId, request: EntityId) -> Result<Option<String>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        conn.query_row(
+            "SELECT json_extract(data,'$.message') FROM session_events
+             WHERE session_id=?1 AND event_type='runtime_error'
+               AND json_extract(data,'$.kind')='inference_broker'
+               AND json_extract(data,'$.extra.request_id')=?2
+             ORDER BY seq DESC LIMIT 1",
+            params![branch.0.to_string(), request.to_string()],
+            |row| row.get(0),
+        ).optional().map_err(storage_error)
     }
 
     /// 按请求限定的动作身份读取原始调用。阶段输入还必须能从本分支的固定历史前缀看到它。

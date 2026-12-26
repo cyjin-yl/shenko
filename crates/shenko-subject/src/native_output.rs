@@ -207,7 +207,7 @@ pub fn catalog_for(
     let mut tools = vec![
         subject_tool::<Remember>("remember", "保存一条个人记忆。可用 knowledge_kind、applicability、sources 标明它的类型、适用范围和出处；supersedes_entry_id 指向被替换的旧条目。", &artifact),
         subject_tool::<DispositionSpec>("dispose", "按本轮 event_id 处置输入。deferred、delegated、ignored 必须给 reason。", &artifact),
-        subject_tool::<ObligationSpec>("obligation", "记下要持续跟进的义务，可绑定本轮输入。", &artifact),
+        subject_tool::<ObligationSpec>("obligation", "记下要持续跟进的义务，可绑定本轮或本分支历史中的输入事件。", &artifact),
         subject_tool::<ObligationTerminalChange>("obligation_terminal", "完成或取消本轮展示的义务，并说明原因。", &artifact),
         subject_tool::<DialogueSpec>("dialogue", "向正在运行的子任务发送消息。", &artifact),
         subject_tool::<ParticipationSpec>("participation", "引用真实发言的 event_id，记录该会话的参与约定。listen 可依据此前已读的原话，停止对外发送并继续接收。speak 依据本轮的新邀请恢复发言。约定跨轮有效，持续到新的决定。请求安静时，保持安静本身就可以是完整的回应。", &artifact),
@@ -283,8 +283,9 @@ fn argument<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
-/// The frozen facts one native-output decode may consult.
+/// 解析依据封存的工具表。当前子能力清单只用于解释拒绝，不能据此调用。
 pub struct DecisionContext<'a> {
+    pub child_only: &'a [(String, u32)],
     pub channels: &'a ChannelRegistry,
     pub wait: Option<EntityId>,
     pub events: &'a [shenko_types::inbox::InboxEvent],
@@ -483,6 +484,27 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
     }
 }
 
+pub(crate) fn unoffered_tool_hint(requested: &str, tools: &[OfferedTool], child_only: &[(String, u32)]) -> String {
+    // 仅识别子能力的原名或带版本的供应商名称。错误的摘要不能成为调用授权。
+    let mut matches = child_only.iter().filter(|(kind, version)| {
+        if requested == kind { return true; }
+        let name = shenko_types::tool::provider_tool_name("task", kind, *version);
+        let Some((prefix, _)) = name.rsplit_once('_') else { return false; };
+        requested.rsplit_once('_').is_some_and(|(base, digest)| base == prefix
+            && (10..=16).contains(&digest.len()) && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    });
+    if let Some((kind, version)) = matches.next() && matches.next().is_none() {
+        let delegate = tools.iter().find(|tool| matches!(&tool.executor,
+            ToolExecutor::Native { kind, .. } if kind == crate::model_child::MODEL_CHILD_KIND));
+        let grant = json!({"kind":kind, "definition_version":version});
+        return match delegate {
+            Some(tool) => format!("`{kind}` 仅供子任务使用。请用 `{}` 委派 model.child，并在 tools 中加入 {grant}。", tool.name),
+            None => format!("`{kind}` 仅供子任务使用。本轮未提供 model.child，委派时需在 tools 中加入 {grant}。"),
+        };
+    }
+    "该工具未在本请求中提供".to_owned()
+}
+
 pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &shenko_types::subject::SubjectModelOutcome,
     tools: &[OfferedTool], ctx: &DecisionContext<'_>, require_end: bool) -> Result<ParsedOutput, ShenkoError> {
     if raw_ref != outcome.result_ref || raw_ref.bytes != content.len() as u64 || Digest::blake3(content.as_bytes()) != raw_ref.digest {
@@ -506,7 +528,7 @@ pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &she
             return Err(ProtocolError::new("CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision)
                 .with_details(json!({"reason":"工具调用缺少唯一的原始 ID，本轮没有执行任何动作。", "tool_call_id":call.id})).into());
         }
-        let decoded = tools.iter().find(|tool| tool.name == call.name).ok_or_else(|| "该工具未在本请求中提供".to_owned())
+        let decoded = tools.iter().find(|tool| tool.name == call.name).ok_or_else(|| unoffered_tool_hint(&call.name, tools, ctx.child_only))
             .and_then(|tool| decode(call, tool, ctx));
         let action = match decoded {
             Ok(action) => {
@@ -526,6 +548,11 @@ pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &she
                             "obligation_id":change.obligation_id})).into());
                 }
                 match action {
+                    OutputAction::Obligation { ref spec }
+                        if let Some(origin) = spec.origin_event_id
+                            && !ctx.events.iter().any(|event| event.event_id == origin)
+                            && !ctx.store.obligation_origin_in_history(ctx.source, origin)? =>
+                        OutputAction::ToolError { reason: format!("origin_event_id {origin} 不在本轮或本分支已封存历史中。请使用真实事件 ID 或省略此字段。") },
                     OutputAction::Participation { target: Some(target), .. }
                         if !conversations.insert((target.channel.clone(), target.account.clone(), target.tenant.clone(), target.kind.clone(), target.id.clone())) =>
                         OutputAction::ToolError { reason: "本轮已为同一会话提交了参与决定".to_owned() },

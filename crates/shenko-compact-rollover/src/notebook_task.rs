@@ -406,11 +406,27 @@ impl ContextNotebookHandler {
         let (code, message) = match error {
             NotesError::Oversize { .. } => ("note_oversize", error.to_string()),
             NotesError::StaleRevision { current, .. } => {
-                let current = current.map(|revision| json_number(revision));
+                let mut err = serde_json::json!({
+                    "code": "stale_revision", "message": error.to_string(),
+                    "current_revision": current.map(json_number),
+                });
+                // 冲突后可能又有写入，预览与最新版本号必须来自同一条记录。
+                match self.notes.head() {
+                    Ok(Some(head)) => {
+                        const PREVIEW: usize = 2000;
+                        let mut chars = head.text.chars();
+                        err["current_revision"] = json_number(head.revision);
+                        err["current_visible"] = head.visible.into();
+                        err["current_preview"] = chars.by_ref().take(PREVIEW).collect::<String>().into();
+                        err["current_preview_truncated"] = chars.next().is_some().into();
+                    }
+                    Ok(None) => {}
+                    Err(_) => err["preview_unavailable"] = true.into(),
+                }
                 return serde_json::json!({
                     "schema_version": 1,
                     "status": "failed",
-                    "error": {"code": "stale_revision", "message": error.to_string(), "current_revision": current},
+                    "error": err,
                 });
             }
             NotesError::Empty => ("note_empty", error.to_string()),
@@ -845,6 +861,48 @@ mod tests {
         ));
         assert!(handler.freeze(serde_json::json!({"op":"read","expected_revision":2}), scope).is_err());
         assert!(handler.freeze(serde_json::json!({"op":"read","text":"non-empty"}), scope).is_err());
+        drop(handler);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_revision_includes_head_revision_and_bounded_preview() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-notebook-stale-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+        let scope = EntityId::new();
+        let journal = Arc::new(StoreNotesJournal::new(Arc::clone(&store), scope));
+        let long_body = format!(
+            "## 现状摘要\n已完成第一阶段核查。\n\n## 待办清单\n{}",
+            "细节条目。".repeat(600)
+        );
+        let head = journal.replace(0, &long_body, NoteSource::Tool)?;
+        let handler = ContextNotebookHandler::new(
+            Arc::clone(&store),
+            journal,
+            Arc::new(PolicyRegistry::new()),
+        );
+        let refused = handler.refused(&NotesError::StaleRevision {
+            expected: 0,
+            current: Some(head.revision),
+        });
+        assert_eq!(refused["status"], serde_json::json!("failed"));
+        assert_eq!(refused["error"]["code"], serde_json::json!("stale_revision"));
+        assert_eq!(
+            refused["error"]["current_revision"],
+            serde_json::json!(head.revision)
+        );
+        assert_eq!(
+            refused["error"]["current_preview_truncated"],
+            serde_json::json!(true)
+        );
+        let preview = refused["error"]["current_preview"]
+            .as_str()
+            .expect("current_preview string");
+        assert!(preview.starts_with("## 现状摘要"), "{preview}");
+        assert_eq!(preview.chars().count(), 2000);
         drop(handler);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);

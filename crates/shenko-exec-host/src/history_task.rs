@@ -50,6 +50,7 @@ struct HistoryInput {
     #[serde(default)]
     from_seq: i64,
     to_seq: Option<i64>,
+    #[schemars(range(min = 1, max = 50))]
     limit: Option<usize>,
     #[serde(default)]
     event_types: Vec<String>,
@@ -1008,6 +1009,57 @@ mod tests {
         );
         drop(recovered);
         drop(reopened);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn query_tool_schemas_enforce_limit_bounds_without_silent_clamping() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-limit-schema-{}", EntityId::new()));
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let history = HistoryHandler::new(Arc::clone(&store));
+        let memory = crate::memory_task::MemoryHandler::new(Arc::clone(&store));
+        let errors = crate::runtime_error::ErrorsReadHandler::new(Arc::clone(&store));
+
+        for (name, schema, sample_op) in [
+            ("history.query", history.input_schema(), "list"),
+            ("memory.query", memory.input_schema(), "search"),
+            ("errors.read", errors.input_schema(), "list"),
+        ] {
+            let limit_prop = schema
+                .pointer("/properties/limit")
+                .expect("limit property in schema");
+            assert_eq!(limit_prop["minimum"], serde_json::json!(1), "{name} schema: {schema}");
+            assert_eq!(limit_prop["maximum"], serde_json::json!(50), "{name} schema: {schema}");
+
+            let offered = shenko_types::tool::OfferedTool {
+                name: name.into(),
+                description: name.into(),
+                parameters: schema,
+                executor: shenko_types::tool::ToolExecutor::Subject {
+                    artifact: Digest::blake3(name.as_bytes()),
+                },
+            };
+            assert!(
+                offered
+                    .arguments(&serde_json::json!({"op": sample_op, "limit": 60}).to_string())
+                    .is_err(),
+                "{name} must reject limit=60 via schema validation"
+            );
+            assert!(
+                offered
+                    .arguments(&serde_json::json!({"op": sample_op, "limit": 0}).to_string())
+                    .is_err(),
+                "{name} must reject limit=0 via schema validation"
+            );
+            assert!(
+                offered
+                    .arguments(&serde_json::json!({"op": sample_op, "limit": 50}).to_string())
+                    .is_ok(),
+                "{name} must accept limit=50"
+            );
+        }
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }

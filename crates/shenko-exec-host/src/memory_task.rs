@@ -43,6 +43,7 @@ struct MemoryInput {
     op: MemoryOp,
     query: Option<String>,
     entry_id: Option<EntityId>,
+    #[schemars(range(min = 1, max = 50))]
     limit: Option<usize>,
     #[serde(default)]
     knowledge_kinds: Vec<String>,

@@ -1745,10 +1745,7 @@ impl Store {
                 return Err(ShenkoError::conflict("attention penetration rule must name a source or task"));
             }
         }
-        // An obligation that answers a specific input must name an event
-        // that was actually selected into this step's sealed S0. A promise
-        // attached to an event nobody showed the subject is not a promise
-        // the subject can keep.
+        // 只承认封存的本轮输入和当时该分支可见的历史原件。
         if decision
             .pending_obligations
             .iter()
@@ -1762,30 +1759,20 @@ impl Store {
                     .obligation_object_bytes(&decision.input_plan_ref)
                     .map_err(|error| ShenkoError::storage(error.to_string()))?,
             )?;
-            let selected: Vec<String> = frozen
-                .get("events")
-                .and_then(|value| value.as_array())
-                .map(|events| {
-                    events
-                        .iter()
-                        .filter_map(|event| {
-                            event
-                                .get("event_id")
-                                .and_then(|value| value.as_str())
-                                .map(str::to_owned)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            for obligation in &decision.pending_obligations {
-                let Some(origin) = obligation.origin_event_id else {
+            let source = frozen.pointer("/context/source")
+                .map(|value| serde_json::from_value::<crate::raw_session::SubjectContextRef>(value.clone()))
+                .transpose()?;
+            for origin in decision.pending_obligations.iter().filter_map(|o| o.origin_event_id) {
+                if frozen["events"].as_array().is_some_and(|events|
+                    events.iter().any(|event| event["event_id"] == origin.to_string())) {
                     continue;
-                };
-                if !selected.iter().any(|event_id| event_id == &origin.to_string()) {
-                    return Err(ShenkoError::conflict(
-                        "obligation names an input event that was not selected into this step",
-                    ));
                 }
+                if let Some(source) = &source
+                    && source.scope_id == EntityId(head.branch_id.0)
+                    && Self::obligation_origin_in_history_on(tx, source, origin)? {
+                    continue;
+                }
+                return Err(ShenkoError::conflict("obligation origin is outside the sealed branch history"));
             }
         }
         // An acknowledgement of an unknown external effect names a case that

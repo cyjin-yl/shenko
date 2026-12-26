@@ -1185,6 +1185,18 @@ impl NativeChildService {
             .collect()
     }
 
+    /// Installed capabilities that are only callable via `model.child` (not
+    /// directly offered on the subject's own tool surface).
+    pub(crate) fn child_only_tools(&self) -> Vec<(String, u32)> {
+        let registry = self.registry.read();
+        registry
+            .current
+            .iter()
+            .filter(|(definition, digest)| !registry.subject_calls_directly(definition, digest))
+            .map(|((kind, version), _)| (kind.clone(), *version))
+            .collect()
+    }
+
     /// 一次读取同一注册快照的当前条目。历史 reader 不向模型授予新调用。
     pub(crate) fn offered_tools(&self, allowed: Option<&[shenko_types::output::ModelChildTool]>) -> Vec<shenko_types::tool::OfferedTool> {
         use shenko_types::tool::{OfferedTool, ToolExecutor, provider_tool_name};

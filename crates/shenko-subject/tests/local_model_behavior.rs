@@ -1223,6 +1223,7 @@ async fn local_model_follows_the_shipped_native_tool_protocol() {
                             &outcome,
                             &tools,
                             &DecisionContext {
+                                child_only: &[],
                                 channels: &channels,
                                 wait: None,
                                 events: &[],
@@ -2089,6 +2090,7 @@ mod time_awareness_real_store {
             &outcome,
             &tools,
             &DecisionContext {
+                child_only: &[],
                 channels: &channels,
                 wait: None,
                 events: &events,
@@ -2770,6 +2772,7 @@ async fn runtime_hygiene_ab_comparison() {
                             &model_outcome,
                             &tools,
                             &DecisionContext {
+                                child_only: &[],
                                 channels: &channels,
                                 wait: None,
                                 events: &[],
