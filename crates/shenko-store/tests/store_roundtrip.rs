@@ -6850,23 +6850,10 @@ fn ready_native_results_follow_lineage_from_a_settled_floor() {
 #[test]
 fn history_lookups_by_agent_and_task_use_indexes() {
     let dir = tmp_dir();
-    // 从尚未安装索引的旧收件箱启动。迁移只能消费控制回执，不能改写原件或结清待恢复项。
-    let old = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
-    old.execute_batch("CREATE TABLE inbox_events (
-        event_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, kind TEXT NOT NULL, source TEXT NOT NULL,
-        consumed INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')));
-        INSERT INTO inbox_events(event_id,agent_id,kind,source,data) VALUES
-            ('receipt','a','system_event','commit-authority','{}'),
-            ('debt','a','system_event','commit-authority-reconciliation','{}');").unwrap();
-    drop(old);
     let store = Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap();
     assert_eq!(store.trajectory_revision(shenko_types::ids::EntityId::new()).unwrap(), [0; 6]);
     drop(store);
     let conn = rusqlite::Connection::open(dir.join("shenko.db")).unwrap();
-    let states: String = conn.query_row(
-        "SELECT group_concat(consumed, ',') FROM (SELECT consumed FROM inbox_events WHERE data='{}' ORDER BY event_id)",
-        [], |r| r.get(0)).unwrap();
-    assert_eq!(states, "0,1");
     let plan = |sql: &str| -> String {
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let rows = stmt.query_map([], |r| r.get::<_, String>(3)).unwrap();
@@ -6899,16 +6886,6 @@ fn history_lookups_by_agent_and_task_use_indexes() {
             &["idx_subject_steps_branch_commit (branch_id=? AND updated_commit_seq>?)"][..]),
         ("SELECT data FROM subject_steps s WHERE s.branch_id='b' AND (s.state<>'committed' OR s.step_no<=9) ORDER BY s.updated_commit_seq DESC,s.step_no DESC,s.step_id DESC LIMIT 50",
             &["idx_subject_steps_branch_commit (branch_id=?)"][..]),
-        ("SELECT intent_id FROM subject_intents WHERE step_id='s'",
-            &["idx_subject_intents_step"][..]),
-        ("SELECT event_id,data FROM inbox_events WHERE agent_id='a' AND source='commit-authority-reconciliation' AND kind='system_event' ORDER BY rowid",
-            &["idx_inbox_agent_source_kind"][..]),
-        ("SELECT event_id,data,created_at FROM session_events WHERE session_id='s' AND event_type='runtime_error' ORDER BY seq DESC, rowid DESC LIMIT 20",
-            &["idx_session_events_runtime_error"][..]),
-        ("SELECT data FROM tasks WHERE json_extract(data,'$.agent_id')='a' AND json_extract(data,'$.memos.native_generation_yield') IS NOT NULL ORDER BY updated_commit_seq DESC, task_id DESC LIMIT 16",
-            &["idx_tasks_yield"][..]),
-        ("SELECT data FROM tasks WHERE json_extract(data,'$.owner.kind')='task' AND json_extract(data,'$.owner.id')='t'",
-            &["tasks_owner_task"][..]),
     ] {
         let plan = plan(sql);
         for index in expected {

@@ -22,7 +22,6 @@ CREATE TABLE IF NOT EXISTS subject_intents(
  state TEXT NOT NULL, owner TEXT, revision INTEGER NOT NULL DEFAULT 0,
  created_seq INTEGER NOT NULL, updated_seq INTEGER NOT NULL, result_ref TEXT);
 CREATE INDEX IF NOT EXISTS subject_intents_ready ON subject_intents(state,kind,created_seq,intent_id);
-CREATE INDEX IF NOT EXISTS idx_subject_intents_step ON subject_intents(step_id);
 CREATE INDEX IF NOT EXISTS subject_intents_agent_revision ON subject_intents(agent_id,updated_seq);
 CREATE INDEX IF NOT EXISTS subject_intents_publication ON subject_intents(agent_id,intent_id) WHERE kind='publication';
 CREATE INDEX IF NOT EXISTS subject_intents_continued_child ON subject_intents(kind,json_extract(payload,'$.definition.kind'),json_extract(payload,'$.definition.input.continued_from'));
@@ -691,9 +690,19 @@ impl Store {
         }
         let result = self.read_model_child_object(outcome_ref).map_err(crate::store::storage_error)?;
         let id = serde_json::to_value(previous.task_id)?;
+        // model-child-result 在 termination != NeedsDecision 时顶层 question 恒为 null：
+        // 必须额外核对最后一步没有未投递的 ask、没有未结算或已送达未读对话，避免把问题吞掉。
+        let last_record_has_question = result["step_records"].as_array()
+            .and_then(|rows| rows.last())
+            .and_then(|row| row.get("question"))
+            .is_some_and(|q| !q.is_null());
+        let dialogue_clean = result["dialogue"]["undelivered"].as_array().is_some_and(|a| a.is_empty())
+            && result["dialogue"]["unsettled"].as_array().is_some_and(|a| a.is_empty());
         Ok(result["schema_version"] == 1 && result["task_id"] == id
             && result["termination"] == "cancelled"
             && result.get("question").is_some_and(serde_json::Value::is_null)
+            && !last_record_has_question
+            && dialogue_clean
             && result["continuation"]["continue_task_id"] == id
             && result["continuation"]["owner_answer_required"] == false)
     }
