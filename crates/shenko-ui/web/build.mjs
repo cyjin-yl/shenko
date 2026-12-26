@@ -18,7 +18,6 @@ import {
 } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { appendCompiledStyles } from './scripts/compiled-styles.mjs';
 
 const webRoot = dirname(fileURLToPath(import.meta.url));
 // Read the same pin as CI before loading build dependencies or changing any
@@ -156,6 +155,7 @@ if (linkOnly) {
   process.exit(0);
 }
 
+const { appendCompiledStyles } = await import('./scripts/compiled-styles.mjs');
 mkdirSync(staticDir, { recursive: true });
 // Preserve prior generations outside the served tree. A new generation's
 // manifest must name exactly its emitted modules, without stale demo chunks.

@@ -15903,7 +15903,7 @@
       "crates/shenko-ui/web/src/im.tsx#initials": [
         "docs/specs/web-interface.md#5-2"
       ],
-      "crates/shenko-ui/web/src/im.tsx#messageActions": [
+      "crates/shenko-ui/web/src/submission-status.ts#submissionActions": [
         "docs/specs/web-interface.md#5-2"
       ],
       "crates/shenko-ui/web/src/im.tsx#shortWhen": [
@@ -37584,7 +37584,7 @@
           "crates/shenko-ui/web/src/im.tsx#Messages",
           "crates/shenko-ui/web/src/im.tsx#ThreadView",
           "crates/shenko-ui/web/src/im.tsx#initials",
-          "crates/shenko-ui/web/src/im.tsx#messageActions",
+          "crates/shenko-ui/web/src/submission-status.ts#submissionActions",
           "crates/shenko-ui/web/src/im.tsx#shortWhen"
         ],
         "binding_scope": "compilation_unit_declarations",
