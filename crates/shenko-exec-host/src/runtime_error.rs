@@ -285,14 +285,14 @@ impl ErrorsReadHandler {
                 let events =
                     self.store.search_branch_history(frozen.session_id, query, filter)?;
                 Ok((
-                    collection_result("search", frozen.session_id, filter, events, Some(query)),
+                    collection_result("search", frozen.session_id, filter, &events, Some(query)),
                     OperationOutcome::Succeeded,
                 ))
             }
             FrozenErrorsQuery::List { filter } => {
                 let events = self.store.list_branch_history(frozen.session_id, filter)?;
                 Ok((
-                    collection_result("list", frozen.session_id, filter, events, None),
+                    collection_result("list", frozen.session_id, filter, &events, None),
                     OperationOutcome::Succeeded,
                 ))
             }
