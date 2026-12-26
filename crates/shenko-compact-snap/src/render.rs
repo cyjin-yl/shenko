@@ -60,7 +60,9 @@ pub fn is_png(bytes: &[u8]) -> bool {
 /// An oversized page refuses the entire input without returning partial frames.
 pub fn render(text: &str, columns: u32, rows: u32) -> Rendered {
     let mut pixels = Vec::new();
-    let mut grid = Grid::paint(columns, rows, &mut pixels);
+    let Some(mut grid) = Grid::paint(columns, rows, &mut pixels) else {
+        return Rendered { pngs: Vec::new(), unrenderable: text.chars().count() as u64 };
+    };
     if grid.extend(text).is_err() {
         return Rendered { pngs: Vec::new(), unrenderable: text.chars().count() as u64 };
     }
@@ -92,11 +94,11 @@ impl<'a> Grid<'a> {
         })
     }
 
-    pub(crate) fn paint(columns: u32, rows: u32, pixels: &'a mut Vec<u8>) -> Self {
-        let mut grid = Self::count(columns, rows, 1, u32::MAX).expect("valid frame geometry");
+    pub(crate) fn paint(columns: u32, rows: u32, pixels: &'a mut Vec<u8>) -> Option<Self> {
+        let mut grid = Self::count(columns, rows, 1, u32::MAX)?;
         pixels.clear();
         grid.pixels = Some(pixels);
-        grid
+        Some(grid)
     }
 
     pub(crate) fn extend(&mut self, text: &str) -> Result<(), LayoutError> {

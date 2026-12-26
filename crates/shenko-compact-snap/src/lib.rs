@@ -390,9 +390,10 @@ impl ContextPolicy for SnapCompact {
             entries.push(pointer);
             cursor = range.end;
             let (from, to) = (items[range.start].at.seq, items[range.end - 1].at.seq);
-            let mut grid = render::Grid::paint(self.config.columns, self.config.rows_per_frame, &mut pixels);
+            let mut grid = render::Grid::paint(self.config.columns, self.config.rows_per_frame, &mut pixels)
+                .ok_or_else(|| PolicyError::FrameUnreadable("invalid painting geometry".into()))?;
             self.archive_text(&items[range], &mut grid, &mut CostReport::default())
-                .expect("painting follows the same preflight layout");
+                .map_err(|_| PolicyError::FrameUnreadable("painting exceeded preflight bounds".into()))?;
             let frames = grid.finish();
             cost.unrenderable_chars += frames.unrenderable;
             for frame in frames.pngs {
