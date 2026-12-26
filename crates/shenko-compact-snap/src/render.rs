@@ -170,7 +170,7 @@ impl<'a> Grid<'a> {
                 && let Some(pixels) = &mut self.pixels
             {
                 let start = ((self.lines - 1) * self.height * self.width) as usize;
-                pixels[start..start + self.width as usize].fill(Ink::Rule.index(255));
+                pixels[start..start + self.width as usize].fill(style::RULE);
             }
         }
         Ok(())
@@ -240,12 +240,12 @@ impl<'a> Grid<'a> {
                 let start =
                     ((line * self.height + y as u32) * self.width + self.used * self.cell) as usize;
                 for (pixel, &coverage) in pixels[start..start + w as usize].iter_mut().zip(row) {
-                    if coverage != 0 || *pixel != Ink::Rule.index(255) {
+                    if coverage != 0 || *pixel != style::RULE {
                         *pixel = ink.index(coverage);
                     }
                 }
                 if border && row[0] < 96 {
-                    pixels[start] = Ink::Border.index(255);
+                    pixels[start] = style::BORDER;
                 }
             }
         }

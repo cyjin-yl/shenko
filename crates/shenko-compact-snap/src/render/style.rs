@@ -1,4 +1,4 @@
-//! 每种墨色分配 12 级覆盖度，其余 125 个索引留给缩略图。
+//! 文字每种墨色分配 12 级覆盖度，实线只占 2 项，另留 125 项给缩略图。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u8)]
 pub(crate) enum Ink {
@@ -11,24 +11,25 @@ pub(crate) enum Ink {
     Assistant,
     Tool,
     Meta,
-    Border,
-    Rule,
+    Heading,
 }
 
-const COLORS: [[u8; 3]; 10] = [
+const WARM: [u8; 3] = [141, 47, 7];
+const COLORS: [[u8; 3]; 9] = [
     [14, 23, 35],
-    [141, 47, 7],
+    WARM,
     [92, 48, 132],
     [0, 68, 66],
     [0, 67, 149],
     [79, 44, 146],
     [11, 83, 115],
     [64, 77, 97],
-    [81, 131, 149],
-    [204, 216, 232],
+    WARM,
 ];
 const LEVELS: u8 = 12;
-pub(super) const PHOTO: u8 = COLORS.len() as u8 * LEVELS;
+pub(super) const BORDER: u8 = COLORS.len() as u8 * LEVELS;
+pub(super) const RULE: u8 = BORDER + 1;
+pub(super) const PHOTO: u8 = RULE + 1;
 
 impl Ink {
     pub(super) fn index(self, coverage: u8) -> u8 {
@@ -52,6 +53,8 @@ pub(super) fn palette() -> Vec<u8> {
             }
         }
     }
+    rgb.extend_from_slice(&[81, 131, 149]);
+    rgb.extend_from_slice(&[204, 216, 232]);
     for i in 0..125u16 {
         for channel in [i / 25, i / 5 % 5, i % 5] {
             rgb.push((channel * 255 / 4) as u8);
@@ -120,7 +123,7 @@ impl Syntax {
                 } else if self.fence.is_some() {
                     Ink::Code
                 } else if c == '#' {
-                    Ink::Strong
+                    Ink::Heading
                 } else if c == '>' {
                     Ink::Quote
                 } else {

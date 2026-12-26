@@ -21,6 +21,7 @@ fn syntax_changes_ink_and_code_background_without_moving_text() {
             .min_by_key(|p| p.iter().map(|v| u16::from(*v)).sum::<u16>())
             .unwrap()
     };
+    assert_eq!(pixel(12, 0), [255; 3]);
     let warm = darkest(2, 0);
     assert!(warm[0] < 205 && warm[0] > warm[2] + 60);
     for col in [0, 1, 3, 4] {
