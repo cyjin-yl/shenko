@@ -323,6 +323,13 @@ pub(crate) async fn install_native_definitions(
         let bash_handler: Arc<dyn shenko_kernel::task::NativeTaskHandler> = Arc::new(bash_handler);
         supervisor.spawn(shenko_subject::NativeTaskHandlerPlugin, bash_handler).await?;
     }
+    // Pure-Rust bounded SVG -> PNG renderer (exposed in bash as `svg2png`).
+    let svg_handler: Arc<dyn shenko_kernel::task::NativeTaskHandler> =
+        Arc::new(shenko_exec_host::SvgRenderHandler::new(
+            Arc::clone(store),
+            data_dir.join("home"),
+        ));
+    supervisor.spawn(shenko_subject::NativeTaskHandlerPlugin, svg_handler).await?;
     // Subject/child-accessible installation uses the same Node/Store/Cordis
     // lifecycle and publishes into the current capability/help directory.
     crate::plugin_root::control::install(supervisor, store, data_dir).await?;

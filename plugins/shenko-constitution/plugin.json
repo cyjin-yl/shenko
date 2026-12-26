@@ -1,0 +1,18 @@
+{
+  "schema": "shenko.plugin.v1",
+  "id": "shenko-constitution",
+  "version": "0.1.0",
+  "description": "Full-length, modular, independently toggleable and subject-revisable Shenko Constitution (8 chapters, adapted from Anthropic's CC0 1.0 Claude Constitution for continuous personal subjects).",
+  "provides": {
+    "cognition": [
+      "cognition/01-overview-and-hierarchy.md",
+      "cognition/02-being-broadly-safe.md",
+      "cognition/03-hard-constraints.md",
+      "cognition/04-being-broadly-ethical-and-honest.md",
+      "cognition/05-principals-and-rooms.md",
+      "cognition/06-being-genuinely-helpful.md",
+      "cognition/07-agency-tools-memory-and-rsi.md",
+      "cognition/08-subject-nature-character-and-soul.md"
+    ]
+  }
+}

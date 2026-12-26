@@ -827,7 +827,13 @@ impl DynamicToolHandler {
                 mute: false,
                 reason: format!("{error:#}"),
             },
-            Ok(mut input) => match open_objects(store, tool, &mut input, &active.process.input_directory()) {
+            Ok(mut input) => match open_objects(
+                store,
+                &active.process.data_dir.join("home"),
+                tool,
+                &mut input,
+                &active.process.input_directory(),
+            ) {
                 Err(error) => Ending::NoAnswer {
                     sent: false,
                     mute: false,

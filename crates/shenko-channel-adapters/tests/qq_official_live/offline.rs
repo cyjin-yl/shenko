@@ -405,6 +405,12 @@ async fn restart_recovers_the_original_reply_window_across_gateway_identity_vers
         legacy["s"] = json!(5);
         legacy["d"]["msg_seq"] = json!(8);
         frame(&mut socket, legacy.clone()).await;
+        respond(
+            &http,
+            "GET /v2/groups/target/info",
+            Some((200, r#"{"group_openid":"target","group_name":"历史测试群"}"#)),
+        )
+        .await;
         while receive(&mut socket).await["d"] != 5 {}
         cancel.cancel();
         monitor.await.unwrap().unwrap();
@@ -545,6 +551,12 @@ async fn resume_durably_admits_the_first_gap_event_once_and_replies_to_the_right
         let stale_target = plugin.resolve_reply(QQ_OFFICIAL_KIND_CHANNEL, "target").unwrap();
         let stale_dispatch = plugin.describe(&stale_target, "reply").unwrap();
         frame(&mut socket, first.clone()).await;
+        respond(
+            &http,
+            "GET /v2/groups/target/info",
+            Some((200, r#"{"group_openid":"target","group_name":"目标测试群"}"#)),
+        )
+        .await;
         let mut socket = connect(&gateway).await;
         let resume = receive(&mut socket).await;
         assert_eq!(resume["op"], 6);
@@ -559,6 +571,12 @@ async fn resume_durably_admits_the_first_gap_event_once_and_replies_to_the_right
         frame(&mut socket, malformed.clone()).await;
         frame(&mut socket, malformed.clone()).await;
         frame(&mut socket, event(5, "other", "neighbor", "GROUP_MESSAGE_CREATE")).await;
+        respond(
+            &http,
+            "GET /v2/groups/neighbor/info",
+            Some((200, r#"{"group_openid":"neighbor","group_name":"邻居测试群"}"#)),
+        )
+        .await;
         frame(&mut socket, event(6, "first", "target", "GROUP_AT_MESSAGE_CREATE")).await;
         let mut late = event(7, "late", "target", "GROUP_MESSAGE_CREATE");
         late["d"]["timestamp"] = json!(chrono::Utc::now() - chrono::Duration::minutes(1));
@@ -573,7 +591,11 @@ async fn resume_durably_admits_the_first_gap_event_once_and_replies_to_the_right
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), malformed);
         drop(db);
         let envelope = plugin.classify(QQ_OFFICIAL_SOURCE, &first).unwrap();
-        assert!(plugin.staged_text(&envelope).contains("audience=qqo-group id=target"));
+        let staged = plugin.staged_text(&envelope);
+        assert!(
+            staged.contains("QQ 群「目标测试群」回复目标 audience=qqo-group id=target"),
+            "{staged}"
+        );
         // The speaker's OpenID is visible alongside the group OpenID. Copying
         // it into a room send must not become a proactive publication.
         assert!(plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "member").is_none());
@@ -709,6 +731,14 @@ async fn a_quote_and_a_picture_reach_the_wire() {
         let forwarded = plugin.describe(&room(None, Some(&short)), "").unwrap();
         assert_eq!(forwarded.attachments[0].locator.params.as_ref().unwrap()["attachment_id"], "forward-qq-0");
         assert!(forwarded.params.get("message_reference").is_none());
+        let sample_hex = "a".repeat(64);
+        for raw_ref in [format!("blake3:{sample_hex}"), format!("/objects/{sample_hex}")] {
+            let cas = plugin.describe(&room(None, Some(&raw_ref)), "").unwrap();
+            assert_eq!(cas.attachments[0].locator.kind, shenko_types::channel::STORED_OBJECT_LOCATOR);
+            assert_eq!(cas.attachments[0].locator.params.as_ref().unwrap()["digest"], format!("blake3:{sample_hex}"));
+        }
+        assert!(plugin.describe(&room(None, Some("blake3:short")), "").is_err());
+        assert!(plugin.describe(&room(None, Some("/objects/../etc/passwd")), "").is_err());
         assert!(plugin.describe(&room(Some("00000000"), None), "x").is_err());
         let elsewhere = plugin.resolve_reply(QQ_OFFICIAL_KIND_GROUP, "hall").unwrap().with_message_reference(Some(short.clone()));
         let refused = plugin.describe(&elsewhere, "x").unwrap_err().to_string();

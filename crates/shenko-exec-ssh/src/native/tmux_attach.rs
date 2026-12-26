@@ -175,7 +175,7 @@ impl NativeTaskHandler for TmuxSeatAttachHandler {
             role_revision: "native-tmux-seat/1".into(),
             authority_refs: vec!["tmux.seat.attach_existing/v1".into()],
             prompt_section: Some(
-                "tmux.seat/v1 是已安装的现有 tmux 窗格接管 child。用 [delegate:tmux.seat:1] {\"target\":\"%pane_id 或 session:window.pane\",\"seat_id\":\"预选的 seat 记录 UUID\",\"lease_id\":\"预选的租约 UUID\",\"lease_epoch\":1,\"fence_capability\":\"tmux.tui:<host>:<target>\"} 将本机或已绑定 SSH 上正在运行的既有 Claude Code / OMP 等 tmux TUI 窗格持久绑定到任务与 v2 写租约。可选传 socket_name/socket_path、ssh_binding、owning_task_id 或 supersedes_seat_id。绑定结果如实声明为 control_mode=tmux_tui（sdk_owned=false），绝不虚报为 claude_sdk 或 omp_rpc；拒绝 dead pane 或裸 shell。"
+                "tmux.seat/v1 是已安装的现有 tmux 窗格接管 child。以参数 {\"target\":\"%pane_id 或 session:window.pane\",\"seat_id\":\"预选的 seat 记录 UUID\",\"lease_id\":\"预选的租约 UUID\",\"lease_epoch\":1,\"fence_capability\":\"tmux.tui:<host>:<target>\"} 将本机或已绑定 SSH 上正在运行的既有 Claude Code / OMP 等 tmux TUI 窗格持久绑定到任务与 v2 写租约。可选传 socket_name/socket_path、ssh_binding、owning_task_id 或 supersedes_seat_id。绑定结果如实声明为 control_mode=tmux_tui（sdk_owned=false），绝不虚报为 claude_sdk 或 omp_rpc；拒绝 dead pane 或裸 shell。"
                     .into(),
             ),
         })
@@ -392,7 +392,7 @@ impl NativeTaskHandler for SeatSubmitHandler {
             role_revision: "native-seat-submit/1".into(),
             authority_refs: vec!["seat.submit.at_most_once/v1".into()],
             prompt_section: Some(
-                "seat.submit/v1 是已安装的 seat 任务提交 child。用 [delegate:seat.submit:1] {\"location_id\":\"%pane_id\",\"seat_id\":\"seat 记录 UUID\",\"text\":\"任务说明\",\"expected_command\":\"可选期望前台程序\",\"require_no_open_questions\":true} 在核验现场和 v2 写租约后向已挂接的可写 seat 提交一次任务。退回 shell、只读挂接或存在未决提问时拒绝写入（not_sent）；提交后未收到远端确认时保持 submitted_unconfirmed/unknown，重启恢复绝不重复提交同一任务。"
+                "seat.submit/v1 是已安装的 seat 任务提交 child。以参数 {\"location_id\":\"%pane_id\",\"seat_id\":\"seat 记录 UUID\",\"text\":\"任务说明\",\"expected_command\":\"可选期望前台程序\",\"require_no_open_questions\":true} 在核验现场和 v2 写租约后向已挂接的可写 seat 提交一次任务。退回 shell、只读挂接或存在未决提问时拒绝写入（not_sent）；提交后未收到远端确认时保持 submitted_unconfirmed/unknown，重启恢复绝不重复提交同一任务。"
                     .into(),
             ),
         })

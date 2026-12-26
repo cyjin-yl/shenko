@@ -1038,7 +1038,7 @@ impl NativeTaskHandler for WasiExecHandler {
             authority_refs: vec!["wasm.managed_home.execute_installed_tool/v2".into()],
             prompt_section: Some(
                 "wasi.exec/v2 运行已安装的 WASI preview1 工具（真实 WASM 模块在受管 \
-                 挂载闭包内执行）：[delegate:wasi.exec:2] \
+                 挂载闭包内执行），参数如 \
                  {\"tool\":\"名字\"或\"名字@版本\",\"args\":[...],\"env\":{\"K\":\"V\"},\
                  \"stdin_b64\":\"...\",\"timeout_secs\":60,\"mount_profile\":\"read_only\",\
                  \"network\":[{\"host\":\"127.0.0.1\",\"port\":22,\"resolve\":false,\

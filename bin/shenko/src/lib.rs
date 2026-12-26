@@ -36,6 +36,7 @@ mod runtime_encounter;
 mod runtime_perception;
 mod runtime_consumers;
 mod runtime_inference;
+mod runtime_hygiene_plugins;
 mod runtime_host;
 mod runtime_lifecycle;
 mod runtime_model_health;
@@ -141,6 +142,9 @@ pub enum Command {
         set_soul: Option<String>,
         #[arg(long)]
         set_personality: Option<String>,
+        /// Restore name, soul and personality from an earlier revision number.
+        #[arg(long, conflicts_with_all = ["set_name", "set_soul", "set_personality"])]
+        restore: Option<u64>,
         /// Revision read by the editor; required for any mutation.
         #[arg(long)]
         expected_revision: Option<u64>,

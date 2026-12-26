@@ -43,7 +43,7 @@ struct Reply {
     /// 回复哪条原消息。爬楼或回应特定发言时，复制同一会话内那条消息的 message_id。主动发言可省略。
     #[serde(default)]
     reply_to_message_id: Option<String>,
-    /// 附带一张图片，不发图就省略。可写三种来源：本会话中带图消息的 message_id（转发那张图）、https 图片地址、/home 下的图片路径。只发图时 text 留空。
+    /// 附带一张图片，不发图就省略。支持：本会话中带图消息的 message_id（转发那张图）、https 图片地址、/home 下的图片路径（含 .svg，发送时自动转为 PNG）、或已存对象的 blake3:<64位十六进制> / /objects/<64位十六进制>。只发图时 text 留空。
     #[serde(default)]
     image: Option<String>,
 }
@@ -154,6 +154,39 @@ enum Wait {
     Replace { condition: String, max_wait_secs: u64, reason: String, #[serde(default)] quiet: bool },
 }
 
+#[derive(Deserialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum IdentityOp {
+    /// 修订单个字段（需要提供 field 和 value）。
+    Update,
+    /// 只读查看当前全部三个字段（name、soul、personality）及版本号。
+    Inspect,
+    /// 只读查看历次身份修订历史与客观触发渠道来源。
+    History,
+    /// 将 name、soul、personality 恢复到指定的历史版本（追加新版本号，不删除历史）。
+    Restore,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct IdentityToolInput {
+    /// 操作类型：省略或 "update" 表示修订字段；"inspect" 查看当前全部字段；"history" 查看修订历史与来源；"restore" 恢复到 target_revision。
+    #[serde(default)]
+    op: Option<IdentityOp>,
+    /// 要修订的字段（"name" | "soul" | "personality"），op 省略或为 "update" 时必填。
+    #[serde(default)]
+    field: Option<String>,
+    /// 新内容，op 省略或为 "update" 时必填。
+    #[serde(default)]
+    value: Option<String>,
+    /// op 为 "restore" 时要恢复的历史版本号（>= 1）。
+    #[serde(default)]
+    target_revision: Option<u64>,
+    /// op 为 "history" 时最多返回的最近修订条数（默认 10，最大 50）。
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
 fn subject_tool<T: schemars::JsonSchema>(name: &str, description: &str, artifact: &Digest) -> OfferedTool {
     OfferedTool { name: name.into(), description: description.into(), parameters: parameters_for::<T>(),
         executor: ToolExecutor::Subject { artifact: artifact.clone() } }
@@ -183,7 +216,11 @@ pub fn catalog_for(
         subject_tool::<TaskCancelSpec>("task_cancel", "取消一个真实子任务。取消只阻止新工作，不撤销已开始的效果，也不删除原始回执。", &artifact),
     ];
     if identity.is_some() {
-        tools.push(subject_tool::<shenko_types::identity::IdentityChange>("identity", "修订自己的名字、灵魂或性格。", &artifact));
+        tools.push(subject_tool::<IdentityToolInput>(
+            "identity",
+            "查看、修订或恢复自己的名字（name）、灵魂（soul）和性格（personality）。省略 op 或 op=\"update\" 时提供 field 与 value 修订；op=\"inspect\" 查看当前全部三个字段；op=\"history\" 查看历史修订与触发渠道来源；op=\"restore\" 提供 target_revision 恢复到先前版本。每次调用均回显当前全部三个字段。",
+            &artifact,
+        ));
     }
     for channel in channels.plugins() {
         let channel_id = channel.channel_id();
@@ -269,11 +306,15 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                 if target.kind != reply.audience || target.id != reply.id {
                     return Err(format!("请使用渠道的原始会话标识 {}", target.id));
                 }
-                let target = if tool.parameters["properties"].get("reply_to_message_id").is_some() {
+                let mut target = target;
+                if tool.parameters["properties"].get("reply_to_message_id").is_some() {
                     if reply.reply_to_message_id.as_ref().is_some_and(|id| id.trim().is_empty()) { return Err("原消息 ID 不能为空".into()); }
+                    target = target.with_message_reference(reply.reply_to_message_id);
+                }
+                if tool.parameters["properties"].get("image").is_some() {
                     if reply.image.as_ref().is_some_and(|image| image.trim().is_empty()) { return Err("图片来源不能为空，不发图就省略 image".into()); }
-                    target.with_message_reference(reply.reply_to_message_id).with_image(reply.image)
-                } else { target };
+                    target = target.with_image(reply.image);
+                }
                 Ok(OutputAction::Reply { target, text: reply.text })
             }
         }
@@ -304,7 +345,53 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                         sources: remember.sources,
                     })
                 }
-                "identity" => Ok(OutputAction::Identity { change: argument(value)? }),
+                "identity" => {
+                    let req: IdentityToolInput = argument(value)?;
+                    match req.op.unwrap_or(IdentityOp::Update) {
+                        IdentityOp::Update => {
+                            if req.target_revision.is_some() || req.limit.is_some() {
+                                return Err("identity update 不接受 target_revision 或 limit".into());
+                            }
+                            let field = req.field.ok_or_else(|| "identity update 需要 field（name、soul 或 personality）".to_owned())?;
+                            let val = req.value.ok_or_else(|| "identity update 需要 value".to_owned())?;
+                            let change = match field.as_str() {
+                                "name" => shenko_types::identity::IdentityChange::Name(val),
+                                "soul" => shenko_types::identity::IdentityChange::Soul(val),
+                                "personality" => shenko_types::identity::IdentityChange::Personality(val),
+                                other => return Err(format!("未知的 identity 字段 {other:?}，仅支持 name、soul 或 personality")),
+                            };
+                            Ok(OutputAction::Identity { change })
+                        }
+                        IdentityOp::Inspect => {
+                            if req.field.is_some() || req.value.is_some() || req.target_revision.is_some() || req.limit.is_some() {
+                                return Err("identity inspect 不接受 field、value、target_revision 或 limit".into());
+                            }
+                            Ok(OutputAction::IdentityInspect { include_history: false, limit: None })
+                        }
+                        IdentityOp::History => {
+                            if req.field.is_some() || req.value.is_some() || req.target_revision.is_some() {
+                                return Err("identity history 只接受可选参数 limit".into());
+                            }
+                            if req.limit.is_some_and(|n| n == 0 || n > 50) {
+                                return Err("identity history 的 limit 须在 1 到 50 之间".into());
+                            }
+                            Ok(OutputAction::IdentityInspect { include_history: true, limit: req.limit })
+                        }
+                        IdentityOp::Restore => {
+                            if req.field.is_some() || req.value.is_some() || req.limit.is_some() {
+                                return Err("identity restore 只接受 target_revision".into());
+                            }
+                            let target_revision = req.target_revision.filter(|r| *r >= 1)
+                                .ok_or_else(|| "identity restore 需要 >= 1 的 target_revision".to_owned())?;
+                            if let Ok(Some(agent_id)) = ctx.store.get_existing_agent_id()
+                                && ctx.store.identity_at_revision(agent_id, target_revision).map_err(|e| e.to_string())?.is_none()
+                            {
+                                return Err(format!("找不到身份历史版本 revision {target_revision}，请先调用 identity {{\"op\":\"history\"}} 查看可用版本。"));
+                            }
+                            Ok(OutputAction::IdentityRestore { target_revision })
+                        }
+                    }
+                }
                 "dispose" => Ok(OutputAction::Dispose { spec: crate::authored_controls::parse_disposition(&call.arguments, call).map_err(diagnostic)? }),
                 "obligation" => Ok(OutputAction::Obligation { spec: crate::authored_controls::parse_obligation(&call.arguments, call).map_err(diagnostic)? }),
                 "obligation_terminal" => Ok(OutputAction::ObligationTerminal { change: crate::authored_controls::parse_obligation_terminal(&call.arguments, call).map_err(diagnostic)? }),
@@ -347,7 +434,25 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                     let secs = |n: u64| if (1..=SemanticWait::MAX_WAIT_SECS).contains(&n) { Ok(n) } else { Err("等待时长须为 1 至 600 秒".to_owned()) };
                     let (change, quiet) = match argument(value)? {
                         Wait::Start { condition, max_wait_secs, quiet } if wait.is_none() => (SemanticWaitChange::Start { condition:text(condition)?, max_wait_secs:secs(max_wait_secs)? }, quiet),
-                        Wait::Start { .. } => return Err("已有活动的语义等待".into()),
+                        Wait::Start { .. } => {
+                            if let Some(active_id) = wait {
+                                if let Ok(Some(active)) = ctx.store.semantic_wait_by_id(active_id) {
+                                    let remaining = (active.deadline_at - chrono::Utc::now()).num_seconds().max(0);
+                                    let summary: String = active.condition.chars().take(80).collect();
+                                    return Err(format!(
+                                        "已有活动的语义等待（wait_id={}，截止 {} UTC，剩余约 {} 秒，条件：{}）。不能重复 start；请用 action=\"continue\" 继续当前等待，action=\"replace\"（需 condition、max_wait_secs、reason）更换条件，或 action=\"end\"（需 reason）结束它。",
+                                        active.wait_id,
+                                        active.deadline_at.format("%H:%M:%S"),
+                                        remaining,
+                                        summary,
+                                    ));
+                                }
+                                return Err(format!(
+                                    "已有活动的语义等待（wait_id={active_id}）；不能重复 start，请改用 action=\"continue\"、action=\"replace\"（需 condition、max_wait_secs、reason）或 action=\"end\"（需 reason）"
+                                ));
+                            }
+                            return Err("已有活动的语义等待；不能重复 start，请改用 action=\"continue\"、action=\"replace\"（需 condition、max_wait_secs、reason）或 action=\"end\"（需 reason）".into());
+                        }
                         Wait::Continue { quiet } => (SemanticWaitChange::Continue { wait_id: wait_id()? }, quiet),
                         Wait::End { reason } => (SemanticWaitChange::End { wait_id:wait_id()?, reason:text(reason)? }, false),
                         Wait::Replace { condition, max_wait_secs, reason, quiet } => (SemanticWaitChange::Replace { wait_id:wait_id()?, condition:text(condition)?, max_wait_secs:secs(max_wait_secs)?, reason:text(reason)? }, quiet),
@@ -389,10 +494,10 @@ pub fn parse(step_id: EntityId, raw_ref: ObjectRef, content: &str, outcome: &she
             Ok(action) => {
                 // 这些重复会使两个 action ID 指向同一不可同时成立的目标。必须作为可恢复的
                 // 协议错误拒绝整个结果，不能降级为单项 ToolError 后再让 Store 以 Conflict 卡住。
-                if let OutputAction::Identity { .. } = &action {
+                if matches!(&action, OutputAction::Identity { .. } | OutputAction::IdentityRestore { .. }) {
                     if identity_decided {
                         return Err(ProtocolError::new("CONTROL_PROTOCOL_INVALID", ErrorScope::Request, RetryStrategy::NewRevision)
-                            .with_details(json!({"reason":"本轮已经提交了一项身份修订。", "tool_call_id":call.id})).into());
+                            .with_details(json!({"reason":"本轮已经提交了一项身份修订或恢复。", "tool_call_id":call.id})).into());
                     }
                     identity_decided = true;
                 }

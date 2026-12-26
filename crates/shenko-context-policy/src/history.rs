@@ -517,59 +517,247 @@ pub fn unresolved_calls(items: &[HistoryItem]) -> HashSet<String> {
         .collect()
 }
 
-/// Maximum number of individual unacknowledged `Unknown` call references
-/// listed in one compacted pointer note so the pointer stays bounded even
-/// across large failure bursts.
-const MAX_UNKNOWN_REFS_PER_POINTER: usize = 16;
+/// Configurable hygiene bounds for compacted range pointers.
+///
+/// Strategies (rollover, budget, snap) supply their own configuration rather
+/// than hardcoding one fixed truncation rule in the kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointerHygieneConfig {
+    /// Maximum newest unacknowledged `Unknown` call references listed inline
+    /// in one compacted pointer note. Older overflow stays summarized by count
+    /// and seq span so recent unresolved unknowns are never buried.
+    pub max_unknown_refs: usize,
+    /// Report a separate archived count for `CallStatus::AcknowledgedUnknown`
+    /// calls in the compacted slice without mixing them into unresolved
+    /// unknowns.
+    pub show_acknowledged_count: bool,
+    /// Maximum newest E1-confirmed outbound publication calls (`send_*` with
+    /// `CallStatus::Executed { ok: true }`) summarized compactly in the pointer
+    /// note so compaction never hides already-sent replies.
+    pub max_confirmed_publications: usize,
+}
 
-/// Compact, recoverable pointer suffix describing any unacknowledged
-/// `CallStatus::Unknown` calls inside a compacted slice (`call_id`,
-/// `operation_id` when known, event `seq`, `status=Unknown`, and query note).
-/// Returns `None` when the slice contains no unacknowledged `Unknown` calls.
+impl Default for PointerHygieneConfig {
+    fn default() -> Self {
+        Self {
+            max_unknown_refs: 8,
+            show_acknowledged_count: true,
+            max_confirmed_publications: 6,
+        }
+    }
+}
+
+/// Compact, recoverable pointer suffix describing:
+/// 1. The newest unacknowledged `CallStatus::Unknown` calls inside a compacted
+///    slice (with explicit older-overflow seq span so recent unknowns are not
+///    hidden behind ancient ones),
+/// 2. A separate count of explicitly acknowledged-unknown (X11) calls archived
+///    in the slice (never presented as resolved), and
+/// 3. A compact, bounded summary of recently confirmed outbound publication
+///    calls (`send_*` with durable `CallStatus::Executed { ok: true }`) so the
+///    subject retains visibility of already-sent messages across compaction.
+///
+/// Returns `None` when none of these sections are present.
 pub fn unknown_call_pointer_suffix(items: &[HistoryItem]) -> Option<String> {
+    compaction_pointer_hygiene_suffix(items, &PointerHygieneConfig::default())
+}
+
+fn compact_preview(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_space = false;
+    let mut count = 0usize;
+    for ch in raw.trim().chars() {
+        let ch = if ch.is_whitespace() { ' ' } else { ch };
+        if ch == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+fn summarize_confirmed_send(tool: &str, text: &str, seq: u64) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(obj) = value.as_object()
+    {
+        let audience = obj
+            .get("audience")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("target");
+        let target_id = obj
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| obj.get("target_id").and_then(serde_json::Value::as_str))
+            .unwrap_or("-");
+        let body = obj
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| obj.get("content").and_then(serde_json::Value::as_str))
+            .unwrap_or("");
+        let has_image = obj
+            .get("image")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let hash_input = if body.is_empty() { text } else { body };
+        let hash_hex = blake3::hash(hash_input.as_bytes()).to_hex();
+        let short_hash: String = hash_hex.as_str().chars().take(8).collect();
+        let preview = compact_preview(body, 48);
+        let img_tag = if has_image { " +image" } else { "" };
+        if preview.is_empty() {
+            return format!(
+                "{tool} target={audience}:{target_id} hash={short_hash} seq={seq} status=Confirmed{img_tag}"
+            );
+        }
+        return format!(
+            "{tool} target={audience}:{target_id} hash={short_hash} seq={seq} status=Confirmed{img_tag} preview=\"{preview}\""
+        );
+    }
+    let hash_hex = blake3::hash(text.as_bytes()).to_hex();
+    let short_hash: String = hash_hex.as_str().chars().take(8).collect();
+    format!("{tool} hash={short_hash} seq={seq} status=Confirmed")
+}
+
+/// Configurable version of [`unknown_call_pointer_suffix`].
+pub fn compaction_pointer_hygiene_suffix(
+    items: &[HistoryItem],
+    config: &PointerHygieneConfig,
+) -> Option<String> {
     let mut resolved_or_pending = HashSet::new();
+    let mut acknowledged_ids = HashSet::new();
+    let mut tool_names: HashMap<&str, &str> = HashMap::new();
     for item in items {
         match &item.kind {
-            ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status }
-                if status.is_resolved() || status.requires_verbatim() =>
-            {
-                resolved_or_pending.insert(call_id.as_str());
+            ItemKind::ToolCall { call_id, tool, status, .. } => {
+                if !tool.is_empty() {
+                    tool_names.insert(call_id.as_str(), tool.as_str());
+                }
+                if status.is_resolved() || status.requires_verbatim() {
+                    resolved_or_pending.insert(call_id.as_str());
+                } else if *status == CallStatus::AcknowledgedUnknown {
+                    acknowledged_ids.insert(call_id.as_str());
+                }
+            }
+            ItemKind::ToolResult { call_id, status } => {
+                if status.is_resolved() || status.requires_verbatim() {
+                    resolved_or_pending.insert(call_id.as_str());
+                } else if *status == CallStatus::AcknowledgedUnknown {
+                    acknowledged_ids.insert(call_id.as_str());
+                }
             }
             _ => {}
         }
     }
-    let mut seen = HashSet::new();
-    let mut refs: Vec<(&str, Option<&str>, u64)> = Vec::new();
+
+    let mut seen_unknown = HashSet::new();
+    let mut unknown_refs: Vec<(&str, Option<&str>, Option<&str>, u64)> = Vec::new();
     for item in items {
         let call_id = match &item.kind {
             ItemKind::ToolCall { call_id, status: CallStatus::Unknown, .. }
             | ItemKind::ToolResult { call_id, status: CallStatus::Unknown } => call_id.as_str(),
             _ => continue,
         };
-        if resolved_or_pending.contains(call_id) || !seen.insert(call_id) {
+        if resolved_or_pending.contains(call_id)
+            || acknowledged_ids.contains(call_id)
+            || !seen_unknown.insert(call_id)
+        {
             continue;
         }
-        refs.push((call_id, item.operation_id.as_deref(), item.at.seq));
+        unknown_refs.push((
+            call_id,
+            tool_names.get(call_id).copied(),
+            item.operation_id.as_deref(),
+            item.at.seq,
+        ));
     }
-    if refs.is_empty() {
-        return None;
+
+    let ack_count = acknowledged_ids
+        .iter()
+        .filter(|id| !resolved_or_pending.contains(**id))
+        .count();
+
+    let mut confirmed_sends: Vec<String> = Vec::new();
+    if config.max_confirmed_publications > 0 {
+        let mut seen_sent = HashSet::new();
+        for item in items {
+            if let ItemKind::ToolCall {
+                call_id,
+                tool,
+                status: CallStatus::Executed { ok: true },
+                ..
+            } = &item.kind
+                && tool.starts_with("send_")
+                && seen_sent.insert(call_id.as_str())
+            {
+                confirmed_sends.push(summarize_confirmed_send(tool, &item.text, item.at.seq));
+            }
+        }
     }
-    let total = refs.len();
-    let mut parts: Vec<String> = refs
-        .into_iter()
-        .take(MAX_UNKNOWN_REFS_PER_POINTER)
-        .map(|(call_id, op_id, seq)| match op_id {
-            Some(op) => format!("call_id={call_id} operation_id={op} seq={seq} status=Unknown"),
-            None => format!("call_id={call_id} seq={seq} status=Unknown"),
-        })
-        .collect();
-    if total > MAX_UNKNOWN_REFS_PER_POINTER {
-        parts.push(format!("+{} more unknown call(s)", total - MAX_UNKNOWN_REFS_PER_POINTER));
+
+    let mut sections = Vec::new();
+
+    if !unknown_refs.is_empty() {
+        let total = unknown_refs.len();
+        let skip = total.saturating_sub(config.max_unknown_refs);
+        let mut parts: Vec<String> = Vec::new();
+        if skip > 0 {
+            let oldest_seq = unknown_refs[0].3;
+            let cutoff_seq = unknown_refs[skip - 1].3;
+            parts.push(format!(
+                "+{skip} older unresolved unknown call(s) in seq {oldest_seq}..={cutoff_seq}"
+            ));
+        }
+        for (call_id, tool, op_id, seq) in unknown_refs.into_iter().skip(skip) {
+            let mut entry = format!("call_id={call_id}");
+            if let Some(tool) = tool {
+                entry.push_str(&format!(" tool={tool}"));
+            }
+            if let Some(op) = op_id {
+                entry.push_str(&format!(" operation_id={op}"));
+            }
+            entry.push_str(&format!(" seq={seq} status=Unknown"));
+            parts.push(entry);
+        }
+        sections.push(format!(
+            "; unresolved unknown call(s) compacted to recoverable refs (showing newest): [{}]; inspect raw events via history tools and effect state via reconciliation docket/tools",
+            parts.join(", ")
+        ));
     }
-    Some(format!(
-        "; unresolved unknown call(s) compacted to recoverable refs: [{}]; inspect raw events via history tools and effect state via reconciliation docket/tools",
-        parts.join(", ")
-    ))
+
+    if config.show_acknowledged_count && ack_count > 0 {
+        sections.push(format!(
+            "; archived acknowledged-unknown call(s) in range: {ack_count} (effect stays Unknown in ledger, explicitly acknowledged)"
+        ));
+    }
+
+    if !confirmed_sends.is_empty() {
+        let total = confirmed_sends.len();
+        let skip = total.saturating_sub(config.max_confirmed_publications);
+        let mut parts = Vec::new();
+        if skip > 0 {
+            parts.push(format!("+{skip} older confirmed send(s)"));
+        }
+        parts.extend(confirmed_sends.into_iter().skip(skip));
+        sections.push(format!(
+            "; confirmed outbound publication(s) in range: [{}]",
+            parts.join("; ")
+        ));
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(sections.concat())
+    }
 }
 
 /// Whether a unit holds any actively pending call and must therefore stay verbatim.
@@ -965,5 +1153,82 @@ mod tests {
             .collect();
         assert_eq!(mandatory_seqs, vec![4, 8, 9],
             "only the active Pending units are mandatory; resolved delegation and ordinary chat stay compressible");
+    }
+
+    #[test]
+    fn compaction_pointer_hygiene_prioritizes_newest_unknowns_separates_ack_and_summarizes_confirmed_sends() {
+        let history = MemoryHistory::new();
+        for i in 0..26u32 {
+            history.append(
+                ItemKind::ToolCall {
+                    call_id: format!("unk-{i:02}"),
+                    tool: if i % 2 == 0 { "task_bash_1".into() } else { "send_chat".into() },
+                    args_ref: "args".into(),
+                    status: CallStatus::Unknown,
+                },
+                "{}",
+                10,
+            );
+        }
+        history.append(
+            ItemKind::ToolCall {
+                call_id: "ack-01".into(),
+                tool: "send_chat".into(),
+                args_ref: "args".into(),
+                status: CallStatus::AcknowledgedUnknown,
+            },
+            "{}",
+            10,
+        );
+        history.append(
+            ItemKind::ToolCall {
+                call_id: "sent-ok-1".into(),
+                tool: "send_chat_bot".into(),
+                args_ref: "args".into(),
+                status: CallStatus::Executed { ok: true },
+            },
+            r#"{"audience":"group","id":"room-alpha","text":"Summary report posted."}"#,
+            20,
+        );
+        history.append(
+            ItemKind::ToolCall {
+                call_id: "sent-fail-1".into(),
+                tool: "send_chat_bot".into(),
+                args_ref: "args".into(),
+                status: CallStatus::Executed { ok: false },
+            },
+            r#"{"audience":"group","id":"room-beta","text":"Failed attempt."}"#,
+            20,
+        );
+        let items = history.snapshot();
+        let suffix = compaction_pointer_hygiene_suffix(&items, &PointerHygieneConfig::default())
+            .expect("hygiene suffix");
+        // Keeps newest 8 unknowns (unk-18..=unk-25), summarizes older 18 with exact seq range.
+        assert!(suffix.contains("+18 older unresolved unknown call(s) in seq 0..=17"), "{suffix}");
+        assert!(suffix.contains("call_id=unk-25 tool=send_chat"), "{suffix}");
+        assert!(suffix.contains("call_id=unk-18"), "{suffix}");
+        assert!(!suffix.contains("call_id=unk-00"), "{suffix}");
+        // AcknowledgedUnknown is strictly separated, never listed as unresolved.
+        assert!(!suffix.contains("call_id=ack-01"), "{suffix}");
+        assert!(suffix.contains("archived acknowledged-unknown call(s) in range: 1"), "{suffix}");
+        // Only E1-confirmed send appears as confirmed; failed send does not.
+        assert!(suffix.contains("target=group:room-alpha"), "{suffix}");
+        assert!(suffix.contains("status=Confirmed"), "{suffix}");
+        assert!(suffix.contains("Summary report posted."), "{suffix}");
+        assert!(!suffix.contains("room-beta"), "{suffix}");
+
+        // Pluggable toggles suppress optional sections cleanly.
+        let minimal = compaction_pointer_hygiene_suffix(
+            &items,
+            &PointerHygieneConfig {
+                max_unknown_refs: 2,
+                show_acknowledged_count: false,
+                max_confirmed_publications: 0,
+            },
+        )
+        .expect("minimal suffix");
+        assert!(minimal.contains("+24 older unresolved unknown call(s)"), "{minimal}");
+        assert!(!minimal.contains("acknowledged-unknown"), "{minimal}");
+        assert!(!minimal.contains("confirmed outbound publication"), "{minimal}");
     }
 }

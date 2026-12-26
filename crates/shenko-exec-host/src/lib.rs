@@ -71,6 +71,8 @@ pub use runtime_perception::RuntimePerceptionPlugin;
 
 pub mod clock_contribution;
 pub mod conversation_anchor;
+pub mod inflight_tasks_contribution;
+pub mod publication_hygiene_contribution;
 
 pub mod awareness_host;
 pub use awareness_host::*;
@@ -78,8 +80,12 @@ pub use awareness_host::*;
 pub mod wasi_task;
 pub use wasi_task::*;
 
+mod bash_inbox;
 pub mod bash_task;
 pub use bash_task::*;
+
+pub mod svg_render;
+pub use svg_render::*;
 
 pub mod contact_task;
 pub use contact_task::*;

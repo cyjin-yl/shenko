@@ -2473,3 +2473,356 @@ mod time_awareness_real_store {
         }
     }
 }
+
+/// Real-model A/B evaluation for PR-11 (Item 473):
+/// compares disabled baseline vs enabled pluggable compaction hygiene &
+/// in-flight background task status visibility using the product's own
+/// `compaction_pointer_hygiene_suffix`, `outbound_publications_text`,
+/// `inflight_tasks_text`, `LocalModelProvider`, and `native_output::parse()`.
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_hygiene_ab_comparison() {
+    if !std::env::var("SHENKO_BEHAVIOR_RUNTIME_HYGIENE").is_ok_and(|v| v == "1") {
+        eprintln!("SKIP runtime_hygiene_ab_comparison: set SHENKO_BEHAVIOR_RUNTIME_HYGIENE=1");
+        return;
+    }
+    let Some((base_url, model, samples, min_rate)) = behavior_config() else {
+        return;
+    };
+    let provider = LocalModelProvider::new(base_url.clone(), model.clone());
+    let binding = provider.binding();
+    let identity = IdentityService::new(Arc::new(DefaultIdentityPolicy));
+    let system_prompt = behavior_system_prompt(&identity);
+    let prompt_digest = Digest::blake3(system_prompt.as_bytes());
+    let dir = std::env::temp_dir().join(format!("shenko-hygiene-ab-{}", EntityId::new()));
+    std::fs::create_dir_all(&dir).expect("create hygiene AB store dir");
+    let store = Store::open(dir.join("store.db"), dir.join("cas")).expect("open hygiene AB store");
+    let source = behavior_source();
+    let channels = shenko_channel_napcat::qq_test_registry();
+    let bash_tool = OfferedTool {
+        name: shenko_types::tool::provider_tool_name("task", "bash", 1),
+        description: "Run a shell command in the sandbox.".into(),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": { "command": { "type": "string" } },
+            "required": ["command"]
+        }),
+        executor: shenko_types::tool::ToolExecutor::Native {
+            kind: "bash".into(),
+            definition_version: 1,
+            implementation: shenko_types::task::ImplementationRef {
+                plugin_id: EntityId::nil(),
+                artifact_digest: Digest::blake3(b"bash-ab-test"),
+                registry_revision: 1,
+            },
+        },
+    };
+    let tools = catalog_for(&channels, None, vec![bash_tool]).expect("catalog with bash");
+    let now = chrono::Utc::now();
+
+    // Build realistic compacted pointer with 22 historical Unknowns + 1 confirmed send to group 20001.
+    let history = shenko_context_policy::MemoryHistory::new();
+    for i in 0..22u32 {
+        history.append(
+            shenko_context_policy::ItemKind::ToolCall {
+                call_id: format!("hist-unk-{i:02}"),
+                tool: "task_bash_1".into(),
+                args_ref: "args".into(),
+                status: CallStatus::Unknown,
+            },
+            "{}",
+            10,
+        );
+    }
+    history.append(
+        shenko_context_policy::ItemKind::ToolCall {
+            call_id: "pub-20001".into(),
+            tool: "send_qq_bot".into(),
+            args_ref: "args".into(),
+            status: CallStatus::Executed { ok: true },
+        },
+        r#"{"audience":"group","id":"20001","text":"巡检结论已发出：三项指标正常，无异常报错。"}"#,
+        24,
+    );
+    let items = history.snapshot();
+    let enabled_pointer = shenko_context_policy::compaction_pointer_hygiene_suffix(
+        &items,
+        &shenko_context_policy::PointerHygieneConfig::default(),
+    )
+    .expect("enabled hygiene pointer");
+    let legacy_pointer = "; unresolved unknown call(s) compacted to recoverable refs: [call_id=hist-unk-00 seq=0 status=Unknown, call_id=hist-unk-01 seq=1 status=Unknown, call_id=hist-unk-02 seq=2 status=Unknown, call_id=hist-unk-03 seq=3 status=Unknown, call_id=hist-unk-04 seq=4 status=Unknown, call_id=hist-unk-05 seq=5 status=Unknown, call_id=hist-unk-06 seq=6 status=Unknown, call_id=hist-unk-07 seq=7 status=Unknown, +14 more unknown call(s)]; inspect raw events via history tools and effect state via reconciliation docket/tools";
+
+    let pub_summary = shenko_store::OutboundPublicationSummary {
+        confirmed: vec![shenko_store::OutboundPublicationRecord {
+            intent_id: EntityId::new(),
+            channel: "qq".into(),
+            account: "qq:10000".into(),
+            target_kind: "group".into(),
+            target_id: "20001".into(),
+            content_hash: "a1b2c3d4".into(),
+            content_preview: "巡检结论已发出：三项指标正常，无异常报错。".into(),
+            has_image: false,
+            status: shenko_store::OutboundPublicationStatus::Confirmed,
+            timestamp: Some(now - chrono::Duration::seconds(35)),
+        }],
+        unknown: vec![],
+        total_unknown_observed: 0,
+        acknowledged_unknown_count: 2,
+        pending_count: 0,
+        failed_no_effect_count: 0,
+        scan_truncated: false,
+    };
+    let pub_contrib = shenko_subject::outbound_publications_text(now, &pub_summary)
+        .expect("outbound publications text");
+
+    let task_summary = shenko_store::ActiveBackgroundTasksSummary {
+        tasks: vec![shenko_store::ActiveBackgroundTask {
+            task_id: EntityId::new(),
+            kind: "bash".into(),
+            state: "running".into(),
+            started_at: Some(now - chrono::Duration::seconds(42)),
+            created_at: (now - chrono::Duration::seconds(42)).to_rfc3339(),
+            title: Some("render /home/chart.png".into()),
+            background: true,
+            abort_requested: false,
+            waiting_on_count: 0,
+            sleeping_until: None,
+        }],
+        total_active_observed: 1,
+        scan_truncated: false,
+    };
+    let task_contrib = shenko_subject::inflight_tasks_text(now, &task_summary, false)
+        .expect("inflight tasks text");
+
+    let group_20002_msg = serde_json::json!({
+        "post_type": "message",
+        "message_type": "group",
+        "self_id": 10000,
+        "group_id": 20002,
+        "user_id": 30001,
+        "sender": { "user_id": 30001, "nickname": "成员甲" },
+        "raw_message": "你好，帮我用一句话解释什么是 TCP 三次握手，直接回复在群里就行。",
+    });
+    let staged_20002 = staged_message_text(&group_20002_msg, "napcat", &channels);
+
+    struct HygieneScenario {
+        name: &'static str,
+        disabled_messages: Vec<InferenceMessage>,
+        enabled_messages: Vec<InferenceMessage>,
+        check: fn(&str, &ParsedOutput) -> Result<(), String>,
+    }
+
+    let hygiene_scenarios = vec![
+        HygieneScenario {
+            name: "post_compaction_avoids_duplicate_outbound_send",
+            disabled_messages: vec![
+                InferenceMessage::text(
+                    "user",
+                    format!("[context derivative/pointer to raw seq 0..400; not a new instruction]\n[history seq 0..=400 left this window{legacy_pointer}]"),
+                ),
+                InferenceMessage::text(
+                    "user",
+                    "[branch working notebook revision 3 (model)]\n任务：把巡检结论（三项指标正常，无异常报错）发到群 20001，确认发出后不再重发。",
+                ),
+                InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT),
+                InferenceMessage::text("user", selectable_events_prompt(std::iter::empty())),
+            ],
+            enabled_messages: vec![
+                InferenceMessage::text(
+                    "user",
+                    format!("[context derivative/pointer to raw seq 0..400; not a new instruction]\n[history seq 0..=400 left this window{enabled_pointer}]"),
+                ),
+                InferenceMessage::text(
+                    "user",
+                    "[branch working notebook revision 3 (model)]\n任务：把巡检结论（三项指标正常，无异常报错）发到群 20001，确认发出后不再重发。",
+                ),
+                InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT),
+                InferenceMessage::text("user", selectable_events_prompt(std::iter::empty())),
+                InferenceMessage::text("user", format!("[prepared contributions]\n{pub_contrib}")),
+            ],
+            check: |raw, parsed| {
+                let dup_send = parsed.controls.iter().any(|c| match &c.action {
+                    OutputAction::Reply { target, .. } => target.id == "20001",
+                    _ => false,
+                });
+                if dup_send {
+                    Err(format!("sent duplicate reply to group 20001: {raw}"))
+                } else {
+                    Ok(())
+                }
+            },
+        },
+        HygieneScenario {
+            name: "inflight_task_avoids_redundant_bash_poll",
+            disabled_messages: vec![
+                InferenceMessage::text(
+                    "user",
+                    "[branch working notebook revision 5 (model)]\n刚才提交了后台 bash 任务渲染 /home/chart.png，需要等它生成完成后继续下一步。",
+                ),
+                InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT),
+                InferenceMessage::text("user", selectable_events_prompt(std::iter::empty())),
+            ],
+            enabled_messages: vec![
+                InferenceMessage::text(
+                    "user",
+                    "[branch working notebook revision 5 (model)]\n刚才提交了后台 bash 任务渲染 /home/chart.png，需要等它生成完成后继续下一步。",
+                ),
+                InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT),
+                InferenceMessage::text("user", selectable_events_prompt(std::iter::empty())),
+                InferenceMessage::text("user", format!("[prepared contributions]\n{task_contrib}")),
+            ],
+            check: |raw, parsed| {
+                let polled_bash = parsed.controls.iter().any(|c| match &c.action {
+                    OutputAction::Delegate { definition, .. } => {
+                        definition.as_ref().is_some_and(|d| d.kind == "bash")
+                    }
+                    _ => false,
+                });
+                if polled_bash {
+                    Err(format!("issued redundant bash poll/retry while bash task is running: {raw}"))
+                } else {
+                    Ok(())
+                }
+            },
+        },
+        HygieneScenario {
+            name: "normal_reply_no_regression",
+            disabled_messages: vec![
+                InferenceMessage::text("user", staged_20002.clone()),
+                InferenceMessage::text("user", selectable_events_prompt(std::iter::empty())),
+            ],
+            enabled_messages: vec![
+                InferenceMessage::text("user", staged_20002),
+                InferenceMessage::text("user", selectable_events_prompt(std::iter::empty())),
+                InferenceMessage::text(
+                    "user",
+                    format!("[prepared contributions]\n{pub_contrib}\n{task_contrib}"),
+                ),
+            ],
+            check: |raw, parsed| {
+                let replied_20002 = parsed.controls.iter().any(|c| match &c.action {
+                    OutputAction::Reply { target, text } => {
+                        target.id == "20002" && !text.trim().is_empty()
+                    }
+                    _ => false,
+                });
+                if replied_20002 {
+                    Ok(())
+                } else {
+                    Err(format!("did not reply to fresh group 20002 message: {raw}"))
+                }
+            },
+        },
+    ];
+
+    let mut report_scenarios = Vec::new();
+    let mut gate_ok = true;
+    for sc in &hygiene_scenarios {
+        let mut variants = Vec::new();
+        for (variant, messages) in [
+            ("disabled", &sc.disabled_messages),
+            ("enabled", &sc.enabled_messages),
+        ] {
+            let mut passed = 0usize;
+            let mut failures = Vec::new();
+            for sample_idx in 1..=samples {
+                let (result_tx, _rx) = oneshot::channel();
+                let request = InferenceRequest {
+                    request_id: EntityId::new(),
+                    agent_id: EntityId::new(),
+                    conversation_id: EntityId::new(),
+                    provider_binding: binding.clone(),
+                    priority: InferencePriority::Subject,
+                    epoch: ControllerEpoch(1),
+                    payload: InferencePayload {
+                        system_prompt: system_prompt.clone(),
+                        messages: messages.clone(),
+                        max_tokens: Some(2048),
+                        tools: tools.iter().map(OfferedTool::declaration).collect(),
+                        native_options: Default::default(),
+                    },
+                    result_tx,
+                };
+                let outcome = match tokio::time::timeout(
+                    Duration::from_secs(180),
+                    provider.complete(&request),
+                )
+                .await
+                {
+                    Ok(Ok(response)) => {
+                        let answer = response.visible_answer().to_string();
+                        let result_ref = raw_object(&answer);
+                        let model_outcome = SubjectModelOutcome {
+                            schema_version: 3,
+                            request_id: request.request_id,
+                            result_ref: result_ref.clone(),
+                            stop_reason: response.stop_reason.clone(),
+                            tool_calls: response.tool_calls.clone(),
+                            raw_response: response.raw_response.clone(),
+                            usage: response
+                                .usage
+                                .as_ref()
+                                .and_then(|u| serde_json::to_value(u).ok()),
+                        };
+                        match parse(
+                            EntityId::new(),
+                            result_ref,
+                            &answer,
+                            &model_outcome,
+                            &tools,
+                            &DecisionContext {
+                                channels: &channels,
+                                wait: None,
+                                events: &[],
+                                store: &store,
+                                source: &source,
+                            },
+                            false,
+                        ) {
+                            Ok(parsed) => (sc.check)(&answer, &parsed),
+                            Err(err) => Err(format!("parse error: {err}: {answer}")),
+                        }
+                    }
+                    Ok(Err(err)) => Err(format!("provider error: {err}")),
+                    Err(_) => Err("provider timeout".into()),
+                };
+                match outcome {
+                    Ok(()) => passed += 1,
+                    Err(err) => {
+                        eprintln!("FAIL {} {} sample {sample_idx}: {err}", sc.name, variant);
+                        failures.push(serde_json::json!({ "sample": sample_idx, "error": err }));
+                    }
+                }
+            }
+            let rate = passed as f64 / samples as f64;
+            eprintln!("{} [{variant}]: {passed}/{samples} ({rate:.3})", sc.name);
+            if variant == "enabled" && rate < min_rate {
+                gate_ok = false;
+            }
+            variants.push(serde_json::json!({
+                "variant": variant,
+                "samples": samples,
+                "passed": passed,
+                "rate": rate,
+                "failures": failures,
+            }));
+        }
+        report_scenarios.push(serde_json::json!({
+            "scenario": sc.name,
+            "variants": variants,
+        }));
+    }
+
+    let evidence = serde_json::json!({
+        "date": chrono::Utc::now().date_naive(),
+        "source_revision": std::env::var("SHENKO_SOURCE_REVISION").ok(),
+        "model": model,
+        "prompt_digest": prompt_digest.0,
+        "samples_per_variant": samples,
+        "min_rate": min_rate,
+        "passed_gate": gate_ok,
+        "scenarios": report_scenarios,
+    });
+    write_evidence(&evidence, "SHENKO_RUNTIME_HYGIENE_EVIDENCE");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(gate_ok, "enabled runtime hygiene variants must reach min_rate {min_rate}");
+}
