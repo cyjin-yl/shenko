@@ -1635,9 +1635,13 @@ def save_attachments(data_dir: Path, arguments: dict[str, Any]) -> dict[str, Any
             pass
 
 
-def _smtp_data_payload(msg: email.message.EmailMessage, international: bool) -> bytes:
+def _smtp_data_payload(msg: email.message.EmailMessage, international: bool, allow_8bit: bool) -> bytes:
     """按 SMTP 的行结束符序列化，转义行首的点并追加 DATA 结束行。"""
-    wire = msg.as_bytes(policy=email.policy.SMTPUTF8 if international else email.policy.SMTP)
+    policy = email.policy.SMTPUTF8 if international else email.policy.SMTP
+    if not allow_8bit:
+        # 由 MIME 生成器逐个编码文本部分，保留原有附件和字符集。
+        policy = policy.clone(cte_type="7bit")
+    wire = msg.as_bytes(policy=policy)
     quoted = re.sub(br"(?m)^\.", b"..", wire)
     if not quoted.endswith(b"\r\n"):
         quoted += b"\r\n"
@@ -1736,8 +1740,11 @@ def send_mail(data_dir: Path, arguments: dict[str, Any]) -> dict[str, Any]:
         if international and not conn.has_extn("smtputf8"):
             raise MailError("SMTP server does not advertise SMTPUTF8 but one or more addresses require it")
         # 密送地址仅用于信封，构建邮件时不写入 Bcc 头。
-        payload = _smtp_data_payload(msg, international)
-        mail_options = ["SMTPUTF8", "BODY=8BITMIME"] if international else []
+        allow_8bit = conn.has_extn("8bitmime")
+        payload = _smtp_data_payload(msg, international, allow_8bit)
+        mail_options = ["SMTPUTF8"] if international else []
+        if allow_8bit and not payload.partition(b"\r\n\r\n")[2].isascii():
+            mail_options.append("BODY=8BITMIME")
         code, resp = conn.mail(account.address, mail_options)
         if code != 250:
             raise smtplib.SMTPSenderRefused(code, resp, account.address)

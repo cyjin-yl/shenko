@@ -424,6 +424,8 @@ IMAP/SMTP TLS 协议与 WASI `bash` 命令动词为 Shenko 提供独立可插拔
   只读工具可直接由主体调用并在 WASI `bash` 中运行；`mail.read` 严格只读（只返回附件元数据、不写任何文件），
   保存附件、外发与修改动作走外部效果边界，不设人工审批拦截。`mail.save_attachments` 可按 1 起始的 `indices`
   或 `filenames` 选择要落盘的附件。按邮件中所有附件的原始顺序分配唯一目标名后再筛选，分批保存同名附件时路径保持稳定。
+  响应超限时仅省略末尾整条附件记录，保留已列出的完整 `filename`、`saved_path` 和保存总数 `saved_count`，
+  并用 `truncated: true` 与 `attachments_omitted` 标明省略的条目数。
 - `mail.send` 在发送正文前失败或收到明确拒绝时返回工具错误。若 SMTP `DATA` 正文已开始传输，
   在收到最终 `250` 或明确拒绝前断线或超时，则返回 `isError: false` 和 `structuredContent.outcome == "unknown"`。
   宿主按未知外部效果记录，保留原 `message_id`。重试前须用该标识核对已发送邮件，避免重复投递。
@@ -439,6 +441,7 @@ IMAP/SMTP TLS 协议与 WASI `bash` 命令动词为 Shenko 提供独立可插拔
   此时 `storage_scope` 为 `legacy_plugin_data`。不自动复制凭据，配置无效、权限错误或路径含符号链接时不回退。
   `token_file` 只允许在当前账号配置文件所在目录内使用相对路径。邮件凭据目录不得作为外发附件来源。
 - 支持密码与 `XOAUTH2`，服务端支持 `SMTPUTF8` 时可使用含非 ASCII 地址及显示名的发件人。
+  邮件正文单独协商 `8BITMIME`，服务器支持且序列化正文含八位字节时声明 `BODY=8BITMIME`，否则在需要时使用七位安全编码。
   默认强制 TLS 证书校验（仅允许在 `127.0.0.1` / `::1` 回环地址上使用明文测试）；隐式 TLS 与 STARTTLS 的
   SMTP `XOAUTH2` 认证前都会先发送 `EHLO`/`HELO`；任何错误、工具返回与只读 Web UI 镜头
   （`provides.lens`）均脱敏并绝不回显密码或令牌。

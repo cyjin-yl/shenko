@@ -323,6 +323,7 @@ class MockSmtpState:
         self.require_ehlo_for_auth = False
         self.drop_after_data = False
         self.reject_rcpt = False
+        self.advertise_8bitmime = True
 
 
 class _MockSmtpHandler(socketserver.StreamRequestHandler):
@@ -335,6 +336,7 @@ class _MockSmtpHandler(socketserver.StreamRequestHandler):
         authed = False
         ehlo_seen = False
         mail_from: str | None = None
+        mail_options: list[str] = []
         rcpt_to: list[str] = []
         self._send("220 mock.example.test ESMTP ready")
 
@@ -349,6 +351,8 @@ class _MockSmtpHandler(socketserver.StreamRequestHandler):
                 ehlo_seen = True
                 self._send("250-mock.example.test")
                 self._send("250-AUTH PLAIN LOGIN XOAUTH2")
+                if state.advertise_8bitmime:
+                    self._send("250-8BITMIME")
                 self._send("250 SMTPUTF8")
             elif upper == "NOOP":
                 self._send("250 OK")
@@ -419,6 +423,7 @@ class _MockSmtpHandler(socketserver.StreamRequestHandler):
             elif upper.startswith("MAIL FROM:"):
                 m = re.search(r"<([^>]*)>", line)
                 mail_from = m.group(1) if m else line[10:].strip()
+                mail_options = upper.partition(">")[2].split()
                 rcpt_to = []
                 self._send("250 OK")
             elif upper.startswith("RCPT TO:"):
@@ -441,6 +446,7 @@ class _MockSmtpHandler(socketserver.StreamRequestHandler):
                 with state.lock:
                     state.sent.append({
                         "mail_from": mail_from,
+                        "mail_options": mail_options,
                         "rcpt_to": list(rcpt_to),
                         "raw": b"".join(data_lines),
                     })
@@ -1030,6 +1036,28 @@ class MailPluginTests(unittest.TestCase):
                 b"SECOND_ATTACH",
             )
 
+            # 超长响应只省略完整条目。每个返回的路径都必须能重新打开原文件。
+            folder = "LongAttachmentMailboxForReceipts"
+            files = [(f"{i:02}-" + "a" * 173 + ".txt", "text/plain", str(i).encode()) for i in range(36)]
+            self.imap_state.folders[folder] = {"207": {
+                "flags": set(),
+                "raw": _build_multipart_email(
+                    sender="alice@example.test", to="bot@example.test",
+                    subject="many files", plain_body="files", attachments=files,
+                ),
+            }}
+            receipt = server.mail_save_attachments({"folder": folder, "uid": "207"})
+            self.assertLessEqual(server._size(receipt), server.ANSWER_BYTES)
+            self.assertEqual(receipt["saved_count"], len(files))
+            self.assertTrue(receipt["truncated"])
+            self.assertGreater(receipt["attachments_omitted"], 0)
+            self.assertEqual(receipt["attachments_omitted"], len(files) - len(receipt["attachments"]))
+            self.assertGreater(len(receipt["attachments"][0]["saved_path"]), 256)
+            for i, att in enumerate(receipt["attachments"]):
+                self.assertEqual(att["filename"], files[i][0])
+                path = self.home_dir / att["saved_path"].removeprefix("/home/")
+                self.assertEqual(path.read_bytes(), files[i][2])
+
     def test_send_smtp_ehlo_attachments_security_and_unknown_outcome(self) -> None:
         attach_file = self.home_dir / "note.txt"
         attach_file.write_text("hello from managed home", encoding="utf-8")
@@ -1053,6 +1081,8 @@ class MailPluginTests(unittest.TestCase):
             self.assertEqual(len(self.smtp_state.sent), 1)
             tx = self.smtp_state.sent[0]
             self.assertEqual(tx["mail_from"], "bot@example.test")
+            self.assertEqual(tx["mail_options"], ["BODY=8BITMIME"])
+            self.assertIn("这是UTF-8回复正文。".encode(), tx["raw"])
             self.assertEqual(
                 tx["rcpt_to"],
                 ["alice@example.test", "bob@example.test", "carol@example.test", "hidden@example.test"],
@@ -1131,6 +1161,19 @@ class MailPluginTests(unittest.TestCase):
             )
             self.assertIn(b"\r\n.\r\nbody reached DATA\r\n", self.smtp_state.sent[1]["raw"])
 
+            # 服务器未声明 8BITMIME 时，中文正文也必须能通过七位传输。
+            self.smtp_state.advertise_8bitmime = False
+            server.mail_send({
+                "to": "alice@example.test", "subject": "中文标题", "body": "这是UTF-8回复正文。",
+                "attachments": ["/home/note.txt"],
+            })
+            legacy_tx = self.smtp_state.sent[-1]
+            self.assertEqual(legacy_tx["mail_options"], [])
+            self.assertTrue(legacy_tx["raw"].isascii())
+            text_part = email.message_from_bytes(legacy_tx["raw"]).get_payload(0)
+            self.assertIn(text_part["Content-Transfer-Encoding"], ("base64", "quoted-printable"))
+            self.assertEqual(text_part.get_payload(decode=True).decode().strip(), "这是UTF-8回复正文。")
+
             # Strict SMTP server requiring EHLO before XOAUTH2 over implicit TLS.
             self.smtp_state.require_ehlo_for_auth = True
             cfg = json.loads(json.dumps(self.accounts_cfg))
@@ -1158,7 +1201,8 @@ class MailPluginTests(unittest.TestCase):
                     "body": "hello over xoauth2",
                 })
             self.assertTrue(res_oauth["sent"])
-            self.assertEqual(len(self.smtp_state.sent), 3)
+            self.assertEqual(len(self.smtp_state.sent), 4)
+            self.assertEqual(self.smtp_state.sent[-1]["mail_options"], ["SMTPUTF8"])
             self.assertEqual(self.smtp_state.sent[-1]["mail_from"], "用户@example.test")
             self.assertIn("From: 邮件助手 <用户@example.test>".encode(), self.smtp_state.sent[-1]["raw"])
 

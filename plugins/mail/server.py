@@ -80,7 +80,7 @@ def _bound_message_metadata(
         for att in record["attachments"]:
             if isinstance(att, dict):
                 copy_att = dict(att)
-                for field in ("filename", "saved_path", "save_skipped", "content_type"):
+                for field in ("save_skipped", "content_type"):
                     v = copy_att.get(field)
                     if isinstance(v, str) and len(v) > small_cap:
                         copy_att[field], did = _truncate_str(v, small_cap)
@@ -97,6 +97,24 @@ def _bound_answer(answer: dict[str, Any]) -> dict[str, Any]:
     if _size(answer) <= ANSWER_BYTES:
         return answer
     bounded = dict(answer)
+
+    # 已落盘的文件名和路径是标识。仅保留能完整放入响应的前缀，保存总数不变。
+    if "saved_count" in answer and answer.get("attachments"):
+        items = answer["attachments"]
+        kept: list[dict[str, Any]] = []
+        bounded.update(
+            attachments=kept, attachments_omitted=len(items), truncated=True,
+            attachments_total=len(items), attachments_truncated=True,
+        )
+        for item in items:
+            kept.append(item)
+            bounded["attachments_omitted"] -= 1
+            if _size(bounded) > ANSWER_BYTES:
+                kept.pop()
+                bounded["attachments_omitted"] += 1
+                break
+        if _size(bounded) <= ANSWER_BYTES:
+            return bounded
 
     # 1. Bound oversized metadata fields first so huge headers do not crush body/messages.
     if _bound_message_metadata(bounded):
