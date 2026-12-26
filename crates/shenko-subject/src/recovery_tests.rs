@@ -4044,11 +4044,27 @@ async fn recompaction_reserves_immutable_input_and_seals_after_second_preparatio
 
 #[tokio::test]
 async fn recompaction_keeps_pending_call_above_durable_target_within_real_room() -> anyhow::Result<()> {
-    let (mut subject, _gate, release) = gated_context_subject(16384, false)?;
+    let (_dir, store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(advertised_for(8192 - 64, 64)),
+        vision: None,
+    };
+    let mut subject = state(store.clone(), agent)?.with_broker(handle)
+        .with_model_capabilities(Some(capabilities));
+    subject.max_tokens = Some(64);
+    subject.context_registry.install(Arc::new(
+        shenko_compact_budget::BudgetCompact::new(Default::default())))?;
+    store.append_subject_raw_fact(&subject.head, EntityId::new(), "user",
+        &serde_json::json!({"v":1,"text":"x".repeat(65536)}))?;
     let call = EntityId::new();
     subject.store.append_subject_raw_fact(&subject.head, EntityId::new(), "tool_call",
         &serde_json::json!({"v":1,"text":"x".repeat(4096),"call_id":call,
             "operation_id":call,"tool":"fixture","args_ref":"fixture"}))?;
+    let mut batch = shenko_types::store::WriteBatch::new();
+    batch.operation_upserts.push(fixture_operation_record(&store, call, subject.head.committed_at)?);
+    store.commit(batch)?;
     let boundary = shenko_store::ContextRecompactionBoundary {
         step_id: subject.step.step_id, correction_context_revision: 0,
     };
@@ -4056,7 +4072,6 @@ async fn recompaction_keeps_pending_call_above_durable_target_within_real_room()
     let (_, target) = subject.store.reserve_subject_context_recompaction(
         &subject.head, boundary, 0, window, 749, false)?;
     assert_eq!(target, 749);
-    release.release();
     let cancel = tokio_util::sync::CancellationToken::new();
     assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
     crate::context_projection::wait_for_context_preparer(&mut subject, &cancel).await;
