@@ -150,16 +150,25 @@ impl AuthorityRuntime {
 
     fn prepare(&self, ledger: &crate::ledger::Ledger, admission: CommitAdmission,
         publication: crate::roots::CasWriteLease, arm: Option<(EntityId, ObjectRef)>,
-        deferred: Option<Arc<DeferredArm>>) -> Result<AuthorityReservation, ShenkoError> {
+        deferred: Option<Arc<DeferredArm>>) -> Result<Option<AuthorityReservation>, ShenkoError> {
         let Some(provider) = self.provider.read().clone() else {
-            return Ok(AuthorityReservation::unbound(ledger.acquire_installation(true)?, publication));
+            return Ok(Some(AuthorityReservation::unbound(ledger.acquire_installation(true)?, publication)));
         };
         // Rebuild the whole descriptor from the live head, frozen input,
         // quota claim and original predecessor. Exact equality below includes
         // the sealed action bytes. Never re-propose or turn a replay fresh.
         let grant = match &deferred {
             Some(original) => Some(original.grant.clone()),
-            None => crate::timing::measure("authority.order", || provider.prepare(&admission))?,
+            // 只有排序明确拒绝才能返回 None。隔离分支的 Ok(None) 仍需取得本地授权，
+            // 获选后 acquire 失败也必须保留原计划供恢复。
+            None => match crate::timing::measure("authority.order", || provider.prepare(&admission)) {
+                Err(error) if is_admission_superseded(&error) => {
+                    tracing::info!(action_id = %admission.action_id, conflict_key = %admission.conflict_key, %error,
+                        "prepared action superseded; planning again from current records");
+                    return Ok(None);
+                }
+                result => result?,
+            },
         };
         if grant.as_ref().is_some_and(|grant| grant.admission != admission) {
             return Err(authority_fenced("authority returned a grant for another immutable action"));
@@ -178,12 +187,8 @@ impl AuthorityRuntime {
         };
         // The reservation now owns the ordinary unmaterialized-action callback.
         if deferred.is_some() { self.deferred_arm.write().take(); }
-        Ok(AuthorityReservation { guard: Some(guard), provider: Some(provider), recorded: AtomicBool::new(false), admission: Some(admission), grant, expected_tasks: Vec::new(), expected_steps: Vec::new(), recovery: false, permit: None, _publication: publication })
+        Ok(Some(AuthorityReservation { guard: Some(guard), provider: Some(provider), recorded: AtomicBool::new(false), admission: Some(admission), grant, expected_tasks: Vec::new(), expected_steps: Vec::new(), recovery: false, permit: None, _publication: publication }))
     }
-}
-
-fn superseded_plan() -> ShenkoError {
-    ShenkoError::conflict("task or ancestor changed before its authority plan was ordered")
 }
 
 /// A failed acquisition never constructs a reservation, so Drop cannot
@@ -533,17 +538,17 @@ impl Store {
             "expected_steps": position.expected_steps,
             "action": payload,
         }))?, "application/json", "commit-authority", "commit-admission", 1)?.object;
+        let action_id = EntityId::derived("commit-admission-action-v1", position.key.as_bytes());
         let mut reservation = self.ledger.authority.prepare(&self.ledger, CommitAdmission {
-            schema_version: 1, subject_id: head.agent_id, branch_id: head.branch_id.clone(),
-            action_id: EntityId::derived("commit-admission-action-v1", position.key.as_bytes()),
+            schema_version: 1, subject_id: head.agent_id, branch_id: head.branch_id.clone(), action_id,
             conflict_key: position.key, conflict_aliases: position.aliases,
             required_unconsumed: position.reads,
             expected_parent: position.bind_parent.then_some(head.committed_at),
             expected_head_revision: position.bind_parent.then_some(head.record_revision),
             controller_epoch: head.controller_epoch, software_generation: head.software_generation.clone(),
             operation_id: position.operation_id, attempt_id: position.attempt_id, payload_ref,
-        }, publication, position.arm_request_id.map(|id| (id, predecessor_ref)), deferred)
-            .map_err(|error| if is_admission_superseded(&error) { superseded_plan() } else { error })?;
+        }, publication, position.arm_request_id.map(|id| (id, predecessor_ref)), deferred)?
+            .ok_or(ShenkoError::ControlAdmissionSuperseded { subject_id: head.agent_id, action_id })?;
         reservation.expected_tasks = position.expected_tasks;
         reservation.expected_steps = position.expected_steps;
         Ok(reservation)
@@ -556,7 +561,10 @@ impl Store {
     pub(crate) fn reserve_sealed_admission(
         &self, admission: CommitAdmission, expected_tasks: Vec<TaskRecord>, expected_steps: Vec<SubjectStep>,
     ) -> Result<AuthorityReservation, ShenkoError> {
-        self.order_sealed_admission(admission, expected_tasks, expected_steps)?.ok_or_else(superseded_plan)
+        let superseded = ShenkoError::ControlAdmissionSuperseded {
+            subject_id: admission.subject_id, action_id: admission.action_id,
+        };
+        self.order_sealed_admission(admission, expected_tasks, expected_steps)?.ok_or(superseded)
     }
 
     /// `None` means the ordered log can never choose this action: a record it
@@ -573,14 +581,9 @@ impl Store {
         // Earlier external sealing must already hold its own publication
         // owner through this transfer; this lease cannot protect a prior seal.
         let publication = self.ledger.acquire_cas_publication()?;
-        let mut reservation = match self.ledger.authority.prepare(&self.ledger, admission.clone(), publication, None, None) {
-            Err(error) if is_admission_superseded(&error) => {
-                tracing::info!(action_id = %admission.action_id, conflict_key = %admission.conflict_key, %error,
-                    "prepared action superseded; planning again from current records");
-                self.discard_superseded_preparation(&admission)?;
-                return Ok(None);
-            }
-            reservation => reservation?,
+        let Some(mut reservation) = self.ledger.authority.prepare(&self.ledger, admission.clone(), publication, None, None)? else {
+            self.discard_superseded_preparation(&admission)?;
+            return Ok(None);
         };
         reservation.expected_tasks = expected_tasks;
         reservation.expected_steps = expected_steps;

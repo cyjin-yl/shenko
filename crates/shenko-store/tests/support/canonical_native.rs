@@ -100,6 +100,8 @@ pub struct NativeT2AuthorityState {
     pub fail_before_choose: bool,
     /// The log already consumed a record this action was planned from.
     pub supersede: bool,
+    /// 获选后的 acquire 返回与排序拒绝同名的协议错误。
+    pub supersede_on_acquire: bool,
     /// 读取前驱后、准备事务取得本地授权前推进一次任务。
     pub before_prepare: Option<Box<dyn FnOnce() -> Result<()> + Send>>,
     /// Interleave after the retained choice, immediately before materializing
@@ -183,6 +185,9 @@ impl shenko_types::authority::CommitAuthorityProvider for NativeT2Authority {
             return Err(shenko_types::error::ShenkoError::conflict(
                 "fixture has no matching chosen T2",
             ));
+        }
+        if grant.is_some() && std::mem::take(&mut state.supersede_on_acquire) {
+            return Err(shenko_types::authority::admission_superseded("fixture grant already chosen"));
         }
         let interleave = match grant {
             Some(_) => state.before_materialize.take(),

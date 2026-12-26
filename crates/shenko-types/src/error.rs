@@ -134,10 +134,10 @@ pub enum ShenkoError {
         actual_revision: u64,
     },
 
-    /// 授权源已确认 T2 的读前驱被消费，且 Store 已清理该未获选计划。
+    /// 授权源已确认读前驱被消费。若存在封存计划，Store 已完成对应清理。
     /// 本地投影可能尚未推进，不能虚构新修订号。
-    #[error("native completion {action_id} for subject {subject_id} was superseded before admission")]
-    NativeCompletionSuperseded { subject_id: EntityId, action_id: EntityId },
+    #[error("task or ancestor changed before its authority plan was ordered (subject {subject_id}, action {action_id})")]
+    ControlAdmissionSuperseded { subject_id: EntityId, action_id: EntityId },
 
     /// The unsealed input needs compaction but the live registry has no strategy.
     #[error("projected input budget {projected} exceeds available context {available}; no context policy is installed in the running registry; no dispatch")]

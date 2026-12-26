@@ -18,7 +18,7 @@ pub(crate) fn preparation_displaced(error: &anyhow::Error, agent: EntityId) -> b
     use shenko_types::error::ShenkoError;
     error.downcast_ref::<ShenkoError>().is_some_and(|error| {
         error.is_control_preparation_changed_for(agent)
-            || matches!(error, ShenkoError::NativeCompletionSuperseded { subject_id, .. } if *subject_id == agent)
+            || matches!(error, ShenkoError::ControlAdmissionSuperseded { subject_id, .. } if *subject_id == agent)
     })
 }
 
@@ -176,7 +176,7 @@ pub async fn run_committed_dispatcher(
                         continue;
                     }
                     let claim_needs_recovery = error.is::<crate::child::NativeClaimNeedsRecovery>();
-                    // 准备时发现新修订，或排序时确认 T2 前驱已被消费。
+                    // 准备时发现新修订，或排序时确认读前驱已被消费。
                     // 只重读耐久工作，不能重用已选计划、旧许可或重放外部效果。
                     if !claim_needs_recovery && preparation_displaced(&error, agent_id) {
                         tracing::debug!(%agent_id, %error, "fresh control preparation changed; re-evaluate durable work on the next dispatcher pass");

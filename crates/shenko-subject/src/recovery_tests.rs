@@ -6990,18 +6990,28 @@ async fn dispatcher_reconciles_superseded_native_completion_without_replaying_e1
     use shenko_types::authority::*;
     use tokio_util::sync::CancellationToken;
 
-    struct RacingAuthority(CommitAuthorityStamp, parking_lot::Mutex<Vec<CommitAdmission>>);
+    struct RacingAuthority {
+        stamp: CommitAuthorityStamp,
+        completions: parking_lot::Mutex<Vec<CommitAdmission>>,
+        displaced_claim: std::sync::atomic::AtomicBool,
+    }
     struct Guard(CommitAuthorityStamp);
     impl CommitAuthorityGuard for Guard {
         fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
     }
     impl CommitAuthorityProvider for RacingAuthority {
-        fn source_id(&self) -> &str { &self.0.source_id }
+        fn source_id(&self) -> &str { &self.stamp.source_id }
         fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+            let mut completions = self.completions.lock();
+            // 执行线程留下已有 E1 的任务。同步恢复时，先让普通 claim 失效，
+            // 再让已封存的 T2 失效，最后一次结算才能成功。
+            if admission.conflict_key.contains("/claim/") && !completions.is_empty()
+                && !self.displaced_claim.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(admission_superseded("settlement claim lost its predecessor"));
+            }
             if admission.conflict_key.contains("/complete/") {
-                let mut completions = self.1.lock();
                 completions.push(admission.clone());
-                // 先让执行线程留下已有 E1 的任务，再拒绝 dispatcher 的首次同步结算。
                 if completions.len() <= 2 {
                     return Err(admission_superseded("ancestor revision was consumed"));
                 }
@@ -7009,7 +7019,7 @@ async fn dispatcher_reconciles_superseded_native_completion_without_replaying_e1
             Ok(None)
         }
         fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
-            Ok(Box::new(Guard(self.0.clone())))
+            Ok(Box::new(Guard(self.stamp.clone())))
         }
     }
 
@@ -7022,10 +7032,13 @@ async fn dispatcher_reconciles_superseded_native_completion_without_replaying_e1
     commit_output(&store, &mut subject, 1, &[], "[delegate:cognition.unit.read:1] {}\n委派。").await;
     let task = store.native_task_candidates_after(None, 1)?[0].1.task_id;
     let head = store.load_subject(agent)?.0;
-    let source = Arc::new(RacingAuthority(CommitAuthorityStamp {
-        source_id: "completion race".into(), holder_id: EntityId::new(), subject_id: agent,
-        branch_id: head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"race"),
-    }, Default::default()));
+    let source = Arc::new(RacingAuthority {
+        stamp: CommitAuthorityStamp {
+            source_id: "completion race".into(), holder_id: EntityId::new(), subject_id: agent,
+            branch_id: head.branch_id.clone(), revision: shenko_types::object::Digest::blake3(b"race"),
+        },
+        completions: Default::default(), displaced_claim: Default::default(),
+    });
     store.attach_commit_authority(source.clone())?;
     store.activate_runtime_authority(&head)?;
     store.start_subject_dispatcher()?;
@@ -7044,7 +7057,8 @@ async fn dispatcher_reconciles_superseded_native_completion_without_replaying_e1
     };
     cancel.cancel();
     dispatcher.await?;
-    let completions = source.1.lock();
+    assert!(source.displaced_claim.load(std::sync::atomic::Ordering::SeqCst));
+    let completions = source.completions.lock();
     assert_eq!(completions.len(), 3);
     assert_ne!(completions[1].action_id, completions[2].action_id);
     assert_eq!(completions[0].operation_id, Some(result.operation_id));
