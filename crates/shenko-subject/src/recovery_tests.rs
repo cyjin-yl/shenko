@@ -7554,9 +7554,13 @@ async fn an_action_that_never_started_answers_its_owner() -> anyhow::Result<()> 
     #[async_trait::async_trait]
     impl NativeTaskHandler for Scripted {
         fn descriptor(&self) -> anyhow::Result<NativeTaskDescriptor> { self.0.descriptor() }
+        fn input_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type":"object","properties":{"case":{"type":"string"}},"required":["case"],"additionalProperties":false})
+        }
         async fn execute(&self, invocation: NativeTaskInvocation) -> anyhow::Result<OperationRecord> {
             let case = invocation.input["case"].as_str().unwrap_or_default().to_owned();
-            anyhow::ensure!(case != "invalid", "search requires query");
+            anyhow::ensure!(case != "invalid", shenko_kernel::task::NativeInputError::invalid("search requires query"));
+            anyhow::ensure!(case != "internal", "fixture storage failure");
             if case == "replaced" || (case == "moved" && !self.1.swap(true, Ordering::SeqCst)) {
                 let id = invocation.task.agent_id;
                 return Err(ShenkoError::ControlPreparationChanged { subject_id: id,
@@ -7583,11 +7587,12 @@ async fn an_action_that_never_started_answers_its_owner() -> anyhow::Result<()> 
     let service = Arc::new(crate::NativeChildService::new(store.clone(), generation.clone()));
     service.install(Arc::new(Scripted(gated(&store), AtomicBool::new(false))))?;
     let _publication = subject.plugin_context.provide(service.clone()).unwrap();
-    commit_output(&store, &mut subject, 1, &[], concat!(
-        "[delegate:cognition.unit.read:1] {\"case\":\"invalid\"}\n",
-        "[delegate:cognition.unit.read:1] {\"case\":\"moved\"}\n",
-        "[delegate:cognition.unit.read:1] {\"case\":\"replaced\"}\n委派。",
-    )).await;
+    commit_tools(&store, &mut subject, 1, &[], "委派。", &[
+        ("cognition.unit.read", serde_json::json!({"arguments":{"case":"invalid"}})),
+        ("cognition_unit_read", serde_json::json!({"case":"internal"})),
+        ("cognition_unit_read_1", serde_json::json!({"case":"moved"})),
+        ("cognition.unit.read", serde_json::json!({"case":"replaced"})),
+    ]).await;
     let mut tasks = std::collections::BTreeMap::new();
     for (_, task) in store.native_task_candidates_after(None, 8)? {
         tasks.insert(store.native_task_input(&task)?["case"].as_str().unwrap().to_owned(), task.task_id);
@@ -7605,6 +7610,11 @@ async fn an_action_that_never_started_answers_its_owner() -> anyhow::Result<()> 
     assert!(matches!(refused.outcome, TaskOutcome::Failed { .. }));
     assert_eq!(refused.result, Some(serde_json::json!({"error": "search requires query", "executed": false})));
     assert_eq!(store.external_operation(refused.operation_id)?.effect_status, shenko_types::operation::EffectStatus::None);
+    let internal = answer(&service, "internal").await?;
+    assert!(matches!(internal.outcome, TaskOutcome::Failed { .. }));
+    let errors = store.recent_runtime_errors(agent, 20)?;
+    assert!(!errors.iter().any(|e| e.message.contains("search requires query")));
+    assert!(errors.iter().any(|e| e.message.contains("fixture storage failure")));
     assert!(matches!(answer(&service, "moved").await?.outcome, TaskOutcome::Succeeded),
         "a step of the subject does not end the actions it is waiting for");
     assert!(store.native_task_result(tasks["replaced"])?.is_none());
@@ -9085,6 +9095,36 @@ async fn commit_tools(
     .unwrap()
     .expect("原生工具决定应提交 S1");
     request
+}
+
+#[tokio::test]
+async fn priority_deferral_receipt_reports_the_committed_review_time() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let first = message("按默认节奏复查");
+    let second = message("按指定时间复查");
+    let start = chrono::Utc::now();
+    let explicit = start + chrono::Duration::minutes(8);
+    let calls = [
+        ("dispose", serde_json::json!({"event_id":first.event_id, "disposition":"deferred",
+            "reason":"等候更多信息", "priority":"high"})),
+        ("dispose", serde_json::json!({"event_id":second.event_id, "disposition":"deferred",
+            "reason":"稍后处理", "priority":"normal", "review_after":explicit})),
+    ];
+    commit_tools(&store, &mut subject, 1, &[first, second], "", &calls).await;
+    let events = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?;
+    let mut times = Vec::new();
+    for event in events.iter().filter(|event| event.event_type == "tool_result") {
+        let row: serde_json::Value = serde_json::from_str(&event.data)?;
+        let receipt = &row["evidence"];
+        assert_eq!(receipt["review_at"], receipt["disposition"]["review_after"]);
+        times.push(serde_json::from_value::<chrono::DateTime<chrono::Utc>>(receipt["review_at"].clone())?);
+    }
+    assert_eq!(times.len(), 2);
+    let cadence = chrono::Duration::seconds(20);
+    assert!((start + cadence..=chrono::Utc::now() + cadence).contains(&times[0]));
+    assert_eq!(times[1], explicit);
+    Ok(())
 }
 
 /// AW14: the subject's own attention decision holds a source out of the

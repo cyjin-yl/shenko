@@ -305,7 +305,9 @@ async fn refused_child_calls_exhaust_the_same_finite_repair_budget() -> anyhow::
         .context("failed child result")?;
     assert!(matches!(settled.outcome, TaskOutcome::Failed { .. }));
     let result = settled.result.context("result payload")?;
-    assert_eq!(result["termination"], "protocol_invalid");
+    assert_eq!(result["termination"], "steps_exhausted");
+    assert_eq!(result["step_records"][0]["not_executed"][0]["name"], "host_printf");
+    assert!(result["step_records"][1]["not_executed"][0]["reason"].as_str().is_some_and(|s| !s.is_empty()));
     assert_eq!(result["reserved_tokens"], 14);
     assert_eq!(
         result["transcript"].as_array().context("transcript")?.len(),

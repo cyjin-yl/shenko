@@ -514,11 +514,10 @@ impl ModelChildStepRecord {
         calls
     }
 
-    /// The last thing this step did was refused calls and nothing else.
-    fn only_rejected(&self) -> bool {
-        !self.protocol_errors.is_empty()
-            || (!self.calls.is_empty()
-                && self.calls.iter().all(|call| matches!(call.action, ModelChildAction::Rejected { .. })))
+    fn protocol_feedback(&self) -> Option<String> {
+        if self.protocol_errors.is_empty() { return None; }
+        let errors = self.protocol_errors.join("\n");
+        Some(format!("本步控制行未执行。可使用本轮提供的原生工具重新调用。解析错误如下\n{}", bounded(&errors, MAX_TOOL_RESULT_BYTES).0))
     }
 
     /// This step waits for a peer: nothing it did has a result to read first.
@@ -552,7 +551,7 @@ enum ModelChildTermination {
     /// A generation failed its existing terminal acceptance predicate.
     /// Preserve its partial text and E1 without authorizing effects.
     GenerationFailed,
-    /// The last step held only refused calls when the budget ran out.
+    /// 仅用于读回旧结果。新运行按实际耗尽的资源结算。
     ProtocolInvalid,
     /// The run stopped with an error outside a generation.
     RunStopped,
@@ -1428,6 +1427,12 @@ impl ModelChildHandler {
             for turn in &record.dialogue {
                 messages.push(InferenceMessage::text("user", dialogue_turn_text(turn)));
             }
+            if let Some(feedback) = record.protocol_feedback() {
+                // 旧控制行整步无效，不能把同一步的 ask、tell 等投影成已交付。
+                messages.push(InferenceMessage::text("assistant", record.text.clone()));
+                messages.push(InferenceMessage::text("user", feedback));
+                continue;
+            }
             let calls = record.calls();
             let mut parts = Vec::with_capacity(calls.len() + 2);
             if let Some(reasoning) = record.reasoning.as_ref().filter(|text| !text.trim().is_empty()) {
@@ -1908,15 +1913,11 @@ impl ModelChildHandler {
             }
             self.refresh_budget_history(contract.task_id, &mut history)?;
             if history.own_steps >= contract.budget.max_steps {
-                termination = if history.records.last().is_some_and(ModelChildStepRecord::only_rejected) {
-                    ModelChildTermination::ProtocolInvalid
-                } else { ModelChildTermination::StepsExhausted };
+                termination = ModelChildTermination::StepsExhausted;
                 break;
             }
             if history.reserved_tokens >= contract.budget.max_total_tokens {
-                termination = if history.records.last().is_some_and(ModelChildStepRecord::only_rejected) {
-                    ModelChildTermination::ProtocolInvalid
-                } else { ModelChildTermination::BudgetExhausted };
+                termination = ModelChildTermination::BudgetExhausted;
                 break;
             }
             let step_index = history.next_index;
@@ -1967,8 +1968,6 @@ impl ModelChildHandler {
                 .await? else {
                     termination = if self.store.native_generation_yield_request(contract.task_id)?.is_some() {
                         ModelChildTermination::Cancelled
-                    } else if history.records.last().is_some_and(ModelChildStepRecord::only_rejected) {
-                        ModelChildTermination::ProtocolInvalid
                     } else { ModelChildTermination::BudgetExhausted };
                     break;
                 };
@@ -2822,6 +2821,10 @@ impl ModelChildHandler {
         let mut results = vec![];
         for record in history.records.iter() {
             let mut step_results = vec![];
+            if !record.protocol_errors.is_empty() {
+                results.push(step_results);
+                continue;
+            }
             for call in record.tool_calls.iter() {
                 let subtask = child_tool_task_id(&call.call_id);
                 let outcome = self.store.native_task_result(subtask)?;
@@ -2838,9 +2841,7 @@ impl ModelChildHandler {
                         format!("{} {}", task_outcome_name(&result.outcome), payload)
                     }
                     None => {
-                        if !record.protocol_errors.is_empty() {
-                            "not_executed: the generation contained invalid controls".into()
-                        } else if let Some(answer) = self.unexecuted_tool_text(contract, subtask)? {
+                        if let Some(answer) = self.unexecuted_tool_text(contract, subtask)? {
                             answer
                         } else {
                             self.unsettled_tool_text(contract, call)?
@@ -3070,6 +3071,10 @@ impl ModelChildHandler {
                 "tool_calls": record.tool_calls.len(),
                 "question": record.question,
                 "protocol_errors": record.protocol_errors,
+                "not_executed": record.calls.iter().filter_map(|call| match &call.action {
+                    ModelChildAction::Rejected { reason } => Some(serde_json::json!({"name":call.name,"reason":reason})),
+                    _ => None,
+                }).collect::<Vec<_>>(),
                 "dialogue": record.dialogue.iter().map(|turn| turn.intent_id).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             // Thinking stays in the step records: the owner reads the result,
@@ -3578,12 +3583,10 @@ impl NativeTaskHandler for ModelChildHandler {
         // silently answer for the owner.
         let termination = if history.records.iter().any(|record| !record.complete) {
             ModelChildTermination::GenerationFailed
-        } else if history.records.last().is_some_and(ModelChildStepRecord::only_rejected) {
-            ModelChildTermination::ProtocolInvalid
         } else if history
             .records
             .last()
-            .is_some_and(|record| record.question.is_some())
+            .is_some_and(|record| record.protocol_errors.is_empty() && record.question.is_some())
         {
             ModelChildTermination::NeedsDecision
         } else if history
@@ -3592,8 +3595,12 @@ impl NativeTaskHandler for ModelChildHandler {
             .is_some_and(ModelChildStepRecord::answered)
         {
             ModelChildTermination::Completed
-        } else {
+        } else if history.own_steps >= contract.budget.max_steps {
             ModelChildTermination::StepsExhausted
+        } else if history.reserved_tokens >= contract.budget.max_total_tokens {
+            ModelChildTermination::BudgetExhausted
+        } else {
+            ModelChildTermination::RunStopped
         };
         let dialogue = self.dialogue_report(&contract, &history)?;
         // Settling an owner message is a task write; the rebuilt result is
@@ -4098,6 +4105,13 @@ mod grant_account_tests {
         assert_eq!(&**image_parts[0], refs[1].0.as_slice());
         assert_eq!(&**image_parts[4], refs[5].0.as_slice());
         assert!(image_parts.iter().all(|p| p.object().is_some()));
+
+        // 早期封存中，单独一条损坏的文本控制也必须在下一步看见具体错误。
+        history.records[0].calls.clear();
+        history.records[0].protocol_errors = vec!["byte 17: expected [tool:...]".into(), "byte 36: incomplete JSON".into()];
+        let repair = ModelChildHandler::transcript(&frozen, &history, &[], &[], &[]);
+        assert!(repair.iter().any(|message| message.role == "user" && message.parts.iter().any(|part|
+            matches!(part, InferencePart::Text { text } if text.contains("byte 17") && text.contains("byte 36")))));
 
         // Seal a schema-5 step with named pictures -> JSON is compact ObjectRefs and read_step restores exact bytes.
         let payload = InferencePayload {

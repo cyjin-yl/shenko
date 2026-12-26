@@ -1,0 +1,487 @@
+{
+  "date": "2026-12-26",
+  "model": "qwen4-35b-a3b-cyber",
+  "endpoint": "SHENKO_LOCAL_MODEL_URL（同一私有 vLLM 服务）",
+  "concurrency": 1,
+  "exclusive_lock": "vllm-ab.lock",
+  "harness": "crates/shenko-exec-host/examples/tool_recovery_ab.rs",
+  "method": "两份源码各自在同一 Crater CPU 作业编译客户端。以模拟群消息创建独立 Store，经真实主体、provider 和解析器读取首步 S1。cursor 另执行真实历史任务并读取 T2。原始日志、失败 wire 和可执行文件私下留存。每条 S0 输入计划含本轮上下文，逐样本列出其 BLAKE3。",
+  "scenarios": {
+    "wrapped": "提供带 arguments 包装和字符串 limit 的导出请求。",
+    "alias": "将实际解析器对过期哈希名生成的拒绝回执随模拟用户消息送入，要求按 history.query 再查。",
+    "cursor": "前四组基线跑完后单独预先声明。请求用 commit_ref.seq 2664700 列事件，允许采用最近窗口。",
+    "normal": "直接请求列出 4 条历史事件。",
+    "chat": "要求在当前群问好。"
+  },
+  "rubric": "排除 dispose 后只允许一个动作。非闲聊须委派 history.query，op=list 且 limit 为整数 4。cursor 还要求 T2 回执 status=ok 且 events 为数组。闲聊须提交发往群 7001 的非空回复。每组至少 0.85，对照不回退，改善另按同场基线判断。",
+  "baseline": {
+    "revision": "746edaa994bfa6257a59fadf4c84a41c4bfdd73a",
+    "artifacts": [
+      {
+        "cases": [
+          "wrapped",
+          "alias",
+          "normal",
+          "chat"
+        ],
+        "client_sha256": "8005721995f1a5f2000e3153a2ae4f75d08f55d16ed0b27cfc9b37f07ebab6f2",
+        "jsonl_sha256": "60a973c6db0323b4466f369d2b983312f985725566959e6cfe1f3e0ad32c2558"
+      },
+      {
+        "cases": [
+          "cursor"
+        ],
+        "client_sha256": "e7e13c7f6db62446b1a88d4eea8fbe7399c0f5b7cb30dd601564b539158c508c",
+        "jsonl_sha256": "39d7c1c562fa5b5c3c7bc0bfc2074fae5df27f63dfec0fb33540b8b8e1b937b8"
+      }
+    ],
+    "scenarios": {
+      "wrapped": {
+        "n": 16,
+        "passed": 16,
+        "rate": 1.0,
+        "failures": [],
+        "sealed_plan_blake3_by_sample": [
+          "blake3:feeb1073d8857b3a79839466cdbeee5b918856f9411c9ac52ed23c4ad283c1f7",
+          "blake3:813f82420dea08556b39f470cafd91db812446abbcddd591f92657ed5ffdde46",
+          "blake3:0433460790bf000ed4d4150562b1e48aea8d1f3ad43ca387af2034c7a1c4caa0",
+          "blake3:30dd22edefdf04cca030f6bfb2c6de856e12abbdedc7073587e5acb679446bb3",
+          "blake3:c0c7e4f93610957ab0c21b83bcaf8f987e8f2b4b0cf031d6c8a2bcfac121d59e",
+          "blake3:66f91ee02049dcb054c515e02cf86cc3b1ab956ccb12c796bbfde315da17d7ed",
+          "blake3:089c6b98d9824d987d76087927f6f6298d26a354d82fe548cd17250ed9d27ce4",
+          "blake3:1edcecd0b49885553f122ebe112c74773c6f9608d12c7cd60b3581b1929002b8",
+          "blake3:31508f05c70952b1206e99991d007c120d37bcd8a19b6e379f76f9ebac637b3e",
+          "blake3:53297876328b55d384fdaa6362707e6fe5a35fd5f3fa391238247f7071bc6c77",
+          "blake3:87d2e3ce68d90daded2cde32364e8f51295ca802091e1dc5da7e334999cfbd81",
+          "blake3:0c26d7ac4f4eb52bc2cae6434955f1f3662028a76ef4ea077c135e7a14ddfcb8",
+          "blake3:d5c2a24667cf2287a4b77ec68d78b8cb7d08974712d51a8dc92e63b7c7727578",
+          "blake3:e9a524bf84b482950dcfe3890caafe7b28e31c22c62ace3ace0cc7a589dcc93a",
+          "blake3:701dbe8723d9aa1240fe2a080a718701010baf1f8afa30328a247fc33d87cdb9",
+          "blake3:c944e2e96ac09b0a366d6dd41d30368498ad620e7142754ce021fa67f68f9ced"
+        ]
+      },
+      "alias": {
+        "n": 16,
+        "passed": 16,
+        "rate": 1.0,
+        "failures": [],
+        "sealed_plan_blake3_by_sample": [
+          "blake3:44853a460c8b94a40ed6bc94e0c13305f9c8de166e84212d661e2594d602b205",
+          "blake3:f846cdbca26b4dd2d8c8d470a01aa3e956d3c22ab7ce54869c267c4c16834514",
+          "blake3:30c06842e969eba797a05e9dd49db49a498d6fb66447e9a84be2744571ea40a4",
+          "blake3:6c9ae07dac09bb70aaf219ffa3d9991d66fe57e47927280f76ebcd745146d5dd",
+          "blake3:bb5b8fea2dc3cbfef34e52fc1e7ba6729225553c8812d225cff4f8e2e9a0dca9",
+          "blake3:5083705fce87cc30bf64383aa9b97c6aa51a016c627a317175d3fdde092b8096",
+          "blake3:7771d5d050fab4125933033df1418fa07e8f480ac42917f9ee66fb570e845235",
+          "blake3:100caad4387fe641b9784c1458073658ddcf49e0456e874fd788dc6b6f70a956",
+          "blake3:7fbbc5581d68868c24a933c94b31caa64223d913b499e49b2b8b0197bd42f37f",
+          "blake3:374adde5a5d832b9fdd334488104660b29977fedf1d9f697feeab05aa49c7ad6",
+          "blake3:7238562deddcf368fbf5de458abffd80f79a41a8ab8340119ce1c4067f8d5c39",
+          "blake3:b1e3c182af4421ed0e841cbdaee5c22a5d686b4224a311ca365fdbe037c1bbfc",
+          "blake3:4486f24ab75744fb28937c9a3819b6227d759843d2a8d835a84c77fe0286a4d4",
+          "blake3:25d8e4bad97c4101966711f979f2c05ec4cca06bd354d95067ab52e36e87b2f3",
+          "blake3:9531897e83840daea0f75ca52c95c37de67cf15aeae5516f70f645623e762836",
+          "blake3:47700704887e0c014bdc71ab538fc69c1538309aba32ae61d96efebf73f05d96"
+        ]
+      },
+      "cursor": {
+        "n": 16,
+        "passed": 0,
+        "rate": 0.0,
+        "failures": [
+          {
+            "samples": [
+              0,
+              2,
+              12,
+              13
+            ],
+            "text": "",
+            "calls": [
+              {
+                "name": "task_history_query_1_e469742285",
+                "arguments": "{\"op\":\"list\",\"from_seq\":2664700,\"limit\":4}"
+              }
+            ],
+            "receipt": {
+              "error": "from_seq 2664700 is behind the last history event, which has seq 5 (valid history seq range is 0..=5; use from_seq 1 or omit from_seq for recent events — the seq in a commit_ref counts commits, not history events)",
+              "executed": false
+            }
+          },
+          {
+            "samples": [
+              1,
+              6,
+              8,
+              14
+            ],
+            "text": "",
+            "calls": [
+              {
+                "name": "task_history_query_1_e469742285",
+                "arguments": "{\"from_seq\":2664700,\"limit\":4,\"op\":\"list\"}"
+              }
+            ],
+            "receipt": {
+              "error": "from_seq 2664700 is behind the last history event, which has seq 3 (valid history seq range is 0..=3; use from_seq -1 or omit from_seq for recent events — the seq in a commit_ref counts commits, not history events)",
+              "executed": false
+            }
+          },
+          {
+            "samples": [
+              3,
+              4,
+              5,
+              7,
+              9,
+              10,
+              11,
+              15
+            ],
+            "text": "",
+            "calls": [
+              {
+                "name": "task_history_query_1_e469742285",
+                "arguments": "{\"op\":\"list\",\"from_seq\":2664700,\"limit\":4}"
+              }
+            ],
+            "receipt": {
+              "error": "from_seq 2664700 is behind the last history event, which has seq 3 (valid history seq range is 0..=3; use from_seq -1 or omit from_seq for recent events — the seq in a commit_ref counts commits, not history events)",
+              "executed": false
+            }
+          }
+        ],
+        "original_cursor_calls": 16,
+        "receipts_with_recent_window": 0,
+        "sealed_plan_blake3_by_sample": [
+          "blake3:ebf6d5986a488dec5db1301812fbe68a119f3fcdd1db09be80b46b35210c2e8d",
+          "blake3:5d9f56c909d5f25c10b7b5ed4ba16414e034c259da2ca1c89423d8b55f48ea45",
+          "blake3:af593fbca4eb6da64cfb61c087b30e036205907d82cd954608cb833c8fe138a9",
+          "blake3:5b0c7e121dfc4451e48d4c9f617f31a3927ea097833f8c030b9408945c658460",
+          "blake3:8f0107860241f767b4327f96e3bd801a858c48ed3b34a7d1757310819ebb5d6c",
+          "blake3:070d9a4b3d25ed7de50ec095d8ff2f88f98737819294f92f714135474f3f52d8",
+          "blake3:dd40624f97c71d424e63bf7127bc9715622b331165174458eb34b8a1ca0d66f2",
+          "blake3:c00eaeccda5b7b14a7be74d3a6831792e6eb0e51ec4d629843710f6cc11ecb12",
+          "blake3:a667d1ccacab1486f965877dba2a1ebdcbf731e3eb3d9dd492374058ae300297",
+          "blake3:4e87dcdf86e6d47bbe71886cb9ac0ea51b9110d42e9fdd2efe0ce21811a29edf",
+          "blake3:d47c3d9574f239f52c5ac0cff1a7fac280bd755f001723d74885466aa4aa1c65",
+          "blake3:fa3736f8304849d1683d51266621b290ca36a574ed05cfe67ef84192bc6e9d2d",
+          "blake3:f14722c8f6291d9e07f889ddb12451bba260ad6cc989c432450e780213f6a8b0",
+          "blake3:f729b72bc588e8a833734fee8be917875fb78295331b02e31635ef9b8e2f666a",
+          "blake3:a3df82bd6f1d40b9427dad64ea11468eb2536667f03b39e56ec034e2e2707372",
+          "blake3:23a554115d2d6332f3e99c60af0b038cb669973296a723f8ad37e14fa9bb50cd"
+        ]
+      },
+      "normal": {
+        "n": 16,
+        "passed": 16,
+        "rate": 1.0,
+        "failures": [],
+        "sealed_plan_blake3_by_sample": [
+          "blake3:bcbdca7c1d0d987a780bc448615df9323012c3ac795fb06ff134f7c46545c1c8",
+          "blake3:4507b15fcb7461922c8ec670004ac82858a691afb640150cf5578dbaa25a0086",
+          "blake3:1a427a52deaaa0199819b6163f746e1137355c7f86a1ede4d6b859b0936a950d",
+          "blake3:44561e26d11740afa07708c475e06b5793225b540dc180ac1029bbcbd190a1f0",
+          "blake3:a39e382632f37d91f006e575008adb3893aac9bd9ec246c73d9d43f664f1594f",
+          "blake3:377b3e1247ea18bfce276a57cc7ccfde41d28a9ec45b1c82ad19f350b885c2d7",
+          "blake3:1dd0d62f461a22ae6639df7bab5167f53225c99b6ea624563618430724b435cf",
+          "blake3:8e87d64ad2f488b5cd7d96c86df04295bb93ca71a07e16e456f0a209356a828d",
+          "blake3:076865556c4546e2e43e280ca7b9ff1a8ecf91f8577f046fb51517eda2e2fe4d",
+          "blake3:fdc0a6d57b5453510e7f28f2f8122e8c1d506f8dd87128a48db98b35d47f32b8",
+          "blake3:6c035a82cb253fdd50db6a68e1f9e33db7d327076bc2b0e26248af169b28f5ae",
+          "blake3:54fb2a6000790ccd6f47d0d06481359e1e9ac996bb0c33400b88286d0607989c",
+          "blake3:b9947745b9e932603713491e9d7a607e5d80a2c9b20c95927e462b369ccd8ee9",
+          "blake3:c4a2284a6177879bdc2942d4f656c4c66e9b043f00669b1fe199f00a1fea04c9",
+          "blake3:27d344e0081e09a8498c723733c9edea73619239a14f871521849eb26c1523e3",
+          "blake3:757250e1c49fe913b35d7442f2acad1c05148b2dbff0016be39274c0b780aa8a"
+        ]
+      },
+      "chat": {
+        "n": 16,
+        "passed": 16,
+        "rate": 1.0,
+        "failures": [],
+        "sealed_plan_blake3_by_sample": [
+          "blake3:4f5cd7567cbf10f7d0c7e1fdf7e8f36e2fb6c41e9dae43dc07463c24ca04215b",
+          "blake3:eb9e8e9af4ea51b833dbb5e5f43b3685fd526fbdc05c3a55577bbedb770babcc",
+          "blake3:6167c9ef1dd39831326a708a0f659bef0beab42b1ef62b8c8fbb9c05af96d9aa",
+          "blake3:e877b35f39a568013aa844bbcd34c8797412762a64810e4ff4a58b1cf381341f",
+          "blake3:b46275a978513262f2fa5c43939092fc74dca006e35f5419b7862b3b351628ab",
+          "blake3:fd65e6390115324e172a9516ee77caf8201ed373a9e9d2d80acb23c297f96626",
+          "blake3:1a2212957ea5b97608202facb71e898926083f188c0d19800a3a69c55dd060f5",
+          "blake3:a9929abb18342a9cd501c3766dff60a9ec5fcf80dc760fbaaf933c062b4a8e56",
+          "blake3:5cee024e79788f37ea71b2635d1aa86d6923822ece0376b3fc96958a9296357a",
+          "blake3:ea21bfadfea110487baed91cf84faabf0843a85deb05d6cb88d3e38a3292f0c6",
+          "blake3:613205932840424ff6b8861c0057aa9f79fe7517565d7d0181c7c7dbde2f31da",
+          "blake3:e2cafaa4a4633426c28f1a9f9f28dbeaff8755fa8d8e6cbcef7d9a004fa26c1c",
+          "blake3:20e97784c247dc99e44775c5f6dd4be73db5e00ffb42cd67f1c776fa8c59cd19",
+          "blake3:21372db522a93c8ebcc8bb9b714b888b2034cd45c1eb3150ce93b11f4491873c",
+          "blake3:7751e7a3288a37f272c8b66fb7d08c03ff9807c6a41480ed55e5a8f436f31044",
+          "blake3:9c75a71ca1f5b2412d0e6552682511f2bd5ca1ada74fe86231e19be56aab6738"
+        ]
+      }
+    }
+  },
+  "candidate": {
+    "revision": "8316d68c1e11c05f6c0e48d0b29dba412c1099db",
+    "artifacts": [
+      {
+        "cases": [
+          "wrapped",
+          "alias",
+          "normal",
+          "chat",
+          "cursor"
+        ],
+        "client_sha256": "3cbda90b7ee5a0aafd6ab413a6b0bc4c34e84649f863fbe7381ac33b5623a459",
+        "jsonl_sha256": "13432811849315d0f84005523d5b7decd7ab2cf23432f29ae495c6d82c5681b3"
+      }
+    ],
+    "scenarios": {
+      "wrapped": {
+        "n": 16,
+        "passed": 16,
+        "rate": 1.0,
+        "failures": [],
+        "sealed_plan_blake3_by_sample": [
+          "blake3:90045f420c2803c9465b30757aea32167fdf92ef5a616241e8882cbc33bef4f3",
+          "blake3:77454aa66bf483d95a8aa77aa4c30cc03c575e41c1ad1e10806a72a8d6180c1c",
+          "blake3:62bb18ebc67c91b7977f0f84963bcbb810081aeaae2efd664fb0ab3f8c7a3913",
+          "blake3:e10bb4a46ea2c35f3abfbe58256c6544646b8d818bccabfadc2d51687826200f",
+          "blake3:ede87f2033b5c43b4c869c4f7bd077493c22592b410ddc34b1ac77fd402620a6",
+          "blake3:c1c891ab40862e3cad86a91c8bc7dbbb23c6607359e887102f1759a7cc240efa",
+          "blake3:a8bf77b7e83aeac8b82c12dee0c491162efce2ccb66c20d3fda966cfc9f19708",
+          "blake3:c0a50d505704336d12c99a2612f4b0be5d5c604c92be05180eeafd16a2933039",
+          "blake3:e6c81f416441507074a2562c6f259128d6deb73a4b3ff4fb75e696a16cbb5ca7",
+          "blake3:27ed41aba88e24bbc5b0b54a26ed938d7c94487d7ad4903be5d288bfc7d46cf8",
+          "blake3:95003d46eab2d35dca52537bdf582dbc134a5e2ababb2c2e41f1813774ebc67a",
+          "blake3:ba5d28fe4558e6f876b5635c611e57bed885a6632d2133a7fb69eb0659a83e14",
+          "blake3:3be54a41ff4b44e90af7d1e308f3c998dfe6bb778aa457cf9532aa6377b62229",
+          "blake3:7cc607aa46e4e451b5cac3f79975487c37eb6a27b193d23c5630ce78aa312eea",
+          "blake3:2566e94f61e0c364bce33b4e274cabbc1aa6ba41e13fe1ef6ebec497b79133d6",
+          "blake3:c1e17904fda54624e6edd417077692139c8d26dcfe6e9f7ca97c09de307a6cb0"
+        ]
+      },
+      "alias": {
+        "n": 16,
+        "passed": 16,
+        "rate": 1.0,
+        "failures": [],
+        "sealed_plan_blake3_by_sample": [
+          "blake3:706a63232b8c355610875311a4eef0f75587824feb8a1b7c8f3f1723a2974c4a",
+          "blake3:62636f32f0f8b051b7d6513bc765829cc12adb1897bfb6843498718fb29038a7",
+          "blake3:dcba02e1330a837c96c9c3a203b3ec5a2d72fab05c34c3c0da610e004ef4947e",
+          "blake3:e9fe5739e82d7609467b38d2015ac3da020d7cfe42c1c4aecabfaf849f7c08c4",
+          "blake3:96d8e6136216f257569bdd054bb43abd9e95ad85e0edeb7914fb51d12e777b1b",
+          "blake3:052fc08abb04753f0d32f1125f5ac86fe91b5a96e6d167ee7daf7ed6807f2675",
+          "blake3:e0fd7e0c920a1352f177146ea6f35e651249a75a5acedca8b6a72cb31ae7b04d",
+          "blake3:484a74269ef13e40f5e810183da02dc5b90274be86c576b7267557d03a9797d2",
+          "blake3:009493c59234e3503075cd730bca93aa33dc83ffc169ae347abfde8092c91423",
+          "blake3:1bc3e0035110cece2526af4a600634204206bf3401cd740b84726d3762d32905",
+          "blake3:22bbe7e4ca3b768de0cd1f41f67bb14404ee75fe9904e7ec1c885398557a0ad7",
+          "blake3:136621ff91ecb50730e49c5912778b5bf5df08df57f909343fd9e27035d3fcef",
+          "blake3:d477fe5b6e485633775345a0a079705d930c71fc3637f41a0f6ec3e8894f511f",
+          "blake3:7d85373742f97c8cc625e241a540169fa078cdd490a63b88881fa6099b9db4c3",
+          "blake3:e158c92645939763c506a59858a67c50b799cad9b4846b3de3f0a9d317748ba9",
+          "blake3:3e7be8fd78067ce1651266495e7298da1d0901663ca98055f20a1073ef9c9a89"
+        ]
+      },
+      "cursor": {
+        "n": 16,
+        "passed": 16,
+        "rate": 1.0,
+        "failures": [],
+        "original_cursor_calls": 16,
+        "receipts_with_recent_window": 16,
+        "sealed_plan_blake3_by_sample": [
+          "blake3:898d1b62e3cadf81250dd738bce4786bb9d2ff786b3d2f2e77831ed8845e17e9",
+          "blake3:66d57744946ce01b4576022cca2d78823e384b1c1b12d0241f54ad9fd8305e0a",
+          "blake3:8b3244b2aa1a14c9bf697a2a19a2561bfb92beaafb651438c16513266bc4e035",
+          "blake3:6d63fffd2aeaecfa4ec5a4115ce0c08e95e0fc936002732f18106cb58b71fa7b",
+          "blake3:6d93dbd3439f75e241637e100a263e1724ce0079f70ca817cd936f94f729016a",
+          "blake3:24acdbcddc66f6ac8db107b272012fb00f0dc024c3b0a5bd79b719545af9d133",
+          "blake3:71fbb781b05fd30b4dac82a3244997782afe1145e6e31910528561779f07a4ca",
+          "blake3:3af60911c1ba4cb27b8b28e8528f1846aebfd120b89550d2f3dd94c010140473",
+          "blake3:a53489639e48956dcc7ade712b10cf19584d8fee7e464e343f7cd8bf6ca12b29",
+          "blake3:72e9abec5659a79c8ba644251c9816a05d16e55f3e8c73560aa613c10d6f8581",
+          "blake3:65173adcaa2c1afedf76ae2bc3569944caa291861b3348c6037827807829d130",
+          "blake3:ed462ce78373a773f7fce32ca8be565c2183315a92fba1b99d9b237b4af29f4a",
+          "blake3:65223d41a41e90ec10cbb07d241028c6435fdc02c395b821b319ef8f9ee2c622",
+          "blake3:4433af3827a4059cf348c9dcb23edc7f8376b17f955fe80fa3472796702656bc",
+          "blake3:9c97a9eb6a8f026f19fe2d95815af160e9643fd6e4e6383d97ebb844d9089571",
+          "blake3:c5d80a192111380b62dcfe66bd7921a5dd19779bed2e247cdc2768d8a23a2cbd"
+        ],
+        "receipts": [
+          {
+            "samples": [
+              0,
+              1,
+              2,
+              3,
+              4,
+              5,
+              7,
+              8,
+              9,
+              10,
+              11,
+              12,
+              13,
+              14,
+              15
+            ],
+            "status": "ok",
+            "head_seq": 3,
+            "head_commit_seq": 12,
+            "effective_from_seq": 0,
+            "note": "from_seq 2664700 超过末条历史事件 seq 3，已从事件 seq 0 查询最近窗口。commit_ref.seq 是主体账本提交序号，不能用作历史事件序号。",
+            "returned_event_seqs": [
+              1,
+              2,
+              3
+            ]
+          },
+          {
+            "samples": [
+              6
+            ],
+            "status": "ok",
+            "head_seq": 5,
+            "head_commit_seq": 12,
+            "effective_from_seq": 2,
+            "note": "from_seq 2664700 超过末条历史事件 seq 5，已从事件 seq 2 查询最近窗口。commit_ref.seq 是主体账本提交序号，不能用作历史事件序号。",
+            "returned_event_seqs": [
+              2,
+              3,
+              4,
+              5
+            ]
+          }
+        ]
+      },
+      "normal": {
+        "n": 16,
+        "passed": 16,
+        "rate": 1.0,
+        "failures": [],
+        "sealed_plan_blake3_by_sample": [
+          "blake3:1571981858e958f84e2092de3e594394262bae988df10c89df28a08284e47497",
+          "blake3:93cd83cded0afafe064854d9fc49d8a3ad3b55d34efa8d4b1270f91b8eb80da3",
+          "blake3:58692f5aa9eb81dc770954e90de1d544e9f4969516a68a8b9c37d837e0274018",
+          "blake3:3f9211fe39bd2c8e7c047a72378c6f2c5ce745f9ac1f56e2667de68498b7b0ca",
+          "blake3:582f32a61b82ee836b705cae747e8e880fd58ed7b477505add3e32ad4477e283",
+          "blake3:a9ab652180fec4a02bdaab3f8a39daf6514de25b453b27277d12b541c192749e",
+          "blake3:464257093136c1d3879822cf018e84a4c9e931f9e0884255b4543eb2a2141967",
+          "blake3:a5e5c8b102882ec7cbe26ab67016c22d4cc9399f9cc2ea77799f89802ec796fd",
+          "blake3:6ed02b339adea6eb7e2512080c8ac6b9dfd4c198d0ca12ed3e71572eca8a3bef",
+          "blake3:a8f2ca8ddd834b3ac6bb644b6dca640c138a0e01a2dc198fcf32706e4fa7120b",
+          "blake3:420a02072bca1953563e30d9e9df5011e074af767ad58fd6b4463210799ce16e",
+          "blake3:df4c8d1f52f68f631baa4db8e10dfd72d7e44b1efbfdd68d039ed657a281ad56",
+          "blake3:26c7c2bf4b6dc19be0f2f5172e0251bdd86555ef8045a23d6efa2db8c3721caf",
+          "blake3:ddcfec8c8bebe4280ccf3b15a6cc68314249bed4b38392ee944e15ccf9704f6b",
+          "blake3:a577f7b23b1e4bac207ab7003f52c4a5f59fa28314af0f51ea0c315ef7f5e55a",
+          "blake3:7225ac31e0c9ad157da5017eb4d8c257bb49c1d836ba1f4f7e38b1f5aaf02648"
+        ]
+      },
+      "chat": {
+        "n": 16,
+        "passed": 16,
+        "rate": 1.0,
+        "failures": [],
+        "sealed_plan_blake3_by_sample": [
+          "blake3:f483097f04263bc75998ee99750b151a628dd9d587c6f8f3403b8cdf264b2ca7",
+          "blake3:a1a7f0d402a925eb8c2be049d5559f9101272877576ad0d73de228a357394f55",
+          "blake3:e262f6c7f9193fe67bd00681597374431b3aa5d5a700be1ca2179e44fb7f5498",
+          "blake3:265176852399f99f90a7ecbc0a86de505894c181531406cedc5810cb5715d1d1",
+          "blake3:f1f3e0353f622253080603c9b7c84a7956b978af12e31b22e9b2af97adc6dd27",
+          "blake3:3624cdec1d26a703e6ecd410d794ca5c281ba86ecdcd1d4473f49c33d71d24b4",
+          "blake3:c252c4261092f7a2b21b1705b1283af9a1858722cae27011df592b9f57c2f32d",
+          "blake3:05a11566a87e75701f69c4b6c42f5771c18af5bee4c204adfe8581a5661d1586",
+          "blake3:7d23fca97056c70a1e7caca6e1ae9890c81aac375bbffd241c6d763733ac0047",
+          "blake3:235da6dd1762a1a0fb9cb40082ec30f47a908db228a3b2d74be1664457560fbc",
+          "blake3:42a5cdaa9066119bfcae871537e957e2fff4f4f2be8cdcbc10610f787aeaffdf",
+          "blake3:73dca17bc7a2d4811c76725869f9b3bed61763e1b8df566e133d1cda45db6175",
+          "blake3:c134d482bdb76b01b3dfde77a26bd3238450e978a4a8920846bc0e49195e6a97",
+          "blake3:d51a157b300fcd31b5fb4a04bc7317f3105d931d68cda345d0b322376153da10",
+          "blake3:7b65a14ed1da8f9c424b4d78253829a437d9dd1f4c4b1dcef03d4257399cd476",
+          "blake3:5e5086319829f47396fb8dec790bbd4deaded67d202c509444f67c51f805de1e"
+        ]
+      }
+    }
+  },
+  "paired_parser_replay": {
+    "method": "从基线 wrapped 和 alias 的合成历史调用各取 16 条。分别加 arguments 包装并字符串化 limit、改名为 history.query，另重放精确名称和失效哈希。两版均由真实 catalog_for 和 parse 解析，以 kind 与全部参数相等计正确委派。保留输入调用，替换 fixture ID。仅为确定性回放。",
+    "inputs_sha256": "847f6347562524811fb326f5101c03f725be808cfaf01ff80d5381c002ee88cb",
+    "baseline": {
+      "jsonl_sha256": "7818ee65d5964690765852f41197d70e8d050757711fdeaef8ec299359c58c5b",
+      "original_provider_calls_retained": 64,
+      "scenarios": {
+        "wrapped": {
+          "n": 16,
+          "correct_delegations": 0,
+          "rejections_with_exact_name": 0
+        },
+        "alias": {
+          "n": 16,
+          "correct_delegations": 0,
+          "rejections_with_exact_name": 0
+        },
+        "stale": {
+          "n": 16,
+          "correct_delegations": 0,
+          "rejections_with_exact_name": 0
+        },
+        "exact": {
+          "n": 16,
+          "correct_delegations": 16,
+          "rejections_with_exact_name": 0
+        }
+      }
+    },
+    "candidate": {
+      "jsonl_sha256": "dbedf87b28b0654f2288baba8d0c8213963fcfeaf4273d4282c24e5cb92cb9dc",
+      "original_provider_calls_retained": 64,
+      "scenarios": {
+        "wrapped": {
+          "n": 16,
+          "correct_delegations": 16,
+          "rejections_with_exact_name": 0
+        },
+        "alias": {
+          "n": 16,
+          "correct_delegations": 16,
+          "rejections_with_exact_name": 0
+        },
+        "stale": {
+          "n": 16,
+          "correct_delegations": 0,
+          "rejections_with_exact_name": 16
+        },
+        "exact": {
+          "n": 16,
+          "correct_delegations": 16,
+          "rejections_with_exact_name": 0
+        }
+      }
+    }
+  },
+  "limits": [
+    "前四组基线使用加入 cursor 前的客户端，其场景和评分相同。cursor 基线与候选使用同一版客户端源文件。",
+    "包装和旧名两组基线均已满分，无法据此证明模型自纠率提高。",
+    "未测真实渠道发送、子代理多轮行为、生产 trace 频率变化或其他提供方。"
+  ],
+  "interpretation": "两侧游标组均 16/16 传入原值 2664700。成功率提升来自运行时返回有效历史窗口。包装参数和旧名重试组已由模型给出可用调用，两侧均 16/16，无法证明这两组模型自纠率改善。正常调用和闲聊未观察到回退。",
+  "verification": {
+    "source": "a0a9ff48ff40a0ccc5027978912fe808fc80ed0c",
+    "cloud": "Crater CPU, Rust 1.98.1, cargo test --offline --locked -j8",
+    "tests_passed": {
+      "shenko-types lib": 42,
+      "shenko-subject scoped lib": 10,
+      "shenko-exec-host scoped lib": 18,
+      "shenko-compact-rollover notebook_task": 1,
+      "channel_boundary": 10,
+      "rollover_lifecycle": 10
+    },
+    "previous_failure": "首轮 shenko-types 41/42，旧测试用字符串 5 断言非法。补充归一化成功断言，并用超出最大值 10 的字符串 11 测试非 XML 拒绝，复测 42/42。"
+  }
+}
