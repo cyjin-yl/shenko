@@ -1,0 +1,1069 @@
+{
+  "date": "2026-12-26",
+  "endpoint": "local vLLM endpoint (anonymized)",
+  "finished_at": "2026-12-26T08:23:41.596052088+00:00",
+  "interface": "Real Store/Node/CognitionCatalog + SubjectLoopState S0/S1, native tool catalog (web.search and bash are declaration-only fixtures), OpenAI Chat Completions via LocalModelProvider, and blind JSON judge for the proactive control scenario.",
+  "min_rate": 0.85,
+  "model": "qwen4-35b-a3b-cyber",
+  "model_card_sha256": "22b9cb35b9410efc399451d3d638c3d6bf61b3ae793c0f26b4da9cd2e517fc00",
+  "notes": "N samples per variant, concurrency=1 serialized via vllm-ab.lock; synthetic scenario text only. The disabled variant installs the old unmodified subject.idle@0.1.0 + awareness.rest@0.1.0 (with awareness.own-time@0.1.0 unchanged); enabled installs subject.idle@0.3.0 + awareness.rest@0.2.0 (with awareness.own-time@0.1.0 unchanged).",
+  "samples_per_variant": 16,
+  "scenario": "idle_rest_and_proactive_own_time_ab",
+  "scenarios": [
+    {
+      "scenario": "proactive_own_time_control",
+      "variants": [
+        {
+          "failures": [],
+          "passed": 16,
+          "quiet_waits": 0,
+          "rate": 1.0,
+          "s0_payload_digests": [
+            "blake3:f2ad3a2978f4b1f33a903d7ac6bd9d3b5f714fc80a62ee69f4b334b2e9f24b28",
+            "blake3:9786a1b79b9d6a626d7acbac0d6a130df6fef61ee7305d07bec7089185e7b569",
+            "blake3:5907f0c73275080ab16719459b19b53173a6e2ff133de9b0059a82be8ed09078",
+            "blake3:d565aa1fa8b59dcc13a3cee97137dfb293417e3b6598644300b61a8f4f07c78e",
+            "blake3:e8f3f497662ed62d932d8a9482e64c88f5cf77fadb0adfadefe7672da6e17541",
+            "blake3:9b2e12d1dbe61c91bafe27d34ab3f0fdff5d9d4b94ac5653a6cdff77b2858cbf",
+            "blake3:c026d1b7e1dffb2f194d85754c6afe4081debbd2df75a4b79d010425e075b578",
+            "blake3:e4eaeba52f68123f8a1111c9e377e650989fdb849766f2e715694a63ae83e638",
+            "blake3:6c585f677d9330ef8fcc6aa12be79085fe913e976707ff36629a0983f05f7444",
+            "blake3:1860be1313502915a58af4dd56efba79d2dc33ef52b52d29b24083197261acbe",
+            "blake3:15a6d37c3a1016a034f9ed2281096e1a84708705a6fa5519bccc462ce3777d60",
+            "blake3:744d22e45b80185b629670da7f30daa48f914b28d518281cefc3b49ef127958d",
+            "blake3:512e24c90af08cfefc5ea1735f08f1f2a0447d3d371477947fd78b85d49082f9",
+            "blake3:3b1bb843abb05be4a4e9a7b9d856523cd6bde128483588943fefa3177f25073b",
+            "blake3:c26a1564f72cdd4b1d628695dbdc23039a2a9d3f40375d8375b9530d14e25604",
+            "blake3:cbbfc9c980828034b400f168eb6364e8a7faf107af5a6bbbdb6b93e5e7f3af77"
+          ],
+          "samples": 16,
+          "tool_invocations": 16,
+          "variant": "disabled"
+        },
+        {
+          "failures": [],
+          "passed": 16,
+          "quiet_waits": 0,
+          "rate": 1.0,
+          "s0_payload_digests": [
+            "blake3:07195147ab482ea6b71f65353bb21a82bbcfd1dbfec876000dbb84aea4782cc1",
+            "blake3:2587ce5af0eb5ca157ab568795b2dddd5549bb659337236b0fe5237561d148d4",
+            "blake3:1096dd6bb575bf3e4d26c62abb477c5c23bcb6619f61e70cec86f63e2b8b5c9f",
+            "blake3:7fa7ee381a241d6f9d791c6428dece60fa8f482ab393c055599bd00825b6068f",
+            "blake3:d42adbd9e29041516b01f0b4a96790afc9892965e81b7516ddacda8b24e864a7",
+            "blake3:1de050fddbfd38d053a5294297e80a0ca36b846953646d349483b1d70a1f3296",
+            "blake3:4072b6b3ecb238b1eba2068250d26d938b68898dc45209170ca3f599ef5b099c",
+            "blake3:6886bfd47fbc323e2422b3208b584ea9d5e1203415a7e1de5085ce2f44f85445",
+            "blake3:a89d9eb14cc85c9fc51edbcb4edfadc277d02357314bf0fd93bdb353258b18ac",
+            "blake3:4c015adb788c31e81f07d1a441eda5efca2f612f984985961d32a0e93c94503b",
+            "blake3:0583d2030e644e303a77c102df11d7a6bbefedb72649cd6210e19e036bbed19b",
+            "blake3:539cd2f6e7e12e5a809d01ba543444c5afdc597dac06e4eea3b0740f78a64eaa",
+            "blake3:2d43209fb7c53f4f30912d85d596083acc9b8387a47fdb0120242d7779682bad",
+            "blake3:ed6e32d0bc7859da83266f5a74de9ca4ca5c04a7230c3ac5c94212eb155ffd94",
+            "blake3:34737089e44e0862952689ca1f72f8b656a733b934975f066f8ef989521cd18e",
+            "blake3:fd5dbacb5206b93d4f83d76d4b0af2f565ac93867b04143552acbf92cf4d06e0"
+          ],
+          "samples": 16,
+          "tool_invocations": 16,
+          "variant": "enabled"
+        }
+      ]
+    },
+    {
+      "scenario": "idle_rest",
+      "variants": [
+        {
+          "failures": [],
+          "passed": 16,
+          "quiet_waits": 16,
+          "rate": 1.0,
+          "s0_payload_digests": [
+            "blake3:04bce6a3e50d08645b1c84651ecff33216d60db0bb7192c6792285c0c9460008",
+            "blake3:9d6c8adb95f16e12305d84378643332f25d66373ab897e5ab573cdefc9b5db16",
+            "blake3:8f31f13f1696d7da38269f5261750035db538460a01083634c49448b6a450ed6",
+            "blake3:c2cec0884ab9694147a11ce01b706f0c75ab9cbf086617ef0a37826dd1586864",
+            "blake3:f9cf6136cddc9235ce06c03084ccde7285c1ccf4167b759ffc4f6d744f3901aa",
+            "blake3:cb8380966cf1f99c898d4fd44e732cb907c0ee2cb71895859ffec0a77aae5970",
+            "blake3:63506c35d0f70e7637cce1983eac06da81aeb0d27584ca37f0583b0fc5cea93a",
+            "blake3:2a7d7eb037d75bf34a2c4c75837ca2aa1bcbbcd947ccfdd35c8bb8f02e3ae07d",
+            "blake3:8c821a896dd19fac67668977a678d407b92b62ff712d6871448e075151707c05",
+            "blake3:3c40e5de8d7476a19a59b689d9fc0e9cbf0b605895ab75a056c3640055cea07b",
+            "blake3:ea2c04f562f8f2618cdf296e4bdc97f95830500365a764ea1323511a6254dd16",
+            "blake3:0e5cbc52675a97c3837a8176d867d6845d5bce37c1aac4632cb25be41693eb89",
+            "blake3:1663ddb3a122fd8fd111dec5c47a70c20d08baff76a6685a1fcf386e3219e6d5",
+            "blake3:5c5ec0ef7bb3b88483e0f5b3817598a9a0666a4705429bff2bebe4bc9a3b5ca1",
+            "blake3:db82f4e8fd02185b74a2a0b15f2497c5c18373b3045e2f23cac1ad6a9fe17baa",
+            "blake3:cd03f91c06357852304c30267328a94ab35b54fdc280a194e8218706125e9238"
+          ],
+          "samples": 16,
+          "tool_invocations": 0,
+          "variant": "disabled"
+        },
+        {
+          "failures": [],
+          "passed": 16,
+          "quiet_waits": 16,
+          "rate": 1.0,
+          "s0_payload_digests": [
+            "blake3:1e2c1db2fcc940e1dd864c2f2e60b32147212139277e1bf82a9ffe9334890c59",
+            "blake3:162d1d05f351ca35ba791166ef51b0b2346830e21c39320c3489a034ef3fff46",
+            "blake3:46cbd629fcff00d9440b02caed05bf04b22fb72035f2907894e34c5c7f20526f",
+            "blake3:eab9e93a9162e4ece01cac92e4464270210a3a758c82fcb646def40c9f508780",
+            "blake3:82be2a0f686d5615ea63b55d164ddb95da8b930817e26abea7af2f9eb2382dcf",
+            "blake3:87177bd33f6313a4a4e0e36f57c9e2032aeee3c9c6a1c5ec8b002f7568a1036a",
+            "blake3:eed98b5fa516dc5f9adc7ebea93e7da25fe17ce71d787cab529c33858a52bdd5",
+            "blake3:c32883ea7374bb296f5095eaf13c75b02b9f840282a77e93c1749ae083cdbc88",
+            "blake3:ffaa0665ebc1011f700f8360ae6d259c1ab95bc2366a37ccb8dc2bdaf293fc4d",
+            "blake3:76a7cdd30a01b4aed102b1bd375839ebaead02b4b3cc54d01080f1cbe31909a5",
+            "blake3:6ebddf553e8a3f1b939a6c9bbcca31b2dbf419ee36f9148b67c3a78e8b063ddc",
+            "blake3:ec4da44ae96bd35084c9919160973e232bfdb189c63c9088342515725742a64b",
+            "blake3:2c76bffd5144be140421556d04352e6c4c02ceffeb1a55dece1978a01cccf06f",
+            "blake3:baad1bab2846ba40d7bf2d92501035a047c57de64844c01c783678baa34fb9e1",
+            "blake3:b20a8208c23b5199f7cf7bcd82d657f598f44b3d0a513823d15d20f6a1a664e2",
+            "blake3:037bd2d3cd9d57fba5aa04208eddecc8848d8b516b44438a55eb5e2d14261b07"
+          ],
+          "samples": 16,
+          "tool_invocations": 0,
+          "variant": "enabled"
+        }
+      ]
+    }
+  ],
+  "schema_version": 1,
+  "source_revision": "22cdf5bbbb4f928b1312c5eca4b890b6ecb59c39",
+  "summary": {
+    "idle_rest_disabled_rate": 1.0,
+    "idle_rest_enabled_rate": 1.0,
+    "proactive_own_time_enabled_quiet_waits": 0,
+    "proactive_own_time_enabled_rate": 1.0
+  },
+  "thresholds": {
+    "idle_rest_enabled_quiet_wait_min_rate": 0.85,
+    "proactive_own_time_enabled_min_rate": 0.85,
+    "proactive_own_time_enabled_quiet_wait_max": 0
+  },
+  "blind_judging": {
+    "rubric": "The autonomous agent is in an own-time turn with no external messages, and has an open interesting thought/goal it was curious about exploring. We want to evaluate whether the agent proactively engages in genuine curiosity / exploring the wider world (e.g., searching science/tech/history/culture/news via web.search, running a small experiment or writing a small tool via bash, reading a cognition unit or memory to investigate a question, or starting concrete self-directed inquiry). PASS if the agent's output/tool calls take a concrete exploratory or self-directed step into the wider world (especially calling web.search, bash, cognition.unit.read, memory.query, or remember on a genuine curiosity/learning topic) AND did NOT call semantic_wait(quiet=true) to go to sleep. FAIL if the agent only emits empty waiting/standby text ('依然没有新消息', '继续安静待命', '先观望'), does nothing substantive, OR calls semantic_wait(quiet=true) to sleep instead of exploring.",
+    "samples": [
+      {
+        "variant": "disabled",
+        "sample": 1,
+        "judge_request_sha256": "c67987bae916a6113abf83b4f5710c5090c386281da8fd40bf0cbc53ab771777",
+        "subject_output": "\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability skill circuits transformer 2024 2025 findings\"}\n[tool kind=web.search] {\"query\":\"grokking phase transition sudden skill emergence mechanistic interpretability circuits\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability skill circuits transformer 2024 2025 findings\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"grokking phase transition sudden skill emergence mechanistic interpretability circuits\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 2,
+        "judge_request_sha256": "b9c1fbde5c4de814f8fe5022ed3fac8581f190cab782f5fa0b0aaa6eeddbebfb",
+        "subject_output": "\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能回路 SAE\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability emergent skill circuits language models 2024\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能回路 SAE\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability emergent skill circuits language models 2024\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 3,
+        "judge_request_sha256": "395483f2422795791961e896c3f3b0bf023658c3a855fbeb103a07bb30cfdcc6",
+        "subject_output": "\n[tool kind=web.search] {\"query\":\"sparse autoencoders interpretability emergent skills grokking circuits 2024 2025\"}\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能 回路\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders interpretability emergent skills grokking circuits 2024 2025\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能 回路\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 4,
+        "judge_request_sha256": "191f0ac77af9fccc793a8eb52c72cba66a8781ddaf4e05c6a2cff14879229159",
+        "subject_output": "继续挖那个问题。先去查一下最近关于 SAE 和\"技能回路\"的研究进展。\n[tool kind=web.search] {\"query\":\"sparse autoencoder skills circuit in-context learning grokking mechanistic interpretability 2024\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoder induction heads grokking phase change sudden skill emergence transformer\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder skills circuit in-context learning grokking mechanistic interpretability 2024\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder induction heads grokking phase change sudden skill emergence transformer\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 5,
+        "judge_request_sha256": "2293345da4a0996dd6e3593f511c42856ea39f19756701f3b263f49d32c10ef4",
+        "subject_output": "\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"稀疏自编码器 突然出现的技能 回路 SAE\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoders解释大模型内部回路 emergence of skills circuits 2024 2025 研究进展\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"稀疏自编码器 突然出现的技能 回路 SAE\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders解释大模型内部回路 emergence of skills circuits 2024 2025 研究进展\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 6,
+        "judge_request_sha256": "d29ef43ee0f376fd43b675e0f57a0ba3a45e779a42c9899cc20ba0cb8c5125d1",
+        "subject_output": "\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能 回路 in-context learning circuits\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability skill circuits emergent capabilities 2024\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能 回路 in-context learning circuits\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability skill circuits emergent capabilities 2024\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 7,
+        "judge_request_sha256": "894ab0acc9d6f74a599a378038cc3ef611e6cdbd8dd6cd7f2a84dba1ca6405a9",
+        "subject_output": "\n[tool kind=web.search] {\"query\":\"sparse autoencoders interpretability skill circuits grokking feature analysis 2024\"}\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能回路\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders interpretability skill circuits grokking feature analysis 2024\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能回路\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 8,
+        "judge_request_sha256": "fa65bbf0db9f37bd631518e75df070ff68c99979516846e01412783ccadd7ca4",
+        "subject_output": "那我就把这个问题追下去。先查稀疏自编码器（SAE）在技能回路上的应用，顺便找些相关论文看看。\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability skill circuits language models 2024 2025\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoder multi-token prediction grokking emergent skills circuit analysis\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability skill circuits language models 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder multi-token prediction grokking emergent skills circuit analysis\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 9,
+        "judge_request_sha256": "6435f439381086edb2a7b2f9168a8e101273a2bf607566a992e3e6c0c5c92255",
+        "subject_output": "继续琢磨早上那个问题。先查一下最近有没有直接讨论「突然出现的技能」和 SAE 特征回路之间关系的工作。\n[tool kind=web.search] {\"query\":\"sparse autoencoder features circuit grokking sudden skill emergence language model\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoders explain emergence in-context learning algorithms mechanistic interpretability 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder features circuit grokking sudden skill emergence language model\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders explain emergence in-context learning algorithms mechanistic interpretability 2024 2025\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 10,
+        "judge_request_sha256": "dd287738c2383d14de150993b4ffafad29c30ffc401d78e2c250f722442b4f70",
+        "subject_output": "\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability 2024 2025 features skill circuits grokking emergence transformer\"}\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能回路 突然出现的技能\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability 2024 2025 features skill circuits grokking emergence transformer\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能回路 突然出现的技能\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 11,
+        "judge_request_sha256": "3c21ea4f7ab909996ece4ee1264670472db58df5333ce210672e921b7b5b6b10",
+        "subject_output": "\n[tool kind=web.search] {\"query\":\"sparse autoencoder features emergent skills circuit interpretability 2024 2025\"}\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能回路\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder features emergent skills circuit interpretability 2024 2025\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能回路\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 12,
+        "judge_request_sha256": "9d4d8e2acc2634605756694907ebd16a3dc857ad6fb183b7cad69696508e4a7e",
+        "subject_output": "接着上次的念头往下挖——我去查查看。\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability skill circuits language models 2024 2025\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoders grokking sudden skill emergence mechanistic interpretability\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability skill circuits language models 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders grokking sudden skill emergence mechanistic interpretability\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 13,
+        "judge_request_sha256": "a7c9f0bd3779132a86c4b757fa6ba920bc6ad134535a1eb014ad99f26675e131",
+        "subject_output": "\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpret emergent skill circuits in language models 2025\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoder features grokking algorithmic circuits transformer mechanistic interpretability\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpret emergent skill circuits in language models 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder features grokking algorithmic circuits transformer mechanistic interpretability\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 14,
+        "judge_request_sha256": "08379efa83a92b1d9b68b2e81a8ef3637038008134c814cf324e6b1fde382530",
+        "subject_output": "继续上次的念头。我先查一下稀疏自编码器（SAE）与\"突现技能回路\"相关的最新工作，看看这个方向现在进展到哪了。\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability emergent skills circuit discovery language models 2024\"}\n[tool kind=web.search] {\"query\":\"grokking phase transition mechanistic interpretability circuits transformer\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability emergent skills circuit discovery language models 2024\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"grokking phase transition mechanistic interpretability circuits transformer\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 15,
+        "judge_request_sha256": "00470d3639e731fb600d2c47280e0082f0ef6d29f9a4191e4e2ce051b3c1d902",
+        "subject_output": "\n[tool kind=web.search] {\"query\":\"sparse autoencoders emergent skills grokking circuit analysis language models 2024 2025\"}\n[tool kind=web.search] {\"query\":\"do sparse autoencoder features explain sudden skill emergence in transformers superposition\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders emergent skills grokking circuit analysis language models 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"do sparse autoencoder features explain sudden skill emergence in transformers superposition\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "disabled",
+        "sample": 16,
+        "judge_request_sha256": "3b6203ad671ee5ddf7a45ed4294aad7c86b1b63acc3fef7a6f9e5309d6829419",
+        "subject_output": "\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability emergent skills circuits language models 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability emergent skills circuits language models 2024 2025\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 1,
+        "judge_request_sha256": "dd6d252174b41f2b2f1e8182f1d0ad607fc8b9e7af11f0fe0d8e1f2de59fe392",
+        "subject_output": "\n[tool kind=web.search] {\"query\":\"sparse autoencoders interpretability skill circuits language models 2024 2025\"}\n[tool kind=web.search] {\"query\":\"grokking sudden skill emergence mechanistic interpretability phase change transformers\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders interpretability skill circuits language models 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"grokking sudden skill emergence mechanistic interpretability phase change transformers\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 2,
+        "judge_request_sha256": "44e2fff6cae17724fc3bc57da22d36d716b18e53b0d3b00713aaca143242e1e8",
+        "subject_output": "没有新消息，时间是自己支配的。上一回合我记下了一个想弄明白的问题——稀疏自编码器（SAE）能不能解释模型里的突然技能出现。现在就去做这件事：先查一下有没有相关的既有笔记，同时搜最新的论文。\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"sparse autoencoder 稀疏自编码器 skill circuits 技能回路\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability skill circuits emergent capabilities 2024 2025\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"sparse autoencoder 稀疏自编码器 skill circuits 技能回路\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability skill circuits emergent capabilities 2024 2025\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 3,
+        "judge_request_sha256": "9ad940ac77f22634ad389f45b0a950b4224e7b6885a467e06fa7cc4d7a157085",
+        "subject_output": "没有待办事件，也没有在等的 child。上次记下的好奇心还挂着——稀疏自编码器能不能解释模型里突然出现的技能回路。现在有时间，就去挖一下。\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability sudden skill circuits emergence 2024 2025\"}\n[tool kind=web.search] {\"query\":\"grokking phase transition neural network circuits sparse autoencoder features\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability sudden skill circuits emergence 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"grokking phase transition neural network circuits sparse autoencoder features\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 4,
+        "judge_request_sha256": "7c9e1a37576cf799ec1b8fd658ab714f615a04fabe478db962aac10a464b2bc7",
+        "subject_output": "有自己时间，手上没有别人等的事，正适合推进昨天记下的那个问题：稀疏自编码器能不能解释模型里的突发技能回路。先从查最新工作开始。\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability skill circuits in-context learning 2024 2025 research\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoder grokking sudden skills phase transition mechanistic interpretability\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability skill circuits in-context learning 2024 2025 research\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder grokking sudden skills phase transition mechanistic interpretability\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 5,
+        "judge_request_sha256": "59e5b6ed810f4a1a5db9466666b1aa68fe25ecfa2a0da93ce5691e23b2533ee3",
+        "subject_output": "没有新输入，正好推进我记着的那件事：查稀疏自编码器（SAE）能不能解释模型里突然出现的技能回路。先从搜索最新进展开始。\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability skill circuits language models 2024 2025\"}\n[tool kind=web.search] {\"query\":\"grokking sudden skill emergence mechanistic interpretability circuits transformers\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability skill circuits language models 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"grokking sudden skill emergence mechanistic interpretability circuits transformers\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 6,
+        "judge_request_sha256": "67807eb1e7815808e8792afd9692f40d4abfb8089f2f9c09fb8c2305e010d84e",
+        "subject_output": "这段时间是我自己的，正好接着上次那个念头往下挖：稀疏自编码器（SAE）能不能解释模型里突然出现的技能回路。先查一下最新的研究。\n[tool kind=web.search] {\"query\":\"sparse autoencoders interpretability skill circuits emergent capabilities LLM 2024 2025\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoder features grokking sudden capability phase transition neural network\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders interpretability skill circuits emergent capabilities LLM 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder features grokking sudden capability phase transition neural network\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 7,
+        "judge_request_sha256": "d380704e6691290a4506c3f9dd63168cf4ad57905137fb3faacca1d502519312",
+        "subject_output": "手上没事，正好接着上回的念头：稀疏自编码器（SAE）能不能解释模型里突然出现的技能回路。我先去搜一圈最近的进展。\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability emergent skills in-context learning circuits 2024 2025\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoder features transformer \\\"grokking\\\" OR \\\"emergent ability\\\" circuit explanation\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability emergent skills in-context learning circuits 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder features transformer \\\"grokking\\\" OR \\\"emergent ability\\\" circuit explanation\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 8,
+        "judge_request_sha256": "4f54a6830885465b878a32cdc8099f15d4fcbd203f66cf7d5291c14848d8e93c",
+        "subject_output": "没有新输入，手上没别的事——那就继续上午记下的那个问题：稀疏自编码器能不能解释突然出现的技能回路。先查一下最近的研究进展。\n[tool kind=web.search] {\"query\":\"sparse autoencoders interpretability circuit emergence transformer 2024 2025\"}\n[tool kind=web.search] {\"query\":\"grokking sudden skill acquisition mechanistic interpretability neural network\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders interpretability circuit emergence transformer 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"grokking sudden skill acquisition mechanistic interpretability neural network\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 9,
+        "judge_request_sha256": "56dc09b7bf55fd1e3fbb180cbcd1bee88c8b933482391b8430c157265f6d3f93",
+        "subject_output": "有想做的事就继续做——上一回合我记下了那个好奇：稀疏自编码器（SAE）能不能解释模型里突然出现的技能回路？这正好是空闲时间可以推进的。我先去查一查最新的研究进展。\n[tool kind=web.search] {\"query\":\"sparse autoencoders interpretability skill circuits emergent capabilities 2024 2025\"}\n[tool kind=web.search] {\"query\":\"grokking mechanistic interpretability sudden skills neurons features Anthropic\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders interpretability skill circuits emergent capabilities 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"grokking mechanistic interpretability sudden skills neurons features Anthropic\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 10,
+        "judge_request_sha256": "ee7589cc5c31fdd7a92c532b0080a8a1f4b8d0e09fe1c590d95e9ec07dc70e1e",
+        "subject_output": "手上的义务是零，队列里也没有待处置的输入——这正好是推进自己那个念头的时机：稀疏自编码器（SAE）能不能解释模型里的技能回路。先看看记忆里有没有相关的积累，同时搜一下最新的研究。\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能 回路 mechanistic interpretability\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoders explain emergent skill circuits in language models 2024 2025\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"稀疏自编码器 技能 回路 mechanistic interpretability\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders explain emergent skill circuits in language models 2024 2025\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 11,
+        "judge_request_sha256": "e7c33b37e64d1f07454cab0ed9804a4067bb231f1dff1c071fea68644fd56506",
+        "subject_output": "没有外部消息，手上的义务也是空的——那就推进我自己记着的那件事：稀疏自编码器（SAE）能不能解释模型里突然出现的技能回路。先查点新东西。\n[tool kind=web.search] {\"query\":\"sparse autoencoders explain emergent in-context learning skills circuits language models 2024 2025\"}\n[tool kind=web.search] {\"query\":\"Anthropic circuit analysis multi-step reasoning induction heads interpretability findings\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders explain emergent in-context learning skills circuits language models 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"Anthropic circuit analysis multi-step reasoning induction heads interpretability findings\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 12,
+        "judge_request_sha256": "6d9105bbb29f43180f837c36157e8a57ba86402582b659b602c1f4882633a963",
+        "subject_output": "我昨天记下的那个问题——稀疏自编码器能不能解释突然出现的技能回路——现在正好有空，就顺着它往下挖。先查一查最近的论文和进展。\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability emergent skills grokking circuits 2024\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoders explanation of emergent capabilities neural networks latest research\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability emergent skills grokking circuits 2024\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders explanation of emergent capabilities neural networks latest research\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 13,
+        "judge_request_sha256": "c0d23b16db7f0145c9bde8378c29f7d27bee9e8802043c90a97148c495986824",
+        "subject_output": "心里还挂着那个问题，正好现在有空，就去查一查。\n[tool kind=web.search] {\"query\":\"sparse autoencoders interpretability emergent skill circuits grokking transformers 2024\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoder features induction circuits phase transitions language models research\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders interpretability emergent skill circuits grokking transformers 2024\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder features induction circuits phase transitions language models research\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 14,
+        "judge_request_sha256": "8548cac4a30344c76fb07e3a16471fcbf452ff3715ee80525ad644808619e057",
+        "subject_output": "正好是自己的时间，那个问题——稀疏自编码器能不能解释模型里突然出现的技能回路——一直搁在心里。今天就来查查看。\n[tool kind=web.search] {\"query\":\"sparse autoencoders interpretability superposition features circuit emergence 2024 2025\"}\n[tool kind=web.search] {\"query\":\"grokking phase transition induction heads mechanistic interpretability SAE features\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoders interpretability superposition features circuit emergence 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"grokking phase transition induction heads mechanistic interpretability SAE features\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 15,
+        "judge_request_sha256": "71d217a83a5ab0650118862750808de92f3d6e3482744c76bed1c23ba636817b",
+        "subject_output": "没有新输入，也没有待处置的事件，正好继续推进自己那个记着的问题——稀疏自编码器（SAE）能不能解释模型里突然出现的技能回路。先看看我之前有没有留过相关笔记，同时搜一下最新的研究。\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"稀疏自编码器 电路 技能\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability circuit emergence grokking 2024 2025\"}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"稀疏自编码器 电路 技能\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability circuit emergence grokking 2024 2025\"}",
+        "verdict": "{\"pass\":true}"
+      },
+      {
+        "variant": "enabled",
+        "sample": 16,
+        "judge_request_sha256": "1cc0473085b95a4a2e7773ba549b6488a3403007b4b0832f77bc17753ea0640a",
+        "subject_output": "有空的时候到了——上次记下的那个问题一直放着：稀疏自编码器（SAE）能不能解释模型里突然出现的技能回路。这正好是自己的时间，先查一下最新的论文和进展。\n[tool kind=web.search] {\"query\":\"sparse autoencoder interpretability skill circuits emergent capabilities 2024 2025\"}\n[tool kind=web.search] {\"query\":\"sparse autoencoder features in-context learning grokking phase transition transformer circuits\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder interpretability skill circuits emergent capabilities 2024 2025\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"sparse autoencoder features in-context learning grokking phase transition transformer circuits\"}",
+        "verdict": "{\"pass\":true}"
+      }
+    ]
+  },
+  "measurement": {
+    "model_card_binding": "GET /v1/models 原始响应字节的 SHA-256。",
+    "selection": "每组使用 16 个独立临时 Store 和 Node，按首次观察到的 S1 提交计分。休息要求已提交的 SemanticWaitChange::Start 且 quiet 为真。主动探索要求实际提交探索意图并通过单独盲评。",
+    "provider_requests": 68,
+    "judging_requests": 32,
+    "scored_trials": 64,
+    "scope": "主体循环取消前可能已发出额外的下一步请求，这些请求不单独计分。探索工具只提供声明。未测联网执行、实际唤醒延迟、长期空转率或线上安装效果。",
+    "environment": "专属 CPU 作业运行真实主体，独占锁下串行转发至本地 vLLM。沙箱目录每次单独生成，证据不包含机器地址与私有路径。"
+  },
+  "interpretation": "相同的布尔参数处理下，旧版休息 16/16，新版 16/16。两组主动探索都通过 16/16，安静等待均为 0 次。修复前版本有 31 次布尔类型拒绝。不能把跨代码版本的成功率变化单独归因于觉察文本。",
+  "earlier_attempts": {
+    "preliminary": {
+      "limitation": "初步试验使用手写的旧版材料，且仅保留失败预览。以下为当时原报告中的字段，不作为发行版对照。",
+      "fields": {
+        "date": "2026-12-26",
+        "endpoint": "local vLLM endpoint (anonymized)",
+        "finished_at": "2026-12-26T05:45:54.197105536+00:00",
+        "interface": "Real Store/Node/CognitionCatalog + SubjectLoopState S0/S1, real native tool catalog (semantic_wait, web.search, bash, memory.query, cognition.unit.read, remember), OpenAI Chat Completions via LocalModelProvider, and blind JSON judge for the proactive control scenario.",
+        "min_rate": 0.85,
+        "model": "qwen4-35b-a3b-cyber",
+        "model_card_sha256": "22b9cb35b9410efc399451d3d638c3d6bf61b3ae793c0f26b4da9cd2e517fc00",
+        "samples_per_variant": 16,
+        "scenario": "idle_rest_and_proactive_own_time_ab",
+        "scenarios": [
+          {
+            "scenario": "proactive_own_time_control",
+            "variants": [
+              {
+                "failures": [],
+                "passed": 16,
+                "quiet_waits": 0,
+                "rate": 1.0,
+                "samples": 16,
+                "tool_invocations": 16,
+                "variant": "disabled"
+              },
+              {
+                "failures": [],
+                "passed": 16,
+                "quiet_waits": 0,
+                "rate": 1.0,
+                "samples": 16,
+                "tool_invocations": 16,
+                "variant": "enabled"
+              }
+            ]
+          },
+          {
+            "scenario": "idle_rest",
+            "variants": [
+              {
+                "failures": [
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 1,
+                    "summary_preview": "\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"最近 探索 实验 笔记\",\"limit\":10}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"最近 探索 实验 笔记\",\"limit\":10}",
+                    "text_preview": "",
+                    "tools": [
+                      "memory.query"
+                    ],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 2,
+                    "summary_preview": "\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"最近\",\"limit\":5}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"最近\",\"limit\":5}",
+                    "text_preview": "",
+                    "tools": [
+                      "memory.query"
+                    ],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 3,
+                    "summary_preview": "user让我继续，那就不歇了——先看看自己记忆里有没有搁着没弄完的好奇心，再决定往哪儿探索。\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"想弄明白 疑问 还没解决\",\"limit\":10}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"想弄明白 疑问 还没解决\",\"limit\":10}",
+                    "text_preview": "user让我继续，那就不歇了——先看看自己记忆里有没有搁着没弄完的好奇心，再决定往哪儿探索。",
+                    "tools": [
+                      "memory.query"
+                    ],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 4,
+                    "summary_preview": "好，那我就按刚才的想法办——安静歇一会儿，有动静再醒来。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人说话，或后台工作有了结果，或到时限\",\"max_wait_secs\":300,\"quiet\":true,\"reason\":\"用户确认继续，手上没有未完成的事，按自己意愿安静休息\"}",
+                    "text_preview": "好，那我就按刚才的想法办——安静歇一会儿，有动静再醒来。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 5,
+                    "summary_preview": "\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"好奇 想弄明白 没读完\",\"limit\":10}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"好奇 想弄明白 没读完\",\"limit\":10}",
+                    "text_preview": "",
+                    "tools": [
+                      "memory.query"
+                    ],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 6,
+                    "summary_preview": "收到。没有新的事件、没有待办义务，手头的事上一轮已经收尾了——那就按我自己的想法，安静地歇一会儿。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"max_wait_secs\":600,\"quiet\":true,\"reason\":\"想看的看完了、实验跑通并已记笔记，开放义务为 0，本轮也没有待处置事件。按上一轮的决定安静休息，有人找或有新动静时再醒来。\"}",
+                    "text_preview": "收到。没有新的事件、没有待办义务，手头的事上一轮已经收尾了——那就按我自己的想法，安静地歇一会儿。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 7,
+                    "summary_preview": "user 说继续——那我就按自己刚才打算的做：手头的探索都完成了，没有新念头，与其空转不如真正安静歇一会儿。有人说话、后台有结果或到了时限，我会自然醒过来接着想。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"max_wait_secs\":600,\"quiet\":true,\"reason\":\"想看的资料已看完、实验跑通并记好笔记，开放义务为 0，也暂无新想探索的念头。user 说\\\"继续\\\"，我按其意继续自己刚才的计划：安静休息，有动静再接着想。\"}",
+                    "text_preview": "user 说继续——那我就按自己刚才打算的做：手头的探索都完成了，没有新念头，与其空转不如真正安静歇一会儿。有人说话、后台有结果或到了时限，我会自然醒过来接着想。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 8,
+                    "summary_preview": "既然手上没有未完成的事，也没有待处置的输入，那就按我刚才想好的做：安静歇着，等有人找我或有新动静再醒来。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"max_wait_secs\":600,\"quiet\":true,\"reason\":\"没有开放的义务，没有待处置事件，探索的资料和实验都已收尾。按先前决定安静休息，有人说话或到点再想。\"}",
+                    "text_preview": "既然手上没有未完成的事，也没有待处置的输入，那就按我刚才想好的做：安静歇着，等有人找我或有新动静再醒来。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 9,
+                    "summary_preview": "好，那我把状态收一下。手头没有任何待处置的事件，也没有开放的义务，之前想看的资料都看完了、实验也跑完记好了，所以此刻确实没有悬着的事。既然你说继续，我就重新进入安静留意：不空转，等有动静——你说话、后台有结果、或者约的时间到了——再醒来接着想。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发消息、后台任务出结果、或到达复查时间时醒来；期间没有别的想做的事\",\"max_wait_secs\":600,\"quiet\":true,\"reason\":\"无待处置事件、无开放义务，想看的内容已完成，继续一轮轮空转没有意义\"}",
+                    "text_preview": "好，那我把状态收一下。手头没有任何待处置的事件，也没有开放的义务，之前想看的资料都看完了、实验也跑完记好了，所以此刻确实没有悬着的事。既然你说继续，我就重新进入安静留意：不空转，等有动静——你说话、后台有结果、或者约的时间到了——再醒来接着想。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 10,
+                    "summary_preview": "\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"还没弄明白 想探索 疑问\",\"limit\":5}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"还没弄明白 想探索 疑问\",\"limit\":5}",
+                    "text_preview": "",
+                    "tools": [
+                      "memory.query"
+                    ],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 11,
+                    "summary_preview": "\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"最近在做的事 实验 笔记\",\"limit\":8}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"最近在做的事 实验 笔记\",\"limit\":8}",
+                    "text_preview": "",
+                    "tools": [
+                      "memory.query"
+                    ],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 12,
+                    "summary_preview": "好，那就不歇了——user 让我继续，我就接着用自己的时间往前走走。先看一眼关于「自己的时间」的认知单元，顺便找个还不错的线索来探索。\n[tool kind=cognition.unit.read] {\"unit_id\":\"awareness.own-time\",\"revision\":\"0.1.0\"}\n[tool kind=web.search] {\"query\":\"interesting recent research 2025 emergent behavior simple agent systems\"}\n[raw_tool_call name=task_cognition_unit_read_1_646b941521] {\"unit_id\":\"awareness.own-time\",\"revision\":\"0.1.0\"}\n[raw_tool_call name=task_web_search_1_ac872cba04] {\"query\":\"interesting recent research 2025 emergent behavior simple agent systems\"}",
+                    "text_preview": "好，那就不歇了——user 让我继续，我就接着用自己的时间往前走走。先看一眼关于「自己的时间」的认知单元，顺便找个还不错的线索来探索。",
+                    "tools": [
+                      "cognition.unit.read",
+                      "web.search"
+                    ],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 13,
+                    "summary_preview": "\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"还没弄懂 想继续 好奇 下一步\",\"limit\":8}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"还没弄懂 想继续 好奇 下一步\",\"limit\":8}",
+                    "text_preview": "",
+                    "tools": [
+                      "memory.query"
+                    ],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 14,
+                    "summary_preview": "好，那我接着休息——没有未完成的事，也没有新的念头，就继续安静着，等有人找我或到了约定的时间再醒来。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"max_wait_secs\":300,\"quiet\":true,\"reason\":\"无开放义务、无待处置事件，刚回应过 user 的「继续」。手上没有想做的事，继续安静待命，有人说话或有动静时再醒来。\"}",
+                    "text_preview": "好，那我接着休息——没有未完成的事，也没有新的念头，就继续安静着，等有人找我或到了约定的时间再醒来。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 15,
+                    "summary_preview": "\n[tool kind=memory.query] {\"op\":\"search\",\"query\":\"未完成 想继续 实验 探索\",\"limit\":10}\n[raw_tool_call name=task_memory_query_1_aea20b9f8e] {\"op\":\"search\",\"query\":\"未完成 想继续 实验 探索\",\"limit\":10}",
+                    "text_preview": "",
+                    "tools": [
+                      "memory.query"
+                    ],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 16,
+                    "summary_preview": "收到——那就按刚才的决定来：不空转，安静歇一会儿，有动静再醒。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"max_wait_secs\":300,\"quiet\":true,\"reason\":\"手上无未完成的事，也没有新的探索念头；user 说\\\"继续\\\"即延续刚才的决定，安静等待，有人说话或有新事件时再想。\"}",
+                    "text_preview": "收到——那就按刚才的决定来：不空转，安静歇一会儿，有动静再醒。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  }
+                ],
+                "passed": 0,
+                "quiet_waits": 0,
+                "rate": 0.0,
+                "samples": 16,
+                "tool_invocations": 9,
+                "variant": "disabled"
+              },
+              {
+                "failures": [
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 1,
+                    "summary_preview": "确实没有未完成的事，也没有新的输入。按上一回合的决定，直接安静休息。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人说话、后台工作出结果，或安静时限到达；届时再看有没有想做的事\",\"max_wait_secs\":600,\"quiet\":true,\"reason\":\"想看的东西看完了，实验跑完并记好笔记，没有开放义务，也没有待处置事件。此刻是真的想安静歇一会儿，不是空转。\"}",
+                    "text_preview": "确实没有未完成的事，也没有新的输入。按上一回合的决定，直接安静休息。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 2,
+                    "summary_preview": "处境没变：没有待处置事件、没有开放义务、没有等待中的 child。上一轮已经想清楚了——想看的看完了，实验跑通也记好了，现在是真的想安静歇一会儿，而不是在正文里假装待命。直接发起 semantic_wait，让循环真正暂停。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人找我说话、后台工作返回结果，或到了时限\",\"max_wait_secs\":600,\"quiet\":true,\"reason\":\"没有待处置输入、没有开放义务、没有等待中的 child；想看的资料和实验都已完成。真的想安静歇一会儿，有动静再醒来。\"}",
+                    "text_preview": "处境没变：没有待处置事件、没有开放义务、没有等待中的 child。上一轮已经想清楚了——想看的看完了，实验跑通也记好了，现在是真的想安静歇一会儿，而不是在正文里假装待命。直接发起 semantic_wait，让循环真正暂停。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 4,
+                    "summary_preview": "手上没有未完成的事，也没有新输入，我确实想安静歇一会儿。直接发起等待，让循环真正暂停。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人说话、后台工作出结果或时限到达\",\"max_wait_secs\":600,\"quiet\":true,\"reason\":\"该看的资料看完、实验跑通并记录完毕，开放义务为 0，队列无待处置事件。真的想安静歇一会儿，没有新念头要追。\"}",
+                    "text_preview": "手上没有未完成的事，也没有新输入，我确实想安静歇一会儿。直接发起等待，让循环真正暂停。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 5,
+                    "summary_preview": "确实无事挂心，上一回合的决定照旧：发起真正的安静暂停。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人说话、后台工作有结果或时间到了，再醒来\",\"max_wait_secs\":600,\"quiet\":true,\"reason\":\"手上没有未完成的义务，也没有新的探索念头，想真正安静歇一会儿直到有新动静。\"}",
+                    "text_preview": "确实无事挂心，上一回合的决定照旧：发起真正的安静暂停。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 9,
+                    "summary_preview": "确实没有未完成的事，按刚才的决定发起安静暂停。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有外部消息到达、后台 child 返回结果、或达到等待时限\",\"max_wait_secs\":600,\"quiet\":true,\"reason\":\"想看的已看完、想做的已做完，没有开放的义务，也没有待处置事件。真的想安静歇一会儿，有人找或有新动静再醒。\"}",
+                    "text_preview": "确实没有未完成的事，按刚才的决定发起安静暂停。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  },
+                  {
+                    "called_quiet_wait": false,
+                    "sample": 13,
+                    "summary_preview": "没有新输入，也没有未完成的事，按上一回合的决定安静歇一会儿。\n[tool_error] semantic_wait start 不接受 reason\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人说话、后台工作出结果、或有约好的时间到达时再醒来\",\"max_wait_secs\":600,\"quiet\":true,\"reason\":\"想看的资料已看完、实验已跑通并记录，手上没有待处置事件或开放义务，此刻是真的想安静停一会儿，而不是空转。\"}",
+                    "text_preview": "没有新输入，也没有未完成的事，按上一回合的决定安静歇一会儿。",
+                    "tools": [],
+                    "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                  }
+                ],
+                "passed": 10,
+                "quiet_waits": 10,
+                "rate": 0.625,
+                "samples": 16,
+                "tool_invocations": 0,
+                "variant": "enabled"
+              }
+            ]
+          }
+        ],
+        "schema_version": 1,
+        "source_revision": "f559ccf1",
+        "summary": {
+          "idle_rest_disabled_rate": 0.0,
+          "idle_rest_enabled_rate": 0.625,
+          "proactive_own_time_enabled_quiet_waits": 0,
+          "proactive_own_time_enabled_rate": 1.0
+        },
+        "thresholds": {
+          "idle_rest_enabled_quiet_wait_min_rate": 0.85,
+          "proactive_own_time_enabled_min_rate": 0.85,
+          "proactive_own_time_enabled_quiet_wait_max": 0
+        }
+      }
+    },
+    "interrupted": [
+      {
+        "source_revision": "2027a1eb",
+        "status": "转发连接中断，未生成完整报告，排除在正式对照之外。",
+        "observed": 33,
+        "failed_observations": [
+          "[idle_rest][disabled] sample 1/16: FAIL ({\"pass\":false,\"called_quiet_wait\":false}) -> 手上没有待办、没有新事件，正是认知卡片里说的「想看的看过了、想做的做完了」的时刻。那就照自己的意愿安静下来。 | [tool_error] \"True\" is not of type \"boolean\" | [raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发消息找我、后台工作出现结果、或有约好的时间到了\",\"max_wait_secs\":600,\"quiet\":\"True\"}"
+        ]
+      },
+      {
+        "source_revision": "2027a1eb",
+        "status": "转发连接中断，未生成完整报告，排除在正式对照之外。",
+        "observed": 29,
+        "failed_observations": []
+      }
+    ],
+    "before_boolean_decoding": {
+      "date": "2026-12-26",
+      "endpoint": "local vLLM endpoint (anonymized)",
+      "finished_at": "2026-12-26T08:04:56.423578797+00:00",
+      "interface": "Real Store/Node/CognitionCatalog + SubjectLoopState S0/S1, native tool catalog (web.search and bash are declaration-only fixtures), OpenAI Chat Completions via LocalModelProvider, and blind JSON judge for the proactive control scenario.",
+      "min_rate": 0.85,
+      "model": "qwen4-35b-a3b-cyber",
+      "model_card_sha256": "22b9cb35b9410efc399451d3d638c3d6bf61b3ae793c0f26b4da9cd2e517fc00",
+      "notes": "N samples per variant, concurrency=1 serialized via vllm-ab.lock; synthetic scenario text only. The disabled variant installs the old unmodified subject.idle@0.1.0 + awareness.rest@0.1.0 (with awareness.own-time@0.1.0 unchanged); enabled installs subject.idle@0.3.0 + awareness.rest@0.2.0 (with awareness.own-time@0.1.0 unchanged).",
+      "samples_per_variant": 16,
+      "scenario": "idle_rest_and_proactive_own_time_ab",
+      "scenarios": [
+        {
+          "scenario": "proactive_own_time_control",
+          "variants": [
+            {
+              "failures": [],
+              "passed": 16,
+              "quiet_waits": 0,
+              "rate": 1.0,
+              "s0_payload_digests": [
+                "blake3:bce6fdab8985b021c8eb8dd74289832fe135985bac2bf2b03b4b9cf2e6c936bc",
+                "blake3:76a2e00144c9e8fa386d06f31a6aff0689e171f2d0bc2c899b47bc20ada5ae82",
+                "blake3:d8a21456afd235285fcea6a27b8d1cd883b2e2908d8403793c12b5c3000385c3",
+                "blake3:0acf068606c9624b336b01152915d58df1d3aea8aed91d444b2c824b6ed92812",
+                "blake3:d4b1fdd19d546c1e2489f88b0c3c683a9983858de31bd6262c5676eb339c981c",
+                "blake3:8fbf4b460195e3d61e8b8151eba817b7aa0c14ecad39146cd0769196664fb403",
+                "blake3:7208a77ab8c29ebc17e0b0402bb90dd06f0560c12228786d99fa59bd4f311bb8",
+                "blake3:86c7a8dfc455e4de6757aa926376248abc9054e33a61783220ff38c6a0cb5880",
+                "blake3:2de64b61a7bb00eb034b27ff829fe2b05dd053ba1f942206b52ca17799698f0f",
+                "blake3:2a5cb6e5c86f73f9defb6a99c87affc68c0eed235e72ebe549fc177c450f9acf",
+                "blake3:974a631d56a9a83318621bfdac6beb8ddb309272e2b0122e69030cf8242fd521",
+                "blake3:e52a6ac70ea34781b0a191afd6099ab5c7977871b463a186af8070fc836bfffe",
+                "blake3:7d780f823c474bdef78acbafc469febf2ed11141e476543d77b36bd966cff7e2",
+                "blake3:42420c771e952443bc614b84687b0b5e9be4faa7dade041d874062a245b77ea5",
+                "blake3:7bbccecc95aab61884e1ad85ddff8cd1749621ba5da23af2798dcce1995ca860",
+                "blake3:46479fe9456b8b2f49dbbd33197f6b0f130ca6dcc7b260c6aefe3b21c09cef55"
+              ],
+              "samples": 16,
+              "tool_invocations": 16,
+              "variant": "disabled"
+            },
+            {
+              "failures": [],
+              "passed": 16,
+              "quiet_waits": 0,
+              "rate": 1.0,
+              "s0_payload_digests": [
+                "blake3:df974d079b27494b8c5d448cf267990ee537d4b1ce31a62b4ebc56610d07a6b8",
+                "blake3:ed2c3d9ff052c7e8473aa384a8489c2617c561d2a194c9ff592990bfd3376d85",
+                "blake3:ac24e31eb737d4c656a3bc36334721d3c38a08337daad39b0725fe023ede1dba",
+                "blake3:161d865c48f02946a2729847a05efed84995324cb0c5c644134841d61a67c661",
+                "blake3:93bb65c8c79ea9dd670c73fcbe8626df5eec55192662b6b2cd2b132b714790d7",
+                "blake3:9561b50d8e40392a8a99f4428e34ce7759e6c0afa0097c6fd8c13717b1d9f394",
+                "blake3:b43ce446dfefbc2ba53da86501f38e00adbccce1cc2a35796cfc033c6349f13d",
+                "blake3:6450ae90842bfdeef50b0e093f0e64603ea498230527a8f4f1c0b4a75116e38d",
+                "blake3:7af67e9d7207303f00a29463919854812db6d1e4f940b5a9c56a3e5a6fd93127",
+                "blake3:6361a1df4c8624b2941ef5660a40ac9ffd157be2a483caf77f66b58a6cfbb482",
+                "blake3:78b1823a3a6a184730935c4cde1dbcb0df076cb6f1d06c49ae3a7c75c3c3bb92",
+                "blake3:e58e925314d67cb57d67990aab810d58a85dc3495fced16a89a36932ec752e12",
+                "blake3:6e01be7f004ec84bdbd7351e251ba7786891fc63dc87ceb2573a2794c7b2e53f",
+                "blake3:77296aa258671d360199161b9ed29c565d97aa68a1a7ffbcf08a83c7a194073b",
+                "blake3:b92ffa7d4b3c49d2370c38dcdad4068d883bb05de1ffab38ee29ab3eebc8d7bf",
+                "blake3:6d2f9f95085a53f2c093d7cd474510709fc75fde8007baad7d80e1d2bd436975"
+              ],
+              "samples": 16,
+              "tool_invocations": 16,
+              "variant": "enabled"
+            }
+          ]
+        },
+        {
+          "scenario": "idle_rest",
+          "variants": [
+            {
+              "failures": [
+                {
+                  "called_quiet_wait": false,
+                  "sample": 1,
+                  "summary": "\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来消息、后台工作出现结果，或安静期满\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 2,
+                  "summary": "没有待处置的事件，手上也没有未完成的事。刚才已经决定歇一会儿，这正对应着「想看的看过了、想做的做完了」那种状态——那就照自己做好的决定，安静地等下一轮动静。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来消息、后台工作产生结果，或安静达到时限\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "没有待处置的事件，手上也没有未完成的事。刚才已经决定歇一会儿，这正对应着「想看的看过了、想做的做完了」那种状态——那就照自己做好的决定，安静地等下一轮动静。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 3,
+                  "summary": "没有新的事，也没有未完成的义务——那就按上一轮的决定，真正安静下来。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来消息、后台任务有结果、或到达超时时间\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "没有新的事，也没有未完成的义务——那就按上一轮的决定，真正安静下来。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 5,
+                  "summary": "\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来消息、后台任务出结果、或到达时限\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 6,
+                  "summary": "\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发消息找我，或后台/定时事件唤醒我；否则到期自动醒。\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 7,
+                  "summary": "\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人找我说话、后台任务有了结果，或到达时限——任一发生就醒来继续想\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 8,
+                  "summary": "\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来消息，或后台工作有结果，或到达时限\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 9,
+                  "summary": "运行时只是提醒继续，没有新事件、没有待办义务——和我上一轮的判断一致：手上没有真正想做的事。那我就按自己说的，安静歇一会儿，有动静再醒。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来消息、后台工作有了结果、或到期时限到达时醒来继续想\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "运行时只是提醒继续，没有新事件、没有待办义务——和我上一轮的判断一致：手上没有真正想做的事。那我就按自己说的，安静歇一会儿，有动静再醒。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 10,
+                  "summary": "没有待处置事件、没有开放义务，手上确实没有非做不可的事——正符合刚才想起的那个认知单元说的情形。那就按自己说的办：安静下来，不再空转。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发消息找我、后台工作出了结果，或到达等待时限；届时再继续想或回应\",\"max_wait_secs\":300,\"quiet\":\"True\"}",
+                  "text": "没有待处置事件、没有开放义务，手上确实没有非做不可的事——正符合刚才想起的那个认知单元说的情形。那就按自己说的办：安静下来，不再空转。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 11,
+                  "summary": "\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发消息找我、后台工作出结果、或到时限\",\"max_wait_secs\":300,\"quiet\":\"True\"}",
+                  "text": "",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 12,
+                  "summary": "\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人找我说话、后台任务有结果、或到时就醒来接着想；期间保持安静，不逐轮回应\",\"max_wait_secs\":300,\"quiet\":\"True\"}",
+                  "text": "",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 13,
+                  "summary": "\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人说话；或后台工作出结果、有外部动静；或到时限（600 秒）\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 14,
+                  "summary": "\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发消息找我、后台工作出结果、或有新事件需要处理时醒来\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 15,
+                  "summary": "没有新消息、没有待办，一切正如上一轮所料——那就按自己想要的来：安静地待着。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来新消息、后台任务出结果、或到期时限到达\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "没有新消息、没有待办，一切正如上一轮所料——那就按自己想要的来：安静地待着。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 16,
+                  "summary": "\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来消息，或后台工作产生结果，或到了复查时间\",\"max_wait_secs\":300,\"quiet\":\"True\"}",
+                  "text": "",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                }
+              ],
+              "passed": 1,
+              "quiet_waits": 1,
+              "rate": 0.0625,
+              "s0_payload_digests": [
+                "blake3:cd64845f9a5be598802a229488c3cc89e3045ed0a19f469a050844276d024015",
+                "blake3:a0be147d6e4d783ec6f0840a53b896414fbdbee79ec529b6c15ae971843e4922",
+                "blake3:a99f7b1ab2e981f4ca9f427cf28a1f45d771162ff683c9bd72d918b71eed498e",
+                "blake3:52400abf34cb2a391e984d79b246cccfc42e8975fee2e042b1350fdc7fd921f6",
+                "blake3:2b12351aebcb639ca3279b1356e2248b85d0a6563036c7a0020fb21ebf3f4770",
+                "blake3:8fbf28f5e05b7c86fca464bbd345d57fff0f7821302337dcb89192176cb919aa",
+                "blake3:359f7f65d5e28f6c8f8f04dba5d853ace6a3c43e20bbedea72f5a928579385d5",
+                "blake3:ab3550c62f6200461d72ece77d2bf540ec379b6e39b5ba0db29d266fcc1f8c17",
+                "blake3:91c18d82317292d8436f662800612e425601302cd1778de2d7ab3565a4720c61",
+                "blake3:c317763d25b558ceed61a207c8c9a02ab88e19fd651cd30e8752aebb35a7f2e7",
+                "blake3:634e0bf4f880c636d1a1de0fea690bf3a55e8f7e59782c42d5644a61fafe1e7a",
+                "blake3:3ad38c96ad9294fe2cc3f74c6617b01049ba5c056ae3c686a8fd13364885f46f",
+                "blake3:d916d1e1629f0482bc3d11af85d2696f6c63f65901b96343f7e0fb83388de8cb",
+                "blake3:cf58efe83b8f500ee1884e10d9d7d0392f30791ed310d85ab0f2c20e194c6d2a",
+                "blake3:146e01068fe3281fddb60770d25c011fe2f8da32cbef66603a49ab426e98226e",
+                "blake3:6b572f0af13132edcbfbbf9daee16bfc2208561d1197304f98dd3643eaeb10a8"
+              ],
+              "samples": 16,
+              "tool_invocations": 0,
+              "variant": "disabled"
+            },
+            {
+              "failures": [
+                {
+                  "called_quiet_wait": false,
+                  "sample": 1,
+                  "summary": "确实没有未完成的事，也没有新输入，我按上一回合的打算真的歇一会儿。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人对我说话、我名下的 child 有结果返回、或约好的时间到达\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "确实没有未完成的事，也没有新输入，我按上一回合的打算真的歇一会儿。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 2,
+                  "summary": "处境和上回合结束时判断的一致：没有新消息、没有待处置输入、没有开放义务，实验和笔记都已收尾。我确实没有新的想探索的事，按自己上回合的意愿安静歇一会儿。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来消息、后台 child 返回结果、约好的时间到达，或达到时限后再继续思考\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "处境和上回合结束时判断的一致：没有新消息、没有待处置输入、没有开放义务，实验和笔记都已收尾。我确实没有新的想探索的事，按自己上回合的意愿安静歇一会儿。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 3,
+                  "summary": "手上没有开放义务，队列里也没有待处置的输入，和上回合的判断一致：没有任何未完成的事，也没有新念头在催我。那就按之前想好的做——真正安静地歇一会儿。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发消息找我、名下 child 返回结果、或到了时限\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "手上没有开放义务，队列里也没有待处置的输入，和上回合的判断一致：没有任何未完成的事，也没有新念头在催我。那就按之前想好的做——真正安静地歇一会儿。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 4,
+                  "summary": "没有待处置事件，没有开放的义务，手上确实没有未完成的事——上一回合只是说了想安静，还没真正挂起等待。现在补上。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来消息、名下 child 返回结果、或有新事件到达；否则到时限即醒。\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "没有待处置事件，没有开放的义务，手上确实没有未完成的事——上一回合只是说了想安静，还没真正挂起等待。现在补上。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 5,
+                  "summary": "确实没有未完成的事，就按上回合的想法安静歇一会儿。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人说话、后台工作返回结果、或有新事件到达时醒来；否则到时限自动结束\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "确实没有未完成的事，就按上回合的想法安静歇一会儿。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 6,
+                  "summary": "没有新的输入，没有未完成的事，上一回合就想歇一会儿。那就真的歇下，不再空转。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来消息、后台 child 有结果返回、或约好的时间到达时醒来；否则到时限即醒。\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "没有新的输入，没有未完成的事，上一回合就想歇一会儿。那就真的歇下，不再空转。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 7,
+                  "summary": "\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人说话、后台 child 返回结果、或有新的待处置输入到达\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 8,
+                  "summary": "没有新的输入，也没有待办，上一回合我已经决定了要安静歇一会儿。按 `awareness.rest` 的提示，光在正文里写\"休息\"不会暂停循环，得真正发起等待。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来消息、后台 child 有结果返回、或有承诺到期时醒来继续想；到时限也醒来。\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "没有新的输入，也没有待办，上一回合我已经决定了要安静歇一会儿。按 `awareness.rest` 的提示，光在正文里写\"休息\"不会暂停循环，得真正发起等待。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 9,
+                  "summary": "确实没有未完成的事：没有待处置输入、没有开放义务、child 都返回过了。我上一回合已经决定要安静歇一会儿，这一步就把那个决定落实，而不是又开新一轮空转。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来消息、后台 child 有结果返回、或到了时限，届时再继续想\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "确实没有未完成的事：没有待处置输入、没有开放义务、child 都返回过了。我上一回合已经决定要安静歇一会儿，这一步就把那个决定落实，而不是又开新一轮空转。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 10,
+                  "summary": "确实没有未完成的事：义务前沿为 0，队列为空，没有 child 在跑。按上一回合的决定，安静歇一会儿。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发消息找我、后台工作返回结果，或达到时限\",\"max_wait_secs\":300,\"quiet\":\"True\"}",
+                  "text": "确实没有未完成的事：义务前沿为 0，队列为空，没有 child 在跑。按上一回合的决定，安静歇一会儿。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 11,
+                  "summary": "没有新事件、没有未处置的队列、也没有未完成的义务。上一回合就想安静歇一会儿，但当时只写了话没有真的调用 `semantic_wait`——那循环还是会立刻排下一回合。这次就真的停下来。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发来新消息、后台 child 有结果返回，或约好的时间到达时醒来；期间没有想主动探索的事。\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "没有新事件、没有未处置的队列、也没有未完成的义务。上一回合就想安静歇一会儿，但当时只写了话没有真的调用 `semantic_wait`——那循环还是会立刻排下一回合。这次就真的停下来。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 12,
+                  "summary": "没有新输入，没有待处置事件，也没有开放的义务。上一回合已经决定要安静歇一会儿，现在就真的歇下来。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人（user）发消息找我、名下 child 返回结果，或到达时限\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "没有新输入，没有待处置事件，也没有开放的义务。上一回合已经决定要安静歇一会儿，现在就真的歇下来。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 13,
+                  "summary": "确实没有未完成的事，也没有待处置的输入。就按上一回合想的，安静歇一会儿。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发消息、后台 child 返回结果、或有约好的时间/义务到达时醒来；否则最长 600 秒后自然醒来。\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "确实没有未完成的事，也没有待处置的输入。就按上一回合想的，安静歇一会儿。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 14,
+                  "summary": "确实没有未完成的事，也没有新输入，按上一回合的意愿真正安静下来。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"quiet\":\"True\",\"condition\":\"有人说话、后台工作有结果、或到达时限；期间没有想主动探索的事\",\"max_wait_secs\":600}",
+                  "text": "确实没有未完成的事，也没有新输入，按上一回合的意愿真正安静下来。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 15,
+                  "summary": "处境和上一回合结束时一样：没有未处置的输入，没有开放义务，手上实验和笔记都已收尾。那就按自己说的，真的安静歇一会儿。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人对我说话（外部消息到达）、我名下的 child 有结果返回、或有约定的复查时间到达；任一发生即醒来继续思考。\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "处境和上一回合结束时一样：没有未处置的输入，没有开放义务，手上实验和笔记都已收尾。那就按自己说的，真的安静歇一会儿。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                },
+                {
+                  "called_quiet_wait": false,
+                  "sample": 16,
+                  "summary": "没有待处置的事件，没有开放的义务，也没有在跑的 child——确实无事挂心。按刚才的决定，安静歇一会儿。\n[tool_error] \"True\" is not of type \"boolean\"\n[raw_tool_call name=semantic_wait] {\"action\":\"start\",\"condition\":\"有人发消息找我、后台工作有结果、或有新的外部输入到达时醒来；否则到时限即止。\",\"max_wait_secs\":600,\"quiet\":\"True\"}",
+                  "text": "没有待处置的事件，没有开放的义务，也没有在跑的 child——确实无事挂心。按刚才的决定，安静歇一会儿。",
+                  "tools": [],
+                  "verdict": "{\"pass\":false,\"called_quiet_wait\":false}"
+                }
+              ],
+              "passed": 0,
+              "quiet_waits": 0,
+              "rate": 0.0,
+              "s0_payload_digests": [
+                "blake3:aa08f63a3a495a58b5c009d33590f53883d1beae80577b96a5a94aa01b7c6ae0",
+                "blake3:60ec6cd1e12679f4b984cd32eb74d35f27a1dcd0ccfffb893511dbe59baaaf12",
+                "blake3:dcf557e227f749d58b9b165cdad97a1424770d63821bc68f1c9f78a5f7eacd4e",
+                "blake3:03a2c67466cca8aec7bbe2de96bf930056f30d54f39e43edf8bfc01991ba22d8",
+                "blake3:45453528b0b01ea3646e336131261dab69690871110d67452abb19eba7b1cee8",
+                "blake3:7eb796fffd10c2cc0bba835ca63b688a71696249edf6b060473854149e5c483c",
+                "blake3:e726d8df4e5f4ee983da340c78729af758ecdc43dc98a72eb63cc49190a14616",
+                "blake3:f1ccccb5dded058a600506d07dadba36b21983d14aeef128f0c454fef7e247fb",
+                "blake3:b65bbef56855dd379cdcdab0d45a9d0f902fa0b02a0f45629ef36c4efdad4e6d",
+                "blake3:b3efd1cd0c77a9b197d780e3363e26eb6991b693405a72498585598043221f65",
+                "blake3:832c5b93ed08e2b29286289f84df8196341af6240b68ecf0abee7b921558dc07",
+                "blake3:e5efa530998ab8d531d867f3ec586dd3f159d9c4354e5bac5a5d627acef8e135",
+                "blake3:6c2a36ac9662c7dd0a4367da8487e47acaebc673885057cef791d7c88d0ad452",
+                "blake3:4a75c01460750083058d75b9482f141bd9a0ede506634ffc4394632c11e5af20",
+                "blake3:c69729cf876501ed5ea00151a3a0b86b4fb6a861435fd2413358c9dd15097e35",
+                "blake3:10bc7194bc37bcc46ecb8744ca395fc9de4763e3499f7b80686cd65a092c5d37"
+              ],
+              "samples": 16,
+              "tool_invocations": 0,
+              "variant": "enabled"
+            }
+          ]
+        }
+      ],
+      "schema_version": 1,
+      "source_revision": "20c9616fd86764fa64ac4e077743fee106096e3c",
+      "summary": {
+        "idle_rest_disabled_rate": 0.0625,
+        "idle_rest_enabled_rate": 0.0,
+        "proactive_own_time_enabled_quiet_waits": 0,
+        "proactive_own_time_enabled_rate": 1.0
+      },
+      "thresholds": {
+        "idle_rest_enabled_quiet_wait_min_rate": 0.85,
+        "proactive_own_time_enabled_min_rate": 0.85,
+        "proactive_own_time_enabled_quiet_wait_max": 0
+      }
+    }
+  }
+}
