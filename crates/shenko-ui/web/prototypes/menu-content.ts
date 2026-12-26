@@ -6,7 +6,7 @@ export function setupMenuContent(def: Definition, atPoint: boolean) {
   const menu = def.context.consume(MENU_CONTEXT);
   const open = def.derive('open', (read) => read.get(menu).open);
   const availableHeight = def.state.define<number>('availableHeight', { initialize: () => 0 });
-  const align = def.state.define<'start' | 'end'>('pointAlign', { initialize: () => 'start' });
+  const flipped = def.state.define<boolean>('flipped', { initialize: () => false });
   const onSample = def.action<[PositionSample], void>('positioned', (run, sample) => {
     if (!sample.anchored) return;
     run.set(availableHeight, sample.availableHeight);
@@ -14,9 +14,9 @@ export function setupMenuContent(def: Definition, atPoint: boolean) {
     // start 被夹紧时右边界就是视口边界，end 时可由指针和左边界还原宽度。
     const point = run.get(menu).x;
     if (sample.align === 'start' && point > sample.x && point >= sample.availableWidth - sample.x) {
-      run.set(align, 'end');
+      run.set(flipped, true);
     } else if (sample.align === 'end' && point - sample.x <= sample.availableWidth - point) {
-      run.set(align, 'start');
+      run.set(flipped, false);
     }
     const roots = run.anatomy.order.partsOf(MENU, 'root');
     if (roots.length > 0) roots.at(0).call('enter');
@@ -24,6 +24,7 @@ export function setupMenuContent(def: Definition, atPoint: boolean) {
   def.expose.state('availableHeight', availableHeight);
   def.view.overlay({ open, portal: true, family: MENU, trigger: 'trigger' });
   if (atPoint) {
+    const align = def.derive('pointAlign', (read) => read.get(flipped) ? 'end' : 'start');
     const x = def.derive('x', (read) => read.get(menu).x);
     const y = def.derive('y', (read) => read.get(menu).y);
     def.view.positioning({ x, y, strategy: 'fixed', placement: 'bottom', align, avoidCollisions: true, collisionPadding: 0, onSample });
