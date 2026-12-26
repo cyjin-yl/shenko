@@ -553,8 +553,9 @@ fn recorded_status(id: EntityId, facts: &shenko_store::intents::SubjectCallEvide
     }
     // X11: an explicitly acknowledged unknown external effect exits mandatory
     // retention as `AcknowledgedUnknown` without rewriting `OperationRecord`.
-    // If definite E1 evidence later resolves the operation, fall through so
-    // the window ledger observes the transition and rehydrates.
+    // If definite E1 evidence later resolves the operation with definite
+    // effect (`Complete` or `None`), project that terminal truth directly
+    // instead of keeping it stuck in `Unknown` or `Pending`.
     if facts.dispatch_state == "acknowledged" {
         if let Some(operation) = &facts.operation
             && operation.task_id == id
@@ -565,6 +566,27 @@ fn recorded_status(id: EntityId, facts: &shenko_store::intents::SubjectCallEvide
                 operation.outcome_conflict,
                 operation.effect_status,
             );
+            let definite_effect = matches!(
+                operation.effect_status,
+                shenko_types::operation::EffectStatus::Complete
+                    | shenko_types::operation::EffectStatus::None
+            );
+            if op_status.is_resolved() && definite_effect {
+                if facts.kind == "publication" {
+                    return op_status;
+                }
+                if facts.kind == "delegation"
+                    && (!facts.in_active_branch
+                        || (facts.task_state.as_deref() == Some("terminal")
+                            && facts.task_result.as_ref().is_some_and(|result| {
+                                result.task_id == id
+                                    && result.operation_id == operation.operation_id
+                                    && Some(result.task_revision.0) == facts.task_revision
+                            })))
+                {
+                    return op_status;
+                }
+            }
             if op_status == CallStatus::Unknown
                 && facts.latest_reconciliation_state.as_deref() == Some("acknowledged_unknown")
             {
@@ -590,6 +612,42 @@ fn recorded_status(id: EntityId, facts: &shenko_store::intents::SubjectCallEvide
         );
         if op_status.is_resolved() {
             return op_status;
+        }
+    }
+    // A restart or reconciliation pass may leave `subject_intents.state` at
+    // `unknown` even after durable E1 evidence resolved `operations` with
+    // definite effect (`Complete` or `None`). Honor the durable E1 proof so
+    // already-settled operations never accumulate as stale `Unknown` entries,
+    // while keeping `Partial`/`Unknown`/conflicting outcomes strictly Unknown.
+    if facts.dispatch_state == "unknown"
+        && let Some(operation) = &facts.operation
+        && operation.task_id == id
+    {
+        let op_status = CallStatus::from_operation(
+            operation.state,
+            operation.outcome,
+            operation.outcome_conflict,
+            operation.effect_status,
+        );
+        let definite_effect = matches!(
+            operation.effect_status,
+            shenko_types::operation::EffectStatus::Complete
+                | shenko_types::operation::EffectStatus::None
+        );
+        if op_status.is_resolved() && definite_effect {
+            if facts.kind == "publication" {
+                return op_status;
+            }
+            if facts.kind == "delegation"
+                && facts.task_state.as_deref() == Some("terminal")
+                && facts.task_result.as_ref().is_some_and(|result| {
+                    result.task_id == id
+                        && result.operation_id == operation.operation_id
+                        && Some(result.task_revision.0) == facts.task_revision
+                })
+            {
+                return op_status;
+            }
         }
     }
     if matches!(facts.dispatch_state.as_str(), "unknown" | "blocked") {
@@ -1808,5 +1866,169 @@ mod projection_index_tests {
         let evaluated = index.restore_ids_evaluated;
         index.restore_spans(599, CallBaseline::new(window, generation, &baseline));
         assert_eq!(index.restore_ids_evaluated, evaluated, "a steady head compares nothing again");
+    }
+
+    #[test]
+    fn e1_resolved_operation_clears_stale_unknown_and_acknowledged_while_preserving_uncertain() {
+        use shenko_types::commit::CommitRef;
+        use shenko_types::ids::{LedgerSeq, RecordRevision, TaskRevision};
+        use shenko_types::object::{ArtifactRef, Digest, ObjectRef, SchemaRef, VersionRef};
+        use shenko_types::operation::{
+            AuthorityRef, EffectStatus, OperationContractRef, OperationOutcome, OperationRecord,
+            OperationState,
+        };
+        use shenko_types::task::{TaskOutcome, TaskResult};
+
+        let id = EntityId::new();
+        let obj_ref = || ObjectRef {
+            locator: "cas://in".into(),
+            digest: Digest::blake3(b"in"),
+            bytes: 2,
+            media_type: "application/octet-stream".into(),
+            store_namespace: "test".into(),
+            codec: SchemaRef {
+                name: "test".into(),
+                major: 1,
+                digest: Digest::blake3(b"test-schema"),
+            },
+        };
+        let reader_ref = VersionRef {
+            artifact: ArtifactRef {
+                digest: Digest::blake3(b"reader"),
+                locator: "builtin://reader".into(),
+            },
+            symbol: "reader".into(),
+            schema: SchemaRef {
+                name: "reader".into(),
+                major: 1,
+                digest: Digest::blake3(b"reader-schema"),
+            },
+        };
+        let make_op = |state, outcome, conflict, effect| OperationRecord {
+            record_schema_version: 1,
+            operation_id: id,
+            record_revision: RecordRevision(1),
+            task_id: id,
+            logical_key: "k".into(),
+            operation_name: "send".into(),
+            input_schema_version: 1,
+            output_schema_version: 1,
+            final_input_ref: obj_ref(),
+            input_digest: Digest::blake3(b"in"),
+            contract_ref: OperationContractRef {
+                plugin_id: EntityId::nil(),
+                artifact_digest: Digest::blake3(b"a"),
+                contract_digest: Digest::blake3(b"c"),
+                receipt_reader_ref: reader_ref.clone(),
+            },
+            resource_bindings_ref: obj_ref(),
+            authority_ref: AuthorityRef {
+                delegation_id: id,
+                delegation_revision: RecordRevision(1),
+                decision_ref: id,
+            },
+            acceptance_predicate_ref: obj_ref(),
+            retry_contract_ref: obj_ref(),
+            checkpoint_scope_ref: None,
+            state,
+            outcome,
+            outcome_conflict: conflict,
+            effect_status: effect,
+            retry_of: None,
+            compensates: None,
+            possible_duplicate_of: vec![],
+            prepared_commit: CommitRef::new(EntityId::new(), LedgerSeq(1)),
+            evidence_through: Some(CommitRef::new(EntityId::new(), LedgerSeq(2))),
+        };
+        let make_facts = |kind: &str, dispatch_state: &str, op: Option<OperationRecord>, ack: bool, terminal: bool| {
+            let task_result = terminal.then(|| TaskResult {
+                schema_version: 1,
+                result_id: EntityId::new(),
+                task_id: id,
+                task_revision: TaskRevision(1),
+                task_record_revision: RecordRevision(1),
+                invocation_id: EntityId::new(),
+                operation_id: id,
+                receipt_id: EntityId::new(),
+                outcome: TaskOutcome::Succeeded,
+                result: None,
+                evidence_ref: obj_ref(),
+                commit_ref: CommitRef::new(EntityId::new(), LedgerSeq(3)),
+            });
+            shenko_store::intents::SubjectCallEvidence {
+                kind: kind.into(),
+                contract: "channel.publish/v1".into(),
+                dispatch_state: dispatch_state.into(),
+                result_ref: None,
+                task_state: Some(if terminal { "terminal" } else { "running" }.into()),
+                task_revision: Some(1),
+                task_aborted: false,
+                task_park: None,
+                has_any_operation: op.is_some(),
+                has_open_operation: false,
+                in_active_branch: true,
+                latest_reconciliation_state: ack.then(|| "acknowledged_unknown".into()),
+                memory_state: None,
+                operation: op,
+                task_result,
+            }
+        };
+
+        // K5: Definite E1 Resolved + Succeeded + Complete clears stale unknown & acknowledged.
+        let resolved_ok = make_op(
+            OperationState::Resolved,
+            Some(OperationOutcome::Succeeded),
+            false,
+            EffectStatus::Complete,
+        );
+        assert_eq!(
+            subject_status(id, &make_facts("publication", "unknown", Some(resolved_ok.clone()), false, false)),
+            CallStatus::Executed { ok: true }
+        );
+        assert_eq!(
+            subject_status(id, &make_facts("publication", "acknowledged", Some(resolved_ok.clone()), true, false)),
+            CallStatus::Executed { ok: true }
+        );
+
+        // K5: Definite E1 Resolved + Failed + None clears stale unknown as failure.
+        let resolved_fail = make_op(
+            OperationState::Resolved,
+            Some(OperationOutcome::Failed),
+            false,
+            EffectStatus::None,
+        );
+        assert_eq!(
+            subject_status(id, &make_facts("publication", "unknown", Some(resolved_fail), false, false)),
+            CallStatus::Executed { ok: false }
+        );
+
+        // K5: Uncertain outcomes (Reconciling, Partial, Unknown, conflict) MUST stay Unknown.
+        for uncertain in [
+            make_op(OperationState::Reconciling, None, false, EffectStatus::Unknown),
+            make_op(OperationState::Resolved, Some(OperationOutcome::Failed), false, EffectStatus::Partial),
+            make_op(OperationState::Resolved, Some(OperationOutcome::Succeeded), true, EffectStatus::Complete),
+        ] {
+            assert_eq!(
+                subject_status(id, &make_facts("publication", "unknown", Some(uncertain), false, false)),
+                CallStatus::Unknown
+            );
+        }
+
+        // X11 acknowledged unknown stays AcknowledgedUnknown until definite E1 resolves it.
+        let still_reconciling = make_op(OperationState::Reconciling, None, false, EffectStatus::Unknown);
+        assert_eq!(
+            subject_status(id, &make_facts("publication", "acknowledged", Some(still_reconciling), true, false)),
+            CallStatus::AcknowledgedUnknown
+        );
+
+        // Delegation with stale unknown intent clears ONLY when T2 is also terminal with matching TaskResult.
+        assert_eq!(
+            subject_status(id, &make_facts("delegation", "unknown", Some(resolved_ok.clone()), false, true)),
+            CallStatus::Executed { ok: true }
+        );
+        assert_eq!(
+            subject_status(id, &make_facts("delegation", "unknown", Some(resolved_ok), false, false)),
+            CallStatus::Unknown
+        );
     }
 }
