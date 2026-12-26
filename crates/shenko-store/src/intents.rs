@@ -33,6 +33,11 @@ CREATE TABLE IF NOT EXISTS subject_dispatch_owner(singleton INTEGER PRIMARY KEY 
 pub const RESOURCE_SHARE_CONTRACT: &str = "shenko.policy/resource-share/1";
 pub const TASK_CANCEL_CONTRACT: &str = "shenko.task-cancel/1";
 
+/// 冻结和 S1 核验使用同一授权身份，不能仅凭两个派生副本相等就接纳。
+pub fn model_child_reply_grant_id(task_id: EntityId, target_kind: &str) -> EntityId {
+    crate::derived_id("shenko.model-child.reply-grant", &[&task_id.to_string(), target_kind])
+}
+
 /// Read the selector identity without replacing any of the frozen transport,
 /// credential, revision or physical-resource fields. The broker owns the typed
 /// provider contract; Store compares the complete admitted JSON binding.
@@ -828,9 +833,13 @@ impl Store {
         // The outbound authority of a child is exactly what the delegator
         // granted in the authored control. The contract binds it to the
         // child's own task identity.
-        let granted = match (&spec.reply_grant, &intent.reply_grant) {
-            (None, None) => None,
+        match (&spec.reply_grant, &intent.reply_grant) {
+            (None, None) => {}
             (Some(grant), Some(bound)) => {
+                // 只有作者给出的账号自相矛盾才可自纠。派生授权错配须保留原步。
+                if contract_schema != 2 && grant.contradicts_target_account() {
+                    return Err(reject("reply_grant_mismatch"));
+                }
                 let granted_account = match contract_schema {
                     2 => grant
                         .account
@@ -838,8 +847,7 @@ impl Store {
                         .unwrap_or_else(|| grant.target.kind.clone()),
                     _ => grant.account_namespace().to_string(),
                 };
-                if (contract_schema != 2 && grant.contradicts_target_account())
-                    || bound.task_id != intent.intent_id
+                if bound.task_id != intent.intent_id
                     || bound.target_provider != grant.target.channel
                     || bound.target_account != granted_account
                     || bound.target_conversation != grant.target.id.to_string()
@@ -847,15 +855,14 @@ impl Store {
                     || bound.expires_at != grant.expires_at
                     || bound.reply_to_event_id
                         != grant.reply_to_event_id.unwrap_or_else(EntityId::nil)
-                    || bound.grant_id == EntityId::nil()
+                    || bound.grant_id != model_child_reply_grant_id(intent.intent_id, &grant.target.kind)
                 {
-                    return Err(reject("reply_grant_mismatch"));
+                    return Err(invalid());
                 }
-                Some(bound.clone())
             }
-            _ => return Err(reject("reply_grant_mismatch")),
-        };
-        let granted_value = serde_json::to_value(granted)?;
+            _ => return Err(invalid()),
+        }
+        let granted_value = serde_json::to_value(&intent.reply_grant)?;
         // The FrozenStepInput plan reader follows the Subject's coordinated
         // schema cutover (11 -> 12). This line moves with it.
         if !crate::store::admitted_input_plan_schema(
@@ -881,7 +888,6 @@ impl Store {
             || intent.budget_hint.as_ref().and_then(|budget| budget.max_tokens) != Some(spec.max_tokens)
             || intent.budget_hint.as_ref().and_then(|budget| budget.max_duration_secs).is_some()
             || !intent.capabilities.is_empty()
-            || serde_json::to_value(&intent.reply_grant)? != granted_value
         {
             return Err(invalid());
         }

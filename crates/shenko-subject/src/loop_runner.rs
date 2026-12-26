@@ -4161,6 +4161,10 @@ async fn execute_step_with_hooks(
         evidence_refs: vec![],
         successor_step_id: next_step_id,
     };
+    #[cfg(test)]
+    if let Ok(inject) = S1_DELEGATION_FAULT.try_get() {
+        inject(&mut decision.delegated_task_intents[0]);
+    }
     let decision_bytes = serde_json::to_vec(&decision)?;
     step.decision_ref = Some(seal_step_object(
         &store,
@@ -4385,6 +4389,12 @@ async fn execute_step_with_hooks(
             Err(e)
         }
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    // 只在当前 execute_step 封存决定前改变派生委派，保留已记录的模型结果。
+    static S1_DELEGATION_FAULT: fn(&mut shenko_types::subject::DelegationIntent);
 }
 
 #[cfg(test)]

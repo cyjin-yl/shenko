@@ -296,10 +296,7 @@ impl FrozenModelChild {
             _ => grant.account_namespace().to_string(),
         });
         let reply_grant = spec.reply_grant.as_ref().map(|grant| ReplyGrant {
-            grant_id: derived_id(
-                "shenko.model-child.reply-grant",
-                &[task_id.to_string().as_str(), grant.target.kind.as_str()],
-            ),
+            grant_id: shenko_store::intents::model_child_reply_grant_id(task_id, &grant.target.kind),
             task_id,
             target_provider: grant.target.channel.clone(),
             target_account: granted_account.clone().unwrap_or_default(),
