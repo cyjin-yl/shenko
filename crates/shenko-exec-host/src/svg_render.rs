@@ -8,6 +8,7 @@
 
 use anyhow::{Context as _, Result, ensure};
 use async_trait::async_trait;
+use resvg::usvg::fontdb::{Database, Family};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shenko_kernel::task::{
@@ -30,7 +31,7 @@ use shenko_types::{
 };
 use std::{
     path::{Component, Path, PathBuf},
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, OnceLock},
 };
 
 use crate::research_task::{operation_parts, record_outcome, seal};
@@ -52,9 +53,39 @@ pub const MAX_PNG_OUTPUT_BYTES: usize = 20 * 1024 * 1024;
 const MIN_SCALE: f32 = 0.05;
 const MAX_SCALE: f32 = 8.0;
 
-static SYSTEM_FONTS: LazyLock<Arc<resvg::usvg::fontdb::Database>> = LazyLock::new(|| {
-    let mut db = resvg::usvg::fontdb::Database::new();
+static SYSTEM_FONTS: LazyLock<Arc<Database>> = LazyLock::new(|| {
+    let mut db = Database::new();
     db.load_system_fonts();
+    // 系统字体优先。最后复用仓库内的 OFL 子集，覆盖无系统字体时的英文和常用汉字。
+    db.load_font_data(include_bytes!("../../shenko-compact-snap/fonts/SnapMono.otf").to_vec());
+
+    // fontdb 的通用族可能指向未安装的字体。usvg 在所有候选之后还会尝试 serif。
+    let available = |name: &&str| {
+        db.faces()
+            .any(|f| f.families.iter().any(|(n, _)| n == *name))
+    };
+    let sans = [
+        db.family_name(&Family::SansSerif),
+        "DejaVu Sans",
+        "Liberation Sans",
+        "Noto Sans",
+        "Roboto",
+    ]
+    .into_iter()
+    .find(available)
+    .unwrap_or("Snap Mono");
+    let serif = [
+        db.family_name(&Family::Serif),
+        "DejaVu Serif",
+        "Liberation Serif",
+        "Noto Serif",
+    ]
+    .into_iter()
+    .find(available)
+    .unwrap_or(sans);
+    let (sans, serif) = (sans.to_owned(), serif.to_owned());
+    db.set_sans_serif_family(sans);
+    db.set_serif_family(serif);
     Arc::new(db)
 });
 
@@ -208,16 +239,33 @@ pub fn render_svg_to_png(svg_bytes: &[u8], options: &SvgRenderOptions) -> Result
         None => None,
     };
 
+    let missing = OnceLock::new();
     let mut usvg_opt = resvg::usvg::Options {
         resources_dir: None,
         fontdb: Arc::clone(&SYSTEM_FONTS),
         ..Default::default()
     };
+    // 在排版器放弃回退时记录首个缺字，即使字体没有可见的 .notdef 轮廓也能报错。
+    let fallback = usvg_opt.font_resolver.select_fallback;
+    let first_missing = &missing;
+    usvg_opt.font_resolver.select_fallback = Box::new(move |ch, used, db| {
+        let id = fallback(ch, used, db);
+        if id.is_none() {
+            first_missing.get_or_init(|| ch);
+        }
+        id
+    });
     // K6: never resolve external file paths or URLs referenced inside an SVG.
     usvg_opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
 
     let tree = resvg::usvg::Tree::from_data(svg_bytes, &usvg_opt)
         .map_err(|err| format!("invalid SVG markup: {err}"))?;
+    if let Some(&ch) = missing.get() {
+        return Err(format!(
+            "SVG text has no available glyph for U+{:04X}; install a matching font or convert text to paths",
+            ch as u32
+        ));
+    }
     let orig = tree.size();
     let (orig_w, orig_h) = (orig.width(), orig.height());
     if !orig_w.is_finite() || !orig_h.is_finite() || orig_w <= 0.0 || orig_h <= 0.0 {
@@ -870,6 +918,54 @@ mod tests {
         </svg>"##;
         let safe = render_svg_to_png(with_href, &SvgRenderOptions::default()).unwrap();
         assert_eq!((safe.width, safe.height), (32, 32));
+    }
+
+    #[test]
+    fn svg_text_renders_english_and_distinct_chinese_glyphs() {
+        for family in [
+            "",
+            r#"font-family="sans-serif""#,
+            r#"font-family="DejaVu Sans""#,
+        ] {
+            // 固定各字的原点，让两个相同的缺字框在像素上完全重合。
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="256" height="96">
+                    <g {family} font-size="32">
+                        <text x="2" y="34">Hello, world!</text>
+                        <text x="2 50 98" y="82">A中文</text>
+                    </g>
+                </svg>"#
+            );
+            let png = render_svg_to_png(svg.as_bytes(), &SvgRenderOptions::default()).unwrap();
+            let image = resvg::tiny_skia::Pixmap::decode_png(&png.png_bytes).unwrap();
+            let (english, mixed) = image.pixels().split_at(256 * 48);
+            let (rows, _) = mixed.as_chunks::<256>();
+            let [latin, zhong, wen] = [0, 48, 96].map(|x| {
+                rows.iter()
+                    .flat_map(|row| &row[x..x + 48])
+                    .map(|p| p.alpha())
+                    .collect::<Vec<_>>()
+            });
+            assert!(
+                english.iter().filter(|p| p.alpha() > 0).count() > 500,
+                "{family} 英文句子缺字"
+            );
+            for mask in [&latin, &zhong, &wen] {
+                assert!(
+                    mask.iter().filter(|&&a| a > 0).count() > 60,
+                    "{family} 混排缺字"
+                );
+            }
+            assert!(zhong != wen, "{family} 的中、文渲染成了相同的字形");
+        }
+    }
+
+    #[test]
+    fn svg_text_reports_an_unavailable_glyph() {
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"96\" height=\"48\">\
+                   <text y=\"32\">A\u{10ffff}</text></svg>";
+        let error = render_svg_to_png(svg.as_bytes(), &SvgRenderOptions::default()).unwrap_err();
+        assert!(error.contains("U+10FFFF"), "{error}");
     }
 
     #[test]
