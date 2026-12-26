@@ -3,7 +3,8 @@
 Serves:
   - mail_accounts (list configured accounts & optional connectivity check; zero secrets)
   - mail_list     (list mailbox folders or message summaries without marking read)
-  - mail_read     (read message by UID with optional sanitized /home attachment save)
+  - mail_read     (read-only message by UID; attachment metadata only, no file writes)
+  - mail_save_attachments (persist selected/all attachments under managed /home/.mail/attachments)
   - mail_send     (send UTF-8 email over TLS SMTP with /home-confined attachments)
   - mail_manage   (mark read/unread, flag/unflag, move, delete, create folder)
   - page          (read-only semantic document lens for Shenko Web UI)
@@ -183,6 +184,16 @@ def mail_read(arguments: dict[str, Any]) -> dict[str, Any]:
     return _bound_answer(result)
 
 
+def mail_save_attachments(arguments: dict[str, Any]) -> dict[str, Any]:
+    result = client.save_attachments(DATA, arguments)
+    _record(
+        result["account"],
+        f"save_attachments({result['folder']})",
+        f"uid={result['uid']} saved={result['saved_count']}",
+    )
+    return _bound_answer(result)
+
+
 def mail_send(arguments: dict[str, Any]) -> dict[str, Any]:
     result = client.send_mail(DATA, arguments)
     _record(result["account"], "send", f"to={len(result['to'])} msg_id={result['message_id']}")
@@ -339,6 +350,7 @@ TOOLS = {
     "mail_accounts": mail_accounts,
     "mail_list": mail_list,
     "mail_read": mail_read,
+    "mail_save_attachments": mail_save_attachments,
     "mail_send": mail_send,
     "mail_manage": mail_manage,
     "page": page,

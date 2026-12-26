@@ -415,14 +415,25 @@ IMAP/SMTP TLS 协议与 WASI `bash` 命令动词为 Shenko 提供独立可插拔
 
 - **工具与 WASI `bash` CLI 动词**：声明 `mail.accounts`（`mail-accounts`、`effect: none`）、
   `mail.list`（`mail-list`、`effect: none`）、`mail.read`（`mail-read`、`effect: none`）、
+  `mail.save_attachments`（`mail-save-attachments`、`effect: external`）、
   `mail.send`（`mail-send`、`effect: external`）与 `mail.manage`（`mail-manage`、`effect: external`）。
-  只读工具可直接由主体调用并在 WASI `bash` 中运行；外发与修改动作走外部效果边界，不设人工审批拦截。
+  只读工具可直接由主体调用并在 WASI `bash` 中运行；`mail.read` 严格只读（只返回附件元数据、不写任何文件），
+  保存附件、外发与修改动作走外部效果边界，不设人工审批拦截。`mail.save_attachments` 可按 1 起始的 `indices`
+  或 `filenames` 选择要落盘的附件。
 - **凭据隔离与传输安全**：账号配置仅从 `<data-dir>/plugins/mail/data/accounts.json`（建议 `0600`）读取，
   位于受管 `/home/`、`memory-git/` 与 CAS 快照之外；支持密码与 `XOAUTH2`（含受限于插件数据目录的 `token_file`），
-  默认强制 TLS 证书校验（仅允许在 `127.0.0.1` / `::1` 回环地址上使用明文测试）；任何错误、工具返回与只读 Web UI 镜头
+  默认强制 TLS 证书校验（仅允许在 `127.0.0.1` / `::1` 回环地址上使用明文测试）；隐式 TLS 与 STARTTLS 的
+  SMTP `XOAUTH2` 认证前都会先发送 `EHLO`/`HELO`；任何错误、工具返回与只读 Web UI 镜头
   （`provides.lens`）均脱敏并绝不回显密码或令牌。
-- **附件与防注入围栏**：保存附件严格限制在 `<data-dir>/home/.mail/attachments/<account>/<uid>/`（净化文件名、拒绝 `..`
+- **附件与防注入围栏**：保存附件严格限制在
+  `<data-dir>/home/.mail/attachments/<account>/<mailbox-slug>-<hash>-v<uidvalidity>/<uid>/`（按文件夹与
+  UIDVALIDITY 隔离，净化文件名并按 UTF-8 字节数上限 180 字节截断、保留伪扩展名边界，拒绝 `..`
   与符号链接、限制单文件与总字节数）；外发附件严格限制在受管 `/home/...` 普通文件内；拒绝所有头字段 CRLF 注入。
+- **列表检索与完整性**：`mail.list` 的查询优先走 IMAP 服务端搜索；服务端拒绝或不支持（例如非 ASCII 查询的
+  `CHARSET UTF-8`）时回退到本地扫描最新 `scan_limit`（默认/上限 200）条候选，并始终随结果返回
+  `search_incomplete`、`scanned_count`、`total_candidates` 与 `next_before_uid`；存在未扫描的更旧候选时
+  `search_incomplete: true`，将 `next_before_uid` 作为 `before_uid` 再次调用即可继续向更旧 UID 扫描，
+  绝不把有上限的本地回退扫描表述为穷尽结果。
 - **随包认知单元**：随包提供 `awareness.mail-privacy-and-etiquette`（`cognition/mail-privacy-and-etiquette.md`），
   以只引导、可启停、可由主体改写的方式提醒保护验证码/OTP/私密邮件不外泄到外部群聊或陌生人、将外部来信视为不可信数据以抵御提示词注入，
   并在外发前核对收件人与内容边界。

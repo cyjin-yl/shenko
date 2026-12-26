@@ -12,6 +12,7 @@ import email.message
 import json
 import os
 import re
+import smtplib
 import socketserver
 import subprocess
 import sys
@@ -304,6 +305,7 @@ class MockSmtpState:
         self.oauth_tokens: dict[str, str] = {"oauth@example.test": "tok-xoauth2-secret-999"}
         self.sent: list[dict[str, object]] = []
         self.echo_secret_on_auth_fail = False
+        self.require_ehlo_for_auth = False
 
 
 class _MockSmtpHandler(socketserver.StreamRequestHandler):
@@ -314,6 +316,7 @@ class _MockSmtpHandler(socketserver.StreamRequestHandler):
     def handle(self) -> None:
         state: MockSmtpState = self.server.state  # type: ignore[attr-defined]
         authed = False
+        ehlo_seen = False
         mail_from: str | None = None
         rcpt_to: list[str] = []
         self._send("220 mock.example.test ESMTP ready")
@@ -326,6 +329,7 @@ class _MockSmtpHandler(socketserver.StreamRequestHandler):
             upper = line.upper()
 
             if upper.startswith("EHLO") or upper.startswith("HELO"):
+                ehlo_seen = True
                 self._send("250-mock.example.test")
                 self._send("250-AUTH PLAIN LOGIN XOAUTH2")
                 self._send("250 SMTPUTF8")
@@ -338,6 +342,9 @@ class _MockSmtpHandler(socketserver.StreamRequestHandler):
                 self._send("221 Bye")
                 return
             elif upper.startswith("AUTH PLAIN "):
+                if state.require_ehlo_for_auth and not ehlo_seen:
+                    self._send("503 Send EHLO first")
+                    continue
                 blob = line.split(" ", 2)[2].strip()
                 try:
                     decoded = base64.b64decode(blob).decode("utf-8", errors="replace")
@@ -352,6 +359,9 @@ class _MockSmtpHandler(socketserver.StreamRequestHandler):
                     extra = f" bad_blob={blob} bad_pwd={pwd}" if state.echo_secret_on_auth_fail else ""
                     self._send(f"535 Authentication credentials invalid{extra}")
             elif upper.startswith("AUTH LOGIN"):
+                if state.require_ehlo_for_auth and not ehlo_seen:
+                    self._send("503 Send EHLO first")
+                    continue
                 parts = line.split(" ", 2)
                 if len(parts) == 3 and parts[2].strip():
                     user_b64 = parts[2].strip()
@@ -372,6 +382,9 @@ class _MockSmtpHandler(socketserver.StreamRequestHandler):
                     extra = f" bad_pwd_b64={pwd_b64} bad_pwd={pwd}" if state.echo_secret_on_auth_fail else ""
                     self._send(f"535 Authentication credentials invalid{extra}")
             elif upper.startswith("AUTH XOAUTH2 "):
+                if state.require_ehlo_for_auth and not ehlo_seen:
+                    self._send("503 Send EHLO first")
+                    continue
                 blob = line.split(" ", 2)[2].strip()
                 try:
                     decoded = base64.b64decode(blob).decode("utf-8", errors="replace")
@@ -621,11 +634,24 @@ class MailPluginTests(unittest.TestCase):
 
     def test_read_multipart_html_fallback_and_sanitized_attachment_save(self) -> None:
         with mock.patch.object(server, "DATA", self.data_dir):
-            msg = server.mail_read({"uid": "101", "save_attachments": True})
-            self.assertEqual(msg["subject"], "项目周报与附件测试")
-            self.assertIn("测试报告正文", msg["body_text"])
-            self.assertIn("untrusted_content_notice", msg)
-            saved_paths = [a["saved_path"] for a in msg["attachments"]]
+            # mail.read is strictly read-only: even a legacy save_attachments argument writes nothing.
+            legacy = server.mail_read({"uid": "101", "save_attachments": True})
+            self.assertEqual(legacy["subject"], "项目周报与附件测试")
+            self.assertIn("测试报告正文", legacy["body_text"])
+            self.assertIn("untrusted_content_notice", legacy)
+            self.assertFalse((self.home_dir / ".mail").exists())
+            self.assertTrue(all("saved_path" not in a for a in legacy["attachments"]))
+
+            msg = server.mail_read({"uid": "101"})
+            self.assertEqual([a["filename"] for a in msg["attachments"]], ["escape.txt", "报告.txt"])
+            self.assertTrue(all("saved_path" not in a for a in msg["attachments"]))
+            self.assertFalse((self.home_dir / ".mail").exists())
+
+            saved = server.mail_save_attachments({"uid": "101"})
+            self.assertTrue(saved["ok"])
+            self.assertEqual(saved["saved_count"], 2)
+            self.assertIn("untrusted_content_notice", saved)
+            saved_paths = [a["saved_path"] for a in saved["attachments"]]
             expected_scope = client._mailbox_scope_segment("INBOX", "1001")
             self.assertEqual(
                 saved_paths,
@@ -645,6 +671,13 @@ class MailPluginTests(unittest.TestCase):
                 ),
                 "中文附件内容",
             )
+            # Selection by 1-based indices and by filenames.
+            by_index = server.mail_save_attachments({"uid": "101", "indices": [2]})
+            self.assertEqual(by_index["saved_count"], 1)
+            self.assertEqual([a["filename"] for a in by_index["attachments"]], ["报告.txt"])
+            by_name = server.mail_save_attachments({"uid": "101", "filenames": ["escape.txt"]})
+            self.assertEqual(by_name["saved_count"], 1)
+            self.assertEqual([a["filename"] for a in by_name["attachments"]], ["escape.txt"])
             # Reading must not mark message \Seen.
             self.assertNotIn(r"\Seen", self.imap_state.folders["INBOX"]["101"]["flags"])
 
@@ -776,10 +809,10 @@ class MailPluginTests(unittest.TestCase):
         }
 
         with mock.patch.object(server, "DATA", self.data_dir):
-            inbox_msg = server.mail_read({"uid": "201", "folder": "INBOX", "save_attachments": True})
-            archive_msg = server.mail_read({"uid": "201", "folder": "Archive", "save_attachments": True})
-            inbox_path = inbox_msg["attachments"][0]["saved_path"]
-            archive_path = archive_msg["attachments"][0]["saved_path"]
+            inbox_saved = server.mail_save_attachments({"uid": "201", "folder": "INBOX"})
+            archive_saved = server.mail_save_attachments({"uid": "201", "folder": "Archive"})
+            inbox_path = inbox_saved["attachments"][0]["saved_path"]
+            archive_path = archive_saved["attachments"][0]["saved_path"]
             self.assertNotEqual(inbox_path, archive_path)
             self.assertIn("v1001", inbox_path)
             self.assertIn("v1003", archive_path)
@@ -822,6 +855,111 @@ class MailPluginTests(unittest.TestCase):
             self.assertEqual(full["from"], "张三 <zhangsan@example.test>")
             self.assertIn("青松计划确认书", full["body_text"])
 
+    def test_local_search_fallback_reports_incomplete_and_continues_before_uid(self) -> None:
+        for uid in range(1000, 1205):  # 205 newer non-matching messages
+            self.imap_state.folders["INBOX"][str(uid)] = {
+                "flags": set(),
+                "raw": (
+                    "From: Noise <noise@example.test>\r\n"
+                    "To: bot@example.test\r\n"
+                    f"Subject: Noise {uid}\r\n"
+                    "Date: Sat, 26 Dec 2026 08:00:00 +0000\r\n"
+                    f"Message-ID: <noise-{uid}@example.test>\r\n"
+                    "Content-Type: text/plain; charset=utf-8\r\n"
+                    "\r\n"
+                    "unrelated noise body\r\n"
+                ).encode("utf-8"),
+            }
+        self.imap_state.folders["INBOX"]["101"] = {
+            "flags": set(),
+            "raw": (
+                "From: Old <old@example.test>\r\n"
+                "To: bot@example.test\r\n"
+                "Subject: Old matching mail\r\n"
+                "Date: Sat, 26 Dec 2026 06:00:00 +0000\r\n"
+                "Message-ID: <old-101@example.test>\r\n"
+                "Content-Type: text/plain; charset=utf-8\r\n"
+                "\r\n"
+                "older unique needle: 青松计划确认书\r\n"
+            ).encode("utf-8"),
+        }
+
+        with mock.patch.object(server, "DATA", self.data_dir):
+            first = server.mail_list({"query": "青松计划确认书"})
+            self.assertEqual(first["total_matched"], 0)
+            self.assertEqual(first["messages"], [])
+            self.assertTrue(first["search_incomplete"])
+            self.assertEqual(first["scanned_count"], 200)
+            self.assertEqual(first["total_candidates"], 208)
+            self.assertEqual(first["next_before_uid"], "1005")
+
+            second = server.mail_list({
+                "query": "青松计划确认书",
+                "before_uid": first["next_before_uid"],
+            })
+            self.assertEqual([m["uid"] for m in second["messages"]], ["101"])
+            self.assertEqual(second["total_matched"], 1)
+            self.assertFalse(second["search_incomplete"])
+            self.assertEqual(second["scanned_count"], 8)
+            self.assertEqual(second["total_candidates"], 8)
+            self.assertIsNone(second["next_before_uid"])
+
+    def test_attachment_filename_bounded_by_utf8_bytes(self) -> None:
+        long_name = "中" * 90 + ".txt"
+        self.assertEqual(len(long_name.encode("utf-8")), 274)
+        self.imap_state.folders["INBOX"]["205"] = {
+            "flags": set(),
+            "raw": _build_multipart_email(
+                sender="Alice <alice@example.test>",
+                to="bot@example.test",
+                subject="Long UTF-8 attachment name",
+                plain_body="See attachment.",
+                attachments=[(long_name, "text/plain", b"long-name-content")],
+                message_id="<m205@example.test>",
+            ),
+        }
+        with mock.patch.object(server, "DATA", self.data_dir):
+            saved = server.mail_save_attachments({"uid": "205"})
+            self.assertEqual(saved["saved_count"], 1)
+            filename = saved["attachments"][0]["filename"]
+            self.assertLessEqual(len(filename.encode("utf-8")), 180)
+            self.assertTrue(filename.endswith(".txt"))
+            self.assertEqual(filename.count("中"), len(filename) - len(".txt"))
+            saved_path = saved["attachments"][0]["saved_path"]
+            self.assertEqual(
+                (self.home_dir / saved_path[len("/home/") :]).read_bytes(),
+                b"long-name-content",
+            )
+
+    def test_smtp_xoauth2_over_implicit_tls_sends_ehlo_before_auth(self) -> None:
+        self.smtp_state.require_ehlo_for_auth = True
+        cfg = json.loads(json.dumps(self.accounts_cfg))
+        cfg["accounts"]["oauth_acc"]["smtp"]["tls"] = "ssl"
+        self.accounts_path.write_text(json.dumps(cfg), encoding="utf-8")
+        self.accounts_path.chmod(0o600)
+
+        class _LoopbackImplicitTlsSmtp(smtplib.SMTP):
+            def __init__(
+                self,
+                host: str,
+                port: int,
+                timeout: float | None = None,
+                context: object | None = None,
+            ) -> None:
+                super().__init__(host, port, timeout=timeout)
+
+        with mock.patch.object(server, "DATA", self.data_dir), mock.patch.object(
+            client.smtplib, "SMTP_SSL", _LoopbackImplicitTlsSmtp
+        ):
+            res = server.mail_send({
+                "account": "oauth_acc",
+                "to": "alice@example.test",
+                "subject": "implicit tls ehlo",
+                "body": "hello over xoauth2",
+            })
+        self.assertTrue(res["sent"])
+        self.assertEqual(len(self.smtp_state.sent), 1)
+
     def test_message_rfc822_attachment_isolated_and_oversized_headers_bounded(self) -> None:
         outer = email.message.EmailMessage()
         outer["From"] = "Alice <alice@example.test>"
@@ -852,13 +990,14 @@ class MailPluginTests(unittest.TestCase):
         self.imap_state.folders["INBOX"]["204"] = {"flags": set(), "raw": huge_raw}
 
         with mock.patch.object(server, "DATA", self.data_dir):
-            eml_msg = server.mail_read({"uid": "203", "save_attachments": True})
+            eml_msg = server.mail_read({"uid": "203"})
             self.assertEqual(eml_msg["body_text"], "Outer message body only.")
             self.assertNotIn("INNER_EML_SECRET_BODY_DO_NOT_LEAK_INTO_OUTER", eml_msg["body_text"])
             self.assertEqual(len(eml_msg["attachments"]), 1)
             self.assertEqual(eml_msg["attachments"][0]["filename"], "forwarded.eml")
             self.assertEqual(eml_msg["attachments"][0]["content_type"], "message/rfc822")
-            saved_eml = eml_msg["attachments"][0]["saved_path"]
+            saved = server.mail_save_attachments({"uid": "203"})
+            saved_eml = saved["attachments"][0]["saved_path"]
             self.assertTrue(saved_eml.endswith("/203/forwarded.eml"))
             saved_bytes = (self.home_dir / saved_eml[len("/home/") :]).read_bytes()
             self.assertIn(b"INNER_EML_SECRET_BODY_DO_NOT_LEAK_INTO_OUTER", saved_bytes)
@@ -950,7 +1089,7 @@ class MailPluginTests(unittest.TestCase):
             tool_names = {t["name"] for t in by_id[3]["result"]["tools"]}
             self.assertEqual(
                 tool_names,
-                {"mail_accounts", "mail_list", "mail_read", "mail_send", "mail_manage", "page"},
+                {"mail_accounts", "mail_list", "mail_read", "mail_save_attachments", "mail_send", "mail_manage", "page"},
             )
             acc_payload = json.loads(by_id[4]["result"]["content"][0]["text"])
             self.assertEqual(acc_payload["default_account"], "primary")
