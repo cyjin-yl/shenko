@@ -24,6 +24,7 @@ members = [
     "crates/shenko-wasm",
     "crates/shenko-repl",
     "crates/shenko-context-policy",
+    "crates/shenko-penro-policy",
     "crates/shenko-quota",
     "crates/shenko-compact-budget",
     "crates/shenko-compact-snap",
