@@ -61,6 +61,18 @@ impl OutboundScope {
             OutboundScope::Private => None,
         }
     }
+
+    /// The platform's unified v2 `@全体成员` markup for this scope.
+    ///
+    /// Official QQ Bot API v2 uses `<qqbot-at-everyone />` in groups and
+    /// channels (replacing deprecated `<@all>` / `@everyone`). A private chat
+    /// has no group members, so it returns `None`.
+    pub fn mention_all_markup(self) -> Option<&'static str> {
+        match self {
+            OutboundScope::Group | OutboundScope::Channel => Some("<qqbot-at-everyone />"),
+            OutboundScope::Private => None,
+        }
+    }
 }
 
 /// The official message one body maps to.
@@ -76,6 +88,8 @@ pub struct OfficialOutbound {
     pub quote: Option<String>,
     /// The mentioned member openids, in the order they appeared.
     pub mentions: Vec<String>,
+    /// Whether this outbound message mentions all members (`<qqbot-at-everyone />`).
+    pub mentions_all: bool,
 }
 
 impl OfficialOutbound {
@@ -99,7 +113,12 @@ impl OfficialOutbound {
 /// The plain text sent along with an image. A media message carries no
 /// Markdown body.
 pub fn caption(body: &str, scope: OutboundScope) -> String {
-    let message = build_outbound(body, scope);
+    caption_with_options(body, scope, false)
+}
+
+/// The plain text sent along with an image, honoring explicit `mention_all`.
+pub fn caption_with_options(body: &str, scope: OutboundScope, mention_all: bool) -> String {
+    let message = build_outbound_with_options(body, scope, mention_all);
     match message.markdown {
         Some(markdown) => downgrade_markdown(&markdown),
         None => message.content,
@@ -112,8 +131,30 @@ pub fn caption(body: &str, scope: OutboundScope) -> String {
 /// and become platform structure. An unknown or malformed marker stays
 /// literal text — the body is never lost to a parse error.
 pub fn build_outbound(body: &str, scope: OutboundScope) -> OfficialOutbound {
+    build_outbound_with_options(body, scope, false)
+}
+
+/// Build the official message for one body with explicit structured options
+/// such as `mention_all`.
+pub fn build_outbound_with_options(
+    body: &str,
+    scope: OutboundScope,
+    mention_all: bool,
+) -> OfficialOutbound {
     let mut text = body.trim().to_string();
     let mut mentions: Vec<String> = Vec::new();
+    let mut mentions_all = false;
+    let mut prepend_mention_all = false;
+
+    if scope.mention_all_markup().is_some() {
+        let (found_leading, stripped) = strip_leading_mention_all(&text);
+        let has_inline_markup = contains_mention_all_markup(stripped);
+        if mention_all || found_leading || has_inline_markup {
+            mentions_all = true;
+            text = stripped.to_string();
+            prepend_mention_all = !has_inline_markup;
+        }
+    }
 
     // A leading `@<member_openid>` addresses one person. The platform's own
     // markup is `<@openid>`; only the first mention becomes one, because a
@@ -152,11 +193,23 @@ pub fn build_outbound(body: &str, scope: OutboundScope) -> OfficialOutbound {
         }
     }
 
-    // A body that mentions somebody is sent as text: the platform documents
-    // the mention markup for message CONTENT, and the Markdown document does
-    // not mention it, so a mention that only exists in a Markdown body would
-    // silently be a name, not a mention.
-    let markdown_body = if scope.supports_markdown() && mentions.is_empty() && carries_markdown(&text) {
+    if prepend_mention_all && let Some(markup) = scope.mention_all_markup() {
+        text = if text.is_empty() {
+            markup.to_string()
+        } else {
+            format!("{markup} {text}")
+        };
+    }
+
+    // A body that mentions somebody (or everyone) is sent as text: the
+    // platform documents mention markup for message CONTENT (`msg_type: 0`),
+    // and the Markdown document does not carry it, so a mention inside a
+    // Markdown body would silently stay literal text.
+    let markdown_body = if scope.supports_markdown()
+        && mentions.is_empty()
+        && !mentions_all
+        && carries_markdown(&text)
+    {
         Some(to_platform_markdown(&text))
     } else {
         None
@@ -169,6 +222,7 @@ pub fn build_outbound(body: &str, scope: OutboundScope) -> OfficialOutbound {
             markdown: Some(markdown),
             quote,
             mentions,
+            mentions_all,
         },
         None => OfficialOutbound {
             msg_type: 0,
@@ -176,8 +230,65 @@ pub fn build_outbound(body: &str, scope: OutboundScope) -> OfficialOutbound {
             markdown: None,
             quote,
             mentions,
+            mentions_all,
         },
     }
+}
+
+fn contains_mention_all_markup(text: &str) -> bool {
+    text.contains("<qqbot-at-everyone />") || text.contains("<qqbot-at-everyone/>")
+}
+
+/// Strip one or more leading `@全体成员`, `@everyone`, `@all`, or literal
+/// `<qqbot-at-everyone />` markers so explicit `mention_all: true` and inline
+/// prefixes never emit duplicate platform tags.
+fn strip_leading_mention_all(mut text: &str) -> (bool, &str) {
+    let mut found = false;
+    loop {
+        let trimmed = text.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("<qqbot-at-everyone />")
+            .or_else(|| trimmed.strip_prefix("<qqbot-at-everyone/>"))
+        {
+            found = true;
+            text = rest;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("@全体成员") {
+            found = true;
+            text = rest;
+            continue;
+        }
+        if let Some(after_at) = trimmed.strip_prefix('@') {
+            let matched_len = if after_at.len() >= 8
+                && after_at.is_char_boundary(8)
+                && after_at[..8].eq_ignore_ascii_case("everyone")
+            {
+                Some(8)
+            } else if after_at.len() >= 3
+                && after_at.is_char_boundary(3)
+                && after_at[..3].eq_ignore_ascii_case("all")
+            {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(len) = matched_len {
+                let rest = &after_at[len..];
+                if rest
+                    .chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
+                {
+                    found = true;
+                    text = rest;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    (found, text.trim_start())
 }
 
 /// Whether a body carries Markdown the platform would render.
@@ -470,5 +581,80 @@ mod tests {
         let message = build_outbound("[quote:REFIDX_abc==] 好的", OutboundScope::Group);
         let body = message.wire_body();
         assert_eq!(body["message_reference"]["message_id"], "REFIDX_abc==");
+    }
+
+    #[test]
+    fn mention_all_renders_qqbot_at_everyone_without_duplication_and_keeps_plain_text() {
+        assert_eq!(
+            OutboundScope::Group.mention_all_markup(),
+            Some("<qqbot-at-everyone />")
+        );
+        assert_eq!(
+            OutboundScope::Channel.mention_all_markup(),
+            Some("<qqbot-at-everyone />")
+        );
+        assert_eq!(OutboundScope::Private.mention_all_markup(), None);
+
+        // Explicit mention_all=true prepends <qqbot-at-everyone /> and stays msg_type=0 plain text.
+        let explicit = build_outbound_with_options("**重要** 明天九点开会", OutboundScope::Group, true);
+        assert_eq!(explicit.msg_type, 0);
+        assert!(explicit.mentions_all);
+        assert_eq!(explicit.markdown, None);
+        assert_eq!(explicit.content, "<qqbot-at-everyone /> 重要 明天九点开会");
+        assert_eq!(explicit.wire_body()["msg_type"], 0);
+        assert_eq!(
+            explicit.wire_body()["content"],
+            "<qqbot-at-everyone /> 重要 明天九点开会"
+        );
+
+        // Inline leading @all / @everyone / @全体成员 (case-insensitive) normalize cleanly without duplication.
+        for (input, flag) in [
+            ("@all 明天开会", false),
+            ("@ALL 明天开会", false),
+            ("@everyone 明天开会", false),
+            ("@Everyone 明天开会", false),
+            ("@全体成员 明天开会", false),
+            ("@全体成员 明天开会", true),
+            ("<qqbot-at-everyone /> 明天开会", false),
+            ("<qqbot-at-everyone /> 明天开会", true),
+            ("<qqbot-at-everyone/> 明天开会", true),
+        ] {
+            let msg = build_outbound_with_options(input, OutboundScope::Group, flag);
+            assert_eq!(msg.msg_type, 0, "{input:?} flag={flag}");
+            assert!(msg.mentions_all, "{input:?} flag={flag}");
+            assert_eq!(
+                msg.content, "<qqbot-at-everyone /> 明天开会",
+                "{input:?} flag={flag}"
+            );
+        }
+
+        // Literal inline <qqbot-at-everyone /> mid-message is preserved without prepending a second one.
+        let mid = build_outbound_with_options("通知：<qqbot-at-everyone /> 请查收", OutboundScope::Channel, true);
+        assert_eq!(mid.msg_type, 0);
+        assert!(mid.mentions_all);
+        assert_eq!(mid.content, "通知：<qqbot-at-everyone /> 请查收");
+
+        // Word-boundary check: @allow is NOT @all.
+        let word = build_outbound("@allow 帮忙看一下", OutboundScope::Group);
+        assert!(!word.mentions_all);
+        assert_eq!(word.content, "@allow 帮忙看一下");
+
+        // Image caption preserves <qqbot-at-everyone /> even with empty body or Markdown text.
+        assert_eq!(
+            caption_with_options("", OutboundScope::Group, true),
+            "<qqbot-at-everyone />"
+        );
+        assert_eq!(
+            caption_with_options("**看图**", OutboundScope::Group, true),
+            "<qqbot-at-everyone /> 看图"
+        );
+
+        // Private scope has no everyone to mention: inline stays literal and flag emits no tag.
+        let private_inline = build_outbound("@all 你好", OutboundScope::Private);
+        assert!(!private_inline.mentions_all);
+        assert_eq!(private_inline.content, "@all 你好");
+        let private_flag = build_outbound_with_options("你好", OutboundScope::Private, true);
+        assert!(!private_flag.mentions_all);
+        assert_eq!(private_flag.content, "你好");
     }
 }

@@ -46,6 +46,9 @@ struct Reply {
     /// 附带一张图片，不发图就省略。支持：本会话中带图消息的 message_id（转发那张图）、https 图片地址、/home 下的图片路径（含 .svg，发送时自动转为 PNG）、或已存对象的 blake3:<64位十六进制> / /objects/<64位十六进制>。只发图时 text 留空。
     #[serde(default)]
     image: Option<String>,
+    /// 是否在群聊或频道消息中 @全体成员（默认 false；需具备群管理权限并受平台每日配额限制，单聊/私聊不可用）。
+    #[serde(default)]
+    mention_all: bool,
 }
 
 /// 一次渠道管理操作调用的参数。各操作的参数要求由插件的操作表声明，
@@ -237,8 +240,20 @@ pub fn catalog_for(
             if !capabilities.send_image {
                 parameters["properties"].as_object_mut().ok_or_else(|| ShenkoError::conflict("Reply 缺少对象参数声明"))?.remove("image");
             }
+            if !capabilities.mention_all {
+                parameters["properties"].as_object_mut().ok_or_else(|| ShenkoError::conflict("Reply 缺少对象参数声明"))?.remove("mention_all");
+            }
+            let audience_list = audiences.join(" / ");
+            let mut description = format!(
+                "通过 {channel_id} 账号 {account} 发送消息。id 为目标会话的原始标识，audience 为受众类型（可选：{audience_list}）。本工具仅用于外部渠道会话，不要用来回复网页直聊（web）——网页直聊直接输出正常可见正文即可。"
+            );
+            if capabilities.mention_all {
+                description.push_str(
+                    " 群聊或频道消息传 mention_all=true 可触发 @全体成员（需机器人具备群管理权限并受平台每日配额限制，私聊不可用）；正文开头写 @<成员标识> 可单独提及一位成员。",
+                );
+            }
             tools.push(OfferedTool { name: channel_send_tool_name(channel_id, &account),
-                description: format!("通过 {channel_id} 账号 {account} 发送消息。id 为目标会话的原始标识，audience 为受众类型。"),
+                description,
                 parameters, executor: executor.clone() });
         }
         let operations = channel.plugin().operations();
@@ -301,7 +316,7 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
             } else {
                 let reply: Reply = argument(value)?;
                 if (reply.text.trim().is_empty() && reply.image.is_none()) || reply.id.trim().is_empty() { return Err("消息和会话标识必须非空".into()); }
-                let target = handle.resolve_reply(&reply.audience, &reply.id).map_err(|e| e.to_string())?.ok_or("渠道无法解析此目标")?;
+                let target = handle.resolve_reply_checked(&reply.audience, &reply.id)?;
                 if target.channel != *channel || target.account != *account { return Err("渠道返回了另一个账号或通道".into()); }
                 if target.kind != reply.audience || target.id != reply.id {
                     return Err(format!("请使用渠道的原始会话标识 {}", target.id));
@@ -314,6 +329,9 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                 if tool.parameters["properties"].get("image").is_some() {
                     if reply.image.as_ref().is_some_and(|image| image.trim().is_empty()) { return Err("图片来源不能为空，不发图就省略 image".into()); }
                     target = target.with_image(reply.image);
+                }
+                if tool.parameters["properties"].get("mention_all").is_some() {
+                    target = target.with_mention_all(reply.mention_all);
                 }
                 Ok(OutputAction::Reply { target, text: reply.text })
             }
