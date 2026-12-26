@@ -84,6 +84,8 @@ pub struct InstalledPolicy {
     pub id: String,
     pub unit_id: String,
     pub revision: String,
+    artifact_digest: Option<Digest>,
+    default_config: Value,
     /// Whether an installation record exists at all. A record that does not
     /// exist is not the same as a record that is disabled.
     pub installed: bool,
@@ -120,6 +122,12 @@ pub fn manifest_document(manifest: &PolicyManifest) -> Value {
     })
 }
 
+fn manifest_artifact(manifest: &PolicyManifest) -> Result<(Vec<u8>, Digest)> {
+    let artifact = serde_json::to_vec(&manifest_document(manifest))?;
+    let digest = Digest::blake3(&artifact);
+    Ok((artifact, digest))
+}
+
 /// The installation records of the built-in strategies, read only.
 ///
 /// This is a pure query: it never creates, migrates or writes anything. A
@@ -139,7 +147,6 @@ pub fn installed_policies(node: &Node) -> Result<Vec<InstalledPolicy>> {
                     .packages
                     .first()
                     .map(|package| package.unit.config.clone())
-                    .filter(|value| value.is_object())
                     .unwrap_or_else(|| entry.default_config.clone());
                 (
                     export.enabled,
@@ -152,6 +159,8 @@ pub fn installed_policies(node: &Node) -> Result<Vec<InstalledPolicy>> {
             id: entry.id.to_string(),
             unit_id: unit,
             revision,
+            artifact_digest: existing.and_then(|export| export.root_artifact_digest.clone()),
+            default_config: entry.default_config,
             installed: existing.is_some(),
             enabled,
             manifest,
@@ -161,23 +170,37 @@ pub fn installed_policies(node: &Node) -> Result<Vec<InstalledPolicy>> {
     Ok(result)
 }
 
-/// Ensure the installation record of every built-in strategy exists and names
-/// the version that is actually compiled in. An existing record keeps its
-/// enabled state and its configuration; a missing one is installed enabled.
-///
-/// The record is the installation authority: the runtime installs a strategy
-/// only while its unit is enabled.
+/// 合同或清单可能在版本号不变时升级。安装记录必须与观察器要求的工件一致，
+/// 并保留原有启停状态与可用配置。只有首次安装才默认启用。
 pub fn reconcile_units(node: &mut Node, package_root: &Path) -> Result<Vec<InstalledPolicy>> {
-    let installed = installed_policies(node)?;
-    for policy in installed {
-        let manifest = &policy.manifest;
-        if policy.installed && policy.revision == manifest.version {
+    for mut policy in installed_policies(node)? {
+        let (_, expected_digest) = manifest_artifact(&policy.manifest)?;
+        if policy.installed
+            && policy.revision == policy.manifest.version
+            && policy.artifact_digest.as_ref() == Some(&expected_digest)
+        {
             continue;
         }
-        // A record that does not exist yet is installed enabled; an existing
-        // record keeps the state the owner gave it.
-        let enabled = if policy.installed { policy.enabled } else { true };
-        import_record(node, &policy, &policy.config, enabled, package_root)?;
+        if let (Value::Object(config), Value::Object(defaults)) =
+            (&mut policy.config, &policy.default_config)
+        {
+            for (key, value) in defaults {
+                config.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        let config = match runtime_config(&policy) {
+            Ok(_) => &policy.config,
+            Err(error) => {
+                tracing::warn!(
+                    unit_id = %policy.unit_id,
+                    %error,
+                    "context policy upgrade falling back to default configuration"
+                );
+                &policy.default_config
+            }
+        };
+        let enabled = !policy.installed || policy.enabled;
+        import_record(node, &policy, config, enabled, package_root)?;
     }
     installed_policies(node)
 }
@@ -196,8 +219,7 @@ fn import_record(
     package_root: &Path,
 ) -> Result<()> {
     let manifest = &policy.manifest;
-    let artifact = serde_json::to_vec(&manifest_document(manifest))?;
-    let digest = Digest::blake3(&artifact);
+    let (artifact, digest) = manifest_artifact(manifest)?;
     let export = UnitExport {
         schema: UNIT_SCHEMA,
         root_unit_id: policy.unit_id.clone(),
@@ -573,7 +595,7 @@ pub async fn spawn_installed_policies(
     let mut handles = Vec::new();
     for entry in catalog() {
         let manifest = (entry.manifest)();
-        let expected_digest = Digest::blake3(&serde_json::to_vec(&manifest_document(&manifest))?);
+        let (_, expected_digest) = manifest_artifact(&manifest)?;
         handles.push(
             supervisor
                 .spawn(
@@ -949,26 +971,79 @@ mod installed_policy_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    async fn observe_policies(
+        store: Arc<Store>,
+        node: Arc<Mutex<Node>>,
+    ) -> (Supervisor, Arc<PolicyRegistry>, Vec<FiberHandle>) {
+        let scope = EntityId::new();
+        let registry = Arc::new(PolicyRegistry::with_ledger(shenko_context_policy::WindowLedger::new(
+            Arc::new(shenko_context_policy::StoreWindowLog::new(Arc::clone(&store), scope)),
+        )));
+        let supervisor = Supervisor::new(RuntimeGeneration::default());
+        supervisor.spawn(shenko_context_policy::ContextPolicyHost, Arc::clone(&registry)).await.unwrap();
+        supervisor.spawn(shenko_subject::NativeChildPlugin, (Arc::clone(&store), RuntimeGeneration::default())).await.unwrap();
+        let observers = spawn_installed_policies(&supervisor, PolicyHosts {
+            registry: Arc::clone(&registry),
+            notes: Arc::new(shenko_context_policy::StoreNotesJournal::new(Arc::clone(&store), scope)),
+            store,
+            node,
+        }).await.unwrap();
+        (supervisor, registry, observers)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconcile_upgrades_same_version_contract_before_observers_start() {
+        let (dir, store, mut writer) = fixture("policy-upgrade");
+        let root = dir.join("policy-units");
+        let disabled = shenko_compact_snap::POLICY_ID;
+        let old_config = json!({"trigger_ratio": 0.5, "legacy_option": true});
+        for mut policy in installed_policies(&writer).unwrap() {
+            policy.manifest.version = "0.1.0".into();
+            policy.manifest.contract = 5;
+            import_record(&mut writer, &policy, &old_config, policy.id != disabled, &root).unwrap();
+        }
+
+        let policies = reconcile_units(&mut writer, &root).unwrap();
+        let reader = Node::open_inspect(&dir.join("node")).unwrap().unwrap();
+        let (supervisor, registry, _observers) = observe_policies(store, Arc::new(Mutex::new(reader))).await;
+        for policy in policies {
+            let enabled = policy.id != disabled;
+            assert_eq!(installed_epoch(&registry, &policy.id).is_some(), enabled, "{}", policy.id);
+            let fact = writer.installed_unit_fact(&policy.unit_id).unwrap().unwrap();
+            let expected = Digest::blake3(&serde_json::to_vec(&manifest_document(&policy.manifest)).unwrap());
+            assert_eq!(fact.artifact_digest, expected);
+            assert_eq!(fact.enabled, enabled);
+            assert_eq!(fact.descriptor.config["trigger_ratio"], 0.5);
+            assert_eq!(fact.descriptor.config["legacy_option"], true);
+            let entry = catalog().into_iter().find(|entry| entry.id == policy.id).unwrap();
+            assert_eq!(fact.descriptor.config["handoff_digest_max_chars"], entry.default_config["handoff_digest_max_chars"]);
+        }
+        supervisor.stop().await.unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn reconcile_replaces_unusable_old_config_with_current_defaults() {
+        let (dir, _store, mut writer) = fixture("policy-invalid-upgrade");
+        let root = dir.join("policy-units");
+        let mut policy = installed_policies(&writer).unwrap().pop().unwrap();
+        policy.manifest.contract = 5;
+        import_record(&mut writer, &policy, &json!({"trigger_ratio": "invalid"}), true, &root).unwrap();
+
+        reconcile_units(&mut writer, &root).unwrap();
+        let fact = writer.installed_unit_fact(&policy.unit_id).unwrap().unwrap();
+        assert_eq!(fact.descriptor.config, policy.config);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn busy_installation_keeps_resident_policies_and_observes_later_changes() {
         let (dir, store, mut writer) = fixture("policy-busy");
         let package_root = dir.join("policy-units");
         reconcile_units(&mut writer, &package_root).unwrap();
-        let scope = EntityId::new();
-        let registry = Arc::new(PolicyRegistry::with_ledger(shenko_context_policy::WindowLedger::new(
-            Arc::new(shenko_context_policy::StoreWindowLog::new(Arc::clone(&store), scope)),
-        )));
         let node_dir = dir.join("node");
         let reader = Arc::new(Mutex::new(Node::open_inspect(&node_dir).unwrap().unwrap()));
-        let supervisor = Supervisor::new(RuntimeGeneration::default());
-        supervisor.spawn(shenko_context_policy::ContextPolicyHost, Arc::clone(&registry)).await.unwrap();
-        supervisor.spawn(shenko_subject::NativeChildPlugin, (Arc::clone(&store), RuntimeGeneration::default())).await.unwrap();
-        let _observers = spawn_installed_policies(&supervisor, PolicyHosts {
-            registry: Arc::clone(&registry),
-            notes: Arc::new(shenko_context_policy::StoreNotesJournal::new(Arc::clone(&store), scope)),
-            store,
-            node: Arc::clone(&reader),
-        }).await.unwrap();
+        let (supervisor, registry, _observers) = observe_policies(store, Arc::clone(&reader)).await;
         let installed = registry.installed();
         assert_eq!(installed.len(), catalog().len());
         let lock = rusqlite::Connection::open(node_dir.join("node.sqlite3")).unwrap();
