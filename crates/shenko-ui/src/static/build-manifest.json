@@ -5,12 +5,12 @@
     "commit": "f947e99011c27538c52c9c0e695da574ff7b63d3",
     "previous_reviewed_commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
-    "source_checkout": "/tmp/proto-ui",
+    "source_checkout": "/work/base/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/tmp/upstream-build.json",
-      "receipt_sha256": "37c8d995bd2f7a9c22bcfdd2f5bcdb6303b7e7b5201a1a38e5f046a029266d2a"
+      "receipt_path": "/work/base/upstream-build.json",
+      "receipt_sha256": "b5f31087b36c3865674954fd44b8ccc27fab957fa0d6584a427803c03cd90b87"
     }
   },
   "packages": [
@@ -23,7 +23,6 @@
     "message-scroller",
     "resizable",
     "tree",
-    "tabs",
     "context-menu",
     "dropdown"
   ],
@@ -121,6 +120,27 @@
         "source_sha256": "dba1af4f1bd40998f6d22bb73de7531c1fdbf638b17001afbf9676c8d1371311"
       },
       {
+        "prototype": "shadcn-tabs-root",
+        "owner": "proto-ui",
+        "family": "tabs",
+        "source": "packages/prototypes/shadcn/src/tabs/root.proto.ts",
+        "source_sha256": "092a451640e8911e7e2be6063e3533ad8bbc8e7e887bc28fe6abd9ea058398ad"
+      },
+      {
+        "prototype": "shadcn-tabs-list",
+        "owner": "proto-ui",
+        "family": "tabs",
+        "source": "packages/prototypes/shadcn/src/tabs/list.proto.ts",
+        "source_sha256": "df21f91899eae2906b82229b038e4c0e7d9d8d1320ab5213c04ffbcea562c367"
+      },
+      {
+        "prototype": "base-tabs-trigger",
+        "owner": "proto-ui",
+        "family": "tabs",
+        "source": "packages/prototypes/base/src/tabs/trigger.proto.ts",
+        "source_sha256": "1dd0f8c7e3800592f078d15e480025b448d7500852de9ea8dc6762eafc753a1f"
+      },
+      {
         "prototype": "shadcn-toggle-group-root",
         "owner": "proto-ui",
         "family": "toggle-group",
@@ -149,19 +169,43 @@
         "family": "tree"
       },
       {
-        "family": "tabs"
-      },
-      {
         "family": "context-menu"
       },
       {
         "family": "dropdown"
       }
+    ],
+    "adapted_variants": [
+      {
+        "prototype": "scroll-viewport-y",
+        "family": "scroll-area",
+        "source": "prototypes/scroll-viewport-y.proto.ts",
+        "source_sha256": "da76d27d5bc45d8e4b93549cdcf15f0e0a1ec144ff2ef4447c089dc4eaa16a96"
+      },
+      {
+        "prototype": "scroll-viewport-x",
+        "family": "scroll-area",
+        "source": "prototypes/scroll-viewport-x.proto.ts",
+        "source_sha256": "8df3ffbd3c11e9b8b6578032e0e5a042b4e3170eb6d7ed7ea4a1c298952e6185"
+      },
+      {
+        "prototype": "scroll-viewport-both",
+        "family": "scroll-area",
+        "source": "prototypes/scroll-viewport-both.proto.ts",
+        "source_sha256": "fb3791b6fb358535a0ea2174dfd6da2791382c30eacb1c349b81423e2964399e"
+      },
+      {
+        "prototype": "reading-viewport",
+        "family": "message-scroller",
+        "source": "prototypes/reading-viewport.proto.ts",
+        "source_sha256": "7dce4d37df8ec08fbd11c9d69c9c39b414be0b343ffe8d380d27ea0aa57c7ea3"
+      }
     ]
   },
   "adoption": {
-    "runtime": "createReactAdapter({ ...React, createPortal })",
-    "why": "The explicitly pinned Proto-UI source provides the React runtime adapter and public family exports consumed by this build; its commit is recorded above, independently of the main branch.",
+    "runtime": "@proto.ui/adapter-react",
+    "browser_inputs": 630,
+    "compiled_runtime_inputs": [],
     "style_profile": "rhea (explicit); no Shadow split profile",
     "source_assets": [
       "packages/adapters/react/dist/index.js",
@@ -169,7 +213,6 @@
       "packages/prototypes/shadcn/dist/message-scroller/index.js",
       "packages/prototypes/shadcn/dist/resizable/index.js",
       "packages/prototypes/shadcn/dist/tree/index.js",
-      "packages/prototypes/shadcn/dist/tabs/index.js",
       "packages/prototypes/shadcn/dist/context-menu/index.js",
       "packages/prototypes/shadcn/dist/dropdown/index.js",
       "packages/cli/bin/proto-ui.js",
@@ -186,7 +229,7 @@
   "compiler": {
     "status": "compiled",
     "runtime_imported": false,
-    "note": "The pinned 0.4 compiler builds Shenko's controls, the shadcn Input, Textarea, Card and ToggleGroup parts and the standalone Liquid Glass Button from source. The IM jump button uses the public viewport action. MessageScroller and the other adapted families retain their runtime owners."
+    "note": "The pinned 0.4 compiler builds Shenko controls, Input, Textarea, Card, ToggleGroup, Tabs (shadcn Root and List, Base Trigger) and Liquid Glass Button. The remaining runtime families are listed in realisation.adapter."
   },
   "toolchain": {
     "node": "v24.22.1",
@@ -195,16 +238,16 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/tmp/webui/crates/shenko-ui/web",
-  "built_at": "2026-12-26T07:26:40.650Z",
+  "web_root": "/work/release/crates/shenko-ui/web",
+  "built_at": "2026-12-26T09:40:07.274Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1578317,
-      "sha256": "33d541bd067cc936d34fe6e3d1c67fae212db3794cc57d6819477dfbcce65144"
+      "bytes": 1577156,
+      "sha256": "f6a8b309587e94e184522c2eda4bbb0cf860eaa2595f9ae25a749a0e1f9d129a"
     },
     "chunks/chunk-736MLLI7.js": {
       "bytes": 84736,
@@ -215,8 +258,8 @@
       "sha256": "a0c038c728156d370a9ae0a27a42104da27e082182df1edac6b108eb3c8c1d04"
     },
     "app.css": {
-      "bytes": 112250,
-      "sha256": "9e0545db1397200c6c607fb3a41c950b1e09187cb36ed9d9dd893bd5f6e47272"
+      "bytes": 112310,
+      "sha256": "42af0da75a2c5f4bd3a17a2b474a559e3d386c249ce0ea9f8c8ba702b667c368"
     },
     "proto-ui-style.css": {
       "bytes": 294,

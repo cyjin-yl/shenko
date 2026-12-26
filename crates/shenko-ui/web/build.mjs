@@ -193,8 +193,10 @@ const bundle = await build({
   define: { 'process.env.NODE_ENV': '"production"' },
   logLevel: 'warning',
 });
-const upstreamSourceInputs = Object.keys(bundle.metafile.inputs).filter((input) => {
-  const relativeInput = relative(sourceRoot, resolve(webRoot, input)).split(sep).join('/');
+const inputs = bundle.metafile.inputs;
+const upstreamPath = (file) => relative(sourceRoot, resolve(webRoot, file)).split(sep).join('/');
+const upstreamPaths = Object.keys(inputs).map(upstreamPath);
+const upstreamSourceInputs = upstreamPaths.filter((relativeInput) => {
   // Compiled Prototypes import the compiler's small support modules, which
   // upstream publishes as source. They share no state with the adapter's core.
   return /^packages\/(?:[^/]+\/)+src\//.test(relativeInput)
@@ -202,6 +204,29 @@ const upstreamSourceInputs = Object.keys(bundle.metafile.inputs).filter((input) 
 });
 if (upstreamSourceInputs.length) {
   throw new Error(`Browser graph bypassed the pinned public package exports: ${upstreamSourceInputs.join(', ')}`);
+}
+// 从实际模块图核对编译边界。编译后的组件及其依赖不得加载解释器，
+// 只有 pin 逐一列出的未迁移家族还能通过应用入口使用 adapter。
+const isRuntime = (file) => /^packages\/(?:adapters\/react|runtime)\//.test(upstreamPath(file))
+  || /(?:^|\/)node_modules\/@proto\.ui\/(?:adapter-react|runtime)\//.test(file);
+const compiledInputs = new Set(Object.keys(inputs).filter((file) => file.startsWith('generated/prototypes/')));
+for (const file of compiledInputs) {
+  for (const dependency of inputs[file].imports) {
+    // support 及其宿主模块从 core 导入工具函数，生成组件本身不应直接导入 core。
+    if (file.startsWith('generated/prototypes/') && dependency.original === '@proto.ui/core') {
+      throw new Error(`Unexpected core import from compiled component: ${file}`);
+    }
+    if (!dependency.external) compiledInputs.add(dependency.path);
+  }
+}
+const compiledRuntimeInputs = [...compiledInputs].filter(isRuntime);
+const forbidden = pin.adopted_families.length ? compiledRuntimeInputs : Object.keys(inputs).filter(isRuntime);
+if (forbidden.length) throw new Error(`Unexpected Proto-UI runtime in browser graph: ${forbidden.join(', ')}`);
+for (const { family, component } of pin.upstream_prototypes) {
+  if (!inputs[`generated/prototypes/${component}.ts`] || upstreamPaths.some((path) =>
+    path.startsWith(`packages/prototypes/shadcn/dist/${family}/`))) {
+    throw new Error(`Expected only compiled browser inputs for ${family}/${component}`);
+  }
 }
 const modules = Object.keys(bundle.metafile.outputs)
   .map((path) => relative(staticDir, resolve(webRoot, path)).split(sep).join('/'))
@@ -277,10 +302,18 @@ const manifest = {
       })),
     ],
     adapter: pin.adopted_families.map((family) => ({ family })),
+    adapted_variants: Object.entries(pin.adapted_variants).map(([prototype, family]) => {
+      const source = `prototypes/${prototype}.proto.ts`;
+      if (!inputs[source] || !pin.adopted_families.includes(family)) {
+        throw new Error(`Unexpected adapted viewport: ${source}`);
+      }
+      return { prototype, family, source, source_sha256: sha256(join(webRoot, source)) };
+    }),
   },
   adoption: {
-    runtime: 'createReactAdapter({ ...React, createPortal })',
-    why: 'The explicitly pinned Proto-UI source provides the React runtime adapter and public family exports consumed by this build; its commit is recorded above, independently of the main branch.',
+    runtime: upstreamPaths.includes('packages/adapters/react/dist/index.js') ? '@proto.ui/adapter-react' : null,
+    browser_inputs: Object.keys(inputs).length,
+    compiled_runtime_inputs: compiledRuntimeInputs,
     style_profile: 'rhea (explicit); no Shadow split profile',
     source_assets: sourceAssets,
     shadcn_provenance: {

@@ -167,7 +167,11 @@ try {
     await page.setViewportSize({ width: 900, height: 800 });
     assert.equal(await search.isVisible(), true, 'retained query must have a reachable clear control');
     await search.press('Escape');
-    await page.locator('.im-scope-bar .scope-id-agents').click();
+    const scope = (selector) => page.locator(`.im-scope-bar [role="tablist"] ${selector}`);
+    await scope('.scope-id-all[aria-selected="true"]').press('ArrowRight');
+    await scope('.scope-id-chats[role="tab"][aria-selected="true"]:focus').waitFor();
+    await scope('.scope-id-agents').click();
+    await scope('.scope-id-agents[aria-selected="true"]').waitFor();
     const archive = page.locator('.im-archive-toggle');
     assert.equal(await archive.isVisible(), true, 'tablet layout must expose the archive control');
     assert.equal(await archive.getAttribute('aria-expanded'), 'false');

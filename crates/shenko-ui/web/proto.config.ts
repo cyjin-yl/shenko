@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 
 const pin = JSON.parse(
   readFileSync(new URL('./upstream-pin.json', import.meta.url), 'utf8')
@@ -8,6 +8,10 @@ const pin = JSON.parse(
 };
 
 function upstreamSource(source: string) {
+  if (source === 'packages/prototypes/base/src/tabs/trigger.proto.ts') {
+    // shadcn 通过包导入 Base，编译入口也须用同一物理路径，共享 Tabs 上下文。
+    return realpathSync(new URL('./node_modules/@proto.ui/prototypes-base/src/tabs/trigger.proto.ts', import.meta.url));
+  }
   const match = /^packages\/prototypes\/(shadcn|liquid-glass)\/(src\/(?:[\w-]+\/)+[\w-]+\.proto\.ts)$/.exec(source);
   if (!match || (match[1] === 'liquid-glass' && match[2] !== 'src/button/button.proto.ts')) {
     throw new Error(`Unexpected upstream Prototype source: ${source}`);

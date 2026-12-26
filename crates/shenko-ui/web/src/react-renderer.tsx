@@ -68,8 +68,9 @@ type OpenLens = { kind: 'view'; view: ViewName } | { kind: 'work'; artifact_id: 
 
 // A closed panel stays mounted so its search text and open rows survive, and
 // it renders again when it opens.
-const closedPanel = (previous: { node?: UiNode }, next: { node?: UiNode }) =>
-  previous.node?.props.hidden === true && next.node?.props.hidden === true;
+type PanelOwner = { node?: UiNode; ownerKey?: string };
+const closedPanel = (previous: PanelOwner, next: PanelOwner) =>
+  previous.ownerKey === next.ownerKey && previous.node?.props.hidden === true && next.node?.props.hidden === true;
 const TasksPanel = React.memo(TasksSurface, closedPanel);
 const MemoryPanel = React.memo(MemorySurface, closedPanel);
 const ConfigPanel = React.memo(ConfigSurface, closedPanel);
