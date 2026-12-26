@@ -1185,9 +1185,8 @@ impl NativeChildService {
             .collect()
     }
 
-    /// Installed capabilities that are only callable via `model.child` (not
-    /// directly offered on the subject's own tool surface).
-    pub(crate) fn child_only_tools(&self) -> Vec<(String, u32)> {
+    /// 只用于解释主体直接调用被拒的原因。实际授权仍由封存的工具目录决定。
+    pub fn child_only_tools(&self) -> Vec<(String, u32)> {
         let registry = self.registry.read();
         registry
             .current
