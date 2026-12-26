@@ -2,6 +2,8 @@
 mod font;
 mod style;
 mod thumbnail;
+#[cfg(test)]
+mod tests;
 
 use crate::SnapConfig;
 use shenko_context_policy::HistoryImage;

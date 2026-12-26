@@ -38,13 +38,13 @@ def digest(data):
 
 
 def measure(args, samples):
-    # 调用方同时用 flock 启动客户端，传入已持锁的文件描述符。
+    # 调用方以 flock 持锁，文件描述符在整个测量期间都保持打开。
     fcntl.flock(args.lock_fd, fcntl.LOCK_EX)
     with urlopen(args.endpoint+'/v1/models', timeout=30) as response:
         card = response.read()
     assert args.model in [entry['id'] for entry in json.loads(card)['data']]
-    report = dict(seed=args.seed, samples_per_scenario=16, threshold=0.85,
-                  model=args.model, endpoint=args.endpoint, models_response_sha256=digest(card),
+    report = dict(utc=time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), seed=args.seed, samples_per_scenario=16, threshold=0.85,
+                  model_id=args.model, endpoint='本地 vLLM（地址已脱敏）', models_response_sha256=digest(card),
                   baseline=args.baseline, enabled=args.enabled, dimensions=[672,448], patch_px=28,
                   patches=384, temperature=0, concurrency=1, interval_seconds=1,
                   rubric='回复去首尾空白后逐字匹配，保留大小写和单位。',
