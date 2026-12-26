@@ -39,10 +39,16 @@ impl Ink {
 pub(super) fn palette() -> Vec<u8> {
     let mut rgb = Vec::with_capacity(256 * 3);
     for (i, color) in COLORS.iter().enumerate() {
-        let background = if i == Ink::Code as usize { 235 } else { 255 };
+        let background = if i == Ink::Code as usize {
+            [235; 3]
+        } else if i == Ink::Strong as usize {
+            [255, 232, 177]
+        } else {
+            [255; 3]
+        };
         for level in 0..u16::from(LEVELS) {
-            for &channel in color {
-                rgb.push(((u16::from(channel) * level + background * (11 - level)) / 11) as u8);
+            for (&channel, base) in color.iter().zip(background) {
+                rgb.push(((u16::from(channel) * level + base * (11 - level)) / 11) as u8);
             }
         }
     }
@@ -147,8 +153,10 @@ impl Syntax {
         }
         if self.remaining > 0 {
             self.remaining -= 1;
-            let glyph = if self.hide_stars && c == '*' { ' ' } else { c };
-            return (glyph, self.emphasis);
+            if self.hide_stars && c == '*' {
+                return (' ', Ink::Text);
+            }
+            return (c, self.emphasis);
         }
         (c, self.line.unwrap_or_default())
     }

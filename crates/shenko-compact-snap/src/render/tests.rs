@@ -22,11 +22,13 @@ fn syntax_changes_ink_and_code_background_without_moving_text() {
             .unwrap()
     };
     let warm = darkest(2, 0);
-    assert!(warm[0] > warm[2] + 60);
+    assert!(warm[0] < 205 && warm[0] > warm[2] + 60);
     for col in [0, 1, 3, 4] {
         assert_eq!(darkest(col, 1), [255; 3]);
     }
-    assert!(darkest(2, 1)[0] > darkest(2, 1)[2] + 60);
+    assert_eq!(pixel(12, 14), [255, 232, 177]);
+    let bold = darkest(2, 1);
+    assert!(bold[0] < 205 && bold[0] > bold[2] + 60);
     assert!(darkest(7, 1)[2] > darkest(7, 1)[1] + 30);
     assert!(darkest(2, 5)[2] > darkest(2, 5)[1] + 30);
     assert_eq!(pixel(60, 14), [81, 131, 149]);
