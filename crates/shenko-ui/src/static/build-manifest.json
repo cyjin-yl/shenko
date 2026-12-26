@@ -5,12 +5,12 @@
     "commit": "f947e99011c27538c52c9c0e695da574ff7b63d3",
     "previous_reviewed_commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
-    "source_checkout": "/home/ezra/orca/tb-builds/gh734-gen-3/proto-ui",
+    "source_checkout": "/__w/shenko/shenko/.ci/web/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/home/ezra/orca/tb-builds/gh734-gen-3/upstream-build.json",
-      "receipt_sha256": "d15d5f4d461f2f9e0b21103341becfb58b365d31f69db2849b708b9328e37087"
+      "receipt_path": "/__w/shenko/shenko/.ci/web/upstream-build.json",
+      "receipt_sha256": "320fcc11160aeeda7f425844890126c453a2d32b243ccd79122258290336865d"
     }
   },
   "packages": [
@@ -195,16 +195,16 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/home/ezra/orca/tb-builds/gh734-gen-3/source/web",
-  "built_at": "2026-12-26T05:45:02.555Z",
+  "web_root": "/__w/shenko/shenko/.ci/web/source/web",
+  "built_at": "2026-12-26T06:04:42.066Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 1576515,
-      "sha256": "d0d5ee8fa988484999aec3c4b1a05e81968901db1f115099f6d8242107c06e47"
+      "bytes": 1576686,
+      "sha256": "d749ac8892867d013d32964ede8ce91ad067bd70230b768b938f2b4cd2dda4f1"
     },
     "chunks/chunk-QMYSRANW.js": {
       "bytes": 84575,
@@ -215,8 +215,8 @@
       "sha256": "a919340c10b9bc1d42ad433d38621867a301184039cdd4f18108889f42df6d3e"
     },
     "app.css": {
-      "bytes": 112153,
-      "sha256": "e58f44675cb8d6571287eb77f37b568f0f40504085fbe0f3765b87d20295a1c0"
+      "bytes": 112250,
+      "sha256": "9e0545db1397200c6c607fb3a41c950b1e09187cb36ed9d9dd893bd5f6e47272"
     },
     "proto-ui-style.css": {
       "bytes": 294,
