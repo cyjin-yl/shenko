@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { text as t } from './messages';
+import { preferredLocale, text as t } from './messages';
 import type { PlaygroundView } from './projection';
 import { Icon } from './icons';
 import { isPage, pinnedWorks, setWorkPinned, subscribeLenses } from './slots';
@@ -44,6 +44,17 @@ const WIDGET_LAYOUT_KEY = 'shenko.widget.layout.v2';
 const ROW_UNIT_PX = 70;
 const GRID_GAP_PX = 10;
 const SAFE_MODE = new URLSearchParams(location.search).get('safe') === '1';
+
+// 与中文画板菜单的可见标签对应。其他语言只匹配各自的可见文字。
+const menuPinyin = {
+  'widgets.open': 'zhankaichakan', 'widgets.pin': 'zhidingdaohuaban', 'widgets.unpin': 'quxiaozhiding',
+  'widgets.size.strip': 'xichangtiao', 'widgets.size.square': 'fangka', 'widgets.size.tall': 'gaoshuka',
+  'widgets.size.wide': 'kuanka', 'widgets.size.large': 'dahuabu',
+  'widgets.moveFront': 'yidaozuiqian', 'widgets.resetLayout': 'chongzhihuabanbuju',
+};
+function menuLabel(key: keyof typeof menuPinyin) {
+  return { textValue: t(key), phonetic: preferredLocale() === 'zh-CN' ? menuPinyin[key] : undefined };
+}
 
 const SIZE_PRESETS: ReadonlyArray<{ id: string; labelKey: 'widgets.size.strip' | 'widgets.size.square' | 'widgets.size.tall' | 'widgets.size.wide' | 'widgets.size.large'; span: WidgetSpan }> = [
   { id: 'strip', labelKey: 'widgets.size.strip', span: { cols: 4, rows: 1 } },
@@ -266,7 +277,7 @@ function WidgetSlot({
   const renderMenuItems = (Item: typeof ContextMenuItem | typeof DropdownItem, withSections: boolean) => (
     <>
       {onOpen && (
-        <Item styleProfile="rhea" value="open" textValue={t('widgets.open')} className="widget-menu-item" onSelect={onOpen}>
+        <Item styleProfile="rhea" value="open" {...menuLabel('widgets.open')} className="widget-menu-item" onSelect={onOpen}>
           <Icon name="open" size={13} />
           <span>{t('widgets.open')}</span>
         </Item>
@@ -274,7 +285,7 @@ function WidgetSlot({
       <Item
         styleProfile="rhea"
         value="pin"
-        textValue={pinned ? t('widgets.unpin') : t('widgets.pin')}
+        {...menuLabel(pinned ? 'widgets.unpin' : 'widgets.pin')}
         className="widget-menu-item"
         onSelect={onTogglePin}
       >
@@ -291,7 +302,7 @@ function WidgetSlot({
                 key={preset.id}
                 styleProfile="rhea"
                 value={`size:${preset.id}`}
-                textValue={t(preset.labelKey)}
+                {...menuLabel(preset.labelKey)}
                 className="widget-menu-item"
                 onSelect={() => onSetSpan(preset.span)}
               >
@@ -311,7 +322,7 @@ function WidgetSlot({
               key={preset.id}
               styleProfile="rhea"
               value={`size:${preset.id}`}
-              textValue={t(preset.labelKey)}
+              {...menuLabel(preset.labelKey)}
               className="widget-menu-item"
               onSelect={() => onSetSpan(preset.span)}
             >
@@ -322,12 +333,12 @@ function WidgetSlot({
           <div className="widget-menu-sep" role="separator" />
         </>
       )}
-      <Item styleProfile="rhea" value="front" textValue={t('widgets.moveFront')} className="widget-menu-item" onSelect={onMoveFront}>
+      <Item styleProfile="rhea" value="front" {...menuLabel('widgets.moveFront')} className="widget-menu-item" onSelect={onMoveFront}>
         <Icon name="chevron" size={13} />
         <span>{t('widgets.moveFront')}</span>
       </Item>
       {hasCustomLayout && (
-        <Item styleProfile="rhea" value="reset" textValue={t('widgets.resetLayout')} className="widget-menu-item" onSelect={onResetLayout}>
+        <Item styleProfile="rhea" value="reset" {...menuLabel('widgets.resetLayout')} className="widget-menu-item" onSelect={onResetLayout}>
           <Icon name="undo" size={13} />
           <span>{t('widgets.resetLayout')}</span>
         </Item>

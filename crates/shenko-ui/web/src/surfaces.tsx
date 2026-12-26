@@ -544,7 +544,7 @@ export function ConfigSurface({ node, projection, emit }: { node?: UiNode; proje
             {manifest ? <dl className="facts is-compact">
               <Fact label="Proto-UI" value={manifest.upstream.commit} mono />
               <Fact label={t('config.packages')} value={manifest.packages.join(' · ')} mono />
-              <Fact label={t('config.families')} value={manifest.adopted_families.join(', ')} />
+              <Fact label={t('config.families')} value={Array.isArray(manifest.compiled_families) ? manifest.compiled_families.join(', ') : t('common.unknown')} />
               <Fact label="Compiler" value={compilerLabel(manifest.compiler)} />
             </dl> : <Note text={t('config.manifestMissing')} />}
             <p className="links">

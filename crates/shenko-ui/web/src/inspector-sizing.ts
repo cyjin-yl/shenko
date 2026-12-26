@@ -72,5 +72,6 @@ export function inspectorProposal(
   if (sizes[1] === 0) return { collapsed: true, width: null };
   const width = sizes[1] * layout.extent / 100;
   if (width < INSPECTOR_MIN_WIDTH - 1e-7 || width > layout.maxWidth + 1e-7) return null;
-  return { collapsed: false, width };
+  // 百分比换回像素时可能略微越界。只收回已通过容差校验的舍入误差，确保偏好可读回。
+  return { collapsed: false, width: Math.min(layout.maxWidth, Math.max(INSPECTOR_MIN_WIDTH, width)) };
 }

@@ -18,7 +18,7 @@ import web_assets as assets
 ROOT, WEB, STATIC = assets.ROOT, assets.WEB, assets.STATIC
 SUITES = {
     'files': ('report.json', 2), 'im': ('report.json', 2),
-    'inspector': ('receipt.json', 4), 'tree': ('report.json', 4),
+    'inspector': ('receipt.json', 5), 'tree': ('report.json', 8),
 }
 
 

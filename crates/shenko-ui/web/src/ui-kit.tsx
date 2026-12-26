@@ -1,42 +1,28 @@
 import { text as t, preferredLocale } from './messages';
 import * as React from 'react';
-import { createPortal } from 'react-dom';
-import { createReactAdapter, type ReactAdapterHandle } from '@proto.ui/adapter-react';
-import verticalScrollViewport from '../prototypes/scroll-viewport-y.proto';
-import horizontalScrollViewport from '../prototypes/scroll-viewport-x.proto';
-import bothScrollViewport from '../prototypes/scroll-viewport-both.proto';
-import readingViewport from '../prototypes/reading-viewport.proto';
-import {
-  shadcnScrollAreaRoot,
-  shadcnScrollAreaScrollbar,
-  shadcnScrollAreaThumb,
-} from '@proto.ui/prototypes-shadcn/scroll-area';
-import { shadcnMessageScrollerRoot } from '@proto.ui/prototypes-shadcn/message-scroller';
-import {
-  shadcnResizableRoot,
-  shadcnResizablePanel,
-  shadcnResizableHandle,
-} from '@proto.ui/prototypes-shadcn/resizable';
+import type { ResizablePanelConstraint } from '@proto.ui/prototypes-shadcn/resizable';
+import { ResizableRoot as CompiledResizableRoot, type ResizableRootHandle, type ResizableRootProps } from '../generated/prototypes/ResizableRoot';
+import { ResizablePanel as CompiledResizablePanel } from '../generated/prototypes/ResizablePanel';
+import { ResizableHandle as CompiledResizableHandle } from '../generated/prototypes/ResizableHandle';
 import { TreeRoot as CompiledTreeRoot, type TreeRootHandle, type TreeRootProps } from '../generated/prototypes/TreeRoot';
 import { TreeItem as CompiledTreeItem, type TreeItemHandle, type TreeItemProps } from '../generated/prototypes/TreeItem';
+import { ScrollRoot, ScrollScrollbar, ScrollThumb, ScrollViewportY, ScrollViewportX, ScrollViewportBoth } from './scroll';
+export { ScrollRoot, ScrollScrollbar, ScrollThumb, ScrollViewportY, ScrollViewportX, ScrollViewportBoth,
+  MessageRoot, ReadingViewport, type ReadingViewportHandle } from './scroll';
 import { ShadcnTabsRoot as TabsRoot } from '../generated/prototypes/ShadcnTabsRoot';
 import { ShadcnTabsList } from '../generated/prototypes/ShadcnTabsList';
 import { BaseTabsTrigger as TabsTrigger } from '../generated/prototypes/BaseTabsTrigger';
-import {
-  contextMenuRoot,
-  contextMenuTrigger,
-  contextMenuContent,
-  contextMenuItem,
-} from '@proto.ui/prototypes-shadcn/context-menu';
-import {
-  shadcnDropdownRoot,
-  shadcnDropdownTrigger,
-  shadcnDropdownContent,
-  shadcnDropdownItem,
-  dropdownGroup,
-  dropdownLabel,
-  dropdownSeparator,
-} from '@proto.ui/prototypes-shadcn/dropdown';
+import { MenuPanel } from '../generated/prototypes/MenuPanel';
+import { MenuRoot } from '../generated/prototypes/MenuRoot';
+import { MenuItem, type MenuItemHandle } from '../generated/prototypes/MenuItem';
+import { ContextMenuTrigger as ContextTrigger, type ContextMenuTriggerHandle } from '../generated/prototypes/ContextMenuTrigger';
+import { ContextMenuContent as ContextContent } from '../generated/prototypes/ContextMenuContent';
+import { DropdownTrigger as DropTrigger } from '../generated/prototypes/DropdownTrigger';
+import { DropdownContent as DropContent } from '../generated/prototypes/DropdownContent';
+import { DropdownGroup as DropGroup } from '../generated/prototypes/DropdownGroup';
+import { DropdownLabel as DropLabel } from '../generated/prototypes/DropdownLabel';
+import { DropdownSeparator as DropSeparator } from '../generated/prototypes/DropdownSeparator';
+import { bindContextMenuInput, menuSearchKey } from './menu-input';
 import type { ConnectionState } from './projection';
 import { Button as ShenkoButton, type ButtonProps as ShenkoButtonProps } from '../generated/prototypes/Button';
 import { Toggle as ShenkoToggle } from '../generated/prototypes/Toggle';
@@ -74,15 +60,6 @@ export function TabsList({ children, ...props }: React.ComponentProps<typeof Sha
   return <ShadcnTabsList {...props}>{useFocusMembers(children)}</ShadcnTabsList>;
 }
 
-// The adopted upstream families run through the official runtime adapter.
-const adapt = createReactAdapter({ ...React, createPortal });
-export const ScrollRoot = adapt(shadcnScrollAreaRoot);
-export const ScrollScrollbar = adapt(shadcnScrollAreaScrollbar);
-export const ScrollThumb = adapt(shadcnScrollAreaThumb);
-export const ScrollViewportY = adapt(verticalScrollViewport);
-export const ScrollViewportX = adapt(horizontalScrollViewport);
-export const ScrollViewportBoth = adapt(bothScrollViewport);
-
 /** Proto-UI composed scroll container: hides native browser scrollbars everywhere. */
 export function ScrollBox({
   orientation = 'vertical',
@@ -95,15 +72,6 @@ export function ScrollBox({
   viewportClassName?: string;
   children: React.ReactNode;
 }) {
-  if (typeof document === 'undefined') {
-    return (
-      <div className={['sk-scroll-root', `is-${orientation}`, className].filter(Boolean).join(' ')}>
-        <div className={['sk-scroll-viewport', viewportClassName].filter(Boolean).join(' ')}>
-          {children}
-        </div>
-      </div>
-    );
-  }
   const Viewport = orientation === 'vertical'
     ? ScrollViewportY
     : orientation === 'horizontal'
@@ -127,23 +95,56 @@ export function ScrollBox({
     </ScrollRoot>
   );
 }
-export const MessageRoot = adapt(shadcnMessageScrollerRoot);
-export type ReadingViewportHandle = ReactAdapterHandle<typeof readingViewport>;
-const AdaptedReadingViewport = adapt(readingViewport);
-// The Adapter publishes its imperative ref before its own setup layout
-// effect. Publish the bridge ref in the parent layout effect, after that
-// child has installed its public exposes, including on StrictMode replay.
-export const ReadingViewport = React.forwardRef<ReadingViewportHandle, React.ComponentPropsWithoutRef<typeof AdaptedReadingViewport>>(
-  function ReadingViewport(props, ref) {
-    const child = React.useRef<ReadingViewportHandle>(null);
-    React.useImperativeHandle(ref, () => child.current!, []);
-    return <AdaptedReadingViewport {...props} ref={child} />;
-  },
-);
-export const ResizableRoot = adapt(shadcnResizableRoot);
-export const ResizablePanel = adapt(shadcnResizablePanel);
-export const ResizableHandle = adapt(shadcnResizableHandle);
-export type InspectorResizeHandle = ReactAdapterHandle<typeof shadcnResizableRoot>;
+
+export interface InspectorResizeHandle {
+  getExposes(): { requestSizes(sizes: readonly number[], commit?: boolean): boolean };
+}
+
+type ResizeHost = { hostClassName: string; children?: React.ReactNode };
+type ResizeProps = ResizeHost & Pick<ResizableRootProps, 'disabled' | 'onSizesChange' | 'onSizesCommit'> & {
+  ref?: React.Ref<InspectorResizeHandle>;
+  styleProfile: 'rhea';
+  orientation: 'horizontal';
+  sizes: readonly [number, number];
+  constraints: readonly ResizablePanelConstraint[];
+};
+
+// Inspector 只使用水平双栏，左栏常驻，右栏可折叠至 0。约束取两栏展开区间的交集。
+export function ResizableRoot({ ref, hostClassName, styleProfile, orientation, sizes, constraints, ...props }: ResizeProps) {
+  const root = React.useRef<ResizableRootHandle>(null);
+  React.useImperativeHandle(ref, () => ({
+    getExposes: () => ({
+      requestSizes(next, commit = false) {
+        if (props.disabled || next.length !== 2 || !Number.isFinite(next[0]) || !Number.isFinite(next[1]) || next[0] < 0 || next[1] < 0) return false;
+        const total = next[0] + next[1];
+        if (!Number.isFinite(total) || total <= 0) return false;
+        const result = root.current?.requestSizes(next[0] / total * 100, commit);
+        // 编译按钮回调中嵌套的 action 会在外层返回前出队。已接收的请求不能清掉焦点交还意图。
+        return result?.status === 'queued' || (result?.status === 'committed' && result.value);
+      },
+    }),
+  }), [props.disabled]);
+  const [left, right] = constraints;
+  return <CompiledResizableRoot {...props} ref={root}
+    className={`${hostClassName} resize-${styleProfile}-${orientation}`}
+    primary={sizes[0]} minimum={Math.max(left.min ?? 0, 100 - (right.max ?? 100))}
+    maximumExpanded={Math.min(left.max ?? 100, 100 - (right.min ?? 0))} />;
+}
+
+export function ResizablePanel({ index, hostClassName, children }: ResizeHost & { index: 0 | 1 }) {
+  return <CompiledResizablePanel className={hostClassName} index={index}
+    styleProjection={({ size }) => ({ flexBasis: `${size}%` })}>{children}</CompiledResizablePanel>;
+}
+
+export function ResizableHandle({ hostClassName, withHandle, disabled, extent, separatorWidth }: ResizeHost & {
+  index: 0; withHandle?: boolean; disabled: boolean; extent: number; separatorWidth: number;
+}) {
+  return <CompiledResizableHandle className={hostClassName} disabled={disabled} extent={extent} separatorWidth={separatorWidth}>
+    <span className="resize-hit" aria-hidden="true" />
+    {withHandle && <span className="resize-grip" aria-hidden="true" />}
+  </CompiledResizableHandle>;
+}
+
 export { TreeGroup } from '../generated/prototypes/TreeGroup';
 
 export interface InspectorTreeHandle {
@@ -192,17 +193,58 @@ export function TreeItem({ styleProfile, appearance, className, ...props }: Tree
     }} />;
 }
 
-export const ContextMenuRoot = adapt(contextMenuRoot);
-export const ContextMenuTrigger = adapt(contextMenuTrigger);
-export const ContextMenuContent = adapt(contextMenuContent);
-export const ContextMenuItem = adapt(contextMenuItem);
-export const DropdownRoot = adapt(shadcnDropdownRoot);
-export const DropdownTrigger = adapt(shadcnDropdownTrigger);
-export const DropdownContent = adapt(shadcnDropdownContent);
-export const DropdownItem = adapt(shadcnDropdownItem);
-export const DropdownGroup = adapt(dropdownGroup);
-export const DropdownLabel = adapt(dropdownLabel);
-export const DropdownSeparator = adapt(dropdownSeparator);
+type MenuPart = { styleProfile: 'rhea'; className?: string; children?: React.ReactNode };
+export function ContextMenuRoot({ children }: MenuPart) {
+  return <MenuRoot className="context-menu">{children}</MenuRoot>;
+}
+export function DropdownRoot({ children }: MenuPart) {
+  return <MenuRoot className="dropdown">{children}</MenuRoot>;
+}
+export function ContextMenuTrigger({ children, className }: MenuPart) {
+  const trigger = React.useRef<ContextMenuTriggerHandle>(null);
+  const host = React.useRef<HTMLDivElement>(null);
+  React.useLayoutEffect(() => {
+    const target = host.current?.firstElementChild;
+    if (target instanceof HTMLElement) {
+      return bindContextMenuInput(target, (x, y, keyboard) => trigger.current?.showAt(x, y, keyboard));
+    }
+  }, []);
+  return <div ref={host} style={{ display: 'contents' }}>
+    <ContextTrigger ref={trigger} className={className}>{children}</ContextTrigger>
+  </div>;
+}
+export function DropdownTrigger({ children, className, 'aria-label': label }: MenuPart & { 'aria-label': string }) {
+  return <DropTrigger className={className} a11yLabel={label}>{children}</DropTrigger>;
+}
+function menuBounds({ availableHeight }: { availableHeight: number }) {
+  return { maxHeight: availableHeight > 0 ? `${availableHeight}px` : '100vh' };
+}
+export function ContextMenuContent({ styleProfile, ...props }: MenuPart) {
+  return <ContextContent className="widget-menu-layer" styleProjection={menuBounds}><MenuPanel {...props} /></ContextContent>;
+}
+export function DropdownContent({ styleProfile, align, sideOffset, ...props }: MenuPart & { align: 'end'; sideOffset: number }) {
+  return <DropContent align={align} sideOffset={sideOffset} className="widget-menu-layer" styleProjection={menuBounds}>
+    <MenuPanel {...props} />
+  </DropContent>;
+}
+export function ContextMenuItem({ textValue, phonetic, disabled, hidden, 'aria-disabled': ariaDisabled, styleProfile, ...props }: MenuPart & {
+  phonetic?: string; disabled?: boolean; hidden?: boolean; 'aria-disabled'?: React.AriaAttributes['aria-disabled'];
+  value: string; textValue: string; onSelect: () => void;
+}) {
+  const item = React.useRef<MenuItemHandle>(null);
+  if (hidden) return null;
+  return <MenuItem {...props} ref={item} disabled={disabled || ariaDisabled === true || ariaDisabled === 'true'}
+    searchKey={menuSearchKey(textValue || props.value)} phonetic={menuSearchKey(phonetic ?? '')}
+    onPrintable={({ key }) => {
+      if ([...key].length !== 1) return;
+      const encoded = menuSearchKey(key);
+      item.current?.search(encoded, key.trim() === '', encoded.length > 4);
+    }} />;
+}
+export const DropdownItem = ContextMenuItem;
+export function DropdownGroup({ styleProfile, ...props }: MenuPart) { return <DropGroup {...props} />; }
+export function DropdownLabel({ styleProfile, ...props }: MenuPart) { return <DropLabel {...props} />; }
+export function DropdownSeparator({ className }: MenuPart) { return <DropSeparator className={className} />; }
 
 /** Scope bar backed by Proto-UI shadcn Tabs (roving arrow keys + ARIA tabs). */
 export function ScopeTabs<T extends string>({
