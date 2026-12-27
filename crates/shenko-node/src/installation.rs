@@ -25,6 +25,11 @@ impl InstalledTransaction<'_> {
 pub(crate) fn begin_write<'a>(conn: &'a mut Connection,
     domain: Option<&InstallationDomain>) -> Result<InstalledTransaction<'a>> {
     let permit = domain.map(|domain| domain.acquire()).transpose()?;
+    begin_write_under(conn, permit)
+}
+
+pub(crate) fn begin_write_under(conn: &mut Connection,
+    permit: Option<InstallationPermit>) -> Result<InstalledTransaction<'_>> {
     let transaction = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     Ok(InstalledTransaction { transaction, permit })
 }

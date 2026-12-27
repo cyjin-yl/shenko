@@ -8,7 +8,7 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use shenko_types::{ids::EntityId, object::Digest};
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::{Duration, Instant}};
 
 use crate::{Identity, Node, digest, election, meta, set, text};
 
@@ -503,64 +503,93 @@ pub fn node_contention(error: &anyhow::Error) -> bool {
     ))
 }
 
+/// 给停止运行留出十秒。首次登记和每次成功续期都从写入的观测时刻起算。
+pub const COMPONENT_RENEWAL_WINDOW: Duration =
+    Duration::from_secs(COMPONENT_PRESENCE_FRESH_SECS as u64 - 10);
+
+fn renewal_wait(deadline: Instant) -> Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    available(!left.is_zero(), "runtime observation renewal deadline elapsed")?;
+    Ok(left.min(Duration::from_millis(250)))
+}
+
+fn write_observation(
+    tx: &rusqlite::Transaction<'_>,
+    runtime_id: EntityId,
+    candidate: Option<ComponentCandidate>,
+) -> Result<Instant> {
+    ensure!(candidate.as_ref().is_none_or(|c| c.runtime_id == runtime_id),
+        "candidate differs from its resident runtime");
+    let observed = Instant::now();
+    set(tx, "component_candidate", &CandidateObservation {
+        runtime_id, candidate, observed_at: chrono::Utc::now(),
+    })?;
+    Ok(observed)
+}
+
 impl Node {
     pub fn advertise_component_candidate(&mut self, candidate: ComponentCandidate) -> Result<()> {
-        self.advertise_component_runtime(candidate.runtime_id, Some(candidate))
+        self.advertise_component_runtime(candidate.runtime_id, Some(candidate)).map(|_| ())
     }
 
     pub fn advertise_component_runtime(
         &mut self,
         runtime_id: EntityId,
         candidate: Option<ComponentCandidate>,
-    ) -> Result<()> {
-        self.observe_component_runtime(runtime_id, candidate, true)
-    }
-
-    /// Renewal cannot replace a newer owned runtime's observation. A delayed
-    /// blocking task from a superseded process therefore cannot revive it.
-    pub fn refresh_component_runtime(
-        &mut self,
-        runtime_id: EntityId,
-        candidate: Option<ComponentCandidate>,
-    ) -> Result<()> {
-        self.observe_component_runtime(runtime_id, candidate, false)
-    }
-
-    fn observe_component_runtime(
-        &mut self,
-        runtime_id: EntityId,
-        candidate: Option<ComponentCandidate>,
-        register: bool,
-    ) -> Result<()> {
-        ensure!(
-            candidate
-                .as_ref()
-                .is_none_or(|candidate| candidate.runtime_id == runtime_id),
-            "candidate differs from its resident runtime"
-        );
+    ) -> Result<Instant> {
         let tx = crate::installation::begin_write(&mut self.conn, self.installation.as_ref())?;
-        if !register {
+        let observed = write_observation(&tx, runtime_id, candidate)?;
+        tx.commit()?;
+        Ok(observed)
+    }
+
+    /// 复用登记连接，每次仍须重新取得安装许可并在写事务内核实所有者。
+    /// 由宿主提供同步计时器，Node 无需依赖 Store。
+    pub fn refresh_component_runtime<P>(
+        &mut self,
+        runtime_id: EntityId,
+        candidate: Option<ComponentCandidate>,
+        deadline: Instant,
+        phase: impl Fn(&'static str) -> P,
+    ) -> Result<Instant> {
+        renewal_wait(deadline)?;
+        let permit = {
+            let _phase = phase("node.renew.permit");
+            match &self.installation {
+                Some(domain) => Some(domain.try_acquire()?
+                    .ok_or(crate::NodeBusy("node installation permit is busy"))?),
+                None => None,
+            }
+        };
+        let result: Result<Instant> = (|| {
+            let tx = {
+                let _phase = phase("node.renew.begin");
+                self.conn.busy_timeout(renewal_wait(deadline)?)?;
+                crate::installation::begin_write_under(&mut self.conn, permit)
+                    .context("begin runtime observation renewal")?
+            };
+            let _transaction = phase("node.renew.transaction");
             let original: Option<CandidateObservation> = meta(&tx, "component_candidate")?
                 .map(|raw| serde_json::from_str(&raw))
                 .transpose()?;
-            available(
-                original
-                    .as_ref()
-                    .is_some_and(|original| original.runtime_id == runtime_id),
-                "runtime observation was superseded",
-            )?;
-        }
-        set(
-            &tx,
-            "component_candidate",
-            &CandidateObservation {
-                runtime_id,
-                candidate,
-                observed_at: chrono::Utc::now(),
-            },
-        )?;
-        tx.commit()?;
-        Ok(())
+            let original = original.filter(|old| old.runtime_id == runtime_id)
+                .ok_or_else(|| ComponentUnavailable("runtime observation was superseded".into()))?;
+            let age = chrono::Utc::now().signed_duration_since(original.observed_at);
+            available(age.to_std().is_ok_and(|age| age < COMPONENT_RENEWAL_WINDOW),
+                "runtime observation renewal window elapsed")?;
+            renewal_wait(deadline)?;
+            let observed = write_observation(&tx, runtime_id, candidate)?;
+            // DELETE 日志模式下读者也可能阻塞提交，不能沿用 BEGIN 前的预算。
+            let _commit = phase("node.renew.commit");
+            tx.busy_timeout(renewal_wait(deadline)?)?;
+            tx.commit().context("commit runtime observation renewal")?;
+            renewal_wait(deadline)?;
+            Ok(observed)
+        })();
+        let restored = self.conn.busy_timeout(crate::NODE_BUSY_TIMEOUT);
+        let observed = result?;
+        restored?;
+        Ok(observed)
     }
 
     /// Expiry is only local candidate evidence. It is NOT an authority lease
