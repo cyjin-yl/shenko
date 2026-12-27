@@ -1472,7 +1472,7 @@ impl NativeChildService {
         );
         tokio::pin!(execution);
         let executed = tokio::select! {
-            result = &mut execution => result,
+            _result = &mut execution => _result,
             _ = tokio::time::sleep(self.tool_timeout) => {
                 stop.cancel();
                 // 需要 join 的处理器保留清理机会，巡检独立核对原操作。

@@ -7383,6 +7383,28 @@ async fn race_native_park(advance_claim: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn attach_local_test_authority(store: &Store, agent: EntityId) -> anyhow::Result<()> {
+    use shenko_types::authority::*;
+    struct Local(CommitAuthorityStamp);
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    impl CommitAuthorityProvider for Local {
+        fn source_id(&self) -> &str { &self.0.source_id }
+        fn prepare(&self, _: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> { Ok(None) }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(Guard(self.0.clone())))
+        }
+    }
+    let head = store.load_subject(agent)?.0;
+    store.attach_commit_authority(Arc::new(Local(CommitAuthorityStamp { source_id: "local".into(),
+        holder_id: EntityId::new(), subject_id: agent, branch_id: head.branch_id.clone(),
+        revision: shenko_types::object::Digest::blake3(b"local") })))?;
+    store.activate_runtime_authority(&head)?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn completing_child_survives_lost_tool_callback_and_restart() -> anyhow::Result<()> {
     use shenko_kernel::task::ChildToolCall;
@@ -7398,6 +7420,7 @@ async fn completing_child_survives_lost_tool_callback_and_restart() -> anyhow::R
         service.install(handler.clone())?;
         let publication = subject.plugin_context.provide(service.clone()).unwrap();
         commit_output(&store, &mut subject, 1, &[], "[delegate:cognition.unit.read:1] {\"hold\":true}\n委派。").await;
+        attach_local_test_authority(&store, agent)?;
         store.start_subject_dispatcher()?;
         service.run_once().await?;
         tokio::time::timeout(Duration::from_secs(5), handler.started.notified()).await?;
@@ -7440,6 +7463,7 @@ async fn completing_child_survives_lost_tool_callback_and_restart() -> anyhow::R
             service.close_and_join(0).await;
             drop((service, store));
             let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+            attach_local_test_authority(&reopened, agent)?;
             reopened.start_subject_dispatcher()?;
             let next = Arc::new(crate::NativeChildService::new(reopened.clone(), generation).with_tool_timeout(Duration::from_secs(1)));
             next.recover()?;
@@ -7466,6 +7490,19 @@ async fn completing_child_survives_lost_tool_callback_and_restart() -> anyhow::R
         assert_eq!(ended["tasks"][0]["outcome"], "succeeded");
         assert_eq!(ended["tasks"][0]["children"][0]["blocking"], false);
         assert_eq!(store.reconciliation_cases_for_operation(op)?.len(), 1);
+        // 迟到的真实观察仍可追加，但不能改写已经送达的任务回执。
+        let late = store.cas.seal_object(br#"{"status":"failed"}"#, "application/json", "gated-fixture", "late", 1)?.object;
+        let observation = shenko_types::evidence::EvidenceReceipt {
+            receipt_id: EntityId::new(), raw_ref: late.clone(), normalized_ref: Some(late),
+            source_id: "fixture.gated.v1".into(), source_event_key: None,
+            observed_at: Some(chrono::Utc::now()), ..receipts[0].clone()
+        };
+        let resolved = store.record_external_evidence(op, observation.attempt_id.unwrap(), observation,
+            Some(shenko_types::operation::OperationOutcome::Failed), EffectStatus::None)?;
+        assert_eq!(resolved.state, OperationState::Resolved);
+        assert_eq!(store.external_operation_evidence(op)?.len(), 2);
+        assert_eq!(store.native_task_result(call.task_id)?.unwrap().receipt_id, receipts[0].receipt_id);
+        assert_eq!(store.native_task_result(parent.task_id)?.unwrap(), result);
         service.close_and_join(0).await;
     }
     Ok(())
@@ -8022,20 +8059,8 @@ impl shenko_kernel::task::NativeTaskHandler for UpdatedHandler {
 #[tokio::test]
 async fn an_action_that_never_started_answers_its_owner() -> anyhow::Result<()> {
     use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
-    use shenko_types::{authority::*, error::ControlPreparationRecord};
+    use shenko_types::error::ControlPreparationRecord;
     use std::sync::atomic::{AtomicBool, Ordering};
-    struct Local(CommitAuthorityStamp);
-    struct Guard(CommitAuthorityStamp);
-    impl CommitAuthorityGuard for Guard {
-        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
-    }
-    impl CommitAuthorityProvider for Local {
-        fn source_id(&self) -> &str { &self.0.source_id }
-        fn prepare(&self, _: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> { Ok(None) }
-        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
-            Ok(Box::new(Guard(self.0.clone())))
-        }
-    }
     struct Scripted(GatedHandler, AtomicBool);
     #[async_trait::async_trait]
     impl NativeTaskHandler for Scripted {
@@ -8062,11 +8087,7 @@ async fn an_action_that_never_started_answers_its_owner() -> anyhow::Result<()> 
         release: Default::default(), hold_reconcile: false };
     let (_dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent)?;
-    let head = store.load_subject(agent)?.0;
-    store.attach_commit_authority(Arc::new(Local(CommitAuthorityStamp { source_id: "local".into(),
-        holder_id: EntityId::new(), subject_id: agent, branch_id: head.branch_id.clone(),
-        revision: shenko_types::object::Digest::blake3(b"local") })))?;
-    store.activate_runtime_authority(&head)?;
+    attach_local_test_authority(&store, agent)?;
     (subject.head, subject.step) = store.load_subject(agent)?;
     store.start_subject_dispatcher()?;
     let generation = subject.head.software_generation.clone();
