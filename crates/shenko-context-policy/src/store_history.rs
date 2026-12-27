@@ -266,7 +266,8 @@ impl StoreHistory {
             let sequences = index.by_binding.get(&binding).cloned().unwrap_or_default();
             for seq in sequences {
                 if let Some(call) = index.calls.get_mut(&seq) {
-                    let (current, op_id) = self.call_status(call.scope, &call.payload)?;
+                    let (current, op_id, task_kind) = self.call_status(call.scope, &call.payload)?;
+                    if let Some(fact) = &mut call.item.native_tool { fact.task_kind = task_kind; }
                     call.item.operation_id = op_id;
                     match &mut call.item.kind {
                         ItemKind::ToolCall { call_id, status, .. } | ItemKind::ToolResult { call_id, status } => {
@@ -324,13 +325,20 @@ impl StoreHistory {
     }
 
 
-    fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<(CallStatus, Option<String>), StorageError> {
+    fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<(CallStatus, Option<String>, Option<String>), StorageError> {
         let op_id_of = |facts: &shenko_store::intents::SubjectCallEvidence| {
             facts
                 .operation
                 .as_ref()
                 .map(|op| op.operation_id.to_string())
                 .or_else(|| payload.operation_id.clone())
+        };
+        let resolution = |id, facts: &shenko_store::intents::SubjectCallEvidence| {
+            let task_kind = facts.contract.strip_prefix("shenko.task/native/")
+                .and_then(|contract| contract.rsplit_once('/'))
+                .filter(|(kind, version)| facts.kind == "delegation" && !kind.is_empty() && version.parse::<u32>().is_ok())
+                .map(|(kind, _)| kind.to_owned());
+            (subject_status(id, facts), op_id_of(facts), task_kind)
         };
         if let Some(exchange) = &payload.native_exchange {
             // S1 同事务生成的决定回执有独立身份。分支视图在 fork 处截断。
@@ -341,17 +349,17 @@ impl StoreHistory {
                     && result.call_id == payload.call_id && result.tool == payload.tool && result.intent_id == payload.intent_id
                     && let (Some(evidence), Some(failed)) = (result.evidence, result.is_error) {
                     if matches!(evidence["status"].as_str(), Some("blocked" | "undelivered")) {
-                        return Ok((CallStatus::Executed { ok: false }, None));
+                        return Ok((CallStatus::Executed { ok: false }, None, None));
                     }
                     if evidence["status"].as_str() == Some("unknown") {
                         if let Some(id) = payload.intent_id.as_deref().and_then(|s| s.parse::<EntityId>().ok())
                             && let Some(facts) = self.store.subject_call_evidence(self.session_id, id).map_err(storage)?
                         {
-                            return Ok((subject_status(id, &facts), op_id_of(&facts)));
+                            return Ok(resolution(id, &facts));
                         }
-                        return Ok((CallStatus::Unknown, payload.operation_id.clone()));
+                        return Ok((CallStatus::Unknown, payload.operation_id.clone(), None));
                     }
-                    return Ok((CallStatus::Executed { ok: !failed }, None));
+                    return Ok((CallStatus::Executed { ok: !failed }, None, None));
                 }
             }
         }
@@ -359,19 +367,19 @@ impl StoreHistory {
             Some(id) => match id.parse::<EntityId>() {
                 Ok(id) => self.store.subject_call_evidence(self.session_id, id).map_err(storage)?
                     .map_or_else(
-                        || (CallStatus::Unknown, payload.operation_id.clone()),
-                        |facts| (subject_status(id, &facts), op_id_of(&facts)),
+                        || (CallStatus::Unknown, payload.operation_id.clone(), None),
+                        |facts| resolution(id, &facts),
                     ),
-                Err(_) => (CallStatus::Unknown, payload.operation_id.clone()),
+                Err(_) => (CallStatus::Unknown, payload.operation_id.clone(), None),
             },
             None => match payload.operation_id.as_deref() {
-                None => (CallStatus::Unknown, None),
+                None => (CallStatus::Unknown, None, None),
                 Some(id) => match id.parse::<EntityId>().ok().map(|id| self.store.get_operation(id)) {
                     Some(Ok(Some(op))) => (
                         CallStatus::from_operation(op.state, op.outcome, op.outcome_conflict, op.effect_status),
-                        Some(op.operation_id.to_string()),
+                        Some(op.operation_id.to_string()), None,
                     ),
-                    _ => (CallStatus::Unknown, Some(id.to_owned())),
+                    _ => (CallStatus::Unknown, Some(id.to_owned()), None),
                 },
             },
         })
@@ -436,10 +444,12 @@ impl StoreHistory {
     fn item(&self, event: StoredSessionEvent) -> Result<HistoryItem, StorageError> {
         let seq = u64::try_from(event.seq)
             .map_err(|_| StorageError(format!("event {} has negative seq", event.event_id)))?;
+        let readable_in_full = event.readable_in_full();
         if event.event_type == "runtime_error" {
             let text = runtime_error_projection(&event.data);
             let tokens = (self.count)(&text);
             return Ok(HistoryItem {
+                readable_in_full,
                 images: Vec::new(),
                 native_tool: None,
                 assistant_request: None,
@@ -457,6 +467,7 @@ impl StoreHistory {
         // raw data verbatim under a versioned Other kind.
         if let Some(v) = payload.v.filter(|v| *v > PAYLOAD_VERSION) {
             return Ok(HistoryItem {
+                readable_in_full,
                 images: Vec::new(),
                 native_tool: None, assistant_request: None, operation_id: None,
                 conversation_key: None,
@@ -466,7 +477,7 @@ impl StoreHistory {
                 text: event.data,
             });
         }
-        let (call_status, operation_id) = self.call_status(event.session_id, &payload)?;
+        let (call_status, operation_id, task_kind) = self.call_status(event.session_id, &payload)?;
         let native_tool = if let Some(exchange) = payload.native_exchange {
             let id = payload.call_id.as_deref().ok_or_else(|| storage("native call lacks provider id"))?;
             let name = payload.tool.as_deref().ok_or_else(|| storage("native call lacks tool name"))?;
@@ -478,7 +489,7 @@ impl StoreHistory {
                 || (!is_call && (event.event_type != "tool_result" || payload.is_error.is_none() || payload.evidence.is_none())) {
                 return Err(storage("native history fact differs from its call identity"));
             }
-            Some(Box::new(NativeToolFact { exchange, provider_id: call.id, name: call.name, is_error: payload.is_error }))
+            Some(Box::new(NativeToolFact { task_kind, exchange, provider_id: call.id, name: call.name, is_error: payload.is_error }))
         } else { None };
         let assistant_request = (event.event_type == "assistant").then_some(payload.request_id).flatten();
         let pair_id = native_tool.as_ref().map(|fact| fact.exchange.action_id.to_string()).or(payload.call_id);
@@ -526,7 +537,7 @@ impl StoreHistory {
         let tokens = (self.count)(&text);
         Ok(HistoryItem {
             images: self.images(&kind, payload.inbox_event.as_ref()),
-            native_tool, assistant_request, operation_id, conversation_key,
+            readable_in_full, native_tool, assistant_request, operation_id, conversation_key,
             at: ItemRef { seq, event_id: event.event_id },
             kind,
             text,
@@ -1904,7 +1915,7 @@ mod projection_index_tests {
             } else {
                 ItemKind::ToolResult { call_id, status }
             };
-            let item = HistoryItem { images: Vec::new(), native_tool: None, assistant_request: None, operation_id: None,
+            let item = HistoryItem { readable_in_full: true, images: Vec::new(), native_tool: None, assistant_request: None, operation_id: None,
                 conversation_key: None,
                 at: ItemRef { seq, event_id: EntityId::new() }, kind, text: String::new(), tokens: 0 };
             index.index_occurrence(&item);

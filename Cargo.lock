@@ -4798,6 +4798,7 @@ dependencies = [
  "shenko-broker",
  "shenko-channel-napcat",
  "shenko-compact-budget",
+ "shenko-compact-live",
  "shenko-context-policy",
  "shenko-document",
  "shenko-exec-ssh",

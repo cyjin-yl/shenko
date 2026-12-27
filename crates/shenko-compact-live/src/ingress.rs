@@ -39,6 +39,19 @@ const READS: &[&str] = &[
 const SEARCHES: &[&str] = &["grep", "glob", "fs_search", "ls", "workspace.search"];
 const SHELL: &[&str] = &["bash", "task_bash", "pwsh", "shell"];
 
+/// 原生工具只能按账本中的委托种类分类。未绑定的 provider 别名不参与估价。
+pub(crate) fn eligible_tool(item: &shenko_context_policy::HistoryItem) -> Option<&str> {
+    let shenko_context_policy::ItemKind::ToolCall { tool, .. } = &item.kind else {
+        return None;
+    };
+    let kind = match &item.native_tool {
+        Some(fact) => fact.task_kind.as_deref()?,
+        None if tool.starts_with("task_") || tool.is_empty() => return None,
+        None => tool.as_str(),
+    };
+    (!EXCLUDED.contains(&kind)).then_some(kind)
+}
+
 pub(crate) fn is_read(name: &str) -> bool {
     READS.contains(&name)
 }

@@ -86,7 +86,7 @@ impl NativeMessages {
                     pending.push((call.at.seq, InferenceMessage::text("user", unanswered(&call, fact))));
                     continue;
                 };
-                let Some(NativeToolFact { exchange, provider_id, name, is_error: Some(is_error) }) = result.native_tool.as_deref() else {
+                let Some(NativeToolFact { exchange, provider_id, name, is_error: Some(is_error), .. }) = result.native_tool.as_deref() else {
                     return Err(ShenkoError::conflict("missing native tool receipt"));
                 };
                 if *exchange != fact.exchange || *provider_id != fact.provider_id || *name != fact.name || result.at.seq <= call.at.seq {
