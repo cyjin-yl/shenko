@@ -7194,7 +7194,7 @@ impl shenko_kernel::task::NativeTaskHandler for GatedHandler {
             self.started.notify_one();
             tokio::select! {
                 _ = self.release.notified() => {}
-                _ = invocation.cancellation.cancelled() => return Ok(operation),
+                _ = invocation.cancellation.cancelled(), if invocation.input["ignore_cancel"] != true => return Ok(operation),
             }
         }
         let raw = self.seal(
@@ -7406,6 +7406,47 @@ fn attach_local_test_authority(store: &Store, agent: EntityId) -> anyhow::Result
 }
 
 #[tokio::test]
+async fn inline_deadline_returns_before_uncooperative_join_and_keeps_late_evidence() -> anyhow::Result<()> {
+    use shenko_kernel::task::ChildToolCall;
+    use shenko_types::operation::{AuthorityRef, EffectStatus, OperationOutcome};
+    use std::time::Duration;
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent)?;
+    let generation = subject.head.software_generation.clone();
+    let service = Arc::new(crate::NativeChildService::new(store.clone(), generation).with_tool_timeout(Duration::from_millis(200)));
+    let handler = Arc::new(GatedHandler { store: store.clone(), started: Default::default(),
+        release: Default::default(), hold_reconcile: false });
+    service.install(handler.clone())?;
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    commit_output(&store, &mut subject, 1, &[], "[delegate:cognition.unit.read:1] {\"hold\":true}\n委派。").await;
+    attach_local_test_authority(&store, agent)?;
+    store.start_subject_dispatcher()?;
+    service.run_once().await?;
+    tokio::time::timeout(Duration::from_secs(5), handler.started.notified()).await?;
+    let parent = store.native_task_candidates_after(None, 1)?[0].1.clone();
+    let call = ChildToolCall { call_id: "lost".into(), task_id: EntityId::new(),
+        kind: parent.kind.clone(), definition_version: 1, input: serde_json::json!({"hold":true,"ignore_cancel":true}) };
+    let authority = AuthorityRef { delegation_id: parent.task_id,
+        delegation_revision: shenko_types::ids::RecordRevision(parent.task_revision.0),
+        decision_ref: parent.created_by_step_id.unwrap() };
+    let answer = tokio::time::timeout(Duration::from_secs(5), service.call_tool(&call, &parent, &authority)).await??;
+    assert_eq!(answer.outcome, "unknown");
+    let result = store.native_task_result(call.task_id)?.unwrap();
+    assert_eq!(result.outcome, TaskOutcome::Interrupted);
+    assert_eq!(answer.evidence_ref, Some(result.evidence_ref.clone()));
+    let op = result.operation_id;
+    assert_eq!(store.external_operation(op)?.effect_status, EffectStatus::Unknown);
+    handler.release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(5), service.close_and_join(0)).await?;
+    let resolved = store.external_operation(op)?;
+    assert_eq!(resolved.outcome, Some(OperationOutcome::Succeeded));
+    assert!(!resolved.outcome_conflict);
+    assert_eq!(store.external_operation_evidence(op)?.len(), 2);
+    assert_eq!(store.native_task_result(call.task_id)?.unwrap(), result);
+    Ok(())
+}
+
+#[tokio::test]
 async fn completing_child_survives_lost_tool_callback_and_restart() -> anyhow::Result<()> {
     use shenko_kernel::task::ChildToolCall;
     use shenko_types::operation::{AuthorityRef, EffectStatus, OperationState};
@@ -7432,8 +7473,8 @@ async fn completing_child_survives_lost_tool_callback_and_restart() -> anyhow::R
             decision_ref: parent.created_by_step_id.unwrap() };
         // 只丢掉已武装的工具 future，父任务仍正常提交自己的 E1。
         tokio::select! {
-            result = service.call_tool(&call, &parent, &authority) => panic!("{result:?}"),
-            ready = tokio::time::timeout(Duration::from_secs(5), handler.started.notified()) => ready?,
+            _result = service.call_tool(&call, &parent, &authority) => panic!("{_result:?}"),
+            _ready = tokio::time::timeout(Duration::from_secs(5), handler.started.notified()) => _ready?,
         }
         let op = store.external_task_operations(call.task_id, "fixture.gated.v1")?[0].operation_id;
         handler.release.notify_one();
@@ -7500,6 +7541,11 @@ async fn completing_child_survives_lost_tool_callback_and_restart() -> anyhow::R
         let resolved = store.record_external_evidence(op, observation.attempt_id.unwrap(), observation,
             Some(shenko_types::operation::OperationOutcome::Failed), EffectStatus::None)?;
         assert_eq!(resolved.state, OperationState::Resolved);
+        assert_eq!(resolved.outcome, Some(shenko_types::operation::OperationOutcome::Failed));
+        assert!(!resolved.outcome_conflict);
+        let cases = store.reconciliation_cases_for_operation(op)?;
+        assert_eq!(cases[0].state, shenko_types::evidence::ReconciliationState::Resolved);
+        assert!(cases[0].evidence_refs.contains(&receipts[0].receipt_id));
         assert_eq!(store.external_operation_evidence(op)?.len(), 2);
         assert_eq!(store.native_task_result(call.task_id)?.unwrap().receipt_id, receipts[0].receipt_id);
         assert_eq!(store.native_task_result(parent.task_id)?.unwrap(), result);

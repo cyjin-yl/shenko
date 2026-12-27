@@ -395,11 +395,10 @@ async fn display_is_free(socket: &Path, lock: &Path) -> bool {
         .and_then(|text| text.trim().parse::<u32>().ok())
         .is_some_and(super::process_alive);
     if owner_alive { return false; }
-    // 同步连接可能在 X11 监听队列饱和时阻塞，超时时不能删除归属未明的套接字。
-    let endpoint = socket.to_owned();
-    let probe = tokio::task::spawn_blocking(move || std::os::unix::net::UnixStream::connect(endpoint).is_ok());
-    if !matches!(tokio::time::timeout(PROBE_TIMEOUT, probe).await, Ok(Ok(false))) {
-        return false;
+    // 仅明确的无监听者或无套接字允许回收。队列已满、权限错误和超时都保留现场。
+    match tokio::time::timeout(PROBE_TIMEOUT, tokio::net::UnixStream::connect(socket)).await {
+        Ok(Err(error)) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused) => {}
+        _ => return false,
     }
     for file in [socket, lock] {
         if file.exists() && std::fs::remove_file(file).is_err() {
@@ -471,45 +470,65 @@ pub async fn acquire_display() -> Result<VirtualDisplay> {
 
 /// Read the real display endpoint and root window so the shared display
 /// domain id matches the desktop provider's spelling.
+#[cfg(unix)]
 async fn describe_display(display: &str) -> Result<String> {
-    // X11 握手是同步调用，不能占住负责轮询 open 截止时间的异步线程。
-    let display = display.to_owned();
-    tokio::task::spawn_blocking(move || display_description(&display)).await?
-}
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
+    use x11rb::reexports::x11rb_protocol::{connect::Connect, parse_display::{ConnectAddress, parse_display}};
+    use x11rb::rust_connection::DefaultStream;
 
-fn display_description(display: &str) -> Result<String> {
-    use x11rb::connection::Connection;
-    use x11rb::rust_connection::RustConnection;
-    let (conn, screen_index) = RustConnection::connect(Some(display))?;
-    let root = conn.setup().roots[screen_index].root;
-    let endpoint = display_endpoint_key(&conn)?;
-    Ok(format!("x11/{endpoint}/root{root:08x}"))
+    // 域 ID 只对可识别的 Unix 端点有定义。连接、发送和读完整个握手共用截止时间，
+    // 取消时直接关闭套接字，不能把阻塞的 X11 读留在后台线程里。
+    tokio::time::timeout(PROBE_TIMEOUT, async {
+        let parsed = parse_display(Some(display))?;
+        let path = parsed.connect_instruction().find_map(|address| match address {
+            ConnectAddress::Socket(path) => Some(path),
+            _ => None,
+        }).context("no local X11 socket")?;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let stream = match UnixStream::connect(format!("\0{path}")).await {
+            Ok(stream) => stream,
+            Err(_) => UnixStream::connect(path).await?,
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let stream = UnixStream::connect(path).await?;
+        let socket = stream.into_std()?;
+        let endpoint = display_endpoint_key(socket.peer_addr()?);
+        let (_, (family, address)) = DefaultStream::from_unix_stream(socket.try_clone()?)?;
+        let mut stream = UnixStream::from_std(socket)?;
+        let (mut handshake, request) = tokio::task::spawn_blocking(move || {
+            Connect::new(family, &address, parsed.display)
+                .unwrap_or_else(|_| Connect::with_authorization(Vec::new(), Vec::new()))
+        }).await?;
+        stream.write_all(&request).await?;
+        loop {
+            let count = stream.read(handshake.buffer()).await?;
+            if count == 0 { bail!("X11 socket closed during setup"); }
+            if handshake.advance(count) { break; }
+        }
+        let setup = handshake.into_setup()?;
+        let root = setup.roots.get(usize::from(parsed.screen)).context("missing X11 screen")?.root;
+        Ok(format!("x11/{endpoint}/root{root:08x}"))
+    }).await?
 }
 
 #[cfg(unix)]
-fn display_endpoint_key(conn: &x11rb::rust_connection::RustConnection) -> std::io::Result<String> {
+fn display_endpoint_key(peer: std::os::unix::net::SocketAddr) -> String {
     use std::fmt::Write as _;
-    use std::os::fd::AsFd;
     use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::net::UnixStream;
-    let unix = UnixStream::from(conn.stream().as_fd().try_clone_to_owned()?);
-    let peer = unix.peer_addr()?;
     if let Some(path) = peer.as_pathname() {
         let mut key = String::from("unix:path:");
         for byte in path.as_os_str().as_bytes() {
             let _ = write!(key, "{byte:02x}");
         }
-        return Ok(key);
+        return key;
     }
-    Ok(format!("unix:{:?}", peer))
+    format!("unix:{peer:?}")
 }
 
 #[cfg(not(unix))]
-fn display_endpoint_key(_conn: &x11rb::rust_connection::RustConnection) -> std::io::Result<String> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "display endpoint inspection unsupported on this platform",
-    ))
+async fn describe_display(_display: &str) -> Result<String> {
+    bail!("display endpoint inspection unsupported on this platform")
 }
 
 // ---------------------------------------------------------------------------

@@ -65,6 +65,7 @@ enum WorkerJob {
 }
 
 struct Worker {
+    inline: bool,
     task_id: EntityId,
     claim: Arc<OnceLock<ManagedClaim>>,
     cancellation: tokio_util::sync::CancellationToken,
@@ -982,7 +983,7 @@ impl NativeChildService {
         if executions.closed {
             return Admission::Closed;
         }
-        if executions.workers.len() >= MAX_INFLIGHT_EXECUTIONS {
+        if executions.workers.values().filter(|worker| !worker.inline).count() >= MAX_INFLIGHT_EXECUTIONS {
             return Admission::Full;
         }
         Admission::Open
@@ -1000,7 +1001,7 @@ impl NativeChildService {
     ) -> bool {
         let mut executions = self.executions.lock();
         if executions.closed
-            || executions.workers.len() >= MAX_INFLIGHT_EXECUTIONS
+            || executions.workers.values().filter(|worker| !worker.inline).count() >= MAX_INFLIGHT_EXECUTIONS
             || executions.workers.contains_key(&task_id)
         {
             return false;
@@ -1017,7 +1018,7 @@ impl NativeChildService {
         let handle = runtime.spawn(async move {
             drive_execution(store, registered, job, worker_cancellation, &owned).await;
         });
-        executions.workers.insert(task_id, Worker { task_id, claim, cancellation, handle });
+        executions.workers.insert(task_id, Worker { inline: false, task_id, claim, cancellation, handle });
         true
     }
 
@@ -1318,6 +1319,80 @@ impl NativeChildService {
         self.call_tool_cancellable(call, parent, authority, Default::default()).await
     }
 
+    fn read_tool_outcome(&self, call: &ChildToolCall, existing: &TaskRecord) -> Result<ChildToolOutcome> {
+        let result = self.store.native_task_result(call.task_id)?;
+        if result.is_none() && existing.abort_request.is_none() {
+            if let Some(operation_id) = memo_uuid(existing, NATIVE_OPERATION_ID) {
+                if let Some(operation) = self.store.get_operation(operation_id)? {
+                    return Self::unsettled_tool_outcome(&self.store, call, &operation);
+                }
+            }
+        }
+        let outcome = match &result {
+            Some(result) => match result.outcome {
+                TaskOutcome::Succeeded => "succeeded",
+                TaskOutcome::Cancelled => "cancelled",
+                TaskOutcome::Failed { .. } => "failed",
+                TaskOutcome::Interrupted => "unknown",
+            },
+            None => {
+                if existing.abort_request.is_some() {
+                    "cancelled"
+                } else {
+                    "unknown"
+                }
+            }
+        };
+        Ok(ChildToolOutcome {
+            call_id: call.call_id.clone(),
+            kind: call.kind.clone(),
+            definition_version: call.definition_version,
+            task_id: call.task_id,
+            operation_id: result
+                .as_ref()
+                .map(|result| result.operation_id)
+                .unwrap_or_else(EntityId::nil),
+            outcome: outcome.into(),
+            result: result.as_ref().and_then(|result| result.result.clone()),
+            evidence_ref: result.map(|result| result.evidence_ref),
+        })
+    }
+
+    /// 调用方只等待结果。必须 join 的宿主工作由服务持有，即使调用方丢弃 future，
+    /// 原处理器仍能收尾、提交迟到 E1，并参与停机和交接的 join 屏障。
+    async fn execute_tool(
+        &self,
+        registered: &RegisteredHandler,
+        invocation: NativeTaskInvocation,
+    ) -> Result<OperationRecord> {
+        if !registered.handler.joins_execution_on_cancel() {
+            return execute_native_handler_with_contracts(
+                registered.handler.as_ref(), invocation, registered.contracts.clone(),
+            ).await;
+        }
+        let task_id = invocation.task.task_id;
+        let cancellation = invocation.cancellation.clone();
+        let (send, receive) = tokio::sync::oneshot::channel();
+        {
+            let mut executions = self.executions.lock();
+            // 嵌套调用不能排在等待它的父 worker 后面。独立限制仍在清理的工具数量。
+            ensure!(!executions.closed && !executions.workers.contains_key(&task_id), "tool execution closed");
+            ensure!(executions.workers.values().filter(|w| w.inline && !w.handle.is_finished()).count()
+                < MAX_INFLIGHT_EXECUTIONS, "native tool execution capacity exhausted");
+            let handler = registered.handler.clone();
+            let contracts = registered.contracts.clone();
+            let runtime = self.worker_runtime.get().cloned().unwrap_or_else(tokio::runtime::Handle::current);
+            let handle = runtime.spawn(async move {
+                let result = execute_native_handler_with_contracts(handler.as_ref(), invocation, contracts).await;
+                let _ = send.send(result);
+            });
+            executions.workers.insert(task_id, Worker {
+                inline: true, task_id, claim: Default::default(), cancellation, handle,
+            });
+        }
+        receive.await?
+    }
+
     async fn call_tool_cancellable(
         self: &Arc<Self>,
         call: &ChildToolCall,
@@ -1339,42 +1414,7 @@ impl NativeChildService {
         // An existing subtask is read, never re-run, also when its tool was
         // updated or removed since.
         if let Some(existing) = self.store.get_task(call.task_id)? {
-            let result = self.store.native_task_result(call.task_id)?;
-            if result.is_none() && existing.abort_request.is_none() {
-                if let Some(operation_id) = memo_uuid(&existing, NATIVE_OPERATION_ID) {
-                    if let Some(operation) = self.store.get_operation(operation_id)? {
-                        return Self::unsettled_tool_outcome(&self.store, call, &operation);
-                    }
-                }
-            }
-            let outcome = match &result {
-                Some(result) => match result.outcome {
-                    TaskOutcome::Succeeded => "succeeded",
-                    TaskOutcome::Cancelled => "cancelled",
-                    TaskOutcome::Failed { .. } => "failed",
-                    TaskOutcome::Interrupted => "unknown",
-                },
-                None => {
-                    if existing.abort_request.is_some() {
-                        "cancelled"
-                    } else {
-                        "unknown"
-                    }
-                }
-            };
-            return Ok(ChildToolOutcome {
-                call_id: call.call_id.clone(),
-                kind: call.kind.clone(),
-                definition_version: call.definition_version,
-                task_id: call.task_id,
-                operation_id: result
-                    .as_ref()
-                    .map(|result| result.operation_id)
-                    .unwrap_or_else(EntityId::nil),
-                outcome: outcome.into(),
-                result: result.as_ref().and_then(|result| result.result.clone()),
-                evidence_ref: result.map(|result| result.evidence_ref),
-            });
+            return self.read_tool_outcome(call, &existing);
         }
         let model_child = parent.kind == crate::model_child::MODEL_CHILD_KIND;
         if model_child && let Some(answer) = self.store.unexecuted_child_tool(parent.task_id, call.task_id)? {
@@ -1465,18 +1505,18 @@ impl NativeChildService {
             cancellation: cancellation.child_token(),
         };
         let stop = invocation.cancellation.clone();
-        let execution = execute_native_handler_with_contracts(
-            registered.handler.as_ref(),
-            invocation,
-            registered.contracts.clone(),
-        );
-        tokio::pin!(execution);
-        let executed = tokio::select! {
-            _result = &mut execution => _result,
-            _ = tokio::time::sleep(self.tool_timeout) => {
+        let _cancel_on_drop = stop.clone().drop_guard();
+        let executed = match tokio::time::timeout(self.tool_timeout, self.execute_tool(&registered, invocation)).await {
+            Ok(result) => result,
+            Err(_) => {
                 stop.cancel();
-                // 需要 join 的处理器保留清理机会，巡检独立核对原操作。
-                execution.await
+                let current = self.store.external_task(call.task_id)?;
+                if current.is_running() && let Some(operation) = self.store.get_operation(claim.operation_id)? {
+                    let reason = format!("native handler exceeded {}s without a confirmed result", self.tool_timeout.as_secs());
+                    self.store.interrupt_native_wait(&current, &operation, &reason)?;
+                }
+                // 巡检也可能已经结算，或需要撤销未武装的 invocation。只披露账本事实。
+                return self.read_tool_outcome(call, &self.store.external_task(call.task_id)?);
             }
         };
         let operation = match executed {
