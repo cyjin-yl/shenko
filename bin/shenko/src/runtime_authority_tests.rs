@@ -556,21 +556,7 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     })?;
     assert_eq!(store.commit_native_dispatch(&first_claim.invocation,
         operation.operation_id, attempt.attempt_id)?, NativeDispatchTransition::AlreadyCommitted);
-    let raw = store.cas.seal_object(b"{\"done\":true}", "application/json", "test", "result", 1)?.object;
-    let resolved = store.record_external_evidence(operation.operation_id, attempt.attempt_id,
-        shenko_types::evidence::EvidenceReceipt {
-            record_schema_version: 1, receipt_id: EntityId::new(),
-            operation_id: Some(operation.operation_id), attempt_id: Some(attempt.attempt_id),
-            source_id: "boundary.fixture".into(), source_instance_id: attempt.node_id.to_string(),
-            source_event_key: Some("result".into()), producer_epoch: Some(attempt.epoch.0),
-            producer_schema_version: Some("1".into()), raw_ref: raw,
-            decoder_ref: Some(operation.contract_ref.receipt_reader_ref.clone()),
-            decode_status: shenko_types::evidence::DecodeStatus::Decoded,
-            observation_level: Some(shenko_types::evidence::ObservationLevel::PostconditionVerified),
-            normalized_ref: None, observed_at: Some(chrono::Utc::now()),
-            received_commit: operation.prepared_commit,
-        }, Some(shenko_types::operation::OperationOutcome::Succeeded),
-        shenko_types::operation::EffectStatus::Complete)?;
+    let resolved = fixture_success(&store, &operation, &attempt)?;
     step_during(&commit_step, &|| {
         store.complete_native_task(&first_claim, &resolved)?.context("chosen completion was lost")?;
         Ok(())
@@ -901,6 +887,98 @@ impl CommitAuthorityProvider for ExitAfterChosen {
     ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
         self.inner.acquire_installed(grant, permit)
     }
+}
+
+fn fixture_success(
+    store: &Store,
+    operation: &shenko_types::operation::OperationRecord,
+    attempt: &shenko_types::operation::AttemptRecord,
+) -> Result<shenko_types::operation::OperationRecord> {
+    let raw = store.cas.seal_object(b"{\"done\":true}", "application/json", "test", "result", 1)?.object;
+    store.record_external_evidence(operation.operation_id, attempt.attempt_id,
+        shenko_types::evidence::EvidenceReceipt {
+            record_schema_version: 1, receipt_id: EntityId::new(),
+            operation_id: Some(operation.operation_id), attempt_id: Some(attempt.attempt_id),
+            source_id: "boundary.fixture".into(), source_instance_id: attempt.node_id.to_string(),
+            source_event_key: Some(format!("result/{}", attempt.attempt_id)), producer_epoch: Some(attempt.epoch.0),
+            producer_schema_version: Some("1".into()), raw_ref: raw,
+            decoder_ref: Some(operation.contract_ref.receipt_reader_ref.clone()),
+            decode_status: shenko_types::evidence::DecodeStatus::Decoded,
+            observation_level: Some(shenko_types::evidence::ObservationLevel::PostconditionVerified),
+            normalized_ref: None, observed_at: Some(chrono::Utc::now()),
+            received_commit: operation.prepared_commit,
+        }, Some(shenko_types::operation::OperationOutcome::Succeeded),
+        shenko_types::operation::EffectStatus::Complete)
+}
+
+#[test]
+fn chosen_interrupted_wait_releases_sealed_parent_after_crash() -> Result<()> {
+    use shenko_types::{operation::OperationOutcome, task::TaskOutcome};
+    const HELPER: &str = "SHENKO_INTERRUPT_WAIT_CRASH_HELPER";
+    if let Some(path) = std::env::var_os(HELPER) {
+        let path = PathBuf::from(path);
+        let store = Arc::new(Store::open(path.join("shenko.db"), path.join("cas"))?);
+        let authority = runtime(&path, &store)?;
+        let [parent, child]: [EntityId; 2] = serde_json::from_slice(&std::fs::read(path.join("ids"))?)?;
+        let dispatch = |id| -> Result<_> {
+            let task = store.external_task(id)?;
+            let claim = store.claim_native_task(id, task.implementation_ref.clone(), false)?.context("claim")?;
+            let (op, attempt) = crate::recovery_integration_tests::arm_simulated_native_operation(
+                &store, &claim, task.implementation_ref, "fixture.native")?;
+            assert_eq!(store.commit_native_dispatch(&claim.invocation, op.operation_id, attempt.attempt_id)?,
+                shenko_store::child::NativeDispatchTransition::Won);
+            Ok((claim, op, attempt))
+        };
+        let (claim, op, attempt) = dispatch(parent)?;
+        let (_, tool, _) = dispatch(child)?;
+        let result = fixture_success(&store, &op, &attempt)?;
+        assert!(store.complete_native_task(&claim, &result)?.is_none());
+        std::fs::write(path.join("op"), tool.operation_id.to_string())?;
+        store.attach_commit_authority(Arc::new(ExitAfterChosen { inner: authority }))?;
+        store.interrupt_native_wait(&store.external_task(child)?, &store.external_operation(tool.operation_id)?, "deadline")?;
+        anyhow::bail!("interruption was never chosen");
+    }
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let (parent, event) = pending(&store, agent, None)?;
+    store.admit_native_task(&parent, &event)?;
+    let (child, event) = pending(&store, agent, Some(parent.task_id))?;
+    store.admit_native_task(&child, &event)?;
+    let (parent, child) = (parent.task_id, child.task_id);
+    std::fs::write(fixture.0.join("ids"), serde_json::to_vec(&[parent, child])?)?;
+    drop(store);
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "runtime_authority::tests::chosen_interrupted_wait_releases_sealed_parent_after_crash", "--nocapture"])
+        .env(HELPER, &fixture.0).status()?;
+    assert_eq!(status.code(), Some(71));
+    let store = fixture.open()?;
+    let op = std::fs::read_to_string(fixture.0.join("op"))?.parse()?;
+    let TaskState::Completing { outcome_ref } = store.external_task(parent)?.state else { anyhow::bail!("parent not sealed") };
+    assert!(store.native_task_result(child)?.is_none());
+    let local = store.external_operation_evidence(op)?.pop().context("local receipt")?;
+    let attempt = store.external_operation_attempt(op)?;
+    assert!(attempt.final_receipt_id.is_none());
+    // 同一 attempt 的真实回执在 Node 已选定中断、Store 尚未物化时到达。
+    fixture_success(&store, &store.external_operation(op)?, &attempt)?;
+    let authority = runtime(&fixture.0, &store)?;
+    assert!(store.pending_control_reconciliations(agent)?.is_empty());
+    let interrupted = store.native_task_result(child)?.context("startup failed to replay interruption")?;
+    assert_eq!(interrupted.outcome, TaskOutcome::Interrupted);
+    assert_eq!(interrupted.receipt_id, local.receipt_id);
+    let current = store.external_operation(op)?;
+    let debts = store.native_evidence_seal_debts(op)?;
+    assert!(debts.is_empty(), "{debts:?}");
+    assert_eq!(current.outcome, Some(OperationOutcome::Succeeded));
+    assert!(!current.outcome_conflict);
+    assert_eq!(store.external_operation_evidence(op)?.len(), 2);
+    assert_eq!(store.external_operation_attempts(op)?.len(), 1);
+    let delivered = store.finish_native_completing(parent)?.context("sealed parent blocked")?;
+    assert_eq!(delivered.evidence_ref, outcome_ref);
+    assert!(!authority.recover_before_consumers()?);
+    assert_eq!(store.finish_native_completing(parent)?.context("parent")?.receipt_id, delivered.receipt_id);
+    let db = rusqlite::Connection::open(fixture.0.join("shenko.db"))?;
+    assert_eq!(db.query_row("SELECT count(*) FROM task_results", [], |row| row.get::<_, i64>(0))?, 2);
+    assert_eq!(db.query_row("SELECT count(*) FROM inbox_events WHERE kind='task_result'", [], |row| row.get::<_, i64>(0))?, 2);
+    Ok(())
 }
 
 #[test]

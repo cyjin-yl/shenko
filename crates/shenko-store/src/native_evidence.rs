@@ -237,7 +237,9 @@ impl NativeEvidenceFact {
         }
         operation.record_revision = RecordRevision(1);
         operation.evidence_through = Some(receipt.received_commit);
-        attempt.final_receipt_id = Some(receipt.receipt_id);
+        if fold.outcome.is_some() || fold.terminal_content_conflict || !crate::child::local_wait_receipt(receipt) {
+            attempt.final_receipt_id = Some(receipt.receipt_id);
+        }
         attempt.last_observed_at = self.attempt.last_observed_at;
         if !same(&operation, &self.operation)? || !same(&attempt, &self.attempt)? {
             return Err(invalid(

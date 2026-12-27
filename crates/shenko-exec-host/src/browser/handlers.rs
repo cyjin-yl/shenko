@@ -330,6 +330,9 @@ struct SessionOpInput {
     url: Option<String>,
     /// open: a label for the first tab.
     group: Option<String>,
+    /// 整次 open 的秒数上限，含探测、协议连接和首个标签页，默认 120 秒。
+    #[schemars(range(min = 1, max = 900))]
+    open_timeout_secs: Option<u64>,
     /// close: required.
     session_id: Option<EntityId>,
 }
@@ -351,6 +354,8 @@ impl BrowserSessionHandler {
         let node = invocation.task_invocation.node_id.to_string();
         match input.op {
             SessionOp::Open => {
+                let bound = input.open_timeout_secs.unwrap_or(120);
+                ensure!((1..=900).contains(&bound), "open_timeout_secs must be in 1..=900");
                 let request = SessionRequest {
                     mode: input.mode,
                     engine: input.engine.clone(),
@@ -365,15 +370,17 @@ impl BrowserSessionHandler {
                 "browser.session",
                 "browser-session-open",
                 frozen.clone(),
-                serde_json::json!({"op": "open"}),
+                serde_json::json!({"op": "open", "open_timeout_secs":bound}),
                 "a real browser process is bound to the persistent profile, its control \
                  endpoint answers, and the session facts name the engine, the mode and the \
                  restore coverage",
                 true,
                 async move {
-                    let facts = provider
-                        .open_session(request, caller, &node)
-                        .await?;
+                    // LAUNCH_TIMEOUT 只约束引擎发布调试端点，超时不能证明页面从未加载。
+                    let facts = tokio::time::timeout(std::time::Duration::from_secs(bound),
+                        provider.open_session(request, caller, &node)).await
+                        .map_err(|_| super::protocol::fault(FaultStage::Lost,
+                            format!("browser open exceeded {bound}s; session and page effects unconfirmed")))??;
                     Ok(BrowserOutcome::done(
                         OperationOutcome::Succeeded,
                         EffectStatus::None,
