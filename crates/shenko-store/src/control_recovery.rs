@@ -68,7 +68,7 @@ impl AdmissionEnvelope {
             "native.claim" => Some(ReplayAction::NativeClaim),
             "native.arm" => Some(ReplayAction::NativeArm),
             "native.dispatch" => Some(ReplayAction::NativeDispatch),
-            "native.complete" | "native.finish" => Some(ReplayAction::NativeCompletion),
+            "native.complete" | "native.finish" | "native.interrupt_wait" => Some(ReplayAction::NativeCompletion),
             "subject.step_commit" => Some(ReplayAction::StepCommit),
             _ => None,
         }

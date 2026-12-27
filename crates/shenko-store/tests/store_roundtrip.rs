@@ -5734,6 +5734,87 @@ fn a_superseded_plan_is_dropped_and_never_blocks_its_action_or_the_next_start() 
 }
 
 #[test]
+fn canonical_native_interrupt_wait_recovers_chosen_result_and_preserves_late_evidence() -> Result<()> {
+    use shenko_store::{ControlRecoveryOutcome, child::NativeDispatchTransition};
+    use shenko_types::{evidence::EvidenceReceipt, ids::EntityId,
+        operation::{EffectStatus, OperationOutcome, OperationState}, task::{TaskOutcome, TaskState}};
+
+    // 分别经过已选定日志和本地准备记录重开。前者还穿插真实迟到 E1。
+    for learned in [true, false] {
+        let fixture = NativeT2Fixture::new(true)?;
+        let child = fixture.child.as_ref().context("ordinary child")?;
+        let id = child.task.task_id;
+        let (op, attempt) = arm_dispatch_operation(&fixture.store, &child.invocation, "lost-call", child.operation_id);
+        assert_eq!(fixture.store.commit_native_dispatch(&child.invocation, op, attempt)?, NativeDispatchTransition::Won);
+        let (parent_op, parent_e1) = native_t2_evidence(&fixture.store, &fixture.parent)?;
+        assert!(fixture.store.complete_native_task(&fixture.parent, &parent_op)?.is_none());
+        let parent = fixture.parent.task.task_id;
+        assert!(matches!(fixture.store.external_task(parent)?.state, TaskState::Completing { outcome_ref }
+            if outcome_ref == parent_e1.raw_ref));
+        fixture.state.lock().lose_reply = true;
+        let error = fixture.store.interrupt_native_wait(&fixture.store.external_task(id)?,
+            &fixture.store.external_operation(op)?, "tool deadline").expect_err("chosen interruption reply lost");
+        assert!(format!("{error:#}").contains("fixture lost chosen T2 reply"));
+        let chosen = fixture.chosen()?;
+        let objects = fixture.store.admission_objects(&chosen.admission.payload_ref)?;
+        let unknown = fixture.store.external_operation_evidence(op)?.pop().context("local interruption")?;
+        assert_eq!(fixture.store.external_attempt(attempt)?.final_receipt_id, None);
+        assert_eq!(fixture.store.external_operation(op)?.outcome, None);
+        assert_eq!(fixture.store.external_operation(op)?.effect_status, EffectStatus::Unknown);
+        assert!(fixture.store.native_task_result(id)?.is_none());
+        assert!(fixture.store.finish_native_completing(parent)?.is_none());
+        let reopened = fixture.reopen()?;
+        let late_id = EntityId::new();
+        if learned {
+            // 在选定与应用之间，原工具的成功回执只能推进操作，不得改写已选定的任务结果。
+            let raw = reopened.cas.seal_object(br#"{"status":"succeeded"}"#, "application/json",
+                "native-t2-test", "late", 1)?.object;
+            let late = EvidenceReceipt {
+                receipt_id: late_id, raw_ref: raw.clone(), normalized_ref: Some(raw),
+                source_id: "native-t2-test".into(), source_event_key: Some(format!("late:{attempt}")),
+                observed_at: Some(chrono::Utc::now()), ..unknown.clone()
+            };
+            reopened.record_external_evidence(op, attempt, late, Some(OperationOutcome::Succeeded), EffectStatus::Complete)?;
+            // 已选定的 revision 不允许第二次排序。直接使用原 grant 恢复。
+            fixture.state.lock().fail_before_choose = true;
+            assert_eq!(reopened.recover_control_admission(&chosen, &objects, true)?, ControlRecoveryOutcome::RecoveredCanonical);
+            assert!(std::mem::take(&mut fixture.state.lock().fail_before_choose));
+            let actual = reopened.external_operation(op)?;
+            assert_eq!(actual.state, OperationState::Resolved);
+            assert_eq!(actual.outcome, Some(OperationOutcome::Succeeded));
+            assert_eq!(actual.effect_status, EffectStatus::Complete);
+            assert!(!actual.outcome_conflict);
+            assert_eq!(reopened.external_attempt(attempt)?.final_receipt_id, Some(late_id));
+            assert_eq!(reopened.external_operation_evidence(op)?.len(), 2);
+        } else {
+            let recovery = reopened.resume_prepared_step_commits(fixture.agent)?;
+            assert_eq!(recovery.applied, 1);
+            assert!(recovery.unresolved.is_empty());
+            assert_eq!(reopened.external_operation(op)?.state, OperationState::Reconciling);
+            assert_eq!(reopened.reconciliation_cases_for_operation(op)?.len(), 1);
+        }
+        assert_eq!(reopened.recover_control_admission(&chosen, &[], true)?, ControlRecoveryOutcome::Applied);
+        assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.applied, 0);
+        let interrupted = reopened.native_task_result(id)?.context("recovered interruption")?;
+        assert_eq!(interrupted.outcome, TaskOutcome::Interrupted);
+        assert_eq!(interrupted.receipt_id, unknown.receipt_id);
+        assert_eq!(interrupted.evidence_ref, unknown.raw_ref);
+        assert_eq!(reopened.external_evidence(unknown.receipt_id)?, unknown);
+        assert_eq!(reopened.external_operation_attempts(op)?.len(), 1);
+        reopened.activate_runtime_authority(&reopened.load_subject(fixture.agent)?.0)?;
+        reopened.start_subject_dispatcher()?;
+        let delivered = reopened.finish_native_completing(parent)?.context("unblocked parent")?;
+        assert_eq!(delivered.evidence_ref, parent_e1.raw_ref);
+        assert_eq!(delivered.receipt_id, parent_e1.receipt_id);
+        assert_eq!(reopened.finish_native_completing(parent)?, Some(delivered));
+        let conn = rusqlite::Connection::open(fixture.dir.join("head.db"))?;
+        assert_eq!(conn.query_row("SELECT count(*) FROM task_results", [], |row| row.get::<_, i64>(0))?, 2);
+        assert_eq!(conn.query_row("SELECT count(*) FROM inbox_events WHERE kind='task_result'", [], |row| row.get::<_, i64>(0))?, 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn canonical_native_t2_completing_and_finish_recover_as_separate_atomic_results() -> Result<()> {
     use shenko_store::ControlRecoveryOutcome;
     use shenko_types::{evidence::EvidenceReceipt, ids::EntityId,

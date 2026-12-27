@@ -40,7 +40,7 @@ pub fn inflight_tasks_text(
         });
     }
     let mut text = format!(
-        "[运行中后台任务] 截至 {at}（UTC），当前仍在执行的后台任务共 {} 个（持久任务账本事实：以下任务正在运行中，终结时结果会自动作为回执事件送达；再次调用同类工具只会启动新的独立任务，既不会接管也不会查看运行中任务的进度）：",
+        "[运行中后台任务] 持久账本截至 {at}（UTC）观测到 {} 个未终结任务。elapsed 自首次运行计，unknown 表示效果未确认。",
         summary.total_active_observed
     );
     for task in &summary.tasks {
@@ -49,6 +49,18 @@ pub fn inflight_tasks_text(
             "\n- task_id={} kind={} state={} elapsed={}",
             task.task_id, task.kind, task.state, elapsed
         ));
+        if task.state == "completing" {
+            text.push_str(&format!(" 结果已封存待交付 has_outcome={} sealed_elapsed={}",
+                task.facts.has_outcome, format_elapsed(now, task.facts.sealed_at)));
+        }
+        if let Some(op) = &task.facts.operation { text.push_str(&format!(" operation={op}")); }
+        if let Some(reason) = &task.facts.parked { text.push_str(&format!(" parked={reason}")); }
+        for child in task.facts.children.iter().filter(|child| child.blocking) {
+            let elapsed = child.elapsed_secs.map_or_else(|| "unknown".to_owned(), |secs| format!("{secs}s"));
+            text.push_str(&format!(" 等待子任务 task_id={} kind={} state={} elapsed={elapsed}",
+                child.task_id, child.kind, child.state));
+        }
+        if task.facts.children_truncated { text.push_str(" 子任务列表已截断"); }
         if task.waiting_on_count > 0 {
             text.push_str(&format!(" waiting_on={}", task.waiting_on_count));
         }

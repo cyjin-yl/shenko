@@ -17,6 +17,7 @@ mod document_recovery {
         accepted: std::collections::BTreeSet<String>,
         checks: Vec<Option<String>>,
     }
+    const HOLD_UPLOAD: usize = 100;
     #[derive(Default)]
     struct PeerState { uploads: AtomicUsize, checks: AtomicUsize, mode: AtomicUsize,
         trace: std::sync::Mutex<PeerTrace>,
@@ -118,6 +119,10 @@ mod document_recovery {
             let id = state.uploads.fetch_add(1, Ordering::SeqCst) + 1;
             let task_id = format!("original-{id}");
             assert!(state.trace.lock().unwrap().accepted.insert(task_id.clone()));
+            if state.mode.load(Ordering::SeqCst) == HOLD_UPLOAD {
+                state.late_waiting.notify_one();
+                state.release_late.notified().await;
+            }
             (200, serde_json::json!({"code":0,"data":{"task_id":task_id}}))
         } else if target.ends_with("/parse/async_check") {
             assert!(multipart_field(&header, &body, "file").is_none(), "a check cannot upload a source");
@@ -278,6 +283,67 @@ mod document_recovery {
             assert!(self.service.installed_prompt_sections().is_empty());
             (self.root, self.source)
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_wait_before_document_acceptance_preserves_provider_checkpoint() {
+        let peer = Peer::new(HOLD_UPLOAD).await;
+        let fixture = Fixture::fresh(&peer, "wait-before-receipt").await;
+        let task = EntityId::new();
+        let input = fixture.input(&fixture.source, &[]);
+        commit_native_fixture_step(&fixture.store, &format!("[delegate:document.parse:1] {input}"), &[task], vec![]);
+        let invocation = fixture.claim(task, input);
+        let cancel = invocation.cancellation.clone();
+        let op = invocation.operation_id;
+        let receipt = {
+            let execution = fixture.handler.execute(invocation);
+            tokio::pin!(execution);
+            tokio::select! {
+                _early = &mut execution => panic!("unexpected return {_early:?}"),
+                _gate = tokio::time::timeout(std::time::Duration::from_secs(10), peer.state.late_waiting.notified()) => _gate.unwrap(),
+            }
+            let store = &fixture.store;
+            assert!(store.interrupt_native_wait(&store.external_task(task).unwrap(), &store.external_operation(op).unwrap(), "deadline").unwrap());
+            assert!(store.external_operation_attempt(op).unwrap().final_receipt_id.is_none());
+            let interrupted = store.native_task_result(task).unwrap().unwrap();
+            assert_eq!(interrupted.outcome, shenko_types::task::TaskOutcome::Interrupted);
+            // 保持上传响应未返回，从另一 Store 打开同一账本并执行真实安装恢复。
+            // 此时只有本地回执，提供者还没有可解码的 checkpoint。
+            let reopened = Arc::new(open_native_fixture(&fixture.root));
+            let node = node_sync::open_node(&fixture.root, &reopened).unwrap();
+            let reader = DocumentParseHandler::installed_with_credentials(reopened,
+                Arc::new(parking_lot::Mutex::new(node)), |_| Ok(None)).unwrap().unwrap();
+            drop(reader);
+            // 原观察者在中断之后记录 Unknown。等它退出后才放行 HTTP，确保没有收到句柄。
+            cancel.cancel();
+            assert_eq!(execution.await.unwrap().effect_status, EffectStatus::Unknown);
+            interrupted.receipt_id
+        };
+        let attempt = fixture.store.external_operation_attempt(op).unwrap();
+        assert_eq!(fixture.store.external_evidence(attempt.final_receipt_id.unwrap()).unwrap().source_id, "document.parse");
+        peer.state.release_late.notify_one();
+        let (root, source) = fixture.close().await;
+        let store = Arc::new(open_native_fixture(&root));
+        store.start_subject_dispatcher().unwrap();
+        let node = node_sync::open_node(&root, &store).unwrap();
+        let fixture = Fixture::open(root, store, node, source).await;
+        peer.state.mode.store(1, Ordering::SeqCst);
+        let store = &fixture.store;
+        let unknown = fixture.handler.reconcile(&store.external_task(task).unwrap(), op).await.unwrap();
+        assert_eq!(unknown.outcome, None);
+        assert_eq!(unknown.effect_status, EffectStatus::Unknown);
+        assert!(!unknown.outcome_conflict);
+        let current = store.external_operation_attempt(op).unwrap();
+        assert_eq!(current.attempt_id, attempt.attempt_id);
+        assert_eq!(store.external_evidence(current.final_receipt_id.unwrap()).unwrap().source_id, "document.parse");
+        assert_eq!(store.external_operation_evidence(op).unwrap().len(), 3);
+        assert!(peer.checked_tasks().is_empty());
+        assert_eq!(store.native_task_result(task).unwrap().unwrap().receipt_id, receipt);
+        assert_eq!(store.external_evidence(receipt).unwrap().source_id, "native.wait.interrupted");
+        assert_eq!(peer.state.uploads.load(Ordering::SeqCst), 1);
+        let (root, _) = fixture.close().await;
+        peer.finish().await;
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]

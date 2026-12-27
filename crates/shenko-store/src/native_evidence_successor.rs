@@ -36,7 +36,6 @@ fn first_unknown(operation: &OperationRecord, attempt: &AttemptRecord) -> bool {
         && operation.effect_status == EffectStatus::Unknown
         && operation.evidence_through.is_some()
         && attempt.dispatch_stage == AttemptDispatchStage::Unknown
-        && attempt.final_receipt_id.is_some()
 }
 
 fn successor_scope(
@@ -189,12 +188,15 @@ impl Store {
             }
             return Ok(());
         }
+        // 中断等待只保留原始 Unknown 证据，不写提供者回执指针。
+        // 后续仍须核对本地物化标记、完整前驱和原始操作身份。
         let first_id = before.1.final_receipt_id
-            .ok_or_else(|| invalid("first Unknown omitted its original receipt"))?;
+            .unwrap_or_else(|| crate::child::wait_receipt_id(before.1.attempt_id));
         let marker = read_materialization(tx, first_id)?
             .ok_or_else(|| conflict("later E1 retained without an actual first-Unknown application"))?;
         let (first, original) = self.actual_first_unknown(tx, &marker.evidence_ref)?;
-        if !same(&arm, &first.arm)?
+        if (before.1.final_receipt_id.is_none() && !crate::child::local_wait_receipt(&first.receipt))
+            || !same(&arm, &first.arm)?
             || !same(&before.0, &first.operation)?
             || !same(&before.1, &first.attempt)?
             || (marker.committed_at.ledger_id == receipt.received_commit.ledger_id
