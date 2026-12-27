@@ -13,7 +13,11 @@ shenko context policy enable live-compact
 
 启用保留原有策略顺序。要优先尝试 Live，可将 `shenko.context-policy` 的 `compaction_preference` 设为 `["live-compact"]`，其他策略依次留作候选。`shenko context policy disable live-compact` 撤回运行实例，已提交窗口仍可读取。
 
-`LiveCompactPolicy::prepare` 在窗口准备阶段只读已提交的历史。对独立成功的超长工具对和达到 `ingress.read_hard_cap_tokens` 的独立成功读取，L1 可以在 L2 证据卡上附加预览，用 `history.query` 按结果序号回读。图片、未完成调用和最近保留轮不参与替换。未达到 `chunk_max` 的长读取没有合格预览时，Live 放弃该候选。原始事件和工具执行路径不变。
+`LiveCompactPolicy::prepare` 只读已提交的历史。对独立成功的超长工具对和达到 `ingress.read_hard_cap_tokens` 的独立成功读取，L1 可以在 L2 证据卡上附加预览。图片、未完成调用和最近保留轮不参与替换。原始事件和工具执行路径不变。
+
+`StoreHistory` 从当前分支可见的原生委托合同取得工具种类，保留 provider 名供回放。Live 按该种类排除编辑、写入和历史回读，无法绑定的原生工具保持原样。对 MCP 纯文本回执，只用 `result.observation.text` 估价并扫描诊断，卡片另列 `source_receipt`、`learning_source`、`evidence_ref` 等来源。原生工具没有合格预览时放弃指针。
+
+`history.query op=read seq=…` 按原始事件序号取回完整记录。`StoreHistory` 按实际读取响应的 JSON 字节数核对 480 KiB 交付上限，包括行内重复的回执和转义开销。区间内任何事件超限，Live 都保留该事件。停用策略不会撤回已提交的窗口，也不会影响历史工具的读取权限。
 
 `ingress` 的默认价格、读阈值、携带步数和回读先验来自 `shenko-penro-policy`。`read_hard_cap_tokens` 默认为 12000，最小为预览成本的两倍。非读工具的预览使用 Penro 的 `compute_bash_ingress_threshold` 和 `should_offload_measured_ingress`。重复准备窗口不会给会话重复计租。此路径不调用模型、不发折叠通知，也不提供 `context.fold`。
 

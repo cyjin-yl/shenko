@@ -32,6 +32,8 @@ R116/A45 要求 budget compact 与 snapcompact 都是正式交付的独立插件
 
 Live 启用后排在原三项之后。要优先使用它，可通过 `shenko.context-policy` 的 `compaction_preference` 将 `live-compact` 放在首位。注册表按第一个可用策略判断压力，准备时按顺序试选窗口。Live 使用 [Penro 的入站阈值和回读成本](../../crates/shenko-compact-live/README.md)，不生成模型折叠通知，不注册工具，不修改工具权限。停用后已提交的窗口和原始历史仍可读取。
 
+Live 按分支账本里冻结的原生委托合同识别工具种类。历史回读、写入、未完成的调用及不能核实种类的原生工具不生成预览。MCP 纯文本结果的诊断和来源保留在卡片上。`history.query op=read` 的完整 JSON 响应受 480 KiB 上限约束，Live 在选区前检查每条原始事件，无法完整交付的事件保持原样。
+
 ### 安装权威只有一处
 
 安装事实的唯一权威是 `shenko-node` 的安装单元（`UnitKind::Code`，unit_id `policy.<策略 id>`）。本产品**不**另建一套 enable/version 注册表：
