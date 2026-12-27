@@ -470,6 +470,11 @@ recovered node replays the same units instead of re-streaming.
   清理对应封存计划并返回 `is_superseded_plan` 识别的冲突。若之后 `acquire` 报告同名
   拒绝，Store 保留原计划并返回授权围栏错误，供恢复时核对。已排序或恢复中的计划
   仍须严格校验读集。原生结算重读时保留原 operation、attempt 和 E1。
+- `park_native_task` 在捕获前驱时遇到同一主体的头推进或祖先修订推进，或在排序时
+  被 `prepare` 明确告知前驱已消费，可再准备至多三次。每次重新读取当前有效的
+  祖先链，仍须使用原任务修订和同一停放位置。获选后的授权与写入不在重试范围内。
+  原 claim 改变、重试耗尽或停放未确认时，同步结算仍以 `NativeClaimNeedsRecovery`
+  报告失败，不能据此重发外部调用或消除 Unknown。
 - A native task parked `reconciling` is queried again when its wait ends. Each
   query without a settlement doubles the wait, from 1 second up to 60; a claim
   starts the count again. The current wait is `retry_after_secs` in the task's
