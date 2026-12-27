@@ -473,7 +473,9 @@ fn fenced_dispatcher_park_reopens_the_same_process() -> Result<()> {
     let node_dir = data.join("node");
     let guard = shenko_node::Node::open(&node_dir)?.reserve_authority()?;
     let mut conn = rusqlite::Connection::open(data.join("shenko.db"))?;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    conn.busy_timeout(Duration::from_secs(30))?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .context("park fixture could not acquire the Store writer")?;
     runtime.pause()?;
     tx.execute("INSERT INTO tasks(task_id,record_revision,data,updated_commit_seq) VALUES(?1,?2,?3,?4)",
         rusqlite::params![task.task_id.to_string(), task.record_revision.0, serde_json::to_string(&task)?, task.updated_commit.seq.0])?;
