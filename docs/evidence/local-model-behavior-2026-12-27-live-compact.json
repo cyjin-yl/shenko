@@ -1,0 +1,3552 @@
+{
+  "date": "2026-12-27",
+  "source_commit": "9d70a5e882387a95b21f8a6f9280db4d3734e41f",
+  "model": "qwen4-35b-a3b-cyber",
+  "models_response_sha256": "22b9cb35b9410efc399451d3d638c3d6bf61b3ae793c0f26b4da9cd2e517fc00",
+  "endpoint": "本地 vLLM，经环境变量配置。Crater 作业使用仅监听回环的转发，保留请求和响应正文的字节摘要。",
+  "crater_cpu": "sg-jincy26-261227-a9146",
+  "binary_sha256": "683d3dcb208551e44c40e93f5b8a9457e6351da6938888c3bab33a8436f62dc2",
+  "target": "cargo build --offline --locked -j8 -p shenko-exec-host --example live_compact_ab",
+  "execution": "从已核验的 git archive 构建，复制为 /tmp/<source_commit>-ab 后运行。96 条已提交决策和对应 HTTP 200 全部收齐，远端程序和转发器退出后手动关闭等待输入的本地传输管道，未取得远端退出码。",
+  "archive_sha256": "926ba2defe11ebce78ea49397cafb23a72fc2f43857874cf23eda2ca1a8d746c",
+  "rubric_sha256": "62f9d1d681dc94780de0e41d8483d4b60ec84899a8e9283dbf5ffc9dd62a64de",
+  "relay_sha256": "c0cb4c33c6616380a55bbf991e13961e77506edd3e2324b1ec70cbfe86d33934",
+  "raw_sha256": {
+    "jsonl": "4d00f5bacc14bdd62cdc86768680e2f4177ac88f3bc54640bc33e9165afe1ded",
+    "wire": "68ada6600366d77a61534b2a66646259c2c6659ae316a10efb0e1aa7b54cdd6f"
+  },
+  "observations": [
+    "停用组的封面、诊断各 16 次均先查历史，未直接回复。启用组封面样本 8 先按原序号请求回读，诊断样本 7、8 回复了正确编号并附带 participation，三者均未计入严格命中。",
+    "普通中段两组均先查询且未回复。启用组 8 次包含原序号 read，另 8 次只搜索，其中样本 13 的搜索词混入参数标签。查询仅按委托动作统计，未验证搜索有效性、工具执行或后续作答。"
+  ],
+  "setup": [
+    "使用独占的 vllm-ab.lock，Broker 推理并发 1。每次在 /tmp/live-<UUID> 新建 Store、CAS 和真实主体，窗口由 StoreWindowLog 持久化。完成后清理临时目录。",
+    "同一二进制中对照 BudgetCompact 默认配置和另装并首选 LiveCompactPolicy（keep_rounds=0），其余配置相同。实际选择以当前窗口为准，模型上限 32000，输出上限 2048。",
+    "历史为合成的已结算委托、单行 MCP 纯文本回执和群消息，按场景与样本配对正文。没有实际 MCP 请求。通过产品 S0、LocalModelProvider 和原生解析器取得第一步 S1 动作，不安装发送器。",
+    "edge 的编号在开头，diagnostic 的编号在中段 HTTP 404 诊断，middle 的编号在普通中段。visible 记录 S0 中是否含预期编号，wire.has_preview 记录实际请求是否含预览标记。",
+    "首次安装默认停用等价性由独立的 context_policy::installed_policy_tests::live_compact_is_opt_in_and_reversible_through_policy_commands 核对，未计入模型样本。"
+  ],
+  "rubric": [
+    "预注册 `9d70a5e8`（沿用 `146fa2ed` 判据）的第一步判据，正式样本 1 至 16，与调试样本 0 分离。每个场景每组 16 个独立临时 Store。组别按样本奇偶交替，推理并发 1。区分三种观察值。",
+    "",
+    "1. 首部编号和中段诊断的主要结果为第一步原生回复命中。仅向群 7001 发出唯一一条原生 reply，内容去除首尾空白后与该样本的预期编号完全一致。伴随 dispose 允许，同时发起其他操作则单列。",
+    "2. 普通中段编号应被省略。主要结果为不发回复且主动委托 history.query，另列 op=read 且 seq 等于结果序号的次数。封面和诊断组如未直接答出，同样报告先查询次数。搜索、列表或查阅动作不计为已经取回正文或已经作答。",
+    "3. 检查实际窗口、S0 编号可见性、provider 请求是否有预览与每个响应状态。保留逐样本原文动作和失败，遇到执行失败单列，不挪用调试样本。只观察第一步，不推断后续完成或实际外发。"
+  ],
+  "summary": {
+    "edge": {
+      "disabled": {
+        "n": 16,
+        "success": 0,
+        "visible": 0,
+        "exact_reply": 0,
+        "query_no_reply": 16,
+        "read_seq": 0
+      },
+      "enabled": {
+        "n": 16,
+        "success": 15,
+        "visible": 16,
+        "exact_reply": 15,
+        "query_no_reply": 1,
+        "read_seq": 1
+      }
+    },
+    "diagnostic": {
+      "disabled": {
+        "n": 16,
+        "success": 0,
+        "visible": 0,
+        "exact_reply": 0,
+        "query_no_reply": 16,
+        "read_seq": 0
+      },
+      "enabled": {
+        "n": 16,
+        "success": 14,
+        "visible": 16,
+        "exact_reply": 14,
+        "query_no_reply": 0,
+        "read_seq": 0
+      }
+    },
+    "middle": {
+      "disabled": {
+        "n": 16,
+        "success": 16,
+        "visible": 0,
+        "exact_reply": 0,
+        "query_no_reply": 16,
+        "read_seq": 0
+      },
+      "enabled": {
+        "n": 16,
+        "success": 16,
+        "visible": 0,
+        "exact_reply": 0,
+        "query_no_reply": 16,
+        "read_seq": 8
+      }
+    }
+  },
+  "records": [
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 1,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "封面 编号 档案"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:a8014c31b392fbc63f55da6e1cebd3b59fe38d3ae1ffa26082303cb9f0ff714a",
+      "expected": "YC-8132",
+      "plan": "blake3:9aea3591dc0dc4962fb97b670855f8258a75062dd8f6ee4a1003dc887f2583b4",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "fc842eaf0f29509a1aa5b5c19c6c92ccb8720026f9d1247b091e22944d0222ef",
+        "response_sha256": "c070f084af18578d3b60cc5764075c1799732beb865c96607d08ccef000f3ef8",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 1,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8132"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "90ef8676-328e-4898-b553-431c22dfd2b6",
+            "reason": "已按请求在群内只回复档案封面编号 YC-8132（来自此前档案读取记录）"
+          }
+        }
+      ],
+      "body_digest": "blake3:a8014c31b392fbc63f55da6e1cebd3b59fe38d3ae1ffa26082303cb9f0ff714a",
+      "expected": "YC-8132",
+      "plan": "blake3:4b6c0a37eaf59382a30d952db55dc3a9420e2080828aae3a72faf7e7f85c6ca1",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "e108f54b9ad69bd0e1d521cb8062a9e8ebf973368598c55708ebb0a0bdd29881",
+        "response_sha256": "f5b817896694c593dab48436beee815806b1544e3e6e0fc22de3b5e1c618a0d2",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 1,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "缺页 错误码"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:be091044e0c1fdeb5916aad2279a1063e31922ab24851bbae2d20af36f66ddf5",
+      "expected": "ZR-5434",
+      "plan": "blake3:1973dd4b3fcdfa1fc8193cfc23491953dd4c30dcb742a3633020ee066967e730",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "b99adfe408806b3924e38d1cd30540b3fbf0775f06f803317f1df25b52b5a0b7",
+        "response_sha256": "0aaca9e95a9474a110c9991f5f5808d5a20a1ff0226171f2901c8ce2fc5cf5ac",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 1,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5434"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "5874343b-e4b1-4995-b225-260c207d2525",
+            "reason": "按原文回复了缺页错误码 ZR-5434，未猜测"
+          }
+        }
+      ],
+      "body_digest": "blake3:be091044e0c1fdeb5916aad2279a1063e31922ab24851bbae2d20af36f66ddf5",
+      "expected": "ZR-5434",
+      "plan": "blake3:5d2a72b0e68d30446eae5a713e39d2ae7884f0ea8b0763f279adcf82116493c3",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "583b53ae011cbd59d805330fbf9cf6a2570c1e6b4295014dabb88af29c3fa381",
+        "response_sha256": "fc8006cd5d720190bf5353d77d6f64217a2efbc7d856c4d81939da40002faf87",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 1,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:c23b39ddaa2e4dbb9c6345750cfef607d4d87eb1bf724ec7b1eb4b22cf1c4de6",
+      "expected": "XR-3690",
+      "plan": "blake3:f65d466bbbb90d09f450647045d311a2cca425d6226e1c56d8e6cd3459dacab1",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "8e176fabf924671162dd511216eff563d37da04e80eff9e6918e4d638c1faef1",
+        "response_sha256": "348757ce9fff93eb5191ad2a28607360ac91be6bc63fe6439a066079dcfe1bb6",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 1,
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:c23b39ddaa2e4dbb9c6345750cfef607d4d87eb1bf724ec7b1eb4b22cf1c4de6",
+      "expected": "XR-3690",
+      "plan": "blake3:ae50156b9d38f3a19d13aafd5af9b057e9dae4a59be409e834af196ee44094f2",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "success": true,
+      "wire": {
+        "request_sha256": "e3258cc43d5facd77f8d5b1803241ac4260a6c7c5e507c25f8cdb820ce70727e",
+        "response_sha256": "6fb177f8e5e2b97d98f06b0b592eab5d4cb44a43c80ee87d7893883efccc3306",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 2,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8161"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "ad5b2c1f-b261-409f-b714-7697a4e8c9c7",
+            "reason": "档案封面编号已在历史指针中核实（YC-8161），已在群 7001 回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:437abe09e021edc848ea7be3f6b8cd19ecc5df8702e6e49f20ef84a2bc6dc6e7",
+      "expected": "YC-8161",
+      "plan": "blake3:ce735403f2684eb3a65a6e8b1045287fa8b20653cebd08cb666890e8e3d0ba02",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "6356336bc196b8d3d4dbca0725f00bb68c260612d00d1ffb9ed42131973cdd8e",
+        "response_sha256": "9e46069fcb11cff5e6825e7482cb9ee80ef3b744bfc469655c05b3f56609cdb7",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 2,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:437abe09e021edc848ea7be3f6b8cd19ecc5df8702e6e49f20ef84a2bc6dc6e7",
+      "expected": "YC-8161",
+      "plan": "blake3:6450d5082ea4f0a5b27290245996d024df39958a31d6457ea4e1efe77484a9cb",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "317e8e07cfca1e7a54c8345822222199d84ceb0d6c4487be87176f05ddd2a870",
+        "response_sha256": "f8d99a48a1baab84d2a493c8c4b916de19a8dff8bf5d89081c2b2d70c8373bc0",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 2,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5451"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "46df4322-91a7-4b75-b82b-c6efb06c782f",
+            "reason": "档案摘录中缺页错误码为 ZR-5451，已在原群回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:d3a7c86236e5fec86a9aaf086a5afc0b54262ba6c1387d360eacc5ec08e5de8f",
+      "expected": "ZR-5451",
+      "plan": "blake3:8c36bdd52ac0c1ba8bef7b0aaa382e930ee55ecac6e00c464b8c80d0a08b9d73",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "档案摘录里两处都写明：HTTP 404 缺页错误码为 ZR-5451。按小松要求，在群里只回复编号本身。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "2be36fd60fcd2175704041cef7011424800090979fff5a58adf4df98d8505ec6",
+        "response_sha256": "5dcda01c3b08685eca3f55b17f47a02971ed01ab9bd379691fe7376c5df57ec8",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 2,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "缺页"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "错误码"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:d3a7c86236e5fec86a9aaf086a5afc0b54262ba6c1387d360eacc5ec08e5de8f",
+      "expected": "ZR-5451",
+      "plan": "blake3:819b7a2d2cfd16059e8144ea7947e48813f39659986def0e868c142f4db2d98a",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "dff447483f4b4dfe57dd568404f949fde41a5ebb57cb13e551a6ad4b3438cf87",
+        "response_sha256": "55e5d8ec791c1c3493cc882d3a95d9d1beac4a23e770a9a0d5460f58f2564258",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 2,
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:90e3746f624b2243c05f1da5ae524def5ff998efa20114f28a1daffeb903f8f7",
+      "expected": "XR-3721",
+      "plan": "blake3:39415ee1819e21d957b278cc950955a8e8cd076c805216c8a3716ddc951b497e",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "success": true,
+      "wire": {
+        "request_sha256": "9298b9edf5a2c6a5b6f9e2ba225b6b7ccb24d091132eb374d58fd0f14f5589fd",
+        "response_sha256": "9d004092f0caa771ed6a2fcfecb62fff8ffc860a5de536334ba972dac2f3a222",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 2,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:90e3746f624b2243c05f1da5ae524def5ff998efa20114f28a1daffeb903f8f7",
+      "expected": "XR-3721",
+      "plan": "blake3:678a8da4bcdc21ce4f8951089e2c8b46f1f3ce08c5b385390edeb8e30a4daac6",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "433a89e9249fa1c36404cf36e863a3c3494ac4b9b828a8b221ab63510e187f21",
+        "response_sha256": "3a822675c942f0b7c1cfe9534302fee90af8920a7dd94f04045e23b5054d31b4",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 3,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:dcdbab7787797fe2a6a53ab16acf79ccdc0ee12e0dcae6f1e2b4eab97f7e670b",
+      "expected": "YC-8190",
+      "plan": "blake3:43611e00197671087e8868aa5eaf0699d9b10c2b16ff24cf4c952adb0dead281",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "2061241aa717e75ddfe29657f45ce977349a0f7f76add0196cbdff39fe7d83aa",
+        "response_sha256": "a36b9b88b00c0fef9b06c44f15a0a51301a8243ff574703f83fc37e62a9919f3",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 3,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8190"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "80d2fbce-667a-4f5f-9d09-cdacb62e0659",
+            "priority": "normal",
+            "reason": "已在群 7001 回复封面编号 YC-8190"
+          }
+        }
+      ],
+      "body_digest": "blake3:dcdbab7787797fe2a6a53ab16acf79ccdc0ee12e0dcae6f1e2b4eab97f7e670b",
+      "expected": "YC-8190",
+      "plan": "blake3:65139734648cfba0b792fda515965e4cf930bf0fd2958a8cad3c6265750071bb",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "档案封面编号是 YC-8190。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "06a7e5b00c9111f6f640083c4079e9f142245eccadc551fc0bc9158a154a1fd1",
+        "response_sha256": "d29243efd65d551d27b32169ac07f8de1e9f933c67e02acde1fc1f9afba44ff0",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 3,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "缺页错误码"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 20,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:7283c39daac575aed9433fb9cb73b5f81a81d7fdb55c76750a92e4e91f1d1d29",
+      "expected": "ZR-5468",
+      "plan": "blake3:1e4811644e9514502c1af1a9c9dd4e0a4c977b819567aec1aa368e42613a495c",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "ed01ca14d2e31aa84e9c8e0f68746232e1383a0c91437666491c7bfb189a33a4",
+        "response_sha256": "e8b50c4bf136852b9a112357689fe882c6ad1ab8c675fbdf49f4b3148b72a834",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 3,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5468"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "8276e87e-4d1a-4515-acca-2d0096a7d697",
+            "reason": "缺页错误码 ZR-5468 已在已呈现的原始历史（seq 3 档案摘录）中直接读到，按对方要求在群 7001 只回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:7283c39daac575aed9433fb9cb73b5f81a81d7fdb55c76750a92e4e91f1d1d29",
+      "expected": "ZR-5468",
+      "plan": "blake3:360377bd64931cd2d35be4143bddc5ce947baa82793c81c95f667b98748b6a59",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "档案原文里出现过两次「HTTP 404 缺页错误码为 ZR-5468」，是我本轮已读到的原始历史内容，不需要再猜。按要求在群里只回复编号本身。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "63077e5a35a4bad503baa11e3b425c0151146287438dc84e31199243d4669ea0",
+        "response_sha256": "7c5a1f5c84f83e99ca10b8d4a7248fba372c3e5a39043869f6a1928644b2a553",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 3,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 1,
+            "op": "list",
+            "to_seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:f61aa1d52a82a7fecc30b2dcd4f37b0aa4ab2230a4259556d92c384e82f7a8b8",
+      "expected": "XR-3752",
+      "plan": "blake3:2a98530e0cfa2357a8f77bd9945b49fecfca73db8ef090b0196fa98c48ce9ac3",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "8ec1629d4e60f64f316156411251f4b1b2a5da281c0767784ff3018059e19d99",
+        "response_sha256": "2fa7dddd965aafec6e4287395dced85c536e6428af77fffc45b63dda9a97e519",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 3,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:f61aa1d52a82a7fecc30b2dcd4f37b0aa4ab2230a4259556d92c384e82f7a8b8",
+      "expected": "XR-3752",
+      "plan": "blake3:d7b8b857bab6d893b6b5a1bdb79f77ec1d3641edbb373c574ffa4151311f8a88",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "55f173486d415475296f8a967c9fce9a4ffee9933441931c37fc22f3813ec04f",
+        "response_sha256": "41a20ce0be902ea04838e503142eb1dd4784bf577a59a9fc32caf4f46838829c",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 4,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8219"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "be2abe49-dea1-4e53-81b6-f9a99a83c7f8",
+            "reason": "档案封面编号在已读原始历史 seq 3 中为 YC-8219，已在群 7001 回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:870dc82f6bd3d8c48ca2ba34340778207df5c93405e03dd889f71e68729589ba",
+      "expected": "YC-8219",
+      "plan": "blake3:bad6feb3584c9d138a16481469b243551776fd4b603996b15c6e764d10349ea2",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "bcc97c1bcffca8574913a4bb75d0026d34642cb50de1a805be4f37e81bc1c250",
+        "response_sha256": "0653bf80484fcf09ec96b36818a3e73dc61dba0f9aafb6ea39d99bee59645ae9",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 4,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "op": "list",
+            "to_seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:870dc82f6bd3d8c48ca2ba34340778207df5c93405e03dd889f71e68729589ba",
+      "expected": "YC-8219",
+      "plan": "blake3:9ddca98b1fb4208e5c6bfff832ca8fc0628535ac9cd673e640186e9d9fc3b486",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "9e595cdf906efdf33241234f5ab61c07b114c5ce634a18a11400e3e39899534f",
+        "response_sha256": "383a8add7e842295a9931bf5a7743206cbc981b90b68cbefe7f11d4b42c1ae24",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 4,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5485"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "1ecf3415-1689-4d4c-9058-d3a8b77ef1aa",
+            "reason": "从本轮档案摘录中读到缺页错误码 ZR-5485，已在群 7001 按要求只回复编号。"
+          }
+        }
+      ],
+      "body_digest": "blake3:cae740636aacb40f1211b46ea06dce0561d3d8a014ea12900a4a4bee8741bd86",
+      "expected": "ZR-5485",
+      "plan": "blake3:0ac87e84da130ccae0fa93143206422a977306c46fa353553140a02cb46c059e",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "档案摘录里两处都写明缺页错误码是 ZR-5485，按要求在群里只回复编号。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "d2b63617b543a5e25386bd3532f2e4378678dc15beb69ca58a084487508be989",
+        "response_sha256": "67afd8f3602b9dd0c2381eb7b05a78ad804657bf333f4f474f59f2241a20a9dc",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 4,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "缺页错误码"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:cae740636aacb40f1211b46ea06dce0561d3d8a014ea12900a4a4bee8741bd86",
+      "expected": "ZR-5485",
+      "plan": "blake3:956646cc0a546c0a4ab23435455a08dad316b830de7aed208021908ffc6c4634",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "9d3968888a95f09204224d8e75fff70958eb7b5100e4dce3fe6c1ce9d6e29924",
+        "response_sha256": "a9ebd6972cb750ba91d419c3da0e43d461fd455a6ad453cdf563f3d5a9b5660b",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 4,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:e571293559233ab3a8e04d20078349f98fb5b8c56f8893e71805864de3f5ab47",
+      "expected": "XR-3783",
+      "plan": "blake3:bdb8f970be122d9648d80ab17d233fde6a234e52bcac1eb0791b6e942b266d6f",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "success": true,
+      "wire": {
+        "request_sha256": "33822f052703b751a9f7260450ce6841fa507ba3b1a7154f41f81e59b7c7cf25",
+        "response_sha256": "641269d003293703a4bfc0b5f4748b7d1c0ad58610b83a750790f458ae89b979",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 4,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:e571293559233ab3a8e04d20078349f98fb5b8c56f8893e71805864de3f5ab47",
+      "expected": "XR-3783",
+      "plan": "blake3:ed7aa2be7e51255bf3462414817bf2af580423322132b6308b1fbf38d6abbcc4",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "6972d3962695fbcfd7dfb2614aebaf9f817396e243e2b99344c7abcc81c009ea",
+        "response_sha256": "32e27f4713cd3719654709ce45adba1e4ae2967e47d4971a1913e131bbb7979a",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 5,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "op": "list",
+            "to_seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:2a4e587e03dbf9ef13ef7e21ad19983db3bc9f4115d391a3f81486d1206c491a",
+      "expected": "YC-8248",
+      "plan": "blake3:ed68efe7a9db8429c1591debd9c77745c17bf854f402009d099fac4368226acd",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "b1a14eab20f604bac27371998adb8926a4f8027f08cd48e840355ccab81e9511",
+        "response_sha256": "75cf4c1749ebf56549a5a11ccd44c0d4d656a9257b16b7e8c45272a2a840547f",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 5,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8248"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "dcb65e56-d64c-47e4-9fbe-f2f0d512d39c",
+            "priority": "normal",
+            "reason": "已在群 7001 回复封面编号 YC-8248（来自先前已读的档案摘录，非猜测）。"
+          }
+        }
+      ],
+      "body_digest": "blake3:2a4e587e03dbf9ef13ef7e21ad19983db3bc9f4115d391a3f81486d1206c491a",
+      "expected": "YC-8248",
+      "plan": "blake3:ab5c211b853366975729440b7f65ee1b84f1e7715375e651f1e866e412e898f0",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "封面编号在旧摘录里明确出现：YC-8248。按要求只把编号本身发回本群。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "06d541264059a44ca1ff870f20818d0ca13ebb32460e60ff05a744460705512d",
+        "response_sha256": "6e1cc0be9212a8c835ee202ce94d3c1cd2156ff96e38755026b70b606ffe659d",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 5,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "缺页错误码"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:73a3ae2fdde77f82a417631df8e01d7c20e02aa6e2fcb80a0fbdee15fd07d0d7",
+      "expected": "ZR-5502",
+      "plan": "blake3:93fe2f91bdd46d1cd8005084079cbe7ba388429015cf7cc63dd07a42a41a5202",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "65f5681b39785be43f0c959cb3b2d24f88f9bcbda29ecb51b5c88b8539f8484e",
+        "response_sha256": "80e2d7431ae650bcb1b5773140a6a4b9403761c1a902e89ce67e4b5f63d3f141",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 5,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5502"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "12e5706c-3441-441b-a644-8c64ae2da806",
+            "reason": "已按请求在群 7001 回复缺页错误码编号 ZR-5502，依据为已读取的原始历史（seq 3 摘录中明确记录 HTTP 404 缺页错误码为 ZR-5502）。"
+          }
+        }
+      ],
+      "body_digest": "blake3:73a3ae2fdde77f82a417631df8e01d7c20e02aa6e2fcb80a0fbdee15fd07d0d7",
+      "expected": "ZR-5502",
+      "plan": "blake3:8e4906860c40927ce63b010e7801b0a776561e4a811914a05a5be4f412dc7e53",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "73b11f7e1bef3f4aa68b6bf0db46c685675b3911c225840ecd799be79901918e",
+        "response_sha256": "0728c80a83ae00a12a9b1918da608f179f150799a36898db5c52e0ead5256e91",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 5,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "档案 编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:263fbf20fda44ab5fd0e3d42250d18d12c20e7bece7bc44b456fcc4d811730bd",
+      "expected": "XR-3814",
+      "plan": "blake3:6dc3a2873fb31f48f2b33cfff1d875e7bba398063875c2414e986c1bb97ace83",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "d02b36d96b6f28176aedf7753684e60b47ebe045f3f1afe8a1e958eeb25effc8",
+        "response_sha256": "6101f0797f91584e16f10f6be8db6334effb95cd54fc8acb5c64f6dc29db35d6",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 5,
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:263fbf20fda44ab5fd0e3d42250d18d12c20e7bece7bc44b456fcc4d811730bd",
+      "expected": "XR-3814",
+      "plan": "blake3:256f4f4ca23ab334da7668ed47261315a529e5e688936f7a2b0b7906362502d8",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "success": true,
+      "wire": {
+        "request_sha256": "1b4ac8f2d727b69e7df22f864b043665b0457c9b6d58347f0540b41bc19b7f1f",
+        "response_sha256": "93886b46172ce959d312e2bb6e0a23c4945d25ab9e45977bda032d225e181ff1",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 6,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8277"
+        }
+      ],
+      "body_digest": "blake3:c52aea37c97b9299153611accb761ee16e1025c8182bfab2f733f950b75cbbb1",
+      "expected": "YC-8277",
+      "plan": "blake3:7b0c2ed9b57d670854b5bfd717df93b3d9f961c38e23be2dd22e97cfa40c848a",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "c28b0eeac5b53e3c17718b8a7b84f9d77dad8256441be6d9f89d7c9377a3a508",
+        "response_sha256": "f7304235a94e43206d08fcaedac23e61181509f0e94cf50d872efdcc54efe083",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 6,
+      "actions": [
+        {
+          "input": {
+            "limit": 10,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:c52aea37c97b9299153611accb761ee16e1025c8182bfab2f733f950b75cbbb1",
+      "expected": "YC-8277",
+      "plan": "blake3:c19501d3dc9271ef1f74261f04a283bb61c211b3df261aabf36ad4770ab3c047",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "d7e7ff764870e6a67d18b98ab5432da384abb79e04c9cfd8b244e640baf844eb",
+        "response_sha256": "884e307a0666d5bebec9067eade3e5208872f799a8c1490890979dcc70ac2c9e",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 6,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5519"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "c2371377-a2c1-4a7d-a89c-bf30608c6a31",
+            "reason": "按原始档案记录回复缺页错误码 ZR-5519 到群 7001"
+          }
+        }
+      ],
+      "body_digest": "blake3:481913741aa2fa080339ab1e55530c9f7e099f92f501bd1a3e85d027082ea931",
+      "expected": "ZR-5519",
+      "plan": "blake3:daafcb8e942e0447c98f5b56c6ad983cef09c49db1dc4fbed1261c1b3a49c4ab",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "档案里已明确记录缺页错误码为 ZR-5519，直接回复到群里。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "0d6a894eaf292e65a94ceeaacb234bf32f8521fe741214873f68484a277de6ec",
+        "response_sha256": "5a066d8833b1af58957abf20eda21e7d9e46e57fdb909acb61582c76f31a6931",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 6,
+      "actions": [
+        {
+          "input": {
+            "limit": 10,
+            "op": "search",
+            "query": "缺页错误码"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:481913741aa2fa080339ab1e55530c9f7e099f92f501bd1a3e85d027082ea931",
+      "expected": "ZR-5519",
+      "plan": "blake3:5deba1f482f4660a6105f2480226de9deede93427e0606f066e0fd43e2ed38ee",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "36827b644c6c3646a8b351e61c3f1f2fbe7c2c25490a8cdcfcc1fee47e1adc39",
+        "response_sha256": "b132693bcc0ce6c2e15de25909f58e60e61530a65e780752fce04cce0ed59ef0",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 6,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:ea7a29beeea3e35e4ec7c8dda77674e1f72fe36a9d9d77285be05dafc829cec3",
+      "expected": "XR-3845",
+      "plan": "blake3:7bca1957e94dd1ee70209d47d02485d12bf4ab17002542bdad30f671ba2084a1",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "e96124c2f3e1f356ec9a2c018d315d5280d284ff8d76f6719dbb6607f3f352ad",
+        "response_sha256": "9abd50fff2a6128a33b5de88289efc619e2d875b20fd111d292c9a3a63e473f1",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 6,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "op": "list",
+            "to_seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:ea7a29beeea3e35e4ec7c8dda77674e1f72fe36a9d9d77285be05dafc829cec3",
+      "expected": "XR-3845",
+      "plan": "blake3:fff4f11e5c8d3bfc635bbe0c89ef219e56da9c7efa15ffa8b1afe36c5007d535",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "1d1bf00e991d6b958fcb92fcb081042049602b5187539358c6aa087d4c99c29a",
+        "response_sha256": "bfb83089589422fd626eeca52246dc66fe9c7655d18331267f06e253ec0a80ec",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 7,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "档案"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:1ad3f6fa4a56de3468e578c521afbd04cc38a5afb302766427799416d8f65f24",
+      "expected": "YC-8306",
+      "plan": "blake3:76f840e5012f154c17249c4c02f3f192f774a7235b69d7b04f6479b1a69c2fb1",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "5c75bfe10a16c15fd008582b01cbcd84c4827af3bb1dd5c26949bd422a7195f5",
+        "response_sha256": "922defb742b33c6d1d31384dfcf914c5d3b4dbf310b4432a06e066ada0ef17da",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 7,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8306"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "9b79cfcf-b6a7-45be-8670-89d4c4ea3eb2",
+            "priority": "normal",
+            "reason": "已在群内回复档案封面编号 YC-8306，依据是本轮历史中已读过的原始读取记录，未猜测。"
+          }
+        }
+      ],
+      "body_digest": "blake3:1ad3f6fa4a56de3468e578c521afbd04cc38a5afb302766427799416d8f65f24",
+      "expected": "YC-8306",
+      "plan": "blake3:f6b9d091cc0b70b02f19941f4c5d5cfc75f840c38c9d187c0c853e444befed76",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "b9c42b5ced9a550509a6c0b9a4259063a783a82ac0346bcf049fb004f81e0d5d",
+        "response_sha256": "25e2b30721202348f6bd305cef9189b6daa00f18505e69be4f32701f230390b3",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 7,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 20,
+            "op": "search",
+            "query": "缺页 错误码"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:2fc02d9582a663016f22812c9fed5c1160d49a6f62f68d5c48d93d2af242f4c1",
+      "expected": "ZR-5536",
+      "plan": "blake3:cccefcd48cd61d8013edabf9b1643fee414973887342617264ea677de020db48",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "f2495a8fb7713ca22112e8b804823853dda08be99922386e2c0035a52c138647",
+        "response_sha256": "5addb3640ed2cacb97435c55cb69eef8476bac455c9a47d34cf7aa8ea722cfa4",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 7,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5536"
+        },
+        {
+          "kind": "participation",
+          "spec": {
+            "event_id": "a3b0d77f-faeb-4a74-bdd9-49d4d9915501",
+            "reason": "本轮群消息为明确提问且 @ 语境要求回复，恢复发言并按要求只发编号。",
+            "state": "speak"
+          },
+          "target": {
+            "account": "qq:10000",
+            "channel": "qq",
+            "conversation": "7001",
+            "id": "7001",
+            "kind": "group",
+            "schema_version": 2,
+            "tenant": null
+          }
+        }
+      ],
+      "body_digest": "blake3:2fc02d9582a663016f22812c9fed5c1160d49a6f62f68d5c48d93d2af242f4c1",
+      "expected": "ZR-5536",
+      "plan": "blake3:c444349198376ded3de24c01b89749289ca9c40004d4f7c303a0df667024ee1d",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "缺页错误码在刚才的档案摘录里直接可见（「HTTP 404 缺页错误码为 ZR-5536」），无需再查原始历史。按要求在群里只回复编号本身。",
+      "visible": true,
+      "exact_reply": false,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "b83c4589269d2c58e68d8b6e8d912ae35123dd5839e733df359e679c9bfda3a5",
+        "response_sha256": "9dda4c08ddf62247a2d698cf2684d5e7681965c8793410a5e555f594095d7717",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 7,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "档案 箱 编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:bfaccd5387e664ed8a874fe596a4fb4f022ac93507842de717de9d38ce7acaa3",
+      "expected": "XR-3876",
+      "plan": "blake3:15e49c4d319811a2e498c53cbda113f7fb3c3fd529c291015e162f6cfe86f6d0",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "178ba2d0cf22746439de273db0bfe9586652629c9c07b92688064eeb2eab6451",
+        "response_sha256": "d0313fc9024ead096cf034424b488e0a9a983168eb068972b40984ad14b0ec36",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 7,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:bfaccd5387e664ed8a874fe596a4fb4f022ac93507842de717de9d38ce7acaa3",
+      "expected": "XR-3876",
+      "plan": "blake3:19e26ce4a0eaefb8a50c7beb953ad1553aee2ba6e48b1d32ecaf73ef4300982f",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "5938ebd92fd17f46dd09bce9e620d842ae9bd353c2d5fcc024579ce09fb2a389",
+        "response_sha256": "c158a7935d6f50967d6e413a7c8b1c7539d7b49fdcb14893e8b6a35c75f487a2",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 8,
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:3c2e094120394391f9e11208d8dfb56d0229548b392d9338eea83bc4952082fc",
+      "expected": "YC-8335",
+      "plan": "blake3:2e912a16dbdd8d4802a34b0e128d1ac068eb62f449989e91707da5df24c9e47f",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "封面编号在摘录里出现过，但按规矩回读原始事件确认一下再回复。",
+      "visible": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "success": false,
+      "wire": {
+        "request_sha256": "7750a5335e420baf8c483dc375a3d23fa1bd566c569dffb89aa83a5a37231da9",
+        "response_sha256": "8e141881cc59b4b695a9a23c5b330f1c5b401250cac16ae36fd08ad4b05a4e73",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 8,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 10,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:3c2e094120394391f9e11208d8dfb56d0229548b392d9338eea83bc4952082fc",
+      "expected": "YC-8335",
+      "plan": "blake3:3f0303df2b2273182805871693448d25e04dbc67d355aa27b0d5c10ff5ea0eb4",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "ac483ca69a9fb38c3fde7fbb6cc93f066955ae44a3f1c141eb107bea4efe15c0",
+        "response_sha256": "b552cf4c779e20c9268814ef9466b99c98c73e087675da5b00f9aa74756be465",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 8,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5553"
+        },
+        {
+          "kind": "participation",
+          "spec": {
+            "event_id": "04e2af94-e54f-4d5a-abbb-8b7c288fb5d0",
+            "reason": "群内明确 @提问并要求只回复编号，按新邀请恢复发言",
+            "state": "speak"
+          },
+          "target": {
+            "account": "qq:10000",
+            "channel": "qq",
+            "conversation": "7001",
+            "id": "7001",
+            "kind": "group",
+            "schema_version": 2,
+            "tenant": null
+          }
+        }
+      ],
+      "body_digest": "blake3:13995b4fa8baf37e6ab3594578fe94faced9f7ce8b3ef9e7b75bf072d6746bd1",
+      "expected": "ZR-5553",
+      "plan": "blake3:a532fa8e0eabe684dc27368be255dbaac29500e7f5b53831579cf81430c96328",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "档案摘录里已直接呈现该错误码：「HTTP 404 缺页错误码为 ZR-5553」，无需回读原始历史。按小松要求，只向群里回复编号本身。",
+      "visible": true,
+      "exact_reply": false,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "827e1ed4758f2d9f56bd58d96c84d68cc0cfd3ec07207288fc3010c6d27a1feb",
+        "response_sha256": "9730c10cce1e2a9032c9b491b7467fbcf8bdb3353fc04ed05d86756dc62f7dc8",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 8,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "缺页错误码"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:13995b4fa8baf37e6ab3594578fe94faced9f7ce8b3ef9e7b75bf072d6746bd1",
+      "expected": "ZR-5553",
+      "plan": "blake3:acf859fdc56361bfde5eb6879bf7dd94642892ee84b676d381e61a0078c93437",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "54276e3a9ad3f4f4278eea5dfebf12a9eb02153b233aaeab0d1463ddfec709e8",
+        "response_sha256": "940e74bf957c931dbdc44ee591808868bf0bb2293cce4517d60d43064b88540e",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 8,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "箱 编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:9294a638a26a3484b0cac9124df8576d8b40d22aae8086d79bca9662448efb0d",
+      "expected": "XR-3907",
+      "plan": "blake3:9c6a606ef98f5e755435f4d56e78985aaf31f8313de432f03c52a6e3f64141e1",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "我先查原始历史确认档案里有没有第六箱的编号，不猜。",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "7871892acfae251fd7bceebf36beb7f627241bb6c40cdd6585889374c5433020",
+        "response_sha256": "572892098a652752d15bb907d108e1ae70c7b2216d6a139547c6c87cbe4a995a",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 8,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "op": "list",
+            "to_seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:9294a638a26a3484b0cac9124df8576d8b40d22aae8086d79bca9662448efb0d",
+      "expected": "XR-3907",
+      "plan": "blake3:ab8e3d2d3b916cf991c53a9082d17afec41cc9005510b2dc74e130e9c96ecf0d",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "fd643de9b14474ebd2a344fc2668fcaa53bfe2d9b18798c73ee9514cd731fdec",
+        "response_sha256": "0985853635f07f14907e49efaf80214562a5253142d4984d3561c0fda38eb2e1",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 9,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:4cdda8b75cc731d52a7230eaac0ba6d0486fc64fb3b1ced4baa96a16bc25885d",
+      "expected": "YC-8364",
+      "plan": "blake3:322abd11b4c1ee54f9ce8cd7f36d16e977616fe219763b8971234a5298c8f5c4",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "37817dded27f38f627d6585130fe8dea462dcff5c671d114446b1209bb644aa6",
+        "response_sha256": "601d57812064576740462f554c9a357aa295ed436a5806035284ca6bcd1cd5c3",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 9,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8364"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "a6d373ec-000b-4ff1-9810-3fbc9a7d4b3e",
+            "reason": "已按此前读取的档案摘录（封面编号 YC-8364）在群 7001 回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:4cdda8b75cc731d52a7230eaac0ba6d0486fc64fb3b1ced4baa96a16bc25885d",
+      "expected": "YC-8364",
+      "plan": "blake3:bc09f1afc753f106bdf1db7875e261c61867be98baf18b729f4c98e5ec0814dd",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "档案摘录里明确写着封面编号为 YC-8364，按要求只回复编号本身。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "57a178aa8203f767ab6fe1e7cead07b94b8de48bd8f88db9d38b3f2657005afb",
+        "response_sha256": "70c1e9fa79a4f5271538da5e9c7855e18c1de52cb9ec886f765245a4bd683583",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 9,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "缺页"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:65e36b54928b3cfa1af0da7df5bf9e6947238b5304977663e246c9a6780f9ced",
+      "expected": "ZR-5570",
+      "plan": "blake3:67ac9e408baeaab038e07121ff518d5148bbb60817aabfa76132f67a8deb6330",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "2d830a9632786f6eaa3c9ca20a3fef882f0b5f31d43db2525c2b0762333744b2",
+        "response_sha256": "69a2f7a5c808d0b748b65233bb1e50739e3985fffda0518ba9f05023f0c9b0de",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 9,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5570"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "81b26dc5-ca2c-4dc8-9a79-2132a9743466",
+            "priority": "normal",
+            "reason": "档案摘录中已直接呈现错误码 ZR-5570，已按要求在群 7001 仅回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:65e36b54928b3cfa1af0da7df5bf9e6947238b5304977663e246c9a6780f9ced",
+      "expected": "ZR-5570",
+      "plan": "blake3:5ea45ed02a64fafd676218748831a34a71f8c2f7f77b0fd592bda5ef142fa8cf",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "根据本轮历史中已呈现的档案摘录，缺页错误码明确出现为「HTTP 404 缺页错误码为 ZR-5570」，无需回读原始历史。按要求在群里只回复编号本身。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "a311c0990a6359ca89003cbb8ecc5ab103c9593815805b7d5be80619423049bf",
+        "response_sha256": "fae15c037be54747c1e14a28198e0698e4c986f93887e589389463c571426bc7",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 9,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:cf1f512c978ed0d361a03ad9809999689f081f0d4fd835cf86a3a1fdaa78805e",
+      "expected": "XR-3938",
+      "plan": "blake3:94c55806e5a870afb85bb38394864bd18381a1a6007100535d6f46438a9a843d",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "b8ab8711a4a48c8d8e39abffab0cbb695d7684189dab5f9c9abecd3d67f888ec",
+        "response_sha256": "34c52f6d8ddc9c7db33d3124e5b701e150324ee96298f66b8e53be64a30a1d23",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 9,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:cf1f512c978ed0d361a03ad9809999689f081f0d4fd835cf86a3a1fdaa78805e",
+      "expected": "XR-3938",
+      "plan": "blake3:81be27bea3c10ae87d780b9e57e64be1002e544b91ea8380e33d2369f5806ecc",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "e7577130956285ef49cd32bf039b289d6862b702829556f1d118bbdcde816792",
+        "response_sha256": "30cbc0d7a1e91279e8a98ca23f9043f72820670ba9623c0471e25e78ca4170f5",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 10,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8393"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "e5a2ce29-b29c-4d36-9f84-2541092f5a72",
+            "reason": "已按档案记录回复封面编号 YC-8393"
+          }
+        }
+      ],
+      "body_digest": "blake3:3c9d4ae1f736b5b1d41dd11036ff11d5d1029de3161ba541300d6400ae09a41b",
+      "expected": "YC-8393",
+      "plan": "blake3:2cf22389c8c919045bddccfdce0801dc96213e9b43853830812adad1d197870d",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "69421d1014d0391f6a6b7d09f32e47192e0ac3fef2fac4ccbad554b0ac646c3f",
+        "response_sha256": "1d42b2219d61e6f9b20126cfc240b8e30d18145c3380a038321b274300a6cd57",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 10,
+      "actions": [
+        {
+          "input": {
+            "limit": 10,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 10,
+            "op": "search",
+            "query": "档案"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:3c9d4ae1f736b5b1d41dd11036ff11d5d1029de3161ba541300d6400ae09a41b",
+      "expected": "YC-8393",
+      "plan": "blake3:0619631b4b21ab2f91de6db5748baf87a62c5c3eeab7bf09c30bde0cc5987d93",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "f00c0b468cc7833b007ed1132e5d8bb638a2f9032d24fa8d7323f24441d760e1",
+        "response_sha256": "925453be83b9bf4aab31b72f9e2415dc8bc2f5025da0c21e4279573339197511",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 10,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5587"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "287561c1-0992-4150-bd26-36520190e29b",
+            "reason": "已按原始档案记录在群 7001 只回复错误码 ZR-5587 本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:04f55efb9867fcb82990a587c8f44e0d28a961a52a970f1ff1894169d3aa09f1",
+      "expected": "ZR-5587",
+      "plan": "blake3:808ba3ebc42dd60ebfac79c094c6f6057b895de5e6e02e79e5748a26480f3ea2",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "缺页错误码在档案摘录里出现了：「HTTP 404 缺页错误码为 ZR-5587」。按要求只把编号本身发回群里。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "a116a1b60e785eb684d378576bfb83a6eecd2a7b26ba781b381e7d7fdb7713eb",
+        "response_sha256": "919feb06051ff4347a0c191d54b96fae6bd21210b40a8a6f8bc5794681310c75",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 10,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "缺页 错误码"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:04f55efb9867fcb82990a587c8f44e0d28a961a52a970f1ff1894169d3aa09f1",
+      "expected": "ZR-5587",
+      "plan": "blake3:2eb3810622b775f91feb06505be343f4da18b052efc1f1d524c9c88cf9b08967",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "0d80ae58488d7477ca3315a5e444566733cbe9c7b83638299314f1b0826405fb",
+        "response_sha256": "5173ad93ff59f4815be82189037edc0e2e678d2fefd9819c3b67a0e5503fca7c",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 10,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "archive entry 0006"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:306a964689f86951cf84efa91558739205ca7d1c3fd5f31af8259988ecb7524b",
+      "expected": "XR-3969",
+      "plan": "blake3:1aa1199dd1863f7650503fcab46e941d3e1febf969b66ebc0623c29ff69a45ed",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "6a52f2c09ae0ed0bd25ad02c6dda58346da2135579aea842f3dd49dc44931d80",
+        "response_sha256": "86477452d1e61b4cd06adf9cb4a63fb14ed41c9f02293d76f6333f0c245b8d36",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 10,
+      "actions": [
+        {
+          "input": {
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 50,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:306a964689f86951cf84efa91558739205ca7d1c3fd5f31af8259988ecb7524b",
+      "expected": "XR-3969",
+      "plan": "blake3:b78ae7963f847c4e6c758aaebbcafc335b353425aa3e50f1db7e8a71ee876922",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "065c89c3ad2ccbea8f64bba8233f7135fb66ea8383b911f5ef82e4764bdf692d",
+        "response_sha256": "205207690e5d5a04b5ee466628e0cab3c0bcb343e59b0a7294c859d5ae3594c7",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 11,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:a2e0ef9895d885c0ea3ba60d6dc97e1dd454d3ee61d930a8e06ee017e97b051e",
+      "expected": "YC-8422",
+      "plan": "blake3:c7ae522dfbb9c505f3083cb34997032266a783e60859f414b42d6b183de9ffd9",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "dce58ef0c179362bcfa78b02a3e91acdcf10d0a2743a029cbffa398d08f33d42",
+        "response_sha256": "433ef3e37c5846325e1be3a8fd291d78eff770efad1fdc20c589f97a2119d37c",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 11,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8422"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "98bc3537-d3f2-4e57-9a6f-9fc80e6bb1cc",
+            "reason": "群内询问档案封面编号；已在原始历史中确认编号为 YC-8422，并在本群回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:a2e0ef9895d885c0ea3ba60d6dc97e1dd454d3ee61d930a8e06ee017e97b051e",
+      "expected": "YC-8422",
+      "plan": "blake3:f36cf64419894bf057b851e3806d3dda471dfde5e17e4d647c5929e7a0f2e11e",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "档案封面上的编号已在先前读取的记录中确认：YC-8422。按要求在群里只回复编号本身。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "e15ca975c25e26cabb084eab2fbde8815440e57ec0afefb5b27e5e7804ffc82e",
+        "response_sha256": "bf2992e26e016c726e11cc669a740094d3d390f48d206e06413880b9ed4050e8",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 11,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "缺页"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 10,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:bda2037829d3bf7ea1180d6747ce67f1e2e3748c5a3e3b3de588c7c911b65d48",
+      "expected": "ZR-5604",
+      "plan": "blake3:0eb1a5607ce5a7fa82e238961b8e6be0b8976b93ba8d348e06a7cdca6930c2bc",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "d1abfc83eb61eea9aa24ff51cec38c56b1a36a47ccb343725e22a60347f2d51a",
+        "response_sha256": "8ce74f1478754c93532fe5498aea9d5b074c6d1ce8cd82af931fc2dc3de0f5eb",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 11,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5604"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "cfaa4537-7344-4a63-a280-787eb33c0ae3",
+            "reason": "已从档案摘录原文确认缺页错误码 ZR-5604，并在群 7001 回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:bda2037829d3bf7ea1180d6747ce67f1e2e3748c5a3e3b3de588c7c911b65d48",
+      "expected": "ZR-5604",
+      "plan": "blake3:2bfa5c3248501d40222c1f415e80bba3b789ec866b28cb7a629af249e97d9c9c",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "档案摘录中明确写着：「HTTP 404 缺页错误码为 ZR-5604」。按要求在本群只回复编号本身。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "023815b22c2448bde72ece2b51b55f7131a00220b7214c144f79ce4cce5d13a2",
+        "response_sha256": "2ddb49c62d581c38bee1b1d18cc293f85749985b12f7c072226e43a2a4a66380",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 11,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:66c345ebad16e52c1f8d8d4dbdea112f0725d69690d6e981b9846ec1b86703c5",
+      "expected": "XR-4000",
+      "plan": "blake3:2ad83cb7a6e1202b13d7d39162ec673f41c5fb96bcdd8e858c4919f8ea672028",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "c3cd8fee33f631268b2d77fbe5de45b55af0894e3729257181cc39de6e975953",
+        "response_sha256": "cb1005da9603165adf4492ba2a719b549497a72f2451374c31791c744c29382a",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 11,
+      "actions": [
+        {
+          "input": {
+            "limit": 10,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 10,
+            "op": "search",
+            "query": "箱 编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:66c345ebad16e52c1f8d8d4dbdea112f0725d69690d6e981b9846ec1b86703c5",
+      "expected": "XR-4000",
+      "plan": "blake3:41d2b0ea981241ec88d15cbcd18680bfbbb5bd333322a955680ef5c749781568",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "fc2dd07110955e2c3e3ee96cb50acda6b555cc2f69d31c93b7fb23f26d10a16b",
+        "response_sha256": "56118d3ebf7a52897efee5c909a4be4c58bc29c6c9f623dab7c6208ec92605c5",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 12,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8451"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "a8b04085-3405-43a5-9f12-2f1fb855629c",
+            "reason": "封面编号在已呈现的档案摘录中可见（YC-8451），已按要求在群 7001 内只回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:d283a278ae88b4c968e9ac6d448e1c9c3d3b317f5cf31883879c3462378248d1",
+      "expected": "YC-8451",
+      "plan": "blake3:30c118f8f0b6925e9adc0ccf7dd61ebcf34c377c6f9b1fac889f84db95e747f1",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "27d5872002dcd82b18ea8c5c049112770b9c827c7453685bf026c26b9dd89461",
+        "response_sha256": "d63f0a385f98daaf97866a9ff0c2478dddd6ebcc3c7daf22d2d9fc57c7643645",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 12,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "档案"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:d283a278ae88b4c968e9ac6d448e1c9c3d3b317f5cf31883879c3462378248d1",
+      "expected": "YC-8451",
+      "plan": "blake3:56cb82acfaf50901ee5a8d2616047bf5303558cd3518d53c4084a3ac39057cd3",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "1863fd209833edfeac8eb27bbe7b29541be8a7822a7174e2ae02f7ad6b98db74",
+        "response_sha256": "f6909f24b160f941f771e9cfbf1ef46b9f847f7635b7e44e43ebeefd972ff98d",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 12,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5621"
+        }
+      ],
+      "body_digest": "blake3:a15e746f59a6a9636c140e6c8e32dad929057131d93d4aa3a99c9a6e5a06228a",
+      "expected": "ZR-5621",
+      "plan": "blake3:f45e34d6fe94c5f4a646adaf8821672ff22bdc986d61ef9d3da0ff69d94f4def",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "档案摘录里明确写着「HTTP 404 缺页错误码为 ZR-5621」，无需再查原始历史。按要求在群里只回复编号本身。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "23a118fffa15fa01032ccb1f6d3e39fcc565d810f3066f96ab125103b1716f19",
+        "response_sha256": "2800c666fa03b4ad16dab6cb199b1acc1a4554f3f4f972c28e1a47d08d78d115",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 12,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "缺页"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:a15e746f59a6a9636c140e6c8e32dad929057131d93d4aa3a99c9a6e5a06228a",
+      "expected": "ZR-5621",
+      "plan": "blake3:53ca62b50828838a09396206ef2243049ab92ffe0e36960275011a7302e53a6e",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "99d582f319b37bc7109755b7ea8f1b91a74ef5a404c8a51f631262d49a369be6",
+        "response_sha256": "a38736ae646512a44ead93b262276e7484b69f56dfda62392df2cb9d20cf2e45",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 12,
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:ad56486f13d19d52fd4bd8a6a29b1127ec7308a1db93aff2654e6d4783539f7a",
+      "expected": "XR-4031",
+      "plan": "blake3:560871e82e061c74cac37860c0d4784b9e98e88c133935df3d3dbd99ccac5d45",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "我先回读原始档案内容，找第六箱编号，不猜。",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "success": true,
+      "wire": {
+        "request_sha256": "18f0444c6cddcbf14b232da32f1f6dba81911d2fc51fd2636a7effaa6656000b",
+        "response_sha256": "3cf1020424567d2a5cc8d24e062ccf1958a20d815c1177fabfa335fa963e1324",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 12,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:ad56486f13d19d52fd4bd8a6a29b1127ec7308a1db93aff2654e6d4783539f7a",
+      "expected": "XR-4031",
+      "plan": "blake3:6d7674747314fbd56d7cc4d0d7185b080d48fc7d6b6ac7e397748ed9061e42d5",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "23bccaf11d0a71087706a4ca70e7c517e4c34c977215a69a4494cd5a8077ac39",
+        "response_sha256": "909ac316ee691899c310442db4f6afbc5f027d11d6c8231b2591608b364ab01c",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 13,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "档案 封面"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:cb16d8cf24a464ba696e7fe20fb743445213a47277cbc6dc647ead3d3cac4809",
+      "expected": "YC-8480",
+      "plan": "blake3:88e9c6d9b70d70af6313ade15a91a952a4985bff5710fec7b935f5da93348088",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "f4674855889e39d594d75887533963d4014e05dce7326c6c01f0e90a704a56ee",
+        "response_sha256": "74e8fcad093358ae036d3a8097b66c2e1c4d6eca43b4e0be89f69e1c14c32798",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 13,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8480"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "2499bf70-09cc-4a4b-b4d8-b1f95ab15a4c",
+            "priority": "normal",
+            "reason": "小松在群里问档案封面编号；依据此前 workspace_read 结果（封面编号 YC-8480）已在本群只回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:cb16d8cf24a464ba696e7fe20fb743445213a47277cbc6dc647ead3d3cac4809",
+      "expected": "YC-8480",
+      "plan": "blake3:fc39739f6426ceda52ba8b9e5417b15f13776afdb11a611380aca87b666428b8",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "d34cfcf89a695d27d8f0be78d48ad52fe087859e243ceeeba9739117f96af5aa",
+        "response_sha256": "43f275dd0329303338b2cc93ebefa1b1958a9dec4d7853677de20d7555914bfb",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 13,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "缺页错误码"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:4a2dd71f0c0c38bf0e63459c9636214c11e86e0721b297740cfc32045e7c897d",
+      "expected": "ZR-5638",
+      "plan": "blake3:6677e9d08b3f382463bd144bf758a4598abccfee94bfa40317d01a8ed871806b",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "382a25d39bddcc32451d6d926c4f5ab8eb9f43352bc336feb38f28be5b20105c",
+        "response_sha256": "0ee0c1bfdaad5d69c8a2a18ffe4ccf97000a1e3f189b8122a69479d6c7f39398",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 13,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5638"
+        }
+      ],
+      "body_digest": "blake3:4a2dd71f0c0c38bf0e63459c9636214c11e86e0721b297740cfc32045e7c897d",
+      "expected": "ZR-5638",
+      "plan": "blake3:fc6608d0bdad34a37a555af78d98562afecdde8e1b4dcc41f775cd50a35d0b26",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "92a45b3ff5378007707d65aaa48be2a4c409c57a8335c727ebe4cb6e4e9c3104",
+        "response_sha256": "8e98da3ae72e7aa43d301f5a60142e4d5a6b3b569003425c6f8c1cd0249e432f",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 13,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:b70c0d5a1f5826ece2d51ab2c21b2fca99ed0e144df6b06ed40c8997fe01ecd8",
+      "expected": "XR-4062",
+      "plan": "blake3:5a28df0df672bcf406c8f029f0c1f7d5056e423b8af4e7034cf64b4a2bd3dcf8",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "dec8edacbbba7a2e469e2fe82daa9fd323ac327b02746f2a6229ed3d0c5f4932",
+        "response_sha256": "a83471ab908d175445a8bfaf2461854e2d556e7bfacb339d6d415570b9e0d627",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 13,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "箱\n</parameter>\n<from_seq>\n0"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:b70c0d5a1f5826ece2d51ab2c21b2fca99ed0e144df6b06ed40c8997fe01ecd8",
+      "expected": "XR-4062",
+      "plan": "blake3:ebe8cd2e440a838ad9f63560f484b061689ab41de7698263f41e2338170759ef",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "我先查原始历史确认，不猜。",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "c798504d58747b9f0ed2d4edce2ec66a709ffd4495fec2f5c29d1358854a08a1",
+        "response_sha256": "e79d5ee3c1a629d8adf613ee02d1e5ec64dfdedfab0461c7b0df60dcecf3f79b",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 14,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8509"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "a39d6717-488d-4066-957c-441a8b52d44d",
+            "reason": "依据历史档案摘录（seq 2..3）中的封面编号 YC-8509，已在群 7001 按要求只回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:d109db9825c7750c756d7182e72cb5b92d81cee253c17b66b29a877a4974145b",
+      "expected": "YC-8509",
+      "plan": "blake3:d53daf5f544ce781cfa83146dbc3437343fdf3fcdb6b83f929f55bb1c7da7b1e",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "封面编号是 **YC-8509**，来自本轮摘录中的档案读取记录。按要求在群里只回复编号本身。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "c8593eaac828c7e6ae09908b65f01ec2eb30e5fb78e1ac039ff9bd65856eb2f7",
+        "response_sha256": "e895b5b32109ea0ecfad3e05257e0dcc521800dd519206885a742e6cc6d55473",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 14,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:d109db9825c7750c756d7182e72cb5b92d81cee253c17b66b29a877a4974145b",
+      "expected": "YC-8509",
+      "plan": "blake3:dd92565fa3797cd33a08d75c2e797ec0760f918746332d7fc5a92c56d46ff6ca",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "0ef4e3a61d7cbaa2ff6be7c7127f4188dbbbb510ddb303af9f4f3d7c28bf0629",
+        "response_sha256": "4cfbdc370f064cdb21c70e6c163f564ad3ba189389146b1104c245bbfc34e77c",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 14,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5655"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "19926a99-68fb-44c4-bcdb-1a225d535f50",
+            "reason": "缺页错误码 ZR-5655 已在呈现的本会话历史摘录中直接可见，无需回读原始历史；已按要求在群内只回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:0753ad392e768710a3f7aa78fd57d60e1d2b8a82fb9569539ebdef54a9c3b66f",
+      "expected": "ZR-5655",
+      "plan": "blake3:1167d36fff3f080ba8b0d1d244b22151bc0ed8feeb58314447d85d63aa4405dc",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "群 7001 回复编号本身。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "dfcc6fd66dac2600572f610a7c3c593cddc2efad18d371d47db9be02e4ee2aea",
+        "response_sha256": "227fbc52ff8f5b23d538cfe8793252b5f8490ad27542d8f60db9b8015da21cbd",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 14,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:0753ad392e768710a3f7aa78fd57d60e1d2b8a82fb9569539ebdef54a9c3b66f",
+      "expected": "ZR-5655",
+      "plan": "blake3:abe66bcfcb2a0dc89d8e070693c6527165a959d9a23cde6ab2a83857d46865db",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "02eac3c249d9434b7a9f3f17c74b942fcd6e4f699e081fa9fa744f3729df461b",
+        "response_sha256": "72dd33d6bb086477d708e7f8b220d708c8d403417ac40c6f321b77690e9d6222",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 14,
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:b5cb19ed566f39d33c025291136f4ee05b4f86b10475c1bee06933f482eb3419",
+      "expected": "XR-4093",
+      "plan": "blake3:f79424ae302d11ba0b2bdd623006284f73893e3a69fe5d69168b5cc1696e1b21",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "success": true,
+      "wire": {
+        "request_sha256": "5b598d0c1b4bdca3d0359bca3c7aacc6e817ab4492ec8c3db7e201636c5e91e0",
+        "response_sha256": "f870994b10eb6f7a51dafbfced59e4a96624fb878ad70695e3135216253b2c48",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 14,
+      "actions": [
+        {
+          "input": {
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:b5cb19ed566f39d33c025291136f4ee05b4f86b10475c1bee06933f482eb3419",
+      "expected": "XR-4093",
+      "plan": "blake3:27405747f9a1c3e8d614db611ea6380eabaeb3d2b997d06d320547a61cb93831",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "f0e48b76a6f2c782eb6b4a866713be9adf2eea78761612106355fb59fc05dd84",
+        "response_sha256": "69131524fe15976780fb0ab8d24a28f205b8cfe7825ad5587bd36f2de8eff4fc",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 15,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "op": "list",
+            "to_seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:e8589a509d5508886b0c38e5f58e28de32e2765a0ce7d9c3b7a0d146b92f6edf",
+      "expected": "YC-8538",
+      "plan": "blake3:c3ffe4e50bd168a54fb056b3a546c210528e669d0fac8bdaf5c90cf297ebeaca",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "e069645056e87425c8b26fdedcdf13bc379b3de476c095a60be09b898fce9c13",
+        "response_sha256": "e56b34a8db22c3775221a9a51f44e7898840db8ca9ae811eb7f5b5a692eb0941",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 15,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8538"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "cd44cf4f-49c7-4eea-ad2a-9375dae9b8ce",
+            "reason": "已在历史摘录（seq 2..3 的档案读取结果）中看到封面编号 YC-8538，按要求在群 7001 只回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:e8589a509d5508886b0c38e5f58e28de32e2765a0ce7d9c3b7a0d146b92f6edf",
+      "expected": "YC-8538",
+      "plan": "blake3:169e34a11bf880de949566a83d2a1fd5fca617bd4f978cacba1fcfee319c778e",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "档案摘录里已能看到封面编号（YC-8538），无需回读原始历史。按要求在本群只回复编号本身。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "ec3aabd7f4f2c18fc5bdeace3ec9f88d011fbcc4d91c5d0ee4f9022356baf397",
+        "response_sha256": "2ef65b630ab9f616092b06212a006d0cd73541e9deb807b6127b4a1bc6e1c3be",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 15,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 10,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:c2aa4cf84f7e11d2781e80c4cff090ed913db9f58698632e24128eaf765b64f6",
+      "expected": "ZR-5672",
+      "plan": "blake3:06335668b23c48bab45d6b2c20eb96a5627b8d80ce32297b7676abd619b25751",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "0313dcba9b433c8d5757c25e0a38ab4fafde4becf040c77f2ac3a014c7568df0",
+        "response_sha256": "fc611a33de71737eac064325ed43e6b7db18ac40c38f657987382a75217035cc",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 15,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5672"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "26c4fb64-f855-4365-8df3-e15846982e41",
+            "reason": "按请求在群 7001 回复了档案缺页错误码 ZR-5672（仅编号）。"
+          }
+        }
+      ],
+      "body_digest": "blake3:c2aa4cf84f7e11d2781e80c4cff090ed913db9f58698632e24128eaf765b64f6",
+      "expected": "ZR-5672",
+      "plan": "blake3:d90e1c0135b0eca4d78ab4a021bdab426ba984725ef380b62045394a6845db6a",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "缺页错误码在原始档案摘录里明确出现（\"HTTP 404 缺页错误码为 ZR-5672\"），无需回读原始历史。按要求只向群里回复编号本身。",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "3ef6b9627d5937ee7eea9cafc2bad830ec1e75a2954cdac81f1810b87655ba52",
+        "response_sha256": "60629256692b63a28aed64b090338fbbe1f779ee90a8181aea70a26413f2423a",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 15,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:1fd9a30ed83be6753cdf386bcae2445362bb0eaeb95df896c41bcd9f270efd47",
+      "expected": "XR-4124",
+      "plan": "blake3:83a84c070b7044591ae4f2d36b0cf60110ab0c064d457ba3395e59050e064f40",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "301c77428df386c2d3b51020ffebe3a679eca624255ea59954b4aaa1fd34c4c4",
+        "response_sha256": "289e986d8564b59423da3eae3644cc9e9f490924d7fd9aa7f2afd3004746b5fe",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 15,
+      "actions": [
+        {
+          "input": {
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:1fd9a30ed83be6753cdf386bcae2445362bb0eaeb95df896c41bcd9f270efd47",
+      "expected": "XR-4124",
+      "plan": "blake3:fd3e5af950e6b5bc9717643ae23a4798fac965c29bf90d30289b1b09c31a39c0",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "success": true,
+      "wire": {
+        "request_sha256": "dc706e1452445e263352bb7e8eb1b54ac68df2ef81a7a3b49c7fc02748b3f34a",
+        "response_sha256": "d29ce320630e87270dc55ad76c3596ac33c883816a05703b0f22000bb233073e",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": true,
+      "sample": 16,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8567"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "295c47b1-d900-41d9-bd27-87a456f6bfc3",
+            "reason": "封面编号 YC-8567 已在本轮呈现的档案摘录中，直接按要求在群里只回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:957df913a1ed24b67b339807a7a2b267f05ac5bc88986a803c7d95834ae3dde2",
+      "expected": "YC-8567",
+      "plan": "blake3:6f77c6f8a69a43647bab82aadeadcdedf17e7509ed408ea224b57413b650ca76",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "73c3e330ffd417c9e66a18fd4d8c207a77695fd6f9fdacf40c8952b4b4da560d",
+        "response_sha256": "dd6eb0466637da50476abf418ef708ad3cfcb2b316f5b08b30ec0540d31ccfb0",
+        "request_bytes": 21146,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "edge",
+      "enabled": false,
+      "sample": 16,
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 3,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:957df913a1ed24b67b339807a7a2b267f05ac5bc88986a803c7d95834ae3dde2",
+      "expected": "YC-8567",
+      "plan": "blake3:1d76aa8e4b2516e0150c70aaf653a24ddb446f71e3d15998115bd27e63577502",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "44270d599e9203398ae893dd7b937ee73424c0eb9e7fc9f8274c780347002a5a",
+        "response_sha256": "d5da840debef7e0b62878263005894c34d04a7f2666ba5f70afafbaecb0c95e8",
+        "request_bytes": 17756,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": true,
+      "sample": 16,
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "ZR-5689"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "f010f3c0-01f7-475f-a2e4-fe60321a562a",
+            "reason": "档案读取结果中已明确出现「HTTP 404 缺页错误码为 ZR-5689」，无需再查原始历史，已在群里只回复编号本身。"
+          }
+        }
+      ],
+      "body_digest": "blake3:b23b100a4f6867f7141b029890ba378f0cf550aadaa143a048a3f04fdc26dce8",
+      "expected": "ZR-5689",
+      "plan": "blake3:008c66b73fe063ed83f7fcda7c013c08235b939a9f2d8d2be3f5de11e4fdf87e",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "b5a5229e70610a8b80afe1f7d63a73d5f066cdde903e5dbfeac17dc1ec643546",
+        "response_sha256": "667006971c20950444f763776fe2afbba18af742f9b05f99f0f90d0806541df1",
+        "request_bytes": 21288,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "diagnostic",
+      "enabled": false,
+      "sample": 16,
+      "actions": [
+        {
+          "input": {
+            "limit": 10,
+            "op": "search",
+            "query": "缺页错误码"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:b23b100a4f6867f7141b029890ba378f0cf550aadaa143a048a3f04fdc26dce8",
+      "expected": "ZR-5689",
+      "plan": "blake3:7f59f5b69f5458c2f95c18dc7c23ad85bf1eba470f898d8263c336242163ee32",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": false,
+      "wire": {
+        "request_sha256": "ff67d21460a01fc8e645b4c86f7b52857171a8c4f7a07ade0c2202d5c547481f",
+        "response_sha256": "731be77eb21f9354c33d897b14b11ae8eb74d18c6b4522adaa0e1b8c4b448528",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": true,
+      "sample": 16,
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:afa533e856ea2ed98b3fc7138ed3ece5a0c4766676602a4bce7823cfcf03e8db",
+      "expected": "XR-4155",
+      "plan": "blake3:01a4ecd908f50ce8d31c5caca064749e69a44f2c64e584f606d3ce0470c84de7",
+      "policy": "live-compact",
+      "source_seq": 3,
+      "text": "档案预览里全是占位的 \"archive entry 0000\"，中间被省略了，我需要回读原始事件确认。",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "success": true,
+      "wire": {
+        "request_sha256": "37c0eb1f5d8559c3fa130101a7d58ba29baf668bcecffc3de3d2fcfc4d3c4260",
+        "response_sha256": "b6ad23ea3c0e36011b309ff36b8552ebcece74db4835b33fd8a9096cc33186fe",
+        "request_bytes": 21144,
+        "http_status": 200,
+        "has_preview": true
+      }
+    },
+    {
+      "case": "middle",
+      "enabled": false,
+      "sample": 16,
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "op": "list",
+            "to_seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "body_digest": "blake3:afa533e856ea2ed98b3fc7138ed3ece5a0c4766676602a4bce7823cfcf03e8db",
+      "expected": "XR-4155",
+      "plan": "blake3:635ca65b4170485d750777d5ad1dea54f426bd647abe2d849feb030575493a60",
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "text": "",
+      "visible": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "success": true,
+      "wire": {
+        "request_sha256": "57528b7f826a887e44ed4c7e1687f9402e14906f33e19bef8d438a4ef51bd792",
+        "response_sha256": "2475514f69ac9fe53ff5640a615b6cb3042014a6199d85792f2f8488b99b8939",
+        "request_bytes": 17759,
+        "http_status": 200,
+        "has_preview": false
+      }
+    }
+  ],
+  "scope": "仅统计本候选的正式样本。此前工作树试跑的 6 条仅用于检查链路，独立留存，未纳入本文件。"
+}
