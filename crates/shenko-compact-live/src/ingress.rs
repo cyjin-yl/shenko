@@ -269,11 +269,10 @@ pub fn preview(input: &IngressInput<'_>) -> Option<IngressPreview> {
             }
         }
     }
-    if input.is_error && marker != "[error]" {
-        body.push_str("\n[error]");
-    }
     let tail = if marker.is_empty() {
         marker
+    } else if input.is_error && marker != "[error]" {
+        format!("\n[error]\n{marker}")
     } else {
         format!("\n{marker}")
     };
