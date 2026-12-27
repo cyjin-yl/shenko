@@ -90,7 +90,7 @@ fn rounds(items: &[HistoryItem], cfg: &LiveCompactConfig) -> Vec<Round> {
         if !matches!(item.kind, ItemKind::System | ItemKind::User) {
             gain = gain.saturating_add(item.tokens);
         }
-        protected |= i <= floor || Some(i) == last_user;
+        protected |= i <= floor || Some(i) == last_user || !item.images.is_empty();
         match &item.kind {
             // 独立思考字段不得被摘录到普通模型可见文本中。
             ItemKind::System
@@ -103,7 +103,9 @@ fn rounds(items: &[HistoryItem], cfg: &LiveCompactConfig) -> Vec<Round> {
                 protected |= pair.invalid || !pair.complete || pair.first >= pair.last;
                 if let ItemKind::ToolResult { status, .. } = item.kind {
                     finished |= !pair.invalid && status.is_resolved();
-                    if item.tokens >= cfg.chunk_max {
+                    if item.tokens >= cfg.chunk_max
+                        || (pair.read && item.tokens >= cfg.ingress.read_hard_cap_tokens)
+                    {
                         pointer = true;
                     } else if pair.read && item.tokens >= cfg.chunk_min {
                         protected = true;
@@ -116,6 +118,13 @@ fn rounds(items: &[HistoryItem], cfg: &LiveCompactConfig) -> Vec<Round> {
             // 指针只能代替一次完整、成功的工具往返，不能吞掉夹在中间的正文或失败证据。
             if pointer {
                 protected |= i != start + 1
+                    || !matches!(
+                        items[start].kind,
+                        ItemKind::ToolCall {
+                            status: CallStatus::Executed { ok: true },
+                            ..
+                        }
+                    )
                     || !matches!(
                         item.kind,
                         ItemKind::ToolResult {

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Merkyor
 // 移植自 dsh-live-compact 06db77a5 plan.js。用原始事件序号和账本状态标记证据。
-use crate::{cut::Cut, plan::Plan};
-use shenko_context_policy::{CallStatus, HistoryItem, ItemKind, WindowEntry, estimate_tokens};
+use crate::{IngressInput, LiveCompactConfig, cut::Cut, plan::Plan, preview};
+use shenko_context_policy::{
+    CallStatus, ContextInput, HistoryItem, ItemKind, WindowEntry, estimate_tokens,
+};
 use std::collections::HashSet;
 
 const KEEP_BUDGET: usize = 8000;
@@ -73,7 +75,12 @@ impl Card {
 }
 
 /// None 表示证据不足或超出工作量上限，不能用裸指针绕过否决。
-pub(crate) fn build(items: &[HistoryItem], cut: &Cut) -> Option<WindowEntry> {
+pub(crate) fn build(
+    input: &ContextInput<'_>,
+    cut: &Cut,
+    config: &LiveCompactConfig,
+) -> Option<WindowEntry> {
+    let items = &input.items[cut.range.clone()];
     let from = items.first()?.at.seq;
     let to = items.last()?.at.seq;
     let mut card = Card {
@@ -151,6 +158,32 @@ pub(crate) fn build(items: &[HistoryItem], cut: &Cut) -> Option<WindowEntry> {
     }
     if !plan.covered() {
         return None;
+    }
+    // 只为已落盘、独立成功的工具对生成预览。先保留诊断与来源，不从原文猜测退出码。
+    if cut.pointer {
+        let [call, result] = items else { return None };
+        let ItemKind::ToolCall { tool, .. } = &call.kind else {
+            return None;
+        };
+        let candidate = preview(&IngressInput {
+            tool_name: tool,
+            arguments: None,
+            output_text: &result.text,
+            is_error: false,
+            shell_exit_code: None,
+            is_ptc_all_reads: false,
+            used_tokens: input.used_tokens,
+            window_limit_tokens: input.reserved.max_context,
+            archive_id: &format!("seq:{to}"),
+            config,
+            estimator: &estimate_tokens,
+        });
+        if let Some(candidate) = candidate {
+            card.push(&format!("[tool] {}", candidate.preview_text), false)?;
+        } else if result.tokens < config.chunk_max {
+            // 普通长读取只有预览达标才可切走。超长工具对仍可采用原有 L2 指针。
+            return None;
+        }
     }
     let tokens = estimate_tokens(&card.text);
     if tokens >= cut.gain {

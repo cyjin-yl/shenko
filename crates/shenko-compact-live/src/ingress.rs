@@ -3,7 +3,7 @@
 // Penro Loop (Xiangjin Xie)，见 NOTICE。
 use crate::{
     LiveCompactConfig,
-    ingress_econ::{PREVIEW, READ_CAP, meets_floor},
+    ingress_econ::{PREVIEW, meets_floor},
 };
 use regex::Regex;
 use serde_json::Value;
@@ -194,11 +194,15 @@ pub fn preview(input: &IngressInput<'_>) -> Option<IngressPreview> {
     }
     let error = input.is_error || code.or(reported).is_some_and(|c| c != 0);
     let base = if read {
-        READ_CAP
+        econ.read_hard_cap_tokens
     } else {
         econ.compute_bash_ingress_threshold(input.used_tokens)
     };
-    let threshold = if error { base.max(8000) } else { base };
+    let threshold = if error {
+        base.max(shenko_penro_policy::priors::ERROR_INGRESS_FLOOR_TOKENS as u32)
+    } else {
+        base
+    };
     let total = (input.estimator)(input.output_text);
     let pressure = !read
         && !error

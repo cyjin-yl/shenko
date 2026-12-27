@@ -1,12 +1,7 @@
 //! The installable context strategies and their runtime wiring.
 //!
-//! Budget compact and snapcompact are two independent strategies. Each one
-//! is an installable code unit: its manifest, version, dependencies and
-//! enabled state live in the Node installation record, which is the
-//! installation authority. The runtime reconciles the live registry against
-//! that record, so installing, updating, disabling or replacing a strategy
-//! is an ordinary change of an installed unit — not a second enable/version
-//! registry of our own.
+//! 每个策略都是独立的代码单元。Node 安装记录持有清单、版本、依赖和启停状态。
+//! 运行时按该记录装配和撤回策略，安装、更新、停用和替换都沿用单元生命周期。
 //!
 //! The preference order is configuration, owned by the configuration service
 //! (`shenko.context-policy` / `compaction_preference`); until that service
@@ -49,6 +44,8 @@ pub struct PolicyEntry {
     pub id: &'static str,
     /// The strategy's default configuration document.
     pub default_config: Value,
+    /// 仅用于首次安装，已有记录以 Node 为准。
+    pub default_enabled: bool,
     /// The manifest facts of the compiled-in implementation. This is the
     /// artifact identity the installation record must name.
     pub manifest: fn() -> PolicyManifest,
@@ -59,6 +56,7 @@ pub fn catalog() -> Vec<PolicyEntry> {
     vec![
         PolicyEntry {
             id: shenko_compact_budget::POLICY_ID,
+            default_enabled: true,
             default_config: shenko_compact_budget::BudgetCompact::default_config(),
             manifest: || {
                 shenko_compact_budget::BudgetCompact::new(Default::default()).manifest()
@@ -66,6 +64,7 @@ pub fn catalog() -> Vec<PolicyEntry> {
         },
         PolicyEntry {
             id: shenko_compact_snap::POLICY_ID,
+            default_enabled: true,
             default_config: shenko_compact_snap::SnapCompact::default_config(),
             manifest: || {
                 shenko_compact_snap::SnapCompact::new(Default::default()).manifest()
@@ -73,8 +72,15 @@ pub fn catalog() -> Vec<PolicyEntry> {
         },
         PolicyEntry {
             id: shenko_compact_rollover::POLICY_ID,
+            default_enabled: true,
             default_config: shenko_compact_rollover::NotesRollover::default_config(),
             manifest: shenko_compact_rollover::NotesRollover::manifest_document,
+        },
+        PolicyEntry {
+            id: shenko_compact_live::POLICY_ID,
+            default_enabled: false,
+            default_config: json!(shenko_compact_live::LiveCompactConfig::default()),
+            manifest: || shenko_compact_live::LiveCompactPolicy::default().manifest(),
         },
     ]
 }
@@ -86,6 +92,7 @@ pub struct InstalledPolicy {
     pub revision: String,
     artifact_digest: Option<Digest>,
     default_config: Value,
+    default_enabled: bool,
     /// Whether an installation record exists at all. A record that does not
     /// exist is not the same as a record that is disabled.
     pub installed: bool,
@@ -102,6 +109,7 @@ pub enum PolicyRuntime {
     Budget(shenko_compact_budget::BudgetConfig),
     Snap(shenko_compact_snap::SnapConfig),
     Rollover(shenko_compact_rollover::RolloverConfig),
+    Live(shenko_compact_live::LiveCompactConfig),
 }
 
 /// The manifest document of a strategy — the artifact a built-in
@@ -161,6 +169,7 @@ pub fn installed_policies(node: &Node) -> Result<Vec<InstalledPolicy>> {
             revision,
             artifact_digest: existing.and_then(|export| export.root_artifact_digest.clone()),
             default_config: entry.default_config,
+            default_enabled: entry.default_enabled,
             installed: existing.is_some(),
             enabled,
             manifest,
@@ -171,7 +180,7 @@ pub fn installed_policies(node: &Node) -> Result<Vec<InstalledPolicy>> {
 }
 
 /// 合同或清单可能在版本号不变时升级。安装记录必须与观察器要求的工件一致，
-/// 并保留原有启停状态与可用配置。只有首次安装才默认启用。
+/// 并保留原有启停状态与可用配置。仅首次安装采用各策略的启停默认值。
 pub fn reconcile_units(node: &mut Node, package_root: &Path) -> Result<Vec<InstalledPolicy>> {
     for mut policy in installed_policies(node)? {
         let (_, expected_digest) = manifest_artifact(&policy.manifest)?;
@@ -199,7 +208,7 @@ pub fn reconcile_units(node: &mut Node, package_root: &Path) -> Result<Vec<Insta
                 &policy.default_config
             }
         };
-        let enabled = !policy.installed || policy.enabled;
+        let enabled = if policy.installed { policy.enabled } else { policy.default_enabled };
         import_record(node, &policy, config, enabled, package_root)?;
     }
     installed_policies(node)
@@ -268,14 +277,14 @@ pub fn set_config(
     policy_id: &str,
     config: Value,
     package_root: &Path,
-) -> Result<Value> {
+) -> Result<PolicyManifest> {
     let installed = installed_policies(node)?;
     let policy = installed
         .iter()
         .find(|policy| policy.id == policy_id)
         .with_context(|| format!("context strategy {policy_id} has no installation record"))?;
     import_record(node, policy, &config, policy.enabled, package_root)?;
-    Ok(manifest_document(&policy.manifest))
+    Ok(policy.manifest.clone())
 }
 
 /// The strategies that are installed and enabled, in installation order.
@@ -309,6 +318,9 @@ pub fn runtime_from_config(id: &str, config: &Value) -> Result<PolicyRuntime, St
         shenko_compact_rollover::POLICY_ID => Ok(PolicyRuntime::Rollover(
             shenko_compact_rollover::NotesRollover::config_from_json(config)?,
         )),
+        shenko_compact_live::POLICY_ID => Ok(PolicyRuntime::Live(
+            shenko_compact_live::LiveCompactPolicy::config_from_json(config)?,
+        )),
         other => Err(format!("unknown context strategy {other}")),
     }
 }
@@ -334,6 +346,7 @@ pub fn strategy_report() -> Value {
             "summary": manifest.summary,
             "unit_id": unit,
             "default_config": entry.default_config,
+            "default_enabled": entry.default_enabled,
         }));
     }
     Value::Array(strategies)
@@ -501,12 +514,13 @@ fn set_policy_config(data_dir: &Path, id: &str, config: &str) -> Result<()> {
     // installed implementation cannot read never becomes the record.
     runtime_from_config(id, &document).map_err(anyhow::Error::msg)?;
     let manifest = set_config(&mut node, id, document, &package_root)?;
+    let (_, digest) = manifest_artifact(&manifest)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "strategy": id,
-            "artifact_digest": manifest.get("version"),
-            "artifact_identity": manifest,
+            "artifact_digest": digest.0,
+            "artifact_identity": manifest_document(&manifest),
             "note": "a running process installs the new configuration at its next observation; a window prepared under the previous configuration can no longer commit",
         }))?
     );
@@ -796,6 +810,13 @@ async fn spawn_resident(watch: &PolicyWatch, runtime: PolicyRuntime) -> Result<R
                 .await?,
             tool: None,
         }),
+        PolicyRuntime::Live(config) => Ok(Resident {
+            policy: watch
+                .plugins
+                .spawn(shenko_compact_live::LiveCompactPlugin, config)
+                .await?,
+            tool: None,
+        }),
         PolicyRuntime::Rollover(config) => {
             let policy = watch
                 .plugins
@@ -992,14 +1013,97 @@ mod installed_policy_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_compact_is_opt_in_and_reversible_through_policy_commands() -> Result<()> {
+        use shenko_compact_live::POLICY_ID as LIVE;
+        use shenko_context_policy::{
+            CONTRACT_VERSION, CallStatus, ItemKind, MemoryHistory, ModelCaps, WindowEntry,
+            estimate_tokens,
+        };
+
+        let (dir, store, mut writer) = fixture("live-policy");
+        let root = dir.join("policy-units");
+        // 从只有原三个策略的节点升级，比较缺失、默认停用和显式启用的实际窗口。
+        for policy in installed_policies(&writer)?.iter().filter(|p| p.id != LIVE) {
+            import_record(&mut writer, policy, &policy.config, true, &root)?;
+        }
+        let order = [
+            shenko_compact_budget::POLICY_ID,
+            shenko_compact_snap::POLICY_ID,
+            shenko_compact_rollover::POLICY_ID,
+        ];
+        let node = Node::open_inspect(&dir.join("node"))?.unwrap();
+        let (supervisor, registry, _observers) = observe_policies(store, Arc::new(Mutex::new(node))).await;
+        let initial = registry.installed();
+        assert_eq!(initial.iter().map(|(m, _)| m.id.as_str()).collect::<Vec<_>>(), order);
+
+        let history = MemoryHistory::new();
+        history.append(ItemKind::System, "system", 2);
+        let status = CallStatus::Executed { ok: true };
+        history.append(ItemKind::ToolCall {
+            call_id: "read".into(), tool: "workspace.read".into(), args_ref: "args".into(), status,
+        }, "read", 1);
+        let text = "sample\n".repeat(4000);
+        let tokens = estimate_tokens(&text);
+        history.append(ItemKind::ToolResult { call_id: "read".into(), status }, text, tokens);
+        history.append(ItemKind::User, "继续", 2);
+        let raw = history.snapshot();
+        let caps = ModelCaps { model_id: "fixture".into(), max_context: 10_000, vision: None };
+        let baseline = registry.prepare(&history, &caps, tokens + 5)?;
+        assert_eq!(baseline.0.policy.id, shenko_compact_budget::POLICY_ID);
+
+        let records = reconcile_units(&mut writer, &root)?;
+        let live = records.iter().find(|p| p.id == LIVE).unwrap();
+        assert!(live.installed && !live.enabled);
+        let report = strategy_report();
+        let entry = report.as_array().unwrap().iter().find(|p| p["id"] == LIVE).unwrap();
+        assert_eq!(entry["contract"], CONTRACT_VERSION);
+        assert_eq!(entry["version"], live.revision);
+        assert_eq!(entry["default_config"], live.config);
+        assert_eq!(entry["default_enabled"], false);
+        assert_eq!(preference_order(&records), order);
+        assert_eq!(registry.installed(), initial);
+        assert_eq!(registry.prepare(&history, &caps, tokens + 5)?, baseline);
+
+        let configure = |config: Value| policy_command(&dir, ContextPolicyCommand::Config {
+            id: LIVE.into(), config: config.to_string(),
+        });
+        configure(json!({"trigger_ratio": 0.5, "keep_rounds": 0, "min_tokens": 0,
+            "ingress": {"read_hard_cap_tokens": 4000}}))?;
+        assert!(configure(json!({"trigger_ratio": 2})).is_err());
+        assert_eq!(preference_order(&installed_policies(&writer)?), order);
+        policy_command(&dir, ContextPolicyCommand::Enable { id: LIVE.into() })?;
+        wait_for("启用 Live", || installed_epoch(&registry, LIVE).is_some()).await;
+        // 启用不抢占现有顺序。显式选择后，配置才决定首选策略的触发与预览。
+        assert_eq!(registry.prepare(&history, &caps, tokens + 5)?, baseline);
+        registry.apply_preference(vec![LIVE.into()]);
+        assert!(registry.should_compact(&caps, tokens + 5));
+        let (window, _) = registry.prepare(&history, &caps, tokens + 5)?;
+        assert_eq!(window.policy, live.manifest);
+        assert!(matches!(&window.entries[1], WindowEntry::Pointer { from: 1, to: 2, note, .. }
+            if note.contains("history.query op=read seq=2")));
+        assert_eq!(window.cost.model_calls, 0);
+        let committed = registry.commit(window, &history)?;
+        assert_eq!(committed.cost.raw_events_covered, raw.len() as u64);
+        assert_eq!(history.snapshot(), raw);
+
+        policy_command(&dir, ContextPolicyCommand::Disable { id: LIVE.into() })?;
+        wait_for("停用 Live", || installed_epoch(&registry, LIVE).is_none()).await;
+        assert_eq!(registry.installed(), initial);
+        assert_eq!(preference_order(&reconcile_units(&mut writer, &root)?), order);
+        assert_eq!(registry.ledger().current()?.id, committed.id);
+        supervisor.stop().await?;
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn reconcile_upgrades_same_version_contract_before_observers_start() {
         let (dir, store, mut writer) = fixture("policy-upgrade");
         let root = dir.join("policy-units");
         let disabled = shenko_compact_snap::POLICY_ID;
         let old_config = json!({"trigger_ratio": 0.5, "legacy_option": true});
         for mut policy in installed_policies(&writer).unwrap() {
-            policy.manifest.version = "0.1.0".into();
-            policy.manifest.contract = 5;
+            policy.manifest.contract = shenko_context_policy::CONTRACT_VERSION - 1;
             import_record(&mut writer, &policy, &old_config, policy.id != disabled, &root).unwrap();
         }
 
@@ -1026,8 +1130,9 @@ mod installed_policy_tests {
     fn reconcile_replaces_unusable_old_config_with_current_defaults() {
         let (dir, _store, mut writer) = fixture("policy-invalid-upgrade");
         let root = dir.join("policy-units");
-        let mut policy = installed_policies(&writer).unwrap().pop().unwrap();
-        policy.manifest.contract = 5;
+        let mut policy = installed_policies(&writer).unwrap().into_iter()
+            .find(|p| p.id == shenko_compact_rollover::POLICY_ID).unwrap();
+        policy.manifest.contract = shenko_context_policy::CONTRACT_VERSION - 1;
         import_record(&mut writer, &policy, &json!({"trigger_ratio": "invalid"}), true, &root).unwrap();
 
         reconcile_units(&mut writer, &root).unwrap();
@@ -1045,7 +1150,7 @@ mod installed_policy_tests {
         let reader = Arc::new(Mutex::new(Node::open_inspect(&node_dir).unwrap().unwrap()));
         let (supervisor, registry, _observers) = observe_policies(store, Arc::clone(&reader)).await;
         let installed = registry.installed();
-        assert_eq!(installed.len(), catalog().len());
+        assert_eq!(installed.len(), catalog().iter().filter(|p| p.default_enabled).count());
         let lock = rusqlite::Connection::open(node_dir.join("node.sqlite3")).unwrap();
         lock.execute_batch("BEGIN EXCLUSIVE").unwrap();
         // Observe a real read entering the locked database. Holding the exclusive

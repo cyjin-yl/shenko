@@ -41,6 +41,14 @@ pub struct LiveCompactPolicy {
 }
 
 impl LiveCompactPolicy {
+    pub fn config_from_json(value: &serde_json::Value) -> Result<LiveCompactConfig, String> {
+        if !value.is_object() {
+            return Err("live-compact 配置必须为对象".into());
+        }
+        let config = serde_json::from_value(value.clone()).map_err(|err| err.to_string())?;
+        Ok(Self::new(config)?.config)
+    }
+
     pub fn new(config: LiveCompactConfig) -> Result<Self, String> {
         if !(config.trigger_ratio > 0. && config.trigger_ratio <= 1.) {
             return Err("trigger_ratio 必须在 (0, 1] 内".into());
@@ -63,7 +71,7 @@ impl ContextPolicy for LiveCompactPolicy {
             contract: CONTRACT_VERSION,
             provides: vec!["context.live-compact".into()],
             summary:
-                "按完整工具轮摘录旧证据，保留系统前缀、待处理调用和最近用户消息，支持原文回读。"
+                "按完整工具轮预览或摘录旧证据，保留系统前缀、待处理调用和最近用户消息，支持原文回读。"
                     .into(),
             ..PolicyManifest::default()
         }
@@ -116,7 +124,7 @@ impl ContextPolicy for LiveCompactPolicy {
         {
             return Err(PolicyError::NoReduction);
         }
-        let replacement = card::build(slice, &cut).ok_or(PolicyError::NoReduction)?;
+        let replacement = card::build(input, &cut, &self.config).ok_or(PolicyError::NoReduction)?;
         let window_tokens = source_tokens - slice.iter().map(|item| item.tokens).sum::<u32>()
             + replacement.tokens();
         if window_tokens >= source_tokens {
