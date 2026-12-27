@@ -39,6 +39,7 @@ mod cognition;
 pub use cognition::*;
 
 pub const MAX_NODE_REQUEST: usize = 16 * 1024 * 1024;
+const NODE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long a read-only inspection waits for a concurrent writer.
 ///
@@ -461,7 +462,7 @@ impl Node {
         admission::validate_existing(&db).context("roll back the interrupted node write")?;
         let conn = Connection::open_with_flags(
             &db, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.busy_timeout(NODE_BUSY_TIMEOUT)?;
         // SQLite rolls the write back before its first read.
         validate_installation(&conn).context("roll back the interrupted node write")?;
         Ok(())
@@ -478,12 +479,21 @@ impl Node {
     }
 
     pub fn open(dir: &Path) -> Result<Self> {
+        Self::open_timed(dir, |_| ())
+    }
+
+    /// 分开记录等待安装许可和实际打开数据库的时间，许可在打开完成后释放。
+    pub fn open_timed<P>(dir: &Path, phase: impl Fn(&'static str) -> P) -> Result<Self> {
         if !dir.exists() {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
         }
         let domain = shenko_types::installation::InstallationDomain::for_node(dir)?;
-        let permit = domain.as_ref().map(|domain| domain.acquire()).transpose()?;
+        let permit = {
+            let _phase = phase("node.open.permit");
+            domain.as_ref().map(|domain| domain.acquire()).transpose()?
+        };
+        let _phase = phase("node.open.database");
         Self::open_under(dir, permit.as_ref())
     }
 
@@ -549,7 +559,7 @@ impl Node {
             &db,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        conn.busy_timeout(std::time::Duration::from_secs(30))?;
+        conn.busy_timeout(NODE_BUSY_TIMEOUT)?;
         if existing {
             validate_installation(&conn)?;
         }

@@ -2,7 +2,8 @@
 use super::*;
 use shenko_node::{
     ComponentAcknowledgement, ComponentCertificate, ComponentObservation,
-    ComponentPresence, ComponentProposal, ComponentUnavailable, ModelEligibility,
+    ComponentCandidate, ComponentPresence, ComponentProposal, ComponentUnavailable, ModelEligibility,
+    COMPONENT_RENEWAL_WINDOW,
 };
 
 fn available(condition: bool, reason: &str) -> Result<()> {
@@ -66,6 +67,65 @@ async fn join_stopped_selection(selection: tokio::task::JoinHandle<Result<Select
     }
 }
 
+fn spawn_heartbeat(
+    mut node: Node,
+    mut observed: Instant,
+    runtime_id: EntityId,
+    stop: CancellationToken,
+    runtime: CancellationToken,
+    candidate: impl Fn() -> Option<ComponentCandidate> + Clone + Send + 'static,
+) -> tokio::task::JoinHandle<Result<()>> {
+    // 在 spawn 前取得守卫，即使任务从未被轮询也要撤销运行。观测过期本身不会撤销执行权。
+    let stop_runtime_on_exit = runtime.clone().drop_guard();
+    tokio::spawn(async move {
+        let _stop_runtime_on_exit = stop_runtime_on_exit;
+        while !stop.is_cancelled() {
+            let deadline = observed + COMPONENT_RENEWAL_WINDOW;
+            ensure!(Instant::now() < deadline, "runtime observation renewal deadline elapsed");
+            let candidate = candidate.clone();
+            let mut task = tokio::task::spawn_blocking(move || {
+                let _phase = shenko_store::timing::Phase::new("node.renew");
+                let result = node.refresh_component_runtime(
+                    runtime_id, candidate(), deadline, shenko_store::timing::Phase::new,
+                );
+                (node, result)
+            });
+            // 阻塞池排队和文件系统停顿也计入预算。到期先停止运行，再收回原任务及其错误。
+            let joined = match tokio::time::timeout_at(deadline.into(), &mut task).await {
+                Ok(joined) => joined,
+                Err(_) => {
+                    runtime.cancel();
+                    task.await
+                }
+            };
+            let (connection, renewal) = joined.context("runtime observation task failed")?;
+            node = connection;
+            let (pause, contention) = match renewal {
+                Ok(at) => {
+                    ensure!(Instant::now() < deadline, "runtime observation renewal completed too late");
+                    observed = at;
+                    (Duration::from_secs(5), None)
+                }
+                Err(error) if shenko_node::node_contention(&error) && Instant::now() < deadline => {
+                    tracing::warn!(error = format!("{error:#}"), since_renewal_ms = observed.elapsed().as_millis(),
+                        "runtime observation met Node contention; retrying within its freshness window");
+                    (Duration::from_secs(1), Some(error))
+                }
+                Err(error) => return Err(error.context("runtime observation could not be renewed")),
+            };
+            let wake = (Instant::now() + pause).min(observed + COMPONENT_RENEWAL_WINDOW);
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                _ = tokio::time::sleep_until(wake.into()) => {},
+            }
+            if let Some(error) = contention && Instant::now() >= deadline {
+                return Err(error.context("runtime observation could not be renewed before deadline"));
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The owner lock remains held while this process follows. It admits no
 /// subject or native consumers until a real authority/branch is selected.
 pub async fn establish_runtime(
@@ -82,7 +142,7 @@ pub async fn establish_runtime(
     let configured = profile.configured;
     let candidate = configured.then(|| eligibility.read().candidate(runtime_id, &profile_digest, None)).flatten();
     let initially_eligible = candidate.is_some();
-    tokio::task::spawn_blocking({
+    let (node, observed) = tokio::task::spawn_blocking({
         let data_dir = data_dir.to_owned();
         let store = Arc::clone(store);
         let candidate = candidate.clone();
@@ -90,57 +150,17 @@ pub async fn establish_runtime(
             // Bind the existing installation identity before any resident or
             // replication worker can open this Node. Recovery-only startup
             // must not leave first initialization to competing consumers.
-            open_node(&data_dir, &store)?.advertise_component_runtime(runtime_id, candidate)
+            let mut node = shenko_store::timing::measure("node.observation.open", || open_node(&data_dir, &store))?;
+            let observed = node.advertise_component_runtime(runtime_id, candidate)?;
+            Ok::<_, anyhow::Error>((node, observed))
         }
     })
     .await??;
     let heartbeat_cancel = cancel.child_token();
     let stop_heartbeat = heartbeat_cancel.clone().drop_guard();
-    let heartbeat = {
-        let data_dir = data_dir.to_owned();
-        let heartbeat_cancel = heartbeat_cancel.clone();
-        let eligibility = Arc::clone(&eligibility);
-        let profile_digest = profile_digest.clone();
-        // The observation worker is part of this owned runtime. Its durable
-        // authority does not expire with presence, so worker failure must
-        // cancel the runtime explicitly, including an unexpected task drop.
-        let stop_runtime_on_exit = cancel.clone().drop_guard();
-        // Contention on the Node file is retried only while the last renewed
-        // observation is still well inside its freshness window, so the
-        // runtime stops before its presence could read as stale.
-        let contention_grace =
-            Duration::from_secs(shenko_node::COMPONENT_PRESENCE_FRESH_SECS.unsigned_abs().saturating_sub(10));
-        tokio::spawn(async move {
-            let _stop_runtime_on_exit = stop_runtime_on_exit;
-            let mut renewed = tokio::time::Instant::now();
-            while !heartbeat_cancel.is_cancelled() {
-                let path = data_dir.clone();
-                let candidate = configured.then(|| eligibility.read().candidate(runtime_id, &profile_digest, None)).flatten();
-                let renewal = tokio::task::spawn_blocking(move || {
-                    Node::open(&path.join("node"))?.refresh_component_runtime(runtime_id, candidate)
-                })
-                .await
-                .context("runtime observation task failed")?;
-                let pause = match renewal {
-                    Ok(()) => {
-                        renewed = tokio::time::Instant::now();
-                        Duration::from_secs(5)
-                    }
-                    Err(error) if shenko_node::node_contention(&error) && renewed.elapsed() < contention_grace => {
-                        tracing::warn!(error = format!("{error:#}"), since_renewal_ms = renewed.elapsed().as_millis(),
-                            "runtime observation met Node contention; retrying within its freshness window");
-                        Duration::from_secs(1)
-                    }
-                    Err(error) => return Err(error.context("runtime observation could not be renewed")),
-                };
-                tokio::select! {
-                    _ = heartbeat_cancel.cancelled() => break,
-                    _ = tokio::time::sleep(pause) => {},
-                }
-            }
-            Ok(())
-        })
-    };
+    let heartbeat = spawn_heartbeat(node, observed, runtime_id, heartbeat_cancel.clone(), cancel.clone(), move || {
+        configured.then(|| eligibility.read().candidate(runtime_id, &profile_digest, None)).flatten()
+    });
     if !initially_eligible {
         stop_heartbeat.disarm();
         return Ok(RuntimeSelection::RecoveryOnly {
@@ -634,6 +654,10 @@ pub(super) fn establish_component(
     materialize_component(data_dir, store, node, &certificate)?;
     Ok(None)
 }
+
+#[cfg(test)]
+#[path = "component_renewal_tests.rs"]
+mod renewal_tests;
 
 #[cfg(test)]
 #[path = "component_start_order_tests.rs"]

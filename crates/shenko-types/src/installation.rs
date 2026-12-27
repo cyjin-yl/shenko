@@ -87,10 +87,25 @@ impl InstallationDomain {
         Ok(())
     }
 
-    pub fn acquire(&self) -> io::Result<InstallationPermit> {
+    fn lock_file(&self) -> io::Result<File> {
         self.validate_root()?;
         let file = open_lock(&self.root.join(MUTATION_LOCK_FILENAME), true)?;
         validate_regular_lock(&file)?;
+        Ok(file)
+    }
+
+    /// 仅锁竞争返回 None。文件或安装身份校验失败必须直接传给调用方。
+    pub fn try_acquire(&self) -> io::Result<Option<InstallationPermit>> {
+        let file = self.lock_file()?;
+        match file.try_lock() {
+            Ok(()) => self.checked_permit(file).map(Some),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    pub fn acquire(&self) -> io::Result<InstallationPermit> {
+        let file = self.lock_file()?;
         // std owns the platform implementation: flock on Unix and a real
         // LockFileEx reservation on Windows. Unsupported backends return an
         // error; no platform receives an unlocked successful capability.
@@ -101,6 +116,10 @@ impl InstallationDomain {
                 Err(error) => return Err(error),
             }
         }
+        self.checked_permit(file)
+    }
+
+    fn checked_permit(&self, file: File) -> io::Result<InstallationPermit> {
         let permit = InstallationPermit {
             domain: self.clone(),
             file,

@@ -1,0 +1,104 @@
+use super::*;
+use rusqlite::Connection;
+use shenko_types::installation::InstallationDomain;
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Result<(Self, Node, Connection)> {
+        let root = std::env::temp_dir().join(format!("shenko-renew-{}", EntityId::new()));
+        std::fs::create_dir(&root)?;
+        let fixture = Self(root);
+        let path = fixture.0.join("node");
+        let node = Node::open(&path)?;
+        let other = Connection::open(path.join("node.sqlite3"))?;
+        Ok((fixture, node, other))
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+
+fn observation(conn: &Connection) -> rusqlite::Result<String> {
+    conn.query_row("SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))
+}
+
+#[tokio::test]
+async fn short_writer_releases_and_original_heartbeat_renews() -> Result<()> {
+    let (_fixture, mut node, writer) = Fixture::new()?;
+    let id = EntityId::new();
+    let observed = node.advertise_component_runtime(id, None)?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    let before = observation(&writer)?;
+    let runtime = CancellationToken::new();
+    let (attempt, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let heartbeat = spawn_heartbeat(node, observed, id, runtime.child_token(), runtime.clone(), move || {
+        let _ = attempt.send(());
+        None
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // 第二次尝试证明第一次已在持锁期间返回，且确实经过退避。
+        started.recv().await.context("first renewal missing")?;
+        started.recv().await.context("retry missing")?;
+        ensure!(observed.elapsed() >= Duration::from_secs(1));
+        writer.execute_batch("ROLLBACK")?;
+        while observation(&writer)? == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    }).await??;
+    assert!(!runtime.is_cancelled());
+    runtime.cancel();
+    heartbeat.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reader_blocks_commit_until_deadline_without_late_renewal() -> Result<()> {
+    let (_fixture, mut node, reader) = Fixture::new()?;
+    let id = EntityId::new();
+    let observed = node.advertise_component_runtime(id, None)?;
+    reader.execute_batch("BEGIN")?;
+    let before = observation(&reader)?;
+    let runtime = CancellationToken::new();
+    let heartbeat = spawn_heartbeat(node, observed, id, runtime.child_token(), runtime.clone(), || None);
+    tokio::time::timeout(COMPONENT_RENEWAL_WINDOW + Duration::from_secs(2), runtime.cancelled()).await?;
+    let elapsed = observed.elapsed();
+    assert!(elapsed >= COMPONENT_RENEWAL_WINDOW);
+    assert!(elapsed < Duration::from_secs(shenko_node::COMPONENT_PRESENCE_FRESH_SECS as u64));
+    reader.execute_batch("ROLLBACK")?;
+    let failure = heartbeat.await?.expect_err("reader blocked commit");
+    eprintln!("runtime stopped after {elapsed:?}: {failure:#}");
+    assert_eq!(observation(&reader)?, before);
+    Ok(())
+}
+
+#[tokio::test]
+async fn permit_contention_cannot_extend_budget_or_revive_replaced_owner() -> Result<()> {
+    let (fixture, mut node, reader) = Fixture::new()?;
+    let id = EntityId::new();
+    node.advertise_component_runtime(id, None)?;
+    let permit = InstallationDomain::open(&fixture.0)?.acquire()?;
+    let runtime = CancellationToken::new();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let heartbeat = spawn_heartbeat(node, deadline - COMPONENT_RENEWAL_WINDOW, id,
+        runtime.child_token(), runtime.clone(), || None);
+    tokio::time::timeout(Duration::from_secs(2), runtime.cancelled()).await?;
+    assert!(Instant::now() >= deadline);
+    drop(permit);
+    let failure = heartbeat.await?.expect_err("permit unavailable");
+    assert!(shenko_node::node_contention(&failure), "{failure:#}");
+
+    let mut original = Node::open(&fixture.0.join("node"))?;
+    let observed = original.advertise_component_runtime(id, None)?;
+    Node::open(&fixture.0.join("node"))?.advertise_component_runtime(EntityId::new(), None)?;
+    let replacement = observation(&reader)?;
+    let runtime = CancellationToken::new();
+    let heartbeat = spawn_heartbeat(original, observed, id, runtime.child_token(), runtime.clone(), || None);
+    let failure = tokio::time::timeout(Duration::from_secs(2), heartbeat).await??
+        .expect_err("superseded runtime");
+    assert!(failure.is::<ComponentUnavailable>() && runtime.is_cancelled(), "{failure:#}");
+    assert_eq!(observation(&reader)?, replacement);
+    Ok(())
+}
