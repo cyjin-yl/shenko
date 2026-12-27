@@ -448,6 +448,29 @@ fn runtime_log(root: &Path, label: &str) -> String {
     }
 }
 
+/// SIGSTOP 会冻结读者。Node 使用 DELETE 日志，普通的写预留仍允许读者进入，
+/// 其共享锁会让暂停期间的选举无法提交。按安装许可、Node、Store 的顺序取锁，
+/// 等读者退出后再暂停，只把 Store 写事务留给调用方。
+fn pause_for_election<'a>(
+    runtime: &mut OwnedRuntime,
+    data: &Path,
+    writer: &'a mut rusqlite::Connection,
+) -> Result<(shenko_node::Node, rusqlite::Transaction<'a>)> {
+    let permit = shenko_types::installation::InstallationDomain::open(data)?.acquire()?;
+    let node_dir = data.join("node");
+    let node = shenko_node::Node::open_under(&node_dir, Some(&permit))?;
+    let mut connection = rusqlite::Connection::open(node_dir.join("node.sqlite3"))?;
+    connection.busy_timeout(Duration::from_secs(30))?;
+    let exclusive = connection.transaction_with_behavior(rusqlite::TransactionBehavior::Exclusive)
+        .context("could not drain Node readers before SIGSTOP")?;
+    writer.busy_timeout(Duration::from_secs(30))?;
+    let barrier = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .context("could not acquire the Store writer before SIGSTOP")?;
+    runtime.pause()?;
+    exclusive.rollback()?;
+    Ok((node, barrier))
+}
+
 #[test]
 fn fenced_dispatcher_park_reopens_the_same_process() -> Result<()> {
     use shenko_types::task::{DispatchEligibility, TaskOwner, TaskState};
@@ -470,16 +493,13 @@ fn fenced_dispatcher_park_reopens_the_same_process() -> Result<()> {
     task.dispatch_eligibility = DispatchEligibility::Ready;
     task.memos.clear();
     // 仅在隔离库注入一条待 park 的任务。进程恢复执行时旧任期已失效。
-    let node_dir = data.join("node");
-    let guard = shenko_node::Node::open(&node_dir)?.reserve_authority()?;
     let mut conn = rusqlite::Connection::open(data.join("shenko.db"))?;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    runtime.pause()?;
+    let (mut node, tx) = pause_for_election(&mut runtime, &data, &mut conn)?;
     tx.execute("INSERT INTO tasks(task_id,record_revision,data,updated_commit_seq) VALUES(?1,?2,?3,?4)",
         rusqlite::params![task.task_id.to_string(), task.record_revision.0, serde_json::to_string(&task)?, task.updated_commit.seq.0])?;
     tx.commit()?;
-    drop(guard);
-    shenko_node::Node::open(&node_dir)?.campaign()?;
+    node.campaign().context("park fixture election while runtime paused")?;
+    drop(node);
     runtime.signal_group(libc::SIGCONT)?;
     let deadline = Instant::now() + Duration::from_secs(90);
     loop {
@@ -782,16 +802,9 @@ fn recovery_stop_during_owned_teardown(root: &Path, port: u16, observer: &Observ
         Ok(())
     };
     observed("original_inference_post_held")?;
-    // Match the production Node→Store lock order. Once both are ours, no
-    // control writer can be paused while still owning either SQLite lock.
-    let authority = shenko_node::Node::open(&data_dir.join("node"))?.reserve_authority()?;
-    let term_before = authority.snapshot().term;
     let mut writer = rusqlite::Connection::open(data_dir.join("shenko.db"))?;
-    writer.busy_timeout(Duration::from_secs(30))?;
-    let barrier = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    runtime.pause()?;
-    drop(authority);
-    let mut node = shenko_node::Node::open(&data_dir.join("node"))?;
+    let (mut node, barrier) = pause_for_election(&mut runtime, &data_dir, &mut writer)?;
+    let term_before = node.current_term()?;
     node.campaign()?;
     let term_after = node.current_term()?;
     ensure!(term_after > term_before, "real election did not change the old runtime's binding");

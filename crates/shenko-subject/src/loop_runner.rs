@@ -895,12 +895,15 @@ enum RetryDecision {
     Continue(Option<(std::time::Duration, usize)>),
     /// 本次检查无法准入；监督器在现场变化或退避期满后重新核查。
     Stopped(ShenkoError),
+    /// 主体和 broker 已一同收到停机请求，保留当前步骤供重启恢复。
+    Shutdown,
 }
 
 fn retry_continuation(
     state: &mut SubjectLoopState,
     seal_at_entry: Option<&ObjectRef>,
     just_executed: bool,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<RetryDecision, ShenkoError> {
     let (head, step) = state.store.load_subject(state.agent_id)?;
     if step.state != SubjectStepState::RetryPending
@@ -1006,7 +1009,10 @@ fn retry_continuation(
             step = state.store.reconcile_interrupted_inference(&head, &step, attempt.attempt_id)?;
         }
     }
-    if state.broker.as_ref().is_some_and(|broker| !broker.accepts_submissions()) {
+    if let Some(broker) = &state.broker && !broker.accepts_submissions() {
+        if broker.stop_requested() && cancel.is_cancelled() {
+            return Ok(RetryDecision::Shutdown);
+        }
         return Ok(RetryDecision::Stopped(ShenkoError::conflict("broker queue is closed; awaiting a usable runtime")));
     }
     if !lost && seal_at_entry.is_some_and(|seal| step.retry_reason_ref.as_ref() == Some(seal)) {
@@ -1736,7 +1742,8 @@ async fn run_subject_loop_owned(
         };
         // 活动步骤可以在恢复时读回原终局，或自行核对后开启新推理。
         if state.step.state == SubjectStepState::RetryPending {
-            match retry_continuation(&mut state, None, false) {
+            match retry_continuation(&mut state, None, false, &cancel) {
+                Ok(RetryDecision::Shutdown) => break Ok(()),
                 // Selection was closed when this iteration drained the inbox.
                 // Start it again so interactive arrivals join the reopened page.
                 Ok(RetryDecision::Continue(_)) if state.step.state == SubjectStepState::Planned => continue,
@@ -1759,7 +1766,7 @@ async fn run_subject_loop_owned(
         // unique successor/head stay untouched. Any other failure (unknown
         // outcome, refused provider, unreadable state) still stops the loop
         // for reconciliation, and no new successor is invented here.
-        let retry = match retry_continuation(&mut state, retry_seal_at_entry.as_ref(), true) {
+        let retry = match retry_continuation(&mut state, retry_seal_at_entry.as_ref(), true, &cancel) {
             Ok(retry) => retry,
             Err(unreadable) => {
                 journal_retry_settlement(
@@ -1778,6 +1785,11 @@ async fn run_subject_loop_owned(
         };
         let retry = match retry {
             RetryDecision::Continue(pacing) => pacing,
+            RetryDecision::Shutdown => {
+                journal_retry_settlement(&state, seq, executed_step_id, &outcome, retry_streak.take());
+                // 停机只阻止下一次重试，不能吞掉本次执行的原始错误。
+                break outcome.map(|_| ());
+            }
             // The durable retry fact forbids another attempt. Stopping here
             // keeps the original request and its unknown debt; falling
             // through would arm a second request for the same sealed step.
@@ -3395,6 +3407,11 @@ async fn execute_step_with_hooks(
                     && cause.details["request_id"] == serde_json::json!(request_id)
                     && cause.details["enqueued"].as_bool() == Some(false)
             });
+            // 停机可能落在持久化请求与提交之间。只有确认未入队并写入重试凭据后才能正常退出。
+            if unsent && broker.stop_requested() && cancel.is_cancelled() {
+                record_retry(state, InferenceRetryFact::NeverDispatched)?;
+                return Ok(None);
+            }
             let (fact, recovery) = if unsent {
                 (InferenceRetryFact::NeverDispatched, Ok(()))
             } else {
