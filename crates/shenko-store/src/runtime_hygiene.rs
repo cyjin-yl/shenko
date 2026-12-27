@@ -12,7 +12,7 @@
 //! neither requires any SQLite schema or index migration.
 
 use chrono::{DateTime, NaiveDateTime, Utc};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use shenko_types::error::ShenkoError;
 use shenko_types::evidence::EvidenceReceipt;
@@ -40,6 +40,28 @@ pub struct ActiveBackgroundTask {
     pub abort_requested: bool,
     pub waiting_on_count: usize,
     pub sleeping_until: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub facts: TaskFacts,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskFacts {
+    pub has_outcome: bool,
+    pub sealed_at: Option<DateTime<Utc>>,
+    pub outcome: Option<shenko_types::task::TaskOutcome>,
+    pub operation: Option<serde_json::Value>,
+    pub parked: Option<String>,
+    pub children: Vec<TaskChild>,
+    pub children_truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskChild {
+    pub task_id: EntityId,
+    pub kind: String,
+    pub state: String,
+    pub elapsed_secs: Option<i64>,
+    pub blocking: bool,
 }
 
 /// Bounded read-only snapshot of active in-flight tasks for one subject.
@@ -201,7 +223,105 @@ fn task_state_label(state: &TaskState) -> (&'static str, usize, Option<DateTime<
     }
 }
 
+fn task_facts(conn: &rusqlite::Connection, record: &TaskRecord, all_children: bool) -> anyhow::Result<TaskFacts> {
+    let id = record.task_id.to_string();
+    let now = Utc::now();
+    let mut facts = TaskFacts {
+        has_outcome: matches!(record.state, TaskState::Completing { .. } | TaskState::Terminal { .. }),
+        parked: crate::child::park_reason(record).map(str::to_owned),
+        ..Default::default()
+    };
+    if matches!(record.state, TaskState::Completing { .. }) {
+        let at: Option<String> = conn.query_row("SELECT created_at FROM commit_log WHERE seq=?1 AND ledger_id=?2",
+            params![record.updated_commit.seq.0, record.updated_commit.ledger_id.to_string()], |row| row.get(0)).optional()?;
+        facts.sealed_at = at.as_deref().and_then(parse_store_timestamp);
+        facts.outcome = record.memos.get(crate::child::NATIVE_COMPLETION)
+            .and_then(|memo| memo.get("outcome")).map(|v| serde_json::from_value(v.clone())).transpose()?;
+    } else if record.is_terminal() {
+        facts.outcome = crate::child::read_result_for_task(conn, record.task_id)?.map(|r| r.outcome);
+    }
+    if let Some(op) = crate::child::memo_uuid(record, crate::child::NATIVE_OPERATION_ID) {
+        let row: Option<String> = conn.query_row("SELECT data FROM operations WHERE operation_id=?1",
+            [op.to_string()], |r| r.get(0)).optional()?;
+        if let Some(raw) = row {
+            let operation: OperationRecord = serde_json::from_str(&raw)?;
+            anyhow::ensure!(operation.task_id == record.task_id, "task operation mismatch");
+            facts.operation = Some(serde_json::json!({"operation_id":op, "state":operation.state,
+                "effect":operation.effect_status, "outcome":operation.outcome, "logical_key":single_line_preview(&operation.logical_key, 80)}));
+        }
+    }
+    if all_children || matches!(record.state, TaskState::Completing { .. }) {
+        // 与父任务结算共用阻塞条件，按原始 owner 索引读取，不扫描整张任务表。
+        let mut query = conn.prepare_cached(&format!("{} LIMIT 17", crate::child::UNFINISHED_CHILDREN_SQL))?;
+        let mut rows = query.query([&id])?;
+        while let Some(row) = rows.next()? {
+            if facts.children.len() == 16 { facts.children_truncated = true; break; }
+            let child: TaskRecord = serde_json::from_str(&row.get::<_, String>(2)?)?;
+            if child.agent_id != record.agent_id || child.memos.contains_key(crate::child::COGNITION_IMPORTED) { continue; }
+            let blocking = !row.get::<_, bool>(1)? || crate::child::unfinished_children(conn, child.task_id)?;
+            facts.children.push(TaskChild { task_id: child.task_id, kind: child.kind,
+                state: task_state_label(&child.state).0.to_owned(), blocking,
+                elapsed_secs: child.first_run_at.map(|at| (now-at).num_seconds().max(0)) });
+        }
+        if all_children && !facts.children_truncated {
+            let mut ended = conn.prepare_cached("SELECT data FROM tasks WHERE json_extract(data,'$.owner.kind')='task'
+                AND json_extract(data,'$.owner.id')=?1 AND json_extract(data,'$.state.status')='terminal' LIMIT 17")?;
+            let mut rows = ended.query([&id])?;
+            while let Some(row) = rows.next()? {
+                if facts.children.len() == 16 { facts.children_truncated = true; break; }
+                let child: TaskRecord = serde_json::from_str(&row.get::<_, String>(0)?)?;
+                if child.agent_id != record.agent_id || child.memos.contains_key(crate::child::COGNITION_IMPORTED) { continue; }
+                facts.children.push(TaskChild { task_id: child.task_id, kind: child.kind, state: "terminal".into(), blocking: false,
+                    elapsed_secs: child.first_run_at.zip(child.terminal_at).map(|(start,end)| (end-start).num_seconds().max(0)) });
+            }
+        }
+    }
+    Ok(facts)
+}
+
 impl Store {
+    /// 直接按 ID 读主键，不受最近活动窗口影响。列表最多读 512 条同主体任务。
+    pub fn inspect_tasks(&self, agent: EntityId, branch: EntityId, id: Option<EntityId>,
+        state: Option<&str>, limit: usize, exclude: Option<EntityId>) -> anyhow::Result<serde_json::Value> {
+        let conn = self.ledger.conn.lock();
+        let head = crate::child::read_head(&conn, agent)?;
+        anyhow::ensure!(head.branch_id.0 == branch.0, "subject branch changed");
+        let records = if let Some(id) = id {
+            crate::child::read_task(&conn, id)?.into_iter().collect::<Vec<_>>()
+        } else {
+            let mut query = conn.prepare_cached("SELECT data FROM tasks WHERE json_extract(data,'$.agent_id')=?1
+                ORDER BY updated_commit_seq DESC LIMIT 513")?;
+            let mut rows = query.query([agent.to_string()])?;
+            let mut records = Vec::new();
+            while let Some(row) = rows.next()? { records.push(serde_json::from_str(&row.get::<_,String>(0)?)?); }
+            records
+        };
+        let mut truncated = records.len() > 512;
+        let now = Utc::now();
+        let mut tasks = Vec::new();
+        for task in records.into_iter().take(512) {
+            let label = task_state_label(&task.state).0;
+            if task.agent_id != agent || Some(task.task_id) == exclude || state.is_some_and(|s| s != label)
+                || matches!(task.kind.as_str(), "subject_root" | "subject_publication")
+                || task.memos.contains_key(crate::child::COGNITION_IMPORTED)
+                || !crate::child::task_in_current_branch(&conn, &task, &head)? { continue; }
+            if tasks.len() == limit.clamp(1, 16) { truncated = true; break; }
+            let facts = task_facts(&conn, &task, true)?;
+            let mut row = serde_json::to_value(&facts)?;
+            row["task_id"] = serde_json::json!(task.task_id);
+            row["kind"] = serde_json::json!(task.kind);
+            row["state"] = serde_json::json!(label);
+            row["abort_requested"] = serde_json::json!(task.abort_request.is_some());
+            row["elapsed_secs"] = serde_json::json!(task.first_run_at.map(|at| (task.terminal_at.unwrap_or(now)-at).num_seconds().max(0)));
+            if label == "completing" {
+                row["delivery"] = serde_json::json!("结果已封存待交付");
+                row["sealed_secs"] = serde_json::json!(facts.sealed_at.map(|at| (now-at).num_seconds().max(0)));
+            }
+            tasks.push(row);
+        }
+        Ok(serde_json::json!({"status":"ok", "op":"tasks", "as_of":now, "tasks":tasks, "truncated":truncated}))
+    }
+
     /// Read currently active (non-terminal) background/delegated tasks for
     /// `agent_id` using a strictly bounded scan over `idx_tasks_agent_revision`.
     pub fn active_background_tasks(
@@ -230,6 +350,7 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
         let scan_truncated = rows.len() >= scan_limit;
+        let head = crate::child::read_head(&conn, agent_id).map_err(storage_error)?;
         let mut tasks = Vec::new();
         let mut total_active_observed = 0usize;
         for (raw, created_at) in rows {
@@ -240,6 +361,7 @@ impl Store {
             if record.is_terminal()
                 || matches!(record.kind.as_str(), "subject_root" | "subject_publication")
                 || record.memos.contains_key("cognition_imported")
+                || !crate::child::task_in_current_branch(&conn, &record, &head).map_err(storage_error)?
             {
                 continue;
             }
@@ -259,6 +381,7 @@ impl Store {
                 .filter(|t| !t.is_empty())
                 .map(|t| single_line_preview(t, 48));
             tasks.push(ActiveBackgroundTask {
+                facts: task_facts(&conn, &record, false).map_err(storage_error)?,
                 task_id: record.task_id,
                 kind: record.kind,
                 state: state_label.to_owned(),

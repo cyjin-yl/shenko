@@ -7384,6 +7384,94 @@ async fn race_native_park(advance_claim: bool) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn completing_child_survives_lost_tool_callback_and_restart() -> anyhow::Result<()> {
+    use shenko_kernel::task::ChildToolCall;
+    use shenko_types::operation::{AuthorityRef, EffectStatus, OperationState};
+    use std::time::Duration;
+    for restart in [false, true] {
+        let (dir, store, agent) = fixture();
+        let mut subject = state(store.clone(), agent)?;
+        let generation = subject.head.software_generation.clone();
+        let service = Arc::new(crate::NativeChildService::new(store.clone(), generation.clone()).with_tool_timeout(Duration::from_secs(1)));
+        let handler = Arc::new(GatedHandler { store: store.clone(), started: Default::default(),
+            release: Default::default(), hold_reconcile: false });
+        service.install(handler.clone())?;
+        let publication = subject.plugin_context.provide(service.clone()).unwrap();
+        commit_output(&store, &mut subject, 1, &[], "[delegate:cognition.unit.read:1] {\"hold\":true}\n委派。").await;
+        store.start_subject_dispatcher()?;
+        service.run_once().await?;
+        tokio::time::timeout(Duration::from_secs(5), handler.started.notified()).await?;
+        let parent = store.native_task_candidates_after(None, 1)?[0].1.clone();
+        let call = ChildToolCall { call_id: "lost".into(), task_id: EntityId::new(),
+            kind: parent.kind.clone(), definition_version: 1, input: serde_json::json!({"hold":true}) };
+        let authority = AuthorityRef { delegation_id: parent.task_id,
+            delegation_revision: shenko_types::ids::RecordRevision(parent.task_revision.0),
+            decision_ref: parent.created_by_step_id.unwrap() };
+        // 只丢掉已武装的工具 future，父任务仍正常提交自己的 E1。
+        tokio::select! {
+            result = service.call_tool(&call, &parent, &authority) => panic!("{result:?}"),
+            ready = tokio::time::timeout(Duration::from_secs(5), handler.started.notified()) => ready?,
+        }
+        let op = store.external_task_operations(call.task_id, "fixture.gated.v1")?[0].operation_id;
+        handler.release.notify_one();
+        let sealed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let TaskState::Completing { outcome_ref } = store.external_task(parent.task_id)?.state {
+                    break anyhow::Ok(outcome_ref);
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await??;
+        for _ in 0..3 { service.run_once().await?; }
+        assert!(store.external_task(call.task_id)?.is_running());
+        assert!(store.native_task_result(parent.task_id)?.is_none());
+        let branch = EntityId(subject.head.branch_id.0);
+        let snapshot = store.inspect_tasks(agent, branch, Some(parent.task_id), None, 1, None)?;
+        let row = &snapshot["tasks"][0];
+        assert_eq!(row["delivery"], "结果已封存待交付");
+        assert!(row["sealed_secs"].is_number());
+        assert_eq!(row["children"][0]["task_id"], call.task_id.to_string());
+        assert_eq!(row["children"][0]["blocking"], true);
+        let active = store.active_background_tasks(agent, 8, 64)?;
+        let text = crate::inflight_tasks_text(chrono::Utc::now(), &active, false).unwrap();
+        assert!(text.contains("结果已封存待交付") && text.contains(&format!("等待子任务 task_id={}", call.task_id)));
+        drop((publication, handler, subject));
+        let (store, service) = if restart {
+            service.close_and_join(0).await;
+            drop((service, store));
+            let reopened = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+            reopened.start_subject_dispatcher()?;
+            let next = Arc::new(crate::NativeChildService::new(reopened.clone(), generation).with_tool_timeout(Duration::from_secs(1)));
+            next.recover()?;
+            (reopened, next)
+        } else { (store, service) };
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        for _ in 0..4 { service.run_once().await?; }
+        let child = store.external_task(call.task_id)?;
+        let owner = store.external_task(parent.task_id)?;
+        assert!(child.is_terminal() && owner.is_terminal(),
+            "restart={restart} child={:?} parent={:?} task_result={:?}", child.state, owner.state, store.native_task_result(parent.task_id)?);
+        let result = store.native_task_result(parent.task_id)?.unwrap();
+        assert_eq!(result.evidence_ref, sealed);
+        assert_eq!(result.outcome, TaskOutcome::Succeeded);
+        assert_eq!(store.native_task_result(call.task_id)?.unwrap().outcome, TaskOutcome::Interrupted);
+        let original = store.external_operation(op)?;
+        assert_eq!(original.state, OperationState::Reconciling);
+        assert_eq!(original.effect_status, EffectStatus::Unknown);
+        assert_eq!(original.outcome, None);
+        assert_eq!(store.external_operation_attempts(op)?.len(), 1);
+        let receipts = store.external_operation_evidence(op)?;
+        assert_eq!(receipts.len(), 1);
+        let ended = store.inspect_tasks(agent, branch, Some(parent.task_id), Some("terminal"), 1, None)?;
+        assert_eq!(ended["tasks"][0]["outcome"], "succeeded");
+        assert_eq!(ended["tasks"][0]["children"][0]["blocking"], false);
+        assert_eq!(store.reconciliation_cases_for_operation(op)?.len(), 1);
+        service.close_and_join(0).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn model_gate_settles_only_the_finished_native_claim() -> anyhow::Result<()> {
     use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation};
     use shenko_types::authority::*;

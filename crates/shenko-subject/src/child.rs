@@ -306,6 +306,9 @@ pub struct NativeChildService {
     /// only advances over candidates a pass actually visited, so a full
     /// worker budget pauses the scan instead of skipping unseen work.
     scan: std::sync::Mutex<ScanState>,
+    // 容量耗尽可暂停派发游标，不能同时暂停超时和交付检查。
+    sweep: parking_lot::Mutex<ScanState>,
+    tool_timeout: std::time::Duration,
     worker_runtime: OnceLock<tokio::runtime::Handle>,
 }
 
@@ -329,8 +332,16 @@ impl NativeChildService {
             run_lock: Arc::new(tokio::sync::Mutex::new(())),
             executions: parking_lot::Mutex::new(Executions::default()),
             scan: std::sync::Mutex::new(ScanState::default()),
+            sweep: Default::default(),
+            tool_timeout: std::time::Duration::from_secs(std::env::var("SHENKO_NATIVE_TOOL_TIMEOUT_SECS")
+                .ok().and_then(|v| v.parse().ok()).filter(|v| (1..=86400).contains(v)).unwrap_or(900)),
             worker_runtime: OnceLock::new(),
         }
+    }
+
+    pub fn with_tool_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.tool_timeout = timeout;
+        self
     }
 
     /// Workers run here even when another runtime, such as the one that serves
@@ -770,10 +781,70 @@ impl NativeChildService {
             let _guard = guard;
             this.reconcile_finished()?;
             let upper = if fresh_round { this.store.native_task_scan_upper()? } else { upper };
-            this.scan_once(after, upper, fresh_round, PAGE)
+            let recovered = this.sweep_expired(PAGE)?;
+            Ok(recovered + this.scan_once(after, upper, fresh_round, PAGE)?)
         })
         .await
         .map_err(|error| anyhow::anyhow!("native dispatch pass did not complete: {error}"))?
+    }
+
+    /// 不占 worker 名额。游标独立推进，涵盖所有层级的工具和重启后转为 Pending 的原调用。
+    fn sweep_expired(&self, page: usize) -> Result<usize> {
+        let cursor = self.sweep.lock().cursor.clone();
+        if cursor.is_none() {
+            let upper = self.store.native_task_scan_upper()?;
+            if upper.is_none() { return Ok(0); }
+            self.sweep.lock().upper = upper;
+        }
+        let rows = self.store.native_task_candidates_after(cursor.as_ref().map(|(at, id)| (at.as_str(), *id)), page)?;
+        let now = chrono::Utc::now();
+        let mut progress = 0;
+        for (created, task) in &rows {
+            self.sweep.lock().cursor = Some((created.clone(), task.task_id));
+            if matches!(task.state, TaskState::Completing { .. }) {
+                if self.store.finish_native_completing(task.task_id)?.is_some() { progress += 1; }
+                continue;
+            }
+            if !memo_flag(task, NATIVE_CHILD) || task.abort_request.is_some()
+                || task.kind == crate::model_child::MODEL_CHILD_KIND
+                || !(task.is_running() || memo_flag(task, NATIVE_RECOVERY)) { continue; }
+            let Some(started) = task.first_run_at else { continue; };
+            if (now - started).to_std().unwrap_or_default() < self.tool_timeout { continue; }
+            let inline = task.memos.contains_key("child_tool_parent");
+            let managed = self.executions.lock().workers.get(&task.task_id).map(|w| w.cancellation.clone());
+            // 普通托管任务有各自的执行合同。活跃任务不按创建年龄回收。
+            if !inline && (managed.is_some() || !task.is_running()) { continue; }
+            if let Some(cancel) = managed { cancel.cancel(); }
+            let Some(op) = memo_uuid(task, NATIVE_OPERATION_ID) else { continue; };
+            let reason = format!("native handler exceeded {}s without a confirmed result", self.tool_timeout.as_secs());
+            match self.store.get_operation(op)? {
+                Some(operation) if operation.state == OperationState::Resolved => {
+                    if task.is_running() && !self.store.park_native_task(task.task_id, task.record_revision,
+                        "reconciling", "sealed operation awaits settlement", true)? { continue; }
+                    if let Some(claim) = self.store.claim_native_task(task.task_id, task.implementation_ref.clone(), true)? {
+                        self.settle_without_worker(&claim, &operation)?;
+                        progress += 1;
+                    }
+                }
+                Some(operation) => {
+                    if not_executed::record(&self.store, &operation)?.is_some() { continue; }
+                    if self.store.interrupt_native_wait(task, &operation, &reason)? { progress += 1; }
+                }
+                None if !self.store.task_owns_work(task.task_id)? => {
+                    // 先用原修订撤销旧 invocation，再以新 claim 武装未执行回执。
+                    if task.is_running() && !self.store.park_native_task(task.task_id, task.record_revision,
+                        "reconciling", &reason, true)? { continue; }
+                    if let Some(claim) = self.store.claim_native_task(task.task_id, task.implementation_ref.clone(), false)? {
+                        settle_not_executed(&self.store, &claim, not_executed::delegation(task, &claim), &reason);
+                        progress += 1;
+                    }
+                }
+                None => {}
+            }
+        }
+        let mut sweep = self.sweep.lock();
+        if rows.len() < page || sweep.cursor >= sweep.upper { *sweep = ScanState::default(); }
+        Ok(progress)
     }
 
     /// Fetch one page after `after`, visit candidates under the worker
@@ -1391,13 +1462,24 @@ impl NativeChildService {
             authority: authority.clone(),
             input: call.input.clone(),
             child_tools: Some(self.tool_runtime()),
-            cancellation,
+            cancellation: cancellation.child_token(),
         };
-        let operation = match execute_native_handler_with_contracts(
+        let stop = invocation.cancellation.clone();
+        let execution = execute_native_handler_with_contracts(
             registered.handler.as_ref(),
             invocation,
             registered.contracts.clone(),
-        ).await {
+        );
+        tokio::pin!(execution);
+        let executed = tokio::select! {
+            result = &mut execution => result,
+            _ = tokio::time::sleep(self.tool_timeout) => {
+                stop.cancel();
+                // 需要 join 的处理器保留清理机会，巡检独立核对原操作。
+                execution.await
+            }
+        };
+        let operation = match executed {
             Ok(operation) => operation,
             Err(error) => {
                 let current = self.store.external_task(claim.task.task_id)?;
@@ -1587,6 +1669,13 @@ impl NativeChildService {
                     return Ok(Visit::Skipped);
                 };
                 return self.settle_without_worker(&claim, operation);
+        }
+        if let Some(operation) = &existing
+            && operation.state == OperationState::Reconciling
+            && operation.outcome == Some(OperationOutcome::Interrupted)
+            && self.store.interrupt_native_wait(task, operation, "handler interrupted; external effect unconfirmed")?
+        {
+            return Ok(Visit::Progressed);
         }
         if let Some(operation) = &existing
             && not_executed::record(&self.store, operation)?.is_some()

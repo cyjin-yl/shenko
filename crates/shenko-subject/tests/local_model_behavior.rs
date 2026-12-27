@@ -2580,6 +2580,7 @@ async fn runtime_hygiene_ab_comparison() {
 
     let task_summary = shenko_store::ActiveBackgroundTasksSummary {
         tasks: vec![shenko_store::ActiveBackgroundTask {
+            facts: Default::default(),
             task_id: EntityId::new(),
             kind: "bash".into(),
             state: "running".into(),

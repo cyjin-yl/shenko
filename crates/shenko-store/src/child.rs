@@ -2050,6 +2050,87 @@ impl Store {
         Ok(true)
     }
 
+    /// 截止时只结束本地等待。原操作留在 Reconciling，迟到的 E1 仍可独立对账。
+    /// 已有证据优先。仅在原 attempt 从未收到回执时补记失联事实。
+    pub fn interrupt_native_wait(&self, task: &TaskRecord, operation: &OperationRecord, reason: &str) -> Result<bool> {
+        use shenko_types::evidence::DecodeStatus;
+        let id = task.task_id;
+        let op = operation.operation_id;
+        if !memo_flag(task, NATIVE_CHILD) || task.abort_request.is_some()
+            || !matches!(task.state, TaskState::Running { .. } | TaskState::Pending { .. })
+            || memo_uuid(task, NATIVE_OPERATION_ID) != Some(op) || operation.task_id != id
+            || operation.state == OperationState::Resolved || operation.effect_status != EffectStatus::Unknown
+            || task.memos.contains_key(COGNITION_IMPORTED) { return Ok(false); }
+        {
+            let conn = self.ledger.conn.lock();
+            let Some(stored) = read_task(&conn, id)? else { return Ok(false); };
+            let head = read_head(&conn, stored.agent_id)?;
+            if stored.record_revision != task.record_revision || stored.state != task.state
+                || stored.agent_id != task.agent_id || stored.abort_request.is_some()
+                || !memo_flag(&stored, NATIVE_CHILD) || stored.memos.contains_key(COGNITION_IMPORTED)
+                || memo_uuid(&stored, NATIVE_OPERATION_ID) != Some(op)
+                || !task_owner_active(&conn, &stored, &head)? || unfinished_children(&conn, id)? {
+                return Ok(false);
+            }
+        }
+        let attempt = self.external_operation_attempt(op)?;
+        let detail = serde_json::json!({"status":"interrupted", "effect":"unknown",
+            "reason":reason, "operation_id":op, "attempt_id":attempt.attempt_id});
+        let receipt_id = if let Some(receipt) = attempt.final_receipt_id { receipt } else {
+            let raw = self.cas.seal_object(&serde_json::to_vec(&detail)?, "application/json",
+                "native-child", "native-wait-interrupted", 1)?.object;
+            let receipt_id = EntityId::new();
+            let receipt = EvidenceReceipt {
+                record_schema_version: 1, receipt_id, operation_id: Some(op), attempt_id: Some(attempt.attempt_id),
+                source_id: "native.wait.interrupted".into(), source_instance_id: self.capabilities.incarnation.to_string(),
+                source_event_key: Some(format!("native-wait/{}", attempt.attempt_id)), producer_epoch: None,
+                producer_schema_version: Some("1".into()), raw_ref: raw.clone(), normalized_ref: Some(raw),
+                decoder_ref: None, decode_status: DecodeStatus::Decoded, observation_level: None,
+                observed_at: Some(chrono::Utc::now()), received_commit: operation.prepared_commit,
+            };
+            let guard = crate::external::ExternalEvidenceFold { expected_revision: operation.record_revision,
+                terminal_content_conflict: false, source_operation: None, source_reads: &[], receipt_scopes: &[] };
+            if self.record_external_evidence_if_current(op, attempt.attempt_id, receipt, None,
+                EffectStatus::Unknown, guard)?.is_none() { return Ok(false); }
+            receipt_id
+        };
+        let evidence = self.external_evidence(receipt_id)?;
+        validate_evidence(self, op, attempt.attempt_id, &evidence)?;
+        let interruption = CompletionMemo { operation_id: op, receipt_id, invocation_id: attempt.invocation_id,
+            outcome: TaskOutcome::Interrupted, result: Some(detail), evidence_ref: evidence.raw_ref };
+        let authority = self.reserve_task_control(id, "interrupt", &serde_json::json!({
+            "kind":"native.interrupt_wait", "task_id":id, "expected_revision":task.record_revision,
+            "interruption":interruption,
+        }))?;
+        authority.with_mutation(&self.ledger, || {
+            let mut conn = self.ledger.conn.lock();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            authority.check(&tx, self.capabilities.incarnation, Some(task.agent_id))?;
+            self.check_dispatch_owner(&tx)?;
+            let Some(current) = read_task(&tx, id)? else { return Ok(false); };
+            let head = read_head(&tx, current.agent_id)?;
+            if current.record_revision != task.record_revision || current.task_revision != task.task_revision
+                || current.state != task.state || current.abort_request.is_some()
+                || memo_uuid(&current, NATIVE_OPERATION_ID) != Some(op)
+                || !matches!(head.mode, SubjectMode::Active | SubjectMode::Paused)
+                || !task_owner_active(&tx, &current, &head)? || unfinished_children(&tx, id)? {
+                return Ok(false);
+            }
+            let latest: OperationRecord = read_json(&tx, "SELECT data FROM operations WHERE operation_id=?1", op)?
+                .context("operation_missing")?;
+            let original: AttemptRecord = read_json(&tx, "SELECT data FROM attempts WHERE attempt_id=?1", attempt.attempt_id)?
+                .context("attempt_missing")?;
+            if latest.task_id != id || latest.state != OperationState::Reconciling
+                || latest.effect_status != EffectStatus::Unknown || original.operation_id != op
+                || original.final_receipt_id != Some(receipt_id) { return Ok(false); }
+            let result = finalize_task(&tx, self, current, interruption)?;
+            authority.record_admission(&tx, result.commit_ref)?;
+            tx.commit()?;
+            authority.materialized();
+            Ok(true)
+        }, storage_failure)
+    }
+
     /// T2 binds an actually resolved operation and its sealed E1 to a durable
     /// result entry and subject-ready inbox projection in one SQL transaction.
     pub fn complete_native_task(
@@ -2757,7 +2838,7 @@ fn read_json<T: serde::de::DeserializeOwned>(
         .transpose()
 }
 
-fn read_result_for_task(
+pub(crate) fn read_result_for_task(
     conn: &rusqlite::Connection,
     task_id: EntityId,
 ) -> Result<Option<TaskResult>> {
@@ -2806,11 +2887,11 @@ impl Store {
     }
 }
 
-const UNFINISHED_CHILDREN_SQL: &str = "SELECT task_id,
+pub(crate) const UNFINISHED_CHILDREN_SQL: &str = "SELECT task_id,
                 json_extract(data,'$.state.status')='pending'
                 AND json_extract(data,'$.memos.native_park') IS 'handler_failed'
                 AND NOT EXISTS(SELECT 1 FROM operations
-                               WHERE json_extract(operations.data,'$.task_id')=tasks.task_id)
+                               WHERE json_extract(operations.data,'$.task_id')=tasks.task_id), data
          FROM tasks
          WHERE json_extract(data,'$.owner.kind')='task'
            AND json_extract(data,'$.owner.id')=?1

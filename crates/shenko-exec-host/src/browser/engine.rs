@@ -389,12 +389,16 @@ fn terminate(child: &mut Child) {
 /// Whether a display number can be taken. The files of a server that died
 /// without removing them are removed.
 #[cfg(unix)]
-fn display_is_free(socket: &Path, lock: &Path) -> bool {
+async fn display_is_free(socket: &Path, lock: &Path) -> bool {
     let owner_alive = std::fs::read_to_string(lock)
         .ok()
         .and_then(|text| text.trim().parse::<u32>().ok())
         .is_some_and(super::process_alive);
-    if owner_alive || std::os::unix::net::UnixStream::connect(socket).is_ok() {
+    if owner_alive { return false; }
+    // 同步连接可能在 X11 监听队列饱和时阻塞，超时时不能删除归属未明的套接字。
+    let endpoint = socket.to_owned();
+    let probe = tokio::task::spawn_blocking(move || std::os::unix::net::UnixStream::connect(endpoint).is_ok());
+    if !matches!(tokio::time::timeout(PROBE_TIMEOUT, probe).await, Ok(Ok(false))) {
         return false;
     }
     for file in [socket, lock] {
@@ -406,7 +410,7 @@ fn display_is_free(socket: &Path, lock: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn display_is_free(socket: &Path, lock: &Path) -> bool {
+async fn display_is_free(socket: &Path, lock: &Path) -> bool {
     !socket.exists() && !lock.exists()
 }
 
@@ -436,11 +440,11 @@ pub async fn acquire_display() -> Result<VirtualDisplay> {
     for number in 90..=140u16 {
         let socket = PathBuf::from(format!("/tmp/.X11-unix/X{number}"));
         let lock = PathBuf::from(format!("/tmp/.X{number}-lock"));
-        if !display_is_free(&socket, &lock) {
+        if !display_is_free(&socket, &lock).await {
             continue;
         }
         let display = format!(":{number}");
-        let mut child = Command::new(&xvfb)
+        let child = Command::new(&xvfb)
             .arg(&display)
             .args(["-screen", "0", "1280x800x24", "-nolisten", "tcp", "-noreset"])
             .stdin(Stdio::null())
@@ -448,22 +452,19 @@ pub async fn acquire_display() -> Result<VirtualDisplay> {
             .stderr(Stdio::null())
             .spawn()
             .context("start Xvfb virtual display")?;
+        // 先交给 Drop 管理，再等待服务就绪，外层 open 取消也能终止本次启动的 Xvfb。
+        let mut handle = VirtualDisplay { display, domain_id: None, child: Some(child) };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while tokio::time::Instant::now() < deadline {
             if socket.exists() {
-                let domain_id = describe_display(&display).await.ok();
-                return Ok(VirtualDisplay {
-                    display,
-                    domain_id,
-                    child: Some(child),
-                });
+                handle.domain_id = describe_display(&handle.display).await.ok();
+                return Ok(handle);
             }
-            if let Ok(Some(status)) = child.try_wait() {
-                bail!("Xvfb exited before the display {display} became usable: {status}");
+            if let Some(child) = &mut handle.child && let Ok(Some(status)) = child.try_wait() {
+                bail!("Xvfb exited before the display {} became usable: {status}", handle.display);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        terminate(&mut child);
     }
     bail!("no free virtual display number was available for a virtual-headed session")
 }
@@ -471,6 +472,12 @@ pub async fn acquire_display() -> Result<VirtualDisplay> {
 /// Read the real display endpoint and root window so the shared display
 /// domain id matches the desktop provider's spelling.
 async fn describe_display(display: &str) -> Result<String> {
+    // X11 握手是同步调用，不能占住负责轮询 open 截止时间的异步线程。
+    let display = display.to_owned();
+    tokio::task::spawn_blocking(move || display_description(&display)).await?
+}
+
+fn display_description(display: &str) -> Result<String> {
     use x11rb::connection::Connection;
     use x11rb::rust_connection::RustConnection;
     let (conn, screen_index) = RustConnection::connect(Some(display))?;
