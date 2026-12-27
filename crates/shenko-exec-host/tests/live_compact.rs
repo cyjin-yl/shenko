@@ -178,11 +178,17 @@ async fn committed_native_preview_is_readable_after_uninstall() -> Result<()> {
             assert!(
                 note.contains("[live-compact:preview") && note.contains("HTTP 404: missing part")
             );
-            assert!(
-                note.contains("source_receipt")
-                    && note.contains("evidence_ref")
-                    && note.contains("learning_source")
-            );
+            let prefix = format!("[tool_metadata] #{} 正文另列 ", raw.seq);
+            let metadata = note
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .context("缺少原生回执元数据")?;
+            let mut expected: Value = serde_json::from_str(&result.text)?;
+            expected["result"]["observation"]
+                .as_object_mut()
+                .context("缺少原生 observation")?
+                .remove("text");
+            assert_eq!(serde_json::from_str::<Value>(metadata)?, expected);
             let seq = note
                 .split_once("history.query op=read seq=")
                 .context("没有回读地址")?

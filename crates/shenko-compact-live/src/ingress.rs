@@ -256,6 +256,22 @@ pub fn preview(input: &IngressInput<'_>) -> Option<IngressPreview> {
     };
     let body = body.trim_end();
     let body = body.strip_suffix(&marker).unwrap_or(body).trim_end();
+    let mut body = body.to_owned();
+    // 首尾采样和结构化摘要都可能遗漏中间状态。只补完整的原始行，超预算保留原文。
+    let mut remaining = 2400usize;
+    let mut seen = std::collections::HashSet::new();
+    for line in lines.iter().map(|line| line.trim()) {
+        if line != marker && crate::plan::receipt_status(line) && seen.insert(line) {
+            remaining = remaining.checked_sub(line.chars().count() + 1)?;
+            if !body.lines().any(|sample| sample.trim() == line) {
+                body.push('\n');
+                body.push_str(line);
+            }
+        }
+    }
+    if input.is_error && marker != "[error]" {
+        body.push_str("\n[error]");
+    }
     let tail = if marker.is_empty() {
         marker
     } else {

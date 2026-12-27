@@ -332,6 +332,25 @@ fn preview_keeps_locator_stats_and_terminal_status() -> Result<(), &'static str>
 }
 
 #[test]
+fn preview_preserves_intermediate_receipt_status_and_error_codes() -> Result<(), &'static str> {
+    let config = LiveCompactConfig::default();
+    let padding = "{\"chunk\":123}\n".repeat(2000);
+    let status = r#"{"status":"partial","error_code":"E_IO","exit_code":23}"#;
+    let log = format!("{padding}{status}\n{padding}");
+    let mut input = ingress(&config, &log);
+    input.archive_id = "seq:37";
+    let text = preview(&input).ok_or("缺少结构化预览")?.preview_text;
+    assert!(text.contains(status));
+    assert!(text.contains("history.query op=read seq=37"));
+    assert!(text.ends_with("[exit code: 0]"));
+    input.is_error = true;
+    let text = preview(&input).ok_or("缺少失败预览")?.preview_text;
+    assert!(text.contains(status));
+    assert!(text.ends_with("[error]\n[exit code: 0]"));
+    Ok(())
+}
+
+#[test]
 fn readback_round_trips_unicode_empty_lines_and_filtered_continuations()
 -> Result<(), serde_json::Error> {
     let long = "汉字🎧\t\"".repeat(6500);
