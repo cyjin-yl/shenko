@@ -148,11 +148,11 @@ impl AuthorityRuntime {
         })
     }
 
-    fn prepare(&self, ledger: &crate::ledger::Ledger, admission: CommitAdmission,
+    fn prepare(&self, store: &Store, admission: CommitAdmission,
         publication: crate::roots::CasWriteLease, arm: Option<(EntityId, ObjectRef)>,
         deferred: Option<Arc<DeferredArm>>) -> Result<AuthorityReservation, ShenkoError> {
         let Some(provider) = self.provider.read().clone() else {
-            return Ok(AuthorityReservation::unbound(ledger.acquire_installation(true)?, publication));
+            return Ok(AuthorityReservation::unbound(store.ledger.acquire_installation(true)?, publication));
         };
         // Rebuild the whole descriptor from the live head, frozen input,
         // quota claim and original predecessor. Exact equality below includes
@@ -164,26 +164,48 @@ impl AuthorityRuntime {
         if grant.as_ref().is_some_and(|grant| grant.admission != admission) {
             return Err(authority_fenced("authority returned a grant for another immutable action"));
         }
-        let guard = match acquire_ordered(ledger, provider.as_ref(), grant.as_ref()) {
-            Ok(guard) => guard,
-            // 只有 prepare 明确拒绝才证明计划未获选。此处可能已有 grant，
-            // acquire 返回同名错误也不能触发准备清理或让 dispatcher 重新领取。
-            Err(error) if is_admission_superseded(&error) => {
-                return Err(authority_fenced(format!("authority acquisition failed for {}: {error}", admission.action_id)));
-            }
-            Err(error) => {
-                if deferred.is_none() && is_model_evidence_fenced(&error)
-                    && let Some((request_id, predecessor)) = arm
+        // 只有 prepare 明确拒绝才证明计划未获选。两次 acquire 的同名错误都
+        // 不能触发准备清理或让 dispatcher 重新领取。
+        let action_id = admission.action_id;
+        let acquire = |grant: Option<&CommitAuthorityGrant>| {
+            acquire_ordered(&store.ledger, provider.as_ref(), grant).map_err(|error| {
+                if is_admission_superseded(&error) {
+                    authority_fenced(format!("authority acquisition failed for {action_id}: {error}"))
+                } else { error }
+            })
+        };
+        // 从获选到本地提交只由这一个 reservation 负责缺标记通知，包括首次预留失败。
+        let mut reservation = AuthorityReservation { guard: None, provider: Some(provider.clone()),
+            recorded: AtomicBool::new(false), admission: Some(admission), grant,
+            expected_tasks: Vec::new(), expected_steps: Vec::new(), recovery: false,
+            permit: None, _publication: publication };
+        match acquire(reservation.grant()) {
+            Ok(guard) => reservation.guard = Some(guard),
+            Err(error) if is_model_evidence_fenced(&error) => {
+                let grant = reservation.grant.take();
+                if deferred.is_none() && let Some((request_id, predecessor)) = arm
                     && let Some(grant) = grant.filter(|g| !g.replayed)
                 {
                     *self.deferred_arm.write() = Some(Arc::new(DeferredArm { grant, predecessor, request_id }));
                 }
                 return Err(error);
             }
-        };
-        // The reservation now owns the ordinary unmaterialized-action callback.
+            Err(error) => {
+                // 首次预留已释放安装许可。仅为已选领取重新验证历史投影许可，
+                // 即使投影成功也只向 dispatcher 返回原停机拒绝。
+                if error.is_runtime_admission_closed_for(store.capabilities().incarnation)
+                    && let Some(grant) = reservation.grant.as_mut().filter(|g| !g.replayed)
+                    && let Some(reference) = store.chosen_claim_reference(&grant.admission)?
+                {
+                    grant.replayed = true;
+                    reservation.guard = Some(acquire(Some(grant))?);
+                    store.apply_claim_transition(&reference, &reservation, crate::claim_transition::ClaimApplyMode::Learned)?;
+                }
+                return Err(error);
+            }
+        }
         if deferred.is_some() { self.deferred_arm.write().take(); }
-        Ok(AuthorityReservation { guard: Some(guard), provider: Some(provider), recorded: AtomicBool::new(false), admission: Some(admission), grant, expected_tasks: Vec::new(), expected_steps: Vec::new(), recovery: false, permit: None, _publication: publication })
+        Ok(reservation)
     }
 }
 
@@ -208,9 +230,7 @@ pub fn is_authority_stop(error: &ShenkoError, incarnation: EntityId) -> bool {
         || matches!(error, ShenkoError::Conflict(reason) if reason == FROZEN_TASK_CHANGED)
 }
 
-/// A failed acquisition never constructs a reservation, so Drop cannot
-/// report the same grant again. Once acquired, even a later expiry cannot
-/// excuse dropping a real chosen action without its applied marker.
+/// 调用方持有获选动作，负责在未落盘时通知 provider。
 fn acquire_ordered(
     ledger: &crate::ledger::Ledger, provider: &dyn CommitAuthorityProvider,
     grant: Option<&CommitAuthorityGrant>,
@@ -220,11 +240,7 @@ fn acquire_ordered(
     }).and_then(|permit| crate::timing::measure("authority.acquire", || match permit {
         Some(permit) => provider.acquire_installed(grant, permit),
         None => provider.acquire(grant),
-    })).inspect_err(|error| {
-        if let Some(grant) = grant && !is_model_evidence_fenced(error) {
-            provider.action_unmaterialized(grant);
-        }
-    })
+    }))
 }
 
 impl AuthorityReservation {
@@ -555,7 +571,7 @@ impl Store {
             "expected_steps": position.expected_steps,
             "action": payload,
         }))?, "application/json", "commit-authority", "commit-admission", 1)?.object;
-        let mut reservation = self.ledger.authority.prepare(&self.ledger, CommitAdmission {
+        let mut reservation = self.ledger.authority.prepare(self, CommitAdmission {
             schema_version: 1, subject_id: head.agent_id, branch_id: head.branch_id.clone(),
             action_id: EntityId::derived("commit-admission-action-v1", position.key.as_bytes()),
             conflict_key: position.key, conflict_aliases: position.aliases,
@@ -595,7 +611,7 @@ impl Store {
         // Earlier external sealing must already hold its own publication
         // owner through this transfer; this lease cannot protect a prior seal.
         let publication = self.ledger.acquire_cas_publication()?;
-        let mut reservation = match self.ledger.authority.prepare(&self.ledger, admission.clone(), publication, None, None) {
+        let mut reservation = match self.ledger.authority.prepare(self, admission.clone(), publication, None, None) {
             Err(error) if is_admission_superseded(&error) => {
                 tracing::info!(action_id = %admission.action_id, conflict_key = %admission.conflict_key, %error,
                     "prepared action superseded; planning again from current records");
@@ -741,7 +757,9 @@ impl Store {
         let publication = self.ledger.acquire_cas_publication()?;
         let provider = self.ledger.authority.provider.read().clone()
             .ok_or_else(|| authority_fenced("original admission recovery requires its actual authority source"))?;
-        let guard = acquire_ordered(&self.ledger, provider.as_ref(), Some(&grant))?;
+        let guard = acquire_ordered(&self.ledger, provider.as_ref(), Some(&grant)).inspect_err(|error| {
+            if !is_model_evidence_fenced(error) { provider.action_unmaterialized(&grant); }
+        })?;
         Ok(AuthorityReservation { guard: Some(guard), provider: Some(provider), recorded: AtomicBool::new(false), admission: Some(grant.admission.clone()),
             grant: Some(grant), expected_tasks, expected_steps, recovery: true, permit: None, _publication: publication })
     }

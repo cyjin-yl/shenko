@@ -218,6 +218,18 @@ fn reconciliation_retained(conn: &rusqlite::Connection, grant: &CommitAuthorityG
 }
 
 impl Store {
+    /// 只选择封存的首次领取。实际应用时仍须核对完整信封、前驱和本地出生记录。
+    pub(crate) fn chosen_claim_reference(&self, admission: &CommitAdmission) -> Result<Option<ObjectRef>, ShenkoError> {
+        let bytes = self.cas.read_object(&admission.payload_ref.digest)?;
+        let envelope: AdmissionEnvelope = serde_json::from_slice(&bytes)?;
+        if matches!(envelope.replay_action(), Some(ReplayAction::NativeClaim))
+            && let Some(reference) = envelope.action.get("transition_ref")
+        {
+            return Ok(Some(ObjectRef::deserialize(reference)?));
+        }
+        Ok(None)
+    }
+
     fn control_recovery_predecessor_evidence(
         &self, envelope: &AdmissionEnvelope, admission: &CommitAdmission,
     ) -> Result<ControlPredecessorEvidence> {
