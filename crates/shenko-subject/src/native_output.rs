@@ -161,7 +161,7 @@ enum WaitAction {
 #[serde(deny_unknown_fields)]
 struct WaitToolInput {
     action: WaitAction,
-    /// start/replace 必填。
+    /// start/replace 必填：自然语言备忘，不参与自动唤醒匹配。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     condition: Option<String>,
@@ -177,6 +177,9 @@ struct WaitToolInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     reason: Option<String>,
+    /// 可选安静唤醒过滤（mentions_only / include_chat_ids / exclude_chat_ids / sources，取交集，exclude 优先）。continue 传入则更新过滤不续期；缺元数据保守唤醒；max_wait_secs 到期必醒。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    wake_filter: Option<shenko_types::subject::WakeFilter>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema, Clone, Copy, PartialEq, Eq)]
@@ -228,7 +231,7 @@ pub fn catalog_for(
     let artifact = shenko_kernel::native_artifact::native_artifact_digest().map_err(|e| ShenkoError::storage(e.to_string()))?;
     let mut tools = vec![
         subject_tool::<Remember>("remember", "保存一条个人记忆。可用 knowledge_kind、applicability、sources 标明它的类型、适用范围和出处；supersedes_entry_id 指向被替换的旧条目。", &artifact),
-        subject_tool::<DispositionSpec>("dispose", "按本轮 event_id 处置输入。deferred、delegated、ignored 必须给 reason。", &artifact),
+        subject_tool::<DispositionSpec>("dispose", "处置本轮输入：event_id 单个或 event_ids 数组批量。reason 均可选，非 acknowledged 省略时记为 no action needed。最近刚在同会话回复且无新入站时回执附 recent_reply_in_chat 事实提示，仅供参考不拦截。", &artifact),
         subject_tool::<ObligationSpec>("obligation", "记下要持续跟进的义务，可绑定本轮或本分支历史中的输入事件。", &artifact),
         subject_tool::<ObligationTerminalChange>("obligation_terminal", "完成或取消本轮展示的义务，并说明原因。", &artifact),
         subject_tool::<DialogueSpec>("dialogue", "向正在运行的子任务发送消息。", &artifact),
@@ -237,7 +240,7 @@ pub fn catalog_for(
         subject_tool::<SteerSpec>("steer", "采用本轮已接纳的实时插入。", &artifact),
         subject_tool::<PolicySpec>("policy", "记录对运行政策的请求。", &artifact),
         subject_tool::<ReconcileSpec>("reconcile", "基于本轮列出的收据接受一项仍未知的外部效果。", &artifact),
-        subject_tool::<WaitToolInput>("semantic_wait", "留意一件事，最长 600 秒；也可以继续、结束或换一件。留意不占用你，期间照样想、照样做别的。quiet 为 true 时你先安静下来，不用一轮轮回应：有人说话、后台工作有了结果、约好的时间到了，或者到了时限，你会接着想。安不安静由你选。继续和替换都不能延长原截止时间。", &artifact),
+        subject_tool::<WaitToolInput>("semantic_wait", "留意一件事，最长 600 秒；可 continue、end、replace，不延长原截止时间。condition 只是备忘，不参与自动唤醒匹配；安静过滤用可选 wake_filter。quiet=true 时：不传有效 wake_filter 默认任何待处置入站消息都会叫醒你，传了按 wake_filter 过滤；运行异常回执与到期时限仍必醒。回执写明实际唤醒规则。", &artifact),
         subject_tool::<TaskCancelSpec>("task_cancel", "取消一个真实子任务。取消只阻止新工作，不撤销已开始的效果，也不删除原始回执。", &artifact),
     ];
     if identity.is_some() {
@@ -495,16 +498,16 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                                     "已有活动的语义等待（wait_id={active_id}）；不能重复 start，请改用 action=\"continue\"、action=\"replace\"（需 condition、max_wait_secs、reason）或 action=\"end\"（需 reason）"
                                 ));
                             }
-                            (SemanticWaitChange::Start { condition, max_wait_secs }, input.quiet.unwrap_or(false))
+                            (SemanticWaitChange::Start { condition, max_wait_secs, wake_filter: input.wake_filter }, input.quiet.unwrap_or(false))
                         }
                         WaitAction::Continue => {
                             if input.condition.is_some() || input.max_wait_secs.is_some() || input.reason.is_some() {
-                                return Err("semantic_wait continue 只接受可选参数 quiet".into());
+                                return Err("semantic_wait continue 只接受可选参数 quiet 和 wake_filter".into());
                             }
-                            (SemanticWaitChange::Continue { wait_id: wait_id()? }, input.quiet.unwrap_or(false))
+                            (SemanticWaitChange::Continue { wait_id: wait_id()?, wake_filter: input.wake_filter }, input.quiet.unwrap_or(false))
                         }
                         WaitAction::End => {
-                            if input.condition.is_some() || input.max_wait_secs.is_some() || input.quiet.is_some() {
+                            if input.condition.is_some() || input.max_wait_secs.is_some() || input.quiet.is_some() || input.wake_filter.is_some() {
                                 return Err("semantic_wait end 只接受 reason".into());
                             }
                             let reason = text(input.reason.ok_or_else(|| "semantic_wait end 需要 reason".to_owned())?)?;
@@ -514,7 +517,7 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                             let condition = text(input.condition.ok_or_else(|| "semantic_wait replace 需要 condition".to_owned())?)?;
                             let max_wait_secs = secs(input.max_wait_secs.ok_or_else(|| "semantic_wait replace 需要 max_wait_secs（1 至 600）".to_owned())?)?;
                             let reason = text(input.reason.ok_or_else(|| "semantic_wait replace 需要 reason".to_owned())?)?;
-                            (SemanticWaitChange::Replace { wait_id: wait_id()?, condition, max_wait_secs, reason }, input.quiet.unwrap_or(false))
+                            (SemanticWaitChange::Replace { wait_id: wait_id()?, condition, max_wait_secs, reason, wake_filter: input.wake_filter }, input.quiet.unwrap_or(false))
                         }
                     };
                     Ok(OutputAction::SemanticWait { change, quiet })

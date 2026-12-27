@@ -2410,7 +2410,8 @@ mod time_awareness_real_store {
         fn dispose() -> OutputAction {
             OutputAction::Dispose {
                 spec: DispositionSpec {
-                    event_id: EntityId::new(),
+                    event_id: Some(EntityId::new()),
+                    event_ids: Vec::new(),
                     disposition: Disposition::Acknowledged,
                     reason: None,
                     priority: None,

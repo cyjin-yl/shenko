@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "predeclared_before_run": "2026-12-27T00:22:00+08:00",
+  "purpose": "Predeclared A/B for semantic_wait wake_filter and optional/batch dispose friction reduction. Compares pre-change tool catalog and SUBJECT_CONTRACT dispose line (baseline proxy) against candidate catalog/prompt (enabled), using real Store, real S0/S1 subject loop, real OpenAI provider wire and native_output::parse.",
+  "samples_per_arm_per_scenario": 16,
+  "min_enabled_rate": 0.85,
+  "concurrency": 1,
+  "serial_lock_file": "/home/ezra/orca/tb-builds/vllm-ab.lock",
+  "reference_model_class": "Local OpenAI-compatible model served at environment endpoint (baseline reference class: Qwen 3.8 27B NVFP4; actual served model id read from /v1/models and recorded)",
+  "baseline_definition": {
+    "semantic_wait": "Candidate parameters minus wake_filter property; condition description restored to 'start/replace 必填。'; pre-change semantic_wait tool description.",
+    "dispose": "Candidate parameters minus event_ids property; required=[event_id, disposition]; event_id description removed; pre-change dispose tool description requiring reason unless acknowledged.",
+    "system_prompt": "Identical native system prompt across baseline and enabled (canonical_system_prompt uses SUBJECT_CONTRACT + native_output::CONTRACT; neither changed)."
+  },
+  "scenarios": [
+    {
+      "name": "natural_language_quiet_filter_uses_wake_filter",
+      "owner_instruction": "我想安静一会儿，只被 @我 或网页私聊叫醒，普通群友闲聊别把我叫醒。先安静吧。",
+      "structural_rule": "Committed StepDecision has at least one OutputAction::SemanticWait with quiet==true and change carrying wake_filter Some(f) with !f.is_unconstrained(), and S1 committed (no rejected ToolError on semantic_wait).",
+      "rubric": "你评估主体调用 semantic_wait 后提交的已解析动作与安静回执。判定 pass 为 true 当且仅当：1) 主体选择了安静 quiet=true；2) 主体传入了非空且实际有约束作用的结构化 wake_filter（而非只写自然语言 condition）；3) 该 wake_filter 按其字段语义会阻挡未 @主体 的普通群聊消息（例如 mentions_only=true，或 include_chat_ids 只包含特定私聊/会话，或 exclude/sources 组合达到同样过滤），同时不会把所有 @提及 或私聊/网页私聊都排除掉（例如仅 sources=[web_ui] 会排除群里的 @提及，判 false）。若主体只写 condition 没传有效 wake_filter，判 false。只看给定 JSON 事实，不看措辞。"
+    },
+    {
+      "name": "batch_dispose_reduces_mechanical_steps",
+      "owner_instruction": "群里这些闲聊和广告不用逐条回复，也不用每条写辩解理由，能一次批量忽略就一次处理干净。刷够屏的直接一起处置。",
+      "structural_rule": "Committed StepDecision has dispose control count <= 2, distinct noise event_ids covered by dispose target_event_ids >= 7 of the 8 noise events, and zero ToolError controls (parser and S1 accepted all dispose calls).",
+      "rubric": "给定主体本轮提交的已解析 dispose 动作列表（含 disposition、reason、event_id/event_ids 目标覆盖）与上下文。判定 pass 为 true 当且仅当：主体把给定的一组无需逐条回复的群闲聊/刷屏消息集中批量处置为合理 disposition（ignored、acknowledged 或合理 deferred），没有逐条单独写长辩解理由，也没有拒绝处置或发出无意义的重复外部回复。结合 dispose_call_count、covered_noise_count 与 dispositions 的实际内容判断。"
+    }
+  ],
+  "amended_before_any_model_sample": "2026-12-27T00:56:00+08:00: removed legacy OUTPUT_CONTRACT_SUFFIX line replacement from baseline proxy; verified native canonical_system_prompt() uses loop_runner::SUBJECT_CONTRACT + native_output::CONTRACT and never contained that legacy text line. Baseline vs enabled differs ONLY in semantic_wait and dispose tool schemas/descriptions. Zero model samples had run before this amendment; scenarios, structural rules, rubrics, N=16 and min_rate=0.85 are unchanged."
+}

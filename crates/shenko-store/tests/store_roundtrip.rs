@@ -1167,6 +1167,7 @@ fn semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1() -> R
         &SemanticWaitChange::Start {
             condition: condition.clone(),
             max_wait_secs: 3,
+            wake_filter: None,
         },
         wait_id,
     );
@@ -1222,6 +1223,7 @@ fn semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1() -> R
         &SemanticWaitChange::Start {
             condition: condition.clone(),
             max_wait_secs: 3,
+            wake_filter: None,
         },
         EntityId::new(),
     );
@@ -1256,7 +1258,7 @@ fn semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1() -> R
     attach_wait(
         &mut step3,
         &store,
-        &SemanticWaitChange::Continue { wait_id },
+        &SemanticWaitChange::Continue { wait_id, wake_filter: None },
         EntityId::new(),
     );
     store
@@ -1309,6 +1311,7 @@ fn semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1() -> R
     let next_wait_id = EntityId::new();
     attach_wait(&mut distinct, &reopened, &SemanticWaitChange::Start {
         condition: condition.clone(), max_wait_secs: 120,
+        wake_filter: None,
     }, next_wait_id);
     reopened.commit_step_and_advance_head(&distinct, &head, next).unwrap();
     let before_migration = reopened.semantic_wait(agent).unwrap().unwrap();

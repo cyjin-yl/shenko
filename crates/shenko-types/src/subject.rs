@@ -37,8 +37,9 @@ impl SystemPromptSection {
 pub struct EventDisposition {
     pub event_id: EntityId,
     pub disposition: Disposition,
-    /// The subject's own reason for a disposition. It is required for every
-    /// disposition except `Acknowledged`; an empty reason is not a decision.
+    /// The subject's own reason for a disposition. Optional for every
+    /// disposition; a non-acknowledged decision without one is recorded with
+    /// a neutral default reason rather than rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Authored attention priority of this input. It changes selection order
@@ -146,6 +147,63 @@ pub enum MemoryIntentKind {
     Recall,
 }
 
+/// Subject-chosen structured wakeup filter for `quiet=true`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WakeFilter {
+    /// 只被 @你（含 @全体）或私聊/网页私聊叫醒，未 @你的群消息不提前叫醒。
+    #[serde(default)]
+    pub mentions_only: bool,
+    /// 可叫醒的会话 id（reply_target.id）列表；空则不限。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_chat_ids: Vec<String>,
+    /// 不提前叫醒的会话 id 列表；exclude 优先。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_chat_ids: Vec<String>,
+    /// 只叫醒这些 inbox source（如 web_ui）；空则不限。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<String>,
+}
+
+impl WakeFilter {
+    /// True when every field is at its unconstrained default, so behavior is
+    /// identical to passing no `wake_filter` at all.
+    pub fn is_unconstrained(&self) -> bool {
+        !self.mentions_only
+            && self.include_chat_ids.is_empty()
+            && self.exclude_chat_ids.is_empty()
+            && self.sources.is_empty()
+    }
+}
+
+/// Honest model-visible note about which quiet wakeup rule actually applies.
+/// Natural-language `condition` text is a self-memo and is never auto-matched.
+pub fn wakeup_rule_note(quiet: bool, filter: Option<&WakeFilter>) -> String {
+    let effective = filter.filter(|f| !f.is_unconstrained());
+    if !quiet {
+        return "本次 quiet 未为 true：你没有进入安静，保持持续思考、照常轮询；condition 只是给自己的自然语言备忘，不参与自动匹配。若想让安静只按条件被叫醒，传 quiet=true 加可选 wake_filter。".to_owned();
+    }
+    match effective {
+        None => "本次 quiet=true 已生效，未启用有效 wake_filter 约束：默认下任何待处置入站消息都会把你从安静中叫醒（运行错误/失败回执同样会叫醒）；到 max_wait_secs 时限必醒。condition 只是自然语言备忘，不参与自动匹配；若只想被特定会话或 @提及/私聊叫醒，可传 wake_filter（mentions_only / include_chat_ids / exclude_chat_ids / sources）。".to_owned(),
+        Some(f) => {
+            let mut parts = Vec::new();
+            if f.mentions_only {
+                parts.push("mentions_only=true（@你或 @全体成员、私聊或网页私聊可叫醒；明确未 @你的群消息不提前叫醒）".to_owned());
+            }
+            if !f.include_chat_ids.is_empty() {
+                parts.push(format!("include_chat_ids={:?}（仅列出的会话叫醒）", f.include_chat_ids));
+            }
+            if !f.exclude_chat_ids.is_empty() {
+                parts.push(format!("exclude_chat_ids={:?}（这些会话排除叫醒）", f.exclude_chat_ids));
+            }
+            if !f.sources.is_empty() {
+                parts.push(format!("sources={:?}（仅列出的 inbox source 叫醒）", f.sources));
+            }
+            format!("本次 quiet=true 且 wake_filter 已生效：{}。各条件叠加取交集、exclude 优先；缺少元数据的事件保守按原规则唤醒，运行错误/失败回执仍叫醒你；到 max_wait_secs 时限必醒，绝不睡死。condition 只是自然语言备忘，不参与自动匹配。", parts.join("；"))
+        }
+    }
+}
+
 /// Semantic wait — the subject voluntarily waits on a condition it named.
 /// R143: one wait lasts at most 600 seconds and keeps
 /// polling the same model with prior and new context. The Store owns the
@@ -164,6 +222,11 @@ pub struct SemanticWait {
     pub last_observed_at: chrono::DateTime<chrono::Utc>,
     pub created_step_id: EntityId,
     pub updated_commit: CommitRef,
+    /// Optional structured wakeup filter for `quiet=true` chosen by the subject.
+    /// Persisted inside the existing `data` JSON column with serde default so
+    /// older rows and callers without it keep their exact meaning and schema.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_filter: Option<WakeFilter>,
 }
 
 impl SemanticWait {
@@ -196,9 +259,15 @@ pub enum SemanticWaitChange {
     Start {
         condition: String,
         max_wait_secs: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_filter: Option<WakeFilter>,
     },
     Continue {
         wait_id: EntityId,
+        /// When provided on `continue`, replaces the active wait's wakeup
+        /// filter without renewing its deadline; `None` keeps the current one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_filter: Option<WakeFilter>,
     },
     End {
         wait_id: EntityId,
@@ -211,6 +280,8 @@ pub enum SemanticWaitChange {
         condition: String,
         max_wait_secs: u64,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_filter: Option<WakeFilter>,
     },
 }
 

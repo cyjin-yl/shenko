@@ -97,6 +97,7 @@ fn semantic_wait_controls_are_typed_and_atomic() {
         &SemanticWaitChange::Start {
             condition: "实验出现足够判断的结果".into(),
             max_wait_secs: 120,
+            wake_filter: None,
         }
     );
     assert!(!started.text.contains("max_wait_secs"));

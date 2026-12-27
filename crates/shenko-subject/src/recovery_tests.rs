@@ -2647,8 +2647,8 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
     let capabilities = shenko_broker::request::ProviderCapabilities {
         binding: handle.binding().clone(),
         // 放行门只看到按安全系数折算后的输入预算；通告值按余量放大后，
-        // 折算结果仍是这里原本假设的 4990 输入预算。
-        max_context_tokens: Some(advertised_for(4990, 10)),
+        // 折算结果是 5600 输入预算（随当前工具目录大小调整的夹具参数，下方断言不变）。
+        max_context_tokens: Some(advertised_for(5600, 10)),
         vision: None,
     };
     let mut subject = state(store.clone(), agent)
@@ -6786,6 +6786,202 @@ async fn a_chosen_quiet_lasts_until_something_happens() -> anyhow::Result<()> {
     store.retain_inbox_event(agent, &message("噗噗在吗"))?;
     assert!(!stay_quiet(&mut subject).await?, "a new message is news");
     assert!(subject.quiet.is_none());
+    Ok(())
+}
+
+fn channel_message_event(
+    source: &str, chat_kind: &str, chat_id: &str, mentions: Vec<String>, body: &str,
+) -> shenko_types::inbox::InboxEvent {
+    use shenko_types::channel::{
+        AudienceShape, ChannelActor, ChannelContent, ChannelEnvelope, ChannelReplyTarget,
+    };
+    let now = chrono::Utc::now();
+    let account = "qq:10000";
+    let shape = if chat_kind == "private" { AudienceShape::OneToOne } else { AudienceShape::Group };
+    let envelope = ChannelEnvelope {
+        schema_version: 1,
+        provider: "napcat".into(),
+        account: account.into(),
+        tenant: None,
+        transport_identity_domain: "test".into(),
+        conversation: Some(chat_id.to_owned()),
+        thread: None,
+        message_id: EntityId::new().to_string(),
+        source_event_revision: None,
+        occurred_at: Some(now),
+        received_at: now,
+        actor: ChannelActor {
+            platform_id: "20002".into(),
+            display_name: None,
+            alias: None,
+            person_ref: None,
+            role_grant_ref: None,
+            group_role: None,
+            own_account: Some(false),
+        },
+        content: ChannelContent {
+            text: body.to_owned(),
+            segments: Vec::new(),
+            mentions,
+            reply_to: None,
+        },
+        reply_target: Some(ChannelReplyTarget {
+            kind: chat_kind.to_owned(),
+            id: chat_id.to_owned(),
+            label: format!("{chat_kind} {chat_id}"),
+            account: account.into(),
+            tenant: None,
+            conversation: Some(chat_id.to_owned()),
+            shape: Some(shape),
+        }),
+        attachments: Vec::new(),
+        raw_ref: None,
+    };
+    shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::to_value(envelope).unwrap(),
+        created_at: now,
+        source: source.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn quiet_wake_filter_controls_wakeup_and_never_overrides_deadline() -> anyhow::Result<()> {
+    use crate::own_time::stay_quiet;
+    use shenko_types::subject::{SemanticWaitStatus, WakeFilter};
+
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new("http://127.0.0.1:1".into(), "quiet-filter".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let branch = subject.head.branch_id.clone();
+
+    // 1. Natural-language condition alone without wake_filter: default rule stays intact.
+    let start = serde_json::json!({"action":"start","condition":"只被 @我 或网页私聊叫醒","max_wait_secs":60,"quiet":true});
+    commit_tools(&store, &mut subject, 1, &[], "先安静。", &[("semantic_wait", start)]).await;
+    assert!(subject.quiet.is_some());
+    let events = store.session_events_range(EntityId(branch.0), 0, i64::MAX)?;
+    let wait_receipt = events.iter().filter(|e| e.event_type == "tool_result")
+        .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
+        .rev().find(|row| row["tool"] == "semantic_wait").unwrap();
+    assert_eq!(wait_receipt["is_error"], false);
+    let rule_text = wait_receipt["evidence"]["effective_wakeup_rule"].as_str().unwrap_or_default();
+    assert!(rule_text.contains("任何待处置入站消息") && rule_text.contains("wake_filter") && rule_text.contains("不参与自动匹配"), "{rule_text}");
+    assert!(stay_quiet(&mut subject).await?);
+
+    let noise1 = channel_message_event("napcat", "group", "9001", vec!["20003".into()], "群友闲聊没叫你");
+    store.retain_inbox_event(agent, &noise1)?;
+    assert!(!stay_quiet(&mut subject).await?, "without wake_filter any pending message still wakes");
+
+    // 2. Continue with mentions_only wake_filter updates filter without extending deadline.
+    let deadline_before = subject.semantic_wait.as_ref().unwrap().deadline_at;
+    let dispose_noise1 = serde_json::json!({"event_id":noise1.event_id,"disposition":"ignored"});
+    let cont_filter = serde_json::json!({"action":"continue","quiet":true,"wake_filter":{"mentions_only":true}});
+    commit_tools(&store, &mut subject, 2, std::slice::from_ref(&noise1), "只想被@叫醒。",
+        &[("dispose", dispose_noise1), ("semantic_wait", cont_filter)]).await;
+    let wait = subject.semantic_wait.as_ref().unwrap();
+    assert_eq!(wait.deadline_at, deadline_before);
+    assert!(wait.wake_filter.as_ref().is_some_and(|f| f.mentions_only));
+    let events = store.session_events_range(EntityId(branch.0), 0, i64::MAX)?;
+    let wait_receipt = events.iter().filter(|e| e.event_type == "tool_result")
+        .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
+        .rev().find(|row| row["tool"] == "semantic_wait").unwrap();
+    assert_eq!(wait_receipt["is_error"], false);
+    assert!(wait_receipt["evidence"]["effective_wakeup_rule"].as_str().unwrap_or_default().contains("mentions_only=true"));
+    assert!(stay_quiet(&mut subject).await?, "quiet begins");
+    let noise2 = channel_message_event("napcat", "group", "9002", Vec::new(), "另一条无关群消息");
+    store.retain_inbox_event(agent, &noise2)?;
+    assert!(stay_quiet(&mut subject).await?, "ordinary group chatter does not wake mentions_only");
+
+    // Combination filters on Store over the one remaining pending row (noise2).
+    let since = chrono::Utc::now() - chrono::Duration::minutes(5);
+    let has = |f: &WakeFilter| store.quiet_subject_has_news_with_filter(agent, &branch, 0, since, Some(f)).unwrap();
+    assert!(!has(&WakeFilter { include_chat_ids: vec!["9001".into()], ..Default::default() }));
+    assert!(has(&WakeFilter { include_chat_ids: vec!["9002".into()], ..Default::default() }));
+    assert!(!has(&WakeFilter { exclude_chat_ids: vec!["9002".into()], ..Default::default() }));
+    assert!(!has(&WakeFilter { sources: vec!["web_ui".into()], ..Default::default() }));
+    assert!(has(&WakeFilter { sources: vec!["napcat".into()], ..Default::default() }));
+
+    // 3. @mention wakes through stay_quiet; continue without wake_filter keeps filter.
+    let at_me = channel_message_event("napcat", "group", "9002", vec!["10000".into()], "@噗噗 看一下");
+    store.retain_inbox_event(agent, &at_me)?;
+    assert!(!stay_quiet(&mut subject).await?, "@self mention wakes mentions_only");
+    let dispose_at_me = serde_json::json!({"event_id":at_me.event_id,"disposition":"acknowledged"});
+    commit_tools(&store, &mut subject, 3, std::slice::from_ref(&at_me), "继续安静。",
+        &[("dispose", dispose_at_me), ("semantic_wait", serde_json::json!({"action":"continue","quiet":true}))]).await;
+    assert!(subject.semantic_wait.as_ref().unwrap().wake_filter.as_ref().is_some_and(|f| f.mentions_only),
+        "continue without wake_filter preserves the active filter");
+    let dm = channel_message_event("napcat", "private", "30001", Vec::new(), "私聊噗噗");
+    store.retain_inbox_event(agent, &dm)?;
+    assert!(!stay_quiet(&mut subject).await?, "private message wakes mentions_only");
+
+    // 4. Deadline always wakes even when a filter excludes every pending input.
+    let dispose_dm = serde_json::json!({"event_id":dm.event_id,"disposition":"ignored"});
+    let cont_exclude = serde_json::json!({"action":"continue","quiet":true,"wake_filter":{"exclude_chat_ids":["9002"]}});
+    commit_tools(&store, &mut subject, 4, std::slice::from_ref(&dm), "继续安静。",
+        &[("dispose", dispose_dm), ("semantic_wait", cont_exclude)]).await;
+    assert!(stay_quiet(&mut subject).await?, "noise2 is excluded by exclude_chat_ids");
+    let mut expired = subject.semantic_wait.clone().unwrap();
+    assert!(matches!(expired.status, SemanticWaitStatus::Active));
+    expired.deadline_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    let last_seq = store.session_events_range(EntityId(branch.0), 0, i64::MAX)?.iter().map(|e| e.seq).max().unwrap_or(0);
+    subject.semantic_wait = Some(expired.clone());
+    subject.quiet = Some(crate::own_time::Quiet::until(&expired, Some(u64::try_from(last_seq).unwrap_or(u64::MAX)), chrono::Utc::now()));
+    assert!(!stay_quiet(&mut subject).await?, "max_wait_secs deadline still wakes");
+    assert!(subject.quiet.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispose_reason_optional_and_batch_commit_with_honest_receipts() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new("http://127.0.0.1:1".into(), "dispose-batch".into()), 1)?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let m1 = message("第一条群闲聊");
+    let m2 = message("第二条群闲聊");
+    store.retain_inbox_event(agent, &m1)?;
+    store.retain_inbox_event(agent, &m2)?;
+
+    let batch = serde_json::json!({"event_ids":[m1.event_id, m2.event_id], "disposition":"ignored"});
+    commit_tools(&store, &mut subject, 1, &[m1.clone(), m2.clone()], "", &[("dispose", batch)]).await;
+    assert!(store.event_disposition_commit(agent, m1.event_id)?.is_some());
+    assert!(store.event_disposition_commit(agent, m2.event_id)?.is_some());
+    let events = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?;
+    let batch_receipt = events.iter().filter(|e| e.event_type == "tool_result")
+        .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
+        .rev().find(|row| row["tool"] == "dispose").unwrap();
+    assert_eq!(batch_receipt["is_error"], false, "{batch_receipt}");
+    assert_eq!(batch_receipt["evidence"]["disposed_count"], 2);
+    let rows = batch_receipt["evidence"]["dispositions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["reason"], "no action needed");
+    }
+
+    // Single event_id path without reason for a non-acknowledged disposition.
+    let m4 = message("第三条单独处置");
+    store.retain_inbox_event(agent, &m4)?;
+    let single = serde_json::json!({"event_id":m4.event_id, "disposition":"deferred"});
+    commit_tools(&store, &mut subject, 2, std::slice::from_ref(&m4), "", &[("dispose", single)]).await;
+    let events = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?;
+    let single_receipt = events.iter().filter(|e| e.event_type == "tool_result")
+        .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
+        .rev().find(|row| row["tool"] == "dispose").unwrap();
+    assert_eq!(single_receipt["is_error"], false);
+    assert_eq!(single_receipt["evidence"]["disposition"]["reason"], "no action needed");
+
+    // Boundary inputs never panic or block S1: malformed targets become typed tool errors.
+    let empty_ids = serde_json::json!({"event_ids":[], "disposition":"ignored"});
+    let nil_id = serde_json::json!({"event_id":EntityId::nil(), "disposition":"ignored"});
+    commit_tools(&store, &mut subject, 3, &[], "", &[("dispose", empty_ids), ("dispose", nil_id)]).await;
+    assert_eq!(subject.head.committed_step_no, 3);
+    let events = store.session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?;
+    let rejected: Vec<_> = events.iter().filter(|e| e.event_type == "tool_result")
+        .map(|e| serde_json::from_str::<serde_json::Value>(&e.data).unwrap())
+        .filter(|row| row["tool"] == "dispose" && row["is_error"] == true).collect();
+    assert_eq!(rejected.len(), 2);
     Ok(())
 }
 

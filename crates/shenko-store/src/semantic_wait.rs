@@ -511,6 +511,7 @@ impl Store {
             SemanticWaitChange::Start {
                 condition,
                 max_wait_secs,
+                wake_filter,
             } => {
                 if condition.trim().is_empty() {
                     return Ok((
@@ -570,17 +571,21 @@ impl Store {
                     now,
                     commit_ref,
                     binding_digest,
+                    wake_filter.as_ref(),
                 )?;
                 write_wait(tx, head.agent_id, &wait, commit_seq)?;
                 Ok((SemanticWaitOutcome::Started, Some(wait)))
             }
-            SemanticWaitChange::Continue { wait_id } => {
+            SemanticWaitChange::Continue { wait_id, wake_filter } => {
                 match self.check_wait_target(sealed, current, *wait_id) {
                     Err(outcome) => Ok((outcome, None)),
                     Ok(()) => {
                         let mut continued = current.as_ref().expect("active wait").clone();
                         // A continue never renews: the deadline stays exactly as
                         // it was fixed when the wait started.
+                        if wake_filter.is_some() {
+                            continued.wake_filter = wake_filter.clone();
+                        }
                         continued.last_observed_at = now;
                         continued.updated_commit = commit_ref;
                         write_wait(tx, head.agent_id, &continued, commit_seq)?;
@@ -611,7 +616,7 @@ impl Store {
                     }
                 }
             }
-            SemanticWaitChange::Replace { wait_id, condition, max_wait_secs, reason } => {
+            SemanticWaitChange::Replace { wait_id, condition, max_wait_secs, reason, wake_filter } => {
                 if condition.trim().is_empty() || reason.trim().is_empty()
                     || !(1..=SemanticWait::MAX_WAIT_SECS).contains(max_wait_secs)
                 {
@@ -634,7 +639,7 @@ impl Store {
                 write_wait(tx, head.agent_id, &previous, commit_seq)?;
                 let mut replacement = self.start_semantic_wait(
                     head, step, decision, request, condition.trim(), *max_wait_secs, now,
-                    commit_ref, binding_digest,
+                    commit_ref, binding_digest, wake_filter.as_ref(),
                 )?;
                 // Whether two descriptions are semantically equivalent is a
                 // model judgment, not a keyword filter. An atomic replacement
@@ -707,6 +712,7 @@ impl Store {
         now: DateTime<Utc>,
         commit_ref: CommitRef,
         binding_digest: &shenko_types::object::Digest,
+        wake_filter: Option<&shenko_types::subject::WakeFilter>,
     ) -> Result<SemanticWait, ShenkoError> {
         let seconds = i64::try_from(max_wait_secs)
             .map_err(|_| ShenkoError::conflict("semantic wait duration out of range"))?;
@@ -723,6 +729,7 @@ impl Store {
             last_observed_at: now,
             created_step_id: step.step_id,
             updated_commit: commit_ref,
+            wake_filter: wake_filter.cloned(),
         })
     }
 }
@@ -844,6 +851,7 @@ mod tests {
             last_observed_at: started_at,
             created_step_id: EntityId::new(),
             updated_commit: CommitRef::new(EntityId::new(), LedgerSeq(1)),
+            wake_filter: None,
         }
     }
 

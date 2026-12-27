@@ -1693,8 +1693,8 @@ impl Store {
     }
 
     /// Validate the authored S1 controls before the decision is durable:
-    /// dispositions carry an audit reason unless they merely acknowledge,
-    /// attention switches are
+    /// dispositions never require an authored reason (a neutral default is
+    /// written for non-acknowledged blanks), attention switches are
     /// bounded, and every applied steering record binds to a real admitted
     /// steer submission whose event was actually selected into this step's
     /// sealed S0.
@@ -1706,17 +1706,8 @@ impl Store {
         decision: &shenko_types::subject::StepDecision,
     ) -> Result<(), ShenkoError> {
         use shenko_types::subject::{
-            AppliedSteeringRecord, AttentionPhase, AttentionState, Disposition,
+            AppliedSteeringRecord, AttentionPhase, AttentionState,
         };
-        for disposition in &decision.event_dispositions {
-            if disposition.reason.as_deref().unwrap_or("").trim().is_empty()
-                && disposition.disposition != Disposition::Acknowledged
-            {
-                return Err(ShenkoError::conflict(
-                    "disposition requires a reason unless acknowledged",
-                ));
-            }
-        }
         if let Some(policy) = &decision.attention_policy {
             if policy.reason.trim().is_empty() {
                 return Err(ShenkoError::conflict("attention decision requires a reason"));

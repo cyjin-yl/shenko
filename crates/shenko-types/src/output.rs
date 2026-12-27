@@ -814,20 +814,41 @@ impl ModelChildSpec {
 #[derive(schemars::JsonSchema, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DispositionSpec {
-    pub event_id: EntityId,
+    /// 单个事件 ID（与 event_ids 至少传一个）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_id: Option<EntityId>,
+    /// 批量处置的事件 ID 数组。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_ids: Vec<EntityId>,
     /// The disposition the subject authored for this event. Only the four
     /// authored values are ever offered here; the value that exists only to
     /// read sealed history is deliberately absent from this schema, so the
     /// offered protocol language never names it.
     #[schemars(with = "AuthoredDisposition")]
     pub disposition: crate::subject::Disposition,
-    /// Why the model disposed it this way. Required unless acknowledged.
+    /// 可选理由；非 acknowledged 留空时记为 no action needed。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<crate::subject::EventPriority>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_after: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl DispositionSpec {
+    /// All distinct target event IDs (`event_id` first, then `event_ids`).
+    pub fn target_event_ids(&self) -> Vec<crate::ids::EntityId> {
+        let mut ids = Vec::new();
+        if let Some(id) = self.event_id {
+            ids.push(id);
+        }
+        for id in &self.event_ids {
+            if !ids.contains(id) {
+                ids.push(*id);
+            }
+        }
+        ids
+    }
 }
 
 /// The disposition language a model may author. `Disposition` carries one
