@@ -1118,29 +1118,48 @@ impl Store {
         // 同步 T2 已有持久 claim。仅在准入前重读主体头和祖先，每次仍须消费原修订。
         // 获选后的授权、持有者检查和实际写入都不能重试。
         let mut retries = 3;
-        let authority = loop {
-            if !self.has_commit_authority() { break self.reserve_authority()?; }
+        loop {
+            if !self.has_commit_authority() {
+                return self.apply_native_park(self.reserve_authority()?, task_id, expected_revision, reason, detail, retryable);
+            }
             let key = format!("task/{task_id}/park/{}", expected_revision.0);
             let (head, position) = self.task_admission_position(task_id, key)?;
             if position.expected_tasks.first().is_none_or(|task| task.record_revision != expected_revision) {
                 return Ok(false);
             }
-            match self.reserve_admission(&head, position, &serde_json::json!({
+            let authority = match self.reserve_admission(&head, position, &serde_json::json!({
                 "kind":"native.park", "task_id":task_id, "expected_revision":expected_revision,
                 "reason":reason, "detail":detail, "retryable":retryable,
             })) {
-                Ok(authority) => break authority,
+                Ok(authority) => authority,
                 Err(error) if retries > 0 && park_preparation_changed(&error, head.agent_id, task_id) => {
                     retries -= 1;
+                    continue;
                 }
                 Err(error) => return Err(error.into()),
+            };
+            let local = authority.grant().is_none();
+            match self.apply_native_park(authority, task_id, expected_revision, reason, detail, retryable) {
+                Err(error) if local && retries > 0 && error.downcast_ref::<ShenkoError>()
+                    .is_some_and(|e| e.is_control_preparation_changed_for(head.agent_id)) => retries -= 1,
+                result => return result,
             }
-        };
+        }
+    }
+
+    fn apply_native_park(
+        &self, authority: crate::authority::AuthorityReservation, task_id: EntityId,
+        expected_revision: RecordRevision, reason: &str, detail: &str, retryable: bool,
+    ) -> Result<bool> {
         authority.with_mutation(&self.ledger,
             || {
                 let mut conn = self.ledger.conn.lock();
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                authority.check(&tx, self.capabilities.incarnation, None)?;
+                let checked = authority.check_read_set(&tx, self.capabilities.incarnation, None, Some(task_id));
+                if matches!(checked, Err(ShenkoError::ControlPreparationChanged { .. })) {
+                    self.check_dispatch_owner(&tx)?;
+                }
+                checked?;
                 self.check_dispatch_owner(&tx)?;
                 let Some(mut task) = read_task(&tx, task_id)? else {
                     return Ok(false);
