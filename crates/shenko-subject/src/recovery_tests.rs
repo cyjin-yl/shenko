@@ -7249,15 +7249,32 @@ impl shenko_kernel::task::NativeTaskHandler for GatedHandler {
 
 #[tokio::test]
 async fn dispatcher_reconciles_superseded_native_completion_without_replaying_e1() -> anyhow::Result<()> {
-    race_native_park(false).await
+    race_native_park(ParkRace::Head).await
 }
 
 #[tokio::test]
 async fn dispatcher_cannot_park_a_changed_claim_after_head_progress() -> anyhow::Result<()> {
-    race_native_park(true).await
+    race_native_park(ParkRace::Claim).await
 }
 
-async fn race_native_park(advance_claim: bool) -> anyhow::Result<()> {
+#[tokio::test]
+async fn dispatcher_replans_native_park_after_ancestor_consumption() -> anyhow::Result<()> {
+    race_native_park(ParkRace::Ancestor).await
+}
+
+#[tokio::test]
+async fn dispatcher_reports_unconfirmed_native_park_when_replanning_is_exhausted() -> anyhow::Result<()> {
+    race_native_park(ParkRace::Exhausted).await
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ParkRace { Head, Claim, Ancestor, Exhausted }
+
+impl ParkRace {
+    fn at_ordering(self) -> bool { matches!(self, Self::Ancestor | Self::Exhausted) }
+}
+
+async fn race_native_park(race: ParkRace) -> anyhow::Result<()> {
     use shenko_types::authority::*;
     use tokio_util::sync::CancellationToken;
 
@@ -7267,7 +7284,20 @@ async fn race_native_park(advance_claim: bool) -> anyhow::Result<()> {
         displaced_claim: std::sync::atomic::AtomicBool,
         parking: tokio::sync::Notify,
         advanced: parking_lot::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
-        settlement_parks: parking_lot::Mutex<Vec<String>>,
+        settlement_parks: parking_lot::Mutex<Vec<CommitAdmission>>,
+        task: EntityId,
+        race: ParkRace,
+    }
+    impl RacingAuthority {
+        fn interleave(&self) -> Result<(), ShenkoError> {
+            let advanced = self.advanced.lock().take();
+            if let Some(advanced) = advanced {
+                self.parking.notify_one();
+                advanced.recv_timeout(std::time::Duration::from_secs(5))
+                    .map_err(|error| ShenkoError::other(error.to_string()))?;
+            }
+            Ok(())
+        }
     }
     struct Guard(CommitAuthorityStamp);
     impl CommitAuthorityGuard for Guard {
@@ -7277,8 +7307,19 @@ async fn race_native_park(advance_claim: bool) -> anyhow::Result<()> {
         fn source_id(&self) -> &str { &self.stamp.source_id }
         fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
             let mut completions = self.completions.lock();
-            if completions.len() == 2 && admission.conflict_key.contains("/park/") {
-                self.settlement_parks.lock().push(admission.conflict_key.clone());
+            if completions.len() == 2 && admission.conflict_key.starts_with(&format!("task/{}/park/", self.task)) {
+                drop(completions);
+                let first = {
+                    let mut parks = self.settlement_parks.lock();
+                    parks.push(admission.clone());
+                    parks.len() == 1
+                };
+                // 已封存的 park 在排序时遇到祖先修订被消费。放行真实的祖先写入。
+                if self.race == ParkRace::Exhausted || (self.race == ParkRace::Ancestor && first) {
+                    self.interleave()?;
+                    return Err(admission_superseded("park ancestor revision was consumed"));
+                }
+                return Ok(None);
             }
             // 执行线程留下已有 E1 的任务。同步恢复时，先让普通 claim 失效，
             // 再让已封存的 T2 失效，最后一次结算才能成功。
@@ -7298,13 +7339,8 @@ async fn race_native_park(advance_claim: bool) -> anyhow::Result<()> {
         fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
             // 同步 T2 失效后，park 已读取任务位置，尚未捕获前驱快照。
             // 只在这一次放行并发 S1，不能在等待时持有夹具的锁。
-            if self.completions.lock().len() == 2 {
-                let advanced = self.advanced.lock().take();
-                if let Some(advanced) = advanced {
-                    self.parking.notify_one();
-                    advanced.recv_timeout(std::time::Duration::from_secs(5))
-                        .map_err(|error| ShenkoError::other(error.to_string()))?;
-                }
+            if !self.race.at_ordering() && self.completions.lock().len() == 2 {
+                self.interleave()?;
             }
             Ok(Box::new(Guard(self.stamp.clone())))
         }
@@ -7317,7 +7353,19 @@ async fn race_native_park(advance_claim: bool) -> anyhow::Result<()> {
         release: Default::default(), hold_reconcile: false }))?;
     let _publication = subject.plugin_context.provide(service.clone()).unwrap();
     commit_output(&store, &mut subject, 1, &[], "[delegate:cognition.unit.read:1] {}\n委派。").await;
-    let task = store.native_task_candidates_after(None, 1)?[0].1.task_id;
+    let mut child = store.native_task_candidates_after(None, 1)?[0].1.clone();
+    let task = child.task_id;
+    let mut parent = if race.at_ordering() {
+        let mut parent = child.clone();
+        parent.task_id = EntityId::new();
+        parent.memos.clear();
+        child.owner = TaskOwner::Task { id: parent.task_id };
+        child.record_revision = child.record_revision.next();
+        let mut batch = shenko_types::store::WriteBatch::new();
+        batch.task_upserts.extend([parent.clone(), child]);
+        store.ledger.commit(batch)?;
+        Some(parent)
+    } else { None };
     let head = store.load_subject(agent)?.0;
     let (advanced, wait) = std::sync::mpsc::channel();
     let source = Arc::new(RacingAuthority {
@@ -7327,11 +7375,15 @@ async fn race_native_park(advance_claim: bool) -> anyhow::Result<()> {
         },
         completions: Default::default(), displaced_claim: Default::default(),
         parking: Default::default(), advanced: parking_lot::Mutex::new(Some(wait)),
-        settlement_parks: Default::default(),
+        settlement_parks: Default::default(), task, race,
     });
     store.attach_commit_authority(source.clone())?;
     store.activate_runtime_authority(&head)?;
     store.start_subject_dispatcher()?;
+    if let Some(parent) = &mut parent {
+        assert!(store.park_native_task(parent.task_id, parent.record_revision, "definition_unavailable", "parent", false)?);
+        *parent = store.external_task(parent.task_id)?;
+    }
     let cancel = CancellationToken::new();
     let dispatcher = crate::dispatch::run_committed_dispatcher(store.clone(), service, agent,
         None, CancellationToken::new(), cancel.clone(), || true);
@@ -7341,10 +7393,14 @@ async fn race_native_park(advance_claim: bool) -> anyhow::Result<()> {
         (subject.head, subject.step) = store.load_subject(agent)?;
         let claim = store.external_task(task)?;
         assert!(claim.is_running());
-        commit_output(&store, &mut subject, 2, &[], "继续。").await;
+        if let Some(parent) = &parent {
+            assert!(store.park_native_task(parent.task_id, parent.record_revision, "reconciling", "ancestor moved", false)?);
+        } else {
+            commit_output(&store, &mut subject, 2, &[], "继续。").await;
+        }
         assert_eq!(store.external_task(task)?.record_revision, claim.record_revision);
         original_park = format!("task/{task}/park/{}", claim.record_revision.0);
-        if advance_claim {
+        if race == ParkRace::Claim {
             assert!(store.request_native_generation_yield(task, EntityId::new(), "concurrent yield")?);
         }
         advanced.send(())?;
@@ -7359,16 +7415,34 @@ async fn race_native_park(advance_claim: bool) -> anyhow::Result<()> {
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(12), async {
         tokio::try_join!(dispatcher, observe)
     }).await?;
-    if advance_claim {
+    let parks = source.settlement_parks.lock();
+    assert!(parks.iter().all(|park| park.conflict_key == original_park));
+    if matches!(race, ParkRace::Claim | ParkRace::Exhausted) {
         let error = outcome.unwrap_err();
         assert!(error.is::<crate::child::NativeClaimNeedsRecovery>(), "{error:#}");
-        assert!(source.settlement_parks.lock().is_empty());
+        if race == ParkRace::Exhausted {
+            assert_eq!(parks.len(), 4);
+            assert!(error.downcast_ref().is_some_and(shenko_store::authority::is_superseded_plan));
+            let operation = source.completions.lock()[0].operation_id.context("original operation")?;
+            assert_eq!(store.external_operation_attempts(operation)?.len(), 1);
+            assert_eq!(store.external_operation_evidence(operation)?.len(), 1);
+        } else {
+            assert!(parks.is_empty());
+        }
         assert!(store.external_task(task)?.is_running());
         assert!(store.native_task_result(task)?.is_none());
         return Ok(());
     }
     let ((), result) = outcome?;
-    assert_eq!(*source.settlement_parks.lock(), [original_park]);
+    if let Some(parent) = &parent {
+        assert_eq!(parks.len(), 2);
+        assert_eq!(parks[0].action_id, parks[1].action_id);
+        for (park, revision) in parks.iter().zip([parent.record_revision, parent.record_revision.next()]) {
+            assert!(park.required_unconsumed.contains(&format!("task/{}/revision/{}", parent.task_id, revision.0)));
+        }
+    } else {
+        assert_eq!(parks.len(), 1);
+    }
     assert!(source.displaced_claim.load(std::sync::atomic::Ordering::SeqCst));
     let completions = source.completions.lock();
     assert_eq!(completions.len(), 3);

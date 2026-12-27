@@ -474,9 +474,10 @@ fn minority_agreement_survives_reopen_and_supersession_fences_original_branch() 
         .runtime_id
         .context("observed runtime missing")?;
     let replacement_runtime = EntityId::new();
-    a.advertise_component_runtime(replacement_runtime, None)?;
+    let observed = a.advertise_component_runtime(replacement_runtime, None)?;
+    let deadline = observed + shenko_node::COMPONENT_RENEWAL_WINDOW;
     let superseded = a
-        .refresh_component_runtime(old_runtime, None)
+        .refresh_component_runtime(old_runtime, None, deadline, |_| ())
         .err()
         .context("superseded renewal accepted")?;
     assert!(
@@ -488,12 +489,12 @@ fn minority_agreement_survives_reopen_and_supersession_fences_original_branch() 
     let holder = rusqlite::Connection::open(root.path().join("0").join("node.sqlite3"))?;
     holder.execute_batch("BEGIN EXCLUSIVE")?;
     let busy = a
-        .refresh_component_runtime(replacement_runtime, None)
+        .refresh_component_runtime(replacement_runtime, None, deadline, |_| ())
         .err()
         .context("renewal wrote through a held Node file")?;
     assert!(shenko_node::node_contention(&busy), "{busy:#}");
     holder.execute_batch("ROLLBACK")?;
-    a.refresh_component_runtime(replacement_runtime, None)?;
+    a.refresh_component_runtime(replacement_runtime, None, deadline, |_| ())?;
     assert_eq!(
         a.component_presence()?.runtime_id,
         Some(replacement_runtime)

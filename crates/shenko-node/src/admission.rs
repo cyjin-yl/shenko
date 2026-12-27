@@ -38,7 +38,7 @@ const OVERLAY_BLOCK_SIZE: usize = 4096;
 /// Another local opener or SQLite writer held the Node directory or file for
 /// the whole admission wait. A later attempt can succeed.
 #[derive(Debug)]
-pub struct NodeBusy(&'static str);
+pub struct NodeBusy(pub(crate) &'static str);
 
 impl std::fmt::Display for NodeBusy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

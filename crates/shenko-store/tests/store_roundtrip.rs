@@ -5546,6 +5546,33 @@ fn canonical_native_dispatch_retains_one_live_permit_through_prepare_learn_and_r
 }
 
 #[test]
+fn native_park_refreshes_ancestor_before_snapshot_but_never_retries_a_grant() -> Result<()> {
+    use shenko_types::ids::EntityId;
+    let fixture = NativeT2Fixture::with_tasks(true, true)?;
+    let store = &fixture.store;
+    let child = &fixture.child.as_ref().context("child claim")?.task;
+    let parent = fixture.parent.task.task_id;
+    let advancing = Arc::clone(store);
+    fixture.state.lock().before_prepare = Some(Box::new(move || {
+        assert!(advancing.request_native_generation_yield(parent, EntityId::new(), "concurrent yield")?);
+        Ok(())
+    }));
+    assert!(store.park_native_task(child.task_id, child.record_revision, "reconciling", "pending", true)?);
+    let current = store.external_task(parent)?;
+    let park = fixture.chosen()?.admission;
+    assert!(park.required_unconsumed.contains(&format!("task/{parent}/revision/{}", current.record_revision.0)));
+
+    // 已获选后，acquire 的同名错误必须保持围栏，不能把原 grant 当成新授权。
+    let sibling = &fixture.sibling.as_ref().context("sibling claim")?.task;
+    fixture.state.lock().supersede_on_acquire = true;
+    let error = store.park_native_task(sibling.task_id, sibling.record_revision, "reconciling", "pending", true).unwrap_err();
+    assert!(error.downcast_ref().is_some_and(shenko_types::authority::is_authority_fenced), "{error:#}");
+    assert!(store.external_task(sibling.task_id)?.is_running());
+    assert_eq!(fixture.chosen()?.admission.conflict_key, format!("task/{}/park/{}", sibling.task_id, sibling.record_revision.0));
+    Ok(())
+}
+
+#[test]
 fn native_t2_keeps_chosen_plan_when_acquire_reports_superseded() -> Result<()> {
     let fixture = NativeT2Fixture::new(false)?;
     let (operation, evidence) = native_t2_evidence(&fixture.store, &fixture.parent)?;

@@ -1115,20 +1115,27 @@ impl Store {
                 || already_parked(&task, reason, retryable)
             { return Ok(false); }
         }
-        // 同步 T2 已有持久 claim。只有准入前的主体头推进允许重新准备 park，
-        // 每次仍须消费原任务修订，不能替后来的持有者停放或重试实际写入。
-        let Some(authority) = crate::native_transition::with_current_head(|| {
-            if !self.has_commit_authority() { return self.reserve_authority().map(Some); }
+        // 同步 T2 已有持久 claim。仅在准入前重读主体头和祖先，每次仍须消费原修订。
+        // 获选后的授权、持有者检查和实际写入都不能重试。
+        let mut retries = 3;
+        let authority = loop {
+            if !self.has_commit_authority() { break self.reserve_authority()?; }
             let key = format!("task/{task_id}/park/{}", expected_revision.0);
             let (head, position) = self.task_admission_position(task_id, key)?;
             if position.expected_tasks.first().is_none_or(|task| task.record_revision != expected_revision) {
-                return Ok(None);
+                return Ok(false);
             }
-            self.reserve_admission(&head, position, &serde_json::json!({
+            match self.reserve_admission(&head, position, &serde_json::json!({
                 "kind":"native.park", "task_id":task_id, "expected_revision":expected_revision,
                 "reason":reason, "detail":detail, "retryable":retryable,
-            })).map(Some)
-        })? else { return Ok(false); };
+            })) {
+                Ok(authority) => break authority,
+                Err(error) if retries > 0 && park_preparation_changed(&error, head.agent_id, task_id) => {
+                    retries -= 1;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
         authority.with_mutation(&self.ledger,
             || {
                 let mut conn = self.ledger.conn.lock();
@@ -2659,6 +2666,23 @@ fn pending_checkpoint(state: &TaskState) -> Option<ObjectRef> {
         | TaskState::Running { checkpoint_ref, .. }
         | TaskState::Waiting { checkpoint_ref, .. } => checkpoint_ref.clone(),
         _ => None,
+    }
+}
+
+fn park_preparation_changed(error: &ShenkoError, subject: EntityId, task: EntityId) -> bool {
+    use shenko_types::error::ControlPreparationRecord;
+    match error {
+        ShenkoError::ControlPreparationChanged { subject_id, record, record_id, .. } if *subject_id == subject => {
+            match record {
+                ControlPreparationRecord::SubjectHead => true,
+                ControlPreparationRecord::Task => *record_id != task,
+                ControlPreparationRecord::Step => false,
+            }
+        }
+        // reserve_admission 仅将 prepare 明确拒绝的计划转成此冲突。
+        // 不接收 acquire 返回的原始协议错误或获选后的围栏。
+        ShenkoError::Conflict(_) => crate::authority::is_superseded_plan(error),
+        _ => false,
     }
 }
 

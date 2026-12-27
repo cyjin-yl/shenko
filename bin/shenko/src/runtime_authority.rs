@@ -481,10 +481,9 @@ impl CommitAuthorityProvider for RuntimeAuthority {
             .map_err(|error| self.failure(error, term))?;
         let digests: Vec<_> = objects.iter().map(|object| object.digest.clone()).collect();
         let held = measure("authority.held", || {
-            Node::open(&self.data_dir.join("node")).and_then(|mut node| {
-                node.share_object_memory(self.seen_objects.clone());
-                node.held_object_digests(&digests)
-            })
+            let mut node = Node::open_timed(&self.data_dir.join("node"), shenko_store::timing::Phase::new)?;
+            node.share_object_memory(self.seen_objects.clone());
+            measure("authority.held.read", || node.held_object_digests(&digests))
         })
         .map_err(|error| self.failure(error, term))?;
         objects.retain(|object| !held.contains(&object.digest));
