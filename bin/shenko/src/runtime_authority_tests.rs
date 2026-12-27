@@ -326,19 +326,14 @@ fn admission_alias_reopen_discards_only_the_unordered_arm() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
-    use shenko_store::child::{NATIVE_DISPATCH, NativeDispatchTransition};
-    use shenko_types::{object::ObjectRef, operation::AttemptDispatchStage,
-        subject::DelegationIntent, task::{ImplementationRef, NativeTaskDefinition}};
-
-    let (fixture, store, agent) = Fixture::seeded()?;
-    let authority = runtime(&fixture.0, &store)?;
-    let (head, mut step, next) = prepared_fixture_step(&store, agent)?;
+fn prepare_native_tasks(store: &Arc<Store>, agent: EntityId, tasks: &[EntityId])
+    -> Result<(StepDecision, shenko_types::task::ImplementationRef)>
+{
+    use shenko_types::{subject::DelegationIntent, task::{ImplementationRef, NativeTaskDefinition}};
+    let (head, mut step, next) = prepared_fixture_step(store, agent)?;
     let mut decision: StepDecision = serde_json::from_slice(&store.cas.read_object(
         &step.decision_ref.as_ref().context("fixture decision missing")?.digest)?)?;
-    let [first, sibling] = std::array::from_fn(|_| EntityId::new());
-    for id in [first, sibling] {
+    for &id in tasks {
         decision.delegated_task_intents.push(DelegationIntent {
             intent_id: id, goal: "Freeze an arm-only native request".into(),
             system_prompt: String::new(), model: None, capabilities: vec![],
@@ -352,6 +347,74 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     store.commit_step_and_advance_head(&step, &head, next)?;
     let implementation = ImplementationRef { plugin_id: EntityId::new(),
         artifact_digest: Digest::blake3(b"runtime-authority arm fixture"), registry_revision: 1 };
+    Ok((decision, implementation))
+}
+
+fn shutdown_after_claim_order(store: &Store, authority: &Arc<RuntimeAuthority>, task: EntityId,
+    implementation: shenko_types::task::ImplementationRef) -> Result<anyhow::Error>
+{
+    let (entered, release) = pausing(store, authority.clone(), PausePoint::AfterOrder)?;
+    let result = std::thread::scope(|scope| -> Result<_> {
+        let claim = scope.spawn(|| store.claim_native_task(task, implementation, false));
+        let ordered = entered.recv_timeout(Duration::from_secs(30));
+        authority.request_shutdown();
+        release.send(())?;
+        ordered?;
+        Ok(claim.join().expect("claim thread panicked"))
+    })?;
+    result.err().context("shutdown did not refuse the selected claim")
+}
+
+#[test]
+fn shutdown_after_claim_order_keeps_marker_write_failure() -> Result<()> {
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let authority = runtime(&fixture.0, &store)?;
+    let task = EntityId::new();
+    let (_, implementation) = prepare_native_tasks(&store, agent, &[task])?;
+    let conn = rusqlite::Connection::open(fixture.0.join("shenko.db"))?;
+    conn.execute_batch("CREATE TRIGGER deny_marker BEFORE INSERT ON control_materializations
+        BEGIN SELECT RAISE(ABORT,'claim marker write failed'); END;")?;
+    let failure = shutdown_after_claim_order(&store, &authority, task, implementation)?;
+    assert!(has_storage_failure(&failure), "{failure:#}");
+    assert!(authority.recovery_required().is_some());
+    let failure = authority.finish_result(Err(failure)).unwrap_err();
+    assert!(format!("{failure:#}").contains("claim marker write failed"));
+    assert!(matches!(store.external_task(task)?.state, TaskState::Pending { .. }));
+    Ok(())
+}
+
+#[test]
+fn shutdown_after_claim_order_materializes_without_granting_execution() -> Result<()> {
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let authority = runtime(&fixture.0, &store)?;
+    let task = EntityId::new();
+    let (_, implementation) = prepare_native_tasks(&store, agent, &[task])?;
+    let refusal = shutdown_after_claim_order(&store, &authority, task, implementation)?;
+    assert!(refusal.downcast_ref::<ShenkoError>()
+        .is_some_and(|e| e.is_runtime_admission_closed_for(store.capabilities().incarnation)), "{refusal:#}");
+    authority.finish_result(Ok(()))?;
+    let node = crate::node_sync::open_node(&fixture.0, &store)?;
+    let grants = node.committed_admissions(0)?;
+    let chosen = grants.last().context("missing chosen claim")?;
+    assert_eq!(chosen.admission.conflict_key, format!("task/{task}/claim/0"));
+    assert!(store.control_admission_applied_here(&chosen.admission)?);
+    let running = store.external_task(task)?;
+    assert!(matches!(running.state, TaskState::Running { .. }));
+    let operation = shenko_store::child::memo_uuid(&running, shenko_store::child::NATIVE_OPERATION_ID)
+        .context("missing chosen operation")?;
+    assert!(store.external_operation_attempts(operation)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
+    use shenko_store::child::{NATIVE_DISPATCH, NativeDispatchTransition};
+    use shenko_types::{object::ObjectRef, operation::AttemptDispatchStage};
+
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let authority = runtime(&fixture.0, &store)?;
+    let [first, sibling] = std::array::from_fn(|_| EntityId::new());
+    let (decision, implementation) = prepare_native_tasks(&store, agent, &[first, sibling])?;
     let first_claim = store.claim_native_task(first, implementation.clone(), false)?
         .context("first original claim missing")?;
     let frozen_head = store.load_subject(agent)?.0;
