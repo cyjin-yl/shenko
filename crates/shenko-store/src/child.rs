@@ -2074,12 +2074,20 @@ impl Store {
             }
         }
         let attempt = self.external_operation_attempt(op)?;
-        let detail = serde_json::json!({"status":"interrupted", "effect":"unknown",
-            "reason":reason, "operation_id":op, "attempt_id":attempt.attempt_id});
-        let receipt_id = if let Some(receipt) = attempt.final_receipt_id { receipt } else {
+        let detail = interrupted_wait_detail(reason, op, attempt.attempt_id);
+        let local_id = wait_receipt_id(attempt.attempt_id);
+        let receipt_id = if let Some(receipt) = attempt.final_receipt_id {
+            receipt
+        } else if operation.state == OperationState::Reconciling
+            && self.external_attempt_first_evidence(op, attempt.attempt_id)?
+                .is_some_and(|receipt| local_wait_receipt(&receipt))
+        {
+            // E1 提交后、冻结前退出，重用原观察，不重新生成时间或来源。
+            local_id
+        } else {
             let raw = self.cas.seal_object(&serde_json::to_vec(&detail)?, "application/json",
                 "native-child", "native-wait-interrupted", 1)?.object;
-            let receipt_id = EntityId::new();
+            let receipt_id = local_id;
             let receipt = EvidenceReceipt {
                 record_schema_version: 1, receipt_id, operation_id: Some(op), attempt_id: Some(attempt.attempt_id),
                 source_id: "native.wait.interrupted".into(), source_instance_id: self.capabilities.incarnation.to_string(),
@@ -2096,12 +2104,19 @@ impl Store {
         };
         let evidence = self.external_evidence(receipt_id)?;
         validate_evidence(self, op, attempt.attempt_id, &evidence)?;
+        let expected_final = attempt.final_receipt_id;
         let interruption = CompletionMemo { operation_id: op, receipt_id, invocation_id: attempt.invocation_id,
             outcome: TaskOutcome::Interrupted, result: Some(detail), evidence_ref: evidence.raw_ref };
-        let authority = self.reserve_task_control(id, "interrupt", &serde_json::json!({
-            "kind":"native.interrupt_wait", "task_id":id, "expected_revision":task.record_revision,
-            "interruption":interruption,
-        }))?;
+        if self.has_commit_authority() {
+            let phase = crate::native_transition::NativeT2Phase::InterruptWait {
+                expected_revision: task.record_revision,
+                reason: reason.to_owned(),
+            };
+            return Ok(self.canonical_native_completion(id, phase, interruption)?.is_some());
+        }
+        let authority = self.reserve_authority()?;
+        // 读取与保留之间若已安装提交授权，下一轮必须走冻结准入。
+        if self.has_commit_authority() { return Ok(false); }
         authority.with_mutation(&self.ledger, || {
             let mut conn = self.ledger.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2122,9 +2137,8 @@ impl Store {
                 .context("attempt_missing")?;
             if latest.task_id != id || latest.state != OperationState::Reconciling
                 || latest.effect_status != EffectStatus::Unknown || original.operation_id != op
-                || original.final_receipt_id != Some(receipt_id) { return Ok(false); }
-            let result = finalize_task(&tx, self, current, interruption)?;
-            authority.record_admission(&tx, result.commit_ref)?;
+                || original.final_receipt_id != expected_final { return Ok(false); }
+            finalize_task(&tx, self, current, interruption)?;
             tx.commit()?;
             authority.materialized();
             Ok(true)
@@ -2836,6 +2850,20 @@ fn read_json<T: serde::de::DeserializeOwned>(
         .optional()?;
     data.map(|data| serde_json::from_str(&data).map_err(Into::into))
         .transpose()
+}
+
+pub(crate) fn wait_receipt_id(attempt: EntityId) -> EntityId {
+    EntityId::derived("native-wait-interruption-v1", attempt.to_string().as_bytes())
+}
+
+pub(crate) fn local_wait_receipt(receipt: &EvidenceReceipt) -> bool {
+    receipt.source_id == "native.wait.interrupted"
+        && receipt.attempt_id.is_some_and(|attempt| receipt.receipt_id == wait_receipt_id(attempt))
+}
+
+pub(crate) fn interrupted_wait_detail(reason: &str, operation: EntityId, attempt: EntityId) -> serde_json::Value {
+    serde_json::json!({"status":"interrupted", "effect":"unknown", "reason":reason,
+        "operation_id":operation, "attempt_id":attempt})
 }
 
 pub(crate) fn read_result_for_task(

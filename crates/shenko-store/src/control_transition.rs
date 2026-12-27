@@ -1869,7 +1869,7 @@ impl Store {
             let current = {
                 let conn = self.ledger.conn.lock();
                 let (live, _) = crate::store::read_subject(&conn, subject)?;
-                let follows_head = (matches!(kind, Some("native.complete" | "native.finish"))
+                let follows_head = (matches!(kind, Some("native.complete" | "native.finish" | "native.interrupt_wait"))
                     && crate::native_transition::allows_head_progress(&reference))
                     || (kind == Some("native.dispatch")
                         && crate::dispatch_transition::allows_head_progress(&reference))
@@ -1909,7 +1909,7 @@ impl Store {
                     self.apply_step_transition(&reference, &step, &head, next, &reservation, false)
                         .map(|_| ())
                 }
-                Some("native.complete" | "native.finish") => self
+                Some("native.complete" | "native.finish" | "native.interrupt_wait") => self
                     .apply_native_transition(
                         &reference,
                         &reservation,

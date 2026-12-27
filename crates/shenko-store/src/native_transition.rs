@@ -1,8 +1,7 @@
 //! Canonical native T2: apply one frozen completion, never execute its attempt.
 //!
-//! Only `native.complete` and `native.finish` are admitted here. The original
-//! operation, attempt and E1 are read conditions; the only writes are the named
-//! task and, after its ordinary children converge, its result and inbox entry.
+//! 完成、交付和中断本地等待共用冻结与恢复路径。
+//! 原操作、尝试和 E1 是只读条件。仅写目标任务，普通子任务收敛后才写结果和收件事件。
 use std::collections::BTreeMap;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -55,6 +54,8 @@ pub(crate) enum NativeT2Phase {
     Complete { invocation: TaskInvocation },
     #[serde(rename = "native.finish")]
     Finish,
+    #[serde(rename = "native.interrupt_wait")]
+    InterruptWait { expected_revision: RecordRevision, reason: String },
 }
 
 impl NativeT2Phase {
@@ -62,6 +63,7 @@ impl NativeT2Phase {
         match self {
             Self::Complete { .. } => "native.complete",
             Self::Finish => "native.finish",
+            Self::InterruptWait { .. } => "native.interrupt_wait",
         }
     }
 
@@ -69,6 +71,7 @@ impl NativeT2Phase {
         let phase = match self {
             Self::Complete { .. } => "complete",
             Self::Finish => "finish",
+            Self::InterruptWait { .. } => "interrupt",
         };
         format!("task/{}/{phase}/{}", task.task_id, task.record_revision.0)
     }
@@ -164,13 +167,10 @@ impl NativeT2Plan {
             || memo_uuid(task, NATIVE_OPERATION_ID) != Some(operation.operation_id)
             || memo_uuid(task, NATIVE_RESULT_ID).is_none()
             || operation.operation_id != completion.operation_id
-            || operation.state != OperationState::Resolved
-            || operation.outcome_conflict
-            || operation.effect_status == EffectStatus::Unknown
-            || operation.outcome.map(task_outcome).as_ref() != Some(&completion.outcome)
             || attempt.operation_id != operation.operation_id
-            || attempt.dispatch_stage != AttemptDispatchStage::Ended
-            || attempt.final_receipt_id != Some(evidence.receipt_id)
+            || !(attempt.final_receipt_id == Some(evidence.receipt_id)
+                || (matches!(self.phase, NativeT2Phase::InterruptWait { .. })
+                    && attempt.final_receipt_id.is_none() && crate::child::local_wait_receipt(evidence)))
             || evidence.receipt_id != completion.receipt_id
             || evidence.operation_id != Some(operation.operation_id)
             || evidence.attempt_id != Some(attempt.attempt_id)
@@ -181,7 +181,31 @@ impl NativeT2Plan {
                 "task, operation, attempt and original E1 do not agree",
             ));
         }
+        if !matches!(self.phase, NativeT2Phase::InterruptWait { .. })
+            && (operation.state != OperationState::Resolved
+                || operation.outcome_conflict
+                || operation.effect_status == EffectStatus::Unknown
+                || operation.outcome.map(task_outcome).as_ref() != Some(&completion.outcome)
+                || attempt.dispatch_stage != AttemptDispatchStage::Ended)
+        {
+            return Err(invalid("completion requires a conclusive original E1"));
+        }
         match &self.phase {
+            NativeT2Phase::InterruptWait { expected_revision, reason } => {
+                // 本地等待中断不裁决外部动作。冻结原 E1 和任务事实，不能借此改写操作结果。
+                if task.record_revision != *expected_revision
+                    || !memo_flag(task, crate::child::NATIVE_CHILD)
+                    || !matches!(task.state, TaskState::Running { .. } | TaskState::Pending { .. })
+                    || operation.state != OperationState::Reconciling
+                    || operation.effect_status != EffectStatus::Unknown
+                    || !matches!(attempt.dispatch_stage, AttemptDispatchStage::Unknown | AttemptDispatchStage::Ended)
+                    || completion.outcome != TaskOutcome::Interrupted
+                    || completion.result != Some(crate::child::interrupted_wait_detail(
+                        reason, operation.operation_id, attempt.attempt_id))
+                {
+                    return Err(invalid("interruption does not bind the unresolved wait"));
+                }
+            }
             NativeT2Phase::Complete { invocation } => {
                 // A current settlement invocation may consume an older
                 // attempt's E1. Its authority never renames that attempt or
@@ -231,7 +255,7 @@ impl NativeT2Plan {
         );
         task.updated_commit = commit;
         if unfinished {
-            if matches!(&self.phase, NativeT2Phase::Finish) {
+            if !matches!(&self.phase, NativeT2Phase::Complete { .. }) {
                 return Err(invalid("finish has unfinished ordinary children"));
             }
             task.state = TaskState::Completing {
@@ -334,6 +358,74 @@ impl NativeT2Transition {
         Ok(())
     }
 
+    /// 已经选定的中断只消费原回执。迟到 E1 可以推进同一操作与尝试的投影。
+    /// 原回执行仍逐字核对，只有下列只读投影的可变字段能前进，写集合保持不变。
+    fn follow_interrupted_evidence(&mut self, tx: &Transaction<'_>) -> Result<(), ShenkoError> {
+        let plan = &self.plan;
+        if !matches!(plan.phase, NativeT2Phase::InterruptWait { .. }) {
+            return Ok(());
+        }
+        let op = plan.operation.operation_id;
+        let attempt = plan.attempt.attempt_id;
+        let (current, latest) = crate::native_evidence::read_records(tx, op, attempt)?;
+        if current.record_revision.0 <= plan.operation.record_revision.0 {
+            return Ok(()); // 无新证据时仍按原前像精确比对。
+        }
+        let receipt_id = latest.final_receipt_id.ok_or_else(|| conflict("late E1 missing"))?;
+        // 已结束的 attempt 之后还可能收到一次无结论查询，最终指针仍指向更早的确定回执。
+        let head = current.evidence_through.ok_or_else(|| conflict("late E1 missing evidence head"))?;
+        let data: String = tx.query_row(
+            "SELECT data FROM evidence_receipts WHERE operation_id=?1
+             AND json_extract(data,'$.received_commit.ledger_id')=?2 AND json_extract(data,'$.received_commit.seq')=?3",
+            params![op.to_string(), head.ledger_id.to_string(), integer(head.seq.0)?], |row| row.get(0),
+        ).optional().map_err(storage_error)?.ok_or_else(|| conflict("late E1 unavailable"))?;
+        let receipt: EvidenceReceipt = serde_json::from_str(&data)?;
+        let mut projected = plan.operation.clone();
+        projected.record_revision = current.record_revision;
+        projected.state = current.state;
+        projected.effect_status = current.effect_status;
+        projected.outcome = current.outcome;
+        projected.outcome_conflict = current.outcome_conflict;
+        projected.evidence_through = current.evidence_through;
+        let mut observed = plan.attempt.clone();
+        observed.dispatch_stage = latest.dispatch_stage;
+        observed.last_observed_at = latest.last_observed_at;
+        observed.final_receipt_id = Some(receipt_id);
+        if !same(&projected, &current)? || !same(&observed, &latest)?
+            || !matches!(current.state, OperationState::Resolved | OperationState::Reconciling)
+            || !matches!(latest.dispatch_stage, AttemptDispatchStage::Unknown | AttemptDispatchStage::Ended)
+            || receipt.operation_id != Some(op) || receipt.attempt_id != Some(attempt)
+            || receipt.received_commit != head
+            || (receipt.receipt_id != receipt_id && latest.dispatch_stage != AttemptDispatchStage::Ended)
+        {
+            return Err(conflict("late E1 changed the interrupted operation or attempt"));
+        }
+        crate::native_evidence::verify_accepted_evidence(tx, &receipt, &current, &latest)?;
+        for table in &mut self.rows.tables {
+            let operation = match table.read_selector {
+                Some(NativeReadSelector::OriginalOperation { .. }) => true,
+                Some(NativeReadSelector::OriginalAttempt { .. }) => false,
+                _ => continue,
+            };
+            if !table.changes.is_empty() || table.before.rows.len() != 1 {
+                return Err(invalid("interrupted operation and attempt must be read-only"));
+            }
+            let row = table.before.rows.values_mut().next().ok_or_else(|| invalid("missing original"))?;
+            for (column, cell) in table.before.table.columns.iter().zip(row) {
+                match column.as_str() {
+                    "data" => *cell = Cell::Text(if operation {
+                        serde_json::to_string(&projected)?
+                    } else {
+                        serde_json::to_string(&observed)?
+                    }),
+                    "record_revision" if operation => *cell = Cell::Integer(integer(current.record_revision.0)?),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Independently constrain every changed cell to this named T2 result.
     /// An extra write, another task or a rewritten E1 is not a native completion.
     fn validate(&self, admission: &CommitAdmission) -> Result<(), ShenkoError> {
@@ -342,6 +434,11 @@ impl NativeT2Transition {
         let plan = &self.plan;
         plan.validate(head)?;
         rows.validate_native_read_selectors(&self.read_selectors())?;
+        if matches!(plan.phase, NativeT2Phase::InterruptWait { .. })
+            && rows.schema_version != NATIVE_ANCESTRY_READ_SCHEMA
+        {
+            return Err(invalid("interruption requires the original ancestry and E1"));
+        }
         if self.evidence_fact.is_some()
             && (!matches!(plan.phase, NativeT2Phase::Complete { .. }) || self.result.is_none())
         {
@@ -635,6 +732,11 @@ impl Store {
         if bytes.len() as u64 != raw.bytes || Digest::blake3(&bytes) != raw.digest {
             return Err(invalid("original E1 bytes differ"));
         }
+        // 失联前可能已有提供者的原始观察。本地中断详情由 validate 独立校验，
+        // 不将提供者的 normalized 内容当成本地等待结果，也不覆盖它。
+        if matches!(plan.phase, NativeT2Phase::InterruptWait { .. }) {
+            return Ok(());
+        }
         let normalized = match &plan.evidence.normalized_ref {
             Some(reference) => {
                 if reference.bytes > 512 * 1024 {
@@ -799,7 +901,7 @@ impl Store {
         let unfinished =
             crate::child::unfinished_children(tx, task.task_id)
                 .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
-        if unfinished && matches!(&plan.phase, NativeT2Phase::Finish) {
+        if unfinished && !matches!(&plan.phase, NativeT2Phase::Complete { .. }) {
             return Err(conflict("ordinary child changed before finish was frozen"));
         }
         let (task, result) = plan.projection(commit, at, unfinished)?;
@@ -896,7 +998,7 @@ impl Store {
             operation_id: admission.operation_id, attempt_id: admission.attempt_id,
             ..Default::default()
         });
-        let transition = self.read_native_transition(reference)?;
+        let mut transition = self.read_native_transition(reference)?;
         transition.validate(admission)?;
         let envelope: serde_json::Value =
             serde_json::from_slice(&self.cas.read_object(&admission.payload_ref.digest)?)?;
@@ -964,6 +1066,7 @@ impl Store {
                 } else {
                     false
                 };
+                transition.follow_interrupted_evidence(&tx)?;
                 transition.rows.apply_rows(&tx, local_commit.seq)?;
                 authority.record_canonical_admission(
                     &tx,
