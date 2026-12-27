@@ -622,7 +622,7 @@ async fn operator_reconciliation_unblocks_dispatch_lost_and_keeps_original_unkno
     )
     .unwrap();
     let mut subject = state(store.clone(), agent).unwrap().with_broker(h2);
-    let decision = super::super::retry_continuation(&mut subject, None, false).unwrap();
+    let decision = super::super::retry_continuation(&mut subject, None, false, &CancellationToken::new()).unwrap();
     assert!(matches!(decision, super::super::RetryDecision::Stopped(_)));
     assert_eq!(
         store
@@ -1300,6 +1300,37 @@ async fn s1_commit_skips_already_terminally_disposed_lineage_events_in_frozen_s0
         matches!(&dup_err, ShenkoError::Conflict(msg) if msg.contains("event already disposed by a committed step")),
         "store.commit_step_and_advance_head must stay strict on duplicate ancestor disposition, got {dup_err:?}"
     );
+}
+
+#[tokio::test]
+async fn shutdown_during_unsent_recovery_settles_without_resubmission() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let (_broker, handle) = broker();
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let attempt = arm(&mut subject).await;
+    receipt(&subject, &attempt, InferenceStatus::Cancelled, TerminationKind::NeverDispatched);
+
+    // 用真实准入检查固定交错顺序：循环已通过取消检查，恢复原请求时宿主开始停机。
+    let cancel = CancellationToken::new();
+    super::super::run_subject_loop_retaining_inbox(subject, cancel.clone(), || {
+        cancel.cancel();
+        handle.request_stop();
+        true
+    }).await?;
+    let (head, step) = store.load_subject(agent)?;
+    assert_eq!(head.next_step_id, attempt.step_id);
+    assert_eq!(step.state, SubjectStepState::RetryPending);
+    assert_eq!(step.active_request_id, Some(attempt.request_id));
+    assert_eq!(store.subject_request_attempts_for_step(agent, attempt.step_id)?.len(), 1);
+
+    // 同一个已关闭的 broker 在主体没有收到停机请求时仍须报错。
+    let reopened = state(store.clone(), agent)?.with_broker(handle);
+    let result = super::super::run_subject_loop(reopened, CancellationToken::new()).await;
+    assert!(matches!(result, Err(shenko_types::error::ShenkoError::Conflict(message))
+        if message.contains("broker queue is closed")));
+    drop(store);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -5225,7 +5256,7 @@ async fn restart_retry_surfaces_real_reason_and_retires_cleanly_without_false_un
     let input = super::super::frozen_input(&store, &subject.step)?;
     let mut step = subject.step.clone();
     super::super::recover_awaiting_model(&mut subject, &mut step, &input)?;
-    super::super::retry_continuation(&mut subject, None, true)?;
+    super::super::retry_continuation(&mut subject, None, true, &CancellationToken::new())?;
     let reason = super::super::retry_reason_summary(&subject, None)
         .expect("retry_reason_summary should read DispatchLost reason");
     assert!(

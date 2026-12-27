@@ -322,14 +322,19 @@ impl BrokerHandle {
     /// The runner must still be joined. Unknown remote occupancy is retained,
     /// and a provider with an uninterruptible worker may delay that join.
     pub fn request_stop(&self) {
-        self.handoff_closed.store(true, std::sync::atomic::Ordering::Release);
+        // 停机令牌同时关闭准入，避免先关闭交接门再发布停机原因的窗口。
         self.stop.cancel();
+    }
+
+    /// 只表示显式停机。交接暂停和接收端意外退出都不会设置这个标记。
+    pub fn stop_requested(&self) -> bool {
+        self.stop.is_cancelled()
     }
 
     /// 当前队列能否接收新请求。实际提交仍在 accounting 锁内核对关闭和重复身份。
     pub fn accepts_submissions(&self) -> bool {
         !self.tx.is_closed() && !self.handoff_closed.load(std::sync::atomic::Ordering::Acquire)
-            && !self.stop.is_cancelled()
+            && !self.stop_requested()
     }
 
     pub fn binding(&self) -> &ProviderBinding {
@@ -835,7 +840,7 @@ impl BrokerHandle {
         // send must not need another fallible lock to undo local admission.
         let mut sources = lock_broker_state(&self.recovery_sources, "recovery_sources")?;
         ensure!(!sources.contains_key(&id), "request already has an original receipt owner");
-        if self.handoff_closed.load(std::sync::atomic::Ordering::Acquire) || self.stop.is_cancelled() {
+        if self.handoff_closed.load(std::sync::atomic::Ordering::Acquire) || self.stop_requested() {
             return Err(ProtocolError::new("BROKER_HANDOFF_CLOSED", ErrorScope::Request, RetryStrategy::AfterReconcile)
                 .with_details(serde_json::json!({"request_id": id, "enqueued": false})).into());
         }
