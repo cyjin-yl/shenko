@@ -471,10 +471,11 @@ recovered node replays the same units instead of re-streaming.
   拒绝，Store 保留原计划并返回授权围栏错误，供恢复时核对。已排序或恢复中的计划
   仍须严格校验读集。原生结算重读时保留原 operation、attempt 和 E1。
 - 隔离分支的授权源返回 `Ok(None)` 时，排序发生在本地 Store 事务中。若冻结后仅同一
-  有效祖先的修订推进，目标任务及其余读集仍匹配，且没有应用事实或物化标记，当前
-  写者须拒绝原写入。本次新建的 T2 只能在同一事务中清理完全匹配的准备记录，再以
-  `ControlPreparationChanged` 交回原 claim 停放或下轮结束 `Completing`。已有 grant、
-  历史准备、恢复中的计划、目标变更及祖先取消仍按原围栏处理。
+  有效祖先的修订推进，目标任务及其余授权读集仍匹配，且没有应用事实或物化标记，
+  当前写者须拒绝原写入。对本次新建的 `native.complete` 或 `native.finish`，须在
+  同一事务中核实原 operation、attempt 和 E1 后才能清理完全匹配的准备记录，再以
+  `ControlPreparationChanged` 交回原 claim 停放或下轮结束 `Completing`。中断等待、已有
+  grant、历史准备、恢复中的计划、目标变更及祖先取消仍按原围栏处理。
 - `park_native_task` 在捕获前驱时遇到同一主体的头推进或祖先修订推进，在排序时
   被 `prepare` 明确告知前驱已消费，或遇到上述本地排序前的祖先推进，共可再准备
   至多三次。每次重新读取当前有效的

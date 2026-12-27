@@ -1022,17 +1022,25 @@ impl Store {
                 match mode {
                     NativeApplyMode::Learned => authority.check_materialization(&tx)?,
                     NativeApplyMode::Current { fresh } => {
+                        let plan = &transition.plan;
+                        // 中断等待允许迟到的 E1，不能按已有确定结果的结算处理。
+                        let local_settlement = fresh && authority.grant().is_none()
+                            && matches!(plan.phase, NativeT2Phase::Complete { .. } | NativeT2Phase::Finish);
                         let checked = authority.check_read_set(
                             &tx, self.capabilities.incarnation, Some(admission.subject_id),
-                            fresh.then_some(transition.plan.task.task_id),
+                            local_settlement.then_some(plan.task.task_id),
                         );
-                        if fresh && authority.grant().is_none()
+                        if local_settlement
                             && let Err(change @ ShenkoError::ControlPreparationChanged { .. }) = checked
                         {
-                            // 只有本次创建、未获选且未物化的 T2 可在原事务释放位置。
-                            // 不动任务、原尝试和 E1，交由原 claim 停放或下一轮 finish。
+                            // 仅释放本次准备，原 claim 交回停放，Completing 等下轮 finish。
                             self.check_dispatch_owner(&tx)
                                 .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
+                            crate::child::ensure_owner_active(&tx, &plan.task, &transition.rows.original_head)
+                                .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
+                            crate::native_evidence::verify_accepted_evidence(
+                                &tx, &plan.evidence, &plan.operation, &plan.attempt,
+                            )?;
                             let deleted = tx.execute(
                                 "DELETE FROM control_prepared_transitions WHERE action_id=?1 AND admission=?2 AND transition_ref=?3",
                                 params![admission.action_id.to_string(), serde_json::to_string(admission)?, serde_json::to_string(reference)?],
