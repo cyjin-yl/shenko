@@ -794,6 +794,76 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn competing_subject_memory_saves_isolate_the_second_supersession() -> Result<()> {
+    use shenko_types::{ids::EntityId, subject::*};
+    let (_dir, store, agent) = initialized_subject();
+    let enqueue = |text: &[u8], supersedes_entry_id| -> Result<EntityId> {
+        let (head, planned) = store.load_subject(agent)?;
+        let result = recorded_result(&store, &head, planned)?;
+        let next = EntityId::new();
+        let mut step = committed_candidate(&store, result, next);
+        let digest = &step.decision_ref.as_ref().unwrap().digest;
+        let mut decision: StepDecision = serde_json::from_slice(&store.cas.read_object(digest)?)?;
+        let intent_id = EntityId::new();
+        let content = store
+            .cas
+            .seal_object(text, "text/plain", "memory", "text", 1)?;
+        decision.memory_intents = vec![MemoryIntent {
+            intent_id,
+            kind: MemoryIntentKind::Save,
+            scope: "subject".into(),
+            content_ref: Some(content.object),
+            supersedes_entry_id,
+            knowledge_kind: None,
+            applicability: None,
+            sources: Vec::new(),
+        }];
+        let sealed = store.cas.seal_object(
+            &serde_json::to_vec(&decision)?,
+            "application/json",
+            "decisions",
+            "StepDecision",
+            8,
+        )?;
+        step.decision_ref = Some(sealed.object);
+        store.commit_step_and_advance_head(&step, &head, next)?;
+        Ok(intent_id)
+    };
+
+    store.start_subject_dispatcher()?;
+    let original = enqueue(b"original", None)?;
+    assert_eq!(store.settle_subject_memory()?, 1);
+    // 分两步提交以固定队列顺序，等两条意图都就绪后再结算。
+    let first = enqueue(b"first", Some(original))?;
+    let second = enqueue(b"second", Some(original))?;
+    for id in [first, second] {
+        assert_eq!(store.committed_intent(id)?.unwrap().state, "ready");
+    }
+    assert_eq!(store.settle_subject_memory()?, 1);
+    assert_eq!(
+        store.memory_entry(original)?.unwrap().superseded_by,
+        Some(first)
+    );
+    assert_eq!(
+        store.memory_entry(first)?.unwrap().supersedes,
+        Some(original)
+    );
+    assert_eq!(store.committed_intent(first)?.unwrap().state, "settled");
+    assert!(store.memory_entry(second)?.is_none());
+    let blocked = store.committed_intent(second)?.unwrap();
+    let failed = store.memory_intent(second)?.unwrap().record;
+    let reason = "memory entry was already superseded by another fact";
+    assert_eq!(blocked.state, "blocked");
+    assert_eq!(blocked.result_ref.as_deref(), Some(reason));
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.reason.as_deref(), Some(reason));
+    for _ in 0..3 {
+        assert_eq!(store.settle_subject_memory()?, 0);
+    }
+    Ok(())
+}
+
 /// One unusable subject memory intent does not wedge the whole batch.
 ///
 /// The subject's memory settler owns the `save` operation. A ready intent
