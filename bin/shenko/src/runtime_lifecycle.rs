@@ -109,10 +109,7 @@ pub(crate) async fn run(
     // Start's cancellation guard has stopped observations on every normal or
     // error exit. Join their last blocking write before runtime/owner teardown.
     let result = match state.authority_heartbeat.take() {
-        Some(heartbeat) => match heartbeat.await
-            .map_err(anyhow::Error::from)
-            .and_then(std::convert::identity)
-        {
+        Some(heartbeat) => match crate::node_sync::join_heartbeat(heartbeat).await {
             Ok(()) => result,
             Err(observation) => {
                 let observation = runtime_authority::observation_failure(observation);

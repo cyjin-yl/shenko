@@ -4586,7 +4586,9 @@ fn canonical_first_claim_preserves_s1_birth_and_never_reissues_a_recovered_worke
     reopened.attach_commit_authority(Arc::new(NativeT2Authority {
         source: "native-claim-source", stamp: Some(stamp), state: Arc::clone(&state),
     }))?;
-    let recovery = reopened.resume_prepared_step_commits(agent)?;
+    let stopped = reopened.resume_prepared_step_commits(agent, || anyhow::bail!("stop before resume"));
+    assert_eq!(stopped.unwrap_err().to_string(), "stop before resume");
+    let recovery = reopened.resume_prepared_step_commits(agent, || Ok(()))?;
     assert_eq!(recovery.applied, 1);
     assert!(recovery.unresolved.is_empty());
     assert!(!chosen()?.replayed);
@@ -4596,7 +4598,7 @@ fn canonical_first_claim_preserves_s1_birth_and_never_reissues_a_recovered_worke
     assert_eq!(installed.memos[NATIVE_ASSIGNMENT]["worker_id"], prepared["plan"]["invocation"]["worker_id"]);
     assert_ne!(installed.memos[NATIVE_ASSIGNMENT]["worker_id"], serde_json::to_value(reopened.capabilities.incarnation)?);
     assert!(reopened.claim_native_task(restart_id, implementation.clone(), false)?.is_none());
-    assert_eq!(reopened.resume_prepared_step_commits(agent)?.applied, 0);
+    assert_eq!(reopened.resume_prepared_step_commits(agent, || Ok(()))?.applied, 0);
     // The existing, separately ordered worker-loss protocol makes progress;
     // it does not upgrade the historical first claim into another permit.
     let head = reopened.load_subject(agent)?.0;
@@ -5052,7 +5054,7 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
     let reopened = Store::open(dir.join("head.db"), dir.join("cas"))?;
     reopened.attach_commit_authority(Arc::new(NativeT2Authority { source: "native-chain-source", stamp: Some(stamp), state: Arc::clone(&state) }))?;
     let recovery_started = std::time::Instant::now();
-    let recovered = reopened.resume_prepared_step_commits(agent)?;
+    let recovered = reopened.resume_prepared_step_commits(agent, || Ok(()))?;
     assert_eq!(reopened.external_attempt(independent_attempt.attempt_id)?.final_receipt_id, Some(arm_receipt_id));
     assert_eq!(reopened.external_operation_evidence(independent_op.operation_id)?.len(), 2);
     assert_eq!(reopened.external_operation(independent_op.operation_id)?.effect_status, EffectStatus::Unknown);
@@ -5079,7 +5081,7 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
     let watermark = reopened.current_commit_seq()?;
     assert_eq!(reopened.recover_control_admission(&t2, &objects, true)?, ControlRecoveryOutcome::Applied);
     assert_eq!(reopened.current_commit_seq()?, watermark);
-    assert_eq!(reopened.resume_prepared_step_commits(agent)?.applied, 0);
+    assert_eq!(reopened.resume_prepared_step_commits(agent, || Ok(()))?.applied, 0);
     assert_eq!(reopened.external_evidence(receipt_id)?, original_receipt);
     assert_eq!(std::fs::read(dir.join("effect.log"))?, b"effect\n");
     assert_history()?;
@@ -5402,14 +5404,14 @@ fn canonical_native_arming_keeps_original_intent_without_reissuing_execution() -
     let refused = fixture.store.arm_external_operation(&ctx, &mut restart, &mut restart_attempt);
     assert!(matches!(&refused, Err(error) if error.to_string().contains("fixture failed before choosing dispatch")), "{refused:#?}");
     let reopened = fixture.reopen()?;
-    let recovered = reopened.resume_prepared_step_commits(fixture.agent)?;
+    let recovered = reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?;
     assert_eq!(recovered.applied, 1);
     assert!(recovered.unresolved.is_empty());
     assert!(!fixture.chosen()?.replayed);
     assert!(reopened.arm_external_operation(&ctx, &mut restart, &mut restart_attempt)?.is_some());
     assert_eq!(reopened.external_operation_attempts(restart.operation_id)?.len(), 1);
     assert_eq!(reopened.external_operation(restart.operation_id)?.effect_status, EffectStatus::Unknown);
-    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.applied, 0);
+    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?.applied, 0);
     let head = reopened.load_subject(fixture.agent)?.0;
     reopened.activate_runtime_authority(&head)?;
     let (stale, mut fenced, mut fenced_attempt) = draft_dispatch_operation(&reopened, &ctx, "stale-worker-after-reopen", EntityId::new())?;
@@ -5578,13 +5580,13 @@ fn canonical_native_dispatch_retains_one_live_permit_through_prepare_learn_and_r
     let before = fixture.store.external_task(ctx.task_id)?;
     assert!(before.memos[NATIVE_DISPATCH]["attempts"].get(interrupted.1.to_string()).is_none());
     let reopened = fixture.reopen()?;
-    let recovery = reopened.resume_prepared_step_commits(fixture.agent)?;
+    let recovery = reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?;
     assert_eq!(recovery.applied, 1);
     assert!(recovery.unresolved.is_empty());
     let grant = fixture.chosen()?;
     assert!(!grant.replayed, "startup did the first actual choose");
     assert_eq!(reopened.commit_native_dispatch(ctx, interrupted.0, interrupted.1)?, AlreadyCommitted);
-    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.applied, 0);
+    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?.applied, 0);
     assert_eq!(serde_json::to_value(reopened.external_attempt(interrupted.1)?)?, serde_json::to_value(original_attempt)?);
     assert_eq!(serde_json::to_value(reopened.external_operation(interrupted.0)?)?, serde_json::to_value(original_operation)?);
     assert!(reopened.external_operation_evidence(interrupted.0)?.is_empty());
@@ -5652,7 +5654,7 @@ fn native_t2_keeps_chosen_plan_when_acquire_reports_superseded() -> Result<()> {
     let task = fixture.parent.task.task_id;
     assert!(fixture.store.native_task_result(task)?.is_none());
     let reopened = fixture.reopen()?;
-    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.applied, 1);
+    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?.applied, 1);
     assert_eq!(reopened.native_task_result(task)?.context("recovered T2")?.receipt_id, evidence.receipt_id);
     Ok(())
 }
@@ -5744,7 +5746,7 @@ fn canonical_native_t2_keeps_original_e1_through_settlement_restart_and_foreign_
     fixture.state.lock().grants.insert(grant.admission.conflict_key.clone(), grant.clone());
 
     let reopened = fixture.reopen()?;
-    let recovered = reopened.resume_prepared_step_commits(fixture.agent)?;
+    let recovered = reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?;
     assert_eq!(recovered.applied, 1);
     assert!(recovered.unresolved.is_empty());
     let result = reopened.native_task_result(before.task_id)?.context("original T2 result")?;
@@ -5757,7 +5759,7 @@ fn canonical_native_t2_keeps_original_e1_through_settlement_restart_and_foreign_
     assert_eq!(reopened.commit_native_dispatch(&original_invocation, operation.operation_id, original_attempt.attempt_id)?,
         shenko_store::child::NativeDispatchTransition::AlreadyCommitted);
     assert_eq!(reopened.recover_control_admission(&grant, &objects, true)?, ControlRecoveryOutcome::Applied);
-    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.applied, 0);
+    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?.applied, 0);
     let connection = rusqlite::Connection::open(fixture.dir.join("head.db"))?;
     let physical: String = connection.query_row("SELECT data FROM control_materializations WHERE action_id=?1",
         [grant.admission.action_id.to_string()], |row| row.get(0))?;
@@ -5796,10 +5798,10 @@ fn a_superseded_plan_is_dropped_and_never_blocks_its_action_or_the_next_start() 
     assert_eq!(prepared(&position)?, 1);
     let reopened = fixture.reopen()?;
     fixture.state.lock().supersede = true;
-    let recovery = reopened.resume_prepared_step_commits(fixture.agent)?;
+    let recovery = reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?;
     assert_eq!((recovery.applied, recovery.superseded, recovery.unresolved.len()), (0, 1, 0));
     assert_eq!(prepared(&position)?, 0);
-    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.superseded, 0);
+    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?.superseded, 0);
     Ok(())
 }
 
@@ -5857,14 +5859,14 @@ fn canonical_native_interrupt_wait_recovers_chosen_result_and_preserves_late_evi
             assert_eq!(reopened.external_attempt(attempt)?.final_receipt_id, Some(late_id));
             assert_eq!(reopened.external_operation_evidence(op)?.len(), 2);
         } else {
-            let recovery = reopened.resume_prepared_step_commits(fixture.agent)?;
+            let recovery = reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?;
             assert_eq!(recovery.applied, 1);
             assert!(recovery.unresolved.is_empty());
             assert_eq!(reopened.external_operation(op)?.state, OperationState::Reconciling);
             assert_eq!(reopened.reconciliation_cases_for_operation(op)?.len(), 1);
         }
         assert_eq!(reopened.recover_control_admission(&chosen, &[], true)?, ControlRecoveryOutcome::Applied);
-        assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.applied, 0);
+        assert_eq!(reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?.applied, 0);
         let interrupted = reopened.native_task_result(id)?.context("recovered interruption")?;
         assert_eq!(interrupted.outcome, TaskOutcome::Interrupted);
         assert_eq!(interrupted.receipt_id, unknown.receipt_id);
@@ -5940,7 +5942,7 @@ fn canonical_native_t2_completing_and_finish_recover_as_separate_atomic_results(
     assert!(fixture.store.native_task_result(parent.task_id)?.is_none());
 
     let reopened = fixture.reopen()?;
-    let recovery = reopened.resume_prepared_step_commits(fixture.agent)?;
+    let recovery = reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?;
     assert_eq!(recovery.applied, 1);
     assert!(recovery.unresolved.is_empty());
     let result = reopened.native_task_result(parent.task_id)?.context("finished parent result")?;
@@ -5949,7 +5951,7 @@ fn canonical_native_t2_completing_and_finish_recover_as_separate_atomic_results(
     assert_eq!(reopened.external_evidence(parent_evidence.receipt_id)?, parent_evidence);
     assert!(reopened.external_task(parent.task_id)?.is_terminal());
     assert_eq!(reopened.finish_native_completing(parent.task_id)?, Some(result.clone()));
-    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.applied, 0);
+    assert_eq!(reopened.resume_prepared_step_commits(fixture.agent, || Ok(()))?.applied, 0);
     let connection = rusqlite::Connection::open(fixture.dir.join("head.db"))?;
     assert_eq!(connection.query_row("SELECT count(*) FROM task_results", [], |row| row.get::<_, i64>(0))?, 2);
     assert_eq!(connection.query_row("SELECT count(*) FROM inbox_events WHERE kind='task_result'", [], |row| row.get::<_, i64>(0))?, 2);

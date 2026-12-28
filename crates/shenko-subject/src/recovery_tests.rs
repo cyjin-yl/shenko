@@ -7480,7 +7480,7 @@ async fn race_native_park(race: ParkRace) -> anyhow::Result<()> {
         drop(parks);
         let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
         reopened.attach_commit_authority(source.clone())?;
-        let recovery = reopened.resume_prepared_step_commits(agent)?;
+        let recovery = reopened.resume_prepared_step_commits(agent, || Ok(()))?;
         assert_eq!(recovery.applied, 0);
         assert!(recovery.unresolved.is_empty());
         assert_eq!(reopened.external_operation_attempts(result.operation_id)?.len(), 1);

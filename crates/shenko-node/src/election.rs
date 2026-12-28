@@ -827,15 +827,26 @@ impl Node {
     ///
     /// A rejoined branch carries the entries it adopted from the other
     /// branch, so this is the real high-water mark the next claim must exceed.
-    fn logged_max_epoch(conn: &Connection) -> Result<u64> {
-        let mut statement =
-            conn.prepare("SELECT data FROM node_control_log WHERE kind='primary'")?;
-        let rows = statement.query_map([], |r| r.get::<_, String>(0))?;
+    fn logged_max_epoch(
+        conn: &Connection,
+        through: u64,
+        checkpoint: &mut impl FnMut() -> Result<()>,
+    ) -> Result<u64> {
+        // 历史读取既不能占用安装许可，也不能用长读游标阻塞心跳的 DELETE 日志提交。
+        let mut statement = conn.prepare_cached(
+            "SELECT idx,data FROM node_control_log WHERE kind='primary' AND idx>?1 AND idx<=?2 ORDER BY idx LIMIT 1",
+        )?;
+        let through = i64::try_from(through)?;
+        let mut cursor = 0;
         let mut max = 0u64;
-        for row in rows {
-            let entry: ControlEntry = serde_json::from_str(&row?)?;
+        while let Some((index, raw)) = statement.query_row([cursor, through], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        }).optional()? {
+            let entry: ControlEntry = serde_json::from_str(&raw)?;
             let payload: PrimaryEntry = serde_json::from_value(entry.payload)?;
             max = max.max(payload.epoch);
+            cursor = index;
+            checkpoint()?;
         }
         Ok(max)
     }
@@ -1876,6 +1887,21 @@ impl Node {
     /// Count the recorded votes of a term and commit the primary when the
     /// committed configuration's quorum is satisfied.
     pub fn tally(&mut self, term: u64) -> Result<ElectionOutcome> {
+        self.tally_with_checkpoint(term, || Ok(()))
+    }
+
+    /// 在历史记录之间及原写事务提议前检查取消。检查方只读取消状态，不能重入写入。
+    pub fn tally_with_checkpoint(
+        &mut self,
+        term: u64,
+        mut checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<ElectionOutcome> {
+        checkpoint()?;
+        let started = std::time::Instant::now();
+        let frontier = self.control_frontier()?;
+        let max_epoch = Self::logged_max_epoch(&self.conn, frontier.index, &mut checkpoint)?;
+        tracing::debug!(target: "shenko_timing", term, through = frontier.index, max_epoch,
+            elapsed_us = started.elapsed().as_micros(), "primary epoch scan finished before write admission");
         let tx = crate::installation::begin_write(&mut self.conn, self.installation.as_ref())?;
         let node_id = Self::stored_node_id(&tx)?.context("node not initialized")?;
         let config = Self::committed_config(&tx)?
@@ -1968,7 +1994,23 @@ impl Node {
                 );
                 Some(claim)
             }
-            _ => Self::commit_primary(&tx, term, candidate, &config, &votes)?,
+            // 日志只追加。只有原前缀（含摘要）仍是完整日志时才使用锁外读到的最大值。
+            _ if Self::control_frontier_conn(&tx)? != frontier => {
+                return Ok(ElectionOutcome {
+                    term,
+                    candidate_id: candidate,
+                    quorum,
+                    votes: votes.into_iter().collect(),
+                    elected: false,
+                    claim: None,
+                    reason: "control prefix changed while reading primary epochs".into(),
+                });
+            }
+            _ => {
+                ensure!(Self::last_log_position(&tx)?.0 == frontier.index, "control log exceeds committed prefix");
+                checkpoint()?;
+                Self::commit_primary(&tx, term, candidate, &config, &votes, max_epoch)?
+            }
         };
         tx.commit()?;
         Ok(ElectionOutcome {
@@ -1993,6 +2035,7 @@ impl Node {
         leader: VoterId,
         config: &MemberConfiguration,
         votes: &BTreeSet<VoterId>,
+        max_epoch: u64,
     ) -> Result<Option<PrimaryClaim>> {
         let previous = get_state::<PrimaryClaim>(tx, "primary")?;
         let epoch = previous
@@ -2004,7 +2047,7 @@ impl Node {
             // in this node's log, otherwise two separated branches could both
             // commit the same epoch under different leaders and the resource
             // fence could not tell them apart.
-            .max(Self::logged_max_epoch(tx)?)
+            .max(max_epoch)
             .checked_add(1)
             .context("fencing epoch exhausted")?;
         let index = state_number(tx, "commit_index")?
@@ -3593,6 +3636,37 @@ mod tests {
         assert_eq!(outcome.commit_index, 3);
         assert_eq!(node.control_log().unwrap().len(), 3);
         assert_eq!(node.committed_primary_claim().unwrap().unwrap().epoch, 2);
+    }
+
+    #[test]
+    fn epoch_scan_allows_renewal_and_rechecks_a_concurrent_campaign() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("node");
+        let mut first = node(&path);
+        first.ensure_member_configuration()?;
+        for epoch in 1..=2 {
+            let term = first.campaign()?.term;
+            assert_eq!(first.tally(term)?.claim.unwrap().epoch, epoch);
+        }
+        let mut other = Node::open(&path)?;
+        let runtime = EntityId::new();
+        let observed = other.advertise_component_runtime(runtime, None)?;
+        let old = first.campaign()?.term;
+        let mut checks = 0;
+        let mut replacement = None;
+        let outcome = first.tally_with_checkpoint(old, || {
+            checks += 1;
+            // 第一次检查在扫描前，第二次在两条真实历史记录之间。
+            if checks == 2 {
+                other.refresh_component_runtime(runtime, None, observed + crate::COMPONENT_RENEWAL_WINDOW, |_| ())?;
+                replacement = Some(other.campaign()?.term);
+            }
+            Ok(())
+        })?;
+        assert!(!outcome.elected);
+        assert!(first.fencing_token()?.is_none());
+        assert_eq!(other.tally(replacement.context("missing replacement campaign")?)?.claim.unwrap().epoch, 3);
+        Ok(())
     }
 
     #[test]

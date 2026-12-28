@@ -182,6 +182,8 @@ impl RuntimeAuthority {
             .store
             .upgrade()
             .context("authority Store was disposed")?;
+        let checkpoint = || crate::node_sync::check_selection(&self.cancel);
+        checkpoint()?;
         let node = crate::node_sync::open_node(&self.data_dir, &store)?;
         let guard = node.reserve_authority()?;
         let snapshot = guard.snapshot().clone();
@@ -191,6 +193,7 @@ impl RuntimeAuthority {
                 .as_ref()
                 .is_some_and(|fence| fence.leader_id == snapshot.node_id);
         drop(guard);
+        checkpoint()?;
         let mut node = crate::node_sync::open_node(&self.data_dir, &store)?;
         let mut unresolved = None;
         // Continue after the actions whose final outcome is recorded. If this
@@ -206,14 +209,24 @@ impl RuntimeAuthority {
         // An action of another subject is not examined here, so the record
         // stops before it.
         let mut skipped = false;
-        node.visit_committed_admissions(after, |index, grant| {
+        let mut visited = 0_u64;
+        let mut already_settled = 0_u64;
+        let scan = shenko_store::timing::Phase::new("node.recovery.admissions");
+        let result = node.visit_committed_admissions(after, |index, grant| {
+            checkpoint()?;
+            visited += 1;
             if grant.admission.subject_id != snapshot.identity.agent_id {
                 skipped = true;
                 return Ok(());
             }
             let current_branch = grant.admission.branch_id.0 == snapshot.identity.branch_id.0;
-            let outcome = match store.settled_control_recovery(&grant)? {
-                Some(outcome) => outcome,
+            let settled_outcome = store.settled_control_recovery(&grant)?;
+            checkpoint()?;
+            let outcome = match settled_outcome {
+                Some(outcome) => {
+                    already_settled += 1;
+                    outcome
+                }
                 // follower 不接管旧计划，也不把当前分支的债务当成终局。
                 // 已持久化的同一笔债务留给当选者复核，避免反复读取整份闭包。
                 None if !allow_preparation && current_branch && store.control_reconciliation_retained(&grant)? => {
@@ -238,7 +251,11 @@ impl RuntimeAuthority {
                 }
             }
             Ok(())
-        })?;
+        });
+        drop(scan);
+        tracing::debug!(after, visited, already_settled, failed = result.is_err(), "control recovery admission scan finished");
+        result?;
+        checkpoint()?;
         if let Some((index, grant_id)) = settled {
             store.record_control_recovery_progress(index, &grant_id)?;
         }
@@ -246,7 +263,10 @@ impl RuntimeAuthority {
         let mut local_preparation = false;
         if unresolved.is_none() && owns_current_branch && !self.active.load(Ordering::Acquire) {
             tracing::debug!("control recovery resuming prepared step commits");
-            let prepared = store.resume_prepared_step_commits(snapshot.identity.agent_id)?;
+            checkpoint()?;
+            let prepared = measure("node.recovery.prepared", || {
+                store.resume_prepared_step_commits(snapshot.identity.agent_id, checkpoint)
+            })?;
             tracing::debug!(applied = prepared.applied, superseded = prepared.superseded, unresolved = prepared.unresolved.len(),
                 "control recovery prepared step commits processed");
             if let Some(debt) = prepared.unresolved.into_iter().next() {
@@ -254,6 +274,7 @@ impl RuntimeAuthority {
                 unresolved = Some(debt.grant_id.unwrap_or_else(|| format!("prepared:{}", debt.action_id)));
             }
         }
+        checkpoint()?;
         if let Some(grant_id) = unresolved.filter(|_| owns_current_branch) {
             if let Some(component) = snapshot.component.as_ref() {
                 node.relinquish_component_if_current(component,
