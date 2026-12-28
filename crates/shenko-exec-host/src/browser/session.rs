@@ -224,20 +224,22 @@ impl BrowserProvider {
             .open_tab(&session, &url, group)
             .await
             .context("open the first browser tab")?;
+        // 在最后一次可取消等待结束后才发布，取消时仍由局部 session 释放进程和 writer。
+        let mut facts = self.session_facts(&session).await?;
+        facts.notes.extend(found.notes);
+        facts.notes.extend(startup_notes);
+        if let Some(error) = navigation.and_then(|outcome| outcome.error_text) {
+            facts.notes.push(format!("the session is open, but {url} did not load: {error}"));
+        }
         {
             let mut state = self.state();
             state.sessions.insert(session_id, Arc::clone(&session));
             if let Some(record) = record
                 && let Some(identity) = state.identities.get_mut(&profile_id)
             {
+                facts.writer_owner = writer_facts(&record);
                 identity.writer = Some(record);
             }
-        }
-        let mut facts = self.session_facts(&session).await?;
-        facts.notes.extend(found.notes);
-        facts.notes.extend(startup_notes);
-        if let Some(error) = navigation.and_then(|outcome| outcome.error_text) {
-            facts.notes.push(format!("the session is open, but {url} did not load: {error}"));
         }
         Ok(facts)
     }

@@ -794,6 +794,76 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn competing_subject_memory_saves_isolate_the_second_supersession() -> Result<()> {
+    use shenko_types::{ids::EntityId, subject::*};
+    let (_dir, store, agent) = initialized_subject();
+    let enqueue = |text: &[u8], supersedes_entry_id| -> Result<EntityId> {
+        let (head, planned) = store.load_subject(agent)?;
+        let result = recorded_result(&store, &head, planned)?;
+        let next = EntityId::new();
+        let mut step = committed_candidate(&store, result, next);
+        let digest = &step.decision_ref.as_ref().unwrap().digest;
+        let mut decision: StepDecision = serde_json::from_slice(&store.cas.read_object(digest)?)?;
+        let intent_id = EntityId::new();
+        let content = store
+            .cas
+            .seal_object(text, "text/plain", "memory", "text", 1)?;
+        decision.memory_intents = vec![MemoryIntent {
+            intent_id,
+            kind: MemoryIntentKind::Save,
+            scope: "subject".into(),
+            content_ref: Some(content.object),
+            supersedes_entry_id,
+            knowledge_kind: None,
+            applicability: None,
+            sources: Vec::new(),
+        }];
+        let sealed = store.cas.seal_object(
+            &serde_json::to_vec(&decision)?,
+            "application/json",
+            "decisions",
+            "StepDecision",
+            8,
+        )?;
+        step.decision_ref = Some(sealed.object);
+        store.commit_step_and_advance_head(&step, &head, next)?;
+        Ok(intent_id)
+    };
+
+    store.start_subject_dispatcher()?;
+    let original = enqueue(b"original", None)?;
+    assert_eq!(store.settle_subject_memory()?, 1);
+    // 分两步提交以固定队列顺序，等两条意图都就绪后再结算。
+    let first = enqueue(b"first", Some(original))?;
+    let second = enqueue(b"second", Some(original))?;
+    for id in [first, second] {
+        assert_eq!(store.committed_intent(id)?.unwrap().state, "ready");
+    }
+    assert_eq!(store.settle_subject_memory()?, 1);
+    assert_eq!(
+        store.memory_entry(original)?.unwrap().superseded_by,
+        Some(first)
+    );
+    assert_eq!(
+        store.memory_entry(first)?.unwrap().supersedes,
+        Some(original)
+    );
+    assert_eq!(store.committed_intent(first)?.unwrap().state, "settled");
+    assert!(store.memory_entry(second)?.is_none());
+    let blocked = store.committed_intent(second)?.unwrap();
+    let failed = store.memory_intent(second)?.unwrap().record;
+    let reason = "memory entry was already superseded by another fact";
+    assert_eq!(blocked.state, "blocked");
+    assert_eq!(blocked.result_ref.as_deref(), Some(reason));
+    assert_eq!(failed.state, "failed");
+    assert_eq!(failed.reason.as_deref(), Some(reason));
+    for _ in 0..3 {
+        assert_eq!(store.settle_subject_memory()?, 0);
+    }
+    Ok(())
+}
+
 /// One unusable subject memory intent does not wedge the whole batch.
 ///
 /// The subject's memory settler owns the `save` operation. A ready intent
@@ -5730,6 +5800,87 @@ fn a_superseded_plan_is_dropped_and_never_blocks_its_action_or_the_next_start() 
     assert_eq!((recovery.applied, recovery.superseded, recovery.unresolved.len()), (0, 1, 0));
     assert_eq!(prepared(&position)?, 0);
     assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.superseded, 0);
+    Ok(())
+}
+
+#[test]
+fn canonical_native_interrupt_wait_recovers_chosen_result_and_preserves_late_evidence() -> Result<()> {
+    use shenko_store::{ControlRecoveryOutcome, child::NativeDispatchTransition};
+    use shenko_types::{evidence::EvidenceReceipt, ids::EntityId,
+        operation::{EffectStatus, OperationOutcome, OperationState}, task::{TaskOutcome, TaskState}};
+
+    // 分别经过已选定日志和本地准备记录重开。前者还穿插真实迟到 E1。
+    for learned in [true, false] {
+        let fixture = NativeT2Fixture::new(true)?;
+        let child = fixture.child.as_ref().context("ordinary child")?;
+        let id = child.task.task_id;
+        let (op, attempt) = arm_dispatch_operation(&fixture.store, &child.invocation, "lost-call", child.operation_id);
+        assert_eq!(fixture.store.commit_native_dispatch(&child.invocation, op, attempt)?, NativeDispatchTransition::Won);
+        let (parent_op, parent_e1) = native_t2_evidence(&fixture.store, &fixture.parent)?;
+        assert!(fixture.store.complete_native_task(&fixture.parent, &parent_op)?.is_none());
+        let parent = fixture.parent.task.task_id;
+        assert!(matches!(fixture.store.external_task(parent)?.state, TaskState::Completing { outcome_ref }
+            if outcome_ref == parent_e1.raw_ref));
+        fixture.state.lock().lose_reply = true;
+        let error = fixture.store.interrupt_native_wait(&fixture.store.external_task(id)?,
+            &fixture.store.external_operation(op)?, "tool deadline").expect_err("chosen interruption reply lost");
+        assert!(format!("{error:#}").contains("fixture lost chosen T2 reply"));
+        let chosen = fixture.chosen()?;
+        let objects = fixture.store.admission_objects(&chosen.admission.payload_ref)?;
+        let unknown = fixture.store.external_operation_evidence(op)?.pop().context("local interruption")?;
+        assert_eq!(fixture.store.external_attempt(attempt)?.final_receipt_id, None);
+        assert_eq!(fixture.store.external_operation(op)?.outcome, None);
+        assert_eq!(fixture.store.external_operation(op)?.effect_status, EffectStatus::Unknown);
+        assert!(fixture.store.native_task_result(id)?.is_none());
+        assert!(fixture.store.finish_native_completing(parent)?.is_none());
+        let reopened = fixture.reopen()?;
+        let late_id = EntityId::new();
+        if learned {
+            // 在选定与应用之间，原工具的成功回执只能推进操作，不得改写已选定的任务结果。
+            let raw = reopened.cas.seal_object(br#"{"status":"succeeded"}"#, "application/json",
+                "native-t2-test", "late", 1)?.object;
+            let late = EvidenceReceipt {
+                receipt_id: late_id, raw_ref: raw.clone(), normalized_ref: Some(raw),
+                source_id: "native-t2-test".into(), source_event_key: Some(format!("late:{attempt}")),
+                observed_at: Some(chrono::Utc::now()), ..unknown.clone()
+            };
+            reopened.record_external_evidence(op, attempt, late, Some(OperationOutcome::Succeeded), EffectStatus::Complete)?;
+            // 已选定的 revision 不允许第二次排序。直接使用原 grant 恢复。
+            fixture.state.lock().fail_before_choose = true;
+            assert_eq!(reopened.recover_control_admission(&chosen, &objects, true)?, ControlRecoveryOutcome::RecoveredCanonical);
+            assert!(std::mem::take(&mut fixture.state.lock().fail_before_choose));
+            let actual = reopened.external_operation(op)?;
+            assert_eq!(actual.state, OperationState::Resolved);
+            assert_eq!(actual.outcome, Some(OperationOutcome::Succeeded));
+            assert_eq!(actual.effect_status, EffectStatus::Complete);
+            assert!(!actual.outcome_conflict);
+            assert_eq!(reopened.external_attempt(attempt)?.final_receipt_id, Some(late_id));
+            assert_eq!(reopened.external_operation_evidence(op)?.len(), 2);
+        } else {
+            let recovery = reopened.resume_prepared_step_commits(fixture.agent)?;
+            assert_eq!(recovery.applied, 1);
+            assert!(recovery.unresolved.is_empty());
+            assert_eq!(reopened.external_operation(op)?.state, OperationState::Reconciling);
+            assert_eq!(reopened.reconciliation_cases_for_operation(op)?.len(), 1);
+        }
+        assert_eq!(reopened.recover_control_admission(&chosen, &[], true)?, ControlRecoveryOutcome::Applied);
+        assert_eq!(reopened.resume_prepared_step_commits(fixture.agent)?.applied, 0);
+        let interrupted = reopened.native_task_result(id)?.context("recovered interruption")?;
+        assert_eq!(interrupted.outcome, TaskOutcome::Interrupted);
+        assert_eq!(interrupted.receipt_id, unknown.receipt_id);
+        assert_eq!(interrupted.evidence_ref, unknown.raw_ref);
+        assert_eq!(reopened.external_evidence(unknown.receipt_id)?, unknown);
+        assert_eq!(reopened.external_operation_attempts(op)?.len(), 1);
+        reopened.activate_runtime_authority(&reopened.load_subject(fixture.agent)?.0)?;
+        reopened.start_subject_dispatcher()?;
+        let delivered = reopened.finish_native_completing(parent)?.context("unblocked parent")?;
+        assert_eq!(delivered.evidence_ref, parent_e1.raw_ref);
+        assert_eq!(delivered.receipt_id, parent_e1.receipt_id);
+        assert_eq!(reopened.finish_native_completing(parent)?, Some(delivered));
+        let conn = rusqlite::Connection::open(fixture.dir.join("head.db"))?;
+        assert_eq!(conn.query_row("SELECT count(*) FROM task_results", [], |row| row.get::<_, i64>(0))?, 2);
+        assert_eq!(conn.query_row("SELECT count(*) FROM inbox_events WHERE kind='task_result'", [], |row| row.get::<_, i64>(0))?, 2);
+    }
     Ok(())
 }
 

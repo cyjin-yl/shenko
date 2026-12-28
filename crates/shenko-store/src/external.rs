@@ -1169,7 +1169,10 @@ impl Store {
             op.outcome = None;
             op.effect_status = EffectStatus::Unknown;
             att.dispatch_stage = AttemptDispatchStage::Unknown;
-            att.final_receipt_id = Some(ev.receipt_id);
+            // 本地等待的回执属于任务，不能占用提供者的检查点或首份回执。
+            if !crate::child::local_wait_receipt(&ev) {
+                att.final_receipt_id = Some(ev.receipt_id);
+            }
         }
         // An operation that just became (or stayed) reconciling has a durable
         // reconciliation case: the uncertainty is a fact with its own
