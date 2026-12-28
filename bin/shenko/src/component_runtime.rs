@@ -59,10 +59,27 @@ impl std::fmt::Display for SelectionCancelled {
 }
 impl std::error::Error for SelectionCancelled {}
 
+pub(crate) fn check_selection(cancel: &CancellationToken) -> Result<()> {
+    if cancel.is_cancelled() { return Err(SelectionCancelled.into()); }
+    Ok(())
+}
+
+fn cancelled_selection(error: &anyhow::Error) -> bool {
+    // 收回时若 Store 另有写入失败，不能把整条错误链当作正常取消。
+    error.is::<SelectionCancelled>() && !crate::runtime_authority::has_storage_failure(error)
+}
+
+pub(crate) async fn join_heartbeat(heartbeat: tokio::task::JoinHandle<Result<()>>) -> Result<()> {
+    let result = heartbeat.await.map_err(anyhow::Error::from).and_then(std::convert::identity);
+    tracing::info!(failed = result.is_err(), "runtime observation worker joined");
+    result
+}
+
 async fn join_stopped_selection(selection: tokio::task::JoinHandle<Result<SelectedAuthority>>) -> Result<()> {
+    let _join = shenko_store::timing::Span::new("node.selection.join");
     match selection.await.context("primary selection worker failed to join")? {
         Ok(_) => Ok(()),
-        Err(error) if error.is::<SelectionCancelled>() => Ok(()),
+        Err(error) if cancelled_selection(&error) => Ok(()),
         Err(error) => Err(error),
     }
 }
@@ -77,8 +94,7 @@ fn spawn_heartbeat(
 ) -> tokio::task::JoinHandle<Result<()>> {
     // 在 spawn 前取得守卫，即使任务从未被轮询也要撤销运行。观测过期本身不会撤销执行权。
     let stop_runtime_on_exit = runtime.clone().drop_guard();
-    tokio::spawn(async move {
-        let _stop_runtime_on_exit = stop_runtime_on_exit;
+    let renew = async move {
         while !stop.is_cancelled() {
             let deadline = observed + COMPONENT_RENEWAL_WINDOW;
             ensure!(Instant::now() < deadline, "runtime observation renewal deadline elapsed");
@@ -123,6 +139,15 @@ fn spawn_heartbeat(
             }
         }
         Ok(())
+    };
+    tokio::spawn(async move {
+        let result: Result<()> = renew.await;
+        drop(stop_runtime_on_exit);
+        match &result {
+            Ok(()) => tracing::info!(%runtime_id, "runtime observation worker returned"),
+            Err(error) => tracing::error!(%runtime_id, error = format!("{error:#}"), "runtime observation worker returned"),
+        }
+        result
     })
 }
 
@@ -188,11 +213,10 @@ pub async fn establish_runtime(
                     }
                     selected => selected,
                 };
-                let authority = crate::runtime_authority::RuntimeAuthority::attach(
-                    &data_dir,
-                    &store,
-                    runtime_cancel,
-                )?;
+                check_selection(&selection_cancel)?;
+                let authority = shenko_store::timing::measure("node.selection.attach", || {
+                    crate::runtime_authority::RuntimeAuthority::attach(&data_dir, &store, runtime_cancel)
+                })?;
                 // Factual learned results may materialize on a follower.
                 // Only a selected runtime may resume unchosen local preparation.
                 let forked = if selected.is_ok() {
@@ -224,7 +248,7 @@ pub async fn establish_runtime(
         };
         match result {
             Ok(selected) => break Ok(Some(selected)),
-            Err(error) if cancel.is_cancelled() && error.is::<SelectionCancelled>() => break Ok(None),
+            Err(error) if cancel.is_cancelled() && cancelled_selection(&error) => break Ok(None),
             Err(error)
                 if error.downcast_ref::<PrimaryNotSelected>().is_some()
                     || error.downcast_ref::<ComponentUnavailable>().is_some()
@@ -272,11 +296,7 @@ pub async fn establish_runtime(
         });
     }
     heartbeat_cancel.cancel();
-    let joined = heartbeat
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(std::convert::identity)
-        .map_err(crate::runtime_authority::observation_failure);
+    let joined = join_heartbeat(heartbeat).await.map_err(crate::runtime_authority::observation_failure);
     match selected {
         Err(error) => Err(match joined {
             Ok(()) => error,
