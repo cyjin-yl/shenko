@@ -1386,7 +1386,15 @@ impl Store {
                 };
                 // The dedicated subject binding was checked above, including
                 // the sealed bytes. It intentionally has no library sidecar.
-                Store::write_memory_entry(&tx, &entry, Some(id), seq)?;
+                if let Err(error) = Store::write_memory_entry(&tx, &entry, Some(id), seq) {
+                    match error {
+                        ShenkoError::Conflict(reason) | ShenkoError::NotFound(reason) => {
+                            self.isolate_subject_memory_intent(&tx, id, revision, seq, &reason)?;
+                            continue;
+                        }
+                        other => return Err(other.into()),
+                    }
+                }
                 ensure!(tx.execute(
                     "UPDATE subject_intents SET state='settled',owner=?2,revision=revision+1,updated_seq=?3,result_ref=?4
                      WHERE intent_id=?1 AND state='ready' AND revision=?5",
