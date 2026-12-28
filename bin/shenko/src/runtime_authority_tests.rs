@@ -153,7 +153,7 @@ fn pending(store: &Store, agent: EntityId, owner: Option<EntityId>) -> Result<(T
 /// it does not replace authority with a mock. BeforeNativeArmOrder reproduces
 /// a sibling claim after the arm's Store preparation but before its choice.
 #[derive(Clone, Copy)]
-enum PausePoint { BeforeNativeArmOrder(EntityId), AfterSubjectArmOrder, AfterDispatchOrder, AfterOrder, AfterAcquire }
+enum PausePoint { BeforeNativeArmOrder(EntityId), AfterSubjectArmOrder, AfterDispatchOrder, LocalPark(EntityId), AfterOrder, AfterAcquire }
 struct PauseAuthority {
     inner: Arc<RuntimeAuthority>,
     point: PausePoint,
@@ -189,6 +189,12 @@ impl CommitAuthorityProvider for PauseAuthority {
         {
             self.pause()?;
         }
+        if let PausePoint::LocalPark(task) = self.point
+            && admission.conflict_key.starts_with(&format!("task/{task}/park/"))
+        {
+            assert!(grant.is_none());
+            self.pause()?;
+        }
         if matches!(self.point, PausePoint::AfterOrder) && grant.is_some() { self.pause()?; }
         Ok(grant)
     }
@@ -214,6 +220,72 @@ fn pausing(store: &Store, runtime: Arc<RuntimeAuthority>, point: PausePoint)
     store.attach_commit_authority(Arc::new(PauseAuthority { inner: runtime, point,
         once: AtomicBool::new(true), reached, release: Mutex::new(proceed) }))?;
     Ok((observed, release))
+}
+
+#[test]
+fn dispatcher_park_replans_only_before_local_order() -> Result<()> {
+    for isolated in [false, true] {
+        let (fixture, store, agent) = Fixture::seeded()?;
+        let cancel = CancellationToken::new();
+        observe_fixture_model(&fixture.0, &store)?;
+        crate::node_sync::establish_primary(&fixture.0, &store, &cancel)?.context("fixture primary")?;
+        if isolated {
+            // 先建立成员配置，再让实际 Node 与 Store 共同切到隔离分支。
+            let mut node = crate::node_sync::open_node(&fixture.0, &store)?;
+            node.campaign()?;
+            let identity = node.local_identity()?.context("fixture identity")?;
+            let branch = EntityId::new();
+            node.open_availability_branch(branch, Some(agent), "isolated fixture")?;
+            drop(node);
+            crate::runtime_branches::fork_availability_branch(&fixture.0, &store, branch, "isolated fixture", &identity)?;
+        }
+        let authority = RuntimeAuthority::attach(&fixture.0, &store, cancel.clone())?;
+        authority.recover_before_consumers()?;
+        authority.activate()?;
+        store.start_subject_dispatcher()?;
+        let (parent, event) = pending(&store, agent, None)?;
+        store.admit_native_task(&parent, &event)?;
+        let (child, event) = pending(&store, agent, Some(parent.task_id))?;
+        store.admit_native_task(&child, &event)?;
+        let claim = store.claim_native_task(parent.task_id, parent.implementation_ref, false)?.context("parent claim")?;
+        let point = if isolated { PausePoint::LocalPark(child.task_id) } else { PausePoint::AfterOrder };
+        let (entered, release) = pausing(&store, authority.clone(), point)?;
+        let service = Arc::new(shenko_subject::NativeChildService::new(store.clone(), claim.software_generation.clone()));
+        let stop = CancellationToken::new();
+        tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let dispatch = shenko_subject::dispatch::run_committed_dispatcher(
+                store.clone(), service, agent, None, cancel.clone(), stop.clone(), || true);
+            let advance = async {
+                tokio::task::spawn_blocking(move || entered.recv_timeout(Duration::from_secs(20))).await??;
+                assert!(store.park_native_task(parent.task_id, claim.task.record_revision, "reconciling", "parent moved", true)?);
+                release.send(())?;
+                while !cancel.is_cancelled() && store.external_task(child.task_id)?.record_revision == child.record_revision {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                stop.cancel();
+                anyhow::Ok(())
+            };
+            tokio::time::timeout(Duration::from_secs(30), async { tokio::try_join!(dispatch, advance) }).await??;
+            anyhow::Ok(())
+        })?;
+        let grants = crate::node_sync::open_node(&fixture.0, &store)?.committed_admissions(0)?;
+        let park = grants.iter().find(|g| g.admission.conflict_key.starts_with(&format!("task/{}/park/", child.task_id)));
+        let current = store.external_task(child.task_id)?;
+        if isolated {
+            assert!(park.is_none() && !cancel.is_cancelled());
+            assert_eq!(current.record_revision, child.record_revision.next());
+            assert_eq!(shenko_store::child::park_reason(&current), Some("handler_unavailable"));
+            authority.finish_result(Ok(()))?;
+        } else {
+            let grant = park.context("missing chosen park")?;
+            assert!(cancel.is_cancelled() && requires_reconstruction(&authority.finish_result(Ok(())).unwrap_err()));
+            assert!(!store.control_admission_applied_here(&grant.admission)?);
+            assert_eq!(current.record_revision, child.record_revision);
+        }
+        assert!(store.recent_runtime_errors(agent, 10)?.iter().all(|e| e.kind.as_deref() != Some("native_dispatcher")));
+        assert!(store.external_operation_attempts(claim.operation_id)?.is_empty());
+    }
+    Ok(())
 }
 
 /// Deterministic output goes through the real parser and S1 preparation. This

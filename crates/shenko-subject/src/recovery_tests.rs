@@ -7267,11 +7267,16 @@ async fn dispatcher_reports_unconfirmed_native_park_when_replanning_is_exhausted
     race_native_park(ParkRace::Exhausted).await
 }
 
+#[tokio::test]
+async fn dispatcher_reconciles_local_completion_after_frozen_ancestor_moves() -> anyhow::Result<()> {
+    race_native_park(ParkRace::LocalCompletion).await
+}
+
 #[derive(Clone, Copy, PartialEq)]
-enum ParkRace { Head, Claim, Ancestor, Exhausted }
+enum ParkRace { Head, Claim, Ancestor, Exhausted, LocalCompletion }
 
 impl ParkRace {
-    fn at_ordering(self) -> bool { matches!(self, Self::Ancestor | Self::Exhausted) }
+    fn at_ordering(self) -> bool { matches!(self, Self::Ancestor | Self::Exhausted | Self::LocalCompletion) }
 }
 
 async fn race_native_park(race: ParkRace) -> anyhow::Result<()> {
@@ -7330,6 +7335,12 @@ async fn race_native_park(race: ParkRace) -> anyhow::Result<()> {
             }
             if admission.conflict_key.contains("/complete/") {
                 completions.push(admission.clone());
+                if completions.len() == 2 && self.race == ParkRace::LocalCompletion {
+                    // 隔离分支仅在 Store 事务中排序。放行父任务写入，再返回无 grant 的许可。
+                    drop(completions);
+                    self.interleave()?;
+                    return Ok(None);
+                }
                 if completions.len() <= 2 {
                     return Err(admission_superseded("ancestor revision was consumed"));
                 }
@@ -7346,7 +7357,7 @@ async fn race_native_park(race: ParkRace) -> anyhow::Result<()> {
         }
     }
 
-    let (_dir, store, agent) = fixture();
+    let (dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent)?;
     let service = Arc::new(crate::NativeChildService::new(store.clone(), subject.head.software_generation.clone()));
     service.install(Arc::new(GatedHandler { store: store.clone(), started: Default::default(),
@@ -7434,7 +7445,15 @@ async fn race_native_park(race: ParkRace) -> anyhow::Result<()> {
         return Ok(());
     }
     let ((), result) = outcome?;
-    if let Some(parent) = &parent {
+    if race == ParkRace::LocalCompletion {
+        let parent = parent.as_ref().unwrap();
+        let completions = source.completions.lock();
+        assert!(!store.control_admission_applied_here(&completions[1])?);
+        assert!(completions[1].required_unconsumed.contains(&format!("task/{}/revision/{}", parent.task_id, parent.record_revision.0)));
+        assert_eq!(parks.len(), 1);
+        assert!(parks[0].required_unconsumed.contains(&format!("task/{}/revision/{}", parent.task_id, parent.record_revision.next().0)));
+        assert!(store.recent_runtime_errors(agent, 10)?.iter().all(|e| e.kind.as_deref() != Some("native_dispatcher")));
+    } else if let Some(parent) = &parent {
         assert_eq!(parks.len(), 2);
         assert_eq!(parks[0].action_id, parks[1].action_id);
         for (park, revision) in parks.iter().zip([parent.record_revision, parent.record_revision.next()]) {
@@ -7454,6 +7473,19 @@ async fn race_native_park(race: ParkRace) -> anyhow::Result<()> {
     let receipts = store.external_operation_evidence(result.operation_id)?;
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0].receipt_id, result.receipt_id);
+    if race == ParkRace::LocalCompletion {
+        assert_eq!(completions[1].attempt_id, completions[2].attempt_id);
+        assert_eq!(completions[1].operation_id, Some(result.operation_id));
+        drop(completions);
+        drop(parks);
+        let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
+        reopened.attach_commit_authority(source.clone())?;
+        let recovery = reopened.resume_prepared_step_commits(agent)?;
+        assert_eq!(recovery.applied, 0);
+        assert!(recovery.unresolved.is_empty());
+        assert_eq!(reopened.external_operation_attempts(result.operation_id)?.len(), 1);
+        assert_eq!(reopened.native_task_result(task)?.unwrap().receipt_id, result.receipt_id);
+    }
     Ok(())
 }
 

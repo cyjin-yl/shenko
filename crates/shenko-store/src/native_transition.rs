@@ -99,7 +99,7 @@ struct NativeT2Transition {
 }
 
 pub(crate) enum NativeApplyMode {
-    Current,
+    Current { fresh: bool },
     Prepared,
     Learned,
 }
@@ -717,12 +717,12 @@ impl Store {
         };
         let expected = position.expected_tasks.clone();
         let steps = position.expected_steps.clone();
-        let prepared = self.prepare_native_transition(&head, plan, position, evidence_fact)?;
+        let (prepared, fresh) = self.prepare_native_transition(&head, plan, position, evidence_fact)?;
         let authority = self.reserve_sealed_admission(prepared.admission, expected, steps)?;
         self.apply_native_transition(
             &prepared.transition_ref,
             &authority,
-            NativeApplyMode::Current,
+            NativeApplyMode::Current { fresh },
         )
     }
 
@@ -764,7 +764,7 @@ impl Store {
         plan: NativeT2Plan,
         mut position: crate::authority::AdmissionPosition,
         evidence_fact: Option<ObjectRef>,
-    ) -> Result<PreparedTransition, ShenkoError> {
+    ) -> Result<(PreparedTransition, bool), ShenkoError> {
         position.aliases.sort();
         position.aliases.dedup();
         position.reads.sort();
@@ -776,7 +776,7 @@ impl Store {
         });
         let input_digest = plan.input_digest(head)?;
         if let Some(prepared) = self.prepared_transition(action_id, &input_digest)? {
-            return Ok(prepared);
+            return Ok((prepared, false));
         }
         // A direct completion proves the absence of ordinary owned children of
         // its target, so those owned task rows are part of its read scope.
@@ -803,7 +803,7 @@ impl Store {
             authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
             self.check_dispatch_owner(&tx)
                 .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
-            if let Some(prepared) = crate::control_transition::prepared_transition_at(&tx, action_id, &input_digest)? { return Ok(prepared); }
+            if let Some(prepared) = crate::control_transition::prepared_transition_at(&tx, action_id, &input_digest)? { return Ok((prepared, false)); }
             // The local execution guard is checked in this transaction, outside
             // the shared read set. A follower never copies dispatcher ownership.
             let input = RowTransitionInput { action_id, input_digest: input_digest.clone(), head };
@@ -843,7 +843,7 @@ impl Store {
                 .map_err(storage_error)?;
             self.record_subject_commit(&tx, result_commit, 1)?;
             crate::timing::measure("sqlite.commit", || tx.commit()).map_err(commit_error)?;
-            Ok(PreparedTransition { admission, transition_ref })
+            Ok((PreparedTransition { admission, transition_ref }, true))
         }, |error| matches!(error, ShenkoError::Storage(_)))
     }
 
@@ -1021,12 +1021,35 @@ impl Store {
                     .map_err(storage_error)?;
                 match mode {
                     NativeApplyMode::Learned => authority.check_materialization(&tx)?,
-                    NativeApplyMode::Current => {
-                        authority.check(
-                            &tx,
-                            self.capabilities.incarnation,
-                            Some(admission.subject_id),
-                        )?;
+                    NativeApplyMode::Current { fresh } => {
+                        let plan = &transition.plan;
+                        // 中断等待允许迟到的 E1，不能按已有确定结果的结算处理。
+                        let local_settlement = fresh && authority.grant().is_none()
+                            && matches!(plan.phase, NativeT2Phase::Complete { .. } | NativeT2Phase::Finish);
+                        let checked = authority.check_read_set(
+                            &tx, self.capabilities.incarnation, Some(admission.subject_id),
+                            local_settlement.then_some(plan.task.task_id),
+                        );
+                        if local_settlement
+                            && let Err(change @ ShenkoError::ControlPreparationChanged { .. }) = checked
+                        {
+                            // 仅释放本次准备，原 claim 交回停放，Completing 等下轮 finish。
+                            self.check_dispatch_owner(&tx)
+                                .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
+                            crate::child::ensure_owner_active(&tx, &plan.task, &transition.rows.original_head)
+                                .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
+                            crate::native_evidence::verify_accepted_evidence(
+                                &tx, &plan.evidence, &plan.operation, &plan.attempt,
+                            )?;
+                            let deleted = tx.execute(
+                                "DELETE FROM control_prepared_transitions WHERE action_id=?1 AND admission=?2 AND transition_ref=?3",
+                                params![admission.action_id.to_string(), serde_json::to_string(admission)?, serde_json::to_string(reference)?],
+                            ).map_err(storage_error)?;
+                            if deleted != 1 { return Err(conflict("local T2 preparation changed")); }
+                            crate::timing::measure("sqlite.commit", || tx.commit()).map_err(commit_error)?;
+                            return Err(change);
+                        }
+                        checked?;
                         self.check_dispatch_owner(&tx)
                             .map_err(|error| source_error(error, NativeErrorDomain::T2))?;
                     }

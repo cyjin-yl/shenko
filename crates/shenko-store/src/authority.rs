@@ -297,6 +297,15 @@ impl AuthorityReservation {
     pub(crate) fn check(
         &self, conn: &Connection, incarnation: EntityId, subject: Option<EntityId>,
     ) -> Result<(), ShenkoError> {
+        self.check_read_set(conn, incarnation, subject, None)
+    }
+
+    /// 仅对当前原生动作显式允许识别尚未在本地排序的祖先推进。
+    /// 即使只变了祖先，也必须拒绝原写入，由调用点处置自己的准备记录。
+    pub(crate) fn check_read_set(
+        &self, conn: &Connection, incarnation: EntityId, subject: Option<EntityId>,
+        local_target: Option<EntityId>,
+    ) -> Result<(), ShenkoError> {
         let required: Option<String> = conn.query_row(
             "SELECT source_id FROM commit_authority_policy WHERE singleton=1", [], |r| r.get(0),
         ).optional().map_err(storage_error)?;
@@ -336,17 +345,27 @@ impl AuthorityReservation {
         {
             return Err(authority_fenced("the ordered action no longer names this Store predecessor"));
         }
+        let mut ancestor_change = None;
         for expected in &self.expected_tasks {
             let raw: String = conn.query_row("SELECT data FROM tasks WHERE task_id=?1",
                 [expected.task_id.to_string()], |row| row.get(0)).map_err(storage_error)?;
             let current: TaskRecord = serde_json::from_str(&raw)?;
             if serde_json::to_value(&current)? != serde_json::to_value(expected)? {
-                // 只有准备事务通过 with_read_conditions 持有尚未排序的读集。
-                // 已提交给授权源的计划（包括没有 grant 的隔离分支）必须严格拒绝。
-                if self.admission.is_none() && self.grant.is_none() && !self.recovery
+                if self.grant.is_none() && !self.recovery
                     && let Some(change) = crate::control_predecessor::task_preparation_change(head.agent_id, expected, &current)
                 {
-                    return Err(change);
+                    let Some(admission) = &self.admission else { return Err(change); };
+                    // 隔离分支由当前事务排序。只接受读依赖中仍有效的同一祖先，
+                    // 继续核对其余读集，不能掩盖目标变更、取消或已落盘的动作。
+                    if let Some(target) = local_target
+                        && self.expected_tasks.first().is_some_and(|task| task.task_id == target)
+                        && expected.task_id != target && !current.is_terminal() && current.abort_request.is_none()
+                        && admission.required_unconsumed.contains(&task_revision_position(expected))
+                        && !admission_materialized(conn, admission)? && !admission_applied(conn, admission)?
+                    {
+                        ancestor_change = Some(change);
+                        continue;
+                    }
                 }
                 return Err(ShenkoError::conflict(FROZEN_TASK_CHANGED));
             }
@@ -358,6 +377,7 @@ impl AuthorityReservation {
                 return Err(ShenkoError::conflict("subject step changed after its authority plan was frozen"));
             }
         }
+        if let Some(change) = ancestor_change { return Err(change); }
         Ok(())
     }
 
