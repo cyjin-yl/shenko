@@ -1623,3 +1623,82 @@ fn self_owned_subject_root_admission_commits_without_duplicate_identity() -> Res
     assert!(authority.recovery_required().is_none());
     Ok(())
 }
+
+#[test]
+fn heartbeat_renews_while_dispatcher_validation_reads_cold_cas() -> Result<()> {
+    use shenko_node::{ModelEligibility, ModelUsabilityEvidence, ModelUsabilityOutcome, ModelUsabilitySource};
+    use std::time::Instant;
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let (head, step, next) = prepared_fixture_step(&store, agent)?;
+    let decision_ref = step.decision_ref.clone().context("decision ref")?;
+    store.commit_step_and_advance_head(&step, &head, next)?;
+
+    // Block the real CAS decision read used by dispatcher obligation
+    // validation until this test releases it.
+    let path = store.cas.verified_object_path(&decision_ref)?;
+    let bytes = store.cas.read_object(&decision_ref.digest)?;
+    std::fs::remove_file(&path)?;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || -> Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).open(&writer_path)?;
+        entered_tx.send(())?;
+        release_rx.recv()?;
+        file.write_all(&bytes)?;
+        Ok(())
+    });
+
+    let profile = shenko_seed::ModelProfile {
+        provider: Some("fixture".into()), model: Some("fixture-model".into()),
+        configured: true, capacity: shenko_seed::ModelCapacity::Unprobed,
+    };
+    let profile_digest = Digest::blake3(&serde_json::to_vec(&profile)?);
+    let mut eligibility = ModelEligibility::default();
+    let now = chrono::Utc::now();
+    eligibility.observe(profile_digest, ModelUsabilityOutcome::Available, ModelUsabilityEvidence {
+        evidence_digest: Digest::blake3(b"fixture-evidence"),
+        source: ModelUsabilitySource::CapabilityProbe,
+        observed_at: now - chrono::Duration::seconds(1),
+        valid_until: now + chrono::Duration::minutes(15),
+    })?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let cancel = CancellationToken::new();
+    let selection = runtime.block_on(crate::node_sync::establish_runtime(
+        &fixture.0, &store, &cancel, EntityId::new(), &profile,
+        Arc::new(parking_lot::RwLock::new(eligibility)), std::future::pending(),
+    ))?;
+    let (authority, heartbeat) = match selection {
+        crate::node_sync::RuntimeSelection::Selected { authority, heartbeat, .. } => (authority, heartbeat),
+        _ => anyhow::bail!("fixture runtime was not selected"),
+    };
+    authority.activate()?;
+
+    let dispatcher_store = Arc::clone(&store);
+    let dispatcher = std::thread::spawn(move || dispatcher_store.start_subject_dispatcher());
+    entered_rx.recv_timeout(Duration::from_secs(10))
+        .context("dispatcher validation did not reach the CAS read")?;
+    let observation = || -> Result<String> {
+        let conn = rusqlite::Connection::open(fixture.0.join("node").join("node.sqlite3"))?;
+        conn.busy_timeout(Duration::from_secs(1))?;
+        Ok(conn.query_row("SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))?)
+    };
+    let before = observation()?;
+    let mut renewed = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if observation()? != before { renewed = true; break; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    release_tx.send(())?;
+    writer.join().map_err(|_| anyhow::anyhow!("fifo writer panicked"))??;
+    dispatcher.join().map_err(|_| anyhow::anyhow!("dispatcher panicked"))??;
+    cancel.cancel();
+    let joined = runtime.block_on(heartbeat).map_err(anyhow::Error::from).and_then(std::convert::identity);
+    assert!(renewed, "heartbeat did not renew during dispatcher validation");
+    joined?;
+    Ok(())
+}

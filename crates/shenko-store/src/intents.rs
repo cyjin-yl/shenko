@@ -188,6 +188,51 @@ pub struct CommittedPosition {
     pub step_id: EntityId,
 }
 
+/// CAS bytes preloaded while planning dispatcher recovery. The final write
+/// transaction only consumes these bytes, so no disk read happens under the
+/// installation permit.
+struct DispatcherObjectCache {
+    bytes: std::collections::HashMap<Digest, std::result::Result<Vec<u8>, String>>,
+}
+
+impl DispatcherObjectCache {
+    fn read_verified(&self, object: &ObjectRef) -> Result<Vec<u8>> {
+        match self.bytes.get(&object.digest) {
+            Some(Ok(bytes)) if bytes.len() as u64 == object.bytes => Ok(bytes.clone()),
+            Some(Ok(_)) => anyhow::bail!("obligation recovery object does not match its sealed reference"),
+            Some(Err(error)) => anyhow::bail!("{error}"),
+            None => anyhow::bail!("obligation recovery object was not preloaded"),
+        }
+    }
+}
+
+struct SubjectDispatcherPlan {
+    rows: Vec<crate::cognition_archive::CognitionRow>,
+    old_steps: Vec<(SubjectStep, SubjectBranchHead, Option<StepDecision>)>,
+    cache: Option<DispatcherObjectCache>,
+}
+
+type DispatcherSnapshot = (Vec<crate::cognition_archive::CognitionRow>, Vec<(String, String)>);
+
+/// Inbox events are append-only evidence; obligation validation only asks
+/// whether a referenced origin event still exists. New messages arriving
+/// during the read-only validation therefore do not force another pass.
+fn dispatcher_recovery_unchanged(
+    planned: &[crate::cognition_archive::CognitionRow],
+    current: &[crate::cognition_archive::CognitionRow],
+) -> bool {
+    if !planned.iter().filter(|row| row.table != "inbox_events")
+        .eq(current.iter().filter(|row| row.table != "inbox_events"))
+    {
+        return false;
+    }
+    let current_events: std::collections::HashSet<&str> = current.iter()
+        .filter(|row| row.table == "inbox_events")
+        .map(|row| row.key.as_str()).collect();
+    planned.iter().filter(|row| row.table == "inbox_events")
+        .all(|row| current_events.contains(row.key.as_str()))
+}
+
 impl Store {
     pub fn subject_call_evidence(
         &self,
@@ -1059,43 +1104,159 @@ impl Store {
 
     /// Called once before releasing the recovered subject. Invalidates only
     /// dispatch authority; old callbacks can still enter EvidenceIngress.
+    ///
+    /// Obligation validation authenticates a CAS decision object for every
+    /// committed step. That read may take minutes on a cold disk, so it runs
+    /// on a read snapshot before the writer reservation and installation
+    /// permit are acquired. The final transaction re-reads only SQL rows to
+    /// prove the validated snapshot is still current, then writes.
     pub fn start_subject_dispatcher(&self) -> Result<()> {
-        let authority = self.reserve_authority()?;
-        authority.with_mutation(&self.ledger, || {
-            let mut c=self.ledger.conn.lock(); let tx=c.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            authority.check(&tx, self.capabilities.incarnation, None)?;
-            let old_steps = {
-                let mut q=tx.prepare("SELECT s.data,h.data FROM subject_steps s JOIN subject_branch_heads h ON s.branch_id=h.branch_id LEFT JOIN subject_intent_steps i ON i.step_id=s.step_id WHERE s.state='committed' AND i.step_id IS NULL ORDER BY s.updated_commit_seq")?;
-                q.query_map([],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-            for (step,head) in old_steps {
-                let step:SubjectStep=serde_json::from_str(&step)?; let head:SubjectBranchHead=serde_json::from_str(&head)?;
-                let decoded=step.decision_ref.as_ref().and_then(|o| self.cas.read_object(&o.digest).ok())
-                    .and_then(|bytes|serde_json::from_slice::<StepDecision>(&bytes).ok()).filter(|d|d.schema_version==3);
-                if let Some(decision)=decoded {
-                    self.enqueue_subject_intents(&tx,&head,&step,&decision,step.commit_ref.unwrap(),true)?;
-                } else {
-                    // Raw decision/receipt references remain rooted in the step.
-                    tx.execute("INSERT INTO subject_intent_steps VALUES(?1,'blocked: unreadable historical decision; preserve source and install migrator')",[step.step_id.to_string()])?;
+        let mut plan = self.subject_dispatcher_plan()?;
+        loop {
+            let authority = self.reserve_authority()?;
+            let applied = authority.with_mutation(&self.ledger, || -> Result<bool> {
+                let mut c = self.ledger.conn.lock();
+                let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                authority.check(&tx, self.capabilities.incarnation, None)?;
+                if !dispatcher_recovery_unchanged(&plan.rows, &self.obligation_recovery_rows(&tx)?) {
+                    // Another writer committed during the read-only validation.
+                    // Roll back and plan again against the new durable state.
+                    return Ok(false);
                 }
+                if !plan.old_steps.is_empty() {
+                    for (step, head, decoded) in &plan.old_steps {
+                        if let Some(decision) = decoded {
+                            let commit = step.commit_ref.context("historical committed step has no commit")?;
+                            self.enqueue_subject_intents(&tx, head, step, decision, commit, true)?;
+                        } else {
+                            // Raw decision/receipt references remain rooted in the step.
+                            tx.execute("INSERT INTO subject_intent_steps VALUES(?1,'blocked: unreadable historical decision; preserve source and install migrator')",[step.step_id.to_string()])?;
+                        }
+                    }
+                    // Validation must see the materialization rows the old
+                    // steps just added; every referenced CAS object was
+                    // preloaded by the read-only plan.
+                    let rows_after = self.obligation_recovery_rows(&tx)?;
+                    let cache = plan.cache.as_ref().context("dispatcher object cache missing")?;
+                    self.validate_obligation_rows_with(&rows_after, |object| cache.read_verified(object))?;
+                }
+                let seq = self.ledger.allocate_seq(&tx)?;
+                tx.execute("INSERT INTO subject_dispatch_owner VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET owner=excluded.owner",[self.capabilities.incarnation.to_string()])?;
+                // Publication T1 commits the claim WITH its armed operation and
+                // attempt, so `claimed` now implies an armed send: it becomes
+                // UNKNOWN until its existing E1 proves otherwise, and a crash never
+                // implies "not sent". A claimed row without an operation is a
+                // legacy record of the old split admission (claim committed, arm
+                // not): no attempt ever existed, so re-admitting it is safe.
+                // A dialogue claim is not dispatcher ownership: it records that
+                // the message reached a live endpoint's own durable inbox. The
+                // endpoint releases it, so a restart must not re-admit the same
+                // created message as an undelivered intent.
+                tx.execute("UPDATE subject_intents SET state=CASE WHEN EXISTS(SELECT 1 FROM operations o WHERE o.operation_id=subject_intents.intent_id) THEN 'unknown' ELSE 'ready' END, owner=NULL,revision=revision+1,updated_seq=?1 WHERE state='claimed' AND NOT (kind='dialogue' AND contract=?2)",params![seq.0 as i64, crate::child::CHILD_DIALOGUE_CONTRACT])?;
+                self.intent_log(&tx,CommitRef::new(self.ledger.ledger_id(),seq))?;
+                tx.commit()?;
+                Ok(true)
+            }, storage_failure)?;
+            if applied { return Ok(()); }
+            plan = self.subject_dispatcher_plan()?;
+        }
+    }
+
+    fn subject_dispatcher_plan(&self) -> Result<SubjectDispatcherPlan> {
+        let (rows, raw_steps) = match self.read_dispatcher_snapshot()? {
+            Some(snapshot) => snapshot,
+            None => {
+                let conn = self.ledger.conn.lock();
+                let rows = self.obligation_recovery_rows(&conn)?;
+                let raw_steps = self.subject_dispatcher_old_steps(&conn)?;
+                (rows, raw_steps)
             }
-            self.validate_obligation_recovery(&tx)?;
-            let seq=self.ledger.allocate_seq(&tx)?;
-            tx.execute("INSERT INTO subject_dispatch_owner VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET owner=excluded.owner",[self.capabilities.incarnation.to_string()])?;
-            // Publication T1 commits the claim WITH its armed operation and
-            // attempt, so `claimed` now implies an armed send: it becomes
-            // UNKNOWN until its existing E1 proves otherwise, and a crash never
-            // implies "not sent". A claimed row without an operation is a
-            // legacy record of the old split admission (claim committed, arm
-            // not): no attempt ever existed, so re-admitting it is safe.
-            // A dialogue claim is not dispatcher ownership: it records that
-            // the message reached a live endpoint's own durable inbox. The
-            // endpoint releases it, so a restart must not re-admit the same
-            // created message as an undelivered intent.
-            tx.execute("UPDATE subject_intents SET state=CASE WHEN EXISTS(SELECT 1 FROM operations o WHERE o.operation_id=subject_intents.intent_id) THEN 'unknown' ELSE 'ready' END, owner=NULL,revision=revision+1,updated_seq=?1 WHERE state='claimed' AND NOT (kind='dialogue' AND contract=?2)",params![seq.0 as i64, crate::child::CHILD_DIALOGUE_CONTRACT])?;
-            self.intent_log(&tx,CommitRef::new(self.ledger.ledger_id(),seq))?;
-            tx.commit()?; Ok(())
-        },storage_failure)
+        };
+        let mut old_steps = Vec::with_capacity(raw_steps.len());
+        for (step, head) in raw_steps {
+            let step: SubjectStep = serde_json::from_str(&step)?;
+            let head: SubjectBranchHead = serde_json::from_str(&head)?;
+            let decoded = step.decision_ref.as_ref()
+                .and_then(|o| self.cas.read_object(&o.digest).ok())
+                .and_then(|bytes| serde_json::from_slice::<StepDecision>(&bytes).ok())
+                .filter(|d| d.schema_version == 3);
+            old_steps.push((step, head, decoded));
+        }
+        let cache = if old_steps.is_empty() {
+            // Nothing is written before validation, so validate the snapshot
+            // now and hold no cache across the final write transaction.
+            self.validate_obligation_rows(&rows)?;
+            None
+        } else {
+            Some(self.dispatcher_object_cache(&rows)?)
+        };
+        Ok(SubjectDispatcherPlan { rows, old_steps, cache })
+    }
+
+    fn read_dispatcher_snapshot(&self) -> Result<Option<DispatcherSnapshot>> {
+        let path = self.db_path.as_os_str();
+        if !self.capabilities.wal_mode || path.is_empty() || path == ":memory:" {
+            return Ok(None);
+        }
+        let mut reader = match self.open_reader() {
+            Ok(reader) => reader,
+            Err(error) => {
+                tracing::warn!(%error, "no separate dispatcher read connection; validation shares the writer connection");
+                return Ok(None);
+            }
+        };
+        let tx = reader.transaction()?;
+        let rows = self.obligation_recovery_rows(&tx)?;
+        let raw_steps = self.subject_dispatcher_old_steps(&tx)?;
+        tx.commit()?;
+        Ok(Some((rows, raw_steps)))
+    }
+
+    fn subject_dispatcher_old_steps(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> Result<Vec<(String, String)>> {
+        let mut q = conn.prepare("SELECT s.data,h.data FROM subject_steps s JOIN subject_branch_heads h ON s.branch_id=h.branch_id LEFT JOIN subject_intent_steps i ON i.step_id=s.step_id WHERE s.state='committed' AND i.step_id IS NULL ORDER BY s.updated_commit_seq")?;
+        Ok(q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    fn dispatcher_object_cache(&self, rows: &[crate::cognition_archive::CognitionRow]) -> Result<DispatcherObjectCache> {
+        let mut references: std::collections::HashMap<Digest, ObjectRef> = std::collections::HashMap::new();
+        let mut add = |reference: &ObjectRef| {
+            references.entry(reference.digest.clone()).or_insert_with(|| reference.clone());
+        };
+        for row in rows {
+            match row.table.as_str() {
+                "subject_obligations" => {
+                    if let Some(reference) = row.value("decision_ref")
+                        .and_then(|raw| serde_json::from_str::<ObjectRef>(raw).ok())
+                    {
+                        add(&reference);
+                    }
+                }
+                "subject_steps" => {
+                    if let Some(step) = row.value("data")
+                        .and_then(|raw| serde_json::from_str::<SubjectStep>(raw).ok())
+                    {
+                        if let Some(reference) = &step.decision_ref { add(reference); }
+                        if let Some(reference) = &step.input_plan_ref { add(reference); }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut bytes = std::collections::HashMap::with_capacity(references.len());
+        for (digest, reference) in references {
+            let loaded = match self.cas.read_object(&digest) {
+                Ok(raw) if raw.len() as u64 == reference.bytes
+                    && Digest::blake3(&raw) == reference.digest => Ok(raw),
+                Ok(_) => Err("obligation recovery object does not match its sealed reference".to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            bytes.insert(digest, loaded);
+        }
+        Ok(DispatcherObjectCache { bytes })
     }
 
     /// The intents this subject asked for whose capability is not installed.

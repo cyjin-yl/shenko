@@ -7742,3 +7742,68 @@ fn direct_commit_step_with_resolved_reconciliation_case_still_conflicts() -> Res
     );
     Ok(())
 }
+
+/// Dispatcher recovery validates obligation decisions from CAS. A cold-disk
+/// decision read can take minutes, so it must not hold the installation permit
+/// or the Store writer connection: the runtime heartbeat renews through both.
+#[test]
+fn dispatcher_validation_releases_writer_and_installation_permit() -> Result<()> {
+    use shenko_types::ids::EntityId;
+    let dir = tmp_dir();
+    let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+    let agent = initialize_subject_in(&store, b"seed");
+    let (head, planned) = store.load_subject(agent)?;
+    let result = recorded_result(&store, &head, planned)?;
+    let next = EntityId::new();
+    let step = committed_candidate(&store, result, next);
+    let decision_ref = step.decision_ref.clone().context("decision ref")?;
+    store.commit_step_and_advance_head(&step, &head, next)?;
+
+    // Replace the sealed decision object with a FIFO so validation blocks in
+    // the real CAS read until this test releases it.
+    let path = store.cas.verified_object_path(&decision_ref)?;
+    let bytes = store.cas.read_object(&decision_ref.digest)?;
+    std::fs::remove_file(&path)?;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || -> Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().write(true).open(&writer_path)?;
+        entered_tx.send(())?;
+        release_rx.recv()?;
+        file.write_all(&bytes)?;
+        Ok(())
+    });
+    let dispatcher_store = Arc::clone(&store);
+    let dispatcher = std::thread::spawn(move || dispatcher_store.start_subject_dispatcher());
+    entered_rx.recv_timeout(std::time::Duration::from_secs(10))
+        .context("dispatcher validation did not reach the CAS read")?;
+
+    let domain = shenko_types::installation::InstallationDomain::open(&dir)?;
+    let mut permit_free = false;
+    for _ in 0..40 {
+        if let Some(permit) = domain.try_acquire()? {
+            permit_free = true;
+            drop(permit);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel();
+    let probe_store = Arc::clone(&store);
+    let probe = std::thread::spawn(move || {
+        probe_tx.send(probe_store.load_subject(agent).is_ok()).ok();
+    });
+    let writer_free = probe_rx.recv_timeout(std::time::Duration::from_millis(500)).unwrap_or(false);
+
+    release_tx.send(())?;
+    writer.join().map_err(|_| anyhow::anyhow!("fifo writer panicked"))??;
+    dispatcher.join().map_err(|_| anyhow::anyhow!("dispatcher panicked"))??;
+    probe.join().map_err(|_| anyhow::anyhow!("writer probe panicked"))?;
+    assert!(permit_free, "installation permit held across dispatcher validation");
+    assert!(writer_free, "Store writer connection held across dispatcher validation");
+    Ok(())
+}
