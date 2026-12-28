@@ -1831,9 +1831,12 @@ impl Store {
     /// epoch. Only exact source predecessors qualify; stale plans stay facts.
     /// Preparing the original descriptor either learns its old grant or orders
     /// that same descriptor. It never regenerates a decision or sends an effect.
+    /// 读取描述符、切换计划及申请排序前检查取消，已取得保留的计划必须完成原有结算。
+    /// 读取期间持有连接，检查方只能读取取消状态，不能重入 Store。
     pub fn resume_prepared_step_commits(
         &self,
         subject: EntityId,
+        mut checkpoint: impl FnMut() -> anyhow::Result<()>,
     ) -> anyhow::Result<crate::PreparedStepRecovery> {
         if self.ledger.authority.activated() {
             return Err(shenko_types::authority::authority_fenced(
@@ -1846,14 +1849,17 @@ impl Store {
             let mut statement = conn
                 .prepare("SELECT admission FROM control_prepared_transitions ORDER BY rowid")
                 .map_err(storage_error)?;
-            statement
-                .query_map([], |row| row.get(0))
-                .map_err(storage_error)?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(storage_error)?
+            let mut descriptors = Vec::new();
+            for row in statement.query_map([], |row| row.get(0)).map_err(storage_error)? {
+                descriptors.push(row.map_err(storage_error)?);
+                checkpoint()?;
+            }
+            descriptors
         };
+        tracing::debug!(descriptors = descriptors.len(), "prepared recovery descriptors read");
         let mut recovery = crate::PreparedStepRecovery::default();
         for raw in descriptors {
+            checkpoint()?;
             let admission: CommitAdmission = serde_json::from_str(&raw)?;
             if admission.subject_id != subject || self.control_admission_applied_here(&admission)? {
                 continue;
@@ -1886,6 +1892,7 @@ impl Store {
             };
             if !current { continue; }
             self.verify_admission_objects(&admission.payload_ref)?;
+            checkpoint()?;
             let Some(reservation) = self
                 .order_sealed_admission(admission.clone(), Vec::new(), Vec::new())?
             else {

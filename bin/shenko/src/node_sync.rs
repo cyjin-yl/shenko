@@ -29,6 +29,7 @@ use tokio_util::sync::CancellationToken;
 #[path = "component_runtime.rs"]
 mod component_runtime;
 pub use component_runtime::{RuntimeSelection, establish_runtime, confirm_component_authority};
+pub(crate) use component_runtime::{check_selection, join_heartbeat};
 #[path = "native_evidence_sync.rs"]
 mod native_evidence_sync;
 #[path = "replication_worker.rs"]
@@ -233,7 +234,7 @@ fn open_node_inner(
     identity: Option<shenko_node::Identity>,
     enforce_subject_binding: bool,
 ) -> Result<Node> {
-    let mut node = Node::open(&data_dir.join("node"))?;
+    let mut node = Node::open_timed(&data_dir.join("node"), shenko_store::timing::Phase::new)?;
     if node.local_node_id()?.is_none() {
         node.handle(shenko_node::Request::Initialize {
             node_id: EntityId::new(),
@@ -1081,7 +1082,9 @@ fn establish_primary_with_model_gate(
         // after learning it may this ballot append its own primary. A recovered
         // configuration changes the quorum and starts a new prepare instead.
         loop {
-            let outcome = node.tally(campaign.term)?;
+            let outcome = shenko_store::timing::measure("node.selection.tally", || {
+                node.tally_with_checkpoint(campaign.term, || check_selection(cancel))
+            })?;
             if outcome.elected {
                 replicate_committed_claim(&mut node, cancel)?;
                 let fence = node.fencing_token()?;
