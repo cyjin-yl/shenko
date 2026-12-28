@@ -633,6 +633,7 @@ pub(crate) fn local_table(name: &str) -> bool {
             | "stream_pack_messages"
             | "cognition_stamp_counter"
             | "cognition_fingerprint_memos"
+            | "fts_index_state"
     )
 }
 

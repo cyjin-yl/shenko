@@ -888,42 +888,161 @@ pub(crate) fn ensure_column(
 /// the FTS token for "我的深刻记忆"; `search_memory` routes CJK queries to the
 /// LIKE path below, which matches substrings and is exercised by the tests.
 fn apply_memory_fts(conn: &Connection) -> Result<()> {
+    apply_fts_index(conn, &MEMORY_FTS_INDEX)
+}
+
+fn apply_session_event_fts(conn: &Connection) -> Result<()> {
+    apply_fts_index(conn, &SESSION_EVENT_FTS_INDEX)
+}
+
+struct FtsIndex {
+    table: &'static str,
+    content_table: &'static str,
+    schema: &'static str,
+    triggers: [&'static str; 3],
+}
+
+const MEMORY_FTS_INDEX: FtsIndex = FtsIndex {
+    table: "memory_entries_fts",
+    content_table: "memory_entries",
+    schema: FTS_SCHEMA,
+    triggers: ["memory_entries_ai", "memory_entries_ad", "memory_entries_au"],
+};
+
+const SESSION_EVENT_FTS_INDEX: FtsIndex = FtsIndex {
+    table: "session_events_fts",
+    content_table: "session_events",
+    schema: SESSION_EVENT_FTS_SCHEMA,
+    triggers: [
+        "session_events_fts_ai",
+        "session_events_fts_ad",
+        "session_events_fts_au",
+    ],
+};
+
+/// Bump whenever the FTS schema, tokenizer or sync-trigger contract changes so
+/// existing stores pay one full verification for the new layout.
+const FTS_INDEX_STATE_VERSION: i64 = 1;
+
+/// Local reconciliation marker, never replicated or part of a ledger
+/// fingerprint. An absent row means the index has not been verified by this
+/// build yet, so the expensive integrity check still runs once on upgrade.
+const FTS_INDEX_STATE_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS fts_index_state (
+    index_name TEXT PRIMARY KEY,
+    verified_version INTEGER NOT NULL
+);
+"#;
+
+/// Create the FTS5 index and its sync triggers, rebuilding when the index is
+/// new or fails its external-content integrity check against the content
+/// table.
+///
+/// A full `integrity-check` walks the whole index/content table, so doing it
+/// on every open stalls startup on large databases. Instead, record a
+/// verified version after a successful check or rebuild, and skip the check on
+/// later opens only when the marker is current, all sync triggers still exist,
+/// and the highest indexed rowid matches the content table's highest rowid.
+/// Any mismatch, a missing marker (first migration after an upgrade), or a
+/// missing trigger falls back to the full check and rebuilds if stale.
+fn apply_fts_index(conn: &Connection, index: &FtsIndex) -> Result<()> {
     let existed: i64 = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='memory_entries_fts'",
-        [],
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1",
+        [index.table],
         |r| r.get(0),
     )?;
-    conn.execute_batch(FTS_SCHEMA)?;
+    conn.execute_batch(index.schema)?;
+    conn.execute_batch(FTS_INDEX_STATE_SCHEMA)?;
 
-    // Rebuild when the index is new, or when its external-content integrity
-    // check fails. A crash between table creation and the first rebuild (or a
-    // table created by an older build without sync triggers) would otherwise
-    // leave committed memories missing from every FTS search forever;
-    // reopening the store repairs the index. A plain `count(*)` cannot detect
-    // this: for an external-content table it scans `memory_entries` itself.
-    let stale = existed != 0 && fts_index_is_stale(conn, "memory_entries_fts");
-    if existed == 0 || stale {
-        conn.execute_batch(
-            "INSERT INTO memory_entries_fts(memory_entries_fts) VALUES('rebuild');",
-        )?;
+    if existed == 0 {
+        rebuild_fts_index(conn, index.table)?;
+        mark_fts_index_verified(conn, index.table)?;
+        return Ok(());
+    }
+
+    // A crash between table creation and the first rebuild (or a table created
+    // by an older build without sync triggers) would otherwise leave committed
+    // memories/events missing from every FTS search forever; reopening the
+    // store repairs the index. A plain `count(*)` cannot detect this: for an
+    // external-content table it scans the content table itself.
+    if !fts_index_verified(conn, index)? {
+        if fts_index_is_stale(conn, index.table) {
+            rebuild_fts_index(conn, index.table)?;
+        }
+        mark_fts_index_verified(conn, index.table)?;
     }
     Ok(())
 }
 
-fn apply_session_event_fts(conn: &Connection) -> Result<()> {
-    let existed: i64 = conn.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='session_events_fts'",
-        [],
+fn rebuild_fts_index(conn: &Connection, table: &str) -> Result<()> {
+    conn.execute_batch(&format!(
+        "INSERT INTO {table}({table}) VALUES('rebuild');"
+    ))?;
+    Ok(())
+}
+
+fn mark_fts_index_verified(conn: &Connection, table: &str) -> Result<()> {
+    conn.execute(
+        "INSERT INTO fts_index_state(index_name, verified_version) VALUES (?1, ?2)
+         ON CONFLICT(index_name) DO UPDATE SET verified_version=excluded.verified_version",
+        rusqlite::params![table, FTS_INDEX_STATE_VERSION],
+    )?;
+    Ok(())
+}
+
+/// Cheap per-open preconditions for skipping the full FTS integrity check.
+fn fts_index_verified(conn: &Connection, index: &FtsIndex) -> Result<bool> {
+    let verified_version: Option<i64> = conn
+        .query_row(
+            "SELECT verified_version FROM fts_index_state WHERE index_name=?1",
+            [index.table],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if verified_version != Some(FTS_INDEX_STATE_VERSION) {
+        return Ok(false);
+    }
+    if !fts_sync_triggers_present(conn, index)? {
+        return Ok(false);
+    }
+    Ok(fts_tail_in_sync(conn, index))
+}
+
+fn fts_sync_triggers_present(conn: &Connection, index: &FtsIndex) -> Result<bool> {
+    let count: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master
+          WHERE type='trigger' AND tbl_name=?1 AND name IN (?2, ?3, ?4)",
+        rusqlite::params![
+            index.content_table,
+            index.triggers[0],
+            index.triggers[1],
+            index.triggers[2]
+        ],
         |r| r.get(0),
     )?;
-    conn.execute_batch(SESSION_EVENT_FTS_SCHEMA)?;
-    let stale = existed != 0 && fts_index_is_stale(conn, "session_events_fts");
-    if existed == 0 || stale {
-        conn.execute_batch(
-            "INSERT INTO session_events_fts(session_events_fts) VALUES('rebuild');",
-        )?;
-    }
-    Ok(())
+    Ok(count == index.triggers.len() as i64)
+}
+
+/// O(log n) tail check: FTS5 keeps one `_docsize` row per indexed content
+/// rowid, so a crash or out-of-band write that left the index behind the
+/// content table shows up as a highest-rowid mismatch. Errors (for example a
+/// missing shadow table) fall back to the full check instead of skipping it.
+fn fts_tail_in_sync(conn: &Connection, index: &FtsIndex) -> bool {
+    let content_max: i64 = conn
+        .query_row(
+            &format!("SELECT coalesce(max(rowid), 0) FROM {}", index.content_table),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(-1);
+    let index_max: i64 = conn
+        .query_row(
+            &format!("SELECT coalesce(max(id), 0) FROM {}_docsize", index.table),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(-2);
+    content_max >= 0 && content_max == index_max
 }
 
 /// Ask FTS5 to compare an index with its external content table.
