@@ -1,13 +1,32 @@
 # shenko-compact-live
 
-本 crate 将 [DSH Live Compact v1.3.1](https://github.com/Tranquillitatis-Lab/dsh-live-compact/tree/06db77a5) 的入站预览和确定性小切移植到 Shenko `ContextPolicy` 合同 v6。它不调用模型、不执行文件或网络 I/O，也不自行启用。宿主可以通过 Cordis 加载 `LiveCompactPlugin`，或用 `LiveCompactPolicy::new(config)` 构造策略。注册、归档与读权限属于宿主。
+本 crate 将 [DSH Live Compact v1.3.1](https://github.com/Tranquillitatis-Lab/dsh-live-compact/tree/06db77a5) 的入站预览和确定性小切移植到 Shenko `ContextPolicy` 合同，manifest 跟随 `shenko_context_policy::CONTRACT_VERSION`。它不调用模型、不执行文件或网络 I/O，也不自行启用。宿主可以通过 Cordis 加载 `LiveCompactPlugin`，或用 `LiveCompactPolicy::new(config)` 构造策略。注册、归档与读权限属于宿主。
+
+## 安装与使用
+
+`shenko context policy list` 列出 `policy.live-compact`。首次安装默认停用。以下命令替换配置并启用策略，配置中省略的字段使用默认值。
+
+```sh
+shenko context policy config live-compact '{"trigger_ratio":0.8,"keep_rounds":2,"ingress":{"read_hard_cap_tokens":10000}}'
+shenko context policy enable live-compact
+```
+
+启用保留原有策略顺序。要优先尝试 Live，可将 `shenko.context-policy` 的 `compaction_preference` 设为 `["live-compact"]`，其他策略依次留作候选。`shenko context policy disable live-compact` 撤回运行实例，已提交窗口仍可读取。
+
+`LiveCompactPolicy::prepare` 只读已提交的历史。对独立成功的超长工具对和达到 `ingress.read_hard_cap_tokens` 的独立成功读取，L1 可以在 L2 证据卡上附加预览。图片、未完成调用和最近保留轮不参与替换。原始事件和工具执行路径不变。
+
+`StoreHistory` 从当前分支可见的原生委托合同取得工具种类，保留 provider 名供回放。Live 按该种类排除编辑、写入和历史回读，无法绑定的原生工具保持原样。对 MCP 纯文本回执，只用 `result.observation.text` 估价并扫描诊断，卡片另列 `source_receipt`、`learning_source`、`evidence_ref` 等来源。原生工具没有合格预览时放弃指针。
+
+`history.query op=read seq=…` 按原始事件序号取回完整记录。`StoreHistory` 按实际读取响应的 JSON 字节数核对 480 KiB 交付上限，包括行内重复的回执和转义开销。区间内任何事件超限，Live 都保留该事件。停用策略不会撤回已提交的窗口，也不会影响历史工具的读取权限。
+
+`ingress` 的默认价格、读阈值、携带步数和回读先验来自 `shenko-penro-policy`。`read_hard_cap_tokens` 默认为 12000，最小为预览成本的两倍。非读工具的预览使用 Penro 的 `compute_bash_ingress_threshold` 和 `should_offload_measured_ingress`。重复准备窗口不会给会话重复计租。此路径不调用模型、不发折叠通知，也不提供 `context.fold`。
 
 ## 接入约定
 
 - `preview(&IngressInput)` 只计算候选。宿主提供结果原文、经核实的前台退出码、估算函数（可用 `shenko_context_policy::estimate_tokens`）以及不可变归档地址。仅当原文已成功归档且可按该地址回读时，宿主才可替换文本，保留原始错误状态和非文本内容。无候选、写入失败或地址冲突均保留原文。`seq:42` 或 `42` 表示 `history.query` 的原始事件序号。使用 CAS 地址时需由宿主提供对应的 `context_read` 解析服务。
 - `workspace.read`、`media.read`、只读 PTC 等在 12000 tokens 起考虑预览。编辑、写入和历史回读排除在外。非读默认使用上游无定价卡时的相对价格 `[10, 1, 50]`、10 步携带和 0.1 回读先验，可经 `ingress` 配置覆盖。错误或非零退出至少保留到 8000 tokens。只有成功搜索或退出码确定为零的前台 shell 才能因窗口压力提前预览。宿主应排除中止、嵌套、封存或仍在执行的结果，不能把未知退出状态填成零。
 - `read_page` 只接收已经获准读取的内存字符串。行从 1 开始，列从 0 开始按 Unicode 标量计数。每页最多 500 行，每行最多 16000 个字符，含 JSON 开销不超过估算 3900 tokens。`query` 是在整行上匹配的字面量，超过 512 字符会返回 `invalid_query`。按 `next_offset` 和 `next_column` 续读，同行分片直接拼接，恢复不同原始行时用 LF 连接。
-- `LiveCompactConfig` 支持部分 JSON 配置。默认触发比例为 0.85，历史起点为 20000 tokens，一次选一个 1000 至 32000 tokens 的平衡区间，用户与系统正文不计入可节省量。默认保留最近 3 个已结束工具轮，`keep_rounds = 0` 可关闭此项。始终保留领先原文、系统项、末条用户消息、待处理或配对不完整的工具单元、独立思考字段和既有检查点。只对成功且独立的超长工具对使用 `Pointer`。
+- `LiveCompactConfig` 支持部分 JSON 配置。默认触发比例为 0.85，历史起点为 20000 tokens，一次选一个 1000 至 32000 tokens 的平衡区间，用户与系统正文不计入可节省量。默认保留最近 3 个已结束工具轮，`keep_rounds = 0` 可关闭此项。始终保留领先原文、系统项、末条用户消息、待处理或配对不完整的工具单元、独立思考字段和既有检查点。`Pointer` 只覆盖独立成功的超长工具对或通过预览门槛的长读取。
 - 文本扫描限定于一个候选区间，最多 256 个事件、512 KiB 正文，每次工具结果最多分析 16384 个不同的非空行。卡片上限 8000 字符，失败诊断共用 2400 字符。预算不足、需要截断关键证据、未决助手决策、未覆盖散文达到 20000 字符或占比达到 20% 时，返回 `NoReduction` 让注册表尝试其它策略。实际保留区仍超出硬预算时返回 `OverBudget`。前缀复用由窗口账本在提交时核算。
 
 ## 来源与许可证

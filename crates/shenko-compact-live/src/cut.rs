@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Merkyor
 // 移植自 dsh-live-compact 06db77a5 plan.js。用账本 call_id 闭合区间，保留 Shenko 原文屏障。
-use crate::{LiveCompactConfig, ingress::is_read};
+use crate::{
+    LiveCompactConfig,
+    ingress::{eligible_tool, is_read},
+};
 use shenko_context_policy::{CallStatus, HistoryItem, ItemKind};
 use std::{collections::HashMap, ops::Range};
 
@@ -16,6 +19,7 @@ struct Pair {
     first: usize,
     last: usize,
     read: bool,
+    excluded: bool,
     complete: bool,
     invalid: bool,
 }
@@ -45,11 +49,9 @@ fn rounds(items: &[HistoryItem], cfg: &LiveCompactConfig) -> Vec<Round> {
         match &item.kind {
             ItemKind::User => last_user = Some(i),
             ItemKind::ToolCall {
-                call_id,
-                tool,
-                status,
-                ..
+                call_id, status, ..
             } => {
+                let kind = eligible_tool(item);
                 pairs
                     .entry(call_id)
                     .and_modify(|p| {
@@ -59,7 +61,8 @@ fn rounds(items: &[HistoryItem], cfg: &LiveCompactConfig) -> Vec<Round> {
                     .or_insert(Pair {
                         first: i,
                         last: i,
-                        read: is_read(tool),
+                        read: kind.is_some_and(is_read),
+                        excluded: kind.is_none(),
                         invalid: call_id.is_empty() || status.requires_verbatim(),
                         ..Pair::default()
                     });
@@ -90,7 +93,8 @@ fn rounds(items: &[HistoryItem], cfg: &LiveCompactConfig) -> Vec<Round> {
         if !matches!(item.kind, ItemKind::System | ItemKind::User) {
             gain = gain.saturating_add(item.tokens);
         }
-        protected |= i <= floor || Some(i) == last_user;
+        protected |=
+            !item.readable_in_full || i <= floor || Some(i) == last_user || !item.images.is_empty();
         match &item.kind {
             // 独立思考字段不得被摘录到普通模型可见文本中。
             ItemKind::System
@@ -100,10 +104,13 @@ fn rounds(items: &[HistoryItem], cfg: &LiveCompactConfig) -> Vec<Round> {
             ItemKind::ToolCall { call_id, .. } | ItemKind::ToolResult { call_id, .. } => {
                 let pair = &pairs[call_id.as_str()];
                 end = end.max(pair.last);
-                protected |= pair.invalid || !pair.complete || pair.first >= pair.last;
+                protected |=
+                    pair.excluded || pair.invalid || !pair.complete || pair.first >= pair.last;
                 if let ItemKind::ToolResult { status, .. } = item.kind {
                     finished |= !pair.invalid && status.is_resolved();
-                    if item.tokens >= cfg.chunk_max {
+                    if item.tokens >= cfg.chunk_max
+                        || (pair.read && item.tokens >= cfg.ingress.read_hard_cap_tokens)
+                    {
                         pointer = true;
                     } else if pair.read && item.tokens >= cfg.chunk_min {
                         protected = true;
@@ -116,6 +123,13 @@ fn rounds(items: &[HistoryItem], cfg: &LiveCompactConfig) -> Vec<Round> {
             // 指针只能代替一次完整、成功的工具往返，不能吞掉夹在中间的正文或失败证据。
             if pointer {
                 protected |= i != start + 1
+                    || !matches!(
+                        items[start].kind,
+                        ItemKind::ToolCall {
+                            status: CallStatus::Executed { ok: true },
+                            ..
+                        }
+                    )
                     || !matches!(
                         item.kind,
                         ItemKind::ToolResult {

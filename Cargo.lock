@@ -4401,6 +4401,7 @@ dependencies = [
  "shenko-channel-adapters",
  "shenko-channel-napcat",
  "shenko-compact-budget",
+ "shenko-compact-live",
  "shenko-compact-rollover",
  "shenko-compact-snap",
  "shenko-compat",
@@ -4566,6 +4567,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shenko-context-policy",
+ "shenko-penro-policy",
  "shenko-types",
 ]
 
@@ -4796,6 +4798,7 @@ dependencies = [
  "shenko-broker",
  "shenko-channel-napcat",
  "shenko-compact-budget",
+ "shenko-compact-live",
  "shenko-context-policy",
  "shenko-document",
  "shenko-exec-ssh",

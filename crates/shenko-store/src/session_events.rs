@@ -18,6 +18,35 @@ pub struct StoredSessionEvent {
     pub data: String,
 }
 
+/// 原始历史单条回读与原生任务交付共用同一个响应边界。
+pub const HISTORY_NORMALIZED_BYTES: usize = 480 * 1024;
+
+impl StoredSessionEvent {
+    pub fn event_ref(&self) -> String {
+        format!("session:{}/event:{}/seq:{}", self.session_id, self.event_id, self.seq)
+    }
+
+    pub fn read_response(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 1, "status": "ok", "op": "read",
+            "event": {
+                "event_ref": self.event_ref(), "event_id": self.event_id,
+                "session_id": self.session_id, "seq": self.seq, "event_type": self.event_type,
+                "role": self.role, "data": self.data,
+            }
+        })
+    }
+
+    pub fn readable_in_full(&self) -> bool {
+        // 短行不必再次构造大对象。三个自由字符串每字节最多转义为六字节，
+        // 剩余固定字段只有键、两个 UUID、序号和对应的 event_ref。
+        let variable = self.data.len() + self.event_type.len() + self.role.len();
+        variable <= (HISTORY_NORMALIZED_BYTES - 512) / 6
+            || (variable <= HISTORY_NORMALIZED_BYTES && serde_json::to_vec(&self.read_response())
+                .is_ok_and(|bytes| bytes.len() <= HISTORY_NORMALIZED_BYTES))
+    }
+}
+
 /// One immutable raw-session descriptor. `started_at` is source time when
 /// known; an empty value denotes an imported source whose time is unknown.
 #[derive(Debug, Clone, PartialEq, Eq)]

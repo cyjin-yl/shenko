@@ -109,6 +109,9 @@ pub struct NativeExchange {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeToolFact {
+    /// 仅从分支可见的已冻结原生委托合同取得，provider 原名独立保留供协议回放。
+    #[serde(skip)]
+    pub task_kind: Option<String>,
     pub exchange: NativeExchange,
     pub provider_id: String,
     pub name: String,
@@ -151,6 +154,9 @@ impl Eq for HistoryImage {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryItem {
+    /// 原始事件可通过历史源的单条读取完整交付。丢失运行时事实时禁止承诺回读。
+    #[serde(skip)]
+    pub readable_in_full: bool,
     #[serde(skip)]
     pub images: Vec<HistoryImage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -344,6 +350,7 @@ impl MemoryHistory {
         let mut items = self.items.write();
         let at = ItemRef { seq: items.len() as u64, event_id: EntityId::new() };
         items.push(HistoryItem {
+            readable_in_full: true,
             images: Vec::new(),
             at,
             kind,

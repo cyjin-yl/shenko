@@ -28,7 +28,7 @@ const MAX_FILTER_VALUES: usize = 8;
 const MAX_FILTER_VALUE_BYTES: usize = 64;
 const MAX_LIMIT: usize = 50;
 pub(crate) const MAX_PREVIEW_CHARS: usize = 400;
-pub(crate) const MAX_NORMALIZED_BYTES: usize = 480 * 1024;
+pub(crate) use shenko_store::HISTORY_NORMALIZED_BYTES as MAX_NORMALIZED_BYTES;
 
 #[derive(schemars::JsonSchema, Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -796,13 +796,6 @@ impl NativeTaskHandler for HistoryHandler {
     }
 }
 
-pub(crate) fn event_ref(event: &StoredSessionEvent) -> String {
-    format!(
-        "session:{}/event:{}/seq:{}",
-        event.session_id, event.event_id, event.seq
-    )
-}
-
 // FTS/LIKE can match ASCII case-insensitively. KMP keeps this linear even for
 // long repeated inputs; the bounded prefix table never allocates on the heap.
 pub(crate) fn ascii_match_offset(text: &str, query: &str) -> Option<usize> {
@@ -943,7 +936,7 @@ pub(crate) fn event_summary(event: &StoredSessionEvent, query: Option<&str>) -> 
         offset - start + query_chars <= preview.chars().count()
     });
     serde_json::json!({
-        "event_ref": event_ref(event),
+        "event_ref": event.event_ref(),
         "event_id": event.event_id,
         "session_id": event.session_id,
         "seq": event.seq,
@@ -1003,23 +996,7 @@ pub(crate) fn read_result(
             OperationOutcome::Failed,
         );
     };
-    (
-        serde_json::json!({
-            "schema_version": 1,
-            "status": "ok",
-            "op": "read",
-            "event": {
-                "event_ref": event_ref(&event),
-                "event_id": event.event_id,
-                "session_id": event.session_id,
-                "seq": event.seq,
-                "event_type": event.event_type,
-                "role": event.role,
-                "data": event.data,
-            }
-        }),
-        OperationOutcome::Succeeded,
-    )
+    (event.read_response(), OperationOutcome::Succeeded)
 }
 
 #[cfg(test)]

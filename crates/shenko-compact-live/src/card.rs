@@ -1,9 +1,52 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Merkyor
 // 移植自 dsh-live-compact 06db77a5 plan.js。用原始事件序号和账本状态标记证据。
-use crate::{cut::Cut, plan::Plan};
-use shenko_context_policy::{CallStatus, HistoryItem, ItemKind, WindowEntry, estimate_tokens};
+use crate::{IngressInput, LiveCompactConfig, cut::Cut, plan::Plan, preview};
+use shenko_context_policy::{
+    CallStatus, ContextInput, HistoryItem, ItemKind, WindowEntry, estimate_tokens,
+};
 use std::collections::HashSet;
+
+/// 从已配对的原生 T2 回执中取出纯文本。除正文外的字段原样留在来源区，
+/// 包括两个对象引用、状态、来源摘要及任何插件诊断。无法完整保留则放弃。
+fn native_body(call: &HistoryItem, result: &HistoryItem) -> Option<(String, String)> {
+    let source = call.native_tool.as_ref()?;
+    let receipt = result.native_tool.as_ref()?;
+    if source.exchange != receipt.exchange
+        || source.provider_id != receipt.provider_id
+        || source.name != receipt.name
+        || source.task_kind != receipt.task_kind
+        || receipt.is_error != Some(false)
+    {
+        return None;
+    }
+    let mut evidence: serde_json::Value = serde_json::from_str(&result.text).ok()?;
+    if evidence["task_id"] != source.exchange.action_id.to_string()
+        || evidence["operation_id"].as_str()? != result.operation_id.as_deref()?
+        || evidence["result_id"] != result.at.event_id.to_string()
+        || evidence["outcome"] != "succeeded"
+        || evidence["evidence_ref"].is_null()
+    {
+        return None;
+    }
+    let normalized = evidence.get_mut("result")?;
+    let observation = if normalized.get("source_receipt").is_some() {
+        let observation = normalized.get_mut("observation")?;
+        if observation["status"] != "ok"
+            || observation.get("images").is_some()
+            || observation["truncated"] == true
+        {
+            return None;
+        }
+        observation
+    } else {
+        normalized
+    };
+    let serde_json::Value::String(text) = observation.as_object_mut()?.remove("text")? else {
+        return None;
+    };
+    Some((text, evidence.to_string()))
+}
 
 const KEEP_BUDGET: usize = 8000;
 const TOOL_BUDGET: usize = 2400;
@@ -27,15 +70,10 @@ impl Card {
         Some(())
     }
 
-    fn result<'a>(
-        &mut self,
-        item: &'a HistoryItem,
-        plan: &mut Plan<'a>,
-        failed: bool,
-    ) -> Option<()> {
+    fn result<'a>(&mut self, text: &'a str, plan: &mut Plan<'a>, failed: bool) -> Option<()> {
         let mut seen = HashSet::new();
         let mut ordinary = HashSet::new();
-        let text = item.text.trim();
+        let text = text.trim();
         let small_failure = failed && text.chars().nth(TOOL_BUDGET).is_none();
         let mut lines = text
             .lines()
@@ -73,7 +111,12 @@ impl Card {
 }
 
 /// None 表示证据不足或超出工作量上限，不能用裸指针绕过否决。
-pub(crate) fn build(items: &[HistoryItem], cut: &Cut) -> Option<WindowEntry> {
+pub(crate) fn build(
+    input: &ContextInput<'_>,
+    cut: &Cut,
+    config: &LiveCompactConfig,
+) -> Option<WindowEntry> {
+    let items = &input.items[cut.range.clone()];
     let from = items.first()?.at.seq;
     let to = items.last()?.at.seq;
     let mut card = Card {
@@ -82,6 +125,14 @@ pub(crate) fn build(items: &[HistoryItem], cut: &Cut) -> Option<WindowEntry> {
         diagnostics: TOOL_BUDGET,
     };
     card.push(&format!("[live-compact:pointer history.query seq {from}..={to}] 共 {} 条原始事件，可按序号回读。", items.len()), false)?;
+    let native = match items {
+        [call, result]
+            if cut.pointer && (call.native_tool.is_some() || result.native_tool.is_some()) =>
+        {
+            Some(native_body(call, result)?)
+        }
+        _ => None,
+    };
     let mut plan = Plan::default();
     let mut bytes = 512 * 1024usize;
     for item in items {
@@ -131,8 +182,11 @@ pub(crate) fn build(items: &[HistoryItem], cut: &Cut) -> Option<WindowEntry> {
                 if status.requires_verbatim() || call_id.len() > 1024 {
                     return None;
                 }
+                let text = native
+                    .as_ref()
+                    .map_or(item.text.as_str(), |(body, _)| body.as_str());
                 let failed = !matches!(status, CallStatus::Executed { ok: true })
-                    || crate::plan::exit_code(&item.text).is_some_and(|code| code != 0)
+                    || crate::plan::exit_code(text).is_some_and(|code| code != 0)
                     || item
                         .native_tool
                         .as_ref()
@@ -144,13 +198,46 @@ pub(crate) fn build(items: &[HistoryItem], cut: &Cut) -> Option<WindowEntry> {
                     &format!("[tool_result] #{seq} id={call_id:?} 账本={status:?}"),
                     false,
                 )?;
-                card.result(item, &mut plan, failed)?;
+                if let Some((_, metadata)) = &native {
+                    card.push(
+                        &format!("[tool_metadata] #{seq} 正文另列 {metadata}"),
+                        false,
+                    )?;
+                }
+                card.result(text, &mut plan, failed)?;
             }
             _ => return None,
         }
     }
     if !plan.covered() {
         return None;
+    }
+    // 只为已落盘、独立成功的工具对生成预览。先保留诊断与来源，不从原文猜测退出码。
+    if cut.pointer {
+        let [call, result] = items else { return None };
+        let tool = crate::ingress::eligible_tool(call)?;
+        let arguments = serde_json::from_str(&call.text).ok();
+        let candidate = preview(&IngressInput {
+            tool_name: tool,
+            arguments: arguments.as_ref(),
+            output_text: native
+                .as_ref()
+                .map_or(result.text.as_str(), |(body, _)| body.as_str()),
+            is_error: false,
+            shell_exit_code: None,
+            is_ptc_all_reads: false,
+            used_tokens: input.used_tokens,
+            window_limit_tokens: input.reserved.max_context,
+            archive_id: &format!("seq:{to}"),
+            config,
+            estimator: &estimate_tokens,
+        });
+        if let Some(candidate) = candidate {
+            card.push(&format!("[tool] {}", candidate.preview_text), false)?;
+        } else if native.is_some() || result.tokens < config.chunk_max {
+            // 普通长读取只有预览达标才可切走。超长工具对仍可采用原有 L2 指针。
+            return None;
+        }
     }
     let tokens = estimate_tokens(&card.text);
     if tokens >= cut.gain {

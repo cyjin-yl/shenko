@@ -4,7 +4,7 @@
 
 本文是 [§12.3.1](context-policies.md#spec-12-3-1)–[§12.3.2](context-policies.md#spec-12-3-2)、[§37.7](context-policies.md#spec-37-7)、[§41.8](context-policies.md#spec-41-8) 的实现边界说明，描述**已存在的接口与行为**，不替换、不删减 SPEC 的任何要求。本领域现行合同与 `docs/requirements/requirements.json` 的 R022、R115、R116 与验收项 A44、A45、V1-12、H04、PG01、PV07 仍是行为依据；接口名随实现演进。
 
-涉及的代码单元：`shenko-context-policy`（合同、注册表、窗口账本、贡献注册表）、`shenko-compact-budget`（BudgetCompact 插件）、`shenko-compact-snap`（SnapCompact 插件）。策略实现不进入核心；核心只持有可替换合同。
+涉及的代码单元：`shenko-context-policy`（合同、注册表、窗口账本、贡献注册表）、`shenko-compact-budget`（BudgetCompact 插件）、`shenko-compact-snap`（SnapCompact 插件）、`shenko-compact-rollover`（工作笔记换窗）、`shenko-compact-live`（Live Compact 插件，使用 `shenko-penro-policy` 估价）。策略实现不进入核心；核心只持有可替换合同。
 
 ## 为什么切窗是"换表示"，不是"丢经历"
 
@@ -16,7 +16,8 @@
 
 原始事件的读取入口不依赖产生窗口的插件是否还活着：已提交窗口保存自己的解码版本、源事件引用与派生物，插件升级或卸载只影响后续窗口。
 
-## 两个独立可安装策略
+<a id="两个独立可安装策略"></a>
+## 独立可安装策略
 
 R116/A45 要求 budget compact 与 snapcompact 都是正式交付的独立插件，各自拥有 manifest、版本、依赖与生命周期，可独立安装、更新、卸载和替换。
 
@@ -24,8 +25,14 @@ R116/A45 要求 budget compact 与 snapcompact 都是正式交付的独立插件
 | --- | --- | --- | --- | --- |
 | Budget compact | `policy.budget-compact` | 已用 token 超过 `max_context * trigger_ratio` | 无（纯文本） | 保留系统前缀、全部在途（`Pending`）调用单元与近期完整单元，其余（含可恢复引用指针表示的 `Unknown` 与 `AcknowledgedUnknown`）换成指针 |
 | Snapcompact | `policy.snapcompact` | 已用 token 超过 `image_request_context * trigger_ratio` | `vision`（真实视觉信封） | 中段渲染为 PNG 帧，文字头尾保留 |
+| Notes rollover | `policy.notes-rollover-compact` | 压力阈值或显式换窗请求 | 工作笔记服务 | 保留笔记、未完成调用与近期单元 |
+| Live Compact | `policy.live-compact` | 已用 token 超过 `max_context * trigger_ratio` | 纯文本 | 从已提交历史中选完整工具轮，给出带原始序号的预览或摘录 |
 
-两者的实现体是各自 crate 的 `ContextPolicy` 实现，核心不包含任何策略分支。
+`bin/shenko/src/context_policy.rs` 的 `catalog()` 列出四个内建插件。首次 `reconcile_units` 按表中顺序安装，前三个默认启用，Live Compact 默认停用。升级沿用 Node 已保存的启停状态和有效配置。`context policy list` 中的 `default_enabled` 是首次安装默认值，`installation` 中的 `enabled` 才是本节点记录。
+
+Live 启用后排在原三项之后。要优先使用它，可通过 `shenko.context-policy` 的 `compaction_preference` 将 `live-compact` 放在首位。注册表按第一个可用策略判断压力，准备时按顺序试选窗口。Live 使用 [Penro 的入站阈值和回读成本](../../crates/shenko-compact-live/README.md)，不生成模型折叠通知，不注册工具，不修改工具权限。停用后已提交的窗口和原始历史仍可读取。
+
+Live 按分支账本里冻结的原生委托合同识别工具种类。历史回读、写入、未完成的调用及不能核实种类的原生工具不生成预览。MCP 纯文本结果的诊断和来源保留在卡片上。`history.query op=read` 的完整 JSON 响应受 480 KiB 上限约束，Live 在选区前检查每条原始事件，无法完整交付的事件保持原样。
 
 ### 安装权威只有一处
 
@@ -58,6 +65,7 @@ R116/A45 要求 budget compact 与 snapcompact 都是正式交付的独立插件
 shenko context policy list                 # 可安装策略、安装记录、启用集合、当前偏好顺序
 shenko context policy enable <id>          # 安装（若缺失）并启用
 shenko context policy disable <id>         # 保留记录，停止运行
+shenko context policy config live-compact '{"trigger_ratio":0.8,"ingress":{"read_hard_cap_tokens":10000}}'  # 替换配置，保持启停状态
 shenko context windows [--limit N]         # 已提交窗口链的元数据（不读派生物载荷）
 ```
 
@@ -272,10 +280,10 @@ ContextContribution { key, slot, source, scope, input_revision, lifetime,
 | `ContributionRegistry::{refresh, collect, record_usage}` | `shenko-context-policy` | 后台准备任务与主体 S0/恢复路径 |
 | `merge_contributions` | `shenko-kernel` | hook `collect` 合成与 `ContributionRegistry::merge` |
 | `ContextPolicyHost` / `ContributionHost` | `shenko-context-policy` | 组合根发布服务 |
-| `BudgetCompactPlugin` / `SnapCompactPlugin` | 各自 crate | 组合根按安装记录启停 |
+| `BudgetCompactPlugin` / `SnapCompactPlugin` / `NotesRolloverPlugin` / `LiveCompactPlugin` | 各自 crate | 组合根按安装记录启停 |
 | `shenko context policy …` / `shenko context windows` | `bin/shenko/src/context_policy.rs` | 用户/运维 |
 
-组合根（`bin/shenko/src/main.rs`）在模型无关的恢复服务之后、推理开始之前发布 `PolicyRegistry` 与 `ContributionRegistry`，然后**按 Node 安装记录**决定运行哪些策略、用哪份配置。
+组合根（`bin/shenko/src/runtime_inference.rs`）在模型无关的恢复服务之后、推理开始之前发布 `PolicyRegistry` 与 `ContributionRegistry`，然后**按 Node 安装记录**决定运行哪些策略、用哪份配置。
 
 ## 当前证据状态
 

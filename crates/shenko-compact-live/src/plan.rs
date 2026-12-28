@@ -28,11 +28,18 @@ static CODE: LazyLock<Regex> = LazyLock::new(|| {
         r"^(?:diff --git|index [0-9a-f]{4,}|@@ |--- |\+\+\+ |def |class |function |fn |pub |impl |import |export |#include |package |const |let |var |async |return |\||\$\$|arxiv:|doi:)",
     )
 });
-static EVIDENCE: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(
-        r#"(?i)\[exit code:|\[command finished with exit code|exit_code=|"exitCode"\s*:|background job |\bjob[_-]?id\b|后台任务"#,
-    )
-});
+static EVIDENCE: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?i)background job |\bjob[_-]?id\b|后台任务"));
+
+/// 正文中的状态只作为原始证据保留，不据此推断委托的执行结果。
+pub(crate) fn receipt_status(line: &str) -> bool {
+    static STATUS: LazyLock<Regex> = LazyLock::new(|| {
+        pattern(
+            r#"(?i)\[exit code:|\[command finished with exit code|\b(?:status(?:[_-]?code)?|outcome|is[_-]?error|(?:exit|error|http)[_-]?code|code)\b["']?\s*[:=]|\bHTTP(?:/\d(?:\.\d)?)?\s+\d{3}\b"#,
+        )
+    });
+    STATUS.is_match(line)
+}
 // 先按字符边界分词，只在长度受限的单个标识符上匹配。
 static TOKEN: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"^[a-zA-Z][a-zA-Z0-9]*(?:[A-Z_-][a-z0-9]+)+$"));
@@ -63,7 +70,11 @@ pub(crate) struct Plan<'a> {
 impl<'a> Plan<'a> {
     /// 只在第二次出现时摘录标识符所在行，避免重复日志耗尽硬行预算。
     pub fn hard(&mut self, line: &'a str) -> bool {
-        if OBLIGATION.is_match(line) || FAILURE.is_match(line) || EVIDENCE.is_match(line) {
+        if OBLIGATION.is_match(line)
+            || FAILURE.is_match(line)
+            || EVIDENCE.is_match(line)
+            || receipt_status(line)
+        {
             return true;
         }
         let mut keep = false;
