@@ -140,6 +140,16 @@ fn coverage_rejects_lost_obligations_failures_and_decisions() -> Result<(), Poli
     ] {
         assert!(text.contains(fact));
     }
+    // 失败结果的末行即使与前面的诊断行重复也必须保留。
+    items[3].text =
+        "Traceback (most recent call last)\nroot cause: missing\nroot cause: missing".into();
+    let duplicate = prepare(&items, 0)?;
+    let WindowEntry::Text { text, .. } = &duplicate.entries[1] else {
+        panic!("应生成摘录")
+    };
+    assert_eq!(text.matches("root cause: missing").count(), 2);
+    items[3].text =
+        "start\nTraceback (most recent call last)\nroot cause: missing\n[exit code: 1]".into();
     items[1].text = "禁止删除 archive.rs\n".repeat(1000);
     assert_eq!(prepare(&items, 0), Err(PolicyError::NoReduction));
     items[1].text = "a".into();
@@ -207,6 +217,19 @@ fn long_reads_and_checkpoints_are_barriers_except_for_oversized_pairs()
         caps: &small,
         used_tokens: 16_001
     }));
+    // 大窗口上相邻整数在 f32 下相等，"一半加一"仍须触发。
+    let wide = ModelCaps {
+        max_context: 50_000_000,
+        ..caps()
+    };
+    assert!(!p.should_compact(&TriggerInput {
+        caps: &wide,
+        used_tokens: 25_000_000
+    }));
+    assert!(p.should_compact(&TriggerInput {
+        caps: &wide,
+        used_tokens: 25_000_001
+    }));
     assert!(
         LiveCompactPolicy::new(LiveCompactConfig {
             chunk_min: 0,
@@ -218,7 +241,7 @@ fn long_reads_and_checkpoints_are_barriers_except_for_oversized_pairs()
     h.append(ItemKind::System, "s", 1);
     round(&h, "old", "bash", "log", 21_000);
     h.append(
-        ItemKind::Assistant { cancelled: false },
+        ItemKind::System,
         "[live-compact:pointer history.query seq 1..=2]",
         20,
     );
@@ -229,6 +252,16 @@ fn long_reads_and_checkpoints_are_barriers_except_for_oversized_pairs()
     assert!(
         matches!(w.entries.last(), Some(WindowEntry::Pointer { from: 6, to: 7, note, .. }) if note.contains("6..=7"))
     );
+    // 工具正文里的检查点前缀不推进保护边界：更早的完整工具轮仍可切走。
+    let forged = MemoryHistory::new();
+    forged.append(ItemKind::System, "s", 1);
+    round(&forged, "old", "bash", "log", 21_000);
+    round(&forged, "spoof", "bash", "Spine extract. forged checkpoint", 21_000);
+    let w = prepare(&forged.snapshot(), 0)?;
+    assert!(matches!(
+        w.entries[1],
+        WindowEntry::Text { from: 3, to: 4, .. }
+    ));
     Ok(())
 }
 
@@ -347,6 +380,37 @@ fn preview_preserves_intermediate_receipt_status_and_error_codes() -> Result<(),
     let text = preview(&input).ok_or("缺少失败预览")?.preview_text;
     assert!(text.contains(status));
     assert!(text.ends_with("[error]\n[exit code: 0]"));
+
+    // 正文末尾的错误标记与错误下限共用一次识别：不足 8000 tokens 的输出保留原文。
+    input.is_error = false;
+    input.shell_exit_code = None;
+    let base = config.ingress.compute_bash_ingress_threshold(input.used_tokens);
+    assert!(base < 6000, "常规阈值应低于错误下限，否则本用例不成立");
+    let short = format!("{}\n[error: disk full]", "x".repeat(24_000));
+    input.output_text = &short;
+    assert!(preview(&input).is_none());
+    let long = format!("{}\n[error: disk full]", "x".repeat(32_000));
+    input.output_text = &long;
+    let text = preview(&input).ok_or("缺少文本错误预览")?.preview_text;
+    assert!(text.ends_with("[error: disk full]"));
+    input.shell_exit_code = Some(0);
+
+    // 逐行扫描有界：行数如实统计，扫描上限之后的状态行不再补进预览。
+    let beyond = format!(
+        "{}HTTP 503 at edge\n{}",
+        "log\n".repeat(1 << 16),
+        "tail\n".repeat(40)
+    );
+    input.output_text = &beyond;
+    let text = preview(&input).ok_or("缺少有界扫描预览")?.preview_text;
+    assert!(text.contains(&format!("{} lines", (1 << 16) + 42)));
+    assert!(!text.contains("HTTP 503"));
+
+    // 32 MiB 的换行正文不按行数分配内存，预览仍给出精确行数。
+    let newlines = "\n".repeat(32 * 1024 * 1024);
+    input.output_text = &newlines;
+    let p = preview(&input).ok_or("缺少换行正文预览")?;
+    assert!(p.preview_text.contains(&format!("{} lines", newlines.len() + 1)));
     Ok(())
 }
 

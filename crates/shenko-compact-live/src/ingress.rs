@@ -7,6 +7,7 @@ use crate::{
 };
 use regex::Regex;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::sync::LazyLock;
 
 // DSH 名称及 Shenko 的原生任务名。历史回读不可递归归档，编辑器只有 view 属于纯读。
@@ -102,7 +103,85 @@ fn keys(value: &Value) -> Option<String> {
     Some(prefix(&names, 500).to_owned())
 }
 
-fn structured(text: &str, lines: &[&str]) -> Option<String> {
+/// 首尾采样的行数，以及逐行扫描的上限。超出上限后只保留首尾采样和精确行数，
+/// 原文仍按归档地址回读；32 MiB 的换行正文也不会按行数分配内存。
+const HEAD_LINES: usize = 30;
+const TAIL_LINES: usize = 35;
+const RECORD_SAMPLES: usize = 16;
+const MAX_SCAN_LINES: usize = 1 << 16;
+/// 2400 字符的状态预算最多容纳约 400 条不同的状态行，候选再多必然保留原文。
+const MAX_STATUS_LINES: usize = 1024;
+
+static DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
+    crate::plan::pattern(
+        r"(?i)error\b|exception\b|\b(?:fail(?:ed)?|fatal|panic|traceback|TS\d+|HTTP [45]\d\d)",
+    )
+});
+
+/// 一次有界扫描的结果：精确行数、首尾采样，以及上限内的首个诊断行和状态行。
+struct Sampled<'a> {
+    lines: usize,
+    records: usize,
+    head: Vec<&'a str>,
+    tail: VecDeque<&'a str>,
+    record_head: Vec<&'a str>,
+    record_tail: VecDeque<&'a str>,
+    first_error: Option<(usize, usize, &'a str)>,
+    status: Vec<&'a str>,
+}
+
+fn sample(text: &str) -> Sampled<'_> {
+    let mut sampled = Sampled {
+        lines: 0,
+        records: 0,
+        head: Vec::new(),
+        tail: VecDeque::new(),
+        record_head: Vec::new(),
+        record_tail: VecDeque::new(),
+        first_error: None,
+        status: Vec::new(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    for (index, line) in text.split('\n').enumerate() {
+        sampled.lines = index + 1;
+        if index < HEAD_LINES {
+            sampled.head.push(line);
+        }
+        if sampled.tail.len() == TAIL_LINES {
+            sampled.tail.pop_front();
+        }
+        sampled.tail.push_back(line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        sampled.records += 1;
+        if sampled.record_head.len() < RECORD_SAMPLES {
+            sampled.record_head.push(line);
+        }
+        if sampled.record_tail.len() == RECORD_SAMPLES {
+            sampled.record_tail.pop_front();
+        }
+        sampled.record_tail.push_back(line);
+        if index >= MAX_SCAN_LINES {
+            continue;
+        }
+        if sampled.first_error.is_none()
+            && let Some(found) = DIAGNOSTIC.find(line)
+        {
+            sampled.first_error = Some((index + 1, found.start(), line));
+        }
+        let trimmed = line.trim();
+        if sampled.status.len() < MAX_STATUS_LINES
+            && crate::plan::receipt_status(trimmed)
+            && seen.insert(trimmed)
+        {
+            sampled.status.push(trimmed);
+        }
+    }
+    sampled
+}
+
+fn structured(text: &str, sampled: &Sampled<'_>) -> Option<String> {
     let text = text.trim_start();
     if !text.starts_with(['[', '{']) {
         return None;
@@ -120,55 +199,44 @@ fn structured(text: &str, lines: &[&str]) -> Option<String> {
             prefix(text, 1000)
         )),
         Err(_) => {
-            let records: Vec<_> = lines
-                .iter()
-                .copied()
-                .filter(|s| !s.trim().is_empty())
-                .collect();
-            if records.len() < 2 {
+            if sampled.records < 2 {
                 return None;
             }
-            for line in records.iter().take(16).chain(records.iter().rev().take(16)) {
+            for line in sampled.record_head.iter().chain(sampled.record_tail.iter()) {
                 if !serde_json::from_str::<Value>(line).ok()?.is_object() {
                     return None;
                 }
             }
+            let first = sampled.record_head.first()?;
+            let last = sampled.record_tail.back()?;
             Some(format!(
                 "NDJSON ({} records) keys: {}\nFirst: {}\nLast: {}",
-                records.len(),
-                keys(&serde_json::from_str(records.first()?).ok()?)?,
-                prefix(records.first()?, 700),
-                prefix(records.last()?, 700)
+                sampled.records,
+                keys(&serde_json::from_str(first).ok()?)?,
+                prefix(first, 700),
+                prefix(last, 700)
             ))
         }
     }
 }
 
-fn excerpt(lines: &[&str]) -> String {
-    static DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
-        crate::plan::pattern(
-            r"(?i)error\b|exception\b|\b(?:fail(?:ed)?|fatal|panic|traceback|TS\d+|HTTP [45]\d\d)",
-        )
-    });
-    let head = lines[..lines.len().min(30)].join("\n");
-    let tail = lines[lines.len().saturating_sub(35)..].join("\n");
+fn excerpt(sampled: &Sampled<'_>) -> String {
+    let head = sampled.head.join("\n");
+    let tail = sampled.tail.iter().copied().collect::<Vec<_>>().join("\n");
     let mut body = prefix(&head, 1500).to_owned();
-    for (i, line) in lines.iter().enumerate() {
-        if let Some(found) = DIAGNOSTIC.find(line) {
-            let (left, right) = line.split_at(found.start());
-            body.push_str(&format!(
-                "\n[first error @ line {}] {}{}",
-                i + 1,
-                suffix(left, 150),
-                prefix(right, 450)
-            ));
-            break;
-        }
-    }
-    if lines.len() > 65 {
+    if let Some((number, at, line)) = sampled.first_error {
+        let (left, right) = line.split_at(at);
         body.push_str(&format!(
-            "\n[omitted lines 31–{}, edges may be clipped]",
-            lines.len() - 35
+            "\n[first error @ line {number}] {}{}",
+            suffix(left, 150),
+            prefix(right, 450)
+        ));
+    }
+    if sampled.lines > HEAD_LINES + TAIL_LINES {
+        body.push_str(&format!(
+            "\n[omitted lines {}–{}, edges may be clipped]",
+            HEAD_LINES + 1,
+            sampled.lines - TAIL_LINES
         ));
     } else {
         body.push_str("\n[middle omitted]");
@@ -205,7 +273,17 @@ pub fn preview(input: &IngressInput<'_>) -> Option<IngressPreview> {
     {
         return None;
     }
-    let error = input.is_error || code.or(reported).is_some_and(|c| c != 0);
+    // 正文末尾的错误标记先识别，错误下限、摘要选择和结尾标记共用同一次判定。
+    let last = input
+        .output_text
+        .trim_end()
+        .lines()
+        .next_back()
+        .unwrap_or_default();
+    let textual_error = last.starts_with("[error:") || last == "[error]";
+    let error = input.is_error
+        || code.or(reported).is_some_and(|c| c != 0)
+        || textual_error;
     let base = if read {
         econ.read_hard_cap_tokens
     } else {
@@ -226,27 +304,20 @@ pub fn preview(input: &IngressInput<'_>) -> Option<IngressPreview> {
     if total < threshold && (!pressure || total < 2 * PREVIEW) {
         return None;
     }
-    let lines: Vec<_> = input.output_text.split('\n').collect();
+    let sampled = sample(input.output_text);
     let body = if error {
         None
     } else {
-        structured(input.output_text, &lines)
+        structured(input.output_text, &sampled)
     }
-    .unwrap_or_else(|| excerpt(&lines));
-    let last = input
-        .output_text
-        .trim_end()
-        .lines()
-        .next_back()
-        .unwrap_or_default();
+    .unwrap_or_else(|| excerpt(&sampled));
     let marker = if let Some(exit) = code {
         format!("[exit code: {exit}]")
     } else if reported.is_some()
         || last.starts_with("[exit code:")
         || last.starts_with("[Command finished with exit code ")
         || last.starts_with("[still running after ")
-        || last.starts_with("[error:")
-        || last == "[error]"
+        || textual_error
     {
         last.to_owned()
     } else if error {
@@ -259,14 +330,14 @@ pub fn preview(input: &IngressInput<'_>) -> Option<IngressPreview> {
     let mut body = body.to_owned();
     // 首尾采样和结构化摘要都可能遗漏中间状态。只补完整的原始行，超预算保留原文。
     let mut remaining = 2400usize;
-    let mut seen = std::collections::HashSet::new();
-    for line in lines.iter().map(|line| line.trim()) {
-        if line != marker && crate::plan::receipt_status(line) && seen.insert(line) {
-            remaining = remaining.checked_sub(line.chars().count() + 1)?;
-            if !body.lines().any(|sample| sample.trim() == line) {
-                body.push('\n');
-                body.push_str(line);
-            }
+    for line in &sampled.status {
+        if *line == marker {
+            continue;
+        }
+        remaining = remaining.checked_sub(line.chars().count() + 1)?;
+        if !body.lines().any(|sample| sample.trim() == *line) {
+            body.push('\n');
+            body.push_str(line);
         }
     }
     let tail = if marker.is_empty() {
@@ -289,7 +360,7 @@ pub fn preview(input: &IngressInput<'_>) -> Option<IngressPreview> {
     for _ in 0..4 {
         let text = format!(
             "{body}\n[live-compact:preview {} lines / ~{total} tokens, saved {saved}. Verbatim archived at pointer {id} — {readback}.]{tail}",
-            lines.len()
+            sampled.lines
         );
         let cost = (input.estimator)(&text);
         if cost >= total {
