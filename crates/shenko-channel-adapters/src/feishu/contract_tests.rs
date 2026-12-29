@@ -12,7 +12,6 @@ use std::time::Duration;
 use shenko_types::capability_contract::{
     CapabilityField, CapabilityProbe, audit_capability_reachability,
 };
-use shenko_types::channel::ChannelPlugin;
 use shenko_types::output::PublicationTarget;
 
 use crate::common::{HealthState, PlatformHttp, ReplyContextCache};
@@ -57,7 +56,7 @@ fn the_capability_table_keeps_every_promise_it_makes() {
     // The bot spoke once in this chat, so an edit and a recall have something
     // of its own to address; without that the refusal is honest, not a gap.
     FeishuChannel::remember_own(
-        &plugin.own_cache(),
+        plugin.own_cache(),
         chrono::Duration::minutes(30),
         "chat-1",
         "om-1",
