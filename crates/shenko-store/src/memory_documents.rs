@@ -400,6 +400,13 @@ pub struct MemoryDocumentTreeState {
 /// published revision is immutable, a retirement is a flag, and a replayed
 /// intent keeps its original receipt.
 pub const MEMORY_DOCUMENT_SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS local_boundary_notices (
+    operation_id TEXT PRIMARY KEY,
+    branch_id TEXT NOT NULL,
+    step_no INTEGER NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS local_boundary_step ON local_boundary_notices(branch_id, step_no);
 CREATE TABLE IF NOT EXISTS memory_documents (
     document_id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -672,6 +679,9 @@ impl Store {
         &self,
         request: &MemoryDocumentRequest,
     ) -> Result<MemoryDocumentAdmission, ShenkoError> {
+        if request.provenance.as_deref() == Some("owner_maintenance") && self.document_reservation.is_none() {
+            return Err(ShenkoError::conflict("maintenance requires offline custody"));
+        }
         if !is_supported_memory_doc_op(&request.op) {
             return Err(ShenkoError::conflict(format!(
                 "unsupported memory document operation: {}",
@@ -706,7 +716,7 @@ impl Store {
         // contract, one resolution per change and in the same order.
         validate_memory_document_payload(&request.payload)?;
         let payload_json = serde_json::to_string(&request.payload)?;
-        self.ledger.with_mutation(|| {
+        self.document_mutation(|| {
             let mut conn = self.ledger.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
             if let Some(existing) = read_memory_document_intent(&tx, request.operation_id)? {
@@ -774,7 +784,7 @@ impl Store {
             } else {
                 MemoryDocumentAdmission::Candidate { expected_tree_revision: revision }
             })
-        }, storage_failure)
+        })
     }
 
     /// Publish one admitted intent: apply its change set only while the
@@ -808,7 +818,7 @@ impl Store {
                 retired,
             });
         }
-        self.ledger.with_mutation(|| {
+        self.document_mutation(|| {
             let mut conn = self.ledger.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
             let intent = match read_memory_document_intent(&tx, operation_id)? {
@@ -843,6 +853,9 @@ impl Store {
                     });
                 }
                 MemoryDocumentIntentState::Accepted => {}
+            }
+            if intent.provenance.as_deref() == Some("owner_maintenance") && self.document_reservation.is_none() {
+                return Err(ShenkoError::conflict("maintenance requires offline custody"));
             }
             let current = tree_row(&tx)?;
             // The compare-and-swap is the tree revision, which only a
@@ -1054,6 +1067,13 @@ impl Store {
                 documents: entries.to_vec(),
             };
             let receipt_json = serde_json::to_string(&receipt)?;
+            if intent.provenance.as_deref() == Some("owner_maintenance") {
+                let source: serde_json::Value = serde_json::from_str(&intent.summary)?;
+                let step = source["step_no"].as_u64().ok_or_else(|| ShenkoError::conflict("missing successor"))?;
+                let notice = serde_json::json!({"owner_maintenance":source, "committed":receipt});
+                tx.execute("INSERT INTO local_boundary_notices VALUES (?1,?2,?3,?4)",
+                    params![operation_id.to_string(),intent.branch_id.to_string(),step,notice.to_string()]).map_err(db)?;
+            }
             tx.execute(
                 "UPDATE memory_document_intents SET state='committed', head_commit=?2,
                     receipt_json=?3, reason=NULL, updated_at_ms=?4 WHERE operation_id=?1",
@@ -1062,7 +1082,7 @@ impl Store {
             .map_err(db)?;
             tx.commit().map_err(db)?;
             Ok(MemoryDocumentCommitOutcome::Committed(receipt))
-        }, storage_failure)
+        })
     }
 
     /// Record the terminal non-commit outcome of an admitted intent. The
@@ -1073,7 +1093,7 @@ impl Store {
         conflicted: bool,
         reason: &str,
     ) -> Result<bool, ShenkoError> {
-        self.ledger.with_mutation(|| {
+        self.document_mutation(|| {
             let mut conn = self.ledger.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
             let changed = tx
@@ -1090,7 +1110,7 @@ impl Store {
                 .map_err(db)?;
             tx.commit().map_err(db)?;
             Ok(changed > 0)
-        }, storage_failure)
+        })
     }
 
     /// Carry one operation's committed receipt onto the operation this
@@ -1102,7 +1122,7 @@ impl Store {
         operation_id: EntityId,
         receipt: &MemoryDocumentCommitReceipt,
     ) -> Result<bool, ShenkoError> {
-        self.ledger.with_mutation(|| {
+        self.document_mutation(|| {
             let mut conn = self.ledger.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
             let existing = read_memory_document_intent(&tx, operation_id)?;
@@ -1134,7 +1154,7 @@ impl Store {
                 .map_err(db)?;
             tx.commit().map_err(db)?;
             Ok(changed > 0)
-        }, storage_failure)
+        })
     }
 
     /// The durable intent row, including its receipt once committed.
@@ -1912,6 +1932,47 @@ fn read_memory_document_intent(
         },
     )
     .transpose()
+}
+
+impl Store {
+    /// Retain both original reservations across document admission, file/Git
+    /// publication and settlement. A read view never inherits this custody.
+    pub fn reserve_documents(&mut self, publication: crate::store::StorePublication,
+        permit: std::sync::Arc<shenko_types::installation::InstallationPermit>) -> anyhow::Result<()> {
+        anyhow::ensure!(permit.is_offline() && self.ledger.installation.is_some(), "offline installation required");
+        self.validate_installation_permit(&permit)?;
+        publication.validate_cas(self.cas.base())?;
+        self.document_reservation = Some((permit, publication));
+        Ok(())
+    }
+
+    fn document_mutation<T>(&self, write: impl FnOnce() -> Result<T, ShenkoError>) -> Result<T, ShenkoError> {
+        if let Some((permit, publication)) = &self.document_reservation {
+            let lease = publication.retain_cas(&self.cas).map_err(crate::store::storage_error)?;
+            self.ledger.with_owned_installation_mutation(&lease, Some(permit), true, write, storage_failure)
+        } else {
+            self.ledger.with_mutation(write, storage_failure)
+        }
+    }
+
+    /// The archive covers cognition. This companion database retains local
+    /// queues, attempt identities and receipts which never travel to peers.
+    pub fn seal_local_boundary(&self, destination: &std::path::Path) -> anyhow::Result<Vec<String>> {
+        anyhow::ensure!(self.document_reservation.is_some(), "missing document reservation");
+        let conn = self.ledger.conn.lock();
+        conn.execute("VACUUM INTO ?1", [destination.to_str().ok_or_else(|| anyhow::anyhow!("invalid backup path"))?])?;
+        let backup = rusqlite::Connection::open_with_flags(destination, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let integrity: String = backup.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        anyhow::ensure!(integrity == "ok", "invalid boundary backup");
+        let mut query = backup.prepare("SELECT operation_id FROM operations WHERE json_extract(data,'$.effect_status')='unknown' AND json_extract(data,'$.outcome') IS NULL ORDER BY operation_id")?;
+        Ok(query.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn boundary_notices(&self, branch: EntityId, step: u64) -> Result<Vec<String>, ShenkoError> {
+        let conn = self.ledger.conn.lock();
+        let mut query = conn.prepare("SELECT data FROM local_boundary_notices WHERE branch_id=?1 AND step_no=?2 ORDER BY rowid").map_err(db)?;
+        query.query_map(params![branch.to_string(),step], |row| row.get(0)).map_err(db)?.collect::<rusqlite::Result<_>>().map_err(db)
+    }
 }
 
 #[cfg(test)]

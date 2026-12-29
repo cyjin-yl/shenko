@@ -954,6 +954,14 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
             &serde_json::json!({"v":1,"text":"completed answer"}),
         )
         .unwrap();
+    // A committed maintenance receipt survives reopen and must reach the actual provider wire.
+    let notice = serde_json::json!({"owner_maintenance":{"operator_uid":42,"reason":"fixture-567",
+        "subject_authored":false,"before":"v1","after":"v2","unknown_effects":["pending-567"]},
+        "committed":{"tree_revision":2}}).to_string();
+    rusqlite::Connection::open(dir.join("store.db")).unwrap().execute(
+        "INSERT INTO local_boundary_notices VALUES (?1,?2,?3,?4)",
+        rusqlite::params![EntityId::new().to_string(), EntityId(subject.head.branch_id.0).to_string(), subject.step.step_no, notice],
+    ).unwrap();
     let prepared = crate::context_projection::prepare_context(&mut subject, &[])
         .unwrap()
         .expect("fixture projection must fit");
@@ -962,6 +970,8 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
     let estimate = crate::context_projection::estimate_payload_tokens(&prepared.payload, 0);
     assert_eq!(prepared.context.estimated_input_tokens, estimate);
     let body = wire(prepared.payload).await;
+    assert!(body["messages"].as_array().unwrap().iter().any(|message|
+        message["content"].as_str().is_some_and(|text| text.contains(&notice))));
     assert_eq!(body["messages"][0]["role"], "user");
     assert_eq!(body["messages"][1]["role"], "assistant");
     assert_eq!(body["messages"][1]["content"], "completed answer");

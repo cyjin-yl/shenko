@@ -99,7 +99,7 @@ pub(crate) async fn dispatch(
     state: &mut runtime_lifecycle::RuntimeState,
 ) -> Result<()> {
     match command {
-        Command::SshPublicIdentity { .. } => {
+        Command::Maintenance { .. } | Command::SshPublicIdentity { .. } => {
             anyhow::bail!("public identity command must complete before runtime setup");
         }
         Command::CompleteUpdate { request, digest } => {

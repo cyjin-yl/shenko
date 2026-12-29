@@ -3039,6 +3039,7 @@ fn prepare_context_inner(
         &shenko_context_policy::contribution::scope_wide(scope_id),
         hook_contributions,
     )?;
+    let boundary_notices = state.store.boundary_notices(scope_id, state.step.step_no)?;
     let mut contribution_estimate = 0;
     let (contribution_material, contributions, contribution_omissions, contribution_tokens) =
         match collected {
@@ -3086,6 +3087,10 @@ fn prepare_context_inner(
         }
         if let Some(text) = &contribution_material {
             payload.messages.push(InferenceMessage::text("user", text.clone()));
+            payload_layout.contribution_message_count += 1;
+        }
+        for notice in &boundary_notices {
+            payload.messages.push(InferenceMessage::text("user", notice.clone()));
             payload_layout.contribution_message_count += 1;
         }
         let declared = u32::try_from(contribution_tokens).unwrap_or(u32::MAX);
