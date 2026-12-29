@@ -26,6 +26,13 @@ function sourceRoot() {
   return dirname(dirname(realpathSync(scope)));
 }
 
+function resolveStaticManifest(webRoot) {
+  const direct = resolve(webRoot, "..", "src", "static", "build-manifest.json");
+  if (existsSync(direct)) return direct;
+  const fromCi = resolve(webRoot, "..", "..", "committed", "build-manifest.json");
+  if (existsSync(fromCi)) return fromCi;
+  return resolve(webRoot, "..", "..", "..", "..", "crates", "shenko-ui", "src", "static", "build-manifest.json");
+}
 const root = sourceRoot();
 const { build } = await import('esbuild');
 const bundle = await build({
@@ -112,7 +119,7 @@ test('the pin and the shipped static manifest both declare a fully compiled real
     ['@proto.ui/adapter-react', '@proto.ui/cli', '@proto.ui/prototypes-shadcn'],
   );
   const manifest = JSON.parse(
-    readFileSync(fileURLToPath(new URL('../../src/static/build-manifest.json', import.meta.url)), 'utf8'),
+    readFileSync(resolveStaticManifest(webRoot), 'utf8'),
   );
   assert.deepEqual(manifest.adopted_families, []);
   assert.deepEqual(manifest.realisation.adapter, []);
