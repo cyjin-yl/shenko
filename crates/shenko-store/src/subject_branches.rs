@@ -634,11 +634,31 @@ impl Store {
     pub fn branch_history_range(&self, branch: EntityId, from: i64, to: i64)
         -> Result<Vec<StoredSessionEvent>, ShenkoError>
     {
-        let mut conn = self.ledger.conn.lock();
-        let tx = conn.transaction().map_err(storage_error)?;
-        let events = history_range_conn(&tx, branch, from, to)?;
-        tx.commit().map_err(storage_error)?;
-        Ok(events)
+        let read = |conn: &mut Connection, reopened: bool| -> Result<_, ShenkoError> {
+            let tx = conn.transaction().map_err(storage_error)?;
+            if reopened {
+                // Check the identity in the same snapshot as the fork receipts.
+                let id: String = tx.query_row(
+                    "SELECT ledger_id FROM ledger_identity WHERE singleton=1", [], |r| r.get(0),
+                ).map_err(storage_error)?;
+                if id != self.ledger.ledger_id().to_string() {
+                    return Err(ShenkoError::conflict("history reader ledger identity changed"));
+                }
+            }
+            let events = history_range_conn(&tx, branch, from, to)?;
+            tx.commit().map_err(storage_error)?;
+            Ok(events)
+        };
+        // Keep the fork bounds and every ancestral segment in one snapshot.
+        // A long policy scan must not queue behind (or block) the Store writer.
+        let path = self.db_path.as_os_str();
+        if from < to && self.capabilities.wal_mode && !path.is_empty() && path != ":memory:" {
+            match self.open_reader() {
+                Ok(mut reader) => return read(&mut reader, true),
+                Err(error) => tracing::warn!(%error, "branch history shares the writer connection"),
+            }
+        }
+        read(&mut self.ledger.conn.lock(), false)
     }
 
     pub fn branch_history_event(&self, branch: EntityId, event_id: EntityId)
@@ -1008,6 +1028,36 @@ mod call_page_tests {
         conn.execute("INSERT INTO subject_branch_forks
             (branch_id,agent_id,parent_branch_id,data,created_commit_seq) VALUES (?1,?2,?2,?3,0)",
             params![child.to_string(), parent.to_string(), serde_json::to_string(&receipt).unwrap()]).unwrap();
+    }
+
+    #[test]
+    fn wal_history_scan_keeps_fork_bounds_without_waiting_for_the_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("shenko.db"), dir.path().join("cas")).unwrap();
+        assert!(store.capabilities.wal_mode);
+        let (root, child) = (EntityId::new(), EntityId::new());
+        let conn = store.ledger.conn.lock();
+        let parent = event(&conn, root, 0, "user", "inherited");
+        fork(&conn, root, child, 0);
+        event(&conn, root, 1, "user", "later parent");
+        let own = event(&conn, child, 1, "user", "committed");
+        let (send, receive) = std::sync::mpsc::channel();
+        let (snapshot, pending) = std::thread::scope(|scope| {
+            let mut conn = conn;
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).unwrap();
+            let pending = event(&tx, child, 2, "user", "uncommitted");
+            scope.spawn(|| { let _ = send.send(store.branch_history_range(child, 0, 2)); });
+            let result = receive.recv_timeout(std::time::Duration::from_secs(5));
+            tx.commit().unwrap();
+            drop(conn);
+            (result.expect("range read waited for the writer").unwrap(), pending)
+        });
+        assert_eq!(snapshot, vec![parent.clone(), own.clone()]);
+        assert_eq!(store.branch_history_range(child, 0, 2).unwrap(), vec![parent, own, pending]);
+        store.ledger.conn.lock().execute("UPDATE ledger_identity SET ledger_id=?1",
+            [EntityId::new().to_string()]).unwrap();
+        assert!(store.branch_history_range(child, 0, 2).unwrap_err().to_string()
+            .contains("history reader ledger identity changed"));
     }
 
     #[test]

@@ -758,6 +758,10 @@ pub enum Projected {
 }
 
 impl CommittedWindow {
+    pub(crate) fn is_uncut(&self) -> bool {
+        self.entries.is_empty() && self.covers_through.is_none() && !self.call_states_delta
+    }
+
     /// Resolve the materialized window into what the model actually sees.
     /// A raw event or frame that cannot be resolved fails the projection:
     /// a context silently missing part of the record is not a valid input.
@@ -765,6 +769,12 @@ impl CommittedWindow {
     /// which resolves the effective call baseline.
     pub(crate) fn project(&self, history: &dyn HistorySource, baseline: CallBaseline<'_>)
         -> Result<Vec<Projected>, StorageError> {
+        // Before the first cut there are no stored event pointers to verify.
+        // Keep the canonical rows from this read instead of reducing them to
+        // IDs and issuing one point read per row against a later snapshot.
+        if self.is_uncut() && baseline.window() == self.id {
+            return Ok(crate::registry::raw_items(history)?.into_iter().map(Projected::Event).collect());
+        }
         let entries = self.effective_entries(history, baseline)?;
         entries.into_iter().map(|entry| match entry {
                 WindowEntry::Verbatim { at, .. } => history
