@@ -268,7 +268,7 @@ impl ConversationAnchorHandler {
         }
 
         let mut text = format!(
-            "[当前会话近期记录（跨切窗锚点）] 选中会话的部分记录（seq <= {compacted_through}）。每行发言者只对应该行，引用、提及、回复对象和所谈的人需分开核对。最早可见不证明首创、学习关系或群体共识。原文可经 history.query 按 seq/event_id 读取。"
+            "[这个会话之前聊过的内容] 以下是窗口切分前的一段节选（seq <= {compacted_through}）。每一行的发言人只对应这一行，引用了谁、@ 了谁、在说谁要分清，别混成同一个人。最早露面的说法不一定就是源头或共识。想看完整原话，可以用 history.query 按 seq 或 event_id 查。"
         );
         let mut added_any = false;
         for key in &need_anchor {

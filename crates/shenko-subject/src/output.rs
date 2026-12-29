@@ -725,7 +725,7 @@ mod delegation_boundary_tests {
         for field in ["wake_filter", "condition", "quiet"] {
             assert!(!wait_required.iter().any(|v| v == field), "{field} must stay optional");
         }
-        assert!(wait.description.contains("不参与自动唤醒匹配") && wait.description.contains("wake_filter"));
+        assert!(wait.description.contains("不会自动拿来做唤醒匹配") && wait.description.contains("wake_filter"));
         let wf_desc = wait.parameters.pointer("/properties/wake_filter/description").and_then(|v| v.as_str()).unwrap_or_default();
         assert!(wf_desc.contains("mentions_only") && wf_desc.contains("include_chat_ids") && wf_desc.contains("max_wait_secs"));
 

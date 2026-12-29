@@ -757,7 +757,7 @@ impl NativeTaskHandler for ContextNotebookHandler {
             role_revision: "native-context-notebook/1".into(),
             authority_refs: vec!["store.context_notes.read_write.own_subject/v1".into()],
             prompt_section: Some(
-                "context.notebook/v1 是本分支的工作笔记与安全边界切窗工具（不调用摘要模型，不改写原始历史）。读：{\"op\":\"read\"}。按小节更新（不覆盖其他主题小节，默认不触发切窗，可带 \"rollover\":true）：{\"op\":\"upsert_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\",\"text\":\"...\"}；删除单个小节：{\"op\":\"remove_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\"}；末尾追加：{\"op\":\"append\",\"expected_revision\":<revision>,\"text\":\"...\"}。整篇替换并请求切窗：{\"op\":\"replace\",\"expected_revision\":<revision，0 表示还没有>,\"text\":\"...\"}。清空可见笔记：{\"op\":\"clear\",\"expected_revision\":<revision>}。仅请求安全边界切窗：{\"op\":\"rollover\"}。笔记上限 16384 UTF-8 字节，超限或 revision 过期会被拒绝且旧笔记不变。原始事件始终可经 history.query 按 seq/event_id 读取。"
+                "context.notebook/v1 是你自己这条线的工作笔记和换窗口工具（不会调用摘要模型，也不会改写原话历史）。读取：{\"op\":\"read\"}。按小节更新（不动其他小节，默认不换窗口，想顺便换窗口可加 \"rollover\":true）：{\"op\":\"upsert_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\",\"text\":\"...\"}；删掉某个小节：{\"op\":\"remove_section\",\"expected_revision\":<revision>,\"section\":\"小节标题\"}；末尾追加：{\"op\":\"append\",\"expected_revision\":<revision>,\"text\":\"...\"}。整篇重写并请求换窗口：{\"op\":\"replace\",\"expected_revision\":<revision，0 表示还没有>,\"text\":\"...\"}。清空笔记：{\"op\":\"clear\",\"expected_revision\":<revision>}。只请求换新窗口：{\"op\":\"rollover\"}。笔记最多 16384 字节，超长或 revision 过期会被拒掉，原来的内容不变。更早的原话随时可以用 history.query 按 seq 或 event_id 查。"
                     .into(),
             ),
         })

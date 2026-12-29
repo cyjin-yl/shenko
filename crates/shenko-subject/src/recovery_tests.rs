@@ -5261,7 +5261,7 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
         Some("operator choice")
     );
     assert_eq!(subject.head.committed_step_no, 2);
-    assert!(super::build_system_prompt(&subject, &[], &[]).contains("上一步身份意图未采用"));
+    assert!(super::build_system_prompt(&subject, &[], &[]).contains("上一轮改身份没生效"));
     drop(subject);
     // Simulate a pre-raw-history instance without deleting its committed
     // steps/CAS evidence. Admission must request migration, not thin history.
@@ -6885,7 +6885,7 @@ async fn quiet_wake_filter_controls_wakeup_and_never_overrides_deadline() -> any
         .rev().find(|row| row["tool"] == "semantic_wait").unwrap();
     assert_eq!(wait_receipt["is_error"], false);
     let rule_text = wait_receipt["evidence"]["effective_wakeup_rule"].as_str().unwrap_or_default();
-    assert!(rule_text.contains("任何待处置入站消息") && rule_text.contains("wake_filter") && rule_text.contains("不参与自动匹配"), "{rule_text}");
+    assert!(rule_text.contains("新的未处理消息") && rule_text.contains("wake_filter") && rule_text.contains("不会自动匹配"), "{rule_text}");
     assert!(stay_quiet(&mut subject).await?);
 
     let noise1 = channel_message_event("napcat", "group", "9001", vec!["20003".into()], "群友闲聊没叫你");
@@ -7622,7 +7622,7 @@ async fn completing_child_survives_lost_tool_callback_and_restart() -> anyhow::R
         assert_eq!(row["children"][0]["blocking"], true);
         let active = store.active_background_tasks(agent, 8, 64)?;
         let text = crate::inflight_tasks_text(chrono::Utc::now(), &active, false).unwrap();
-        assert!(text.contains("结果已封存待交付") && text.contains(&format!("等待子任务 task_id={}", call.task_id)));
+        assert!(text.contains("结果已准备好、正待交回") && text.contains(&format!("等待子任务 task_id={}", call.task_id)));
         drop((publication, handler, subject));
         let (store, service) = if restart {
             service.close_and_join(0).await;
