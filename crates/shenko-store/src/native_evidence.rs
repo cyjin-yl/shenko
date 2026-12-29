@@ -428,6 +428,39 @@ impl Store {
         verify_accepted_evidence(tx, receipt, operation, attempt)
     }
 
+    /// A cold first E1 can walk the entire T1 history. Under the shared CAS
+    /// lease, warm only the direct arm before excluding installation writers.
+    /// No decision crosses this boundary. The real transaction rechecks the
+    /// arm and closure, including file identities and previously absent hints.
+    pub(crate) fn warm_first_native_evidence(
+        &self, operation: EntityId, attempt: EntityId, receipt: &EvidenceReceipt,
+    ) {
+        if !cfg!(unix) || !self.capabilities.wal_mode || receipt.record_schema_version != 1
+            || receipt.operation_id != Some(operation) || receipt.attempt_id != Some(attempt)
+        {
+            return;
+        }
+        let _phase = crate::timing::Phase::bound("native.e1_preflight", crate::timing::Binding {
+            operation_id: Some(operation), attempt_id: Some(attempt), ..Default::default()
+        });
+        let arm = {
+            let Ok(mut reader) = self.open_reader() else { return };
+            if reader.busy_timeout(std::time::Duration::ZERO).is_err() { return; }
+            let Ok(tx) = reader.transaction() else { return };
+            let Ok((op, dispatch)) = read_records(&tx, operation, attempt) else { return };
+            if op.operation_id != operation || dispatch.operation_id != operation
+                || dispatch.attempt_id != attempt || !first_armed(&op, &dispatch)
+            {
+                return;
+            }
+            let Ok(Some(arm)) = self.local_native_fact(&tx, op.prepared_commit, "native.arm") else { return };
+            arm
+        };
+        if crate::arming_transition::has_direct_claim(&arm.transition_ref) {
+            let _ = crate::roots::verified_predecessors(&self.cas, std::slice::from_ref(&arm.admission.payload_ref));
+        }
+    }
+
     fn try_seal_first_native_evidence(
         &self,
         tx: &Transaction<'_>,
@@ -529,7 +562,7 @@ impl Store {
             CODEC, NATIVE_EVIDENCE_ANCHORED_CODEC_MAJOR)?.object;
         AnchoredNativeEvidence::decode(&reference, &bytes).map_err(invalid)?;
         self.verify_anchored_native_predecessors(tx, fact)?;
-        self.native_evidence_closure(&reference, Some(&envelope))?;
+        crate::timing::measure("native.e1_closure", || self.native_evidence_closure(&reference, Some(&envelope)))?;
         record_materialization(tx, &reference, fact, fact.receipt.received_commit)?;
         if let Some(source) = &fact.source {
             self.verify_native_evidence_source(tx, source, &fact.operation)?;
