@@ -374,3 +374,316 @@ async fn asynchronous_deadline_flow() -> Result<()> {
     assert!(start.elapsed() < Duration::from_secs(12));
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Offline process-bridge regression suite.
+//
+// The scenarios above need an audited upstream checkout and a real Node CLI.
+// These execute the same host bridge against a local fixture program instead,
+// so deadline, cancellation, output budget, argument-vector and owned-process
+// cleanup behavior are covered on every machine, with no network and no Node.
+// ---------------------------------------------------------------------------
+#[cfg(unix)]
+mod offline {
+    use super::*;
+
+    fn offline_bridge(body: &str) -> Result<(Fixture, ObeliskRuntime)> {
+        let directory =
+            std::env::temp_dir().join(format!("shenko-obelisk-bridge-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory)?;
+        let fixture = Fixture(directory.clone());
+        let source_checkout = directory.join("upstream");
+        let entrypoint = source_checkout.join("packages/cli/src/obelisk.ts");
+        std::fs::create_dir_all(entrypoint.parent().context("entrypoint has no parent")?)?;
+        // The fixture stands in for the audited CLI: it validates the exact argument
+        // vector the host composes, then behaves as the scenario requires.
+        std::fs::write(
+            &entrypoint,
+            format!(
+                // /bin/sh <entrypoint> --query <path>: the entrypoint is $0, so the
+                // host-composed vector contributes exactly two positional arguments.
+                "#!/bin/sh\nset -eu\nif [ \"$#\" -ne 2 ] || [ \"$1\" != \"--query\" ]; then echo \"unexpected argv: $*\" >&2; exit 64; fi\nif [ -z \"${{OBELISK_HOME:-}}\" ]; then echo 'OBELISK_HOME is unset' >&2; exit 65; fi\nenv | sort >&2\n{body}\n"
+            ),
+        )?;
+        let source_root = directory.join("pi");
+        std::fs::create_dir_all(&source_root)?;
+        let runtime = ObeliskRuntime::new(ObeliskConfig {
+            executable: PathBuf::from("/bin/sh"),
+            arguments: vec![entrypoint.to_string_lossy().into_owned()],
+            source_checkout,
+            index_home: directory.join("index"),
+            source_instance: "offline-bridge".into(),
+            sources: vec![ObeliskSourceRoot {
+                provider: ObeliskProvider::Pi,
+                root_label: "pi".into(),
+                path: source_root,
+            }],
+            limits: ObeliskLimits::default(),
+        })?;
+        Ok((fixture, runtime))
+    }
+
+    fn offline_proof(runtime: &ObeliskRuntime) -> ObeliskInstallationProof {
+        ObeliskInstallationProof {
+            repository: "offline-fixture".into(),
+            revision: "offline".into(),
+            source_checkout: runtime.config().source_checkout.clone(),
+            manifest_digest: "offline".into(),
+            verified_files: 0,
+            contract: "offline-process-bridge".into(),
+        }
+    }
+
+    async fn run_offline(
+        runtime: &ObeliskRuntime,
+        query: ObeliskQuery,
+        cancellation: CancellationToken,
+    ) -> Result<ObeliskObservation> {
+        let script = runtime.script(&query)?;
+        runtime
+            .execute_verified(query, script, offline_proof(runtime), cancellation)
+            .await
+    }
+
+    fn offline_query() -> ObeliskQuery {
+        ObeliskQuery::Search {
+            query: "offline-bridge".into(),
+            provider: None,
+            session_id: None,
+            project_path: None,
+            after: None,
+            before: None,
+            limit: 1,
+            include_inactive: false,
+            literal_fallback: false,
+        }
+    }
+
+    /// A zombie has already been terminated; only a live entry is a leaked process.
+    fn process_gone(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return true;
+        };
+        let Some(state) = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+        else {
+            return true;
+        };
+        matches!(state, "Z" | "X")
+    }
+
+    async fn await_gone(pids: &[u32]) -> bool {
+        for _ in 0..40 {
+            if pids.iter().copied().all(process_gone) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    const SLOW_BODY: &str = "sleep 60 &\nchild=$!\nprintf '%s %s\\n' \"$$\" \"$child\" >> \"$OBELISK_HOME/pids.txt\"\nwait \"$child\"";
+
+    #[test]
+    fn offline_bridge_success_keeps_an_explicit_argument_vector_and_no_inherited_runtime_env()
+    -> Result<()> {
+        run_scenario(async {
+            let (_fixture, runtime) = offline_bridge(
+                "printf '%s' '{\"schema_version\":1,\"data\":{\"ok\":true},\"index_observation\":{\"refresh_complete\":true}}'",
+            )?;
+            let observation =
+                run_offline(&runtime, offline_query(), CancellationToken::new()).await?;
+            assert_eq!(
+                observation.status,
+                ObeliskRunStatus::Succeeded,
+                "{observation:?}"
+            );
+            assert_eq!(observation.data, Some(json!({"ok": true})));
+            assert!(observation.process.started && observation.process.reaped);
+            assert!(observation.process.readers_joined && observation.process.readers_drained);
+            assert!(!observation.process.stdout_truncated && !observation.process.stderr_truncated);
+            assert!(!observation.process.custom_script_host_authority);
+            // No shell: the host passes an explicit vector, and the query travels as
+            // a file path rather than as interpolated command text.
+            let arguments = &observation.process.arguments;
+            assert_eq!(arguments.len(), 3, "{arguments:?}");
+            assert_eq!(arguments[1], "--query");
+            let query_path = PathBuf::from(&arguments[2]);
+            assert!(query_path.starts_with(&observation.process.index_home));
+            assert!(
+                !query_path.exists(),
+                "the query file must not survive the observation"
+            );
+            // No implicit credential or runtime inheritance: only OBELISK_HOME is
+            // added, and Node's ambient injection vectors are removed.
+            assert!(
+                observation.process.stderr.contains("OBELISK_HOME="),
+                "{}",
+                observation.process.stderr
+            );
+            assert!(!observation.process.stderr.contains("NODE_OPTIONS="));
+            assert!(!observation.process.stderr.contains("NODE_PATH="));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn offline_bridge_deadline_terminates_and_reaps_the_whole_process_group() -> Result<()> {
+        run_scenario(async {
+            let (_fixture, runtime) = offline_bridge(SLOW_BODY)?;
+            let mut config = runtime.config().clone();
+            // The deadline must outlast fixture start-up (which writes its process
+            // group) yet stay far below the wall clock the assertion allows.
+            config.limits.timeout_ms = 2_000;
+            config.limits.drain_timeout_ms = 3_000;
+            let runtime = ObeliskRuntime::new(config)?;
+            let started = tokio::time::Instant::now();
+            let observation =
+                run_offline(&runtime, offline_query(), CancellationToken::new()).await?;
+            assert_eq!(
+                observation.status,
+                ObeliskRunStatus::TimedOut,
+                "{observation:?}"
+            );
+            assert!(observation.process.started && observation.process.termination_requested);
+            assert!(observation.process.reaped, "{observation:?}");
+            assert!(observation.process.readers_joined && observation.process.readers_drained);
+            assert!(observation.data.is_none());
+            assert!(started.elapsed() < Duration::from_secs(12));
+            let recorded =
+                std::fs::read_to_string(observation.process.index_home.join("pids.txt"))?;
+            let pids: Vec<u32> = recorded
+                .split_whitespace()
+                .map(|pid| pid.parse().context("fixture pid is not numeric"))
+                .collect::<Result<_>>()?;
+            assert_eq!(pids.len(), 2, "fixture did not record its process group");
+            assert!(
+                await_gone(&pids).await,
+                "deadline left live processes behind: {pids:?}"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn offline_bridge_cancellation_terminates_and_reaps_a_running_query() -> Result<()> {
+        run_scenario(async {
+            let (_fixture, runtime) = offline_bridge(SLOW_BODY)?;
+            let cancellation = CancellationToken::new();
+            let trigger = cancellation.clone();
+            // Cancel only once the fixture has recorded its own process group, so
+            // the assertion measures this host's cleanup rather than a start race.
+            let recorded = runtime.config().index_home.join("pids.txt");
+            tokio::spawn(async move {
+                for _ in 0..400 {
+                    if recorded.exists() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                trigger.cancel();
+            });
+            let observation = run_offline(&runtime, offline_query(), cancellation).await?;
+            assert_eq!(
+                observation.status,
+                ObeliskRunStatus::Cancelled,
+                "{observation:?}"
+            );
+            assert!(observation.process.started && observation.process.termination_requested);
+            assert!(observation.process.reaped, "{observation:?}");
+            assert!(observation.process.readers_joined && observation.process.readers_drained);
+            let recorded =
+                std::fs::read_to_string(observation.process.index_home.join("pids.txt"))?;
+            let pids: Vec<u32> = recorded
+                .split_whitespace()
+                .map(|pid| pid.parse().context("fixture pid is not numeric"))
+                .collect::<Result<_>>()?;
+            assert!(
+                await_gone(&pids).await,
+                "cancellation left live processes behind: {pids:?}"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn offline_bridge_cancellation_before_dispatch_writes_nothing_and_starts_nothing() -> Result<()>
+    {
+        run_scenario(async {
+            let (_fixture, runtime) = offline_bridge(SLOW_BODY)?;
+            let cancellation = CancellationToken::new();
+            cancellation.cancel();
+            let observation = run_offline(&runtime, offline_query(), cancellation).await?;
+            assert_eq!(
+                observation.status,
+                ObeliskRunStatus::Cancelled,
+                "{observation:?}"
+            );
+            assert!(!observation.process.index_preparation_started);
+            assert!(!observation.process.started && observation.process.pid.is_none());
+            assert!(
+                !runtime.config().index_home.exists(),
+                "a cancelled query must not prepare an index"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn offline_bridge_output_budget_stops_a_flooding_process_and_keeps_a_bounded_prefix()
+    -> Result<()> {
+        run_scenario(async {
+            let (_fixture, runtime) =
+                offline_bridge("head -c 8192 /dev/zero | tr '\\0' 'a'\nsleep 60")?;
+            let mut config = runtime.config().clone();
+            config.limits.stdout_bytes = 4096;
+            config.limits.timeout_ms = 10_000;
+            let runtime = ObeliskRuntime::new(config)?;
+            let observation =
+                run_offline(&runtime, offline_query(), CancellationToken::new()).await?;
+            assert_eq!(
+                observation.status,
+                ObeliskRunStatus::OutputLimit,
+                "{observation:?}"
+            );
+            assert!(observation.process.stdout_truncated);
+            assert!(observation.process.termination_requested && observation.process.reaped);
+            assert!(observation.process.readers_joined && observation.process.readers_drained);
+            let encoded = observation
+                .process
+                .stdout_base64
+                .context("truncated stdout prefix was not retained")?;
+            use base64::Engine as _;
+            let captured = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+            assert_eq!(
+                captured.len(),
+                4096,
+                "the retained prefix must equal the budget"
+            );
+            assert!(captured.iter().all(|byte| *byte == b'a'));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn public_execute_refuses_an_unverified_source_before_any_index_write() -> Result<()> {
+        run_scenario(async {
+            let (_fixture, runtime) = offline_bridge(SLOW_BODY)?;
+            let error = runtime
+                .execute(offline_query(), CancellationToken::new())
+                .await
+                .err()
+                .context("an unauthenticated upstream must not be dispatched")?;
+            assert!(
+                error.to_string().contains("preflight"),
+                "unexpected failure: {error:#}"
+            );
+            assert!(
+                !runtime.config().index_home.exists(),
+                "source authentication must precede index preparation"
+            );
+            Ok(())
+        })
+    }
+}
