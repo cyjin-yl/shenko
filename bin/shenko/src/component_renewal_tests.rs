@@ -76,6 +76,17 @@ async fn blocked_contention_warning_cannot_delay_renewal() -> Result<()> {
     use std::sync::{Mutex, mpsc};
     use tracing_subscriber::{Layer, layer::SubscriberExt};
 
+    // Use the same process-wide subscriber as the host. Other tests also
+    // exercise this callsite and must never share a blocking subscriber.
+    const CHILD: &str = "SHENKO_TEST_BLOCKED_RENEWAL_LOG";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "node_sync::component_runtime::renewal_tests::blocked_contention_warning_cannot_delay_renewal", "--nocapture"])
+            .env(CHILD, "1").status()?;
+        ensure!(status.code() == Some(71), "blocked log helper did not complete: {status}");
+        return Ok(());
+    }
+
     struct SlowSink(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
     impl<S: tracing::Subscriber> Layer<S> for SlowSink {
         fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
@@ -96,9 +107,8 @@ async fn blocked_contention_warning_cannot_delay_renewal() -> Result<()> {
     let (entered, warned) = mpsc::channel();
     let (release, blocked) = mpsc::channel();
     let subscriber = tracing_subscriber::registry().with(SlowSink(entered, Mutex::new(blocked)));
-    let heartbeat = tracing::subscriber::with_default(subscriber, || {
-        spawn_heartbeat(node, at, id, runtime.child_token(), runtime.clone(), || None)
-    });
+    tracing::subscriber::set_global_default(subscriber)?;
+    let heartbeat = spawn_heartbeat(node, at, id, runtime.child_token(), runtime.clone(), || None);
     let seen = warned.recv_timeout(Duration::from_secs(5));
     drop(permit);
     let progress = tokio::time::timeout(Duration::from_secs(5), async {
@@ -114,7 +124,9 @@ async fn blocked_contention_warning_cannot_delay_renewal() -> Result<()> {
     seen.context("missing contention warning")?;
     released.context("subscriber already returned")?;
     progress.context("renewal waited for the diagnostic sink")??;
-    Ok(())
+    drop(reader);
+    drop(fixture);
+    std::process::exit(71)
 }
 
 #[tokio::test]
