@@ -646,6 +646,28 @@ impl ContentStore {
         Ok(Some(data))
     }
 
+    /// Read a candidate without treating transient I/O failures as bad evidence.
+    pub fn read_verified_candidate(&self, digest: &Digest, limit: usize) -> Result<Vec<u8>, ShenkoError> {
+        self.object_path(digest)?;
+        let classify = |error: io::Error| match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof => {
+                ShenkoError::conflict(format!("invalid CAS candidate {digest}: {error}"))
+            }
+            _ => ShenkoError::storage(format!("read CAS candidate {digest}: {error}")),
+        };
+        let reader = self.open_retained_object(digest).map_err(classify)?;
+        if !reader.regular || reader.bytes > limit as u64 {
+            return Err(ShenkoError::conflict(format!("invalid CAS candidate size or type: {digest}")));
+        }
+        let mut bytes = Vec::new();
+        reader.take((limit as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(classify)?;
+        self.payload_read_bytes.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        if bytes.len() > limit || Digest::blake3(&bytes) != *digest {
+            return Err(ShenkoError::conflict(format!("CAS candidate digest mismatch: {digest}")));
+        }
+        Ok(bytes)
+    }
+
     pub fn read_object(&self, digest: &Digest) -> Result<Vec<u8>, ShenkoError> {
         let path = self.object_path(digest)?;
         let bytes = match fs::read(&path) {

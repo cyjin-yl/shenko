@@ -11838,7 +11838,7 @@ async fn retired_input_plan_history_still_projects_recorded_result() {
     use shenko_context_policy::{HistorySource, ItemKind, StoreHistory, estimate_tokens};
     use shenko_store::ObjectGcPolicy;
 
-    let (_dir, store, agent) = fixture();
+    let (dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent).unwrap();
     let input = message("请写下完整结论");
     admit_web_event(&store, agent, "retired-plan-projection", &input);
@@ -11877,18 +11877,33 @@ async fn retired_input_plan_history_still_projects_recorded_result() {
         .unwrap();
     assert!(report.retired >= 1, "the committed plan must retire: {report:?}");
 
+    assert!(report.released_bytes > 0, "{report:?}");
+    let branch = subject.head.branch_id.clone();
+    drop(subject);
+    drop(store);
+    let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+    let (head, _) = store.load_subject(agent).unwrap();
+    assert_eq!(head.branch_id, branch);
+    assert!(crate::outbox::direct_inputs(&store, &head, &[]).unwrap().is_empty());
+    assert!(store.web_input_selected_step(agent, input.event_id).unwrap().is_none());
+    let inspect = store.step_inspect(agent, recorded_step_id).unwrap().unwrap();
+    assert!(inspect.input_plan_pruned);
+    assert!(inspect.inputs.is_empty() && inspect.system_prompts.is_empty());
+    assert_eq!(inspect.visible_output.as_deref(), Some(visible));
     // The step stays readable with only its plan seal hidden.
     let step = store
-        .get_step(&subject.head.branch_id, recorded_step_id)
+        .get_step(&branch, recorded_step_id)
         .unwrap()
         .expect("the committed step remains readable after GC");
     assert!(step.input_plan_ref.is_none());
     assert!(step.model_outcome_ref.is_some());
+    let closure = shenko_store::roots::object_closure(&store.cas, vec![step.decision_ref.unwrap()]);
+    assert!(closure.missing.is_empty(), "{:?}", closure.missing);
 
     // The production context projection reads exactly this history: a
     // preparer with native reasoning enabled must not fail on a retired plan
     // and must keep the recorded result projected.
-    let session_id = EntityId(subject.head.branch_id.0);
+    let session_id = EntityId(branch.0);
     let history = StoreHistory::new(store.clone(), session_id, Arc::new(estimate_tokens))
         .with_native_reasoning(true);
     let items = history.read_range(0, u64::MAX).unwrap();

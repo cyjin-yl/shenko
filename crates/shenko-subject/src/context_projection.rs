@@ -2998,9 +2998,25 @@ pub(super) async fn prepare_context_with_hooks(
     events: &[InboxEvent],
     hooks: Option<&HookSnapshot>,
 ) -> Result<Option<PreparedContextInput>, ShenkoError> {
-    let decisions = resolve_cognition(hooks).await;
-    let staged = observe_wait_and_stage_inputs(state, events, &decisions)?;
-    let hook_contributions = dispatch_context_collect(state, &staged.0, &staged.1, hooks).await;
+    use shenko_store::timing::{Binding, Phase, Span};
+    let binding = Binding {
+        subject_id: Some(state.agent_id),
+        operation_id: Some(state.step.step_id),
+        ..Default::default()
+    };
+    let decisions = {
+        let _resolve = Span::bound("subject.resolve_cognition", binding);
+        resolve_cognition(hooks).await
+    };
+    let staged = {
+        let _stage = Phase::bound("subject.stage_inputs", binding);
+        observe_wait_and_stage_inputs(state, events, &decisions)?
+    };
+    let hook_contributions = {
+        let _collect = Span::bound("subject.context_hooks", binding);
+        dispatch_context_collect(state, &staged.0, &staged.1, hooks).await
+    };
+    let _projection = Phase::bound("subject.context_projection", binding);
     prepare_context_inner(state, staged, &decisions, &hook_contributions)
 }
 
@@ -3010,6 +3026,7 @@ fn prepare_context_inner(
     decisions: &CognitionDecisions,
     hook_contributions: &[shenko_types::plugin_runtime::ContextContribution],
 ) -> Result<Option<PreparedContextInput>, ShenkoError> {
+    let setup = shenko_store::timing::Phase::new("subject.context_setup");
     // Cognition units are installed material, not a keyword lookup: the model
     // receives a bounded, step-rotated page of cards and decides what, if
     // anything, it means here. A word-matching gate would withhold the unit
@@ -3191,9 +3208,11 @@ fn prepare_context_inner(
     // movement (window adoption, appended inputs) recomputes it.
     let mut max_fresh_input_tokens = None;
     let mut immutable_stall = None;
+    drop(setup);
     let (payload, estimated_input_tokens, selected_budget_input_tokens,
         budget_provenance, unfinished_call_ids, source_commit_seq, execution_revision,
         execution_bindings, payload_layout) = loop {
+        let projection = shenko_store::timing::Phase::new("subject.project_and_budget");
         let StableProjection { mut payload, unfinished_call_ids,
             source_commit_seq, execution_revision, execution_bindings, mut payload_layout } = project_payload_stable(
             &state.store, scope_id, (&window, registry.ledger()), &history, stable.text.clone(), &input_raw_event_ids,
@@ -3279,6 +3298,7 @@ fn prepare_context_inner(
                 immutable
             } else { 0 };
             let additional = limit.is_some() && (adopted || recompactions > 0);
+            drop(projection);
             let selected = match select_context_window(state, &history, &mut window, WindowRequest {
                 retained_fresh_visual: payload_layout.retained_fresh_visual.unwrap_or(false),
                 native_history_reasoning, boundary, caps: caps.as_ref(), immutable, trigger, input_limit: limit, additional,

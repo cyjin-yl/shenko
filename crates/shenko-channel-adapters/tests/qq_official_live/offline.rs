@@ -225,7 +225,7 @@ async fn other_adapters_return_remote_refusals_as_receipts_with_the_original_bod
         let dir = std::env::temp_dir().join(format!("shenko-refusals-{}", shenko_types::ids::EntityId::new()));
         std::fs::create_dir(&dir).unwrap();
         let adapters = Adapters::build(AdapterDeps {
-            data_dir: dir.clone(), feishu: Some(Arc::new(feishu)), ilink: Some(Arc::new(ilink)), qq: None,
+            data_dir: dir.clone(), feishu: Some(Arc::new(feishu)), ilink: Some(Arc::new(ilink)), qq: None, ..Default::default()
         }).unwrap();
         let feishu = adapters.feishu.as_ref().unwrap();
         let chat = feishu.resolve_reply(FEISHU_KIND_CHAT, "chat").unwrap();
@@ -1573,4 +1573,320 @@ async fn web_pseudo_targets_are_rejected_with_webui_guidance_without_http() {
         drop(adapters);
         std::fs::remove_dir_all(dir).unwrap();
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn retract_message_resolves_operation_id_and_hash_and_settles_400_refusals() {
+    use shenko_types::channel::{
+        ConfirmedOutboundLookup, ConfirmedOutboundMessage, OutboundLookupError,
+    };
+    use shenko_types::ids::EntityId;
+
+    struct MutableLookup {
+        records: std::sync::Mutex<Vec<ConfirmedOutboundMessage>>,
+        unavailable: std::sync::Mutex<Option<String>>,
+    }
+    impl ConfirmedOutboundLookup for MutableLookup {
+        fn resolve_confirmed_outbound(
+            &self,
+            channel: &str,
+            account: &str,
+            operation_id_or_prefix: Option<&str>,
+            message_hash: Option<&str>,
+            target_kind: Option<&str>,
+            target_id: Option<&str>,
+        ) -> Result<ConfirmedOutboundMessage, OutboundLookupError> {
+            if let Some(reason) = self.unavailable.lock().unwrap().clone() {
+                return Err(OutboundLookupError::Unavailable(reason));
+            }
+            let records = self.records.lock().unwrap();
+            let matches: Vec<_> = records
+                .iter()
+                .filter(|m| m.channel == channel && (account.is_empty() || m.account == account))
+                .filter(|m| target_kind.is_none_or(|k| m.target_kind == k))
+                .filter(|m| target_id.is_none_or(|id| m.target_id == id))
+                .filter(|m| {
+                    operation_id_or_prefix.is_none_or(|q| {
+                        m.operation_id
+                            .to_string()
+                            .to_ascii_lowercase()
+                            .starts_with(&q.to_ascii_lowercase())
+                    })
+                })
+                .filter(|m| {
+                    message_hash.is_none_or(|h| {
+                        m.content_hash
+                            .to_ascii_lowercase()
+                            .starts_with(&h.to_ascii_lowercase())
+                    })
+                })
+                .cloned()
+                .collect();
+            match matches.len() {
+                0 => Err(OutboundLookupError::NotFound("未找到匹配的已确认发送消息".into())),
+                1 => Ok(matches.into_iter().next().unwrap()),
+                _ => Err(OutboundLookupError::Ambiguous("匹配到多条已确认发送消息".into())),
+            }
+        }
+    }
+
+    timeout(Duration::from_secs(8), async {
+        let http = listener().await;
+        let mut config = QqOfficialConfig::new("fixture", "local-secret");
+        config.api_base = format!("http://{}", http.local_addr().unwrap());
+        config.token_base = config.api_base.clone();
+        let data_dir =
+            std::env::temp_dir().join(format!("shenko-qq-retract-{}", EntityId::new()));
+        std::fs::create_dir(&data_dir).unwrap();
+
+        let op_id: EntityId = "6b326343-7bae-914d-77a2-5e871a6f1afc".parse().unwrap();
+        let full_mid = "ROBOT1.0_AcC6FK6.ozchTTP.fSNqdMWSEKSV89YeF5QnZNGplKRWtvzCCAfvUywsMA4aISNnvxwhxvG.VwLT68YPL6-wYA!!";
+        let dup_a = EntityId::new();
+        let dup_b = EntityId::new();
+        let lookup = Arc::new(MutableLookup {
+            records: std::sync::Mutex::new(vec![
+                ConfirmedOutboundMessage {
+                    operation_id: op_id,
+                    channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                    account: "qq:fixture".into(),
+                    target_kind: QQ_OFFICIAL_KIND_GROUP.into(),
+                    target_id: "group-1".into(),
+                    content_hash: "4ce760c4".into(),
+                    provider_message_id: full_mid.into(),
+                    timestamp: Some(chrono::Utc::now()),
+                },
+                ConfirmedOutboundMessage {
+                    operation_id: dup_a,
+                    channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                    account: "qq:fixture".into(),
+                    target_kind: QQ_OFFICIAL_KIND_GROUP.into(),
+                    target_id: "group-1".into(),
+                    content_hash: "deadbeef".into(),
+                    provider_message_id: "mid-dup-a".into(),
+                    timestamp: Some(chrono::Utc::now()),
+                },
+                ConfirmedOutboundMessage {
+                    operation_id: dup_b,
+                    channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                    account: "qq:fixture".into(),
+                    target_kind: QQ_OFFICIAL_KIND_GROUP.into(),
+                    target_id: "group-1".into(),
+                    content_hash: "deadbeef".into(),
+                    provider_message_id: "mid-dup-b".into(),
+                    timestamp: Some(chrono::Utc::now()),
+                },
+            ]),
+            unavailable: std::sync::Mutex::new(None),
+        });
+        let adapters = Adapters::build(
+            AdapterDeps {
+                data_dir: data_dir.clone(),
+                qq: Some(Arc::new(config)),
+                ..Default::default()
+            }
+            .with_outbound_lookup(lookup.clone()),
+        )
+        .unwrap();
+        let plugin = adapters.qq.as_ref().unwrap();
+        let (token, _) = tokio::join!(
+            plugin.api().access_token(),
+            respond(
+                &http,
+                "POST /app/getAppAccessToken",
+                Some((200, r#"{"access_token":"local-token","expires_in":7200}"#))
+            )
+        );
+        assert_eq!(token.unwrap(), "local-token");
+
+        let retract_op = plugin
+            .operations()
+            .iter()
+            .find(|op| op.name == "retract_message")
+            .unwrap();
+        let expected_path = format!(
+            "DELETE /v2/groups/group-1/messages/{}",
+            "ROBOT1.0_AcC6FK6.ozchTTP.fSNqdMWSEKSV89YeF5QnZNGplKRWtvzCCAfvUywsMA4aISNnvxwhxvG.VwLT68YPL6-wYA%21%21"
+        );
+
+        // Full UUID, prefix, intent_id, and unique hash all resolve to the exact 96-char ID.
+        for params in [
+            json!({"operation_id": "6b326343-7bae-914d-77a2-5e871a6f1afc"}),
+            json!({"operation_id": "6b326343"}),
+            json!({"intent_id": "6b326343-7bae-914d-77a2-5e871a6f1afc"}),
+            json!({"message_hash": "4ce760c4"}),
+        ] {
+            let dispatch = operation(plugin, "retract_message", params);
+            assert_eq!(dispatch.params["message_id"], full_mid);
+            assert_eq!(dispatch.params["target_id"], "group-1");
+            assert_eq!(dispatch.params["scope"], "group");
+            let (receipt, _) = tokio::join!(
+                plugin.dispatch(&dispatch, ""),
+                respond(&http, &expected_path, Some((200, "")))
+            );
+            assert!(receipt.unwrap().accepted);
+        }
+
+        // Missing or ambiguous lookup refuses locally without touching QQ.
+        let missing_err = plugin
+            .resolve_operation_checked(retract_op, &json!({"operation_id": "00000000"}))
+            .expect_err("missing operation_id must refuse locally");
+        assert!(missing_err.contains("未向 QQ 发起撤回请求"), "{missing_err}");
+        let ambig_err = plugin
+            .resolve_operation_checked(retract_op, &json!({"message_hash": "deadbeef"}))
+            .expect_err("ambiguous message_hash must refuse locally");
+        assert!(ambig_err.contains("多条"), "{ambig_err}");
+
+        // Explicit bad message_id returning HTTP 400 + 40061001 settles as deterministic refusal.
+        let bad_dispatch = operation(
+            plugin,
+            "retract_message",
+            json!({"scope": "group", "target_id": "group-1", "message_id": "ROBOT1.0_bad"}),
+        );
+        let err_body = r#"{"code":40061001,"err_code":40061001,"message":"请求参数无效","trace_id":"t-40061001"}"#;
+        let (retract_400, _) = tokio::join!(
+            plugin.dispatch(&bad_dispatch, ""),
+            respond(
+                &http,
+                "DELETE /v2/groups/group-1/messages/ROBOT1.0_bad",
+                Some((400, err_body))
+            )
+        );
+        let receipt = retract_400.expect("retract HTTP 400 40061001 must not be Unknown");
+        assert!(!receipt.accepted);
+        assert_eq!(receipt.retcode, 40061001);
+        assert!(
+            receipt
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("40061001") && d.contains("请求参数无效")),
+            "{:?}",
+            receipt.detail
+        );
+
+        // member_list and blacklist_list HTTP 400 with dual code/err_code settle cleanly preserving QQ codes.
+        for (op_name, params, path) in [
+            (
+                "member_list",
+                json!({"group_openid": "group-1", "limit": 30}),
+                "GET /v2/groups/group-1/members?limit=30",
+            ),
+            (
+                "blacklist_list",
+                json!({"group_openid": "group-1", "limit": 100}),
+                "GET /v2/groups/group-1/member_blacklist?limit=100",
+            ),
+        ] {
+            let dispatch = operation(plugin, op_name, params);
+            let perm_body = r#"{"code":11253,"err_code":40012010,"message":"应用无接口访问权限","trace_id":"t-perm"}"#;
+            let (res, _) = tokio::join!(
+                plugin.dispatch(&dispatch, ""),
+                respond(&http, path, Some((400, perm_body)))
+            );
+            let receipt = res.expect("management HTTP 400 must return deterministic refusal receipt");
+            assert!(!receipt.accepted);
+            assert_eq!(receipt.retcode, 40012010);
+            assert_eq!(receipt.raw["code"], 11253);
+            assert!(
+                receipt
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.contains("40012010")
+                        && d.contains("11253")
+                        && d.contains("应用无接口访问权限")),
+                "{op_name} detail: {:?}",
+                receipt.detail
+            );
+        }
+
+        // TOCTOU elimination: seal target at admission by hash -> add same-hash message B ->
+        // dispatch MUST stay bound to sealed message A (never B). If A is removed/replaced by B,
+        // dispatch MUST refuse instead of retracting B.
+        let hash_params = json!({"message_hash": "4ce760c4"});
+        let sealed_target = plugin
+            .resolve_operation_checked(retract_op, &hash_params)
+            .expect("admit unique hash targeting A");
+        let envelope = json!({"operation": "retract_message", "params": hash_params}).to_string();
+        let later_same_hash = ConfirmedOutboundMessage {
+            operation_id: EntityId::new(),
+            channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+            account: "qq:fixture".into(),
+            target_kind: QQ_OFFICIAL_KIND_GROUP.into(),
+            target_id: "group-1".into(),
+            content_hash: "4ce760c4".into(),
+            provider_message_id: "mid-newer-same-hash-B".into(),
+            timestamp: Some(chrono::Utc::now()),
+        };
+        lookup.records.lock().unwrap().push(later_same_hash);
+        let toctou_dispatch = plugin
+            .describe(&sealed_target, &envelope)
+            .expect("sealed target remains bound to A even after same-hash B arrives");
+        assert_eq!(toctou_dispatch.params["message_id"], full_mid);
+
+        // Unavailable storage/CAS during dispatch verification preserves ValidationUnavailable (never permanent Rejected).
+        *lookup.unavailable.lock().unwrap() = Some("CAS blob unreadable".into());
+        assert!(
+            matches!(
+                plugin.describe(&sealed_target, &envelope),
+                Err(ChannelError::ValidationUnavailable { .. })
+            ),
+            "transient lookup Unavailable must map to ValidationUnavailable"
+        );
+        *lookup.unavailable.lock().unwrap() = None;
+
+        // If A is removed leaving only B with the same hash, dispatch MUST refuse and never target B.
+        lookup.records.lock().unwrap().retain(|m| m.operation_id != op_id);
+        assert!(
+            matches!(
+                plugin.describe(&sealed_target, &envelope),
+                Err(ChannelError::Rejected { .. })
+            ),
+            "missing sealed A must refuse rather than fall back to same-hash B"
+        );
+
+        // Unsealed target (no /op/.../msg/...) for hash-based retract must refuse rather than re-query.
+        let unsealed_target = shenko_types::output::PublicationTarget::new(
+            QQ_OFFICIAL_CHANNEL_ID,
+            QQ_OFFICIAL_KIND_GROUP,
+            "group-1",
+            "qq:fixture",
+        )
+        .with_scope(None, Some("op/retract_message/group-1".into()));
+        assert!(
+            matches!(
+                plugin.describe(&unsealed_target, &envelope),
+                Err(ChannelError::Rejected { .. })
+            ),
+            "unsealed hash retract target must never re-query at dispatch"
+        );
+
+        // 5xx private echo + credential sample must NEVER leak into printable error.
+        let echo_dispatch = operation(
+            plugin,
+            "retract_message",
+            json!({"scope": "group", "target_id": "group-1", "message_id": "ROBOT1.0_echo"}),
+        );
+        let echo_body = r#"{"err_code":50001,"message":"private-dm-echo-text api_key=sk-live9876543210","trace_id":"t-echo"}"#;
+        let (retract_503, _) = tokio::join!(
+            plugin.dispatch(&echo_dispatch, ""),
+            respond(
+                &http,
+                "DELETE /v2/groups/group-1/messages/ROBOT1.0_echo",
+                Some((503, echo_body))
+            )
+        );
+        let err_503 = retract_503.expect_err("503 retract must stay Unknown");
+        let printed = format!("{err_503} {err_503:?}");
+        assert!(
+            !printed.contains("private-dm-echo-text")
+                && !printed.contains("sk-live9876543210")
+                && !printed.contains("t-echo"),
+            "503 printable error leaked echoed text or credential: {printed}"
+        );
+
+        assert!(futures::FutureExt::now_or_never(http.accept()).is_none());
+        drop(adapters);
+        std::fs::remove_dir_all(data_dir).unwrap();
+    })
+    .await
+    .unwrap();
 }

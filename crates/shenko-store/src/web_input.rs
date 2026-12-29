@@ -756,7 +756,7 @@ impl Store {
         };
         for (step, raw_id, original) in rows {
             let step: SubjectStep = serde_json::from_str(&step)?;
-            if step.state == SubjectStepState::Planned {
+            if step.state == SubjectStepState::Planned || self.input_plan_pruned(&step)? {
                 continue;
             }
             let object = step.input_plan_ref.as_ref()

@@ -230,9 +230,44 @@ fn relative_age_label(now_ms: i64, created_at_ms: i64) -> String {
     }
 }
 
-fn format_entry_line(entry: &MemoryEntry, now_ms: i64, max_snippet_chars: usize) -> String {
+fn related_snippet(text: &str, term: &str, limit: usize) -> String {
+    let total = text.chars().count();
+    if total <= limit || limit == 0 {
+        return bounded_excerpt(text, limit);
+    }
+    // bounded_excerpt 在给定长度之外追加省略号，先为它留一位。
+    let Some((start, len)) = crate::excerpt::locate_match(text, term) else {
+        return bounded_excerpt(text, limit - 1);
+    };
+    let end = start + len;
+    if end < limit {
+        return bounded_excerpt(text, limit - 1);
+    }
+    if len >= limit {
+        return text.chars().skip(start).take(limit).collect();
+    }
+
+    // 保留可能含有纠正声明的开头，余量分给命中前后。省略号也计入预算。
+    let context = limit - len - 1;
+    let after = (total - end).min(context.div_ceil(3));
+    let head = (context - after) / 2;
+    let before = context - after - head;
+    let trailing_mark = after > 0 && end + after < total;
+    let mut snippet: String = text.chars().take(head).collect();
+    snippet.push('…');
+    snippet.extend(
+        text.chars()
+            .skip(start - before)
+            .take(before + len + after - usize::from(trailing_mark)),
+    );
+    if trailing_mark {
+        snippet.push('…');
+    }
+    bounded_excerpt(&snippet, limit)
+}
+
+fn format_entry_line(entry: &MemoryEntry, now_ms: i64, snippet: &str) -> String {
     let age = relative_age_label(now_ms, entry.created_at_ms);
-    let snippet = bounded_excerpt(&entry.content, max_snippet_chars);
     let scope = entry.applicability.as_deref().map(|s| bounded_excerpt(s, 56));
     let source = entry.source.as_deref().map(|s| bounded_excerpt(s, 64));
     let mut line = format!("- [entry {} · {} · 记录于{}] {}", entry.entry_id, entry.kind, age, snippet);
@@ -297,13 +332,8 @@ impl MemoryRecallHandler {
                 let hits = self.store.query_memory(Some(&term), &filter, remaining + seen_ids.len())?;
                 for entry in hits {
                     if seen_ids.insert(entry.entry_id) {
-                        // A hit late in a long note must survive the preview budget.
-                        let mut entry = entry;
-                        let hit = crate::excerpt_for(&entry.content, &term);
-                        if hit.truncated_before {
-                            entry.content = format!("…{}", hit.preview);
-                        }
-                        recalled.push(entry);
+                        let snippet = related_snippet(&entry.content, &term, self.config.max_snippet_chars);
+                        recalled.push(format_entry_line(&entry, now_ms, &snippet));
                         if recalled.len() >= self.config.max_query_hits {
                             break;
                         }
@@ -337,15 +367,13 @@ impl MemoryRecallHandler {
 
         const RECENT: &str = "[最近记下来的事] 你的笔记摘要，时间与出处不等于原话本人。读全文按 entry_id 用 memory.query，核对原话用 history.query。";
         const RELATED: &str = "[翻到的相关笔记] 按关键词匹配出来的旧笔记，别直接把里面的经历安到眼下说话的人头上。看全文用 memory.query，查原话用 history.query。";
-        let line = |entry: &MemoryEntry| format_entry_line(entry, now_ms, self.config.max_snippet_chars);
-        let mut hits = recalled.iter().map(line).peekable();
         let limit = self.config.max_total_chars;
-        // Reserve one complete match and its provenance before spending the
-        // remaining space on recent notes. Count the separator only if needed.
-        let reserved = hits.peek().map_or(0, |first| {
-            let size = RELATED.chars().count() + 1 + first.chars().count();
-            if size <= limit { size + 1 } else { 0 }
-        });
+        // 按检索顺序为首条能连同标题、出处一起放下的命中预留空间。
+        let header_size = RELATED.chars().count() + 1;
+        let reserved = recalled.iter()
+            .map(|row| header_size + row.chars().count())
+            .find(|&size| size <= limit)
+            .map_or(0, |size| size + 1); // 两节之间的换行
         let mut text = String::new();
         let mut used = 0;
         let mut append = |header: &str, row: &str, cap: usize| {
@@ -363,13 +391,15 @@ impl MemoryRecallHandler {
         };
         let mut header = RECENT;
         for entry in &recent {
-            if append(header, &line(entry), limit.saturating_sub(reserved)) {
+            let snippet = bounded_excerpt(&entry.content, self.config.max_snippet_chars);
+            let line = format_entry_line(entry, now_ms, &snippet);
+            if append(header, &line, limit.saturating_sub(reserved)) {
                 header = "";
             }
         }
         header = RELATED;
-        for hit in hits {
-            if append(header, &hit, limit) { header = ""; }
+        for hit in &recalled {
+            if append(header, hit, limit) { header = ""; }
         }
         if let Some((revision, preview)) = doc_preview {
             append("", &format!("[MEMORY.md 入口 · 第 {revision} 版] {preview}"), limit);
@@ -682,6 +712,27 @@ mod tests {
         handler.config.max_total_chars = 120;
         assert!(handler.build_recall_text(&phrase, now_ms).unwrap().is_none());
 
+        // 首条相关笔记自身超限。近期一节约 180 字，会挤掉约 150 字的次条命中。
+        let now_ms = now_ms + 1_000;
+        let mut recent = MemoryEntry::new(agent_id, "近".repeat(40));
+        recent.created_at_ms = now_ms;
+        let mut large = MemoryEntry::new(agent_id, format!("白色纸船{}", "甲".repeat(160)));
+        large.created_at_ms = now_ms - 2 * 86_400_000;
+        let mut small = MemoryEntry::new(agent_id, "白色纸船");
+        small.created_at_ms = now_ms - 3 * 86_400_000;
+        small.source = Some("原稿".into());
+        for entry in [&recent, &large, &small] {
+            store.insert_memory_entry(entry).unwrap();
+        }
+        phrase.selected_events[0].text_preview = "「白色纸船」".into();
+        handler.config.max_recent_entries = 1;
+        handler.config.max_query_hits = 2;
+        handler.config.max_total_chars = 260;
+        let text = handler.build_recall_text(&phrase, now_ms).unwrap().unwrap();
+        assert!(text.chars().count() <= 260);
+        assert!(text.contains("[翻到的相关笔记]") && text.contains("白色纸船") && text.contains("原稿"), "{text}");
+        assert!(!text.contains("[最近记下来的事]"), "{text}");
+
         // Withdrawal removes the hook completely.
         fiber.dispose().await.unwrap();
         let after = supervisor
@@ -697,6 +748,22 @@ mod tests {
     }
 
     #[test]
+    fn related_snippet_keeps_the_note_or_its_opening_and_match() {
+        let opening = "以下记录已经作废";
+        let term = "蓝色风铃";
+        let short = format!("{opening}{}{term}的记录。结束", "甲".repeat(132));
+        assert_eq!(short.chars().count(), 150);
+        assert_eq!(related_snippet(&short, term, 180), short);
+
+        let long = format!("{opening}{}{term}", "甲".repeat(500));
+        let snippet = related_snippet(&long, term, 80);
+        assert_eq!(snippet.chars().count(), 80);
+        assert!(snippet.starts_with(opening) && snippet.contains('…') && snippet.ends_with(term));
+        assert_eq!(related_snippet(&long, term, 4), term);
+        assert_eq!(related_snippet(&long, term, 0), "");
+    }
+
+    #[test]
     fn small_budget_keeps_recent_note_with_short_header() {
         let dir = std::env::temp_dir().join(format!("shenko-mem-small-budget-{}", EntityId::new()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -709,7 +776,7 @@ mod tests {
         // Single recent note formatted to ~64+ chars must survive max_total_chars=160.
         let mut entry = MemoryEntry::new(agent_id, "蓝鲸实验确认完成");
         entry.created_at_ms = now_ms - 60_000;
-        let rendered_line = format_entry_line(&entry, now_ms, 180);
+        let rendered_line = format_entry_line(&entry, now_ms, &entry.content);
         assert!(rendered_line.chars().count() >= 64, "line len={}", rendered_line.chars().count());
         store.insert_memory_entry(&entry).unwrap();
 

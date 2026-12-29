@@ -436,12 +436,16 @@ impl PlaygroundState {
         &self,
         id: EntityId,
         source_revision: u64,
+        expected_revision: Option<u64>,
     ) -> anyhow::Result<PreparedArtifact> {
         let previous_record = self
             .store
             .artifact_record(id)?
             .ok_or_else(|| anyhow::anyhow!("artifact not found"))?;
         let head = self.version_from_ref(&previous_record.state_ref)?;
+        if let Some(expected) = expected_revision {
+            Self::check_revision(&head, expected)?;
+        }
         let mut ancestor = Some(head.revision);
         let mut source = None;
         while let Some(revision) = ancestor {
@@ -480,7 +484,7 @@ impl PlaygroundState {
     pub fn rollback(&self, id: EntityId, source_revision: u64) -> io::Result<ArtifactVersion> {
         let _mutation = self.mutation();
         let prepared = self
-            .prepare_rollback(id, source_revision)
+            .prepare_rollback(id, source_revision, None)
             .map_err(io::Error::other)?;
         let version = prepared
             .version
@@ -781,8 +785,8 @@ impl PlaygroundState {
                     Some(*revision),
                     Some(request_id),
                 )?,
-                ReaderAction::Rollback { source_revision } => {
-                    self.prepare_rollback(id, *source_revision)?
+                ReaderAction::Rollback { source_revision, expected_revision } => {
+                    self.prepare_rollback(id, *source_revision, Some(*expected_revision))?
                 }
             };
             let result_ref = prepared
@@ -1355,7 +1359,7 @@ pub fn router(state: PlaygroundState) -> Router {
 enum ReaderAction {
     Stage { revision: u64 },
     Publish { revision: u64, manifest_digest: Digest },
-    Rollback { source_revision: u64 },
+    Rollback { source_revision: u64, expected_revision: u64 },
 }
 
 /// The action a reader performs on a work.
@@ -1474,14 +1478,15 @@ async fn versions_handler(State(pg): State<PlaygroundState>, AxumPath(id): AxumP
 struct RollbackRequest {
     /// The revision the reader returns to.
     revision: u64,
-    /// The request that named this action.
+    /// 读者打开面板时看到的内容修订，和要恢复的源修订分开校验。
+    expected_revision: u64,
     request_id: String,
 }
 async fn rollback_handler(State(pg): State<PlaygroundState>, AxumPath(id): AxumPath<EntityId>, Json(request): Json<RollbackRequest>) -> Response {
     // This route has the same real Participant namespace as backend actions;
     // request JSON cannot impersonate an owner or a delegated subject task.
     match pg.reader_action(id, &ArtifactActor::Participant, &request.request_id,
-        ReaderAction::Rollback { source_revision: request.revision }) {
+        ReaderAction::Rollback { source_revision: request.revision, expected_revision: request.expected_revision }) {
         Ok(response) => Json(response).into_response(),
         Err(e) => error_response(StatusCode::CONFLICT, &format!("artifact rollback failed: {e:#}")),
     }

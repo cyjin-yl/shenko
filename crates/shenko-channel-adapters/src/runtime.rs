@@ -22,7 +22,9 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
-use shenko_types::channel::{ChannelPlugin, ChannelRegistry, ChannelRegistryError};
+use shenko_types::channel::{
+    ChannelPlugin, ChannelRegistry, ChannelRegistryError, ConfirmedOutboundLookup,
+};
 
 use crate::common::{ChannelHealth, HealthState, PlatformHttp, ReplyContextCache};
 use crate::feishu::api::FeishuApi;
@@ -41,8 +43,9 @@ use crate::qq_official::gateway::{QqGatewaySession, cursor_path as qq_cursor_pat
 use crate::qq_official::{GroupNameCache, QqOfficialChannel, QqOfficialConfig};
 
 /// The plain inputs the adapters need. No Store, no runtime handles: only
-/// configuration and where to keep the durable cursors and ingress ledgers.
-#[derive(Debug, Clone, Default)]
+/// configuration, where to keep the durable cursors and ingress ledgers, and
+/// an optional read-only lookup for locally confirmed outbound messages.
+#[derive(Clone, Default)]
 pub struct AdapterDeps {
     /// Where the gateway/monitor cursors and the ingress ledgers are persisted.
     pub data_dir: PathBuf,
@@ -52,6 +55,28 @@ pub struct AdapterDeps {
     pub ilink: Option<Arc<ILinkConfig>>,
     /// The Feishu/Lark app, when configured.
     pub feishu: Option<Arc<FeishuConfig>>,
+    /// Optional read-only lookup for locally confirmed outbound messages.
+    pub outbound_lookup: Option<Arc<dyn ConfirmedOutboundLookup>>,
+}
+
+impl std::fmt::Debug for AdapterDeps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdapterDeps")
+            .field("data_dir", &self.data_dir)
+            .field("qq", &self.qq)
+            .field("ilink", &self.ilink)
+            .field("feishu", &self.feishu)
+            .field("outbound_lookup", &self.outbound_lookup.is_some())
+            .finish()
+    }
+}
+
+impl AdapterDeps {
+    /// Attach a read-only confirmed-outbound lookup (for example, `Arc<Store>`).
+    pub fn with_outbound_lookup(mut self, lookup: Arc<dyn ConfirmedOutboundLookup>) -> Self {
+        self.outbound_lookup = Some(lookup);
+        self
+    }
 }
 
 /// The on-disk description of the adapters one runtime installs.
@@ -141,6 +166,7 @@ impl AdapterConfigFile {
             qq: self.qq_official.map(Arc::new),
             ilink: self.ilink.map(Arc::new),
             feishu: self.feishu.map(Arc::new),
+            outbound_lookup: None,
         }
     }
 
@@ -238,16 +264,18 @@ impl Adapters {
             let ledger = open_ledger(&deps.data_dir, QQ_OFFICIAL_CHANNEL_ID, &account)?;
             ledger.index_reply_targets()?;
             let group_names = GroupNameCache::new();
-            let plugin = Arc::new(
-                QqOfficialChannel::new(
-                    config.clone(),
-                    api.clone(),
-                    health.clone(),
-                    replies.clone(),
-                    ledger.clone(),
-                )
-                .with_group_names(group_names.clone()),
-            );
+            let mut qq_channel = QqOfficialChannel::new(
+                config.clone(),
+                api.clone(),
+                health.clone(),
+                replies.clone(),
+                ledger.clone(),
+            )
+            .with_group_names(group_names.clone());
+            if let Some(lookup) = deps.outbound_lookup.clone() {
+                qq_channel = qq_channel.with_outbound_lookup(lookup);
+            }
+            let plugin = Arc::new(qq_channel);
             observations.push(AdapterObservation {
                 channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
                 account: account.clone(),
