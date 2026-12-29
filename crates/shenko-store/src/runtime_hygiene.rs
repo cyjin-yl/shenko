@@ -14,6 +14,9 @@
 use chrono::{DateTime, NaiveDateTime, Utc};
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use shenko_types::channel::{
+    ChannelReceipt, ConfirmedOutboundLookup, ConfirmedOutboundMessage, OutboundLookupError,
+};
 use shenko_types::error::ShenkoError;
 use shenko_types::evidence::EvidenceReceipt;
 use shenko_types::ids::EntityId;
@@ -96,6 +99,8 @@ pub enum OutboundPublicationStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboundPublicationRecord {
     pub intent_id: EntityId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<EntityId>,
     pub channel: String,
     pub account: String,
     pub target_kind: String,
@@ -107,6 +112,14 @@ pub struct OutboundPublicationRecord {
     pub has_image: bool,
     pub status: OutboundPublicationStatus,
     pub timestamp: Option<DateTime<Utc>>,
+    /// Full, untruncated provider message ID from an E1-confirmed accepted
+    /// receipt (only populated for `Confirmed` records).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_message_id: Option<String>,
+    /// Bounded, redacted diagnostic summary for an uncertain (`Unknown`)
+    /// receipt so the subject can distinguish timeouts/5xx from restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
 }
 
 /// Bounded read-only summary of recent outbound publications, strictly
@@ -493,38 +506,54 @@ impl Store {
                 reconciliation_state.as_deref(),
             );
             let timestamp = evidence
+                .as_ref()
                 .and_then(|e| e.observed_at)
                 .or_else(|| recorded_at.as_deref().and_then(parse_store_timestamp));
+            let operation_id = operation.as_ref().map(|op| op.operation_id);
 
-            let build_record = || OutboundPublicationRecord {
-                intent_id,
-                channel: publication.target.channel.clone(),
-                account: publication.target.account.clone(),
-                target_kind: publication.target.kind.clone(),
-                target_id: publication.target.id.clone(),
-                content_hash: short_publication_hash(
-                    &publication.content,
-                    publication.target.image.as_deref(),
-                ),
-                content_preview: single_line_preview(
-                    &publication.content,
-                    MAX_PUBLICATION_PREVIEW_CHARS,
-                ),
-                has_image: publication.target.image.is_some(),
-                status,
-                timestamp,
+            let build_record = |provider_message_id: Option<String>, diagnostic: Option<String>| {
+                OutboundPublicationRecord {
+                    intent_id,
+                    operation_id,
+                    channel: publication.target.channel.clone(),
+                    account: publication.target.account.clone(),
+                    target_kind: publication.target.kind.clone(),
+                    target_id: publication.target.id.clone(),
+                    content_hash: short_publication_hash(
+                        &publication.content,
+                        publication.target.image.as_deref(),
+                    ),
+                    content_preview: single_line_preview(
+                        &publication.content,
+                        MAX_PUBLICATION_PREVIEW_CHARS,
+                    ),
+                    has_image: publication.target.image.is_some(),
+                    status,
+                    timestamp,
+                    provider_message_id,
+                    diagnostic,
+                }
             };
 
             match status {
                 OutboundPublicationStatus::Confirmed => {
                     if summary.confirmed.len() < max_confirmed {
-                        summary.confirmed.push(build_record());
+                        let provider_message_id = evidence
+                            .as_ref()
+                            .and_then(|ev| self.confirmed_provider_message_id(ev));
+                        summary
+                            .confirmed
+                            .push(build_record(provider_message_id, None));
                     }
                 }
                 OutboundPublicationStatus::Unknown => {
                     summary.total_unknown_observed += 1;
                     if summary.unknown.len() < max_unknown {
-                        summary.unknown.push(build_record());
+                        let diagnostic = evidence
+                            .as_ref()
+                            .and_then(|ev| self.receipt_diagnostic(ev))
+                            .and_then(|d| d.compact_text());
+                        summary.unknown.push(build_record(None, diagnostic));
                     }
                 }
                 OutboundPublicationStatus::AcknowledgedUnknown => {
@@ -540,6 +569,257 @@ impl Store {
             }
         }
         Ok(summary)
+    }
+
+    fn confirmed_provider_message_id(&self, evidence: &EvidenceReceipt) -> Option<String> {
+        let bytes = self.cas.read_object(&evidence.raw_ref.digest).ok()?;
+        let receipt: ChannelReceipt = serde_json::from_slice(&bytes).ok()?;
+        receipt
+            .accepted
+            .then_some(receipt.provider_message_id)
+            .flatten()
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty())
+    }
+}
+
+impl ConfirmedOutboundLookup for Store {
+    fn resolve_confirmed_outbound(
+        &self,
+        channel: &str,
+        account: &str,
+        operation_id_or_prefix: Option<&str>,
+        message_hash: Option<&str>,
+        target_kind: Option<&str>,
+        target_id: Option<&str>,
+    ) -> Result<ConfirmedOutboundMessage, OutboundLookupError> {
+        let op_query = operation_id_or_prefix
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let hash_query = message_hash.map(str::trim).filter(|s| !s.is_empty());
+        if op_query.is_none() && hash_query.is_none() {
+            return Err(OutboundLookupError::NotFound(
+                "缺少 operation_id、intent_id 或 message_hash".into(),
+            ));
+        }
+
+        let to_confirmed = |payload_raw: &str,
+                            operation_raw: Option<&str>,
+                            receipt_raw: Option<&str>,
+                            recorded_at: Option<&str>|
+         -> Option<ConfirmedOutboundMessage> {
+            let publication: PublicationIntent = serde_json::from_str(payload_raw).ok()?;
+            if publication.target.channel != channel {
+                return None;
+            }
+            if !account.is_empty() && publication.target.account != account {
+                return None;
+            }
+            if let Some(kind) = target_kind
+                && publication.target.kind != kind
+            {
+                return None;
+            }
+            if let Some(tid) = target_id
+                && publication.target.id != tid
+            {
+                return None;
+            }
+            let op: OperationRecord = serde_json::from_str(operation_raw?).ok()?;
+            if op.state != OperationState::Resolved
+                || op.outcome_conflict
+                || op.outcome != Some(OperationOutcome::Succeeded)
+                || op.effect_status != EffectStatus::Complete
+            {
+                return None;
+            }
+            let ev: EvidenceReceipt = serde_json::from_str(receipt_raw?).ok()?;
+            let provider_message_id = self.confirmed_provider_message_id(&ev)?;
+            let timestamp = ev
+                .observed_at
+                .or_else(|| recorded_at.and_then(parse_store_timestamp));
+            Some(ConfirmedOutboundMessage {
+                operation_id: op.operation_id,
+                channel: publication.target.channel,
+                account: publication.target.account,
+                target_kind: publication.target.kind,
+                target_id: publication.target.id,
+                content_hash: short_publication_hash(
+                    &publication.content,
+                    publication.target.image.as_deref(),
+                ),
+                provider_message_id,
+                timestamp,
+            })
+        };
+
+        struct OutboundLookupRow {
+            intent_id: String,
+            payload_raw: String,
+            operation_raw: Option<String>,
+            receipt_raw: Option<String>,
+            recorded_at: Option<String>,
+        }
+
+        // Direct primary-key lookup when the caller supplies a full UUID.
+        if let Some(raw_op) = op_query
+            && let Ok(exact_id) = raw_op.parse::<EntityId>()
+        {
+            let row = {
+                let conn = self.ledger.conn.lock();
+                conn.query_row(
+                    "SELECT i.intent_id, i.payload, o.data,
+                            (SELECT e.data FROM evidence_receipts e
+                             WHERE e.operation_id = i.intent_id
+                             ORDER BY e.updated_commit_seq DESC, e.receipt_id DESC LIMIT 1),
+                            COALESCE(t.created_at, s.created_at)
+                     FROM subject_intents i
+                     LEFT JOIN subject_steps s ON s.step_id = i.step_id
+                     LEFT JOIN tasks t ON t.task_id = i.intent_id
+                     LEFT JOIN operations o ON o.operation_id = i.intent_id
+                     WHERE i.intent_id = ?1 AND i.kind = 'publication'",
+                    params![exact_id.to_string()],
+                    |row| {
+                        Ok(OutboundLookupRow {
+                            intent_id: row.get(0)?,
+                            payload_raw: row.get(1)?,
+                            operation_raw: row.get(2)?,
+                            receipt_raw: row.get(3)?,
+                            recorded_at: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|e| OutboundLookupError::Unavailable(format!("读取本机发送记录失败：{e}")))?
+            };
+            let Some(row) = row else {
+                return Err(OutboundLookupError::NotFound(format!(
+                    "找不到 operation_id={exact_id} 对应的本机发送记录"
+                )));
+            };
+            let found = to_confirmed(
+                &row.payload_raw,
+                row.operation_raw.as_deref(),
+                row.receipt_raw.as_deref(),
+                row.recorded_at.as_deref(),
+            )
+            .ok_or_else(|| {
+                OutboundLookupError::NotFound(format!(
+                    "operation_id={exact_id} 不是当前账号已确认送达且带平台消息 ID 的消息（或与指定的 scope/target_id 不一致）"
+                ))
+            })?;
+            return Ok(found);
+        }
+
+        // Bounded scan for UUID prefix or short 8-char content_hash.
+        if let Some(prefix) = op_query
+            && prefix.len() < 4
+        {
+            return Err(OutboundLookupError::Ambiguous(format!(
+                "operation_id 前缀 \"{prefix}\" 过短，请至少提供 4 位以上前缀或完整 UUID"
+            )));
+        }
+        if let Some(hash) = hash_query
+            && hash.len() < 6
+        {
+            return Err(OutboundLookupError::Ambiguous(format!(
+                "message_hash \"{hash}\" 过短，请提供 8 位 hash 或改传 operation_id"
+            )));
+        }
+
+        let rows: Vec<OutboundLookupRow> = {
+            let conn = self.ledger.conn.lock();
+            let mut stmt = conn
+                .prepare_cached(
+                    "WITH recent_pubs AS (
+                        SELECT intent_id, step_id, payload, updated_seq
+                        FROM subject_intents
+                        WHERE kind = 'publication'
+                        ORDER BY updated_seq DESC
+                        LIMIT 512
+                     )
+                     SELECT r.intent_id, r.payload, o.data,
+                            (SELECT e.data FROM evidence_receipts e
+                             WHERE e.operation_id = r.intent_id
+                             ORDER BY e.updated_commit_seq DESC, e.receipt_id DESC LIMIT 1),
+                            COALESCE(t.created_at, s.created_at)
+                     FROM recent_pubs r
+                     LEFT JOIN subject_steps s ON s.step_id = r.step_id
+                     LEFT JOIN tasks t ON t.task_id = r.intent_id
+                     LEFT JOIN operations o ON o.operation_id = r.intent_id
+                     ORDER BY r.updated_seq DESC, r.intent_id DESC",
+                )
+                .map_err(|e| OutboundLookupError::Unavailable(format!("查询本机发送记录失败：{e}")))?;
+            let mapped = stmt
+                .query_map([], |row| {
+                    Ok(OutboundLookupRow {
+                        intent_id: row.get(0)?,
+                        payload_raw: row.get(1)?,
+                        operation_raw: row.get(2)?,
+                        receipt_raw: row.get(3)?,
+                        recorded_at: row.get(4)?,
+                    })
+                })
+                .map_err(|e| OutboundLookupError::Unavailable(format!("查询本机发送记录失败：{e}")))?;
+            mapped
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| OutboundLookupError::Unavailable(format!("查询本机发送记录失败：{e}")))?
+        };
+
+        let op_prefix_lower = op_query.map(str::to_ascii_lowercase);
+        let hash_lower = hash_query.map(str::to_ascii_lowercase);
+        let mut matches = Vec::new();
+        for row in rows {
+            if row.intent_id.parse::<EntityId>().is_err() {
+                continue;
+            }
+            if let Some(ref prefix) = op_prefix_lower
+                && !row.intent_id.to_ascii_lowercase().starts_with(prefix)
+            {
+                continue;
+            }
+            let Some(item) = to_confirmed(
+                &row.payload_raw,
+                row.operation_raw.as_deref(),
+                row.receipt_raw.as_deref(),
+                row.recorded_at.as_deref(),
+            ) else {
+                continue;
+            };
+            if let Some(ref hq) = hash_lower
+                && !item.content_hash.to_ascii_lowercase().starts_with(hq)
+            {
+                continue;
+            }
+            matches.push(item);
+            if matches.len() > 5 {
+                break;
+            }
+        }
+
+        match matches.len() {
+            0 => {
+                let label = op_query
+                    .map(|q| format!("operation_id={q}"))
+                    .or_else(|| hash_query.map(|q| format!("message_hash={q}")))
+                    .unwrap_or_default();
+                Err(OutboundLookupError::NotFound(format!(
+                    "找不到与 {label} 匹配的本机已确认发送消息"
+                )))
+            }
+            1 => Ok(matches.remove(0)),
+            _ => {
+                let candidates: Vec<String> = matches
+                    .iter()
+                    .take(4)
+                    .map(|m| m.operation_id.to_string())
+                    .collect();
+                Err(OutboundLookupError::Ambiguous(format!(
+                    "匹配到多条已确认发送记录（{}），请改传更具体的完整 operation_id 或 provider_message_id",
+                    candidates.join("、")
+                )))
+            }
+        }
     }
 }
 
@@ -889,5 +1169,258 @@ mod tests {
         assert_eq!(pubs.total_unknown_observed, 2);
         assert_eq!(pubs.unknown.len(), 2);
         assert_eq!(pubs.acknowledged_unknown_count, 1);
+    }
+
+    #[test]
+    fn confirmed_outbound_exposes_full_provider_message_id_lookup_and_unknown_diagnostic() {
+        let root = std::env::temp_dir().join(format!("shenko-hygiene-lookup-{}", EntityId::new()));
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempRoot(root.clone());
+        let store = Store::open(root.join("store.db"), root.join("cas")).unwrap();
+        let (head, step) = init_subject(&store);
+        let agent = head.agent_id;
+
+        let full_mid = "ROBOT1.0_AcC6FK6.ozchTTP.fSNqdMWSEKSV89YeF5QnZNGplKRWtvzCCAfvUywsMA4aISNnvxwhxvG.VwLT68YPL6-wYA!!";
+        let confirmed_id: EntityId = "6b326343-7bae-914d-77a2-5e871a6f1afc".parse().unwrap();
+        let dup_a = EntityId::new();
+        let dup_b = EntityId::new();
+        let unknown_id = EntityId::new();
+
+        let seal_receipt = |store: &Store, op_id: EntityId, seq: i64, receipt_json: serde_json::Value| {
+            let raw_ref = store
+                .cas
+                .seal_object(
+                    &serde_json::to_vec(&receipt_json).unwrap(),
+                    "application/json",
+                    "channel_publication_receipts",
+                    "json",
+                    1,
+                )
+                .unwrap()
+                .object;
+            let evidence = EvidenceReceipt {
+                record_schema_version: 1,
+                receipt_id: EntityId::new(),
+                operation_id: Some(op_id),
+                attempt_id: Some(EntityId::new()),
+                source_id: "qq:app-1".into(),
+                source_instance_id: "qq:app-1".into(),
+                source_event_key: None,
+                producer_epoch: Some(1),
+                producer_schema_version: Some("channel_receipt".into()),
+                raw_ref,
+                decoder_ref: None,
+                decode_status: shenko_types::evidence::DecodeStatus::Decoded,
+                observation_level: None,
+                normalized_ref: None,
+                observed_at: Some(Utc::now()),
+                received_commit: CommitRef::new(store.ledger.ledger_id(), LedgerSeq(seq as u64)),
+            };
+            let conn = store.ledger.conn.lock();
+            conn.execute(
+                "INSERT INTO evidence_receipts(receipt_id, operation_id, data, updated_commit_seq)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![
+                    evidence.receipt_id.to_string(),
+                    op_id.to_string(),
+                    serde_json::to_string(&evidence).unwrap(),
+                    seq
+                ],
+            )
+            .unwrap();
+        };
+
+        let insert_pub = |store: &Store,
+                          seq: i64,
+                          id: EntityId,
+                          text: &str,
+                          intent_state: &str,
+                          op: OperationRecord| {
+            let intent = PublicationIntent {
+                intent_id: id,
+                target: PublicationTarget::new("qq-official", "qqo-group", "group-open-1", "qq:app-1"),
+                content: text.into(),
+                reply_grant_id: None,
+            };
+            let conn = store.ledger.conn.lock();
+            conn.execute(
+                "INSERT INTO subject_intents(intent_id, step_id, agent_id, kind, contract, payload, decision_ref, state, created_seq, updated_seq)
+                 VALUES(?1, ?2, ?3, 'publication', 'channel.publish/v1', ?4, '{}', ?5, ?6, ?6)",
+                params![
+                    id.to_string(),
+                    step.step_id.to_string(),
+                    agent.to_string(),
+                    serde_json::to_string(&intent).unwrap(),
+                    intent_state,
+                    seq
+                ],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO operations(operation_id, record_revision, data, updated_commit_seq)
+                 VALUES(?1, 1, ?2, ?3)",
+                params![id.to_string(), serde_json::to_string(&op).unwrap(), seq],
+            )
+            .unwrap();
+        };
+
+        insert_pub(
+            &store,
+            30,
+            confirmed_id,
+            "unique confirmed message",
+            "settled",
+            make_op(
+                confirmed_id,
+                OperationState::Resolved,
+                Some(OperationOutcome::Succeeded),
+                EffectStatus::Complete,
+            ),
+        );
+        seal_receipt(
+            &store,
+            confirmed_id,
+            30,
+            serde_json::to_value(ChannelReceipt {
+                status: "200".into(),
+                retcode: 0,
+                accepted: true,
+                provider_message_id: Some(full_mid.into()),
+                detail: None,
+                raw: serde_json::json!({"id": full_mid}),
+                observed_at: Utc::now(),
+            })
+            .unwrap(),
+        );
+
+        for (seq, id, mid) in [(31, dup_a, "mid-dup-a"), (32, dup_b, "mid-dup-b")] {
+            insert_pub(
+                &store,
+                seq,
+                id,
+                "duplicate content",
+                "settled",
+                make_op(
+                    id,
+                    OperationState::Resolved,
+                    Some(OperationOutcome::Succeeded),
+                    EffectStatus::Complete,
+                ),
+            );
+            seal_receipt(
+                &store,
+                id,
+                seq,
+                serde_json::to_value(ChannelReceipt {
+                    status: "200".into(),
+                    retcode: 0,
+                    accepted: true,
+                    provider_message_id: Some(mid.into()),
+                    detail: None,
+                    raw: serde_json::json!({"id": mid}),
+                    observed_at: Utc::now(),
+                })
+                .unwrap(),
+            );
+        }
+
+        insert_pub(
+            &store,
+            33,
+            unknown_id,
+            "unknown retract attempt",
+            "unknown",
+            make_op(
+                unknown_id,
+                OperationState::Reconciling,
+                None,
+                EffectStatus::Unknown,
+            ),
+        );
+        seal_receipt(
+            &store,
+            unknown_id,
+            33,
+            serde_json::to_value(ChannelReceipt {
+                status: "unknown".into(),
+                retcode: -1,
+                accepted: false,
+                provider_message_id: None,
+                detail: Some("channel qq-official outcome unknown: Retract HTTP 503".into()),
+                raw: serde_json::json!({
+                    "http_status": 503,
+                    "detail": "channel qq-official outcome unknown: Retract HTTP 503",
+                    "response": {"err_code": 50001, "message": "backend busy"}
+                }),
+                observed_at: Utc::now(),
+            })
+            .unwrap(),
+        );
+
+        let pubs = store.recent_outbound_publications(agent, 8, 8, 64).unwrap();
+        let confirmed = pubs
+            .confirmed
+            .iter()
+            .find(|r| r.intent_id == confirmed_id)
+            .expect("confirmed record present");
+        assert_eq!(confirmed.operation_id, Some(confirmed_id));
+        assert_eq!(confirmed.provider_message_id.as_deref(), Some(full_mid));
+        assert_eq!(
+            confirmed.provider_message_id.as_ref().unwrap().len(),
+            full_mid.len()
+        );
+
+        let unknown = pubs
+            .unknown
+            .iter()
+            .find(|r| r.intent_id == unknown_id)
+            .expect("unknown record present");
+        let diag = unknown.diagnostic.as_deref().unwrap_or_default();
+        assert!(
+            diag.contains("http=503") && diag.contains("code=50001") && diag.contains("backend busy"),
+            "unknown diagnostic missing fields: {diag}"
+        );
+
+        // ConfirmedOutboundLookup: full UUID, prefix, unique hash succeed; duplicate hash is Ambiguous; unknown op is NotFound.
+        let by_full = store
+            .resolve_confirmed_outbound(
+                "qq-official",
+                "qq:app-1",
+                Some(&confirmed_id.to_string()),
+                None,
+                None,
+                None,
+            )
+            .expect("lookup by full UUID");
+        assert_eq!(by_full.provider_message_id, full_mid);
+        assert_eq!(by_full.target_kind, "qqo-group");
+        assert_eq!(by_full.target_id, "group-open-1");
+
+        let by_prefix = store
+            .resolve_confirmed_outbound("qq-official", "qq:app-1", Some("6b326343"), None, None, None)
+            .expect("lookup by UUID prefix");
+        assert_eq!(by_prefix.operation_id, confirmed_id);
+
+        let by_hash = store
+            .resolve_confirmed_outbound(
+                "qq-official",
+                "qq:app-1",
+                None,
+                Some(&confirmed.content_hash),
+                None,
+                None,
+            )
+            .expect("lookup by unique content hash");
+        assert_eq!(by_hash.operation_id, confirmed_id);
+
+        let dup_hash = short_publication_hash("duplicate content", None);
+        assert!(matches!(
+            store.resolve_confirmed_outbound("qq-official", "qq:app-1", None, Some(&dup_hash), None, None),
+            Err(OutboundLookupError::Ambiguous(_))
+        ));
+        assert!(matches!(
+            store.resolve_confirmed_outbound("qq-official", "qq:app-1", Some(&unknown_id.to_string()), None, None, None),
+            Err(OutboundLookupError::NotFound(_))
+        ));
     }
 }

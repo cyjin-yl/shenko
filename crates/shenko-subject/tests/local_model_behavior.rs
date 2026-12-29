@@ -2558,6 +2558,7 @@ async fn runtime_hygiene_ab_comparison() {
     let pub_summary = shenko_store::OutboundPublicationSummary {
         confirmed: vec![shenko_store::OutboundPublicationRecord {
             intent_id: EntityId::new(),
+            operation_id: None,
             channel: "qq".into(),
             account: "qq:10000".into(),
             target_kind: "group".into(),
@@ -2567,6 +2568,8 @@ async fn runtime_hygiene_ab_comparison() {
             has_image: false,
             status: shenko_store::OutboundPublicationStatus::Confirmed,
             timestamp: Some(now - chrono::Duration::seconds(35)),
+            provider_message_id: None,
+            diagnostic: None,
         }],
         unknown: vec![],
         total_unknown_observed: 0,

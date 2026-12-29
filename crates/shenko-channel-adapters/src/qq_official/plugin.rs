@@ -19,9 +19,9 @@ use shenko_types::capabilities::ChannelCapabilities;
 use shenko_types::channel::{
     AttachmentError, BoxFuture, ChannelAction, ChannelAttachment, ChannelDispatch, ChannelEnvelope,
     ChannelError, ChannelOperation, ChannelPlugin, ChannelReceipt, ChannelRegistry,
-    ChannelRegistryError, ReplyKind, ResolvedAttachment, ADMITTED_ATTACHMENT_LOCATOR,
-    STORED_OBJECT_LOCATOR, SUBJECT_FILE_LOCATOR, is_stored_object_prefix,
-    parse_stored_object_digest,
+    ChannelRegistryError, ConfirmedOutboundLookup, ReplyKind, ResolvedAttachment,
+    ADMITTED_ATTACHMENT_LOCATOR, STORED_OBJECT_LOCATOR, SUBJECT_FILE_LOCATOR,
+    is_stored_object_prefix, parse_stored_object_digest,
 };
 use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
@@ -178,13 +178,13 @@ pub fn admin_operations() -> &'static [ChannelOperation] {
                     name: "member_list",
                     audience: QQ_OFFICIAL_KIND_GROUP_ADMIN,
                     id_param: "group_openid",
-                    description: "获取群成员列表，支持游标分页。",
+                    description: "获取群成员列表，支持游标分页（官方接口单页上限 30，通常仅传 cursor 翻页即可）。",
                     params: json!({
                         "type": "object",
                         "properties": {
                             "group_openid": group_openid,
                             "cursor": cursor,
-                            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 30},
                         },
                         "required": ["group_openid"],
                         "additionalProperties": false,
@@ -215,7 +215,7 @@ pub fn admin_operations() -> &'static [ChannelOperation] {
                         "properties": {
                             "group_openid": group_openid,
                             "cursor": cursor,
-                            "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                         },
                         "required": ["group_openid"],
                         "additionalProperties": false,
@@ -558,6 +558,10 @@ pub struct QqOfficialChannel {
     /// Bounded TTL cache resolving opaque group OpenIDs to human-readable
     /// group names for staged message headers.
     group_names: GroupNameCache,
+    /// Optional read-only lookup of locally confirmed outbound messages, used
+    /// by `retract_message` when called with `operation_id` / `intent_id` /
+    /// `message_hash`.
+    outbound_lookup: Option<Arc<dyn ConfirmedOutboundLookup>>,
 }
 
 fn rejected(detail: String) -> ChannelError {
@@ -594,12 +598,21 @@ impl QqOfficialChannel {
             ledger,
             own: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
             group_names: GroupNameCache::new(),
+            outbound_lookup: None,
         }
     }
 
     /// Share a group-name cache with the gateway ingress session.
     pub fn with_group_names(mut self, group_names: GroupNameCache) -> Self {
         self.group_names = group_names;
+        self
+    }
+
+    /// Attach a read-only confirmed-outbound lookup so `retract_message` can
+    /// resolve `operation_id`, `intent_id`, or `message_hash` from durable
+    /// local receipts without calling QQ on unresolved references.
+    pub fn with_outbound_lookup(mut self, lookup: Arc<dyn ConfirmedOutboundLookup>) -> Self {
+        self.outbound_lookup = Some(lookup);
         self
     }
 
@@ -783,6 +796,110 @@ impl QqOfficialChannel {
         Duration::from_secs(self.config.reply_window_seconds)
     }
 
+    /// Resolve `retract_message` parameters into explicit `(scope, target_id,
+    /// message_id, hidetip)`. Explicit `scope` + `target_id` + `message_id` is
+    /// passed through as-is; `operation_id` / `intent_id` / `message_hash` is
+    /// resolved from locally confirmed outbound receipts without contacting QQ.
+    fn resolve_retract_params(
+        &self,
+        params: &Value,
+    ) -> Result<(String, String, String, Option<bool>), String> {
+        let hidetip = params.get("hidetip").and_then(Value::as_bool);
+        let valid_target_id = |id: &str| {
+            !matches!(id, "" | "." | "..")
+                && id.len() <= 1024
+                && !id.chars().any(char::is_whitespace)
+                && !id.contains(['/', '?', '#', '%', '\\'])
+        };
+        if let Some(message_id) = params.get("message_id").and_then(Value::as_str) {
+            let scope = params
+                .get("scope")
+                .and_then(Value::as_str)
+                .filter(|s| matches!(*s, "group" | "private" | "channel"))
+                .ok_or_else(|| "显式撤回缺少有效的 scope（group / private / channel）".to_string())?;
+            let target_id = params
+                .get("target_id")
+                .and_then(Value::as_str)
+                .filter(|id| valid_target_id(id))
+                .ok_or_else(|| "显式撤回的 target_id 无效".to_string())?;
+            let trimmed_mid = message_id.trim();
+            if matches!(trimmed_mid, "" | "." | "..") {
+                return Err("无效消息 ID".to_string());
+            }
+            return Ok((
+                scope.to_owned(),
+                target_id.to_owned(),
+                trimmed_mid.to_owned(),
+                hidetip,
+            ));
+        }
+
+        let op_ref = params
+            .get("operation_id")
+            .and_then(Value::as_str)
+            .or_else(|| params.get("intent_id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let hash_ref = params
+            .get("message_hash")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if op_ref.is_none() && hash_ref.is_none() {
+            return Err(
+                "撤回消息需要提供 operation_id / intent_id / message_hash，或显式提供 scope + target_id + message_id。".to_string(),
+            );
+        }
+        let lookup = self.outbound_lookup.as_ref().ok_or_else(|| {
+            "当前运行环境未挂载已确认出站回执查询能力，无法按 operation_id 或 message_hash 自动解析；请改传完整的 scope + target_id + message_id。".to_string()
+        })?;
+        let target_kind_filter = match params.get("scope").and_then(Value::as_str) {
+            Some("group") => Some(QQ_OFFICIAL_KIND_GROUP),
+            Some("private") => Some(QQ_OFFICIAL_KIND_PRIVATE),
+            Some("channel") => Some(QQ_OFFICIAL_KIND_CHANNEL),
+            Some(other) => return Err(format!("不支持的撤回 scope：{other}")),
+            None => None,
+        };
+        let target_id_filter = params
+            .get("target_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let found = lookup
+            .resolve_confirmed_outbound(
+                QQ_OFFICIAL_CHANNEL_ID,
+                &self.config.account_scope(),
+                op_ref,
+                hash_ref,
+                target_kind_filter,
+                target_id_filter,
+            )
+            .map_err(|err| format!("{err}，未向 QQ 发起撤回请求。"))?;
+        let scope = match found.target_kind.as_str() {
+            QQ_OFFICIAL_KIND_GROUP => "group",
+            QQ_OFFICIAL_KIND_PRIVATE => "private",
+            QQ_OFFICIAL_KIND_CHANNEL => "channel",
+            other => {
+                return Err(format!(
+                    "已确认发送记录 {} 的受众类型 {other} 不支持撤回，未向 QQ 发起撤回请求。",
+                    found.operation_id
+                ));
+            }
+        };
+        if !valid_target_id(&found.target_id) || matches!(found.provider_message_id.as_str(), "" | "." | "..") {
+            return Err(format!(
+                "已确认发送记录 {} 缺少可用的目标或平台消息 ID，未向 QQ 发起撤回请求。",
+                found.operation_id
+            ));
+        }
+        Ok((
+            scope.to_owned(),
+            found.target_id,
+            found.provider_message_id,
+            hidetip,
+        ))
+    }
+
     /// Describe one sealed management operation.
     ///
     /// The intent's content is the canonical operation document; the
@@ -814,9 +931,27 @@ impl QqOfficialChannel {
             return Err(rejected("management operation carries no params object"));
         }
         declared.validate_params(params).map_err(|e| rejected(&e))?;
+        let resolved_params_owned;
+        let effective_params: &Value = if operation == ACTION_RETRACT {
+            let (scope, target_id, message_id, hidetip) = self
+                .resolve_retract_params(params)
+                .map_err(|e| rejected(&e))?;
+            let mut materialized = json!({
+                "scope": scope,
+                "target_id": target_id,
+                "message_id": message_id,
+            });
+            if let Some(hidetip) = hidetip {
+                materialized["hidetip"] = json!(hidetip);
+            }
+            resolved_params_owned = materialized;
+            &resolved_params_owned
+        } else {
+            params
+        };
         let resolved = self
-            .resolve_operation(declared, params)
-            .ok_or_else(|| rejected("操作目标无效"))?;
+            .resolve_operation_checked(declared, effective_params)
+            .map_err(|e| rejected(&e))?;
         if resolved.kind != target.kind {
             return Err(ChannelError::UnsupportedTarget {
                 channel: QQ_OFFICIAL_CHANNEL_ID.into(),
@@ -830,13 +965,13 @@ impl QqOfficialChannel {
         let mut action = ChannelAction::Admin;
         let mut contract = QQ_OFFICIAL_ADMIN_CONTRACT;
         let mut predicate = "qq_official_management_2xx_without_business_error";
-        if let Some(route) = SendRoute::for_operation(operation, params) {
+        if let Some(route) = SendRoute::for_operation(operation, effective_params) {
             route.validate(&self.ledger, &target.id)?;
             if operation == ACTION_RETRACT {
                 action = ChannelAction::Retract;
                 contract = QQ_OFFICIAL_RETRACT_CONTRACT;
                 predicate = "qq_official_delete_success";
-                if matches!(params["message_id"].as_str(), Some("." | "..")) {
+                if matches!(effective_params["message_id"].as_str(), Some("." | "..")) {
                     return Err(rejected("无效消息 ID"));
                 }
             } else {
@@ -847,16 +982,16 @@ impl QqOfficialChannel {
                     let mut attachment = self.outbound_image(
                         route,
                         &target.id,
-                        params["source"]
+                        effective_params["source"]
                             .as_str()
                             .ok_or_else(|| rejected("缺少媒体来源"))?,
                     )?;
-                    let kind = params["media_type"]
+                    let kind = effective_params["media_type"]
                         .as_str()
                         .ok_or_else(|| rejected("缺少媒体类型"))?;
                     attachment.kind = kind.into();
                     attachment.attachment_id = kind.into();
-                    attachment.name = params["file_name"].as_str().map(str::to_owned);
+                    attachment.name = effective_params["file_name"].as_str().map(str::to_owned);
                     attachments.push(attachment);
                 }
             }
@@ -864,13 +999,13 @@ impl QqOfficialChannel {
             attachments.push(
                 self.media_source(
                     &target.id,
-                    params["source"]
+                    effective_params["source"]
                         .as_str()
                         .ok_or_else(|| rejected("缺少素材来源"))?,
                 )?,
             );
         } else if let Some(endpoint) = operations::endpoint(operation) {
-            endpoint.request(params).map_err(|e| rejected(&e))?;
+            endpoint.request(effective_params).map_err(|e| rejected(&e))?;
             match operation {
                 "dms_send" => {
                     action = ChannelAction::Send;
@@ -893,13 +1028,13 @@ impl QqOfficialChannel {
             openids != ids
         };
         match declared.name {
-            "create_approval_strategy" if !exclusive_group_forms(params) => {
+            "create_approval_strategy" if !exclusive_group_forms(effective_params) => {
                 return Err(rejected(
                     "group_openids and group_ids are exclusive: pass exactly one",
                 ));
             }
             "update_approval_strategy" => {
-                if let Some(action) = params.get("group_action")
+                if let Some(action) = effective_params.get("group_action")
                     && !exclusive_group_forms(action)
                 {
                     return Err(rejected(
@@ -913,7 +1048,7 @@ impl QqOfficialChannel {
             channel: QQ_OFFICIAL_CHANNEL_ID.to_string(),
             action,
             platform_action: declared.name.to_string(),
-            params: params.clone(),
+            params: effective_params.clone(),
             account: self.config.account_scope(),
             tenant: None,
             conversation: Some(target.id.clone()),
@@ -1079,17 +1214,45 @@ impl ChannelPlugin for QqOfficialChannel {
         operation: &ChannelOperation,
         params: &Value,
     ) -> Option<PublicationTarget> {
+        self.resolve_operation_checked(operation, params).ok()
+    }
+
+    fn resolve_operation_checked(
+        &self,
+        operation: &ChannelOperation,
+        params: &Value,
+    ) -> Result<PublicationTarget, String> {
+        if operation.name == ACTION_RETRACT {
+            let (scope, target_id, _message_id, _hidetip) = self.resolve_retract_params(params)?;
+            let kind = match scope.as_str() {
+                "group" => QQ_OFFICIAL_KIND_GROUP,
+                "private" => QQ_OFFICIAL_KIND_PRIVATE,
+                "channel" => QQ_OFFICIAL_KIND_CHANNEL,
+                other => return Err(format!("不支持的撤回 scope：{other}")),
+            };
+            return Ok(
+                PublicationTarget::new(
+                    QQ_OFFICIAL_CHANNEL_ID,
+                    kind,
+                    target_id.clone(),
+                    self.account_scope(),
+                )
+                .with_scope(None, Some(format!("op/{}/{target_id}", operation.name))),
+            );
+        }
         let id = if operation.id_param.is_empty() {
             self.config.app_id.trim()
         } else {
-            params[operation.id_param].as_str()?
+            params[operation.id_param]
+                .as_str()
+                .ok_or_else(|| format!("缺少操作目标参数 {}", operation.id_param))?
         };
         if matches!(id, "" | "." | "..")
             || id.len() > 1024
             || id.chars().any(char::is_whitespace)
             || id.contains(['/', '?', '#', '%', '\\'])
         {
-            return None;
+            return Err("操作目标 ID 无效".to_string());
         }
         // 停发约定以真实受众为键。操作名只封入插件的会话命名空间，
         // 派发时再与操作参数交叉核对，普通回复的正文不参与路由判断。
@@ -1097,8 +1260,10 @@ impl ChannelPlugin for QqOfficialChannel {
             Some(route) => (route.kind, format!("op/{}/{id}", operation.name)),
             None => (operation.audience, id.to_owned()),
         };
-        Some(PublicationTarget::new(QQ_OFFICIAL_CHANNEL_ID, kind, id, self.account_scope())
-            .with_scope(None, Some(conversation)))
+        Ok(
+            PublicationTarget::new(QQ_OFFICIAL_CHANNEL_ID, kind, id, self.account_scope())
+                .with_scope(None, Some(conversation)),
+        )
     }
 
     fn describe(&self, target: &PublicationTarget, content: &str) -> Result<ChannelDispatch, ChannelError> {
@@ -1473,7 +1638,9 @@ impl ChannelPlugin for QqOfficialChannel {
                         .find(|op| op.name == name)
                         .ok_or_else(unsupported)?;
                     op.validate_params(params).map_err(rejected)?;
-                    let expected = if op.id_param.is_empty() {
+                    let expected = if name == ACTION_RETRACT {
+                        params["target_id"].as_str().ok_or_else(unsupported)?
+                    } else if op.id_param.is_empty() {
                         api.config().app_id.trim()
                     } else {
                         params[op.id_param].as_str().ok_or_else(unsupported)?

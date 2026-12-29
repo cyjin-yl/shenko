@@ -86,6 +86,18 @@ pub fn inflight_tasks_text(
     Some(text)
 }
 
+fn truncate_preview_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn format_publication_line(record: &OutboundPublicationRecord, status_tag: &str, include_id: bool) -> String {
     let target = format!("{}:{}:{}", record.channel, record.target_kind, record.target_id);
     let ts = record
@@ -101,8 +113,25 @@ fn format_publication_line(record: &OutboundPublicationRecord, status_tag: &str,
         "[{status_tag}] target={target} hash={} at={ts}{img_tag}",
         record.content_hash
     ));
+    if !include_id {
+        let op_id = record.operation_id.unwrap_or(record.intent_id);
+        line.push_str(&format!(" operation_id={op_id}"));
+    }
+    if let Some(mid) = record.provider_message_id.as_deref().filter(|s| !s.is_empty()) {
+        // Never truncate provider_message_id: platforms such as QQ Official
+        // issue 96+ char opaque IDs required verbatim for retract_message.
+        line.push_str(&format!(" provider_message_id={mid}"));
+    }
+    if let Some(diag) = record.diagnostic.as_deref().filter(|s| !s.is_empty()) {
+        line.push_str(&format!(" diagnostic=\"{diag}\""));
+    }
     if !record.content_preview.is_empty() {
-        line.push_str(&format!(" preview=\"{}\"", record.content_preview));
+        let preview = if record.provider_message_id.is_some() || record.diagnostic.is_some() {
+            truncate_preview_chars(&record.content_preview, 36)
+        } else {
+            record.content_preview.clone()
+        };
+        line.push_str(&format!(" preview=\"{preview}\""));
     }
     line
 }
@@ -161,4 +190,66 @@ pub fn outbound_publications_text(
         ));
     }
     Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shenko_store::OutboundPublicationStatus;
+    use shenko_types::ids::EntityId;
+
+    #[test]
+    fn outbound_publications_text_keeps_full_provider_message_id_and_unknown_diagnostic() {
+        let now = Utc::now();
+        let op_id: EntityId = "6b326343-7bae-914d-77a2-5e871a6f1afc".parse().unwrap();
+        let full_mid = "ROBOT1.0_AcC6FK6.ozchTTP.fSNqdMWSEKSV89YeF5QnZNGplKRWtvzCCAfvUywsMA4aISNnvxwhxvG.VwLT68YPL6-wYA!!";
+        let summary = OutboundPublicationSummary {
+            confirmed: vec![OutboundPublicationRecord {
+                intent_id: op_id,
+                operation_id: Some(op_id),
+                channel: "qq-official".into(),
+                account: "qq:app-1".into(),
+                target_kind: "qqo-group".into(),
+                target_id: "group-1".into(),
+                content_hash: "4ce760c4".into(),
+                content_preview: "这是一段超过三十六个字符的较长群消息正文预览用于验证缩短正文绝不截断消息编号".into(),
+                has_image: false,
+                status: OutboundPublicationStatus::Confirmed,
+                timestamp: Some(now),
+                provider_message_id: Some(full_mid.into()),
+                diagnostic: None,
+            }],
+            unknown: vec![OutboundPublicationRecord {
+                intent_id: EntityId::new(),
+                operation_id: None,
+                channel: "qq-official".into(),
+                account: "qq:app-1".into(),
+                target_kind: "qqo-group".into(),
+                target_id: "group-1".into(),
+                content_hash: "11223344".into(),
+                content_preview: "retract".into(),
+                has_image: false,
+                status: OutboundPublicationStatus::Unknown,
+                timestamp: Some(now),
+                provider_message_id: None,
+                diagnostic: Some("http=503 code=50001 msg=backend busy".into()),
+            }],
+            total_unknown_observed: 1,
+            acknowledged_unknown_count: 0,
+            pending_count: 0,
+            failed_no_effect_count: 0,
+            scan_truncated: false,
+        };
+        let rendered = outbound_publications_text(now, &summary).expect("rendered summary");
+        assert!(rendered.contains(&format!("operation_id={op_id}")), "{rendered}");
+        assert!(
+            rendered.contains(&format!("provider_message_id={full_mid}")),
+            "96-char provider_message_id must never be truncated: {rendered}"
+        );
+        assert!(
+            rendered.contains("diagnostic=\"http=503 code=50001 msg=backend busy\""),
+            "unknown diagnostic must be rendered: {rendered}"
+        );
+        assert!(rendered.contains("…\""), "long preview should shorten to save tokens: {rendered}");
+    }
 }

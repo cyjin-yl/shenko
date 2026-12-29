@@ -93,7 +93,7 @@ fn send_refusal(code: i64, body: &Value) -> bool {
         | 40034100..=40034103 | 40034105..=40034116 | 40034119
         | 40034124..=40034128 | 40034130..=40034135 | 40034137..=40034140
         | 40034142..=40034146 | 40054002..=40054004 | 40054007..=40054011 | 40054013
-        | 40054017 | 40054018
+        | 40054017 | 40054018 | 40061001
     ) && body.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| {
         match key.as_str() {
             "code" | "err_code" => true,
@@ -105,11 +105,11 @@ fn send_refusal(code: i64, body: &Value) -> bool {
     }))
 }
 
-/// Human-readable explanation for documented QQ Official send refusals
+/// Human-readable explanation for documented QQ Official refusals
 /// where the platform's raw error message alone can be terse or ambiguous.
 pub fn send_refusal_hint(code: i64) -> Option<&'static str> {
     match code {
-        40012010 => Some("应用无该接口访问权限，请到开放平台申请权限，不要重试。"),
+        11253 | 40012010 => Some("应用无该接口访问权限，请到开放平台申请权限，不要重试。"),
         40034003 => Some("富媒体文件上传超时，外部 URL 下载超时可改用有界 file_data 上传。"),
         40034142 => Some(
             "QQ 平台拒绝了 @全体成员（err_code 40034142）：该群今日 @全体成员 配额已用完，请改发不带 mention_all 的普通消息或明日再试。",
@@ -117,6 +117,8 @@ pub fn send_refusal_hint(code: i64) -> Option<&'static str> {
         40034143 => Some(
             "QQ 平台拒绝了 @全体成员（err_code 40034143）：机器人在该群没有 @全体成员 权限（需要群管理员身份及群主开启 @全体成员 权限），请改发不带 mention_all 的普通消息。",
         ),
+        40061001 => Some("请求参数无效，请核对目标 ID、完整消息 ID 或参数格式，不要用相同参数重复重试。"),
+        40064004 => Some("消息已超过平台 2 分钟撤回时限或不可撤回，不要重复重试。"),
         _ => None,
     }
 }
@@ -126,8 +128,17 @@ pub fn send_refusal_hint(code: i64) -> Option<&'static str> {
 pub fn message_verdict(action: ChannelAction, status: u16, body: &Value) -> MessageVerdict {
     use MessageVerdict::{Accepted, Refused, Unknown};
 
-    let client_error = action == ChannelAction::Send && matches!(status, 400 | 401 | 403 | 404 | 405 | 429);
-    if !client_error && status != 200 && !(status == 204 && action == ChannelAction::Retract && body.is_null()) {
+    let send_client_error =
+        action == ChannelAction::Send && matches!(status, 400 | 401 | 403 | 404 | 405 | 422 | 429);
+    // Synchronous 4xx (excluding 408 Request Timeout) on DELETE retract / typing
+    // is a deterministic client/auth/parameter rejection with zero external effect.
+    let non_send_client_error = matches!(action, ChannelAction::Retract | ChannelAction::Typing)
+        && matches!(status, 400..=407 | 409..=499);
+    let client_error = send_client_error || non_send_client_error;
+    if !client_error
+        && status != 200
+        && !(status == 204 && action == ChannelAction::Retract && body.is_null())
+    {
         return Unknown("no synchronous success status for this action");
     }
     let mut code = None;
@@ -138,9 +149,13 @@ pub fn message_verdict(action: ChannelAction, status: u16, body: &Value) -> Mess
             };
             if let Some(primary) = code {
                 // Current err_code and legacy code are different namespaces.
-                // QQ reports a missing guild as both a resource error and a
-                // legacy guild authorization check failure in the same 400.
-                if primary != value && !(client_error && status == 400 && (primary, value) == (40022001, 11263)) {
+                // On synchronous 4xx refusals, two non-zero codes (e.g.
+                // err_code=40022001 with legacy code=11263, or err_code=40012010
+                // with legacy code=11253) both assert refusal; keep err_code as
+                // primary while preserving both fields in raw. A zero paired
+                // with a non-zero code is contradictory and stays Unknown.
+                let compatible_dual_refusal = client_error && primary != 0 && value != 0;
+                if primary != value && !compatible_dual_refusal {
                     return Unknown("conflicting platform codes");
                 }
             } else {
@@ -161,7 +176,17 @@ pub fn message_verdict(action: ChannelAction, status: u16, body: &Value) -> Mess
                 Refused(value)
             };
         }
-        _ if client_error => return Unknown("client error without a refusal code"),
+        Some(0) if client_error => return Unknown("conflicting zero code on client error"),
+        None if non_send_client_error => {
+            if has_id {
+                return Unknown("message id accompanied by a refusal");
+            }
+            if body.get("raw_base64").is_some() {
+                return Unknown("malformed binary refusal body");
+            }
+            return Refused(i64::from(status));
+        }
+        _ if send_client_error => return Unknown("client error without a refusal code"),
         _ => {}
     }
     match action {
@@ -232,8 +257,18 @@ fn message_receipt(
         MessageVerdict::Accepted { .. } => (true, 0),
         MessageVerdict::Refused(code) => (false, code),
         MessageVerdict::Unknown(reason) => {
+            let extra = if status >= 400 {
+                format_response_fields(&body, false)
+            } else {
+                String::new()
+            };
+            let detail = if extra.is_empty() {
+                format!("{action:?} HTTP {status}: {reason}")
+            } else {
+                format!("{action:?} HTTP {status}: {reason}（{extra}）")
+            };
             return Err(QqApiError::UncertainResponse {
-                detail: format!("{action:?} HTTP {status}: {reason}"),
+                detail,
                 response: Box::new(UnknownChannelResponse {
                     http_status: status,
                     provider_message_id: text_field(&body, "id"),
@@ -242,6 +277,11 @@ fn message_receipt(
             });
         }
     };
+    let detail = if accepted {
+        None
+    } else {
+        Some(format_refusal_detail(status, &body, Some(retcode)))
+    };
     Ok(ChannelReceipt {
         status: status.to_string(),
         retcode,
@@ -249,9 +289,7 @@ fn message_receipt(
         provider_message_id: (accepted && action == ChannelAction::Send)
             .then(|| text_field(&body, "id"))
             .flatten(),
-        detail: (!accepted)
-            .then(|| send_refusal_hint(retcode).map(str::to_owned))
-            .flatten(),
+        detail,
         raw: body,
         observed_at: chrono::Utc::now(),
     })
@@ -334,6 +372,88 @@ fn safe_detail(detail: String) -> String {
     }
 }
 
+fn bounded_single_line(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut last_space = false;
+    let mut count = 0usize;
+    for ch in text.trim().chars() {
+        let normalized = if ch.is_whitespace() { ' ' } else { ch };
+        if normalized == ' ' {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(normalized);
+        count += 1;
+    }
+    out
+}
+
+/// Extract bounded, credential-free error fields (`err_code`, `code`, `message`,
+/// optional `trace_id`, or bounded `raw_text`) from a cleaned QQ JSON body.
+fn format_response_fields(body: &Value, include_trace_id: bool) -> String {
+    let err = integer_field(body, "err_code");
+    let code = integer_field(body, "code");
+    let mut parts = Vec::new();
+    if let Some(e) = err {
+        parts.push(format!("err_code={e}"));
+    }
+    if let Some(c) = code
+        && Some(c) != err
+    {
+        parts.push(format!("code={c}"));
+    }
+    if let Some(msg) = text_field(body, "message").or_else(|| text_field(body, "msg")) {
+        let cleaned = bounded_single_line(&safe_detail(msg), 180);
+        if !cleaned.is_empty() {
+            parts.push(format!("message={cleaned}"));
+        }
+    } else if let Some(raw_text) = text_field(body, "raw_text") {
+        let cleaned = bounded_single_line(&safe_detail(raw_text), 160);
+        if !cleaned.is_empty() {
+            parts.push(format!("body={cleaned}"));
+        }
+    }
+    if include_trace_id
+        && let Some(trace) = text_field(body, "trace_id")
+    {
+        let cleaned = bounded_single_line(&safe_detail(trace), 64);
+        if !cleaned.is_empty() {
+            parts.push(format!("trace_id={cleaned}"));
+        }
+    }
+    parts.join("，")
+}
+
+/// Build a full, sanitized refusal detail preserving HTTP status, QQ error
+/// codes, platform message, trace_id and any stable refusal hint.
+fn format_refusal_detail(status: u16, body: &Value, primary_code: Option<i64>) -> String {
+    let fields = format_response_fields(body, true);
+    let base = if fields.is_empty() {
+        format!("HTTP {status} 平台拒绝请求")
+    } else {
+        format!("HTTP {status}，{fields}")
+    };
+    let hint_code = primary_code
+        .or_else(|| integer_field(body, "err_code"))
+        .or_else(|| integer_field(body, "code"));
+    let legacy_code = integer_field(body, "code");
+    let hint = hint_code
+        .and_then(send_refusal_hint)
+        .or_else(|| legacy_code.and_then(send_refusal_hint));
+    match hint {
+        Some(hint) => format!("{hint}（{base}）"),
+        None => base,
+    }
+}
+
 /// 只有确定成功的中间上传结果可在内存中保留预签名地址。
 enum ManagementResult {
     Accepted(u16, Value),
@@ -354,18 +474,31 @@ fn management_result(answer: PlatformAnswer) -> Result<ManagementResult, QqApiEr
     let code = integer_field(&body, "code");
     let business = err.or(code);
     let success = (200..300).contains(&status);
+    let client_error = matches!(status, 400..=407 | 409..=499);
+    let zero_on_error = !success && (err == Some(0) || code == Some(0));
+    // On 4xx refusals, QQ frequently returns both a legacy `code` (e.g. 11253)
+    // and a v2 `err_code` (e.g. 40012010). Two non-zero codes on 4xx agree on
+    // refusal; conflicting zero vs non-zero or conflicting 2xx codes stay Unknown.
+    let conflicting_codes = matches!((err, code), (Some(a), Some(b)) if a != b && !(client_error && a != 0 && b != 0));
+    let raw_text_uncertain = body.get("raw_text").is_some() && !client_error;
     if !matches!(status, 200..=299 | 400..=499)
         || matches!(status, 202 | 408)
-        || (!success && business == Some(0))
-        || body.get("raw_text").is_some()
+        || zero_on_error
+        || raw_text_uncertain
         || body.get("raw_base64").is_some()
         || (body.get("err_code").is_some() && err.is_none())
         || (body.get("code").is_some() && code.is_none())
-        || matches!((err, code), (Some(a), Some(b)) if a != b)
+        || conflicting_codes
     {
         clean_evidence(&mut body, true);
+        let extra = format_response_fields(&body, status >= 400);
+        let detail = if extra.is_empty() {
+            format!("HTTP {status} 未能确认管理操作结果")
+        } else {
+            format!("HTTP {status} 未能确认管理操作结果（{extra}）")
+        };
         return Err(QqApiError::UncertainResponse {
-            detail: format!("HTTP {status} 未给出确定的管理操作结果"),
+            detail,
             response: Box::new(UnknownChannelResponse {
                 http_status: status,
                 provider_message_id: None,
@@ -377,10 +510,7 @@ fn management_result(answer: PlatformAnswer) -> Result<ManagementResult, QqApiEr
         return Ok(ManagementResult::Accepted(status, body));
     }
     clean_evidence(&mut body, true);
-    let message = text_field(&body, "message")
-        .or_else(|| text_field(&body, "msg"))
-        .unwrap_or_default();
-    let detail = attach_error_hint(message, business);
+    let detail = format_refusal_detail(status, &body, business);
     let receipt = ChannelReceipt {
         status: status.to_string(),
         retcode: business.unwrap_or(i64::from(status)),
@@ -1724,5 +1854,137 @@ mod reevaluate_tests {
                 response.raw
             );
         }
+    }
+
+    #[test]
+    fn retract_and_management_http_4xx_are_deterministic_refusals_preserving_qq_error_fields() {
+        // 1. Retract HTTP 400 with QQ 40061001 ("请求参数无效") must be a deterministic refusal,
+        //    never Unknown, and keep code/err_code/message/trace_id in detail and raw.
+        let retract_400 = json!({
+            "code": 40061001,
+            "err_code": 40061001,
+            "message": "请求参数无效",
+            "trace_id": "trace-retract-400"
+        });
+        let receipt = message_receipt(
+            ChannelAction::Retract,
+            PlatformAnswer::Rejected {
+                status: 400,
+                code: Some(40061001),
+                message: "请求参数无效".into(),
+                body: retract_400.clone(),
+            },
+        )
+        .expect("Retract HTTP 400 40061001 must settle as deterministic refusal");
+        assert!(!receipt.accepted);
+        assert_eq!(receipt.status, "400");
+        assert_eq!(receipt.retcode, 40061001);
+        assert_eq!(receipt.raw, retract_400);
+        let detail = receipt.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("400")
+                && detail.contains("40061001")
+                && detail.contains("请求参数无效")
+                && detail.contains("trace-retract-400"),
+            "detail must preserve QQ error fields: {detail}"
+        );
+
+        // 2. Retract HTTP 404 without numeric code is still a deterministic client refusal;
+        //    HTTP 408 and 503 stay Unknown with preserved diagnostic detail.
+        let retract_404 = message_receipt(
+            ChannelAction::Retract,
+            PlatformAnswer::Rejected {
+                status: 404,
+                code: None,
+                message: "message not found".into(),
+                body: json!({"message": "message not found"}),
+            },
+        )
+        .expect("Retract HTTP 404 must be deterministic refusal");
+        assert!(!retract_404.accepted);
+        assert_eq!(retract_404.retcode, 404);
+        for (status, body) in [
+            (408u16, json!({"message": "request timeout"})),
+            (503u16, json!({"err_code": 50001, "message": "upstream busy"})),
+        ] {
+            let err = message_receipt(
+                ChannelAction::Retract,
+                PlatformAnswer::Rejected {
+                    status,
+                    code: None,
+                    message: String::new(),
+                    body,
+                },
+            )
+            .expect_err("408/503 retract must stay Unknown");
+            let QqApiError::UncertainResponse { detail, response } = err else {
+                panic!("expected UncertainResponse for HTTP {status}");
+            };
+            assert_eq!(response.http_status, status);
+            assert!(
+                detail.contains(&status.to_string())
+                    && (detail.contains("request timeout") || detail.contains("upstream busy")),
+                "uncertain detail must preserve error context: {detail}"
+            );
+        }
+
+        // 3. Management HTTP 400 carrying both legacy code=11253 and v2 err_code=40012010
+        //    must be a deterministic refusal keeping both codes, message, and trace_id.
+        let admin_400 = json!({
+            "code": 11253,
+            "err_code": 40012010,
+            "message": "应用无接口访问权限",
+            "trace_id": "trace-admin-400"
+        });
+        let admin_receipt = management_receipt(PlatformAnswer::Rejected {
+            status: 400,
+            code: Some(40012010),
+            message: "应用无接口访问权限".into(),
+            body: admin_400.clone(),
+        })
+        .expect("dual-code HTTP 400 on management endpoint must be deterministic refusal");
+        assert!(!admin_receipt.accepted);
+        assert_eq!(admin_receipt.status, "400");
+        assert_eq!(admin_receipt.retcode, 40012010);
+        assert_eq!(admin_receipt.raw, admin_400);
+        let admin_detail = admin_receipt.detail.as_deref().unwrap_or_default();
+        assert!(
+            admin_detail.contains("40012010")
+                && admin_detail.contains("11253")
+                && admin_detail.contains("应用无接口访问权限")
+                && admin_detail.contains("trace-admin-400"),
+            "management refusal detail must preserve all QQ fields: {admin_detail}"
+        );
+
+        // 4. Plain-text HTTP 400 on management endpoint is a deterministic refusal;
+        //    HTTP 503 stays UncertainResponse and keeps the real message.
+        let text_400 = management_receipt(PlatformAnswer::Rejected {
+            status: 400,
+            code: None,
+            message: String::new(),
+            body: json!({"raw_text": "bad query limit"}),
+        })
+        .expect("plain-text HTTP 400 must be deterministic refusal");
+        assert!(!text_400.accepted);
+        assert!(
+            text_400
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("bad query limit")),
+            "{:?}",
+            text_400.detail
+        );
+        let err_503 = management_receipt(PlatformAnswer::Rejected {
+            status: 503,
+            code: None,
+            message: "service unavailable".into(),
+            body: json!({"message": "service unavailable", "trace_id": "t-503"}),
+        })
+        .expect_err("503 management must stay Unknown");
+        assert!(
+            err_503.to_string().contains("service unavailable")
+                && err_503.to_string().contains("t-503"),
+            "503 error must retain message and trace_id: {err_503}"
+        );
     }
 }

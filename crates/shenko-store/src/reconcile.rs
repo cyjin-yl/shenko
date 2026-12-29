@@ -27,11 +27,205 @@ use serde::{Deserialize, Serialize};
 
 use shenko_types::commit::CommitRef;
 use shenko_types::error::ShenkoError;
-use shenko_types::evidence::{ReconciliationCase, ReconciliationState};
+use shenko_types::evidence::{EvidenceReceipt, ReconciliationCase, ReconciliationState};
 use shenko_types::ids::EntityId;
 use shenko_types::operation::{EffectStatus, OperationOutcome, OperationRecord, OperationState};
 
 use crate::store::Store;
+
+/// Maximum chars retained in `ReceiptDiagnostic::detail`.
+const MAX_DIAGNOSTIC_DETAIL_CHARS: usize = 180;
+/// Maximum chars retained in `ReceiptDiagnostic::message`.
+const MAX_DIAGNOSTIC_MESSAGE_CHARS: usize = 120;
+
+/// Bounded, credential-redacted diagnostic summary extracted from a sealed
+/// receipt for an uncertain (`Unknown`) operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiptDiagnostic {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_code: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl ReceiptDiagnostic {
+    /// Render a compact single-line summary for transient projections such as
+    /// `perception.publication-hygiene`.
+    pub fn compact_text(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(status) = self.http_status {
+            parts.push(format!("http={status}"));
+        }
+        if let Some(code) = self.error_code {
+            parts.push(format!("code={code}"));
+        }
+        if let Some(legacy) = self.legacy_code
+            && Some(legacy) != self.error_code
+        {
+            parts.push(format!("legacy_code={legacy}"));
+        }
+        if let Some(msg) = &self.message {
+            parts.push(format!("msg={msg}"));
+        }
+        if let Some(detail) = &self.detail {
+            let redundant = self.message.as_deref().is_some_and(|m| detail == m);
+            if !redundant {
+                parts.push(format!("detail={detail}"));
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(" "))
+        }
+    }
+}
+
+fn contains_sensitive_diagnostic(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "presigned",
+        "preview_url",
+        "signature",
+        "q-sign",
+        "x-amz-",
+        "x-cos-",
+        "token",
+        "bearer ",
+        "authorization",
+        "secret=",
+        "sig=",
+        "sig%3d",
+        "sign=",
+        "credential=",
+        "ossaccesskeyid",
+        "access_key_id",
+        "accesskeyid",
+        "key-pair-id",
+        "x-oss-",
+        "x-goog-",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || lower.contains("://")
+        || lower.contains("%3f")
+}
+
+fn sanitize_diagnostic_text(raw: &str, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if contains_sensitive_diagnostic(trimmed) {
+        return Some("（已省略含凭据或链接的原始响应片段）".into());
+    }
+    let mut out = String::new();
+    let mut last_space = false;
+    let mut count = 0usize;
+    for ch in trimmed.chars() {
+        let normalized = if ch.is_whitespace() { ' ' } else { ch };
+        if normalized == ' ' {
+            if last_space {
+                continue;
+            }
+            last_space = true;
+        } else {
+            last_space = false;
+        }
+        if count >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(normalized);
+        count += 1;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn json_int_field(value: &serde_json::Value, key: &str) -> Option<i64> {
+    match value.get(key) {
+        Some(serde_json::Value::Number(n)) => n.as_i64(),
+        Some(serde_json::Value::String(s)) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn json_str_field<'a>(value: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Extract a bounded, sanitized [`ReceiptDiagnostic`] from raw sealed receipt
+/// JSON bytes (either a `ChannelReceipt` or a recovery observation object).
+pub(crate) fn extract_receipt_diagnostic_from_bytes(bytes: &[u8]) -> Option<ReceiptDiagnostic> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let raw = value.get("raw").unwrap_or(&value);
+    let response = raw.get("response");
+
+    let http_status = raw
+        .get("http_status")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+        .or_else(|| {
+            json_str_field(&value, "status").and_then(|s| s.parse::<u16>().ok())
+        });
+
+    let err_code = response
+        .and_then(|r| json_int_field(r, "err_code"))
+        .or_else(|| json_int_field(raw, "err_code"));
+    let code = response
+        .and_then(|r| json_int_field(r, "code"))
+        .or_else(|| json_int_field(raw, "code"));
+    let error_code = err_code.or(code).or_else(|| {
+        json_int_field(&value, "retcode").filter(|n| *n > 0)
+    });
+    let legacy_code = match (err_code, code) {
+        (Some(e), Some(c)) if e != c => Some(c),
+        _ => None,
+    };
+
+    let message = response
+        .and_then(|r| {
+            json_str_field(r, "message")
+                .or_else(|| json_str_field(r, "msg"))
+                .or_else(|| json_str_field(r, "raw_text"))
+        })
+        .or_else(|| json_str_field(raw, "message"))
+        .or_else(|| json_str_field(raw, "msg"))
+        .or_else(|| json_str_field(raw, "error"))
+        .and_then(|s| sanitize_diagnostic_text(s, MAX_DIAGNOSTIC_MESSAGE_CHARS));
+
+    let detail = json_str_field(&value, "detail")
+        .or_else(|| json_str_field(raw, "detail"))
+        .or_else(|| json_str_field(raw, "transport_error"))
+        .or_else(|| json_str_field(raw, "observation"))
+        .and_then(|s| sanitize_diagnostic_text(s, MAX_DIAGNOSTIC_DETAIL_CHARS));
+
+    if http_status.is_none()
+        && error_code.is_none()
+        && legacy_code.is_none()
+        && message.is_none()
+        && detail.is_none()
+    {
+        return None;
+    }
+    Some(ReceiptDiagnostic {
+        http_status,
+        error_code,
+        legacy_code,
+        message,
+        detail,
+    })
+}
 
 /// Default bounded docket page sealed into S0. The seal's admission check
 /// re-reads through the same constant so projection and CAS compare the
@@ -73,6 +267,8 @@ pub struct ReconciliationDocketEntry {
     pub operation_state: OperationState,
     pub effect_status: EffectStatus,
     pub outcome: Option<OperationOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<ReceiptDiagnostic>,
 }
 
 fn case_state(value: ReconciliationState) -> &'static str {
@@ -428,6 +624,13 @@ impl Store {
             .collect()
     }
 
+    /// Extract a bounded, sanitized diagnostic summary from one sealed
+    /// `EvidenceReceipt`'s CAS payload.
+    pub(crate) fn receipt_diagnostic(&self, receipt: &EvidenceReceipt) -> Option<ReceiptDiagnostic> {
+        let bytes = self.cas.read_object(&receipt.raw_ref.digest).ok()?;
+        extract_receipt_diagnostic_from_bytes(&bytes)
+    }
+
     /// 该主体当前需要判断的对账案例。
     ///
     /// 只有仍未决的案例进入这份清单：已接受或已解决的案例是历史，不会
@@ -438,12 +641,13 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<ReconciliationDocketEntry>, ShenkoError> {
         let conn = self.ledger.conn.lock();
-        Self::open_reconciliation_docket_conn(&conn, agent_id, limit)
+        self.open_reconciliation_docket_conn(&conn, agent_id, limit)
     }
 
     /// Readable from an open transaction so the S0 seal can re-compare the
     /// docket without deadlocking on the connection.
     pub(crate) fn open_reconciliation_docket_conn(
+        &self,
         conn: &rusqlite::Connection,
         agent_id: EntityId,
         limit: usize,
@@ -451,7 +655,11 @@ impl Store {
         let limit = i64::try_from(limit).map_err(storage)?;
         let mut statement = conn
             .prepare(
-                "SELECT c.data, o.data FROM reconciliation_cases c
+                "SELECT c.data, o.data,
+                        (SELECT e.data FROM evidence_receipts e
+                         WHERE e.operation_id = c.operation_id
+                         ORDER BY e.updated_commit_seq DESC, e.receipt_id DESC LIMIT 1)
+                 FROM reconciliation_cases c
                  JOIN operations o ON o.operation_id=c.operation_id
                  WHERE c.agent_id=?1 AND c.state IN ('open','working','waiting')
                  ORDER BY c.created_commit_seq, c.case_id LIMIT ?2",
@@ -459,23 +667,32 @@ impl Store {
             .map_err(storage)?;
         let rows = statement
             .query_map(params![agent_id.to_string(), limit], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })
             .map_err(storage)?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage)?;
         rows.into_iter()
-            .map(|(case, operation)| {
+            .map(|(case, operation, receipt_raw)| {
                 let case: ReconciliationCase =
                     serde_json::from_str(&case).map_err(ShenkoError::from)?;
                 let operation: OperationRecord =
                     serde_json::from_str(&operation).map_err(ShenkoError::from)?;
+                let diagnostic = receipt_raw
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<EvidenceReceipt>(raw).ok())
+                    .and_then(|receipt| self.receipt_diagnostic(&receipt));
                 Ok(ReconciliationDocketEntry {
                     case,
                     operation_name: operation.operation_name,
                     operation_state: operation.state,
                     effect_status: operation.effect_status,
                     outcome: operation.outcome,
+                    diagnostic,
                 })
             })
             .collect()
@@ -978,5 +1195,131 @@ mod tests {
             .resolve_unknown_effect_cases(&tx, EntityId::new(), EntityId::new(), commit)
             .unwrap();
         assert_eq!(resolved, 0);
+    }
+
+    #[test]
+    fn open_reconciliation_docket_attaches_bounded_sanitized_receipt_diagnostic() {
+        let (_root, store) = test_store("diagnostic");
+        let agent = EntityId::new();
+        let ledger_id = store.ledger.ledger_id();
+        let commit_1 = CommitRef::new(ledger_id, LedgerSeq(1));
+        let dummy_ref = store
+            .cas
+            .seal_object(b"task", "application/json", "test", "raw", 1)
+            .unwrap()
+            .object;
+
+        let seed_case = |seq: u64, receipt_body: serde_json::Value| -> EntityId {
+            let task_id = EntityId::new();
+            let op_id = EntityId::new();
+            let receipt_id = EntityId::new();
+            let commit = CommitRef::new(ledger_id, LedgerSeq(seq));
+            seed_task(&store, task_id, agent, commit_1);
+            seed_operation(&store, op_id, task_id, &dummy_ref, commit_1);
+            let raw_ref = store
+                .cas
+                .seal_object(
+                    &serde_json::to_vec(&receipt_body).unwrap(),
+                    "application/json",
+                    "channel_publication_receipts",
+                    "json",
+                    1,
+                )
+                .unwrap()
+                .object;
+            let evidence = EvidenceReceipt {
+                record_schema_version: 1,
+                receipt_id,
+                operation_id: Some(op_id),
+                attempt_id: Some(EntityId::new()),
+                source_id: "qq:app".into(),
+                source_instance_id: "qq:app".into(),
+                source_event_key: None,
+                producer_epoch: Some(1),
+                producer_schema_version: Some("channel_receipt".into()),
+                raw_ref,
+                decoder_ref: None,
+                decode_status: shenko_types::evidence::DecodeStatus::Decoded,
+                observation_level: None,
+                normalized_ref: None,
+                observed_at: Some(chrono::Utc::now()),
+                received_commit: commit,
+            };
+            {
+                let conn = store.ledger.conn.lock();
+                conn.execute(
+                    "INSERT INTO evidence_receipts(receipt_id,operation_id,data,updated_commit_seq)
+                     VALUES(?1,?2,?3,?4)",
+                    params![
+                        receipt_id.to_string(),
+                        op_id.to_string(),
+                        serde_json::to_string(&evidence).unwrap(),
+                        seq as i64
+                    ],
+                )
+                .unwrap();
+            }
+            let op = dummy_operation(op_id, task_id, &dummy_ref, commit_1);
+            let mut conn = store.ledger.conn.lock();
+            let tx = conn.transaction().unwrap();
+            let case_id = store
+                .ensure_unknown_effect_case(&tx, &op, receipt_id, REASON_EFFECT_UNKNOWN, commit)
+                .unwrap();
+            tx.commit().unwrap();
+            case_id
+        };
+
+        let case_503 = seed_case(
+            2,
+            serde_json::json!({
+                "status": "unknown",
+                "retcode": -1,
+                "accepted": false,
+                "detail": "channel qq-official outcome unknown: Retract HTTP 503",
+                "raw": {
+                    "http_status": 503,
+                    "detail": "channel qq-official outcome unknown: Retract HTTP 503",
+                    "response": {"code": 11253, "err_code": 50001, "message": "gateway overloaded"}
+                }
+            }),
+        );
+        let case_redacted = seed_case(
+            3,
+            serde_json::json!({
+                "status": "unknown",
+                "retcode": -1,
+                "accepted": false,
+                "raw": {
+                    "transport_error": "request failed at https://cdn.example/?token=SECRET123"
+                }
+            }),
+        );
+
+        let docket = store.open_reconciliation_docket(agent, 10).unwrap();
+        let entry_503 = docket
+            .iter()
+            .find(|e| e.case.case_id == case_503)
+            .expect("503 case in docket");
+        let diag = entry_503
+            .diagnostic
+            .as_ref()
+            .expect("503 diagnostic present");
+        assert_eq!(diag.http_status, Some(503));
+        assert_eq!(diag.error_code, Some(50001));
+        assert_eq!(diag.legacy_code, Some(11253));
+        assert_eq!(diag.message.as_deref(), Some("gateway overloaded"));
+
+        let entry_redacted = docket
+            .iter()
+            .find(|e| e.case.case_id == case_redacted)
+            .expect("redacted case in docket");
+        let redacted_diag = entry_redacted
+            .diagnostic
+            .as_ref()
+            .expect("redacted diagnostic present");
+        assert!(
+            !format!("{redacted_diag:?}").contains("SECRET123"),
+            "credentials must never appear in docket diagnostics: {redacted_diag:?}"
+        );
     }
 }
