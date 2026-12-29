@@ -454,7 +454,7 @@ mod tests {
         assert_eq!(plan.contributions[0].key, CONTRIBUTION_KEY);
         let bytes = store.cas.read_object(&plan.contributions[0].data.digest).unwrap();
         let text = ContributionPayload::read(&bytes).unwrap();
-        assert!(text.contains("[运行中后台任务]"), "{text}");
+        assert!(text.contains("[正在跑的后台任务]"), "{text}");
         assert!(text.contains(&task_id.to_string()), "{text}");
         assert!(text.contains("kind=bash state=running"), "{text}");
 

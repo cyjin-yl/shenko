@@ -565,13 +565,13 @@ fn staging_binds_labels_to_the_owning_channel() {
         "napcat",
         &channels,
     );
-    assert!(group.starts_with("[小明 · 本机收件账号 ") && group.ends_with(" · 平台 @ 提醒对象：无 · 群 7] 在吗"), "{group}");
+    assert!(group.starts_with("[小明 · 收件账号 ") && group.ends_with(" · @ 了：无 · 群 7] 在吗"), "{group}");
     let private = staged_message_text(
         &serde_json::json!({"post_type":"message","message_type":"private","user_id":9,"sender":{"nickname":"小蓝"},"raw_message":"hi"}),
         "napcat",
         &channels,
     );
-    assert!(private.starts_with("[小蓝 · 发言人 QQ 9 · 本机收件账号 ") && private.ends_with(" · 平台 @ 提醒对象：无 · 私聊 QQ 9] hi"), "{private}");
+    assert!(private.starts_with("[小蓝 · 发言人 QQ 9 · 收件账号 ") && private.ends_with(" · @ 了：无 · 私聊 QQ 9] hi"), "{private}");
     let unknown_source = staged_message_text(
         &serde_json::json!({"message_type":"group","group_id":7,"raw_message":"x"}),
         "nowhere",

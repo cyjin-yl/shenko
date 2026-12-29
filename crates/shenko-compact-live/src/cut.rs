@@ -40,7 +40,8 @@ fn rounds(items: &[HistoryItem], cfg: &LiveCompactConfig) -> Vec<Round> {
     let mut last_user = None;
     let mut floor = 0;
     for (i, item) in items.iter().enumerate() {
-        if item.text.starts_with("Spine extract.")
+        if item.text.starts_with("[较早对话的摘录]")
+            || item.text.starts_with("Spine extract.")
             || item.text.starts_with("[live-compact:pointer")
             || item.text.starts_with("[history seq ")
         {

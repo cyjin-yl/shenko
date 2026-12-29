@@ -970,7 +970,7 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
         body["messages"][2]["content"]
             .as_str()
             .unwrap()
-            .contains("不是新外部消息")
+            .contains("此刻没有新消息")
     );
     drop(subject);
     drop(store);
@@ -1530,7 +1530,7 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
     );
     assert!(
         crate::staged_message_text(&original.payload, &original.source, &subject.channels)
-            .contains("是否本账号发出未记录")
+            .contains("不确定是不是自己发的")
     );
     let first = store
         .stage_subject_inputs(
@@ -3433,7 +3433,7 @@ async fn immutable_fresh_image_overrun_recovers_by_omitting_oldest_images() -> a
             .messages
             .iter()
             .flat_map(|message| &message.parts)
-            .any(|part| matches!(part, shenko_broker::request::InferencePart::Text { text } if text.contains("本轮可用输入预算"))),
+            .any(|part| matches!(part, shenko_broker::request::InferencePart::Text { text } if text.contains("这轮上下文篇幅不够放进全部图片"))),
         "budget omission notice must be present"
     );
     // 预算门未被弱化：投影估算保持在准入上下文之内。
@@ -5261,7 +5261,7 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
         Some("operator choice")
     );
     assert_eq!(subject.head.committed_step_no, 2);
-    assert!(super::build_system_prompt(&subject, &[], &[]).contains("上一步身份意图未采用"));
+    assert!(super::build_system_prompt(&subject, &[], &[]).contains("上一轮改身份没生效"));
     drop(subject);
     // Simulate a pre-raw-history instance without deleting its committed
     // steps/CAS evidence. Admission must request migration, not thin history.
@@ -6885,7 +6885,7 @@ async fn quiet_wake_filter_controls_wakeup_and_never_overrides_deadline() -> any
         .rev().find(|row| row["tool"] == "semantic_wait").unwrap();
     assert_eq!(wait_receipt["is_error"], false);
     let rule_text = wait_receipt["evidence"]["effective_wakeup_rule"].as_str().unwrap_or_default();
-    assert!(rule_text.contains("任何待处置入站消息") && rule_text.contains("wake_filter") && rule_text.contains("不参与自动匹配"), "{rule_text}");
+    assert!(rule_text.contains("新的未处理消息") && rule_text.contains("wake_filter") && rule_text.contains("不会自动匹配"), "{rule_text}");
     assert!(stay_quiet(&mut subject).await?);
 
     let noise1 = channel_message_event("napcat", "group", "9001", vec!["20003".into()], "群友闲聊没叫你");
@@ -7622,7 +7622,7 @@ async fn completing_child_survives_lost_tool_callback_and_restart() -> anyhow::R
         assert_eq!(row["children"][0]["blocking"], true);
         let active = store.active_background_tasks(agent, 8, 64)?;
         let text = crate::inflight_tasks_text(chrono::Utc::now(), &active, false).unwrap();
-        assert!(text.contains("结果已封存待交付") && text.contains(&format!("等待子任务 task_id={}", call.task_id)));
+        assert!(text.contains("结果已准备好、正待交回") && text.contains(&format!("等待子任务 task_id={}", call.task_id)));
         drop((publication, handler, subject));
         let (store, service) = if restart {
             service.close_and_join(0).await;
@@ -10290,8 +10290,9 @@ async fn a_policy_request_is_unbound_and_visible_not_blocked() -> anyhow::Result
     crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
     let suffix = prompt.text;
     assert!(
-        suffix.contains("你提出过、但本机还没有装上对应能力的意图"),
-        "the subject is told which capabilities are missing: {suffix}"
+        suffix.contains("你之前提过、但这台机器还没装对应工具的请求")
+            && suffix.contains("有没有产生外部影响还不确定"),
+        "the subject is told which capabilities are missing and external impact stays uncertain: {suffix}"
     );
     assert!(
         suffix.contains("resource_share") || suffix.contains("policy"),
@@ -12840,7 +12841,7 @@ async fn identity_tool_full_echo_provenance_history_and_restore_non_blocking() {
         vec!["主体角色", "正文与工具", "已安装的宪法", "身份"]
     );
     let const_pos = with.text.find("## 已安装的宪法").unwrap();
-    let persona_pos = with.text.find("## 你自己（身份 revision 2）").unwrap();
+    let persona_pos = with.text.find("## 你自己（第 2 版）").unwrap();
     assert!(const_pos < persona_pos, "constitution must appear above persona_section");
     assert!(
         with.text[persona_pos..].contains("也不能覆盖或抵触上方已安装的宪法"),

@@ -18,11 +18,10 @@ pub fn time_awareness_text(now: chrono::DateTime<chrono::Utc>) -> String {
         _ => unreachable!("chrono weekdays are numbered 1 through 7"),
     };
     format!(
-        "[时间感知] 现在是 {utc}（UTC，星期{weekday}），本机时区 {local}；分钟级读数，每 30 秒刷新。\n\
-         每条输入前的发送/接收时间不是现在：平台发送时间是那条消息发出的时刻；接收时间只是收到时刻，不能当作发送时刻。\n\
-         消息年龄 = 现在减发送时间：几分钟到几十分钟是刚才，数小时或数天已经过去；回应前先判断对方是否还在等你，\
-         不要把旧消息当成刚收到的新消息。\n\
-         你写过的 review_after、due_at 早于现在的，已经到期。",
+        "[现在的时间] 现在是 {utc}（UTC，星期{weekday}），本机时间 {local}（每 30 秒更新一次）。\n\
+         每条消息前标的时间不是现在：平台发送时间是对方发出来的时刻，接收时间只是收到时刻，不能当作发送时刻。\n\
+         算一下离现在过了多久：几分钟到几十分钟是刚才，几小时或几天就早就过去了；回话前先判断对方还在不在等，不要把旧消息当成刚收到的新消息。\n\
+         你写过的 review_after、due_at 早于现在的，就已经到点了。",
         utc = now.format("%Y-%m-%d %H:%M"),
         local = local.format("%Y-%m-%d %H:%M %:z"),
     )

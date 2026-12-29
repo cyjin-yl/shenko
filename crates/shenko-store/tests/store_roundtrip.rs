@@ -7091,9 +7091,12 @@ fn ready_native_results_follow_lineage_from_a_settled_floor() {
     assert!(rows.is_empty());
     admit(fourth);
     admit(fifth);
-    // The old harness's system deferral is not delivered, but it is not
-    // terminal either: it must not let the floor pass it.
+    // Both the current and legacy system deferral reasons are not delivered,
+    // and neither is terminal: neither may let the floor pass it.
     dispose(&child, fifth, r#"{"disposition":"deferred","reason":"本轮未明确处置；系统保留待复查，未推定主体决定忽略"}"#);
+    let (rows, cursor) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
+    assert_eq!(ids(rows), [fourth]);
+    dispose(&child, fifth, r#"{"disposition":"deferred","reason":"上一轮没来得及处理，先替你留着，不算忽略"}"#);
     let (rows, cursor) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
     assert_eq!(ids(rows), [fourth]);
     dispose(&child, fourth, r#""processed""#);

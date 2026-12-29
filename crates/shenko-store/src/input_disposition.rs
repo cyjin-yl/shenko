@@ -4,6 +4,9 @@
 //! `deferred` row with this exact reason. Those immutable rows are read for
 //! compatibility, but the reason match is only a migration heuristic: there
 //! is no authorship column in the historical schema.
+pub(crate) const SYSTEM_DEFERRED_REASON: &str =
+    "上一轮没来得及处理，先替你留着，不算忽略";
+
 pub(crate) const LEGACY_SYSTEM_DEFERRED_REASON: &str =
     "本轮未明确处置；系统保留待复查，未推定主体决定忽略";
 
@@ -18,7 +21,7 @@ pub(crate) fn legacy_system_deferred_sql(column: &str) -> String {
     format!(
         "COALESCE(json_type({column})='object' \
          AND json_extract({column},'$.disposition')='deferred' \
-         AND json_extract({column},'$.reason')='{LEGACY_SYSTEM_DEFERRED_REASON}',0)"
+         AND json_extract({column},'$.reason') IN ('{SYSTEM_DEFERRED_REASON}','{LEGACY_SYSTEM_DEFERRED_REASON}'),0)"
     )
 }
 

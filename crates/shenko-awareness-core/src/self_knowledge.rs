@@ -412,9 +412,8 @@ impl SelfKnowledgeProvider {
         let agent_capabilities = self.agent_capabilities.read().clone();
         let channel_capabilities = self.channel_capabilities.read().clone();
         let mut content = String::from(
-            "本实例启动时实际注册的能力（注册表快照；不是产品全量功能清单，\
-            未列出的能力不存在于当前实例）。\n\n\
-            已注册的 native definitions（通过对应原生工具传入 JSON 参数委派有限 child）：",
+            "这台机器启动时实际装好的能力（实时清单，不是产品全部功能列表；没列出来的当前就没有）。\n\n\
+            已注册的内置工具（通过对应工具传 JSON 参数调用）：",
         );
         if native_definitions.is_empty() {
             content.push_str("\n- （无）");
@@ -422,7 +421,7 @@ impl SelfKnowledgeProvider {
         for (kind, version) in native_definitions {
             content.push_str(&format!("\n- {kind}:{version}"));
         }
-        content.push_str("\n\n已安装的认知单元（安装权威：Node 安装单元）：");
+        content.push_str("\n\n已安装的认知卡片：");
         if cognition_units.is_empty() {
             content.push_str("\n- （无）");
         }
@@ -433,7 +432,7 @@ impl SelfKnowledgeProvider {
                 unit.unit_id, unit.revision, unit.capability_card
             ));
         }
-        content.push_str("\n\n实时 agent 能力目录（运行时注册表快照；不是产品全量功能清单）：");
+        content.push_str("\n\n实时 agent 能力列表（当前状态，不是全量功能表）：");
         if agent_capabilities.is_empty() {
             content.push_str("\n- （无）");
         }
@@ -449,7 +448,7 @@ impl SelfKnowledgeProvider {
                 capability.capability_id, capability.version, capability.health.as_str(), capability.description
             ));
         }
-        content.push_str("\n\n已安装通道的真实能力（插件自己的声明；false 表示不承诺该动作，不是平台也许接受）：");
+        content.push_str("\n\n已安装渠道的真实能力（插件自己的声明；false 表示不支持该动作，别指望平台也许会收）：");
         if channel_capabilities.is_empty() {
             content.push_str("\n- （无）");
         }

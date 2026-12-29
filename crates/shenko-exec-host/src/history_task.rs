@@ -557,7 +557,7 @@ impl HistoryHandler {
                     result["effective_from_seq"] = effective.from_seq.into();
                     result["head_seq"] = head.into();
                     result["head_commit_seq"] = serde_json::to_value(frozen.head_commit_seq)?;
-                    result["note"] = format!("from_seq {} 超过末条历史事件 seq {head}，已从事件 seq {} 查询最近窗口。commit_ref.seq 是主体账本提交序号，不能用作历史事件序号。", filter.from_seq, effective.from_seq).into();
+                    result["note"] = format!("from_seq {} 超过了最新一条历史消息的序号 {head}，已改从第 {} 条开始查最近一段。commit_ref.seq 是系统内部提交编号，不能当成历史消息的 seq 来用。", filter.from_seq, effective.from_seq).into();
                 }
                 Ok((result, OperationOutcome::Succeeded))
             }
@@ -3134,6 +3134,47 @@ mod tests {
         assert_eq!(ambig_outcome, OperationOutcome::Failed);
         assert_eq!(ambig_res["error"]["code"], "ambiguous_conversation");
 
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn history_read_rejects_filter_parameters() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-read-filter-{}", EntityId::new()));
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let history = HistoryHandler::new(Arc::clone(&store));
+        let session_id = EntityId::new();
+        let agent_id = EntityId::new();
+
+        assert!(history.freeze(json!({"op": "read", "seq": 42}), session_id, agent_id).is_ok());
+        assert!(
+            history
+                .freeze(json!({"op": "read", "seq": 42, "roles": ["user"]}), session_id, agent_id)
+                .is_err(),
+            "op=read must reject roles filter"
+        );
+        assert!(
+            history
+                .freeze(
+                    json!({"op": "read", "seq": 42, "event_types": ["user"]}),
+                    session_id,
+                    agent_id
+                )
+                .is_err(),
+            "op=read must reject event_types filter"
+        );
+        assert!(
+            history
+                .freeze(
+                    json!({"op": "list", "roles": ["user"], "event_types": ["user"]}),
+                    session_id,
+                    agent_id
+                )
+                .is_ok(),
+            "op=list accepts roles and event_types filters"
+        );
+
+        drop(store);
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }

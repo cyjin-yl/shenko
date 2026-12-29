@@ -268,26 +268,27 @@ struct BaselineHistoryHandler {
 #[async_trait]
 impl NativeTaskHandler for BaselineHistoryHandler {
     fn input_schema(&self) -> Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "op": { "type": "string", "enum": ["search", "list", "read", "obligations", "read_obligation"] },
-                "query": { "type": "string" },
-                "event_id": { "type": "string" },
-                "seq": { "type": "integer" },
-                "from_seq": { "type": "integer", "default": 0 },
-                "to_seq": { "type": "integer" },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
-            },
-            "required": ["op"],
-            "additionalProperties": false
-        })
+        let mut schema = self.inner.input_schema();
+        if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
+            if let Some(op_enum) = props
+                .get_mut("op")
+                .and_then(|v| v.get_mut("enum"))
+                .and_then(Value::as_array_mut)
+            {
+                op_enum.retain(|v| v.as_str() != Some("conversation"));
+            }
+            props.remove("conversation_id");
+            props.remove("audience");
+            props.remove("before_seq");
+            props.remove("include_outbound");
+        }
+        schema
     }
 
     fn descriptor(&self) -> Result<NativeTaskDescriptor> {
         let mut desc = self.inner.descriptor()?;
         desc.prompt_section = Some(
-            "history.query/v1 是已安装的只读原始历史 child。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；列事件用 op=list；按搜索结果重读用 op=read 且只给一个 event_id 或 seq。可选 event_types/roles 数组过滤。search 最新优先，用 next_cursor.to_seq 查更早的记录，list 按 seq 升序。不得把尚未返回的回忆当成已核实事实。"
+            "history.query/v1 用来只读翻查原始聊天和事件历史。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；按顺序列出用 op=list；这两种查询都可以加 event_types/roles 过滤。看单条原文用 op=read，只收一个 event_id 或 seq（不要附带其他过滤参数）。想查自己过去的想法和起因优先用 history.inspect。search 从新到旧查，翻更早的传 next_cursor.to_seq；list 从旧到新排。search/list 返回的 data_preview 只是截断预览，没看到不代表原文里没有，要看全用 read（起点是字符位置，不是字节偏移）。渠道消息的 message_source 只在同一个会话（conversation_ref）内标识说话人，不同会话间不要直接拿它比对，空着表示身份未知；literal_match_in=quote 说明只命中在引用的话里，别算到引用者头上；unlocated 表示没定位到；occurred_at 是平台时间，空着就是不清楚。查全部未完待办用 {\"op\":\"obligations\",\"limit\":20}（翻页把 page.next 原样传给 after），看单条完整待办用 {\"op\":\"read_obligation\",\"obligation_id\":\"...\"}。没查回来之前，别把印象当成核实过的事实。"
                 .into(),
         );
         Ok(desc)
@@ -460,19 +461,19 @@ fn publish_backlog_contribution(
     let text = if treatment {
         shenko_subject::inbox_backlog_text(now, &waiting)
     } else {
-        // Exact pre-632 backlog wording ("交互 N 条").
+        // Exact pre-632 (origin/main d94142a4) backlog wording ("交互 N 条").
         let total: u64 = waiting.iter().map(|s| s.fresh + s.returning).sum();
         let at = now.format("%H:%M");
         if total == 0 {
-            format!("[待处理输入] 截至 {at}（UTC），没有其他输入在等你。")
+            format!("[还在等你的消息] 截至 {at}（UTC），没有其他输入在等你。")
         } else {
             let mut s = format!(
-                "[待处理输入] 截至 {at}（UTC），按选入规则仍在等你的输入共 {total} 条（含本轮可能选入的）："
+                "[还在等你的消息] 截至 {at}（UTC），还有 {total} 条消息在等你（共 {total} 条，包含这轮可能看到的）："
             );
             for item in &waiting {
                 s.push_str(&format!("\n- {}：交互 {} 条；最早一条已等 0 分钟", item.source, item.fresh));
             }
-            s.push_str("\n每轮只选入其中一页给你；没被选入的输入没有被丢弃，也不算已处理。");
+            s.push_str("\n每轮只先拿出一部分给你看；没轮到的输入没有被丢弃，也不算已经处理过。");
             s
         }
     };

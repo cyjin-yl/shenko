@@ -824,7 +824,7 @@ impl Store {
                 if let shenko_types::subject::PolicyKind::Participation { spec, target } = policy.kind
                     && target.channel == t.channel && (t.account.is_empty() || target.account == t.account)
                     && target.tenant == t.tenant && target.kind == t.kind && target.id == t.id {
-                    return Ok(PublicationAdmission::Undispatchable { kind: "listening", reason: format!("此会话的停发约定仍有效，来源事件 {}，决定 {}", spec.event_id, policy.intent_id) });
+                    return Ok(PublicationAdmission::Undispatchable { kind: "listening", reason: format!("这个会话之前约好了只听不说（依据消息 {}，记录 {}）", spec.event_id, policy.intent_id) });
                 }
             }
         }

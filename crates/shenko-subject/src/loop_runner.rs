@@ -793,7 +793,7 @@ pub fn restore_inference_accounting(store: &Arc<shenko_store::Store>, agent_id: 
 /// The reason the runtime writes when a selected event was left without a
 /// disposition. The projection recognises it to tell the subject that a
 /// returning event was deferred by the system, not by the subject.
-pub(crate) const AUTO_DEFER_REASON: &str = "本轮未明确处置；系统保留待复查，未推定主体决定忽略";
+pub(crate) const AUTO_DEFER_REASON: &str = "上一轮没来得及处理，先替你留着，不算忽略";
 
 fn dispositions_for_events(
     events: &[InboxEvent],
@@ -1473,7 +1473,7 @@ impl SubjectLoopState {
                 .collect::<Vec<_>>()
                 .join(", ");
             text.push_str(&format!(
-                "\n认知能力歧义（{capability}）：{candidates}。运行时未选择任何提供者，编译回退仍在；是否停用或修订由你决定。\n"
+                "\n有多个版本同时负责 {capability}：{candidates}。系统没替你选，目前还是先用内置默认版本；要不要停用或改掉其中几个，由你决定。\n"
             ));
         }
         text
@@ -2320,7 +2320,7 @@ pub(super) fn stable_system_prompt_with_frame(
 /// 回复只在提交后发出。行为验收调用同一个 formatter。
 pub fn recovery_branch_notice(reason: &str, parent_step_no: u64, inherited_inputs: usize) -> String {
     format!(
-        "\n\n[恢复分支] 运行时把你从父分支移到了这个新分支，原因：{}。父分支 step {} 没有提交，那一步的模型结果没有被采用，回复只在提交后发出，所以它的回复没有发出。那一步选入的 {} 条输入原样带到了这里，你可能在那次尝试里见过它们。父分支在此之前已提交的历史和处置仍然有效，可以用 history.query 查。\n",
+        "\n\n[刚切到恢复分支] 系统把你切到了这条新分支，原因：{}。上一条分支的第 {} 步没能存下来，那次写的内容没生效，也没往外发消息。那一轮看到的 {} 条消息已经原样带过来了，你可能有印象。更早之前的对话和记录都还在，想核对可以用 history.query 查。\n",
         reason,
         parent_step_no,
         inherited_inputs,
@@ -2339,7 +2339,7 @@ pub(super) fn append_step_context(
 
     if !awareness.is_empty() {
         prompt.text.push_str(
-            "\n\n已安装的认知单元卡片（给你一些视角，不是命令；哪些此刻有用由你判断，可以采纳、改写或忽略。需要正文时按卡片给出的 unit_id 与 revision 用 cognition.unit.read 读取确切版本，正文不会自动注入）：\n",
+            "\n\n手边装着的参考卡片（给你提个醒、换个角度看，不是命令；此刻用不用、怎么改，全由你定。想看完整内容时，拿卡片上的 unit_id 和 revision 用 cognition.unit.read 读，不会自动塞进上下文）：\n",
         );
         for (index, body) in awareness.iter().enumerate() {
             prompt.text.push_str(&(index + 1).to_string());
@@ -2361,19 +2361,19 @@ pub(super) fn append_step_context(
             )),
             Ok(None) => {}
             Err(error) => prompt.text.push_str(&format!(
-                "\n\n[恢复分支] 你在一个恢复分支的第一步，但运行时读不到分叉回执（{error}），原因和带过来的输入未知。\n"
+                "\n\n[刚切到恢复分支] 你刚切到一条恢复分支的第一步，但没读到切分记录（{error}），还不清楚原因和带过来的消息有哪些。\n"
             )),
         }
     }
     prompt.finish_section("认知目录", "CognitionCatalog · disclosure_at");
 
     if !obligations.is_empty() {
-        prompt.text.push_str("\n\n当前仍未结束的持久义务（本轮冻结事实；完成或取消须显式给出终态和理由）：\n");
+        prompt.text.push_str("\n\n你记下来还没做完的事（做完了或决定不做了，记得调用工具说清结果和原因）：\n");
         prompt.text.push_str(&serde_json::to_string(obligations).expect("obligation projection serializes"));
         prompt.text.push(char::from(10));
     }
 
-    prompt.finish_section("持久义务", "Store · pending obligations");
+    prompt.finish_section("未完待办", "Store · pending obligations");
 
     // The capabilities this installation cannot serve yet. The subject asked
     // for them, so the gap is a fact it must be able to see — it can install
@@ -2384,7 +2384,7 @@ pub(super) fn append_step_context(
         .unwrap_or_default();
     if !unbound.is_empty() {
         prompt.text.push_str(
-            "\n\n你提出过、但本机还没有装上对应能力的意图（这些意图从未执行过，所以它们的副作用是未知的；可以装上能力再提，或另行处置）：\n",
+            "\n\n你之前提过、但这台机器还没装对应工具的请求（这台机器没执行过，有没有产生外部影响还不确定；装好工具后再提，或者换个做法都行）：\n",
         );
         for intent in &unbound {
             prompt.text.push_str(&format!(
@@ -2401,7 +2401,7 @@ pub(super) fn append_step_context(
     if let Some(snapshot) = state.broker.as_ref().map(|broker| broker.kv_allocation_snapshot())
         .filter(|snapshot| snapshot.applicable)
     {
-        prompt.text.push_str("\n\n当前 KV 自动分配偏好（权重是相对重建成本，不是固定比例或硬上限）：\n");
+        prompt.text.push_str("\n\n当前的推理资源分配倾向（这里的权重只是相对倾向，不是死比例或硬上限）：\n");
         prompt.text.push_str(&format!(
             "revision={} domain={} subject_rebuild_weight={} children_rebuild_weight={} applicable={}\n",
             snapshot.revision,
@@ -2419,7 +2419,7 @@ pub(super) fn append_step_context(
         .settled_resource_policy_receipts(&state.head.branch_id, 8)
         .unwrap_or_default();
     if !policy_receipts.is_empty() {
-        prompt.text.push_str("\n\n已生效的资源政策回执：\n");
+        prompt.text.push_str("\n\n刚生效的资源调整：\n");
         for (intent_id, result) in policy_receipts {
             prompt.text.push_str(&format!(
                 "- {}：{}\n",
@@ -2428,11 +2428,11 @@ pub(super) fn append_step_context(
             ));
         }
     }
-    prompt.finish_section("资源政策回执", "Store · settled_resource_policy_receipts");
+    prompt.finish_section("资源调整反馈", "Store · settled_resource_policy_receipts");
 
     let task_cancel_receipts = state.store.projected_task_cancellations(&state.head, 8).unwrap_or_default();
     if !task_cancel_receipts.is_empty() {
-        prompt.text.push_str("\n\n任务取消意图与回执（settled 表示取消请求已接受，blocked 表示未执行）：\n");
+        prompt.text.push_str("\n\n取消后台任务的进展（settled 表示已收下取消请求，blocked 表示没执行）：\n");
         for (id, status, result) in task_cancel_receipts {
             prompt.text.push_str(&format!("- {id} / {status}：{}\n", result.as_deref().unwrap_or("pending")));
         }
@@ -2450,12 +2450,12 @@ pub(super) fn append_step_context(
     if let Some(receipt) = &state.identity_receipt {
         if matches!(receipt.outcome, IdentityOutcome::Conflict { .. }) {
             prompt.text.push_str(
-                "\n上一步身份意图未采用：S0 后身份被编辑，请基于本轮快照重新判断。回执：",
+                "\n上一轮改身份没生效：在你刚才思考的这会儿，身份信息刚被人改过，请看现在的最新内容再决定。详情：",
             );
             prompt.text.push_str(&serde_json::to_string(receipt).expect("identity receipt serializes"));
         }
     }
-    prompt.finish_section("身份回执", "Store · identity_receipt");
+    prompt.finish_section("身份变动反馈", "Store · identity_receipt");
 
     if let Some(wait) = &state.semantic_wait {
         prompt.text.push_str(&crate::own_time::wait_text(wait, chrono::Utc::now()));
@@ -2467,14 +2467,14 @@ pub(super) fn append_step_context(
         if receipt.intent_id.is_some()
             || !matches!(receipt.outcome, SemanticWaitOutcome::Unchanged)
         {
-            prompt.text.push_str("\n上一步等待操作回执：");
+            prompt.text.push_str("\n上一轮调整留意的结果：");
             prompt.text.push_str(&serde_json::to_string(&receipt.outcome)
                 .expect("semantic wait receipt serializes"));
             prompt.text.push('\n');
         }
     }
 
-    prompt.finish_section("等待回执", "Store · semantic_wait_receipt");
+    prompt.finish_section("留意变动反馈", "Store · semantic_wait_receipt");
     if let Some(text) = state.recent_rounds.text(chrono::Utc::now()) {
         prompt.text.push_str(&text);
     }
@@ -2497,7 +2497,7 @@ pub(super) fn append_step_context(
         // They are not a queue and not a suggestion: the subject may accept
         // one, or leave it open.
         prompt.text.push_str(
-            "\n\n外部效果仍然未知的持久事实（既不是成功也不是失败；不会自动重发）：\n",
+            "\n\n下面这些事发出去后断了信，还不确定有没有做成（不算成功，也不算失败，系统也不会自己重发）：\n",
         );
         for entry in &state.reconciliation_docket {
             let view = serde_json::json!({
@@ -2513,11 +2513,11 @@ pub(super) fn append_step_context(
             prompt.text.push('\n');
         }
         prompt.text.push_str(
-            "若你判断可以带着这份不确定性继续别的工作，调用 reconcile 工具，参数为 {\"case_id\":\"上面某个 case_id\",\"reason_refs\":[\"该 case 的 evidence_refs 之一\"],\"remaining_impact\":\"剩下的影响与还需什么证据\"} 明确接受。它只记录你的判断，不会把效果改成成功，也不会重发；以后收到确定证据会重新评估。\n",
+            "如果你觉得可以先带着这份不确定去做别的事，可以调用 reconcile，传入 {\"case_id\":\"上面某个 case_id\",\"reason_refs\":[\"该 case 的 evidence_refs 之一\"],\"remaining_impact\":\"还差什么没确认、会有什么影响\"} 记下你的判断。这不会把结果改成成功，也不会重发；后面拿到确切消息时系统会再更新。\n",
         );
     }
 
-    prompt.finish_section("待对账事项", "Store · reconciliation_docket");
+    prompt.finish_section("还没确认结果的事", "Store · reconciliation_docket");
 }
 
 #[cfg(test)]
