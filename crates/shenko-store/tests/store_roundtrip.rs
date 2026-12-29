@@ -8257,12 +8257,16 @@ fn s1_prepare_releases_the_installation_permit_across_cas_sealing() -> Result<()
         cv: Condvar::new(),
     });
 
-    // Hold only the first seal (the prepared transition) open; the admission
-    // payload seal and any materialization proceed immediately.
+    // Hold only the prepared transition seal (which runs after `suspend()`
+    // released the permit) open; the predecessor seal runs before the permit
+    // is acquired and must not consume this hook.
     let once = Arc::new(AtomicBool::new(false));
     let hook_once = Arc::clone(&once);
     let hook_gate = Arc::clone(&gate);
-    shenko_store::test_support::set_cas_seal_hook(Some(Arc::new(move || {
+    shenko_store::test_support::set_cas_seal_hook(Some(Arc::new(move |codec_name: &str| {
+        if codec_name != "store-s1-transition" {
+            return;
+        }
         if hook_once.swap(true, Ordering::SeqCst) {
             return;
         }

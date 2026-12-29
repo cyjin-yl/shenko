@@ -165,7 +165,7 @@ pub(crate) fn scoped_read_hook(table: &str) {
 /// `test-support`; production builds carry no hook. S1 commits seal
 /// synchronously on the commit thread, so install it on that thread to hold
 /// the seal open while another thread observes the installation permit.
-pub type CasSealHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+pub type CasSealHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
 
 thread_local! {
     static CAS_SEAL_HOOK: std::cell::RefCell<Option<CasSealHook>> =
@@ -177,7 +177,7 @@ pub fn set_cas_seal_hook(hook: Option<CasSealHook>) -> Option<CasSealHook> {
     CAS_SEAL_HOOK.with(|slot| slot.replace(hook))
 }
 
-pub(crate) fn cas_seal_hook() {
+pub(crate) fn cas_seal_hook(codec_name: &str) {
     let hook = CAS_SEAL_HOOK.with_borrow(Clone::clone);
-    if let Some(hook) = hook { hook(); }
+    if let Some(hook) = hook { hook(codec_name); }
 }
