@@ -1961,6 +1961,11 @@ impl Store {
         anyhow::ensure!(self.document_reservation.is_some(), "missing document reservation");
         let conn = self.ledger.conn.lock();
         conn.execute("VACUUM INTO ?1", [destination.to_str().ok_or_else(|| anyhow::anyhow!("invalid backup path"))?])?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o600))?;
+        }
         let backup = rusqlite::Connection::open_with_flags(destination, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let integrity: String = backup.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
         anyhow::ensure!(integrity == "ok", "invalid boundary backup");
