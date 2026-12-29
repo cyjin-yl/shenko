@@ -165,3 +165,42 @@ fn queued_permit_and_slow_commit_do_not_pay_the_wait_twice() -> Result<()> {
     assert_eq!(renewal_wake(observed, late, late, Some(&busy)), deadline);
     Ok(())
 }
+
+#[test]
+fn permit_then_reader_contention_preserves_a_retry_before_expiry() -> Result<()> {
+    let (fixture, mut node, reader) = Fixture::new()?;
+    let id = EntityId::new();
+    let observed = node.advertise_component_runtime(id, None)?;
+    let deadline = observed + COMPONENT_RENEWAL_WINDOW;
+    let permit = InstallationDomain::open(&fixture.0)?.acquire()?;
+    let busy = node.refresh_component_runtime(id, None, deadline, |_| ())
+        .expect_err("permit still held");
+    assert!(busy.is::<shenko_node::NodeBusy>());
+    drop(permit);
+
+    reader.execute_batch("BEGIN")?;
+    let before = observation(&reader)?;
+    let committing = std::cell::Cell::new(false);
+    let blocked = node.refresh_component_runtime(id, None, deadline, |phase| {
+        if phase == "node.renew.commit" { committing.set(true); }
+    }).expect_err("reader blocks commit");
+    assert!(committing.get() && shenko_node::node_contention(&blocked));
+    assert!(!blocked.is::<shenko_node::NodeBusy>());
+
+    // Only the clock inputs are synthetic. Feed both actual errors through
+    // the same schedule without a sub-second constraint on the test machine.
+    let start = deadline - Duration::from_millis(1200);
+    let attempt = renewal_wake(observed, start, start + Duration::from_millis(80), Some(&busy));
+    let finished = attempt + Duration::from_millis(250);
+    let wake = renewal_wake(observed, attempt, finished, Some(&blocked));
+    assert!(wake > finished && wake < deadline);
+    let early = observed + Duration::from_secs(5);
+    assert_eq!(renewal_wake(observed, early, early, Some(&blocked)), early + Duration::from_secs(1));
+    let late = deadline - Duration::from_millis(25);
+    assert_eq!(renewal_wake(observed, late, late, Some(&blocked)), deadline);
+    reader.execute_batch("ROLLBACK")?;
+    assert_eq!(observation(&reader)?, before);
+    node.refresh_component_runtime(id, None, deadline, |_| ())?;
+    assert_ne!(observation(&reader)?, before);
+    Ok(())
+}
