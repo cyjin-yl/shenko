@@ -7807,3 +7807,176 @@ fn dispatcher_validation_releases_writer_and_installation_permit() -> Result<()>
     assert!(writer_free, "Store writer connection held across dispatcher validation");
     Ok(())
 }
+
+/// When a concurrent writer invalidates the first recovery snapshot, the
+/// replanned pass must not inherit the previous authority: the installation
+/// permit is free while the second pass blocks on its cold CAS read.
+#[test]
+fn dispatcher_second_round_invalidated_snapshot_releases_permit() -> Result<()> {
+    use shenko_types::ids::EntityId;
+    let dir = tmp_dir();
+    let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+    let agent = initialize_subject_in(&store, b"seed");
+    let (head, planned) = store.load_subject(agent)?;
+    let result = recorded_result(&store, &head, planned)?;
+    let next = EntityId::new();
+    let step = committed_candidate(&store, result, next);
+    let decision_ref = step.decision_ref.clone().context("decision ref")?;
+    store.commit_step_and_advance_head(&step, &head, next)?;
+
+    // Replace the sealed decision object with a FIFO served twice: the first
+    // read validates the snapshot that is then invalidated, the second blocks
+    // the replanned pass while this test probes the permit.
+    let path = store.cas.verified_object_path(&decision_ref)?;
+    let bytes = store.cas.read_object(&decision_ref.digest)?;
+    std::fs::remove_file(&path)?;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || -> Result<()> {
+        use std::io::Write;
+        for round in 0..2 {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&writer_path)?;
+            entered_tx.send(())?;
+            release_rx.recv()?;
+            file.write_all(&bytes)?;
+            drop(file);
+            if round == 0 {
+                // Let the first reader observe EOF before the FIFO is
+                // reopened for the replanned pass; otherwise it would read
+                // both copies as one object.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        }
+        Ok(())
+    });
+    let dispatcher_store = Arc::clone(&store);
+    let dispatcher = std::thread::spawn(move || dispatcher_store.start_subject_dispatcher());
+    entered_rx.recv_timeout(std::time::Duration::from_secs(10))
+        .context("dispatcher validation did not reach the CAS read")?;
+
+    // Invalidate the first snapshot while its validation is blocked.
+    let conn = rusqlite::Connection::open(dir.join("shenko.db"))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // A concurrent writer adds a recovery row (an unrelated intent-step
+    // marker) while validation is blocked, invalidating the snapshot without
+    // touching the head or any row validation rejects.
+    let orphan = EntityId::new();
+    assert_eq!(conn.execute(
+        "INSERT INTO subject_intent_steps(step_id, migration) VALUES(?1, 'S1-native-v1')",
+        [orphan.to_string()])?, 1);
+    drop(conn);
+    release_tx.send(())?;
+
+    entered_rx.recv_timeout(std::time::Duration::from_secs(10))
+        .context("dispatcher did not replan after snapshot invalidation")?;
+    let domain = shenko_types::installation::InstallationDomain::open(&dir)?;
+    let mut permit_free = false;
+    for _ in 0..80 {
+        if let Some(permit) = domain.try_acquire()? {
+            permit_free = true;
+            drop(permit);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    release_tx.send(())?;
+    writer.join().map_err(|_| anyhow::anyhow!("fifo writer panicked"))??;
+    dispatcher.join().map_err(|_| anyhow::anyhow!("dispatcher panicked"))??;
+    assert!(permit_free, "installation permit held across the second dispatcher pass");
+    Ok(())
+}
+
+/// A single historical step must not make recovery cache (or even read) the
+/// unrelated input plans of every committed step: validation streams CAS
+/// objects and reads input plans only for steps that actually request a
+/// terminal obligation check.
+#[test]
+fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result<()> {
+    use shenko_types::ids::EntityId;
+    let dir = tmp_dir();
+    let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+    let agent = initialize_subject_in(&store, b"seed");
+    let mut steps = Vec::new();
+    for _ in 0..64 {
+        let (head, planned) = store.load_subject(agent)?;
+        let result = recorded_result(&store, &head, planned)?;
+        let next = EntityId::new();
+        let step = committed_candidate(&store, result, next);
+        let decision_ref = step.decision_ref.clone().context("decision ref")?;
+        let input_plan_ref = step.input_plan_ref.clone().context("input plan ref")?;
+        store.commit_step_and_advance_head(&step, &head, next)?;
+        steps.push((step.step_id, decision_ref, input_plan_ref));
+    }
+
+    // Turn the first step into a historical step: a readable schema-3
+    // decision with no materialization marker.
+    let (first_step_id, first_decision_ref, _) = steps[0].clone();
+    let mut decision: shenko_types::subject::StepDecision = serde_json::from_slice(
+        &store.cas.read_object(&first_decision_ref.digest)?)?;
+    decision.schema_version = 3;
+    let sealed = store.cas.seal_object(
+        &serde_json::to_vec(&decision)?, "application/json", "decisions", "StepDecision", 3)?.object;
+    let conn = rusqlite::Connection::open(dir.join("shenko.db"))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    let step_json: String = conn.query_row(
+        "SELECT data FROM subject_steps WHERE step_id=?1", [first_step_id.to_string()], |row| row.get(0))?;
+    let mut step: shenko_types::subject::SubjectStep = serde_json::from_str(&step_json)?;
+    step.decision_ref = Some(sealed);
+    conn.execute(
+        "UPDATE subject_steps SET data=?1 WHERE step_id=?2",
+        rusqlite::params![serde_json::to_string(&step)?, first_step_id.to_string()])?;
+    conn.execute("DELETE FROM subject_intent_steps WHERE step_id=?1", [first_step_id.to_string()])?;
+    drop(conn);
+
+    // Every input plan becomes a FIFO that only a writer serves on demand.
+    // Recovery reads decisions, never these input plans, so no writer must
+    // ever serve them.
+    let mut fifos = Vec::new();
+    let mut fifo_paths = Vec::new();
+    for (_, _, input_plan_ref) in &steps {
+        let path = store.cas.verified_object_path(input_plan_ref)?;
+        let bytes = store.cas.read_object(&input_plan_ref.digest)?;
+        std::fs::remove_file(&path)?;
+        let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        fifo_paths.push(path.clone());
+        fifos.push((path, bytes));
+    }
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+    let writers: Vec<_> = fifos.into_iter().map(|(path, bytes)| {
+        let entered_tx = entered_tx.clone();
+        let release_rx = Arc::clone(&release_rx);
+        std::thread::spawn(move || -> Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new().write(true).open(&path)?;
+            entered_tx.send(())?;
+            release_rx.lock().map_err(|_| anyhow::anyhow!("release lock poisoned"))?.recv()?;
+            file.write_all(&bytes)?;
+            Ok(())
+        })
+    }).collect();
+    drop(entered_tx);
+    let dispatcher_store = Arc::clone(&store);
+    let dispatcher = std::thread::spawn(move || dispatcher_store.start_subject_dispatcher());
+    let entered = entered_rx.recv_timeout(std::time::Duration::from_secs(5));
+    dispatcher.join().map_err(|_| anyhow::anyhow!("dispatcher panicked"))??;
+    assert!(entered.is_err(), "dispatcher recovery read or cached an input plan it does not need");
+    let marker: Option<String> = rusqlite::Connection::open(dir.join("shenko.db"))?.query_row(
+        "SELECT migration FROM subject_intent_steps WHERE step_id=?1",
+        [first_step_id.to_string()], |row| row.get(0)).ok();
+    assert_eq!(marker.as_deref(), Some("historical-reconcile"));
+    // Release the idle FIFO writers so no test thread outlives the test.
+    use std::os::unix::fs::OpenOptionsExt;
+    let readers: Vec<_> = fifo_paths.iter().filter_map(|path| {
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()
+    }).collect();
+    for _ in 0..64 { let _ = release_tx.send(()); }
+    for writer in writers { let _ = writer.join(); }
+    drop(readers);
+    Ok(())
+}

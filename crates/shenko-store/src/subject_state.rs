@@ -993,17 +993,7 @@ impl Store {
         &self,
         rows: &[crate::cognition_archive::CognitionRow],
     ) -> anyhow::Result<()> {
-        self.validate_obligation_rows_with(rows, |object| self.obligation_object_bytes(object))
-    }
-
-    /// Validate the same rows against bytes supplied by the caller. Dispatcher
-    /// recovery preloads every referenced CAS object outside the writer
-    /// transaction so the installation permit is never held across disk reads.
-    pub(crate) fn validate_obligation_rows_with(
-        &self,
-        rows: &[crate::cognition_archive::CognitionRow],
-        read: impl Fn(&shenko_types::object::ObjectRef) -> anyhow::Result<Vec<u8>>,
-    ) -> anyhow::Result<()> {
+        let read = |object: &shenko_types::object::ObjectRef| self.obligation_object_bytes(object);
         use anyhow::{Context, ensure};
         use std::collections::HashMap;
         use shenko_types::object::ObjectRef;

@@ -188,28 +188,9 @@ pub struct CommittedPosition {
     pub step_id: EntityId,
 }
 
-/// CAS bytes preloaded while planning dispatcher recovery. The final write
-/// transaction only consumes these bytes, so no disk read happens under the
-/// installation permit.
-struct DispatcherObjectCache {
-    bytes: std::collections::HashMap<Digest, std::result::Result<Vec<u8>, String>>,
-}
-
-impl DispatcherObjectCache {
-    fn read_verified(&self, object: &ObjectRef) -> Result<Vec<u8>> {
-        match self.bytes.get(&object.digest) {
-            Some(Ok(bytes)) if bytes.len() as u64 == object.bytes => Ok(bytes.clone()),
-            Some(Ok(_)) => anyhow::bail!("obligation recovery object does not match its sealed reference"),
-            Some(Err(error)) => anyhow::bail!("{error}"),
-            None => anyhow::bail!("obligation recovery object was not preloaded"),
-        }
-    }
-}
-
 struct SubjectDispatcherPlan {
     rows: Vec<crate::cognition_archive::CognitionRow>,
     old_steps: Vec<(SubjectStep, SubjectBranchHead, Option<StepDecision>)>,
-    cache: Option<DispatcherObjectCache>,
 }
 
 type DispatcherSnapshot = (Vec<crate::cognition_archive::CognitionRow>, Vec<(String, String)>);
@@ -1108,11 +1089,15 @@ impl Store {
     /// Obligation validation authenticates a CAS decision object for every
     /// committed step. That read may take minutes on a cold disk, so it runs
     /// on a read snapshot before the writer reservation and installation
-    /// permit are acquired. The final transaction re-reads only SQL rows to
-    /// prove the validated snapshot is still current, then writes.
+    /// permit are acquired, streaming each object straight from CAS: no
+    /// object bytes are cached and nothing is read under the permit. The
+    /// final transaction re-reads only SQL rows to prove the validated
+    /// snapshot is still current, then writes. A snapshot invalidated during
+    /// validation replans at the top of the loop, with the previous
+    /// authority (permit and provider guard) already dropped.
     pub fn start_subject_dispatcher(&self) -> Result<()> {
-        let mut plan = self.subject_dispatcher_plan()?;
         loop {
+            let plan = self.subject_dispatcher_plan()?;
             let authority = self.reserve_authority()?;
             let applied = authority.with_mutation(&self.ledger, || -> Result<bool> {
                 let mut c = self.ledger.conn.lock();
@@ -1133,12 +1118,6 @@ impl Store {
                             tx.execute("INSERT INTO subject_intent_steps VALUES(?1,'blocked: unreadable historical decision; preserve source and install migrator')",[step.step_id.to_string()])?;
                         }
                     }
-                    // Validation must see the materialization rows the old
-                    // steps just added; every referenced CAS object was
-                    // preloaded by the read-only plan.
-                    let rows_after = self.obligation_recovery_rows(&tx)?;
-                    let cache = plan.cache.as_ref().context("dispatcher object cache missing")?;
-                    self.validate_obligation_rows_with(&rows_after, |object| cache.read_verified(object))?;
                 }
                 let seq = self.ledger.allocate_seq(&tx)?;
                 tx.execute("INSERT INTO subject_dispatch_owner VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET owner=excluded.owner",[self.capabilities.incarnation.to_string()])?;
@@ -1158,7 +1137,6 @@ impl Store {
                 Ok(true)
             }, storage_failure)?;
             if applied { return Ok(()); }
-            plan = self.subject_dispatcher_plan()?;
         }
     }
 
@@ -1182,15 +1160,45 @@ impl Store {
                 .filter(|d| d.schema_version == 3);
             old_steps.push((step, head, decoded));
         }
-        let cache = if old_steps.is_empty() {
+        if old_steps.is_empty() {
             // Nothing is written before validation, so validate the snapshot
-            // now and hold no cache across the final write transaction.
+            // now; no object bytes survive into the write transaction.
             self.validate_obligation_rows(&rows)?;
-            None
         } else {
-            Some(self.dispatcher_object_cache(&rows)?)
-        };
-        Ok(SubjectDispatcherPlan { rows, old_steps, cache })
+            // Historical steps are materialized by the write transaction,
+            // but their validation must not read CAS under the installation
+            // permit: project them into a throwaway transaction, read the
+            // resulting rows and roll back, then validate those rows with
+            // streaming CAS reads. The real transaction applies the same
+            // calls to the same state, and the snapshot check above proves
+            // that state is still current at write time.
+            let projected = self.project_dispatcher_old_steps(&old_steps)?;
+            self.validate_obligation_rows(&projected)?;
+        }
+        Ok(SubjectDispatcherPlan { rows, old_steps })
+    }
+
+    /// Materializes the historical dispatcher steps in a throwaway writer
+    /// transaction and returns the resulting recovery rows, so validation
+    /// sees exactly the rows the real transaction will write without holding
+    /// the installation permit across any CAS read.
+    fn project_dispatcher_old_steps(
+        &self,
+        old_steps: &[(SubjectStep, SubjectBranchHead, Option<StepDecision>)],
+    ) -> Result<Vec<crate::cognition_archive::CognitionRow>> {
+        let mut conn = self.ledger.conn.lock();
+        let tx = conn.transaction()?;
+        for (step, head, decoded) in old_steps {
+            if let Some(decision) = decoded {
+                let commit = step.commit_ref.context("historical committed step has no commit")?;
+                self.enqueue_subject_intents(&tx, head, step, decision, commit, true)?;
+            } else {
+                tx.execute("INSERT INTO subject_intent_steps VALUES(?1,'blocked: unreadable historical decision; preserve source and install migrator')",[step.step_id.to_string()])?;
+            }
+        }
+        let rows = self.obligation_recovery_rows(&tx)?;
+        tx.rollback()?;
+        Ok(rows)
     }
 
     fn read_dispatcher_snapshot(&self) -> Result<Option<DispatcherSnapshot>> {
@@ -1219,44 +1227,6 @@ impl Store {
         let mut q = conn.prepare("SELECT s.data,h.data FROM subject_steps s JOIN subject_branch_heads h ON s.branch_id=h.branch_id LEFT JOIN subject_intent_steps i ON i.step_id=s.step_id WHERE s.state='committed' AND i.step_id IS NULL ORDER BY s.updated_commit_seq")?;
         Ok(q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?)
-    }
-
-    fn dispatcher_object_cache(&self, rows: &[crate::cognition_archive::CognitionRow]) -> Result<DispatcherObjectCache> {
-        let mut references: std::collections::HashMap<Digest, ObjectRef> = std::collections::HashMap::new();
-        let mut add = |reference: &ObjectRef| {
-            references.entry(reference.digest.clone()).or_insert_with(|| reference.clone());
-        };
-        for row in rows {
-            match row.table.as_str() {
-                "subject_obligations" => {
-                    if let Some(reference) = row.value("decision_ref")
-                        .and_then(|raw| serde_json::from_str::<ObjectRef>(raw).ok())
-                    {
-                        add(&reference);
-                    }
-                }
-                "subject_steps" => {
-                    if let Some(step) = row.value("data")
-                        .and_then(|raw| serde_json::from_str::<SubjectStep>(raw).ok())
-                    {
-                        if let Some(reference) = &step.decision_ref { add(reference); }
-                        if let Some(reference) = &step.input_plan_ref { add(reference); }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let mut bytes = std::collections::HashMap::with_capacity(references.len());
-        for (digest, reference) in references {
-            let loaded = match self.cas.read_object(&digest) {
-                Ok(raw) if raw.len() as u64 == reference.bytes
-                    && Digest::blake3(&raw) == reference.digest => Ok(raw),
-                Ok(_) => Err("obligation recovery object does not match its sealed reference".to_string()),
-                Err(error) => Err(error.to_string()),
-            };
-            bytes.insert(digest, loaded);
-        }
-        Ok(DispatcherObjectCache { bytes })
     }
 
     /// The intents this subject asked for whose capability is not installed.

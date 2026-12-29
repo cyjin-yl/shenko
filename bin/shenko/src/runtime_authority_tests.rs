@@ -1702,3 +1702,120 @@ fn heartbeat_renews_while_dispatcher_validation_reads_cold_cas() -> Result<()> {
     joined?;
     Ok(())
 }
+
+/// A concurrent writer invalidating the first recovery snapshot must not make
+/// the replanned second pass inherit the previous authority: the heartbeat
+/// renews and the installation permit is free while the second pass blocks on
+/// its own cold CAS read.
+#[test]
+fn heartbeat_renews_while_second_dispatcher_pass_reads_cold_cas() -> Result<()> {
+    use shenko_node::{ModelEligibility, ModelUsabilityEvidence, ModelUsabilityOutcome, ModelUsabilitySource};
+    use std::time::Instant;
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let (head, step, next) = prepared_fixture_step(&store, agent)?;
+    let decision_ref = step.decision_ref.clone().context("decision ref")?;
+    store.commit_step_and_advance_head(&step, &head, next)?;
+
+    // Block the real CAS decision read used by dispatcher obligation
+    // validation, serving the FIFO twice: the invalidated first pass and the
+    // replanned second pass.
+    let path = store.cas.verified_object_path(&decision_ref)?;
+    let bytes = store.cas.read_object(&decision_ref.digest)?;
+    std::fs::remove_file(&path)?;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
+    assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let writer_path = path.clone();
+    let writer = std::thread::spawn(move || -> Result<()> {
+        use std::io::Write;
+        for round in 0..2 {
+            let mut file = std::fs::OpenOptions::new().write(true).open(&writer_path)?;
+            entered_tx.send(())?;
+            release_rx.recv()?;
+            file.write_all(&bytes)?;
+            drop(file);
+            if round == 0 {
+                // Let the first reader observe EOF before the FIFO is
+                // reopened for the replanned pass; otherwise it would read
+                // both copies as one object.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            }
+        }
+        Ok(())
+    });
+
+    let profile = shenko_seed::ModelProfile {
+        provider: Some("fixture".into()), model: Some("fixture-model".into()),
+        configured: true, capacity: shenko_seed::ModelCapacity::Unprobed,
+    };
+    let profile_digest = Digest::blake3(&serde_json::to_vec(&profile)?);
+    let mut eligibility = ModelEligibility::default();
+    let now = chrono::Utc::now();
+    eligibility.observe(profile_digest, ModelUsabilityOutcome::Available, ModelUsabilityEvidence {
+        evidence_digest: Digest::blake3(b"fixture-evidence"),
+        source: ModelUsabilitySource::CapabilityProbe,
+        observed_at: now - chrono::Duration::seconds(1),
+        valid_until: now + chrono::Duration::minutes(15),
+    })?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let cancel = CancellationToken::new();
+    let selection = runtime.block_on(crate::node_sync::establish_runtime(
+        &fixture.0, &store, &cancel, EntityId::new(), &profile,
+        Arc::new(parking_lot::RwLock::new(eligibility)), std::future::pending(),
+    ))?;
+    let (authority, heartbeat) = match selection {
+        crate::node_sync::RuntimeSelection::Selected { authority, heartbeat, .. } => (authority, heartbeat),
+        _ => anyhow::bail!("fixture runtime was not selected"),
+    };
+    authority.activate()?;
+
+    let dispatcher_store = Arc::clone(&store);
+    let dispatcher = std::thread::spawn(move || dispatcher_store.start_subject_dispatcher());
+    entered_rx.recv_timeout(Duration::from_secs(10))
+        .context("first dispatcher validation did not reach the CAS read")?;
+
+    // Invalidate the first snapshot while its validation is blocked.
+    let conn = rusqlite::Connection::open(fixture.0.join("shenko.db"))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    // A concurrent writer adds a recovery row (an unrelated intent-step
+    // marker) while validation is blocked, invalidating the snapshot without
+    // touching the head or any row validation rejects.
+    let orphan = EntityId::new();
+    assert_eq!(conn.execute(
+        "INSERT INTO subject_intent_steps(step_id, migration) VALUES(?1, 'S1-native-v1')",
+        [orphan.to_string()])?, 1);
+    drop(conn);
+    release_tx.send(())?;
+    entered_rx.recv_timeout(Duration::from_secs(10))
+        .context("dispatcher did not replan after snapshot invalidation")?;
+
+    let observation = || -> Result<String> {
+        let conn = rusqlite::Connection::open(fixture.0.join("node").join("node.sqlite3"))?;
+        conn.busy_timeout(Duration::from_secs(1))?;
+        Ok(conn.query_row("SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))?)
+    };
+    let before = observation()?;
+    let domain = shenko_types::installation::InstallationDomain::open(&fixture.0)?;
+    let mut renewed = false;
+    let mut permit_free = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if observation()? != before { renewed = true; }
+        if !permit_free && let Some(permit) = domain.try_acquire()? {
+            permit_free = true;
+            drop(permit);
+        }
+        if renewed && permit_free { break; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    release_tx.send(())?;
+    writer.join().map_err(|_| anyhow::anyhow!("fifo writer panicked"))??;
+    dispatcher.join().map_err(|_| anyhow::anyhow!("dispatcher panicked"))??;
+    cancel.cancel();
+    let joined = runtime.block_on(heartbeat).map_err(anyhow::Error::from).and_then(std::convert::identity);
+    assert!(renewed, "heartbeat did not renew during the second dispatcher pass");
+    assert!(permit_free, "installation permit held across the second dispatcher pass");
+    joined?;
+    Ok(())
+}
