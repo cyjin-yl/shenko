@@ -1380,7 +1380,7 @@ fn semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1() -> R
     let mut distinct = committed_candidate(&reopened, result, next);
     let next_wait_id = EntityId::new();
     attach_wait(&mut distinct, &reopened, &SemanticWaitChange::Start {
-        condition: condition.clone(), max_wait_secs: 120,
+        condition: condition.clone(), max_wait_secs: 2,
         wake_filter: None,
     }, next_wait_id);
     reopened.commit_step_and_advance_head(&distinct, &head, next).unwrap();
@@ -1400,6 +1400,41 @@ fn semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1() -> R
     assert_eq!(migrated.deadline_at, before_migration.deadline_at);
     assert!(matches!(receiver.semantic_wait_receipt(distinct.step_id).unwrap().unwrap().outcome,
         SemanticWaitOutcome::Started));
+
+    // Adjacent boundary at S1: S0 seals the still-active wait, then the
+    // deadline passes mid-step before S1 commits a same-condition Start ->
+    // rejected (never renews without the subject observing expiry).
+    let (head_stale, stale_planned) = reopened.load_subject(agent).unwrap();
+    let stale_result =
+        recorded_result_with_wait(&reopened, &head_stale, stale_planned, Some(before_migration))?;
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let next_stale = EntityId::new();
+    let mut stale_step = committed_candidate(&reopened, stale_result, next_stale);
+    attach_wait(
+        &mut stale_step,
+        &reopened,
+        &SemanticWaitChange::Start {
+            condition: condition.clone(),
+            max_wait_secs: 600,
+            wake_filter: None,
+        },
+        EntityId::new(),
+    );
+    reopened
+        .commit_step_and_advance_head(&stale_step, &head_stale, next_stale)
+        .unwrap();
+    let stale_receipt = reopened
+        .semantic_wait_receipt(stale_step.step_id)
+        .unwrap()
+        .expect("stale start receipt");
+    assert!(
+        matches!(stale_receipt.outcome, SemanticWaitOutcome::Rejected { .. }),
+        "in-flight Start from Active S0 must be rejected after mid-step expiry, got {:?}",
+        stale_receipt.outcome
+    );
+    let after_stale = reopened.semantic_wait(agent).unwrap().unwrap();
+    assert_eq!(after_stale.wait_id, next_wait_id);
+    assert!(matches!(after_stale.status, SemanticWaitStatus::Expired { .. }));
     Ok(())
 }
 
@@ -8274,6 +8309,55 @@ fn direct_native_tool_results_do_not_wake_quiet_and_legacy_auto_deferred_are_fil
     let pending_ids: Vec<EntityId> = store.pending_inbox_events(agent, 16)?.into_iter().map(|(id, _)| id).collect();
     assert!(!pending_ids.contains(&direct_t2.result_id),
         "legacy auto-deferred direct native tool result must be filtered from pending inbox");
+
+    // 2b. Subject explicit deferral (custom reason + due review_after) on a
+    // succeeded direct native tool result MUST remain pending and MUST wake
+    // quiet subjects (both unfiltered and mentions_only wake_filter).
+    let due_review_after = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+    {
+        let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+        conn.execute(
+            "UPDATE subject_event_dispositions SET disposition=?1 WHERE branch_id=?2 AND event_id=?3",
+            rusqlite::params![
+                serde_json::json!({
+                    "event_id": direct_t2.result_id,
+                    "disposition": "deferred",
+                    "reason": "等发布完再核对结果",
+                    "priority": "high",
+                    "review_after": due_review_after,
+                }).to_string(),
+                head.branch_id.0.to_string(),
+                direct_t2.result_id.to_string(),
+            ],
+        )?;
+    }
+    let pending_explicit: Vec<EntityId> = store.pending_inbox_events(agent, 16)?.into_iter().map(|(id, _)| id).collect();
+    assert!(pending_explicit.contains(&direct_t2.result_id),
+        "explicitly deferred direct native tool result must stay pending when due");
+    assert!(store.quiet_subject_has_news(agent, &head.branch_id, 0, since)?,
+        "explicitly deferred direct native tool result must wake quiet subject when review_after is due");
+    assert!(store.quiet_subject_has_news_with_filter(agent, &head.branch_id, 0, since, Some(&mentions_filter))?,
+        "explicitly deferred direct native tool result must wake filtered quiet subject when review_after is due");
+    let preserved = store.prior_deferral_dispositions(agent, &[direct_t2.result_id])?;
+    assert_eq!(preserved.len(), 1);
+    assert_eq!(preserved[0].reason.as_deref(), Some("等发布完再核对结果"));
+    assert_eq!(preserved[0].priority, Some(shenko_types::subject::EventPriority::High));
+    // Restore legacy auto-deferral on direct_t2 before step 3 so step 3 isolates model.child wakeup.
+    {
+        let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+        conn.execute(
+            "UPDATE subject_event_dispositions SET disposition=?1 WHERE branch_id=?2 AND event_id=?3",
+            rusqlite::params![
+                serde_json::json!({
+                    "event_id": direct_t2.result_id,
+                    "disposition": "deferred",
+                    "reason": "本轮未明确处置；系统保留待复查，未推定主体决定忽略",
+                }).to_string(),
+                head.branch_id.0.to_string(),
+                direct_t2.result_id.to_string(),
+            ],
+        )?;
+    }
 
     // 3. model.child T2 completion STILL wakes quiet subject and is NOT treated as a direct native tool.
     let mut child_task = recovery_task(&store, agent, 2, false);

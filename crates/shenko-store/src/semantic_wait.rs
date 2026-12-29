@@ -567,22 +567,16 @@ impl Store {
                 if sealed
                     .filter(|wait| matches!(wait.status, SemanticWaitStatus::Active))
                     .is_some()
-                    && !matches!(
-                        current.as_ref().map(|wait| &wait.status),
-                        Some(SemanticWaitStatus::Expired { .. })
-                    )
                 {
                     return Ok((
                         SemanticWaitOutcome::Rejected {
-                            reason: "the semantic wait observed in the sealed S0 context ended during this request and is not restarted".into(),
+                            reason: "the semantic wait observed in the sealed S0 context ended or expired during this request and is not restarted".into(),
                         },
                         None,
                     ));
                 }
-                // From here the subject saw that its last wait was over (or
-                // the prior wait naturally reached its deadline before S1
-                // committed). The expired record keeps its original terminal
-                // deadline, and the new start is a distinct decision.
+                // From here the subject saw that its last wait was over. A new
+                // start is a distinct decision, also in the same words.
                 let wait = self.start_semantic_wait(
                     head,
                     step,

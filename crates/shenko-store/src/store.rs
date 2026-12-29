@@ -2138,6 +2138,62 @@ impl Store {
         Ok(found)
     }
 
+    /// Full nearest deferral dispositions on this lineage, preserving authored
+    /// reason, priority and review_after (and decoding legacy bare `"deferred"`
+    /// rows without inventing a reason).
+    pub fn prior_deferral_dispositions(
+        &self,
+        agent_id: EntityId,
+        event_ids: &[EntityId],
+    ) -> Result<Vec<shenko_types::subject::EventDisposition>, ShenkoError> {
+        use shenko_types::subject::{Disposition, EventDisposition};
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "WITH RECURSIVE lineage(branch_id, depth) AS (
+                 SELECT h.branch_id, 0 FROM subject_branch_heads h WHERE h.agent_id=?1
+                 UNION ALL
+                 SELECT f.parent_branch_id, l.depth + 1
+                 FROM subject_branch_forks f
+                 JOIN lineage l ON f.branch_id = l.branch_id
+                 WHERE l.depth < 64
+             )
+             SELECT d.disposition
+             FROM subject_event_dispositions d
+             JOIN lineage l ON l.branch_id=d.branch_id
+             WHERE d.event_id=?2
+               AND (d.disposition='\"deferred\"'
+                    OR json_extract(d.disposition,'$.disposition')='deferred')
+             ORDER BY l.depth ASC LIMIT 1",
+            )
+            .map_err(storage_error)?;
+        let mut found = Vec::new();
+        for event_id in event_ids {
+            let raw: Option<String> = stmt
+                .query_row(params![agent_id.to_string(), event_id.to_string()], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(storage_error)?;
+            let Some(raw) = raw else { continue };
+            let disposition = if raw == "\"deferred\"" {
+                EventDisposition {
+                    event_id: *event_id,
+                    disposition: Disposition::Deferred,
+                    reason: None,
+                    priority: None,
+                    review_after: None,
+                }
+            } else {
+                serde_json::from_str::<EventDisposition>(&raw)?
+            };
+            if disposition.disposition == Disposition::Deferred {
+                found.push(disposition);
+            }
+        }
+        Ok(found)
+    }
+
     pub fn get_step(
         &self,
         branch_id: &BranchId,

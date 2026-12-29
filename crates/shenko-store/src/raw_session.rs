@@ -1620,17 +1620,19 @@ impl Store {
                 SELECT EXISTS(SELECT 1 FROM eligible e
                     JOIN effective_disp d ON d.event_id=e.event_id
                     JOIN inbox_events i ON i.event_id=e.event_id
-                    WHERE (d.commit_seq IS NULL
-                           OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4))
-                      AND NOT (
-                          i.kind='task_result' AND i.source='native-child'
-                          AND COALESCE(json_extract(i.data,'$.outcome'),'')='succeeded'
-                          AND EXISTS (
-                              SELECT 1 FROM tasks t
-                              WHERE t.task_id=json_extract(i.data,'$.task_id')
-                                AND COALESCE(json_extract(t.data,'$.kind'),'')<>'model.child'
-                          )
-                      ))"))
+                    WHERE (
+                        (d.commit_seq IS NULL
+                         AND NOT (
+                             i.kind='task_result' AND i.source='native-child'
+                             AND COALESCE(json_extract(i.data,'$.outcome'),'')='succeeded'
+                             AND EXISTS (
+                                 SELECT 1 FROM tasks t
+                                 WHERE t.task_id=json_extract(i.data,'$.task_id')
+                                   AND COALESCE(json_extract(t.data,'$.kind'),'')<>'model.child'
+                             )
+                         ))
+                        OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4)
+                    ))"))
                 .and_then(|mut stmt| stmt.query_row(
                     params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]", since.to_rfc3339()], |row| row.get(0)))
                 .map_err(storage_error)?,
@@ -1639,17 +1641,19 @@ impl Store {
                     SELECT e.source, i.data FROM eligible e
                     JOIN effective_disp d ON d.event_id=e.event_id
                     JOIN inbox_events i ON i.event_id=e.event_id
-                    WHERE (d.commit_seq IS NULL
-                           OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4))
-                      AND NOT (
-                          i.kind='task_result' AND i.source='native-child'
-                          AND COALESCE(json_extract(i.data,'$.outcome'),'')='succeeded'
-                          AND EXISTS (
-                              SELECT 1 FROM tasks t
-                              WHERE t.task_id=json_extract(i.data,'$.task_id')
-                                AND COALESCE(json_extract(t.data,'$.kind'),'')<>'model.child'
-                          )
-                      )"))
+                    WHERE (
+                        (d.commit_seq IS NULL
+                         AND NOT (
+                             i.kind='task_result' AND i.source='native-child'
+                             AND COALESCE(json_extract(i.data,'$.outcome'),'')='succeeded'
+                             AND EXISTS (
+                                 SELECT 1 FROM tasks t
+                                 WHERE t.task_id=json_extract(i.data,'$.task_id')
+                                   AND COALESCE(json_extract(t.data,'$.kind'),'')<>'model.child'
+                             )
+                         ))
+                        OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4)
+                    )"))
                     .map_err(storage_error)?;
                 let mut rows = stmt.query(
                     params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]", since.to_rfc3339()])

@@ -507,24 +507,15 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                             let condition = text(input.condition.ok_or_else(|| "semantic_wait start 需要 condition".to_owned())?)?;
                             let max_wait_secs = secs(input.max_wait_secs.ok_or_else(|| "semantic_wait start 需要 max_wait_secs（1 至 600）".to_owned())?)?;
                             if let Some(active) = wait.filter(|w| w.is_active()) {
-                                let live = ctx
-                                    .store
-                                    .semantic_wait_by_id(active.wait_id)
-                                    .ok()
-                                    .flatten();
-                                let observed = live.as_ref().unwrap_or(active);
-                                let now = chrono::Utc::now();
-                                if observed.is_active() && observed.deadline_at > now {
-                                    let remaining = (observed.deadline_at - now).num_seconds().max(1);
-                                    let summary: String = observed.condition.chars().take(80).collect();
-                                    return Err(format!(
-                                        "已有活动的语义等待（wait_id={}，截止 {} UTC，剩余约 {} 秒，条件：{}）。不能重复 start；请用 action=\"continue\" 继续当前等待，action=\"replace\"（需 condition、reason，max_wait_secs 可选）更换条件，或 action=\"end\"（需 reason）结束它。",
-                                        observed.wait_id,
-                                        observed.deadline_at.format("%H:%M:%S"),
-                                        remaining,
-                                        summary,
-                                    ));
-                                }
+                                let remaining = (active.deadline_at - active.last_observed_at).num_seconds().max(1);
+                                let summary: String = active.condition.chars().take(80).collect();
+                                return Err(format!(
+                                    "本轮开始时已有活动的语义等待（wait_id={}，截止 {} UTC，当时剩余约 {} 秒，条件：{}）。等待活动期间不能重复 start；请用 action=\"continue\" 继续当前等待，action=\"replace\"（需 condition、reason，max_wait_secs 可选）更换条件，或 action=\"end\"（需 reason）结束它；若已到期，请在下一轮看到过期后再 start。",
+                                    active.wait_id,
+                                    active.deadline_at.format("%H:%M:%S"),
+                                    remaining,
+                                    summary,
+                                ));
                             }
                             (SemanticWaitChange::Start { condition, max_wait_secs, wake_filter: input.wake_filter }, input.quiet.unwrap_or(false))
                         }

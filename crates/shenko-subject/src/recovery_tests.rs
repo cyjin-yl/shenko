@@ -9625,6 +9625,7 @@ fn an_unmentioned_input_is_recorded_as_not_acted_on() {
         &mut authored,
         None,
         |_| false,
+        &std::collections::HashMap::new(),
     );
     assert_eq!(dispositions.len(), 2);
     let undecided = dispositions
@@ -13221,6 +13222,174 @@ async fn direct_native_tool_result_auto_settles_without_manual_dispose_while_mod
 }
 
 #[tokio::test]
+async fn explicitly_deferred_direct_native_tool_wakes_on_review_stays_visible_and_survives_unmentioned_step()
+-> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let service = Arc::new(crate::NativeChildService::new(
+        store.clone(),
+        subject.head.software_generation.clone(),
+    ));
+    service.install(Arc::new(GatedHandler {
+        store: store.clone(),
+        started,
+        release,
+        hold_reconcile: false,
+    }))?;
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    let open = tokio_util::sync::CancellationToken::new();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+
+    // Step 1: subject invokes a direct native tool (`cognition.unit.read`) and it succeeds.
+    let step1_id = subject.step.step_id;
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "[delegate:cognition.unit.read:1] {\"hold\":false}\n查询单元。",
+    )
+    .await;
+    let task_id = store.native_task_candidates_after(None, 8)?[0].1.task_id;
+    service.run_once().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while store.native_task_result(task_id).unwrap().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("direct native tool did not finish T2");
+    let t2 = store.native_task_result(task_id)?.context("direct T2")?;
+    let direct_event = store.inbox_event_original(agent, t2.result_id)?.context("direct inbox")?;
+    assert!(store.is_direct_native_tool_result(&direct_event));
+
+    // Simulate a pre-upgrade DB row where the subject explicitly deferred this
+    // direct native tool receipt with its own reason, priority, and due review_after.
+    let since = chrono::Utc::now() - chrono::Duration::seconds(10);
+    let due_review = chrono::Utc::now() - chrono::Duration::seconds(1);
+    {
+        let conn = rusqlite::Connection::open(dir.join("store.db"))?;
+        conn.execute(
+            "INSERT INTO subject_event_dispositions(branch_id,event_id,step_id,disposition,commit_seq)
+             VALUES(?1,?2,?3,?4,1)",
+            rusqlite::params![
+                subject.head.branch_id.0.to_string(),
+                direct_event.event_id.to_string(),
+                step1_id.to_string(),
+                serde_json::json!({
+                    "event_id": direct_event.event_id,
+                    "disposition": "deferred",
+                    "reason": "等发布完再核对结果",
+                    "priority": "high",
+                    "review_after": due_review.to_rfc3339(),
+                })
+                .to_string(),
+            ],
+        )?;
+    }
+
+    // 1. Due explicit deferral wakes quiet subject (both unfiltered and mentions_only).
+    assert!(
+        store.quiet_subject_has_news(agent, &subject.head.branch_id, 0, since)?,
+        "due explicit deferral on direct native tool must wake quiet subject"
+    );
+    let mentions_filter = WakeFilter { mentions_only: true, ..Default::default() };
+    assert!(
+        store.quiet_subject_has_news_with_filter(
+            agent,
+            &subject.head.branch_id,
+            0,
+            since,
+            Some(&mentions_filter),
+        )?,
+        "due explicit deferral on direct native tool must wake filtered quiet subject"
+    );
+    assert!(
+        store
+            .pending_inbox_events(agent, 16)?
+            .iter()
+            .any(|(id, _)| *id == direct_event.event_id),
+        "explicitly deferred direct native tool must remain in pending inbox"
+    );
+
+    // 2. Step 2 S0 projects it visibly with the subject's prior deferral reason;
+    //    subject does NOT mention it in Step 2 -> S1 must preserve the deferral
+    //    instead of overwriting with Acknowledged or AUTO_DEFER_REASON.
+    execute_step(2, std::slice::from_ref(&direct_event), &mut subject, &cancelled).await?;
+    let frozen2 = super::frozen_input(&store, &subject.step)?;
+    let step_ctx2 = frozen2
+        .context
+        .payload_layout
+        .as_ref()
+        .unwrap()
+        .step_context(&frozen2.payload)
+        .unwrap();
+    assert!(
+        step_ctx2.contains(&direct_event.event_id.to_string())
+            && step_ctx2.contains("等发布完再核对结果"),
+        "explicitly deferred direct native tool must stay visible with its reason: {step_ctx2}"
+    );
+    let body2 = chat_body("先忙别的。\n[end]", &[]);
+    record_result_with_response(&store, &mut subject, "先忙别的。\n[end]", &body2);
+    execute_step(2, &[], &mut subject, &open).await?.context("step 2 commits")?;
+
+    assert!(
+        store.event_disposition_commit(agent, direct_event.event_id)?.is_none(),
+        "unmentioned explicitly deferred direct native tool must not be overwritten as Acknowledged"
+    );
+    assert!(
+        store
+            .pending_inbox_events(agent, 16)?
+            .iter()
+            .any(|(id, _)| *id == direct_event.event_id),
+        "unmentioned explicitly deferred direct native tool must stay pending after review step"
+    );
+    let preserved = store.prior_deferral_dispositions(agent, &[direct_event.event_id])?;
+    assert_eq!(preserved.len(), 1);
+    assert_eq!(preserved[0].reason.as_deref(), Some("等发布完再核对结果"));
+    assert_eq!(preserved[0].priority, Some(EventPriority::High));
+
+    // 3. Step 3 S0 STILL shows it visibly, and an explicit dispose settles it terminally.
+    execute_step(3, std::slice::from_ref(&direct_event), &mut subject, &cancelled).await?;
+    let frozen3 = super::frozen_input(&store, &subject.step)?;
+    let step_ctx3 = frozen3
+        .context
+        .payload_layout
+        .as_ref()
+        .unwrap()
+        .step_context(&frozen3.payload)
+        .unwrap();
+    assert!(
+        step_ctx3.contains(&direct_event.event_id.to_string())
+            && step_ctx3.contains("等发布完再核对结果"),
+        "preserved explicit deferral must stay visible on subsequent S0: {step_ctx3}"
+    );
+    let body3 = chat_body(
+        "核对完了。\n[end]",
+        &[(
+            "dispose",
+            serde_json::json!({
+                "event_id": direct_event.event_id,
+                "disposition": "acknowledged",
+            }),
+        )],
+    );
+    record_result_with_response(&store, &mut subject, "核对完了。\n[end]", &body3);
+    execute_step(3, &[], &mut subject, &open).await?.context("step 3 commits")?;
+    assert!(
+        store.event_disposition_commit(agent, direct_event.event_id)?.is_some(),
+        "explicit dispose must terminally settle the previously deferred direct tool result"
+    );
+    assert!(store.pending_inbox_events(agent, 16)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn semantic_wait_expired_start_midstep_continue_reason_and_replace_default_secs()
 -> anyhow::Result<()> {
     let (_dir, store, agent) = fixture();
@@ -13337,15 +13506,16 @@ async fn semantic_wait_expired_start_midstep_continue_reason_and_replace_default
         SemanticWaitOutcome::Expired
     ));
 
-    // Step 6: S0 freezes a 2s active wait, deadline passes before S1 parses `action="start"` ->
-    // expired wait does NOT block `start`; new wait opens cleanly.
+    // Step 6 + Step 7 (Adjacent Boundary 1): S0 freezes a 2s active wait,
+    // deadline passes before S1 parses an in-flight SAME-condition `start(quiet=true)`.
+    // The subject never saw expiry, so the stale `start` must be rejected (no silent 600s renewal).
     commit_tools(
         &store,
         &mut subject,
         6,
         &[],
         "开短等待。",
-        &[("semantic_wait", serde_json::json!({"action": "start", "condition": "短等", "max_wait_secs": 2}))],
+        &[("semantic_wait", serde_json::json!({"action": "start", "condition": "守候管理员确认", "max_wait_secs": 2}))],
     )
     .await;
     let short_wait = store.semantic_wait(agent)?.expect("short wait");
@@ -13359,22 +13529,66 @@ async fn semantic_wait_expired_start_midstep_continue_reason_and_replace_default
     );
     let step7 = subject.step.step_id;
     let body7 = chat_body(
-        "开新等待。",
+        "重复开始等待。",
         &[(
             "semantic_wait",
-            serde_json::json!({"action": "start", "condition": "新的等待目标", "max_wait_secs": 60}),
+            serde_json::json!({"action": "start", "condition": "守候管理员确认", "max_wait_secs": 600, "quiet": true}),
         )],
     );
-    record_result_with_response(&store, &mut subject, "开新等待。", &body7);
+    record_result_with_response(&store, &mut subject, "重复开始等待。", &body7);
     std::thread::sleep(std::time::Duration::from_millis(2200));
     execute_step(7, &[], &mut subject, &open).await?.expect("step 7 commits");
+    let step7_receipt = store.semantic_wait_receipt(step7)?.expect("step 7 receipt");
+    assert!(
+        matches!(step7_receipt.outcome, SemanticWaitOutcome::Expired),
+        "in-flight start from Active S0 must not start a new wait; got {:?}",
+        step7_receipt.outcome
+    );
+    let step7_tool = store
+        .session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?
+        .into_iter()
+        .filter(|e| e.event_type == "tool_result")
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.data).ok())
+        .find(|d| d["step_id"] == serde_json::json!(step7) && d["tool"] == "semantic_wait")
+        .expect("step 7 semantic_wait tool_result");
+    assert_eq!(step7_tool["is_error"], true, "in-flight start during active S0 must return ToolError: {step7_tool}");
+    assert!(subject.quiet.is_none(), "rejected in-flight start must not enter 600s quiet sleep");
+    let still_short = store.semantic_wait(agent)?.expect("expired short wait");
+    assert_eq!(still_short.wait_id, short_wait.wait_id);
+    assert!(matches!(still_short.status, SemanticWaitStatus::Expired { .. }));
+
+    // Step 8 (Adjacent Boundary 2): S0 observes the wait as ALREADY Expired;
+    // the subject sees expiry and starts a new wait with the EXACT SAME condition -> accepted.
+    execute_step(8, &[], &mut subject, &cancelled).await?;
+    assert!(
+        matches!(
+            super::frozen_input(&store, &subject.step)?
+                .semantic_wait
+                .as_ref()
+                .map(|w| &w.status),
+            Some(SemanticWaitStatus::Expired { .. })
+        ),
+        "step 8 S0 must observe the prior wait as already Expired"
+    );
+    let step8 = subject.step.step_id;
+    let body8 = chat_body(
+        "看到到期后重新开始等待。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({"action": "start", "condition": "守候管理员确认", "max_wait_secs": 60, "quiet": true}),
+        )],
+    );
+    record_result_with_response(&store, &mut subject, "看到到期后重新开始等待。", &body8);
+    execute_step(8, &[], &mut subject, &open).await?.expect("step 8 commits");
     assert!(matches!(
-        store.semantic_wait_receipt(step7)?.expect("step 7 receipt").outcome,
+        store.semantic_wait_receipt(step8)?.expect("step 8 receipt").outcome,
         SemanticWaitOutcome::Started
     ));
-    let newest = store.semantic_wait(agent)?.expect("new wait");
+    let newest = store.semantic_wait(agent)?.expect("new wait after observed expiry");
     assert_ne!(newest.wait_id, short_wait.wait_id);
     assert!(newest.is_active());
+    assert_eq!(newest.condition, "守候管理员确认");
+    assert!(subject.quiet.is_some(), "new post-expiry quiet wait must enter quiet sleep");
     let prior_row = store.semantic_wait_by_id(short_wait.wait_id)?.expect("old wait retained");
     assert!(matches!(prior_row.status, SemanticWaitStatus::Expired { .. }));
     Ok(())
