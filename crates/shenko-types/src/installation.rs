@@ -162,7 +162,8 @@ impl InstallationDomain {
 
     pub fn acquire(&self) -> io::Result<InstallationPermit> {
         let file = self.lock_file()?;
-        let turn = LocalTurn::take(self.identity, None).expect("unbounded turn has no deadline");
+        let turn = LocalTurn::take(self.identity, None)
+            .ok_or_else(|| io::Error::other("installation queue closed without granting a turn"))?;
         // std owns the platform implementation: flock on Unix and a real
         // LockFileEx reservation on Windows. Unsupported backends return an
         // error; no platform receives an unlocked successful capability.
