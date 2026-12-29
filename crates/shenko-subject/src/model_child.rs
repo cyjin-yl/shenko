@@ -115,7 +115,7 @@ const ROLE_CONTRACT: &str = "你是临时派出来帮手完成一项具体任务
 只有通过工具通道发起的调用才会真的执行，写在正文里的不算。工具报错、被拒、超预算或结果不确定时，返回里会写明原因；别编造成功，也别白白重复调同一遍。\n\
 工具表里没有的能力这轮用不了，但不代表外面没有。手头缺工具时，就靠你自己的知识和推理去完成，并老实说清还缺哪些核实不到的信息。\n\
 除非工具表里给了对应工具，否则你不能直接写文件、跑 shell、联网或往外发消息。\n\
-每一步有单步字数上限，整次任务也有总步数、总工具次数和总 token 预算；预算快用完或用尽时，老实交代还差什么，别装作已经做完。\n\
+每一步有单步输出 token 上限（max_tokens），整次任务也有总步数、总工具次数和总 token 预算；预算快用完或用尽时，老实交代还差什么，别装作已经做完。\n\
 要是缺必须由 owner 拍板的信息，用 ask 提问；中途有进展想告诉 owner，用 report。\n\
 你干活期间 owner 也可能随时发来 [owner 消息 …]，那是同一个讨论里的新消息，看懂再决定下一步，别当成任务重头来过。\n\
 你的输出是交回 owner 的结果正文；不要声称没实际执行过的工具或外部动作已经完成。\n\
@@ -721,7 +721,7 @@ fn delegation_grammar(profile_id: &str, bindings: &[ProviderBinding]) -> String 
  \"reply_grant\":{{\"target\":{{\"schema_version\":2,\"channel\":\"…\",\"kind\":\"…\",\"id\":\"…\",\"account\":\"…\"}},\"allowed_message_types\":[\"text\"],\"expires_at\":\"…\"}},\
  \"continue_task_id\":\"<之前结束的子代理任务 id>\",\"owner_answer\":\"<你对它提问的回答>\",\
  \"name\":\"<给它起的名字>\",\"team\":\"<团队名>\"}}。\
-只有 goal、system_prompt、model、max_tokens 必填；不传 tools 就是纯文本子代理；续跑上一次讨论时，continue_task_id 和 owner_answer 要成对传入（若原任务是中途停下未提问，可只传 continue_task_id）。\
+只有 goal、system_prompt、model、max_tokens 必填；新派子代理不传 tools 就是纯文本子代理，续跑时不传 tools 会沿用上次的工具授权，真想只让它纯文字回答要显式传 \"tools\":[] 清空授权。续跑上一次讨论时，通常要把 continue_task_id 和 owner_answer 成对传入；只有当上次终态回执明确写着 continuation.owner_answer_required=false（原任务因让出推理结束且没有遗留提问或未结对话）时，才可以只传 continue_task_id，请按原回执为准。\
 续跑只能用上次剩下的 token 和工具次数预算：上次结果里的 continuation.remaining_total_tokens / remaining_tool_calls 给出了上限，新 budget 超了会被拒掉。\
 reply_grant 是可选的发消息授权：target 必须填已注册渠道的目标对象——schema_version 固定填 2，id 填平台原始字符串标识（别填数字），account 填渠道账号（不确定就留空字符串）；kind 是聊天类型（如群聊、私聊），不是账号。\
 子代理每步做一次真实生成，可以调用你给它的已注册工具，结果带进下一步；它自己的单步输出上限不受你这轮限制，只受实际算力和它自己的 budget 约束。\

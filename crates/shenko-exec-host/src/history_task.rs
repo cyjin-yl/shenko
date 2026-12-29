@@ -717,7 +717,7 @@ impl NativeTaskHandler for HistoryHandler {
                 Some(DESCRIPTION.into())
             } else {
                 Some(
-                "history.query/v1 用来只读翻查原始聊天和事件历史。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；按顺序列出用 op=list；看单条原文用 op=read 并只传一个 event_id 或 seq，可按 event_types/roles 过滤。想查自己过去的想法和起因优先用 history.inspect。search 从新到旧查，翻更早的传 next_cursor.to_seq；list 从旧到新排。search/list 返回的 data_preview 只是截断预览，没看到不代表原文里没有，要看全用 read（起点是字符位置，不是字节偏移）。渠道消息的 message_source 标明说话的人；literal_match_in=quote 说明只命中在引用的话里，别算到引用者头上；unlocated 表示没定位到；occurred_at 是平台时间，空着就是不清楚。查全部未完待办用 {\"op\":\"obligations\",\"limit\":20}（翻页把 page.next 原样传给 after），看单条完整待办用 {\"op\":\"read_obligation\",\"obligation_id\":\"...\"}。没查回来之前，别把印象当成核实过的事实。"
+                "history.query/v1 用来只读翻查原始聊天和事件历史。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；按顺序列出用 op=list；这两种查询都可以加 event_types/roles 过滤。看单条原文用 op=read，只收一个 event_id 或 seq（不要附带其他过滤参数）。想查自己过去的想法和起因优先用 history.inspect。search 从新到旧查，翻更早的传 next_cursor.to_seq；list 从旧到新排。search/list 返回的 data_preview 只是截断预览，没看到不代表原文里没有，要看全用 read（起点是字符位置，不是字节偏移）。渠道消息的 message_source 只在同一个会话（conversation_ref）内标识说话人，不同会话间不要直接拿它比对，空着表示身份未知；literal_match_in=quote 说明只命中在引用的话里，别算到引用者头上；unlocated 表示没定位到；occurred_at 是平台时间，空着就是不清楚。查全部未完待办用 {\"op\":\"obligations\",\"limit\":20}（翻页把 page.next 原样传给 after），看单条完整待办用 {\"op\":\"read_obligation\",\"obligation_id\":\"...\"}。没查回来之前，别把印象当成核实过的事实。"
                     .into(),
             )
             },
@@ -2261,6 +2261,47 @@ mod tests {
                 "{name} must accept limit=50"
             );
         }
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn history_read_rejects_filter_parameters() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("shenko-read-filter-{}", EntityId::new()));
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+        let history = HistoryHandler::new(Arc::clone(&store));
+        let session_id = EntityId::new();
+        let agent_id = EntityId::new();
+
+        assert!(history.freeze(json!({"op": "read", "seq": 42}), session_id, agent_id).is_ok());
+        assert!(
+            history
+                .freeze(json!({"op": "read", "seq": 42, "roles": ["user"]}), session_id, agent_id)
+                .is_err(),
+            "op=read must reject roles filter"
+        );
+        assert!(
+            history
+                .freeze(
+                    json!({"op": "read", "seq": 42, "event_types": ["user"]}),
+                    session_id,
+                    agent_id
+                )
+                .is_err(),
+            "op=read must reject event_types filter"
+        );
+        assert!(
+            history
+                .freeze(
+                    json!({"op": "list", "roles": ["user"], "event_types": ["user"]}),
+                    session_id,
+                    agent_id
+                )
+                .is_ok(),
+            "op=list accepts roles and event_types filters"
+        );
+
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
         Ok(())

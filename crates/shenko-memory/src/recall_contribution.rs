@@ -335,7 +335,7 @@ impl MemoryRecallHandler {
             return Ok(None);
         }
 
-        const RECENT: &str = "[最近记下来的事] 这是你自己的笔记摘要。记下的时间和写着的出处，不一定就是当时说话的时间和本人。想看笔记全文用 memory.query 按 entry_id 读，核对原话用 history.query。";
+        const RECENT: &str = "[最近记下来的事] 你的笔记摘要，时间与出处不等于原话本人。读全文按 entry_id 用 memory.query，核对原话用 history.query。";
         const RELATED: &str = "[翻到的相关笔记] 按关键词匹配出来的旧笔记，别直接把里面的经历安到眼下说话的人头上。看全文用 memory.query，查原话用 history.query。";
         let line = |entry: &MemoryEntry| format_entry_line(entry, now_ms, self.config.max_snippet_chars);
         let mut hits = recalled.iter().map(line).peekable();
@@ -693,6 +693,52 @@ mod tests {
             })
             .await;
         assert!(after.contributions.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn small_budget_keeps_recent_note_with_short_header() {
+        let dir = std::env::temp_dir().join(format!("shenko-mem-small-budget-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas")).unwrap());
+        let head = init_test_subject(&store);
+        let agent_id = head.agent_id;
+        let scope_id = EntityId(head.branch_id.0);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+
+        // Single recent note formatted to ~64+ chars must survive max_total_chars=160.
+        let mut entry = MemoryEntry::new(agent_id, "蓝鲸实验确认完成");
+        entry.created_at_ms = now_ms - 60_000;
+        let rendered_line = format_entry_line(&entry, now_ms, 180);
+        assert!(rendered_line.chars().count() >= 64, "line len={}", rendered_line.chars().count());
+        store.insert_memory_entry(&entry).unwrap();
+
+        let request = ContextCollectRequest {
+            agent_id,
+            scope_id,
+            step_no: 1,
+            window_id: EntityId::new(),
+            window_generation: 1,
+            window_covers_through: None,
+            compacted_through: None,
+            leaf_seq: None,
+            selected_events: vec![],
+        };
+        let handler = MemoryRecallHandler {
+            store: Arc::clone(&store),
+            config: MemoryRecallConfig {
+                max_total_chars: 160,
+                include_memory_index_doc: false,
+                ..Default::default()
+            },
+        };
+        let text = handler
+            .build_recall_text(&request, now_ms)
+            .unwrap()
+            .expect("small budget (160 chars) must keep a single recent note");
+        assert!(text.chars().count() <= 160, "exceeded budget: {}", text.chars().count());
+        assert!(text.contains("[最近记下来的事]") && text.contains("蓝鲸实验确认完成"), "{text}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
