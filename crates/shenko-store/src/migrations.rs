@@ -2,10 +2,23 @@
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 
+// Only these exact, non-unique access paths are local to the reader. SQLite
+// removes IF NOT EXISTS when it records their SQL in sqlite_schema.
+pub(crate) const LOCAL_SEEKS: [&str; 2] = [
+    "inbox_authority_bound ON inbox_events(agent_id,event_id)
+        WHERE source IS 'commit-authority' AND json_extract(data,'$.payload.kind') IS 'authority.bound'",
+    "operations_unresolved ON operations(json_extract(data,'$.contract_ref.plugin_id'),
+        json_extract(data,'$.contract_ref.artifact_digest'))
+        WHERE json_extract(data,'$.state') IN ('prepared','in_flight','reconciling')",
+];
+
 pub fn run_migrations(conn: &Connection) -> Result<()> {
     crate::ledger::initialize_commit_log(conn)?;
     // Step 1 (v1): base schema, incl. the legacy `memory_entries` table.
     conn.execute_batch(SCHEMA_V1)?;
+    for index in LOCAL_SEEKS {
+        conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {index}"))?;
+    }
     // Rebuildable call enumeration index; no raw fact or archive schema changes.
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_session_events_calls
         ON session_events(session_id, seq)

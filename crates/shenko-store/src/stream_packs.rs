@@ -55,6 +55,25 @@ impl Source {
             Self::Reasoning => "stream_id,request_id,attempt_id,message_id,'','','',0,chunk_seq,content,commit_seq,created_at",
         }
     }
+
+    /// Live replay and packing must agree on the first row of an active step.
+    pub(crate) fn first_step_commit(self, conn: &Connection, agent: &str, step: &str) -> Result<Option<i64>, ShenkoError> {
+        let sql = match self {
+            // Imported text may retain mixed-case UUIDs. Without named seeks
+            // SQLite can scan every replay entry of the agent to answer MIN.
+            Self::Text => "SELECT MIN(first) FROM (
+                SELECT MIN(commit_seq) AS first FROM subject_output_parts INDEXED BY idx_subject_output_parts_origin
+                 WHERE agent_id=?1 AND message_id=lower(?2)
+                UNION ALL
+                SELECT MIN(commit_seq) FROM subject_output_parts INDEXED BY idx_subject_output_parts_capitals
+                 WHERE agent_id=?1 AND lower(message_id)=lower(?2) AND message_id<>lower(message_id))",
+            // Inspect rows are written locally using EntityId::to_string().
+            Self::Reasoning => "SELECT MIN(commit_seq) FROM inspect_reasoning_parts
+                 WHERE agent_id=?1 AND message_id=lower(?2)",
+        };
+        conn.prepare_cached(sql).map_err(storage_error)?
+            .query_row([agent, step], |row| row.get(0)).map_err(storage_error)
+    }
 }
 
 /// One stored fragment with the exact text of every column.
@@ -210,15 +229,11 @@ fn store_pack(tx: &Connection, source: Source, agent: &str, fragments: &[Fragmen
 
 /// The first commit of the step now in progress; its fragments stay as rows.
 fn current_step_commit(conn: &Connection, source: Source, agent: &str) -> Result<i64, ShenkoError> {
-    let mut boundary = i64::MAX;
-    let steps: Vec<String> = conn.prepare_cached("SELECT next_step_id FROM subject_branch_heads WHERE agent_id=?1").map_err(storage_error)?
-        .query_map([agent], |row| row.get(0)).map_err(storage_error)?.collect::<rusqlite::Result<_>>().map_err(storage_error)?;
-    for step in steps {
-        let first: Option<i64> = conn.query_row(&format!("SELECT MIN(commit_seq) FROM {} WHERE agent_id=?1 AND message_id=lower(?2)",
-            source.table()), params![agent, step], |row| row.get(0)).map_err(storage_error)?;
-        boundary = boundary.min(first.unwrap_or(i64::MAX));
-    }
-    Ok(boundary)
+    let Some(step): Option<String> = conn.query_row(
+        "SELECT next_step_id FROM subject_branch_heads WHERE agent_id=?1",
+        [agent], |row| row.get(0),
+    ).optional().map_err(storage_error)? else { return Ok(i64::MAX); };
+    Ok(source.first_step_commit(conn, agent, &step)?.unwrap_or(i64::MAX))
 }
 
 /// Pack the oldest full block of settled rows, if there is one.
@@ -387,6 +402,43 @@ mod tests {
         let conn = store.ledger.conn.lock();
         let archived = format!("{:?}", crate::cognition::rows::archive_rows(&conn).unwrap());
         (parts, archived)
+    }
+
+    #[test]
+    fn packing_and_live_replay_agree_on_an_imported_active_step() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("s.db"), dir.path().join("cas"))?;
+        let agent = id("agent", 0);
+        let step = "aBcDef00-0000-4000-8000-123456789abc";
+        {
+            let conn = store.ledger.conn.lock();
+            conn.execute("INSERT INTO subject_branch_heads(agent_id,branch_id,next_step_id,data,updated_commit_seq)
+                VALUES(?1,?2,?3,'{}',1)", params![agent.to_string(), id("branch", 0).to_string(), step.to_ascii_uppercase()])?;
+            // A full block, ending with two chunks of one imported commit.
+            conn.execute("WITH RECURSIVE chunks(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM chunks WHERE n<?4)
+                INSERT INTO subject_output_parts(agent_id,stream_id,request_id,attempt_id,message_id,part_id,
+                    part_revision,chunk_seq,content,commit_seq)
+                SELECT ?1,?2,?2,?2,CASE WHEN n<?4-1 THEN ?2 ELSE ?3 END,'text/0','r1',
+                    CASE WHEN n<?4-1 THEN n-1 ELSE n-(?4-1) END,'x',min(n,?4-1) FROM chunks",
+                params![agent.to_string(), id("previous", 0).to_string(), step, BLOCK as i64])?;
+        }
+        store.pack_settled_fragments(agent)?;
+        let cursor = store.live_output_replay_start(agent)?.unwrap();
+        let first = store.output_parts_after(agent, Some(&cursor), 1)?.remove(0);
+        let second = store.output_parts_after(agent, Some(&(&first).into()), 1)?.remove(0);
+        assert_eq!(first.part.message_id.to_string(), step.to_ascii_lowercase());
+        assert_eq!((first.part.chunk_seq, second.part.chunk_seq), (0, 1));
+        assert_eq!(first.commit_seq, second.commit_seq);
+
+        store.ledger.conn.lock().execute("UPDATE subject_branch_heads SET next_step_id=?1", [id("next", 0).to_string()])?;
+        store.pack_settled_fragments(agent)?;
+        let idle = store.live_output_replay_start(agent)?.unwrap();
+        // An unreadable older pack must still fail a full replay, but no
+        // idle poll starting strictly after its last commit should decode it.
+        assert_eq!(store.ledger.conn.lock().execute("UPDATE stream_packs SET data=x'00' WHERE source='text'", [])?, 1);
+        assert!(store.output_parts_after(agent, None, 1).is_err());
+        assert!(store.output_parts_after(agent, Some(&idle), 1)?.is_empty());
+        Ok(())
     }
 
     #[test]
