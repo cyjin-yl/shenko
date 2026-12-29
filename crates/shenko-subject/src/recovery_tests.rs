@@ -12658,6 +12658,13 @@ async fn context_collect_hook_contributions_merge_seal_and_withdraw_on_s0() {
                 return Ok(HookResult::NoChange);
             };
             let req: ContextCollectRequest = serde_json::from_value(value.clone())?;
+            for selected in &req.selected_events {
+                let raw_id = selected.raw_event_id.expect("a staged history row");
+                assert_ne!(selected.event_id, raw_id);
+                let row = self.store.branch_history_event(req.scope_id, raw_id)?.unwrap();
+                let data: serde_json::Value = serde_json::from_str(&row.data)?;
+                assert_eq!(data["inbox_event"]["event_id"], serde_json::json!(selected.event_id));
+            }
             let text = format!("[hook continuity step={}] events={}", req.step_no, req.selected_events.len());
             let bytes = ContributionPayload::seal(&text)?;
             let sealed = self.store.cas.seal_object(

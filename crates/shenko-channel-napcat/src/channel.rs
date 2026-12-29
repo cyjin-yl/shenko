@@ -521,7 +521,7 @@ impl ChannelPlugin for NapCatChannel {
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join("");
-        let text = if text.is_empty() {
+        let text = if text.is_empty() && parsed.reply_to.is_none() {
             raw.get("raw_message")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
@@ -619,6 +619,9 @@ impl ChannelPlugin for NapCatChannel {
         }
         if !is_notice && !envelope.message_id.is_empty() && envelope.reply_target.is_some() {
             who.push_str(&format!(" · message_id={}", envelope.message_id));
+        }
+        if !is_notice && let Some(id) = envelope.content.reply_to.as_deref().filter(|id| !id.is_empty()) {
+            who.push_str(&format!(" · 引用原消息 reply_to_message_id={id}"));
         }
         let body = envelope.content.text.trim();
         let attachments = if envelope.attachments.is_empty() {
@@ -1076,6 +1079,38 @@ mod tests {
         assert_eq!(envelope.attachments.len(), 1);
         assert_eq!(envelope.attachments[0].kind, "image");
         assert!(plugin.staged_text(&envelope).contains("在吗"));
+    }
+
+    #[test]
+    fn reply_reference_keeps_sender_mention_and_message_ids_distinct() {
+        let plugin = channel(group_config());
+        let mut raw = json!({
+            "post_type": "message", "message_type": "group", "group_id": 7,
+            "user_id": 20001, "self_id": 10000, "message_id": 910,
+            "sender": {"user_id": 20001, "nickname": "甲"},
+            "raw_message": "[CQ:reply,id=-901][CQ:at,qq=20002] 看这个"
+        });
+        let cq = plugin.classify(QQ_SOURCE, &raw).unwrap();
+        assert_eq!(cq.content.reply_to.as_deref(), Some("-901"));
+        assert_eq!(cq.content.mentions, ["20002"]);
+        assert_eq!(cq.content.text, "@20002 看这个");
+        let staged = plugin.staged_text(&cq);
+        assert!(staged.contains("发言人 QQ 20001"), "{staged}");
+        assert!(staged.contains("平台 @ 提醒对象：其他成员 QQ 20002"), "{staged}");
+        assert!(staged.contains("message_id=910 · 引用原消息 reply_to_message_id=-901"), "{staged}");
+        for id in [json!(-901), json!("-901")] {
+            raw["message"] = json!([
+                {"type":"reply","data":{"id":id}}, {"type":"at","data":{"qq":20002}},
+                {"type":"text","data":{"text":" 看这个"}}
+            ]);
+            assert_eq!(plugin.classify(QQ_SOURCE, &raw).unwrap().content, cq.content);
+        }
+        raw["message"] = json!([{"type":"reply","data":{"id":-901}}]);
+        raw["raw_message"] = json!("[CQ:reply,id=-901]");
+        let quote = plugin.classify(QQ_SOURCE, &raw).unwrap();
+        assert!(quote.content.text.is_empty());
+        assert!(quote.content.mentions.is_empty());
+        assert_eq!(plugin.staged_text(&quote).matches("-901").count(), 1);
     }
 
     /// A reply is sent only after the connector has read the exact original
