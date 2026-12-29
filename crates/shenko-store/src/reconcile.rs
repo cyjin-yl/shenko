@@ -87,6 +87,26 @@ impl ReceiptDiagnostic {
     }
 }
 
+fn contains_sk_secret(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(pos) = lower[offset..].find("sk-") {
+        let start = offset + pos;
+        let boundary_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        if boundary_ok {
+            let run = bytes[start + 3..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                .count();
+            if run >= 8 {
+                return true;
+            }
+        }
+        offset = start + 3;
+    }
+    false
+}
+
 fn contains_sensitive_diagnostic(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     [
@@ -98,8 +118,22 @@ fn contains_sensitive_diagnostic(text: &str) -> bool {
         "x-cos-",
         "token",
         "bearer ",
+        "basic ",
         "authorization",
-        "secret=",
+        "secret",
+        "api_key",
+        "apikey",
+        "api-key",
+        "x-api-key",
+        "passwd",
+        "password",
+        "pwd=",
+        "pwd:",
+        "private_key",
+        "private-key",
+        "access_key",
+        "access-key",
+        "cookie",
         "sig=",
         "sig%3d",
         "sign=",
@@ -110,11 +144,16 @@ fn contains_sensitive_diagnostic(text: &str) -> bool {
         "key-pair-id",
         "x-oss-",
         "x-goog-",
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "akia",
     ]
     .iter()
     .any(|needle| lower.contains(needle))
         || lower.contains("://")
         || lower.contains("%3f")
+        || contains_sk_secret(&lower)
 }
 
 fn sanitize_diagnostic_text(raw: &str, max_chars: usize) -> Option<String> {
@@ -1294,6 +1333,22 @@ mod tests {
                 }
             }),
         );
+        let case_creds = seed_case(
+            4,
+            serde_json::json!({
+                "status": "unknown",
+                "retcode": -1,
+                "accepted": false,
+                "detail": "auth failed passwd=hunter2_secret",
+                "raw": {
+                    "http_status": 502,
+                    "response": {
+                        "message": "rejected api_key=sk-live9876543210",
+                        "err_code": 50009
+                    }
+                }
+            }),
+        );
 
         let docket = store.open_reconciliation_docket(agent, 10).unwrap();
         let entry_503 = docket
@@ -1321,5 +1376,22 @@ mod tests {
             !format!("{redacted_diag:?}").contains("SECRET123"),
             "credentials must never appear in docket diagnostics: {redacted_diag:?}"
         );
+
+        let entry_creds = docket
+            .iter()
+            .find(|e| e.case.case_id == case_creds)
+            .expect("credential case in docket");
+        let creds_diag = entry_creds
+            .diagnostic
+            .as_ref()
+            .expect("creds diagnostic present");
+        let creds_rendered = format!("{creds_diag:?} {:?}", creds_diag.compact_text());
+        assert!(
+            !creds_rendered.contains("sk-live9876543210")
+                && !creds_rendered.contains("hunter2_secret"),
+            "api_key and passwd must be redacted in docket and projection: {creds_rendered}"
+        );
+        assert_eq!(creds_diag.http_status, Some(502));
+        assert_eq!(creds_diag.error_code, Some(50009));
     }
 }

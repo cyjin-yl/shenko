@@ -19,10 +19,11 @@ use shenko_types::capabilities::ChannelCapabilities;
 use shenko_types::channel::{
     AttachmentError, BoxFuture, ChannelAction, ChannelAttachment, ChannelDispatch, ChannelEnvelope,
     ChannelError, ChannelOperation, ChannelPlugin, ChannelReceipt, ChannelRegistry,
-    ChannelRegistryError, ConfirmedOutboundLookup, ReplyKind, ResolvedAttachment,
-    ADMITTED_ATTACHMENT_LOCATOR, STORED_OBJECT_LOCATOR, SUBJECT_FILE_LOCATOR,
+    ChannelRegistryError, ConfirmedOutboundLookup, OutboundLookupError, ReplyKind,
+    ResolvedAttachment, ADMITTED_ATTACHMENT_LOCATOR, STORED_OBJECT_LOCATOR, SUBJECT_FILE_LOCATOR,
     is_stored_object_prefix, parse_stored_object_digest,
 };
+use shenko_types::ids::EntityId;
 use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
 
@@ -797,41 +798,39 @@ impl QqOfficialChannel {
     }
 
     /// Resolve `retract_message` parameters into explicit `(scope, target_id,
-    /// message_id, hidetip)`. Explicit `scope` + `target_id` + `message_id` is
-    /// passed through as-is; `operation_id` / `intent_id` / `message_hash` is
-    /// resolved from locally confirmed outbound receipts without contacting QQ.
+    /// message_id)` plus the confirmed outbound `operation_id` when resolved
+    /// via local receipt lookup. Explicit `scope` + `target_id` + `message_id`
+    /// is passed through as-is; `operation_id` / `intent_id` / `message_hash`
+    /// is resolved from locally confirmed outbound receipts without contacting QQ.
     fn resolve_retract_params(
         &self,
         params: &Value,
-    ) -> Result<(String, String, String, Option<bool>), String> {
-        let hidetip = params.get("hidetip").and_then(Value::as_bool);
-        let valid_target_id = |id: &str| {
-            !matches!(id, "" | "." | "..")
-                && id.len() <= 1024
-                && !id.chars().any(char::is_whitespace)
-                && !id.contains(['/', '?', '#', '%', '\\'])
-        };
+    ) -> Result<ResolvedRetract, RetractResolveError> {
         if let Some(message_id) = params.get("message_id").and_then(Value::as_str) {
             let scope = params
                 .get("scope")
                 .and_then(Value::as_str)
                 .filter(|s| matches!(*s, "group" | "private" | "channel"))
-                .ok_or_else(|| "显式撤回缺少有效的 scope（group / private / channel）".to_string())?;
+                .ok_or_else(|| {
+                    RetractResolveError::Rejected(
+                        "显式撤回缺少有效的 scope（group / private / channel）".into(),
+                    )
+                })?;
             let target_id = params
                 .get("target_id")
                 .and_then(Value::as_str)
-                .filter(|id| valid_target_id(id))
-                .ok_or_else(|| "显式撤回的 target_id 无效".to_string())?;
+                .filter(|id| valid_retract_target_id(id))
+                .ok_or_else(|| RetractResolveError::Rejected("显式撤回的 target_id 无效".into()))?;
             let trimmed_mid = message_id.trim();
             if matches!(trimmed_mid, "" | "." | "..") {
-                return Err("无效消息 ID".to_string());
+                return Err(RetractResolveError::Rejected("无效消息 ID".into()));
             }
-            return Ok((
-                scope.to_owned(),
-                target_id.to_owned(),
-                trimmed_mid.to_owned(),
-                hidetip,
-            ));
+            return Ok(ResolvedRetract {
+                scope: scope.to_owned(),
+                target_id: target_id.to_owned(),
+                message_id: trimmed_mid.to_owned(),
+                source_operation_id: None,
+            });
         }
 
         let op_ref = params
@@ -846,18 +845,24 @@ impl QqOfficialChannel {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if op_ref.is_none() && hash_ref.is_none() {
-            return Err(
-                "撤回消息需要提供 operation_id / intent_id / message_hash，或显式提供 scope + target_id + message_id。".to_string(),
-            );
+            return Err(RetractResolveError::Rejected(
+                "撤回消息需要提供 operation_id / intent_id / message_hash，或显式提供 scope + target_id + message_id。".into(),
+            ));
         }
         let lookup = self.outbound_lookup.as_ref().ok_or_else(|| {
-            "当前运行环境未挂载已确认出站回执查询能力，无法按 operation_id 或 message_hash 自动解析；请改传完整的 scope + target_id + message_id。".to_string()
+            RetractResolveError::Rejected(
+                "当前运行环境未挂载已确认出站回执查询能力，无法按 operation_id 或 message_hash 自动解析；请改传完整的 scope + target_id + message_id。".into(),
+            )
         })?;
         let target_kind_filter = match params.get("scope").and_then(Value::as_str) {
             Some("group") => Some(QQ_OFFICIAL_KIND_GROUP),
             Some("private") => Some(QQ_OFFICIAL_KIND_PRIVATE),
             Some("channel") => Some(QQ_OFFICIAL_KIND_CHANNEL),
-            Some(other) => return Err(format!("不支持的撤回 scope：{other}")),
+            Some(other) => {
+                return Err(RetractResolveError::Rejected(format!(
+                    "不支持的撤回 scope：{other}"
+                )));
+            }
             None => None,
         };
         let target_id_filter = params
@@ -874,30 +879,187 @@ impl QqOfficialChannel {
                 target_kind_filter,
                 target_id_filter,
             )
-            .map_err(|err| format!("{err}，未向 QQ 发起撤回请求。"))?;
+            .map_err(|err| match err {
+                OutboundLookupError::Unavailable(detail) => {
+                    RetractResolveError::Unavailable(format!("{detail}，未向 QQ 发起撤回请求。"))
+                }
+                OutboundLookupError::NotFound(detail) | OutboundLookupError::Ambiguous(detail) => {
+                    RetractResolveError::Rejected(format!("{detail}，未向 QQ 发起撤回请求。"))
+                }
+            })?;
         let scope = match found.target_kind.as_str() {
             QQ_OFFICIAL_KIND_GROUP => "group",
             QQ_OFFICIAL_KIND_PRIVATE => "private",
             QQ_OFFICIAL_KIND_CHANNEL => "channel",
             other => {
-                return Err(format!(
+                return Err(RetractResolveError::Rejected(format!(
                     "已确认发送记录 {} 的受众类型 {other} 不支持撤回，未向 QQ 发起撤回请求。",
                     found.operation_id
-                ));
+                )));
             }
         };
-        if !valid_target_id(&found.target_id) || matches!(found.provider_message_id.as_str(), "" | "." | "..") {
-            return Err(format!(
+        if !valid_retract_target_id(&found.target_id)
+            || matches!(found.provider_message_id.as_str(), "" | "." | "..")
+        {
+            return Err(RetractResolveError::Rejected(format!(
                 "已确认发送记录 {} 缺少可用的目标或平台消息 ID，未向 QQ 发起撤回请求。",
                 found.operation_id
-            ));
+            )));
         }
-        Ok((
-            scope.to_owned(),
-            found.target_id,
-            found.provider_message_id,
-            hidetip,
-        ))
+        Ok(ResolvedRetract {
+            scope: scope.to_owned(),
+            target_id: found.target_id,
+            message_id: found.provider_message_id,
+            source_operation_id: Some(found.operation_id),
+        })
+    }
+
+    /// Reconstruct a dispatch-ready `retract_message` payload from the sealed
+    /// target identity bound at admission.
+    ///
+    /// Lookup-based retracts (`operation_id` / `intent_id` / `message_hash`)
+    /// MUST carry a sealed `(operation_id, provider_message_id)` inside
+    /// `target.conversation` and NEVER re-query by fuzzy hash or prefix at
+    /// dispatch time (eliminating TOCTOU races). When `outbound_lookup` is
+    /// mounted, the sealed `operation_id` is verified by exact ID, preserving
+    /// transient storage/CAS failures as `ChannelError::ValidationUnavailable`.
+    fn materialize_sealed_retract(
+        &self,
+        target: &PublicationTarget,
+        params: &Value,
+    ) -> Result<Value, ChannelError> {
+        let rejected = |detail: &str| ChannelError::Rejected {
+            channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+            detail: detail.to_string(),
+        };
+        let hidetip = params.get("hidetip").and_then(Value::as_bool);
+        if params.get("message_id").is_some() {
+            let resolved = self.resolve_retract_params(params).map_err(|err| match err {
+                RetractResolveError::Rejected(msg) => rejected(&msg),
+                RetractResolveError::Unavailable(msg) => ChannelError::ValidationUnavailable {
+                    channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                    detail: msg,
+                },
+            })?;
+            let expected_kind = retract_kind_for_scope(&resolved.scope)
+                .ok_or_else(|| rejected("不支持的撤回 scope"))?;
+            if target.kind != expected_kind {
+                return Err(ChannelError::UnsupportedTarget {
+                    channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                    kind: target.kind.clone(),
+                });
+            }
+            let expected_conv = format!("op/{ACTION_RETRACT}/{}", resolved.target_id);
+            if target.id != resolved.target_id
+                || target.conversation.as_deref() != Some(expected_conv.as_str())
+            {
+                return Err(rejected("操作目标与参数不符"));
+            }
+            let mut materialized = json!({
+                "scope": resolved.scope,
+                "target_id": resolved.target_id,
+                "message_id": resolved.message_id,
+            });
+            if let Some(hidetip) = hidetip {
+                materialized["hidetip"] = json!(hidetip);
+            }
+            return Ok(materialized);
+        }
+
+        let scope = match target.kind.as_str() {
+            QQ_OFFICIAL_KIND_GROUP => "group",
+            QQ_OFFICIAL_KIND_PRIVATE => "private",
+            QQ_OFFICIAL_KIND_CHANNEL => "channel",
+            _ => {
+                return Err(ChannelError::UnsupportedTarget {
+                    channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                    kind: target.kind.clone(),
+                });
+            }
+        };
+        let Some((sealed_target_id, sealed_op_id, sealed_mid)) =
+            target.conversation.as_deref().and_then(parse_sealed_retract_conversation)
+        else {
+            return Err(rejected(
+                "撤回目标缺少准入阶段封存的消息身份，拒绝重新模糊查询并停止撤回。",
+            ));
+        };
+        if !valid_retract_target_id(&target.id)
+            || sealed_target_id != target.id
+            || matches!(sealed_mid.as_str(), "" | "." | "..")
+        {
+            return Err(rejected("操作目标与准入封存的撤回身份不符"));
+        }
+        if let Some(param_scope) = params.get("scope").and_then(Value::as_str)
+            && param_scope != scope
+        {
+            return Err(rejected("撤回参数的 scope 与准入封存目标不一致"));
+        }
+        if let Some(param_tid) = params
+            .get("target_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && param_tid != target.id
+        {
+            return Err(rejected("撤回参数的 target_id 与准入封存目标不一致"));
+        }
+        if let Some(op_ref) = params
+            .get("operation_id")
+            .and_then(Value::as_str)
+            .or_else(|| params.get("intent_id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let sealed_op_str = sealed_op_id.to_string().to_ascii_lowercase();
+            if !sealed_op_str.starts_with(&op_ref.to_ascii_lowercase()) {
+                return Err(rejected("撤回参数的 operation_id 与准入封存身份不一致"));
+            }
+        }
+        if let Some(lookup) = self.outbound_lookup.as_ref() {
+            let exact_op = sealed_op_id.to_string();
+            let found = lookup
+                .resolve_confirmed_outbound(
+                    QQ_OFFICIAL_CHANNEL_ID,
+                    &self.config.account_scope(),
+                    Some(&exact_op),
+                    None,
+                    Some(target.kind.as_str()),
+                    Some(target.id.as_str()),
+                )
+                .map_err(|err| match err {
+                    OutboundLookupError::Unavailable(detail) => {
+                        ChannelError::ValidationUnavailable {
+                            channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                            detail: format!(
+                                "{detail}，暂无法复核已封存撤回目标，未向 QQ 发起撤回请求。"
+                            ),
+                        }
+                    }
+                    OutboundLookupError::NotFound(detail)
+                    | OutboundLookupError::Ambiguous(detail) => rejected(&format!(
+                        "{detail}，已封存撤回目标无法复核，未向 QQ 发起撤回请求。"
+                    )),
+                })?;
+            if found.operation_id != sealed_op_id
+                || found.provider_message_id != sealed_mid
+                || found.target_kind != target.kind
+                || found.target_id != target.id
+            {
+                return Err(rejected(
+                    "已封存的撤回目标身份与本机发送记录不一致，已停止撤回。",
+                ));
+            }
+        }
+        let mut materialized = json!({
+            "scope": scope,
+            "target_id": target.id,
+            "message_id": sealed_mid,
+        });
+        if let Some(hidetip) = hidetip {
+            materialized["hidetip"] = json!(hidetip);
+        }
+        Ok(materialized)
     }
 
     /// Describe one sealed management operation.
@@ -933,34 +1095,23 @@ impl QqOfficialChannel {
         declared.validate_params(params).map_err(|e| rejected(&e))?;
         let resolved_params_owned;
         let effective_params: &Value = if operation == ACTION_RETRACT {
-            let (scope, target_id, message_id, hidetip) = self
-                .resolve_retract_params(params)
-                .map_err(|e| rejected(&e))?;
-            let mut materialized = json!({
-                "scope": scope,
-                "target_id": target_id,
-                "message_id": message_id,
-            });
-            if let Some(hidetip) = hidetip {
-                materialized["hidetip"] = json!(hidetip);
-            }
-            resolved_params_owned = materialized;
+            resolved_params_owned = self.materialize_sealed_retract(target, params)?;
             &resolved_params_owned
         } else {
+            let resolved = self
+                .resolve_operation_checked(declared, params)
+                .map_err(|e| rejected(&e))?;
+            if resolved.kind != target.kind {
+                return Err(ChannelError::UnsupportedTarget {
+                    channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                    kind: target.kind.clone(),
+                });
+            }
+            if resolved.id != target.id || resolved.conversation != target.conversation {
+                return Err(rejected("操作目标与参数不符"));
+            }
             params
         };
-        let resolved = self
-            .resolve_operation_checked(declared, effective_params)
-            .map_err(|e| rejected(&e))?;
-        if resolved.kind != target.kind {
-            return Err(ChannelError::UnsupportedTarget {
-                channel: QQ_OFFICIAL_CHANNEL_ID.into(),
-                kind: target.kind.clone(),
-            });
-        }
-        if resolved.id != target.id || resolved.conversation != target.conversation {
-            return Err(rejected("操作目标与参数不符"));
-        }
         let mut attachments = vec![];
         let mut action = ChannelAction::Admin;
         let mut contract = QQ_OFFICIAL_ADMIN_CONTRACT;
@@ -1063,6 +1214,65 @@ impl QqOfficialChannel {
 /// The source labels of the official QQ plugin.
 fn owned_sources() -> Vec<String> {
     vec![QQ_OFFICIAL_SOURCE.to_string()]
+}
+
+struct ResolvedRetract {
+    scope: String,
+    target_id: String,
+    message_id: String,
+    source_operation_id: Option<EntityId>,
+}
+
+enum RetractResolveError {
+    Rejected(String),
+    Unavailable(String),
+}
+
+impl RetractResolveError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Rejected(msg) | Self::Unavailable(msg) => msg,
+        }
+    }
+}
+
+fn valid_retract_target_id(id: &str) -> bool {
+    !matches!(id, "" | "." | "..")
+        && id.len() <= 1024
+        && !id.chars().any(char::is_whitespace)
+        && !id.contains(['/', '?', '#', '%', '\\'])
+}
+
+fn retract_kind_for_scope(scope: &str) -> Option<&'static str> {
+    match scope {
+        "group" => Some(QQ_OFFICIAL_KIND_GROUP),
+        "private" => Some(QQ_OFFICIAL_KIND_PRIVATE),
+        "channel" => Some(QQ_OFFICIAL_KIND_CHANNEL),
+        _ => None,
+    }
+}
+
+fn seal_retract_conversation(
+    target_id: &str,
+    source_operation_id: EntityId,
+    provider_message_id: &str,
+) -> String {
+    format!(
+        "op/{ACTION_RETRACT}/{target_id}/op/{source_operation_id}/msg/{}",
+        super::api::encode_segment(provider_message_id)
+    )
+}
+
+fn parse_sealed_retract_conversation(conversation: &str) -> Option<(&str, EntityId, String)> {
+    let rest = conversation.strip_prefix("op/retract_message/")?;
+    let (target_id, tail) = rest.split_once("/op/")?;
+    let (op_str, encoded_mid) = tail.split_once("/msg/")?;
+    let op_id: EntityId = op_str.parse().ok()?;
+    let mid = super::api::decode_segment(encoded_mid)?;
+    if target_id.is_empty() || mid.is_empty() {
+        return None;
+    }
+    Some((target_id, op_id, mid))
 }
 
 impl ChannelPlugin for QqOfficialChannel {
@@ -1223,21 +1433,25 @@ impl ChannelPlugin for QqOfficialChannel {
         params: &Value,
     ) -> Result<PublicationTarget, String> {
         if operation.name == ACTION_RETRACT {
-            let (scope, target_id, _message_id, _hidetip) = self.resolve_retract_params(params)?;
-            let kind = match scope.as_str() {
-                "group" => QQ_OFFICIAL_KIND_GROUP,
-                "private" => QQ_OFFICIAL_KIND_PRIVATE,
-                "channel" => QQ_OFFICIAL_KIND_CHANNEL,
-                other => return Err(format!("不支持的撤回 scope：{other}")),
+            let resolved = self
+                .resolve_retract_params(params)
+                .map_err(RetractResolveError::into_message)?;
+            let kind = retract_kind_for_scope(&resolved.scope)
+                .ok_or_else(|| format!("不支持的撤回 scope：{}", resolved.scope))?;
+            let conversation = match resolved.source_operation_id {
+                Some(op_id) => {
+                    seal_retract_conversation(&resolved.target_id, op_id, &resolved.message_id)
+                }
+                None => format!("op/{}/{}", operation.name, resolved.target_id),
             };
             return Ok(
                 PublicationTarget::new(
                     QQ_OFFICIAL_CHANNEL_ID,
                     kind,
-                    target_id.clone(),
+                    resolved.target_id,
                     self.account_scope(),
                 )
-                .with_scope(None, Some(format!("op/{}/{target_id}", operation.name))),
+                .with_scope(None, Some(conversation)),
             );
         }
         let id = if operation.id_param.is_empty() {
