@@ -520,6 +520,75 @@ impl ContentStore {
         })
     }
 
+    /// Seal a large stream straight into its compact form, without ever
+    /// materializing the plain object next to it.
+    ///
+    /// The caller states the digest and length it already measured from the
+    /// source; the frame is decoded and hashed before it is published, so a
+    /// wrong statement can never become an object. What lands on disk is
+    /// exactly what sealing plainly and then compacting produces, which is
+    /// why a program retained this way costs one compressed file instead of a
+    /// plain copy plus the compressed one.
+    ///
+    /// An object this store already holds in either form is verified in place
+    /// and re-admitted: this never writes a second copy of a program.
+    pub fn seal_reader_compact<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        digest: &Digest,
+        bytes: u64,
+        media_type: &str,
+        namespace: &str,
+        codec_name: &str,
+        codec_major: u32,
+    ) -> Result<SealedObjectRef, ShenkoError> {
+        let fail = |error: io::Error| ShenkoError::storage(format!("CAS compact sealing: {error}"));
+        let path = self.object_path(digest)?;
+        let compact = compact_path(&path);
+        // No expansion or removal may come between the new and the old form.
+        let _forms = self.lock_forms().map_err(fail)?;
+        let re_admitted = if path.exists() {
+            // An older build sealed this plainly; compaction is a separate,
+            // explicit step so this never leaves two forms behind.
+            verify_file(&mut open_regular(&path).map_err(fail)?, digest, bytes).map_err(fail)
+                .and_then(|_meta| self.sync_object_directories(&path).map_err(fail))
+        } else if compact.exists() {
+            self.verify_compact(digest, bytes).map_err(fail)
+                .and_then(|()| self.sync_object_directories(&compact).map_err(fail))
+        } else {
+            fs::create_dir_all(path.parent().expect("CAS object has a parent")).map_err(fail)?;
+            let temporary = self.base.join(format!(".object-{}", shenko_types::ids::EntityId::new()));
+            let encoded = (|| -> io::Result<()> {
+                reader.seek(SeekFrom::Start(0))?;
+                let output = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+                cas_delta::encode_stream(reader, bytes, &output)?;
+                output.sync_all()?;
+                // The plain bytes are not kept anywhere else, so prove the
+                // frame before it becomes the only copy of this object.
+                let mut stored = open_regular(&temporary)?;
+                let header = cas_delta::read_header(&mut stored)?;
+                let mut hash = blake3::Hasher::new();
+                let read = io::copy(&mut cas_delta::decode_stream(stored, &header)?, &mut hash)?;
+                if read != bytes || digest.0.strip_prefix("blake3:") != Some(hash.finalize().to_hex().as_str()) {
+                    return Err(mismatch());
+                }
+                fs::rename(&temporary, &compact)?;
+                self.sync_object_directories(&compact)
+            })();
+            if encoded.is_err() { let _ = fs::remove_file(&temporary); }
+            encoded.map_err(fail)
+        };
+        re_admitted?;
+        Ok(SealedObjectRef {
+            object: Self::object_reference(&path, digest.clone(), bytes,
+                media_type, namespace, codec_name, codec_major),
+            sealed_at: chrono::Utc::now(),
+            sealed_commit: shenko_types::commit::CommitRef::new(
+                shenko_types::ids::EntityId::nil(), shenko_types::ids::LedgerSeq::ZERO,
+            ),
+        })
+    }
+
     /// Re-admit an object this CAS already holds, without restaging its bytes.
     /// Like a deduplicated `seal_object` hit, the full on-disk bytes are
     /// verified and the directory entries made durable. `Ok(false)` means the
@@ -1541,6 +1610,91 @@ mod tests {
         };
         assert!(format!("{refused:#}").contains("digest/size mismatch"));
         assert_eq!(fs::read(&path)?, damaged);
+        Ok(())
+    }
+
+    /// The program an installation retains: large and compressible, so a
+    /// frame is always worth keeping.
+    fn program_bytes(marker: u8) -> Vec<u8> {
+        let mut bytes = vec![marker; 4 << 20];
+        bytes[..4].copy_from_slice(b"\x7fELF");
+        bytes
+    }
+
+    #[test]
+    fn a_stream_sealed_compactly_never_materializes_its_plain_form() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cas = ContentStore::new(directory.path().join("cas"))?;
+        let bytes = program_bytes(b's');
+        let digest = Digest::blake3(&bytes);
+        let mut source = std::io::Cursor::new(bytes.clone());
+        let object = cas.seal_reader_compact(&mut source, &digest, bytes.len() as u64,
+            "application/octet-stream", "native-implementation", "native-executable", 1)?.object;
+        let path = cas.object_path(&digest)?;
+        assert!(!path.exists(), "the plain form of the program was materialized");
+        assert!(compact_path(&path).exists());
+        assert_eq!((object.digest.clone(), object.bytes), (digest.clone(), bytes.len() as u64));
+        assert_eq!(cas.read_object(&digest)?, bytes);
+        assert_eq!(cas.object_len(&digest)?, Some(bytes.len() as u64));
+        assert!(cas.readmit_existing(&digest, bytes.len() as u64)?);
+        // Sealing the same object again re-admits the frame in place instead
+        // of writing a second copy of the program.
+        let mut again = std::io::Cursor::new(bytes.clone());
+        cas.seal_reader_compact(&mut again, &digest, bytes.len() as u64,
+            "application/octet-stream", "native-implementation", "native-executable", 1)?;
+        assert!(!path.exists());
+        assert_eq!(cas.read_object(&digest)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn a_wrongly_stated_stream_never_becomes_an_object() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cas = ContentStore::new(directory.path().join("cas"))?;
+        let bytes = program_bytes(b's');
+        let wrong = Digest::blake3(b"some other program");
+        let mut source = std::io::Cursor::new(bytes.clone());
+        assert!(cas.seal_reader_compact(&mut source, &wrong, bytes.len() as u64,
+            "application/octet-stream", "native-implementation", "native-executable", 1).is_err());
+        assert!(!cas.object_exists(&wrong));
+        // A wrong length is refused before anything is published too.
+        let digest = Digest::blake3(&bytes);
+        let mut source = std::io::Cursor::new(bytes.clone());
+        assert!(cas.seal_reader_compact(&mut source, &digest, bytes.len() as u64 - 1,
+            "application/octet-stream", "native-implementation", "native-executable", 1).is_err());
+        assert!(!cas.object_exists(&digest));
+        Ok(())
+    }
+
+    /// An installation directory written by a build before this one holds the
+    /// program as a plain object. Upgrading must read it, keep it, and still
+    /// compact it exactly once.
+    #[test]
+    fn a_program_sealed_plainly_by_an_older_build_is_re_admitted_and_compacted_once() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let cas = ContentStore::new(directory.path().join("cas"))?;
+        let bytes = program_bytes(b'p');
+        let digest = Digest::blake3(&bytes);
+        cas.seal_reader(&mut &bytes[..], "application/octet-stream",
+            "native-implementation", "native-executable", 1)?;
+        let path = cas.object_path(&digest)?;
+        assert!(path.exists());
+        // The new sealing path finds the existing object, verifies it in place
+        // and writes no second copy of the program.
+        let mut source = std::io::Cursor::new(bytes.clone());
+        cas.seal_reader_compact(&mut source, &digest, bytes.len() as u64,
+            "application/octet-stream", "native-implementation", "native-executable", 1)?;
+        assert!(path.exists());
+        assert!(!compact_path(&path).exists());
+        assert_eq!(cas.read_object(&digest)?, bytes);
+        // The upgrade step compacts it, and a second pass changes nothing.
+        cas.compact_executable(&digest)?;
+        assert!(!path.exists());
+        assert!(compact_path(&path).exists());
+        cas.compact_executable(&digest)?;
+        assert!(!path.exists());
+        assert_eq!(cas.read_object(&digest)?, bytes);
+        assert!(cas.readmit_existing(&digest, bytes.len() as u64)?);
         Ok(())
     }
 

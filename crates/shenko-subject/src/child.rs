@@ -375,15 +375,22 @@ impl NativeChildService {
         artifact: &shenko_kernel::native_artifact::NativeExecutableArtifact,
     ) -> Result<()> {
         let digest = artifact.digest();
-        if !self.store.cas.readmit_existing(&digest, artifact.object_ref().bytes)? {
-            let retained = artifact.read(|file| Ok(self.store.cas.seal_reader(
-                file, "application/octet-stream", "native-implementation", "native-executable", 1,
+        let object = artifact.object_ref();
+        if !self.store.cas.readmit_existing(&digest, object.bytes)? {
+            // The program is sealed straight into its compact form: an
+            // install never stages a second plain copy of the whole
+            // executable next to the compressed one it keeps.
+            let retained = artifact.read(|file| Ok(self.store.cas.seal_reader_compact(
+                file, &digest, object.bytes,
+                "application/octet-stream", "native-implementation", "native-executable", 1,
             )?.object))?;
             ensure!(retained.digest == digest,
                 "running native artifact changed while freezing its recovery object");
-            // Every installed version leaves one of these behind.
-            self.store.cas.compact_executable(&digest)?;
         }
+        // Every installed version leaves one of these behind. An object an
+        // older build sealed plainly is compacted once here; one already
+        // stored in compact form has no plain file, so this does nothing.
+        self.store.cas.compact_executable(&digest)?;
         self.registry.write().retained_artifacts.insert(digest);
         Ok(())
     }
