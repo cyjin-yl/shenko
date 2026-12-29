@@ -691,6 +691,8 @@ export interface ConversationRow {
   parts?: ConversationPart[];
   at?: string | null;
   state?: string | null;
+  /** Order in which this row's label was observed; `0` is the most recent. */
+  arrival_rank?: number | null;
 }
 
 const PUBLICATION_WORDS: Record<string, string> = {
@@ -757,15 +759,28 @@ registerThreadSource({
         `\u7fa4 ${rows[0].audience_id}`,
         `\u5355\u804a ${rows[0].audience_id}`,
       ]);
-      let label: string | undefined;
+      // Display order is event time, but a delayed message can be recorded
+      // after a rename and carry the newer name while an earlier event time
+      // still holds the superseded one. Titles therefore follow the order
+      // names were observed (`arrival_rank`, `0` = most recently recorded);
+      // payloads without the field fall back to display order.
+      const observed = rows.reduce<{ rank: number; label: string } | undefined>((best, row) => {
+        const threadLabel = row.thread_label;
+        const rank = row.arrival_rank;
+        if (!threadLabel || placeholder.has(threadLabel) || typeof rank !== 'number') return best;
+        return best === undefined || rank < best.rank ? { rank, label: threadLabel } : best;
+      }, undefined);
+      let label = observed?.label;
       let latest: string | undefined;
-      for (let index = rows.length - 1; index >= 0; index -= 1) {
-        const threadLabel = rows[index].thread_label;
-        if (!threadLabel) continue;
-        latest ??= threadLabel;
-        if (!placeholder.has(threadLabel)) {
-          label = threadLabel;
-          break;
+      if (label === undefined) {
+        for (let index = rows.length - 1; index >= 0; index -= 1) {
+          const threadLabel = rows[index].thread_label;
+          if (!threadLabel) continue;
+          latest ??= threadLabel;
+          if (!placeholder.has(threadLabel)) {
+            label = threadLabel;
+            break;
+          }
         }
       }
       label ??= latest;

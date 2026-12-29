@@ -641,4 +641,40 @@ mod tests {
             labeled_group_name("户外徒步群"),
         );
     }
+
+    /// A bare placeholder recorded after a resolved name (a cold cache after a
+    /// restart) must not hide the resolved name from the fallback: the newest
+    /// *resolvable* label wins, not merely the newest non-null one.
+    #[tokio::test]
+    async fn persisted_label_fallback_skips_placeholders_recorded_after_a_name() {
+        let config = Arc::new(test_config());
+        let ledger = test_ledger();
+        let group_names = GroupNameCache::new();
+        let session = session(Arc::clone(&config), Arc::clone(&ledger), group_names.clone());
+
+        // An older message resolved to a name.
+        let resolved = group_frame("resolved-msg-1", 41);
+        let mut stored = classify(&config, &resolved).expect("classify");
+        stored.reply_target.as_mut().expect("reply target").label = labeled_group_name("户外徒步群");
+        ledger.record(QQ_OFFICIAL_SOURCE, &stored, &resolved).expect("record");
+
+        // A newer message was recorded with the bare `群 <id>` placeholder
+        // while the cache was cold.
+        let placeholder = group_frame("placeholder-msg-2", 42);
+        let classified = classify(&config, &placeholder).expect("classify");
+        ledger.record(QQ_OFFICIAL_SOURCE, &classified, &placeholder).expect("record");
+
+        // A third message with the API down falls back to the resolved name.
+        let frame = group_frame("new-msg-3", 43);
+        session.handle_dispatch(&frame, None).await.expect("dispatch");
+
+        let events = ledger.unacked(0, 16).expect("unacked");
+        let recorded = events.iter()
+            .find(|event| event.envelope.message_id == "new-msg-3")
+            .expect("new message was recorded");
+        assert_eq!(
+            recorded.envelope.reply_target.as_ref().expect("reply target").label,
+            labeled_group_name("户外徒步群"),
+        );
+    }
 }

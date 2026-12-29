@@ -673,9 +673,12 @@ impl AdapterIngress {
         Ok(None)
     }
 
-    /// The newest persisted reply-target label recorded for one audience.
+    /// The newest *resolved* reply-target label recorded for one audience.
     ///
-    /// Gateway ingress warms a cold group-name cache from it after a restart.
+    /// Gateway ingress falls back to it when the group-name cache is cold or
+    /// the platform API is down. Bare placeholders (`群 <id>`, `单聊 <id>`) and
+    /// empty `群「」` labels are skipped, so the newest resolvable name wins
+    /// even when a later row recorded against a cold cache is a placeholder.
     /// Both `json_extract` expressions match the `adapter_ingress_reply_target`
     /// index, so this stays an index seek bounded by one audience's rows.
     pub(crate) fn latest_reply_label(&self, id: &str, kind: &str) -> Result<Option<String>, String> {
@@ -684,7 +687,8 @@ impl AdapterIngress {
             "SELECT json_extract(body, '$.envelope.reply_target.label') FROM adapter_ingress
              WHERE json_extract(body, '$.envelope.reply_target.id')=?1
                AND json_extract(body, '$.envelope.reply_target.kind')=?2
-               AND json_extract(body, '$.envelope.reply_target.label') IS NOT NULL
+               AND json_extract(body, '$.envelope.reply_target.label') LIKE '群「%」'
+               AND length(json_extract(body, '$.envelope.reply_target.label')) > 3
              ORDER BY seq DESC LIMIT 1",
         ).map_err(sql)?
             .query_row(params![id, kind], |row| row.get(0))

@@ -19,11 +19,16 @@ const { collectThreads } = await import(
   `data:text/javascript;base64,${Buffer.from(compiled.outputFiles[0].text).toString('base64')}`
 );
 
-const GROUP = '40AF479C2C86B58F9BFD618AB6E49821';
+// Fictional identifiers and group names; they keep the production wire format
+// (32 uppercase hex audience ids, `群 <id>` / `群「name」` labels) without
+// matching any real audience.
+const GROUP = 'DEADBEEFDEADBEEFDEADBEEFDEADBEEF';
 const PEER = 'O1B2C3D4E5F60718293A4B5C6D7E8F90';
 
-// One inbound channel row; `at` order in the fixture is the ledger order the
+// One inbound channel row; `at` order in the fixture is the display order the
 // server returns (oldest first), exactly like `channel_conversation_messages`.
+// `arrival_rank` is optional: rows that carry it title by observation order,
+// rows that omit it fall back to display order.
 function row(overrides) {
   return {
     thread_key: `qq-official:qq:app-1::qqo-group:${GROUP}`,
@@ -58,28 +63,50 @@ test('the newest resolved group name titles the thread, not the older bare place
   const thread = channelThread([
     row({ message_id: 'event-0', direction: 'outbound', thread_label: null, text: 'sent' }),
     row({ message_id: 'event-1', thread_label: `群 ${GROUP}` }),
-    row({ message_id: 'event-2', thread_label: '群「二相乐园高手协会」' }),
+    row({ message_id: 'event-2', thread_label: '群「深夜面馆交流群」' }),
   ]);
-  assert.equal(thread.title, '群「二相乐园高手协会」');
+  assert.equal(thread.title, '群「深夜面馆交流群」');
 });
 
 test('bare placeholder rows recorded after a resolved name do not regress the title', () => {
   // A cold cache after a restart wrote newer bare rows; the previously
   // resolved name must still title the thread.
   const thread = channelThread([
-    row({ message_id: 'event-1', thread_label: '群「二相乐园高手协会」' }),
+    row({ message_id: 'event-1', thread_label: '群「深夜面馆交流群」' }),
     row({ message_id: 'event-2', thread_label: `群 ${GROUP}` }),
     row({ message_id: 'event-3', thread_label: `群 ${GROUP}` }),
   ]);
-  assert.equal(thread.title, '群「二相乐园高手协会」');
+  assert.equal(thread.title, '群「深夜面馆交流群」');
 });
 
 test('a renamed group shows the newest name, not the older one', () => {
   const thread = channelThread([
-    row({ message_id: 'event-1', thread_label: '群「不是银徂｜生日快乐吉林爹」' }),
-    row({ message_id: 'event-2', thread_label: '群「不是银徂｜第四脑室」' }),
+    row({ message_id: 'event-1', thread_label: '群「星河茶馆｜开张大吉」', arrival_rank: 1 }),
+    row({ message_id: 'event-2', thread_label: '群「星河茶馆｜乔迁新址」', arrival_rank: 0 }),
   ]);
-  assert.equal(thread.title, '群「不是银徂｜第四脑室」');
+  assert.equal(thread.title, '群「星河茶馆｜乔迁新址」');
+});
+
+test('a delayed message recorded after a rename titles the thread with the newer name', () => {
+  // Display order is event time, so the delayed 00:03 line sorts before the
+  // 00:05 line even though it was recorded later. The newer name was observed
+  // on that later arrival (`arrival_rank` 0); the superseded name sits on the
+  // earlier event time and must not title the thread.
+  const thread = channelThread([
+    row({
+      message_id: 'event-1',
+      at: '2026-12-29T00:03:00.000Z',
+      thread_label: '群「星河茶馆｜乔迁新址」',
+      arrival_rank: 0,
+    }),
+    row({
+      message_id: 'event-2',
+      at: '2026-12-29T00:05:00.000Z',
+      thread_label: '群「星河茶馆｜开张大吉」',
+      arrival_rank: 1,
+    }),
+  ]);
+  assert.equal(thread.title, '群「星河茶馆｜乔迁新址」');
 });
 
 test('a group whose name was never resolved keeps the bare placeholder label', () => {
