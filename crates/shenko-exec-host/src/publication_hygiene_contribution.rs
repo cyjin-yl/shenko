@@ -6,13 +6,12 @@
 //! archived `acknowledged_unknown` counts) so compaction never blinds the
 //! subject to replies it already delivered (Issues #27 & #28, K5/K7/K8/K9).
 
-use std::{borrow::Cow, convert::Infallible, sync::Arc, time::Duration};
+use std::{borrow::Cow, convert::Infallible, sync::Arc};
 
 use cordis_core::{Context, InjectSpec, Plugin, Service};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shenko_context_policy::contribution::{ContributionPayload, scope_wide};
+use shenko_context_policy::contribution::ContributionPayload;
 use shenko_context_policy::{
     ContributionError, ContributionProvider, ContributionRegistry, ContributionScope,
 };
@@ -22,8 +21,6 @@ use shenko_types::plugin_runtime::{
     ContextContribution, ContributionKind, ContributionLifetime, ContributionSlot,
     ContributionSource,
 };
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
 pub const UNIT_ID: &str = "perception.publication-hygiene";
 pub const CONTRIBUTION_KEY: &str = "perception.publication-hygiene";
@@ -218,25 +215,8 @@ pub struct PublicationHygienePluginConfig {
     pub config: PublicationHygieneConfig,
 }
 
-#[derive(Default)]
-struct RuntimeState {
-    closed: bool,
-    scope: Option<ContributionScope>,
-    last_commit_seq: Option<u64>,
-    last_published_at_ms: i64,
-    has_material: bool,
-    worker: Option<JoinHandle<()>>,
-}
-
 pub struct PublicationHygieneContributionRuntime {
-    store: Arc<Store>,
-    agent_id: EntityId,
-    config: PublicationHygieneConfig,
     provider: Arc<PublicationHygieneContributionProvider>,
-    registry: Arc<ContributionRegistry>,
-    registration: EntityId,
-    stop: CancellationToken,
-    state: Mutex<RuntimeState>,
 }
 
 impl Service for PublicationHygieneContributionRuntime {
@@ -244,68 +224,9 @@ impl Service for PublicationHygieneContributionRuntime {
 }
 
 impl PublicationHygieneContributionRuntime {
-    fn publish_if_needed(&self, force: bool) -> anyhow::Result<()> {
-        let mut state = self.state.lock();
-        if state.closed {
-            return Ok(());
-        }
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let commit_seq = self.store.current_commit_seq()?;
-        let age_ms = now_ms.saturating_sub(state.last_published_at_ms);
-        let ttl_half = (self.config.ttl_ms / 2).max(5_000);
-        let needs_ttl_keepalive = state.has_material && age_ms >= ttl_half;
-        if !force && state.last_commit_seq == Some(commit_seq) && !needs_ttl_keepalive {
-            return Ok(());
-        }
-        let (head, _) = self.store.load_subject(self.agent_id)?;
-        let scope = scope_wide(EntityId(head.branch_id.0));
-        if let Some(previous) = state.scope.as_ref().filter(|previous| **previous != scope) {
-            let ticket = self
-                .registry
-                .begin_publication(self.registration, previous)?;
-            self.registry.publish(ticket, Vec::new())?;
-        }
-        let ticket = self.registry.begin_publication(self.registration, &scope)?;
-        let (batch, has_material) = self.provider.prepare_with_presence(&scope)?;
-        self.registry.publish(ticket, batch)?;
-        state.scope = Some(scope);
-        state.last_commit_seq = Some(commit_seq);
-        state.last_published_at_ms = now_ms;
-        state.has_material = has_material;
-        Ok(())
-    }
-
-    async fn run(&self) {
-        let mut tick = tokio::time::interval(Duration::from_millis(self.config.refresh_interval_ms));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                biased;
-                _ = self.stop.cancelled() => return,
-                _ = tick.tick() => {
-                    if let Err(error) = self.publish_if_needed(false) {
-                        tracing::debug!(
-                            agent_id = %self.agent_id,
-                            error = %format!("{error:#}"),
-                            "publication-hygiene contribution refresh skipped"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    async fn close(&self) {
-        self.stop.cancel();
-        let worker = {
-            let mut state = self.state.lock();
-            state.closed = true;
-            state.worker.take()
-        };
-        if let Some(worker) = worker {
-            let _ = worker.await;
-        }
-        self.registry.unregister(self.registration);
+    fn reading(&self, scope: &ContributionScope) -> Result<(Vec<ContextContribution>, Option<i64>), ContributionError> {
+        let (batch, has_material) = self.provider.prepare_with_presence(scope)?;
+        Ok((batch, has_material.then_some((self.provider.config.ttl_ms / 2).max(5_000))))
     }
 }
 
@@ -330,51 +251,22 @@ impl Plugin for PublicationHygieneContributionPlugin {
     }
 
     async fn apply(&self, ctx: Context, config: &Self::Input) -> Result<(), Self::ApplyError> {
-        let registry = ctx
-            .try_service::<ContributionRegistry>()
-            .map_err(std::io::Error::other)?;
-        let provider = Arc::new(PublicationHygieneContributionProvider::new(
-            Arc::clone(&config.store),
-            config.agent_id,
-            config.config.clone(),
-        ));
-        let registration = registry.register(Arc::clone(&provider) as Arc<dyn ContributionProvider>);
-        let runtime = Arc::new(PublicationHygieneContributionRuntime {
-            store: Arc::clone(&config.store),
-            agent_id: config.agent_id,
-            config: config.config.clone(),
-            provider,
-            registry: Arc::clone(&registry),
-            registration,
-            stop: CancellationToken::new(),
-            state: Mutex::new(RuntimeState::default()),
-        });
-        let cleanup = Arc::clone(&runtime);
-        if let Err(error) = ctx.effect(move || async move { cleanup.close().await }) {
-            registry.unregister(registration);
-            return Err(std::io::Error::other(error));
-        }
-        if let Err(error) = runtime.publish_if_needed(true) {
-            tracing::debug!(
-                error = %format!("{error:#}"),
-                "publication-hygiene contribution starts without an initial reading"
-            );
-        }
-        let runner = Arc::clone(&runtime);
-        let mut state = runtime.state.lock();
-        if state.closed {
-            return Err(std::io::Error::other(
-                "publication-hygiene contribution closed during setup",
-            ));
-        }
-        state.worker = Some(tokio::spawn(async move { runner.run().await }));
-        Ok(())
+        let runtime = PublicationHygieneContributionRuntime {
+            provider: Arc::new(PublicationHygieneContributionProvider::new(
+                Arc::clone(&config.store), config.agent_id, config.config.clone(),
+            )),
+        };
+        crate::contribution_refresh::start(
+            ctx, "publication-hygiene", Arc::clone(&config.store), config.agent_id,
+            config.config.refresh_interval_ms, runtime.provider.clone(), move |scope| runtime.reading(scope),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shenko_context_policy::contribution::scope_wide;
     use shenko_types::commit::CommitRef;
     use shenko_types::ids::{
         BranchId, ControllerEpoch, LedgerSeq, RecordRevision, RuntimeGeneration,

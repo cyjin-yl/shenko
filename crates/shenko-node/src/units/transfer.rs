@@ -13,7 +13,7 @@ use super::codec::{
     UNIT_SCHEMA, UnitDescriptor, UnitExport, UnitPackage, b64_decode, b64_encode,
     external_artifact_of, validate_descriptor,
 };
-use super::installation::{InstalledUnit, StoredVersion, bump_unit_selection_revision, now, set_config_section};
+use super::installation::{CurrentUnitSelection, InstalledUnit, StoredVersion, bump_unit_selection_revision, now, set_config_section};
 use super::materialization::normalize_root;
 use super::resolution::{
     EdgeStatus, ResolvedDependency, archive_edge, carry_edge, closure_value, edge_matches_spec,
@@ -430,6 +430,20 @@ impl Node {
             exports.push(self.export_unit_closure(&unit)?);
         }
         Ok(exports)
+    }
+
+    /// Read the portable config for a built-in without exporting unrelated
+    /// units. The requested root and its dependency closure still go through
+    /// the same artifact checks and local-only field removal as a transfer.
+    pub fn current_unit_config(&self, unit_id: &str) -> Result<Option<(CurrentUnitSelection, Value)>> {
+        let Some(unit) = self.installed_unit(unit_id)? else { return Ok(None); };
+        let root = self.export_unit_closure(&unit)?.packages.into_iter().next()
+            .context("current installation lost its root package")?;
+        Ok(Some((CurrentUnitSelection {
+            revision: unit.revision,
+            artifact_digest: unit.artifact_digest,
+            enabled: unit.enabled,
+        }, root.unit.config)))
     }
 
     /// Export a unit and the dependency closure this node can actually offer.
