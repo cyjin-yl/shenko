@@ -145,3 +145,23 @@ async fn permit_contention_cannot_extend_budget_or_revive_replaced_owner() -> Re
     assert_eq!(observation(&reader)?, replacement);
     Ok(())
 }
+
+#[test]
+fn queued_permit_and_slow_commit_do_not_pay_the_wait_twice() -> Result<()> {
+    let (fixture, mut node, _reader) = Fixture::new()?;
+    let id = EntityId::new();
+    let observed = node.advertise_component_runtime(id, None)?;
+    let _permit = InstallationDomain::open(&fixture.0)?.acquire()?;
+    let busy = node.refresh_component_runtime(id, None, observed + COMPONENT_RENEWAL_WINDOW, |_| ())
+        .expect_err("the installation is held");
+    assert!(busy.is::<shenko_node::NodeBusy>());
+    let start = observed + Duration::from_secs(5);
+    let queued = start + Duration::from_millis(250);
+    assert!(renewal_wake(observed, start, queued, Some(&busy)) <= queued);
+    assert_eq!(renewal_wake(observed, start, start, Some(&busy)), start + Duration::from_millis(100));
+    assert_eq!(renewal_wake(observed, observed, observed + Duration::from_secs(3), None), start);
+    let deadline = observed + COMPONENT_RENEWAL_WINDOW;
+    let late = deadline - Duration::from_millis(25);
+    assert_eq!(renewal_wake(observed, late, late, Some(&busy)), deadline);
+    Ok(())
+}
