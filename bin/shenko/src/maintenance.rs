@@ -68,6 +68,21 @@ fn operator(_: &Path) -> Result<u32> {
     anyhow::bail!("offline owner unavailable")
 }
 
+fn verify_projection(docs: &MemoryDocumentStore, agent: EntityId) -> Result<()> {
+    for record in docs.list(agent, false)? {
+        let file = docs.root().join(&record.path);
+        ensure!(file.canonicalize()? == file, "aliased document");
+        let current = docs
+            .read_current(agent, &record.path)?
+            .context("missing document")?;
+        ensure!(
+            current.record == record && fs::read(file)? == current.body,
+            "divergent document projection"
+        );
+    }
+    Ok(())
+}
+
 fn maintain(
     root: &Path,
     path: String,
@@ -117,13 +132,16 @@ fn maintain(
     );
     let branch = EntityId(head.branch_id.0);
     let node = shenko_node::Node::open_under(&root.join("node"), Some(&permit))?;
+    let identity = node_sync::bound_subject_identity(&store)?.context("unbound subject")?;
     let config = node
         .member_configuration()?
         .context("membership unavailable")?;
     let fence = node.fencing_token()?.context("no current fence")?;
     ensure!(
         node.is_primary()?
-            && node.local_identity()? == node_sync::bound_subject_identity(&store)?
+            && identity.agent_id == agent
+            && identity.branch_id == branch
+            && node.local_identity()?.as_ref() == Some(&identity)
             && config.revision == 1
             && config.members == [fence.leader_id]
             && config.joint_new.is_none()
@@ -137,13 +155,14 @@ fn maintain(
         store.cognition_peer_statuses(&options)?.is_empty(),
         "replication peer present"
     );
-    let operation = resume.unwrap_or_else(EntityId::new);
-    let boundary = json!({"operation_id":operation,"operator_uid":uid,"reason":reason,"path":path,
+    let operation = resume.unwrap_or_default();
+    let mut boundary = json!({"operation_id":operation,"operator_uid":uid,"reason":reason,"path":path,
         "installation":store.ledger.ledger_id(),"agent":agent,"branch":branch,"generation":head.software_generation,
         "controller_epoch":head.controller_epoch,"node_fence":fence,"step_no":step.step_no,"step_id":step.step_id,
         "parent":head.committed_at,"subject_authored":false});
     let backup = root.join(format!("maintenance-{operation}"));
     let archive = backup.join("original.archive");
+    let database = backup.join("boundary.db");
     let export = if resume.is_none() {
         ensure!(
             store
@@ -163,10 +182,6 @@ fn maintain(
         file.sync_all()?;
         Some(export.manifest.fingerprint.clone())
     } else {
-        ensure!(
-            serde_json::from_slice::<Value>(&fs::read(&marker)?)? == boundary,
-            "maintenance owner, scope or control changed"
-        );
         None
     };
     let original = shenko_store::cognition_archive::read_archive(
@@ -182,6 +197,14 @@ fn maintain(
             && export.is_none_or(|expected| expected == original.fingerprint),
         "original readback failed"
     );
+    boundary["original"] = json!(original.fingerprint);
+    if resume.is_some() {
+        boundary["backup_digest"] = json!(Store::boundary_backup_digest(&database)?);
+        ensure!(
+            serde_json::from_slice::<Value>(&fs::read(&marker)?)? == boundary,
+            "maintenance owner, scope, control or backup changed"
+        );
+    }
     store.reserve_documents(publication, permit.clone())?;
     let store = Arc::new(store);
     let git = Arc::new(GitKnowledgeStore::open(root.join("memory"))?);
@@ -203,13 +226,13 @@ fn maintain(
                 && fs::read(&file)? == current.body,
             "divergent projection"
         );
-        let database = backup.join("boundary.db");
+        verify_projection(&docs, agent)?;
         let unknown = store.seal_local_boundary(&database)?;
-        File::open(database)?.sync_all()?;
+        File::open(&database)?.sync_all()?;
+        boundary["backup_digest"] = json!(Store::boundary_backup_digest(&database)?);
         File::open(&backup)?.sync_all()?;
         let mut source = boundary.clone();
         source["unknown_effects"] = json!(unknown);
-        source["original"] = json!(original.fingerprint);
         source["old_version"] = json!(tree.tree_revision);
         source["old_head"] = json!(tree.head_commit);
         source["before"] = json!(String::from_utf8(current.body.clone())?);
@@ -229,6 +252,11 @@ fn maintain(
             "stale or out-of-scope revision"
         );
         source["after"] = json!(revision.after);
+        verify_projection(&docs, agent)?;
+        ensure!(
+            git.health()?.head == tree.head_commit,
+            "changed document head"
+        );
         owner.verify_path(&root)?;
         node.check_fencing(&fence)?;
         store.validate_installation_permit(&permit)?;
@@ -237,7 +265,7 @@ fn maintain(
             agent_id: agent,
             branch_id: branch,
             op: "revise".into(),
-            expected_head: tree.head_commit,
+            expected_head: tree.head_commit.clone(),
             summary: source.to_string(),
             sources: vec![original.fingerprint.to_string()],
             provenance: Some("owner_maintenance".into()),
@@ -255,6 +283,10 @@ fn maintain(
     if let Some(intent) = store.memory_document_intent(operation)? {
         ensure!(
             intent.provenance.as_deref() == Some("owner_maintenance")
+                && intent.agent_id == agent
+                && intent.branch_id == branch
+                && intent.op == "revise"
+                && matches!(intent.payload.changes.as_slice(), [change] if change.path == current.record.path && change.content_digest.is_some())
                 && intent.sources == [original.fingerprint.to_string()],
             "unexpected source"
         );
@@ -280,6 +312,7 @@ fn maintain(
             "old projection mismatch"
         );
     }
+    verify_projection(&docs, agent)?;
     let notices = store.boundary_notices(branch, step.step_no)?;
     drop(docs);
     drop(git);
@@ -327,6 +360,23 @@ mod tests {
         )?;
         docs.ensure_default_entry(agent, branch)?;
         let old = docs.tree_state()?.tree_revision;
+        let forged = docs.submit(&MemoryDocumentChangeRequest {
+            operation_id: EntityId::new(),
+            agent_id: agent,
+            branch_id: branch,
+            op: "revise".into(),
+            expected_head: None,
+            summary: String::new(),
+            sources: vec![],
+            provenance: Some("owner_maintenance".into()),
+            changes: vec![MemoryDocumentFileChange {
+                path: "MEMORY.md".into(),
+                content: Some(b"fixture".to_vec()),
+                retired: false,
+            }],
+        });
+        assert!(matches!(forged, Err(error) if error.to_string().contains("offline custody")));
+        assert_eq!(docs.tree_state()?.tree_revision, old);
         drop(docs);
         drop(store);
         let attempt = |id| {
@@ -369,6 +419,12 @@ mod tests {
         assert!(attempt(Some(EntityId::new())).is_err());
         assert!(domain.acquire().is_err());
         let id = serde_json::from_value(result["operation_id"].clone())?;
+        let backup = root.join(format!("maintenance-{id}/boundary.db"));
+        let bytes = fs::read(&backup)?;
+        fs::write(&backup, b"truncated")?;
+        assert!(attempt(Some(id)).is_err());
+        assert!(domain.acquire().is_err());
+        fs::write(&backup, bytes)?;
         let resumed = attempt(Some(id))?;
         assert_eq!(resumed["receipts"], result["receipts"]);
         let store = open_installation_store(&root)?;
@@ -380,6 +436,18 @@ mod tests {
         assert_eq!(store.load_subject(agent)?.1.step_id, step.step_id);
         assert!(store.boundary_notices(branch, step.step_no + 1)?.is_empty());
         drop(store);
+        shenko_node::Node::open(&root.join("node"))?.register_sync_peer(
+            &shenko_node::SyncPeer {
+                node_id: EntityId::new(),
+                ssh_target: "offline.invalid".into(),
+                remote_binary: "shenko".into(),
+                remote_data_dir: "/fixture".into(),
+                workspaces: vec![],
+                remote_workspace_root: None,
+            },
+        )?;
+        assert!(attempt(None).unwrap_err().to_string().contains("singleton"));
+        assert!(!root.join(OFFLINE_FENCE).exists());
         fs::remove_dir_all(root)?;
         Ok(())
     }

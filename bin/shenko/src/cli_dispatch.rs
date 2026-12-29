@@ -100,7 +100,7 @@ pub(crate) async fn dispatch(
 ) -> Result<()> {
     match command {
         Command::Maintenance { .. } | Command::SshPublicIdentity { .. } => {
-            anyhow::bail!("public identity command must complete before runtime setup");
+            anyhow::bail!("offline command must complete before runtime setup");
         }
         Command::CompleteUpdate { request, digest } => {
             update_control::complete_handoff(request, digest, data_dir.clone()).await?;

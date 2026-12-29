@@ -1968,6 +1968,12 @@ impl Store {
         Ok(query.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn boundary_backup_digest(path: &std::path::Path) -> anyhow::Result<String> {
+        let mut hash = blake3::Hasher::new();
+        std::io::copy(&mut std::fs::File::open(path)?, &mut hash)?;
+        Ok(hash.finalize().to_hex().to_string())
+    }
+
     pub fn boundary_notices(&self, branch: EntityId, step: u64) -> Result<Vec<String>, ShenkoError> {
         let conn = self.ledger.conn.lock();
         let mut query = conn.prepare("SELECT data FROM local_boundary_notices WHERE branch_id=?1 AND step_no=?2 ORDER BY rowid").map_err(db)?;
