@@ -1793,11 +1793,13 @@ impl ChannelPlugin for QqOfficialChannel {
                         let _ = ledger.record_message_ref(
                             conversation,
                             ref_idx,
-                            true,
-                            "",
-                            None,
-                            None,
-                            receipt.provider_message_id.as_deref(),
+                            &crate::ingress::MessageRefAuthor {
+                                is_own_account: true,
+                                platform_id: String::new(),
+                                display_name: None,
+                                alias: None,
+                                short_message_id: receipt.provider_message_id.clone(),
+                            },
                         );
                     }
                     // The bot's own message id is what a later retract

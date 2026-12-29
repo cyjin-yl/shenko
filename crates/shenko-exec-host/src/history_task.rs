@@ -82,6 +82,19 @@ struct OriginConversation {
     label: Option<String>,
 }
 
+struct ConversationQuery<'a> {
+    agent_id: EntityId,
+    branch: EntityId,
+    conversation_id: Option<&'a str>,
+    audience: Option<&'a str>,
+    event_id: Option<EntityId>,
+    before_seq: Option<i64>,
+    limit: usize,
+    include_outbound: bool,
+    through: i64,
+    origin_conversations: &'a [OriginConversation],
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum FrozenQuery {
@@ -571,18 +584,18 @@ impl HistoryHandler {
                 include_outbound,
                 through,
                 origin_conversations,
-            } => self.query_conversation(
-                *agent_id,
-                frozen.session_id,
-                conversation_id.as_deref(),
-                audience.as_deref(),
-                *event_id,
-                *before_seq,
-                *limit,
-                *include_outbound,
-                *through,
+            } => self.query_conversation(&ConversationQuery {
+                agent_id: *agent_id,
+                branch: frozen.session_id,
+                conversation_id: conversation_id.as_deref(),
+                audience: audience.as_deref(),
+                event_id: *event_id,
+                before_seq: *before_seq,
+                limit: *limit,
+                include_outbound: *include_outbound,
+                through: *through,
                 origin_conversations,
-            ),
+            }),
             FrozenQuery::ReadEvent { event_id } => {
                 let event = self.store.branch_history_event(frozen.session_id, *event_id)?;
                 Ok(read_result(frozen.session_id, *event_id, None, event, None))
@@ -611,17 +624,20 @@ impl HistoryHandler {
 
     fn query_conversation(
         &self,
-        agent_id: EntityId,
-        branch: EntityId,
-        conversation_id: Option<&str>,
-        audience: Option<&str>,
-        event_id: Option<EntityId>,
-        before_seq: Option<i64>,
-        limit: usize,
-        include_outbound: bool,
-        through: i64,
-        origin_conversations: &[OriginConversation],
+        query: &ConversationQuery<'_>,
     ) -> Result<(Value, OperationOutcome)> {
+        let ConversationQuery {
+            agent_id,
+            branch,
+            conversation_id,
+            audience,
+            event_id,
+            before_seq,
+            limit,
+            include_outbound,
+            through,
+            origin_conversations,
+        } = *query;
         const CONVERSATION_SCAN_CHUNK: usize = 256;
         const CONVERSATION_MAX_SCAN: usize = 4_000;
 

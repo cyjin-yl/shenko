@@ -783,11 +783,7 @@ impl AdapterIngress {
         &self,
         conversation: &str,
         ref_idx: &str,
-        is_own_account: bool,
-        platform_id: &str,
-        display_name: Option<&str>,
-        alias: Option<&str>,
-        short_message_id: Option<&str>,
+        author: &MessageRefAuthor,
     ) -> Result<(), String> {
         if conversation.is_empty() || ref_idx.is_empty() {
             return Ok(());
@@ -800,11 +796,11 @@ impl AdapterIngress {
                 params![
                     conversation,
                     ref_idx,
-                    i64::from(is_own_account),
-                    platform_id,
-                    display_name,
-                    alias,
-                    short_message_id,
+                    i64::from(author.is_own_account),
+                    author.platform_id.as_str(),
+                    author.display_name.as_deref(),
+                    author.alias.as_deref(),
+                    author.short_message_id.as_deref(),
                     Utc::now().to_rfc3339(),
                 ],
             )
@@ -822,11 +818,12 @@ impl AdapterIngress {
         conversation: &str,
         ref_idx: &str,
     ) -> Result<Option<MessageRefAuthor>, String> {
+        type MessageRefRow = (i64, String, Option<String>, Option<String>, Option<String>);
         if conversation.is_empty() || ref_idx.is_empty() {
             return Ok(None);
         }
         let backend = self.backend()?;
-        let row: Option<(i64, String, Option<String>, Option<String>, Option<String>)> = backend
+        let row: Option<MessageRefRow> = backend
             .connection
             .prepare_cached(
                 "SELECT is_own_account, platform_id, display_name, alias, short_message_id

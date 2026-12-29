@@ -740,7 +740,17 @@ async fn a_mention_says_whether_it_means_the_bot() {
     );
 
     ledger
-        .record_message_ref("room", "REFIDX_OWN_1", true, "", None, None, Some("out-1"))
+        .record_message_ref(
+            "room",
+            "REFIDX_OWN_1",
+            &shenko_channel_adapters::ingress::MessageRefAuthor {
+                is_own_account: true,
+                platform_id: String::new(),
+                display_name: None,
+                alias: None,
+                short_message_id: Some("out-1".into()),
+            },
+        )
         .unwrap();
     let reply_to_own = json!({"t":"GROUP_MESSAGE_CREATE", "d":{"id":"reply-own", "group_openid":"room",
         "content":"你刚才说的方案很清楚", "author":{"member_openid":"UID_LINQING", "username":"林青"},
