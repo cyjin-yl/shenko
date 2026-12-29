@@ -2500,7 +2500,7 @@ pub(super) fn append_step_context(
             "\n\n下面这些事发出去后断了信，还不确定有没有做成（不算成功，也不算失败，系统也不会自己重发）：\n",
         );
         for entry in &state.reconciliation_docket {
-            let view = serde_json::json!({
+            let mut view = serde_json::json!({
                 "case_id": entry.case.case_id,
                 "operation": entry.operation_name,
                 "operation_state": entry.operation_state,
@@ -2508,6 +2508,11 @@ pub(super) fn append_step_context(
                 "reason": entry.case.reason,
                 "evidence_refs": entry.case.evidence_refs,
             });
+            if let Some(diagnostic) = &entry.diagnostic
+                && let Ok(value) = serde_json::to_value(diagnostic)
+            {
+                view["diagnostic"] = value;
+            }
             prompt.text.push_str("- ");
             prompt.text.push_str(&serde_json::to_string(&view).expect("docket view serializes"));
             prompt.text.push('\n');

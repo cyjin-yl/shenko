@@ -702,6 +702,55 @@ impl std::fmt::Debug for UnknownChannelResponse {
     }
 }
 
+/// A locally confirmed outbound publication resolved from durable evidence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmedOutboundMessage {
+    pub operation_id: crate::ids::EntityId,
+    pub channel: String,
+    pub account: String,
+    pub target_kind: String,
+    pub target_id: String,
+    pub content_hash: String,
+    pub provider_message_id: String,
+    pub timestamp: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Why a lookup for a locally confirmed outbound message did not resolve to
+/// one unique message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboundLookupError {
+    NotFound(String),
+    Ambiguous(String),
+    Unavailable(String),
+}
+
+impl std::fmt::Display for OutboundLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(msg) | Self::Ambiguous(msg) | Self::Unavailable(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
+/// Read-only lookup of a locally confirmed outbound message by operation/intent
+/// ID (full UUID or unique prefix) or short content hash.
+///
+/// Implemented by the durable Store and injected into channel plugins at
+/// assembly time so plugins stay decoupled from core storage crates.
+pub trait ConfirmedOutboundLookup: Send + Sync {
+    fn resolve_confirmed_outbound(
+        &self,
+        channel: &str,
+        account: &str,
+        operation_id_or_prefix: Option<&str>,
+        message_hash: Option<&str>,
+        target_kind: Option<&str>,
+        target_id: Option<&str>,
+    ) -> Result<ConfirmedOutboundMessage, OutboundLookupError>;
+}
+
 /// Why a channel operation could not be completed.
 ///
 /// `Unknown` is the honest answer when the request may have reached the
@@ -825,6 +874,17 @@ pub trait ChannelPlugin: Send + Sync {
     ) -> Option<PublicationTarget> {
         let _ = (operation, params);
         None
+    }
+
+    /// Resolve one management operation into its sealed target, returning a
+    /// plugin-owned refusal reason when the target cannot be resolved.
+    fn resolve_operation_checked(
+        &self,
+        operation: &ChannelOperation,
+        params: &Value,
+    ) -> Result<PublicationTarget, String> {
+        self.resolve_operation(operation, params)
+            .ok_or_else(|| "渠道无法解析此操作的目标".to_string())
     }
 
     /// Describe the platform action for a sealed target.
@@ -1125,6 +1185,17 @@ impl InstalledChannel {
     ) -> Result<Option<PublicationTarget>, ChannelBindingError> {
         self.ensure_bound()?;
         Ok(self.plugin.resolve_operation(operation, params))
+    }
+
+    /// Resolve one management operation into its sealed target, returning the
+    /// plugin's refusal reason when resolution fails.
+    pub fn resolve_operation_checked(
+        &self,
+        operation: &ChannelOperation,
+        params: &Value,
+    ) -> Result<PublicationTarget, String> {
+        self.ensure_bound().map_err(|e| e.to_string())?;
+        self.plugin.resolve_operation_checked(operation, params)
     }
 
     /// Describe one sealed target. A displaced generation is a deterministic
