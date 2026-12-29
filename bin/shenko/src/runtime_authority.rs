@@ -550,15 +550,6 @@ impl CommitAuthorityProvider for RuntimeAuthority {
         self.acquire_reserved(grant, Some(permit), false)
     }
 
-    fn acquire_installed_resumed(&self, grant: Option<&CommitAuthorityGrant>,
-        permit: shenko_types::installation::InstallationPermit,
-    ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
-        // The suspending caller still holds its Store writer connection and
-        // re-validates the stamp against its open transaction, so this resume
-        // must not read the Store (that would wait on the held connection).
-        self.acquire_reserved_with(grant, Some(permit), false, false)
-    }
-
     fn acquire_operator_reconciliation(&self, permit: Option<shenko_types::installation::InstallationPermit>)
         -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
         self.acquire_reserved(None, permit, true)
@@ -569,13 +560,6 @@ impl RuntimeAuthority {
     fn acquire_reserved(&self, grant: Option<&CommitAuthorityGrant>,
         permit: Option<shenko_types::installation::InstallationPermit>,
         operator_reconciliation: bool,
-    ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
-        self.acquire_reserved_with(grant, permit, operator_reconciliation, true)
-    }
-
-    fn acquire_reserved_with(&self, grant: Option<&CommitAuthorityGrant>,
-        permit: Option<shenko_types::installation::InstallationPermit>,
-        operator_reconciliation: bool, check_store: bool,
     ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
         let replay_requested = grant.is_some_and(|grant| grant.replayed);
         if !replay_requested && !operator_reconciliation {
@@ -605,17 +589,15 @@ impl RuntimeAuthority {
             }));
         }
         let source = if is_availability(snapshot) {
-            if check_store {
-                let store = self
-                    .store
-                    .upgrade()
-                    .ok_or_else(|| authority_fenced("authority Store was disposed"))?;
-                let (head, _) = store.load_subject(snapshot.identity.agent_id)?;
-                if head.branch_id.0 != snapshot.identity.branch_id.0 || head.branch_origin.is_none() {
-                    return Err(authority_fenced(
-                        "availability authority has no actual retained Store fork",
-                    ));
-                }
+            let store = self
+                .store
+                .upgrade()
+                .ok_or_else(|| authority_fenced("authority Store was disposed"))?;
+            let (head, _) = store.load_subject(snapshot.identity.agent_id)?;
+            if head.branch_id.0 != snapshot.identity.branch_id.0 || head.branch_origin.is_none() {
+                return Err(authority_fenced(
+                    "availability authority has no actual retained Store fork",
+                ));
             }
             let branch = snapshot
                 .branch
@@ -643,7 +625,7 @@ impl RuntimeAuthority {
                 })
             })
             .transpose()?;
-        if check_store && self.active.load(Ordering::Acquire) {
+        if self.active.load(Ordering::Acquire) {
             let store = self
                 .store
                 .upgrade()
