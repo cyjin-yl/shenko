@@ -51,6 +51,27 @@ async fn renew_after_retry(
 }
 
 #[tokio::test]
+async fn renewal_retries_while_the_host_cannot_poll_timers() -> Result<()> {
+    let (_fixture, mut node, writer) = Fixture::new()?;
+    let id = EntityId::new();
+    let at = node.advertise_component_runtime(id, None)?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    let runtime = CancellationToken::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let heartbeat = spawn_heartbeat(node, at, id, runtime.child_token(), runtime.clone(), move || {
+        let _ = tx.send(());
+        None
+    });
+    // Keep the only host thread busy across a real busy timeout and backoff.
+    let retry = (0..2).try_for_each(|_| rx.recv_timeout(Duration::from_secs(4)));
+    writer.execute_batch("ROLLBACK")?;
+    runtime.cancel();
+    heartbeat.await??;
+    retry.context("renewal waited for the host event loop")?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn short_writer_releases_and_original_heartbeat_renews() -> Result<()> {
     let (_fixture, mut node, writer) = Fixture::new()?;
     let id = EntityId::new();
