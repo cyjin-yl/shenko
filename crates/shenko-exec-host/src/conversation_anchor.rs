@@ -25,7 +25,7 @@ use serde_json::Value;
 use shenko_context_policy::contribution::{ContributionPayload, scope_wide};
 use shenko_context_policy::{
     HistoryItem, HistorySource, ItemKind, StoreHistory, bounded_excerpt,
-    conversation_display_label, estimate_tokens,
+    conversation_display_label, estimate_tokens, outbound_excerpt,
 };
 use shenko_kernel::hooks::{
     HOOK_SCHEMA_VERSION, HookEntry, HookHandler, HookPayload, HookPointId, HookRegistry,
@@ -165,17 +165,11 @@ impl ConversationAnchorHandler {
                 item.at.seq,
                 bounded_excerpt(&item.text, self.config.max_excerpt_chars)
             )),
-            ItemKind::ToolCall { tool, status, .. } if tool.starts_with("send_") => {
-                let body = serde_json::from_str::<Value>(&item.text)
-                    .ok()
-                    .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned))
-                    .unwrap_or_else(|| item.text.clone());
-                Some(format!(
-                    "  - [seq={} outbound_reply status={status:?}] {}",
-                    item.at.seq,
-                    bounded_excerpt(&body, self.config.max_excerpt_chars)
-                ))
-            }
+            ItemKind::ToolCall { tool, status, .. } if tool.starts_with("send_") => Some(format!(
+                "  - [seq={} outbound_reply status={status:?}] {}",
+                item.at.seq,
+                outbound_excerpt(&item.text, self.config.max_excerpt_chars)
+            )),
             _ => None,
         }
     }
@@ -215,8 +209,8 @@ impl ConversationAnchorHandler {
         // Count how many exchanges each target conversation already has in the
         // live uncompacted tail (excluding the freshly selected events of this
         // step), so we do not duplicate context that is already visible.
-        let selected_ids: BTreeSet<EntityId> =
-            request.selected_events.iter().map(|e| e.event_id).collect();
+        let selected_raw_ids: BTreeSet<EntityId> =
+            request.selected_events.iter().filter_map(|e| e.raw_event_id).collect();
         let mut live_counts: HashMap<String, usize> = HashMap::new();
         if let Some(leaf) = request.leaf_seq
             && leaf > compacted_through
@@ -224,7 +218,7 @@ impl ConversationAnchorHandler {
             let tail_from = compacted_through.saturating_add(1);
             let live_tail = history.read_range(tail_from, leaf)?;
             for item in &live_tail {
-                if selected_ids.contains(&item.at.event_id) {
+                if selected_raw_ids.contains(&item.at.event_id) {
                     continue;
                 }
                 if let Some(key) = item.conversation_key.as_deref()
@@ -274,7 +268,7 @@ impl ConversationAnchorHandler {
         }
 
         let mut text = format!(
-            "[当前会话近期记录（跨切窗锚点）] 以下为本轮选中会话在已切窗区间（seq <= {compacted_through}）内的最近交互摘要；完整原始事件可经 history.query 按 seq/event_id 读取："
+            "[当前会话近期记录（跨切窗锚点）] 选中会话的部分记录（seq <= {compacted_through}）。每行发言者只对应该行，引用、提及、回复对象和所谈的人需分开核对。最早可见不证明首创、学习关系或群体共识。原文可经 history.query 按 seq/event_id 读取。"
         );
         let mut added_any = false;
         for key in &need_anchor {
@@ -531,7 +525,7 @@ mod tests {
                     "v": 1,
                     "call_id": "reply-alpha-1",
                     "tool": tool_name,
-                    "text": r#"{"audience":"group","id":"alpha","text":"报告结论：第一部分与第二部分已完成分析。"}"#,
+                    "text": r#"{"audience":"group","id":"alpha","reply_to_message_id":"report-1","text":"报告结论：第一部分与第二部分已完成分析。"}"#,
                 }),
             )
             .unwrap();
@@ -586,6 +580,7 @@ mod tests {
             leaf_seq: Some(leaf),
             selected_events: vec![SelectedEventSummary {
                 event_id: EntityId::new(),
+                raw_event_id: None,
                 source: "demo_chan".into(),
                 conversation_key: Some(conv.to_string()),
                 text_preview: "[用户A · 群 alpha] 我的报告呢".into(),
@@ -619,6 +614,7 @@ mod tests {
             .unwrap();
         let text = ContributionPayload::read(&bytes).unwrap();
         assert!(text.contains("group:alpha") && text.contains("请分析这份测试报告") && text.contains("报告结论"), "{text}");
+        assert!(text.contains("reply_to_message_id=report-1"), "{text}");
         assert!(!text.contains("闲聊消息"), "unrelated group chatter must not leak into group alpha anchor: {text}");
 
         // Group beta already has >=2 messages in the live tail (>6), so it skips anchoring.
@@ -631,6 +627,44 @@ mod tests {
             })
             .await;
         assert!(live_beta.contributions.is_empty());
+
+        // A burst of two fresh messages is not two prior turns. Compare
+        // against the actual staged row identities, not their inbox UUIDs.
+        let (_, step) = store.load_subject(head.agent_id).unwrap();
+        let inputs = ["甲", "乙"].map(|sender| {
+            let id = EntityId::new();
+            shenko_store::SubjectHistoryInput {
+                event_id: id,
+                event_type: "user".into(),
+                data: serde_json::json!({
+                    "v":1, "text":format!("{sender}：报告呢"),
+                    "inbox_event":{"event_id":id,"kind":"message","source":"demo_chan","payload":{
+                        "provider":"demo_chan", "account":"demo_chan:acct1",
+                        "reply_target":{"kind":"group","id":"alpha"}
+                    }}
+                }),
+            }
+        });
+        let staged = store.stage_subject_inputs(&head, &step, &inputs).unwrap();
+        let mut burst = make_request(Some(compacted_through), &conv_a);
+        burst.leaf_seq = Some(staged.last().unwrap().seq as u64);
+        let anchor = ConversationAnchorHandler {
+            store: Arc::clone(&store),
+            config: ConversationAnchorConfig::default(),
+        };
+        // Both count as prior turns when a different input is selected.
+        assert!(anchor.build_anchor_text(&burst).unwrap().is_none());
+        burst.selected_events = inputs.iter().zip(staged).map(|(input, row)| {
+            assert_ne!(input.event_id, row.event_id);
+            SelectedEventSummary {
+                event_id: input.event_id,
+                raw_event_id: Some(row.event_id),
+                source: "demo_chan".into(),
+                conversation_key: Some(conv_a.clone()),
+                text_preview: row.data,
+            }
+        }).collect();
+        assert_eq!(anchor.build_anchor_text(&burst).unwrap().as_deref(), Some(text.as_str()));
 
         // Disposing the plugin fiber withdraws the hook cleanly.
         fiber.dispose().await.unwrap();

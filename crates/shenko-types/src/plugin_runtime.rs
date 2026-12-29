@@ -275,7 +275,12 @@ pub struct ContributionUsage {
 /// subject core.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelectedEventSummary {
+    /// Original inbox identity, retained across staging and redelivery.
     pub event_id: EntityId,
+    /// The staged session row used by history readers. Older hook payloads
+    /// did not supply this coordinate. Never infer it from the inbox UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_event_id: Option<EntityId>,
     pub source: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_key: Option<String>,

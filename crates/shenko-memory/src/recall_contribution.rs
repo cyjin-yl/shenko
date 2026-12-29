@@ -160,19 +160,32 @@ struct MemoryRecallHandler {
     config: MemoryRecallConfig,
 }
 
-/// Extract up to 3 longest structural search tokens from selected event
-/// previews (splitting purely on whitespace and punctuation; zero domain
-/// keyword lists).
+/// Prefer short, explicitly delimited phrases before longer unquoted spans.
+/// Delimiters express search boundaries only, never authorship.
 fn extract_query_terms(request: &ContextCollectRequest) -> Vec<String> {
-    let mut candidates = Vec::<String>::new();
-    let mut seen = BTreeSet::new();
+    let mut candidates = Vec::new();
     for event in &request.selected_events {
         // Strip leading `[header] ` prefix added by `staged_message_text` so
         // sender nicknames / bracket metadata do not dominate query terms.
         let body = event
             .text_preview
+            .strip_prefix('[')
+            .unwrap_or_default()
             .split_once("] ")
             .map_or(event.text_preview.as_str(), |(_, rest)| rest);
+        for (open, close) in [('「', '」'), ('『', '』'), ('“', '”'), ('‘', '’'), ('"', '"')] {
+            let mut rest = body;
+            while let Some((_, tail)) = rest.split_once(open)
+                && let Some((phrase, after)) = tail.split_once(close)
+            {
+                let phrase = phrase.trim();
+                let len = phrase.chars().count();
+                if (2..=32).contains(&len) {
+                    candidates.push((false, std::cmp::Reverse(len), phrase));
+                }
+                rest = after;
+            }
+        }
         for raw in body.split(|c: char| {
             c.is_whitespace()
                 || c.is_ascii_punctuation()
@@ -180,18 +193,31 @@ fn extract_query_terms(request: &ContextCollectRequest) -> Vec<String> {
                     c,
                     '，' | '。' | '？' | '！' | '：' | '；' | '、' | '（' | '）' | '【' | '】'
                         | '“' | '”' | '‘' | '’' | '《' | '》' | '·' | '—' | '…'
+                        | '「' | '」' | '『' | '』'
                 )
         }) {
             let token = raw.trim();
             let len = token.chars().count();
-            if (2..=32).contains(&len) && seen.insert(token.to_string()) {
-                candidates.push(token.to_string());
+            if (2..=32).contains(&len) {
+                candidates.push((true, std::cmp::Reverse(len), token));
             }
         }
     }
-    candidates.sort_by(|a, b| b.chars().count().cmp(&a.chars().count()).then_with(|| a.cmp(b)));
-    candidates.truncate(3);
-    candidates
+    candidates.sort_unstable();
+    let mut seen = BTreeSet::new();
+    candidates.into_iter()
+        .filter(|(_, _, term)| seen.insert(*term))
+        .take(3)
+        .map(|(unquoted, _, term)| {
+            // Store splits bare whitespace into independently ranked terms.
+            // Only its double-quoted form preserves a multiword phrase.
+            if !unquoted && term.contains(char::is_whitespace) {
+                format!("\"{term}\"")
+            } else {
+                term.to_owned()
+            }
+        })
+        .collect()
 }
 
 fn relative_age_label(now_ms: i64, created_at_ms: i64) -> String {
@@ -207,7 +233,12 @@ fn relative_age_label(now_ms: i64, created_at_ms: i64) -> String {
 fn format_entry_line(entry: &MemoryEntry, now_ms: i64, max_snippet_chars: usize) -> String {
     let age = relative_age_label(now_ms, entry.created_at_ms);
     let snippet = bounded_excerpt(&entry.content, max_snippet_chars);
-    format!("- [entry {} · {} · {}] {}", entry.entry_id, entry.kind, age, snippet)
+    let scope = entry.applicability.as_deref().map(|s| bounded_excerpt(s, 56));
+    let source = entry.source.as_deref().map(|s| bounded_excerpt(s, 64));
+    let mut line = format!("- [entry {} · {} · 记录于{}] {}", entry.entry_id, entry.kind, age, snippet);
+    if let Some(scope) = scope { line.push_str(&format!(" [适用 {scope:?}]")); }
+    if let Some(source) = source { line.push_str(&format!(" [声明出处 {source:?}]")); }
+    line
 }
 
 impl MemoryRecallHandler {
@@ -261,7 +292,9 @@ impl MemoryRecallHandler {
                     break;
                 }
                 let remaining = self.config.max_query_hits - recalled.len();
-                let hits = self.store.query_memory(Some(&term), &filter, remaining)?;
+                // A recent entry or an earlier term may occupy the entire
+                // first page. Reserve space before deduplicating by entry.
+                let hits = self.store.query_memory(Some(&term), &filter, remaining + seen_ids.len())?;
                 for entry in hits {
                     if seen_ids.insert(entry.entry_id) {
                         recalled.push(entry);
@@ -312,7 +345,7 @@ impl MemoryRecallHandler {
         if !recent.is_empty() {
             append_line(
                 &mut text,
-                "[最近记忆索引] 以下为最近已提交的个人记忆摘要（完整正文可经 memory.query 按 entry_id 读取，或用 search 检索更早记录）：",
+                "[最近记忆索引] 个人记忆摘要。记录时间和声明出处不等于原话时间和发言人。memory.query 按 entry_id 读笔记，history.query 核对原话。",
                 self.config.max_total_chars,
             );
             for entry in &recent {
@@ -325,7 +358,7 @@ impl MemoryRecallHandler {
         if !recalled.is_empty() {
             append_line(
                 &mut text,
-                "[相关记忆召回] 以下较早的已提交记忆与本轮输入词项匹配（可经 memory.query 读取完整内容）：",
+                "[相关记忆召回] 词项匹配的笔记，不能据此把其中的经历归给当前发言者。memory.query 读全文，history.query 查原话。",
                 self.config.max_total_chars,
             );
             for entry in &recalled {
@@ -543,7 +576,7 @@ mod tests {
 
         let now_ms = chrono::Utc::now().timestamp_millis();
         // Recent live entry (8 minutes ago).
-        let mut recent_entry = MemoryEntry::new(agent_id, "已完成合成案例的中立深度分析报告并发送");
+        let mut recent_entry = MemoryEntry::new(agent_id, "已完成量子纠错合成案例的中立深度分析报告并发送");
         recent_entry.created_at_ms = now_ms - 8 * 60_000;
         store.insert_memory_entry(&recent_entry).unwrap();
 
@@ -565,7 +598,7 @@ mod tests {
                 MemoryRecallContributionPlugin,
                 MemoryRecallPluginConfig {
                     store: Arc::clone(&store),
-                    config: MemoryRecallConfig::default(),
+                    config: MemoryRecallConfig { max_query_hits: 1, ..Default::default() },
                 },
             )
             .await
@@ -582,9 +615,10 @@ mod tests {
             leaf_seq: None,
             selected_events: vec![SelectedEventSummary {
                 event_id: EntityId::new(),
+                raw_event_id: None,
                 source: "web_ui".into(),
                 conversation_key: Some("web_ui".into()),
-                text_preview: "[user] 查一下 量子纠错 的参数".into(),
+                text_preview: "[user] 查一下此前讨论的「量子纠错」参数，能否确认最早记录，给我原始出处".into(),
             }],
         };
 
@@ -605,6 +639,25 @@ mod tests {
         assert!(text.contains("[最近记忆索引]") && text.contains("中立深度分析报告"), "{text}");
         assert!(text.contains("[相关记忆召回]") && text.contains("量子纠错基准测试参数"), "{text}");
         assert!(!text.contains("已遗忘的旧草稿"), "retired memory must never surface: {text}");
+
+        // With one slot, a newer entry containing the same words in reverse
+        // order must not displace the explicitly quoted original phrase.
+        for (days, body) in [(7, "original red fox"), (6, "newer fox red")] {
+            let mut entry = MemoryEntry::new(agent_id, body);
+            entry.created_at_ms = now_ms - days * 86_400_000;
+            store.insert_memory_entry(&entry).unwrap();
+        }
+        let mut phrase = request.clone();
+        phrase.selected_events[0].text_preview = "[user] 查「red fox」的原话".into();
+        let dispatch = supervisor.hooks.snapshot().dispatch(&HookPayload::Custom {
+            point: HookPointId::CONTEXT_COLLECT,
+            value: serde_json::to_value(&phrase).unwrap(),
+        }).await;
+        assert_eq!(dispatch.contributions.len(), 1);
+        let bytes = store.cas.read_object(&dispatch.contributions[0].data.digest).unwrap();
+        let text = ContributionPayload::read(&bytes).unwrap();
+        assert!(text.contains("original red fox"), "{text}");
+        assert!(!text.contains("newer fox red"), "{text}");
 
         // Withdrawal removes the hook completely.
         fiber.dispose().await.unwrap();
