@@ -12,7 +12,8 @@
 //! * there is no typing indicator;
 //! * a group send does not exist, so only a direct conversation is served;
 //! * a reply must carry the conversation's own `context_token`, which the
-//!   connector remembers per conversation instead of inventing.
+//!   connector remembers per conversation instead of inventing, so there is
+//!   no unsolicited delivery.
 //!
 //! Ordinary reachability is open; administration is a separate owner-set fact
 //! (`config.admin_user_ids`), never derived from familiarity.
@@ -133,7 +134,14 @@ impl ChannelPlugin for ILinkChannel {
             edit: false,
             retract: false,
             typing: false,
-            proactive: true,
+            // A send must carry the conversation's own `context_token`, and
+            // that token only ever comes from an inbound message inside the
+            // reply window: `describe` refuses a target whose inbound
+            // context was never seen, so this connector produces no
+            // unsolicited delivery at all. The capability table lists what
+            // `describe` can really produce, so proactive is not
+            // advertised (RT19).
+            proactive: false,
             administration: false,
             notes: vec![
                 "text items carry plain text, with Markdown formatting converted for display".to_string(),
@@ -141,6 +149,7 @@ impl ChannelPlugin for ILinkChannel {
                 "the protocol has no typing indicator".to_string(),
                 "a group send does not exist; only a direct conversation is served".to_string(),
                 "a reply must carry the conversation's own context_token".to_string(),
+                "a send needs the conversation's own context_token from an inbound message inside the reply window, so this connector delivers nothing unsolicited: a target whose inbound context was never seen is refused instead of armed".to_string(),
                 "media is stored on the provider CDN encrypted with AES-128-ECB".to_string(),
             ],
         }
@@ -229,8 +238,8 @@ impl ChannelPlugin for ILinkChannel {
         // the reply window — cannot be described at all. The plugin refuses
         // here instead of arming an operation and asking the provider for a
         // request it must reject; the refusal is typed and durable.
-        // A capability states what
-        // the protocol can do, not that every conversation is reachable.
+        // No send exists without an inbound message, so the capability
+        // table declares no unsolicited delivery.
         let Some(context_token) = self
             .replies
             .get(&conversation)
