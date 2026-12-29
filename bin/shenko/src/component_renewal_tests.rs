@@ -253,16 +253,21 @@ async fn heartbeat_renews_while_a_chunked_reader_keeps_node_locked() -> Result<(
     reader.busy_timeout(Duration::from_secs(5))?;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let reader_stop = std::sync::Arc::clone(&stop);
+    // The first renewal runs immediately. Wait until a reader really holds SHARED.
+    let (ready, held) = std::sync::mpsc::channel();
     let holder = std::thread::spawn(move || -> Result<()> {
+        let mut ready = Some(ready);
         while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
             reader.execute_batch("BEGIN")?;
             let _: String = reader.query_row(
                 "SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))?;
+            if let Some(ready) = ready.take() { ready.send(())?; }
             std::thread::sleep(Duration::from_millis(600));
             reader.execute_batch("COMMIT")?;
         }
         Ok(())
     });
+    held.recv_timeout(Duration::from_secs(5)).context("reader never held SHARED")?;
     let runtime = CancellationToken::new();
     let heartbeat = spawn_heartbeat(node, observed, id, runtime.child_token(), runtime.clone(), || None);
     let renewed = tokio::time::timeout(Duration::from_secs(6), async {
@@ -276,6 +281,6 @@ async fn heartbeat_renews_while_a_chunked_reader_keeps_node_locked() -> Result<(
     runtime.cancel();
     heartbeat.await??;
     joined?;
-    renewed.context("heartbeat did not renew while the chunked reader kept node.sqlite3 locked")?;
+    renewed.context("heartbeat did not renew while the chunked reader kept node.sqlite3 locked")??;
     Ok(())
 }

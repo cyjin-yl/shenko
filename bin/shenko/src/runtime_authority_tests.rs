@@ -1897,11 +1897,10 @@ fn heartbeat_renews_while_s1_prepare_freezes_scoped_read() -> Result<()> {
         let store = Arc::clone(&store);
         let armed = Arc::clone(&armed);
         std::thread::spawn(move || -> Result<()> {
-            let target = std::thread::current().id();
             let entered = std::sync::Mutex::new(Some(entered_tx));
             let release = std::sync::Mutex::new(Some(release_rx));
             shenko_store::test_support::set_scoped_read_hook(Some(Arc::new(move |table: &str| {
-                if std::thread::current().id() != target || table != "inbox_events" { return; }
+                if table != "inbox_events" { return; }
                 if !armed.swap(false, Ordering::SeqCst) { return; }
                 if let Some(tx) = entered.lock().unwrap().take() { let _ = tx.send(()); }
                 if let Some(rx) = release.lock().unwrap().take() { let _ = rx.recv(); }
