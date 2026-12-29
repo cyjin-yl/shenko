@@ -30,7 +30,7 @@
       },
       "effect": "none",
       "timeout_secs": 180,
-      "command": {"name": "ssh-hosts"}
+      "command": {"name": "ssh-fingerprints"}
     },
     {
       "kind": "remote.run",

@@ -93,6 +93,9 @@ def _host_key(host, limit):
 
 def _fingerprint_of(key_line):
     """The SHA256 fingerprint ssh-keygen reports for one public key line."""
+    for word in key_line.split():
+        if word.startswith("SHA256:"):
+            return word
     try:
         done = subprocess.run(
             ["ssh-keygen", "-lf", "-"], input=key_line + "\n", capture_output=True, text=True, timeout=15,

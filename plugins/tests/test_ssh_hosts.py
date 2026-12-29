@@ -97,6 +97,17 @@ class Fingerprints(unittest.TestCase):
                 self.assertFalse(server._call("remote_fingerprints", {"host": "box"})["isError"])
 
 
+    def test_fingerprint_of_accepts_ssh_verbose_fingerprint(self):
+        """Fallback ssh -v logs print a fingerprint directly rather than a raw public key."""
+        import importlib.util
+        server_path = Path(__file__).resolve().parents[1] / "ssh-hosts" / "server.py"
+        spec = importlib.util.spec_from_file_location("ssh_hosts_server", server_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fp = "SHA256:AbCdEf0123456789+/testFingerprintValue"
+        self.assertEqual(mod._fingerprint_of(f"ssh-ed25519 {fp}"), fp)
+
+
 KEYGEN = """#!/usr/bin/python3
 import sys
 args = sys.argv[1:]
