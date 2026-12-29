@@ -160,3 +160,24 @@ pub(crate) fn scoped_read_hook(table: &str) {
     let hook = SCOPED_READ_HOOK.with_borrow(Clone::clone);
     if let Some(hook) = hook { hook(table); }
 }
+
+/// Deterministic blocking hook at the start of a CAS seal. Only compiled with
+/// `test-support`; production builds carry no hook. S1 commits seal
+/// synchronously on the commit thread, so install it on that thread to hold
+/// the seal open while another thread observes the installation permit.
+pub type CasSealHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+thread_local! {
+    static CAS_SEAL_HOOK: std::cell::RefCell<Option<CasSealHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Replace this thread's CAS seal hook, returning the previous one.
+pub fn set_cas_seal_hook(hook: Option<CasSealHook>) -> Option<CasSealHook> {
+    CAS_SEAL_HOOK.with(|slot| slot.replace(hook))
+}
+
+pub(crate) fn cas_seal_hook() {
+    let hook = CAS_SEAL_HOOK.with_borrow(Clone::clone);
+    if let Some(hook) = hook { hook(); }
+}

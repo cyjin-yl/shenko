@@ -1889,13 +1889,13 @@ impl Store {
             } else {
                 None
             };
-            let authority = self.reserve_authority()?.with_read_conditions(
+            let mut authority = self.reserve_authority()?.with_read_conditions(
                 position.expected_tasks.clone(),
                 position.expected_steps.clone(),
             );
             // `None` means the write transaction saw a newer commit than the
             // frozen read snapshot and the attempt must retry.
-            let outcome = authority.with_mutation(&self.ledger, || -> Result<Option<PreparedTransition>, ShenkoError> {
+            let outcome = authority.with_suspending_mutation(&self.ledger, |authority| -> Result<Option<PreparedTransition>, ShenkoError> {
                 let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
                 let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
                 authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
@@ -1920,6 +1920,15 @@ impl Store {
                 })?;
                 let result_commit = transition.result_commit;
                 let bytes = sealed_image_bytes(&transition)?;
+                // CAS sealing can stall on cold storage or the shared forms
+                // lock. Release the installation permit and the Node authority
+                // write transaction while they run so the bounded runtime
+                // observation renewal is not starved; the Store write
+                // transaction stays open and still excludes other Store
+                // writers, and ownership, expiry and cancellation semantics are
+                // unchanged. Re-acquire and re-validate before the durable
+                // commit.
+                authority.suspend();
                 let transition_ref = self.cas.seal_object(&bytes, "application/json", "commit-authority", CODEC, transition.schema_version)?.object;
                 let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
                     "schema_version":1,"kind":"store.control_admission","head":head,
@@ -1929,6 +1938,8 @@ impl Store {
                     "action":{"kind":"subject.step_commit","step":step,"expected_head":head,
                         "next_step_id":next,"transition_ref":transition_ref},
                 }))?, "application/json", "commit-authority", "commit-admission", 1)?.object;
+                authority.resume(&self.ledger)?;
+                authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
                 let admission = CommitAdmission { schema_version:1, subject_id:head.agent_id, branch_id:head.branch_id.clone(),
                     conflict_key:position.key.clone(), conflict_aliases:position.aliases.clone(), required_unconsumed:position.reads.clone(),
                     action_id, expected_parent:Some(head.committed_at), expected_head_revision:Some(head.record_revision),

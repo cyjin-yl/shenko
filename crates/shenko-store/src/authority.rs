@@ -263,6 +263,69 @@ impl AuthorityReservation {
         }
         result
     }
+
+    /// Like `with_mutation`, but hands the reservation to `write` so slow,
+    /// authority-independent work (CAS sealing) can `suspend` the installation
+    /// permit and provider reservation (including the Node authority write
+    /// transaction), then `resume` and re-`check` before the durable commit.
+    /// The Store write transaction and CAS publication lease stay open across
+    /// the suspension and still exclude other Store writers; ownership, expiry
+    /// and cancellation semantics are unchanged.
+    pub(crate) fn with_suspending_mutation<T, E: From<ShenkoError> + std::fmt::Debug>(
+        &mut self, ledger: &crate::ledger::Ledger,
+        write: impl FnOnce(&mut Self) -> Result<T, E>,
+        storage_failure: impl FnOnce(&E) -> bool,
+    ) -> Result<T, E> {
+        let selected = !(self.recovery || self.grant.as_ref().is_some_and(|grant| grant.replayed));
+        let open = ledger.begin_installation_mutation(&self._publication, self.installation_permit(), selected)?;
+        let result = write(self);
+        open.finish(&result, storage_failure);
+        // A chosen action that does not land stops the runtime; keep its cause.
+        if let (Err(error), Some(grant)) = (&result, &self.grant) && !self.recorded.load(Ordering::Acquire) {
+            tracing::warn!(grant_id = %grant.grant_id, ?error, "chosen action was not applied");
+        }
+        result
+    }
+
+    /// Release the installation permit and the provider reservation (its Node
+    /// authority write transaction) while slow authority-independent work runs.
+    /// The Store write transaction and CAS publication lease stay open, so this
+    /// does not admit another Store writer; `resume` and a fresh `check` must
+    /// precede the durable commit.
+    pub(crate) fn suspend(&mut self) {
+        self.guard = None;
+        self.permit = None;
+    }
+
+    /// Re-acquire the installation permit and provider reservation after
+    /// `suspend`, mirroring the original acquisition. The caller still holds
+    /// its Store writer connection, so this must not read the Store; the caller
+    /// re-validates the stamp with `check` before committing.
+    pub(crate) fn resume(&mut self, ledger: &crate::ledger::Ledger) -> Result<(), ShenkoError> {
+        let selected = self.grant.as_ref().is_none_or(|grant| !grant.replayed);
+        let permit = crate::timing::measure("authority.installation_wait", || {
+            ledger.acquire_installation(selected)
+        })?;
+        let provider = self.provider.clone();
+        let grant = self.grant.clone();
+        match (provider, permit) {
+            (Some(provider), Some(permit)) => {
+                let guard = crate::timing::measure("authority.acquire", || {
+                    provider.acquire_installed_resumed(grant.as_ref(), permit)
+                })?;
+                self.guard = Some(guard);
+            }
+            (Some(provider), None) => {
+                let guard = crate::timing::measure("authority.acquire", || {
+                    provider.acquire(grant.as_ref())
+                })?;
+                self.guard = Some(guard);
+            }
+            (None, permit) => { self.permit = permit; }
+        }
+        Ok(())
+    }
+
     pub(crate) fn admission(&self) -> Option<&CommitAdmission> {
         self.admission.as_ref()
     }

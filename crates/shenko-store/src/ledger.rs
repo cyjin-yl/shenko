@@ -25,12 +25,25 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Clears the thread-local armed permit on both normal return and unwinding,
+/// An open Store mutation. `finish` restores the writer-open flag; dropping it
+/// clears the thread-local armed permit on both normal return and unwinding,
 /// so a panicking write closure cannot leak the physical permit on a surviving
 /// worker thread.
-struct ArmedCommitPermitCleanup;
+pub(crate) struct MutationOpen<'a> {
+    open: parking_lot::MutexGuard<'a, bool>,
+}
 
-impl Drop for ArmedCommitPermitCleanup {
+impl MutationOpen<'_> {
+    /// Hand the closure result to this: the writer-open flag is restored only
+    /// when the mutation succeeded or failed without a storage failure.
+    pub(crate) fn finish<T, E>(mut self, result: &Result<T, E>, storage_failure: impl FnOnce(&E) -> bool) {
+        if result.as_ref().err().is_none_or(|e| !storage_failure(e)) {
+            *self.open = true;
+        }
+    }
+}
+
+impl Drop for MutationOpen<'_> {
     fn drop(&mut self) {
         ARMED_COMMIT_PERMIT.with(|slot| drop(slot.borrow_mut().take()));
     }
@@ -778,11 +791,16 @@ impl Ledger {
         self.with_owned_installation_mutation(&write_lease, borrowed, selected, write, storage_failure)
     }
 
-    pub(crate) fn with_owned_installation_mutation<T, E: From<ShenkoError>>(
-        &self, publication: &crate::roots::CasWriteLease,
+    /// Validate the publication and permit, mark the writer busy and arm the
+    /// owned permit for a commit-phase release. The permit borrow ends here so
+    /// a caller holding the Store writer connection may suspend and re-acquire
+    /// its authority reservation inside `write`. Hand the result to
+    /// [`MutationOpen::finish`]; dropping the returned guard clears any armed
+    /// permit remainder on both normal return and unwinding.
+    pub(crate) fn begin_installation_mutation<'a>(
+        &'a self, publication: &crate::roots::CasWriteLease,
         borrowed: Option<&InstallationPermit>, selected: bool,
-        write: impl FnOnce() -> Result<T, E>, storage_failure: impl FnOnce(&E) -> bool,
-    ) -> Result<T, E> {
+    ) -> Result<MutationOpen<'a>, ShenkoError> {
         publication.validate_cas(&self.cas_base)
             .map_err(|error| ShenkoError::storage(format!("CAS publication custody: {error:#}")))?;
         let owned = if borrowed.is_none() { self.acquire_installation(selected)? } else { None };
@@ -808,12 +826,17 @@ impl Ledger {
         // until this mutation completes; the cleanup guard below drops any
         // remainder on both normal return and unwinding.
         ARMED_COMMIT_PERMIT.with(|slot| *slot.borrow_mut() = owned);
-        let cleanup = ArmedCommitPermitCleanup;
+        Ok(MutationOpen { open })
+    }
+
+    pub(crate) fn with_owned_installation_mutation<T, E: From<ShenkoError>>(
+        &self, publication: &crate::roots::CasWriteLease,
+        borrowed: Option<&InstallationPermit>, selected: bool,
+        write: impl FnOnce() -> Result<T, E>, storage_failure: impl FnOnce(&E) -> bool,
+    ) -> Result<T, E> {
+        let open = self.begin_installation_mutation(publication, borrowed, selected)?;
         let result = write();
-        drop(cleanup);
-        if result.as_ref().err().is_none_or(|e| !storage_failure(e)) {
-            *open = true;
-        }
+        open.finish(&result, storage_failure);
         result
     }
 

@@ -8220,3 +8220,88 @@ fn s1_prepare_falls_back_inside_the_transaction_after_repeated_stale_snapshots()
     assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1);
     Ok(())
 }
+
+/// The S1 commit seals the prepared transition and admission payload while an
+/// authority reservation is held. That reservation owns the installation
+/// permit and the Node authority write transaction, so a seal waiting on cold
+/// storage or the shared forms lock would starve the bounded runtime
+/// observation renewal (production patrols 417/418). The commit must release
+/// the permit and the Node write lock across the seal and re-acquire and
+/// re-validate before the durable commit; an independent observer must then be
+/// able to acquire the permit while the seal is in flight, and the step must
+/// still commit exactly once.
+#[cfg(feature = "test-support")]
+#[test]
+fn s1_prepare_releases_the_installation_permit_across_cas_sealing() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Condvar, Mutex};
+    use shenko_types::installation::InstallationDomain;
+
+    let fixture = s1_attention_fixture()?;
+    let agent = fixture.head.agent_id;
+    let dir = fixture.dir.clone();
+
+    #[derive(Default, PartialEq)]
+    enum SealState {
+        #[default]
+        Idle,
+        Sealing,
+        Released,
+    }
+    struct SealGate {
+        state: Mutex<SealState>,
+        cv: Condvar,
+    }
+    let gate = Arc::new(SealGate {
+        state: Mutex::new(SealState::default()),
+        cv: Condvar::new(),
+    });
+
+    // Hold only the first seal (the prepared transition) open; the admission
+    // payload seal and any materialization proceed immediately.
+    let once = Arc::new(AtomicBool::new(false));
+    let hook_once = Arc::clone(&once);
+    let hook_gate = Arc::clone(&gate);
+    shenko_store::test_support::set_cas_seal_hook(Some(Arc::new(move || {
+        if hook_once.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let mut state = hook_gate.state.lock().unwrap();
+        *state = SealState::Sealing;
+        hook_gate.cv.notify_all();
+        while *state == SealState::Sealing {
+            state = hook_gate.cv.wait(state).unwrap();
+        }
+    })));
+
+    let observed = Arc::new(AtomicBool::new(false));
+    let observed_flag = Arc::clone(&observed);
+    let watcher_gate = Arc::clone(&gate);
+    let watcher = std::thread::spawn(move || -> Result<()> {
+        // The same physical permit the Store mutation arms.
+        let observer = InstallationDomain::for_store(&dir.join("shenko.db"), &dir.join("cas"))?
+            .context("fixture store must be an installed database")?;
+        let mut state = watcher_gate.state.lock().unwrap();
+        while *state != SealState::Sealing {
+            state = watcher_gate.cv.wait(state).unwrap();
+        }
+        // The commit thread is inside the seal: the permit must be acquirable
+        // for the bounded renewal, not held across the cold-storage wait.
+        if observer.try_acquire()?.is_some() {
+            observed_flag.store(true, Ordering::SeqCst);
+        }
+        *state = SealState::Released;
+        watcher_gate.cv.notify_all();
+        Ok(())
+    });
+
+    let result = fixture.store.commit_step_and_advance_head(&fixture.step, &fixture.head, fixture.next);
+    shenko_store::test_support::set_cas_seal_hook(None);
+    watcher.join().expect("permit observer panicked")?;
+    result?;
+    assert!(observed.load(Ordering::SeqCst),
+        "the installation permit must be acquirable while the S1 seal is in flight");
+    assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1,
+        "the step must commit exactly once despite the suspended reservation");
+    Ok(())
+}

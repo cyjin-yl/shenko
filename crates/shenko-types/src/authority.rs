@@ -146,6 +146,17 @@ pub trait CommitAuthorityProvider: Send + Sync {
         let source = self.acquire(grant)?;
         Ok(Box::new(InstalledAuthorityGuard { source, permit }))
     }
+
+    /// Re-acquire a suspended installed reservation while the caller still
+    /// holds its Store writer connection. Unlike `acquire_installed`, an
+    /// adapter must not read the Store here (that would deadlock on the held
+    /// connection); the caller re-validates the stamp against its transaction.
+    /// Defaults to `acquire_installed`.
+    fn acquire_installed_resumed(&self, grant: Option<&CommitAuthorityGrant>,
+        permit: crate::installation::InstallationPermit)
+        -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+        self.acquire_installed(grant, permit)
+    }
 }
 
 pub fn authority_fenced(reason: impl Into<String>) -> ShenkoError {
