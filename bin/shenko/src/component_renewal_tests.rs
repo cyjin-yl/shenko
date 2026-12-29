@@ -24,13 +24,10 @@ fn observation(conn: &Connection) -> rusqlite::Result<String> {
     conn.query_row("SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))
 }
 
-#[tokio::test]
-async fn short_writer_releases_and_original_heartbeat_renews() -> Result<()> {
-    let (_fixture, mut node, writer) = Fixture::new()?;
-    let id = EntityId::new();
-    let observed = node.advertise_component_runtime(id, None)?;
-    writer.execute_batch("BEGIN IMMEDIATE")?;
-    let before = observation(&writer)?;
+async fn renew_after_retry(
+    node: Node, observed: Instant, id: EntityId, reader: &Connection, release: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let before = observation(reader)?;
     let runtime = CancellationToken::new();
     let (attempt, mut started) = tokio::sync::mpsc::unbounded_channel();
     let heartbeat = spawn_heartbeat(node, observed, id, runtime.child_token(), runtime.clone(), move || {
@@ -41,9 +38,8 @@ async fn short_writer_releases_and_original_heartbeat_renews() -> Result<()> {
         // 第二次尝试证明第一次已在持锁期间返回，且确实经过退避。
         started.recv().await.context("first renewal missing")?;
         started.recv().await.context("retry missing")?;
-        ensure!(observed.elapsed() >= Duration::from_secs(1));
-        writer.execute_batch("ROLLBACK")?;
-        while observation(&writer)? == before {
+        release()?;
+        while observation(reader)? == before {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok::<_, anyhow::Error>(())
@@ -52,6 +48,32 @@ async fn short_writer_releases_and_original_heartbeat_renews() -> Result<()> {
     runtime.cancel();
     heartbeat.await??;
     Ok(())
+}
+
+#[tokio::test]
+async fn short_writer_releases_and_original_heartbeat_renews() -> Result<()> {
+    let (_fixture, mut node, writer) = Fixture::new()?;
+    let id = EntityId::new();
+    let observed = node.advertise_component_runtime(id, None)?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    renew_after_retry(node, observed, id, &writer, || {
+        ensure!(observed.elapsed() >= Duration::from_secs(1));
+        writer.execute_batch("ROLLBACK")?;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn permit_released_with_less_than_one_second_left_can_still_renew() -> Result<()> {
+    let (fixture, mut node, reader) = Fixture::new()?;
+    let id = EntityId::new();
+    node.advertise_component_runtime(id, None)?;
+    let permit = InstallationDomain::open(&fixture.0)?.acquire()?;
+    let deadline = Instant::now() + Duration::from_millis(900);
+    renew_after_retry(node, deadline - COMPONENT_RENEWAL_WINDOW, id, &reader, || {
+        drop(permit);
+        Ok(())
+    }).await
 }
 
 #[tokio::test]
