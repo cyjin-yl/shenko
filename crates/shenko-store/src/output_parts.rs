@@ -219,6 +219,7 @@ impl Store {
                 && stored.attempt == part.attempt_id.to_string() && stored.revision == part.part_revision
                 && (stored.terminal != 0) == part.terminal {
                 let seq = stored.commit_seq;
+                let _commit_guard = self.ledger.release_permit_for_commit();
                 tx.commit().map_err(storage_error)?;
                 return Ok(OutputPartAdmission::Replayed(CommitRef::new(
                     self.ledger.ledger_id(),
@@ -253,6 +254,9 @@ impl Store {
         .map_err(storage_error)?;
         let commit = CommitRef::new(self.ledger.ledger_id(), commit_seq);
         self.record_subject_commit(&tx, commit, 1)?;
+        // Release the exclusive installation permit while SQLite finishes this
+        // durable commit so the bounded renewal is not blocked behind the fsync.
+        let _commit_guard = self.ledger.release_permit_for_commit();
         tx.commit().map_err(storage_error)?;
         Ok(OutputPartAdmission::Appended(commit))
     }
@@ -517,6 +521,10 @@ impl Store {
                     request.to_string(), attempt.to_string(), stream.to_string(), seq,
                     text, commit.0 as i64]).map_err(storage_error)?;
             self.record_subject_commit(&tx, CommitRef::new(self.ledger.ledger_id(), commit), 1)?;
+            // Release the exclusive installation permit while SQLite finishes
+            // this durable commit; the bounded renewal can then acquire it
+            // instead of blocking behind the fsync for the whole window.
+            let _commit_guard = self.ledger.release_permit_for_commit();
             tx.commit().map_err(storage_error)
         }, |err| matches!(err, ShenkoError::Storage(_)))
     }
