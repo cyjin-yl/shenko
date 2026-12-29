@@ -95,6 +95,7 @@ fn spawn_heartbeat(
     // 在 spawn 前取得守卫，即使任务从未被轮询也要撤销运行。观测过期本身不会撤销执行权。
     let stop_runtime_on_exit = runtime.clone().drop_guard();
     let renew = async move {
+        let mut next_warning = observed;
         while !stop.is_cancelled() {
             let deadline = observed + COMPONENT_RENEWAL_WINDOW;
             ensure!(Instant::now() < deadline, "runtime observation renewal deadline elapsed");
@@ -123,9 +124,19 @@ fn spawn_heartbeat(
                     (Duration::from_secs(5), None)
                 }
                 Err(error) if shenko_node::node_contention(&error) && Instant::now() < deadline => {
-                    tracing::warn!(error = format!("{error:#}"), since_renewal_ms = observed.elapsed().as_millis(),
-                        "runtime observation met Node contention; retrying within its freshness window");
-                    (Duration::from_secs(1), Some(error))
+                    if Instant::now() >= next_warning {
+                        tracing::warn!(error = format!("{error:#}"), since_renewal_ms = observed.elapsed().as_millis(),
+                            "runtime observation met Node contention; retrying within its freshness window");
+                        next_warning = Instant::now() + Duration::from_secs(1);
+                    }
+                    // 安装锁只探测一次就返回，按秒重试会错过写入之间的空隙。
+                    // SQLite 已在 busy_timeout 内等待，仍按原间隔退避。
+                    let pause = if error.is::<shenko_node::NodeBusy>() {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_secs(1)
+                    };
+                    (pause, Some(error))
                 }
                 Err(error) => return Err(error.context("runtime observation could not be renewed")),
             };
