@@ -84,6 +84,17 @@ async fn join_stopped_selection(selection: tokio::task::JoinHandle<Result<Select
     }
 }
 
+// The commit and the local permit queue already spend part of the
+// observation cadence. Only SQLite busy gets a full post-attempt backoff.
+fn renewal_wake(observed: Instant, attempted: Instant, finished: Instant, contention: Option<&anyhow::Error>) -> Instant {
+    let wake = match contention {
+        None => observed + Duration::from_secs(5),
+        Some(error) if error.is::<shenko_node::NodeBusy>() => attempted + Duration::from_millis(100),
+        Some(_) => finished + Duration::from_secs(1),
+    };
+    wake.min(observed + COMPONENT_RENEWAL_WINDOW)
+}
+
 fn spawn_heartbeat(
     mut node: Node,
     mut observed: Instant,
@@ -94,10 +105,13 @@ fn spawn_heartbeat(
 ) -> tokio::task::JoinHandle<Result<()>> {
     // 在 spawn 前取得守卫，即使任务从未被轮询也要撤销运行。观测过期本身不会撤销执行权。
     let stop_runtime_on_exit = runtime.clone().drop_guard();
+    let cancel_on_drop = stop.clone().drop_guard();
     let renew = async move {
+        let mut next_warning = observed;
         while !stop.is_cancelled() {
             let deadline = observed + COMPONENT_RENEWAL_WINDOW;
-            ensure!(Instant::now() < deadline, "runtime observation renewal deadline elapsed");
+            let attempted = Instant::now();
+            ensure!(attempted < deadline, "runtime observation renewal deadline elapsed");
             let candidate = candidate.clone();
             let mut task = tokio::task::spawn_blocking(move || {
                 let _phase = shenko_store::timing::Phase::new("node.renew");
@@ -116,51 +130,53 @@ fn spawn_heartbeat(
             };
             let (connection, renewal) = joined.context("runtime observation task failed")?;
             node = connection;
-            let (pause, contention) = match renewal {
+            let contention = match renewal {
                 Ok(at) => {
                     ensure!(Instant::now() < deadline, "runtime observation renewal completed too late");
                     observed = at;
-                    (Duration::from_secs(5), None)
+                    None
                 }
                 Err(error) if shenko_node::node_contention(&error) && Instant::now() < deadline => {
-                    tracing::warn!(error = format!("{error:#}"), since_renewal_ms = observed.elapsed().as_millis(),
-                        "runtime observation met Node contention; retrying within its freshness window");
-                    (Duration::from_secs(1), Some(error))
+                    if Instant::now() >= next_warning {
+                        tracing::warn!(error = format!("{error:#}"), since_renewal_ms = observed.elapsed().as_millis(),
+                            "runtime observation met Node contention; retrying within its freshness window");
+                        next_warning = Instant::now() + Duration::from_secs(1);
+                    }
+                    Some(error)
                 }
                 Err(error) => return Err(error.context("runtime observation could not be renewed")),
             };
-            if let Some(error) = contention {
-                let wake = (Instant::now() + pause).min(observed + COMPONENT_RENEWAL_WINDOW);
+            let now = Instant::now();
+            let wake = renewal_wake(observed, attempted, now, contention.as_ref());
+            if wake > now {
                 tokio::select! {
                     _ = stop.cancelled() => break,
                     _ = tokio::time::sleep_until(wake.into()) => {},
                 }
-                if Instant::now() >= deadline {
-                    return Err(error.context("runtime observation could not be renewed before deadline"));
-                }
-            } else {
-                // A successful renewal's commit may itself be slow; never
-                // sleep into the deadline it just approached. Retry
-                // immediately with the remaining budget instead.
-                let next = Instant::now() + pause;
-                if next < observed + COMPONENT_RENEWAL_WINDOW {
-                    tokio::select! {
-                        _ = stop.cancelled() => break,
-                        _ = tokio::time::sleep_until(next.into()) => {},
-                    }
-                }
+            }
+            if let Some(error) = contention && Instant::now() >= deadline {
+                return Err(error.context("runtime observation could not be renewed before deadline"));
             }
         }
         Ok(())
     };
-    tokio::spawn(async move {
-        let result: Result<()> = renew.await;
+    // The host can spend an entire freshness window on synchronous history
+    // reads. Drive this one timer independently, including the watchdog for
+    // the one in-flight SQLite call. Never detach that call on timeout.
+    let observer = tokio::task::spawn_blocking(move || {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_time().max_blocking_threads(1).thread_name("shenko-renew-io")
+            .build()?.block_on(renew);
         drop(stop_runtime_on_exit);
         match &result {
             Ok(()) => tracing::info!(%runtime_id, "runtime observation worker returned"),
             Err(error) => tracing::error!(%runtime_id, error = format!("{error:#}"), "runtime observation worker returned"),
         }
         result
+    });
+    tokio::spawn(async move {
+        let _cancel_on_drop = cancel_on_drop;
+        observer.await.context("runtime observation clock failed")?
     })
 }
 

@@ -24,13 +24,10 @@ fn observation(conn: &Connection) -> rusqlite::Result<String> {
     conn.query_row("SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))
 }
 
-#[tokio::test]
-async fn short_writer_releases_and_original_heartbeat_renews() -> Result<()> {
-    let (_fixture, mut node, writer) = Fixture::new()?;
-    let id = EntityId::new();
-    let observed = node.advertise_component_runtime(id, None)?;
-    writer.execute_batch("BEGIN IMMEDIATE")?;
-    let before = observation(&writer)?;
+async fn renew_after_retry(
+    node: Node, observed: Instant, id: EntityId, reader: &Connection, release: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let before = observation(reader)?;
     let runtime = CancellationToken::new();
     let (attempt, mut started) = tokio::sync::mpsc::unbounded_channel();
     let heartbeat = spawn_heartbeat(node, observed, id, runtime.child_token(), runtime.clone(), move || {
@@ -41,9 +38,8 @@ async fn short_writer_releases_and_original_heartbeat_renews() -> Result<()> {
         // 第二次尝试证明第一次已在持锁期间返回，且确实经过退避。
         started.recv().await.context("first renewal missing")?;
         started.recv().await.context("retry missing")?;
-        ensure!(observed.elapsed() >= Duration::from_secs(1));
-        writer.execute_batch("ROLLBACK")?;
-        while observation(&writer)? == before {
+        release()?;
+        while observation(reader)? == before {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         Ok::<_, anyhow::Error>(())
@@ -52,6 +48,53 @@ async fn short_writer_releases_and_original_heartbeat_renews() -> Result<()> {
     runtime.cancel();
     heartbeat.await??;
     Ok(())
+}
+
+#[tokio::test]
+async fn renewal_retries_while_the_host_cannot_poll_timers() -> Result<()> {
+    let (_fixture, mut node, writer) = Fixture::new()?;
+    let id = EntityId::new();
+    let at = node.advertise_component_runtime(id, None)?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    let runtime = CancellationToken::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let heartbeat = spawn_heartbeat(node, at, id, runtime.child_token(), runtime.clone(), move || {
+        let _ = tx.send(());
+        None
+    });
+    // Keep the only host thread busy across a real busy timeout and backoff.
+    let retry = (0..2).try_for_each(|_| rx.recv_timeout(Duration::from_secs(4)));
+    writer.execute_batch("ROLLBACK")?;
+    runtime.cancel();
+    heartbeat.await??;
+    retry.context("renewal waited for the host event loop")?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn short_writer_releases_and_original_heartbeat_renews() -> Result<()> {
+    let (_fixture, mut node, writer) = Fixture::new()?;
+    let id = EntityId::new();
+    let observed = node.advertise_component_runtime(id, None)?;
+    writer.execute_batch("BEGIN IMMEDIATE")?;
+    renew_after_retry(node, observed, id, &writer, || {
+        ensure!(observed.elapsed() >= Duration::from_secs(1));
+        writer.execute_batch("ROLLBACK")?;
+        Ok(())
+    }).await
+}
+
+#[tokio::test]
+async fn permit_released_with_less_than_one_second_left_can_still_renew() -> Result<()> {
+    let (fixture, mut node, reader) = Fixture::new()?;
+    let id = EntityId::new();
+    node.advertise_component_runtime(id, None)?;
+    let permit = InstallationDomain::open(&fixture.0)?.acquire()?;
+    let deadline = Instant::now() + Duration::from_millis(900);
+    renew_after_retry(node, deadline - COMPONENT_RENEWAL_WINDOW, id, &reader, || {
+        drop(permit);
+        Ok(())
+    }).await
 }
 
 #[tokio::test]
@@ -100,5 +143,25 @@ async fn permit_contention_cannot_extend_budget_or_revive_replaced_owner() -> Re
         .expect_err("superseded runtime");
     assert!(failure.is::<ComponentUnavailable>() && runtime.is_cancelled(), "{failure:#}");
     assert_eq!(observation(&reader)?, replacement);
+    Ok(())
+}
+
+#[test]
+fn queued_permit_and_slow_commit_do_not_pay_the_wait_twice() -> Result<()> {
+    let (fixture, mut node, _reader) = Fixture::new()?;
+    let id = EntityId::new();
+    let observed = node.advertise_component_runtime(id, None)?;
+    let _permit = InstallationDomain::open(&fixture.0)?.acquire()?;
+    let busy = node.refresh_component_runtime(id, None, observed + COMPONENT_RENEWAL_WINDOW, |_| ())
+        .expect_err("the installation is held");
+    assert!(busy.is::<shenko_node::NodeBusy>());
+    let start = observed + Duration::from_secs(5);
+    let queued = start + Duration::from_millis(250);
+    assert!(renewal_wake(observed, start, queued, Some(&busy)) <= queued);
+    assert_eq!(renewal_wake(observed, start, start, Some(&busy)), start + Duration::from_millis(100));
+    assert_eq!(renewal_wake(observed, observed, observed + Duration::from_secs(3), None), start);
+    let deadline = observed + COMPONENT_RENEWAL_WINDOW;
+    let late = deadline - Duration::from_millis(25);
+    assert_eq!(renewal_wake(observed, late, late, Some(&busy)), deadline);
     Ok(())
 }

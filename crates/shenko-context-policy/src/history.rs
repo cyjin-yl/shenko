@@ -947,6 +947,28 @@ pub fn bounded_excerpt(text: &str, max_chars: usize) -> String {
     out
 }
 
+/// Keep the destination message distinct from both the conversation and the
+/// text of a send call. The caller supplies the execution status separately.
+pub fn outbound_excerpt(args_json: &str, max_chars: usize) -> String {
+    let Ok(args) = serde_json::from_str::<serde_json::Value>(args_json) else {
+        return bounded_excerpt(args_json, max_chars);
+    };
+    let Some(body) = args["text"].as_str() else {
+        return bounded_excerpt(args_json, max_chars);
+    };
+    let mut references = Vec::new();
+    if let Some(id) = args["reply_to_message_id"].as_str().filter(|id| !id.is_empty()) {
+        references.push(format!("reply_to_message_id={id}"));
+    }
+    if args["mention_all"].as_bool() == Some(true) {
+        references.push("mention_all=true".to_owned());
+    }
+    if references.is_empty() {
+        return bounded_excerpt(body, max_chars);
+    }
+    bounded_excerpt(&format!("[{}] {body}", references.join(" ")), max_chars)
+}
+
 /// Configuration for the opt-in compaction handoff digest attached to dropped
 /// pointer ranges by strategies that enable it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -965,14 +987,15 @@ impl Default for HandoffDigestConfig {
             max_conversations: 6,
             max_remembers: 6,
             max_tasks: 6,
-            max_excerpt_chars: 110,
+            // Include the event, speaker and message reference before the body.
+            max_excerpt_chars: 200,
         }
     }
 }
 
 /// Build a compact, truthful, purely structural handoff digest for a slice of
 /// dropped history items:
-/// - recently active conversations (latest user input + latest outbound reply & status),
+/// - recently active conversations (recent inputs and send attempts, never inferred pairs),
 /// - recently committed `remember` tool calls (with truthful status & text snippet),
 /// - recently completed/failed/cancelled/unknown delegations/tasks (never turning
 ///   failures or unknowns into success).
@@ -989,8 +1012,8 @@ pub fn compaction_handoff_digest(
     struct ConvSummary<'a> {
         key: &'a str,
         latest_seq: u64,
-        last_user: Option<(u64, String)>,
-        last_reply: Option<(u64, CallStatus, String)>,
+        inputs: [Option<&'a HistoryItem>; 2],
+        send: Option<&'a HistoryItem>,
     }
     let mut convs: HashMap<&str, ConvSummary<'_>> = HashMap::new();
     let mut remembers: Vec<(u64, CallStatus, String)> = Vec::new();
@@ -1001,21 +1024,15 @@ pub fn compaction_handoff_digest(
             let entry = convs.entry(key).or_insert_with(|| ConvSummary {
                 key,
                 latest_seq: item.at.seq,
-                last_user: None,
-                last_reply: None,
+                inputs: [None, None],
+                send: None,
             });
             entry.latest_seq = entry.latest_seq.max(item.at.seq);
             match &item.kind {
-                ItemKind::User => {
-                    entry.last_user = Some((item.at.seq, bounded_excerpt(&item.text, config.max_excerpt_chars)));
-                }
-                ItemKind::ToolCall { tool, status, .. } if tool.starts_with("send_") => {
-                    let body = serde_json::from_str::<serde_json::Value>(&item.text)
-                        .ok()
-                        .and_then(|v| v.get("text").and_then(serde_json::Value::as_str).map(str::to_owned))
-                        .unwrap_or_else(|| item.text.clone());
-                    entry.last_reply = Some((item.at.seq, *status, bounded_excerpt(&body, config.max_excerpt_chars)));
-                }
+                // An intervening speaker can make the most recent input
+                // unrelated to the send. Keep the events as separate facts.
+                ItemKind::User => entry.inputs = [entry.inputs[1], Some(item)],
+                ItemKind::ToolCall { tool, .. } if tool.starts_with("send_") => entry.send = Some(item),
                 _ => {}
             }
         }
@@ -1054,18 +1071,22 @@ pub fn compaction_handoff_digest(
     let mut lines = Vec::new();
     lines.push("compacted handoff digest (lossy index of dropped range; read full raw events via history.query by seq or event_id):".to_string());
     if !conv_list.is_empty() {
-        lines.push("recent conversations:".to_string());
+        lines.push("recent conversations (independent events by sequence, only explicit references link messages):".to_string());
         for conv in conv_list {
             let label = conversation_display_label(conv.key);
-            let mut parts = Vec::new();
-            if let Some((seq, text)) = conv.last_user {
-                parts.push(format!("user@{seq}: {text}"));
-            }
-            if let Some((seq, status, text)) = conv.last_reply {
-                parts.push(format!("reply@{seq}({status:?}): {text}"));
-            }
-            if !parts.is_empty() {
-                lines.push(format!("- {label}: {}", parts.join(" | ")));
+            let mut events = [conv.inputs[0], conv.inputs[1], conv.send];
+            events.sort_by_key(|event| event.map(|item| item.at.seq));
+            for item in events.into_iter().flatten() {
+                let seq = item.at.seq;
+                match &item.kind {
+                    ItemKind::User => lines.push(format!(
+                        "- {label} user@{seq}: {}", bounded_excerpt(&item.text, config.max_excerpt_chars)
+                    )),
+                    ItemKind::ToolCall { status, .. } => lines.push(format!(
+                        "- {label} outbound@{seq}({status:?}): {}", outbound_excerpt(&item.text, config.max_excerpt_chars)
+                    )),
+                    _ => {}
+                }
             }
         }
     }
@@ -1102,6 +1123,32 @@ pub fn compaction_handoff_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handoff_distinguishes_interleaved_speakers_and_outbound_references() {
+        let history = MemoryHistory::new();
+        let group = Some("send_test:group:7".to_string());
+        for (sender, id, body) in [(20001, 901, "周五出发"), (20002, 902, "今天下雨")] {
+            let text = format!(
+                "[event {}] [同名 · 发言人 QQ {sender} · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · message_id={id} · 群 7] {body}",
+                EntityId::new()
+            );
+            history.append_in_conversation(ItemKind::User, text, 50, group.clone());
+        }
+        history.append_in_conversation(ItemKind::ToolCall {
+            call_id: "send".into(), tool: "send_test".into(), args_ref: "args".into(),
+            status: CallStatus::Unknown,
+        }, r#"{"text":"一路顺利","reply_to_message_id":"901","mention_all":true}"#, 30, group);
+        let raw = history.snapshot();
+        let digest = compaction_handoff_digest(&raw, &HandoffDigestConfig::default()).unwrap();
+        let lines: Vec<_> = digest.lines().filter(|line| line.starts_with("- group:7 ")).collect();
+        assert_eq!(lines.len(), 3, "{digest}");
+        assert!(lines[0].contains("20001") && lines[0].ends_with("message_id=901 · 群 7] 周五出发"));
+        assert!(lines[1].contains("20002") && lines[1].ends_with("message_id=902 · 群 7] 今天下雨"));
+        assert_eq!(lines[2], "- group:7 outbound@2(Unknown): [reply_to_message_id=901 mention_all=true] 一路顺利");
+        assert_eq!(outbound_excerpt(r#"{"text":"@20002 早"}"#, 20), "@20002 早");
+        assert_eq!(outbound_excerpt("旧记录", 2), "旧记…");
+    }
 
     #[test]
     fn ledger_status_never_reads_as_settled_while_uncertain() {

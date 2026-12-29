@@ -142,35 +142,24 @@ fn manifest_artifact(manifest: &PolicyManifest) -> Result<(Vec<u8>, Digest)> {
 /// strategy whose record does not exist yet is reported as absent, which is
 /// different from "installed but disabled".
 pub fn installed_policies(node: &Node) -> Result<Vec<InstalledPolicy>> {
-    let exports = node.export_installation_units()?;
     let mut result = Vec::new();
     for entry in catalog() {
         let manifest = (entry.manifest)();
         let unit = unit_id(entry.id);
-        let existing = exports.iter().find(|export| export.root_unit_id == unit);
-        let (enabled, revision, config) = match existing {
-            None => (false, String::new(), entry.default_config.clone()),
-            Some(export) => {
-                let config = export
-                    .packages
-                    .first()
-                    .map(|package| package.unit.config.clone())
-                    .unwrap_or_else(|| entry.default_config.clone());
-                (
-                    export.enabled,
-                    export.root_revision.clone().unwrap_or_default(),
-                    config,
-                )
-            }
+        let (enabled, revision, artifact_digest, config) = match node.current_unit_config(&unit)? {
+            None => (false, String::new(), None, entry.default_config.clone()),
+            Some((current, config)) => (
+                current.enabled, current.revision, Some(current.artifact_digest), config,
+            ),
         };
         result.push(InstalledPolicy {
             id: entry.id.to_string(),
             unit_id: unit,
             revision,
-            artifact_digest: existing.and_then(|export| export.root_artifact_digest.clone()),
+            installed: artifact_digest.is_some(),
+            artifact_digest,
             default_config: entry.default_config,
             default_enabled: entry.default_enabled,
-            installed: existing.is_some(),
             enabled,
             manifest,
             config,

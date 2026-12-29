@@ -367,7 +367,7 @@ struct PublisherState {
     pending_bytes: usize,
     reasoning: String,
     reasoning_seq: u64,
-    reasoning_flushed_at: i64,
+    reasoning_first_at_ms: i64,
     /// Tool call events not yet shown to Inspect.
     tool_events: Vec<StreamEvent>,
     tools_shown_at: i64,
@@ -411,7 +411,7 @@ impl BoundedStreamPublisher {
                 pending_bytes: 0,
                 reasoning: String::new(),
                 reasoning_seq: 0,
-                reasoning_flushed_at: 0,
+                reasoning_first_at_ms: 0,
                 tool_events: Vec::new(),
                 tools_shown_at: 0,
                 public_text: String::new(),
@@ -462,13 +462,16 @@ impl BoundedStreamPublisher {
         state.last_at_ms = now_ms;
         if let Some(inspect) = self.public.as_ref().and_then(|sink| sink.inspect_stream_sink()) {
             if let StreamEvent::ReasoningDelta { text } = &event {
+                // 上一批同步提交的耗时不属于下一批。慢盘上若从上次
+                // 提交前计时，之后每个 token 都会立即触发一次提交。
+                if state.reasoning.is_empty() { state.reasoning_first_at_ms = now_ms; }
                 state.reasoning.push_str(text);
             }
             if state.reasoning_seq == 0 || !matches!(event, StreamEvent::ReasoningDelta { .. })
                 || state.reasoning.len() >= STREAM_MAX_BATCH_BYTES
-                || now_ms.saturating_sub(state.reasoning_flushed_at) >= STREAM_FLUSH_INTERVAL_MS as i64
+                || now_ms.saturating_sub(state.reasoning_first_at_ms) >= STREAM_FLUSH_INTERVAL_MS as i64
             {
-                self.flush_reasoning(inspect, &mut state, now_ms)?;
+                self.flush_reasoning(inspect, &mut state)?;
             }
             let delta = matches!(event, StreamEvent::ToolUseDelta { .. });
             if delta || matches!(event, StreamEvent::ToolUseStart { .. } | StreamEvent::ToolUseStop { .. }) {
@@ -502,15 +505,23 @@ impl BoundedStreamPublisher {
         Ok(())
     }
 
-    fn flush_reasoning(&self, sink: &dyn InspectStreamSink, state: &mut PublisherState, now_ms: i64)
+    fn flush_reasoning(&self, sink: &dyn InspectStreamSink, state: &mut PublisherState)
         -> Result<(), StreamSinkError>
     {
-        if !state.reasoning.is_empty() {
-            sink.append_reasoning(self.request_id, &self.identity, state.reasoning_seq, &state.reasoning)?;
-            state.reasoning.clear();
+        let mut sent = 0;
+        while sent < state.reasoning.len() {
+            let end = state.reasoning.floor_char_boundary(sent + STREAM_MAX_BATCH_BYTES);
+            if let Err(error) = sink.append_reasoning(
+                self.request_id, &self.identity, state.reasoning_seq, &state.reasoning[sent..end],
+            ) {
+                // 终态重试仍使用原序号，只保留未确认的部分。
+                state.reasoning.replace_range(..sent, "");
+                return Err(error);
+            }
             state.reasoning_seq += 1;
-            state.reasoning_flushed_at = now_ms;
+            sent = end;
         }
+        state.reasoning.clear();
         Ok(())
     }
 
@@ -617,7 +628,7 @@ impl BoundedStreamPublisher {
         let inspect_flush = self.public.as_ref().and_then(|sink| sink.inspect_stream_sink())
             .map(|sink| {
                 self.show_tool_events(sink, &mut state, now_ms);
-                self.flush_reasoning(sink, &mut state, now_ms)
+                self.flush_reasoning(sink, &mut state)
             }).transpose();
         state.terminal_sent = true;
         drop(state);
@@ -939,6 +950,57 @@ mod publisher_tests {
         publisher.finish(&TerminationEvidence::unknown(), STREAM_FLUSH_INTERVAL_MS as i64 + 20)?;
         assert_eq!(*sink.0.lock().expect("recorded chunks"),
             vec![(0, "字".repeat(STREAM_FLUSH_INTERVAL_MS as usize + 1)), (1, "\n[remember] 原文\n[env]\n\n".to_string())]);
+        Ok(())
+    }
+
+    #[derive(Default)]
+    struct Inspect(Mutex<Vec<(u64, String)>>);
+    impl PublicStreamSink for Inspect {
+        fn inspect_stream_sink(&self) -> Option<&dyn InspectStreamSink> { Some(self) }
+        fn publish_text(&self, _: &PublicTextChunk) -> Result<(), StreamSinkError> {
+            panic!("Inspect data reached public text")
+        }
+        fn publish_terminal(&self, _: EntityId, _: &TerminationEvidence) -> Result<(), StreamSinkError> { Ok(()) }
+    }
+    impl InspectStreamSink for Inspect {
+        fn append_reasoning(&self, _: EntityId, _: &StreamIdentity, seq: u64, text: &str) -> Result<(), StreamSinkError> {
+            self.0.lock().unwrap().push((seq, text.to_owned()));
+            Ok(())
+        }
+        fn show_tool_calls(&self, _: EntityId, _: &StreamIdentity, _: Vec<StreamEvent>) {}
+    }
+
+    #[test]
+    fn slow_inspect_writes_do_not_force_one_commit_per_token() -> Result<(), StreamSinkError> {
+        let inspect = Arc::new(Inspect::default());
+        let journal = Arc::new(Journal::default());
+        let publisher = BoundedStreamPublisher::new(
+            EntityId::new(), StreamIdentity::default(), Some(journal.clone()), Some(inspect.clone()));
+        for token in 0..9 {
+            // 每 25ms 一片，每次同步提交把下一片到达时的时钟推迟 1300ms。
+            let writes = inspect.0.lock().unwrap().len() as i64;
+            publisher.push(StreamEvent::ReasoningDelta { text: token.to_string() }, 25 * token + 1300 * writes)?;
+        }
+        assert_eq!(*inspect.0.lock().unwrap(), vec![(0, "0".to_owned()), (1, "12345".to_owned())]);
+        publisher.finish(&TerminationEvidence::unknown(), 2810)?;
+        assert_eq!(*inspect.0.lock().unwrap(), vec![(0, "0".to_owned()), (1, "12345".to_owned()), (2, "678".to_owned())]);
+        assert!(journal.0.lock().unwrap().is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_splits_oversized_utf8_and_flushes_the_tail_before_switching() -> Result<(), StreamSinkError> {
+        let inspect = Arc::new(Inspect::default());
+        let publisher = BoundedStreamPublisher::new(
+            EntityId::new(), StreamIdentity::default(), None, Some(inspect.clone()));
+        let text = "字".repeat(STREAM_MAX_BATCH_BYTES);
+        publisher.push(StreamEvent::ReasoningDelta { text: text.clone() }, 0)?;
+        publisher.push(StreamEvent::ReasoningDelta { text: "尾".into() }, 1)?;
+        publisher.push(StreamEvent::MessageStop { stop_reason: "stop".into() }, 2)?;
+        let chunks = inspect.0.lock().unwrap();
+        assert!(chunks.iter().enumerate().all(|(i, (seq, part))|
+            *seq == i as u64 && !part.is_empty() && part.len() <= STREAM_MAX_BATCH_BYTES));
+        assert_eq!(chunks.iter().map(|(_, part)| part.as_str()).collect::<String>(), text + "尾");
         Ok(())
     }
 

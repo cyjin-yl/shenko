@@ -2732,6 +2732,7 @@ fn window_compacted_through(window: &CommittedWindow) -> Option<u64> {
 async fn dispatch_context_collect(
     state: &SubjectLoopState,
     recovered: &[InboxEvent],
+    input_raw_event_ids: &[EntityId],
     hooks: Option<&HookSnapshot>,
 ) -> Vec<shenko_types::plugin_runtime::ContextContribution> {
     let Some(hooks) = hooks else {
@@ -2749,13 +2750,15 @@ async fn dispatch_context_collect(
         .and_then(|seq| u64::try_from(seq).ok());
     let selected_events = recovered
         .iter()
-        .map(|event| {
+        .zip(input_raw_event_ids)
+        .map(|(event, &raw_event_id)| {
             let preview = shenko_context_policy::bounded_excerpt(
                 &staged_message_text(&event.payload, &event.source, &state.channels),
                 240,
             );
             shenko_types::plugin_runtime::SelectedEventSummary {
                 event_id: event.event_id,
+                raw_event_id: Some(raw_event_id),
                 source: event.source.clone(),
                 conversation_key: shenko_context_policy::conversation_key_for_inbox_event(event),
                 text_preview: preview,
@@ -2874,7 +2877,7 @@ pub(super) async fn prepare_context_with_hooks(
 ) -> Result<Option<PreparedContextInput>, ShenkoError> {
     let decisions = resolve_cognition(hooks).await;
     let staged = observe_wait_and_stage_inputs(state, events, &decisions)?;
-    let hook_contributions = dispatch_context_collect(state, &staged.0, hooks).await;
+    let hook_contributions = dispatch_context_collect(state, &staged.0, &staged.1, hooks).await;
     prepare_context_inner(state, staged, &decisions, &hook_contributions)
 }
 

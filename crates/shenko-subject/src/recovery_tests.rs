@@ -31,6 +31,24 @@ mod subject_attachment_tests;
 #[path = "s0_memory_tests.rs"]
 mod s0_memory_tests;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn subject_write_leaves_the_runtime_timer_running() {
+    use std::time::Duration;
+
+    // 与真实 subject 一样，在 worker 上执行同步写入。若占住唯一的
+    // worker，定时任务只能在 recv_timeout 超时之后运行。
+    tokio::spawn(async {
+        let (signal, tick) = std::sync::mpsc::channel();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = signal.send(());
+        });
+        let result = super::blocking_subject_write(|| tick.recv_timeout(Duration::from_secs(3)));
+        timer.await.unwrap();
+        result.expect("runtime timer starved during a synchronous subject write");
+    }).await.unwrap();
+}
+
 fn fixture() -> (PathBuf, Arc<Store>, EntityId) {
     let dir = std::env::temp_dir().join(format!("shenko-recovery-{}", EntityId::new()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -12658,6 +12676,13 @@ async fn context_collect_hook_contributions_merge_seal_and_withdraw_on_s0() {
                 return Ok(HookResult::NoChange);
             };
             let req: ContextCollectRequest = serde_json::from_value(value.clone())?;
+            for selected in &req.selected_events {
+                let raw_id = selected.raw_event_id.expect("a staged history row");
+                assert_ne!(selected.event_id, raw_id);
+                let row = self.store.branch_history_event(req.scope_id, raw_id)?.unwrap();
+                let data: serde_json::Value = serde_json::from_str(&row.data)?;
+                assert_eq!(data["inbox_event"]["event_id"], serde_json::json!(selected.event_id));
+            }
             let text = format!("[hook continuity step={}] events={}", req.step_no, req.selected_events.len());
             let bytes = ContributionPayload::seal(&text)?;
             let sealed = self.store.cas.seal_object(

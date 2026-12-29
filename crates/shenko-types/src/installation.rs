@@ -9,6 +9,8 @@ use std::{
     fs::{File, OpenOptions},
     io,
     path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex},
+    time::Instant,
 };
 
 pub const MUTATION_LOCK_FILENAME: &str = ".shenko-installation-mutation.lock";
@@ -17,6 +19,51 @@ pub const MUTATION_LOCK_FILENAME: &str = ".shenko-installation-mutation.lock";
 struct FileIdentity {
     volume: u64,
     file: u64,
+}
+
+// File locks exclude other processes but do not queue a nonblocking
+// observer. Keep one turn per local caller until its actual file unlock.
+// No filesystem call runs under this mutex. Tickets exist only while in use.
+static TURNS: Mutex<Vec<Arc<FileIdentity>>> = Mutex::new(Vec::new());
+static RELEASED: Condvar = Condvar::new();
+
+#[derive(Debug)]
+struct LocalTurn(Arc<FileIdentity>);
+
+impl LocalTurn {
+    fn take(root: FileIdentity, deadline: Option<Instant>) -> Option<Self> {
+        let mut queue = TURNS.lock().unwrap_or_else(|err| err.into_inner());
+        let ticket = Arc::new(root);
+        let first = |q: &[Arc<FileIdentity>]| q.iter().position(|id| **id == root);
+        let waiting = |q: &mut Vec<Arc<FileIdentity>>| {
+            first(q).is_some_and(|head| !Arc::ptr_eq(&q[head], &ticket))
+        };
+        if let Some(end) = deadline && let Some(head) = first(&queue) {
+            // Only the bounded observation waits ahead of queued writers.
+            // The current holder is never displaced.
+            let remaining = end.checked_duration_since(Instant::now())?;
+            queue.insert(head + 1, ticket.clone());
+            let (mut queue, timeout) = RELEASED.wait_timeout_while(queue, remaining, waiting)
+                .unwrap_or_else(|err| err.into_inner());
+            if timeout.timed_out() || Instant::now() >= end {
+                queue.retain(|id| !Arc::ptr_eq(id, &ticket));
+                RELEASED.notify_all();
+                return None;
+            }
+        } else {
+            queue.push(ticket.clone());
+            drop(RELEASED.wait_while(queue, waiting).unwrap_or_else(|err| err.into_inner()));
+        }
+        Some(Self(ticket))
+    }
+}
+
+impl Drop for LocalTurn {
+    fn drop(&mut self) {
+        let mut queue = TURNS.lock().unwrap_or_else(|err| err.into_inner());
+        queue.retain(|id| !Arc::ptr_eq(id, &self.0));
+        if !queue.is_empty() { RELEASED.notify_all(); }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +78,8 @@ pub struct InstallationDomain {
 pub struct InstallationPermit {
     domain: InstallationDomain,
     file: File,
+    // Field order releases the descriptor before handing on its local turn.
+    _turn: LocalTurn,
 }
 
 impl InstallationDomain {
@@ -96,9 +145,16 @@ impl InstallationDomain {
 
     /// 仅锁竞争返回 None。文件或安装身份校验失败必须直接传给调用方。
     pub fn try_acquire(&self) -> io::Result<Option<InstallationPermit>> {
+        self.try_acquire_until(Instant::now())
+    }
+
+    /// Wait only for the local turn. An external holder still returns busy
+    /// immediately; never put a deadline-bound caller in a blocking file lock.
+    pub fn try_acquire_until(&self, deadline: Instant) -> io::Result<Option<InstallationPermit>> {
         let file = self.lock_file()?;
+        let Some(turn) = LocalTurn::take(self.identity, Some(deadline)) else { return Ok(None) };
         match file.try_lock() {
-            Ok(()) => self.checked_permit(file).map(Some),
+            Ok(()) => self.checked_permit(file, turn).map(Some),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(error)) => Err(error),
         }
@@ -106,6 +162,8 @@ impl InstallationDomain {
 
     pub fn acquire(&self) -> io::Result<InstallationPermit> {
         let file = self.lock_file()?;
+        let turn = LocalTurn::take(self.identity, None)
+            .ok_or_else(|| io::Error::other("installation queue closed without granting a turn"))?;
         // std owns the platform implementation: flock on Unix and a real
         // LockFileEx reservation on Windows. Unsupported backends return an
         // error; no platform receives an unlocked successful capability.
@@ -116,13 +174,14 @@ impl InstallationDomain {
                 Err(error) => return Err(error),
             }
         }
-        self.checked_permit(file)
+        self.checked_permit(file, turn)
     }
 
-    fn checked_permit(&self, file: File) -> io::Result<InstallationPermit> {
+    fn checked_permit(&self, file: File, turn: LocalTurn) -> io::Result<InstallationPermit> {
         let permit = InstallationPermit {
             domain: self.clone(),
             file,
+            _turn: turn,
         };
         permit.validate(self)?;
         Ok(permit)
@@ -294,4 +353,45 @@ fn is_reparse(_file: &File) -> io::Result<bool> {
         io::ErrorKind::Unsupported,
         "physical installation identity unavailable on this platform",
     ))
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn bounded_observer_gets_next_turn_without_displacing_a_writer() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let root = std::env::temp_dir().join(format!("shenko-turn-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let domain = InstallationDomain::open(&root).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let queued = |count| {
+        while TURNS.lock().unwrap().iter().filter(|id| ***id == domain.identity).count() < count {
+            assert!(Instant::now() < deadline, "writer failed to queue");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    thread::scope(|scope| {
+        let held = domain.acquire().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let writer = tx.clone();
+        let other = InstallationDomain::open(&root).unwrap();
+        scope.spawn(move || {
+            let _permit = other.acquire().unwrap();
+            writer.send("writer").unwrap();
+        });
+        queued(2);
+        assert!(domain.try_acquire_until(Instant::now() + Duration::from_millis(10)).unwrap().is_none());
+        let observer = InstallationDomain::open(&root).unwrap();
+        scope.spawn(move || {
+            let _permit = observer.try_acquire_until(deadline).unwrap().expect("observer starved");
+            tx.send("observer").unwrap();
+        });
+        queued(3);
+        assert!(rx.try_recv().is_err());
+        drop(held);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "observer");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "writer");
+    });
+    assert!(domain.try_acquire().unwrap().is_some());
+    std::fs::remove_dir_all(root).unwrap();
 }

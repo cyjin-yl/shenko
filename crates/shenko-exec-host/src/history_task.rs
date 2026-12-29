@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use shenko_store::{SessionEventFilter, Store, StoredSessionEvent};
 use shenko_kernel::task::{NativeTaskDescriptor, NativeTaskHandler, NativeTaskInvocation, ShellCommand};
 use shenko_types::{
+    channel::ChannelEnvelope,
     commit::CommitRef,
     effect::{
         CheckpointContract, EffectContract, EffectContractBuilder, GuaranteeBasis,
@@ -95,6 +96,8 @@ struct FrozenInput {
     query: FrozenQuery,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     head_commit_seq: Option<LedgerSeq>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    origin_inputs: Vec<Value>,
 }
 
 pub struct HistoryHandler {
@@ -171,6 +174,7 @@ impl HistoryHandler {
                     origin: None,
                 },
                 head_commit_seq: None,
+                origin_inputs: vec![],
             });
         }
         let HistoryInput {
@@ -284,6 +288,7 @@ impl HistoryHandler {
             session_id,
             query,
             head_commit_seq: None,
+            origin_inputs: vec![],
         })
     }
 
@@ -415,7 +420,9 @@ impl HistoryHandler {
                 request,
                 through,
                 origin,
-            } => request.query(&self.store, *agent_id, frozen.session_id, *through, *origin),
+            } => request.query(
+                &self.store, *agent_id, frozen.session_id, *through, *origin, &frozen.origin_inputs,
+            ),
             FrozenQuery::Obligations {
                 agent_id,
                 after,
@@ -463,6 +470,9 @@ impl HistoryHandler {
                     let events = self.store.list_branch_history(frozen.session_id, &effective)?;
                     self.collection(frozen.session_id, &effective, events, None)?
                 };
+                if !frozen.origin_inputs.is_empty() {
+                    result["origin_inputs"] = json!(frozen.origin_inputs);
+                }
                 if filter.from_seq > head {
                     result["effective_from_seq"] = effective.from_seq.into();
                     result["head_seq"] = head.into();
@@ -617,6 +627,20 @@ impl HistoryHandler {
             });
         }
         frozen.head_commit_seq = Some(head.committed_at.seq);
+        // Keep all selected speakers distinct. A later step may only have
+        // the task receipt and no copy of the question that initiated it.
+        if matches!(frozen.query, FrozenQuery::Search { .. } | FrozenQuery::List { .. }
+            | FrozenQuery::Inspect { request: InspectInput::Search { .. }, .. })
+        {
+            let branch = frozen.session_id;
+            let through = self.store.branch_history_leaf_seq(branch)?.unwrap_or(-1);
+            let data = self.store.history_message_inputs(branch, step_id, through)?;
+            if data.len() <= 8 {
+                frozen.origin_inputs = data.iter()
+                    .map(|s| input_source(&serde_json::from_str(s).ok()?, None))
+                    .collect::<Option<Vec<_>>>().unwrap_or_default();
+            }
+        }
         let input_ref = self.seal(
             &frozen,
             if self.inspect {
@@ -693,7 +717,7 @@ impl NativeTaskHandler for HistoryHandler {
                 Some(DESCRIPTION.into())
             } else {
                 Some(
-                "history.query/v1 是已安装的只读原始历史 child。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；列事件用 op=list；按搜索结果重读用 op=read 且只给一个 event_id 或 seq。可选 event_types/roles 数组过滤。查自己过去思考与决策起因请优先用 history.inspect。search 最新优先，用 next_cursor.to_seq 查更早的记录，list 按 seq 升序，经后续真实 task_result 返回；search/list 只有有界 data_preview，search 尽量展示匹配位置，截断标志和起始位置说明预览并非全文；起点是可读正文的 Unicode 标量位置，不是字节或 UTF-16 偏移。预览没显示某内容不证明原文没有；需要完整正文时使用 read。义务全集分页：{\"op\":\"obligations\",\"limit\":20}，每项为有界preview，按返回page.next原样作为after继续；全文与当前状态：{\"op\":\"read_obligation\",\"obligation_id\":\"...\"}，返回的结构化义务引用会进入下一轮工作前沿。分页是实时读取，期间完成的旧项不会导致keyset漏项。不得把尚未返回的回忆当成已核实事实。"
+                "history.query/v1 是已安装的只读原始历史 child。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；列事件用 op=list；按搜索结果重读用 op=read 且只给一个 event_id 或 seq。可选 event_types/roles 数组过滤。查自己过去思考与决策起因请优先用 history.inspect。search 最新优先，用 next_cursor.to_seq 查更早的记录，list 按 seq 升序，经后续真实 task_result 返回；search/list 只有有界 data_preview，search 尽量展示匹配位置，截断标志和起始位置说明预览并非全文；起点是可读正文的 Unicode 标量位置，不是字节或 UTF-16 偏移。预览没显示某内容不证明原文没有；需要完整正文时使用 read。渠道消息的 message_source 标识本会话内的发送者。literal_match_in=quote 只在引用中定位到原词，不能归给引用者；unlocated 表示未定位。occurred_at 是平台时间，缺失表示未知。义务全集分页：{\"op\":\"obligations\",\"limit\":20}，每项为有界preview，按返回page.next原样作为after继续；全文与当前状态：{\"op\":\"read_obligation\",\"obligation_id\":\"...\"}，返回的结构化义务引用会进入下一轮工作前沿。分页是实时读取，期间完成的旧项不会导致keyset漏项。不得把尚未返回的回忆当成已核实事实。"
                     .into(),
             )
             },
@@ -800,7 +824,9 @@ impl NativeTaskHandler for HistoryHandler {
 // long repeated inputs; the bounded prefix table never allocates on the heap.
 pub(crate) fn ascii_match_offset(text: &str, query: &str) -> Option<usize> {
     let pattern = query.as_bytes();
-    if pattern.is_empty() || pattern.len() > MAX_QUERY_BYTES || !query.is_ascii() {
+    // SQLite LIKE folds ASCII letters even in a mixed-script phrase. The
+    // other UTF-8 bytes still compare exactly, including character boundaries.
+    if pattern.len() > MAX_QUERY_BYTES || !pattern.iter().any(u8::is_ascii_alphabetic) {
         return None;
     }
     let mut prefix = [0_u16; MAX_QUERY_BYTES];
@@ -898,8 +924,83 @@ pub(crate) fn result_text(data: &Value) -> String {
     parts.join(" · ")
 }
 
+fn literal_offset(text: &str, query: &str) -> Option<usize> {
+    text.find(query).or_else(|| ascii_match_offset(text, query))
+}
+
+// A display name is not an identity. Scope comparison to the same channel
+// conversation without copying account, group or sender IDs into previews.
+fn conversation_ref(message: &ChannelEnvelope) -> Option<EntityId> {
+    let conversation = message.conversation.as_deref().filter(|s| !s.is_empty())?;
+    if message.provider.is_empty() || message.account.is_empty() {
+        return None;
+    }
+    let scope = (
+        &message.provider,
+        &message.account,
+        &message.tenant,
+        &message.transport_identity_domain,
+        message.reply_target.as_ref().map(|target| &target.kind),
+        conversation,
+        &message.thread,
+    );
+    Some(EntityId::derived(
+        "history.conversation.v1",
+        &serde_json::to_vec(&scope).ok()?,
+    ))
+}
+
+fn message_source(message: &ChannelEnvelope, query: Option<&str>, body_hit: bool) -> Value {
+    let conversation = conversation_ref(message);
+    let sender = conversation
+        .filter(|_| !message.actor.platform_id.is_empty())
+        .map(|id| EntityId::derived(&id.to_string(), message.actor.platform_id.as_bytes()));
+    let message_ref = |id: &str| conversation.filter(|_| !id.is_empty())
+        .map(|scope| EntityId::derived(&format!("message:{scope}"), id.as_bytes()));
+    let mut source = json!({
+        "conversation_ref": conversation,
+        "sender_ref": sender,
+        "message_ref": message_ref(&message.message_id),
+        "reply_to_ref": message.content.reply_to.as_deref().and_then(message_ref),
+        "own_account": message.actor.own_account,
+        "occurred_at": message.occurred_at,
+        "received_at": message.received_at,
+    });
+    if let Some(query) = query {
+        // The raw row includes the staged projection and metadata too. Only
+        // locate literals in the original body and structured quote segments.
+        let quote_hit = message.content.segments.iter().any(|segment| {
+            segment.kind == "quote"
+                && segment
+                    .text
+                    .as_deref()
+                    .is_some_and(|s| literal_offset(s, query).is_some())
+        });
+        source["literal_match_in"] = match (body_hit, quote_hit) {
+            (true, false) => "body",
+            (false, true) => "quote",
+            (true, true) => "body_and_quote",
+            (false, false) => "unlocated",
+        }
+        .into();
+    }
+    source
+}
+
+pub(crate) fn input_source(data: &Value, query: Option<&str>) -> Option<Value> {
+    let payload = data.pointer("/inbox_event/payload").unwrap_or(data);
+    let message = ChannelEnvelope::deserialize(payload).ok()?;
+    if message.schema_version != 1 { return None; }
+    let hit = query.is_some_and(|term| literal_offset(&message.content.text, term).is_some());
+    Some(json!({
+        "inbox_event_id":data.pointer("/inbox_event/event_id"),
+        "display_name":message.actor.display_name.as_deref().map(|name| name.chars().take(80).collect::<String>()),
+        "message_source":message_source(&message, query, hit),
+    }))
+}
+
 pub(crate) fn event_summary(event: &StoredSessionEvent, query: Option<&str>) -> serde_json::Value {
-    let value = serde_json::from_str::<Value>(&event.data)
+    let mut value = serde_json::from_str::<Value>(&event.data)
         .unwrap_or_else(|_| Value::String(event.data.clone()));
     let tool = value["tool"].as_str();
     let display_name = value
@@ -920,10 +1021,9 @@ pub(crate) fn event_summary(event: &StoredSessionEvent, query: Option<&str>) -> 
     // The store can return FTS matches without a byte-identical substring.
     // Center only a literal (or ASCII case-insensitive) match we can locate;
     // otherwise retain the prefix and explicitly report that no match is shown.
-    let matched_byte = query.filter(|query| !query.is_empty()).and_then(|query| {
-        body.find(query)
-            .or_else(|| ascii_match_offset(&body, query))
-    });
+    let matched_byte = query
+        .filter(|query| !query.is_empty())
+        .and_then(|q| literal_offset(&body, q));
     let matched_char = matched_byte.map(|offset| body[..offset].chars().count());
     let query_chars = query.map_or(0, |query| query.chars().count());
     let left_context = MAX_PREVIEW_CHARS.saturating_sub(query_chars).min(180);
@@ -935,7 +1035,7 @@ pub(crate) fn event_summary(event: &StoredSessionEvent, query: Option<&str>) -> 
     let match_visible = matched_char.is_some_and(|offset| {
         offset - start + query_chars <= preview.chars().count()
     });
-    serde_json::json!({
+    let mut summary = serde_json::json!({
         "event_ref": event.event_ref(),
         "event_id": event.event_id,
         "session_id": event.session_id,
@@ -950,7 +1050,16 @@ pub(crate) fn event_summary(event: &StoredSessionEvent, query: Option<&str>) -> 
         "data_preview_truncated_before": truncated_before,
         "data_preview_truncated_after": truncated_after,
         "data_preview_match_visible": match_visible,
-    })
+    });
+    if event.event_type == "user"
+        && value["inbox_event"]["kind"] == "message"
+        && let Some(payload) = value.pointer_mut("/inbox_event/payload")
+        && let Ok(message) = serde_json::from_value::<ChannelEnvelope>(payload.take())
+        && message.schema_version == 1
+    {
+        summary["message_source"] = message_source(&message, query, matched_byte.is_some());
+    }
+    summary
 }
 
 pub(crate) fn collection_result(
@@ -960,6 +1069,12 @@ pub(crate) fn collection_result(
     events: &[StoredSessionEvent],
     query: Option<&str>,
 ) -> serde_json::Value {
+    // A quoted phrase is a single Store search term without the delimiters.
+    // For multi-term searches, only a contiguous literal is evidence here.
+    let query = query.map(|raw| match shenko_store::memory::search_terms(raw).as_slice() {
+        [term] => *term,
+        _ => raw,
+    });
     serde_json::json!({
         "schema_version": 1,
         "status": "ok",
@@ -1010,6 +1125,142 @@ mod tests {
     use shenko_types::agent::CallContext;
     use shenko_types::store::{RawSession, RawSessionEvent, WriteBatch};
     use shenko_types::task::{DispatchEligibility, RunMode, TaskOwner, TaskState};
+
+    #[test]
+    fn history_search_distinguishes_a_quoted_phrase_from_the_sender_body() -> Result<()> {
+        let (dir, store, agent, _, _) = crate::test_fixture::store_with_subject("history-quote")?;
+        let (head, _) = store.load_subject(agent)?;
+        let branch = EntityId(head.branch_id.0);
+        let mut payload = json!({
+            "schema_version": 1, "provider": "fixture", "account": "account-private",
+            "transport_identity_domain": "test", "conversation": "group-private",
+            "message_id": "first", "occurred_at": "2026-01-01T01:02:03Z",
+            "received_at": "2026-01-01T01:02:10Z",
+            "actor": {"platform_id":"sender-private-a", "display_name":"同名成员", "own_account":false},
+            "content": {"text":"今天的暗号是蓝莓星球"}
+        });
+        let append = |payload: &Value, text: &str| {
+            store.append_subject_raw_fact(&head, EntityId::new(), "user", &json!({
+                "v":1, "text":text, "inbox_event":{
+                    "event_id":EntityId::new(), "kind":"message", "source":"fixture",
+                    "created_at":"2026-01-01T01:02:12Z", "payload":payload
+                }
+            }))
+        };
+        append(&payload, "今天的暗号是蓝莓星球")?;
+        payload["message_id"] = json!("second");
+        payload["actor"] = json!({"platform_id":"sender-private-b", "display_name":"同名成员"});
+        payload["occurred_at"] = Value::Null;
+        payload["content"] = json!({
+            "text":"收到", "reply_to":"first",
+            "segments":[{"kind":"quote","text":"今天的暗号是蓝莓星球"},{"kind":"text","text":"收到"}]
+        });
+        append(&payload, "（引用的原话：「今天的暗号是蓝莓星球」）收到")?;
+        let handler = HistoryHandler::new(store.clone());
+        let search = |term: &str| -> Result<Value> {
+            let request = handler.freeze(json!({"op":"search","query":term}), branch, agent)?;
+            Ok(handler.query(&request)?.0)
+        };
+        let page = search("\"蓝莓星球\"")?;
+        let events = &page["events"];
+        assert_eq!(events.as_array().unwrap().len(), 2);
+        let quote = &events[0]["message_source"];
+        let original = &events[1]["message_source"];
+        assert_eq!(quote["literal_match_in"], "quote");
+        assert_eq!(events[0]["data_preview"], "收到");
+        assert_eq!(events[0]["data_preview_match_visible"], false);
+        assert_eq!(original["literal_match_in"], "body");
+        assert_eq!(events[1]["data_preview_match_visible"], true);
+        assert_eq!(original["occurred_at"], "2026-01-01T01:02:03Z");
+        assert_eq!(quote["occurred_at"], Value::Null);
+        assert_eq!(quote["received_at"], "2026-01-01T01:02:10Z");
+        assert!(quote.get("own_account").is_some_and(Value::is_null));
+        assert_eq!(original["own_account"], false);
+        assert!(original["conversation_ref"].is_string());
+        assert_eq!(original["conversation_ref"], quote["conversation_ref"]);
+        assert!(original["message_ref"].is_string());
+        assert_eq!(quote["reply_to_ref"], original["message_ref"]);
+        assert!(original["sender_ref"].is_string() && quote["sender_ref"].is_string());
+        assert_ne!(original["sender_ref"], quote["sender_ref"]);
+        assert!(!page.to_string().contains("-private"));
+        let metadata = search("同名成员")?;
+        assert_eq!(metadata["events"][0]["message_source"]["literal_match_in"], "unlocated");
+        let inspect = HistoryHandler::inspect(handler.store.clone());
+        let read = |enabled: bool, origin_inputs: Vec<Value>| -> Result<Value> {
+            let mut frozen = inspect.freeze(json!({"op":"search","query":"蓝莓星球",
+                "include_user_messages":enabled}), branch, agent)?;
+            frozen.origin_inputs = origin_inputs;
+            Ok(inspect.query(&frozen)?.0)
+        };
+        let here = json!({"message_source":{"conversation_ref":original["conversation_ref"]}});
+        let elsewhere = json!({"message_source":{"conversation_ref":"different-room"}});
+        let evidence = read(true, vec![here.clone()])?;
+        assert_eq!(evidence["channel_evidence"][0]["message_source"], *quote);
+        assert_eq!(evidence["channel_evidence"][1]["message_source"], *original);
+        assert_eq!(read(false, vec![here.clone()])?["channel_evidence"], json!([]));
+        // Six newer matches by an identically named speaker in another room
+        // must not consume the result slots for this room, even at limit=1.
+        payload["conversation"] = json!("other-group");
+        payload["content"] = json!({"text":"今天的暗号是蓝莓星球"});
+        for n in 0..6 {
+            payload["message_id"] = json!(format!("other-{n}"));
+            append(&payload, "今天的暗号是蓝莓星球")?;
+        }
+        let mut first = inspect.freeze(json!({"op":"search","query":"蓝莓星球","limit":1}), branch, agent)?;
+        first.origin_inputs = vec![here.clone()];
+        let page = inspect.query(&first)?.0;
+        assert_eq!(page["channel_evidence"].as_array().unwrap().len(), 1);
+        assert_eq!(page["channel_evidence"][0]["message_source"], *quote);
+        first.origin_inputs[0]["message_source"]["message_ref"] = quote["message_ref"].clone();
+        let page = inspect.query(&first)?.0;
+        assert_eq!(page["channel_evidence"][0]["message_source"], *original);
+        assert_eq!(read(true, vec![here.clone()])?["channel_evidence"], evidence["channel_evidence"]);
+        for inputs in [vec![], vec![elsewhere.clone()], vec![here, elsewhere]] {
+            let page = read(true, inputs)?;
+            assert_eq!(page["channel_evidence"], json!([]));
+            assert!(!page.to_string().contains("同名成员"));
+        }
+        // Stay within the original operation even after a full page from
+        // other rooms. A fresh tool-result-only step cannot borrow this room.
+        for n in 6..16 {
+            payload["message_id"] = json!(format!("other-{n}"));
+            append(&payload, "今天的暗号是蓝莓星球")?;
+        }
+        let crowded = read(true, first.origin_inputs)?;
+        assert_eq!(crowded["channel_evidence"][0]["message_source"], *original);
+        assert_eq!(crowded["channel_evidence_capped"], false);
+        assert_eq!(read(true, vec![])?["channel_evidence"], json!([]));
+        drop(inspect);
+        drop(handler);
+        drop(store);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn history_sender_comparison_is_scoped_to_a_known_conversation() -> Result<()> {
+        let mut message: ChannelEnvelope = serde_json::from_value(json!({
+            "schema_version":1, "provider":"fixture", "account":"a", "conversation":"room-1",
+            "transport_identity_domain":"test", "message_id":"1", "received_at":"2026-01-01T00:00:00Z",
+            "actor":{"platform_id":"a", "own_account":true},
+            "content":{"text":"再说一次OK","segments":[{"kind":"quote","text":"再说一次Ok"}]}
+        }))?;
+        let first = message_source(&message, Some("再说一次OK"), true);
+        assert_eq!(first["literal_match_in"], "body_and_quote");
+        assert_eq!(first["own_account"], true);
+        message.actor.display_name = Some("新名字".into());
+        message.message_id = "2".into();
+        let renamed = message_source(&message, None, false);
+        assert_eq!(first["sender_ref"], renamed["sender_ref"]);
+        assert!(renamed.get("literal_match_in").is_none());
+        message.conversation = Some("room-2".into());
+        let elsewhere = message_source(&message, None, false);
+        assert_ne!(first["conversation_ref"], elsewhere["conversation_ref"]);
+        assert_ne!(first["sender_ref"], elsewhere["sender_ref"]);
+        message.conversation = None;
+        assert_eq!(message_source(&message, None, false)["sender_ref"], Value::Null);
+        Ok(())
+    }
 
     #[test]
     fn history_newest_readable_search() -> Result<()> {
@@ -1765,7 +2016,7 @@ mod tests {
             include_reasoning: None, include_tool_args: Some(false), include_user_messages: Some(true),
             before_seq: None, after_seq: None,
         };
-        let (page, outcome) = inherited.query(&store, agent, child_session, i64::MAX, None)?;
+        let (page, outcome) = inherited.query(&store, agent, child_session, i64::MAX, None, &[])?;
         assert_eq!(outcome, OperationOutcome::Succeeded);
         assert_eq!(page["matches"].as_array().unwrap().len(), 1, "继承输入必须能搜到：{page}");
         assert_eq!(page["matches"][0]["step_id"], json!(child_step.step_id));
@@ -1776,7 +2027,7 @@ mod tests {
             include_reasoning: Some(false), include_tool_args: Some(false), include_user_messages: Some(true),
             before_seq: None, after_seq: None,
         };
-        let (page, _) = post_fork.query(&store, agent, child_session, i64::MAX, None)?;
+        let (page, _) = post_fork.query(&store, agent, child_session, i64::MAX, None, &[])?;
         assert_eq!(page["matches"], json!([]), "分叉后父分支新消息对子分支不可见：{page}");
 
         let first_seq: i64 = rusqlite::Connection::open(dir.join("shenko.db"))?.query_row(
@@ -1791,10 +2042,10 @@ mod tests {
         let nav_before = crate::history_inspect_task::InspectInput::Step {
             step_id: Some(child_step.step_id), event_id: None, seq: None, reasoning_offset: 0,
         };
-        let (before_detail, _) = nav_before.query(&store, agent, child_session, second_seq - 1, None)?;
+        let (before_detail, _) = nav_before.query(&store, agent, child_session, second_seq - 1, None, &[])?;
         assert_eq!(before_detail["status"], "ok");
         assert_eq!(before_detail["navigation"]["next_step_id"], Value::Null, "封存后提交的下一步不得进入旧 through 导航");
-        let (after_detail, _) = nav_before.query(&store, agent, child_session, second_seq, None)?;
+        let (after_detail, _) = nav_before.query(&store, agent, child_session, second_seq, None, &[])?;
         assert_ne!(after_detail["navigation"]["next_step_id"], Value::Null);
         let _ = parent_head;
         drop(store);

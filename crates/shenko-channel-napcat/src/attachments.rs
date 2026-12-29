@@ -31,6 +31,16 @@ pub struct ParsedMessage {
 }
 
 impl ParsedMessage {
+    // A reply references a message, not an author or a platform mention.
+    fn push_reply(&mut self, data: &Value) {
+        if let Some(id) = data.get("id").and_then(crate::channel::platform_id) {
+            self.reply_to = Some(id);
+        }
+        self.segments.push(ChannelSegment {
+            kind: "reply".into(), text: None, attachment_id: None, url: None,
+        });
+    }
+
     fn push_mention(&mut self, data: &Value) {
         let target = data.get("qq").or_else(|| data.get("user_id"))
             .and_then(crate::channel::platform_id);
@@ -56,6 +66,10 @@ pub fn parse_message(message: &Value, config: &NapCatConfig) -> ParsedMessage {
                 if kind == "at" {
                     let data = Value::Object(cq_data(&data));
                     parsed.push_mention(&data);
+                    continue;
+                }
+                if kind == "reply" {
+                    parsed.push_reply(&Value::Object(cq_data(&data)));
                     continue;
                 }
                 if kind == "image" || kind == "record" || kind == "video" || kind == "file" {
@@ -113,9 +127,8 @@ pub fn parse_message(message: &Value, config: &NapCatConfig) -> ParsedMessage {
                     continue;
                 }
                 if kind == "reply" {
-                    if let Some(replied) = data.get("id").and_then(Value::as_str) {
-                        parsed.reply_to = Some(replied.to_string());
-                    }
+                    parsed.push_reply(&data);
+                    continue;
                 }
                 let attachment = attachment_for(&kind, &data, index, config);
                 let attachment_id = attachment.as_ref().map(|a| a.attachment_id.clone());
@@ -176,9 +189,6 @@ fn segment_text(kind: &str, data: &Value) -> Option<String> {
     };
     match kind {
         "text" => field("text"),
-        // Reply targets are carried by `ChannelContent::reply_to`; duplicating
-        // them as prose would read as if the person wrote the id twice.
-        "reply" => None,
         "face" => number("id").map(|id| format!("[表情 {id}]")),
         "mface" => field("summary")
             .or_else(|| field("emoji_id"))
