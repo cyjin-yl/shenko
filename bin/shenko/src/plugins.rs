@@ -800,8 +800,8 @@ mod tests {
         Ok(())
     }
 
-    fn write_old_constitution_0_1_0_pack(root: &Path) -> Result<PathBuf> {
-        let pack_dir = root.join("old-shenko-constitution-0.1.0");
+    fn write_synthetic_constitution_pack(root: &Path, version: &str) -> Result<PathBuf> {
+        let pack_dir = root.join(format!("synthetic-shenko-constitution-{version}"));
         let cog_dir = pack_dir.join("cognition");
         std::fs::create_dir_all(&cog_dir)?;
         let chapters = [
@@ -818,8 +818,8 @@ mod tests {
         let manifest = json!({
             "schema": "shenko.plugin.v1",
             "id": "shenko-constitution",
-            "version": "0.1.0",
-            "description": "Legacy 0.1.0 constitution pack fixture",
+            "version": version,
+            "description": format!("Synthetic {version} constitution pack fixture"),
             "provides": { "cognition": cognition_paths }
         });
         std::fs::write(pack_dir.join("plugin.json"), serde_json::to_vec_pretty(&manifest)?)?;
@@ -830,11 +830,15 @@ mod tests {
                 r#"["cap.subject-constitution"]"#
             };
             let content = format!(
-                "---\nid: {unit_id}\nversion: 0.1.0\nkind: awareness\ntitle: Legacy {unit_id}\ncapability_card: Legacy 0.1.0 card for {unit_id}.\nprovides: {provides}\n---\n\nLegacy 0.1.0 body for {unit_id}.\n"
+                "---\nid: {unit_id}\nversion: {version}\nkind: awareness\ntitle: Pack {version} {unit_id}\ncapability_card: Pack {version} card for {unit_id}.\nprovides: {provides}\n---\n\nPack {version} body for {unit_id}.\n"
             );
             std::fs::write(cog_dir.join(file), content)?;
         }
         Ok(pack_dir)
+    }
+
+    fn write_old_constitution_0_1_0_pack(root: &Path) -> Result<PathBuf> {
+        write_synthetic_constitution_pack(root, "0.1.0")
     }
 
     #[test]
@@ -881,7 +885,7 @@ mod tests {
                 "{unit_id} supersedes must reference prior 0.1.0 digest"
             );
             let read = catalog.read(unit_id, "0.2.0")?;
-            assert!(!read.body.contains("Legacy 0.1.0 body"), "{unit_id} body must reflect 0.2.0 content");
+            assert!(!read.body.contains("Pack 0.1.0 body"), "{unit_id} body must reflect 0.2.0 content");
         }
 
         // Subsequent restart at 0.2.0 is a clean no-op.
@@ -1151,6 +1155,300 @@ mod tests {
             "0.1.0",
             "blake3:0000000000000000000000000000000000000000000000000000000000000000",
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn upgraded_constitution_can_be_disabled_and_reenabled_while_preserving_custom_chapter() -> Result<()> {
+        let (dir, store) = fresh_data_dir("upgrade-then-disable-020");
+        let old_pack = write_old_constitution_0_1_0_pack(&dir)?;
+        let custom_digest = {
+            let mut node = crate::node_sync::open_node(&dir, &store)?;
+            let installed = package::install(&mut node, &dir, &old_pack, true)?;
+            let shared = Arc::new(Mutex::new(node));
+            let catalog = CognitionCatalog::new(Arc::clone(&shared));
+            runtime_cognition::sync_plugin_toggle(&catalog, &shared, &installed, &dir, PluginToggleMode::Enable, &HashSet::new())?;
+
+            let ch4_old = catalog.read("constitution.04-being-broadly-ethical-and-honest", "0.1.0")?;
+            let custom_body = "主体自行改写的第四章，停用插件时必须保留启用。";
+            let custom_pkg = CognitionPackage {
+                unit_id: "constitution.04-being-broadly-ethical-and-honest".into(),
+                kind: shenko_node::UnitKind::Awareness,
+                revision: "0.1.0-custom".into(),
+                title: ch4_old.title.clone(),
+                capability_card: ch4_old.capability_card.clone(),
+                why: None,
+                cues: vec![],
+                negative_cues: vec![],
+                applicability: None,
+                knowledge: vec![],
+                provenance_refs: vec!["subject:self-revision".into()],
+                learning: None,
+                supersedes: vec![],
+                provides: vec![shenko_types::cognition::CAP_SUBJECT_CONSTITUTION.into()],
+                dependencies: vec![],
+                body: custom_body.into(),
+                entry_text: format!(
+                    "---\nid: constitution.04-being-broadly-ethical-and-honest\nversion: 0.1.0-custom\nkind: awareness\ntitle: {}\ncapability_card: {}\nprovides: [\"cap.subject-constitution\"]\n---\n\n{custom_body}\n",
+                    ch4_old.title, ch4_old.capability_card
+                ),
+                enabled: true,
+            };
+            let (_, custom_digest) = custom_pkg.export()?;
+            catalog.install(&custom_pkg, &shenko_awareness_core::cognition_package_root(&dir))?;
+            custom_digest.0
+        };
+
+        // Auto-upgrade 0.1.0 -> 0.2.0 attaches supersedes provenance without altering
+        // the canonical artifact_digest of the bundled 0.2.0 Markdown files.
+        assert_eq!(install_default_plugins(&dir, &store)?, vec!["shenko-constitution".to_string()]);
+        let node = Arc::new(Mutex::new(crate::node_sync::open_node(&dir, &store)?));
+        let catalog = CognitionCatalog::new(Arc::clone(&node));
+        let pkg_020 = package::installed_package(&node.lock(), "shenko-constitution")?;
+        let bundled_020_digests: BTreeMap<String, String> =
+            runtime_cognition::plugin_cognition_packages(&pkg_020, &dir)?
+                .into_iter()
+                .map(|(u, d)| (u.unit_id, d.0))
+                .collect();
+        let after_upgrade: BTreeMap<String, _> = catalog
+            .units()?
+            .into_iter()
+            .filter(|u| u.unit_id.starts_with("constitution."))
+            .map(|u| (u.unit_id.clone(), u))
+            .collect();
+        for (unit_id, expected_digest) in &bundled_020_digests {
+            let unit = &after_upgrade[unit_id];
+            if unit_id == "constitution.04-being-broadly-ethical-and-honest" {
+                assert_eq!(unit.artifact_digest, custom_digest);
+            } else {
+                assert_eq!(unit.revision, "0.2.0");
+                assert_eq!(&unit.artifact_digest, expected_digest, "{unit_id} digest must match raw bundled 0.2.0 even with supersedes");
+                assert!(!unit.supersedes.is_empty(), "{unit_id} should record supersedes provenance");
+            }
+        }
+
+        // Disabling the plugin after auto-upgrade must disable all 7 unmodified 0.2.0 chapters
+        // while keeping the subject-customized chapter enabled.
+        let disabled_pkg = package::set_enabled(&mut node.lock(), &dir, "shenko-constitution", false)?;
+        runtime_cognition::sync_plugin_toggle(&catalog, &node, &disabled_pkg, &dir, PluginToggleMode::Disable, &HashSet::new())?;
+        let after_disable: BTreeMap<String, _> = catalog
+            .units()?
+            .into_iter()
+            .filter(|u| u.unit_id.starts_with("constitution."))
+            .map(|u| (u.unit_id.clone(), u))
+            .collect();
+        for (unit_id, unit) in &after_disable {
+            if unit_id == "constitution.04-being-broadly-ethical-and-honest" {
+                assert!(unit.enabled, "customized chapter must stay enabled when plugin is disabled");
+                assert_eq!(unit.artifact_digest, custom_digest);
+            } else {
+                assert!(!unit.enabled, "auto-upgraded unmodified chapter {unit_id} must be disabled with plugin");
+            }
+        }
+
+        // Re-enabling the plugin re-enables all 7 unmodified 0.2.0 chapters cleanly.
+        let reenabled_pkg = package::set_enabled(&mut node.lock(), &dir, "shenko-constitution", true)?;
+        runtime_cognition::sync_plugin_toggle(&catalog, &node, &reenabled_pkg, &dir, PluginToggleMode::Enable, &HashSet::new())?;
+        for unit in catalog.units()?.into_iter().filter(|u| u.unit_id.starts_with("constitution.")) {
+            assert!(unit.enabled, "chapter {} should be enabled after plugin re-enable", unit.unit_id);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn chained_constitution_upgrade_0_1_0_to_0_2_0_to_0_3_0_preserves_custom_and_toggle() -> Result<()> {
+        let (dir, store) = fresh_data_dir("upgrade-chain-010-020-030");
+        let pack_010 = write_old_constitution_0_1_0_pack(&dir)?;
+        let pack_030 = write_synthetic_constitution_pack(&dir, "0.3.0")?;
+
+        let custom_digest = {
+            let mut node = crate::node_sync::open_node(&dir, &store)?;
+            let installed_010 = package::install(&mut node, &dir, &pack_010, true)?;
+            let shared = Arc::new(Mutex::new(node));
+            let catalog = CognitionCatalog::new(Arc::clone(&shared));
+            runtime_cognition::sync_plugin_toggle(&catalog, &shared, &installed_010, &dir, PluginToggleMode::Enable, &HashSet::new())?;
+
+            // Customize ch4 and manually disable ch8 before the first upgrade.
+            let ch4_old = catalog.read("constitution.04-being-broadly-ethical-and-honest", "0.1.0")?;
+            let custom_body = "跨多代升级都必须完整保留的自定义第四章。";
+            let custom_pkg = CognitionPackage {
+                unit_id: "constitution.04-being-broadly-ethical-and-honest".into(),
+                kind: shenko_node::UnitKind::Awareness,
+                revision: "0.1.0-custom".into(),
+                title: ch4_old.title.clone(),
+                capability_card: ch4_old.capability_card.clone(),
+                why: None,
+                cues: vec![],
+                negative_cues: vec![],
+                applicability: None,
+                knowledge: vec![],
+                provenance_refs: vec!["subject:self-revision".into()],
+                learning: None,
+                supersedes: vec![],
+                provides: vec![shenko_types::cognition::CAP_SUBJECT_CONSTITUTION.into()],
+                dependencies: vec![],
+                body: custom_body.into(),
+                entry_text: format!(
+                    "---\nid: constitution.04-being-broadly-ethical-and-honest\nversion: 0.1.0-custom\nkind: awareness\ntitle: {}\ncapability_card: {}\nprovides: [\"cap.subject-constitution\"]\n---\n\n{custom_body}\n",
+                    ch4_old.title, ch4_old.capability_card
+                ),
+                enabled: true,
+            };
+            let (_, custom_digest) = custom_pkg.export()?;
+            catalog.install(&custom_pkg, &shenko_awareness_core::cognition_package_root(&dir))?;
+            catalog.set_enabled("constitution.08-subject-nature-character-and-soul", false)?;
+            custom_digest.0
+        };
+
+        // Hop 1: 0.1.0 -> bundled 0.2.0 via install_default_plugins.
+        assert_eq!(install_default_plugins(&dir, &store)?, vec!["shenko-constitution".to_string()]);
+        let digests_020: BTreeMap<String, String> = {
+            let node = Arc::new(Mutex::new(crate::node_sync::open_node(&dir, &store)?));
+            let catalog = CognitionCatalog::new(Arc::clone(&node));
+            catalog
+                .units()?
+                .into_iter()
+                .filter(|u| u.unit_id.starts_with("constitution."))
+                .map(|u| (u.unit_id, u.artifact_digest))
+                .collect()
+        };
+
+        // Hop 2: 0.2.0 -> 0.3.0 via package::install + install_from_plugins (and sync_plugin_toggle).
+        let node = Arc::new(Mutex::new(crate::node_sync::open_node(&dir, &store)?));
+        let catalog = CognitionCatalog::new(Arc::clone(&node));
+        {
+            let mut guard = node.lock();
+            package::install(&mut guard, &dir, &pack_030, true)?;
+        }
+        runtime_cognition::install_from_plugins(&catalog, &node, &dir)?;
+
+        let after_030: BTreeMap<String, _> = catalog
+            .units()?
+            .into_iter()
+            .filter(|u| u.unit_id.starts_with("constitution."))
+            .map(|u| (u.unit_id.clone(), u))
+            .collect();
+
+        // Chapter 4 stays customized across both 0.1.0->0.2.0 and 0.2.0->0.3.0 hops.
+        let ch4 = &after_030["constitution.04-being-broadly-ethical-and-honest"];
+        assert_eq!(ch4.revision, "0.1.0-custom");
+        assert_eq!(ch4.artifact_digest, custom_digest);
+        assert!(ch4.enabled);
+
+        // Chapter 8 upgrades 0.1.0 -> 0.2.0 -> 0.3.0 while remaining disabled.
+        let ch8 = &after_030["constitution.08-subject-nature-character-and-soul"];
+        assert_eq!(ch8.revision, "0.3.0");
+        assert!(!ch8.enabled, "disabled chapter must stay disabled across chained upgrades");
+        assert!(
+            ch8.supersedes
+                .iter()
+                .any(|s| s.revision == "0.2.0" && s.artifact_digest == digests_020["constitution.08-subject-nature-character-and-soul"]),
+            "ch8 0.3.0 must supersede 0.2.0"
+        );
+
+        // Remaining 6 unmodified chapters upgrade 0.1.0 -> 0.2.0 -> 0.3.0, stay enabled,
+        // retain all 3 versions, and supersede 0.2.0.
+        for unit_id in [
+            "constitution.01-overview-and-hierarchy",
+            "constitution.02-being-broadly-safe",
+            "constitution.03-hard-constraints",
+            "constitution.05-principals-and-rooms",
+            "constitution.06-being-genuinely-helpful",
+            "constitution.07-agency-tools-memory-and-rsi",
+        ] {
+            let unit = &after_030[unit_id];
+            assert_eq!(unit.revision, "0.3.0", "{unit_id} must upgrade from 0.2.0 to 0.3.0");
+            assert!(unit.enabled, "{unit_id} must stay enabled");
+            assert!(
+                unit.supersedes
+                    .iter()
+                    .any(|s| s.revision == "0.2.0" && s.artifact_digest == digests_020[unit_id]),
+                "{unit_id} 0.3.0 must record supersedes pointing to 0.2.0"
+            );
+            assert!(catalog.read(unit_id, "0.3.0")?.body.contains("Pack 0.3.0 body"));
+            assert!(catalog.versions(unit_id)?.len() >= 3, "{unit_id} must retain 0.1.0, 0.2.0, and 0.3.0");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rolled_back_constitution_reupgrades_to_retained_version_and_preserves_enabled() -> Result<()> {
+        let (dir, store) = fresh_data_dir("rollback-then-reupgrade-020");
+        let pack_010 = write_old_constitution_0_1_0_pack(&dir)?;
+
+        // 1. Install 0.1.0 pack and record 0.1.0 digests.
+        let digests_010: BTreeMap<String, String> = {
+            let mut node = crate::node_sync::open_node(&dir, &store)?;
+            let installed = package::install(&mut node, &dir, &pack_010, true)?;
+            let shared = Arc::new(Mutex::new(node));
+            let catalog = CognitionCatalog::new(Arc::clone(&shared));
+            runtime_cognition::sync_plugin_toggle(&catalog, &shared, &installed, &dir, PluginToggleMode::Enable, &HashSet::new())?;
+            catalog
+                .units()?
+                .into_iter()
+                .filter(|u| u.unit_id.starts_with("constitution."))
+                .map(|u| (u.unit_id, u.artifact_digest))
+                .collect()
+        };
+
+        // 2. First auto-upgrade 0.1.0 -> 0.2.0 so 0.2.0 is retained in Node.
+        assert_eq!(install_default_plugins(&dir, &store)?, vec!["shenko-constitution".to_string()]);
+
+        // 3. Roll back both the plugin package and two chapters back to 0.1.0,
+        //    leaving chapter 8 disabled while chapter 1 remains enabled.
+        {
+            let mut node = crate::node_sync::open_node(&dir, &store)?;
+            let rolled = package::rollback(&mut node, &dir, "shenko-constitution")?;
+            assert_eq!(rolled.package.manifest.version, "0.1.0");
+            for unit_id in [
+                "constitution.01-overview-and-hierarchy",
+                "constitution.08-subject-nature-character-and-soul",
+            ] {
+                node.handle_unit_request(shenko_node::UnitRequest::RollbackVersion {
+                    unit_id: unit_id.into(),
+                    revision: "0.1.0".into(),
+                    artifact_digest: shenko_types::object::Digest(digests_010[unit_id].clone()),
+                })?;
+            }
+            let shared = Arc::new(Mutex::new(node));
+            let catalog = CognitionCatalog::new(Arc::clone(&shared));
+            catalog.set_enabled("constitution.08-subject-nature-character-and-soul", false)?;
+            let before_reupgrade: BTreeMap<String, _> = catalog
+                .units()?
+                .into_iter()
+                .filter(|u| u.unit_id.starts_with("constitution."))
+                .map(|u| (u.unit_id.clone(), u))
+                .collect();
+            assert_eq!(before_reupgrade["constitution.01-overview-and-hierarchy"].revision, "0.1.0");
+            assert_eq!(before_reupgrade["constitution.08-subject-nature-character-and-soul"].revision, "0.1.0");
+            assert!(!before_reupgrade["constitution.08-subject-nature-character-and-soul"].enabled);
+        }
+
+        // 4. Re-upgrade 0.1.0 -> already-retained 0.2.0: must select 0.2.0 (not stay stuck on 0.1.0)
+        //    and preserve chapter 1 enabled=true and chapter 8 enabled=false.
+        assert_eq!(install_default_plugins(&dir, &store)?, vec!["shenko-constitution".to_string()]);
+        let node = Arc::new(Mutex::new(crate::node_sync::open_node(&dir, &store)?));
+        assert_eq!(package::installed_package(&node.lock(), "shenko-constitution")?.package.manifest.version, "0.2.0");
+        let catalog = CognitionCatalog::new(Arc::clone(&node));
+        let after_reupgrade: BTreeMap<String, _> = catalog
+            .units()?
+            .into_iter()
+            .filter(|u| u.unit_id.starts_with("constitution."))
+            .map(|u| (u.unit_id.clone(), u))
+            .collect();
+        assert_eq!(after_reupgrade["constitution.01-overview-and-hierarchy"].revision, "0.2.0");
+        assert!(after_reupgrade["constitution.01-overview-and-hierarchy"].enabled);
+        assert_eq!(after_reupgrade["constitution.08-subject-nature-character-and-soul"].revision, "0.2.0");
+        assert!(
+            !after_reupgrade["constitution.08-subject-nature-character-and-soul"].enabled,
+            "disabled chapter must stay disabled after re-upgrading to retained 0.2.0"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

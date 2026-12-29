@@ -326,28 +326,66 @@ fn should_upgrade_plugin_cognition(
 }
 
 #[cfg(feature = "compat-mcp")]
+struct PluginCognitionUpgrade<'a> {
+    cognition_root: &'a Path,
+    plugin_id: &'a str,
+    current: &'a shenko_awareness_core::CognitionUnit,
+    candidate_digest: &'a shenko_types::object::Digest,
+    target_enabled: bool,
+}
+
+#[cfg(feature = "compat-mcp")]
 fn upgrade_plugin_cognition_unit(
     cognition: &shenko_awareness_core::CognitionCatalog,
-    cognition_root: &Path,
-    plugin_id: &str,
-    current: &shenko_awareness_core::CognitionUnit,
+    node: &parking_lot::Mutex<shenko_node::Node>,
     unit: &mut shenko_awareness_core::CognitionPackage,
-    target_enabled: bool,
+    upgrade: PluginCognitionUpgrade<'_>,
 ) -> Result<()> {
-    unit.enabled = target_enabled;
+    unit.enabled = upgrade.target_enabled;
     if !unit.supersedes.iter().any(|item| {
-        item.revision == current.revision && item.artifact_digest == current.artifact_digest
+        item.revision == upgrade.current.revision
+            && item.artifact_digest == upgrade.current.artifact_digest
     }) {
         unit.supersedes.push(shenko_awareness_core::SupersedesRef {
-            revision: current.revision.clone(),
-            artifact_digest: current.artifact_digest.clone(),
+            revision: upgrade.current.revision.clone(),
+            artifact_digest: upgrade.current.artifact_digest.clone(),
             reason: Some(format!(
-                "upgraded unmodified plugin {plugin_id} cognition unit from {} to {}",
-                current.revision, unit.revision
+                "upgraded unmodified plugin {} cognition unit from {} to {}",
+                upgrade.plugin_id, upgrade.current.revision, unit.revision
             )),
         });
     }
-    cognition.install(unit, cognition_root)?;
+    cognition.install(unit, upgrade.cognition_root)?;
+    // Importing a version the Node already retains (e.g. after a rollback and
+    // subsequent re-upgrade) intentionally leaves the previously selected
+    // version active; explicitly select the target revision/digest and apply
+    // `target_enabled`, matching `package::install`.
+    let needs_reselect = {
+        let guard = node.lock();
+        guard
+            .installed_unit_fact(&unit.unit_id)?
+            .is_none_or(|fact| {
+                fact.revision != unit.revision
+                    || fact.artifact_digest != *upgrade.candidate_digest
+            })
+    };
+    if needs_reselect {
+        node.lock()
+            .handle_unit_request(shenko_node::UnitRequest::RollbackVersion {
+                unit_id: unit.unit_id.clone(),
+                revision: unit.revision.clone(),
+                artifact_digest: upgrade.candidate_digest.clone(),
+            })?;
+    }
+    let current_enabled = {
+        let guard = node.lock();
+        guard
+            .installed_unit_fact(&unit.unit_id)?
+            .is_some_and(|fact| fact.enabled)
+    };
+    if current_enabled != upgrade.target_enabled {
+        cognition.set_enabled(&unit.unit_id, upgrade.target_enabled)?;
+    }
     Ok(())
 }
 
@@ -416,11 +454,15 @@ pub(crate) fn sync_plugin_toggle(
                     let prev_revision = current.revision.clone();
                     upgrade_plugin_cognition_unit(
                         cognition,
-                        &cognition_root,
-                        &plugin.package.manifest.id,
-                        current,
+                        node,
                         &mut unit,
-                        target_enabled,
+                        PluginCognitionUpgrade {
+                            cognition_root: &cognition_root,
+                            plugin_id: &plugin.package.manifest.id,
+                            current,
+                            candidate_digest: &digest,
+                            target_enabled,
+                        },
                     )?;
                     changed.push(unit.unit_id.clone());
                     info!(
@@ -476,11 +518,13 @@ pub(crate) fn install_from_plugins(
         let bundled = plugin_cognition_packages_with_paths(plugin, data_dir)?;
         let previous_digests =
             previous_plugin_cognition_digests(node, plugin, &bundled, data_dir)?;
+        let mut mutated = false;
         for (_path, mut unit, digest) in bundled {
             enabled_unit_ids.insert(unit.unit_id.clone());
             match installed.get(&unit.unit_id) {
                 None => {
                     cognition.install(&unit, &cognition_root)?;
+                    mutated = true;
                     info!(
                         plugin = plugin.package.manifest.id,
                         unit = %unit.unit_id,
@@ -498,12 +542,17 @@ pub(crate) fn install_from_plugins(
                     let prev_revision = current.revision.clone();
                     upgrade_plugin_cognition_unit(
                         cognition,
-                        &cognition_root,
-                        &plugin.package.manifest.id,
-                        current,
+                        node,
                         &mut unit,
-                        current.enabled,
+                        PluginCognitionUpgrade {
+                            cognition_root: &cognition_root,
+                            plugin_id: &plugin.package.manifest.id,
+                            current,
+                            candidate_digest: &digest,
+                            target_enabled: current.enabled,
+                        },
                     )?;
+                    mutated = true;
                     info!(
                         plugin = plugin.package.manifest.id,
                         unit = %unit.unit_id,
@@ -515,6 +564,13 @@ pub(crate) fn install_from_plugins(
                 }
                 Some(_) => {}
             }
+        }
+        if mutated {
+            installed = cognition
+                .units()?
+                .into_iter()
+                .map(|unit| (unit.unit_id.clone(), unit))
+                .collect();
         }
     }
     for plugin in packages.iter().filter(|plugin| !plugin.enabled) {
