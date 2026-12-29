@@ -7,13 +7,12 @@
 //! configurable, and disableable via Node installation units (K7/K8) without
 //! coupling `shenko-subject` to any concrete plugin.
 
-use std::{borrow::Cow, convert::Infallible, sync::Arc, time::Duration};
+use std::{borrow::Cow, convert::Infallible, sync::Arc};
 
 use cordis_core::{Context, InjectSpec, Plugin, Service};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shenko_context_policy::contribution::{ContributionPayload, scope_wide};
+use shenko_context_policy::contribution::ContributionPayload;
 use shenko_context_policy::{
     ContributionError, ContributionProvider, ContributionRegistry, ContributionScope,
 };
@@ -23,8 +22,6 @@ use shenko_types::plugin_runtime::{
     ContextContribution, ContributionKind, ContributionLifetime, ContributionSlot,
     ContributionSource,
 };
-use tokio::task::JoinHandle;
-use tokio_util::sync::CancellationToken;
 
 pub const UNIT_ID: &str = "perception.inflight-tasks";
 pub const CONTRIBUTION_KEY: &str = "perception.inflight-tasks";
@@ -223,25 +220,8 @@ pub struct InFlightTasksPluginConfig {
     pub config: InFlightTasksConfig,
 }
 
-#[derive(Default)]
-struct RuntimeState {
-    closed: bool,
-    scope: Option<ContributionScope>,
-    last_commit_seq: Option<u64>,
-    last_published_at_ms: i64,
-    last_active_count: usize,
-    worker: Option<JoinHandle<()>>,
-}
-
 pub struct InFlightTasksContributionRuntime {
-    store: Arc<Store>,
-    agent_id: EntityId,
-    config: InFlightTasksConfig,
     provider: Arc<InFlightTasksContributionProvider>,
-    registry: Arc<ContributionRegistry>,
-    registration: EntityId,
-    stop: CancellationToken,
-    state: Mutex<RuntimeState>,
 }
 
 impl Service for InFlightTasksContributionRuntime {
@@ -249,74 +229,16 @@ impl Service for InFlightTasksContributionRuntime {
 }
 
 impl InFlightTasksContributionRuntime {
-    fn publish_if_needed(&self, force: bool) -> anyhow::Result<()> {
-        let mut state = self.state.lock();
-        if state.closed {
-            return Ok(());
-        }
-        let now_ms = chrono::Utc::now().timestamp_millis();
-        let commit_seq = self.store.current_commit_seq()?;
-        let age_ms = now_ms.saturating_sub(state.last_published_at_ms);
-        let ttl_half = (self.config.ttl_ms / 2).max(2_000);
-        let needs_elapsed_tick = state.last_active_count > 0 && age_ms >= 5_000;
-        let needs_ttl_keepalive =
-            (state.last_active_count > 0 || self.config.show_when_empty) && age_ms >= ttl_half;
-        if !force
-            && state.last_commit_seq == Some(commit_seq)
-            && !needs_elapsed_tick
-            && !needs_ttl_keepalive
-        {
-            return Ok(());
-        }
-        let (head, _) = self.store.load_subject(self.agent_id)?;
-        let scope = scope_wide(EntityId(head.branch_id.0));
-        if let Some(previous) = state.scope.as_ref().filter(|previous| **previous != scope) {
-            let ticket = self
-                .registry
-                .begin_publication(self.registration, previous)?;
-            self.registry.publish(ticket, Vec::new())?;
-        }
-        let ticket = self.registry.begin_publication(self.registration, &scope)?;
-        let (batch, active_count) = self.provider.prepare_with_count(&scope)?;
-        self.registry.publish(ticket, batch)?;
-        state.scope = Some(scope);
-        state.last_commit_seq = Some(commit_seq);
-        state.last_published_at_ms = now_ms;
-        state.last_active_count = active_count;
-        Ok(())
-    }
-
-    async fn run(&self) {
-        let mut tick = tokio::time::interval(Duration::from_millis(self.config.refresh_interval_ms));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tokio::select! {
-                biased;
-                _ = self.stop.cancelled() => return,
-                _ = tick.tick() => {
-                    if let Err(error) = self.publish_if_needed(false) {
-                        tracing::debug!(
-                            agent_id = %self.agent_id,
-                            error = %format!("{error:#}"),
-                            "inflight-tasks contribution refresh skipped"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    async fn close(&self) {
-        self.stop.cancel();
-        let worker = {
-            let mut state = self.state.lock();
-            state.closed = true;
-            state.worker.take()
+    fn reading(&self, scope: &ContributionScope) -> Result<(Vec<ContextContribution>, Option<i64>), ContributionError> {
+        let (batch, active_count) = self.provider.prepare_with_count(scope)?;
+        let config = &self.provider.config;
+        let keepalive = (config.ttl_ms / 2).max(2_000);
+        let delay = if active_count > 0 {
+            Some(keepalive.min(5_000)) // refresh elapsed time even with a longer TTL
+        } else {
+            config.show_when_empty.then_some(keepalive)
         };
-        if let Some(worker) = worker {
-            let _ = worker.await;
-        }
-        self.registry.unregister(self.registration);
+        Ok((batch, delay))
     }
 }
 
@@ -341,51 +263,22 @@ impl Plugin for InFlightTasksContributionPlugin {
     }
 
     async fn apply(&self, ctx: Context, config: &Self::Input) -> Result<(), Self::ApplyError> {
-        let registry = ctx
-            .try_service::<ContributionRegistry>()
-            .map_err(std::io::Error::other)?;
-        let provider = Arc::new(InFlightTasksContributionProvider::new(
-            Arc::clone(&config.store),
-            config.agent_id,
-            config.config.clone(),
-        ));
-        let registration = registry.register(Arc::clone(&provider) as Arc<dyn ContributionProvider>);
-        let runtime = Arc::new(InFlightTasksContributionRuntime {
-            store: Arc::clone(&config.store),
-            agent_id: config.agent_id,
-            config: config.config.clone(),
-            provider,
-            registry: Arc::clone(&registry),
-            registration,
-            stop: CancellationToken::new(),
-            state: Mutex::new(RuntimeState::default()),
-        });
-        let cleanup = Arc::clone(&runtime);
-        if let Err(error) = ctx.effect(move || async move { cleanup.close().await }) {
-            registry.unregister(registration);
-            return Err(std::io::Error::other(error));
-        }
-        if let Err(error) = runtime.publish_if_needed(true) {
-            tracing::debug!(
-                error = %format!("{error:#}"),
-                "inflight-tasks contribution starts without an initial reading"
-            );
-        }
-        let runner = Arc::clone(&runtime);
-        let mut state = runtime.state.lock();
-        if state.closed {
-            return Err(std::io::Error::other(
-                "inflight-tasks contribution closed during setup",
-            ));
-        }
-        state.worker = Some(tokio::spawn(async move { runner.run().await }));
-        Ok(())
+        let runtime = InFlightTasksContributionRuntime {
+            provider: Arc::new(InFlightTasksContributionProvider::new(
+                Arc::clone(&config.store), config.agent_id, config.config.clone(),
+            )),
+        };
+        crate::contribution_refresh::start(
+            ctx, "inflight-tasks", Arc::clone(&config.store), config.agent_id,
+            config.config.refresh_interval_ms, runtime.provider.clone(), move |scope| runtime.reading(scope),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shenko_context_policy::contribution::scope_wide;
     use shenko_types::commit::CommitRef;
     use shenko_types::ids::{
         BranchId, ControllerEpoch, LedgerSeq, RecordRevision, RuntimeGeneration, TaskRevision,
