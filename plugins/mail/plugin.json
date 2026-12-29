@@ -1,7 +1,7 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "mail",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Pluggable IMAP/SMTP email client for Shenko with subject-owned credentials in WASI /home/.config/mail, WASI bash mail-* CLI verbs, attachment confinement under /home/.mail/attachments, read-only Web UI lens, and bundled mail privacy & anti-injection cognition.",
   "run": {
     "program": "/usr/bin/python3",
