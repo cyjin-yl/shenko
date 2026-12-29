@@ -9,12 +9,19 @@
  */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const webRoot = fileURLToPath(new URL('../', import.meta.url));
-const crateRoot = fileURLToPath(new URL('../../', import.meta.url));
+function resolveCrateRoot(webRoot) {
+  const direct = resolve(webRoot, "..");
+  if (existsSync(join(direct, "src", "index.html"))) return direct;
+  const fromCi = resolve(webRoot, "..", "..", "..", "..", "crates", "shenko-ui");
+  if (existsSync(join(fromCi, "src", "index.html"))) return fromCi;
+  return direct;
+}
+const crateRoot = resolveCrateRoot(webRoot);
 const build = readFileSync(join(webRoot, 'build.mjs'), 'utf8');
 
 /** Every `copyFileSync(join(webRoot, 'src', X), join(staticDir, X))` pair. */
