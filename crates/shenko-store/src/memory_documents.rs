@@ -1442,10 +1442,27 @@ impl Store {
             return Ok(Vec::new());
         }
         let conn = self.ledger.conn.lock();
+        // Migration runs once. A later forget/correction retires the original
+        // copy for search, never a document the subject edited or moved. Keep
+        // the committed tree and migration receipt intact, even on a rebuild.
         let mut stmt = conn
             .prepare(
-                "SELECT document_id, path, revision, digest, retired FROM memory_document_index
-                  WHERE agent_id=?1 AND (?2 OR retired=0) AND body LIKE ?3 ESCAPE '\\'
+                "WITH hits AS (
+                    SELECT document_id, path, revision, digest,
+                           retired OR (revision=1 AND (document_id, path, digest) IN (
+                               SELECT m.document_id, m.path, m.digest
+                                 FROM memory_document_migrations m
+                                 JOIN memory_entries e ON e.entry_id=m.entry_id AND e.agent_id=m.agent_id
+                                WHERE m.agent_id=?1 AND m.state='migrated'
+                                  AND m.document_id IS NOT NULL AND m.digest IS NOT NULL
+                                  AND m.path='legacy/entries/' || m.entry_id || '.md'
+                                  AND (e.deleted<>0 OR e.superseded_by IS NOT NULL)
+                           )) AS is_retired
+                      FROM memory_document_index
+                     WHERE agent_id=?1 AND body LIKE ?3 ESCAPE '\\'
+                 )
+                 SELECT document_id, path, revision, digest, is_retired FROM hits
+                  WHERE ?2 OR is_retired=0
                   ORDER BY revision DESC, document_id LIMIT ?4",
             )
             .map_err(db)?;
