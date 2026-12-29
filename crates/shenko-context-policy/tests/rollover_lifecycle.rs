@@ -86,7 +86,8 @@ fn uncut_window_prices_and_prepares_the_same_single_history_read() {
     }
 
     let history = Counted::default();
-    history.0.append(ItemKind::User, "original", 100);
+    history.0.append(ItemKind::User, "original", 60);
+    history.0.append(ItemKind::User, "next", 40);
     let registry = registry();
     registry.install(Arc::new(Fixture::default())).unwrap();
     let (window, _) = registry.prepare(&history, &CAPS, 700).unwrap();
@@ -94,7 +95,10 @@ fn uncut_window_prices_and_prepares_the_same_single_history_read() {
     assert_eq!(window.cost.source_tokens, 100);
     let ledger = registry.ledger();
     let head = ledger.current().unwrap();
-    assert_eq!(ledger.project(&head, &history).unwrap(), ledger.project(&head, &history.0).unwrap());
+    let expected: Vec<_> = history.0.read_range(0, history.0.leaf_seq().unwrap().unwrap())
+        .unwrap().into_iter().map(shenko_context_policy::Projected::Event).collect();
+    assert_eq!(expected.len(), 2);
+    assert_eq!(ledger.project(&head, &history).unwrap(), expected);
     assert_eq!(history.1.load(Ordering::Relaxed), 2);
 }
 

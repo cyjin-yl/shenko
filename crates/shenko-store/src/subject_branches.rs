@@ -634,8 +634,17 @@ impl Store {
     pub fn branch_history_range(&self, branch: EntityId, from: i64, to: i64)
         -> Result<Vec<StoredSessionEvent>, ShenkoError>
     {
-        let read = |conn: &mut Connection| -> Result<_, ShenkoError> {
+        let read = |conn: &mut Connection, reopened: bool| -> Result<_, ShenkoError> {
             let tx = conn.transaction().map_err(storage_error)?;
+            if reopened {
+                // Check the identity in the same snapshot as the fork receipts.
+                let id: String = tx.query_row(
+                    "SELECT ledger_id FROM ledger_identity WHERE singleton=1", [], |r| r.get(0),
+                ).map_err(storage_error)?;
+                if id != self.ledger.ledger_id().to_string() {
+                    return Err(ShenkoError::conflict("history reader ledger identity changed"));
+                }
+            }
             let events = history_range_conn(&tx, branch, from, to)?;
             tx.commit().map_err(storage_error)?;
             Ok(events)
@@ -645,11 +654,11 @@ impl Store {
         let path = self.db_path.as_os_str();
         if from < to && self.capabilities.wal_mode && !path.is_empty() && path != ":memory:" {
             match self.open_reader() {
-                Ok(mut reader) => return read(&mut reader),
+                Ok(mut reader) => return read(&mut reader, true),
                 Err(error) => tracing::warn!(%error, "branch history shares the writer connection"),
             }
         }
-        read(&mut self.ledger.conn.lock())
+        read(&mut self.ledger.conn.lock(), false)
     }
 
     pub fn branch_history_event(&self, branch: EntityId, event_id: EntityId)
@@ -1045,6 +1054,10 @@ mod call_page_tests {
         });
         assert_eq!(snapshot, vec![parent.clone(), own.clone()]);
         assert_eq!(store.branch_history_range(child, 0, 2).unwrap(), vec![parent, own, pending]);
+        store.ledger.conn.lock().execute("UPDATE ledger_identity SET ledger_id=?1",
+            [EntityId::new().to_string()]).unwrap();
+        assert!(store.branch_history_range(child, 0, 2).unwrap_err().to_string()
+            .contains("history reader ledger identity changed"));
     }
 
     #[test]
