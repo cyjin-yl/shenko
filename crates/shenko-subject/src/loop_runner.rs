@@ -2825,6 +2825,18 @@ fn seal_step_object(
         .object)
 }
 
+/// 冷盘上的同步提交可能比观测续期窗口更久。保留原线程和调用栈，
+/// 让多线程运行时把定时器和其他任务交给替补 worker。
+fn blocking_subject_write<T>(write: impl FnOnce() -> T) -> T {
+    if tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(write)
+    } else {
+        write()
+    }
+}
+
 /// Execute one subject step: S0 (Planned→Preparing) → AwaitingModel → S1 (Committed).
 /// Returns the commit ref if S1 succeeded.
 async fn execute_step_with_hooks(
@@ -3335,26 +3347,11 @@ async fn execute_step_with_hooks(
         step.active_request_id = Some(request_id);
         let expected = step.record_revision;
         step.record_revision = RecordRevision(expected.0 + 1);
-        match claimed_send {
-            // Under quota the CAS itself claims the exact send the gate
-            // armed, in the same transaction — never a mutable "latest".
-            // The armed attempt row commits in that same transaction: the
-            // request can never be visible without its receipt identity.
-            Some(send_id) => store.upsert_step_arming_request(
-                &step,
-                &state.head,
-                expected,
-                Some(send_id),
-                &attempt,
-            )?,
-            None => store.upsert_step_arming_request(
-                &step,
-                &state.head,
-                expected,
-                None,
-                &attempt,
-            )?,
-        };
+        // Claim exactly the send the quota gate armed, if any, in the
+        // same transaction as the durable request identity.
+        blocking_subject_write(|| store.upsert_step_arming_request(
+            &step, &state.head, expected, claimed_send, &attempt,
+        ))?;
         state.step = step.clone();
         // The receipt sink owns the durable send boundary and the terminal
         // provider evidence: both commit independently of whether this
@@ -4212,15 +4209,15 @@ async fn execute_step_with_hooks(
     // The S1 write is the only point where a step becomes durable progress:
     // "the subject is working" and "the subject is stuck in front of its own
     // ledger" look the same without a bound on it.
-    let committed = {
+    let commit = |step: &SubjectStep| blocking_subject_write(|| {
         let _s1 = shenko_store::timing::Phase::new("subject.s1_commit");
-        store.commit_step_and_advance_head(&step, &state.head, next_step_id)
-    };
+        store.commit_step_and_advance_head(step, &state.head, next_step_id)
+    });
     // Close the TOCTOU window between the pre-S1 case read and the SQLite
     // transaction with a single bounded retry if a reconciliation case settled
     // concurrently before S1 acquired the write lock, provided no quorum-chosen
     // prepared transition already reserved this branch successor position.
-    let committed = match committed {
+    let committed = match commit(&step) {
         Err(ShenkoError::Conflict(err))
             if !decision.unknown_acknowledgements.is_empty()
                 && !store.has_prepared_step_transition(&state.head)? =>
@@ -4260,8 +4257,7 @@ async fn execute_step_with_hooks(
                     "StepDecision",
                     shenko_store::channel::DECISION_SCHEMA_VERSION,
                 )?);
-                let _s1_retry = shenko_store::timing::Phase::new("subject.s1_commit");
-                store.commit_step_and_advance_head(&step, &state.head, next_step_id)
+                commit(&step)
             } else {
                 Err(ShenkoError::Conflict(err))
             }

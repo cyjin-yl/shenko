@@ -31,6 +31,24 @@ mod subject_attachment_tests;
 #[path = "s0_memory_tests.rs"]
 mod s0_memory_tests;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn subject_write_leaves_the_runtime_timer_running() {
+    use std::time::Duration;
+
+    // 与真实 subject 一样，在 worker 上执行同步写入。若占住唯一的
+    // worker，定时任务只能在 recv_timeout 超时之后运行。
+    tokio::spawn(async {
+        let (signal, tick) = std::sync::mpsc::channel();
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = signal.send(());
+        });
+        let result = super::blocking_subject_write(|| tick.recv_timeout(Duration::from_secs(3)));
+        timer.await.unwrap();
+        result.expect("runtime timer starved during a synchronous subject write");
+    }).await.unwrap();
+}
+
 fn fixture() -> (PathBuf, Arc<Store>, EntityId) {
     let dir = std::env::temp_dir().join(format!("shenko-recovery-{}", EntityId::new()));
     std::fs::create_dir_all(&dir).unwrap();

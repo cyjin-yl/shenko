@@ -552,11 +552,11 @@ impl Node {
         deadline: Instant,
         phase: impl Fn(&'static str) -> P,
     ) -> Result<Instant> {
-        renewal_wait(deadline)?;
+        let wait_until = (Instant::now() + renewal_wait(deadline)?).min(deadline);
         let permit = {
             let _phase = phase("node.renew.permit");
             match &self.installation {
-                Some(domain) => Some(domain.try_acquire()?
+                Some(domain) => Some(domain.try_acquire_until(wait_until)?
                     .ok_or(crate::NodeBusy("node installation permit is busy"))?),
                 None => None,
             }
