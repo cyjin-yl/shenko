@@ -297,6 +297,12 @@ impl MemoryRecallHandler {
                 let hits = self.store.query_memory(Some(&term), &filter, remaining + seen_ids.len())?;
                 for entry in hits {
                     if seen_ids.insert(entry.entry_id) {
+                        // A hit late in a long note must survive the preview budget.
+                        let mut entry = entry;
+                        let hit = crate::excerpt_for(&entry.content, &term);
+                        if hit.truncated_before {
+                            entry.content = format!("…{}", hit.preview);
+                        }
                         recalled.push(entry);
                         if recalled.len() >= self.config.max_query_hits {
                             break;
@@ -329,48 +335,44 @@ impl MemoryRecallHandler {
             return Ok(None);
         }
 
+        const RECENT: &str = "[最近记忆索引] 个人记忆摘要。记录时间和声明出处不等于原话时间和发言人。memory.query 按 entry_id 读笔记，history.query 核对原话。";
+        const RELATED: &str = "[相关记忆召回] 词项匹配的笔记，不能据此把其中的经历归给当前发言者。memory.query 读全文，history.query 查原话。";
+        let line = |entry: &MemoryEntry| format_entry_line(entry, now_ms, self.config.max_snippet_chars);
+        let mut hits = recalled.iter().map(line).peekable();
+        let limit = self.config.max_total_chars;
+        // Reserve one complete match and its provenance before spending the
+        // remaining space on recent notes. Count the separator only if needed.
+        let reserved = hits.peek().map_or(0, |first| {
+            let size = RELATED.chars().count() + 1 + first.chars().count();
+            if size <= limit { size + 1 } else { 0 }
+        });
         let mut text = String::new();
-        let append_line = |buf: &mut String, line: &str, max_chars: usize| -> bool {
-            let add = line.chars().count() + usize::from(!buf.is_empty());
-            if buf.chars().count() + add > max_chars {
-                return false;
+        let mut used = 0;
+        let mut append = |header: &str, row: &str, cap: usize| {
+            let extra = usize::from(!text.is_empty()) + row.chars().count()
+                + header.chars().count() + usize::from(!header.is_empty());
+            if used + extra > cap { return false; }
+            if !text.is_empty() { text.push('\n'); }
+            if !header.is_empty() {
+                text.push_str(header);
+                text.push('\n');
             }
-            if !buf.is_empty() {
-                buf.push('\n');
-            }
-            buf.push_str(line);
+            text.push_str(row);
+            used += extra;
             true
         };
-
-        if !recent.is_empty() {
-            append_line(
-                &mut text,
-                "[最近记忆索引] 个人记忆摘要。记录时间和声明出处不等于原话时间和发言人。memory.query 按 entry_id 读笔记，history.query 核对原话。",
-                self.config.max_total_chars,
-            );
-            for entry in &recent {
-                let line = format_entry_line(entry, now_ms, self.config.max_snippet_chars);
-                if !append_line(&mut text, &line, self.config.max_total_chars) {
-                    break;
-                }
+        let mut header = RECENT;
+        for entry in &recent {
+            if append(header, &line(entry), limit.saturating_sub(reserved)) {
+                header = "";
             }
         }
-        if !recalled.is_empty() {
-            append_line(
-                &mut text,
-                "[相关记忆召回] 词项匹配的笔记，不能据此把其中的经历归给当前发言者。memory.query 读全文，history.query 查原话。",
-                self.config.max_total_chars,
-            );
-            for entry in &recalled {
-                let line = format_entry_line(entry, now_ms, self.config.max_snippet_chars);
-                if !append_line(&mut text, &line, self.config.max_total_chars) {
-                    break;
-                }
-            }
+        header = RELATED;
+        for hit in hits {
+            if append(header, &hit, limit) { header = ""; }
         }
         if let Some((revision, preview)) = doc_preview {
-            let line = format!("[MEMORY.md 已提交入口 · rev {revision}] {preview}");
-            let _ = append_line(&mut text, &line, self.config.max_total_chars);
+            append("", &format!("[MEMORY.md 已提交入口 · rev {revision}] {preview}"), limit);
         }
 
         Ok((!text.is_empty()).then_some(text))
@@ -658,6 +660,27 @@ mod tests {
         let text = ContributionPayload::read(&bytes).unwrap();
         assert!(text.contains("original red fox"), "{text}");
         assert!(!text.contains("newer fox red"), "{text}");
+
+        // A full recent page must not crowd out a late match or its source.
+        for i in 0..8 {
+            let mut note = MemoryEntry::new(agent_id, format!("{i}{}", "无关".repeat(100)));
+            note.created_at_ms = now_ms - i * 1000;
+            note.source = Some("出".repeat(64));
+            note.applicability = Some("用".repeat(56));
+            store.insert_memory_entry(&note).unwrap();
+        }
+        let mut old = MemoryEntry::new(agent_id, format!("{}旧笔记中的蓝色风铃", "长文".repeat(240)));
+        old.created_at_ms = now_ms - 9 * 86_400_000;
+        old.source = Some("原始会话甲".into());
+        store.insert_memory_entry(&old).unwrap();
+        phrase.selected_events[0].text_preview = "[user] 核对「蓝色风铃」".into();
+        let mut handler = MemoryRecallHandler { store: store.clone(), config: MemoryRecallConfig::default() };
+        let text = handler.build_recall_text(&phrase, now_ms).unwrap().unwrap();
+        assert!(text.chars().count() <= handler.config.max_total_chars);
+        assert!(text.contains("[相关记忆召回]") && text.contains("蓝色风铃") && text.contains("原始会话甲"));
+        assert!(text.contains("[最近记忆索引]"));
+        handler.config.max_total_chars = 120;
+        assert!(handler.build_recall_text(&phrase, now_ms).unwrap().is_none());
 
         // Withdrawal removes the hook completely.
         fiber.dispose().await.unwrap();

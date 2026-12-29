@@ -46,7 +46,7 @@ CONFIG_PATH = "/home/.config/mail/accounts.json"
 SETUP_GUIDE = (
     "向主人说明可通过私密 IM 或 WebUI 直聊配置邮箱。请确认邮箱地址 address、IMAP 和 SMTP 各自的 "
     "host、port、tls（ssl 或 starttls），以及 auth 的 type、username 和应用密码 password 或 "
-    "XOAUTH2 的 access_token / token_file。只在核实身份的私密渠道接收凭据，回复中绝不复述密码或令牌。"
+    "XOAUTH2 的 access_token / token_file。只在确认是主人本人的私聊里收这些信息，回复中绝不复述密码或令牌。"
     f"收到后在自己的 WASI 家目录中保存 {CONFIG_PATH}（目录 0700，文件 0600），按 accounts 下的别名"
     "填写 address、imap、smtp、auth，可用 default_account 指定默认别名。也可在自己的 MicroVM 内配置。"
     "用 mail.accounts 的 check=true 验证连接，只报告结果。"

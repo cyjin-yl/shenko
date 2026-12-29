@@ -262,3 +262,83 @@ fn permit_then_reader_contention_preserves_a_retry_before_expiry() -> Result<()>
     assert_ne!(observation(&reader)?, before);
     Ok(())
 }
+
+/// A reader holding a node.sqlite3 SHARED lock for longer than the old 250 ms
+/// poll slice must not fail the renewal commit with `database is locked`: the
+/// renewal waits for the bounded read within its window and commits.
+#[test]
+fn renewal_waits_for_a_long_reader_within_the_window() -> Result<()> {
+    let (_fixture, mut node, reader) = Fixture::new()?;
+    let id = EntityId::new();
+    node.advertise_component_runtime(id, None)?;
+    let before = observation(&reader)?;
+    reader.busy_timeout(Duration::from_secs(5))?;
+    let (holding_tx, holding_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || -> Result<Connection> {
+        reader.execute_batch("BEGIN")?;
+        let _: String = reader.query_row(
+            "SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))?;
+        holding_tx.send(())?;
+        std::thread::sleep(Duration::from_millis(1200));
+        reader.execute_batch("COMMIT")?;
+        Ok(reader)
+    });
+    holding_rx.recv_timeout(Duration::from_secs(5)).context("reader never held SHARED")?;
+    let started = Instant::now();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    node.refresh_component_runtime(id, None, deadline, |_| ())?;
+    let waited = started.elapsed();
+    let reader = holder.join().map_err(|_| anyhow::anyhow!("reader panicked"))??;
+    assert!(waited >= Duration::from_secs(1),
+        "renewal must wait for the reader instead of failing after the 250 ms slice (waited {waited:?})");
+    assert_ne!(observation(&reader)?, before);
+    Ok(())
+}
+
+/// A reader that keeps taking short-lived SHARED locks back-to-back (the shape
+/// of the authority probe's chunked node.sqlite3 reads) must not starve the
+/// heartbeat: the renewal waits for the current bounded read, SQLite holds
+/// PENDING while waiting so the reader cannot start the next read, and the
+/// commit lands inside the renewal window.
+#[tokio::test]
+async fn heartbeat_renews_while_a_chunked_reader_keeps_node_locked() -> Result<()> {
+    let (fixture, mut node, reader) = Fixture::new()?;
+    let id = EntityId::new();
+    let observed = node.advertise_component_runtime(id, None)?;
+    let check = Connection::open(fixture.0.join("node").join("node.sqlite3"))?;
+    check.busy_timeout(Duration::from_secs(5))?;
+    let before = observation(&check)?;
+    reader.busy_timeout(Duration::from_secs(5))?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reader_stop = std::sync::Arc::clone(&stop);
+    // The first renewal runs immediately. Wait until a reader really holds SHARED.
+    let (ready, held) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || -> Result<()> {
+        let mut ready = Some(ready);
+        while !reader_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            reader.execute_batch("BEGIN")?;
+            let _: String = reader.query_row(
+                "SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))?;
+            if let Some(ready) = ready.take() { ready.send(())?; }
+            std::thread::sleep(Duration::from_millis(600));
+            reader.execute_batch("COMMIT")?;
+        }
+        Ok(())
+    });
+    held.recv_timeout(Duration::from_secs(5)).context("reader never held SHARED")?;
+    let runtime = CancellationToken::new();
+    let heartbeat = spawn_heartbeat(node, observed, id, runtime.child_token(), runtime.clone(), || None);
+    let renewed = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if observation(&check)? != before { return Ok::<_, anyhow::Error>(()); }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let joined = holder.join().map_err(|_| anyhow::anyhow!("reader panicked"))?;
+    runtime.cancel();
+    heartbeat.await??;
+    joined?;
+    renewed.context("heartbeat did not renew while the chunked reader kept node.sqlite3 locked")??;
+    Ok(())
+}

@@ -876,6 +876,48 @@ fn legacy_entries_migrate_once_with_their_retirement() -> Result<()> {
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
+
+#[test]
+fn legacy_document_search_tracks_late_retirement_but_keeps_subject_edits() -> Result<()> {
+    let fixture = Fixture::open("late-retirement")?;
+    let agent = fixture.agent;
+    let mut old = MemoryEntry::new(agent, "待修订的原文");
+    let mut forgotten = MemoryEntry::new(agent, "待遗忘的原文");
+    let mut edited = MemoryEntry::new(agent, "待整理的原文");
+    for entry in [&old, &forgotten, &edited] {
+        fixture.store.insert_memory_entry(entry)?;
+    }
+    assert_eq!(fixture.documents.migrate_legacy_entries(agent, fixture.branch, 64)?.migrated, 3);
+    let path = format!("legacy/entries/{}.md", edited.entry_id);
+    fixture.publish_change("revise", vec![Fixture::content(&path, "主体独立整理的笔记")])?;
+    let head = fixture.head()?;
+    let mut replacement = MemoryEntry::new(agent, "修订后的事实");
+    replacement.supersedes = Some(old.entry_id);
+    old.superseded_by = Some(replacement.entry_id);
+    forgotten.deleted = true;
+    edited.deleted = true;
+    for entry in [&replacement, &old, &forgotten, &edited] {
+        fixture.store.insert_memory_entry(entry)?;
+    }
+
+    let check = || -> Result<()> {
+        assert!(fixture.documents.search(agent, "原文", 10, false)?.is_empty());
+        let history = fixture.documents.search(agent, "原文", 10, true)?;
+        assert_eq!(history.len(), 2);
+        assert!(history.iter().all(|hit| hit.record.retired && hit.excerpt.match_visible));
+        let live = fixture.documents.search(agent, "主体独立整理", 1, false)?;
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].record.path, path);
+        assert_eq!(fixture.head()?, head);
+        Ok(())
+    };
+    check()?;
+    fixture.documents.rebuild_index()?;
+    check()?;
+    let _ = std::fs::remove_dir_all(&fixture.root);
+    Ok(())
+}
+
 /// DOCMEM-04: Chinese retrieval, version navigation with that version's own metadata, and a rebuildable index.
 #[test]
 fn chinese_search_history_and_rebuild_read_the_committed_tree() -> Result<()> {
