@@ -72,6 +72,64 @@ async fn renewal_retries_while_the_host_cannot_poll_timers() -> Result<()> {
 }
 
 #[tokio::test]
+async fn blocked_contention_warning_cannot_delay_renewal() -> Result<()> {
+    use std::sync::{Mutex, mpsc};
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
+
+    // Use the same process-wide subscriber as the host. Other tests also
+    // exercise this callsite and must never share a blocking subscriber.
+    const CHILD: &str = "SHENKO_TEST_BLOCKED_RENEWAL_LOG";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "node_sync::component_runtime::renewal_tests::blocked_contention_warning_cannot_delay_renewal", "--nocapture"])
+            .env(CHILD, "1").status()?;
+        ensure!(status.code() == Some(71), "blocked log helper did not complete: {status}");
+        return Ok(());
+    }
+
+    struct SlowSink(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+    impl<S: tracing::Subscriber> Layer<S> for SlowSink {
+        fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+            let meta = event.metadata();
+            if *meta.level() == tracing::Level::WARN && meta.fields().field("since_renewal_ms").is_some() {
+                let _ = self.0.send(());
+                let _ = self.1.lock().unwrap().recv_timeout(Duration::from_secs(15));
+            }
+        }
+    }
+
+    let (fixture, mut node, reader) = Fixture::new()?;
+    let id = EntityId::new();
+    let at = node.advertise_component_runtime(id, None)?;
+    let before = observation(&reader)?;
+    let permit = InstallationDomain::open(&fixture.0)?.acquire()?;
+    let runtime = CancellationToken::new();
+    let (entered, warned) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let subscriber = tracing_subscriber::registry().with(SlowSink(entered, Mutex::new(blocked)));
+    tracing::subscriber::set_global_default(subscriber)?;
+    let heartbeat = spawn_heartbeat(node, at, id, runtime.child_token(), runtime.clone(), || None);
+    let seen = warned.recv_timeout(Duration::from_secs(5));
+    drop(permit);
+    let progress = tokio::time::timeout(Duration::from_secs(5), async {
+        while observation(&reader)? == before {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        ensure!(!runtime.is_cancelled());
+        Ok::<_, anyhow::Error>(())
+    }).await;
+    let released = release.send(());
+    runtime.cancel();
+    heartbeat.await??;
+    seen.context("missing contention warning")?;
+    released.context("subscriber already returned")?;
+    progress.context("renewal waited for the diagnostic sink")??;
+    drop(reader);
+    drop(fixture);
+    std::process::exit(71)
+}
+
+#[tokio::test]
 async fn short_writer_releases_and_original_heartbeat_renews() -> Result<()> {
     let (_fixture, mut node, writer) = Fixture::new()?;
     let id = EntityId::new();
