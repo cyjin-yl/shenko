@@ -44,8 +44,13 @@ const projection = { connection: 'online', source: 'live', identity: { display_n
 /** Mounts the surface without a DOM: state changes are applied to the instance. */
 function mount(node) {
   const surface = new TimelineSurface({ node, projection, emit() {}, onOpenWork() {} });
+  surface.announceWrites = 0;
   surface.setState = (patch) => {
-    surface.state = { ...surface.state, ...(typeof patch === 'function' ? patch(surface.state) : patch) };
+    const update = typeof patch === 'function' ? patch(surface.state) : patch;
+    if (update && Object.prototype.hasOwnProperty.call(update, 'announcement')) {
+      surface.announceWrites += 1;
+    }
+    surface.state = { ...surface.state, ...update };
   };
   return surface;
 }
@@ -72,11 +77,13 @@ test('a committed round is announced once, in bounded words', () => {
   assert.ok(!announced.includes(ANSWER), 'the announcement must not read the answer again');
   assert.ok(announced.length < 40, `the announcement is not bounded: ${announced}`);
 
-  // The same committed entry is not announced a second time.
-  const before = surface.state.announcement;
-  surface.announcedEntry = 'e1';
+  assert.equal(surface.announceWrites, 1, 'first committed round must announce once');
+
+  // The same committed entry is not announced a second time (without manually
+  // mutating internal dedup fields).
   surface.announceCommitted();
-  assert.equal(surface.state.announcement, before);
+  assert.equal(surface.announceWrites, 1, 're-running announceCommitted on the same entry must not trigger another announcement write');
+  assert.equal(liveRegion(renderToStaticMarkup(surface.render())), announced);
 
   // A newer round replaces the announcement instead of queueing beside it.
   surface.props = { ...surface.props, node: timeline([
@@ -84,5 +91,6 @@ test('a committed round is announced once, in bounded words', () => {
     { node_id: 'e2', kind: 'subject_part', props: { part: part({ part_id: 'p2', step: 4 }) } },
   ]) };
   surface.announceCommitted();
+  assert.equal(surface.announceWrites, 2, 'a newer committed round must trigger exactly one new announcement write');
   assert.equal(liveRegion(renderToStaticMarkup(surface.render())), text('timeline.committedAnnouncement', { step: 4 }));
 });

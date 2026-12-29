@@ -21,6 +21,11 @@ function resolveCrateRoot(webRoot) {
   if (existsSync(join(fromCi, "src", "index.html"))) return fromCi;
   return direct;
 }
+function resolveCommittedStatic(webRoot, crateRoot, target) {
+  const stagedCommitted = resolve(webRoot, "..", "..", "committed", target);
+  if (existsSync(stagedCommitted)) return stagedCommitted;
+  return join(crateRoot, "src", "static", target);
+}
 const crateRoot = resolveCrateRoot(webRoot);
 const build = readFileSync(join(webRoot, 'build.mjs'), 'utf8');
 
@@ -36,7 +41,7 @@ test('every asset the build copies into src/static is byte-identical to its auth
   for (const { source, target } of copies) {
     assert.equal(source, target, `the build copies src/${source} to a different name (${target})`);
     const authored = readFileSync(join(webRoot, 'src', source));
-    const served = readFileSync(join(crateRoot, 'src', 'static', target));
+    const served = readFileSync(resolveCommittedStatic(webRoot, crateRoot, target));
     assert.ok(authored.equals(served), `src/static/${target} drifted from web/src/${source}; rebuild instead of editing either side`);
   }
 });
