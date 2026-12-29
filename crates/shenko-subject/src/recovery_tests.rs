@@ -3433,7 +3433,7 @@ async fn immutable_fresh_image_overrun_recovers_by_omitting_oldest_images() -> a
             .messages
             .iter()
             .flat_map(|message| &message.parts)
-            .any(|part| matches!(part, shenko_broker::request::InferencePart::Text { text } if text.contains("本轮可用输入预算"))),
+            .any(|part| matches!(part, shenko_broker::request::InferencePart::Text { text } if text.contains("这轮上下文篇幅不够放进全部图片"))),
         "budget omission notice must be present"
     );
     // 预算门未被弱化：投影估算保持在准入上下文之内。
@@ -10290,7 +10290,7 @@ async fn a_policy_request_is_unbound_and_visible_not_blocked() -> anyhow::Result
     crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
     let suffix = prompt.text;
     assert!(
-        suffix.contains("你提出过、但本机还没有装上对应能力的意图"),
+        suffix.contains("你之前提过、但这台机器还没装对应工具的请求"),
         "the subject is told which capabilities are missing: {suffix}"
     );
     assert!(
@@ -12840,7 +12840,7 @@ async fn identity_tool_full_echo_provenance_history_and_restore_non_blocking() {
         vec!["主体角色", "正文与工具", "已安装的宪法", "身份"]
     );
     let const_pos = with.text.find("## 已安装的宪法").unwrap();
-    let persona_pos = with.text.find("## 你自己（身份 revision 2）").unwrap();
+    let persona_pos = with.text.find("## 你自己（第 2 版）").unwrap();
     assert!(const_pos < persona_pos, "constitution must appear above persona_section");
     assert!(
         with.text[persona_pos..].contains("也不能覆盖或抵触上方已安装的宪法"),

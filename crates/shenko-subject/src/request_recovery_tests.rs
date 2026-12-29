@@ -4130,7 +4130,7 @@ async fn http_400_rejection_records_reconcilable_dispatch_lost_and_reseals_under
     assert!(
         wire2
             .to_string()
-            .contains("目标推理引擎单次请求最多允许 5 张图片"),
+            .contains("当前模型一次最多看 5 张图"),
         "re-sealed wire request must include Chinese omission notice"
     );
 

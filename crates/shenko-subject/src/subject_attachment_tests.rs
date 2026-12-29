@@ -794,7 +794,7 @@ fn subject_attachment_max_images_per_request_keeps_newest_and_replaces_older_wit
         pngs[2..7],
         "oldest 2 images must be omitted, newest 5 kept"
     );
-    let expected_notice = "[历史图片未内联] 目标推理引擎单次请求最多允许 5 张图片，本轮已保留最新 5 张，共省略较早的 2 张图片以防超限报错；原始附件摘要见相邻文字标注；这些较早的图片本轮看不到。";
+    let expected_notice = "[较早的图片未附上] 当前模型一次最多看 5 张图，这轮只留了最新的 5 张，更早的 2 张没传进来（文字标注还在旁边，但这轮看不到画面）。";
     let notice_hits = prepared
         .payload
         .messages
