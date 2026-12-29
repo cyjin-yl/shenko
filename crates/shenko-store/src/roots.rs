@@ -762,7 +762,7 @@ pub(crate) fn object_closure_increment_with_limits(
 /// Every declaration in the closure of `predecessors`, after a complete check.
 /// One settlement asks for the same predecessors several times; the answer
 /// stands while each stored file it came from is still the same one.
-fn verified_predecessors(cas: &ContentStore, predecessors: &[ObjectRef]) -> Result<Arc<DeclaredObjects>> {
+pub(crate) fn verified_predecessors(cas: &ContentStore, predecessors: &[ObjectRef]) -> Result<Arc<DeclaredObjects>> {
     if let Some(base) = cas.predecessor_memo.get(cas, predecessors) { return Ok(base); }
     let started = std::time::SystemTime::now();
     let mut base = BTreeSet::new();

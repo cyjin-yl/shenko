@@ -928,7 +928,9 @@ impl Store {
         outcome: Option<OperationOutcome>,
         effect: EffectStatus,
     ) -> Result<OperationRecord> {
-        self.ledger.with_factual_mutation(
+        let lease = self.ledger.acquire_cas_publication()?;
+        self.warm_first_native_evidence(operation_id, attempt_id, &ev);
+        self.ledger.with_owned_installation_mutation(&lease, None, false,
             || self.try_record_external_evidence(operation_id, attempt_id, ev, outcome, effect, None)
                 .and_then(|operation| operation.ok_or_else(|| anyhow::anyhow!("unconditional evidence write unexpectedly stale"))),
             evidence_storage_failure,
@@ -951,7 +953,11 @@ impl Store {
         effect: EffectStatus,
         fold: ExternalEvidenceFold<'_>,
     ) -> Result<Option<OperationRecord>> {
-        self.ledger.with_factual_mutation(
+        let lease = self.ledger.acquire_cas_publication()?;
+        if fold.source_operation.is_none() && fold.expected_revision == RecordRevision(0) {
+            self.warm_first_native_evidence(operation_id, attempt_id, &ev);
+        }
+        self.ledger.with_owned_installation_mutation(&lease, None, false,
             || self.try_record_external_evidence(operation_id, attempt_id, ev, outcome, effect, Some(fold)),
             evidence_storage_failure,
         )

@@ -109,7 +109,10 @@ mod tests {
             let result = crate::roots::object_closure_increment_with_limits(&cas, &[], &roots, 16, 1 << 20, |_, _| {});
             (result.is_ok(), cas.payload_read_bytes() - before)
         };
-        let (_, complete) = walk();
+        // A cold E1 preflight populates the same memo as final admission.
+        let before = cas.payload_read_bytes();
+        crate::roots::verified_predecessors(&cas, &roots).unwrap();
+        let complete = cas.payload_read_bytes() - before;
         assert!(complete > 0);
         assert_eq!(walk(), (true, 0));
         // A digest that named nothing now names an object.
