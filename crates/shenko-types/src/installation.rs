@@ -14,6 +14,10 @@ use std::{
 };
 
 pub const MUTATION_LOCK_FILENAME: &str = ".shenko-installation-mutation.lock";
+/// Cross-process commit-phase lock. Held only while a writer has released the
+/// mutation permit for its durable commit; ordinary writers in other processes
+/// wait on it, while the bounded observation ignores it.
+pub const COMMIT_LOCK_FILENAME: &str = ".shenko-installation-commit.lock";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileIdentity {
@@ -149,6 +153,13 @@ impl InstallationDomain {
         Ok(file)
     }
 
+    fn commit_file(&self) -> io::Result<File> {
+        self.validate_root()?;
+        let file = open_lock(&self.root.join(COMMIT_LOCK_FILENAME), true)?;
+        validate_regular_lock(&file)?;
+        Ok(file)
+    }
+
     /// 仅锁竞争返回 None。文件或安装身份校验失败必须直接传给调用方。
     pub fn try_acquire(&self) -> io::Result<Option<InstallationPermit>> {
         self.try_acquire_until(Instant::now())
@@ -195,8 +206,43 @@ impl InstallationDomain {
                 drop(permit);
                 continue;
             }
+            // Another process may be in its commit phase: the mutation permit
+            // is released there so the bounded renewal can acquire it. Yield
+            // the permit and wait for that commit to retire before an ordinary
+            // writer takes it, so it cannot hold the permit while blocking on
+            // the committing transaction.
+            if self.commit_in_progress()? {
+                drop(permit);
+                self.wait_for_commit()?;
+                continue;
+            }
             return Ok(permit);
         }
+    }
+
+    fn commit_in_progress(&self) -> io::Result<bool> {
+        let file = self.commit_file()?;
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                Ok(false)
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+            Err(std::fs::TryLockError::Error(error)) => Err(error),
+        }
+    }
+
+    fn wait_for_commit(&self) -> io::Result<()> {
+        let file = self.commit_file()?;
+        loop {
+            match file.lock() {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let _ = file.unlock();
+        Ok(())
     }
 
     fn checked_permit(&self, file: File, turn: LocalTurn) -> io::Result<InstallationPermit> {
@@ -222,13 +268,23 @@ impl InstallationPermit {
     /// the bounded observation (renewal) may still acquire it meanwhile.
     pub fn release_for_commit(self) -> InstallationCommit {
         let identity = self.domain.identity;
+        let commit_file = self.domain.commit_file().ok();
+        if let Some(file) = &commit_file {
+            loop {
+                match file.lock() {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+        }
         {
             let mut committing = COMMITTING.lock().unwrap_or_else(|error| error.into_inner());
             committing.push(identity);
         }
         // Field drop order releases the file descriptor before the local turn.
         drop(self);
-        InstallationCommit { identity }
+        InstallationCommit { identity, commit_file }
     }
 
     pub fn validate(&self, domain: &InstallationDomain) -> io::Result<()> {
@@ -258,6 +314,9 @@ impl Drop for InstallationPermit {
 /// The commit phase opened by [`InstallationPermit::release_for_commit`].
 pub struct InstallationCommit {
     identity: FileIdentity,
+    /// Held for the commit phase so ordinary writers in other processes wait
+    /// on it; dropped after `Drop::drop` clears the local commit registry.
+    commit_file: Option<File>,
 }
 
 impl Drop for InstallationCommit {
@@ -267,6 +326,12 @@ impl Drop for InstallationCommit {
             committing.remove(index);
         }
         COMMITTED.notify_all();
+        drop(committing);
+        // Release the cross-process commit lock only after clearing the local
+        // phase, so another process's ordinary writer waits for both.
+        if let Some(file) = self.commit_file.take() {
+            let _ = file.unlock();
+        }
     }
 }
 
@@ -497,5 +562,35 @@ fn commit_phase_release_makes_unbounded_writer_wait_until_commit_retires() {
     drop(guard);
     assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), "done");
     writer.join().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Another process (a separate open file description) must see the commit
+/// phase and wait for it, while the bounded observation can still acquire the
+/// released mutation permit during that phase.
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn commit_phase_holds_a_cross_process_lock_while_bounded_observer_acquires() {
+    let root = std::env::temp_dir().join(format!("shenko-commit-xproc-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let domain = InstallationDomain::open(&root).unwrap();
+    // A second domain instance opens new file descriptions, so its locks
+    // conflict with ours exactly as another process would.
+    let other = InstallationDomain::open(&root).unwrap();
+    let permit = domain.acquire().unwrap();
+    let guard = permit.release_for_commit();
+    assert!(
+        other.commit_in_progress().unwrap(),
+        "commit phase must be visible to another process"
+    );
+    assert!(
+        other.try_acquire().unwrap().is_some(),
+        "bounded observation must acquire the permit during the commit phase"
+    );
+    drop(guard);
+    assert!(
+        !other.commit_in_progress().unwrap(),
+        "commit phase must clear when the guard retires"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

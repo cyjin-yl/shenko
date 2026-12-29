@@ -25,6 +25,17 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
+/// Clears the thread-local armed permit on both normal return and unwinding,
+/// so a panicking write closure cannot leak the physical permit on a surviving
+/// worker thread.
+struct ArmedCommitPermitCleanup;
+
+impl Drop for ArmedCommitPermitCleanup {
+    fn drop(&mut self) {
+        ARMED_COMMIT_PERMIT.with(|slot| drop(slot.borrow_mut().take()));
+    }
+}
+
 pub struct Ledger {
     pub(crate) conn: Arc<Mutex<Connection>>,
     /// Shared CAS directory; acquire its publication lease before any mutation.
@@ -794,10 +805,12 @@ impl Ledger {
         *open = false;
         // Arm the owned permit so a slow closure can release it during its
         // durable commit. A closure that does not release it keeps the permit
-        // until this mutation completes; the cleanup below drops any remainder.
+        // until this mutation completes; the cleanup guard below drops any
+        // remainder on both normal return and unwinding.
         ARMED_COMMIT_PERMIT.with(|slot| *slot.borrow_mut() = owned);
+        let cleanup = ArmedCommitPermitCleanup;
         let result = write();
-        ARMED_COMMIT_PERMIT.with(|slot| drop(slot.borrow_mut().take()));
+        drop(cleanup);
         if result.as_ref().err().is_none_or(|e| !storage_failure(e)) {
             *open = true;
         }
@@ -890,6 +903,31 @@ mod release_commit_tests {
         result.unwrap();
         assert!(observed.load(Ordering::SeqCst),
             "bounded renewal must acquire the permit during the commit phase");
+        drop(ledger);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A panicking owned mutation must not leave the armed physical permit in
+    /// the thread-local slot: the cleanup guard clears it during unwinding.
+    #[test]
+    fn panicking_mutation_clears_the_armed_permit() {
+        let dir = std::env::temp_dir().join(format!("shenko-panic-{}", EntityId::new()));
+        std::fs::create_dir_all(dir.join("cas")).unwrap();
+        let store = Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap();
+        let observer = InstallationDomain::open(&dir).unwrap();
+        let ledger = Arc::clone(&store.ledger);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = ledger.with_mutation(
+                || -> Result<(), ShenkoError> { panic!("write closure panicked") },
+                |_| true,
+            );
+        }));
+        assert!(panicked.is_err(), "the write closure must unwind");
+        assert!(
+            observer.try_acquire().unwrap().is_some(),
+            "armed permit must be released during unwinding"
+        );
         drop(ledger);
         drop(store);
         std::fs::remove_dir_all(dir).unwrap();
