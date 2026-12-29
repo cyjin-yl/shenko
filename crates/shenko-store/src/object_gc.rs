@@ -80,7 +80,7 @@ struct InputCandidate {
 
 impl Store {
     /// Run at most once per clean shutdown, after subject and heartbeat teardown.
-    /// The watermark counts old terminal steps on one branch. Zero disables GC.
+    /// The watermark counts unretired old terminal steps on one branch. Zero disables GC.
     pub fn maintain_retired_objects(&self, watermark: u64) -> Result<Option<ObjectGcReport>> {
         if watermark == 0 { return Ok(None); }
         let policy = ObjectGcPolicy { max_objects: 64, fence_wait_ms: 0, ..Default::default() };
@@ -90,6 +90,7 @@ impl Store {
              SELECT EXISTS(SELECT 1 FROM subject_steps s JOIN heads USING(branch_id)
                WHERE s.state IN ('committed','retired') AND s.step_no <= tip - ?1
                  AND json_extract(s.data,'$.input_plan_ref.digest') IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM subject_input_retirements r WHERE r.step_id=s.step_id)
                GROUP BY branch_id HAVING COUNT(*) >= ?2)",
             params![policy.retain_recent_steps, watermark], |row| row.get(0))?;
         drop(conn);
@@ -498,6 +499,7 @@ mod tests {
         drop(writer);
         let report = store.maintain_retired_objects(66)?.context("maintenance due")?;
         assert_eq!((report.candidates, report.released), (64, 64));
+        assert!(store.maintain_retired_objects(66)?.is_none());
         assert!(plans[64..].iter().all(|plan| store.cas.object_exists(&plan.digest)));
         Ok(())
     }

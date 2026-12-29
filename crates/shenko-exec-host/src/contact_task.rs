@@ -1514,7 +1514,7 @@ mod tests {
         };
         step.input_plan_ref = Some(seal_input(&events)?);
         let mut grants = Vec::new();
-        handler.step_grants(agent, &step, &mut grants, 0)?;
+        assert!(handler.step_grants(agent, &step, &mut grants, 0)?);
         assert_eq!(grants.len(), 2);
         let same_group = FrozenQuery::GroupHistory { group_id: 7, count: 20, message_seq: None };
         let other_group = FrozenQuery::GroupHistory { group_id: 8, count: 20, message_seq: None };
@@ -1527,6 +1527,16 @@ mod tests {
         step.input_plan_ref = Some(seal_input(&rewritten)?);
         let error = handler.step_grants(agent, &step, &mut Vec::new(), 0).unwrap_err();
         assert!(error.to_string().contains("收件与原件不符"), "{error:#}");
+
+        // A retired ancestor cannot be skipped to authorize a mixed batch.
+        step.state = shenko_types::subject::SubjectStepState::Committed;
+        let conn = rusqlite::Connection::open(dir.join("shenko.db"))?;
+        conn.execute("UPDATE subject_steps SET state='committed',data=?1 WHERE step_id=?2",
+            rusqlite::params![serde_json::to_string(&step)?, step.step_id.to_string()])?;
+        conn.execute("INSERT INTO subject_input_retirements VALUES(?1,?2,?3,1,'age')",
+            rusqlite::params![step.step_id.to_string(), step.branch_id.0.to_string(),
+                step.input_plan_ref.take().unwrap().digest.0])?;
+        assert!(!handler.step_grants(agent, &step, &mut grants, 1)?);
         Ok(())
     }
 
