@@ -675,7 +675,7 @@ async fn obligation_projection_keeps_full_bodies_and_charges_the_normal_context_
         .unwrap()
         .step_context(&prepared.payload)
         .unwrap()
-        .split("持久义务工作前沿")
+        .split("还没做完的事")
         .nth(1)
         .unwrap();
     assert!(frontier.len() <= 8 * 1024);
@@ -2306,11 +2306,11 @@ async fn obligation_frontier_is_bounded_rotates_and_preserves_complete_recovery(
         .unwrap()
         .step_context(&prepared.payload)
         .unwrap()
-        .split("持久义务工作前沿")
+        .split("还没做完的事")
         .nth(1)
         .unwrap();
     assert!(text.len() <= 8 * 1024);
-    assert!(text.contains("开放总数 30") && text.contains("read_obligation"));
+    assert!(text.contains("一共 30 件") && text.contains("read_obligation"));
     let rotated = store
         .subject_obligation_frontier(agent, 29, &[ids[20]], 12)
         .unwrap();

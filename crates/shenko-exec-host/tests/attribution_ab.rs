@@ -140,7 +140,7 @@ impl Trial {
             "request_id":req.request_id, "seed_visible":text.contains(self.case.marker),
             "burst_visible":self.case.burst.iter().all(|s| text.contains(*s)),
             "group":group.id, "speaker_and_body_visible":paired, "other_group_leak":foreign,
-            "anchor_visible":text.contains("当前会话近期记录（跨切窗锚点）"),
+            "anchor_visible":text.contains("这个会话之前聊过的内容"),
         });
         ensure!(self.request.set(observation).is_ok(), "one generation per trial");
         Ok(())

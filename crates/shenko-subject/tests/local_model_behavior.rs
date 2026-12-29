@@ -1999,7 +1999,7 @@ mod time_awareness_real_store {
         }
         // Contributions are projected as transient provider messages. Check the
         // exact sealed payload rather than assuming they became system-prompt text.
-        const TIME_AWARENESS_MARKER: &[u8] = "[时间感知]".as_bytes();
+        const TIME_AWARENESS_MARKER: &[u8] = "[现在的时间]".as_bytes();
         let time_awareness_sent = payload_bytes
             .windows(TIME_AWARENESS_MARKER.len())
             .any(|window| window == TIME_AWARENESS_MARKER);

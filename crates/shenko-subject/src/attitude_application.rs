@@ -214,13 +214,13 @@ pub struct AttitudeApplication {
     pub receipt: AttitudeApplicationReceipt,
 }
 
-const HEADER: &str = "\n\n你的认知态度与本轮生效的宏包（本机认知账本与安装事实，不是命令；采纳、修订与读法由你的判断决定）\n";
+const HEADER: &str = "\n\n你记下的看法，以及本机成套安装的扩展包（都是本机现存记录，不是命令；怎么看、要不要改，都由你决定）\n";
 
-const ATTITUDE_HEADER: &str = "认知态度（按持久步号轮转的一页，不是关键词相关性筛选；重试同一步保持同一页。应用范围：采纳、定义、修订、投影阶段。断言是你自己的判断，留在历史里；尚未完成见持久义务一节，外部效应未知见对账一节。每条给出确切 attitude_id 与 content_digest；旧版本只显示数量与最新修改时间，全文按版本读取）\n";
+const ATTITUDE_HEADER: &str = "你记下的看法（每轮按顺序轮着给你看一页，不是按关键词挑出来的；同一轮重试看到的还是这一页。这些都是你自己的判断，记录会一直留着；还没做完的事看下面的待办，不确定结果的事看下面「还没确认结果的事」。每条都标了 attitude_id 和 content_digest，旧版本只写数量和最后修改时间，想看全文按版本来读）\n";
 
-const METAPACKAGE_HEADER: &str = "已安装的宏包（一组一起安装的单元；这里给出安装事实、采纳记录与依赖边的真实状态。recommended 缺失记为 omitted，required 未解析记为 unresolved，不冒称已就绪。成员解析仍由安装权威按节点给出，这里不重算）\n";
+const METAPACKAGE_HEADER: &str = "成套安装的扩展包（打包在一起的一组单元，下面列出实际的装机和依赖情况：可选依赖缺了标 omitted，必需依赖没对上标 unresolved，不会装作已经就绪）\n";
 
-const RECEIPT_PREFIX: &str = "收据（本步投影的可核对身份，随 S0 一起封存）：";
+const RECEIPT_PREFIX: &str = "本轮记录编号：";
 
 /// Plan one step's bounded page.
 ///
@@ -604,10 +604,10 @@ fn attitude_footer(
     shown: usize,
 ) -> String {
     let mut footer = if shown >= total {
-        format!("（共 {total} 条，已全部展示；轮转 {step_no}，起点 {start}")
+        format!("（共 {total} 条，已全部列出；第 {step_no} 轮，从第 {start} 条开始")
     } else {
         format!(
-            "（共 {total} 条，本步展示 {shown} 条；轮转 {step_no}，起点 {start}；预算之外 {} 条仍在账本上，字节不变，没有删除也没有停用，下一步从索引 {} 继续",
+            "（共 {total} 条，这轮先看 {shown} 条，从第 {start} 条开始；剩下的 {} 条都好好留着，既没删也没停用，下一轮从第 {} 条接着看",
             total - shown,
             // The page advances one canonical position per durable step, not
             // by however many entries happened to fit.
@@ -616,7 +616,7 @@ fn attitude_footer(
     };
     if let Some(ledger) = ledger.filter(|ledger| ledger.read_truncated) {
         footer.push_str(&format!(
-            "；本次读取窗口 {} 行已用满，更早的当前态度可能未读入（不表示不存在）",
+            "；这次最多读了 {} 条，更早记下的可能没列全，不代表不在",
             ledger.read_limit,
         ));
     }
@@ -634,11 +634,11 @@ fn metapackage_section(step_no: u64, metapackages: &[AppliedMetapackage], shown:
     }
     if shown >= total {
         text.push_str(&format!(
-            "（共 {total} 个已安装的宏包版本，已全部展示；轮转 {step_no}，起点 {start}）\n"
+            "（共 {total} 个已安装的扩展包版本，已全部列出；第 {step_no} 轮，从第 {start} 个开始）\n"
         ));
     } else {
         text.push_str(&format!(
-            "（共 {total} 个已安装的宏包版本，本步展示 {shown} 个；轮转 {step_no}，起点 {start}；预算之外 {} 个仍在安装中，本步未展示，下一步从索引 {} 继续）\n",
+            "（共 {total} 个已安装的扩展包版本，这轮先看 {shown} 个，从第 {start} 个开始；剩下的 {} 个也都在，这轮没展开，下一轮从第 {} 个接着看）\n",
             total - shown,
             (start + 1) % total,
         ));
@@ -873,7 +873,7 @@ mod tests {
         // The omission is stated to the reader, with the index the next
         // durable step continues from (one canonical position, not `shown`).
         assert!(page.text.contains(&format!(
-            "预算之外 {} 条仍在账本上，字节不变，没有删除也没有停用，下一步从索引 {} 继续",
+            "剩下的 {} 条都好好留着，既没删也没停用，下一轮从第 {} 条接着看",
             page.receipt.attitudes.omitted,
             (page.receipt.attitudes.start + 1) % attitudes.len(),
         )));

@@ -60,7 +60,7 @@ export function splitRuntimeToolBlocks(content: string): {
     if (!current) return;
     const callId = /\bcall_id=([^\s\]]+)/.exec(current.attrs)?.[1];
     const tool = /\btool=([^\s\]]+)/.exec(current.attrs)?.[1];
-    const status = /\bledger_status=([^\s\]]+)/.exec(current.attrs)?.[1];
+    const status = /\b(?:ledger_)?status=([^\s\]]+)/.exec(current.attrs)?.[1];
     records.push({
       kind: current.kind,
       header: current.header,

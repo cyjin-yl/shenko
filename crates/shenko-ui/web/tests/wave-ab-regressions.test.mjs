@@ -204,15 +204,28 @@ test('splitRuntimeToolBlocks parses tool cards without altering prose or fenced 
     '[runtime tool_result call_id=c1 tool=workspace.read ledger_status=succeeded]',
     'ok: 42 bytes',
     '',
+    '[runtime tool_call call_id=c2 tool=workspace.write args_ref=blake3:abc status=in_flight]',
+    '{"path":"notes.md"}',
+    '',
+    '[runtime tool_result call_id=c2 status=unknown]',
+    'effect uncertain',
+    '',
     'After prose.',
   ].join('\n');
   const split = mod.splitRuntimeToolBlocks(content);
-  assert.equal(split.records.length, 2);
+  assert.equal(split.records.length, 4);
   assert.equal(split.records[0].kind, 'tool_call');
   assert.equal(split.records[0].callId, 'c1');
   assert.equal(split.records[0].tool, 'workspace.read');
   assert.equal(split.records[1].kind, 'tool_result');
   assert.equal(split.records[1].status, 'succeeded');
+  assert.equal(split.records[2].kind, 'tool_call');
+  assert.equal(split.records[2].callId, 'c2');
+  assert.equal(split.records[2].tool, 'workspace.write');
+  assert.equal(split.records[2].status, 'in_flight');
+  assert.equal(split.records[3].kind, 'tool_result');
+  assert.equal(split.records[3].callId, 'c2');
+  assert.equal(split.records[3].status, 'unknown');
   assert.match(split.prose, /Before prose\./);
   assert.match(split.prose, /\[runtime tool_call call_id=literal tool=ignore\]/);
   assert.match(split.prose, /After prose\./);

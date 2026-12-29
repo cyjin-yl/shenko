@@ -36,11 +36,11 @@ pub fn inflight_tasks_text(
     let at = now.format("%H:%M:%S");
     if summary.tasks.is_empty() {
         return show_when_empty.then(|| {
-            format!("[运行中后台任务] 截至 {at}（UTC），当前没有仍在执行的后台任务。")
+            format!("[正在跑的后台任务] 截至 {at}（UTC），现在没有正在跑的后台任务。")
         });
     }
     let mut text = format!(
-        "[运行中后台任务] 持久账本截至 {at}（UTC）观测到 {} 个未终结任务。elapsed 自首次运行计，unknown 表示效果未确认。",
+        "[正在跑的后台任务] 截至 {at}（UTC），还有 {} 个任务没跑完。elapsed 是从开始算起的时间，unknown 表示结果还没确认。",
         summary.total_active_observed
     );
     for task in &summary.tasks {
@@ -50,7 +50,7 @@ pub fn inflight_tasks_text(
             task.task_id, task.kind, task.state, elapsed
         ));
         if task.state == "completing" {
-            text.push_str(&format!(" 结果已封存待交付 has_outcome={} sealed_elapsed={}",
+            text.push_str(&format!(" 结果已准备好、正待交回 has_outcome={} sealed_elapsed={}",
                 task.facts.has_outcome, format_elapsed(now, task.facts.sealed_at)));
         }
         if let Some(op) = &task.facts.operation { text.push_str(&format!(" operation={op}")); }
@@ -78,10 +78,10 @@ pub fn inflight_tasks_text(
         .total_active_observed
         .saturating_sub(summary.tasks.len());
     if omitted > 0 {
-        text.push_str(&format!("\n- 另有 {omitted} 个进行中任务未列出。"));
+        text.push_str(&format!("\n- 另外还有 {omitted} 个正在跑的任务没列出来。"));
     }
     if summary.scan_truncated {
-        text.push_str("\n- 注：仅扫描了最近修订的任务窗口，更早之前启动的未终结任务可能未包含。");
+        text.push_str("\n- 注：这里只看了最近有动静的一批任务，更早启动还没结束的可能没列进来。");
     }
     Some(text)
 }
@@ -126,16 +126,16 @@ pub fn outbound_publications_text(
     }
     let at = now.format("%H:%M:%S");
     let mut text = format!(
-        "[近期出站发送账本摘要] 截至 {at}（UTC），以下状态来自持久发送与 E1 回执账本："
+        "[最近发出去的消息] 截至 {at}（UTC），近期外发情况如下："
     );
     if !summary.confirmed.is_empty() {
-        text.push_str("\n已确认送达（E1 Resolved/Succeeded/Complete）：");
+        text.push_str("\n已确认发出：");
         for record in &summary.confirmed {
             text.push_str(&format_publication_line(record, "confirmed", false));
         }
     }
     if !summary.unknown.is_empty() {
-        text.push_str("\n结果仍未知（未对账，既非成功亦非失败）：");
+        text.push_str("\n还没确认有没有发出（不算成功，也不算失败）：");
         for record in &summary.unknown {
             text.push_str(&format_publication_line(record, "Unknown", true));
         }
@@ -144,19 +144,19 @@ pub fn outbound_publications_text(
             .saturating_sub(summary.unknown.len());
         if omitted_unknown > 0 {
             text.push_str(&format!(
-                "\n- 另有 {omitted_unknown} 条未对账 Unknown 发送未列出（可经 reconciliation docket 或 history.query 查看）。"
+                "\n- 另外还有 {omitted_unknown} 条没确认结果的发送没列出来（可以看下面的待确认列表，或用 history.query 查）。"
             ));
         }
     }
     if summary.pending_count > 0 {
         text.push_str(&format!(
-            "\n进行中发送（Prepared/InFlight）：{} 条。",
+            "\n正在发出的：{} 条。",
             summary.pending_count
         ));
     }
     if summary.acknowledged_unknown_count > 0 {
         text.push_str(&format!(
-            "\n已显式接受为未知（acknowledged_unknown，账本仍为效果未知）：{} 条。",
+            "\n你已决定先放着继续往前走的（结果仍不确定）：{} 条。",
             summary.acknowledged_unknown_count
         ));
     }
