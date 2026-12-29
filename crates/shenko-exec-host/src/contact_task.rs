@@ -718,8 +718,8 @@ impl NapCatContactsHandler {
         let step = self.store.get_step(&head.branch_id, origin)?.context("QQ 历史查询的创建步骤缺失")?;
         ensure!(step.state == SubjectStepState::Committed, "QQ 历史查询缺少已提交决定");
         let mut grants = Vec::new();
-        self.step_grants(task.agent_id, &step, &mut grants, 0)?;
-        ensure!(!grants.is_empty(), "QQ 历史查询缺少有权访问该会话的入站发言人");
+        let complete = self.step_grants(task.agent_id, &step, &mut grants, 0)?;
+        ensure!(complete && !grants.is_empty(), "QQ 历史查询缺少有权访问该会话的入站发言人");
         // 同一批次的每个授权来源都必须能看到本次结果，其他收件不能借用管理员身份。
         for grant in &grants {
             ensure!(grant.covers(query), "本次收件没有授予所请求的 QQ 会话范围");
@@ -764,10 +764,12 @@ impl NapCatContactsHandler {
     fn step_grants(
         &self, agent_id: EntityId, step: &shenko_types::subject::SubjectStep,
         grants: &mut Vec<ConversationGrant>, depth: usize,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         use shenko_types::{inbox::{InboxEvent, InboxEventKind}, subject::SubjectStepState, task::TaskResult};
         use shenko_channel_napcat::{QQ_CHANNEL_ID, QQ_SOURCE, QQ_TRANSPORT_IDENTITY_DOMAIN};
         use shenko_types::channel::ChannelEnvelope;
+        // Pruned input conveys no authority, including on recursive ancestry.
+        if self.store.input_plan_pruned(step)? { return Ok(false); }
         let seal = step.input_plan_ref.clone().context("QQ 历史查询缺少冻结输入")?;
         let bytes = self.store.cas.read_object(&seal.digest)?;
         ensure!(seal.store_namespace == "input_plans" && seal.codec.name == "subject_step_input"
@@ -818,12 +820,12 @@ impl NapCatContactsHandler {
                         .context("QQ 历史查询的续跑来源步骤缺失")?;
                     ensure!(parent_step.step_id != step.step_id && parent_step.step_no < step.step_no
                         && parent_step.state == SubjectStepState::Committed, "QQ 历史查询的续跑来源不在本步骤之前");
-                    self.step_grants(agent_id, &parent_step, grants, depth + 1)?;
+                    if !self.step_grants(agent_id, &parent_step, grants, depth + 1)? { return Ok(false); }
                 }
                 _ => {}
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn run(&self, mut invocation: NativeTaskInvocation) -> Result<OperationRecord> {
