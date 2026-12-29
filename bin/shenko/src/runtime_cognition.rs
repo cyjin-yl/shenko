@@ -384,7 +384,7 @@ mod seed_upgrade_tests {
             .into_iter()
             .map(|u| (u.unit_id.clone(), u))
             .collect();
-        assert_eq!(units["subject.idle"].revision, "0.3.0");
+        assert_eq!(units["subject.idle"].revision, "0.4.0");
         assert!(!units["subject.idle"].enabled);
         assert_eq!(units["awareness.rest"].revision, "0.1.0");
         assert_eq!(units["awareness.rest"].artifact_digest, custom_rest.export().unwrap().1.0);

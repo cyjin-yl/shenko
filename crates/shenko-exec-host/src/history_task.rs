@@ -477,7 +477,7 @@ impl HistoryHandler {
                     result["effective_from_seq"] = effective.from_seq.into();
                     result["head_seq"] = head.into();
                     result["head_commit_seq"] = serde_json::to_value(frozen.head_commit_seq)?;
-                    result["note"] = format!("from_seq {} 超过末条历史事件 seq {head}，已从事件 seq {} 查询最近窗口。commit_ref.seq 是主体账本提交序号，不能用作历史事件序号。", filter.from_seq, effective.from_seq).into();
+                    result["note"] = format!("from_seq {} 超过了最新一条历史消息的序号 {head}，已改从第 {} 条开始查最近一段。commit_ref.seq 是系统内部提交编号，不能当成历史消息的 seq 来用。", filter.from_seq, effective.from_seq).into();
                 }
                 Ok((result, OperationOutcome::Succeeded))
             }
@@ -717,7 +717,7 @@ impl NativeTaskHandler for HistoryHandler {
                 Some(DESCRIPTION.into())
             } else {
                 Some(
-                "history.query/v1 是已安装的只读原始历史 child。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；列事件用 op=list；按搜索结果重读用 op=read 且只给一个 event_id 或 seq。可选 event_types/roles 数组过滤。查自己过去思考与决策起因请优先用 history.inspect。search 最新优先，用 next_cursor.to_seq 查更早的记录，list 按 seq 升序，经后续真实 task_result 返回；search/list 只有有界 data_preview，search 尽量展示匹配位置，截断标志和起始位置说明预览并非全文；起点是可读正文的 Unicode 标量位置，不是字节或 UTF-16 偏移。预览没显示某内容不证明原文没有；需要完整正文时使用 read。渠道消息的 message_source 标识本会话内的发送者。literal_match_in=quote 只在引用中定位到原词，不能归给引用者；unlocated 表示未定位。occurred_at 是平台时间，缺失表示未知。义务全集分页：{\"op\":\"obligations\",\"limit\":20}，每项为有界preview，按返回page.next原样作为after继续；全文与当前状态：{\"op\":\"read_obligation\",\"obligation_id\":\"...\"}，返回的结构化义务引用会进入下一轮工作前沿。分页是实时读取，期间完成的旧项不会导致keyset漏项。不得把尚未返回的回忆当成已核实事实。"
+                "history.query/v1 用来只读翻查原始聊天和事件历史。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；按顺序列出用 op=list；看单条原文用 op=read 并只传一个 event_id 或 seq，可按 event_types/roles 过滤。想查自己过去的想法和起因优先用 history.inspect。search 从新到旧查，翻更早的传 next_cursor.to_seq；list 从旧到新排。search/list 返回的 data_preview 只是截断预览，没看到不代表原文里没有，要看全用 read（起点是字符位置，不是字节偏移）。渠道消息的 message_source 标明说话的人；literal_match_in=quote 说明只命中在引用的话里，别算到引用者头上；unlocated 表示没定位到；occurred_at 是平台时间，空着就是不清楚。查全部未完待办用 {\"op\":\"obligations\",\"limit\":20}（翻页把 page.next 原样传给 after），看单条完整待办用 {\"op\":\"read_obligation\",\"obligation_id\":\"...\"}。没查回来之前，别把印象当成核实过的事实。"
                     .into(),
             )
             },

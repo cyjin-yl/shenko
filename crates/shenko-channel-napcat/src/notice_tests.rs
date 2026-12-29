@@ -72,7 +72,7 @@ fn a_recall_is_classified_as_an_observation() {
     let staged = plugin.staged_text(&envelope);
     assert!(staged.contains("撤回了消息"), "staged text: {staged}");
     assert!(
-        !staged.contains("是否本账号发出未记录"),
+        !staged.contains("不确定是不是自己发的"),
         "a notice is not a sent line: {staged}"
     );
     assert!(
@@ -136,5 +136,5 @@ fn ordinary_messages_still_classify() {
     });
     let envelope = plugin.classify(QQ_SOURCE, &message).expect("a message classifies");
     assert_eq!(envelope.message_id, "902");
-    assert_eq!(plugin.staged_text(&envelope), "[甲 · 发言人 QQ 20001 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · message_id=902 · 群 7] 在吗");
+    assert_eq!(plugin.staged_text(&envelope), "[甲 · 发言人 QQ 20001 · 收件账号 qq:10000 · @ 了：无 · message_id=902 · 群 7] 在吗");
 }

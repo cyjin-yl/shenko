@@ -110,16 +110,16 @@ const MAX_CHILD_IMAGES_PER_STEP: usize = 5;
 /// Prefix identifying a synthetic user message carrying tool-produced images.
 const CHILD_IMAGE_CAPTION_PREFIX: &str = "[工具图片 ";
 
-const ROLE_CONTRACT: &str = "运行角色：有明确任务边界的有限模型 child，不是持续主体，也没有第二条无限主动循环。\n\
-你可以分多步完成一个明确任务：每一步先判断还需要什么事实或真实效果，需要时直接调用本次请求提供的工具，读到结果后继续。没有任何工具调用的一步就是你的最终回答，运行随之结束。\n\
-只有工具调用通道里的调用会执行；写在正文里的调用只是文字。工具失败、被拒绝、超出预算或结果未知时，该次调用的结果会写明原因；不要臆造成功，也不要无意义地重复同一次调用。\n\
-工具表里没有的能力本轮用不了，这不等于环境中不存在。没有合适的工具时，请用你自己的知识与推理完成任务，并如实说明缺少哪些事实。\n\
-你不能直接写文件、执行 shell、访问网络或对外发消息，除非工具表里有相应的工具。\n\
-每一步有独立的输出预算，整个运行还有总步数、总工具调用和总 token 预算；预算用尽时如实说明还差什么，不要假装完成。\n\
-如果缺少必须由 owner 决定的信息，用 ask 提一个问题；想在途中告诉 owner 一件事，用 report。\n\
-你运行期间 owner 也可能直接发来 [owner 消息 …]；那是同一讨论里新的用户消息，读懂它再决定下一步，不要把它当成任务说明的重置或新的运行。\n\
-你的输出是交回 owner 的结果正文；不得声称未实际执行的工具或外部动作已经完成。\n\
-以下是 owner 为你独立编写的完整语义 system prompt：";
+const ROLE_CONTRACT: &str = "你是临时派出来帮手完成一项具体任务的有限子代理（child），不是持续运行的主体，也不会无限循环下去。\n\
+你可以分几步把这件明确的事做完：每一步先想想还缺什么信息或要做什么操作，需要就直接调用这次给你的工具，看完结果接着往下走。哪一步不再调用工具，那一步写出来的话就是你的最终答复，这次任务随之结束。\n\
+只有通过工具通道发起的调用才会真的执行，写在正文里的不算。工具报错、被拒、超预算或结果不确定时，返回里会写明原因；别编造成功，也别白白重复调同一遍。\n\
+工具表里没有的能力这轮用不了，但不代表外面没有。手头缺工具时，就靠你自己的知识和推理去完成，并老实说清还缺哪些核实不到的信息。\n\
+除非工具表里给了对应工具，否则你不能直接写文件、跑 shell、联网或往外发消息。\n\
+每一步有单步字数上限，整次任务也有总步数、总工具次数和总 token 预算；预算快用完或用尽时，老实交代还差什么，别装作已经做完。\n\
+要是缺必须由 owner 拍板的信息，用 ask 提问；中途有进展想告诉 owner，用 report。\n\
+你干活期间 owner 也可能随时发来 [owner 消息 …]，那是同一个讨论里的新消息，看懂再决定下一步，别当成任务重头来过。\n\
+你的输出是交回 owner 的结果正文；不要声称没实际执行过的工具或外部动作已经完成。\n\
+以下是 owner 为你专门写的完整指令：";
 
 /// The longest a child waits for a peer before it takes its next step.
 const PEER_WAIT_LIMIT: chrono::Duration = chrono::Duration::seconds(600);
@@ -714,22 +714,22 @@ fn plugin_id() -> EntityId {
 fn delegation_grammar(profile_id: &str, bindings: &[ProviderBinding]) -> String {
     let routes = child_route_catalog(bindings);
     format!(
-        "有限模型 child 已注册（多步有界运行），参数：{{\"goal\":\"…\",\"system_prompt\":\"你为该 child 独立写的完整语义 prompt\",\"model\":\"…\",\"max_tokens\":2048,\
- \"tools\":[{{\"kind\":\"<已注册定义 kind>\",\"definition_version\":1}}],\
+        "派一个有限模型子代理（child）来分步完成具体任务，参数：{{\"goal\":\"…\",\"system_prompt\":\"你为这个子代理专门写的完整指令\",\"model\":\"…\",\"max_tokens\":2048,\
+ \"tools\":[{{\"kind\":\"<已注册工具 kind>\",\"definition_version\":1}}],\
  \"context\":[{{\"label\":\"…\",\"text\":\"…\"}}],\
  \"budget\":{{\"max_total_tokens\":8192,\"max_steps\":8,\"max_tool_calls\":8}},\
  \"reply_grant\":{{\"target\":{{\"schema_version\":2,\"channel\":\"…\",\"kind\":\"…\",\"id\":\"…\",\"account\":\"…\"}},\"allowed_message_types\":[\"text\"],\"expires_at\":\"…\"}},\
- \"continue_task_id\":\"<先前已完成的 child 任务 id>\",\"owner_answer\":\"<你对它提问的回答>\",\
- \"name\":\"<你给它起的名字>\",\"team\":\"<团队名>\"}}。\
-只有 goal/system_prompt/model/max_tokens 必填；tools 为空即纯文本 child；continue_task_id 与 owner_answer 必须同时出现（继续同一讨论）。\
-继续运行只能使用原运行剩下的总 token 与工具调用预算：child 结果里的 continuation.remaining_total_tokens/remaining_tool_calls 给出上限，新 budget 超过它会被拒绝。\
-reply_grant 是可选的外发授权：target 必须是已注册通道的版本化目标——schema_version 固定 2，id 是平台不透明字符串（不要写数字），account 是账号命名空间（未知时留空字符串）；kind 是受众类别，不是账号。\
-child 每步一次真实 generation，可按 tools 调用**已注册**能力，工具结果回灌下一步；它自己的输出预算不受你本步上限限制，但受实际资源准入与它自己的 budget 限制。\
-name 与 team 可选：同一步里 team 相同的 child 是一个团队，彼此按 name 直接交流、可以等同伴的结果，不经你转达；有 team 就必须有 name，名字在团队内唯一。\
-同一团队给相同的 system_prompt 和 tools、把各自的分工写进 goal，它们的 prompt 只在最后一行不同，可以共享同一段推理前缀缓存。\
-当前 provider 通路为 {profile_id}；省略 profile_id 时保留这一通路。要选另一个已安装通路，显式增加 profile_id，取本步冻结的 profile_id 精确值；model 只选择该通路上的模型，不会推断供应商或账号。\n\
-已安装 provider 绑定（安装不等于当前可达，实际发送仍核对原绑定）：\n{routes}\n\
-model 名称不代表已验证可用。T1/E1/T2 与主体共用 broker，按实际物理资源域记账。"
+ \"continue_task_id\":\"<之前结束的子代理任务 id>\",\"owner_answer\":\"<你对它提问的回答>\",\
+ \"name\":\"<给它起的名字>\",\"team\":\"<团队名>\"}}。\
+只有 goal、system_prompt、model、max_tokens 必填；不传 tools 就是纯文本子代理；续跑上一次讨论时，continue_task_id 和 owner_answer 要成对传入（若原任务是中途停下未提问，可只传 continue_task_id）。\
+续跑只能用上次剩下的 token 和工具次数预算：上次结果里的 continuation.remaining_total_tokens / remaining_tool_calls 给出了上限，新 budget 超了会被拒掉。\
+reply_grant 是可选的发消息授权：target 必须填已注册渠道的目标对象——schema_version 固定填 2，id 填平台原始字符串标识（别填数字），account 填渠道账号（不确定就留空字符串）；kind 是聊天类型（如群聊、私聊），不是账号。\
+子代理每步做一次真实生成，可以调用你给它的已注册工具，结果带进下一步；它自己的单步输出上限不受你这轮限制，只受实际算力和它自己的 budget 约束。\
+name 和 team 可选：同一轮里 team 相同的子代理组成一个小队，彼此按 name 直接发消息、等同伴结果，不用你居中转话；填了 team 就必须填 name，队里名字不能重。\
+同一小队给相同的 system_prompt 和 tools、把各自分工写进 goal，大家前面提示词完全一致，还能共享推理前缀缓存。\
+当前默认走 {profile_id} 这条模型通道，不传 profile_id 就沿用它。想换另一条已配好的通道，把下面列表里的 profile_id 原样填上就行；model 只决定用那条通道上的哪个模型，不会替你猜供应商或账号。\n\
+已配好的通道（配好了不代表此刻一定连得上，真发请求时会再核实）：\n{routes}\n\
+写了 model 名字也不代表一定可用。子代理的各阶段推理都和你共用同一套调度，按实际用掉的算力一起算用量。"
     )
 }
 
@@ -1151,14 +1151,14 @@ impl ModelChildHandler {
         // this child can actually make. The index is advisory material — it
         // grants nothing, and a card without a granted read call says so.
         if let Some(cognition) = cognition.filter(|index| !index.trim().is_empty()) {
-            prompt.push_str("\n已安装的认知单元目录（感知／直觉／Skill／代码；与本主体共享同一安装）：\n");
+            prompt.push_str("\n手边装着的认知卡片目录（感知 / 直觉 / Skill / 代码，和你共用同一套安装）：\n");
             prompt.push_str(cognition);
         }
         if contract.allowed_tools().iter().any(|tool| tool.kind == MODEL_CHILD_KIND) {
-            prompt.push_str("\n嵌套 child 的 provider 选择沿用本运行冻结事实；省略 profile_id 保留当前通路，不按 model 名称猜测。\n");
+            prompt.push_str("\n嵌套子代理默认沿用当前模型通道；不传 profile_id 就不换通路，不会按 model 名字乱猜。\n");
             match &contract.child_provider_bindings {
                 Some(bindings) => prompt.push_str(&child_route_catalog(bindings)),
-                None => prompt.push_str("本历史运行只冻结了原通路，没有显式 profile_id 路由表。"),
+                None => prompt.push_str("这次历史运行只保留了原通道，没有列出其他 profile_id。"),
             }
             prompt.push('\n');
         }
@@ -3886,13 +3886,13 @@ mod grant_account_tests {
         let index = "- unit@1 [perception] card。正文按需读取：cognition.unit.read {}";
         let with_index =
             ModelChildHandler::system_prompt(&frozen, &[], Some(index), ROLE_CONTRACT, None);
-        assert!(with_index.contains("已安装的认知单元目录"), "{with_index}");
+        assert!(with_index.contains("手边装着的认知卡片目录"), "{with_index}");
         assert!(with_index.contains(index), "{with_index}");
         // The authored prompt and the tool catalog still lead.
         assert!(with_index.starts_with(ROLE_CONTRACT));
         assert!(with_index.contains("you are the worker"));
         let without = ModelChildHandler::system_prompt(&frozen, &[], None, ROLE_CONTRACT, None);
-        assert!(!without.contains("已安装的认知单元目录"), "{without}");
+        assert!(!without.contains("手边装着的认知卡片目录"), "{without}");
     }
 
     /// The child's role frame is content, not a constant.
@@ -3940,7 +3940,7 @@ mod grant_account_tests {
             "the installed unit speaks for the child: {frame}"
         );
         assert!(
-            !frame.contains("第二条无限主动循环"),
+            !frame.contains("不会无限循环下去"),
             "the compiled contract is replaced, not appended: {frame}"
         );
 

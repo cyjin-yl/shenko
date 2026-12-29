@@ -970,7 +970,7 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
         body["messages"][2]["content"]
             .as_str()
             .unwrap()
-            .contains("不是新外部消息")
+            .contains("此刻没有新消息")
     );
     drop(subject);
     drop(store);
@@ -1530,7 +1530,7 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
     );
     assert!(
         crate::staged_message_text(&original.payload, &original.source, &subject.channels)
-            .contains("是否本账号发出未记录")
+            .contains("不确定是不是自己发的")
     );
     let first = store
         .stage_subject_inputs(

@@ -237,7 +237,7 @@ fn format_entry_line(entry: &MemoryEntry, now_ms: i64, max_snippet_chars: usize)
     let source = entry.source.as_deref().map(|s| bounded_excerpt(s, 64));
     let mut line = format!("- [entry {} · {} · 记录于{}] {}", entry.entry_id, entry.kind, age, snippet);
     if let Some(scope) = scope { line.push_str(&format!(" [适用 {scope:?}]")); }
-    if let Some(source) = source { line.push_str(&format!(" [声明出处 {source:?}]")); }
+    if let Some(source) = source { line.push_str(&format!(" [出处 {source:?}]")); }
     line
 }
 
@@ -335,8 +335,8 @@ impl MemoryRecallHandler {
             return Ok(None);
         }
 
-        const RECENT: &str = "[最近记忆索引] 个人记忆摘要。记录时间和声明出处不等于原话时间和发言人。memory.query 按 entry_id 读笔记，history.query 核对原话。";
-        const RELATED: &str = "[相关记忆召回] 词项匹配的笔记，不能据此把其中的经历归给当前发言者。memory.query 读全文，history.query 查原话。";
+        const RECENT: &str = "[最近记下来的事] 这是你自己的笔记摘要。记下的时间和写着的出处，不一定就是当时说话的时间和本人。想看笔记全文用 memory.query 按 entry_id 读，核对原话用 history.query。";
+        const RELATED: &str = "[翻到的相关笔记] 按关键词匹配出来的旧笔记，别直接把里面的经历安到眼下说话的人头上。看全文用 memory.query，查原话用 history.query。";
         let line = |entry: &MemoryEntry| format_entry_line(entry, now_ms, self.config.max_snippet_chars);
         let mut hits = recalled.iter().map(line).peekable();
         let limit = self.config.max_total_chars;
@@ -372,7 +372,7 @@ impl MemoryRecallHandler {
             if append(header, &hit, limit) { header = ""; }
         }
         if let Some((revision, preview)) = doc_preview {
-            append("", &format!("[MEMORY.md 已提交入口 · rev {revision}] {preview}"), limit);
+            append("", &format!("[MEMORY.md 入口 · 第 {revision} 版] {preview}"), limit);
         }
 
         Ok((!text.is_empty()).then_some(text))
@@ -638,8 +638,8 @@ mod tests {
             .read_object(&dispatch.contributions[0].data.digest)
             .unwrap();
         let text = ContributionPayload::read(&bytes).unwrap();
-        assert!(text.contains("[最近记忆索引]") && text.contains("中立深度分析报告"), "{text}");
-        assert!(text.contains("[相关记忆召回]") && text.contains("量子纠错基准测试参数"), "{text}");
+        assert!(text.contains("[最近记下来的事]") && text.contains("中立深度分析报告"), "{text}");
+        assert!(text.contains("[翻到的相关笔记]") && text.contains("量子纠错基准测试参数"), "{text}");
         assert!(!text.contains("已遗忘的旧草稿"), "retired memory must never surface: {text}");
 
         // With one slot, a newer entry containing the same words in reverse
@@ -677,8 +677,8 @@ mod tests {
         let mut handler = MemoryRecallHandler { store: store.clone(), config: MemoryRecallConfig::default() };
         let text = handler.build_recall_text(&phrase, now_ms).unwrap().unwrap();
         assert!(text.chars().count() <= handler.config.max_total_chars);
-        assert!(text.contains("[相关记忆召回]") && text.contains("蓝色风铃") && text.contains("原始会话甲"));
-        assert!(text.contains("[最近记忆索引]"));
+        assert!(text.contains("[翻到的相关笔记]") && text.contains("蓝色风铃") && text.contains("原始会话甲"));
+        assert!(text.contains("[最近记下来的事]"));
         handler.config.max_total_chars = 120;
         assert!(handler.build_recall_text(&phrase, now_ms).unwrap().is_none());
 
