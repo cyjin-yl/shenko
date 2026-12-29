@@ -762,7 +762,9 @@ async fn run_deterministic_ui(
     println!("  Subject: capacity blocked; durable input and recovery remain available");
     let restored = async {
         loop {
-            if model_health.is_eligible(runtime_instance) { break; }
+            if let Some(evidence) = model_health.restoration_evidence(runtime_instance)
+                && host_stop.claim_restoration(evidence)
+            { break; }
             model_health.wait_for_change().await;
         }
     };
@@ -772,7 +774,7 @@ async fn run_deterministic_ui(
     let result = tokio::select! {
         _result = ui.run(), if started => _result,
         _ = cancel.cancelled() => Err(anyhow::anyhow!("deterministic recovery stopped; retained inputs require recovery")),
-        _ = restored, if started => Err(crate::runtime_authority::AuthorityRecoveryRequired(
+        _ = restored, if started && model_profile.configured => Err(crate::runtime_authority::AuthorityRecoveryRequired(
             "new actual model evidence permits primary selection".into()).into()),
         _result = host_stop.wait() => _result,
     };
@@ -846,7 +848,12 @@ async fn deterministic_replication_records_only_admitted_roles() -> Result<()> {
     assert_eq!(observed["subject_id"], serde_json::json!(agent));
     assert_eq!(observed["roles"], serde_json::json!([NodeRole::Replica, NodeRole::Recovery]));
 
+    let evidence = shenko_types::object::Digest::blake3(b"restored");
+    assert!(host.stop.claim_restoration(evidence.clone()));
+    assert!(!state.host_stop.claim_restoration(evidence));
+    assert!(state.host_stop.claim_restoration(shenko_types::object::Digest::blake3(b"renewed")));
     host.stop.request();
+    assert!(!host.stop.claim_restoration(shenko_types::object::Digest::blake3(b"late")));
     let refused = RuntimeConsumers::start_replication(
         &mut state, &store, &dir, &tokio_util::sync::CancellationToken::new(),
         ReplicationMode::RecoveryOnly, EntityId::new(), agent,

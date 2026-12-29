@@ -23,12 +23,13 @@ struct StopState {
 pub(crate) struct HostStop {
     state: watch::Sender<StopState>,
     retired_replication: Arc<parking_lot::Mutex<Vec<thread::JoinHandle<()>>>>,
+    last_restoration: Arc<parking_lot::Mutex<Option<shenko_types::object::Digest>>>,
 }
 
 impl Default for HostStop {
     fn default() -> Self {
         let (state, _) = watch::channel(StopState::default());
-        Self { state, retired_replication: Default::default() }
+        Self { state, retired_replication: Default::default(), last_restoration: Default::default() }
     }
 }
 
@@ -64,6 +65,16 @@ impl HostStop {
         let started = start();
         drop(state);
         Some(started)
+    }
+
+    /// 同一份可用性证据只能在这个宿主进程内触发一次恢复重建。
+    pub(crate) fn claim_restoration(&self, evidence: shenko_types::object::Digest) -> bool {
+        self.start_if_running(|| {
+            let mut last = self.last_restoration.lock();
+            if last.as_ref() == Some(&evidence) { return false; }
+            *last = Some(evidence);
+            true
+        }).unwrap_or(false)
     }
 
     pub(crate) fn request(&self) {

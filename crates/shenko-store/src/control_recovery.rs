@@ -459,7 +459,6 @@ impl Store {
             Err(error) => return self.retain_unverifiable_admission(grant, historical, envelope.as_ref(), error),
         };
         let envelope = envelope.context("verified control admission has no envelope")?;
-        let current = self.load_subject(grant.admission.subject_id)?.0;
         // The real Node provider correctly refuses a reservation for a
         // historical branch; keep the original debt instead of turning that
         // refusal into startup loss.
@@ -467,10 +466,6 @@ impl Store {
             self.retain_control_reconciliation(grant, &envelope, &evidence.fingerprint)?;
             return Ok(ControlRecoveryOutcome::ReconciliationRequired);
         }
-        let evidence = self.control_recovery_predecessor_evidence(&envelope, &grant.admission)?;
-        ensure!(evidence.source_ledger_id == envelope.source_ledger_id
-            && serde_json::to_value(&evidence.original_head)? == serde_json::to_value(&envelope.head)?,
-            "chosen control predecessor disagrees with its source envelope");
         let replay = envelope.replay_action();
         if let Some(action) = &replay
             && let Some(reference) = envelope.action.get("transition_ref")
@@ -498,6 +493,7 @@ impl Store {
             self.retain_control_reconciliation(grant, &envelope, &evidence.fingerprint)?;
             return Ok(ControlRecoveryOutcome::ReconciliationRequired);
         }
+        let current = self.load_subject(grant.admission.subject_id)?.0;
         let compatible = evidence.original_source && !self.control_admission_applied(&grant.admission)?
             && serde_json::to_value(&current)? == serde_json::to_value(&envelope.head)?;
         if try_original && compatible && matches!(replay, Some(ReplayAction::StepCommit)) {
@@ -528,24 +524,31 @@ impl Store {
     /// the action always becomes retained reconciliation debt. Returning
     /// `None` leaves recoverable action kinds to the full recovery path.
     pub fn reconcile_unreplayable_control_admission(
-        &self, grant: &CommitAuthorityGrant,
+        &self, grant: &CommitAuthorityGrant, load_root: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<Option<ControlRecoveryOutcome>> {
         if let Some(outcome) = self.settled_control_recovery(grant)? {
             return Ok(Some(outcome));
         }
-        let bytes = self.cas.read_object(&grant.admission.payload_ref.digest)?;
+        let bytes = match self.cas.read_object(&grant.admission.payload_ref.digest) {
+            Ok(bytes) => bytes,
+            Err(ShenkoError::NotFound(_)) => load_root()?,
+            Err(error) => return Err(error.into()),
+        };
         ensure!(bytes.len() as u64 == grant.admission.payload_ref.bytes
             && Digest::blake3(&bytes) == grant.admission.payload_ref.digest,
             "chosen control envelope differs from its identity");
         let envelope: AdmissionEnvelope = serde_json::from_slice(&bytes)?;
         envelope.validate_identity(&grant.admission)?;
-        if envelope.replay_action().is_some() {
+        // S1 的旧原计划仍可重放。原生动作没有冻结结果时不能重新执行。
+        if let Some(action) = envelope.replay_action()
+            && (matches!(action, ReplayAction::StepCommit) || envelope.action.get("transition_ref").is_some())
+        {
             return Ok(None);
         }
         let historical = self.load_subject(grant.admission.subject_id)?.0.branch_id != grant.admission.branch_id;
         self.retain_reconciliation_debt(grant, Some(&envelope), None,
             if historical { "historical admission evidence unverifiable" } else { "selected-plan recovery unavailable" },
-            Some("full predecessor closure not read: action kind has no canonical replay path".into()))?;
+            Some("full predecessor closure not read: no applicable replay path".into()))?;
         Ok(Some(ControlRecoveryOutcome::ReconciliationRequired))
     }
 

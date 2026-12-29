@@ -112,6 +112,8 @@ pub trait CommitAuthorityProvider: Send + Sync {
     /// Connected-domain implementations acquire a real quorum-log grant.
     /// Explicit isolated branch implementations may return None: their local
     /// Store transaction orders the action, without claiming global quorum.
+    /// 本次未尝试排序时，显式返回 AdmissionNotSubmitted。普通错误（含超时、
+    /// 回执丢失）一律不证明未排序。只有 Superseded 排除该原计划的所有尝试。
     fn prepare(&self, admission: &CommitAdmission)
         -> Result<Option<CommitAuthorityGrant>, ShenkoError>;
 

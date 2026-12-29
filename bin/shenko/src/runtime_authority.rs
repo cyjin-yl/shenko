@@ -232,7 +232,8 @@ impl RuntimeAuthority {
                 None if !allow_preparation && current_branch && store.control_reconciliation_retained(&grant)? => {
                     shenko_store::ControlRecoveryOutcome::ReconciliationRequired
                 }
-                None => match store.reconcile_unreplayable_control_admission(&grant) {
+                None => match store.reconcile_unreplayable_control_admission(&grant,
+                    || node.admission_envelope(&grant.admission.payload_ref)) {
                     Ok(Some(outcome)) => outcome,
                     Ok(None) | Err(_) => match node.admission_objects(&grant.admission.payload_ref) {
                         Ok(objects) => store.recover_control_admission(&grant, &objects, allow_preparation && selected_here && current_branch)?,
@@ -465,14 +466,17 @@ impl CommitAuthorityProvider for RuntimeAuthority {
         &self,
         admission: &CommitAdmission,
     ) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
-        self.require_model_eligibility()?;
+        // 仅在本次调用还不可能把提案交给 Node 时标记。开始 propose 后的失败
+        // 可能已经留下持久轮次或获选值，必须保留原准备以便对账。
+        let not_submitted = |error| ShenkoError::AdmissionNotSubmitted(Box::new(error));
+        self.require_model_eligibility().map_err(not_submitted)?;
         if self.active.load(Ordering::Acquire) && self.cancel.is_cancelled() {
-            return Err(self.admission_cancelled());
+            return Err(not_submitted(self.admission_cancelled()));
         }
         let reservation = measure("authority.snapshot", || {
             Node::open(&self.data_dir.join("node")).and_then(Node::reserve_authority)
         })
-        .map_err(|error| self.failure(error, 0))?;
+        .map_err(|error| not_submitted(self.failure(error, 0)))?;
         let snapshot = reservation.snapshot();
         let term = snapshot.term;
         let isolated = is_availability(snapshot);
@@ -480,33 +484,33 @@ impl CommitAuthorityProvider for RuntimeAuthority {
             && admission.branch_id.0 == snapshot.identity.branch_id.0;
         drop(reservation);
         if !matches {
-            return Err(authority_fenced(
+            return Err(not_submitted(authority_fenced(
                 "admission belongs to another actual Node branch",
-            ));
+            )));
         }
         if isolated {
-            let store = self.store.upgrade().ok_or_else(|| authority_fenced("authority Store was disposed"))?;
+            let store = self.store.upgrade().ok_or_else(|| not_submitted(authority_fenced("authority Store was disposed")))?;
             crate::node_sync::confirm_component_authority(&self.data_dir, &store, &self.cancel)
-                .map_err(|error| self.failure(error, term))?;
+                .map_err(|error| not_submitted(self.failure(error, term)))?;
             return Ok(None);
         }
         let store = self
             .store
             .upgrade()
-            .ok_or_else(|| authority_fenced("authority Store was disposed"))?;
+            .ok_or_else(|| not_submitted(authority_fenced("authority Store was disposed")))?;
         // The predecessor carries this action's own read scope, so its closure
         // is bounded by that scope. Carry only the bytes this Node does not
         // hold yet, learned by one point lookup per object instead of scanning
         // the Node's whole object table; it verifies the closure itself.
         let mut objects = measure("authority.closure", || store.admission_closure(&admission.payload_ref))
-            .map_err(|error| self.failure(error, term))?;
+            .map_err(|error| not_submitted(self.failure(error, term)))?;
         let digests: Vec<_> = objects.iter().map(|object| object.digest.clone()).collect();
         let held = measure("authority.held", || {
             let mut node = Node::open_timed(&self.data_dir.join("node"), shenko_store::timing::Phase::new)?;
             node.share_object_memory(self.seen_objects.clone());
             measure("authority.held.read", || node.held_object_digests(&digests))
         })
-        .map_err(|error| self.failure(error, term))?;
+        .map_err(|error| not_submitted(self.failure(error, term)))?;
         objects.retain(|object| !held.contains(&object.digest));
         let grant = measure("authority.propose", || {
             crate::node_sync::commit_admission(

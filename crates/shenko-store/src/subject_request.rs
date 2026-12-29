@@ -121,12 +121,28 @@ pub struct SubjectRequestAttempt {
 }
 
 impl SubjectRequestAttempt {
+    pub(crate) fn validate_arm(&self) -> Result<(), ShenkoError> {
+        if self.schema_version != 1 || self.request_id == EntityId::nil() || self.attempt_id == EntityId::nil()
+            || self.state != SubjectRequestState::Armed || self.terminal.is_some() || self.resolved_terminal.is_some()
+        {
+            return Err(ShenkoError::conflict("invalid subject request attempt"));
+        }
+        Ok(())
+    }
+
+    fn same_request(&self, other: &Self) -> bool {
+        self.attempt_id == other.attempt_id && self.agent_id == other.agent_id
+            && self.step_id == other.step_id && self.send_id == other.send_id
+            && self.input_plan_ref == other.input_plan_ref && self.payload_digest == other.payload_digest
+            && self.provider_binding_digest == other.provider_binding_digest
+    }
+
     pub fn latest_terminal(&self) -> Option<&SubjectRequestTerminal> {
         self.resolved_terminal.as_ref().or(self.terminal.as_ref())
     }
 }
 
-fn request_owns_step(
+pub(crate) fn request_owns_step(
     attempt: &SubjectRequestAttempt,
     step: &shenko_types::subject::SubjectStep,
 ) -> bool {
@@ -163,12 +179,7 @@ impl Store {
         attempt: &SubjectRequestAttempt,
         authority: &crate::authority::AuthorityReservation,
     ) -> Result<CommitRef, ShenkoError> {
-        if attempt.schema_version != 1
-            || attempt.request_id == EntityId::nil()
-            || attempt.attempt_id == EntityId::nil()
-        {
-            return Err(ShenkoError::conflict("invalid subject request attempt"));
-        }
+        attempt.validate_arm()?;
         let mut conn = self.ledger.conn.lock();
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -177,14 +188,7 @@ impl Store {
             // Idempotency compares the durable identity of the request: the
             // sealed plan, payload/binding digests and the attempt binding.
             // `created_commit` is assigned by this store and never part of it.
-            if existing.attempt_id == attempt.attempt_id
-                && existing.agent_id == attempt.agent_id
-                && existing.step_id == attempt.step_id
-                && existing.send_id == attempt.send_id
-                && existing.input_plan_ref == attempt.input_plan_ref
-                && existing.payload_digest == attempt.payload_digest
-                && existing.provider_binding_digest == attempt.provider_binding_digest
-            {
+            if existing.same_request(attempt) {
                 tx.commit().map_err(storage_error)?;
                 return Ok(existing.created_commit);
             }
@@ -207,6 +211,16 @@ impl Store {
         Ok(commit)
     }
 
+    pub(crate) fn subject_request_exists(
+        &self, tx: &rusqlite::Transaction<'_>, attempt: &SubjectRequestAttempt,
+    ) -> Result<bool, ShenkoError> {
+        let Some(existing) = self.read_subject_request_tx(tx, attempt.request_id)? else { return Ok(false) };
+        if !existing.same_request(attempt) || existing.state != SubjectRequestState::Armed {
+            return Err(ShenkoError::conflict("subject request identity already used"));
+        }
+        Ok(true)
+    }
+
     /// Tx-scoped insert of one armed attempt. The step transition that
     /// admits a request uses it, so the `AwaitingModel` transition and the
     /// armed request identity commit in ONE transaction: a request can never
@@ -218,23 +232,7 @@ impl Store {
         attempt: &SubjectRequestAttempt,
         seq: LedgerSeq,
     ) -> Result<(), ShenkoError> {
-        if let Some(existing) = self.read_subject_request_tx(tx, attempt.request_id)? {
-            // Re-arming the SAME request identity is idempotent. Different
-            // facts under one identity are a conflict: the original record
-            // is never rewritten.
-            if existing.attempt_id == attempt.attempt_id
-                && existing.agent_id == attempt.agent_id
-                && existing.step_id == attempt.step_id
-                && existing.input_plan_ref == attempt.input_plan_ref
-                && existing.payload_digest == attempt.payload_digest
-                && existing.provider_binding_digest == attempt.provider_binding_digest
- {
-                return Ok(());
-            }
-            return Err(ShenkoError::conflict(
-                "subject request identity reused with different facts",
-            ));
-        }
+        if self.subject_request_exists(tx, attempt)? { return Ok(()); }
         let stored = attempt;
         tx.execute(
             "INSERT INTO subject_request_attempts

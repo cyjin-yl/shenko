@@ -34,6 +34,9 @@ CREATE TABLE IF NOT EXISTS control_prepared_transitions (
  action_id TEXT PRIMARY KEY, input_digest TEXT NOT NULL, admission TEXT NOT NULL,
  result_commit TEXT NOT NULL, transition_ref TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS control_step_first_orders (
+ action_id TEXT PRIMARY KEY, payload_digest TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS control_materializations (
  conflict_key TEXT PRIMARY KEY, action_id TEXT NOT NULL UNIQUE, data TEXT NOT NULL,
  updated_commit_seq INTEGER NOT NULL
@@ -159,7 +162,15 @@ impl AuthorityRuntime {
         // the sealed action bytes. Never re-propose or turn a replay fresh.
         let grant = match &deferred {
             Some(original) => Some(original.grant.clone()),
-            None => crate::timing::measure("authority.order", || provider.prepare(&admission))?,
+            None => match crate::timing::measure("authority.order", || provider.prepare(&admission)) {
+                Err(ShenkoError::AdmissionNotSubmitted(cause)) => {
+                    if admission.expected_parent.is_some() {
+                        store.discard_unsubmitted_step(&admission)?;
+                    }
+                    return Err(*cause);
+                }
+                outcome => outcome?,
+            },
         };
         if grant.as_ref().is_some_and(|grant| grant.admission != admission) {
             return Err(authority_fenced("authority returned a grant for another immutable action"));

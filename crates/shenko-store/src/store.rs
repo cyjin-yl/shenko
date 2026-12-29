@@ -779,11 +779,29 @@ impl Store {
         claim_send: Option<EntityId>,
         attempt: &crate::subject_request::SubjectRequestAttempt,
     ) -> Result<CommitReceipt, ShenkoError> {
-        let previous = self.get_step(&expected_head.branch_id, step.step_id)?
-            .ok_or_else(|| ShenkoError::not_found("registered request step"))?;
-        if previous.state == SubjectStepState::RetryPending && !self.retry_may_replace_request(&previous, step)? {
-            return Err(ShenkoError::conflict("retry requires a new identity and conclusive evidence for the original request"));
+        attempt.validate_arm()?;
+        if attempt.agent_id != expected_head.agent_id || attempt.send_id != claim_send
+            || !crate::subject_request::request_owns_step(attempt, step)
+        {
+            return Err(ShenkoError::conflict("request attempt does not bind the S0 step and send"));
         }
+        // 在排序前排除已知的非法转移。事务在调用授权方前结束，写入时再核对可变事实。
+        let previous = {
+            let mut conn = self.ledger.conn.lock();
+            let tx = conn.transaction().map_err(storage_error)?;
+            let (_, previous) = self.validate_step_update(&tx, step, expected_head, expected_revision)?;
+            self.subject_request_exists(&tx, attempt)?;
+            if crate::quota::quota_gate_open(&tx)? {
+                let eligible = match claim_send {
+                    Some(send) => crate::quota::quota_send_claimable(&tx, attempt.request_id, send,
+                        crate::quota::subject_sealed_output_limit(self, &tx, step)?)?,
+                    None => false,
+                };
+                if !eligible { return Err(ShenkoError::conflict(
+                    "recovery_blocked: request has no armed quota reservation; reconcile before dispatch")); }
+            }
+            previous
+        };
         let authority = self.reserve_admission(expected_head, crate::authority::AdmissionPosition {
             key: crate::authority::request_position(&previous), arm_request_id: Some(attempt.request_id),
             aliases: vec![format!("step/{}/revision/{}", step.step_id, previous.record_revision.0)],
@@ -807,23 +825,13 @@ impl Store {
         )
     }
 
-    fn try_upsert_step(
-        &self,
-        step: &SubjectStep,
-        expected_head: &SubjectBranchHead,
-        expected_revision: RecordRevision,
-        claim_send: Option<EntityId>,
-        attempt: Option<&crate::subject_request::SubjectRequestAttempt>,
-        authority: &crate::authority::AuthorityReservation,
-    ) -> Result<CommitReceipt, ShenkoError> {
-        let mut conn = self.ledger.conn.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage_error)?;
-        authority.check(&tx, self.capabilities.incarnation, Some(expected_head.agent_id))?;
-        let head = checked_head(&tx, expected_head)?;
+    fn validate_step_update(
+        &self, tx: &rusqlite::Transaction<'_>, step: &SubjectStep,
+        expected_head: &SubjectBranchHead, expected_revision: RecordRevision,
+    ) -> Result<(SubjectBranchHead, SubjectStep), ShenkoError> {
+        let head = checked_head(tx, expected_head)?;
         validate_step_binding(&head, step)?;
-        let previous = read_step(&tx, &head.branch_id, step.step_id)?
+        let previous = read_step(tx, &head.branch_id, step.step_id)?
             .ok_or_else(|| ShenkoError::not_found("registered subject step"))?;
         validate_step_binding(&head, &previous)?;
         use SubjectStepState::*;
@@ -839,7 +847,7 @@ impl Store {
         );
         if !legal
             || previous.record_revision != expected_revision
-            || step.record_revision.0 != expected_revision.0 + 1
+            || expected_revision.0.checked_add(1) != Some(step.record_revision.0)
             || step.created_by_step_id != previous.created_by_step_id
             || (previous.state != Planned
                 && ((step.input_plan_ref != previous.input_plan_ref
@@ -906,7 +914,7 @@ impl Store {
                 return Err(ShenkoError::conflict("original dispatch lacks reconciliation evidence"));
             }
             if let shenko_types::subject::InferenceRetryFact::RuntimeReconciled { attempt_id, dispatch_lost_ref } = &next_evidence.fact {
-                let attempt = self.read_subject_request_tx(&tx, original_request_id)?
+                let attempt = self.read_subject_request_tx(tx, original_request_id)?
                     .ok_or_else(|| ShenkoError::conflict("original request attempt missing"))?;
                 let eligible = match (&attempt.state, attempt.latest_terminal()) {
                     // 旧版本队列关闭时也可能记录 DispatchLost。写事务内的 Armed 行仍未跨越派发边界。
@@ -918,7 +926,7 @@ impl Store {
                             .is_some_and(shenko_types::subject::refusal_is_about_input),
                     _ => false,
                 };
-                let materialized = crate::subject_request::step_has_effects(&tx, step.step_id)?;
+                let materialized = crate::subject_request::step_has_effects(tx, step.step_id)?;
                 if dispatch_lost_ref != prev_obj || attempt.attempt_id != *attempt_id || attempt.agent_id != head.agent_id
                     || attempt.step_id != step.step_id || Some(&attempt.input_plan_ref) != step.input_plan_ref.as_ref() || !eligible || materialized {
                     return Err(ShenkoError::conflict("original attempt or step effects changed during inference recovery"));
@@ -932,14 +940,14 @@ impl Store {
         }
         if previous.state == RetryPending && step.state == AwaitingModel
             && let Some(id) = previous.active_request_id
-            && let Some(original) = self.read_subject_request_tx(&tx, id)?
+            && let Some(original) = self.read_subject_request_tx(tx, id)?
             && original.latest_terminal().is_some_and(|t| t.outcome.pointer("/termination/kind").and_then(|v| v.as_str()) == Some("provider_terminal")
                 && t.outcome["status"] == "success") {
             return Err(ShenkoError::conflict("original provider terminal arrived before retry admission"));
         }
         if previous.state == RetryPending && step.state == ResultRecorded {
             let request_id = previous.active_request_id.ok_or_else(|| ShenkoError::conflict("late result has no original request"))?;
-            let attempt = self.read_subject_request_tx(&tx, request_id)?.ok_or_else(|| ShenkoError::conflict("late request missing"))?;
+            let attempt = self.read_subject_request_tx(tx, request_id)?.ok_or_else(|| ShenkoError::conflict("late request missing"))?;
             let terminal = attempt.latest_terminal().filter(|t| t.outcome.pointer("/termination/kind").and_then(|v| v.as_str()) == Some("provider_terminal"))
                 .ok_or_else(|| ShenkoError::conflict("late original has no provider terminal"))?;
             let raw = terminal.result_ref.as_ref().ok_or_else(|| ShenkoError::conflict("late original missing sealed response"))?;
@@ -977,6 +985,26 @@ impl Store {
                 return Err(ShenkoError::conflict("request is not proven safe to retry"));
             }
         }
+        self.verify_step_objects(step)?;
+        Ok((head, previous))
+    }
+
+    fn try_upsert_step(
+        &self,
+        step: &SubjectStep,
+        expected_head: &SubjectBranchHead,
+        expected_revision: RecordRevision,
+        claim_send: Option<EntityId>,
+        attempt: Option<&crate::subject_request::SubjectRequestAttempt>,
+        authority: &crate::authority::AuthorityReservation,
+    ) -> Result<CommitReceipt, ShenkoError> {
+        let mut conn = self.ledger.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        authority.check(&tx, self.capabilities.incarnation, Some(expected_head.agent_id))?;
+        use SubjectStepState::*;
+        let (head, previous) = self.validate_step_update(&tx, step, expected_head, expected_revision)?;
         // Once any quota policy is recorded, dispatch into AwaitingModel is
         // allowed only through the exact send the admitting gate selected:
         // its lineage to this immutable request plus its
@@ -1007,7 +1035,6 @@ impl Store {
                 ));
             }
         }
-        self.verify_step_objects(step)?;
         if previous.state == Planned {
             self.validate_subject_context(&tx, &head, step)?;
         }
@@ -1247,7 +1274,8 @@ impl Store {
             let tasks = position.expected_tasks.clone();
             let steps = position.expected_steps.clone();
             match self.prepare_step_transition(step, expected_head, next_step_id, position.clone()) {
-                Ok(prepared) => {
+                Ok((prepared, fresh)) => {
+                    if !fresh { self.mark_step_reorder(&prepared.admission)?; }
                     let authority = self.reserve_sealed_admission(prepared.admission.clone(), tasks, steps)?;
                     let applied = self.apply_step_transition(&prepared.transition_ref,
                         step, expected_head, next_step_id, &authority, false);
@@ -1276,6 +1304,17 @@ impl Store {
                     // enter this path. The ordinary transaction still checks
                     // the original head, step and live authority reservation.
                     self.journal_capture_budget_refusal(expected_head, step, &error);
+                    // 容量不足可能发生在捕获回调之前。回滚试写完整 S1，避免已知的
+                    // 意图绑定、处置或后继冲突在普通路径排序后才暴露。
+                    let authority = self.reserve_authority()?;
+                    authority.with_mutation(&self.ledger, || {
+                        let mut conn = self.ledger.conn.lock();
+                        let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
+                        authority.check(&tx, self.capabilities.incarnation, Some(expected_head.agent_id))?;
+                        let commit = CommitRef::new(self.ledger.ledger_id(), self.ledger.allocate_seq(&tx)?);
+                        self.apply_step_commit_tx(&tx, step, expected_head, next_step_id, commit)?;
+                        tx.rollback().map_err(storage_error)
+                    }, |error| matches!(error, ShenkoError::Storage(_)))?;
                 }
                 Err(error) => return Err(error),
             }
@@ -1346,7 +1385,9 @@ impl Store {
         validate_step_binding(&head, &previous)?;
         if previous.state != SubjectStepState::ResultRecorded
             || step.state != SubjectStepState::Committed
-            || step.record_revision.0 != previous.record_revision.0 + 1
+            || previous.record_revision.0.checked_add(1) != Some(step.record_revision.0)
+            || next_step_id == EntityId::nil() || next_step_id == step.step_id
+            || step.step_no == u64::MAX || head.record_revision.0 == u64::MAX
             || step.active_request_id != previous.active_request_id
             || step.active_attempt_id != previous.active_attempt_id
             || step.model_result_ref != previous.model_result_ref

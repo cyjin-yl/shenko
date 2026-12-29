@@ -3709,6 +3709,73 @@ fn canonical_follower(store: &Store, chosen: Arc<parking_lot::Mutex<Option<shenk
 }
 
 #[test]
+fn s0_rejects_invalid_request_and_revision_before_ordering() -> Result<()> {
+    use shenko_store::{SubjectRequestAttempt, SubjectRequestState};
+    use shenko_types::{ids::EntityId, object::Digest, subject::SubjectStepState};
+    let (_dir, store, agent) = initialized_subject();
+    let chosen = canonical_source(&store, agent, false)?;
+    let (head, planned) = store.load_subject(agent)?;
+    let mut step = canonical_subject::preparing_with_docket(&store, &head, planned, None, &[])?;
+    let request = SubjectRequestAttempt {
+        schema_version: 1, request_id: EntityId::new(), attempt_id: EntityId::new(), agent_id: agent,
+        step_id: step.step_id, send_id: None, state: SubjectRequestState::Armed,
+        input_plan_ref: step.input_plan_ref.clone().context("S0 plan")?,
+        payload_digest: Digest::blake3(b"payload"), provider_binding_digest: Digest::blake3(b"binding"),
+        terminal: None, resolved_terminal: None, created_commit: head.committed_at,
+    };
+    let revision = step.record_revision;
+    step.record_revision = revision.next();
+    step.state = SubjectStepState::AwaitingModel;
+    step.active_request_id = Some(request.request_id);
+    let arm = |revision, attempt: &SubjectRequestAttempt| {
+        store.upsert_step_arming_request(&step, &head, revision, None, attempt)
+    };
+    let mut invalid = request.clone();
+    invalid.state = SubjectRequestState::Dispatched;
+    assert!(arm(revision, &invalid).is_err());
+    invalid = request.clone();
+    invalid.step_id = EntityId::new();
+    assert!(arm(revision, &invalid).is_err());
+    assert!(arm(revision.next(), &request).is_err());
+    assert!(chosen.lock().is_none());
+    assert!(store.subject_request_attempt(request.request_id)?.is_none());
+    arm(revision, &request)?;
+    assert_eq!(chosen.lock().as_ref().context("ordered S0")?.admission.attempt_id, Some(request.attempt_id));
+    Ok(())
+}
+
+#[test]
+fn s1_only_a_definite_first_refusal_releases_the_preparation() -> Result<()> {
+    use shenko_types::ids::EntityId;
+    let fixture = NativeT2Fixture::new(false)?;
+    let store = &fixture.store;
+    let (head, first) = store.load_subject(fixture.agent)?;
+    let result = recorded_result(store, &head, first)?;
+    let next = EntityId::new();
+    let first = committed_candidate(store, result.clone(), next);
+    fixture.state.lock().fail_before_choose = true;
+    assert!(store.commit_step_and_advance_head(&first, &head, next).is_err());
+    assert!(!store.has_prepared_step_transition(&head)?);
+
+    let other = EntityId::new();
+    let second = committed_candidate(store, result, other);
+    fixture.state.lock().lose_reply = true;
+    assert!(store.commit_step_and_advance_head(&second, &head, other).is_err());
+    let chosen = fixture.chosen()?;
+    assert!(store.has_prepared_step_transition(&head)?);
+    // 第二次排序前被拒绝，不能抹掉第一次已经获选但丢了回执的计划。
+    fixture.state.lock().fail_before_choose = true;
+    assert!(store.commit_step_and_advance_head(&second, &head, other).is_err());
+    assert!(store.has_prepared_step_transition(&head)?);
+    assert!(store.commit_step_and_advance_head(&first, &head, next).is_err());
+    let objects = store.admission_objects(&chosen.admission.payload_ref)?;
+    assert_eq!(store.recover_control_admission(&chosen, &objects, true)?,
+        shenko_store::ControlRecoveryOutcome::RecoveredCanonical);
+    assert_eq!(store.load_subject(fixture.agent)?.0.next_step_id, other);
+    Ok(())
+}
+
+#[test]
 fn canonical_s1_recovers_identical_results_on_a_distinct_ledger_without_dispatch() -> Result<()> {
     use shenko_store::{ControlRecoveryOutcome, cognition::CognitionImportOptions};
     use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}, store::RawInboxEvent};
@@ -3928,7 +3995,7 @@ fn control_recovery_rejects_a_mismatched_controller_epoch_before_replay_or_debt(
     let objects = source.admission_objects(&grant.admission.payload_ref)?;
     grant.admission.controller_epoch.0 += 1;
 
-    let fast = source.reconcile_unreplayable_control_admission(&grant).err()
+    let fast = source.reconcile_unreplayable_control_admission(&grant, || anyhow::bail!("unexpected root read")).err()
         .context("fast recovery accepted a different controller epoch")?;
     let full = source.recover_control_admission(&grant, &objects, true).err()
         .context("full recovery accepted a different controller epoch")?;
@@ -3952,7 +4019,7 @@ fn unreplayable_control_action_records_debt_without_reading_predecessor_closure(
     let step = committed_candidate_with(&source, result, next, vec![publication]);
     assert!(source.commit_step_and_advance_head(&step, &head, next).is_err());
     let original = chosen.lock().clone().context("chosen S1")?;
-    assert_eq!(source.reconcile_unreplayable_control_admission(&original)?, None);
+    assert_eq!(source.reconcile_unreplayable_control_admission(&original, || anyhow::bail!("unexpected root read"))?, None);
     let mut envelope: serde_json::Value = serde_json::from_slice(
         &source.cas.read_object(&original.admission.payload_ref.digest)?)?;
     envelope["action"] = serde_json::json!({
@@ -3961,13 +4028,14 @@ fn unreplayable_control_action_records_debt_without_reading_predecessor_closure(
         "task_id": null,
     });
     envelope["predecessor_ref"]["digest"] = serde_json::to_value(Digest::blake3(b"absent predecessor"))?;
-    let payload = source.cas.seal_object(
-        &serde_json::to_vec(&envelope)?, "application/json", "commit-authority", "commit-admission", 1,
-    )?.object;
+    // 模拟只有 Node 保有根对象且前驱不可读的冷启动。
+    let bytes = serde_json::to_vec(&envelope)?;
     let mut grant = original;
-    grant.admission.payload_ref = payload;
+    grant.admission.payload_ref.bytes = bytes.len() as u64;
+    grant.admission.payload_ref.digest = Digest::blake3(&bytes);
+    assert!(!source.cas.object_exists(&grant.admission.payload_ref.digest));
     assert_eq!(
-        source.reconcile_unreplayable_control_admission(&grant)?,
+        source.reconcile_unreplayable_control_admission(&grant, || Ok(bytes))?,
         Some(ControlRecoveryOutcome::ReconciliationRequired),
     );
     assert_eq!(source.pending_control_reconciliations(agent)?.len(), 1);
@@ -4198,7 +4266,7 @@ fn s1_capacity_original_plan_commits(retained_rows: bool, lose_reply: bool) -> R
         assert!(source.get_step(&head.branch_id, next)?.is_none());
         assert_eq!(conn.query_row("SELECT length(CAST(payload AS BLOB)) FROM capacity_delta", [], |row| row.get::<_, i64>(0))?, bytes);
         assert!(!source.control_admission_applied_here(&grant.admission)?);
-        assert_eq!(source.reconcile_unreplayable_control_admission(&grant)?, None);
+        assert_eq!(source.reconcile_unreplayable_control_admission(&grant, || anyhow::bail!("unexpected root read"))?, None);
         let objects = source.admission_objects(&grant.admission.payload_ref)?;
         assert_eq!(source.recover_control_admission(&grant, &objects, true)?, ControlRecoveryOutcome::RecoveredOriginal);
         source.load_subject(agent)?.0.committed_at

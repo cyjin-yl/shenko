@@ -5147,8 +5147,7 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
             .unwrap()
             .object,
     );
-    // A successor collision happens after identity insertion inside S1. It must
-    // roll back the identity, receipt and event disposition as well as the head.
+    // 后继不得复用当前步。拒绝后身份、回执、事件处置和 head 都保持原样。
     assert!(
         store
             .commit_step_and_advance_head(&step, &head, step.step_id)
