@@ -816,9 +816,9 @@ impl Ledger {
         }
         let mut open = self.mutation_open.lock();
         if !*open {
-            return Err(
-                ShenkoError::storage("writer closed; reopen and query original operation").into(),
-            );
+            return Err(ShenkoError::storage(
+                "writer closed; reopen and query original operation",
+            ));
         }
         *open = false;
         // Arm the owned permit so a slow closure can release it during its
