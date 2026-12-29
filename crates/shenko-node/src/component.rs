@@ -513,6 +513,20 @@ fn renewal_wait(deadline: Instant) -> Result<Duration> {
     Ok(left.min(Duration::from_millis(250)))
 }
 
+/// 续期提交的 SQLite busy 预算。Node 是 DELETE 日志模式：读者持有 SHARED 时
+/// 提交要等它释放；SQLite 在 busy 等待期间持有 PENDING，阻止新读者进入，所以
+/// 等完读者当前那一条有界语句（`held_object_digests` 分段读）就能提交，而不是
+/// 在 250ms 后直接报 `database is locked`。预算有上限，且在截止前留出余量，
+/// 过期隔离与“不迟到续期”不变。
+const RENEWAL_COMMIT_BUSY_CAP: Duration = Duration::from_millis(2000);
+const RENEWAL_DEADLINE_MARGIN: Duration = Duration::from_millis(200);
+
+fn renewal_commit_busy_timeout(deadline: Instant) -> Result<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    available(!left.is_zero(), "runtime observation renewal deadline elapsed")?;
+    Ok(left.saturating_sub(RENEWAL_DEADLINE_MARGIN).min(RENEWAL_COMMIT_BUSY_CAP))
+}
+
 fn write_observation(
     tx: &rusqlite::Transaction<'_>,
     runtime_id: EntityId,
@@ -581,7 +595,7 @@ impl Node {
             let observed = write_observation(&tx, runtime_id, candidate)?;
             // DELETE 日志模式下读者也可能阻塞提交，不能沿用 BEGIN 前的预算。
             let _commit = phase("node.renew.commit");
-            tx.busy_timeout(renewal_wait(deadline)?)?;
+            tx.busy_timeout(renewal_commit_busy_timeout(deadline)?)?;
             tx.commit().context("commit runtime observation renewal")?;
             renewal_wait(deadline)?;
             Ok(observed)

@@ -395,3 +395,52 @@ fn bounded_observer_gets_next_turn_without_displacing_a_writer() {
     assert!(domain.try_acquire().unwrap().is_some());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Same-process callers open separate descriptors on one lock file; they
+/// contend like separate processes. A bounded observer must wait only its own
+/// budget, release must wake queued writers in order without a lost wakeup,
+/// and a bounded timeout must not leave a ticket that blocks later callers.
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn same_process_open_descriptors_release_in_order_and_bound_observers() {
+    use std::{sync::mpsc, thread, time::Duration};
+
+    let root = std::env::temp_dir().join(format!("shenko-queue-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let domain = InstallationDomain::open(&root).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let queued = |count| {
+        while TURNS.lock().unwrap().iter().filter(|id| ***id == domain.identity).count() < count {
+            assert!(Instant::now() < deadline, "waiter failed to queue");
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    thread::scope(|scope| {
+        let held = domain.acquire().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let first_tx = tx.clone();
+        let first_domain = InstallationDomain::open(&root).unwrap();
+        let first = scope.spawn(move || {
+            let _permit = first_domain.acquire().unwrap();
+            first_tx.send("first").unwrap();
+        });
+        queued(2);
+        let second_tx = tx.clone();
+        let second_domain = InstallationDomain::open(&root).unwrap();
+        let second = scope.spawn(move || {
+            let _permit = second_domain.acquire().unwrap();
+            second_tx.send("second").unwrap();
+        });
+        queued(3);
+        let started = Instant::now();
+        assert!(domain.try_acquire_until(Instant::now() + Duration::from_millis(50)).unwrap().is_none());
+        assert!(started.elapsed() < Duration::from_secs(2), "bounded observer blocked on the file lock");
+        drop(held);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "first");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "second");
+        first.join().unwrap();
+        second.join().unwrap();
+    });
+    assert!(domain.try_acquire().unwrap().is_some());
+    std::fs::remove_dir_all(root).unwrap();
+}

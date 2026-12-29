@@ -22,6 +22,12 @@ pub const CONTROL_CHUNK_BYTES: usize = 64 * 1024;
 pub const CONTROL_PAGE_BYTES: usize = 512 * 1024;
 pub const MAX_CONTROL_ENTRY_BYTES: usize = 256 * 1024;
 const OBJECT_DIGEST_PAGE_SIZE: usize = 2048;
+/// One `held_object_digests` statement holds a node.sqlite3 SHARED lock until
+/// it finishes. DELETE journal mode blocks the heartbeat renewal commit's
+/// EXCLUSIVE lock for that whole statement, so each statement probes only a
+/// small chunk: the renewal waits for one bounded chunk and commits before
+/// the next chunk starts.
+const HELD_DIGEST_CHUNK: usize = 16;
 pub(crate) const CONTROL_TRANSPORT_SCHEMA: &str = "
 CREATE TABLE node_control_admission_keys(conflict_key TEXT PRIMARY KEY,idx INTEGER NOT NULL);
 CREATE UNIQUE INDEX node_control_admission_index ON node_control_admissions(idx);
@@ -463,7 +469,7 @@ impl Node {
         let mut unseen: Vec<_> = unseen.into_iter().collect();
         unseen.sort_unstable();
         let mut found = Vec::new();
-        for page in unseen.chunks(400) {
+        for page in unseen.chunks(HELD_DIGEST_CHUNK) {
             let placeholders = vec!["?"; page.len()].join(",");
             let mut statement = self.conn.prepare(&format!(
                 "SELECT digest FROM objects WHERE digest IN ({placeholders})"
@@ -1362,6 +1368,106 @@ mod admission_object_tests {
         );
         assert_eq!(commits.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(actual, expected);
+        let committed: String = node
+            .conn
+            .query_row(
+                "SELECT v FROM meta WHERE k='heartbeat-probe'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(committed, "committed");
+    }
+
+    /// The authority probe (`held_object_digests`) must not hold a node.sqlite3
+    /// SHARED lock across the whole probe: in DELETE journal mode that blocks
+    /// the heartbeat renewal commit. Each chunk is its own short statement, so
+    /// a waiting writer can commit between chunks, and a read larger than one
+    /// chunk never runs as one long SHARED lock.
+    #[test]
+    fn held_object_digests_releases_node_lock_between_chunks() {
+        use std::sync::{Arc, Mutex};
+
+        let directory = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::DirBuilderExt;
+        let node_directory = directory.path().join("node");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&node_directory)
+            .unwrap();
+        let mut node = Node::open(&node_directory).unwrap();
+        node.conn
+            .execute(
+                "INSERT INTO meta(k,v) VALUES('heartbeat-probe','initial')",
+                [],
+            )
+            .unwrap();
+        let mut digests = Vec::new();
+        {
+            let tx = node.conn.transaction().unwrap();
+            for index in 0..HELD_DIGEST_CHUNK * 3 + 4 {
+                let digest = Digest::blake3(format!("held-object-{index}").as_bytes());
+                tx.execute(
+                    "INSERT INTO objects(digest,bytes) VALUES(?1,?2)",
+                    params![digest.0, &b""[..]],
+                )
+                .unwrap();
+                digests.push(digest);
+            }
+            tx.commit().unwrap();
+        }
+        let expected: std::collections::HashSet<_> = digests.iter().cloned().collect();
+
+        let writer = Arc::new(Mutex::new(Some(
+            rusqlite::Connection::open(node_directory.join("node.sqlite3")).unwrap(),
+        )));
+        writer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .busy_timeout(std::time::Duration::from_millis(10))
+            .unwrap();
+        let callback_writer = Arc::clone(&writer);
+        let selects = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let callback_selects = Arc::clone(&selects);
+        let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let callback_commits = Arc::clone(&commits);
+        node.conn.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {
+            match context.action {
+                rusqlite::hooks::AuthAction::Select => {
+                    callback_selects.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                rusqlite::hooks::AuthAction::Read {
+                    table_name: "objects",
+                    column_name: "digest",
+                } if callback_selects.load(std::sync::atomic::Ordering::Relaxed) == 2
+                    && callback_commits.load(std::sync::atomic::Ordering::Relaxed) == 0 =>
+                {
+                    // Preparing the second chunk statement happens only after
+                    // the first chunk finished and its statement was dropped.
+                    let writer = callback_writer.lock().unwrap().take().unwrap();
+                    writer
+                        .execute_batch(
+                            "BEGIN IMMEDIATE;
+                             UPDATE meta SET v='committed' WHERE k='heartbeat-probe';
+                             COMMIT;",
+                        )
+                        .unwrap();
+                    callback_commits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                _ => {}
+            }
+            rusqlite::hooks::Authorization::Allow
+        }));
+
+        let actual = node.held_object_digests(&digests).unwrap();
+        assert_eq!(actual, expected);
+        assert!(
+            selects.load(std::sync::atomic::Ordering::Relaxed) >= 4,
+            "the probe never split into bounded chunks"
+        );
+        assert_eq!(commits.load(std::sync::atomic::Ordering::Relaxed), 1);
         let committed: String = node
             .conn
             .query_row(
