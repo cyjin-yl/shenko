@@ -56,27 +56,26 @@ function channelThread(rows) {
   return thread;
 }
 
-test('the newest resolved group name titles the thread, not the older bare placeholder', () => {
-  // A production-shaped history: an outbound publication without a label,
-  // the bare `群 <id>` placeholder written at first ingress, then the
-  // resolved name after `group_names.resolve` succeeded.
-  const thread = channelThread([
+test('a resolved group name titles the thread over bare placeholders, before or after it', () => {
+  // Placeholder before the resolved name: a production-shaped history writes
+  // an outbound publication without a label, the bare `群 <id>` placeholder at
+  // first ingress, then the resolved name after `group_names.resolve`
+  // succeeded. The resolved name is the newest and must title the thread.
+  const beforeName = channelThread([
     row({ message_id: 'event-0', direction: 'outbound', thread_label: null, text: 'sent' }),
     row({ message_id: 'event-1', thread_label: `群 ${GROUP}` }),
     row({ message_id: 'event-2', thread_label: '群「深夜面馆交流群」' }),
   ]);
-  assert.equal(thread.title, '群「深夜面馆交流群」');
-});
+  assert.equal(beforeName.title, '群「深夜面馆交流群」');
 
-test('bare placeholder rows recorded after a resolved name do not regress the title', () => {
-  // A cold cache after a restart wrote newer bare rows; the previously
-  // resolved name must still title the thread.
-  const thread = channelThread([
+  // A cold cache after a restart wrote newer bare rows after the resolved
+  // name; the previously resolved name must still title the thread.
+  const afterName = channelThread([
     row({ message_id: 'event-1', thread_label: '群「深夜面馆交流群」' }),
     row({ message_id: 'event-2', thread_label: `群 ${GROUP}` }),
     row({ message_id: 'event-3', thread_label: `群 ${GROUP}` }),
   ]);
-  assert.equal(thread.title, '群「深夜面馆交流群」');
+  assert.equal(afterName.title, '群「深夜面馆交流群」');
 });
 
 test('a renamed group shows the newest name, not the older one', () => {
