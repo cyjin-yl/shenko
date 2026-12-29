@@ -9,8 +9,21 @@ use shenko_types::commit::{CommitReceipt, CommitRef, DurabilityProfile, UpdatedE
 use shenko_types::error::ShenkoError;
 use shenko_types::ids::{EntityId, LedgerSeq};
 use shenko_types::store::WriteBatch;
-use shenko_types::installation::{InstallationDomain, InstallationPermit};
+use shenko_types::installation::{InstallationCommit, InstallationDomain, InstallationPermit};
 use std::path::PathBuf;
+use std::cell::RefCell;
+
+thread_local! {
+    /// The owned installation permit armed by
+    /// [`Ledger::with_owned_installation_mutation`] for a commit-phase
+    /// release. A slow write closure takes it via
+    /// [`Ledger::release_permit_for_commit`] immediately before its durable
+    /// commit, so the exclusive file permit does not block the bounded
+    /// renewal while SQLite finishes the fsync. Mutations are serialized by
+    /// `mutation_open`, so one thread never nests two armed mutations.
+    static ARMED_COMMIT_PERMIT: RefCell<Option<InstallationPermit>> =
+        const { RefCell::new(None) };
+}
 
 pub struct Ledger {
     pub(crate) conn: Arc<Mutex<Connection>>,
@@ -762,13 +775,15 @@ impl Ledger {
         publication.validate_cas(&self.cas_base)
             .map_err(|error| ShenkoError::storage(format!("CAS publication custody: {error:#}")))?;
         let owned = if borrowed.is_none() { self.acquire_installation(selected)? } else { None };
-        let permit = borrowed.or(owned.as_ref());
-        if let Some((domain, _, _)) = &self.installation {
-            let permit = permit.ok_or_else(|| ShenkoError::storage("installed mutation requires its physical permit"))?;
-            permit.validate(domain).map_err(crate::store::storage_error)?;
-            // A permit acquired just above was already checked against the
-            // selection under the same lock; only a borrowed one needs it.
-            if selected && owned.is_none() { self.check_selected_installation(permit)?; }
+        {
+            let permit = borrowed.or(owned.as_ref());
+            if let Some((domain, _, _)) = &self.installation {
+                let permit = permit.ok_or_else(|| ShenkoError::storage("installed mutation requires its physical permit"))?;
+                permit.validate(domain).map_err(crate::store::storage_error)?;
+                // A permit acquired just above was already checked against the
+                // selection under the same lock; only a borrowed one needs it.
+                if selected && owned.is_none() { self.check_selected_installation(permit)?; }
+            }
         }
         let mut open = self.mutation_open.lock();
         if !*open {
@@ -777,11 +792,26 @@ impl Ledger {
             );
         }
         *open = false;
+        // Arm the owned permit so a slow closure can release it during its
+        // durable commit. A closure that does not release it keeps the permit
+        // until this mutation completes; the cleanup below drops any remainder.
+        ARMED_COMMIT_PERMIT.with(|slot| *slot.borrow_mut() = owned);
         let result = write();
+        ARMED_COMMIT_PERMIT.with(|slot| drop(slot.borrow_mut().take()));
         if result.as_ref().err().is_none_or(|e| !storage_failure(e)) {
             *open = true;
         }
         result
+    }
+
+    /// Release the armed owned installation permit during a durable commit. A
+    /// slow write closure calls this immediately before `tx.commit()` so the
+    /// exclusive file permit does not block the bounded renewal while SQLite
+    /// finishes the fsync. Hold the returned guard until the commit completes.
+    /// The SQLite transaction still excludes other writers on this database,
+    /// and ownership, expiry and cancellation semantics are unchanged.
+    pub(crate) fn release_permit_for_commit(&self) -> Option<InstallationCommit> {
+        ARMED_COMMIT_PERMIT.with(|slot| slot.borrow_mut().take().map(InstallationPermit::release_for_commit))
     }
 
     pub(crate) fn close_writer(&self) {
@@ -819,5 +849,49 @@ mod commit_log_tests {
         let plan: Vec<String> = conn.prepare("EXPLAIN QUERY PLAN SELECT COALESCE(MAX(seq),0)+1 FROM commit_log").unwrap()
             .query_map([], |row| row.get(3)).unwrap().collect::<rusqlite::Result<_>>().unwrap();
         assert!(plan.iter().all(|step| step.starts_with("SEARCH")), "{plan:?}");
+    }
+}
+
+#[cfg(test)]
+mod release_commit_tests {
+    use super::*;
+    use crate::store::Store;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// The production mutation path (`with_mutation`, which the slow output-part
+    /// writes use) arms its owned physical permit and releases it for the
+    /// durable commit, so a bounded renewal observer acquires it meanwhile
+    /// instead of blocking behind the fsync for the whole window.
+    #[test]
+    fn production_mutation_releases_its_permit_for_a_bounded_observer() {
+        let dir = std::env::temp_dir().join(format!("shenko-release-{}", EntityId::new()));
+        std::fs::create_dir_all(dir.join("cas")).unwrap();
+        let store = Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap();
+        let observer = InstallationDomain::open(&dir).unwrap();
+        let ledger = Arc::clone(&store.ledger);
+        let observed = Arc::new(AtomicBool::new(false));
+        let probe = Arc::clone(&observed);
+        let armed_ledger = Arc::clone(&ledger);
+        let result: Result<(), ShenkoError> = ledger.with_mutation(
+            move || {
+                // The same call the slow write closures make right before commit.
+                let guard = armed_ledger.release_permit_for_commit();
+                assert!(guard.is_some(), "the owned mutation permit must be armed");
+                let guard = guard.unwrap();
+                // A bounded observer (the renewal) must acquire while the phase is open.
+                if observer.try_acquire().unwrap().is_some() {
+                    probe.store(true, Ordering::SeqCst);
+                }
+                drop(guard);
+                Ok(())
+            },
+            |_| true,
+        );
+        result.unwrap();
+        assert!(observed.load(Ordering::SeqCst),
+            "bounded renewal must acquire the permit during the commit phase");
+        drop(ledger);
+        drop(store);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

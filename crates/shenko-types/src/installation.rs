@@ -26,6 +26,12 @@ struct FileIdentity {
 // No filesystem call runs under this mutex. Tickets exist only while in use.
 static TURNS: Mutex<Vec<Arc<FileIdentity>>> = Mutex::new(Vec::new());
 static RELEASED: Condvar = Condvar::new();
+// Store writers may release the exclusive permit while SQLite finishes a
+// slow durable COMMIT. Unbounded permit acquirers wait here first, so they
+// never take the permit just to block on the Store connection; the bounded
+// observation (try_acquire_until) still acquires the permit during the commit.
+static COMMITTING: Mutex<Vec<FileIdentity>> = Mutex::new(Vec::new());
+static COMMITTED: Condvar = Condvar::new();
 
 #[derive(Debug)]
 struct LocalTurn(Arc<FileIdentity>);
@@ -161,20 +167,36 @@ impl InstallationDomain {
     }
 
     pub fn acquire(&self) -> io::Result<InstallationPermit> {
-        let file = self.lock_file()?;
-        let turn = LocalTurn::take(self.identity, None)
-            .ok_or_else(|| io::Error::other("installation queue closed without granting a turn"))?;
-        // std owns the platform implementation: flock on Unix and a real
-        // LockFileEx reservation on Windows. Unsupported backends return an
-        // error; no platform receives an unlocked successful capability.
         loop {
-            match file.lock() {
-                Ok(()) => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+            {
+                let mut committing = COMMITTING.lock().unwrap_or_else(|error| error.into_inner());
+                while committing.contains(&self.identity) {
+                    committing = COMMITTED.wait(committing).unwrap_or_else(|error| error.into_inner());
+                }
             }
+            let file = self.lock_file()?;
+            let turn = LocalTurn::take(self.identity, None)
+                .ok_or_else(|| io::Error::other("installation queue closed without granting a turn"))?;
+            // std owns the platform implementation: flock on Unix and a real
+            // LockFileEx reservation on Windows. Unsupported backends return an
+            // error; no platform receives an unlocked successful capability.
+            loop {
+                match file.lock() {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            let permit = self.checked_permit(file, turn)?;
+            // A previous holder may have entered its commit phase after our
+            // wait but before we obtained the permit. Yield the permit so the
+            // bounded observation can take it, then wait for the commit.
+            if COMMITTING.lock().unwrap_or_else(|error| error.into_inner()).contains(&self.identity) {
+                drop(permit);
+                continue;
+            }
+            return Ok(permit);
         }
-        self.checked_permit(file, turn)
     }
 
     fn checked_permit(&self, file: File, turn: LocalTurn) -> io::Result<InstallationPermit> {
@@ -191,6 +213,22 @@ impl InstallationDomain {
 impl InstallationPermit {
     pub fn root(&self) -> &Path {
         self.domain.root()
+    }
+
+    /// Release the exclusive permit while the caller finishes a durable
+    /// commit. The commit phase is registered before the descriptor unlock and
+    /// local turn hand-off, so unbounded acquirers wait on the condition
+    /// variable instead of taking the permit and blocking on the connection;
+    /// the bounded observation (renewal) may still acquire it meanwhile.
+    pub fn release_for_commit(self) -> InstallationCommit {
+        let identity = self.domain.identity;
+        {
+            let mut committing = COMMITTING.lock().unwrap_or_else(|error| error.into_inner());
+            committing.push(identity);
+        }
+        // Field drop order releases the file descriptor before the local turn.
+        drop(self);
+        InstallationCommit { identity }
     }
 
     pub fn validate(&self, domain: &InstallationDomain) -> io::Result<()> {
@@ -214,6 +252,21 @@ impl Drop for InstallationPermit {
         // Closing the original owned descriptor is the final release even if
         // an explicit platform unlock fails. No cloned handle escapes it.
         let _ = self.file.unlock();
+    }
+}
+
+/// The commit phase opened by [`InstallationPermit::release_for_commit`].
+pub struct InstallationCommit {
+    identity: FileIdentity,
+}
+
+impl Drop for InstallationCommit {
+    fn drop(&mut self) {
+        let mut committing = COMMITTING.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(index) = committing.iter().rposition(|identity| *identity == self.identity) {
+            committing.remove(index);
+        }
+        COMMITTED.notify_all();
     }
 }
 
@@ -393,5 +446,56 @@ fn bounded_observer_gets_next_turn_without_displacing_a_writer() {
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "writer");
     });
     assert!(domain.try_acquire().unwrap().is_some());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// The commit phase must let the bounded renewal cut in: while a writer holds
+/// its durable commit open, a bounded observer still acquires the permit.
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn commit_phase_release_lets_bounded_observer_renew_while_writer_commits() {
+    let root = std::env::temp_dir().join(format!("shenko-commit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let domain = InstallationDomain::open(&root).unwrap();
+    let permit = domain.acquire().unwrap();
+    // The writer enters its durable commit phase: the exclusive permit and
+    // local turn are released, but the phase stays registered.
+    let guard = permit.release_for_commit();
+    let observer = InstallationDomain::open(&root).unwrap();
+    assert!(
+        observer.try_acquire().unwrap().is_some(),
+        "bounded renewal must acquire the permit during the commit phase"
+    );
+    drop(guard);
+    // Once the phase retires, ordinary acquisition works again.
+    drop(domain.acquire().unwrap());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A normal unbounded writer must wait on the registered commit phase instead
+/// of barging in behind the releasing writer.
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn commit_phase_release_makes_unbounded_writer_wait_until_commit_retires() {
+    let root = std::env::temp_dir().join(format!("shenko-commit-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let domain = InstallationDomain::open(&root).unwrap();
+    let permit = domain.acquire().unwrap();
+    let guard = permit.release_for_commit();
+    let waiting = InstallationDomain::open(&root).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        tx.send("start").unwrap();
+        let _permit = waiting.acquire().unwrap();
+        tx.send("done").unwrap();
+    });
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), "start");
+    assert!(
+        rx.recv_timeout(std::time::Duration::from_millis(300)).is_err(),
+        "unbounded writer must wait while the commit phase is registered"
+    );
+    drop(guard);
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), "done");
+    writer.join().unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
