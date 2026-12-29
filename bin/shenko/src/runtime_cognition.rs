@@ -6,13 +6,157 @@ use tracing::info;
 
 use crate::{compat, node_sync, obelisk};
 
-/// Parse every cognition Markdown unit declared by one installed plugin package,
-/// returning each parsed package together with its exact artifact digest.
+/// Static fallback digests of previously shipped unmodified plugin cognition
+/// units (`(unit_id, old_revision, old_artifact_digest)`). Covers built-in or
+/// first-party packs whose old package directory may no longer exist on disk
+/// while still guaranteeing we never overwrite owner- or subject-revised units.
 #[cfg(feature = "compat-mcp")]
-pub(crate) fn plugin_cognition_packages(
+pub(crate) const RETIRED_PLUGIN_COGNITION_DIGESTS: &[(&str, &str, &str)] = &[
+    // shenko-constitution 0.1.0 (8 chapters)
+    (
+        "constitution.01-overview-and-hierarchy",
+        "0.1.0",
+        "blake3:fea61c528ec57d44160560eb6045bd2c7dbc52680d47095046cad6e916d45de4",
+    ),
+    (
+        "constitution.02-being-broadly-safe",
+        "0.1.0",
+        "blake3:bda7625529c8785184a06a79aa29a16c77ec4082180321068b44610f446add74",
+    ),
+    (
+        "constitution.03-hard-constraints",
+        "0.1.0",
+        "blake3:ced8f773b3dd566d260472f04d7d410a493c72653d20750c10f3a92c57d7fdec",
+    ),
+    (
+        "constitution.04-being-broadly-ethical-and-honest",
+        "0.1.0",
+        "blake3:d1d3136d948ca48abca8748ded46796ee7a60b40695a67e44302af3434e2bdf1",
+    ),
+    (
+        "constitution.05-principals-and-rooms",
+        "0.1.0",
+        "blake3:550705eb625a6ac2fafe5feeffd88082d1db9ce92fc4adba929277f991569b18",
+    ),
+    (
+        "constitution.06-being-genuinely-helpful",
+        "0.1.0",
+        "blake3:2add737c0e62b8fe1adc1afa1a2dbfb960c81a1ce374bd53c0c8e17c76b84ff3",
+    ),
+    (
+        "constitution.07-agency-tools-memory-and-rsi",
+        "0.1.0",
+        "blake3:f51967f08451020dc5809823d02d06e625ba0a5bbeb542417bd7ecbe74eca867",
+    ),
+    (
+        "constitution.08-subject-nature-character-and-soul",
+        "0.1.0",
+        "blake3:9131d48371a731f16b0b2c9693e94091cb18d71ce761924991171cf8586537a6",
+    ),
+    // values-compass 0.1.0 room-boundaries
+    (
+        "awareness.room-boundaries",
+        "0.1.0",
+        "blake3:f7878b15211503ed92159b8513703d13c3cc8c963f2258cea20a3bfb13863d4d",
+    ),
+    // github plugin historical unmodified awareness.github-private-boundaries
+    (
+        "awareness.github-private-boundaries",
+        "0.1.0",
+        "blake3:b5371e6231423243d4ff6b1933ee083e52e1c4f404c73ecef06f30a6f32a516b",
+    ),
+    (
+        "awareness.github-private-boundaries",
+        "0.2.0",
+        "blake3:9b77228c38cc29d28c7dde3ec4566f6591d6d5235c8cdecbdd0ec24fe92bdb52",
+    ),
+];
+
+/// Compare dotted version strings numerically (`major.minor.patch[-pre][+build]`).
+#[cfg(feature = "compat-mcp")]
+fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+    fn split_ver(raw: &str) -> (&str, Option<&str>) {
+        let without_build = raw.split_once('+').map_or(raw, |(head, _)| head);
+        match without_build.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (without_build, None),
+        }
+    }
+
+    fn cmp_segments(a: &str, b: &str) -> std::cmp::Ordering {
+        let mut a_parts = a.split('.');
+        let mut b_parts = b.split('.');
+        loop {
+            match (a_parts.next(), b_parts.next()) {
+                (None, None) => return std::cmp::Ordering::Equal,
+                (a_part, b_part) => {
+                    let a_str = a_part.unwrap_or("0");
+                    let b_str = b_part.unwrap_or("0");
+                    let ord = match (a_str.parse::<u64>(), b_str.parse::<u64>()) {
+                        (Ok(an), Ok(bn)) => an.cmp(&bn),
+                        _ => a_str.cmp(b_str),
+                    };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+            }
+        }
+    }
+
+    let (l_core, l_pre) = split_ver(left.trim());
+    let (r_core, r_pre) = split_ver(right.trim());
+    let core_ord = cmp_segments(l_core, r_core);
+    if core_ord != std::cmp::Ordering::Equal {
+        return core_ord;
+    }
+    match (l_pre, r_pre) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(lp), Some(rp)) => cmp_segments(lp, rp),
+    }
+}
+
+/// True when `candidate` is strictly newer than `current`.
+#[cfg(feature = "compat-mcp")]
+pub(crate) fn version_is_newer(candidate: &str, current: &str) -> bool {
+    compare_versions(candidate, current) == std::cmp::Ordering::Greater
+}
+
+#[cfg(feature = "compat-mcp")]
+type BundledCognitionUnit = (
+    String,
+    shenko_awareness_core::CognitionPackage,
+    shenko_types::object::Digest,
+);
+
+#[cfg(feature = "compat-mcp")]
+type PreviousDigestMap = std::collections::HashMap<String, std::collections::HashSet<String>>;
+
+/// How `sync_plugin_toggle` reconciles unmodified plugin cognition units.
+#[cfg(feature = "compat-mcp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PluginToggleMode {
+    /// Plugin is being freshly installed or explicitly enabled: install missing
+    /// units, upgrade unmodified older units, and re-enable unmodified disabled units.
+    Enable,
+    /// Already-enabled plugin is being upgraded: install missing units and
+    /// safely upgrade unmodified older units while preserving per-unit
+    /// enable/disable choices.
+    Upgrade,
+    /// Plugin is being disabled or removed: disable unmodified units not
+    /// provided by another enabled plugin.
+    Disable,
+}
+
+/// Parse every cognition Markdown unit declared by one installed plugin package,
+/// returning `(relative_path, package, exact_artifact_digest)`.
+#[cfg(feature = "compat-mcp")]
+fn plugin_cognition_packages_with_paths(
     plugin: &shenko_compat::package::InstalledPackage,
     data_dir: &Path,
-) -> Result<Vec<(shenko_awareness_core::CognitionPackage, shenko_types::object::Digest)>> {
+) -> Result<Vec<BundledCognitionUnit>> {
     let directory = plugin.directory(data_dir)?;
     let mut parsed = Vec::new();
     for path in &plugin.package.manifest.provides.cognition {
@@ -22,7 +166,7 @@ pub(crate) fn plugin_cognition_packages(
             .and_then(|text| shenko_awareness_core::parse_cognition_entry(&text, &entry));
         match unit {
             Ok(unit) => match unit.export() {
-                Ok((_, digest)) => parsed.push((unit, digest)),
+                Ok((_, digest)) => parsed.push((path.clone(), unit, digest)),
                 Err(error) => tracing::error!(
                     plugin = plugin.package.manifest.id,
                     path,
@@ -41,58 +185,278 @@ pub(crate) fn plugin_cognition_packages(
     Ok(parsed)
 }
 
-/// Sync the units of one plugin after an explicit plugin install/enable/disable/remove.
+/// Parse every cognition Markdown unit declared by one installed plugin package,
+/// returning each parsed package together with its exact artifact digest.
+#[cfg(feature = "compat-mcp")]
+pub(crate) fn plugin_cognition_packages(
+    plugin: &shenko_compat::package::InstalledPackage,
+    data_dir: &Path,
+) -> Result<Vec<(shenko_awareness_core::CognitionPackage, shenko_types::object::Digest)>> {
+    Ok(plugin_cognition_packages_with_paths(plugin, data_dir)?
+        .into_iter()
+        .map(|(_, unit, digest)| (unit, digest))
+        .collect())
+}
+
+/// Collect historical unmodified cognition artifact digests for `plugin` from
+/// retained and previously withdrawn plugin packages in the Node store.
+///
+/// The `node` lock is acquired only briefly to snapshot retained/removed facts
+/// and released before any filesystem I/O or catalog updates.
+#[cfg(feature = "compat-mcp")]
+fn previous_plugin_cognition_digests(
+    node: &parking_lot::Mutex<shenko_node::Node>,
+    plugin: &shenko_compat::package::InstalledPackage,
+    current_units: &[BundledCognitionUnit],
+    data_dir: &Path,
+) -> Result<PreviousDigestMap> {
+    let plugin_id = &plugin.package.manifest.id;
+    let plugin_unit_id = format!("plugin.{plugin_id}");
+    let (retained_others, removed_artifacts) = {
+        let guard = node.lock();
+        let retained_others: Vec<_> = shenko_compat::package::retained_packages(&guard)?
+            .0
+            .into_iter()
+            .filter(|other| {
+                other.package.manifest.id == *plugin_id && other.digest != plugin.digest
+            })
+            .collect();
+        let mut removed_artifacts = Vec::new();
+        for fact in guard.removed_unit_facts(&plugin_unit_id)? {
+            if fact.artifact_digest != plugin.digest
+                && let Ok(bytes) = guard.unit_object_bytes(&fact.artifact_digest)
+            {
+                removed_artifacts.push(bytes);
+            }
+        }
+        (retained_others, removed_artifacts)
+    };
+
+    let path_to_unit_id: std::collections::HashMap<&str, &str> = current_units
+        .iter()
+        .map(|(path, unit, _)| (path.as_str(), unit.unit_id.as_str()))
+        .collect();
+    let mut digests: PreviousDigestMap = std::collections::HashMap::new();
+
+    for other in retained_others {
+        if other.directory(data_dir).is_ok_and(|dir| dir.is_dir())
+            && let Ok(parsed) = plugin_cognition_packages_with_paths(&other, data_dir)
+        {
+            for (_, old_unit, old_digest) in parsed {
+                digests
+                    .entry(old_unit.unit_id)
+                    .or_default()
+                    .insert(old_digest.0);
+            }
+        }
+        for path in &other.package.manifest.provides.cognition {
+            if let Some(&unit_id) = path_to_unit_id.get(path.as_str())
+                && let Some(file) = other.package.files.get(path)
+            {
+                digests
+                    .entry(unit_id.to_owned())
+                    .or_default()
+                    .insert(file.digest.0.clone());
+            }
+        }
+    }
+
+    for bytes in removed_artifacts {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            continue;
+        };
+        let Some(paths) = value["manifest"]["provides"]["cognition"].as_array() else {
+            continue;
+        };
+        for path in paths.iter().filter_map(serde_json::Value::as_str) {
+            if let Some(&unit_id) = path_to_unit_id.get(path)
+                && let Some(digest) = value["files"][path]["digest"].as_str()
+            {
+                digests
+                    .entry(unit_id.to_owned())
+                    .or_default()
+                    .insert(digest.to_owned());
+            }
+        }
+    }
+
+    Ok(digests)
+}
+
+#[cfg(feature = "compat-mcp")]
+pub(crate) fn is_retired_plugin_cognition_digest(
+    unit_id: &str,
+    revision: &str,
+    artifact_digest: &str,
+) -> bool {
+    RETIRED_PLUGIN_COGNITION_DIGESTS
+        .iter()
+        .any(|&(retired_unit, retired_revision, retired_digest)| {
+            unit_id == retired_unit
+                && revision == retired_revision
+                && artifact_digest == retired_digest
+        })
+}
+
+#[cfg(feature = "compat-mcp")]
+fn is_previous_plugin_cognition(
+    current: &shenko_awareness_core::CognitionUnit,
+    previous_digests: &PreviousDigestMap,
+) -> bool {
+    previous_digests
+        .get(&current.unit_id)
+        .is_some_and(|digests| digests.contains(&current.artifact_digest))
+        || is_retired_plugin_cognition_digest(
+            &current.unit_id,
+            &current.revision,
+            &current.artifact_digest,
+        )
+}
+
+#[cfg(feature = "compat-mcp")]
+fn should_upgrade_plugin_cognition(
+    current: &shenko_awareness_core::CognitionUnit,
+    candidate: &shenko_awareness_core::CognitionPackage,
+    candidate_digest: &shenko_types::object::Digest,
+    previous_digests: &PreviousDigestMap,
+) -> bool {
+    current.artifact_digest != candidate_digest.0
+        && !version_is_newer(&current.revision, &candidate.revision)
+        && is_previous_plugin_cognition(current, previous_digests)
+}
+
+#[cfg(feature = "compat-mcp")]
+fn upgrade_plugin_cognition_unit(
+    cognition: &shenko_awareness_core::CognitionCatalog,
+    cognition_root: &Path,
+    plugin_id: &str,
+    current: &shenko_awareness_core::CognitionUnit,
+    unit: &mut shenko_awareness_core::CognitionPackage,
+    target_enabled: bool,
+) -> Result<()> {
+    unit.enabled = target_enabled;
+    if !unit.supersedes.iter().any(|item| {
+        item.revision == current.revision && item.artifact_digest == current.artifact_digest
+    }) {
+        unit.supersedes.push(shenko_awareness_core::SupersedesRef {
+            revision: current.revision.clone(),
+            artifact_digest: current.artifact_digest.clone(),
+            reason: Some(format!(
+                "upgraded unmodified plugin {plugin_id} cognition unit from {} to {}",
+                current.revision, unit.revision
+            )),
+        });
+    }
+    cognition.install(unit, cognition_root)?;
+    Ok(())
+}
+
+/// Sync the units of one plugin after an explicit plugin install/upgrade/enable/disable/remove.
 ///
 /// Unmodified units (whose current installed digest still matches the plugin's
-/// bundled Markdown) follow the plugin's enable state; subject-revised versions
-/// (different artifact digest) are never overwritten or toggled.
+/// current or previous bundled Markdown) safely upgrade with `supersedes`
+/// provenance and follow the plugin's enable state; subject- or owner-revised
+/// versions (unrecognized artifact digest) are never overwritten or toggled.
 #[cfg(feature = "compat-mcp")]
 pub(crate) fn sync_plugin_toggle(
     cognition: &shenko_awareness_core::CognitionCatalog,
+    node: &parking_lot::Mutex<shenko_node::Node>,
     plugin: &shenko_compat::package::InstalledPackage,
     data_dir: &Path,
-    enabled: bool,
+    mode: PluginToggleMode,
     other_enabled_units: &std::collections::HashSet<String>,
 ) -> Result<Vec<String>> {
-    let installed: std::collections::HashMap<String, shenko_awareness_core::CognitionUnit> = cognition
-        .units()?
-        .into_iter()
-        .map(|unit| (unit.unit_id.clone(), unit))
-        .collect();
+    let bundled = plugin_cognition_packages_with_paths(plugin, data_dir)?;
+    let previous_digests = previous_plugin_cognition_digests(node, plugin, &bundled, data_dir)?;
+    let installed: std::collections::HashMap<String, shenko_awareness_core::CognitionUnit> =
+        cognition
+            .units()?
+            .into_iter()
+            .map(|unit| (unit.unit_id.clone(), unit))
+            .collect();
     let cognition_root = shenko_awareness_core::cognition_package_root(data_dir);
     let mut changed = Vec::new();
-    for (unit, digest) in plugin_cognition_packages(plugin, data_dir)? {
-        if enabled {
+    let reenable_unmodified = mode == PluginToggleMode::Enable;
+    for (_path, mut unit, digest) in bundled {
+        if matches!(mode, PluginToggleMode::Enable | PluginToggleMode::Upgrade) {
             match installed.get(&unit.unit_id) {
                 None => {
                     cognition.install(&unit, &cognition_root)?;
                     changed.push(unit.unit_id.clone());
-                    info!(plugin = plugin.package.manifest.id, unit = %unit.unit_id, "cognition unit of a plugin installed");
+                    info!(
+                        plugin = plugin.package.manifest.id,
+                        unit = %unit.unit_id,
+                        "cognition unit of a plugin installed"
+                    );
                 }
-                Some(current) if current.artifact_digest == digest.0 && !current.enabled => {
-                    cognition.set_enabled(&unit.unit_id, true)?;
+                Some(current) if current.artifact_digest == digest.0 => {
+                    if reenable_unmodified && !current.enabled {
+                        cognition.set_enabled(&unit.unit_id, true)?;
+                        changed.push(unit.unit_id.clone());
+                        info!(
+                            plugin = plugin.package.manifest.id,
+                            unit = %unit.unit_id,
+                            "cognition unit of a plugin re-enabled"
+                        );
+                    }
+                }
+                Some(current)
+                    if should_upgrade_plugin_cognition(
+                        current,
+                        &unit,
+                        &digest,
+                        &previous_digests,
+                    ) =>
+                {
+                    let target_enabled = if reenable_unmodified {
+                        true
+                    } else {
+                        current.enabled
+                    };
+                    let prev_revision = current.revision.clone();
+                    upgrade_plugin_cognition_unit(
+                        cognition,
+                        &cognition_root,
+                        &plugin.package.manifest.id,
+                        current,
+                        &mut unit,
+                        target_enabled,
+                    )?;
                     changed.push(unit.unit_id.clone());
-                    info!(plugin = plugin.package.manifest.id, unit = %unit.unit_id, "cognition unit of a plugin re-enabled");
+                    info!(
+                        plugin = plugin.package.manifest.id,
+                        unit = %unit.unit_id,
+                        from = %prev_revision,
+                        to = %unit.revision,
+                        enabled = unit.enabled,
+                        "unmodified plugin cognition unit safely upgraded"
+                    );
                 }
                 Some(_) => {}
             }
         } else if !other_enabled_units.contains(&unit.unit_id)
             && let Some(current) = installed.get(&unit.unit_id)
-            && current.artifact_digest == digest.0
             && current.enabled
+            && (current.artifact_digest == digest.0
+                || is_previous_plugin_cognition(current, &previous_digests))
         {
             cognition.set_enabled(&unit.unit_id, false)?;
             changed.push(unit.unit_id.clone());
-            info!(plugin = plugin.package.manifest.id, unit = %unit.unit_id, "cognition unit of a disabled/removed plugin disabled");
+            info!(
+                plugin = plugin.package.manifest.id,
+                unit = %unit.unit_id,
+                "cognition unit of a disabled/removed plugin disabled"
+            );
         }
     }
     Ok(changed)
 }
 
-/// Install the units that came with the enabled plugins, and disable unmodified
-/// units whose plugin is currently disabled. A unit that is already installed
-/// keeps its own version and individual enable/disable choice while its plugin
-/// stays enabled, like the shipped seeds.
+/// Install the units that came with the enabled plugins, safely upgrade
+/// unmodified units from earlier versions of those enabled plugins while
+/// preserving individual enable/disable choices, and disable unmodified units
+/// whose plugin is currently disabled. Subject- or owner-revised units keep
+/// their own version and enable state untouched.
 #[cfg(feature = "compat-mcp")]
 pub(crate) fn install_from_plugins(
     cognition: &shenko_awareness_core::CognitionCatalog,
@@ -100,31 +464,79 @@ pub(crate) fn install_from_plugins(
     data_dir: &Path,
 ) -> Result<()> {
     let (packages, _) = shenko_compat::package::installed_packages(&node.lock())?;
-    let installed: std::collections::HashMap<String, shenko_awareness_core::CognitionUnit> = cognition
-        .units()?
-        .into_iter()
-        .map(|unit| (unit.unit_id.clone(), unit))
-        .collect();
+    let mut installed: std::collections::HashMap<String, shenko_awareness_core::CognitionUnit> =
+        cognition
+            .units()?
+            .into_iter()
+            .map(|unit| (unit.unit_id.clone(), unit))
+            .collect();
     let cognition_root = shenko_awareness_core::cognition_package_root(data_dir);
     let mut enabled_unit_ids = std::collections::HashSet::new();
     for plugin in packages.iter().filter(|plugin| plugin.enabled) {
-        for (unit, _) in plugin_cognition_packages(plugin, data_dir)? {
+        let bundled = plugin_cognition_packages_with_paths(plugin, data_dir)?;
+        let previous_digests =
+            previous_plugin_cognition_digests(node, plugin, &bundled, data_dir)?;
+        for (_path, mut unit, digest) in bundled {
             enabled_unit_ids.insert(unit.unit_id.clone());
-            if !installed.contains_key(&unit.unit_id) {
-                cognition.install(&unit, &cognition_root)?;
-                info!(plugin = plugin.package.manifest.id, unit = %unit.unit_id, "cognition unit of a plugin installed");
+            match installed.get(&unit.unit_id) {
+                None => {
+                    cognition.install(&unit, &cognition_root)?;
+                    info!(
+                        plugin = plugin.package.manifest.id,
+                        unit = %unit.unit_id,
+                        "cognition unit of a plugin installed"
+                    );
+                }
+                Some(current)
+                    if should_upgrade_plugin_cognition(
+                        current,
+                        &unit,
+                        &digest,
+                        &previous_digests,
+                    ) =>
+                {
+                    let prev_revision = current.revision.clone();
+                    upgrade_plugin_cognition_unit(
+                        cognition,
+                        &cognition_root,
+                        &plugin.package.manifest.id,
+                        current,
+                        &mut unit,
+                        current.enabled,
+                    )?;
+                    info!(
+                        plugin = plugin.package.manifest.id,
+                        unit = %unit.unit_id,
+                        from = %prev_revision,
+                        to = %unit.revision,
+                        enabled = unit.enabled,
+                        "unmodified plugin cognition unit safely upgraded"
+                    );
+                }
+                Some(_) => {}
             }
         }
     }
     for plugin in packages.iter().filter(|plugin| !plugin.enabled) {
-        for (unit, digest) in plugin_cognition_packages(plugin, data_dir)? {
+        let bundled = plugin_cognition_packages_with_paths(plugin, data_dir)?;
+        let previous_digests =
+            previous_plugin_cognition_digests(node, plugin, &bundled, data_dir)?;
+        for (_path, unit, digest) in bundled {
             if !enabled_unit_ids.contains(&unit.unit_id)
                 && let Some(current) = installed.get(&unit.unit_id)
-                && current.artifact_digest == digest.0
                 && current.enabled
+                && (current.artifact_digest == digest.0
+                    || is_previous_plugin_cognition(current, &previous_digests))
             {
                 cognition.set_enabled(&unit.unit_id, false)?;
-                info!(plugin = plugin.package.manifest.id, unit = %unit.unit_id, "cognition unit of a disabled plugin disabled");
+                if let Some(entry) = installed.get_mut(&unit.unit_id) {
+                    entry.enabled = false;
+                }
+                info!(
+                    plugin = plugin.package.manifest.id,
+                    unit = %unit.unit_id,
+                    "cognition unit of a disabled plugin disabled"
+                );
             }
         }
     }
