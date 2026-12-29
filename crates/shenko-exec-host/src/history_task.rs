@@ -422,7 +422,22 @@ impl HistoryHandler {
                 origin,
             } => {
                 let (mut page, outcome) = request.query(&self.store, *agent_id, frozen.session_id, *through, *origin)?;
-                if matches!(request, InspectInput::Search { .. }) && !frozen.origin_inputs.is_empty() {
+                if matches!(request, InspectInput::Search { .. }) {
+                    // A supplemental result must never bring another room's
+                    // words into an unrelated question. An ambiguous origin
+                    // cannot identify the audience. Explicit raw reads keep
+                    // their original branch, time and access checks.
+                    let inputs = &frozen.origin_inputs;
+                    let room = inputs.first()
+                        .and_then(|v| v["message_source"]["conversation_ref"].as_str())
+                        .filter(|id| inputs.iter().all(|v| v["message_source"]["conversation_ref"] == *id));
+                    if let Some(rows) = page["channel_evidence"].as_array_mut() {
+                        rows.retain(|row| room.is_some_and(|id| row["message_source"]["conversation_ref"] == id)
+                            && !inputs.iter().any(|v| v["message_source"]["message_ref"].is_string()
+                                && v["message_source"]["message_ref"] == row["message_source"]["message_ref"]));
+                    }
+                    page["channel_evidence_scope"] = if room.is_some() { "origin_conversation_only" }
+                        else { "origin_conversation_unknown" }.into();
                     page["origin_inputs"] = json!(frozen.origin_inputs);
                 }
                 Ok((page, outcome))
@@ -638,9 +653,12 @@ impl HistoryHandler {
         {
             let branch = frozen.session_id;
             let through = self.store.branch_history_leaf_seq(branch)?.unwrap_or(-1);
-            frozen.origin_inputs = self.store.history_message_inputs(branch, step_id, through)?
-                .iter().filter_map(|s| serde_json::from_str(s).ok())
-                .filter_map(|v| input_source(&v, None)).take(8).collect();
+            let data = self.store.history_message_inputs(branch, step_id, through)?;
+            if data.len() <= 8 {
+                frozen.origin_inputs = data.iter()
+                    .map(|s| input_source(&serde_json::from_str(s).ok()?, None))
+                    .collect::<Option<Vec<_>>>().unwrap_or_default();
+            }
         }
         let input_ref = self.seal(
             &frozen,
@@ -1187,15 +1205,23 @@ mod tests {
         let metadata = search("同名成员")?;
         assert_eq!(metadata["events"][0]["message_source"]["literal_match_in"], "unlocated");
         let inspect = HistoryHandler::inspect(handler.store.clone());
-        let read = |enabled: bool| -> Result<Value> {
-            let frozen = inspect.freeze(json!({"op":"search","query":"蓝莓星球",
+        let read = |enabled: bool, origin_inputs: Vec<Value>| -> Result<Value> {
+            let mut frozen = inspect.freeze(json!({"op":"search","query":"蓝莓星球",
                 "include_user_messages":enabled}), branch, agent)?;
+            frozen.origin_inputs = origin_inputs;
             Ok(inspect.query(&frozen)?.0)
         };
-        let evidence = read(true)?;
+        let here = json!({"message_source":{"conversation_ref":original["conversation_ref"]}});
+        let elsewhere = json!({"message_source":{"conversation_ref":"different-room"}});
+        let evidence = read(true, vec![here.clone()])?;
         assert_eq!(evidence["channel_evidence"][0]["message_source"], *quote);
         assert_eq!(evidence["channel_evidence"][1]["message_source"], *original);
-        assert_eq!(read(false)?["channel_evidence"], json!([]));
+        assert_eq!(read(false, vec![here.clone()])?["channel_evidence"], json!([]));
+        for inputs in [vec![], vec![elsewhere.clone()], vec![here, elsewhere]] {
+            let page = read(true, inputs)?;
+            assert_eq!(page["channel_evidence"], json!([]));
+            assert!(!page.to_string().contains("同名成员"));
+        }
         drop(handler);
         std::fs::remove_dir_all(dir)?;
         Ok(())
