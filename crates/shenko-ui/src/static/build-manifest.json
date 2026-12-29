@@ -5,12 +5,12 @@
     "commit": "f947e99011c27538c52c9c0e695da574ff7b63d3",
     "previous_reviewed_commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
-    "source_checkout": "/user/group-name-label-1229/ci-web-1/proto-ui",
+    "source_checkout": "/__w/shenko/shenko/.ci/web/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/user/group-name-label-1229/ci-web-1/upstream-build.json",
-      "receipt_sha256": "29721499e99b8aa2a7e29132a5a49b93f566832fd0f1a50724b36782266e4afe"
+      "receipt_path": "/__w/shenko/shenko/.ci/web/upstream-build.json",
+      "receipt_sha256": "6df810baab0c04345a19a021dfc404d80dc8d1b9210024661e6da465655e1a78"
     }
   },
   "packages": [
@@ -345,16 +345,16 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/user/group-name-label-1229/ci-web-1/source/web",
-  "built_at": "2026-12-29T09:03:02.433Z",
+  "web_root": "/__w/shenko/shenko/.ci/web/source/web",
+  "built_at": "2026-12-29T10:40:52.087Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 834986,
-      "sha256": "51b1dab130aefb73748453f2ada13694003bd725fd60fb2c21deab515fc01bbd"
+      "bytes": 835152,
+      "sha256": "8d1296bb99f1aadecad407e6e7e186bf032a089e19d4585a4ff3ae31b15539d1"
     },
     "chunks/chunk-736MLLI7.js": {
       "bytes": 84736,
