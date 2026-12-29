@@ -84,15 +84,21 @@ async fn join_stopped_selection(selection: tokio::task::JoinHandle<Result<Select
     }
 }
 
-// The commit and the local permit queue already spend part of the
-// observation cadence. Only SQLite busy gets a full post-attempt backoff.
+// Count permit queueing once. If SQLite is also busy, cap the backoff
+// at half the time left, subject to the minimum retry interval. Bound
+// fast failures to the permit cadence even when SQLITE_LOCKED is immediate.
 fn renewal_wake(observed: Instant, attempted: Instant, finished: Instant, contention: Option<&anyhow::Error>) -> Instant {
+    let deadline = observed + COMPONENT_RENEWAL_WINDOW;
+    let retry = attempted + Duration::from_millis(100);
     let wake = match contention {
         None => observed + Duration::from_secs(5),
-        Some(error) if error.is::<shenko_node::NodeBusy>() => attempted + Duration::from_millis(100),
-        Some(_) => finished + Duration::from_secs(1),
+        Some(error) if error.is::<shenko_node::NodeBusy>() => retry,
+        Some(_) => {
+            let remaining = deadline.saturating_duration_since(finished);
+            retry.max(finished + (remaining / 2).min(Duration::from_secs(1)))
+        }
     };
-    wake.min(observed + COMPONENT_RENEWAL_WINDOW)
+    wake.min(deadline)
 }
 
 fn spawn_heartbeat(
