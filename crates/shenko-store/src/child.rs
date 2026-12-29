@@ -1965,12 +1965,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<TaskRecord>> {
         let conn = self.ledger.conn.lock();
-        let mut stmt = conn.prepare_cached(
-            "SELECT data FROM tasks
-             WHERE json_extract(data,'$.agent_id')=?1
-               AND json_extract(data,'$.memos.native_generation_yield') IS NOT NULL
-             ORDER BY updated_commit_seq DESC, task_id DESC LIMIT ?2",
-        )?;
+        let mut stmt = conn.prepare_cached(GENERATION_YIELD_TASKS_SQL)?;
         let rows = stmt
             .query_map(params![agent_id.to_string(), limit as i64], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2763,6 +2758,11 @@ fn parked(
     }
 }
 
+const GENERATION_YIELD_TASKS_SQL: &str = "SELECT data FROM tasks
+    WHERE json_extract(data,'$.agent_id')=?1
+      AND json_extract(data,'$.memos.native_generation_yield') IS NOT NULL
+    ORDER BY updated_commit_seq DESC, task_id DESC LIMIT ?2";
+
 const CANDIDATE_PAGE_SQL: &str = "SELECT data, created_at FROM tasks
          WHERE json_extract(data,'$.kind') NOT IN ('subject_publication','subject_root')
            AND json_extract(data,'$.memos.cognition_imported') IS NULL
@@ -3103,6 +3103,32 @@ mod dispatch_index_tests {
         let mut explain = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         explain.query_map(args, |row| row.get::<_, String>(3)).unwrap()
             .collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    }
+
+    #[test]
+    fn generation_yield_index_upgrades_history_and_keeps_terminal_ties_in_order() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::migrations::run_migrations(&conn).unwrap();
+        conn.execute_batch("DROP INDEX tasks_generation_yield").unwrap();
+        for (id, agent, marker) in [("a", "a", true), ("b", "a", true), ("c", "a", false), ("d", "b", true)] {
+            let data = serde_json::json!({
+                "task_id": id, "agent_id": agent, "state": {"status": "cancelled"},
+                "memos": {"native_generation_yield": marker.then_some(1)},
+            });
+            conn.execute("INSERT INTO tasks(task_id,data,updated_commit_seq) VALUES(?1,?2,7)",
+                params![id, data.to_string()]).unwrap();
+        }
+        let query = || conn.prepare(super::GENERATION_YIELD_TASKS_SQL).unwrap()
+            .query_map(params!["a", 1], |row| row.get::<_, String>(0)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+        let before = query();
+        assert_eq!(before.len(), 1);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&before[0]).unwrap()["task_id"], "b");
+        crate::migrations::run_migrations(&conn).unwrap();
+        assert_eq!(query(), before);
+        let details = plan(&conn, super::GENERATION_YIELD_TASKS_SQL, params!["a", 1]);
+        assert!(details.iter().any(|line| line.contains("tasks_generation_yield")), "{details:?}");
+        assert!(!details.iter().any(|line| line.contains("TEMP B-TREE")), "{details:?}");
     }
 
     /// The per-tick dispatcher scans and the child lookup walk only their
