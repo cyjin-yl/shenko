@@ -7980,3 +7980,86 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
     drop(readers);
     Ok(())
 }
+
+/// S1 preparation freezes the scoped read ranges (`inbox_events` authority
+/// fence) on a read-only snapshot before acquiring the installation permit.
+/// A slow read therefore cannot starve the runtime observation renewal: while
+/// the scoped read is blocked, the installation permit must stay acquirable,
+/// and the commit finishes once the read is released.
+#[cfg(feature = "test-support")]
+#[test]
+fn s1_prepare_scoped_read_runs_outside_the_installation_permit() -> Result<()> {
+    use shenko_types::{ids::EntityId, installation::InstallationDomain};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tmp_dir();
+    let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+    let agent = initialize_subject_in(&store, b"seed");
+    let _chosen = canonical_source(&store, agent, false)?;
+    {
+        let conn = rusqlite::Connection::open(dir.join("shenko.db"))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        for i in 0..16u32 {
+            let eid = format!("permit-ev-{i:04}");
+            let kind = if i % 4 == 0 { "authority.bound" } else { "authority.admission_applied" };
+            let data = serde_json::json!({"event_id": eid, "kind": "system_event",
+                "source": "commit-authority", "payload": {"kind": kind}}).to_string();
+            conn.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at)
+                VALUES(?1,?2,'system_event','commit-authority',1,?3,'2026-12-29 01:00:00')",
+                rusqlite::params![eid, agent.to_string(), data])?;
+        }
+    }
+    let (head, planned) = store.load_subject(agent)?;
+    let result = recorded_result(&store, &head, planned)?;
+    let next = EntityId::new();
+    let mut step = committed_candidate(&store, result, next);
+    // The attention policy makes the S1 body read inbox_events, so the
+    // capture freezes the InboxAuthorityBound read range.
+    let decision_ref = step.decision_ref.clone().context("decision ref")?;
+    let mut decision: shenko_types::subject::StepDecision =
+        serde_json::from_slice(&store.cas.read_object(&decision_ref.digest)?)?;
+    decision.attention_policy = Some(shenko_types::subject::AttentionPolicy {
+        intent_id: EntityId::new(),
+        state: shenko_types::subject::AttentionState::Off,
+        phase: None,
+        sources: vec!["napcat".into()],
+        tasks: vec![],
+        penetration: None,
+        reason: "permit scope fixture".into(),
+        review_after: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+        created_step_id: step.step_id,
+    });
+    step.decision_ref = Some(store.cas.seal_object(
+        &serde_json::to_vec(&decision)?, "application/json", "decisions", "StepDecision", 8)?.object);
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let armed = Arc::new(AtomicBool::new(true));
+    let commit = {
+        let store = Arc::clone(&store);
+        let armed = Arc::clone(&armed);
+        std::thread::spawn(move || -> Result<()> {
+            let target = std::thread::current().id();
+            let entered = std::sync::Mutex::new(Some(entered_tx));
+            let release = std::sync::Mutex::new(Some(release_rx));
+            shenko_store::test_support::set_scoped_read_hook(Some(Arc::new(move |table: &str| {
+                if std::thread::current().id() != target || table != "inbox_events" { return; }
+                if !armed.swap(false, Ordering::SeqCst) { return; }
+                if let Some(tx) = entered.lock().unwrap().take() { let _ = tx.send(()); }
+                if let Some(rx) = release.lock().unwrap().take() { let _ = rx.recv(); }
+            })));
+            let result = store.commit_step_and_advance_head(&step, &head, next);
+            shenko_store::test_support::set_scoped_read_hook(None);
+            result.map(|_| ()).map_err(anyhow::Error::from)
+        })
+    };
+    entered_rx.recv_timeout(std::time::Duration::from_secs(10))
+        .context("scoped read did not start")?;
+    let domain = InstallationDomain::open(&dir)?;
+    let permit = domain.try_acquire()?
+        .context("installation permit must be free while the scoped read runs")?;
+    assert!(!commit.is_finished(), "commit waits for the released scoped read");
+    drop(permit);
+    release_tx.send(())?;
+    commit.join().map_err(|_| anyhow::anyhow!("commit thread panicked"))??;
+    Ok(())
+}

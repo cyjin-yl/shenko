@@ -1819,3 +1819,111 @@ fn heartbeat_renews_while_second_dispatcher_pass_reads_cold_cas() -> Result<()> 
     joined?;
     Ok(())
 }
+
+/// A slow scoped read-range freeze (`inbox_events` authority fence) in S1
+/// preparation must not starve runtime observation renewal: the freeze runs on
+/// a read-only snapshot before the installation permit is acquired, so the
+/// heartbeat renews while the read is still blocked.
+#[test]
+fn heartbeat_renews_while_s1_prepare_freezes_scoped_read() -> Result<()> {
+    use shenko_node::{ModelEligibility, ModelUsabilityEvidence, ModelUsabilityOutcome, ModelUsabilitySource};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let profile = shenko_seed::ModelProfile {
+        provider: Some("fixture".into()), model: Some("fixture-model".into()),
+        configured: true, capacity: shenko_seed::ModelCapacity::Unprobed,
+    };
+    let profile_digest = Digest::blake3(&serde_json::to_vec(&profile)?);
+    let mut eligibility = ModelEligibility::default();
+    let now = chrono::Utc::now();
+    eligibility.observe(profile_digest, ModelUsabilityOutcome::Available, ModelUsabilityEvidence {
+        evidence_digest: Digest::blake3(b"fixture-evidence"),
+        source: ModelUsabilitySource::CapabilityProbe,
+        observed_at: now - chrono::Duration::seconds(1),
+        valid_until: now + chrono::Duration::minutes(15),
+    })?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let cancel = CancellationToken::new();
+    let selection = runtime.block_on(crate::node_sync::establish_runtime(
+        &fixture.0, &store, &cancel, EntityId::new(), &profile,
+        Arc::new(parking_lot::RwLock::new(eligibility)), std::future::pending(),
+    ))?;
+    let (authority, heartbeat) = match selection {
+        crate::node_sync::RuntimeSelection::Selected { authority, heartbeat, .. } => (authority, heartbeat),
+        _ => anyhow::bail!("fixture runtime was not selected"),
+    };
+    authority.activate()?;
+    let (head, mut step, next) = prepared_fixture_step(&store, agent)?;
+    {
+        let conn = rusqlite::Connection::open(fixture.0.join("shenko.db"))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        for i in 0..8u32 {
+            let eid = format!("s1-scope-ev-{i:04}");
+            let kind = if i % 4 == 0 { "authority.bound" } else { "authority.admission_applied" };
+            let data = serde_json::json!({"event_id": eid, "kind": "system_event",
+                "source": "commit-authority", "payload": {"kind": kind}}).to_string();
+            conn.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at)
+                VALUES(?1,?2,'system_event','commit-authority',1,?3,'2026-12-29 01:00:00')",
+                rusqlite::params![eid, agent.to_string(), data])?;
+        }
+    }
+    let decision_ref = step.decision_ref.clone().context("decision ref")?;
+    let mut decision: shenko_types::subject::StepDecision =
+        serde_json::from_slice(&store.cas.read_object(&decision_ref.digest)?)?;
+    decision.attention_policy = Some(shenko_types::subject::AttentionPolicy {
+        intent_id: EntityId::new(),
+        state: shenko_types::subject::AttentionState::Off,
+        phase: None,
+        sources: vec!["napcat".into()],
+        tasks: vec![],
+        penetration: None,
+        reason: "s1 scope heartbeat fixture".into(),
+        review_after: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+        created_step_id: step.step_id,
+    });
+    step.decision_ref = Some(store.cas.seal_object(
+        &serde_json::to_vec(&decision)?, "application/json", "decisions", "StepDecision", 8)?.object);
+
+    let observation = || -> Result<String> {
+        let conn = rusqlite::Connection::open(fixture.0.join("node").join("node.sqlite3"))?;
+        conn.busy_timeout(Duration::from_secs(1))?;
+        Ok(conn.query_row("SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))?)
+    };
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let armed = Arc::new(AtomicBool::new(true));
+    let commit = {
+        let store = Arc::clone(&store);
+        let armed = Arc::clone(&armed);
+        std::thread::spawn(move || -> Result<()> {
+            let target = std::thread::current().id();
+            let entered = std::sync::Mutex::new(Some(entered_tx));
+            let release = std::sync::Mutex::new(Some(release_rx));
+            shenko_store::test_support::set_scoped_read_hook(Some(Arc::new(move |table: &str| {
+                if std::thread::current().id() != target || table != "inbox_events" { return; }
+                if !armed.swap(false, Ordering::SeqCst) { return; }
+                if let Some(tx) = entered.lock().unwrap().take() { let _ = tx.send(()); }
+                if let Some(rx) = release.lock().unwrap().take() { let _ = rx.recv(); }
+            })));
+            let result = store.commit_step_and_advance_head(&step, &head, next);
+            shenko_store::test_support::set_scoped_read_hook(None);
+            result.map(|_| ()).map_err(anyhow::Error::from)
+        })
+    };
+    entered_rx.recv_timeout(Duration::from_secs(10)).context("scoped read did not start")?;
+    let before = observation()?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut renewed = false;
+    while Instant::now() < deadline {
+        if observation()? != before { renewed = true; break; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    release_tx.send(())?;
+    commit.join().map_err(|_| anyhow::anyhow!("commit thread panicked"))??;
+    cancel.cancel();
+    let joined = runtime.block_on(heartbeat).map_err(anyhow::Error::from).and_then(std::convert::identity);
+    assert!(renewed, "heartbeat did not renew while the scoped read was blocked");
+    joined?;
+    Ok(())
+}
