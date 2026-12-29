@@ -171,7 +171,15 @@ impl Observer {
                 let mut buffer = [0_u8; 4096];
                 loop {
                     let count = stream.read(&mut buffer)?;
-                    ensure!(count > 0, "client closed before sending its HTTP request");
+                    if count == 0 {
+                        // A client that connects and closes before sending a
+                        // complete request is an aborted connection, not a
+                        // model request: a metadata probe cancelled while the
+                        // runtime is paused, fenced or stopping can close its
+                        // freshly connected socket before writing the request.
+                        // Ignore it and keep serving real requests.
+                        break;
+                    }
                     wire.extend_from_slice(&buffer[..count]);
                     let Some(end) = wire.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
                         continue;
@@ -918,7 +926,15 @@ impl RefusingObserver {
                 let mut buffer = [0_u8; 4096];
                 loop {
                     let count = stream.read(&mut buffer)?;
-                    ensure!(count > 0, "client closed before sending its HTTP request");
+                    if count == 0 {
+                        // A client that connects and closes before sending a
+                        // complete request is an aborted connection, not a
+                        // model request: a metadata probe cancelled while the
+                        // runtime is paused, fenced or stopping can close its
+                        // freshly connected socket before writing the request.
+                        // Ignore it and keep serving real requests.
+                        break;
+                    }
                     wire.extend_from_slice(&buffer[..count]);
                     let Some(end) = wire.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
                         continue;
@@ -1280,5 +1296,47 @@ fn unavailable_provider_keeps_the_installation_serving() -> Result<()> {
         }))?,
     );
     fs::remove_dir_all(&root)?;
+    Ok(())
+}
+
+/// A model endpoint can legitimately see a client connect and abort before
+/// sending a request: a metadata probe cancelled while the runtime is paused,
+/// fenced or stopping closes its freshly connected socket. That aborted
+/// connection is not a model request and must not fail the observer or stop
+/// it from serving the next real request.
+#[test]
+fn observer_ignores_aborted_connection_and_keeps_serving() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("shenko-observer-abort-{}", EntityId::new()));
+    fs::create_dir(&root)?;
+    let mut observer = Observer::new(&root)?;
+
+    // A real inference POST is held open by the observer.
+    let mut held = TcpStream::connect(observer.address)?;
+    let body = br#"{"model":"dispatch-observer"}"#;
+    write!(held, "POST /v1/chat/completions HTTP/1.1\r\nhost: localhost\r\ncontent-length: {}\r\n\r\n", body.len())?;
+    held.write_all(body)?;
+    held.flush()?;
+    observer.requests.recv_timeout(Duration::from_secs(5))?;
+
+    // A second client connects and aborts before sending any request bytes.
+    // Its connection waits in the accept queue while the POST is held.
+    let aborted = TcpStream::connect(observer.address)?;
+    drop(aborted);
+
+    // Closing the held POST returns the worker to accept the aborted
+    // connection first and then the next real request.
+    drop(held);
+    observer.closed_inference.recv_timeout(Duration::from_secs(5))?;
+
+    let mut next = TcpStream::connect(observer.address)?;
+    next.set_read_timeout(Some(Duration::from_secs(5)))?;
+    next.write_all(b"GET /v1/models HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")?;
+    let mut response = String::new();
+    next.read_to_string(&mut response)?;
+    ensure!(response.starts_with("HTTP/1.1 200 "),
+        "observer stopped serving after an aborted connection: {response:?}");
+
+    observer.finish()?;
+    fs::remove_dir_all(root)?;
     Ok(())
 }
