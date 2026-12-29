@@ -185,7 +185,12 @@ impl InspectInput {
                 include_tool_args,
                 include_user_messages,
             } => {
-                let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+                let words = shenko_store::memory::search_terms(query);
+                let needle = match words.as_slice() {
+                    [term] => *term,
+                    _ => query.trim(),
+                };
+                let terms: Vec<_> = words.into_iter().map(str::to_lowercase).collect();
                 let start = from_time.map(|t| t.to_rfc3339());
                 let end = to_time.map(|t| t.to_rfc3339());
                 let lo = after_seq.map_or(0, |n| n.saturating_add(1));
@@ -207,7 +212,6 @@ impl InspectInput {
                         from_seq: floor, to_seq: hi, limit: 16, event_types: vec!["user".into()],
                         ..Default::default()
                     };
-                    let needle = query.trim().trim_matches('"');
                     // Follow the raw pages within this frozen request. A later
                     // tool-result step might have no verified channel inputs.
                     // Keep at most 16 raw candidates in hand and visit at most 64.
@@ -329,7 +333,7 @@ impl InspectInput {
                                         && let Some(s) = excerpt(message_text(&v), &terms)
                                     {
                                         hit = Some(("input_message", s));
-                                        source = input_source(&v, Some(query.trim()));
+                                        source = input_source(&v, Some(needle));
                                         break;
                                     }
                                 }

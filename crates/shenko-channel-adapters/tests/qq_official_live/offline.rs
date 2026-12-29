@@ -695,7 +695,16 @@ async fn a_mention_says_whether_it_means_the_bot() {
     assert!(other.contains("三鲜（群名片 焖子） · @ 了拉康（成员 OTHER），没有 @ 你") && other.ends_with("] @拉康"), "{other}");
 
     let own = staged("<@BOT> 在吗", json!([person("BOT", "噗噗", true)]), json!([{"content":"原话"}]));
-    assert!(own.contains(" · @ 了你 ·") && !own.contains("BOT") && own.ends_with("（引用的原话：「原话」）@噗噗 在吗"), "{own}");
+    assert!(own.contains(" · @ 了你 ·") && !own.contains("BOT") && own.ends_with("@噗噗 在吗（引用的原话：「原话」）"), "{own}");
+
+    let correction = staged("是别人说的", json!(null), json!([{"content":"甲".repeat(300)}]));
+    assert!(correction.chars().take(240).collect::<String>().contains("是别人说的"));
+    let raw = json!({"t":"GROUP_MESSAGE_CREATE", "d":{"id":"fwd", "group_openid":"room",
+        "author":{"member_openid":"SPEAKER"}, "message_type":102, "content":"甲：明天考试"}});
+    let envelope = plugin.classify(QQ_OFFICIAL_SOURCE, &raw).unwrap();
+    assert_eq!(envelope.content.segments[0].kind, "merged_forward");
+    let shown = plugin.staged_text(&envelope);
+    assert!(shown.contains("合并转发") && shown.matches("甲：明天考试").count() == 1, "{shown}");
 
     let all = staged("开会", json!([{"scope":"all", "is_you":true, "username":"全体成员"}]), json!(null));
     assert!(all.contains("@ 了全体成员 ·"), "{all}");
