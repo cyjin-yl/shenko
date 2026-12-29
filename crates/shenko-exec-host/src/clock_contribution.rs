@@ -350,7 +350,7 @@ mod tests {
         assert!(
             ContributionPayload::read(&bytes)
                 .unwrap()
-                .starts_with("[时间感知] 现在是 ")
+                .starts_with("[现在的时间] 现在是 ")
         );
         // A producer that stopped refreshing leaves no time, never an old one.
         let stale = runtime
