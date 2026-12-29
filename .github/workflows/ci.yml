@@ -185,6 +185,7 @@ jobs:
           .ci/python/bin/python -I scripts/real_single_node_journey_test.py
           .ci/python/bin/python -I scripts/root_ab_rebuild_harness_test.py
           .ci/python/bin/python -I scripts/summarize_request_timing_test.py
+          python3 -I scripts/ci/node_pin_test.py
 
   docs-migration:
     name: docs-migration
@@ -232,6 +233,8 @@ jobs:
         run: python3 scripts/check_kernel_boundary.py --baseline-ref '${{ steps.base.outputs.sha }}'
       - name: Check that memory recall has no audience filter
         run: python3 scripts/check_memory_audience_boundary.py
+      - name: Check every workflow Node declaration against .node-version
+        run: python3 scripts/ci/node_pin.py
       - name: Retain the independent boundary baseline
         if: always()
         uses: actions/upload-artifact@v4
