@@ -67,6 +67,33 @@ fn registry() -> PolicyRegistry {
 }
 
 #[test]
+fn uncut_window_prices_and_prepares_the_same_single_history_read() {
+    use shenko_context_policy::{HistoryItem, ItemKind, MemoryHistory, StorageError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct Counted(MemoryHistory, AtomicUsize);
+    impl HistorySource for Counted {
+        fn read_range(&self, from: u64, to: u64) -> Result<Vec<HistoryItem>, StorageError> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.read_range(from, to)
+        }
+        fn read_event(&self, id: EntityId) -> Result<Option<HistoryItem>, StorageError> {
+            self.0.read_event(id)
+        }
+        fn leaf_seq(&self) -> Result<Option<u64>, StorageError> { self.0.leaf_seq() }
+    }
+
+    let history = Counted::default();
+    history.0.append(ItemKind::User, "original", 100);
+    let registry = registry();
+    registry.install(Arc::new(Fixture::default())).unwrap();
+    let (window, _) = registry.prepare(&history, &CAPS, 700).unwrap();
+    assert_eq!(history.1.load(Ordering::Relaxed), 1);
+    assert_eq!(window.cost.source_tokens, 100);
+}
+
+#[test]
 fn a_request_is_armed_once_and_never_cuts_a_window_by_itself() {
     let registry = registry();
     let scope = registry.ledger().scope_id();
