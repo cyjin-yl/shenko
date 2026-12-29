@@ -222,7 +222,7 @@ mod tests {
             if let Some(encoding) = encoding { request = request.header(header::ACCEPT_ENCODING, encoding); }
             crate::api::router(crate::api::ApiState::new())
                 .layer(axum::middleware::from_fn(gzip_json))
-                .oneshot(request.body(Body::empty()).unwrap())
+                .oneshot(request.body(Body::empty()).unwrap()).unwrap()
         };
         let bytes = |reply: Response<Body>| async move { axum::body::to_bytes(reply.into_body(), usize::MAX).await.unwrap() };
 
