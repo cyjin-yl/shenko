@@ -123,3 +123,22 @@ Crater 用 Node 24.22.1、pnpm 10.32.1、固定提交 `f947e99011c27538c52c9c0e6
 | `prototypes/base/src/dropdown/separator.proto.ts` | `5a703ed0158acf206d1d708d0517eaf46b1a326c0c19348a29c0ba05ccb4900a` |
 | `prototypes/shadcn/src/dropdown/visual.ts` | `793766dbff896071fdd189755f7efcc4f644142048c2da7060e8350eb29fd2b4` |
 | `prototypes/shadcn/src/dropdown/trigger.proto.ts` | `49f4963e60324d8705c09212cfde62bb764c58e1effb2d2604d2a96e3bd6114f` |
+
+## 6 2026-12-27 adapter 剩余清单盘点
+
+§5 之后没有任何家族再走 `createReactAdapter` 运行时解释：11 个原始家族和 §5 之后新增的家族全部是固定 0.4 编译器的产物。本次盘点在 `origin/main` 上逐项核对，剩余清单为空。
+
+证据（路径相对仓库根）：
+
+- `crates/shenko-ui/web/upstream-pin.json`：`compiler.status` 为 `compiled`，`adopted_families` 为 `[]`，`adapted_variants` 为 `{}`，`compiled_families` 共 17 族，`own_prototypes` 29 项、`upstream_prototypes` 14 项。
+- `scripts/ci/web_assets.py:270`：清单与 pin 必须同时满足 `adopted_families == []`、`adapted_variants == {}`、`realisation.adapter == []`，否则报 `All Proto-UI families must be compiled without the runtime adapter`。
+- `crates/shenko-ui/web/build.mjs:207`：发布打包时对整张浏览器图（含应用包装、分块与间接依赖）断言零 `packages/adapters`、`packages/runtime`、`@proto.ui/adapter-*` 与 `@proto.ui/runtime` 输入；`build.mjs:216` 另禁旧版 `packages/prototypes/(base|shadcn)/dist` 组件入口；`build.mjs:203` 禁绕过公共包导出的上游源码；`build.mjs:220` 要求每个 pinned Prototype 都以 `generated/prototypes/<Component>.ts` 进入打包。
+- `crates/shenko-ui/web/src/ui-kit.tsx`：宿主包装只从 `../generated/prototypes/*` 导入编译产物，没有任何 adapter 导入。
+
+`@proto.ui/adapter-react` 仍列在 `pin.packages`：它是 `scripts/ci/web_assets.py:190` 复核的三个公共入口之一（`prepare()` 要求恰好这三个），只表示包被链接并被复核，不表示任何家族在浏览器里使用它。
+
+没有受上游 0.4 编译器硬限制阻塞的家族。§4 记录的四个上游问题在 §5 均已由宿主侧桥接解决：`proto/typescript-capability`（`toLowerCase`）在 `menu-input.ts` 走宿主编码；`SURFACE_ROOT` 不允许定位层同时声明 `accessible` 或 `style-rule` 时由外层 Content 处理 portal、碰撞与关闭边界；`@proto.ui/authoring` 未独立发布时原型项目的 `paths` 指向同一固定编译器的 `prelude/authoring.d.ts`；`PointerFacts` 不含坐标与指针编号时由 `menu-input.ts` 转换。
+
+`crates/shenko-ui/web/tests/adapter-ban.test.mjs` 在 `pnpm run test` 阶段用与发布相同的 esbuild 设置打包真实入口 `src/main.tsx`，把上述四条发布期断言前移到测试期：浏览器图零 adapter 与 runtime 输入、零旧版原型 dist、每个 pinned Prototype 都出现为 `generated/prototypes/<Component>.ts` 且不导入 `@proto.ui/core` 或 `@proto.ui/hooks`、源码只导入白名单入口，并核对 pin 与已提交静态清单一致。
+
+遗留注释（非本次改动，属聊天页所有者）：`crates/shenko-ui/web/src/im.tsx:54` 仍称 `message-bubble` 经 adapter 运行，实际该组件已是编译产物。
