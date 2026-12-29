@@ -50,38 +50,34 @@ impl Exclusions {
                     | ".pypirc"
                     | ".authinfo"
                     | "keyrings"
-                    | "id_rsa"
-                    | "id_dsa"
-                    | "id_ecdsa"
-                    | "id_ed25519"
-                    | "id_ed25519_sk"
-                    | "id_ecdsa_sk"
             ) || matches!(
                 (previous, name),
                 (".config", "gh" | "mail" | "gcloud") | (".docker", "config.json")
             ) || name == ".env"
                 || name.starts_with(".env.")
-                || name.starts_with("id_rsa.")
-                || name.starts_with("id_ed25519.")
-                || name.starts_with("id_ecdsa.")
+                || ["id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss"]
+                    .iter()
+                    .any(|key| {
+                        name.trim_start_matches('.')
+                            .strip_prefix(key)
+                            .is_some_and(|suffix| {
+                                suffix.is_empty()
+                                    || suffix.starts_with(|c: char| !c.is_ascii_alphanumeric())
+                            })
+                    })
                 || [".pem", ".key", ".p12", ".pfx", ".ppk"]
                     .iter()
                     .any(|s| name.ends_with(s))
                 || name
                     .split(|c: char| !c.is_ascii_alphanumeric())
                     .any(|word| {
-                        matches!(
-                            word.trim_end_matches('s'),
-                            "token"
-                                | "secret"
-                                | "credential"
-                                | "passwd"
-                                | "password"
-                                | "apikey"
-                                | "privatekey"
-                                | "accesstoken"
-                                | "refreshtoken"
-                        )
+                        let stem = word.trim_end_matches('s');
+                        stem.ends_with("token")
+                            || stem.ends_with("secret")
+                            || matches!(
+                                stem,
+                                "credential" | "passwd" | "password" | "apikey" | "privatekey"
+                            )
                     })
             {
                 return Ok(true);
