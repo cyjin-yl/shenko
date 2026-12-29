@@ -45,7 +45,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::FutureExt;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};
 use serde::{Deserialize, Serialize};
 use shenko_types::ids::EntityId;
 use shenko_types::object::{DataRef, Digest, SchemaRef, VersionedRef};
@@ -1422,12 +1422,15 @@ impl HookRegistry {
         &self,
         publication: &HookPublication,
     ) -> Result<Vec<EntityId>, HookAdmissionError> {
-        let graph = Arc::clone(&self.graph.read());
         let owned: Vec<Arc<HookEntry>> = publication
             .registrations
             .iter()
             .filter_map(|registration| registration.entry.upgrade())
             .collect();
+        // Independent plugin destructors can run concurrently and cannot
+        // replay a lost withdrawal. Serialize their rebuilds while allowing
+        // readers to lease the current graph until the atomic swap.
+        let graph = self.graph.upgradable_read();
         let live: Vec<Arc<HookEntry>> = owned
             .iter()
             .filter(|entry| graph.contains(entry))
@@ -1446,10 +1449,17 @@ impl HookRegistry {
             .generation
             .checked_add(1)
             .ok_or(HookAdmissionError::RevisionExhausted)?;
-        let rebuilt = Graph::build(generation, candidates, graph.contracts.clone())
-            .map_err(|error| self.observe_admission_refusal("withdraw_generation", error))?;
-        self.publish(graph.generation, rebuilt)
-            .map_err(|error| self.observe_admission_refusal("withdraw_generation", error))?;
+        let rebuilt = match Graph::build(generation, candidates, graph.contracts.clone()) {
+            Ok(graph) => Arc::new(graph),
+            Err(error) => {
+                drop(graph);
+                return Err(self.observe_admission_refusal("withdraw_generation", error));
+            }
+        };
+        let mut current = RwLockUpgradableReadGuard::upgrade(graph);
+        let previous = std::mem::replace(&mut *current, rebuilt);
+        drop(current);
+        drop(previous);
         Ok(withdrawn)
     }
 
@@ -1575,12 +1585,16 @@ impl HookRegistry {
     /// points. The lease retains the old handlers through an intervening swap
     /// and is counted, so a teardown can wait for the real barrier.
     pub fn snapshot(&self) -> HookSnapshot {
-        let graph = Arc::clone(&self.graph.read());
+        // Publication must not pass the retirement barrier between selecting
+        // the old graph and making its lease visible.
+        let current = self.graph.read();
+        let graph = Arc::clone(&current);
         let epoch = self.leases.issued.fetch_add(1, Ordering::SeqCst) + 1;
         {
             let mut counts = self.leases.counts.lock();
             *counts.entry(graph.generation).or_insert(0) += 1;
         }
+        drop(current);
         let lease = Arc::new(LeaseGuard {
             state: Arc::clone(&self.leases),
             generation: graph.generation,
@@ -2132,4 +2146,24 @@ impl Default for HookRegistry {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[test]
+fn publication_cannot_overtake_a_lease_being_registered() {
+    let registry = HookRegistry::new();
+    std::thread::scope(|scope| {
+        let counts = registry.leases.counts.lock();
+        let pending = scope.spawn(|| registry.snapshot());
+        let start = std::time::Instant::now();
+        while registry.leases.issued.load(Ordering::SeqCst) == 0 {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        assert!(registry.graph.try_write().is_none());
+        drop(counts);
+        let snapshot = pending.join().unwrap();
+        assert_eq!(registry.live_leases(snapshot.generation()), 1);
+        drop(snapshot);
+        assert_eq!(registry.live_lease_total(), 0);
+    });
 }
