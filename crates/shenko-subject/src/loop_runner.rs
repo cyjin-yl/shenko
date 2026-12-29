@@ -2398,6 +2398,36 @@ pub(super) fn append_step_context(
 
     prompt.finish_section("未绑定意图", "Store · unbound_subject_intents");
 
+    // #248: a request this installation really dispatched and that did not
+    // take effect is a different fact from one it never dispatched. Saying
+    // "nothing was executed, external impact unknown" about it would be false,
+    // so it is projected with its dispatch evidence and the observed reason.
+    let attempted = state
+        .store
+        .attempted_but_blocked_subject_intents(state.agent_id, 8)
+        .unwrap_or_default();
+    if !attempted.is_empty() {
+        prompt.text.push_str(
+            "\n\n你之前派发过、但没生效的请求（这些已经真的派发出去，不是没装工具；下面是派发时看到的具体原因）：\n",
+        );
+        for intent in &attempted {
+            prompt.text.push_str(&format!(
+                "- {} / {}：{}\n",
+                intent.kind,
+                intent.contract,
+                intent
+                    .result_ref
+                    .as_deref()
+                    .unwrap_or("dispatched without a recorded reason")
+            ));
+        }
+    }
+
+    prompt.finish_section(
+        "已派发未生效",
+        "Store · attempted_but_blocked_subject_intents",
+    );
+
     if let Some(snapshot) = state.broker.as_ref().map(|broker| broker.kv_allocation_snapshot())
         .filter(|snapshot| snapshot.applicable)
     {

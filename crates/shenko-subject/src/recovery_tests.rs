@@ -10384,6 +10384,98 @@ async fn typed_resource_share_updates_broker_and_returns_a_visible_revision() ->
     Ok(())
 }
 
+/// #248: a dispatched-then-refused policy is not the same fact as one this
+/// installation never dispatched. It must not be projected as "nothing was
+/// executed, external impact unknown": the dispatch evidence and the observed
+/// refusal reason are the fact.
+#[tokio::test]
+async fn dispatched_but_refused_policy_is_not_projected_as_unbound() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:1".into(),
+            "resource-policy-fixture".into(),
+        ),
+        1,
+    )?;
+    // No incarnation is observed on purpose: the broker refuses the apply with
+    // a concrete reason after the dispatcher really tried it.
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let event = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "把更多算力分给探索任务"}),
+        source: "napcat".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let arguments = serde_json::json!({"kind":"resource_share", "description":"提高主体上下文的重建权重",
+        "target_revision":0, "resource_share":{"subject_rebuild_weight":4,"children_rebuild_weight":1,"reset":false}});
+    let request_id = commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[event],
+        "",
+        &[("policy", arguments.clone())],
+    )
+    .await;
+    let intent_id = shenko_types::output::ProviderToolCall {
+        id: "call_0".into(),
+        name: "policy".into(),
+        arguments: arguments.to_string(),
+    }
+    .action_id(request_id);
+    // The committed step normally drives the ready intent itself; this second
+    // pass is the crash-retry path and must find nothing left to do.
+    crate::resource_policy::dispatch_ready_resource_policies(&store, Some(&handle))?;
+
+    let intent = store
+        .committed_intent(intent_id)?
+        .context("resource-share intent missing")?;
+    assert_eq!(intent.state, "blocked");
+    let reason = intent.result_ref.clone().unwrap_or_default();
+    assert!(
+        reason.contains("resource-share refused"),
+        "the refusal keeps its real reason: {reason}"
+    );
+    // The dispatch really reached the broker, so it is no longer "unbound".
+    assert!(
+        store.unbound_subject_intents(agent, 8)?.is_empty(),
+        "a dispatched intent must not be listed as never dispatched"
+    );
+    let attempted = store.attempted_but_blocked_subject_intents(agent, 8)?;
+    assert_eq!(attempted.len(), 1, "one dispatched-and-refused fact");
+    assert_eq!(attempted[0].intent_id, intent_id);
+    assert_eq!(attempted[0].kind, "policy");
+    assert_eq!(
+        attempted[0].contract,
+        shenko_store::intents::RESOURCE_SHARE_CONTRACT
+    );
+
+    let mut prompt = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    let suffix = prompt.text;
+    assert!(
+        prompt
+            .sections
+            .iter()
+            .any(|section| section.label == "已派发未生效"),
+        "the projected section names the dispatch evidence: {:?}",
+        prompt.sections
+    );
+    assert!(
+        suffix.contains("resource-share refused"),
+        "the subject sees the observed refusal reason: {suffix}"
+    );
+    assert!(
+        !suffix.contains("有没有产生外部影响还不确定"),
+        "an attempted dispatch must not be described as never executed: {suffix}"
+    );
+    handle.request_stop();
+    Ok(())
+}
+
 /// The `[policy]` control line is part of the output protocol: the subject
 /// can ask, and the parser keeps the request's own words.
 #[test]

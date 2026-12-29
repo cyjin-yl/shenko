@@ -1235,6 +1235,16 @@ impl Store {
     /// this installation cannot serve yet. The list is what makes the gap
     /// visible to it — the subject can install the capability or carry the
     /// intent forward (G57).
+    ///
+    /// Only intents this installation **never dispatched** belong here:
+    /// `state='blocked'` with no dispatch evidence. Rows carrying
+    /// `dispatch_attempted=1` are excluded, because "nothing was executed,
+    /// external impact unknown" would be false for them; they are projected by
+    /// [`Self::attempted_but_blocked_subject_intents`] together with the reason
+    /// the dispatcher observed (#248).
+    ///
+    /// Rows written before dispatch evidence existed default to `0`, so they
+    /// keep the historical projection rather than silently disappearing.
     pub fn unbound_subject_intents(
         &self,
         agent_id: EntityId,
@@ -1243,13 +1253,52 @@ impl Store {
         let limit = i64::try_from(limit)
             .map_err(|_| anyhow::anyhow!("unbound intent limit is too large"))?;
         let c = self.ledger.conn.lock();
-        let mut q = c.prepare("SELECT intent_id,step_id,kind,contract,payload,state,owner,revision,result_ref FROM subject_intents WHERE agent_id=?1 AND state='blocked' AND kind IN ('dialogue','policy','memory') AND contract NOT IN (?2,?3,?4) ORDER BY created_seq,intent_id LIMIT ?5")?;
+        let mut q = c.prepare("SELECT intent_id,step_id,kind,contract,payload,state,owner,revision,result_ref FROM subject_intents WHERE agent_id=?1 AND state='blocked' AND dispatch_attempted=0 AND kind IN ('dialogue','policy','memory') AND contract NOT IN (?2,?3,?4) ORDER BY created_seq,intent_id LIMIT ?5")?;
         let rows = q
             .query_map(params![agent_id.to_string(),
                 crate::semantic_wait::SEMANTIC_WAIT_CONTRACT,
                 crate::child::CHILD_DIALOGUE_CONTRACT,
                 crate::subject_state::OBLIGATION_TERMINAL_CONTRACT,
                 limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                    r.get::<_, u64>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.into_iter()
+            .map(
+                |(id, step, kind, contract, payload, state, owner, revision, result_ref)| {
+                    decode_committed_intent(
+                        id, step, kind, contract, payload, state, owner, revision, result_ref,
+                    )
+                },
+            )
+            .collect()
+    }
+
+    /// Intents this installation really dispatched and that did not take
+    /// effect. They are blocked for a concrete reason the dispatcher observed,
+    /// so they must never be projected as "never executed, external impact
+    /// unknown": the dispatch evidence and the refusal reason are the fact.
+    pub fn attempted_but_blocked_subject_intents(
+        &self,
+        agent_id: EntityId,
+        limit: usize,
+    ) -> Result<Vec<CommittedIntent>> {
+        let limit = i64::try_from(limit)
+            .map_err(|_| anyhow::anyhow!("attempted intent limit is too large"))?;
+        let c = self.ledger.conn.lock();
+        let mut q = c.prepare("SELECT intent_id,step_id,kind,contract,payload,state,owner,revision,result_ref FROM subject_intents WHERE agent_id=?1 AND state='blocked' AND dispatch_attempted=1 AND kind IN ('dialogue','policy','memory') ORDER BY created_seq,intent_id LIMIT ?2")?;
+        let rows = q
+            .query_map(params![agent_id.to_string(), limit], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1375,12 +1424,17 @@ impl Store {
     /// Settle one dispatched resource-share intent with the broker receipt or
     /// an honest blocked reason. The ready/revision predicate prevents a late
     /// worker from overwriting a newer settlement.
+    ///
+    /// `dispatch_attempted` records whether an external effect was really
+    /// attempted; it separates "never executed, impact unknown" from
+    /// "dispatched and refused" in the subject projection (issue #248).
     pub fn settle_resource_policy_intent(
         &self,
         intent_id: EntityId,
         expected_revision: u64,
         state: &str,
         result_ref: &str,
+        dispatch_attempted: bool,
     ) -> anyhow::Result<()> {
         if !matches!(state, "settled" | "blocked") {
             return Err(ShenkoError::conflict(
@@ -1398,7 +1452,7 @@ impl Store {
                 self.check_dispatch_owner(&tx)?;
                 let seq = self.ledger.allocate_seq(&tx)?;
                 let updated = tx.execute(
-                    "UPDATE subject_intents SET state=?2,owner=NULL,revision=revision+1,updated_seq=?3,result_ref=?4 \
+                    "UPDATE subject_intents SET state=?2,owner=NULL,revision=revision+1,updated_seq=?3,result_ref=?4,dispatch_attempted=?7 \
                      WHERE intent_id=?1 AND kind='policy' AND contract=?5 AND state='ready' AND revision=?6",
                     params![
                         intent_id.to_string(),
@@ -1406,7 +1460,8 @@ impl Store {
                         seq.0 as i64,
                         result_ref,
                         RESOURCE_SHARE_CONTRACT,
-                        expected_revision
+                        expected_revision,
+                        i64::from(dispatch_attempted)
                     ],
                 )?;
                 if updated != 1 {
