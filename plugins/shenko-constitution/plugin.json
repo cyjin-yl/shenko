@@ -1,7 +1,7 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "shenko-constitution",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Full-length, modular, independently toggleable and subject-revisable Shenko Constitution (8 chapters, adapted from Anthropic's CC0 1.0 Claude Constitution for continuous personal subjects).",
   "provides": {
     "cognition": [

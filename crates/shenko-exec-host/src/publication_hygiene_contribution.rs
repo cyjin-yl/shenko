@@ -498,7 +498,7 @@ mod tests {
         assert_eq!(plan.contributions[0].key, CONTRIBUTION_KEY);
         let bytes = store.cas.read_object(&plan.contributions[0].data.digest).unwrap();
         let text = ContributionPayload::read(&bytes).unwrap();
-        assert!(text.contains("[近期出站发送账本摘要]"), "{text}");
+        assert!(text.contains("[最近发出去的消息]"), "{text}");
         assert!(text.contains("[confirmed] target=chat:group:room-alpha"), "{text}");
         assert!(text.contains("Confirmed weekly summary"), "{text}");
         assert!(text.contains("[Unknown] target=chat:group:room-beta"), "{text}");

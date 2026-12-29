@@ -1705,6 +1705,12 @@ pub struct ConversationMessage {
     pub at: Option<String>,
     /// The publication ledger's actual state for outbound messages.
     pub state: Option<String>,
+    /// Order in which this row's label was observed: `0` for the most
+    /// recently arrived row, larger for older arrivals, `None` for an
+    /// outbound publication that carries no inbound label. Thread titles pick
+    /// by this order so a delayed message with an older event time cannot
+    /// title a thread with a name an earlier arrival already superseded.
+    pub arrival_rank: Option<i64>,
 }
 
 /// A publication with the facts the conversation view needs.
@@ -1806,6 +1812,7 @@ impl Store {
                 parts: Vec::new(),
                 at,
                 state: Some(row.state),
+                arrival_rank: None,
             });
         }
         // 收件原件在 S0 之前就对会话可见。旧库可能只保留 raw session 中的暂存副本。
@@ -1831,6 +1838,7 @@ impl Store {
         let mut staged = conn.prepare_cached("SELECT json_extract(data,'$.inbox_event.event_id'), json_extract(data,'$.inbox_event.payload') FROM session_events WHERE rowid=?1")?;
         let mut inbound = stmt.query([agent_key.as_str()])?;
         let mut seen = std::collections::HashSet::new();
+        let mut arrival_index = 0i64;
         while seen.len() < limit {
             let Some(row) = inbound.next()? else {
                 break;
@@ -1885,7 +1893,9 @@ impl Store {
                         .to_rfc3339_opts(SecondsFormat::Nanos, true),
                 ),
                 state: None,
+                arrival_rank: Some(arrival_index),
             });
+            arrival_index += 1;
         }
         out.sort_unstable_by(|left, right| left.at.is_none().cmp(&right.at.is_none())
             .then_with(|| left.at.cmp(&right.at))

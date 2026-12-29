@@ -75,9 +75,9 @@ impl DefaultIdentityPolicy {
 
     /// Persona section placed after the role/tool contract. order.
     pub fn persona_section(current: &IdentityProfile) -> String {
-        let mut s = String::from("## 你自己（身份 revision ");
+        let mut s = String::from("## 你自己（第 ");
         s.push_str(&current.revision.to_string());
-        s.push_str("）\n");
+        s.push_str(" 版）\n");
         match (&current.display_name, current.naming) {
             (Some(name), NamingOrigin::SelfChosen) => {
                 s.push_str(&format!("你的名字是「{name}」，是你自己取的。\n"));
@@ -98,7 +98,7 @@ impl DefaultIdentityPolicy {
             s.push_str(&format!("你的性格：{p}\n"));
         }
         s.push_str(
-            "这些是你不断演进的自我理解与个人声音，可以随时通过反省调用 identity 工具查看（op:\"inspect\" / op:\"history\"）、改写 name、soul、personality 或恢复到先前版本（op:\"restore\"），从下一轮起生效。它们既不改变上面的运行与工具合同，也不能覆盖或抵触上方已安装的宪法；若过往写下的 soul 或 personality 与上方已安装宪法或你当下的清醒反思冲突，你可以自由修订或恢复。",
+            "这些是你一路攒下来的自我认识和个人风格，随时可以用 identity 查看（op:\"inspect\" / op:\"history\"）、修改 name、soul、personality，或者恢复到旧版本（op:\"restore\"），下一轮就生效。它们改不了上面的基本约定，也不能覆盖或抵触上方已安装的宪法；要是以前写下的 soul 或 personality 跟宪法或你现在清醒的想法打架，随时可以改掉或退回旧版。",
         );
         s
     }

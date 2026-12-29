@@ -5,12 +5,12 @@
     "commit": "f947e99011c27538c52c9c0e695da574ff7b63d3",
     "previous_reviewed_commit": "206da75b4772e676dde10ac4f171ce66b628afcf",
     "lock_sha256": "ac7e2458b2fd7be2eb73c1c878332d056ac7808fb9a4d8de1f852f1e31efcc72",
-    "source_checkout": "/work/pinned",
+    "source_checkout": "/tmp/web-build/proto-ui",
     "build_receipt": {
       "script": "scripts/build/public-packages.mjs",
       "selected_package_count": 42,
-      "receipt_path": "/work/packages.json",
-      "receipt_sha256": "a00bec276e471409a041b1a03f03033585d1a885d1f0ae8a8c6d574109a29b88"
+      "receipt_path": "/tmp/web-build/upstream-build.json",
+      "receipt_sha256": "09330b416337fd72e4791b2d008e595c1105ff18d1dbe4452c27fba34957b132"
     }
   },
   "packages": [
@@ -345,16 +345,16 @@
     "react": "19.3.1",
     "react_dom": "19.3.1"
   },
-  "web_root": "/work/app/crates/shenko-ui/web",
-  "built_at": "2026-12-26T14:24:09.172Z",
+  "web_root": "/tmp/web-build/source/web",
+  "built_at": "2026-12-29T14:15:17.567Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 834845,
-      "sha256": "ce3047fcd39566b6ab7a3704e59ca4a0cb9e751dd71441e728a2e0cb62ddd758"
+      "bytes": 835157,
+      "sha256": "46880136253cf294ccedaabcdd70f59cc79dc9c5c624c2c5a33cb185fe7123f5"
     },
     "chunks/chunk-736MLLI7.js": {
       "bytes": 84736,

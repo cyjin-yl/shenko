@@ -962,7 +962,7 @@ pub fn runtime_tool_result_message(
     status: &CallStatus,
     text: &str,
 ) -> String {
-    format!("[runtime tool_result call_id={call_id} ledger_status={status:?}]\n{text}")
+    format!("[runtime tool_result call_id={call_id} status={status:?}]\n{text}")
 }
 
 /// 渲染 S0 可选事件边界，并带上持久化的历史 deferral 标记。
@@ -975,10 +975,10 @@ pub fn selectable_events_prompt<'a>(
         .map(|(event_id, prior)| selectable_event_text(event_id, prior))
         .collect();
     if ids.is_empty() {
-        return "\n[本轮待处置事件] 无（切勿输出 [dispose]）。\n".into();
+        return "\n[这一轮的新消息] 没有（不用调 dispose）。\n".into();
     }
     format!(
-        "\n[本轮待处置事件] 仅以下 event_id 属于本轮（仅可对这些 ID 使用 [dispose]）：{}\n",
+        "\n[这一轮收到的消息] 只有下面这些 event_id 属于这一轮（调用 dispose 时只能填这里面的 ID）：{}\n",
         ids.join(", ")
     )
 }
@@ -994,14 +994,15 @@ pub fn selectable_event_text(
     };
     let at = prior.step_no.map_or_else(String::new, |n| format!(" step {n}"));
     match prior.reason.as_deref() {
-        Some(crate::loop_runner::AUTO_DEFER_REASON) => format!(
-            "{event_id}（运行时持久记录确认：同一事件此前已经呈现给你，本次是再次呈现，不是首次呈现；即使当前上下文没有更早消息，也以该记录为准。上次在{at}选入，你没有处置，系统自动延后）"
+        Some(crate::loop_runner::AUTO_DEFER_REASON)
+        | Some("本轮未明确处置；系统保留待复查，未推定主体决定忽略") => format!(
+            "{event_id}（这条消息之前给你看过，不是新来的——就算前面聊天里找不到了，也以这里为准。上次是在{at}看过的，当时没来得及处理，先帮你留到了现在）"
         ),
         None => format!(
-            "{event_id}（运行时持久记录确认：同一事件此前已经呈现给你，本次是再次呈现，不是首次呈现；即使当前上下文没有更早消息，也以该记录为准。上次在{at}选入，旧记录只证明它被延后，没有保存理由）"
+            "{event_id}（这条消息之前给你看过，不是新来的——就算前面聊天里找不到了，也以这里为准。上次是在{at}延后下来的，当时没写原因）"
         ),
         Some(reason) => format!(
-            "{event_id}（运行时持久记录确认：同一事件此前已经呈现给你，本次是再次呈现，不是首次呈现；即使当前上下文没有更早消息，也以该记录为准。你在{at}延后了它，理由：{reason}）"
+            "{event_id}（这条消息之前给你看过，不是新来的——就算前面聊天里找不到了，也以这里为准。上次是在{at}你决定先放一放，理由：{reason}）"
         ),
     }
 }
@@ -1616,7 +1617,7 @@ fn project_payload(
                     ItemKind::Assistant { cancelled: true } => ("assistant", format!(
                         "[cancelled assistant attempt; raw event {}]\n{}", item.at.event_id, item.text)),
                     ItemKind::ToolCall { call_id, tool, args_ref, status } => ("assistant", format!(
-                        "[runtime tool_call call_id={call_id} tool={tool} args_ref={args_ref} ledger_status={status:?}]\n{}", item.text)),
+                        "[runtime tool_call call_id={call_id} tool={tool} args_ref={args_ref} status={status:?}]\n{}", item.text)),
                     ItemKind::ToolResult { call_id, status } => (
                         "user",
                         runtime_tool_result_message(call_id, &status, &item.text),
@@ -1750,7 +1751,7 @@ fn project_payload(
 
 fn omitted_image_notice(max_images: u32, omitted: usize) -> String {
     format!(
-        "[历史图片未内联] 目标推理引擎单次请求最多允许 {max_images} 张图片，本轮已保留最新 {max_images} 张，共省略较早的 {omitted} 张图片以防超限报错；原始附件摘要见相邻文字标注；这些较早的图片本轮看不到。"
+        "[较早的图片未附上] 当前模型一次最多看 {max_images} 张图，这轮只留了最新的 {max_images} 张，更早的 {omitted} 张没传进来（文字标注还在旁边，但这轮看不到画面）。"
     )
 }
 
@@ -1759,7 +1760,7 @@ fn omitted_image_notice(max_images: u32, omitted: usize) -> String {
 /// count cap, the omitted count depends on token charge, so the notice
 /// states the mechanism without counts.
 fn omitted_image_budget_notice() -> &'static str {
-    "[历史图片未内联] 本轮可用输入预算不足以完整容纳全部图片输入；已省略部分较早的图片以防超限报错；原始附件摘要见相邻文字标注；这些图片本轮看不到。"
+    "[部分图片未附上] 这轮上下文篇幅不够放进全部图片，已经省掉了几张较早的图防超限（文字标注还在旁边，但这轮看不到画面）。"
 }
 
 /// Omits the oldest still-present fresh images (in place, with the same
@@ -2679,7 +2680,7 @@ const OBLIGATION_FRONTIER_BYTES: usize = 8 * 1024;
 /// an omitted record is never reported as completed or forgotten.
 fn obligation_frontier_text(frontier: &shenko_store::subject_state::ObligationFrontier)
     -> Result<String, ShenkoError> {
-    let mut text = format!("\n\n持久义务工作前沿：开放总数 {}，本轮 {}，轮转起点 {}。以下为预览。使用本轮提供的 history.query 工具可读取全集（op=obligations，limit=20，以返回的 page.next 作为 after 续页）或单条原文（op=read_obligation，传入 obligation_id）。完成或取消需要显式终态和理由。\n",
+    let mut text = format!("\n\n还没做完的事：一共 {} 件，这轮先列 {} 件（从第 {} 件起，以下是简略预览）。想看全部可用 history.query（op=obligations，limit=20，翻页把 page.next 传给 after），看单条完整内容用 op=read_obligation 并传 obligation_id。做完了或决定不做了，记得调用工具说清结果和原因。\n",
         frontier.total_open, frontier.obligations.len(), frontier.rotation_start);
     let budget = OBLIGATION_FRONTIER_BYTES.saturating_sub(text.len() + frontier.obligations.len())
         / frontier.obligations.len().max(1);
@@ -2925,12 +2926,12 @@ fn prepare_context_inner(
     );
     let tools: Vec<_> = offered_tools.iter().map(shenko_types::tool::OfferedTool::declaration).collect();
     let mut prompt = SystemPrompt::default();
-    prompt.text.push_str("[本轮运行记录]");
+    prompt.text.push_str("[这一轮的现场情况]");
     prompt.finish_section("本轮运行记录", "shenko-subject · context_projection");
     append_step_context(state, &awareness, &[], &mut prompt);
     let listening = state.store.listening_conversations(state.agent_id, EntityId(state.head.branch_id.0)).map_err(storage)?;
     if !listening.is_empty() {
-        prompt.text.push_str("\n当前只接收的会话与来源，直到新的参与决定生效：\n");
+        prompt.text.push_str("\n下面这些会话目前约好了只听不说，除非对方重新招呼你：\n");
         for policy in listening {
             if let shenko_types::subject::PolicyKind::Participation { spec, target } = policy.kind {
                 prompt.text.push_str(&serde_json::to_string(&serde_json::json!({"channel":target.channel,"account":target.account,
@@ -2967,7 +2968,7 @@ fn prepare_context_inner(
         obligation_text = obligation_frontier_text(&frontier)?;
     }
     if frontier_tokens.is_some_and(|budget| estimate_tokens(&obligation_text) > budget) {
-        obligation_text = format!("\n义务开放 {}；本轮预算只容纳查询指针，完整记录仍可用 history.query 的 obligations/read_obligation 读取。\n", frontier.total_open);
+        obligation_text = format!("\n还有 {} 件没做完的事；这轮篇幅紧张没展开，想看可以用 history.query 的 obligations 或 read_obligation 来查。\n", frontier.total_open);
     }
     let obligations = frontier.obligations;
     prompt.text.push_str(&obligation_text);
@@ -3252,4 +3253,33 @@ fn fold_runtime_error_facts(projection: Vec<Projected>) -> Vec<Projected> {
     }
     flush(&mut folded, &mut errors);
     folded
+}
+
+#[cfg(test)]
+mod auto_defer_reason_compat_tests {
+    use super::selectable_event_text;
+    use shenko_store::store::PriorDeferral;
+    use shenko_types::ids::EntityId;
+
+    #[test]
+    fn selectable_event_text_matches_both_current_and_legacy_auto_defer_reason() {
+        let id = EntityId::new();
+        for reason in [
+            crate::loop_runner::AUTO_DEFER_REASON,
+            "本轮未明确处置；系统保留待复查，未推定主体决定忽略",
+        ] {
+            let rendered = selectable_event_text(
+                id,
+                Some(&PriorDeferral {
+                    event_id: id,
+                    step_no: Some(7),
+                    reason: Some(reason.to_owned()),
+                }),
+            );
+            assert!(
+                rendered.contains("上次是在 step 7看过的，当时没来得及处理，先帮你留到了现在"),
+                "reason={reason:?} rendered={rendered}"
+            );
+        }
+    }
 }

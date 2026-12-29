@@ -691,6 +691,8 @@ export interface ConversationRow {
   parts?: ConversationPart[];
   at?: string | null;
   state?: string | null;
+  /** Order in which this row's label was observed; `0` is the most recent. */
+  arrival_rank?: number | null;
 }
 
 const PUBLICATION_WORDS: Record<string, string> = {
@@ -744,7 +746,44 @@ registerThreadSource({
           meta: [unknown ? t('channel.originUnknown') : undefined, grant].filter(Boolean).join(' · ') || undefined,
         } satisfies ThreadMessage;
       });
-      const label = rows.find((row) => row.thread_label)?.thread_label;
+      // Rows arrive oldest→newest, and every row stamped the label its own
+      // ingress wrote: a QQ group starts as the bare `群 <id>` placeholder
+      // and only upgrades to `群「name」` once the platform resolved a name.
+      // Prefer the newest resolved label: a rename titles the thread with the
+      // current name, and placeholder rows recorded against a cold cache
+      // after a restart cannot regress the title to the bare id.
+      // The placeholders are ingress wire-format constants (the QQ official
+      // events and group-names writers emit them verbatim), not product text,
+      // so they stay escaped and out of the locale catalog: 群 <id> / 单聊 <id>.
+      const placeholder = new Set([
+        `\u7fa4 ${rows[0].audience_id}`,
+        `\u5355\u804a ${rows[0].audience_id}`,
+      ]);
+      // Display order is event time, but a delayed message can be recorded
+      // after a rename and carry the newer name while an earlier event time
+      // still holds the superseded one. Titles therefore follow the order
+      // names were observed (`arrival_rank`, `0` = most recently recorded);
+      // payloads without the field fall back to display order.
+      const observed = rows.reduce<{ rank: number; label: string } | undefined>((best, row) => {
+        const threadLabel = row.thread_label;
+        const rank = row.arrival_rank;
+        if (!threadLabel || placeholder.has(threadLabel) || typeof rank !== 'number') return best;
+        return best === undefined || rank < best.rank ? { rank, label: threadLabel } : best;
+      }, undefined);
+      let label = observed?.label;
+      let latest: string | undefined;
+      if (label === undefined) {
+        for (let index = rows.length - 1; index >= 0; index -= 1) {
+          const threadLabel = rows[index].thread_label;
+          if (!threadLabel) continue;
+          latest ??= threadLabel;
+          if (!placeholder.has(threadLabel)) {
+            label = threadLabel;
+            break;
+          }
+        }
+      }
+      label ??= latest;
       const shape = rows.find((row) => row.thread_shape)?.thread_shape;
       const audience: ThreadAudience = shape === 'one_to_one' ? 'one_to_one' : 'group';
       const inbound = rows.find((row) => row.direction === 'inbound');
