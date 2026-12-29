@@ -450,18 +450,13 @@ impl QqGatewaySession {
                 })?;
         let (envelope, replay) = match original {
             Some(original) => {
-                // A replayed envelope carries the label its own ingress wrote.
-                // Warming the cache from it keeps a resolved group name from
-                // regressing to the bare `群 <id>` placeholder when a restart
-                // left the in-memory cache cold; a fresh cached name, which
-                // may be newer after a rename, is left untouched.
-                if let Some(target) = &original.reply_target
-                    && target.kind == QQ_OFFICIAL_KIND_GROUP
-                    && self.group_names.get(&target.id).is_none()
-                    && let Some(name) = group_name_from_label(&target.label)
-                {
-                    self.group_names.insert(&target.id, name);
-                }
+                // A replayed envelope already carries the label its own
+                // ingress wrote, so it is used as it stands. It is never put
+                // back into the name cache: inserting it would renew the
+                // 20-minute freshness, and every expiry would then reload the
+                // same old name so `resolve` stopped calling `group_info`,
+                // hiding a later rename for as long as the group stayed
+                // active.
                 (original, true)
             }
             None => {
@@ -469,18 +464,25 @@ impl QqGatewaySession {
                 if let Some(target) = envelope.reply_target.as_mut()
                     && target.kind == QQ_OFFICIAL_KIND_GROUP
                 {
-                    // The same warm-up for a new message before `resolve`
-                    // runs: the newest persisted label for this conversation
-                    // is one indexed seek on `adapter_ingress_reply_target`,
-                    // so a cold cache or an API outage cannot demote the
-                    // label to the bare placeholder before recording.
-                    if self.group_names.get(&target.id).is_none()
-                        && let Ok(Some(label)) = self.ledger.latest_reply_label(&target.id, &target.kind)
-                        && let Some(name) = group_name_from_label(&label)
-                    {
-                        self.group_names.insert(&target.id, name);
-                    }
+                    // The newest persisted label for this conversation is one
+                    // indexed seek on `adapter_ingress_reply_target`. It is
+                    // only a fallback for a cold cache or an API outage, so it
+                    // is read and never inserted into the name cache: an
+                    // inserted name would stay fresh, and each expiry would
+                    // reload the same old label instead of letting `resolve`
+                    // refresh from `group_info` and discover a rename.
+                    let persisted = if self.group_names.get(&target.id).is_none() {
+                        self.ledger
+                            .latest_reply_label(&target.id, &target.kind)
+                            .ok()
+                            .flatten()
+                            .and_then(|label| group_name_from_label(&label))
+                    } else {
+                        None
+                    };
                     if let Some(name) = self.group_names.resolve(&self.api, &target.id).await {
+                        target.label = labeled_group_name(&name);
+                    } else if let Some(name) = persisted {
                         target.label = labeled_group_name(&name);
                     }
                 }
@@ -578,10 +580,10 @@ mod tests {
         .with_group_names(group_names)
     }
 
-    /// A replayed stored envelope carries its resolved label; the cold cache
-    /// must be warmed from it instead of leaving the group as a bare id.
+    /// A replayed stored envelope keeps the label its own ingress recorded,
+    /// and must not renew the name cache's freshness with it.
     #[tokio::test]
-    async fn replayed_group_envelope_warms_the_cold_name_cache() {
+    async fn replayed_group_envelope_keeps_its_stored_label_and_leaves_the_cache_cold() {
         let config = Arc::new(test_config());
         let ledger = test_ledger();
         let group_names = GroupNameCache::new();
@@ -595,14 +597,24 @@ mod tests {
         ledger.record(QQ_OFFICIAL_SOURCE, &stored, &frame).expect("record");
 
         session.handle_dispatch(&frame, None).await.expect("dispatch");
-        assert_eq!(group_names.get(GROUP).as_deref(), Some("户外徒步群"));
+        assert_eq!(group_names.get(GROUP).as_deref(), None);
+
+        // The replayed envelope is recorded with its own resolved label.
+        let events = ledger.unacked(0, 16).expect("unacked");
+        let recorded = events.iter()
+            .find(|event| event.envelope.message_id == "replay-msg-1")
+            .expect("replayed message was recorded");
+        assert_eq!(
+            recorded.envelope.reply_target.as_ref().expect("reply target").label,
+            labeled_group_name("户外徒步群"),
+        );
     }
 
-    /// A new message warms the cache from the conversation's latest persisted
-    /// label before `resolve`, so a cold cache or API outage cannot demote the
-    /// recorded label to the bare placeholder.
+    /// With the name API unreachable, a new group message falls back to the
+    /// conversation's latest persisted label instead of the bare placeholder,
+    /// and the cache stays cold so a later rename can still be discovered.
     #[tokio::test]
-    async fn new_group_message_warms_the_name_cache_from_the_latest_persisted_label() {
+    async fn new_group_message_falls_back_to_the_persisted_label_when_the_api_is_down() {
         let config = Arc::new(test_config());
         let ledger = test_ledger();
         let group_names = GroupNameCache::new();
@@ -614,10 +626,10 @@ mod tests {
         stored.reply_target.as_mut().expect("reply target").label = labeled_group_name("户外徒步群");
         ledger.record(QQ_OFFICIAL_SOURCE, &stored, &older).expect("record");
 
-        // The new, unknown message is served entirely from the warmed cache.
+        // The API endpoint is closed, so `resolve` finds no name.
         let frame = group_frame("new-msg-2", 43);
         session.handle_dispatch(&frame, None).await.expect("dispatch");
-        assert_eq!(group_names.get(GROUP).as_deref(), Some("户外徒步群"));
+        assert_eq!(group_names.get(GROUP).as_deref(), None);
 
         // The recorded event keeps the resolved label, not the bare id.
         let events = ledger.unacked(0, 16).expect("unacked");
