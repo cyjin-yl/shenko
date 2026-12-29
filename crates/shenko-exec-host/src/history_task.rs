@@ -966,17 +966,21 @@ fn message_source(message: &ChannelEnvelope, query: Option<&str>, body_hit: bool
         "occurred_at": message.occurred_at,
         "received_at": message.received_at,
     });
+    // A merged forward keeps its searchable text but the sender is only
+    // the messenger. Never infer this from a user-typed heading.
+    let forwarded = message.content.segments.iter().any(|part| part.kind == "merged_forward");
+    if forwarded {
+        source["forwarded"] = true.into();
+    }
     if let Some(query) = query {
-        // The raw row includes the staged projection and metadata too. Only
-        // locate literals in the original body and structured quote segments.
-        let quote_hit = message.content.segments.iter().any(|segment| {
+        let quote_hit = (forwarded && body_hit) || message.content.segments.iter().any(|segment| {
             segment.kind == "quote"
                 && segment
                     .text
                     .as_deref()
                     .is_some_and(|s| literal_offset(s, query).is_some())
         });
-        source["literal_match_in"] = match (body_hit, quote_hit) {
+        source["literal_match_in"] = match (body_hit && !forwarded, quote_hit) {
             (true, false) => "body",
             (false, true) => "quote",
             (true, true) => "body_and_quote",
@@ -1230,6 +1234,21 @@ mod tests {
         assert_eq!(crowded["channel_evidence"][0]["message_source"], *original);
         assert_eq!(crowded["channel_evidence_capped"], false);
         assert_eq!(read(true, vec![])?["channel_evidence"], json!([]));
+
+        payload["conversation"] = json!("group-private");
+        payload["message_id"] = json!("forward");
+        payload["content"] = json!({"text":"甲：red fox",
+            "segments":[{"kind":"merged_forward","text":"甲：red fox"}]});
+        append(&payload, "甲：red fox")?;
+        let phrase = r#""red fox""#;
+        let page = search(phrase)?;
+        let source = &page["events"][0]["message_source"];
+        assert_eq!(source["forwarded"], true);
+        assert_eq!(source["literal_match_in"], "quote");
+        assert_eq!(input_source(&payload, Some("red fox")).unwrap()["message_source"], *source);
+        let mut frozen = inspect.freeze(json!({"op":"search","query":phrase}), branch, agent)?;
+        frozen.origin_inputs = vec![json!({"message_source":{"conversation_ref":original["conversation_ref"]}})];
+        assert_eq!(inspect.query(&frozen)?.0["channel_evidence"][0]["message_source"], *source);
         drop(inspect);
         drop(handler);
         drop(store);

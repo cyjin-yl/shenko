@@ -189,8 +189,14 @@ pub fn classify(config: &QqOfficialConfig, raw: &Value) -> Option<ChannelEnvelop
     let mut segments: Vec<_> = quoted_text(&data).map(|quote| segment("quote", quote)).into_iter().collect();
     segments.extend(names.into_iter().map(|name| segment("mention", name)));
     let mut attachments = parse_attachments(&data);
-    attachments.extend(forwarded_images(&data, &mut text));
-    segments.push(segment("text", text.clone()));
+    // The entire type-102 payload is forwarded, including text-only records.
+    let body_kind = if integer_field(&data, "message_type") == Some(102) {
+        attachments.extend(forwarded_images(&mut text));
+        "merged_forward"
+    } else {
+        "text"
+    };
+    segments.push(segment(body_kind, text.clone()));
     if let Some(quoted) = data.get("msg_elements").and_then(|elements| elements.get(0)) {
         attachments.extend(parse_attachments(quoted).into_iter().filter(|item| item.kind == "image").map(|mut item| {
             item.attachment_id = format!("quote-{}", item.attachment_id);
@@ -396,10 +402,7 @@ const MEDIA_CDN: &str = "https://multimedia.nt.qq.com.cn/";
 /// a line `[附件1] 类型:图片 文件名:x.jpg … URL:https://…`. The signed
 /// addresses leave the text, and the images become ordinary attachments.
 /// Anybody can type such a line, so only the platform's own CDN counts.
-fn forwarded_images(data: &Value, text: &mut String) -> Vec<ChannelAttachment> {
-    if integer_field(data, "message_type") != Some(102) {
-        return vec![];
-    }
+fn forwarded_images(text: &mut String) -> Vec<ChannelAttachment> {
     let mut images = Vec::new();
     let lines: Vec<_> = text.lines().map(|line| {
         let Some((shown, url)) = line.split_once(" URL:").filter(|(shown, url)| {

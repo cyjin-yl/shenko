@@ -49,12 +49,17 @@ pub fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> Str
         (Some(target), None) => format!("[{who} · {}] ", target.label),
         (None, _) => format!("[{who}] "),
     };
+    // Keep the sender's own correction before a possibly long quotation
+    // so a bounded preview cannot show only the words being disputed.
+    if envelope.content.segments.iter().any(|part| part.kind == "merged_forward") {
+        text.push_str("（以下为合并转发，原发言人待核对）");
+    }
+    text.push_str(envelope.content.text.trim());
     if let Some(quote) = envelope.content.segments.iter().find(|segment| segment.kind == "quote")
         .and_then(|segment| segment.text.as_deref())
     {
         text.push_str(&format!("（引用的原话：「{quote}」）"));
     }
-    text.push_str(envelope.content.text.trim());
     if !envelope.attachments.is_empty() {
         text.push_str("（附 ");
         for (index, attachment) in envelope.attachments.iter().enumerate() {
