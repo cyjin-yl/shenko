@@ -84,6 +84,17 @@ async fn join_stopped_selection(selection: tokio::task::JoinHandle<Result<Select
     }
 }
 
+// The commit and the local permit queue already spend part of the
+// observation cadence. Only SQLite busy gets a full post-attempt backoff.
+fn renewal_wake(observed: Instant, attempted: Instant, finished: Instant, contention: Option<&anyhow::Error>) -> Instant {
+    let wake = match contention {
+        None => observed + Duration::from_secs(5),
+        Some(error) if error.is::<shenko_node::NodeBusy>() => attempted + Duration::from_millis(100),
+        Some(_) => finished + Duration::from_secs(1),
+    };
+    wake.min(observed + COMPONENT_RENEWAL_WINDOW)
+}
+
 fn spawn_heartbeat(
     mut node: Node,
     mut observed: Instant,
@@ -99,7 +110,8 @@ fn spawn_heartbeat(
         let mut next_warning = observed;
         while !stop.is_cancelled() {
             let deadline = observed + COMPONENT_RENEWAL_WINDOW;
-            ensure!(Instant::now() < deadline, "runtime observation renewal deadline elapsed");
+            let attempted = Instant::now();
+            ensure!(attempted < deadline, "runtime observation renewal deadline elapsed");
             let candidate = candidate.clone();
             let mut task = tokio::task::spawn_blocking(move || {
                 let _phase = shenko_store::timing::Phase::new("node.renew");
@@ -118,11 +130,11 @@ fn spawn_heartbeat(
             };
             let (connection, renewal) = joined.context("runtime observation task failed")?;
             node = connection;
-            let (pause, contention) = match renewal {
+            let contention = match renewal {
                 Ok(at) => {
                     ensure!(Instant::now() < deadline, "runtime observation renewal completed too late");
                     observed = at;
-                    (Duration::from_secs(5), None)
+                    None
                 }
                 Err(error) if shenko_node::node_contention(&error) && Instant::now() < deadline => {
                     if Instant::now() >= next_warning {
@@ -130,37 +142,20 @@ fn spawn_heartbeat(
                             "runtime observation met Node contention; retrying within its freshness window");
                         next_warning = Instant::now() + Duration::from_secs(1);
                     }
-                    // 安装锁只探测一次就返回，按秒重试会错过写入之间的空隙。
-                    // SQLite 已在 busy_timeout 内等待，仍按原间隔退避。
-                    let pause = if error.is::<shenko_node::NodeBusy>() {
-                        Duration::from_millis(100)
-                    } else {
-                        Duration::from_secs(1)
-                    };
-                    (pause, Some(error))
+                    Some(error)
                 }
                 Err(error) => return Err(error.context("runtime observation could not be renewed")),
             };
-            if let Some(error) = contention {
-                let wake = (Instant::now() + pause).min(observed + COMPONENT_RENEWAL_WINDOW);
+            let now = Instant::now();
+            let wake = renewal_wake(observed, attempted, now, contention.as_ref());
+            if wake > now {
                 tokio::select! {
                     _ = stop.cancelled() => break,
                     _ = tokio::time::sleep_until(wake.into()) => {},
                 }
-                if Instant::now() >= deadline {
-                    return Err(error.context("runtime observation could not be renewed before deadline"));
-                }
-            } else {
-                // A successful renewal's commit may itself be slow; never
-                // sleep into the deadline it just approached. Retry
-                // immediately with the remaining budget instead.
-                let next = Instant::now() + pause;
-                if next < observed + COMPONENT_RENEWAL_WINDOW {
-                    tokio::select! {
-                        _ = stop.cancelled() => break,
-                        _ = tokio::time::sleep_until(next.into()) => {},
-                    }
-                }
+            }
+            if let Some(error) = contention && Instant::now() >= deadline {
+                return Err(error.context("runtime observation could not be renewed before deadline"));
             }
         }
         Ok(())
