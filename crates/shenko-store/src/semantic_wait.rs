@@ -36,6 +36,22 @@ use crate::store::{Store, storage_error};
 /// The frozen contract of the handled semantic wait policy intent.
 pub const SEMANTIC_WAIT_CONTRACT: &str = "shenko.subject/semantic-wait/1";
 
+/// Deterministic replacement duration derived from a sealed active wait when
+/// the subject omits `max_wait_secs` on `semantic_wait(action="replace")`.
+///
+/// The Store still caps the replacement's deadline at `previous.deadline_at`,
+/// so inheriting the original configured duration preserves the remaining
+/// budget without ever extending the wait or depending on a drifting wall clock.
+pub fn inherited_replace_wait_secs(wait: &SemanticWait) -> u64 {
+    let original = wait
+        .deadline_at
+        .signed_duration_since(wait.started_at)
+        .num_seconds();
+    u64::try_from(original)
+        .unwrap_or(SemanticWait::MAX_WAIT_SECS)
+        .clamp(1, SemanticWait::MAX_WAIT_SECS)
+}
+
 /// Additive storage for semantic waits and their per step receipts.
 ///
 /// The wait rows are the durable history: a finished wait keeps its original
@@ -551,16 +567,22 @@ impl Store {
                 if sealed
                     .filter(|wait| matches!(wait.status, SemanticWaitStatus::Active))
                     .is_some()
+                    && !matches!(
+                        current.as_ref().map(|wait| &wait.status),
+                        Some(SemanticWaitStatus::Expired { .. })
+                    )
                 {
                     return Ok((
                         SemanticWaitOutcome::Rejected {
-                            reason: "the semantic wait observed in the sealed S0 context ended or expired during this request and is not restarted".into(),
+                            reason: "the semantic wait observed in the sealed S0 context ended during this request and is not restarted".into(),
                         },
                         None,
                     ));
                 }
-                // From here the subject saw that its last wait was over. A new
-                // one is a new decision, also in the same words.
+                // From here the subject saw that its last wait was over (or
+                // the prior wait naturally reached its deadline before S1
+                // committed). The expired record keeps its original terminal
+                // deadline, and the new start is a distinct decision.
                 let wait = self.start_semantic_wait(
                     head,
                     step,
@@ -577,6 +599,22 @@ impl Store {
                 Ok((SemanticWaitOutcome::Started, Some(wait)))
             }
             SemanticWaitChange::Continue { wait_id, wake_filter } => {
+                // If the targeted wait naturally reached its deadline while the
+                // step was in flight (or right at the S0 boundary), settle
+                // smoothly as Expired instead of rejecting the tool call. The
+                // wait stays terminal with its original deadline and is never
+                // renewed.
+                if let (Some(sealed_wait), Some(current_wait)) = (sealed, current.as_ref())
+                    && sealed_wait.wait_id == *wait_id
+                    && current_wait.wait_id == *wait_id
+                    && matches!(
+                        sealed_wait.status,
+                        SemanticWaitStatus::Active | SemanticWaitStatus::Expired { .. }
+                    )
+                    && matches!(current_wait.status, SemanticWaitStatus::Expired { .. })
+                {
+                    return Ok((SemanticWaitOutcome::Expired, None));
+                }
                 match self.check_wait_target(sealed, current, *wait_id) {
                     Err(outcome) => Ok((outcome, None)),
                     Ok(()) => {

@@ -2977,7 +2977,15 @@ fn prepare_context_inner(
     // historical event IDs in `[dispose]` and triggering CONTROL_PROTOCOL_INVALID.
     // deferred 事件回来时看起来与新输入相同。说明哪些以前见过；读取失败
     // 只会丢掉标记，不改变事件本身。
-    let event_ids: Vec<EntityId> = recovered.iter().map(|event| event.event_id).collect();
+    // Direct native tool results (context.notebook, bash, memory.query, etc.)
+    // are already delivered as native `tool_result` messages paired with their
+    // `tool_call` and settle automatically on S1 commit; do not advertise them
+    // as pending inbound events that require manual `dispose`.
+    let selectable_events: Vec<&InboxEvent> = recovered
+        .iter()
+        .filter(|event| !state.store.is_direct_native_tool_result(event))
+        .collect();
+    let event_ids: Vec<EntityId> = selectable_events.iter().map(|event| event.event_id).collect();
     let prior = if event_ids.is_empty() {
         Vec::new()
     } else {
@@ -2986,7 +2994,7 @@ fn prepare_context_inner(
             Vec::new()
         })
     };
-    prompt.text.push_str(&selectable_events_prompt(recovered.iter().map(|event| {
+    prompt.text.push_str(&selectable_events_prompt(selectable_events.iter().map(|event| {
         (
             event.event_id,
             prior.iter().find(|prior| prior.event_id == event.event_id),

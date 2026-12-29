@@ -6010,7 +6010,7 @@ pub(super) fn assert_native_result_retains(
             events: &input.events,
             store,
             source: &input.context.source,
-            wait: wait_id,
+            wait: input.semantic_wait.as_ref(),
         },
         false,
     )
@@ -9624,6 +9624,7 @@ fn an_unmentioned_input_is_recorded_as_not_acted_on() {
         &[event.clone(), other.clone()],
         &mut authored,
         None,
+        |_| false,
     );
     assert_eq!(dispositions.len(), 2);
     let undecided = dispositions
@@ -12603,7 +12604,7 @@ async fn semantic_wait_start_rejection_discloses_active_wait_details() {
     let ctx = crate::native_output::DecisionContext {
         child_only: &[],
         channels: &subject.channels,
-        wait: Some(active.wait_id),
+        wait: Some(&active),
         events: &sealed.events,
         store: &store,
         source: &sealed.context.source,
@@ -13097,4 +13098,371 @@ async fn obligation_branch_history_scoped_refusal_child_hints_and_cancel_cleanup
         !prompt_step4.contains(&cancel_intent.intent_id.to_string()),
         "settled cancel intent must not linger in projected prompt: {prompt_step4}"
     );
+}
+
+#[tokio::test]
+async fn direct_native_tool_result_auto_settles_without_manual_dispose_while_model_child_stays_visible()
+-> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let service = Arc::new(crate::NativeChildService::new(
+        store.clone(),
+        subject.head.software_generation.clone(),
+    ));
+    service.install(Arc::new(GatedHandler {
+        store: store.clone(),
+        started,
+        release,
+        hold_reconcile: false,
+    }))?;
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    let open = tokio_util::sync::CancellationToken::new();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+
+    // Step 1: subject invokes a direct native tool (`cognition.unit.read`).
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "[delegate:cognition.unit.read:1] {\"hold\":false}\n查询单元。",
+    )
+    .await;
+    let task_id = store.native_task_candidates_after(None, 8)?[0].1.task_id;
+    service.run_once().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while store.native_task_result(task_id).unwrap().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("direct native tool did not finish T2");
+    let t2 = store.native_task_result(task_id)?.context("direct T2")?;
+    let direct_event = store.inbox_event_original(agent, t2.result_id)?.context("direct inbox")?;
+    assert!(store.is_direct_native_tool_result(&direct_event));
+    // Succeeded direct native tool result must NOT wake a quiet subject.
+    assert!(
+        !store.quiet_subject_has_news(
+            agent,
+            &subject.head.branch_id,
+            0,
+            chrono::Utc::now() - chrono::Duration::seconds(5),
+        )?,
+        "succeeded direct native tool result must not falsely wake quiet=true"
+    );
+
+    // Step 2: S0 stages the tool_result into session_events, omits its event_id from
+    // `[本轮待处置事件]`, and S1 auto-acknowledges it without any manual `dispose` call.
+    execute_step(2, std::slice::from_ref(&direct_event), &mut subject, &cancelled).await?;
+    let frozen2 = super::frozen_input(&store, &subject.step)?;
+    let step_ctx2 = frozen2
+        .context
+        .payload_layout
+        .as_ref()
+        .unwrap()
+        .step_context(&frozen2.payload)
+        .unwrap();
+    assert!(
+        step_ctx2.contains(&crate::context_projection::selectable_events_prompt(
+            std::iter::empty()
+        )),
+        "direct native tool result must not be advertised in selectable events: {step_ctx2}"
+    );
+    assert!(
+        !step_ctx2.contains(&direct_event.event_id.to_string()),
+        "direct native tool event_id must not appear in [本轮待处置事件]: {step_ctx2}"
+    );
+    let body2 = chat_body("查完了。\n[end]", &[]);
+    record_result_with_response(&store, &mut subject, "查完了。\n[end]", &body2);
+    execute_step(2, &[], &mut subject, &open).await?.context("step 2 commits")?;
+    assert!(
+        store.event_disposition_commit(agent, direct_event.event_id)?.is_some(),
+        "direct native tool result must be terminally settled on S1 without manual dispose"
+    );
+    assert!(
+        store.pending_inbox_events(agent, 16)?.is_empty(),
+        "settled direct native tool result must not reappear in pending inbox"
+    );
+
+    // Contrast: a `model-child` dialogue event STILL wakes quiet subjects and appears in `[本轮待处置事件]`.
+    let child_dialogue = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::SystemEvent,
+        source: "model-child".into(),
+        payload: serde_json::json!({"kind": "child_question", "text": "需要确认下一步方案"}),
+        created_at: chrono::Utc::now(),
+    };
+    store.retain_inbox_event(agent, &child_dialogue)?;
+    assert!(store.quiet_subject_has_news(
+        agent,
+        &subject.head.branch_id,
+        0,
+        chrono::Utc::now() - chrono::Duration::seconds(5),
+    )?);
+    execute_step(3, std::slice::from_ref(&child_dialogue), &mut subject, &cancelled).await?;
+    let frozen3 = super::frozen_input(&store, &subject.step)?;
+    let step_ctx3 = frozen3
+        .context
+        .payload_layout
+        .as_ref()
+        .unwrap()
+        .step_context(&frozen3.payload)
+        .unwrap();
+    assert!(
+        step_ctx3.contains(&child_dialogue.event_id.to_string()),
+        "model-child dialogue event must stay visible in [本轮待处置事件]: {step_ctx3}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn semantic_wait_expired_start_midstep_continue_reason_and_replace_default_secs()
+-> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:1".into(),
+            "wait-ux-fixture".into(),
+        ),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let open = tokio_util::sync::CancellationToken::new();
+
+    // Step 1: start a 3-second wait.
+    commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "开始等待。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({"action": "start", "condition": "等待回复", "max_wait_secs": 3}),
+        )],
+    )
+    .await;
+    let first = store.semantic_wait(agent)?.expect("active wait");
+    assert!(first.is_active());
+
+    // Step 2: continue with optional `reason` is accepted.
+    let step2 = subject.step.step_id;
+    commit_tools(
+        &store,
+        &mut subject,
+        2,
+        &[],
+        "继续等。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({"action": "continue", "reason": "对方还没回", "quiet": false}),
+        )],
+    )
+    .await;
+    assert!(matches!(
+        store.semantic_wait_receipt(step2)?.expect("step 2 receipt").outcome,
+        SemanticWaitOutcome::Continued
+    ));
+
+    // Step 3: replace omitting `max_wait_secs` inherits duration without extending deadline.
+    let step3 = subject.step.step_id;
+    commit_tools(
+        &store,
+        &mut subject,
+        3,
+        &[],
+        "收窄条件。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({"action": "replace", "condition": "只等管理员确认", "reason": "收窄关注范围"}),
+        )],
+    )
+    .await;
+    assert!(matches!(
+        store.semantic_wait_receipt(step3)?.expect("step 3 receipt").outcome,
+        SemanticWaitOutcome::Replaced
+    ));
+    let replaced = store.semantic_wait(agent)?.expect("replaced wait");
+    assert_eq!(replaced.deadline_at, first.deadline_at);
+
+    // Step 4: S0 sees active wait, then deadline elapses before S1 commits `continue` ->
+    // settles smoothly as Expired (`is_error = false`, never revived).
+    execute_step(4, &[], &mut subject, &cancelled).await?;
+    let step4 = subject.step.step_id;
+    let body4 = chat_body(
+        "再等等。",
+        &[("semantic_wait", serde_json::json!({"action": "continue", "quiet": true}))],
+    );
+    record_result_with_response(&store, &mut subject, "再等等。", &body4);
+    std::thread::sleep(std::time::Duration::from_millis(3200));
+    execute_step(4, &[], &mut subject, &open).await?.expect("step 4 commits");
+    assert!(matches!(
+        store.semantic_wait_receipt(step4)?.expect("step 4 receipt").outcome,
+        SemanticWaitOutcome::Expired
+    ));
+    assert!(matches!(
+        store.semantic_wait(agent)?.expect("expired wait").status,
+        SemanticWaitStatus::Expired { .. }
+    ));
+    assert!(subject.quiet.is_none(), "expired wait must not enter quiet sleep");
+    let step4_tool = store
+        .session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?
+        .into_iter()
+        .filter(|e| e.event_type == "tool_result")
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.data).ok())
+        .find(|d| d["step_id"] == serde_json::json!(step4) && d["tool"] == "semantic_wait")
+        .expect("step 4 semantic_wait tool_result");
+    assert_eq!(step4_tool["is_error"], false, "mid-step expired continue must not be an error: {step4_tool}");
+
+    // Step 5: S0 sees just-expired wait, model still calls `continue` -> settles smoothly as Expired.
+    let step5 = subject.step.step_id;
+    commit_tools(
+        &store,
+        &mut subject,
+        5,
+        &[],
+        "继续。",
+        &[("semantic_wait", serde_json::json!({"action": "continue"}))],
+    )
+    .await;
+    assert!(matches!(
+        store.semantic_wait_receipt(step5)?.expect("step 5 receipt").outcome,
+        SemanticWaitOutcome::Expired
+    ));
+
+    // Step 6: S0 freezes a 2s active wait, deadline passes before S1 parses `action="start"` ->
+    // expired wait does NOT block `start`; new wait opens cleanly.
+    commit_tools(
+        &store,
+        &mut subject,
+        6,
+        &[],
+        "开短等待。",
+        &[("semantic_wait", serde_json::json!({"action": "start", "condition": "短等", "max_wait_secs": 2}))],
+    )
+    .await;
+    let short_wait = store.semantic_wait(agent)?.expect("short wait");
+    execute_step(7, &[], &mut subject, &cancelled).await?;
+    assert!(
+        super::frozen_input(&store, &subject.step)?
+            .semantic_wait
+            .as_ref()
+            .is_some_and(|w| w.is_active()),
+        "step 7 S0 must freeze the still-active short wait before mid-step expiry"
+    );
+    let step7 = subject.step.step_id;
+    let body7 = chat_body(
+        "开新等待。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({"action": "start", "condition": "新的等待目标", "max_wait_secs": 60}),
+        )],
+    );
+    record_result_with_response(&store, &mut subject, "开新等待。", &body7);
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    execute_step(7, &[], &mut subject, &open).await?.expect("step 7 commits");
+    assert!(matches!(
+        store.semantic_wait_receipt(step7)?.expect("step 7 receipt").outcome,
+        SemanticWaitOutcome::Started
+    ));
+    let newest = store.semantic_wait(agent)?.expect("new wait");
+    assert_ne!(newest.wait_id, short_wait.wait_id);
+    assert!(newest.is_active());
+    let prior_row = store.semantic_wait_by_id(short_wait.wait_id)?.expect("old wait retained");
+    assert!(matches!(prior_row.status, SemanticWaitStatus::Expired { .. }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispose_native_tool_resolves_short_prefix_and_rejects_ambiguous_or_missing()
+-> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:1".into(),
+            "dispose-prefix-fixture".into(),
+        ),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+
+    let mut e1 = message("第一条");
+    e1.event_id = "d60fa98d-1111-4111-8111-111111111111".parse().unwrap();
+    let mut e2 = message("第二条");
+    e2.event_id = "a1b2c3d4-2222-4222-8222-222222222222".parse().unwrap();
+    let mut e3 = message("第三条");
+    e3.event_id = "f0e1d2c3-3333-4333-8333-333333333333".parse().unwrap();
+    for ev in [&e1, &e2, &e3] {
+        store.retain_inbox_event(agent, ev)?;
+    }
+
+    // Step 1: single 8-char prefix in event_id + mixed prefix/full in event_ids commit full UUIDs.
+    commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[e1.clone(), e2.clone(), e3.clone()],
+        "已处理。",
+        &[
+            ("dispose", serde_json::json!({"event_id": "d60fa98d", "disposition": "acknowledged"})),
+            (
+                "dispose",
+                serde_json::json!({
+                    "event_ids": ["a1b2c3d4", e3.event_id.to_string()],
+                    "disposition": "ignored",
+                    "reason": "批量处理",
+                }),
+            ),
+        ],
+    )
+    .await;
+    for ev in [&e1, &e2, &e3] {
+        assert!(
+            store.event_disposition_commit(agent, ev.event_id)?.is_some(),
+            "full UUID {} must be committed from short prefix",
+            ev.event_id
+        );
+    }
+
+    // Step 2: ambiguous 8-char prefix & missing prefix both return ToolError listing conflicts.
+    let mut dup1 = message("碰撞一");
+    dup1.event_id = "cafe1234-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
+    let mut dup2 = message("碰撞二");
+    dup2.event_id = "cafe1234-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap();
+    store.retain_inbox_event(agent, &dup1)?;
+    store.retain_inbox_event(agent, &dup2)?;
+    let step2 = subject.step.step_id;
+    commit_tools(
+        &store,
+        &mut subject,
+        2,
+        &[dup1.clone(), dup2.clone()],
+        "尝试处置。",
+        &[
+            ("dispose", serde_json::json!({"event_id": "cafe1234", "disposition": "acknowledged"})),
+            ("dispose", serde_json::json!({"event_id": "99998888", "disposition": "ignored"})),
+        ],
+    )
+    .await;
+    let errors: Vec<serde_json::Value> = store
+        .session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?
+        .into_iter()
+        .filter(|e| e.event_type == "tool_result")
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.data).ok())
+        .filter(|d| d["step_id"] == serde_json::json!(step2) && d["tool"] == "dispose" && d["is_error"] == true)
+        .collect();
+    assert_eq!(errors.len(), 2, "expected 2 ToolErrors, got {errors:#?}");
+    assert!(errors.iter().any(|d| {
+        let text = d["text"].as_str().unwrap_or_default();
+        text.contains("歧义") && text.contains(&dup1.event_id.to_string()) && text.contains(&dup2.event_id.to_string())
+    }));
+    assert!(errors.iter().any(|d| d["text"].as_str().unwrap_or_default().contains("未匹配")));
+    Ok(())
 }

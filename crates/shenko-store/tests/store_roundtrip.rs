@@ -1340,7 +1340,7 @@ fn semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1() -> R
         .expect("exact receipt");
     assert!(matches!(
         receipt3.outcome,
-        SemanticWaitOutcome::Rejected { .. }
+        SemanticWaitOutcome::Expired
     ));
     let expired = store.semantic_wait(agent).unwrap().unwrap();
     assert!(matches!(expired.status, SemanticWaitStatus::Expired { .. }));
@@ -8218,5 +8218,101 @@ fn s1_prepare_falls_back_inside_the_transaction_after_repeated_stale_snapshots()
     assert_eq!(inserts.load(Ordering::SeqCst), 4,
         "each attempt must observe one concurrent commit before the in-transaction fallback");
     assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1);
+    Ok(())
+}
+
+#[test]
+fn direct_native_tool_results_do_not_wake_quiet_and_legacy_auto_deferred_are_filtered() -> Result<()> {
+    use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}};
+
+    let (dir, store, agent) = initialized_subject();
+    let (head, step) = store.load_subject(agent)?;
+    let since = chrono::Utc::now() - chrono::Duration::seconds(5);
+    assert!(!store.quiet_subject_has_news(agent, &head.branch_id, 0, since)?);
+
+    // 1. Direct native tool (context.notebook) succeeds -> does NOT wake quiet subject.
+    let mut direct_task = recovery_task(&store, agent, 1, false);
+    direct_task.kind = "context.notebook".into();
+    direct_task.memos.insert(shenko_store::child::NATIVE_INPUT.into(), serde_json::json!("object"));
+    let mut batch = WriteBatch::new();
+    batch.task_upserts.push(direct_task.clone());
+    store.commit(batch)?;
+    store.start_subject_dispatcher()?;
+    let claim = store.claim_native_task(direct_task.task_id, direct_task.implementation_ref, false)?
+        .context("direct native task claim")?;
+    let (operation, _) = native_t2_evidence(&store, &claim)?;
+    let direct_t2 = store.complete_native_task(&claim, &operation)?.context("direct T2")?;
+    let direct_event = store.inbox_event_original(agent, direct_t2.result_id)?.context("direct inbox")?;
+    assert!(store.is_direct_native_tool_result(&direct_event));
+    assert!(
+        store.pending_inbox_events(agent, 16)?.iter().any(|(id, _)| *id == direct_t2.result_id),
+        "fresh undisposed direct native tool result must remain selectable for tool_result delivery"
+    );
+    assert!(!store.quiet_subject_has_news(agent, &head.branch_id, 0, since)?,
+        "succeeded direct native tool result must not wake quiet subject");
+    let mentions_filter = shenko_types::subject::WakeFilter { mentions_only: true, ..Default::default() };
+    assert!(!store.quiet_subject_has_news_with_filter(agent, &head.branch_id, 0, since, Some(&mentions_filter))?);
+
+    // 2. Legacy auto-deferred direct native tool row in DB is excluded from pending_inbox_events.
+    {
+        let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+        conn.execute(
+            "INSERT INTO subject_event_dispositions(branch_id,event_id,step_id,disposition,commit_seq)
+             VALUES(?1,?2,?3,?4,1)",
+            rusqlite::params![
+                head.branch_id.0.to_string(),
+                direct_t2.result_id.to_string(),
+                step.step_id.to_string(),
+                serde_json::json!({
+                    "event_id": direct_t2.result_id,
+                    "disposition": "deferred",
+                    "reason": "本轮未明确处置；系统保留待复查，未推定主体决定忽略",
+                }).to_string(),
+            ],
+        )?;
+    }
+    let pending_ids: Vec<EntityId> = store.pending_inbox_events(agent, 16)?.into_iter().map(|(id, _)| id).collect();
+    assert!(!pending_ids.contains(&direct_t2.result_id),
+        "legacy auto-deferred direct native tool result must be filtered from pending inbox");
+
+    // 3. model.child T2 completion STILL wakes quiet subject and is NOT treated as a direct native tool.
+    let mut child_task = recovery_task(&store, agent, 2, false);
+    child_task.kind = shenko_store::external::MODEL_CHILD_KIND.into();
+    child_task.state = shenko_types::task::TaskState::Terminal {
+        outcome_ref: direct_t2.evidence_ref.clone(),
+    };
+    child_task.terminal_at = Some(chrono::Utc::now());
+    let mut batch = WriteBatch::new();
+    batch.task_upserts.push(child_task.clone());
+    store.commit(batch)?;
+    let mut child_t2 = direct_t2.clone();
+    child_t2.result_id = EntityId::new();
+    child_t2.task_id = child_task.task_id;
+    {
+        let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+        conn.execute(
+            "INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
+             VALUES(?1,?2,'task_result','native-child',0,?3)",
+            rusqlite::params![
+                child_t2.result_id.to_string(),
+                agent.to_string(),
+                serde_json::to_string(&child_t2)?,
+            ],
+        )?;
+    }
+    let child_event = store.inbox_event_original(agent, child_t2.result_id)?.context("model.child inbox")?;
+    assert!(!store.is_direct_native_tool_result(&child_event));
+    assert!(store.quiet_subject_has_news(agent, &head.branch_id, 0, since)?,
+        "model.child completion must still wake quiet subject");
+
+    // 4. model-child dialogue system_event is unaffected and never classified as direct tool result.
+    let dialogue = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::SystemEvent,
+        source: "model-child".into(),
+        payload: serde_json::json!({"kind":"child_question","text":"need confirmation"}),
+        created_at: chrono::Utc::now(),
+    };
+    assert!(!store.is_direct_native_tool_result(&dialogue));
     Ok(())
 }

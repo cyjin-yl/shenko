@@ -794,24 +794,37 @@ pub fn restore_inference_accounting(store: &Arc<shenko_store::Store>, agent_id: 
 /// disposition. The projection recognises it to tell the subject that a
 /// returning event was deferred by the system, not by the subject.
 pub(crate) const AUTO_DEFER_REASON: &str = "上一轮没来得及处理，先替你留着，不算忽略";
+pub(crate) const DIRECT_NATIVE_TOOL_RESULT_SETTLED_REASON: &str =
+    "直接原生工具回执已在本轮作为 tool_result 交付，自动完结";
 
 fn dispositions_for_events(
     events: &[InboxEvent],
     authored: &mut std::collections::HashMap<EntityId, EventDisposition>,
     auto_defer_review_after: Option<chrono::DateTime<chrono::Utc>>,
+    auto_acknowledge: impl Fn(&InboxEvent) -> bool,
 ) -> Vec<EventDisposition> {
     events
         .iter()
         .map(|event| {
-            authored
-                .remove(&event.event_id)
-                .unwrap_or(EventDisposition {
-                    event_id: event.event_id.clone(),
-                    disposition: Disposition::Deferred,
-                    reason: Some(AUTO_DEFER_REASON.to_string()),
-                    priority: None,
-                    review_after: auto_defer_review_after,
-                })
+            authored.remove(&event.event_id).unwrap_or_else(|| {
+                if auto_acknowledge(event) {
+                    EventDisposition {
+                        event_id: event.event_id,
+                        disposition: Disposition::Acknowledged,
+                        reason: Some(DIRECT_NATIVE_TOOL_RESULT_SETTLED_REASON.to_string()),
+                        priority: None,
+                        review_after: None,
+                    }
+                } else {
+                    EventDisposition {
+                        event_id: event.event_id,
+                        disposition: Disposition::Deferred,
+                        reason: Some(AUTO_DEFER_REASON.to_string()),
+                        priority: None,
+                        review_after: auto_defer_review_after,
+                    }
+                }
+            })
         })
         .collect()
 }
@@ -3499,7 +3512,7 @@ async fn execute_step_with_hooks(
                 .unwrap_or_default();
             crate::native_output::parse(step_id, outcome.result_ref.clone(), visible, &outcome, tools,
                 &crate::native_output::DecisionContext { channels: &state.channels, events: &input.events, store: &store,
-                    child_only: &child_only, source: &input.context.source, wait: input.semantic_wait.as_ref().filter(|wait| wait.is_active()).map(|wait| wait.wait_id) },
+                    child_only: &child_only, source: &input.context.source, wait: input.semantic_wait.as_ref() },
                 input.context.payload_layout.as_ref().is_some_and(|layout| layout.require_output_end))
                 .map(|mut output| { output.direct_input_ids.clone_from(&input.direct_input_ids); output })
         } else {
@@ -4097,7 +4110,12 @@ async fn execute_step_with_hooks(
     let mut event_dispositions = Vec::with_capacity(events.len());
     let mut skipped_prior_dispositions = 0usize;
     let subject_authored: std::collections::HashSet<EntityId> = authored.keys().copied().collect();
-    for disposition in dispositions_for_events(events, &mut authored, auto_defer_review_after) {
+    for disposition in dispositions_for_events(
+        events,
+        &mut authored,
+        auto_defer_review_after,
+        |event| store.is_direct_native_tool_result(event),
+    ) {
         if store
             .event_disposition_commit(state.agent_id, disposition.event_id)?
             .is_some()
@@ -5052,7 +5070,12 @@ mod output_budget_tests {
             },
         );
         let review_at = chrono::Utc::now() + chrono::Duration::seconds(20);
-        let out = dispositions_for_events(&[e1.clone(), e2.clone()], &mut authored, Some(review_at));
+        let out = dispositions_for_events(
+            &[e1.clone(), e2.clone()],
+            &mut authored,
+            Some(review_at),
+            |_| false,
+        );
         let auto = out.iter().find(|d| d.event_id == e1.event_id).unwrap();
         let explicit = out.iter().find(|d| d.event_id == e2.event_id).unwrap();
         assert_eq!(auto.disposition, Disposition::Deferred);
