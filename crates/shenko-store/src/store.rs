@@ -2313,16 +2313,36 @@ fn return_free_space(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// SQLite 升级日志模式所需的锁时可以绕过 busy handler。仅重试这一条
+/// 幂等 PRAGMA，所有尝试共用开库预算，不重放迁移或上层启动操作。
+pub(crate) fn enable_wal(conn: &Connection) -> Result<()> {
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        conn.busy_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Ok(()) => break,
+            Err(error) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() || !matches!(error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+                {
+                    return Err(error).context("enable SQLite WAL at database open");
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            }
+        }
+    }
+    conn.busy_timeout(TIMEOUT)?;
+    Ok(())
+}
+
 /// Apply required SQLite settings.
 pub fn configure_sqlite(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "
-        PRAGMA journal_mode=WAL;
-        PRAGMA synchronous=FULL;
-        PRAGMA foreign_keys=ON;
-        PRAGMA busy_timeout=5000;
-    ",
-    )?;
+    enable_wal(conn)?;
+    conn.execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
     Ok(())
 }
 
@@ -3180,6 +3200,37 @@ mod staged_inspection_tests {
 #[cfg(test)]
 mod read_view_tests {
     use super::*;
+
+    #[test]
+    fn opening_wal_retries_a_writer_and_preserves_the_busy_error_at_timeout() -> Result<()> {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("shenko.db");
+        let writer = Connection::open(&db)?;
+        writer.execute_batch("PRAGMA journal_mode=DELETE; CREATE TABLE held(x); BEGIN IMMEDIATE;")?;
+        let open = || Store::open(db.clone(), dir.path().join("cas"));
+        let started = Instant::now();
+        let error = open().err().context("held writer must prevent WAL transition")?;
+        assert_eq!(error.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()),
+            Some(rusqlite::ErrorCode::DatabaseBusy));
+        assert!(started.elapsed() >= Duration::from_secs(5));
+        assert!(writer.query_row("SELECT count(*) FROM sqlite_master WHERE name='ledger_identity'", [],
+            |row| row.get::<_, i64>(0))? == 0);
+
+        // 保持同一把写锁直到下一次开库，在短暂竞争后让切换和迁移完成。
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            writer.execute_batch("ROLLBACK")
+        });
+        let opened = open();
+        release.join().map_err(|_| anyhow::anyhow!("writer panicked"))??;
+        let store = opened?;
+        assert!(store.capabilities.wal_mode);
+        let timeout: i64 = store.ledger.conn.lock().query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        assert_eq!(timeout, 5000);
+        Ok(())
+    }
 
     #[test]
     fn display_reads_do_not_wait_for_the_writer_and_cannot_write() -> Result<()> {
