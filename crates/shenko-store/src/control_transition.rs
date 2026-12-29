@@ -2553,7 +2553,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path().join("upgrade.db"), dir.path().join("cas"))?;
         let conn = store.ledger.conn.lock();
-        conn.execute_batch("DROP INDEX inbox_authority_bound; DROP INDEX operations_unresolved")?;
+        conn.execute_batch("DROP INDEX inbox_authority_bound; DROP INDEX operations_unresolved;
+            DROP INDEX tasks_generation_yield")?;
         let agent = EntityId::new();
         conn.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
             INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
@@ -2567,7 +2568,7 @@ mod tests {
         crate::migrations::run_migrations(&conn)?;
         assert_ne!(physical, schema_fingerprint(&conn)?);
         let after = layouts(&conn)?;
-        for name in ["inbox_events", "operations"] {
+        for name in ["inbox_events", "operations", "tasks"] {
             assert_eq!(before[name], after[name]);
         }
         // Exercise the actual bound query. Scanning all 4096 sibling receipts

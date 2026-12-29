@@ -45,6 +45,7 @@ use shenko_store::{
     MEMORY_DOC_OP_REVISE, MEMORY_DOC_OP_SPLIT, Store, document_id_from_body,
     is_valid_document_path, validate_memory_document_payload,
 };
+use shenko_types::error::ShenkoError;
 use shenko_types::ids::EntityId;
 use shenko_types::object::Digest;
 
@@ -154,8 +155,7 @@ pub struct MemoryDocumentMigrationOutcome {
 pub struct MemoryDocumentStore {
     store: Arc<Store>,
     knowledge: Arc<GitKnowledgeStore>,
-    /// The position up to which every observation of a subject has its
-    /// admission. Admissions are never deleted, so the walk continues there.
+    /// 每个主体已经持久接纳或隔离的连续观察位置。
     admitted_through: parking_lot::Mutex<HashMap<EntityId, i64>>,
 }
 
@@ -227,7 +227,7 @@ impl MemoryDocumentStore {
     pub fn submit(&self, request: &MemoryDocumentChangeRequest) -> Result<MemoryDocumentAdmission> {
         ensure!(
             !request.changes.is_empty(),
-            "document change set is empty"
+            ShenkoError::conflict("document change set is empty")
         );
         // An operation that already holds a durable intent replays it before
         // anything is resolved again: the resolution, and the identities it
@@ -244,8 +244,7 @@ impl MemoryDocumentStore {
             if let Some(bytes) = &change.content {
                 ensure!(
                     std::str::from_utf8(bytes).is_ok(),
-                    "document candidate is not UTF-8 text: {}",
-                    change.path
+                    ShenkoError::conflict(format!("document candidate is not UTF-8 text: {}", change.path))
                 );
             }
         }
@@ -255,9 +254,9 @@ impl MemoryDocumentStore {
                 Some(bytes) => {
                     ensure!(
                         bytes.len() <= MAX_DOCUMENT_BYTES,
-                        "document candidate exceeds {} bytes: {}",
-                        MAX_DOCUMENT_BYTES,
-                        change.path
+                        ShenkoError::conflict(format!(
+                            "document candidate exceeds {MAX_DOCUMENT_BYTES} bytes: {}", change.path
+                        ))
                     );
                     Some(self.seal_candidate(&change.path, bytes)?)
                 }
@@ -315,7 +314,7 @@ impl MemoryDocumentStore {
                     .store
                     .memory_document_at_path(agent_id, &change.path)?
                     .ok_or_else(|| {
-                        anyhow!("document retirement names no current document: {}", change.path)
+                        ShenkoError::conflict(format!("document retirement names no current document: {}", change.path))
                     })?;
                 resolved.push(shenko_store::MemoryDocumentResolvedChange {
                     path: change.path.clone(),
@@ -346,17 +345,16 @@ impl MemoryDocumentStore {
                         // neighbour and committing before the ledger objects.
                         (Some(record), occupant) => {
                             if let Some(occupant) = occupant {
-                                anyhow::bail!(
-                                    "document path {} is held by another document {}",
-                                    change.path,
-                                    occupant.document_id
-                                );
+                                return Err(ShenkoError::conflict(format!(
+                                    "document path {} is held by another document {}", change.path, occupant.document_id
+                                )).into());
                             }
                             ensure!(
                                 removals.contains(&record.path.as_str()),
-                                "document identity {} also lives at {}: remove it in the same change set",
-                                record.document_id,
-                                record.path
+                                ShenkoError::conflict(format!(
+                                    "document identity {} also lives at {}: remove it in the same change set",
+                                    record.document_id, record.path
+                                ))
                             );
                             (
                                 record.document_id,
@@ -366,11 +364,9 @@ impl MemoryDocumentStore {
                             )
                         }
                         (None, Some(occupant)) => {
-                            return Err(anyhow!(
-                                "document path {} is held by another document {}",
-                                change.path,
-                                occupant.document_id
-                            ));
+                            return Err(ShenkoError::conflict(format!(
+                                "document path {} is held by another document {}", change.path, occupant.document_id
+                            )).into());
                         }
                         (None, None) => (id, 0, None, None),
                     }
@@ -395,8 +391,7 @@ impl MemoryDocumentStore {
             };
             ensure!(
                 !identities.contains(&document_id),
-                "change set claims document identity {} twice",
-                document_id
+                ShenkoError::conflict(format!("change set claims document identity {document_id} twice"))
             );
             identities.push(document_id);
             let final_bytes = with_document_id(bytes, document_id);
@@ -1043,7 +1038,7 @@ impl MemoryDocumentStore {
     /// the observation, so a restart replays the same admission instead of
     /// admitting the same bytes twice.
     ///
-    /// Returns `None` when no observation is retained.
+    /// 本轮没有发布回执时返回 `None`，未处理的候选留待下一轮。
     pub fn admit_observation(
         &self,
         agent_id: EntityId,
@@ -1054,55 +1049,74 @@ impl MemoryDocumentStore {
             !provenance.trim().is_empty(),
             "an admission must name the operation that performs it"
         );
-        // An observation whose admission already exists is evidence rather
-        // than new work: without that check the same published observation
-        // would be replayed forever and a later one would never be admitted.
-        // The retained set is walked to its end, so a first page of
-        // already-admitted observations cannot starve the observation behind
-        // it. The first walk of a process looks up every admission; later
-        // walks continue behind the last one in an unbroken admitted run.
-        const ADMISSION_PAGE: usize = 1024;
-        let mut positions = self.admitted_through.lock();
-        let through = positions.entry(agent_id).or_insert(0);
-        let admissible = 'walk: loop {
-            let page = self.store.memory_document_candidates_after(agent_id, *through, ADMISSION_PAGE)?;
-            if page.is_empty() { return Ok(None) }
+        // 已有接纳记录的观察只作证据。每轮限制新接纳尝试数，长串坏观察
+        // 分轮处理，只有持久化了接纳或失败的记录才能推进游标。
+        let mut through = *self.admitted_through.lock().entry(agent_id).or_default();
+        let mut attempts = 0;
+        let receipt = 'walk: loop {
+            let page = self.store.memory_document_candidates_after(agent_id, through, 1024)?;
+            if page.is_empty() { break None }
             for (position, id) in page {
-                if self.store.memory_document_intent(admission_operation(id))?.is_none() {
-                    break 'walk id;
+                let operation = admission_operation(id);
+                if self.store.memory_document_intent(operation)?.is_some() {
+                    through = position;
+                    continue;
                 }
-                *through = position;
+                if attempts == 64 { break 'walk None }
+                attempts += 1;
+                match self.submit_observation(id, agent_id, branch_id, provenance) {
+                    Ok(MemoryDocumentAdmission::Accepted { .. } | MemoryDocumentAdmission::Replayed(_)) => {
+                        // Git 可能已经提交，出错时保留已接纳操作供原有恢复路径核对。
+                        if let MemoryDocumentPublishOutcome::Committed(receipt)
+                            | MemoryDocumentPublishOutcome::Replayed(receipt) = self.publish(operation)?
+                        {
+                            through = position;
+                            break 'walk Some(receipt);
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        // 数据库写入、授权或封存失败不能作为候选本身无效的证据。
+                        if !matches!(error.downcast_ref::<ShenkoError>(),
+                            Some(ShenkoError::Conflict(_))
+                        ) {
+                            return Err(error);
+                        }
+                        let reason = format!("memory observation admission failed: {error:#}");
+                        if self.store.fail_memory_document_candidate(id, &reason)? {
+                            tracing::warn!(observation = %id, %reason, "memory observation quarantined");
+                        }
+                    }
+                }
+                through = position;
             }
         };
-        drop(positions);
-        let candidate = self
-            .store
-            .memory_document_intent(admissible)?
+        let mut positions = self.admitted_through.lock();
+        let cursor = positions.entry(agent_id).or_default();
+        *cursor = (*cursor).max(through);
+        Ok(receipt)
+    }
+
+    fn submit_observation(
+        &self,
+        id: EntityId,
+        agent_id: EntityId,
+        branch_id: EntityId,
+        provenance: &str,
+    ) -> Result<MemoryDocumentAdmission> {
+        let candidate = self.store.memory_document_intent(id).map_err(|error| match error {
+            ShenkoError::Serde(source) => ShenkoError::conflict(format!("invalid observation: {source}")),
+            other => other,
+        })?
             .context("the retained observation has no record")?;
+        validate_memory_document_payload(&candidate.payload)?;
         let mut request = self.request_from_intent(&candidate)?;
-        let operation_id = admission_operation(candidate.operation_id);
-        request.operation_id = operation_id;
+        request.operation_id = admission_operation(id);
         request.agent_id = agent_id;
         request.branch_id = branch_id;
-        request.provenance = Some(format!("{provenance}:{}", candidate.operation_id));
-        request.summary = format!(
-            "admitted subject memory observation {}",
-            candidate.operation_id
-        );
-        // A restart replays this same admission, so publishing it again is the
-        // receipt replay the durable chain already holds.
-        let admission = self.submit(&request)?;
-        if !matches!(
-            admission,
-            MemoryDocumentAdmission::Accepted { .. } | MemoryDocumentAdmission::Replayed(_)
-        ) {
-            return Ok(None);
-        }
-        match self.publish(operation_id)? {
-            MemoryDocumentPublishOutcome::Committed(receipt)
-            | MemoryDocumentPublishOutcome::Replayed(receipt) => Ok(Some(receipt)),
-            _ => Ok(None),
-        }
+        request.provenance = Some(format!("{provenance}:{id}"));
+        request.summary = format!("admitted subject memory observation {id}");
+        self.submit(&request)
     }
 
     /// The sealed bytes of one optional content digest.
@@ -1161,9 +1175,7 @@ impl MemoryDocumentStore {
         for change in &intent.payload.changes {
             let content = match &change.content_digest {
                 Some(digest) => Some(
-                    self.store
-                        .cas
-                        .read_object(&Digest(digest.clone()))
+                    self.store.cas.read_verified_candidate(&Digest(digest.clone()), MAX_DOCUMENT_BYTES)
                         .context("read admitted document candidate")?,
                 ),
                 None => None,
@@ -1456,7 +1468,7 @@ impl MemoryDocumentStore {
             .store
             .cas
             .seal_object(bytes, DOCUMENT_MEDIA_TYPE, DOCUMENT_NAMESPACE, DOCUMENT_CODEC, DOCUMENT_CODEC_MAJOR)
-            .map_err(|error| anyhow!("seal document candidate {path}: {error}"))?;
+            .with_context(|| format!("seal document candidate {path}"))?;
         Ok(sealed.object.digest.to_string())
     }
 

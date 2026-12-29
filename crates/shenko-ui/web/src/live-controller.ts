@@ -1080,7 +1080,7 @@ class LiveController implements ProjectionController {
           request_id: requestId,
         });
       } else if (op === 'rollback') {
-        const source = work.revisions?.filter((entry) => entry !== revision).at(-1);
+        const source = work.revisions?.filter((entry) => entry < revision).at(-1);
         if (source === undefined) {
           this.state.display.notice = m('work.noOlderRevision');
           this.emit();
@@ -1088,6 +1088,7 @@ class LiveController implements ProjectionController {
         }
         await this.api.post(`/playground/${artifactId}/rollback`, {
           revision: source,
+          expected_revision: revision,
           request_id: requestId,
         });
       } else {

@@ -153,7 +153,7 @@ fn pending(store: &Store, agent: EntityId, owner: Option<EntityId>) -> Result<(T
 /// it does not replace authority with a mock. BeforeNativeArmOrder reproduces
 /// a sibling claim after the arm's Store preparation but before its choice.
 #[derive(Clone, Copy)]
-enum PausePoint { BeforeNativeArmOrder(EntityId), AfterSubjectArmOrder, AfterDispatchOrder, LocalPark(EntityId), AfterOrder, AfterAcquire }
+enum PausePoint { BeforeNativeArmOrder(EntityId), BeforeNativeCompletionOrder(EntityId), AfterSubjectArmOrder, AfterDispatchOrder, LocalPark(EntityId), AfterOrder, AfterAcquire }
 struct PauseAuthority {
     inner: Arc<RuntimeAuthority>,
     point: PausePoint,
@@ -177,6 +177,14 @@ impl CommitAuthorityProvider for PauseAuthority {
             && admission.conflict_key.starts_with(&format!("task/{task}/operation/"))
         {
             self.pause()?;
+        }
+        if let PausePoint::BeforeNativeCompletionOrder(task) = self.point
+            && admission.conflict_key.starts_with(&format!("task/{task}/complete/"))
+        {
+            self.reached.send(()).map_err(|error| ShenkoError::other(error.to_string()))?;
+            // Bound the wait if a regression holds a Store lock across prepare.
+            self.release.lock().recv_timeout(Duration::from_secs(30))
+                .map_err(|error| ShenkoError::other(error.to_string()))?;
         }
         let grant = self.inner.prepare(admission)?;
         if matches!(self.point, PausePoint::AfterDispatchOrder) && grant.is_some()
@@ -660,6 +668,75 @@ fn arm_only_first_claim_survives_sibling_claim_before_ordering() -> Result<()> {
     assert_eq!(serde_json::to_value(store.external_task(sibling)?)?, serde_json::to_value(cancelled)?);
     assert!(store.external_operation(sibling_claim.operation_id).is_err());
     assert!(store.external_operation_attempts(sibling_claim.operation_id)?.is_empty());
+    Ok(())
+}
+
+// #316：A 的 T2 已封存，B 在同一主体下从首次 claim 一直走到结果落库，最后才让 Node 排序 A。
+#[test]
+fn prepared_native_completion_survives_a_sibling_claim_dispatch_and_completion() -> Result<()> {
+    use shenko_store::child::NativeDispatchTransition::Won;
+
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let authority = runtime(&fixture.0, &store)?;
+    let [a, b] = std::array::from_fn(|_| EntityId::new());
+    let (_, implementation) = prepare_native_tasks(&store, agent, &[a, b])?;
+    let head = store.load_subject(agent)?.0;
+    // 另外覆盖独立 dispatch 的生产预算，已有大历史用例走的是与 T1 成对的 dispatch。
+    let db = rusqlite::Connection::open(fixture.0.join("shenko.db"))?;
+    db.execute_batch("CREATE TABLE native_history(id INTEGER PRIMARY KEY, payload BLOB);
+        INSERT INTO native_history VALUES(1, zeroblob(129*1024*1024));")?;
+    let execute = |task| -> Result<_> {
+        let claim = store.claim_native_task(task, implementation.clone(), false)?.context("缺少首次 claim")?;
+        let (op, attempt) = crate::recovery_integration_tests::arm_simulated_native_operation(
+            &store, &claim, implementation.clone(), "fixture.native.arm")?;
+        assert_eq!(store.commit_native_dispatch(&claim.invocation, op.operation_id, attempt.attempt_id)?, Won);
+        Ok((claim, fixture_success(&store, &op, &attempt)?, attempt.attempt_id))
+    };
+    let first = execute(a)?;
+    let (entered, release) = pausing(&store, authority.clone(), PausePoint::BeforeNativeCompletionOrder(a))?;
+    let (prepared, first_result, second, second_result) = std::thread::scope(|scope| -> Result<_> {
+        let completing = scope.spawn(|| store.complete_native_task(&first.0, &first.1));
+        entered.recv_timeout(Duration::from_secs(30))?;
+        let frozen: String = db.query_row(
+            "SELECT admission FROM control_prepared_transitions WHERE json_extract(admission,'$.conflict_key') LIKE ?1",
+            [format!("task/{a}/complete/%")], |row| row.get(0))?;
+        let prepared: CommitAdmission = serde_json::from_str(&frozen)?;
+        let second = execute(b)?;
+        let result = store.complete_native_task(&second.0, &second.1)?.context("B 未完成")?;
+        assert!(store.native_task_result(a)?.is_none());
+        assert!(!store.control_admission_applied_here(&prepared)?);
+        release.send(())?;
+        drop(release);
+        let first_result = completing.join().expect("A 的 T2 线程异常")?.context("A 未完成")?;
+        Ok((prepared, first_result, second, result))
+    })?;
+
+    let grants = crate::node_sync::open_node(&fixture.0, &store)?.committed_admissions(0)?;
+    let index = |task| grants.iter().position(|g| g.admission.conflict_key.starts_with(&format!("task/{task}/complete/")))
+        .context("缺少 Node 的 T2 排序记录");
+    let a_index = index(a)?;
+    let b_index = index(b)?;
+    assert!(b_index < a_index);
+    assert_eq!(grants[a_index].admission, prepared);
+    assert!(store.control_admission_applied_here(&prepared)?);
+    assert!(store.control_admission_applied_here(&grants[b_index].admission)?);
+    assert!(authority.recovery_required().is_none() && !authority.cancel.is_cancelled());
+    assert_eq!(store.load_subject(agent)?.0.branch_id, head.branch_id);
+    assert!(store.pending_control_reconciliations(agent)?.is_empty());
+    let watermark = store.current_commit_seq()?;
+    for ((claim, operation, attempt), result) in [(first, first_result), (second, second_result)] {
+        assert!(store.external_task(claim.task.task_id)?.is_terminal());
+        assert_eq!(store.complete_native_task(&claim, &operation)?, Some(result));
+        let attempts = store.external_operation_attempts(claim.operation_id)?;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].attempt_id, attempt);
+        let evidence = store.external_operation_evidence(claim.operation_id)?;
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(attempts[0].final_receipt_id, Some(evidence[0].receipt_id));
+    }
+    assert_eq!(store.current_commit_seq()?, watermark);
+    assert!(db.query_row("SELECT payload=zeroblob(129*1024*1024) FROM native_history WHERE id=1",
+        [], |row| row.get::<_, bool>(0))?);
     Ok(())
 }
 

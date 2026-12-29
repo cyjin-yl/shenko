@@ -649,12 +649,18 @@ test('opening an HTML work reads its raw content and reveals its revision-bound 
   const olderCandidate = `blake3:${'a'.repeat(64)}`;
   const latestCandidate = `blake3:${'b'.repeat(64)}`;
   const published = [];
+  const rollbacks = [];
   const json = (value) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
   globalThis.fetch = async (path, options) => {
     if (path === '/api/self') return json({ subject_id: 'fixture-subject' });
     if (path === '/api/playground') return json({ available: true, artifacts: [work], roots: [[artifactId, '/owned/work/root', 'blake3:root-identity']] });
     if (path === `/playground/${artifactId}/manifest`) return json({ record: { title: work.title, record_revision: 9, candidate_manifest_refs: [{ digest: olderCandidate }, { digest: latestCandidate }] } });
-    if (path === `/playground/${artifactId}/versions`) return json({ ok: true, revisions: [1, 4] });
+    // 版本列表读到新修订时，面板内容仍停在 r4。
+    if (path === `/playground/${artifactId}/versions`) return json({ ok: true, revisions: [1, 4, 5] });
+    if (path === `/playground/${artifactId}/rollback`) {
+      rollbacks.push(JSON.parse(options.body));
+      return json({ ok: true });
+    }
     if (path === `/playground/${artifactId}`) return new Response(html, { headers: { 'Content-Type': 'text/html', 'X-Artifact-Revision': '4' } });
     if (path === `/playground/${artifactId}/publish`) {
       published.push(JSON.parse(options.body));
@@ -671,7 +677,7 @@ test('opening an HTML work reads its raw content and reveals its revision-bound 
   const panel = controller.projection().nodes.find((node) => node.node_id === 'context');
   assert.equal(panel.props.work?.content, html);
   assert.equal(panel.props.work?.revision, 4);
-  assert.deepEqual(panel.props.work?.revisions, [1, 4]);
+  assert.deepEqual(panel.props.work?.revisions, [1, 4, 5]);
   assert.equal(panel.props.work_error, false);
   assert.equal(panel.props.open, true);
   const playground = controller.projection().nodes.find((node) => node.props.playground)?.props.playground;
@@ -679,6 +685,13 @@ test('opening an HTML work reads its raw content and reveals its revision-bound 
   intent(controller, 'context', `work.publish.${artifactId}`);
   await setImmediate();
   assert.deepEqual(published.map(({ manifest_digest, revision }) => ({ manifest_digest, revision })), [{ manifest_digest: latestCandidate, revision: 4 }]);
+  intent(controller, 'context', `work.rollback.${artifactId}`);
+  intent(controller, 'context', `work.rollback.${artifactId}`);
+  await setImmediate();
+  assert.equal(rollbacks.length, 2);
+  assert.ok(rollbacks[0].request_id);
+  assert.deepEqual(rollbacks[0], { revision: 1, expected_revision: 4, request_id: rollbacks[0].request_id });
+  assert.deepEqual(rollbacks[1], rollbacks[0]);
 });
 
 function historicalInput(seq, stepId) {
