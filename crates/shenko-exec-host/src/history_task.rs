@@ -420,28 +420,9 @@ impl HistoryHandler {
                 request,
                 through,
                 origin,
-            } => {
-                let (mut page, outcome) = request.query(&self.store, *agent_id, frozen.session_id, *through, *origin)?;
-                if matches!(request, InspectInput::Search { .. }) {
-                    // A supplemental result must never bring another room's
-                    // words into an unrelated question. An ambiguous origin
-                    // cannot identify the audience. Explicit raw reads keep
-                    // their original branch, time and access checks.
-                    let inputs = &frozen.origin_inputs;
-                    let room = inputs.first()
-                        .and_then(|v| v["message_source"]["conversation_ref"].as_str())
-                        .filter(|id| inputs.iter().all(|v| v["message_source"]["conversation_ref"] == *id));
-                    if let Some(rows) = page["channel_evidence"].as_array_mut() {
-                        rows.retain(|row| room.is_some_and(|id| row["message_source"]["conversation_ref"] == id)
-                            && !inputs.iter().any(|v| v["message_source"]["message_ref"].is_string()
-                                && v["message_source"]["message_ref"] == row["message_source"]["message_ref"]));
-                    }
-                    page["channel_evidence_scope"] = if room.is_some() { "origin_conversation_only" }
-                        else { "origin_conversation_unknown" }.into();
-                    page["origin_inputs"] = json!(frozen.origin_inputs);
-                }
-                Ok((page, outcome))
-            }
+            } => request.query(
+                &self.store, *agent_id, frozen.session_id, *through, *origin, &frozen.origin_inputs,
+            ),
             FrozenQuery::Obligations {
                 agent_id,
                 after,
@@ -1175,7 +1156,7 @@ mod tests {
             "segments":[{"kind":"quote","text":"今天的暗号是蓝莓星球"},{"kind":"text","text":"收到"}]
         });
         append(&payload, "（引用的原话：「今天的暗号是蓝莓星球」）收到")?;
-        let handler = HistoryHandler::new(store);
+        let handler = HistoryHandler::new(store.clone());
         let search = |term: &str| -> Result<Value> {
             let request = handler.freeze(json!({"op":"search","query":term}), branch, agent)?;
             Ok(handler.query(&request)?.0)
@@ -1217,12 +1198,43 @@ mod tests {
         assert_eq!(evidence["channel_evidence"][0]["message_source"], *quote);
         assert_eq!(evidence["channel_evidence"][1]["message_source"], *original);
         assert_eq!(read(false, vec![here.clone()])?["channel_evidence"], json!([]));
+        // Six newer matches by an identically named speaker in another room
+        // must not consume the result slots for this room, even at limit=1.
+        payload["conversation"] = json!("other-group");
+        payload["content"] = json!({"text":"今天的暗号是蓝莓星球"});
+        for n in 0..6 {
+            payload["message_id"] = json!(format!("other-{n}"));
+            append(&payload, "今天的暗号是蓝莓星球")?;
+        }
+        let mut first = inspect.freeze(json!({"op":"search","query":"蓝莓星球","limit":1}), branch, agent)?;
+        first.origin_inputs = vec![here.clone()];
+        let page = inspect.query(&first)?.0;
+        assert_eq!(page["channel_evidence"].as_array().unwrap().len(), 1);
+        assert_eq!(page["channel_evidence"][0]["message_source"], *quote);
+        first.origin_inputs[0]["message_source"]["message_ref"] = quote["message_ref"].clone();
+        let page = inspect.query(&first)?.0;
+        assert_eq!(page["channel_evidence"][0]["message_source"], *original);
+        assert_eq!(read(true, vec![here.clone()])?["channel_evidence"], evidence["channel_evidence"]);
         for inputs in [vec![], vec![elsewhere.clone()], vec![here, elsewhere]] {
             let page = read(true, inputs)?;
             assert_eq!(page["channel_evidence"], json!([]));
             assert!(!page.to_string().contains("同名成员"));
         }
+        // A full raw page from other rooms can be skipped without increasing
+        // the scan budget or disclosing those rooms' messages.
+        for n in 6..16 {
+            payload["message_id"] = json!(format!("other-{n}"));
+            append(&payload, "今天的暗号是蓝莓星球")?;
+        }
+        let crowded = read(true, first.origin_inputs.clone())?;
+        assert_eq!(crowded["channel_evidence"], json!([]));
+        let cursor = crowded["channel_evidence_next_before_seq"].as_i64().unwrap();
+        let mut next = inspect.freeze(json!({"op":"search","query":"蓝莓星球","before_seq":cursor}), branch, agent)?;
+        next.origin_inputs = first.origin_inputs;
+        assert_eq!(inspect.query(&next)?.0["channel_evidence"][0]["message_source"], *original);
+        drop(inspect);
         drop(handler);
+        drop(store);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }
@@ -2006,7 +2018,7 @@ mod tests {
             include_reasoning: None, include_tool_args: Some(false), include_user_messages: Some(true),
             before_seq: None, after_seq: None,
         };
-        let (page, outcome) = inherited.query(&store, agent, child_session, i64::MAX, None)?;
+        let (page, outcome) = inherited.query(&store, agent, child_session, i64::MAX, None, &[])?;
         assert_eq!(outcome, OperationOutcome::Succeeded);
         assert_eq!(page["matches"].as_array().unwrap().len(), 1, "继承输入必须能搜到：{page}");
         assert_eq!(page["matches"][0]["step_id"], json!(child_step.step_id));
@@ -2017,7 +2029,7 @@ mod tests {
             include_reasoning: Some(false), include_tool_args: Some(false), include_user_messages: Some(true),
             before_seq: None, after_seq: None,
         };
-        let (page, _) = post_fork.query(&store, agent, child_session, i64::MAX, None)?;
+        let (page, _) = post_fork.query(&store, agent, child_session, i64::MAX, None, &[])?;
         assert_eq!(page["matches"], json!([]), "分叉后父分支新消息对子分支不可见：{page}");
 
         let first_seq: i64 = rusqlite::Connection::open(dir.join("shenko.db"))?.query_row(
@@ -2032,10 +2044,10 @@ mod tests {
         let nav_before = crate::history_inspect_task::InspectInput::Step {
             step_id: Some(child_step.step_id), event_id: None, seq: None, reasoning_offset: 0,
         };
-        let (before_detail, _) = nav_before.query(&store, agent, child_session, second_seq - 1, None)?;
+        let (before_detail, _) = nav_before.query(&store, agent, child_session, second_seq - 1, None, &[])?;
         assert_eq!(before_detail["status"], "ok");
         assert_eq!(before_detail["navigation"]["next_step_id"], Value::Null, "封存后提交的下一步不得进入旧 through 导航");
-        let (after_detail, _) = nav_before.query(&store, agent, child_session, second_seq, None)?;
+        let (after_detail, _) = nav_before.query(&store, agent, child_session, second_seq, None, &[])?;
         assert_ne!(after_detail["navigation"]["next_step_id"], Value::Null);
         let _ = parent_head;
         drop(store);
