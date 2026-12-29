@@ -344,7 +344,7 @@ async fn reopen_reconciles_spool_from_committed_subject_disposition() -> Result<
         .context("historical inbox event was not classified")?;
     assert_eq!(historical.actor.own_account, None);
     assert_eq!(serde_json::to_value(&historical)?, inbox_event.payload);
-    assert!(plugin.staged_text(&historical).contains("是否本账号发出未记录"));
+    assert!(plugin.staged_text(&historical).contains("不确定是不是自己发的"));
     let newly_classified = plugin.classify(&inbox_event.source, &received.raw)
         .context("original wire event was not classified")?;
     assert_eq!(newly_classified.actor.own_account, Some(true));

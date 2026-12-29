@@ -29,7 +29,7 @@ mod native_history;
 /// The user turn the product adds when a step has no external event. It keeps
 /// the thought loop going without inventing an instruction, and behavior
 /// evaluation samples this exact sentence.
-pub const IDLE_CONTINUATION_PROMPT: &str = "[运行时连续思考提示；不是新外部消息] 继续。";
+pub const IDLE_CONTINUATION_PROMPT: &str = "[此刻没有新消息，你可以接着想自己的事]";
 
 /// Project advertised limits into the input budget left after output is reserved.
 /// Unknown provider context stays unknown; callers reject an exhausted budget.

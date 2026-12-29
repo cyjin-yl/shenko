@@ -512,12 +512,12 @@ pub struct SubjectContextRef {
 pub fn control_rejection_feedback(rejection: &ControlOutputRejection) -> String {
     let continuation = if rejection.schema_version == 3 && rejection.correction.as_ref().is_some_and(|disposition|
         matches!(disposition.replacement, shenko_types::subject::ControlOutputReplacement::ReselectInput { .. })) {
-        "固定输入的纠错已结束，下一步重新选择包括新交互在内的待处理输入；旧输入、原始输出和本反馈仍完整保留。请依据当前事实重新决定，任何动作都须重新明确提出。"
+        "这一轮的纠错先到这里，下一步会把新消息一起拿进来重新看；刚才的输入、原输出和这段提醒都会原样留着。请看眼下最新情况重新决定，真要做什么动作再明确提出来。"
     } else {
-        "请依据原输入纠正完整结果，不要重用旧语法；示例放入引用或代码块。"
+        "请对照原消息改好完整结果，别用旧格式；如果是举例或演示，放到引用块或代码块里。"
     };
     format!(
-        "运行时控制协议拒绝：{} {}。此结果的全部动作均未接纳，输入事件仍待处理。{}",
+        "刚才那轮格式或参数有误，没有执行（{} {}），所有动作都没生效，消息也还在等你处理。{}",
         rejection.error.code, rejection.error.details, continuation,
     )
 }
@@ -2476,7 +2476,7 @@ pub(crate) fn recent_reply_in_chat_hint_on(
                 "chat_id": chat_id,
                 "minutes_ago": minutes_ago,
                 "preview": preview,
-                "note": "你在 10 分钟内刚对同一会话回复过，且此后该会话没有新的入站消息；这只是中性事实提示，不会拦截或改写任何回复，是否再次表达由你判断。",
+                "note": "你在 10 分钟内刚在同一个会话回过话，这期间对方没发新消息；这里只是顺手提个醒，不会拦着你，要不要再补一句由你决定。",
             })));
         }
     }

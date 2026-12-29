@@ -263,7 +263,7 @@ impl PerceptionStatus {
                 };
                 let perspective = match fact.perspective.as_ref() {
                     Some(perspective) => format!("；{}", perspective.line()),
-                    None => "；视角未声明（不能当作本主体自己的观察）".to_string(),
+                    None => "；没标明是谁看到的，不能当成你自己亲眼看到的".to_string(),
                 };
                 format!(
                     "观察：{}（来源：{}；对象：{}；观察于 {}{validity}{perspective}）",
@@ -714,7 +714,7 @@ impl PerceptionRegistry {
             if candidates.is_empty() {
                 return PerceptionStatus::Unknown {
                     reason: truncate_utf8(
-                        "本机没有绑定到该版本的观察源；安装或阅读定义不等于取得现场事实",
+                        "这台机器没接通这个版本的观察来源；光装了说明不等于真看到了现场情况",
                         MAX_REASON_BYTES,
                     )
                     .0,
@@ -788,7 +788,7 @@ impl PerceptionRegistry {
         if candidates.is_empty() {
             return PerceptionStatus::Unknown {
                 reason: truncate_utf8(
-                    "本机没有绑定到该版本的观察源；安装或阅读定义不等于取得现场事实",
+                    "这台机器没接通这个版本的观察来源；光装了说明不等于真看到了现场情况",
                     MAX_REASON_BYTES,
                 )
                 .0,

@@ -601,7 +601,7 @@ impl ChannelPlugin for NapCatChannel {
             (true, _) => who.to_string(),
             (false, Some(true)) => format!("{who}（本账号发出）"),
             (false, Some(false)) => who.to_string(),
-            (false, None) => format!("{who}（是否本账号发出未记录）"),
+            (false, None) => format!("{who}（不确定是不是自己发的）"),
         };
         // 收件账号来自这条消息的原始 envelope。仅平台的 at 段表明提及关系。
         if !is_notice && (envelope.actor.own_account.is_some() || !envelope.content.mentions.is_empty()) {
@@ -615,7 +615,7 @@ impl ChannelPlugin for NapCatChannel {
             if !envelope.actor.platform_id.is_empty() {
                 who.push_str(&format!(" · 发言人 QQ {}", envelope.actor.platform_id));
             }
-            who.push_str(&format!(" · 本机收件账号 {} · 平台 @ 提醒对象：{mentions}", envelope.account));
+            who.push_str(&format!(" · 收件账号 {} · @ 了：{mentions}", envelope.account));
         }
         if !is_notice && !envelope.message_id.is_empty() && envelope.reply_target.is_some() {
             who.push_str(&format!(" · message_id={}", envelope.message_id));
@@ -955,13 +955,13 @@ mod tests {
         assert_eq!(envelope.actor.own_account, Some(true));
         assert_eq!(
             plugin.staged_text(&envelope),
-            "[深刻（本账号发出） · 发言人 QQ 10000 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · message_id=900 · 群 7] 我先看一下"
+            "[深刻（本账号发出） · 发言人 QQ 10000 · 收件账号 qq:10000 · @ 了：无 · message_id=900 · 群 7] 我先看一下"
         );
         // The recorded fact, not a current account-number comparison, owns
         // the projection even when no numeric sender id was available.
         let mut without_sender_id = envelope.clone();
         without_sender_id.actor.platform_id.clear();
-        assert_eq!(plugin.staged_text(&without_sender_id), "[深刻（本账号发出） · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · message_id=900 · 群 7] 我先看一下");
+        assert_eq!(plugin.staged_text(&without_sender_id), "[深刻（本账号发出） · 收件账号 qq:10000 · @ 了：无 · message_id=900 · 群 7] 我先看一下");
         let canonical = serde_json::to_value(&envelope)?;
         let replayed = plugin
             .classify(QQ_SOURCE, &canonical)
@@ -983,10 +983,10 @@ mod tests {
         let envelope = plugin.classify(QQ_SOURCE, &incoming).unwrap();
         assert_eq!(envelope.actor.own_account, Some(false));
         assert_eq!(serde_json::to_value(&envelope)?["actor"]["own_account"], false);
-        assert_eq!(plugin.staged_text(&envelope), "[甲 · 发言人 QQ 20001 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · message_id=901 · 群 7] 在吗");
+        assert_eq!(plugin.staged_text(&envelope), "[甲 · 发言人 QQ 20001 · 收件账号 qq:10000 · @ 了：无 · message_id=901 · 群 7] 在吗");
         let mut misleading_sender_id = envelope.clone();
         misleading_sender_id.actor.platform_id = "10000".into();
-        assert_eq!(plugin.staged_text(&misleading_sender_id), "[甲 · 发言人 QQ 10000 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · message_id=901 · 群 7] 在吗");
+        assert_eq!(plugin.staged_text(&misleading_sender_id), "[甲 · 发言人 QQ 10000 · 收件账号 qq:10000 · @ 了：无 · message_id=901 · 群 7] 在吗");
         // A platform group role is not an administrative grant either; only
         // the owner-configured admin list is.
         assert_eq!(envelope.actor.role_grant_ref, None);
@@ -1041,7 +1041,7 @@ mod tests {
             .collect();
         assert_eq!(kinds, ["at", "text", "json", "forward", "face", "share"]);
         let text = plugin.staged_text(&envelope);
-        assert!(text.contains("本机收件账号 qq:10000 · 平台 @ 提醒对象：当前接收账号 QQ 10000（单独提醒）"), "{text}");
+        assert!(text.contains("收件账号 qq:10000 · @ 了：当前接收账号 QQ 10000（单独提醒）"), "{text}");
         assert!(text.contains("@10000"), "{text}");
         for message in [json!("[CQ:at,qq=20002][CQ:at,qq=all] @10000"), json!([
             {"type":"at","data":{"qq":20002}}, {"type":"at","data":{"qq":"all"}},
@@ -1052,7 +1052,7 @@ mod tests {
             let envelope = plugin.classify(QQ_SOURCE, &mixed).unwrap();
             assert_eq!(envelope.content.mentions, ["20002", "all"]);
             assert_eq!(envelope.content.text, "@20002@all @10000");
-            assert!(plugin.staged_text(&envelope).contains("本机收件账号 qq:10000 · 平台 @ 提醒对象：其他成员 QQ 20002（单独提醒）、群内全体成员（集体提醒）"));
+            assert!(plugin.staged_text(&envelope).contains("收件账号 qq:10000 · @ 了：其他成员 QQ 20002（单独提醒）、群内全体成员（集体提醒）"));
             assert_eq!(envelope.actor.own_account, Some(false));
             if let Some(raw) = mixed["message"].as_str().map(str::to_owned) {
                 mixed.as_object_mut().unwrap().remove("message");
@@ -1096,7 +1096,7 @@ mod tests {
         assert_eq!(cq.content.text, "@20002 看这个");
         let staged = plugin.staged_text(&cq);
         assert!(staged.contains("发言人 QQ 20001"), "{staged}");
-        assert!(staged.contains("平台 @ 提醒对象：其他成员 QQ 20002"), "{staged}");
+        assert!(staged.contains("@ 了：其他成员 QQ 20002"), "{staged}");
         assert!(staged.contains("message_id=910 · 引用原消息 reply_to_message_id=-901"), "{staged}");
         for id in [json!(-901), json!("-901")] {
             raw["message"] = json!([
@@ -1217,7 +1217,7 @@ mod tests {
         );
         assert_eq!(
             plugin.staged_text(&envelope),
-            "[深刻（本账号发出） · 发言人 QQ 10000 · 本机收件账号 qq:10000 · 平台 @ 提醒对象：无 · message_id=903 · 私聊 QQ 20001] 收到"
+            "[深刻（本账号发出） · 发言人 QQ 10000 · 收件账号 qq:10000 · @ 了：无 · message_id=903 · 私聊 QQ 20001] 收到"
         );
         let mut missing = with_target.clone();
         missing.as_object_mut().unwrap().remove("target_id");
