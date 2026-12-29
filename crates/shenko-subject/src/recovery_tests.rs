@@ -10290,8 +10290,9 @@ async fn a_policy_request_is_unbound_and_visible_not_blocked() -> anyhow::Result
     crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
     let suffix = prompt.text;
     assert!(
-        suffix.contains("你之前提过、但这台机器还没装对应工具的请求"),
-        "the subject is told which capabilities are missing: {suffix}"
+        suffix.contains("你之前提过、但这台机器还没装对应工具的请求")
+            && suffix.contains("有没有产生外部影响还不确定"),
+        "the subject is told which capabilities are missing and external impact stays uncertain: {suffix}"
     );
     assert!(
         suffix.contains("resource_share") || suffix.contains("policy"),

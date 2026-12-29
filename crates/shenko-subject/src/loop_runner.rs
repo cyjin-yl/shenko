@@ -2384,7 +2384,7 @@ pub(super) fn append_step_context(
         .unwrap_or_default();
     if !unbound.is_empty() {
         prompt.text.push_str(
-            "\n\n你之前提过、但这台机器还没装对应工具的请求（都没跑过，也就没产生实际影响；装好能力后再提，或者换个做法都行）：\n",
+            "\n\n你之前提过、但这台机器还没装对应工具的请求（这台机器没执行过，有没有产生外部影响还不确定；装好工具后再提，或者换个做法都行）：\n",
         );
         for intent in &unbound {
             prompt.text.push_str(&format!(
