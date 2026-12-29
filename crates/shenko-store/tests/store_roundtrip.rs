@@ -3995,7 +3995,8 @@ fn control_recovery_rejects_a_mismatched_controller_epoch_before_replay_or_debt(
     let objects = source.admission_objects(&grant.admission.payload_ref)?;
     grant.admission.controller_epoch.0 += 1;
 
-    let fast = source.reconcile_unreplayable_control_admission(&grant, || anyhow::bail!("unexpected root read")).err()
+    let fast = source.reconcile_unreplayable_control_admission(&grant, ||
+            Ok(source.cas.read_object(&grant.admission.payload_ref.digest)?)).err()
         .context("fast recovery accepted a different controller epoch")?;
     let full = source.recover_control_admission(&grant, &objects, true).err()
         .context("full recovery accepted a different controller epoch")?;
@@ -4019,7 +4020,8 @@ fn unreplayable_control_action_records_debt_without_reading_predecessor_closure(
     let step = committed_candidate_with(&source, result, next, vec![publication]);
     assert!(source.commit_step_and_advance_head(&step, &head, next).is_err());
     let original = chosen.lock().clone().context("chosen S1")?;
-    assert_eq!(source.reconcile_unreplayable_control_admission(&original, || anyhow::bail!("unexpected root read"))?, None);
+    assert_eq!(source.reconcile_unreplayable_control_admission(&original, ||
+            Ok(source.cas.read_object(&original.admission.payload_ref.digest)?))?, None);
     let mut envelope: serde_json::Value = serde_json::from_slice(
         &source.cas.read_object(&original.admission.payload_ref.digest)?)?;
     envelope["action"] = serde_json::json!({
@@ -4266,7 +4268,8 @@ fn s1_capacity_original_plan_commits(retained_rows: bool, lose_reply: bool) -> R
         assert!(source.get_step(&head.branch_id, next)?.is_none());
         assert_eq!(conn.query_row("SELECT length(CAST(payload AS BLOB)) FROM capacity_delta", [], |row| row.get::<_, i64>(0))?, bytes);
         assert!(!source.control_admission_applied_here(&grant.admission)?);
-        assert_eq!(source.reconcile_unreplayable_control_admission(&grant, || anyhow::bail!("unexpected root read"))?, None);
+        assert_eq!(source.reconcile_unreplayable_control_admission(&grant, ||
+            Ok(source.cas.read_object(&grant.admission.payload_ref.digest)?))?, None);
         let objects = source.admission_objects(&grant.admission.payload_ref)?;
         assert_eq!(source.recover_control_admission(&grant, &objects, true)?, ControlRecoveryOutcome::RecoveredOriginal);
         source.load_subject(agent)?.0.committed_at

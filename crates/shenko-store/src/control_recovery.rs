@@ -529,11 +529,8 @@ impl Store {
         if let Some(outcome) = self.settled_control_recovery(grant)? {
             return Ok(Some(outcome));
         }
-        let bytes = match self.cas.read_object(&grant.admission.payload_ref.digest) {
-            Ok(bytes) => bytes,
-            Err(ShenkoError::NotFound(_)) => load_root()?,
-            Err(error) => return Err(error.into()),
-        };
+        // 由调用方读取排序日志的根对象，避免本地 CAS 副本掩盖日志证据损坏。
+        let bytes = load_root()?;
         ensure!(bytes.len() as u64 == grant.admission.payload_ref.bytes
             && Digest::blake3(&bytes) == grant.admission.payload_ref.digest,
             "chosen control envelope differs from its identity");
