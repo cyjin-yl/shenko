@@ -222,17 +222,17 @@ mod tests {
             if let Some(encoding) = encoding { request = request.header(header::ACCEPT_ENCODING, encoding); }
             crate::api::router(crate::api::ApiState::new())
                 .layer(axum::middleware::from_fn(gzip_json))
-                .oneshot(request.body(Body::empty()).unwrap()).unwrap()
+                .oneshot(request.body(Body::empty()).unwrap())
         };
         let bytes = |reply: Response<Body>| async move { axum::body::to_bytes(reply.into_body(), usize::MAX).await.unwrap() };
 
-        let plain = get("/api/tasks", None).await;
+        let plain = get("/api/tasks", None).await.unwrap();
         assert!(!plain.headers().contains_key(header::CONTENT_ENCODING));
         assert_eq!(plain.headers()[header::VARY], "accept-encoding");
-        let refused = get("/api/tasks", Some("br, gzip;q=0")).await;
+        let refused = get("/api/tasks", Some("br, gzip;q=0")).await.unwrap();
         assert!(!refused.headers().contains_key(header::CONTENT_ENCODING));
 
-        let packed = get("/api/tasks", Some("gzip, br")).await;
+        let packed = get("/api/tasks", Some("gzip, br")).await.unwrap();
         assert_eq!(packed.headers()[header::CONTENT_ENCODING], "gzip");
         let length = packed.headers()[header::CONTENT_LENGTH].to_str().unwrap().parse::<usize>().unwrap();
         let packed = bytes(packed).await;
@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(unpacked, String::from_utf8(bytes(plain).await.to_vec()).unwrap());
 
         // A download that happens to be JSON is bytes of a file, not an answer.
-        let download = get("/api/attachments/abc", Some("gzip")).await;
+        let download = get("/api/attachments/abc", Some("gzip")).await.unwrap();
         assert!(!download.headers().contains_key(header::CONTENT_ENCODING));
         assert!(!download.headers().contains_key(header::VARY));
     }
