@@ -381,3 +381,31 @@ test('system prompt displays the source and reason beside the material', () => {
   assert.doesNotMatch(html, /is-self-modified/);
   assert.doesNotMatch(html, /Prefix mutation invalidates KV Cache/);
 });
+
+test('step inputs show the model-visible staged text and actor labels with historical fallback', () => {
+  const facet = mod.resolveInspectFacets('before_body').find((p) => p.id === 'builtin.inputs');
+  assert.ok(facet);
+  const modelText = '[平台发送时间 2026-12-30T09:00:00Z] [event evt-1] [发言者 示例群友（群名片 小例） · QQ 群「示例群」回复目标 audience=qqo-group id=G1] 周末聚餐吗？';
+  const html = renderJsxText(facet.render({
+    part: {},
+    toolRecords: [],
+    step: {
+      step_id: 's-inputs',
+      state: 'committed',
+      inputs: [
+        {
+          kind: 'message', source: 'qq-official', event_id: 'evt-1',
+          preview: '周末聚餐吗？',
+          model_text: modelText,
+          actor: { display_name: '示例群友', group_alias: '小例', group_name: '示例群' },
+        },
+        { kind: 'message', source: 'napcat', event_id: 'evt-old', preview: '历史记录正文' },
+      ],
+    },
+  }));
+  assert.ok(html.includes(modelText), html);
+  assert.ok(html.includes('发言者 示例群友'), html);
+  assert.ok(html.includes('群名片 小例'), html);
+  assert.ok(html.includes('群 示例群'), html);
+  assert.ok(html.includes('历史记录正文'), html);
+});

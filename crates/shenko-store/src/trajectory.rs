@@ -63,6 +63,20 @@ pub struct TaskSummary {
     pub superseded: bool,
 }
 
+/// Speaker and audience labels the classified channel envelope carried for
+/// one selected input. Older or non-channel records leave it absent.
+#[derive(Debug, Clone, Serialize)]
+pub struct StepInputActor {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub platform_id: Option<String>,
+}
+
 /// One external perturbation / inbox event selected into a subject step's S0.
 #[derive(Debug, Clone, Serialize)]
 pub struct StepPerturbation {
@@ -73,6 +87,15 @@ pub struct StepPerturbation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<&'static str>,
     pub preview: String,
+    /// The exact message text the model received for this input, read from the
+    /// sealed S0 payload (including the staged speaker/group prefix). Absent
+    /// on historical seals that carry no matching fresh message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model_text: Option<String>,
+    /// Speaker / audience labels from the classified channel envelope, when
+    /// the payload is one. Older and non-channel inputs leave it absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<StepInputActor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub raw: Option<Value>,
 }
@@ -1419,7 +1442,95 @@ impl InspectPayload<'_> {
     }
 }
 
+/// Bound for the model-visible text shown in Inspect. Larger bodies remain
+/// available through the bounded raw payload and the sealed request itself.
+const INSPECT_MODEL_TEXT_MAX_CHARS: usize = 8192;
+
+/// The `[event <id>] ` marker each staged input begins with. A model message
+/// may carry one leading `[<time label> <time>] ` prefix before it.
+fn model_message_event_id(text: &str) -> Option<&str> {
+    let rest = if text.starts_with("[event ") {
+        text
+    } else if text.starts_with('[') {
+        text.split_once("] ")?.1
+    } else {
+        return None;
+    };
+    let id = rest.strip_prefix("[event ")?.split_once(']')?.0;
+    id.parse::<EntityId>().ok()?;
+    Some(id)
+}
+
+fn model_message_text(message: &Value) -> Option<String> {
+    if let Some(parts) = message.get("parts").and_then(Value::as_array) {
+        let text = parts
+            .iter()
+            .filter(|part| part.get("type").and_then(Value::as_str).is_none_or(|kind| kind == "text"))
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (!text.is_empty()).then_some(text);
+    }
+    message.get("content").and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// Map each fresh input's inbox event id to the exact user message text the
+/// sealed S0 request carries for it. Later messages win: a deferred input
+/// repeated in history is represented by its fresh occurrence.
+fn model_input_texts(
+    messages: &[&serde_json::value::RawValue],
+) -> std::collections::HashMap<String, String> {
+    let mut texts = std::collections::HashMap::new();
+    for raw in messages {
+        let source = raw.get();
+        // Large history and assistant bodies cannot be a fresh user input;
+        // skip them before decoding the whole message.
+        if (!source.contains("\"role\":\"user\"") && !source.contains("\"role\": \"user\""))
+            || !source.contains("[event ")
+        {
+            continue;
+        }
+        let Ok(message) = serde_json::from_str::<Value>(source) else { continue };
+        if message.get("role").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let Some(text) = model_message_text(&message) else { continue };
+        let Some(event_id) = model_message_event_id(&text) else { continue };
+        texts.insert(event_id.to_owned(), text);
+    }
+    texts
+}
+
+/// Speaker and audience labels the raw event's classified channel envelope
+/// states. Payloads that are not an envelope (web input, older records) yield
+/// `None` instead of guessed attribution.
+fn input_actor(event: &Value) -> Option<StepInputActor> {
+    let payload = event.get("payload")?;
+    let envelope: shenko_types::channel::ChannelEnvelope = match payload {
+        Value::String(raw) => serde_json::from_str(raw).ok()?,
+        other => serde_json::from_value(other.clone()).ok()?,
+    };
+    let non_empty = |value: Option<&str>| {
+        value.map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned)
+    };
+    let display_name = non_empty(envelope.actor.display_name.as_deref());
+    let group_alias = non_empty(envelope.actor.alias.as_deref());
+    let platform_id = non_empty(Some(envelope.actor.platform_id.as_str()));
+    let group_name = envelope.reply_target.as_ref().and_then(|target| {
+        let label = target.label.trim();
+        if let Some(name) = label.strip_prefix("群「").and_then(|rest| rest.strip_suffix('」')) {
+            return non_empty(Some(name));
+        }
+        (target.kind == "group" || label.starts_with("群 ")).then(|| non_empty(Some(label))).flatten()
+    });
+    (display_name.is_some() || group_alias.is_some() || group_name.is_some() || platform_id.is_some())
+        .then_some(StepInputActor { display_name, group_alias, group_name, platform_id })
+}
+
 fn extract_step_s0_facts(frozen: InspectInput<'_>) -> Result<(Vec<StepPerturbation>, Vec<StepSystemPrompt>)> {
+    let model_texts = model_input_texts(&frozen.payload.messages);
     let mut inputs = Vec::new();
     for event in &frozen.events {
             let event_id = event
@@ -1487,6 +1598,9 @@ fn extract_step_s0_facts(frozen: InspectInput<'_>) -> Result<(Vec<StepPerturbati
                 }
                 None => (String::new(), None),
             };
+            let model_text = model_texts.get(&event_id)
+                .map(|text| truncate_chars(text, INSPECT_MODEL_TEXT_MAX_CHARS));
+            let actor = input_actor(event);
             inputs.push(StepPerturbation {
                 event_id,
                 kind,
@@ -1494,6 +1608,8 @@ fn extract_step_s0_facts(frozen: InspectInput<'_>) -> Result<(Vec<StepPerturbati
                 timestamp,
                 label: message_time.map(|(label, _)| label),
                 preview,
+                model_text,
+                actor,
                 raw,
             });
         }
@@ -2020,6 +2136,66 @@ mod tests {
         assert!(brief_of(&task, &json!("PRIVATE_RAW_INPUT"), source).is_none());
         let unknown_source = input_source(&task, &json!({"memos": {"native_input": 17}}), None, None, None);
         assert!(brief_of(&task, &json!({"goal": text}), unknown_source).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn inspect_inputs_surface_sealed_model_text_and_actor_labels_with_historical_fallback() -> Result<()> {
+        let event_id = EntityId::new();
+        let old_id = EntityId::new();
+        let staged = format!(
+            "[平台发送时间 2026-12-30T08:00:00Z] [event {event_id}] [发言者 Alice（群名片 阿丽） · QQ 群「户外徒步群」回复目标 audience=qqo-group id=G1] 周末聚餐吗？"
+        );
+        let source = serde_json::to_string(&json!({
+            "schema_version": 19,
+            "events": [
+                {
+                    "event_id": event_id,
+                    "kind": "message",
+                    "source": "qq-official",
+                    "created_at": "2026-12-30T08:00:00Z",
+                    "payload": {
+                        "schema_version": 1,
+                        "provider": "qq-official",
+                        "account": "qq:app-1",
+                        "transport_identity_domain": "qq-official",
+                        "message_id": "msg-1",
+                        "occurred_at": "2026-12-30T08:00:00Z",
+                        "received_at": "2026-12-30T08:00:00Z",
+                        "actor": {"platform_id": "U1", "display_name": "Alice", "alias": "阿丽"},
+                        "content": {"text": "周末聚餐吗？"},
+                        "reply_target": {"kind": "group", "id": "G1", "label": "群「户外徒步群」", "account": "qq:app-1"}
+                    }
+                },
+                {
+                    "event_id": old_id,
+                    "kind": "message",
+                    "source": "web_ui",
+                    "created_at": "2026-12-30T08:01:00Z",
+                    "payload": {"content": {"text": "旧正文"}}
+                }
+            ],
+            "payload": {
+                "system_prompt": "sys",
+                "messages": [
+                    {"role": "user", "parts": [{"type": "text", "text": "旧历史，不含本轮事件标记"}]},
+                    {"role": "user", "parts": [{"type": "text", "text": staged}]},
+                    {"role": "assistant", "parts": [{"type": "text", "text": "已读"}]}
+                ]
+            }
+        }))?;
+        let frozen: InspectInput<'_> = serde_json::from_str(&source)?;
+        let (inputs, _) = extract_step_s0_facts(frozen)?;
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].preview, "周末聚餐吗？");
+        assert_eq!(inputs[0].model_text.as_deref(), Some(staged.as_str()));
+        let actor = inputs[0].actor.as_ref().context("channel actor")?;
+        assert_eq!(actor.display_name.as_deref(), Some("Alice"));
+        assert_eq!(actor.group_alias.as_deref(), Some("阿丽"));
+        assert_eq!(actor.group_name.as_deref(), Some("户外徒步群"));
+        assert_eq!(actor.platform_id.as_deref(), Some("U1"));
+        assert_eq!(inputs[1].preview, "旧正文");
+        assert!(inputs[1].model_text.is_none() && inputs[1].actor.is_none());
         Ok(())
     }
 }

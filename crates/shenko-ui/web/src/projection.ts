@@ -154,6 +154,13 @@ export interface TimelinePart {
   gap: boolean;
 }
 
+export interface StepInputActorDto {
+  display_name?: string;
+  group_alias?: string;
+  group_name?: string;
+  platform_id?: string;
+}
+
 export interface StepInspectItemDto {
   kind?: string;
   source?: string;
@@ -162,6 +169,8 @@ export interface StepInspectItemDto {
   at?: string | null;
   timestamp?: string | null;
   preview?: string;
+  model_text?: string;
+  actor?: StepInputActorDto;
   content?: string;
   text?: string;
   role?: string;

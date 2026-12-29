@@ -2377,16 +2377,40 @@ mod file_boundary_tests {
             let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
             let agent = init_test_subject(&store)?;
             let (_head, mut step) = store.load_subject(agent)?;
+            let channel_event_id = shenko_types::ids::EntityId::new();
+            let staged_model_text = format!(
+                "[平台发送时间 2026-12-30T08:00:00Z] [event {channel_event_id}] [发言者 Alice（群名片 阿丽） · QQ 群「户外徒步群」回复目标 audience=qqo-group id=G1] 周末聚餐吗？"
+            );
             let frozen_s0 = json!({
                 "schema_version": 18,
                 "step_id": step.step_id,
                 "step_no": 1,
-                "events": [],
+                "events": [{
+                    "event_id": channel_event_id,
+                    "kind": "message",
+                    "source": "qq-official",
+                    "created_at": "2026-12-30T08:00:00Z",
+                    "payload": {
+                        "schema_version": 1,
+                        "provider": "qq-official",
+                        "account": "qq:app-1",
+                        "transport_identity_domain": "qq-official",
+                        "message_id": "msg-1",
+                        "occurred_at": "2026-12-30T08:00:00Z",
+                        "received_at": "2026-12-30T08:00:00Z",
+                        "actor": {"platform_id": "U1", "display_name": "Alice", "alias": "阿丽"},
+                        "content": {"text": "周末聚餐吗？"},
+                        "reply_target": {"kind": "group", "id": "G1", "label": "群「户外徒步群」", "account": "qq:app-1"}
+                    }
+                }],
                 "identity_provider_revision": "shenko.identity/default@1",
                 "identity": null,
                 "payload": {
                     "system_prompt": "Core 主体自修改认知单元",
-                    "messages": [{ "role": "user", "parts": [{ "type": "text", "text": "没有新的外部输入，继续观察" }] }],
+                    "messages": [
+                        { "role": "user", "parts": [{ "type": "text", "text": "没有新的外部输入，继续观察" }] },
+                        { "role": "user", "parts": [{ "type": "text", "text": &staged_model_text }] }
+                    ],
                     "tools": []
                 },
                 "context": {"payload_layout": {"history_message_count": 0, "idle_message_count": 1,
@@ -2434,6 +2458,14 @@ mod file_boundary_tests {
             let contrib = prompts.iter().find(|p| p["kind"] == "contribution").context("contribution")?;
             ensure!(contrib["inserted_by"] == "pma.memory-intervention" && contrib["reason"] == "在 S0 前注入高相关历史记忆提醒");
             ensure!(prompts.iter().all(|p| p.get("self_modified").is_none() && p.get("kv_cache_note").is_none()));
+            let inputs = steps["items"][0]["inputs"].as_array().context("inputs array")?;
+            ensure!(inputs.len() == 1, "one selected input expected: {inputs:?}");
+            ensure!(inputs[0]["preview"] == "周末聚餐吗？");
+            ensure!(inputs[0]["model_text"] == staged_model_text.as_str());
+            ensure!(inputs[0]["actor"]["display_name"] == "Alice");
+            ensure!(inputs[0]["actor"]["group_alias"] == "阿丽");
+            ensure!(inputs[0]["actor"]["group_name"] == "户外徒步群");
+            ensure!(inputs[0]["actor"]["platform_id"] == "U1");
 
             drop(store);
             std::fs::remove_dir_all(dir)?;
