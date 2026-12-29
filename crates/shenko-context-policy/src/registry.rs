@@ -160,7 +160,7 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|since| since.as_millis() as i64).unwrap_or(0)
 }
 
-fn raw_items(history: &dyn HistorySource) -> Result<Vec<HistoryItem>, StorageError> {
+pub(crate) fn raw_items(history: &dyn HistorySource) -> Result<Vec<HistoryItem>, StorageError> {
     match history.leaf_seq()? {
         Some(leaf) => history.read_range(0, leaf),
         None => Ok(Vec::new()),
@@ -669,7 +669,7 @@ impl PolicyRegistry {
         let head = self.ledger.current()?;
         // An uncut, complete window consists solely of the raw policy input.
         // A delta or a cut window must still resolve its own execution baseline.
-        let (current, items) = if head.entries.is_empty() && head.covers_through.is_none() && !head.call_states_delta {
+        let (current, items) = if head.is_uncut() {
             let items = raw_items(history)?;
             (items.iter().map(|item| u64::from(item.tokens)).sum(), items)
         } else {

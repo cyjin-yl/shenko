@@ -79,6 +79,7 @@ fn uncut_window_prices_and_prepares_the_same_single_history_read() {
             self.0.read_range(from, to)
         }
         fn read_event(&self, id: EntityId) -> Result<Option<HistoryItem>, StorageError> {
+            self.1.fetch_add(1, Ordering::Relaxed);
             self.0.read_event(id)
         }
         fn leaf_seq(&self) -> Result<Option<u64>, StorageError> { self.0.leaf_seq() }
@@ -91,6 +92,10 @@ fn uncut_window_prices_and_prepares_the_same_single_history_read() {
     let (window, _) = registry.prepare(&history, &CAPS, 700).unwrap();
     assert_eq!(history.1.load(Ordering::Relaxed), 1);
     assert_eq!(window.cost.source_tokens, 100);
+    let ledger = registry.ledger();
+    let head = ledger.current().unwrap();
+    assert_eq!(ledger.project(&head, &history).unwrap(), ledger.project(&head, &history.0).unwrap());
+    assert_eq!(history.1.load(Ordering::Relaxed), 2);
 }
 
 #[test]
