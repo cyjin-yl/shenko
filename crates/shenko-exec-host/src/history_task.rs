@@ -1220,18 +1220,16 @@ mod tests {
             assert_eq!(page["channel_evidence"], json!([]));
             assert!(!page.to_string().contains("同名成员"));
         }
-        // A full raw page from other rooms can be skipped without increasing
-        // the scan budget or disclosing those rooms' messages.
+        // Stay within the original operation even after a full page from
+        // other rooms. A fresh tool-result-only step cannot borrow this room.
         for n in 6..16 {
             payload["message_id"] = json!(format!("other-{n}"));
             append(&payload, "今天的暗号是蓝莓星球")?;
         }
-        let crowded = read(true, first.origin_inputs.clone())?;
-        assert_eq!(crowded["channel_evidence"], json!([]));
-        let cursor = crowded["channel_evidence_next_before_seq"].as_i64().unwrap();
-        let mut next = inspect.freeze(json!({"op":"search","query":"蓝莓星球","before_seq":cursor}), branch, agent)?;
-        next.origin_inputs = first.origin_inputs;
-        assert_eq!(inspect.query(&next)?.0["channel_evidence"][0]["message_source"], *original);
+        let crowded = read(true, first.origin_inputs)?;
+        assert_eq!(crowded["channel_evidence"][0]["message_source"], *original);
+        assert_eq!(crowded["channel_evidence_capped"], false);
+        assert_eq!(read(true, vec![])?["channel_evidence"], json!([]));
         drop(inspect);
         drop(handler);
         drop(store);

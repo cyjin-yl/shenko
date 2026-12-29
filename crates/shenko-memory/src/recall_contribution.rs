@@ -205,8 +205,19 @@ fn extract_query_terms(request: &ContextCollectRequest) -> Vec<String> {
     }
     candidates.sort_unstable();
     let mut seen = BTreeSet::new();
-    candidates.into_iter().map(|(_, _, term)| term)
-        .filter(|term| seen.insert(*term)).take(3).map(str::to_owned).collect()
+    candidates.into_iter()
+        .filter(|(_, _, term)| seen.insert(*term))
+        .take(3)
+        .map(|(unquoted, _, term)| {
+            // Store splits bare whitespace into independently ranked terms.
+            // Only its double-quoted form preserves a multiword phrase.
+            if !unquoted && term.contains(char::is_whitespace) {
+                format!("\"{term}\"")
+            } else {
+                term.to_owned()
+            }
+        })
+        .collect()
 }
 
 fn relative_age_label(now_ms: i64, created_at_ms: i64) -> String {
@@ -628,6 +639,25 @@ mod tests {
         assert!(text.contains("[最近记忆索引]") && text.contains("中立深度分析报告"), "{text}");
         assert!(text.contains("[相关记忆召回]") && text.contains("量子纠错基准测试参数"), "{text}");
         assert!(!text.contains("已遗忘的旧草稿"), "retired memory must never surface: {text}");
+
+        // With one slot, a newer entry containing the same words in reverse
+        // order must not displace the explicitly quoted original phrase.
+        for (days, body) in [(7, "original red fox"), (6, "newer fox red")] {
+            let mut entry = MemoryEntry::new(agent_id, body);
+            entry.created_at_ms = now_ms - days * 86_400_000;
+            store.insert_memory_entry(&entry).unwrap();
+        }
+        let mut phrase = request.clone();
+        phrase.selected_events[0].text_preview = "[user] 查「red fox」的原话".into();
+        let dispatch = supervisor.hooks.snapshot().dispatch(&HookPayload::Custom {
+            point: HookPointId::CONTEXT_COLLECT,
+            value: serde_json::to_value(&phrase).unwrap(),
+        }).await;
+        assert_eq!(dispatch.contributions.len(), 1);
+        let bytes = store.cas.read_object(&dispatch.contributions[0].data.digest).unwrap();
+        let text = ContributionPayload::read(&bytes).unwrap();
+        assert!(text.contains("original red fox"), "{text}");
+        assert!(!text.contains("newer fox red"), "{text}");
 
         // Withdrawal removes the hook completely.
         fiber.dispose().await.unwrap();
