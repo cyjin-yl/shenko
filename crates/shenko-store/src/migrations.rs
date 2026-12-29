@@ -967,26 +967,22 @@ fn apply_fts_index(conn: &Connection, index: &FtsIndex) -> Result<()> {
         [index.table],
         |r| r.get(0),
     )?;
-    conn.execute_batch(index.schema)?;
     conn.execute_batch(FTS_INDEX_STATE_SCHEMA)?;
-
-    if existed == 0 {
-        rebuild_fts_index(conn, index.table)?;
-        mark_fts_index_verified(conn, index.table)?;
+    // Check before CREATE TRIGGER hides a gap in synchronization. In-place
+    // updates can leave both the verified version and the rowid tail intact.
+    if existed != 0 && fts_index_verified(conn, index)? {
         return Ok(());
     }
 
-    // A crash between table creation and the first rebuild (or a table created
-    // by an older build without sync triggers) would otherwise leave committed
-    // memories/events missing from every FTS search forever; reopening the
-    // store repairs the index. A plain `count(*)` cannot detect this: for an
-    // external-content table it scans the content table itself.
-    if !fts_index_verified(conn, index)? {
-        if fts_index_is_stale(conn, index.table) {
-            rebuild_fts_index(conn, index.table)?;
-        }
-        mark_fts_index_verified(conn, index.table)?;
+    // Commit restored triggers and the new verification together. An interrupted
+    // repair must never leave the old marker paired with restored triggers.
+    let tx = conn.unchecked_transaction()?;
+    tx.execute_batch(index.schema)?;
+    if existed == 0 || fts_index_is_stale(&tx, index.table) {
+        rebuild_fts_index(&tx, index.table)?;
     }
+    mark_fts_index_verified(&tx, index.table)?;
+    tx.commit()?;
     Ok(())
 }
 
