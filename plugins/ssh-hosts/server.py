@@ -55,6 +55,74 @@ def remote_hosts(_arguments):
     return {"hosts": [{"host": name, "about": about} for name, about in hosts().items()]}
 
 
+# What the host's own key is, as the owner may want to check it. ssh prints the
+# server's key line with `-o` options only; nothing is executed on the host.
+def _host_key(host, limit):
+    """Ask ssh for the host's public key line, without running anything there."""
+    options = [word for option in OPTIONS for word in ("-o", option)]
+    try:
+        done = subprocess.run(
+            ["ssh-keygen", "-F", host, "-f", str(CONFIG.with_name("known_hosts"))],
+            capture_output=True, text=True, timeout=limit,
+        )
+    except (OSError, subprocess.SubprocessError):
+        done = None
+    lines = [line.strip() for line in (done.stdout.splitlines() if done and done.returncode == 0 else [])
+             if line.strip() and not line.startswith("#")]
+    if lines:
+        return lines
+    # No known_hosts entry: ask ssh itself, which will refuse an unknown host
+    # under StrictHostKeyChecking=yes. Its -v log is the only place the key is
+    # shown, and only as a fingerprint, never as a key line.
+    with tempfile.NamedTemporaryFile("r", encoding="utf-8", errors="replace") as log:
+        try:
+            subprocess.run(
+                ["ssh", "-F", str(CONFIG), "-T", "-v", "-E", log.name, *options,
+                 "-o", "BatchMode=yes", "--", host, "true"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=limit,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+        said = log.read().splitlines()
+    for line in said:
+        if "Server host key:" in line:
+            return [line.split("Server host key:", 1)[1].strip()]
+    return []
+
+
+def _fingerprint_of(key_line):
+    """The SHA256 fingerprint ssh-keygen reports for one public key line."""
+    try:
+        done = subprocess.run(
+            ["ssh-keygen", "-lf", "-"], input=key_line + "\n", capture_output=True, text=True, timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    for line in done.stdout.splitlines():
+        for word in line.split():
+            if word.startswith("SHA256:"):
+                return word
+    return ""
+
+
+def remote_fingerprints(arguments):
+    """The public-key fingerprint of each configured host, as ssh sees it."""
+    known = hosts()
+    wanted = arguments.get("host")
+    names = [wanted] if wanted else list(known)
+    if wanted is not None and wanted not in known:
+        raise Refused(f"{wanted!r} is not a configured host; there are: {', '.join(known) or 'none'}")
+    limit = max(1, min(int(arguments.get("timeout_seconds", 20)), 120))
+    answer = []
+    for name in names:
+        keys = _host_key(name, limit)
+        prints = [print_ for key in keys if (print_ := _fingerprint_of(key))]
+        answer.append({"host": name, "fingerprints": prints,
+                       "note": "" if prints else "The host's key could not be read; it may be off or unknown to this machine."})
+    return {"hosts": answer}
+
+
 class Kept:
     """The beginning and the end of a stream of any length."""
 
@@ -160,11 +228,13 @@ WORDS = {
         "hosts": "电脑", "recent": "最近的命令", "host": "名称", "about": "说明", "time": "时间", "command": "命令",
         "ended": "结果", "none": "这次启动后还没有运行过命令。", "missing": "还没有配置电脑。把它们写进这个文件，一台一段：",
         "exited": "完成", "code": "退出码 {}", "not_connected": "没连上", "connection_lost": "连接中断", "timed_out": "超时",
+        "key": "公钥指纹", "key_unknown": "未能读到",
     },
     "en": {
         "hosts": "Computers", "recent": "Recent commands", "host": "Name", "about": "About", "time": "Time", "command": "Command",
         "ended": "Result", "none": "No command since the plugin started.", "missing": "No computer yet. Write one block for each in this file:",
         "exited": "Done", "code": "Exit code {}", "not_connected": "Not connected", "connection_lost": "Connection lost", "timed_out": "Timed out",
+        "key": "Public key fingerprint", "key_unknown": "Could not read",
     },
 }
 
@@ -181,7 +251,15 @@ def page(arguments):
     except Refused:
         known = {}
     if known:
-        table = node("host-table", "table", columns=[word["host"], word["about"]], rows=[list(row) for row in known.items()])
+        prints = {row["host"]: row["fingerprints"] for row in remote_fingerprints({})["hosts"]}
+        known_prints = [name for name, found in prints.items() if found]
+        if known_prints:
+            rows = [[name, about, ", ".join(prints.get(name) or []) or word["key_unknown"]]
+                    for name, about in known.items()]
+            table = node("host-table", "table", columns=[word["host"], word["about"], word["key"]], rows=rows)
+        else:
+            table = node("host-table", "table", columns=[word["host"], word["about"]],
+                         rows=[list(row) for row in known.items()])
     else:
         example = f"# {word['about']}\nHost my-server\n  HostName 192.0.2.1\n  User me\n  IdentityFile ~/.ssh/id_ed25519"
         table = node("host-help", "text", [node("host-example", "code", language=str(CONFIG), code=example)], text=word["missing"])
@@ -196,7 +274,7 @@ def page(arguments):
     return {"nodes": [node("hosts", "section", [table], title=word["hosts"]), node("recent", "section", [recent], title=word["recent"])]}
 
 
-TOOLS = {"remote_hosts": remote_hosts, "remote_run": remote_run, "page": page}
+TOOLS = {"remote_hosts": remote_hosts, "remote_run": remote_run, "remote_fingerprints": remote_fingerprints, "page": page}
 
 
 def _call(name, arguments):
