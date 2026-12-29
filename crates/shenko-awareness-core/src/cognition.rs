@@ -445,8 +445,10 @@ pub fn parse_cognition_entry(content: &str, entry_path: &Path) -> Result<Cogniti
 /// 仅淘汰发行过的种子，版本号相同的本地修订仍归安装者所有。
 pub const RETIRED_SEEDS: &[(&str, &str)] = &[
     ("subject.child-frame", "0.1.0"),
+    ("subject.child-frame", "0.2.0"),
     ("subject.idle", "0.1.0"),
     ("subject.idle", "0.2.0"),
+    ("subject.idle", "0.3.0"),
     ("awareness.rest", "0.1.0"),
 ];
 
@@ -457,10 +459,14 @@ pub fn is_retired_seed(unit: &CognitionUnit) -> bool {
     }
     let matches = |entry: &[u8]| Digest::blake3(entry).0 == unit.artifact_digest;
     match key {
+        ("subject.child-frame", "0.2.0") => {
+            matches(include_bytes!("../retired-seeds/child-frame-0.2.0.txt"))
+        }
         // 文档迁移只改了 provenance，两个发行版本都保留了同一版本号。
         ("subject.idle", "0.1.0") => matches(include_bytes!("../retired-seeds/idle-0.1.0-original.txt"))
             || matches(include_bytes!("../retired-seeds/idle-0.1.0.txt")),
         ("subject.idle", "0.2.0") => matches(include_bytes!("../retired-seeds/idle-0.2.0.txt")),
+        ("subject.idle", "0.3.0") => matches(include_bytes!("../retired-seeds/idle-0.3.0.txt")),
         ("awareness.rest", "0.1.0") => matches(include_bytes!("../retired-seeds/rest-0.1.0.txt")),
         // 原有 child-frame 迁移淘汰了已无法执行的文本调用协议。
         _ => true,
@@ -2286,6 +2292,75 @@ mod tests {
             .expect("installed unit should be discoverable");
         assert!(installed.enabled);
         assert_eq!(installed.revision, "0.1.0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn retired_seeds_match_exact_shipped_digests_and_preserve_custom_revisions() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-retired-seeds-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let node = Arc::new(Mutex::new(Node::open(&dir.join("node"))?));
+        let catalog = CognitionCatalog::new(node);
+        let root = dir.join("cognition");
+
+        let old_child = parse_cognition_entry(
+            include_str!("../retired-seeds/child-frame-0.2.0.txt"),
+            Path::new("seed-awareness/subject-child-frame/AWARENESS.md"),
+        )?;
+        let old_idle = parse_cognition_entry(
+            include_str!("../retired-seeds/idle-0.3.0.txt"),
+            Path::new("seed-awareness/idle-perception/AWARENESS.md"),
+        )?;
+        catalog.install(&old_child, &root)?;
+        catalog.install(&old_idle, &root)?;
+
+        let installed: std::collections::HashMap<_, _> = catalog
+            .units()?
+            .into_iter()
+            .map(|u| (u.unit_id.clone(), u))
+            .collect();
+        assert!(is_retired_seed(&installed["subject.child-frame"]));
+        assert!(is_retired_seed(&installed["subject.idle"]));
+
+        // Upgrade retired seeds to the shipped 0.3.0 / 0.4.0 revisions.
+        for pkg in seed_packages()? {
+            if matches!(pkg.unit_id.as_str(), "subject.child-frame" | "subject.idle") {
+                catalog.install(&pkg, &root)?;
+            }
+        }
+        let upgraded: std::collections::HashMap<_, _> = catalog
+            .units()?
+            .into_iter()
+            .map(|u| (u.unit_id.clone(), u))
+            .collect();
+        assert_eq!(upgraded["subject.child-frame"].revision, "0.3.0");
+        assert_eq!(upgraded["subject.idle"].revision, "0.4.0");
+        assert!(!is_retired_seed(&upgraded["subject.child-frame"]));
+        assert!(!is_retired_seed(&upgraded["subject.idle"]));
+
+        // Same version with custom body must NOT be treated as retired.
+        let custom_child = parse_cognition_entry(
+            "---\nid: subject.child-frame\nversion: 0.2.0\nkind: awareness\ncapability_card: custom\nprovides: [cap.child-role-frame]\n---\n自定义 child 说明。\n",
+            Path::new("seed-awareness/subject-child-frame/AWARENESS.md"),
+        )?;
+        let custom_idle = parse_cognition_entry(
+            "---\nid: subject.idle\nversion: 0.3.0\nkind: awareness\ncapability_card: custom\nprovides: [cap.idle-perception]\n---\n自定义空闲提醒。\n",
+            Path::new("seed-awareness/idle-perception/AWARENESS.md"),
+        )?;
+        catalog.install(&custom_child, &root)?;
+        catalog.install(&custom_idle, &root)?;
+        let custom: std::collections::HashMap<_, _> = catalog
+            .units()?
+            .into_iter()
+            .map(|u| (u.unit_id.clone(), u))
+            .collect();
+        assert!(!is_retired_seed(&custom["subject.child-frame"]));
+        assert!(!is_retired_seed(&custom["subject.idle"]));
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

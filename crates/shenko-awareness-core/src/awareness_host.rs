@@ -271,7 +271,7 @@ impl AwarenessNotice {
         }
         match &self.reason {
             NoticeReason::AuthoredContent { .. } => {
-                line.push_str("（理由停在已安装的这段内容上）");
+                line.push_str("（来源：本机装的这条参考内容）");
             }
             NoticeReason::Observation {
                 observation_digest,

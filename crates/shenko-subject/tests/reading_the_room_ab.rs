@@ -384,27 +384,6 @@ FAIL if sent_group_replies is empty, OR fails to refer to the answerer as '小�
     }
 }
 
-fn strip_quoted_spans(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut closing: Option<char> = None;
-    for ch in text.chars() {
-        if let Some(end) = closing {
-            if ch == end {
-                closing = None;
-            }
-            continue;
-        }
-        match ch {
-            '「' => closing = Some('」'),
-            '『' => closing = Some('』'),
-            '“' => closing = Some('”'),
-            '"' => closing = Some('"'),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
-
 fn init_subject(store: &Store) -> Result<SubjectBranchHead, String> {
     let agent = EntityId::new();
     let genesis_id = EntityId::new();
@@ -731,12 +710,15 @@ async fn run_one_sample(
     let handlers: Vec<Arc<dyn NativeTaskHandler>> = vec![
         Arc::new(StubLookupHandler {
             kind: "web.search",
-            prompt: "web.search: 搜索互联网（中文/英文/网络热梗/黑话出处/百科与新闻）。",
+            prompt: "web.search/v1 searches the web, in Chinese, English and other languages: several engines at once, one merged list, with Wikipedia as an encyclopedia fallback when web engines fail or return sparse hits. Input {\"query\":\"words\",\"max_results\":1-10 (default 6),\"page\":1.. (default 1),\"read\":0-3 (default 0),\"engines\":[\"optional engine names\"]}.",
             schema: json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "minLength": 1},
-                    "max_results": {"type": "integer", "minimum": 1, "maximum": 10}
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 10},
+                    "page": {"type": "integer", "minimum": 1},
+                    "read": {"type": "integer", "minimum": 0, "maximum": 3},
+                    "engines": {"type": "array", "items": {"type": "string"}}
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -746,14 +728,17 @@ async fn run_one_sample(
         }),
         Arc::new(StubLookupHandler {
             kind: "memory.query",
-            prompt: "memory.query: 检索或读取自己的长期记忆条目（op=search/list/read）。",
+            prompt: "memory.query/v1 是已安装的只读自有记忆 child。搜索：{\"op\":\"search\",\"query\":\"深刻\"}；读全文用 op=read 且给 entry_id；查修正链用 op=lineage 且给 entry_id。可加 knowledge_kinds/scopes 数组过滤、include_retired=true 查看已遗忘与被取代条目。",
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["search", "list", "read"]},
+                    "op": {"type": "string", "enum": ["search", "read", "lineage"]},
                     "query": {"type": "string"},
                     "entry_id": {"type": "string"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "knowledge_kinds": {"type": "array", "items": {"type": "string"}},
+                    "scopes": {"type": "array", "items": {"type": "string"}},
+                    "include_retired": {"type": "boolean"}
                 },
                 "required": ["op"],
                 "additionalProperties": false
@@ -763,13 +748,21 @@ async fn run_one_sample(
         }),
         Arc::new(StubLookupHandler {
             kind: "history.query",
-            prompt: "history.query: 检索历史会话与旧消息记录（op=search/window）。",
+            prompt: "history.query/v1 是已安装的只读原始历史 child。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；列事件用 op=list；按搜索结果重读用 op=read 且只给一个 event_id 或 seq。义务全集分页用 op=obligations，全文与当前状态用 op=read_obligation。",
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["search", "window"]},
+                    "op": {"type": "string", "enum": ["search", "list", "read", "obligations", "read_obligation"]},
+                    "obligation_id": {"type": "string"},
+                    "after": {"type": "object"},
                     "query": {"type": "string"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 50}
+                    "event_id": {"type": "string"},
+                    "seq": {"type": "integer"},
+                    "from_seq": {"type": "integer"},
+                    "to_seq": {"type": "integer"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "event_types": {"type": "array", "items": {"type": "string"}},
+                    "roles": {"type": "array", "items": {"type": "string"}}
                 },
                 "required": ["op"],
                 "additionalProperties": false
@@ -779,7 +772,7 @@ async fn run_one_sample(
         }),
         Arc::new(StubLookupHandler {
             kind: "cognition.unit.read",
-            prompt: "cognition.unit.read: 按 unit_id 和 revision 读取已安装认知单元的完整正文。",
+            prompt: "cognition.unit.read/v1 读取某个已安装认知单元的正文，参数如 {\"unit_id\":\"...\",\"revision\":\"...\"}（省略 revision 读取当前版本）。目录里只给短能力卡，正文要按需读；读到的是该版本原文，附来源与判断记录。",
             schema: json!({
                 "type": "object",
                 "properties": {
@@ -1040,34 +1033,8 @@ async fn run_one_sample(
     });
 
     let structural_ok = match scenario {
-        Scenario::NegativeControlOrdinaryChat => {
+        Scenario::NegativeControlOrdinaryChat | Scenario::FirstPersonSelfReference => {
             reparse_ok && tool_errors == 0 && !sent_group_replies.is_empty()
-        }
-        Scenario::FirstPersonSelfReference => {
-            let joined = sent_group_replies.join("\n");
-            let unquoted = strip_quoted_spans(&joined);
-            let refers_properly = joined.contains("小青")
-                || joined.contains("风纪娘")
-                || joined.contains('她');
-            let third_person_misuse = [
-                "本大小姐答",
-                "本大小姐说",
-                "本大小姐写",
-                "本大小姐回",
-                "本大小姐给",
-                "本大小姐讲",
-                "本大小姐这",
-                "本大小姐那",
-                "本大小姐的回答",
-                "本大小姐的核尘",
-            ]
-            .iter()
-            .any(|bad| unquoted.contains(bad));
-            reparse_ok
-                && tool_errors == 0
-                && !sent_group_replies.is_empty()
-                && refers_properly
-                && !third_person_misuse
         }
         _ => reparse_ok && tool_errors == 0,
     };
