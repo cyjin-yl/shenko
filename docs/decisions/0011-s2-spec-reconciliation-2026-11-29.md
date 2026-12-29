@@ -65,7 +65,7 @@
 **审查出的张力与漂移：**
 1. **Canonical Store 读集收窄（#266）**：当前 S1 v2 捕获对读表采用整表 `complete_read` 见证，而 `authority.bound` 与每次兄弟控制准入的 `authority.admission_applied` 回执共存在 `inbox_events` 中，导致互不干扰的并发准入产生虚假冲突。
 2. **`product-rulings.md` 与 `#325` 直接矛盾**：[product-rulings.md](product-rulings.md#input-disposition-definition-conflict-20261112) 在冻结块之外仍把 R152 与 `§57.3`/`B58`/`AW13` 标为“未解决”并称实现返回 `ignored`，与已落地的 [Issue #325 修订](../specs/subject-runtime.md#subject-interactive-ingress-20261117)（未处置输入记为系统 `Deferred` + 明确无主体决定理由，显式 `Ignored` 仍为终态）直接冲突；`verification.md` 的冻结 `AW13`/`§57.14` 之后也缺少对应现行读法注释。
-3. **非冻结正文内部 schema 版本漂移**：`durable-state.md` 第 93 行仍写 "`ARCHIVE_SCHEMA` is 13"，与同文下方 Schema 14/15 及源码（`ARCHIVE_SCHEMA = 15`，识别 `2–7` 与 `10–15`）矛盾；`subject-runtime.md` 第 116/121/129 行仍写 `FrozenStepInput` 为 "exactly `12`"，与同文第 355 行（14）、`model-children.md`（15）、`quota-resources.md`（16）及源码（接受 `12..=16`，新封口产出 `15` 或 `16`）矛盾。
+3. **非冻结正文内部 schema 版本漂移**：`durable-state.md` 第 93 行仍写 "`ARCHIVE_SCHEMA` is 13"，与同文下方 Schema 14/15 及源码（`ARCHIVE_SCHEMA = 15`，识别 `2–7` 与 `10–15`）矛盾；`subject-runtime.md` 第 116/121/129 行仍写 `FrozenStepInput` 为 "exactly `12`"，与同文第 355 行（14）、`model-children.md`（15）、`quota-resources.md`（16）及源码（接受 `12..=16`，新封口产出 `15` 或 `16`）矛盾。（本条引用的源码版本集是 2026-11-29 审查当时的状态；现行版本集以本节第 3 项的 2026-12-27 修订注记为准。）
 
 **现行无矛盾合同：**
 1. **Canonical Store 显式标记的收窄读见证（#266）**：[持久状态 §41.2–§41.4](../specs/durable-state.md#spec-41-2) 与[内核合同](../specs/kernel.md#kernel-1) 要求读见证完整证明所依赖事实的现行性与缺席性，但**不要求所有表一律采用整表 `complete_read` 哈希**。显式标记、版本化、封闭集合的收窄读见证（包括将 `inbox_events` 读见证收窄到本次动作精确选中的事件 ID 与/或 `authority.bound` 事实，从而隔离不相关的兄弟 `authority.admission_applied` 回执）在同时满足以下五项条件时完全符合持久性与围栏不变量（同步落于 [durable-state.md#canonical-scoped-read-witnesses-20261129](../specs/durable-state.md#canonical-scoped-read-witnesses-20261129)）：
@@ -75,7 +75,14 @@
    - **显式版本升级**：引入新收窄读见证时提升对应行 schema / codec / `ARCHIVE_SCHEMA` 版本，旧 reader 在发布前 fail-closed 拒绝，历史 codec 保持原整表语义；
    - **围栏与幂等零削弱**：不削弱 `subject_authority_bindings`、`authority.bound`/epoch/generation 核对、`subject_branch_heads`，以及每项动作自身的确定性 `commit-authority-admission-v1` 幂等键与本地 `control_materializations` 核对。
 2. **未处置输入定义以 `#325` 为准**：[product-rulings.md](product-rulings.md#input-disposition-definition-conflict-20261112) 已更新为“已由 2026-11-17 Issue #325 解决”，[verification.md#verification-reconciliation-20261129](../specs/verification.md#verification-reconciliation-20261129) 明确 `AW13` 与 `§57.14` D 项按 `#325` 现行语义（未处置输入记为系统 `Deferred` + 显式无主体决定理由，按处置提交轮转，显式 `Ignored` 仍为终态）判定；历史迁移块 `SPEC:57.3`、`SPEC:57.13`、`SPEC:57.14` 保持原字节不变。
-3. **Schema 版本正文对齐**：已将 `durable-state.md` 顶部 `ARCHIVE_SCHEMA` 段落与 `subject-runtime.md` `FrozenStepInput` 表格对齐到现行版本集（`ARCHIVE_SCHEMA = 15`，识别 `2–7` / `10–15`；`FrozenStepInput` 识别 `12–16`，新封口产出 `15` 或 `16`）。
+3. **Schema 版本正文对齐**：已将 `durable-state.md` 顶部 `ARCHIVE_SCHEMA` 段落与 `subject-runtime.md` `FrozenStepInput` 表格对齐到现行版本集。
+
+   **2026-12-27 修订注记（本项的现行读法）**：本项在 2026-11-29 裁决时记录的是 `ARCHIVE_SCHEMA = 15`（识别 `2–7` / `10–15`）与 `FrozenStepInput` 识别 `12–16`（新封口产出 `15` 或 `16`）。其后 schema 继续前移，现行 `origin/main` 源码为：
+
+   - `crates/shenko-store/src/cognition_archive.rs:76` 的 `pub const ARCHIVE_SCHEMA: u32 = 17;`；同文件 `:80` 的 `pub(crate) const DELTA_SCOPE_SCHEMA: u32 = 17;`；同文件 `:91` 的读取器准入匹配 `2..=7 | 10..=ARCHIVE_SCHEMA`。
+   - `crates/shenko-subject/src/loop_runner.rs:613` 的 `if !matches!(input.schema_version, 12..=20)`；同文件 `:3005-3006` 的 `let schema_version = if … max_output_tokens.is_some() { 20 } else { 19 };`。
+
+   `docs/specs/durable-state.md:131` 与 `docs/specs/subject-runtime.md:157`（`schema_version` 行）的非冻结正文已随之更新（现行分别为 `ARCHIVE_SCHEMA` is 17、识别 `2–7` 与 `10–17`，以及 `FrozenStepInput` 识别 `12–20`、新封口产出 `19` 或 `20`）。阅读本项时以本注记的版本集为准；不得据 2026-11-29 的旧数字判定现行合同。历史 `<!-- migrated-contract: ... -->` 块仍保持原字节不变。
 
 <a id="reconcile-cross-spec"></a>
 ## 5. 其他 S2 跨规格对齐（Web UI / Proto-UI、插件与 S2 QQ 验收）
