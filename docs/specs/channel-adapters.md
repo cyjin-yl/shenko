@@ -99,8 +99,9 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
 
 ## 能力、健康与回执
 
-- `capabilities()` 按平台事实声明（iLink 的 edit/retract/typing/群全是
-  false），差异写进 `notes`，不夸大。
+- `capabilities()` 按平台事实声明（iLink 的 edit/retract/typing/群/主动投递全是
+  false：iLink 的发送必须带该会话入站消息给出的 `context_token`，没有入站上下文的
+  目标在 `describe` 就被拒绝），差异写进 `notes`，不夸大。
 - `HealthState` 在 connecting/ready/degraded/stopped 间迁移，记录
   `last_event_at`；健康经 `record_channel_fact` 上报。
 - QQ 按[调用指南](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)和具体动作判断。HTTP 200 的[单聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)、[群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)及[频道](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/message/send.html)发送须有非空 `id` 和 RFC3339 `timestamp`，可缺错误码。单独的零码不能证明已发出。[单聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages_message_id.delete.html)和[群聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages_message_id.delete.html)接受 HTTP 200 空响应、`{}` 或明确零码，也接受 HTTP 204 无包体。
