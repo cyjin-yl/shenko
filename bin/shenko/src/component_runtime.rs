@@ -112,6 +112,7 @@ fn spawn_heartbeat(
     // 在 spawn 前取得守卫，即使任务从未被轮询也要撤销运行。观测过期本身不会撤销执行权。
     let stop_runtime_on_exit = runtime.clone().drop_guard();
     let cancel_on_drop = stop.clone().drop_guard();
+    let diagnostics = tracing::dispatcher::get_default(Clone::clone);
     let renew = async move {
         let mut next_warning = observed;
         while !stop.is_cancelled() {
@@ -144,8 +145,13 @@ fn spawn_heartbeat(
                 }
                 Err(error) if shenko_node::node_contention(&error) && Instant::now() < deadline => {
                     if Instant::now() >= next_warning {
-                        tracing::warn!(error = format!("{error:#}"), since_renewal_ms = observed.elapsed().as_millis(),
-                            "runtime observation met Node contention; retrying within its freshness window");
+                        // A stalled stderr must not consume the renewal deadline.
+                        let since_renewal_ms = observed.elapsed().as_millis();
+                        let detail = format!("{error:#}");
+                        shenko_store::timing::try_diagnostic(diagnostics.clone(), move || {
+                            tracing::warn!(error = detail, since_renewal_ms,
+                                "runtime observation met Node contention; retrying within its freshness window");
+                        });
                         next_warning = Instant::now() + Duration::from_secs(1);
                     }
                     Some(error)

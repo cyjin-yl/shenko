@@ -59,7 +59,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static SINK: OnceLock<Option<SyncSender<Message>>> = OnceLock::new();
 
 enum Message {
-    Event(tracing::Dispatch, Box<Event>),
+    Emit(tracing::Dispatch, Box<dyn FnOnce() + Send>),
     #[cfg(test)]
     Flush(SyncSender<()>),
 }
@@ -73,13 +73,7 @@ fn sink() -> Option<&'static SyncSender<Message>> {
         std::thread::Builder::new().name("shenko-timing".into()).spawn(move || {
             while let Ok(message) = receiver.recv() {
                 match message {
-                    Message::Event(dispatch, event) => {
-                        if let Ok(json) = serde_json::to_string(&event) {
-                            tracing::dispatcher::with_default(&dispatch, || {
-                                tracing::debug!(target: "shenko_timing", timing_json = %json, "store phase");
-                            });
-                        }
-                    }
+                    Message::Emit(dispatch, emit) => tracing::dispatcher::with_default(&dispatch, emit),
                     #[cfg(test)]
                     Message::Flush(ack) => { let _ = ack.try_send(()); }
                 }
@@ -163,8 +157,17 @@ impl Observation {
 }
 
 fn send(event: Event) {
-    let dispatch = tracing::dispatcher::get_default(Clone::clone);
-    if sink().is_none_or(|sender| sender.try_send(Message::Event(dispatch, Box::new(event))).is_err()) {
+    try_diagnostic(tracing::dispatcher::get_default(Clone::clone), move || {
+        if let Ok(json) = serde_json::to_string(&event) {
+            tracing::debug!(target: "shenko_timing", timing_json = %json, "store phase");
+        }
+    });
+}
+
+/// Submit only best-effort diagnostics. The shared bounded sink may drop
+/// them under pressure. Never enqueue work that requires delivery.
+pub fn try_diagnostic(dispatch: tracing::Dispatch, emit: impl FnOnce() + Send + 'static) {
+    if sink().is_none_or(|sender| sender.try_send(Message::Emit(dispatch, Box::new(emit))).is_err()) {
         DROPPED.fetch_add(1, Ordering::Relaxed);
     }
 }
