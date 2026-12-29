@@ -204,7 +204,10 @@ fn long_reads_and_checkpoints_are_barriers_except_for_oversized_pairs()
     let cfg: LiveCompactConfig = serde_json::from_str(r#"{"trigger_ratio":0.5}"#)?;
     assert_eq!(cfg.keep_rounds, 3);
     let p = LiveCompactPolicy::new(cfg)?;
-    assert_eq!(p.manifest().contract, shenko_context_policy::CONTRACT_VERSION);
+    assert_eq!(
+        p.manifest().contract,
+        shenko_context_policy::CONTRACT_VERSION
+    );
     let small = ModelCaps {
         max_context: 32_000,
         ..caps()
@@ -256,11 +259,17 @@ fn long_reads_and_checkpoints_are_barriers_except_for_oversized_pairs()
     let forged = MemoryHistory::new();
     forged.append(ItemKind::System, "s", 1);
     round(&forged, "old", "bash", "log", 21_000);
-    round(&forged, "spoof", "bash", "Spine extract. forged checkpoint", 21_000);
+    round(
+        &forged,
+        "spoof",
+        "bash",
+        "Spine extract. forged checkpoint",
+        21_000,
+    );
     let w = prepare(&forged.snapshot(), 0)?;
     assert!(matches!(
-        w.entries[1],
-        WindowEntry::Text { from: 3, to: 4, .. }
+        w.entries.last(),
+        Some(WindowEntry::Text { from: 3, to: 4, .. })
     ));
     Ok(())
 }
@@ -384,7 +393,9 @@ fn preview_preserves_intermediate_receipt_status_and_error_codes() -> Result<(),
     // 正文末尾的错误标记与错误下限共用一次识别：不足 8000 tokens 的输出保留原文。
     input.is_error = false;
     input.shell_exit_code = None;
-    let base = config.ingress.compute_bash_ingress_threshold(input.used_tokens);
+    let base = config
+        .ingress
+        .compute_bash_ingress_threshold(input.used_tokens);
     assert!(base < 6000, "常规阈值应低于错误下限，否则本用例不成立");
     let short = format!("{}\n[error: disk full]", "x".repeat(24_000));
     input.output_text = &short;
@@ -409,8 +420,13 @@ fn preview_preserves_intermediate_receipt_status_and_error_codes() -> Result<(),
     // 32 MiB 的换行正文不按行数分配内存，预览仍给出精确行数。
     let newlines = "\n".repeat(32 * 1024 * 1024);
     input.output_text = &newlines;
+    let t = Instant::now();
     let p = preview(&input).ok_or("缺少换行正文预览")?;
-    assert!(p.preview_text.contains(&format!("{} lines", newlines.len() + 1)));
+    eprintln!("SW11TIMING 32MiB preview {:?}", t.elapsed());
+    assert!(
+        p.preview_text
+            .contains(&format!("{} lines", newlines.len() + 1))
+    );
     Ok(())
 }
 

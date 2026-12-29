@@ -7,7 +7,6 @@ use crate::{
 };
 use regex::Regex;
 use serde_json::Value;
-use std::collections::VecDeque;
 use std::sync::LazyLock;
 
 // DSH 名称及 Shenko 的原生任务名。历史回读不可递归归档，编辑器只有 view 属于纯读。
@@ -121,56 +120,52 @@ static DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
 /// 一次有界扫描的结果：精确行数、首尾采样，以及上限内的首个诊断行和状态行。
 struct Sampled<'a> {
     lines: usize,
-    records: usize,
+    /// 只有整篇正文都落在扫描上限内时才是精确的非空行数。
+    records: Option<usize>,
     head: Vec<&'a str>,
-    tail: VecDeque<&'a str>,
+    tail: Vec<&'a str>,
     record_head: Vec<&'a str>,
-    record_tail: VecDeque<&'a str>,
+    record_tail: Vec<&'a str>,
     first_error: Option<(usize, usize, &'a str)>,
     status: Vec<&'a str>,
 }
 
 fn sample(text: &str) -> Sampled<'_> {
     let mut sampled = Sampled {
-        lines: 0,
-        records: 0,
-        head: Vec::new(),
-        tail: VecDeque::new(),
-        record_head: Vec::new(),
-        record_tail: VecDeque::new(),
+        lines: 1,
+        records: None,
+        head: Vec::with_capacity(HEAD_LINES),
+        tail: Vec::with_capacity(TAIL_LINES),
+        record_head: Vec::with_capacity(RECORD_SAMPLES),
+        record_tail: Vec::with_capacity(RECORD_SAMPLES),
         first_error: None,
         status: Vec::new(),
     };
     let mut seen = std::collections::HashSet::new();
+    let mut records = 0usize;
+    let mut complete = true;
     for (index, line) in text.split('\n').enumerate() {
+        if index >= MAX_SCAN_LINES {
+            complete = false;
+            break;
+        }
         sampled.lines = index + 1;
         if index < HEAD_LINES {
             sampled.head.push(line);
         }
-        if sampled.tail.len() == TAIL_LINES {
-            sampled.tail.pop_front();
-        }
-        sampled.tail.push_back(line);
-        if line.trim().is_empty() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        sampled.records += 1;
+        records += 1;
         if sampled.record_head.len() < RECORD_SAMPLES {
             sampled.record_head.push(line);
-        }
-        if sampled.record_tail.len() == RECORD_SAMPLES {
-            sampled.record_tail.pop_front();
-        }
-        sampled.record_tail.push_back(line);
-        if index >= MAX_SCAN_LINES {
-            continue;
         }
         if sampled.first_error.is_none()
             && let Some(found) = DIAGNOSTIC.find(line)
         {
             sampled.first_error = Some((index + 1, found.start(), line));
         }
-        let trimmed = line.trim();
         if sampled.status.len() < MAX_STATUS_LINES
             && crate::plan::receipt_status(trimmed)
             && seen.insert(trimmed)
@@ -178,6 +173,26 @@ fn sample(text: &str) -> Sampled<'_> {
             sampled.status.push(trimmed);
         }
     }
+    // 超出上限后不再逐行处理：行数用一次字节匹配精确统计，内存与时间都不随行数增长。
+    if !complete {
+        sampled.lines = text.matches('\n').count() + 1;
+    } else {
+        sampled.records = Some(records);
+    }
+    // 首尾采样从末尾反向取，同样有界；空行不进入记录样本。
+    for line in text.rsplit('\n').take(TAIL_LINES) {
+        sampled.tail.push(line);
+    }
+    sampled.tail.reverse();
+    for line in text
+        .rsplit('\n')
+        .take(MAX_SCAN_LINES)
+        .filter(|line| !line.trim().is_empty())
+        .take(RECORD_SAMPLES)
+    {
+        sampled.record_tail.push(line);
+    }
+    sampled.record_tail.reverse();
     sampled
 }
 
@@ -199,7 +214,9 @@ fn structured(text: &str, sampled: &Sampled<'_>) -> Option<String> {
             prefix(text, 1000)
         )),
         Err(_) => {
-            if sampled.records < 2 {
+            // 非空行数不精确时不能声称 NDJSON 记录数，退回普通文本摘要。
+            let records = sampled.records?;
+            if records < 2 {
                 return None;
             }
             for line in sampled.record_head.iter().chain(sampled.record_tail.iter()) {
@@ -208,10 +225,9 @@ fn structured(text: &str, sampled: &Sampled<'_>) -> Option<String> {
                 }
             }
             let first = sampled.record_head.first()?;
-            let last = sampled.record_tail.back()?;
+            let last = sampled.record_tail.last()?;
             Some(format!(
-                "NDJSON ({} records) keys: {}\nFirst: {}\nLast: {}",
-                sampled.records,
+                "NDJSON ({records} records) keys: {}\nFirst: {}\nLast: {}",
                 keys(&serde_json::from_str(first).ok()?)?,
                 prefix(first, 700),
                 prefix(last, 700)
@@ -222,7 +238,7 @@ fn structured(text: &str, sampled: &Sampled<'_>) -> Option<String> {
 
 fn excerpt(sampled: &Sampled<'_>) -> String {
     let head = sampled.head.join("\n");
-    let tail = sampled.tail.iter().copied().collect::<Vec<_>>().join("\n");
+    let tail = sampled.tail.join("\n");
     let mut body = prefix(&head, 1500).to_owned();
     if let Some((number, at, line)) = sampled.first_error {
         let (left, right) = line.split_at(at);
@@ -281,9 +297,7 @@ pub fn preview(input: &IngressInput<'_>) -> Option<IngressPreview> {
         .next_back()
         .unwrap_or_default();
     let textual_error = last.starts_with("[error:") || last == "[error]";
-    let error = input.is_error
-        || code.or(reported).is_some_and(|c| c != 0)
-        || textual_error;
+    let error = input.is_error || code.or(reported).is_some_and(|c| c != 0) || textual_error;
     let base = if read {
         econ.read_hard_cap_tokens
     } else {
