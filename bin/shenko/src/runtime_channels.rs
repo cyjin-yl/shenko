@@ -253,6 +253,34 @@ fn media_type(attachment: &shenko_types::channel::ChannelAttachment, bytes: &[u8
     }
 }
 
+/// How long one message waits in total for its attachments to be perceived.
+///
+/// The sense host still bounds each call; this shared budget keeps a message
+/// with several attachments from multiplying that wait.
+const MESSAGE_SENSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Wait for one attachment's senses inside the message's remaining budget.
+/// Running out of budget is an ordinary answer: the attachment keeps its
+/// sealed object and the subject can open it itself.
+async fn perceive_within(
+    senses: &shenko_types::channel::Senses,
+    object: &shenko_types::object::ObjectRef,
+    media_type: &str,
+    remaining: std::time::Duration,
+) -> Vec<shenko_types::channel::Perceived> {
+    if remaining.is_zero() {
+        tracing::info!(media_type, "message sense budget exhausted before this attachment");
+        return Vec::new();
+    }
+    match tokio::time::timeout(remaining, senses.perceive(object, media_type)).await {
+        Ok(perceived) => perceived,
+        Err(_) => {
+            tracing::info!(media_type, "message sense budget exhausted while waiting for this attachment");
+            Vec::new()
+        }
+    }
+}
+
 /// Resolve one classified envelope's attachment locators through the owning
 /// plugin, then seal the delivered bytes as immutable content.
 ///
@@ -275,8 +303,20 @@ pub(super) async fn prepare_channel_envelope(
     senses: &shenko_types::channel::Senses,
     store: &shenko_store::store::Store,
     event_id: shenko_types::ids::EntityId,
-    mut envelope: shenko_types::channel::ChannelEnvelope,
+    envelope: shenko_types::channel::ChannelEnvelope,
 ) -> Result<shenko_types::channel::ChannelEnvelope> {
+    prepare_channel_envelope_with_budget(plugin, senses, store, event_id, envelope, MESSAGE_SENSE_LIMIT).await
+}
+
+async fn prepare_channel_envelope_with_budget(
+    plugin: &Arc<dyn shenko_types::channel::ChannelPlugin>,
+    senses: &shenko_types::channel::Senses,
+    store: &shenko_store::store::Store,
+    event_id: shenko_types::ids::EntityId,
+    mut envelope: shenko_types::channel::ChannelEnvelope,
+    sense_limit: std::time::Duration,
+) -> Result<shenko_types::channel::ChannelEnvelope> {
+    let sense_deadline = tokio::time::Instant::now() + sense_limit;
     for index in 0..envelope.attachments.len() {
         let attachment = envelope.attachments[index].clone();
         match plugin.resolve_attachment(&attachment).await {
@@ -287,7 +327,13 @@ pub(super) async fn prepare_channel_envelope(
                     .cas
                     .seal_object(&resolved.bytes, &media_type, "channel_attachments", "bytes", 1)
                     .context("seal resolved channel attachment bytes")?;
-                attachment.perceived = senses.perceive(&sealed.object, &media_type).await;
+                attachment.perceived = perceive_within(
+                    senses,
+                    &sealed.object,
+                    &media_type,
+                    sense_deadline.saturating_duration_since(tokio::time::Instant::now()),
+                )
+                .await;
                 attachment.object = Some(sealed.object);
                 envelope.attachments[index] = attachment;
             }
@@ -553,6 +599,205 @@ mod tests {
         assert_eq!(store.archived_unwired_inbox_summary(agent)?[0].count, 1);
         // A later removal archives the same row again.
         assert_eq!(super::archive_unwired_channel_inbox(&store, agent, &wired)?.archived, 1);
+
+        drop(store);
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn message_sense_budget_is_shared_across_attachments() -> anyhow::Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::time::Duration;
+
+        use serde_json::Value;
+        use shenko_types::{
+            capabilities::ChannelCapabilities,
+            channel::{
+                AttachmentError, BoxFuture, ChannelAttachment, ChannelDispatch, ChannelEnvelope,
+                ChannelError, ChannelPlugin, ChannelReceipt, Perceived, ReplyKind,
+                ResolvedAttachment, Sense, Senses,
+            },
+            ids::EntityId,
+            object::ObjectRef,
+            output::PublicationTarget,
+        };
+
+        struct SlowSense {
+            calls: AtomicUsize,
+        }
+
+        impl Sense for SlowSense {
+            fn perceive(&self, _object: ObjectRef, _media_type: String) -> BoxFuture<'static, Vec<Perceived>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    vec![Perceived {
+                        by: "slow".into(),
+                        text: "seen".into(),
+                        images: Vec::new(),
+                        moments: Vec::new(),
+                    }]
+                })
+            }
+        }
+
+        struct FakeChannel;
+
+        impl ChannelPlugin for FakeChannel {
+            fn channel_id(&self) -> &str {
+                "test"
+            }
+
+            fn account_scope(&self) -> String {
+                "test:1".into()
+            }
+
+            fn capabilities(&self) -> ChannelCapabilities {
+                ChannelCapabilities {
+                    direct: false,
+                    group: false,
+                    thread: false,
+                    guild_channel: false,
+                    rich_text: false,
+                    message_reference: false,
+                    send_image: false,
+                    mention_all: false,
+                    attachments: true,
+                    edit: false,
+                    retract: false,
+                    typing: false,
+                    proactive: false,
+                    administration: false,
+                    notes: Vec::new(),
+                }
+            }
+
+            fn sources(&self) -> &[String] {
+                &[]
+            }
+
+            fn kinds(&self) -> &[ReplyKind] {
+                &[]
+            }
+
+            fn prompt_names(&self) -> &str {
+                "test"
+            }
+
+            fn classify(&self, _source: &str, _raw: &Value) -> Option<ChannelEnvelope> {
+                None
+            }
+
+            fn staged_text(&self, _envelope: &ChannelEnvelope) -> String {
+                String::new()
+            }
+
+            fn resolve_reply(&self, _kind: &str, _id: &str) -> Option<PublicationTarget> {
+                None
+            }
+
+            fn describe(
+                &self,
+                _target: &PublicationTarget,
+                _content: &str,
+            ) -> Result<ChannelDispatch, ChannelError> {
+                Err(ChannelError::UnsupportedTarget {
+                    channel: "test".into(),
+                    kind: "test".into(),
+                })
+            }
+
+            fn dispatch(
+                &self,
+                _dispatch: &ChannelDispatch,
+                _content: &str,
+            ) -> BoxFuture<'static, Result<ChannelReceipt, ChannelError>> {
+                Box::pin(async {
+                    Err(ChannelError::UnsupportedTarget {
+                        channel: "test".into(),
+                        kind: "test".into(),
+                    })
+                })
+            }
+
+            fn resolve_attachment(
+                &self,
+                attachment: &ChannelAttachment,
+            ) -> BoxFuture<'static, Result<ResolvedAttachment, AttachmentError>> {
+                let attachment = attachment.clone();
+                Box::pin(async move {
+                    Ok(ResolvedAttachment {
+                        attachment,
+                        bytes: b"media".to_vec(),
+                    })
+                })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("shenko-sense-budget-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let store = shenko_store::store::Store::open(dir.join("store.db"), dir.join("cas"))?;
+        let sense = Arc::new(SlowSense {
+            calls: AtomicUsize::new(0),
+        });
+        let senses = Senses::default();
+        senses.connect(sense.clone());
+        let plugin: Arc<dyn ChannelPlugin> = Arc::new(FakeChannel);
+        let attachment = |id: &str| {
+            serde_json::json!({
+                "attachment_id": id,
+                "kind": "image",
+                "mime": "image/png",
+                "locator": {"kind": "test"}
+            })
+        };
+        let envelope: ChannelEnvelope = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "provider": "test",
+            "account": "test:1",
+            "transport_identity_domain": "test",
+            "message_id": "m1",
+            "received_at": chrono::Utc::now(),
+            "actor": {"platform_id": "u1"},
+            "content": {"text": "three pictures"},
+            "attachments": [attachment("a1"), attachment("a2"), attachment("a3")]
+        }))?;
+
+        let start = tokio::time::Instant::now();
+        let prepared = super::prepare_channel_envelope_with_budget(
+            &plugin,
+            &senses,
+            &store,
+            EntityId::new(),
+            envelope,
+            Duration::from_millis(100),
+        )
+        .await?;
+
+        assert_eq!(
+            start.elapsed(),
+            Duration::from_millis(100),
+            "all attachments of one message share the budget"
+        );
+        assert_eq!(
+            sense.calls.load(Ordering::SeqCst),
+            2,
+            "an attachment after the budget is spent never starts perception"
+        );
+        assert_eq!(prepared.attachments[0].perceived.len(), 1);
+        assert!(
+            prepared.attachments[1].perceived.is_empty(),
+            "an attachment cut off by the budget keeps no partial perception"
+        );
+        assert!(prepared.attachments[2].perceived.is_empty());
+        assert!(
+            prepared.attachments.iter().all(|attachment| attachment.object.is_some()),
+            "every resolved attachment still carries its sealed object"
+        );
 
         drop(store);
         std::fs::remove_dir_all(&dir)?;
