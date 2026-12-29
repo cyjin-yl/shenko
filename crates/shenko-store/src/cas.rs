@@ -535,13 +535,14 @@ impl ContentStore {
     pub fn seal_reader_compact<R: Read + Seek>(
         &self,
         reader: &mut R,
-        digest: &Digest,
-        bytes: u64,
-        media_type: &str,
-        namespace: &str,
-        codec_name: &str,
-        codec_major: u32,
+        expected: &ObjectRef,
     ) -> Result<SealedObjectRef, ShenkoError> {
+        let digest = &expected.digest;
+        let bytes = expected.bytes;
+        let media_type = expected.media_type.as_str();
+        let namespace = expected.store_namespace.as_str();
+        let codec_name = expected.codec.name.as_str();
+        let codec_major = expected.codec.major;
         let fail = |error: io::Error| ShenkoError::storage(format!("CAS compact sealing: {error}"));
         let path = self.object_path(digest)?;
         let compact = compact_path(&path);
@@ -556,7 +557,8 @@ impl ContentStore {
             self.verify_compact(digest, bytes).map_err(fail)
                 .and_then(|()| self.sync_object_directories(&compact).map_err(fail))
         } else {
-            fs::create_dir_all(path.parent().expect("CAS object has a parent")).map_err(fail)?;
+            let parent = path.parent().ok_or_else(|| ShenkoError::storage("CAS object path has no parent"))?;
+            fs::create_dir_all(parent).map_err(fail)?;
             let temporary = self.base.join(format!(".object-{}", shenko_types::ids::EntityId::new()));
             let encoded = (|| -> io::Result<()> {
                 reader.seek(SeekFrom::Start(0))?;
@@ -1613,6 +1615,18 @@ mod tests {
         Ok(())
     }
 
+    fn program_ref(digest: &Digest, bytes: u64) -> ObjectRef {
+        ContentStore::object_reference(
+            std::path::Path::new(""),
+            digest.clone(),
+            bytes,
+            "application/octet-stream",
+            "native-implementation",
+            "native-executable",
+            1,
+        )
+    }
+
     /// The program an installation retains: large and compressible, so a
     /// frame is always worth keeping.
     fn program_bytes(marker: u8) -> Vec<u8> {
@@ -1628,8 +1642,7 @@ mod tests {
         let bytes = program_bytes(b's');
         let digest = Digest::blake3(&bytes);
         let mut source = std::io::Cursor::new(bytes.clone());
-        let object = cas.seal_reader_compact(&mut source, &digest, bytes.len() as u64,
-            "application/octet-stream", "native-implementation", "native-executable", 1)?.object;
+        let object = cas.seal_reader_compact(&mut source, &program_ref(&digest, bytes.len() as u64))?.object;
         let path = cas.object_path(&digest)?;
         assert!(!path.exists(), "the plain form of the program was materialized");
         assert!(compact_path(&path).exists());
@@ -1640,8 +1653,7 @@ mod tests {
         // Sealing the same object again re-admits the frame in place instead
         // of writing a second copy of the program.
         let mut again = std::io::Cursor::new(bytes.clone());
-        cas.seal_reader_compact(&mut again, &digest, bytes.len() as u64,
-            "application/octet-stream", "native-implementation", "native-executable", 1)?;
+        cas.seal_reader_compact(&mut again, &program_ref(&digest, bytes.len() as u64))?;
         assert!(!path.exists());
         assert_eq!(cas.read_object(&digest)?, bytes);
         Ok(())
@@ -1654,14 +1666,12 @@ mod tests {
         let bytes = program_bytes(b's');
         let wrong = Digest::blake3(b"some other program");
         let mut source = std::io::Cursor::new(bytes.clone());
-        assert!(cas.seal_reader_compact(&mut source, &wrong, bytes.len() as u64,
-            "application/octet-stream", "native-implementation", "native-executable", 1).is_err());
+        assert!(cas.seal_reader_compact(&mut source, &program_ref(&wrong, bytes.len() as u64)).is_err());
         assert!(!cas.object_exists(&wrong));
         // A wrong length is refused before anything is published too.
         let digest = Digest::blake3(&bytes);
         let mut source = std::io::Cursor::new(bytes.clone());
-        assert!(cas.seal_reader_compact(&mut source, &digest, bytes.len() as u64 - 1,
-            "application/octet-stream", "native-implementation", "native-executable", 1).is_err());
+        assert!(cas.seal_reader_compact(&mut source, &program_ref(&digest, bytes.len() as u64 - 1)).is_err());
         assert!(!cas.object_exists(&digest));
         Ok(())
     }
@@ -1682,8 +1692,7 @@ mod tests {
         // The new sealing path finds the existing object, verifies it in place
         // and writes no second copy of the program.
         let mut source = std::io::Cursor::new(bytes.clone());
-        cas.seal_reader_compact(&mut source, &digest, bytes.len() as u64,
-            "application/octet-stream", "native-implementation", "native-executable", 1)?;
+        cas.seal_reader_compact(&mut source, &program_ref(&digest, bytes.len() as u64))?;
         assert!(path.exists());
         assert!(!compact_path(&path).exists());
         assert_eq!(cas.read_object(&digest)?, bytes);

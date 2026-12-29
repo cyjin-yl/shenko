@@ -381,8 +381,7 @@ impl NativeChildService {
             // install never stages a second plain copy of the whole
             // executable next to the compressed one it keeps.
             let retained = artifact.read(|file| Ok(self.store.cas.seal_reader_compact(
-                file, &digest, object.bytes,
-                "application/octet-stream", "native-implementation", "native-executable", 1,
+                file, &object,
             )?.object))?;
             ensure!(retained.digest == digest,
                 "running native artifact changed while freezing its recovery object");
