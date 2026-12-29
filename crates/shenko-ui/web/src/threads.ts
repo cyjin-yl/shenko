@@ -744,7 +744,31 @@ registerThreadSource({
           meta: [unknown ? t('channel.originUnknown') : undefined, grant].filter(Boolean).join(' · ') || undefined,
         } satisfies ThreadMessage;
       });
-      const label = rows.find((row) => row.thread_label)?.thread_label;
+      // Rows arrive oldest→newest, and every row stamped the label its own
+      // ingress wrote: a QQ group starts as the bare `群 <id>` placeholder
+      // and only upgrades to `群「name」` once the platform resolved a name.
+      // Prefer the newest resolved label: a rename titles the thread with the
+      // current name, and placeholder rows recorded against a cold cache
+      // after a restart cannot regress the title to the bare id.
+      // The placeholders are ingress wire-format constants (the QQ official
+      // events and group-names writers emit them verbatim), not product text,
+      // so they stay escaped and out of the locale catalog: 群 <id> / 单聊 <id>.
+      const placeholder = new Set([
+        `\u7fa4 ${rows[0].audience_id}`,
+        `\u5355\u804a ${rows[0].audience_id}`,
+      ]);
+      let label: string | undefined;
+      let latest: string | undefined;
+      for (let index = rows.length - 1; index >= 0; index -= 1) {
+        const threadLabel = rows[index].thread_label;
+        if (!threadLabel) continue;
+        latest ??= threadLabel;
+        if (!placeholder.has(threadLabel)) {
+          label = threadLabel;
+          break;
+        }
+      }
+      label ??= latest;
       const shape = rows.find((row) => row.thread_shape)?.thread_shape;
       const audience: ThreadAudience = shape === 'one_to_one' ? 'one_to_one' : 'group';
       const inbound = rows.find((row) => row.direction === 'inbound');

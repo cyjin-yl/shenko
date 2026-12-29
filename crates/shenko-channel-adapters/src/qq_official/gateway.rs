@@ -41,7 +41,7 @@ use crate::ingress::SharedAdapterIngress;
 use super::api::QqOfficialApi;
 use super::config::QqOfficialConfig;
 use super::events::{QQ_OFFICIAL_KIND_GROUP, QQ_OFFICIAL_SOURCE, classify};
-use super::group_names::{GroupNameCache, labeled_group_name};
+use super::group_names::{GroupNameCache, group_name_from_label, labeled_group_name};
 
 /// The longest wait between two connection attempts.
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -449,14 +449,40 @@ impl QqGatewaySession {
                         && integer_field(&event.raw["d"], "msg_seq") == sequence
                 })?;
         let (envelope, replay) = match original {
-            Some(original) => (original, true),
+            Some(original) => {
+                // A replayed envelope carries the label its own ingress wrote.
+                // Warming the cache from it keeps a resolved group name from
+                // regressing to the bare `群 <id>` placeholder when a restart
+                // left the in-memory cache cold; a fresh cached name, which
+                // may be newer after a rename, is left untouched.
+                if let Some(target) = &original.reply_target
+                    && target.kind == QQ_OFFICIAL_KIND_GROUP
+                    && self.group_names.get(&target.id).is_none()
+                    && let Some(name) = group_name_from_label(&target.label)
+                {
+                    self.group_names.insert(&target.id, name);
+                }
+                (original, true)
+            }
             None => {
                 let mut envelope = envelope;
                 if let Some(target) = envelope.reply_target.as_mut()
                     && target.kind == QQ_OFFICIAL_KIND_GROUP
-                    && let Some(name) = self.group_names.resolve(&self.api, &target.id).await
                 {
-                    target.label = labeled_group_name(&name);
+                    // The same warm-up for a new message before `resolve`
+                    // runs: the newest persisted label for this conversation
+                    // is one indexed seek on `adapter_ingress_reply_target`,
+                    // so a cold cache or an API outage cannot demote the
+                    // label to the bare placeholder before recording.
+                    if self.group_names.get(&target.id).is_none()
+                        && let Ok(Some(label)) = self.ledger.latest_reply_label(&target.id, &target.kind)
+                        && let Some(name) = group_name_from_label(&label)
+                    {
+                        self.group_names.insert(&target.id, name);
+                    }
+                    if let Some(name) = self.group_names.resolve(&self.api, &target.id).await {
+                        target.label = labeled_group_name(&name);
+                    }
                 }
                 let recorded = self.ledger.record(QQ_OFFICIAL_SOURCE, &envelope, frame)?;
                 if recorded.is_new() {
@@ -491,5 +517,116 @@ impl QqGatewaySession {
             );
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::common::PlatformHttp;
+    use crate::ingress::AdapterIngress;
+
+    use super::*;
+
+    const GROUP: &str = "A7DE841309BF462D925FC8B0E6974381";
+
+    /// A pushed group frame; `id` and `msg_seq` form its ledger identity.
+    fn group_frame(message_id: &str, msg_seq: i64) -> Value {
+        json!({
+            "op": 0,
+            "t": "GROUP_AT_MESSAGE_CREATE",
+            "d": {
+                "id": message_id,
+                "msg_seq": msg_seq,
+                "group_openid": GROUP,
+                "author": {"member_openid": "U1", "username": "Alice"},
+                "content": "周末聚餐吗？",
+            }
+        })
+    }
+
+    /// A config whose API hosts are a certainly-closed port, so a test that
+    /// reaches the network fails fast instead of hanging on the real API.
+    fn test_config() -> QqOfficialConfig {
+        let mut config = QqOfficialConfig::new("app-1", "secret-1");
+        config.api_base = "http://127.0.0.1:9".to_string();
+        config.token_base = "http://127.0.0.1:9".to_string();
+        config
+    }
+
+    fn test_ledger() -> Arc<AdapterIngress> {
+        let ledger = Arc::new(AdapterIngress::in_memory("qq-official", "qq:app-1").expect("ingress"));
+        ledger.index_reply_targets().expect("reply target index");
+        ledger
+    }
+
+    fn session(
+        config: Arc<QqOfficialConfig>,
+        ledger: Arc<AdapterIngress>,
+        group_names: GroupNameCache,
+    ) -> QqGatewaySession {
+        let api = QqOfficialApi::new(Arc::clone(&config), PlatformHttp::new().expect("http"));
+        QqGatewaySession::new(
+            config,
+            api,
+            HealthState::disabled("qq-official", "qq:app-1", "test"),
+            ReplyContextCache::new(16, Duration::from_secs(3600)),
+            PathBuf::from("/nonexistent/qq-official-gateway-app-1.json"),
+            ledger,
+        )
+        .with_group_names(group_names)
+    }
+
+    /// A replayed stored envelope carries its resolved label; the cold cache
+    /// must be warmed from it instead of leaving the group as a bare id.
+    #[tokio::test]
+    async fn replayed_group_envelope_warms_the_cold_name_cache() {
+        let config = Arc::new(test_config());
+        let ledger = test_ledger();
+        let group_names = GroupNameCache::new();
+        let session = session(Arc::clone(&config), Arc::clone(&ledger), group_names.clone());
+
+        // Stored before a restart with a resolved label; the platform replays
+        // it now while the in-memory cache is cold again.
+        let frame = group_frame("replay-msg-1", 42);
+        let mut stored = classify(&config, &frame).expect("classify");
+        stored.reply_target.as_mut().expect("reply target").label = labeled_group_name("户外徒步群");
+        ledger.record(QQ_OFFICIAL_SOURCE, &stored, &frame).expect("record");
+
+        session.handle_dispatch(&frame, None).await.expect("dispatch");
+        assert_eq!(group_names.get(GROUP).as_deref(), Some("户外徒步群"));
+    }
+
+    /// A new message warms the cache from the conversation's latest persisted
+    /// label before `resolve`, so a cold cache or API outage cannot demote the
+    /// recorded label to the bare placeholder.
+    #[tokio::test]
+    async fn new_group_message_warms_the_name_cache_from_the_latest_persisted_label() {
+        let config = Arc::new(test_config());
+        let ledger = test_ledger();
+        let group_names = GroupNameCache::new();
+        let session = session(Arc::clone(&config), Arc::clone(&ledger), group_names.clone());
+
+        // An earlier message of the same group was stored with a resolved name.
+        let older = group_frame("older-msg-1", 41);
+        let mut stored = classify(&config, &older).expect("classify");
+        stored.reply_target.as_mut().expect("reply target").label = labeled_group_name("户外徒步群");
+        ledger.record(QQ_OFFICIAL_SOURCE, &stored, &older).expect("record");
+
+        // The new, unknown message is served entirely from the warmed cache.
+        let frame = group_frame("new-msg-2", 43);
+        session.handle_dispatch(&frame, None).await.expect("dispatch");
+        assert_eq!(group_names.get(GROUP).as_deref(), Some("户外徒步群"));
+
+        // The recorded event keeps the resolved label, not the bare id.
+        let events = ledger.unacked(0, 16).expect("unacked");
+        let recorded = events.iter()
+            .find(|event| event.envelope.message_id == "new-msg-2")
+            .expect("new message was recorded");
+        assert_eq!(
+            recorded.envelope.reply_target.as_ref().expect("reply target").label,
+            labeled_group_name("户外徒步群"),
+        );
     }
 }

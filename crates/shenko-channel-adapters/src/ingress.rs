@@ -673,6 +673,25 @@ impl AdapterIngress {
         Ok(None)
     }
 
+    /// The newest persisted reply-target label recorded for one audience.
+    ///
+    /// Gateway ingress warms a cold group-name cache from it after a restart.
+    /// Both `json_extract` expressions match the `adapter_ingress_reply_target`
+    /// index, so this stays an index seek bounded by one audience's rows.
+    pub(crate) fn latest_reply_label(&self, id: &str, kind: &str) -> Result<Option<String>, String> {
+        let backend = self.backend()?;
+        backend.connection.prepare_cached(
+            "SELECT json_extract(body, '$.envelope.reply_target.label') FROM adapter_ingress
+             WHERE json_extract(body, '$.envelope.reply_target.id')=?1
+               AND json_extract(body, '$.envelope.reply_target.kind')=?2
+               AND json_extract(body, '$.envelope.reply_target.label') IS NOT NULL
+             ORDER BY seq DESC LIMIT 1",
+        ).map_err(sql)?
+            .query_row(params![id, kind], |row| row.get(0))
+            .optional()
+            .map_err(sql)
+    }
+
     /// The message whose event id starts with `short`, with its conversation.
     ///
     /// Platform message ids can be over a hundred characters long, so the
