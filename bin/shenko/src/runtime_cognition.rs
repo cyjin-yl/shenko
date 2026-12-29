@@ -858,4 +858,80 @@ mod seed_upgrade_tests {
         assert_eq!(units["awareness.rest"].artifact_digest, custom_rest.export().unwrap().1.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn reading_the_room_seed_auto_installs_in_legacy_dir_and_respects_local_choice() {
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-rtr-legacy-upgrade-{}",
+            shenko_types::ids::EntityId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(
+            shenko_store::Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap(),
+        );
+        let node = Arc::new(parking_lot::Mutex::new(
+            crate::node_sync::open_node(&dir, &store).unwrap(),
+        ));
+        let cognition = shenko_awareness_core::CognitionCatalog::new(Arc::clone(&node));
+        let root = shenko_awareness_core::cognition_package_root(&dir);
+
+        // Simulate a legacy data directory that already has prior seeds installed
+        // but does not yet have `awareness.reading-the-room`.
+        for pkg in shenko_awareness_core::seed_packages().unwrap() {
+            if pkg.unit_id != "awareness.reading-the-room" {
+                cognition.install(&pkg, &root).unwrap();
+            }
+        }
+        assert!(
+            !cognition
+                .units()
+                .unwrap()
+                .iter()
+                .any(|u| u.unit_id == "awareness.reading-the-room")
+        );
+
+        // Restarting installs the new shipped seed enabled by default.
+        install_seed_packages(&cognition, &root).unwrap();
+        let installed = cognition
+            .units()
+            .unwrap()
+            .into_iter()
+            .find(|u| u.unit_id == "awareness.reading-the-room")
+            .expect("legacy directory must auto-install awareness.reading-the-room");
+        assert_eq!(installed.revision, "0.1.0");
+        assert!(installed.enabled);
+
+        // Manually disabling it must survive subsequent restarts.
+        cognition.set_enabled("awareness.reading-the-room", false).unwrap();
+        install_seed_packages(&cognition, &root).unwrap();
+        let disabled = cognition
+            .units()
+            .unwrap()
+            .into_iter()
+            .find(|u| u.unit_id == "awareness.reading-the-room")
+            .unwrap();
+        assert!(!disabled.enabled);
+
+        // Locally revising the unit must not be overwritten on restart.
+        let mut custom = shenko_awareness_core::parse_cognition_entry(
+            "---\nid: awareness.reading-the-room\nversion: 0.1.1\nkind: awareness\ncapability_card: 本地定制版听懂话里的梗\n---\n本地修订的正文。\n",
+            std::path::Path::new("seed-awareness/reading-the-room/AWARENESS.md"),
+        )
+        .unwrap();
+        custom.enabled = false;
+        let custom_digest = custom.export().unwrap().1.0;
+        cognition.install(&custom, &root).unwrap();
+        install_seed_packages(&cognition, &root).unwrap();
+        let preserved = cognition
+            .units()
+            .unwrap()
+            .into_iter()
+            .find(|u| u.unit_id == "awareness.reading-the-room")
+            .unwrap();
+        assert_eq!(preserved.revision, "0.1.1");
+        assert_eq!(preserved.artifact_digest, custom_digest);
+        assert!(!preserved.enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

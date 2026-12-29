@@ -1093,18 +1093,38 @@ impl Store {
         conflicted: bool,
         reason: &str,
     ) -> Result<bool, ShenkoError> {
+        self.settle_document_failure(operation_id, MemoryDocumentIntentState::Accepted, conflicted, reason)
+    }
+
+    /// 仅隔离尚未接纳的观察，保留来源、原始候选及其 CAS 根。
+    pub fn fail_memory_document_candidate(
+        &self,
+        operation_id: EntityId,
+        reason: &str,
+    ) -> Result<bool, ShenkoError> {
+        self.settle_document_failure(operation_id, MemoryDocumentIntentState::Candidate, false, reason)
+    }
+
+    fn settle_document_failure(
+        &self,
+        operation_id: EntityId,
+        expected: MemoryDocumentIntentState,
+        conflicted: bool,
+        reason: &str,
+    ) -> Result<bool, ShenkoError> {
         self.document_mutation(|| {
             let mut conn = self.ledger.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
             let changed = tx
                 .execute(
                     "UPDATE memory_document_intents SET state=?2, reason=?3, updated_at_ms=?4
-                     WHERE operation_id=?1 AND state='accepted'",
+                     WHERE operation_id=?1 AND state=?5",
                     params![
                         operation_id.to_string(),
                         if conflicted { "conflicted" } else { "failed" },
                         reason,
                         now_ms(),
+                        expected.as_str(),
                     ],
                 )
                 .map_err(db)?;
@@ -1222,9 +1242,7 @@ impl Store {
     }
 
     /// One subject's retained candidates with their positions, in the order of
-    /// writing. They are durable and observable, and no publication ever picks
-    /// them up by itself. No candidate is removed or changed, so a caller that
-    /// keeps its position sees each later one exactly once.
+    /// writing. 已隔离的观察保留原始行及失败原因，退出候选队列。
     pub fn memory_document_candidates_after(
         &self,
         agent_id: EntityId,

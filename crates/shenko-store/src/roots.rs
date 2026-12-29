@@ -1070,6 +1070,16 @@ fn object_closure_visit(
                 .then(|| cas.read_object(&object.digest).ok()).flatten()
                 .and_then(|bytes| crate::control_predecessor::unretained_inventory(object, &bytes))
                 .and_then(|inventory| object_key(&inventory.digest));
+            // Keep present seals reachable for reader pins. A live step also
+            // declares S0 directly, so its absence remains a closure gap.
+            let released = released.or_else(|| {
+                if object.codec.name != "StepDecision" || !references.objects.iter().any(|child|
+                    !cas.object_exists(&key_digest(&child.key))) { return None; }
+                let bytes = cas.read_object(&object.digest).ok()?;
+                let (_, digest) = crate::object_gc::historical_seal(object, &bytes)?;
+                if cas.object_exists(&digest) { return None; }
+                object_key(&digest)
+            });
             let children = references.objects.iter().filter(|child| Some(child.key) != released).cloned();
             if dedup_queue {
                 for child in children { out.verified.enqueue(child, &mut queue); }

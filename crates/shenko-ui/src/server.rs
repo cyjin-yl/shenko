@@ -387,7 +387,7 @@ impl UiServer {
             .route("/api/capacity", get(capacity_handler))
             .route("/ws", get(ws_handler))
             .merge(playground_routes)
-            .merge(api::router(api_state))
+            .merge(api::router(api_state).layer(axum::middleware::from_fn(gzip_json)))
             .merge(crate::files::router(self.file_mounts.clone()))
             .merge(media::router(media_state))
             .layer(Extension(state));

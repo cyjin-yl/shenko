@@ -80,7 +80,7 @@ pub mod cognitive_root;
 /// Durable reconciliation cases for unknown external effects — X11.
 pub mod reconcile;
 /// Cognitive atoms: content registration, attitudes, reason pointers.
-pub use reconcile::{ReconciliationDocketEntry, REASON_EFFECT_UNKNOWN};pub use subject_request::{
+pub use reconcile::{ReceiptDiagnostic, ReconciliationDocketEntry, REASON_EFFECT_UNKNOWN};pub use subject_request::{
     RejectedInputConstraint, SubjectRequestAttempt, SubjectRequestState, SubjectRequestTerminal,
 };
 pub mod output_parts;

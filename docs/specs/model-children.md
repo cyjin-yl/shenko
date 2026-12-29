@@ -115,7 +115,10 @@ profile 的持久配置在下次 runtime start 装配，不修改已经冻结的
 provider 绑定、决定内容、预算提示一致；不一致即拒绝该委派（`ShenkoError::conflict`）。
 运行器在执行前再次用 `FrozenModelChild::validate` 重建并全等比较。
 
-该准入同时读取主体的 **FrozenStepInput plan schema**（当前 = 15）。新 S0 在模型
+该准入同时读取主体的 **FrozenStepInput plan schema**（当前 = `19`，带 quota 输出
+上限时为 `20`；读侧准入 `12..=20`，见 `crates/shenko-subject/src/loop_runner.rs:613`
+与 `:3005-3006`，以及 [subject-runtime.md](subject-runtime.md) 的 `schema_version` 行）。
+新 S0 在模型
 生成前封存完整 routing 表；`profile_id` 只选择表内原 binding，模型字段只替换该
 通路的模型。端点、鉴权指纹、API/schema revision 与物理资源身份都保留。handler
 执行时仍须有匹配原 binding 的已安装 provider，配置变更不能重解释在途合同。
@@ -342,8 +345,10 @@ owner 链上（不是 child 任务上），因此 child 自己的完成**不会*
 
 child 回复与主体回复共用同一条通用渠道发布链（同一 `subject_intents`
 /`subject_publication` 行、`CHANNEL_PUBLISH_CONTRACT`、同一组 prepared/dispatched/
-confirmed/failed/unknown 状态），child 侧不再残留 `shenko.napcat/onebot11-send/1`
-这样的写死合同字符串。
+confirmed/failed/unknown 状态），child 侧不再残留 `shenko.qq/onebot11-send/1`
+这样的写死合同字符串（该字符串是 NapCat 插件自己的发送合同，见
+`crates/shenko-channel-napcat/src/channel.rs:44`；同一插件的结构化发送另用
+`crates/shenko-channel-napcat/src/channel.rs:728` 的 `shenko.qq/onebot11-send/2`）。
 
 ### 原生证据（2026-11-03）
 
