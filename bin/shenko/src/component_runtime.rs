@@ -94,6 +94,7 @@ fn spawn_heartbeat(
 ) -> tokio::task::JoinHandle<Result<()>> {
     // 在 spawn 前取得守卫，即使任务从未被轮询也要撤销运行。观测过期本身不会撤销执行权。
     let stop_runtime_on_exit = runtime.clone().drop_guard();
+    let cancel_on_drop = stop.clone().drop_guard();
     let renew = async move {
         let mut next_warning = observed;
         while !stop.is_cancelled() {
@@ -164,14 +165,23 @@ fn spawn_heartbeat(
         }
         Ok(())
     };
-    tokio::spawn(async move {
-        let result: Result<()> = renew.await;
+    // The host can spend an entire freshness window on synchronous history
+    // reads. Drive this one timer independently, including the watchdog for
+    // the one in-flight SQLite call. Never detach that call on timeout.
+    let observer = tokio::task::spawn_blocking(move || {
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_time().max_blocking_threads(1).thread_name("shenko-renew-io")
+            .build()?.block_on(renew);
         drop(stop_runtime_on_exit);
         match &result {
             Ok(()) => tracing::info!(%runtime_id, "runtime observation worker returned"),
             Err(error) => tracing::error!(%runtime_id, error = format!("{error:#}"), "runtime observation worker returned"),
         }
         result
+    });
+    tokio::spawn(async move {
+        let _cancel_on_drop = cancel_on_drop;
+        observer.await.context("runtime observation clock failed")?
     })
 }
 
