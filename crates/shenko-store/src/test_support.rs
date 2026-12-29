@@ -139,3 +139,24 @@ where
     }
     (result, statements)
 }
+
+/// Deterministic observation/delay hook for scoped read-range computation.
+/// Only compiled with `test-support`; production builds carry no hook.
+pub type ScopedReadHook = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+// S1 capture is synchronous. Install on the commit thread so a parallel
+// fixture cannot trigger or replace this observation.
+thread_local! {
+    static SCOPED_READ_HOOK: std::cell::RefCell<Option<ScopedReadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Replace this thread's scoped read hook, returning the previous one.
+pub fn set_scoped_read_hook(hook: Option<ScopedReadHook>) -> Option<ScopedReadHook> {
+    SCOPED_READ_HOOK.with(|slot| slot.replace(hook))
+}
+
+pub(crate) fn scoped_read_hook(table: &str) {
+    let hook = SCOPED_READ_HOOK.with_borrow(Clone::clone);
+    if let Some(hook) = hook { hook(table); }
+}
