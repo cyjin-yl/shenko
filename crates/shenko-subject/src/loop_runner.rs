@@ -1069,6 +1069,8 @@ pub struct SubjectLoopState {
     prepared_model: Option<PreparedSubjectModel>,
     pub(super) context_registry: Arc<shenko_context_policy::PolicyRegistry>,
     pub(super) context_preparer: Option<ContextPreparer>,
+    pub(super) preparation_stop: tokio_util::sync::CancellationToken,
+    pub(super) subject_stop: tokio_util::sync::CancellationToken,
     pub(super) context_history_cache: Arc<shenko_context_policy::HistoryProjectionCache>,
     /// Pinned for one step, after replaying all accepted S0 usage into this
     /// service instance. A hot replacement must replay before collection.
@@ -1200,6 +1202,8 @@ impl SubjectLoopState {
             model_capabilities: None,
             context_registry,
             context_preparer: None,
+            preparation_stop: tokio_util::sync::CancellationToken::new(),
+            subject_stop: tokio_util::sync::CancellationToken::new(),
             context_history_cache: Arc::new(shenko_context_policy::HistoryProjectionCache::default()),
             contribution_registry: None,
             goals: vec![],
@@ -1242,6 +1246,12 @@ impl SubjectLoopState {
         }
         self.contribution_registry = current;
         Ok(())
+    }
+
+    /// 即使运行时正在同步读取，也能从宿主信号线程取消准备器。
+    pub fn with_preparation_stop(mut self, stop: tokio_util::sync::CancellationToken) -> Self {
+        self.preparation_stop = stop;
+        self
     }
 
     pub fn with_broker(mut self, broker: shenko_broker::broker::BrokerHandle) -> Self {
@@ -1861,6 +1871,8 @@ async fn run_subject_loop_owned(
         tokio::task::yield_now().await;
     };
 
+    // 先取消仍在为后续步骤预备的只读工作，再做退出记录与收件箱结算。
+    crate::context_projection::stop_context_preparer(&mut state).await;
     // A Store boundary can refuse an in-progress pass after this writer's
     // owner explicitly closed admission. Preserve the durable step as-is;
     // cancellation alone, another writer's closure, an Unknown result or a
@@ -2846,6 +2858,7 @@ async fn execute_step_with_hooks(
     cancel: &tokio_util::sync::CancellationToken,
     hooks_ref: Option<&HookSnapshot>,
 ) -> Result<Option<CommitRef>, ShenkoError> {
+    state.subject_stop = cancel.clone();
     // The whole step is one reported phase. A step that returned without
     // sealing an S0 was indistinguishable from a step that did nothing; this
     // bound is what makes "the subject spent five minutes and never dispatched"

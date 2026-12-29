@@ -134,6 +134,14 @@ pub struct ContextInput<'a> {
     pub rollover: bool,
 }
 
+impl ContextInput<'_> {
+    /// 策略可以在耗时阶段之间退出，取消不会成为下一次尝试的失败事实。
+    pub fn check_cancelled(&self) -> Result<(), PolicyError> {
+        if crate::preparation_cancelled() { return Err(PolicyError::Other("context preparation cancelled".into())); }
+        Ok(())
+    }
+}
+
 /// The bounded facts a trigger decision may use.
 ///
 /// A trigger never reads the raw history: the decision "is a new window

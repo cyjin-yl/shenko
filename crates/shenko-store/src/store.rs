@@ -68,6 +68,7 @@ pub struct Store {
     pub(crate) cognition_fingerprint_memo: Mutex<Vec<crate::cognition::FingerprintMemo>>,
     /// Database file this handle opened; read-only snapshot readers open it.
     pub(crate) db_path: PathBuf,
+    pub(crate) private_history: bool,
     /// A WAL reader for whole-store snapshot reads, opened on first use. It
     /// keeps full-table reads off `ledger.conn`, which every writer shares.
     pub(crate) snapshot_reader: Mutex<Option<Connection>>,
@@ -281,6 +282,7 @@ impl Store {
             error_journal_dropped: AtomicU64::new(0),
             cognition_fingerprint_memo: Mutex::new(Vec::new()),
             db_path: db_path.clone(),
+            private_history: false,
             snapshot_reader: Mutex::new(None),
             reasoning_memo: Mutex::new(Default::default()),
             fork_bounds: Mutex::new(Default::default()),
@@ -303,25 +305,47 @@ impl Store {
     pub fn read_view(self: &Arc<Self>) -> Arc<Self> {
         let path = self.db_path.as_os_str();
         if path.is_empty() || path == ":memory:" || !self.capabilities.wal_mode { return Arc::clone(self); }
-        let open = || -> Result<Self> {
-            Ok(Self {
-                ledger: Arc::new(self.ledger.read_view(self.open_reader()?)),
-                cas: Arc::clone(&self.cas),
-                capabilities: self.capabilities.clone(),
-                cognition_import_gate: Mutex::new(Connection::open_in_memory()?),
-                semantic_wait_clock: Mutex::new(WaitClock::new()),
-                error_journal_dropped: AtomicU64::new(0),
-                cognition_fingerprint_memo: Mutex::new(Vec::new()),
-                db_path: self.db_path.clone(),
-                snapshot_reader: Mutex::new(None),
-                reasoning_memo: Mutex::new(Default::default()),
-                fork_bounds: Mutex::new(Default::default()),
-            })
-        };
-        open().map_or_else(|error| {
+        self.view_from_reader(false).unwrap_or_else(|error| {
             tracing::warn!(%error, "no separate read connection; display reads share the writer's");
             Arc::clone(self)
-        }, Arc::new)
+        })
+    }
+
+    fn view_from_reader(&self, private_history: bool) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            ledger: Arc::new(self.ledger.read_view(self.open_reader()?)),
+            private_history,
+            cas: Arc::clone(&self.cas),
+            capabilities: self.capabilities.clone(),
+            cognition_import_gate: Mutex::new(Connection::open_in_memory()?),
+            semantic_wait_clock: Mutex::new(WaitClock::new()),
+            error_journal_dropped: AtomicU64::new(0),
+            cognition_fingerprint_memo: Mutex::new(Vec::new()),
+            db_path: self.db_path.clone(),
+            snapshot_reader: Mutex::new(None),
+            reasoning_memo: Mutex::new(Default::default()),
+            fork_bounds: Mutex::new(Default::default()),
+        }))
+    }
+
+    /// 长扫描独占只读连接。进度回调随连接释放，绝不装在共享写者上。
+    pub fn cancellable_history_view(self: &Arc<Self>, cancelled: impl Fn() -> bool + Send + 'static)
+        -> Result<Arc<Self>>
+    {
+        let path = self.db_path.as_os_str();
+        // 匿名库无法从另一个连接打开，只在历史条目边界协作取消。
+        if path.is_empty() || path == ":memory:" { return Ok(Arc::clone(self)); }
+        let view = self.view_from_reader(true)?;
+        {
+            let conn = view.ledger.conn.lock();
+            conn.busy_timeout(std::time::Duration::from_secs(1))?;
+            conn.progress_handler(2000, Some(cancelled));
+            let id: String = conn.query_row(
+                "SELECT ledger_id FROM ledger_identity WHERE singleton=1", [], |row| row.get(0),
+            )?;
+            ensure!(id == self.ledger.ledger_id().to_string(), "history reader ledger identity changed");
+        }
+        Ok(view)
     }
 
     /// Open another read-only connection to this database.
@@ -3180,6 +3204,48 @@ mod staged_inspection_tests {
 #[cfg(test)]
 mod read_view_tests {
     use super::*;
+
+    #[test]
+    fn context_preparer_interrupts_only_its_private_history_transaction() -> Result<()> {
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("store.db");
+        let cas = dir.path().join("cas");
+        let store = Arc::new(Store::open(db.clone(), cas.clone())?);
+        let stop = Arc::new(AtomicBool::new(false));
+        let check = Arc::clone(&stop);
+        let reader = store.cancellable_history_view(move || check.load(Ordering::Acquire))?;
+        let mut writer = store.ledger.conn.lock();
+        let write = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write.execute("INSERT INTO subject_dispatch_owner(singleton,owner) VALUES(1,'retained')", [])?;
+        {
+            let mut conn = reader.ledger.conn.lock();
+            let tx = conn.transaction()?;
+            // 先启动游标并取得一行，随后让 SQLite 在同一条语句中观察取消。
+            let mut query = tx.prepare("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000000) SELECT i FROM n")?;
+            let mut rows = query.query([])?;
+            assert!(rows.next()?.is_some());
+            stop.store(true, Ordering::Release);
+            let error = loop {
+                match rows.next() {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => anyhow::bail!("history scan ignored cancellation"),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::OperationInterrupted));
+        }
+        assert!(reader.ledger.conn.lock().is_autocommit());
+        drop(reader);
+        write.commit()?;
+        drop(writer);
+        drop(store);
+        let reopened = Store::open(db, cas)?;
+        let owner: String = reopened.ledger.conn.lock().query_row(
+            "SELECT owner FROM subject_dispatch_owner WHERE singleton=1", [], |row| row.get(0))?;
+        assert_eq!(owner, "retained");
+        Ok(())
+    }
 
     #[test]
     fn display_reads_do_not_wait_for_the_writer_and_cannot_write() -> Result<()> {

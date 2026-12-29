@@ -3961,20 +3961,19 @@ impl shenko_context_policy::ContextPolicy for GatedContextPolicy {
             .calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.gate.entered.notify_one();
-        let (released, _) = self
-            .gate
-            .wake
-            .wait_timeout_while(
-                self.gate.released.lock().unwrap(),
-                std::time::Duration::from_secs(10),
-                |released| !*released,
-            )
-            .unwrap();
-        if !*released {
-            return Err(shenko_context_policy::PolicyError::Other(
-                "fixture gate timed out".into(),
-            ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut released = self.gate.released.lock().unwrap();
+        while !*released {
+            if let Err(error) = input.check_cancelled() {
+                self.gate.finished.notify_one();
+                return Err(error);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(shenko_context_policy::PolicyError::Other("fixture gate timed out".into()));
+            }
+            (released, _) = self.gate.wake.wait_timeout(released, std::time::Duration::from_millis(10)).unwrap();
         }
+        drop(released);
         let result = if self.fail {
             Err(shenko_context_policy::PolicyError::NoReduction)
         } else {
@@ -4452,23 +4451,79 @@ async fn context_preparer_wait_expires_retries_and_never_seals_the_stalled_step(
     Ok(())
 }
 
-/// A cancelled subject still ends the bounded wait and releases the worker,
-/// exactly as the unbounded path always did.
+#[test]
+fn context_preparer_shutdown_refuses_queued_and_new_work() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build()?
+        .block_on(async {
+            let (mut subject, gate, _release) = gated_context_subject(16384, false)?;
+            let host = CancellationToken::new();
+            subject = subject.with_preparation_stop(host.clone());
+            // 占满阻塞池，保证第一次准备已经入队却不可能开始执行。
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered.send(());
+                held.recv_timeout(Duration::from_secs(10))
+            });
+            ready.await?;
+            assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
+            assert!(subject.context_preparer.is_some());
+            host.cancel();
+            release.send(())?;
+            blocker.await??;
+            // 此时运行时尚未进入 teardown，不能靠丢弃 owner 或 abort 队列过关。
+            let live = CancellationToken::new();
+            tokio::time::timeout(Duration::from_secs(2),
+                crate::context_projection::wait_for_context_preparer(&mut subject, &live)).await?;
+            assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            crate::context_projection::stop_context_preparer(&mut subject).await;
+            assert!(matches!(crate::context_projection::prepare_context(&mut subject, &[]),
+                Err(ShenkoError::ResnapshotRequired { .. })));
+            assert!(subject.context_preparer.is_none());
+            assert!(!subject.context_registry.prepared_candidate_pending());
+            assert!(!tokio::task::spawn_blocking(shenko_context_policy::preparation_cancelled).await?);
+            Ok(())
+        })
+}
+
+/// 主体取消必须等到活跃策略返回。无需测试放行，退出后也不能发布或封口。
 #[tokio::test]
 async fn bounded_context_preparer_wait_releases_its_worker_on_cancellation()
 -> anyhow::Result<()> {
-    let (mut subject, gate, release) = gated_context_subject(16384, false)?;
-    assert!(crate::context_projection::prepare_context(&mut subject, &[]).unwrap().is_none());
-    gate.entered.notified().await;
+    use std::time::Duration;
+    let (mut subject, gate, _release) = gated_context_subject(16384, false)?;
+    let agent = subject.agent_id;
+    let scope = EntityId(subject.head.branch_id.0);
+    let planned = subject.step.step_id;
+    let dir = subject.store.cas.base().parent().unwrap().to_owned();
+    let events = [message("staged input survives preparer shutdown")];
     let cancel = tokio_util::sync::CancellationToken::new();
-    cancel.cancel();
-    assert!(matches!(
-        crate::context_projection::wait_for_context_preparer_bounded(&mut subject, &cancel).await,
-        crate::context_projection::PreparerWait::Cancelled
-    ));
+    {
+        let attempt = execute_step(1, &events, &mut subject, &cancel);
+        tokio::pin!(attempt);
+        tokio::select! {
+            _ = &mut attempt => panic!("step ended before policy entry"),
+            _entered = tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()) => _entered?,
+        }
+        cancel.cancel();
+        assert!(tokio::time::timeout(Duration::from_secs(2), attempt).await??.is_none());
+    }
+    tokio::time::timeout(Duration::from_secs(1), gate.finished.notified()).await?;
     assert!(subject.context_preparer.is_none());
-    // Let the blocked worker finish so dropping the runtime joins it.
-    release.release();
+    assert!(!subject.context_registry.prepared_candidate_pending());
+    let history = subject.store.branch_history_range(scope, 1, i64::MAX)?;
+    assert!(history.iter().any(|row| row.data.contains("staged input survives preparer shutdown")));
+    drop(subject);
+    let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
+    let (head, step) = reopened.load_subject(agent)?;
+    assert_eq!(head.committed_step_no, 0);
+    assert_eq!(step.step_id, planned);
+    assert_eq!(step.state, SubjectStepState::Planned);
+    assert!(step.input_plan_ref.is_none());
+    assert_eq!(reopened.branch_history_range(scope, 1, i64::MAX)?, history);
     Ok(())
 }
 

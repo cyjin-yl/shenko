@@ -533,7 +533,7 @@ fn adopt_error(error: shenko_context_policy::CommitError) -> ShenkoError {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct PreparationSource {
     native_history_reasoning: bool,
     window_id: EntityId,
@@ -558,6 +558,7 @@ struct PreparationBaseline {
 }
 
 enum PreparationFailure {
+    Cancelled,
     Policy(shenko_context_policy::PrepareError),
     /// An execution fact the worker read changed before it finished.
     ObservationMoved,
@@ -571,12 +572,14 @@ type PreparationResult =
 /// cannot leave a worker that later publishes into the registry.
 pub(super) struct ContextPreparer {
     source: PreparationSource,
+    stop: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<Result<PreparedObservation, PreparationFailure>>,
     completed: Option<PreparationResult>,
 }
 
 impl Drop for ContextPreparer {
     fn drop(&mut self) {
+        self.stop.cancel();
         self.task.abort();
     }
 }
@@ -598,78 +601,120 @@ impl Drop for PreparerCompletion {
     }
 }
 
-fn launch_context_preparer(
-    registry: &Arc<shenko_context_policy::PolicyRegistry>,
-    store: Arc<Store>,
-    scope_id: EntityId,
-    source: PreparationSource,
-    cache: Arc<shenko_context_policy::HistoryProjectionCache>,
-) -> ContextPreparer {
-    let registry = Arc::clone(registry);
-    let used_tokens = source.used_tokens;
-    // The heavy work itself is a subject phase, not a Store one: a window that
-    // timed out here was invisible while the subject waited for it.
-    let worker_leaf = source.leaf;
-    let reserved = source.reserved.clone();
-    let target = source.caps.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        let _work = shenko_store::timing::Phase::new("subject.preparer_work");
-        let _completion = PreparerCompletion { started: std::time::Instant::now(), leaf: worker_leaf };
-        let policy_error = |error| {
-            PreparationFailure::Policy(shenko_context_policy::PrepareError::Storage(
-                storage_message(error),
-            ))
-        };
-        let history = StoreHistory::with_cache(Arc::clone(&store), scope_id, Arc::new(estimate_tokens), cache)
-            .with_native_reasoning(source.native_history_reasoning);
-        // Build the call metadata in the owned background worker before the
-        // first adoption needs it on S0. Later workers advance only its tail.
-        if let Some(leaf) = source.leaf {
-            history.call_items(leaf).map_err(|error| PreparationFailure::Policy(
-                shenko_context_policy::PrepareError::Storage(error)))?;
-        }
-        let observed = RecordingHistory {
-            history: BoundedHistory {
-                history: &history,
-                leaf: source.leaf,
-            },
-            calls: parking_lot::Mutex::new(HashMap::new()),
-            moved: std::sync::atomic::AtomicBool::new(false),
-        };
-        let candidate = registry.prepare_candidate_with_target(&observed, &reserved, used_tokens, &target);
-        // The prefix through `leaf` is immutable raw history; only the call
-        // statuses it carries can move. Re-reading them after the run proves
-        // every status the worker used still holds, so the observation is the
-        // state now. Writes elsewhere in the ledger (other subjects, ingress,
-        // this subject's own S0) do not touch it and must not discard it.
-        if let Some(leaf) = source.leaf
-            && let Err(error) = observed.call_items(leaf)
-            && !observed.moved.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            return Err(PreparationFailure::Policy(
-                shenko_context_policy::PrepareError::Storage(error)));
-        }
-        if observed.moved.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(PreparationFailure::ObservationMoved);
-        }
-        let before = store.current_commit_seq().map_err(policy_error)?;
-        tracing::debug!(source_commit_seq = before, leaf = ?source.leaf,
-            call_observations = observed.calls.lock().len(),
-            "context policy prepared against a stable execution observation");
-        Ok(PreparedObservation {
-            candidate: candidate.map_err(PreparationFailure::Policy)?,
-            baseline: PreparationBaseline {
-                source_commit_seq: before,
-                leaf: source.leaf,
-                calls: observed.calls.into_inner(),
-            },
-        })
-    });
-    ContextPreparer {
-        source,
-        task,
-        completed: None,
+fn check_preparer_stop() -> Result<(), PreparationFailure> {
+    if shenko_context_policy::preparation_cancelled() { return Err(PreparationFailure::Cancelled); }
+    Ok(())
+}
+
+fn check_preparer_admission(state: &SubjectLoopState) -> Result<(), ShenkoError> {
+    if state.subject_stop.is_cancelled() || state.preparation_stop.is_cancelled() {
+        // S0 与纠错都已有保留原步骤、放弃本轮投影的路径。
+        return Err(ShenkoError::ResnapshotRequired { reason: "context preparation stopped".into() });
     }
+    Ok(())
+}
+
+fn launch_context_preparer(
+    state: &SubjectLoopState,
+    source: PreparationSource,
+) -> Result<ContextPreparer, ShenkoError> {
+    let registry = Arc::clone(&state.context_registry);
+    let store = Arc::clone(&state.store);
+    let cache = Arc::clone(&state.context_history_cache);
+    let stop = state.subject_stop.child_token();
+    let worker_stop = stop.clone();
+    let host_stop = state.preparation_stop.clone();
+    let worker_source = source.clone();
+    check_preparer_admission(state)?;
+    let task = tokio::task::spawn_blocking(move || {
+        shenko_context_policy::with_preparation_stop(
+            move || worker_stop.is_cancelled() || host_stop.is_cancelled(),
+            || run_context_preparer(&registry, store, &worker_source, cache),
+        )
+    });
+    Ok(ContextPreparer { source, stop, task, completed: None })
+}
+
+fn run_context_preparer(
+    registry: &shenko_context_policy::PolicyRegistry,
+    store: Arc<Store>,
+    source: &PreparationSource,
+    cache: Arc<shenko_context_policy::HistoryProjectionCache>,
+) -> Result<PreparedObservation, PreparationFailure> {
+    // 阻塞池可能排队很久，出队时必须在计时和任何读取之前重新检查。
+    check_preparer_stop()?;
+    let scope_id = registry.ledger().scope_id();
+    let _work = shenko_store::timing::Phase::new("subject.preparer_work");
+    let _completion = PreparerCompletion { started: std::time::Instant::now(), leaf: source.leaf };
+    let policy_error = |error| {
+        PreparationFailure::Policy(shenko_context_policy::PrepareError::Storage(
+            storage_message(error),
+        ))
+    };
+    let store = store.cancellable_history_view(shenko_context_policy::preparation_cancelled)
+        .map_err(|error| PreparationFailure::Policy(shenko_context_policy::PrepareError::Storage(storage_message(error))))?;
+    let history = StoreHistory::with_cache(Arc::clone(&store), scope_id, Arc::new(estimate_tokens), cache)
+        .with_native_reasoning(source.native_history_reasoning);
+    // Build the call metadata in the owned background worker before the
+    // first adoption needs it on S0. Later workers advance only its tail.
+    if let Some(leaf) = source.leaf {
+        history.call_items(leaf).map_err(|error| PreparationFailure::Policy(
+            shenko_context_policy::PrepareError::Storage(error)))?;
+    }
+    check_preparer_stop()?;
+    let observed = RecordingHistory {
+        history: BoundedHistory {
+            history: &history,
+            leaf: source.leaf,
+        },
+        calls: parking_lot::Mutex::new(HashMap::new()),
+        moved: std::sync::atomic::AtomicBool::new(false),
+    };
+    let candidate = registry.prepare_candidate_with_target(&observed, &source.reserved, source.used_tokens, &source.caps);
+    check_preparer_stop()?;
+    // The prefix through `leaf` is immutable raw history; only the call
+    // statuses it carries can move. Re-reading them after the run proves
+    // every status the worker used still holds, so the observation is the
+    // state now. Writes elsewhere in the ledger (other subjects, ingress,
+    // this subject's own S0) do not touch it and must not discard it.
+    if let Some(leaf) = source.leaf
+        && let Err(error) = observed.call_items(leaf)
+        && !observed.moved.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(PreparationFailure::Policy(
+            shenko_context_policy::PrepareError::Storage(error)));
+    }
+    if observed.moved.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(PreparationFailure::ObservationMoved);
+    }
+    check_preparer_stop()?;
+    let before = store.current_commit_seq().map_err(policy_error)?;
+    tracing::debug!(source_commit_seq = before, leaf = ?source.leaf,
+        call_observations = observed.calls.lock().len(),
+        "context policy prepared against a stable execution observation");
+    Ok(PreparedObservation {
+        candidate: candidate.map_err(PreparationFailure::Policy)?,
+        baseline: PreparationBaseline {
+            source_commit_seq: before,
+            leaf: source.leaf,
+            calls: observed.calls.into_inner(),
+        },
+    })
+}
+
+/// 取消排队任务并等待已启动的线程释放读事务。纠错轮询可中途离开此等待，
+/// 因此在确认完成前一直由主体持有 JoinHandle。
+pub(super) async fn stop_context_preparer(state: &mut SubjectLoopState) {
+    if let Some(preparer) = &mut state.context_preparer {
+        preparer.stop.cancel();
+        preparer.task.abort();
+        if preparer.completed.is_none() && let Err(error) = (&mut preparer.task).await
+            && !error.is_cancelled()
+        {
+            tracing::warn!(%error, "context preparer failed during shutdown");
+        }
+    }
+    state.context_preparer.take();
 }
 
 /// Wait without an inference permit or S0 seal. Keep completion until the
@@ -679,7 +724,7 @@ pub(super) async fn wait_for_context_preparer(
     cancel: &tokio_util::sync::CancellationToken,
 ) {
     if cancel.is_cancelled() {
-        state.context_preparer.take();
+        stop_context_preparer(state).await;
         return;
     }
     let Some(preparer) = state.context_preparer.as_mut() else {
@@ -691,7 +736,7 @@ pub(super) async fn wait_for_context_preparer(
     }
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => { state.context_preparer.take(); }
+        _ = cancel.cancelled() => { stop_context_preparer(state).await; }
         result = &mut preparer.task => { preparer.completed = Some(result); }
     }
 }
@@ -728,7 +773,7 @@ pub(super) async fn wait_for_context_preparer_bounded(
     cancel: &tokio_util::sync::CancellationToken,
 ) -> PreparerWait {
     if cancel.is_cancelled() {
-        state.context_preparer.take();
+        stop_context_preparer(state).await;
         return PreparerWait::Cancelled;
     }
     let Some(preparer) = state.context_preparer.as_mut() else {
@@ -742,7 +787,7 @@ pub(super) async fn wait_for_context_preparer_bounded(
     let started = std::time::Instant::now();
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => { state.context_preparer.take(); return PreparerWait::Cancelled; }
+        _ = cancel.cancelled() => { stop_context_preparer(state).await; return PreparerWait::Cancelled; }
         // The underscore prefix is the select! convention this codebase uses:
         // the macro's expansion rebinds the poll output, and an unprefixed name
         // is a redundant binding that the forced lint reports.
@@ -782,7 +827,7 @@ pub(super) async fn wait_for_context_preparer_bounded(
     state.context_preparer_backoff = watchdog.next_backoff(backoff);
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => { state.context_preparer.take(); return PreparerWait::Cancelled; }
+        _ = cancel.cancelled() => { stop_context_preparer(state).await; return PreparerWait::Cancelled; }
         _ = tokio::time::sleep(backoff) => {}
     }
     PreparerWait::Expired
@@ -854,6 +899,9 @@ struct RecordingHistory<'a> {
 
 impl RecordingHistory<'_> {
     fn observe(&self, item: &HistoryItem) -> Result<(), StorageError> {
+        if shenko_context_policy::preparation_cancelled() {
+            return Err(storage_message("context preparation cancelled"));
+        }
         let status = match &item.kind {
             ItemKind::ToolCall { status, .. } | ItemKind::ToolResult { status, .. } => *status,
             _ => return Ok(()),
@@ -2095,6 +2143,7 @@ fn select_context_window(
             recompactions,
         });
     }
+    check_preparer_admission(state)?;
     let mut preparation_source = PreparationSource {
         native_history_reasoning,
         window_id: window.id,
@@ -2128,7 +2177,11 @@ fn select_context_window(
             .context_preparer
             .take()
             .ok_or_else(|| ShenkoError::conflict("completed context preparation lost its owner"))?;
+        check_preparer_admission(state)?;
         let result = match completed {
+            Ok(Err(PreparationFailure::Cancelled)) => return Err(ShenkoError::ResnapshotRequired {
+                reason: "context preparer cancelled".into(),
+            }),
             Ok(Ok(prepared)) => {
                 let result = registry
                     .publish(prepared.candidate)
@@ -2241,6 +2294,7 @@ fn select_context_window(
                     }
                 } else {
                     if state.context_preparer.is_none() {
+                        check_preparer_admission(state)?;
                         if additional {
                             let (next, cap) = state.store.reserve_subject_context_recompaction(
                                 &state.head, boundary,
@@ -2253,10 +2307,7 @@ fn select_context_window(
                                 vision.max_image_context = vision.max_image_context.min(cap);
                             }
                         }
-                        state.context_preparer = Some(launch_context_preparer(
-                            &registry, Arc::clone(&state.store), registry.ledger().scope_id(),
-                            preparation_source, Arc::clone(&state.context_history_cache),
-                        ));
+                        state.context_preparer = Some(launch_context_preparer(state, preparation_source)?);
                     }
                     ContextSelection::Preparing { attempts: Vec::new() }
                 }
