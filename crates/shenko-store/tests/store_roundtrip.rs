@@ -7991,6 +7991,7 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
 fn s1_prepare_scoped_read_runs_outside_the_installation_permit() -> Result<()> {
     use shenko_types::{ids::EntityId, installation::InstallationDomain};
     use std::sync::atomic::{AtomicBool, Ordering};
+    let _hook_guard = scoped_read_hook_guard();
     let dir = tmp_dir();
     let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
     let agent = initialize_subject_in(&store, b"seed");
@@ -8061,5 +8062,209 @@ fn s1_prepare_scoped_read_runs_outside_the_installation_permit() -> Result<()> {
     drop(permit);
     release_tx.send(())?;
     commit.join().map_err(|_| anyhow::anyhow!("commit thread panicked"))??;
+    Ok(())
+}
+
+/// The scoped read hook is process-wide; serialize the tests that install it.
+fn scoped_read_hook_guard() -> std::sync::MutexGuard<'static, ()> {
+    static HOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    HOOK.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+struct ScopedS1Fixture {
+    dir: PathBuf,
+    store: Arc<Store>,
+    agent: shenko_types::ids::EntityId,
+    head: shenko_types::subject::SubjectBranchHead,
+    step: shenko_types::subject::SubjectStep,
+    next: shenko_types::ids::EntityId,
+}
+
+fn attach_attention_policy(
+    store: &Store, step: &mut shenko_types::subject::SubjectStep,
+) -> Result<()> {
+    use shenko_types::ids::EntityId;
+    use shenko_types::subject::{AttentionPolicy, AttentionState, StepDecision};
+    let decision_ref = step.decision_ref.clone().context("decision ref")?;
+    let mut decision: StepDecision =
+        serde_json::from_slice(&store.cas.read_object(&decision_ref.digest)?)?;
+    decision.attention_policy = Some(AttentionPolicy {
+        intent_id: EntityId::new(),
+        state: AttentionState::Off,
+        phase: None,
+        sources: vec!["napcat".into()],
+        tasks: vec![],
+        penetration: None,
+        reason: "scoped reader fixture".into(),
+        review_after: Some(chrono::Utc::now() + chrono::Duration::minutes(10)),
+        created_step_id: step.step_id,
+    });
+    step.decision_ref = Some(store.cas.seal_object(
+        &serde_json::to_vec(&decision)?, "application/json", "decisions", "StepDecision", 8)?.object);
+    Ok(())
+}
+
+fn insert_inbox_bound_rows(
+    db: &std::path::Path, agent: shenko_types::ids::EntityId, count: u32,
+) -> Result<()> {
+    let conn = rusqlite::Connection::open(db)?;
+    conn.busy_timeout(std::time::Duration::from_secs(10))?;
+    for i in 0..count {
+        let eid = format!("permit-ev-{i:04}");
+        let kind = if i % 4 == 0 { "authority.bound" } else { "authority.admission_applied" };
+        let data = serde_json::json!({"event_id": eid, "kind": "system_event",
+            "source": "commit-authority", "payload": {"kind": kind}}).to_string();
+        conn.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at)
+            VALUES(?1,?2,'system_event','commit-authority',1,?3,'2026-12-29 01:00:00')",
+            rusqlite::params![eid, agent.to_string(), data])?;
+    }
+    Ok(())
+}
+
+fn s1_attention_fixture() -> Result<ScopedS1Fixture> {
+    use shenko_types::ids::EntityId;
+    let dir = tmp_dir();
+    let store = Arc::new(Store::open(dir.join("shenko.db"), dir.join("cas"))?);
+    let agent = initialize_subject_in(&store, b"seed");
+    let _chosen = canonical_source(&store, agent, false)?;
+    insert_inbox_bound_rows(&dir.join("shenko.db"), agent, 16)?;
+    let (head, planned) = store.load_subject(agent)?;
+    let result = recorded_result(&store, &head, planned)?;
+    let next = EntityId::new();
+    let mut step = committed_candidate(&store, result, next);
+    attach_attention_policy(&store, &mut step)?;
+    Ok(ScopedS1Fixture { dir, store, agent, head, step, next })
+}
+
+/// Commit one `authority.bound` inbox row from an independent connection.
+/// Returns false when the Store writer holds the lock (inside the write
+/// transaction), so the hook can be installed for the whole prepare.
+fn try_insert_inbox_bound_row(
+    db: &std::path::Path, agent: shenko_types::ids::EntityId, event_id: &str,
+) -> bool {
+    let Ok(conn) = rusqlite::Connection::open(db) else { return false; };
+    if conn.busy_timeout(std::time::Duration::ZERO).is_err() { return false; }
+    if conn.execute_batch("BEGIN IMMEDIATE").is_err() { return false; }
+    let data = serde_json::json!({"event_id": event_id, "kind": "system_event",
+        "source": "commit-authority", "payload": {"kind": "authority.bound"}}).to_string();
+    let inserted = conn.execute(
+        "INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at)
+         VALUES(?1,?2,'system_event','commit-authority',1,?3,'2026-12-29 01:00:00')",
+        rusqlite::params![event_id, agent.to_string(), data],
+    ).is_ok();
+    if inserted {
+        conn.execute_batch("COMMIT").is_ok()
+    } else {
+        let _ = conn.execute_batch("ROLLBACK");
+        false
+    }
+}
+
+/// A path alias that now names another (isomorphic) database must be rejected
+/// before any prepared transition is sealed: that database's `data_version`
+/// would never witness this ledger's commits.
+#[test]
+fn s1_prepare_rejects_a_reader_on_another_ledger() -> Result<()> {
+    use shenko_types::error::ShenkoError;
+    let fixture = s1_attention_fixture()?;
+    let foreign_dir = tmp_dir();
+    let foreign = Store::open(foreign_dir.join("shenko.db"), foreign_dir.join("cas"))?;
+    assert_ne!(foreign.ledger.ledger_id(), fixture.store.ledger.ledger_id());
+    drop(foreign);
+    rusqlite::Connection::open(foreign_dir.join("shenko.db"))?
+        .execute_batch("PRAGMA journal_mode=DELETE;")?;
+    let check = rusqlite::Connection::open(fixture.dir.join("shenko.db"))?;
+    check.busy_timeout(std::time::Duration::from_secs(10))?;
+    std::fs::rename(fixture.dir.join("shenko.db"), fixture.dir.join("shenko.db.original"))?;
+    std::os::unix::fs::symlink(foreign_dir.join("shenko.db"), fixture.dir.join("shenko.db"))?;
+    let error = fixture.store.commit_step_and_advance_head(&fixture.step, &fixture.head, fixture.next)
+        .expect_err("a reader on another ledger must be rejected");
+    assert!(matches!(error, ShenkoError::Conflict(_)), "unexpected error: {error}");
+    assert!(error.to_string().contains("ledger identity"), "unexpected error: {error}");
+    let prepared: i64 = check.query_row(
+        "SELECT count(*) FROM control_prepared_transitions", [], |row| row.get(0),
+    )?;
+    assert_eq!(prepared, 0, "a rejected reader must not leave a prepared transition");
+    Ok(())
+}
+
+/// `:memory:` databases cannot share a second connection; the scoped ranges
+/// are computed inside the write transaction and the S1 commit still lands.
+#[test]
+fn s1_commit_on_memory_database_uses_in_transaction_scopes() -> Result<()> {
+    use shenko_types::ids::EntityId;
+    let cas_dir = tmp_dir().join("cas");
+    let store = Arc::new(Store::open(PathBuf::from(":memory:"), cas_dir)?);
+    assert!(!store.capabilities.wal_mode, "in-memory database cannot use WAL");
+    let agent = initialize_subject_in(&store, b"seed");
+    let _chosen = canonical_source(&store, agent, false)?;
+    let (head, planned) = store.load_subject(agent)?;
+    let result = recorded_result(&store, &head, planned)?;
+    let next = EntityId::new();
+    let mut step = committed_candidate(&store, result, next);
+    attach_attention_policy(&store, &mut step)?;
+    store.commit_step_and_advance_head(&step, &head, next)?;
+    assert_eq!(store.load_subject(agent)?.0.committed_step_no, 1);
+    let _ = std::fs::remove_file(":memory:.cognition-import.sqlite");
+    Ok(())
+}
+
+/// A concurrent commit between the pre-read snapshot and the write
+/// transaction makes the witness stale; the retry re-reads and seals the new
+/// digest (materialize would reject the old one).
+#[test]
+fn s1_prepare_retries_after_a_concurrent_commit_changes_the_snapshot() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let _serial = scoped_read_hook_guard();
+    let fixture = s1_attention_fixture()?;
+    let db_path = fixture.dir.join("shenko.db");
+    let agent = fixture.agent;
+    let armed = Arc::new(AtomicBool::new(true));
+    let inserted = Arc::new(AtomicUsize::new(0));
+    let pre_reads = Arc::new(AtomicUsize::new(0));
+    let hook_armed = Arc::clone(&armed);
+    let hook_inserted = Arc::clone(&inserted);
+    let hook_reads = Arc::clone(&pre_reads);
+    shenko_store::test_support::set_scoped_read_hook(Some(Arc::new(move |table: &str| {
+        if table != "inbox_events" { return; }
+        hook_reads.fetch_add(1, Ordering::SeqCst);
+        if !hook_armed.swap(false, Ordering::SeqCst) { return; }
+        if try_insert_inbox_bound_row(&db_path, agent, "race-ev-0") {
+            hook_inserted.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    let result = fixture.store.commit_step_and_advance_head(&fixture.step, &fixture.head, fixture.next);
+    shenko_store::test_support::set_scoped_read_hook(None);
+    result?;
+    assert_eq!(inserted.load(Ordering::SeqCst), 1, "the concurrent write must land during the pre-read");
+    assert!(pre_reads.load(Ordering::SeqCst) >= 2, "the stale snapshot must be re-read before sealing");
+    assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1);
+    Ok(())
+}
+
+/// Four consecutive stale snapshots exhaust the retries; the fourth attempt
+/// computes the scoped ranges inside the write transaction and still commits.
+#[test]
+fn s1_prepare_falls_back_inside_the_transaction_after_repeated_stale_snapshots() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _serial = scoped_read_hook_guard();
+    let fixture = s1_attention_fixture()?;
+    let db_path = fixture.dir.join("shenko.db");
+    let agent = fixture.agent;
+    let inserts = Arc::new(AtomicUsize::new(0));
+    let hook_inserts = Arc::clone(&inserts);
+    shenko_store::test_support::set_scoped_read_hook(Some(Arc::new(move |table: &str| {
+        if table != "inbox_events" { return; }
+        let index = hook_inserts.load(Ordering::SeqCst);
+        if try_insert_inbox_bound_row(&db_path, agent, &format!("race-ev-{index}")) {
+            hook_inserts.fetch_add(1, Ordering::SeqCst);
+        }
+    })));
+    let result = fixture.store.commit_step_and_advance_head(&fixture.step, &fixture.head, fixture.next);
+    shenko_store::test_support::set_scoped_read_hook(None);
+    result?;
+    assert_eq!(inserts.load(Ordering::SeqCst), 4,
+        "each attempt must observe one concurrent commit before the in-transaction fallback");
+    assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1);
     Ok(())
 }

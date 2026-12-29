@@ -1818,6 +1818,22 @@ impl Store {
             .ok_or_else(|| conflict("raw history sequence exhausted")))
     }
 
+    /// Open the separate read-only connection that freezes scoped read ranges.
+    /// It must name this Store's ledger: a path alias can point at another
+    /// (isomorphic) database while the writer connection keeps its original
+    /// file, and that database's `data_version` would never witness this
+    /// ledger's commits, sealing foreign range digests into this ledger.
+    fn open_scoped_reader(&self) -> Result<Connection, ShenkoError> {
+        let reader = self.open_reader().map_err(storage_error)?;
+        let ledger_id: String = reader.query_row(
+            "SELECT ledger_id FROM ledger_identity WHERE singleton=1", [], |r| r.get(0),
+        ).map_err(storage_error)?;
+        if ledger_id != self.ledger.ledger_id().to_string() {
+            return Err(ShenkoError::conflict("scoped read reader ledger identity changed"));
+        }
+        Ok(reader)
+    }
+
     pub(crate) fn prepare_step_transition(
         &self,
         step: &SubjectStep,
@@ -1852,16 +1868,27 @@ impl Store {
         // other connection committed since the snapshot; otherwise retry with
         // a fresh snapshot (after a few attempts, compute under the write
         // transaction as before rather than spin under concurrent writers).
-        for attempt in 1..=4u32 {
-            let mut reader = self.open_reader().map_err(storage_error)?;
-            let snapshot = reader.transaction().map_err(storage_error)?;
-            if let Some(prepared) = prepared_transition_at(&snapshot, action_id, &input_digest)? {
-                return Ok(prepared);
-            }
-            let witness = read_data_version(&snapshot)?;
-            let scopes = self.step_read_scopes(&snapshot, step, head)?;
-            let ranges = scoped_read_ranges(&snapshot, &scopes)?;
-            drop(snapshot);
+        // Databases that cannot share a second connection (`:memory:`, an
+        // empty path, non-WAL journals — same condition as `Store::read_view`)
+        // compute the ranges inside the write transaction instead.
+        let path = self.db_path.as_os_str();
+        let prefetch = self.capabilities.wal_mode && !path.is_empty() && path != ":memory:";
+        let attempts = if prefetch { 4u32 } else { 1u32 };
+        for attempt in 1..=attempts {
+            let prefetched = if prefetch {
+                let mut reader = self.open_scoped_reader()?;
+                let snapshot = reader.transaction().map_err(storage_error)?;
+                if let Some(prepared) = prepared_transition_at(&snapshot, action_id, &input_digest)? {
+                    return Ok(prepared);
+                }
+                let witness = read_data_version(&snapshot)?;
+                let scopes = self.step_read_scopes(&snapshot, step, head)?;
+                let ranges = scoped_read_ranges(&snapshot, &scopes)?;
+                drop(snapshot);
+                Some((reader, scopes, ranges, witness))
+            } else {
+                None
+            };
             let authority = self.reserve_authority()?.with_read_conditions(
                 position.expected_tasks.clone(),
                 position.expected_steps.clone(),
@@ -1872,16 +1899,19 @@ impl Store {
                 let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
                 let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
                 authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
-                let stale = read_data_version(&reader)? != witness;
-                if stale && attempt < 4 { return Ok(None); }
+                let stale = match prefetched.as_ref() {
+                    Some((reader, _, _, witness)) => read_data_version(reader)? != *witness,
+                    None => true,
+                };
+                if stale && attempt < attempts { return Ok(None); }
                 if let Some(prepared) = prepared_transition_at(&tx, action_id, &input_digest)? { return Ok(Some(prepared)); }
                 // A stale snapshot on the final attempt recomputes its scopes
                 // and ranges inside this write transaction (the pre-snapshot
                 // fast path stays the normal case).
-                let (scopes, ranges) = if stale {
-                    let scopes = self.step_read_scopes(&tx, step, head)?;
-                    (scopes, BTreeMap::new())
-                } else { (scopes, ranges) };
+                let (scopes, ranges) = match prefetched.as_ref() {
+                    Some((_, scopes, ranges, _)) if !stale => (scopes.clone(), ranges.clone()),
+                    _ => (self.step_read_scopes(&tx, step, head)?, BTreeMap::new()),
+                };
                 let (transition, ()) = self.capture_row_transition_with_scopes_and_ranges(&tx, RowTransitionInput {
                     action_id, input_digest: input_digest.clone(), head,
                 }, &scopes, &ranges, |commit, _| {
