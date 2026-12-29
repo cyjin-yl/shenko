@@ -231,6 +231,36 @@ async fn withdrawal_that_would_break_a_required_dependency_is_refused() {
 }
 
 #[tokio::test]
+async fn concurrent_plugin_cleanup_withdraws_every_owned_handler() {
+    let registry = HookRegistry::new();
+    let seen: Seen = Arc::new(Mutex::new(vec![]));
+    let publications = ["a", "b", "c", "d"].map(|label| {
+        let id = EntityId::new();
+        let hook = entry(&id.to_string(), &EntityId::new().to_string(), label,
+            HookPointId::RUNTIME_CAPABILITY_CHANGED, vec![], &seen);
+        (id, registry.install_generation(vec![hook]).unwrap())
+    });
+    let leased = registry.snapshot();
+    let before = registry.generation();
+    let start = std::sync::Barrier::new(publications.len());
+    std::thread::scope(|scope| {
+        let (start, registry) = (&start, &registry);
+        let workers = publications.each_ref().map(|(id, publication)| {
+            scope.spawn(move || {
+                start.wait();
+                assert_eq!(registry.withdraw_generation(publication).unwrap(), vec![*id]);
+            })
+        });
+        for worker in workers { worker.join().unwrap(); }
+    });
+    assert_eq!(registry.generation(), before + publications.len() as u64);
+    registry.dispatch(&payload()).await;
+    assert!(ran(&seen).is_empty());
+    leased.dispatch(&payload()).await;
+    assert_eq!(ran(&seen), vec!["a", "b", "c", "d"]);
+}
+
+#[tokio::test]
 async fn a_stale_publication_never_withdraws_its_successor() {
     let seen: Seen = Arc::new(Mutex::new(vec![]));
     let registry = HookRegistry::new();
