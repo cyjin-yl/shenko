@@ -50,6 +50,7 @@ rusqlite = { workspace = true }
 shenko-update = { path = "../shenko-update" }
 shenko-compact-live = { path = "../shenko-compact-live" }
 shenko-compact-budget = { path = "../shenko-compact-budget" }
+shenko-channel-adapters = { path = "../shenko-channel-adapters" }
 sha2 = { workspace = true }
 
 # The self-learning proof consumer takes its own `--binary`/`--repo` and runs

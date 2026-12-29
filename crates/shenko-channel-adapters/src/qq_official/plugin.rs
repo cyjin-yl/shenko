@@ -26,7 +26,10 @@ use shenko_types::channel::{
 use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
 
-use crate::common::{ChannelHealth, HealthState, ReplyContextCache, staged_message};
+use crate::common::{
+    ChannelHealth, HealthState, QuotedAuthor, ReplyContextCache, StagedMessageOptions,
+    format_speaker_label, staged_message_with_options,
+};
 use crate::ingress::{SharedAdapterIngress, StoredAdapterEvent};
 
 use super::api::{MediaScope, QqApiError, QqOfficialApi};
@@ -1042,7 +1045,35 @@ impl ChannelPlugin for QqOfficialChannel {
         // of the event id names the same message.
         let id = shenko_types::channel::envelope_event_id(QQ_OFFICIAL_SOURCE, envelope).to_string();
         let audience = audience.map(|audience| format!("message_id={} · {audience}", &id[..crate::ingress::SHORT_ID_LEN]));
-        staged_message(envelope, audience.as_deref())
+        let resolved_quote = envelope.content.reply_to.as_deref().and_then(|ref_idx| {
+            let conversation = envelope
+                .conversation
+                .as_deref()
+                .or_else(|| envelope.reply_target.as_ref().map(|t| t.id.as_str()))?;
+            self.ledger.lookup_message_ref(conversation, ref_idx).ok().flatten()
+        });
+        let quoted_other = resolved_quote.as_ref().and_then(|author| {
+            (!author.is_own_account).then(|| {
+                format_speaker_label(
+                    author.display_name.as_deref(),
+                    author.alias.as_deref(),
+                    &author.platform_id,
+                )
+            })
+        });
+        let quoted_author = match (&resolved_quote, quoted_other.as_deref()) {
+            (Some(author), _) if author.is_own_account => Some(QuotedAuthor::OwnAccount),
+            (Some(_), Some(label)) if !label.is_empty() => Some(QuotedAuthor::Other(label)),
+            _ => None,
+        };
+        staged_message_with_options(
+            envelope,
+            &StagedMessageOptions {
+                audience: audience.as_deref(),
+                verified_identity: None,
+                quoted_author,
+            },
+        )
     }
 
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget> {
@@ -1371,6 +1402,24 @@ impl ChannelPlugin for QqOfficialChannel {
                     // is still the last one. Unknown ids are evidence only.
                     if !receipt.accepted && let Some(previous) = previous {
                         own.lock().entry(id.to_string()).or_insert(previous);
+                    }
+                    if receipt.accepted
+                        && let Some(conversation) = dispatch.conversation.as_deref()
+                        && let Some(ref_idx) = receipt
+                            .raw
+                            .pointer("/ext_info/ref_idx")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    {
+                        let _ = ledger.record_message_ref(
+                            conversation,
+                            ref_idx,
+                            true,
+                            "",
+                            None,
+                            None,
+                            receipt.provider_message_id.as_deref(),
+                        );
                     }
                     // The bot's own message id is what a later retract
                     // addresses, so it is remembered with the

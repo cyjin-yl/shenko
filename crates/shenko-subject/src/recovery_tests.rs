@@ -1004,7 +1004,7 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
         fresh_wire.last().unwrap()["content"]
             .as_str()
             .unwrap()
-            .contains("本轮输入已呈现完毕")
+            .contains("这一轮的消息看完了")
     );
     reopened
         .append_subject_raw_fact(
@@ -1026,7 +1026,7 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
         last["content"]
             .as_str()
             .unwrap()
-            .contains("本轮输入已呈现完毕")
+            .contains("这一轮的消息看完了")
     );
     let messages = tool_body["messages"].as_array().unwrap();
     // The runtime tool result is history in the provider's own turn shape: a

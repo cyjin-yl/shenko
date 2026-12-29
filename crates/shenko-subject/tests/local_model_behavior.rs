@@ -734,12 +734,16 @@ fn sample_backlog(now: chrono::DateTime<chrono::Utc>) -> Vec<shenko_store::Pendi
         shenko_store::PendingSourceSummary {
             source: "napcat".into(),
             fresh: 42,
+            direct_or_mentioned: 10,
+            group_unmentioned: 32,
             returning: 3,
             oldest_created_at: ago(3 * 3600),
         },
         shenko_store::PendingSourceSummary {
             source: "web_ui".into(),
             fresh: 2,
+            direct_or_mentioned: 2,
+            group_unmentioned: 0,
             returning: 0,
             oldest_created_at: ago(90),
         },

@@ -856,6 +856,54 @@ mod seed_upgrade_tests {
         assert!(!units["subject.idle"].enabled);
         assert_eq!(units["awareness.rest"].revision, "0.1.0");
         assert_eq!(units["awareness.rest"].artifact_digest, custom_rest.export().unwrap().1.0);
+        assert_eq!(units["awareness.participation"].revision, "0.2.0");
+
+        // Verify both retired 0.1.0 participation variants (#spec-57-4 and #spec-57-16) auto-upgrade to 0.2.0,
+        // while a user-edited 0.1.0 custom revision is preserved untouched.
+        for retired_src in [
+            include_str!("../../../crates/shenko-awareness-core/retired-seeds/participation-0.1.0-spec57-4.txt"),
+            include_str!("../../../crates/shenko-awareness-core/retired-seeds/participation-0.1.0.txt"),
+        ] {
+            let sub = dir.join(format!("part-{}", shenko_types::ids::EntityId::new()));
+            std::fs::create_dir_all(&sub).unwrap();
+            let s = Arc::new(shenko_store::Store::open(sub.join("shenko.db"), sub.join("cas")).unwrap());
+            let n = Arc::new(parking_lot::Mutex::new(crate::node_sync::open_node(&sub, &s).unwrap()));
+            let c = shenko_awareness_core::CognitionCatalog::new(Arc::clone(&n));
+            let r = shenko_awareness_core::cognition_package_root(&sub);
+            let mut old = shenko_awareness_core::parse_cognition_entry(
+                retired_src,
+                std::path::Path::new("seed-awareness/participation/AWARENESS.md"),
+            )
+            .unwrap();
+            old.enabled = false;
+            c.install(&old, &r).unwrap();
+            install_seed_packages(&c, &r).unwrap();
+            let map: std::collections::HashMap<_, _> =
+                c.units().unwrap().into_iter().map(|u| (u.unit_id.clone(), u)).collect();
+            assert_eq!(map["awareness.participation"].revision, "0.2.0");
+            assert!(!map["awareness.participation"].enabled);
+        }
+
+        let custom_dir = dir.join(format!("part-custom-{}", shenko_types::ids::EntityId::new()));
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let s = Arc::new(shenko_store::Store::open(custom_dir.join("shenko.db"), custom_dir.join("cas")).unwrap());
+        let n = Arc::new(parking_lot::Mutex::new(crate::node_sync::open_node(&custom_dir, &s).unwrap()));
+        let c = shenko_awareness_core::CognitionCatalog::new(Arc::clone(&n));
+        let r = shenko_awareness_core::cognition_package_root(&custom_dir);
+        let custom_part = shenko_awareness_core::parse_cognition_entry(
+            "---\nid: awareness.participation\nversion: 0.1.0\nkind: awareness\ncapability_card: custom participation\n---\n自定义参与策略。\n",
+            std::path::Path::new("seed-awareness/participation/AWARENESS.md"),
+        )
+        .unwrap();
+        c.install(&custom_part, &r).unwrap();
+        install_seed_packages(&c, &r).unwrap();
+        let map: std::collections::HashMap<_, _> =
+            c.units().unwrap().into_iter().map(|u| (u.unit_id.clone(), u)).collect();
+        assert_eq!(map["awareness.participation"].revision, "0.1.0");
+        assert_eq!(
+            map["awareness.participation"].artifact_digest,
+            custom_part.export().unwrap().1.0
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

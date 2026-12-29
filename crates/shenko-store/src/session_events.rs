@@ -281,6 +281,86 @@ impl Store {
         })
     }
 
+    /// Read committed branch events of `event_types` in reverse seq order
+    /// (`seq <= through`) in bounded chunks, releasing the ledger lock between
+    /// chunks so callers can filter without holding the mutex.
+    ///
+    /// Returns `(rows_scanned, last_examined_seq, scan_capped)`.
+    pub fn scan_branch_history_reverse<F>(
+        &self,
+        branch: EntityId,
+        through: i64,
+        event_types: &[&str],
+        chunk_size: usize,
+        max_scan: usize,
+        mut visit: F,
+    ) -> Result<(usize, Option<i64>, bool), ShenkoError>
+    where
+        F: FnMut(StoredSessionEvent) -> Result<bool, ShenkoError>,
+    {
+        if through < 0 || chunk_size == 0 || max_scan == 0 || event_types.is_empty() {
+            return Ok((0, None, false));
+        }
+        let types_json = serde_json::to_string(event_types)
+            .map_err(|e| ShenkoError::other(e.to_string()))?;
+        let segments = {
+            let conn = self.ledger.conn.lock();
+            crate::subject_branches::history_segments(&conn, branch, 0, through)?
+        };
+        let sql = format!(
+            "SELECT {ALIASED_COLUMNS} FROM session_events e
+             WHERE e.session_id = ?1 AND e.seq BETWEEN ?2 AND ?3
+               AND e.event_type IN (SELECT value FROM json_each(?4))
+             ORDER BY e.seq DESC LIMIT ?5"
+        );
+        let mut scanned = 0usize;
+        let mut last_examined = None;
+        let mut capped = false;
+        'segments: for (scope, seg_lo, mut seg_hi) in segments.into_iter().rev() {
+            while seg_hi >= seg_lo {
+                if scanned >= max_scan {
+                    capped = true;
+                    break 'segments;
+                }
+                let take = chunk_size.min(max_scan - scanned);
+                let chunk = self.query_events(
+                    &sql,
+                    params![
+                        scope.to_string(),
+                        seg_lo,
+                        seg_hi,
+                        types_json.as_str(),
+                        i64::try_from(take)
+                            .map_err(|_| ShenkoError::other("chunk exceeds SQLite INTEGER"))?
+                    ],
+                )?;
+                if chunk.is_empty() {
+                    break;
+                }
+                let full_chunk = chunk.len() == take;
+                for event in chunk {
+                    scanned += 1;
+                    last_examined = Some(event.seq);
+                    seg_hi = event.seq - 1;
+                    let keep_going = visit(event)?;
+                    if !keep_going {
+                        return Ok((scanned, last_examined, false));
+                    }
+                    if scanned >= max_scan {
+                        if full_chunk && seg_hi >= seg_lo {
+                            capped = true;
+                        }
+                        break 'segments;
+                    }
+                }
+                if !full_chunk {
+                    break;
+                }
+            }
+        }
+        Ok((scanned, last_examined, capped))
+    }
+
     fn over_branch_history(
         &self,
         branch: EntityId,

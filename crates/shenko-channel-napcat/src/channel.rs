@@ -603,6 +603,21 @@ impl ChannelPlugin for NapCatChannel {
             (false, Some(false)) => who.to_string(),
             (false, None) => format!("{who}（是否本账号发出未记录）"),
         };
+        if !is_notice {
+            let verified_person = envelope
+                .actor
+                .person_ref
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let is_verified_admin = envelope.actor.role_grant_ref.is_some();
+            match (verified_person, is_verified_admin) {
+                (Some(person), true) => who.push_str(&format!("【已核实：{person}，管理员】")),
+                (None, true) => who.push_str("【已核实：管理员账号】"),
+                (Some(person), false) => who.push_str(&format!("【已核实：{person}】")),
+                (None, false) => {}
+            }
+        }
         // 收件账号来自这条消息的原始 envelope。仅平台的 at 段表明提及关系。
         if !is_notice && (envelope.actor.own_account.is_some() || !envelope.content.mentions.is_empty()) {
             let account = envelope.account.strip_prefix("qq:");

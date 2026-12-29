@@ -37,6 +37,7 @@ enum HistoryOp {
     Search,
     List,
     Read,
+    Conversation,
     Obligations,
     ReadObligation,
 }
@@ -60,6 +61,25 @@ struct HistoryInput {
     event_types: Vec<String>,
     #[serde(default)]
     roles: Vec<String>,
+    /// 会话原始标识（消息头里的 id，如群 openid、单聊 user_id 或 web_ui）；仅 op=conversation 使用。
+    conversation_id: Option<String>,
+    /// 可选受众类型（如 qqo-group、qqo-private），用于 op=conversation 消歧。
+    audience: Option<String>,
+    /// 仅 op=conversation 翻更早记录的游标（返回严格早于该 seq 的记录）。
+    #[schemars(range(min = 0))]
+    before_seq: Option<i64>,
+    /// 仅 op=conversation 可选，默认 true，交错包含本主体发往同一会话的回复与投递状态。
+    include_outbound: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OriginConversation {
+    conversation_key: Option<String>,
+    conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audience: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +104,18 @@ enum FrozenQuery {
     },
     ReadSeq {
         seq: i64,
+    },
+    Conversation {
+        agent_id: EntityId,
+        conversation_id: Option<String>,
+        audience: Option<String>,
+        event_id: Option<EntityId>,
+        before_seq: Option<i64>,
+        limit: usize,
+        include_outbound: bool,
+        through: i64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        origin_conversations: Vec<OriginConversation>,
     },
     Obligations { agent_id: EntityId, after: Option<shenko_store::subject_state::ObligationCursor>, limit: usize },
     ReadObligation { agent_id: EntityId, obligation_id: EntityId },
@@ -189,6 +221,10 @@ impl HistoryHandler {
             limit,
             mut event_types,
             mut roles,
+            conversation_id,
+            audience,
+            before_seq,
+            include_outbound,
         } = serde_json::from_value(value)?;
         ensure!(from_seq >= 0, "from_seq must be non-negative");
         if let Some(to_seq) = to_seq {
@@ -197,6 +233,15 @@ impl HistoryHandler {
         let limit_was_specified = limit.is_some();
         let limit = limit.unwrap_or(20);
         ensure!((1..=MAX_LIMIT).contains(&limit), "limit must be 1..=50");
+        if !matches!(op, HistoryOp::Conversation) {
+            ensure!(
+                conversation_id.is_none()
+                    && audience.is_none()
+                    && before_seq.is_none()
+                    && include_outbound.is_none(),
+                "conversation_id, audience, before_seq and include_outbound belong to op=conversation"
+            );
+        }
         for values in [&event_types, &roles] {
             ensure!(values.len() <= MAX_FILTER_VALUES, "too many filter values");
             ensure!(
@@ -262,6 +307,41 @@ impl HistoryHandler {
                     "list accepts only range and filter fields"
                 );
                 FrozenQuery::List { filter }
+            }
+            HistoryOp::Conversation => {
+                ensure!(
+                    query.as_deref().is_none_or(str::is_empty)
+                        && seq.is_none()
+                        && from_seq == 0
+                        && to_seq.is_none()
+                        && filter.event_types.is_empty()
+                        && filter.roles.is_empty(),
+                    "conversation accepts conversation_id, audience, event_id, before_seq, limit and include_outbound"
+                );
+                if let Some(before) = before_seq {
+                    ensure!(before >= 0, "before_seq must be non-negative");
+                }
+                let conversation_id = conversation_id
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty());
+                let audience = audience
+                    .map(|a| a.trim().to_owned())
+                    .filter(|a| !a.is_empty());
+                let through = self
+                    .store
+                    .branch_history_leaf_seq(session_id)?
+                    .unwrap_or(-1);
+                FrozenQuery::Conversation {
+                    agent_id,
+                    conversation_id,
+                    audience,
+                    event_id,
+                    before_seq,
+                    limit,
+                    include_outbound: include_outbound.unwrap_or(true),
+                    through,
+                    origin_conversations: Vec::new(),
+                }
             }
             HistoryOp::Read => {
                 ensure!(
@@ -481,6 +561,28 @@ impl HistoryHandler {
                 }
                 Ok((result, OperationOutcome::Succeeded))
             }
+            FrozenQuery::Conversation {
+                agent_id,
+                conversation_id,
+                audience,
+                event_id,
+                before_seq,
+                limit,
+                include_outbound,
+                through,
+                origin_conversations,
+            } => self.query_conversation(
+                *agent_id,
+                frozen.session_id,
+                conversation_id.as_deref(),
+                audience.as_deref(),
+                *event_id,
+                *before_seq,
+                *limit,
+                *include_outbound,
+                *through,
+                origin_conversations,
+            ),
             FrozenQuery::ReadEvent { event_id } => {
                 let event = self.store.branch_history_event(frozen.session_id, *event_id)?;
                 Ok(read_result(frozen.session_id, *event_id, None, event, None))
@@ -505,6 +607,286 @@ impl HistoryHandler {
                 ))
             }
         }
+    }
+
+    fn query_conversation(
+        &self,
+        agent_id: EntityId,
+        branch: EntityId,
+        conversation_id: Option<&str>,
+        audience: Option<&str>,
+        event_id: Option<EntityId>,
+        before_seq: Option<i64>,
+        limit: usize,
+        include_outbound: bool,
+        through: i64,
+        origin_conversations: &[OriginConversation],
+    ) -> Result<(Value, OperationOutcome)> {
+        const CONVERSATION_SCAN_CHUNK: usize = 256;
+        const CONVERSATION_MAX_SCAN: usize = 4_000;
+
+        let target = if let Some(eid) = event_id {
+            let Some(event) = self.store.branch_history_event(branch, eid)? else {
+                return Ok((
+                    json!({
+                        "schema_version": 1,
+                        "status": "failed",
+                        "op": "conversation",
+                        "error": {
+                            "code": "event_not_found",
+                            "message": format!("no event {eid} in this subject's raw session"),
+                        }
+                    }),
+                    OperationOutcome::Failed,
+                ));
+            };
+            let parsed = serde_json::from_str::<Value>(&event.data).unwrap_or(Value::Null);
+            let Some(origin) = origin_conversation_from_value(&parsed) else {
+                return Ok((
+                    json!({
+                        "schema_version": 1,
+                        "status": "failed",
+                        "op": "conversation",
+                        "error": {
+                            "code": "event_not_in_conversation",
+                            "message": format!("event {eid} is not a conversation message"),
+                        }
+                    }),
+                    OperationOutcome::Failed,
+                ));
+            };
+            origin
+        } else if let Some(cid) = conversation_id {
+            OriginConversation {
+                conversation_key: None,
+                conversation_id: cid.to_owned(),
+                audience: audience.map(str::to_owned),
+                label: None,
+            }
+        } else {
+            match origin_conversations {
+                [] => {
+                    return Ok((
+                        json!({
+                            "schema_version": 1,
+                            "status": "failed",
+                            "op": "conversation",
+                            "error": {
+                                "code": "conversation_required",
+                                "message": "本轮没有定位到唯一会话，请传入 conversation_id 或 event_id",
+                            }
+                        }),
+                        OperationOutcome::Failed,
+                    ));
+                }
+                [only] => only.clone(),
+                many => {
+                    return Ok((
+                        json!({
+                            "schema_version": 1,
+                            "status": "failed",
+                            "op": "conversation",
+                            "error": {
+                                "code": "ambiguous_conversation",
+                                "message": "本轮包含多个不同会话，请明确指定 conversation_id",
+                                "conversations": many.iter().map(|c| json!({
+                                    "conversation_id": c.conversation_id,
+                                    "audience": c.audience,
+                                    "label": c.label,
+                                })).collect::<Vec<_>>(),
+                            }
+                        }),
+                        OperationOutcome::Failed,
+                    ));
+                }
+            }
+        };
+
+        let scan_through = match before_seq {
+            Some(seq) => seq.saturating_sub(1).min(through),
+            None => through,
+        };
+        let event_types: &[&str] = if include_outbound {
+            &["user", "tool_call"]
+        } else {
+            &["user"]
+        };
+        let mut matched = Vec::new();
+        let (rows_scanned, last_examined, scan_capped) = self.store.scan_branch_history_reverse(
+            branch,
+            scan_through,
+            event_types,
+            CONVERSATION_SCAN_CHUNK,
+            CONVERSATION_MAX_SCAN,
+            |event| {
+                let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+                    return Ok(true);
+                };
+                let is_match = match event.event_type.as_str() {
+                    "user" => matches_conversation_user(&value, &target),
+                    "tool_call" => include_outbound && matches_conversation_outbound(&value, &target),
+                    _ => false,
+                };
+                if is_match {
+                    matched.push((event, value));
+                    if matched.len() >= limit {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+
+        // Reverse to chronological order (oldest -> newest).
+        matched.reverse();
+        let next_cursor = if matched.len() == limit {
+            matched
+                .first()
+                .filter(|(ev, _)| ev.seq > 0)
+                .map(|(ev, _)| json!({ "before_seq": ev.seq }))
+        } else if scan_capped {
+            last_examined
+                .filter(|seq| *seq > 0)
+                .map(|seq| json!({ "before_seq": seq }))
+        } else {
+            None
+        };
+
+        let store_history = shenko_context_policy::StoreHistory::new(
+            Arc::clone(&self.store),
+            branch,
+            Arc::new(shenko_context_policy::estimate_tokens),
+        );
+        let mut resolved_label = target.label.clone();
+        let mut resolved_audience = target.audience.clone();
+        let mut items = Vec::with_capacity(matched.len());
+
+        for (event, value) in &matched {
+            let (created_at, _) = self.store.history_coordinates(branch, event)?;
+            if event.event_type == "user" {
+                let staged_text = value["text"].as_str().unwrap_or_default();
+                let inbox = value.get("inbox_event");
+                let source = inbox
+                    .and_then(|v| v["source"].as_str())
+                    .unwrap_or_default();
+                let inbox_event_id = inbox.and_then(|v| v["event_id"].as_str());
+                if let Some(payload) = inbox.and_then(|v| v.get("payload"))
+                    && let Ok(env) = serde_json::from_value::<ChannelEnvelope>(payload.clone())
+                    && env.schema_version == 1
+                {
+                    if resolved_label.is_none() {
+                        resolved_label = env.reply_target.as_ref().map(|t| t.label.clone());
+                    }
+                    if resolved_audience.is_none() {
+                        resolved_audience = env.reply_target.as_ref().map(|t| t.kind.clone());
+                    }
+                    let (is_verified_admin, person) =
+                        resolve_verified_actor_for_history(&self.store, agent_id, &env);
+                    let (preview, truncated) = truncate_preview(env.content.text.trim(), MAX_PREVIEW_CHARS);
+                    let short_message_id =
+                        extract_short_message_id(staged_text, &env, inbox_event_id);
+                    let mentions = conversation_mentions_json(&env);
+                    let quote_text = env
+                        .content
+                        .segments
+                        .iter()
+                        .find(|s| s.kind == "quote")
+                        .and_then(|s| s.text.as_deref());
+                    let quoted_author = extract_staged_quote_author(staged_text);
+                    let attachments: Vec<Value> = env
+                        .attachments
+                        .iter()
+                        .map(|a| json!({ "kind": a.kind, "name": a.name }))
+                        .collect();
+                    items.push(json!({
+                        "seq": event.seq,
+                        "event_id": event.event_id,
+                        "inbox_event_id": inbox_event_id,
+                        "direction": "inbound",
+                        "source": source,
+                        "short_message_id": short_message_id,
+                        "occurred_at": env.occurred_at,
+                        "received_at": env.received_at,
+                        "created_at": created_at,
+                        "speaker": {
+                            "display_name": env.actor.display_name,
+                            "alias": env.actor.alias,
+                            "platform_id": env.actor.platform_id,
+                            "own_account": env.actor.own_account,
+                            "is_verified_admin": is_verified_admin,
+                            "person": person,
+                        },
+                        "mentions": mentions,
+                        "reply_to": {
+                            "ref": env.content.reply_to,
+                            "quote_text": quote_text,
+                            "quoted_author": quoted_author,
+                        },
+                        "text": preview,
+                        "truncated": truncated,
+                        "attachments": attachments,
+                    }));
+                } else {
+                    let body = message_text(value);
+                    let (preview, truncated) = truncate_preview(body.trim(), MAX_PREVIEW_CHARS);
+                    items.push(json!({
+                        "seq": event.seq,
+                        "event_id": event.event_id,
+                        "inbox_event_id": inbox_event_id,
+                        "direction": "inbound",
+                        "source": source,
+                        "created_at": created_at,
+                        "speaker": {
+                            "display_name": if source == "web_ui" { Some("user") } else { None },
+                            "is_verified_admin": source == "web_ui",
+                        },
+                        "text": preview,
+                        "truncated": truncated,
+                    }));
+                }
+            } else if event.event_type == "tool_call" {
+                let tool = value["tool"].as_str().unwrap_or_default();
+                let call_id = value["call_id"].as_str().unwrap_or_default();
+                let args_text = value["text"].as_str().unwrap_or_default();
+                let args = serde_json::from_str::<Value>(args_text).unwrap_or(Value::Null);
+                let body = args["text"].as_str().unwrap_or(args_text);
+                let (preview, truncated) = truncate_preview(body.trim(), MAX_PREVIEW_CHARS);
+                let delivery_status = resolve_outbound_status(&store_history, event.event_id);
+                items.push(json!({
+                    "seq": event.seq,
+                    "event_id": event.event_id,
+                    "direction": "outbound",
+                    "call_id": call_id,
+                    "tool": tool,
+                    "created_at": created_at,
+                    "reply_to_message_id": args["reply_to_message_id"],
+                    "mention_all": args["mention_all"].as_bool().unwrap_or(false),
+                    "text": preview,
+                    "truncated": truncated,
+                    "delivery_status": delivery_status,
+                }));
+            }
+        }
+
+        Ok((
+            json!({
+                "schema_version": 1,
+                "status": "ok",
+                "op": "conversation",
+                "order": "oldest_first",
+                "session_id": branch,
+                "conversation": {
+                    "conversation_id": target.conversation_id,
+                    "audience": resolved_audience,
+                    "label": resolved_label,
+                },
+                "items": items,
+                "rows_scanned": rows_scanned,
+                "scan_capped": scan_capped,
+                "next_cursor": next_cursor,
+            }),
+            OperationOutcome::Succeeded,
+        ))
     }
 
     fn collection(
@@ -626,6 +1008,21 @@ impl HistoryHandler {
                 task: invocation.task.task_id,
             });
         }
+        if let FrozenQuery::Conversation {
+            conversation_id,
+            event_id,
+            through,
+            origin_conversations,
+            ..
+        } = &mut frozen.query
+            && conversation_id.is_none()
+            && event_id.is_none()
+        {
+            let data = self
+                .store
+                .history_message_inputs(frozen.session_id, step_id, *through)?;
+            *origin_conversations = extract_origin_conversations(&data);
+        }
         frozen.head_commit_seq = Some(head.committed_at.seq);
         // Keep all selected speakers distinct. A later step may only have
         // the task receipt and no copy of the question that initiated it.
@@ -717,7 +1114,7 @@ impl NativeTaskHandler for HistoryHandler {
                 Some(DESCRIPTION.into())
             } else {
                 Some(
-                "history.query/v1 是已安装的只读原始历史 child。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；列事件用 op=list；按搜索结果重读用 op=read 且只给一个 event_id 或 seq。可选 event_types/roles 数组过滤。查自己过去思考与决策起因请优先用 history.inspect。search 最新优先，用 next_cursor.to_seq 查更早的记录，list 按 seq 升序，经后续真实 task_result 返回；search/list 只有有界 data_preview，search 尽量展示匹配位置，截断标志和起始位置说明预览并非全文；起点是可读正文的 Unicode 标量位置，不是字节或 UTF-16 偏移。预览没显示某内容不证明原文没有；需要完整正文时使用 read。渠道消息的 message_source 标识本会话内的发送者。literal_match_in=quote 只在引用中定位到原词，不能归给引用者；unlocated 表示未定位。occurred_at 是平台时间，缺失表示未知。义务全集分页：{\"op\":\"obligations\",\"limit\":20}，每项为有界preview，按返回page.next原样作为after继续；全文与当前状态：{\"op\":\"read_obligation\",\"obligation_id\":\"...\"}，返回的结构化义务引用会进入下一轮工作前沿。分页是实时读取，期间完成的旧项不会导致keyset漏项。不得把尚未返回的回忆当成已核实事实。"
+                "history.query/v1 用来只读翻查原始聊天和事件历史。查某个群聊或私聊最近的完整往来（含每个人说的话、ID、@ 了谁、引用了谁，以及你自己发出的回复）用 {\"op\":\"conversation\",\"conversation_id\":\"会话 id\",\"limit\":20}（省略 conversation_id 会自动查本轮唯一会话，翻更早传 next_cursor.before_seq）——群聊里拿不准「你」在指谁、或者几个人同时说话串了线时，随时先翻一下这个群最近十几条上下文再决定要不要开口。按关键词搜索用 {\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；按顺序列事件用 op=list；这两种查询都可以加 event_types/roles 过滤。看单条原文用 op=read，只收一个 event_id 或 seq（不要附带其他过滤参数）。想查自己过去的想法和起因优先用 history.inspect。search 从新到旧查，翻更早传 next_cursor.to_seq；list 从旧到新排。search/list 返回的 data_preview 只是截断预览，没看到不代表原文里没有，要看全用 read（起点是字符位置，不是字节偏移）。渠道消息的 message_source 只在同一个会话（conversation_ref）内标识说话人，不同会话间不要直接拿它比对，空着表示身份未知；literal_match_in=quote 说明只命中在引用的话里，别算到引用者头上；unlocated 表示没定位到；occurred_at 是平台时间，空着就是不清楚。查全部未完待办用 {\"op\":\"obligations\",\"limit\":20}（翻页把 page.next 原样传给 after），看单条完整待办用 {\"op\":\"read_obligation\",\"obligation_id\":\"...\"}。没查回来之前，别把印象当成核实过的事实。"
                     .into(),
             )
             },
@@ -817,6 +1214,326 @@ impl NativeTaskHandler for HistoryHandler {
         }
         let frozen = self.frozen(&operation)?;
         self.observe(&operation, &attempt, &frozen)
+    }
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> (String, bool) {
+    let mut chars = text.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    let truncated = chars.next().is_some();
+    (preview, truncated)
+}
+
+fn origin_conversation_from_value(value: &Value) -> Option<OriginConversation> {
+    let inbox = value.get("inbox_event")?;
+    let source = inbox["source"].as_str().unwrap_or_default();
+    let key = shenko_context_policy::conversation_key_for_inbox_json(inbox);
+    if source == "web_ui" {
+        return Some(OriginConversation {
+            conversation_key: key.or_else(|| Some("web_ui".into())),
+            conversation_id: "web_ui".into(),
+            audience: Some("web_ui".into()),
+            label: Some("web_ui".into()),
+        });
+    }
+    let payload = inbox.get("payload")?;
+    if let Some(target) = payload.get("reply_target").and_then(Value::as_object)
+        && let Some(id) = target.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+    {
+        return Some(OriginConversation {
+            conversation_key: key,
+            conversation_id: id.to_owned(),
+            audience: target
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            label: target
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        });
+    }
+    if let Some(conv) = payload
+        .get("conversation")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(OriginConversation {
+            conversation_key: key,
+            conversation_id: conv.to_owned(),
+            audience: None,
+            label: None,
+        });
+    }
+    None
+}
+
+fn extract_origin_conversations(inputs: &[String]) -> Vec<OriginConversation> {
+    let mut out = Vec::new();
+    for raw in inputs {
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let Some(conv) = origin_conversation_from_value(&value) else {
+            continue;
+        };
+        let duplicate = out.iter().any(|existing: &OriginConversation| {
+            if let (Some(a), Some(b)) = (&existing.conversation_key, &conv.conversation_key) {
+                a == b
+            } else {
+                existing.conversation_id == conv.conversation_id
+                    && existing.audience == conv.audience
+            }
+        });
+        if !duplicate {
+            out.push(conv);
+        }
+    }
+    out
+}
+
+fn matches_conversation_user(value: &Value, target: &OriginConversation) -> bool {
+    let Some(inbox) = value.get("inbox_event") else {
+        return false;
+    };
+    if let Some(key) = target.conversation_key.as_deref() {
+        return shenko_context_policy::conversation_key_for_inbox_json(inbox).as_deref()
+            == Some(key);
+    }
+    let source = inbox["source"].as_str().unwrap_or_default();
+    if target.conversation_id == "web_ui" && source == "web_ui" {
+        return true;
+    }
+    let Some(payload) = inbox.get("payload") else {
+        return false;
+    };
+    let id_matches = payload
+        .pointer("/reply_target/id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id == target.conversation_id)
+        || payload
+            .get("conversation")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id == target.conversation_id);
+    if !id_matches {
+        return false;
+    }
+    target.audience.as_deref().is_none_or(|wanted| {
+        payload
+            .pointer("/reply_target/kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind == wanted)
+    })
+}
+
+fn matches_conversation_outbound(value: &Value, target: &OriginConversation) -> bool {
+    let Some(tool) = value["tool"].as_str().filter(|t| t.starts_with("send_")) else {
+        return false;
+    };
+    let args_text = value["text"].as_str().unwrap_or_default();
+    if let Some(key) = target.conversation_key.as_deref() {
+        return shenko_context_policy::conversation_key_for_send_call(tool, args_text).as_deref()
+            == Some(key);
+    }
+    let Ok(args) = serde_json::from_str::<Value>(args_text) else {
+        return false;
+    };
+    if args["id"].as_str() != Some(target.conversation_id.as_str()) {
+        return false;
+    }
+    target
+        .audience
+        .as_deref()
+        .is_none_or(|wanted| args["audience"].as_str() == Some(wanted))
+}
+
+fn resolve_verified_actor_for_history(
+    store: &Store,
+    agent_id: EntityId,
+    env: &ChannelEnvelope,
+) -> (bool, Option<String>) {
+    use shenko_types::contacts::{
+        AdminSubjectKind, ClaimSource, PersonClaimKind, PersonClaimState, PlatformAccount,
+    };
+
+    let mut is_verified_admin = env.actor.role_grant_ref.is_some();
+    let uid = env.actor.platform_id.trim();
+    if uid.is_empty() {
+        return (is_verified_admin, None);
+    }
+    let acct = PlatformAccount {
+        provider: env.provider.clone(),
+        account: env.account.clone(),
+        tenant: env.tenant.clone().unwrap_or_default(),
+        platform_user_id: uid.to_owned(),
+    };
+    let key = acct.key();
+    if !is_verified_admin
+        && store
+            .admin_fact(agent_id, AdminSubjectKind::PlatformAccount, &key)
+            .ok()
+            .flatten()
+            .is_some_and(|f| f.granted)
+    {
+        is_verified_admin = true;
+    }
+    let views = store
+        .person_by_platform_account(agent_id, &acct)
+        .unwrap_or_default();
+    let Some(view) = views.into_iter().find(|view| {
+        view.claims.iter().any(|claim| {
+            claim.kind == PersonClaimKind::PlatformAccount
+                && claim.claim_key == key
+                && claim.state != PersonClaimState::Rejected
+                && (claim.state == PersonClaimState::Confirmed
+                    || matches!(
+                        claim.provenance.source,
+                        ClaimSource::Operator | ClaimSource::PlatformFact { .. }
+                    ))
+        })
+    }) else {
+        return (is_verified_admin, None);
+    };
+    if !is_verified_admin && view.admin.as_ref().is_some_and(|f| f.granted) {
+        is_verified_admin = true;
+    }
+    let display_name = view
+        .claims
+        .iter()
+        .find(|c| c.kind == PersonClaimKind::Profile)
+        .and_then(|c| c.payload.get("display_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let relation = view
+        .claims
+        .iter()
+        .filter(|c| {
+            c.kind == PersonClaimKind::Relationship
+                && c.state != PersonClaimState::Rejected
+                && (c.state == PersonClaimState::Confirmed
+                    || matches!(
+                        c.provenance.source,
+                        ClaimSource::Operator | ClaimSource::HumanStatement { .. }
+                    ))
+        })
+        .max_by_key(|c| (c.commit_seq, c.revision))
+        .and_then(|c| c.payload.get("relation"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let person = match (display_name, relation) {
+        (Some(n), Some(r)) => Some(format!("{n}（{r}）")),
+        (Some(n), None) => Some(n.to_owned()),
+        (None, Some(r)) => Some(r.to_owned()),
+        (None, None) => None,
+    };
+    (is_verified_admin, person)
+}
+
+fn extract_short_message_id(
+    staged_text: &str,
+    env: &ChannelEnvelope,
+    inbox_event_id: Option<&str>,
+) -> String {
+    if let Some((_, rest)) = staged_text.split_once("message_id=") {
+        let token: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '·' && *c != ']')
+            .collect();
+        if !token.is_empty() {
+            return token;
+        }
+    }
+    if env.message_id.len() > 32
+        && let Some(eid) = inbox_event_id
+        && eid.len() >= 8
+    {
+        return eid[..8].to_owned();
+    }
+    env.message_id.clone()
+}
+
+fn extract_staged_quote_author(staged_text: &str) -> Option<String> {
+    if staged_text.contains("（引用了你之前的原话：")
+        || staged_text.contains("（回复了你之前的消息）")
+    {
+        return Some("own_account".into());
+    }
+    if let Some((_, rest)) = staged_text.rsplit_once("（引用了 ")
+        && let Some((author, _)) = rest.split_once(" 的原话：")
+    {
+        let author = author.trim();
+        if !author.is_empty() {
+            return Some(author.to_owned());
+        }
+    }
+    if let Some((_, rest)) = staged_text.rsplit_once("（回复了 ")
+        && let Some((author, _)) = rest.split_once(" 的消息）")
+    {
+        let author = author.trim();
+        if !author.is_empty() {
+            return Some(author.to_owned());
+        }
+    }
+    None
+}
+
+fn conversation_mentions_json(env: &ChannelEnvelope) -> Value {
+    let account = env.account.split_once(':').map(|(_, id)| id);
+    let own = |id: &String| Some(id.as_str()) == account;
+    let mentions_bot = env.content.mentions.iter().any(own);
+    let mentions_all = env.content.mentions.iter().any(|id| id == "all");
+    let names: Vec<_> = env
+        .content
+        .segments
+        .iter()
+        .filter(|s| s.kind == "mention")
+        .filter_map(|s| s.text.as_deref())
+        .map(str::trim)
+        .collect();
+    let paired = names.len() == env.content.mentions.len();
+    let targets: Vec<Value> = env
+        .content
+        .mentions
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| {
+            if id == "all" {
+                json!({ "id": "all", "kind": "all", "name": "全体成员" })
+            } else if own(id) {
+                json!({ "id": id, "kind": "bot", "name": "你" })
+            } else {
+                let name = paired.then(|| names[idx]).filter(|n| !n.is_empty());
+                json!({ "id": id, "kind": "member", "name": name })
+            }
+        })
+        .collect();
+    json!({
+        "mentions_bot": mentions_bot,
+        "mentions_all": mentions_all,
+        "targets": targets,
+    })
+}
+
+fn resolve_outbound_status(
+    history: &shenko_context_policy::StoreHistory,
+    event_id: EntityId,
+) -> &'static str {
+    use shenko_context_policy::{CallStatus, HistorySource, ItemKind};
+    match history.read_event(event_id) {
+        Ok(Some(item)) => match item.kind {
+            ItemKind::ToolCall { status, .. } => match status {
+                CallStatus::Executed { ok: true } => "accepted",
+                CallStatus::Executed { ok: false } | CallStatus::Cancelled => "failed",
+                CallStatus::Pending => "pending",
+                CallStatus::Unknown | CallStatus::AcknowledgedUnknown => "unknown",
+            },
+            _ => "unknown",
+        },
+        _ => "unknown",
     }
 }
 
@@ -2262,6 +2979,161 @@ mod tests {
             );
         }
         drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn history_conversation_interleaves_inbound_outbound_paginates_and_resolves_origin() -> Result<()> {
+        let (dir, store, agent, _, _) = crate::test_fixture::store_with_subject("history-conv")?;
+        let (head, _) = store.load_subject(agent)?;
+        let branch = EntityId(head.branch_id.0);
+        let tool_name = shenko_types::tool::channel_send_tool_name("qq-official", "qq:90001");
+
+        let append_msg = |group: &str, uid: &str, name: &str, text: &str, mentions: Vec<&str>| -> Result<EntityId> {
+            let inbox_id = EntityId::new();
+            let raw_id = EntityId::new();
+            let env = json!({
+                "schema_version": 1,
+                "provider": "qq-official",
+                "account": "qq:90001",
+                "transport_identity_domain": "qq_official_gateway_v2",
+                "conversation": group,
+                "message_id": format!("msg-{inbox_id}"),
+                "occurred_at": "2026-12-29T13:00:00Z",
+                "received_at": "2026-12-29T13:00:01Z",
+                "actor": { "platform_id": uid, "display_name": name, "own_account": false },
+                "content": { "text": text, "mentions": mentions },
+                "reply_target": {
+                    "kind": "qqo-group",
+                    "id": group,
+                    "label": format!("群「{group}」"),
+                    "account": "qq:90001",
+                    "conversation": group,
+                    "shape": "group"
+                }
+            });
+            store.append_subject_raw_fact(
+                &head,
+                raw_id,
+                "user",
+                &json!({
+                    "v": 1,
+                    "text": format!("[event {inbox_id}] [发言者 {name}（ID {uid}） · message_id={} · QQ 群「{group}」 · 会话 audience=qqo-group id={group}] {text}", &inbox_id.to_string()[..8]),
+                    "inbox_event": {
+                        "event_id": inbox_id,
+                        "kind": "message",
+                        "source": "qqofficial",
+                        "created_at": "2026-12-29T13:00:01Z",
+                        "payload": env
+                    }
+                }),
+            )?;
+            Ok(raw_id)
+        };
+
+        let m1 = append_msg("GROUP_A", "UID_ZHOUMING", "周明", "我最近在准备读研和求职", vec![])?;
+        append_msg("GROUP_B", "UID_OTHER", "小舟", "隔壁群的闲聊不该混进来", vec![])?;
+        let _m2 = append_msg("GROUP_A", "UID_LINQING", "林青", "@助手 科研助理算工作经历吗", vec!["90001"])?;
+
+        // Outbound reply to GROUP_A (no settled operation -> truthful non-accepted status).
+        let call_id = EntityId::new();
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &json!({
+                "v": 1,
+                "call_id": call_id,
+                "tool": tool_name,
+                "text": json!({
+                    "audience": "qqo-group",
+                    "id": "GROUP_A",
+                    "text": "科研助理通常算项目经历，具体看高校或企业口径。"
+                }).to_string(),
+            }),
+        )?;
+        let _m3 = append_msg("GROUP_A", "UID_LINQING", "林青", "那你现在打算怎么走", vec![])?;
+
+        let handler = HistoryHandler::new(store.clone());
+
+        // 1) Explicit conversation_id: chronological oldest -> newest, interleaved inbound+outbound, GROUP_B excluded.
+        let frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_A", "limit": 10 }),
+            branch,
+            agent,
+        )?;
+        let (res, outcome) = handler.query(&frozen)?;
+        assert_eq!(outcome, OperationOutcome::Succeeded);
+        assert_eq!(res["order"], "oldest_first");
+        let items = res["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4, "{res}");
+        assert_eq!(items[0]["direction"], "inbound");
+        assert_eq!(items[0]["speaker"]["platform_id"], "UID_ZHOUMING");
+        assert_eq!(items[0]["mentions"]["mentions_bot"], false);
+        assert_eq!(items[1]["mentions"]["mentions_bot"], true);
+        assert_eq!(items[2]["direction"], "outbound");
+        assert!(items[2]["text"].as_str().unwrap().contains("科研助理通常算项目经历"));
+        assert_ne!(items[2]["delivery_status"], "accepted");
+        assert_eq!(items[3]["text"], "那你现在打算怎么走");
+
+        // 2) Pagination with limit=2 and before_seq cursor returns earlier page cleanly.
+        let page1_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_A", "limit": 2 }),
+            branch,
+            agent,
+        )?;
+        let (page1, _) = handler.query(&page1_frozen)?;
+        assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+        let before = page1["next_cursor"]["before_seq"].as_i64().expect("next_cursor.before_seq");
+        let page2_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_A", "limit": 2, "before_seq": before }),
+            branch,
+            agent,
+        )?;
+        let (page2, _) = handler.query(&page2_frozen)?;
+        assert_eq!(page2["items"].as_array().unwrap().len(), 2);
+        assert_eq!(page2["items"][0]["text"], "我最近在准备读研和求职");
+
+        // 3) Resolve conversation by event_id.
+        let by_ev = handler.freeze(json!({ "op": "conversation", "event_id": m1, "limit": 10 }), branch, agent)?;
+        let (by_ev_res, by_ev_outcome) = handler.query(&by_ev)?;
+        assert_eq!(by_ev_outcome, OperationOutcome::Succeeded);
+        assert_eq!(by_ev_res["items"].as_array().unwrap().len(), 4);
+
+        // 4) Omitted conversation_id: auto-selects single origin conversation; errors cleanly on multi-room ambiguity.
+        let mut single_origin = handler.freeze(json!({ "op": "conversation", "limit": 10 }), branch, agent)?;
+        if let FrozenQuery::Conversation { origin_conversations, .. } = &mut single_origin.query {
+            origin_conversations.push(OriginConversation {
+                conversation_key: None,
+                conversation_id: "GROUP_A".into(),
+                audience: Some("qqo-group".into()),
+                label: None,
+            });
+        }
+        let (auto_res, auto_outcome) = handler.query(&single_origin)?;
+        assert_eq!(auto_outcome, OperationOutcome::Succeeded);
+        assert_eq!(auto_res["items"].as_array().unwrap().len(), 4);
+
+        let mut multi_origin = handler.freeze(json!({ "op": "conversation", "limit": 10 }), branch, agent)?;
+        if let FrozenQuery::Conversation { origin_conversations, .. } = &mut multi_origin.query {
+            origin_conversations.push(OriginConversation {
+                conversation_key: None,
+                conversation_id: "GROUP_A".into(),
+                audience: Some("qqo-group".into()),
+                label: None,
+            });
+            origin_conversations.push(OriginConversation {
+                conversation_key: None,
+                conversation_id: "GROUP_B".into(),
+                audience: Some("qqo-group".into()),
+                label: None,
+            });
+        }
+        let (ambig_res, ambig_outcome) = handler.query(&multi_origin)?;
+        assert_eq!(ambig_outcome, OperationOutcome::Failed);
+        assert_eq!(ambig_res["error"]["code"], "ambiguous_conversation");
+
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }

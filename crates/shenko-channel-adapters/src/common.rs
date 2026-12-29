@@ -20,8 +20,8 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 
 use shenko_types::channel::{
-    AttachmentBytes, AttachmentError, ChannelAttachment, ChannelEnvelope, ChannelError, ChannelReceipt,
-    MAX_ATTACHMENT_BYTES, ResolvedAttachment, UnknownChannelResponse,
+    AttachmentBytes, AttachmentError, AudienceShape, ChannelAttachment, ChannelEnvelope,
+    ChannelError, ChannelReceipt, MAX_ATTACHMENT_BYTES, ResolvedAttachment, UnknownChannelResponse,
 };
 
 /// The envelope format this adapter family produces.
@@ -30,24 +30,99 @@ use shenko_types::channel::{
 /// the version, so an older sealed envelope is still recognisable.
 pub const ADAPTER_ENVELOPE_SCHEMA_VERSION: u32 = 1;
 
+/// Who authored the message being quoted/replied to, when resolved from the
+/// channel's durable ingress/outbound reference ledger.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuotedAuthor<'a> {
+    OwnAccount,
+    Other(&'a str),
+}
+
+/// Optional verified projection facts supplied alongside a [`ChannelEnvelope`]
+/// when rendering its model-facing staged text.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StagedMessageOptions<'a> {
+    pub audience: Option<&'a str>,
+    pub verified_identity: Option<&'a str>,
+    pub quoted_author: Option<QuotedAuthor<'a>>,
+}
+
+/// Format a speaker's display name, optional group alias and stable platform id
+/// so the model can tell distinct speakers apart and recognize the same account
+/// across alias changes or rooms.
+pub fn format_speaker_label(
+    display_name: Option<&str>,
+    alias: Option<&str>,
+    platform_id: &str,
+) -> String {
+    let display_name = display_name.map(str::trim).filter(|s| !s.is_empty());
+    let alias = alias
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Some(*s) != display_name);
+    let platform_id = {
+        let id = platform_id.trim();
+        (!id.is_empty()).then_some(id)
+    };
+    match (display_name, alias, platform_id) {
+        (Some(name), Some(alias), Some(id)) if id != name => {
+            format!("{name}（群名片 {alias}，ID {id}）")
+        }
+        (Some(name), None, Some(id)) if id != name => format!("{name}（ID {id}）"),
+        (None, Some(alias), Some(id)) => format!("{id}（群名片 {alias}）"),
+        (Some(name), Some(alias), _) => format!("{name}（群名片 {alias}）"),
+        (Some(name), None, _) => name.to_owned(),
+        (None, None, Some(id)) => id.to_owned(),
+        (None, Some(alias), None) => alias.to_owned(),
+        (None, None, None) => String::new(),
+    }
+}
+
 /// Render the speaker, optional reply label and body. If the connector
 /// supplies an audience name, expose the native send arguments alongside it.
 pub fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> String {
-    let who = envelope.actor.display_name.as_deref().map(str::trim)
-        .filter(|name| !name.is_empty()).unwrap_or(&envelope.actor.platform_id);
-    let mut who = who.to_owned();
-    if let Some(alias) = &envelope.actor.alias {
-        who.push_str(&format!("（群名片 {alias}）"));
+    staged_message_with_options(
+        envelope,
+        &StagedMessageOptions {
+            audience,
+            verified_identity: None,
+            quoted_author: None,
+        },
+    )
+}
+
+/// Render an inbound envelope with optional verified identity and resolved
+/// quoted-message author attribution.
+pub fn staged_message_with_options(
+    envelope: &ChannelEnvelope,
+    options: &StagedMessageOptions<'_>,
+) -> String {
+    let mut who = format_speaker_label(
+        envelope.actor.display_name.as_deref(),
+        envelope.actor.alias.as_deref(),
+        &envelope.actor.platform_id,
+    );
+    let verified_person = options
+        .verified_identity
+        .or(envelope.actor.person_ref.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_verified_admin = envelope.actor.role_grant_ref.is_some();
+    match (verified_person, is_verified_admin) {
+        (Some(person), true) => who.push_str(&format!("【已核实：{person}，管理员】")),
+        (None, true) => who.push_str("【已核实：管理员账号】"),
+        (Some(person), false) => who.push_str(&format!("【已核实：{person}】")),
+        (None, false) => {}
     }
     if let Some(mentions) = mention_note(envelope) {
         who.push_str(&format!(" · {mentions}"));
     }
-    let mut text = match (&envelope.reply_target, audience) {
+    let mut text = match (&envelope.reply_target, options.audience) {
         (Some(target), Some(name)) => format!(
-            "[发言者 {who} · {name}回复目标 audience={} id={}] ", target.kind, target.id
+            "[发言者 {who} · {name} · 会话 audience={} id={}] ",
+            target.kind, target.id
         ),
-        (Some(target), None) => format!("[{who} · {}] ", target.label),
-        (None, _) => format!("[{who}] "),
+        (Some(target), None) => format!("[发言者 {who} · {}] ", target.label),
+        (None, _) => format!("[发言者 {who}] "),
     };
     // Keep the sender's own correction before a possibly long quotation
     // so a bounded preview cannot show only the words being disputed.
@@ -55,10 +130,31 @@ pub fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> Str
         text.push_str("（以下为合并转发，原发言人待核对）");
     }
     text.push_str(envelope.content.text.trim());
-    if let Some(quote) = envelope.content.segments.iter().find(|segment| segment.kind == "quote")
+    let quote = envelope
+        .content
+        .segments
+        .iter()
+        .find(|segment| segment.kind == "quote")
         .and_then(|segment| segment.text.as_deref())
-    {
-        text.push_str(&format!("（引用的原话：「{quote}」）"));
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (&options.quoted_author, quote) {
+        (Some(QuotedAuthor::OwnAccount), Some(quote)) => {
+            text.push_str(&format!("（引用了你之前的原话：「{quote}」）"));
+        }
+        (Some(QuotedAuthor::OwnAccount), None) => {
+            text.push_str("（回复了你之前的消息）");
+        }
+        (Some(QuotedAuthor::Other(orig_who)), Some(quote)) => {
+            text.push_str(&format!("（引用了 {orig_who} 的原话：「{quote}」）"));
+        }
+        (Some(QuotedAuthor::Other(orig_who)), None) => {
+            text.push_str(&format!("（回复了 {orig_who} 的消息）"));
+        }
+        (None, Some(quote)) => {
+            text.push_str(&format!("（引用的原话，原作者待核对：「{quote}」）"));
+        }
+        (None, None) => {}
     }
     if !envelope.attachments.is_empty() {
         text.push_str("（附 ");
@@ -75,24 +171,49 @@ pub fn staged_message(envelope: &ChannelEnvelope, audience: Option<&str>) -> Str
 
 /// Whom the platform says the message mentions. Written in the header, because
 /// anybody can type an `@name` in the body.
-///
-/// Only a connector that names every mention in a `mention` segment gets it.
 fn mention_note(envelope: &ChannelEnvelope) -> Option<String> {
     let mentions = &envelope.content.mentions;
-    let names: Vec<_> = envelope.content.segments.iter().filter(|segment| segment.kind == "mention")
-        .filter_map(|segment| segment.text.as_deref()).collect();
-    if mentions.is_empty() || names.len() != mentions.len() {
-        return None;
+    let is_group = envelope
+        .reply_target
+        .as_ref()
+        .is_some_and(|target| target.shape == Some(AudienceShape::Group));
+    if mentions.is_empty() {
+        return is_group.then(|| "群里普通发言，没有 @ 你".to_owned());
     }
+    let names: Vec<_> = envelope
+        .content
+        .segments
+        .iter()
+        .filter(|segment| segment.kind == "mention")
+        .filter_map(|segment| segment.text.as_deref())
+        .map(str::trim)
+        .collect();
+    let paired_names = names.len() == mentions.len();
     let account = envelope.account.split_once(':').map(|(_, id)| id);
     let own = |id: &String| Some(id.as_str()) == account;
-    let targets: Vec<_> = mentions.iter().zip(names).map(|(id, name)| match id.as_str() {
-        "all" => "全体成员".to_owned(),
-        _ if own(id) => "你".to_owned(),
-        _ => format!("{name}（成员 {id}）"),
-    }).collect();
+    let targets: Vec<_> = mentions
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| match id.as_str() {
+            "all" => "全体成员".to_owned(),
+            _ if own(id) => "你".to_owned(),
+            _ => {
+                let name = paired_names
+                    .then(|| names[idx])
+                    .filter(|n| !n.is_empty() && *n != id.as_str());
+                match name {
+                    Some(name) => format!("{name}（ID {id}）"),
+                    None => format!("成员 {id}"),
+                }
+            }
+        })
+        .collect();
     let others_only = !mentions.iter().any(|id| id == "all" || own(id));
-    Some(format!("@ 了{}{}", targets.join("、"), if others_only { "，没有 @ 你" } else { "" }))
+    Some(format!(
+        "@ 了{}{}",
+        targets.join("、"),
+        if others_only { "，没有 @ 你" } else { "" }
+    ))
 }
 
 /// The connector's health, as observed by this runtime.
@@ -1085,15 +1206,21 @@ mod tests {
         }
     }
 
-    // Expected strings below lock the existing adapter-visible projection one
+    // Expected strings below lock the adapter-visible projection one
     // field at a time.
     #[test]
     fn staged_message_trims_named_body_and_keeps_empty_prefix_rules() {
         let envelope = test_envelope(Some("  Alice  "), "  hello  ", None, vec![]);
-        assert_eq!(staged_message(&envelope, None), "[Alice] hello");
+        assert_eq!(
+            staged_message(&envelope, None),
+            "[发言者 Alice（ID platform-user）] hello"
+        );
 
         let empty = test_envelope(Some("Alice"), " \n\t ", None, vec![]);
-        assert_eq!(staged_message(&empty, None), "[Alice] ");
+        assert_eq!(
+            staged_message(&empty, None),
+            "[发言者 Alice（ID platform-user）] "
+        );
     }
 
     #[test]
@@ -1109,7 +1236,7 @@ mod tests {
         );
         assert_eq!(
             staged_message(&envelope, None),
-            "[platform-user] （附 photo.jpg、file）"
+            "[发言者 platform-user] （附 photo.jpg、file）"
         );
     }
 
@@ -1123,7 +1250,7 @@ mod tests {
         );
         assert_eq!(
             staged_message(&envelope, None),
-            "[Alice · reply label] reply body"
+            "[发言者 Alice（ID platform-user） · reply label] reply body"
         );
     }
 
@@ -1137,8 +1264,85 @@ mod tests {
         );
         assert_eq!(
             staged_message(&envelope, Some("QQ 群")),
-            "[发言者 Alice · QQ 群回复目标 audience=reply-kind id=reply-id] body"
+            "[发言者 Alice（ID platform-user） · QQ 群 · 会话 audience=reply-kind id=reply-id] body"
         );
+    }
+
+    #[test]
+    fn staged_message_renders_group_mentions_verified_badges_and_quote_authors() {
+        let mut target = test_reply_target();
+        target.shape = Some(AudienceShape::Group);
+        let mut env = test_envelope(Some("林青"), "你现在在干嘛", Some(target.clone()), vec![]);
+        env.account = "qq:90001".into();
+        env.actor.platform_id = "UID_LINQING".into();
+        env.actor.alias = Some("小号255".into());
+        env.actor.role_grant_ref = Some("qq-official-admin:UID_LINQING".into());
+
+        // 1) Group unmentioned + verified person + admin
+        let unmentioned = staged_message_with_options(
+            &env,
+            &StagedMessageOptions {
+                audience: Some("QQ 群「测试群」"),
+                verified_identity: Some("林青（owner）"),
+                quoted_author: None,
+            },
+        );
+        assert_eq!(
+            unmentioned,
+            "[发言者 林青（群名片 小号255，ID UID_LINQING）【已核实：林青（owner），管理员】 · 群里普通发言，没有 @ 你 · QQ 群「测试群」 · 会话 audience=reply-kind id=reply-id] 你现在在干嘛"
+        );
+
+        // 2) Only admin (no person claim) + direct chat does not print unmentioned
+        let mut dm = env.clone();
+        dm.reply_target.as_mut().unwrap().shape = Some(AudienceShape::OneToOne);
+        let dm_text = staged_message(&dm, Some("QQ 单聊"));
+        assert!(dm_text.contains("【已核实：管理员账号】"), "{dm_text}");
+        assert!(!dm_text.contains("群里普通发言"), "{dm_text}");
+
+        // 3) Verified person (non-admin) + mention fallback without paired segments
+        let mut peer = env.clone();
+        peer.actor.role_grant_ref = None;
+        peer.content.mentions = vec!["UID_ZHOUMING".into()];
+        let other_mention = staged_message_with_options(
+            &peer,
+            &StagedMessageOptions {
+                audience: Some("QQ 群「测试群」"),
+                verified_identity: Some("小舟"),
+                quoted_author: Some(QuotedAuthor::OwnAccount),
+            },
+        );
+        assert!(other_mention.contains("【已核实：小舟】 · @ 了成员 UID_ZHOUMING，没有 @ 你"), "{other_mention}");
+        assert!(other_mention.ends_with("（回复了你之前的消息）"), "{other_mention}");
+
+        // 4) Quote with own vs other vs unknown author
+        peer.content.segments.push(shenko_types::channel::ChannelSegment {
+            kind: "quote".into(),
+            text: Some("前文原话".into()),
+            attachment_id: None,
+            url: None,
+        });
+        let q_own = staged_message_with_options(
+            &peer,
+            &StagedMessageOptions {
+                audience: None,
+                verified_identity: None,
+                quoted_author: Some(QuotedAuthor::OwnAccount),
+            },
+        );
+        assert!(q_own.ends_with("（引用了你之前的原话：「前文原话」）"), "{q_own}");
+
+        let q_other = staged_message_with_options(
+            &peer,
+            &StagedMessageOptions {
+                audience: None,
+                verified_identity: None,
+                quoted_author: Some(QuotedAuthor::Other("周明（ID UID_ZHOUMING）")),
+            },
+        );
+        assert!(q_other.ends_with("（引用了 周明（ID UID_ZHOUMING） 的原话：「前文原话」）"), "{q_other}");
+
+        let q_unknown = staged_message(&peer, None);
+        assert!(q_unknown.ends_with("（引用的原话，原作者待核对：「前文原话」）"), "{q_unknown}");
     }
 
     fn test_attachment(bytes: Option<u64>) -> ChannelAttachment {

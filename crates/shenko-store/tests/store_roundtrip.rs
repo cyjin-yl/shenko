@@ -1813,8 +1813,50 @@ fn pending_inbox_summary_counts_input_beyond_the_selector_page() -> Result<()> {
     };
     assert_eq!(count(&waiting, "napcat"), Some((9, 0)), "{waiting:?}");
     assert_eq!(count(&waiting, "web_ui"), Some((3, 0)), "{waiting:?}");
+
+    // Group messages without mention of bot/all count in `group_unmentioned`,
+    // while @bot / @all / one-to-one messages count in `direct_or_mentioned`.
+    let group_env = |mentions: Vec<&str>| serde_json::json!({
+        "schema_version": 1,
+        "provider": "qq-official",
+        "account": "qq:90001",
+        "transport_identity_domain": "qq_official_gateway_v2",
+        "conversation": "GROUP_1",
+        "message_id": format!("m-{}", EntityId::new()),
+        "received_at": chrono::Utc::now().to_rfc3339(),
+        "actor": { "platform_id": "UID_1", "display_name": "周明", "own_account": false },
+        "content": { "text": "hello", "mentions": mentions },
+        "reply_target": {
+            "kind": "qqo-group",
+            "id": "GROUP_1",
+            "label": "群「测试」",
+            "account": "qq:90001",
+            "conversation": "GROUP_1",
+            "shape": "group"
+        }
+    });
+    for payload in [
+        group_env(vec![]),
+        group_env(vec!["UID_OTHER"]),
+        group_env(vec!["90001"]),
+        group_env(vec!["all"]),
+    ] {
+        let id = EntityId::new();
+        let event = InboxEvent {
+            event_id: id,
+            kind: InboxEventKind::Message,
+            payload,
+            source: "qqofficial".into(),
+            created_at: chrono::Utc::now(),
+        };
+        store.admit_inbox_event(id, agent, "message", "qqofficial", &serde_json::to_value(&event)?)?;
+    }
+    let waiting_after = store.pending_inbox_summary(agent)?;
+    let qq = waiting_after.iter().find(|s| s.source == "qqofficial").expect("qqofficial summary");
+    assert_eq!((qq.fresh, qq.direct_or_mentioned, qq.group_unmentioned, qq.returning), (4, 2, 2, 0));
+
     assert_eq!(store.pending_inbox_events(agent, 2)?.len(), 2);
-    assert_eq!(store.pending_inbox_summary(agent)?, waiting);
+    assert_eq!(store.pending_inbox_summary(agent)?, waiting_after);
     Ok(())
 }
 

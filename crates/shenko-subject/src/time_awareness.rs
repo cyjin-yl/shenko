@@ -44,7 +44,7 @@ pub fn inbox_backlog_text(
         .sum();
     let at = now.format("%H:%M");
     if total == 0 {
-        return format!("[待处理输入] 截至 {at}（UTC），没有其他输入在等你。");
+        return format!("[待看的消息] 截至 {at}（UTC），没有其他新消息在排队。");
     }
     let mut sources: Vec<&shenko_store::PendingSourceSummary> = waiting.iter().collect();
     sources.sort_by(|a, b| {
@@ -53,12 +53,42 @@ pub fn inbox_backlog_text(
             .then(a.source.cmp(&b.source))
     });
     let mut text = format!(
-        "[待处理输入] 截至 {at}（UTC），按选入规则仍在等你的输入共 {total} 条（含本轮可能选入的）："
+        "[待看的消息] 截至 {at}（UTC），共有 {total} 条待处理记录（含这轮选进来的）："
     );
     for source in sources.iter().take(MAX_LISTED_SOURCES) {
-        text.push_str(&format!("\n- {}：交互 {} 条", source.source, source.fresh));
+        let (direct_or_mentioned, group_unmentioned) =
+            if source.direct_or_mentioned == 0 && source.group_unmentioned == 0 && source.fresh > 0
+            {
+                (source.fresh, 0)
+            } else {
+                (source.direct_or_mentioned, source.group_unmentioned)
+            };
+        let mut has_count = false;
+        match (direct_or_mentioned, group_unmentioned) {
+            (d, g) if d > 0 && g > 0 => {
+                text.push_str(&format!(
+                    "\n- {}：私聊或 @ 你的 {d} 条，群聊未 @ 你的 {g} 条",
+                    source.source
+                ));
+                has_count = true;
+            }
+            (d, 0) if d > 0 => {
+                text.push_str(&format!("\n- {}：私聊或 @ 你的 {d} 条", source.source));
+                has_count = true;
+            }
+            (0, g) if g > 0 => {
+                text.push_str(&format!("\n- {}：群聊未 @ 你的 {g} 条", source.source));
+                has_count = true;
+            }
+            _ => {
+                text.push_str(&format!("\n- {}：", source.source));
+            }
+        }
         if source.returning > 0 {
-            text.push_str(&format!("，推迟后到期或非对话事件 {} 条", source.returning));
+            if has_count {
+                text.push('，');
+            }
+            text.push_str(&format!("延后到期或其他事件 {} 条", source.returning));
         }
         if let Some(age) = waited(now, &source.oldest_created_at) {
             text.push_str(&format!("；最早一条已等 {age}"));
@@ -74,7 +104,7 @@ pub fn inbox_backlog_text(
             sources.len() - MAX_LISTED_SOURCES
         ));
     }
-    text.push_str("\n每轮只选入其中一页给你；没被选入的输入没有被丢弃，也不算已处理。");
+    text.push_str("\n每轮只先拿出一部分给你看；没轮到的记录没有被丢弃，也不算已经处理过。群里没 @ 你的消息大多是群友彼此聊天，不一定在等你回复。");
     text
 }
 
@@ -117,30 +147,35 @@ mod tests {
             shenko_store::PendingSourceSummary {
                 source: "napcat".into(),
                 fresh: 3_753,
+                direct_or_mentioned: 153,
+                group_unmentioned: 3_600,
                 returning: 708,
                 oldest_created_at: "2026-12-04 03:18:00".into(),
             },
             shenko_store::PendingSourceSummary {
                 source: "web_ui".into(),
                 fresh: 2,
+                direct_or_mentioned: 2,
+                group_unmentioned: 0,
                 returning: 0,
                 oldest_created_at: "2026-12-05T18:00:00Z".into(),
             },
         ];
         let text = super::inbox_backlog_text(now, &waiting);
-        assert!(text.contains("共 4463 条"), "{text}");
+        assert!(text.contains("共有 4463 条待处理记录"), "{text}");
         assert!(
             text.contains(
-                "napcat：交互 3753 条，推迟后到期或非对话事件 708 条；最早一条已等 约 38 小时"
+                "napcat：私聊或 @ 你的 153 条，群聊未 @ 你的 3600 条，延后到期或其他事件 708 条；最早一条已等 约 38 小时"
             ),
             "{text}"
         );
         assert!(
-            text.contains("web_ui：交互 2 条；最早一条已等 14 分钟"),
+            text.contains("web_ui：私聊或 @ 你的 2 条；最早一条已等 14 分钟"),
             "{text}"
         );
         assert!(text.contains("没有被丢弃"), "{text}");
-        assert!(super::inbox_backlog_text(now, &[]).contains("没有其他输入在等你"));
+        assert!(text.contains("不一定在等你回复"), "{text}");
+        assert!(super::inbox_backlog_text(now, &[]).contains("没有其他新消息在排队"));
     }
 
     #[test]
@@ -151,12 +186,14 @@ mod tests {
         let waiting = [shenko_store::PendingSourceSummary {
             source: "qqofficial".into(),
             fresh: 72,
+            direct_or_mentioned: 0,
+            group_unmentioned: 72,
             returning: 0,
             oldest_created_at: "2026-12-04 11:59:00".into(),
         }];
         let text = super::inbox_backlog_text(now, &waiting);
         assert!(
-            text.contains("qqofficial：交互 72 条；最早一条已等 约 15 天"),
+            text.contains("qqofficial：群聊未 @ 你的 72 条；最早一条已等 约 15 天"),
             "{text}"
         );
         assert!(!text.contains("新 72 条"), "{text}");

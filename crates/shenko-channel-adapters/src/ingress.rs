@@ -74,6 +74,17 @@ impl Recorded {
     }
 }
 
+/// Author metadata resolved from a platform reference index (`msg_idx` /
+/// outbound `ref_idx`) stored in [`AdapterIngress`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageRefAuthor {
+    pub is_own_account: bool,
+    pub platform_id: String,
+    pub display_name: Option<String>,
+    pub alias: Option<String>,
+    pub short_message_id: Option<String>,
+}
+
 /// One durable adapter event: the provider's raw frame plus the classified
 /// envelope, exactly as the monitor saw them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -276,6 +287,17 @@ impl AdapterIngress {
                  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
                  channel TEXT NOT NULL,
                  account TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS adapter_message_refs (
+                 conversation TEXT NOT NULL,
+                 ref_idx TEXT NOT NULL,
+                 is_own_account INTEGER NOT NULL,
+                 platform_id TEXT NOT NULL,
+                 display_name TEXT,
+                 alias TEXT,
+                 short_message_id TEXT,
+                 recorded_at TEXT NOT NULL,
+                 PRIMARY KEY (conversation, ref_idx)
              );",
         )
         .map_err(sql)?;
@@ -429,6 +451,22 @@ impl AdapterIngress {
         }
         let identity = envelope_identity_key(source, envelope);
         let event_id = envelope_event_id(source, envelope);
+        let msg_idx = raw
+            .pointer("/d/message_scene/ext")
+            .and_then(Value::as_array)
+            .and_then(|entries| {
+                entries.iter().find_map(|entry| {
+                    let (name, value) = entry.as_str()?.split_once('=')?;
+                    (name == "msg_idx" && !value.is_empty()).then(|| value.to_owned())
+                })
+            });
+        let ref_conversation = envelope
+            .conversation
+            .as_deref()
+            .or_else(|| envelope.reply_target.as_ref().map(|t| t.id.as_str()))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let short_id: String = event_id.to_string().chars().take(SHORT_ID_LEN).collect();
         let body = serde_json::to_string(&StoredAdapterEvent {
             seq: 0,
             event_id,
@@ -440,6 +478,7 @@ impl AdapterIngress {
             disposition_ref: None,
         })
         .map_err(codec)?;
+        let now_rfc3339 = Utc::now().to_rfc3339();
         self.mutate(|tx| {
             let inserted = tx
                 .execute(
@@ -451,10 +490,28 @@ impl AdapterIngress {
                         identity,
                         source,
                         body,
-                        Utc::now().to_rfc3339(),
+                        now_rfc3339,
                     ],
                 )
                 .map_err(sql)?;
+            if let (Some(conv), Some(idx)) = (ref_conversation.as_deref(), msg_idx.as_deref()) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO adapter_message_refs
+                         (conversation, ref_idx, is_own_account, platform_id, display_name, alias, short_message_id, recorded_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![
+                        conv,
+                        idx,
+                        i64::from(envelope.actor.own_account == Some(true)),
+                        envelope.actor.platform_id,
+                        envelope.actor.display_name,
+                        envelope.actor.alias,
+                        short_id,
+                        now_rfc3339,
+                    ],
+                )
+                .map_err(sql)?;
+            }
             let seq: u64 = tx
                 .query_row(
                     "SELECT seq FROM adapter_ingress WHERE event_id=?1",
@@ -717,6 +774,118 @@ impl AdapterIngress {
         let [(id, conversation)] = found.as_slice() else { return Ok(None) };
         let event = self.event(id.parse().map_err(|error| format!("adapter ingress event id: {error}"))?)?;
         Ok(event.map(|event| (conversation.clone(), event)))
+    }
+
+    /// Record one platform message reference index (`msg_idx` / outbound
+    /// `ref_idx`) so later quoted replies in the same conversation can resolve
+    /// the original speaker without guessing.
+    pub fn record_message_ref(
+        &self,
+        conversation: &str,
+        ref_idx: &str,
+        is_own_account: bool,
+        platform_id: &str,
+        display_name: Option<&str>,
+        alias: Option<&str>,
+        short_message_id: Option<&str>,
+    ) -> Result<(), String> {
+        if conversation.is_empty() || ref_idx.is_empty() {
+            return Ok(());
+        }
+        self.mutate(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO adapter_message_refs
+                     (conversation, ref_idx, is_own_account, platform_id, display_name, alias, short_message_id, recorded_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    conversation,
+                    ref_idx,
+                    i64::from(is_own_account),
+                    platform_id,
+                    display_name,
+                    alias,
+                    short_message_id,
+                    Utc::now().to_rfc3339(),
+                ],
+            )
+            .map_err(sql)?;
+            Ok(())
+        })
+    }
+
+    /// Resolve a platform quote reference (`ref_msg_idx`) inside `conversation`
+    /// to its recorded original author. Falls back to a bounded scan of recent
+    /// `adapter_ingress` rows for events persisted before `adapter_message_refs`
+    /// existed.
+    pub fn lookup_message_ref(
+        &self,
+        conversation: &str,
+        ref_idx: &str,
+    ) -> Result<Option<MessageRefAuthor>, String> {
+        if conversation.is_empty() || ref_idx.is_empty() {
+            return Ok(None);
+        }
+        let backend = self.backend()?;
+        let row: Option<(i64, String, Option<String>, Option<String>, Option<String>)> = backend
+            .connection
+            .prepare_cached(
+                "SELECT is_own_account, platform_id, display_name, alias, short_message_id
+                 FROM adapter_message_refs
+                 WHERE conversation=?1 AND ref_idx=?2",
+            )
+            .map_err(sql)?
+            .query_row(params![conversation, ref_idx], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            })
+            .optional()
+            .map_err(sql)?;
+        if let Some((is_own, platform_id, display_name, alias, short_message_id)) = row {
+            return Ok(Some(MessageRefAuthor {
+                is_own_account: is_own != 0,
+                platform_id,
+                display_name,
+                alias,
+                short_message_id,
+            }));
+        }
+        // Bounded fallback for pre-upgrade rows recorded before adapter_message_refs existed.
+        let target_entry = format!("msg_idx={ref_idx}");
+        let mut stmt = backend
+            .connection
+            .prepare_cached(
+                "SELECT event_id, body FROM adapter_ingress
+                 WHERE json_extract(body, '$.envelope.reply_target.id')=?1
+                 ORDER BY seq DESC LIMIT 200",
+            )
+            .map_err(sql)?;
+        let mut rows = stmt.query([conversation]).map_err(sql)?;
+        while let Some(row) = rows.next().map_err(sql)? {
+            let event_id: String = row.get(0).map_err(sql)?;
+            let body: String = row.get(1).map_err(sql)?;
+            if !body.contains(&target_entry) {
+                continue;
+            }
+            let Ok(stored) = serde_json::from_str::<StoredAdapterEvent>(&body) else {
+                continue;
+            };
+            let matches_idx = stored
+                .raw
+                .pointer("/d/message_scene/ext")
+                .and_then(Value::as_array)
+                .is_some_and(|entries| {
+                    entries.iter().any(|entry| entry.as_str() == Some(target_entry.as_str()))
+                });
+            if matches_idx {
+                return Ok(Some(MessageRefAuthor {
+                    is_own_account: stored.envelope.actor.own_account == Some(true),
+                    platform_id: stored.envelope.actor.platform_id,
+                    display_name: stored.envelope.actor.display_name,
+                    alias: stored.envelope.actor.alias,
+                    short_message_id: Some(event_id.chars().take(SHORT_ID_LEN).collect()),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     /// One event, by identity.
