@@ -88,6 +88,18 @@ fn the_capability_table_only_lists_reachable_actions() {
         "the protocol has no edit, retract or typing endpoint"
     );
     assert!(
+        !capabilities.proactive,
+        "every send carries the conversation's own context token from an inbound message"
+    );
+    assert!(
+        capabilities
+            .notes
+            .iter()
+            .any(|note| note.contains("context_token")),
+        "the reason is stated, not hidden: {:?}",
+        capabilities.notes
+    );
+    assert!(
         capabilities.attachments,
         "media is served from the provider CDN"
     );
