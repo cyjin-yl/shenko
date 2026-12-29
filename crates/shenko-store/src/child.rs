@@ -1777,42 +1777,67 @@ impl Store {
         reason: &str,
         scope: AbortScope,
     ) -> Result<TaskCancellation> {
-        let (selected, mut summary) = {
-            let conn = self.ledger.conn.lock();
-            let target = read_task(&conn, task_id)?.context("task_not_found")?;
-            let head = read_head(&conn, target.agent_id)?;
-            ensure!(task_in_current_branch(&conn, &target, &head)?, "cancellation target belongs to another branch");
+        // Unordered cancellation must select under the write transaction: a
+        // concurrent reconciliation can park the task between E1 and cancel.
+        // Ordered cancellation instead freezes its payload and read set in
+        // one snapshot. Never refresh the selection after admission.
+        let select = |tx: &Transaction<'_>| -> Result<_> {
+            let target = read_task(tx, task_id)?.context("task_not_found")?;
+            ensure!(target.task_id == task_id, "admission task identity mismatch");
+            let head = read_head(tx, target.agent_id)?;
+            ensure!(task_in_current_branch(tx, &target, &head)?, "cancellation target belongs to another branch");
             let mut summary = TaskCancellation::default();
             let mut selected = Vec::new();
-            for task in collect_cancel_scope(&conn, target, scope)? {
+            for task in collect_cancel_scope(tx, target.clone(), scope)? {
                 if task.is_terminal() { summary.already_terminal.push(task.task_id); continue; }
                 if task.abort_request.is_none() { selected.push(task); }
             }
-            (selected, summary)
+            let position = if selected.is_empty() { None } else {
+                Some(self.task_admission_position_tx(tx, &target, format!("task/{task_id}/cancel/{cancel_id}"))?)
+            };
+            Ok((position, selected, summary))
         };
-        if selected.is_empty() { return Ok(summary); }
-        let (head, mut position) = self.task_admission_position(task_id,
-            format!("task/{task_id}/cancel/{cancel_id}"))?;
-        for task in &selected {
-            position.aliases.push(crate::authority::task_revision_position(task));
-            position.aliases.push(crate::authority::task_authority_position(task));
-            if !position.expected_tasks.iter().any(|expected| expected.task_id == task.task_id) {
-                position.expected_tasks.push(task.clone());
+        let (authority, frozen) = if self.has_commit_authority() {
+            let (position, selected, summary) = {
+                let mut conn = self.ledger.conn.lock();
+                let tx = conn.transaction()?;
+                select(&tx)?
+            };
+            let Some((head, mut position)) = position else { return Ok(summary); };
+            for task in &selected {
+                position.aliases.push(crate::authority::task_revision_position(task));
+                position.aliases.push(crate::authority::task_authority_position(task));
+                if !position.expected_tasks.iter().any(|expected| expected.task_id == task.task_id) {
+                    position.expected_tasks.push(task.clone());
+                }
             }
-        }
-        let authority = self.reserve_admission(&head, position, &serde_json::json!({
-            "kind":"native.cancel", "task_id":task_id, "cancel_id":cancel_id,
-            "decision_ref":decision_ref, "reason":reason, "scope":scope, "selected":selected,
-        }))?;
+            let authority = self.reserve_admission(&head, position, &serde_json::json!({
+                "kind":"native.cancel", "task_id":task_id, "cancel_id":cancel_id,
+                "decision_ref":decision_ref, "reason":reason, "scope":scope, "selected":selected,
+            }))?;
+            (authority, Some((head.agent_id, selected, summary)))
+        } else {
+            let authority = self.reserve_authority()?;
+            ensure!(!self.has_commit_authority(), "cancellation authority changed during reservation");
+            (authority, None)
+        };
         authority.with_mutation(&self.ledger,
             || {
                 let mut conn = self.ledger.conn.lock();
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
+                let (agent, selected, mut summary) = match frozen {
+                    Some(plan) => plan,
+                    None => {
+                        let (position, selected, summary) = select(&tx)?;
+                        let Some((head, _)) = position else { return Ok(summary); };
+                        (head.agent_id, selected, summary)
+                    }
+                };
+                authority.check(&tx, self.capabilities.incarnation, Some(agent))?;
                 self.check_dispatch_owner(&tx)?;
                 let seq = self.ledger.allocate_seq(&tx)?;
                 let commit = CommitRef::new(self.ledger.ledger_id(), seq);
-                for mut task in selected.clone() {
+                for mut task in selected {
                     task.task_revision = task.task_revision.next();
                     task.record_revision = task.record_revision.next();
                     task.abort_request = Some(AbortRequest {
@@ -1835,7 +1860,7 @@ impl Store {
                 child_log(&tx, self, commit, summary.cancelled.len() as i64)?;
                 tx.commit()?;
                 authority.materialized();
-                Ok(summary.clone())
+                Ok(summary)
             },
             storage_failure,
         )

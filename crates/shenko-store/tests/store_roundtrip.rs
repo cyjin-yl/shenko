@@ -1578,6 +1578,41 @@ fn claimed_native_task(
 }
 
 #[test]
+fn native_cancellation_racing_reconciliation_preserves_both_committed_revisions() -> Result<()> {
+    use shenko_types::{ids::EntityId, task::AbortScope};
+    let (dir, store, agent) = initialized_subject();
+    let task = claimed_native_task(&store, agent).task;
+    let id = task.task_id;
+    let cancel = EntityId::new();
+    let decision = EntityId::new();
+    let request = || store.request_native_cancellation(id, cancel, decision, "stop", AbortScope::Task);
+    let barrier = std::sync::Barrier::new(2);
+    let (park, cancellation) = std::thread::scope(|threads| {
+        let worker = threads.spawn(|| {
+            barrier.wait();
+            store.park_native_task(id, task.record_revision, "reconciling", "new status", true)
+        });
+        barrier.wait();
+        let cancellation = request();
+        (worker.join().unwrap(), cancellation)
+    });
+    let parked = park?;
+    assert_eq!(cancellation?.cancelled, vec![id]);
+    let current = store.external_task(id)?;
+    assert_eq!(current.abort_request.as_ref().unwrap().cancel_id, cancel);
+    assert_eq!(shenko_store::child::park_reason(&current), Some("cancel_requested"));
+    assert_eq!(current.task_revision, task.task_revision.next());
+    assert_eq!(current.record_revision.0, task.record_revision.0 + 1 + u64::from(parked));
+    if parked { assert_eq!(current.memos["native_diagnostic"]["detail"], "new status"); }
+    let before = store.current_commit_seq()?;
+    assert!(request()?.cancelled.is_empty());
+    assert_eq!(store.current_commit_seq()?, before);
+    drop(store);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn peer_dialogue_fences_fresh_invocations_but_replays_recorded_outcomes() -> Result<()> {
     use shenko_store::child::PeerMessage;
     use shenko_types::{ids::*, task::*};
