@@ -738,11 +738,17 @@ fn layouts_filtered(
     let mut master_rows = master_stmt.query([]).map_err(storage_error)?;
     while let Some(row) = master_rows.next().map_err(storage_error)? {
         let tbl_name: String = row.get(0).map_err(storage_error)?;
-        master_by_table.entry(tbl_name).or_default().push((
-            row.get(1).map_err(storage_error)?,
-            row.get(2).map_err(storage_error)?,
-            row.get(3).map_err(storage_error)?,
-        ));
+        let kind: String = row.get(1).map_err(storage_error)?;
+        let sql: String = row.get(3).map_err(storage_error)?;
+        // A frozen S1/T2 from before this migration must still apply. Never
+        // ignore a same-named replacement, a UNIQUE index or a trigger.
+        // schema_fingerprint still observes all DDL during capture.
+        if kind == "index" && sql.strip_prefix("CREATE INDEX ")
+            .is_some_and(|ddl| crate::migrations::LOCAL_SEEKS.contains(&ddl))
+        {
+            continue;
+        }
+        master_by_table.entry(tbl_name).or_default().push((kind, row.get(2).map_err(storage_error)?, sql));
     }
     drop(master_rows);
     drop(master_stmt);
@@ -2413,6 +2419,40 @@ fn apply_table(
 mod tests {
     use super::*;
     use anyhow::Context;
+
+    #[test]
+    fn local_seeks_preserve_frozen_layouts_and_bound_the_inbox_read() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("upgrade.db"), dir.path().join("cas"))?;
+        let conn = store.ledger.conn.lock();
+        conn.execute_batch("DROP INDEX inbox_authority_bound; DROP INDEX operations_unresolved")?;
+        let agent = EntityId::new();
+        conn.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+            INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
+            SELECT i,?1,'system_event','commit-authority',1,
+              json_object('payload',json_object('kind',CASE WHEN i=37 THEN 'authority.bound'
+                 ELSE 'authority.admission_applied' END)) FROM n", [agent.to_string()])?;
+        let before = layouts(&conn)?;
+        let scope = ReadScope::InboxAuthorityBound { agent_id: agent };
+        let frozen = range_digest_scoped(&conn, &before["inbox_events"], &scope)?;
+        let physical = schema_fingerprint(&conn)?;
+        crate::migrations::run_migrations(&conn)?;
+        assert_ne!(physical, schema_fingerprint(&conn)?);
+        let after = layouts(&conn)?;
+        for name in ["inbox_events", "operations"] {
+            assert_eq!(before[name], after[name]);
+        }
+        // Exercise the actual bound query. Scanning all 4096 sibling receipts
+        // cannot finish within 2000 SQLite instructions, even on a hot cache.
+        conn.progress_handler(2000, Some(|| true));
+        let indexed = range_digest_scoped(&conn, &after["inbox_events"], &scope);
+        conn.progress_handler(0, None::<fn() -> bool>);
+        assert_eq!(frozen, indexed?);
+        conn.execute_batch("DROP INDEX inbox_authority_bound;
+            CREATE UNIQUE INDEX inbox_authority_bound ON inbox_events(event_id)")?;
+        assert_ne!(before["inbox_events"], layouts(&conn)?["inbox_events"]);
+        Ok(())
+    }
 
     /// Capacity retains an exact diagnostic and never authorizes a second
     /// semantic evaluation or weaker noncanonical admission.

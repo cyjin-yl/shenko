@@ -267,18 +267,7 @@ impl Store {
             "SELECT next_step_id FROM subject_branch_heads WHERE agent_id=?1",
             [agent_id.to_string()], |row| row.get(0),
         ).optional().map_err(storage_error)? else { return Ok(None); };
-        // Ids match in any letter case. The planner answers MIN(commit_seq)
-        // from the replay index by reading every retained fragment, so both
-        // seeks on the message are named.
-        let current: Option<i64> = conn.query_row(
-            "SELECT MIN(first) FROM (
-                SELECT MIN(commit_seq) AS first FROM subject_output_parts INDEXED BY idx_subject_output_parts_origin
-                 WHERE agent_id=?1 AND message_id=lower(?2)
-                UNION ALL
-                SELECT MIN(commit_seq) FROM subject_output_parts INDEXED BY idx_subject_output_parts_capitals
-                 WHERE agent_id=?1 AND lower(message_id)=lower(?2) AND message_id<>lower(message_id))",
-            [agent_id.to_string(), step], |row| row.get(0),
-        ).map_err(storage_error)?;
+        let current = Source::Text.first_step_commit(&conn, &agent_id.to_string(), &step)?;
         let seq = match current {
             Some(seq) => seq,
             None => conn.query_row(
@@ -322,18 +311,23 @@ impl Store {
         let stream_key = after.map(|cursor| cursor.stream_key.as_str()).unwrap_or("");
         let message_key = after.map(|cursor| cursor.message_key.as_str()).unwrap_or("");
         let part_id = after.map(|cursor| cursor.part_id.as_str()).unwrap_or("");
-        let after_commit = after.is_some_and(|cursor| cursor.after_commit);
         let limit = i64::try_from(limit)
             .map_err(|_| ShenkoError::conflict("output part replay limit is too large"))?;
+        // A live cursor with no current output skips the entire old commit.
+        // Seek past it before decoding a pack, even on repeated idle polls.
+        // A row cursor must still see later keys in the very same commit.
+        let skip_commit = after.is_some_and(|cursor| cursor.after_commit);
+        let Some(first_commit) = after_commit_seq.checked_add(i64::from(skip_commit)) else {
+            return Ok(Vec::new());
+        };
         let conn = self.ledger.conn.lock();
         let agent = agent_id.to_string();
         // Packed fragments all precede the rows.
         let mut found: Vec<Fragment> = Vec::new();
         if limit > 0 {
             let cursor = (after_commit_seq, stream_key, message_key, part_id, after_chunk_seq);
-            stream_packs::since(&conn, Source::Text, &agent, after_commit_seq, |fragment| {
-                let later = if after_commit { fragment.commit_seq > after_commit_seq } else { fragment.position() > cursor };
-                if later { found.push(fragment); }
+            stream_packs::since(&conn, Source::Text, &agent, first_commit, |fragment| {
+                if fragment.position() > cursor { found.push(fragment); }
                 (found.len() as i64) < limit
             })?;
         }
@@ -341,16 +335,14 @@ impl Store {
             .prepare_cached(&format!(
                 "SELECT {}
                  FROM subject_output_parts
-                 WHERE agent_id=?1 AND commit_seq>=?2
-                   AND ((?7=1 AND commit_seq>?2)
-                        OR (?7=0 AND (commit_seq, stream_id, message_id, part_id, chunk_seq)
-                            > (?2, ?3, ?4, ?5, ?6)))
+                 WHERE agent_id=?1 AND commit_seq>=?7
+                   AND (commit_seq, stream_id, message_id, part_id, chunk_seq) > (?2, ?3, ?4, ?5, ?6)
                  ORDER BY commit_seq, stream_id, message_id, part_id, chunk_seq LIMIT ?8", Source::Text.columns(),
             ))
             .map_err(storage_error)?;
         let rows = stmt
             .query_map(params![agent, after_commit_seq, stream_key, message_key, part_id, after_chunk_seq,
-                after_commit as i64, limit - found.len() as i64], Fragment::read)
+                first_commit, limit - found.len() as i64], Fragment::read)
             .map_err(storage_error)?;
         for row in rows { found.push(row.map_err(storage_error)?); }
         found.into_iter().map(|fragment| self.stored_output_part(fragment)).collect()
