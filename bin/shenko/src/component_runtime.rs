@@ -129,13 +129,26 @@ fn spawn_heartbeat(
                 }
                 Err(error) => return Err(error.context("runtime observation could not be renewed")),
             };
-            let wake = (Instant::now() + pause).min(observed + COMPONENT_RENEWAL_WINDOW);
-            tokio::select! {
-                _ = stop.cancelled() => break,
-                _ = tokio::time::sleep_until(wake.into()) => {},
-            }
-            if let Some(error) = contention && Instant::now() >= deadline {
-                return Err(error.context("runtime observation could not be renewed before deadline"));
+            if let Some(error) = contention {
+                let wake = (Instant::now() + pause).min(observed + COMPONENT_RENEWAL_WINDOW);
+                tokio::select! {
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep_until(wake.into()) => {},
+                }
+                if Instant::now() >= deadline {
+                    return Err(error.context("runtime observation could not be renewed before deadline"));
+                }
+            } else {
+                // A successful renewal's commit may itself be slow; never
+                // sleep into the deadline it just approached. Retry
+                // immediately with the remaining budget instead.
+                let next = Instant::now() + pause;
+                if next < observed + COMPONENT_RENEWAL_WINDOW {
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = tokio::time::sleep_until(next.into()) => {},
+                    }
+                }
             }
         }
         Ok(())

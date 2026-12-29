@@ -99,6 +99,11 @@ impl Store {
     }
 
     pub(crate) fn validate_obligation_recovery(&self, conn: &rusqlite::Connection) -> Result<()> {
+        let rows = self.obligation_recovery_rows(conn)?;
+        self.validate_obligation_rows(&rows)
+    }
+
+    pub(crate) fn obligation_recovery_rows(&self, conn: &rusqlite::Connection) -> Result<Vec<CognitionRow>> {
         let mut rows = Vec::new();
         for spec in TABLES.iter().filter(|spec| matches!(spec.name,
             "subject_obligations" | "subject_steps" | "subject_branch_heads" | "subject_head_history"
@@ -107,7 +112,7 @@ impl Store {
         {
             rows.extend(read_table(conn, spec)?);
         }
-        self.validate_obligation_rows(&rows)
+        Ok(rows)
     }
 }
 

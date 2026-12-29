@@ -616,19 +616,29 @@ impl Store {
     /// Durable debts stay visible after their ordinary inbox notification is
     /// consumed. A later exact applied marker closes only that chosen action.
     pub fn pending_control_reconciliations(&self, agent_id: EntityId) -> Result<Vec<InboxEvent>> {
-        let conn = self.ledger.conn.lock();
-        let mut statement = conn.prepare("SELECT event_id,data FROM inbox_events
-            WHERE agent_id=?1 AND source=?2 AND kind='system_event' ORDER BY rowid")?;
-        let rows = statement.query_map(params![agent_id.to_string(), CONTROL_RECONCILIATION_SOURCE],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let rows: Vec<(String, String)> = {
+            let conn = self.ledger.conn.lock();
+            let mut statement = conn.prepare("SELECT event_id,data FROM inbox_events
+                WHERE agent_id=?1 AND source=?2 AND kind='system_event' ORDER BY rowid")?;
+            statement.query_map(params![agent_id.to_string(), CONTROL_RECONCILIATION_SOURCE],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
         let mut debts = Vec::new();
         for (id, data) in rows {
             let event: InboxEvent = serde_json::from_str(&data)?;
             ensure!(event.event_id.to_string() == id && event.kind == InboxEventKind::SystemEvent
                 && event.source == CONTROL_RECONCILIATION_SOURCE,
                 "control reconciliation event identity mismatch");
-            if !admission_materialized(&conn, &reconciling_admission(&event)?)? { debts.push(event); }
+            let admission = reconciling_admission(&event)?;
+            // Each materialization lookup may be a cold index read on a large
+            // store; release the writer connection between rows so recovery
+            // and live readers are not blocked for the whole scan.
+            let materialized = {
+                let conn = self.ledger.conn.lock();
+                admission_materialized(&conn, &admission)?
+            };
+            if !materialized { debts.push(event); }
         }
         Ok(debts)
     }

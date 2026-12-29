@@ -864,6 +864,14 @@ pub(crate) fn obligation_requests(
 
 impl Store {
     pub(crate) fn sealed_obligations(&self, decision: &StepDecision) -> Result<Vec<PendingObligation>, ShenkoError> {
+        self.sealed_obligations_with(decision, &|object| self.obligation_object_bytes(object))
+    }
+
+    pub(crate) fn sealed_obligations_with(
+        &self,
+        decision: &StepDecision,
+        read: &impl Fn(&shenko_types::object::ObjectRef) -> anyhow::Result<Vec<u8>>,
+    ) -> Result<Vec<PendingObligation>, ShenkoError> {
         #[derive(serde::Deserialize)]
         struct Snapshot {
             schema_version: u32,
@@ -874,7 +882,7 @@ impl Store {
         // fields are skipped rather than copied into an intermediate Value.
         // P6: authenticate the sealed bytes (digest + length) before
         // deserializing, so a pathname swap cannot inject a different S0.
-        let bytes = self.obligation_object_bytes(&decision.input_plan_ref)
+        let bytes = read(&decision.input_plan_ref)
             .map_err(|error| ShenkoError::storage(error.to_string()))?;
         let input: Snapshot = serde_json::from_slice(&bytes)?;
         // The obligation snapshot rides the sealed S0 plan. Which plan
@@ -985,6 +993,7 @@ impl Store {
         &self,
         rows: &[crate::cognition_archive::CognitionRow],
     ) -> anyhow::Result<()> {
+        let read = |object: &shenko_types::object::ObjectRef| self.obligation_object_bytes(object);
         use anyhow::{Context, ensure};
         use std::collections::HashMap;
         use shenko_types::object::ObjectRef;
@@ -1018,7 +1027,7 @@ impl Store {
             validate_obligation_step(creator_row, &creator)?;
             ensure!(creator.commit_ref.context("creation commit missing")?.seq.0.to_string() == row.value("created_seq").unwrap_or_default(),
                 "obligation creation provenance differs from its committed step");
-            let original = self.obligation_object_bytes(&decision_ref)?;
+            let original = read(&decision_ref)?;
             let decision: StepDecision = if creator.decision_ref.as_ref() == Some(&decision_ref) {
                 serde_json::from_slice(&original)?
             } else {
@@ -1041,7 +1050,7 @@ impl Store {
                 ensure!(crate::channel::decision_has_legacy_target(&migrated),
                     "obligation creation migration has no legacy publication target");
                 crate::channel::rewrite_legacy_targets(&mut migrated);
-                let actual: serde_json::Value = serde_json::from_slice(&self.obligation_object_bytes(current)?)?;
+                let actual: serde_json::Value = serde_json::from_slice(&read(current)?)?;
                 ensure!(actual == migrated, "obligation creation migration changes non-publication facts");
                 serde_json::from_value(migrated)?
             };
@@ -1089,7 +1098,7 @@ impl Store {
             // settlement intent must be bound by an actual request. So an
             // unreadable decision is skipped here instead of aborting the
             // whole dispatcher and rolling back those retained markers.
-            let Ok(bytes) = self.obligation_object_bytes(decision_ref) else { continue };
+            let Ok(bytes) = read(decision_ref) else { continue };
             let value: serde_json::Value = match serde_json::from_slice(&bytes) { Ok(value) => value, Err(_) => continue };
             let has_creation = value.get("pending_obligations").and_then(serde_json::Value::as_array)
                 .is_some_and(|items| items.iter().any(|item| item.get("obligation_id")
@@ -1130,7 +1139,7 @@ impl Store {
             let marker = rows.iter().find(|row| row.table == "subject_intent_steps" && row.key == step_row.key)
                 .context("terminal step is missing intent materialization")?;
             ensure!(marker.value("migration") == Some("S1-native-v1"), "terminal step has no native S1 materialization");
-            let sealed = self.sealed_obligations(&decision)?;
+            let sealed = self.sealed_obligations_with(&decision, &read)?;
             for (id, change) in requests {
                 let target = change.obligation_id.to_string();
                 let projection = projections.get(target.as_str()).context("terminal policy has no obligation projection")?;
