@@ -74,6 +74,7 @@ pub mod clock_contribution;
 pub mod conversation_anchor;
 mod contribution_refresh;
 pub mod inflight_tasks_contribution;
+pub mod own_interests_contribution;
 pub mod publication_hygiene_contribution;
 
 pub mod awareness_host;
