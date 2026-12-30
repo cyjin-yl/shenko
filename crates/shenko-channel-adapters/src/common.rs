@@ -1382,9 +1382,9 @@ mod tests {
 
         let q_unknown = staged_message(&peer, None);
         assert!(q_unknown.ends_with("（引用的原话，原作者待核对：「前文原话」）"), "{q_unknown}");
+        staged_message_feishu_mentions_never_falsely_claim_not_at_bot();
     }
 
-    #[test]
     fn staged_message_feishu_mentions_never_falsely_claim_not_at_bot() {
         let mut target = test_reply_target();
         target.kind = "feishu-chat".into();
