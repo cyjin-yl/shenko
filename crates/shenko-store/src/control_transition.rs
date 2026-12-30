@@ -621,6 +621,7 @@ pub(crate) fn local_table(name: &str) -> bool {
             | "subject_authority_bindings"
             | "subject_dispatch_owner"
             | "control_prepared_transitions"
+            | "control_step_first_orders"
             | "control_recovery_progress"
             | "control_materializations"
             | "native_evidence_materializations"
@@ -1858,7 +1859,7 @@ impl Store {
         head: &SubjectBranchHead,
         next: EntityId,
         mut position: AdmissionPosition,
-    ) -> Result<PreparedTransition, ShenkoError> {
+    ) -> Result<(PreparedTransition, bool), ShenkoError> {
         position.aliases.sort();
         position.aliases.dedup();
         position.reads.sort();
@@ -1871,7 +1872,7 @@ impl Store {
         // Retry reads the already frozen plan; no new time, UUID, sequence or
         // snapshot identity is substituted after a chosen-but-unapplied crash.
         if let Some(prepared) = self.prepared_transition(action_id, &input_digest)? {
-            return Ok(prepared);
+            return Ok((prepared, false));
         }
         let predecessor_ref = self.prepare_step_commit_predecessor_for_admission(
             head,
@@ -1904,7 +1905,7 @@ impl Store {
                 let mut reader = self.open_scoped_reader()?;
                 let snapshot = reader.transaction().map_err(storage_error)?;
                 if let Some(prepared) = prepared_transition_at(&snapshot, action_id, &input_digest)? {
-                    return Ok(prepared);
+                    return Ok((prepared, false));
                 }
                 let witness = read_data_version(&snapshot)?;
                 let scopes = self.step_read_scopes(&snapshot, step, head)?;
@@ -1942,6 +1943,7 @@ impl Store {
                     let receipt = self.apply_step_commit_tx(&tx, step, head, next, commit)?;
                     Ok((receipt.updated, ()))
                 })?;
+                transition.validate_result(step, head, next)?;
                 // The evaluation has been rolled back to its savepoint. Capture
                 // both kinds of writer on this exact connection before dropping
                 // BEGIN IMMEDIATE: data_version witnesses external commits;
@@ -1952,7 +1954,7 @@ impl Store {
             }, |error| matches!(error, ShenkoError::Storage(_)))?;
             let (transition, witness) = match capture {
                 Capture::Retry => continue,
-                Capture::Existing(prepared) => return Ok(*prepared),
+                Capture::Existing(prepared) => return Ok((*prepared, false)),
                 Capture::Frozen(transition, witness) => (transition, witness),
             };
             let result_commit = transition.result_commit;
@@ -1971,11 +1973,11 @@ impl Store {
                 }))?, "application/json", "commit-authority", "commit-admission", 1)?.object;
                 Ok((transition_ref, payload_ref))
             })?;
-            let outcome = authority.with_mutation(&self.ledger, || -> Result<Option<PreparedTransition>, ShenkoError> {
+            let outcome = authority.with_mutation(&self.ledger, || -> Result<Option<(PreparedTransition, bool)>, ShenkoError> {
                 let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
                 let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
                 authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
-                if let Some(prepared) = prepared_transition_at(&tx, action_id, &input_digest)? { return Ok(Some(prepared)); }
+                if let Some(prepared) = prepared_transition_at(&tx, action_id, &input_digest)? { return Ok(Some((prepared, false))); }
                 if S1SealWitness::read(&tx)? != witness { return Ok(None); }
                 let admission = CommitAdmission { schema_version:1, subject_id:head.agent_id, branch_id:head.branch_id.clone(),
                     conflict_key:position.key.clone(), conflict_aliases:position.aliases.clone(), required_unconsumed:position.reads.clone(),
@@ -1985,12 +1987,17 @@ impl Store {
                 tx.execute("INSERT INTO control_prepared_transitions(action_id,input_digest,admission,result_commit,transition_ref) VALUES(?1,?2,?3,?4,?5)",
                     params![action_id.to_string(),input_digest.0,serde_json::to_string(&admission)?,serde_json::to_string(&result_commit)?,serde_json::to_string(&transition_ref)?])
                     .map_err(storage_error)?;
+                // 仅本次新建的准备有清理资格。任何同位置重入（包括另一进程恢复）
+                // 必须先撤销资格，再提交原计划。旧版本的准备默认无此资格。
+                tx.execute("INSERT INTO control_step_first_orders(action_id,payload_digest) VALUES(?1,?2)
+                    ON CONFLICT(action_id) DO UPDATE SET payload_digest=excluded.payload_digest",
+                    params![action_id.to_string(), admission.payload_ref.digest.0]).map_err(storage_error)?;
                 // This is a durable reservation of the source result coordinate,
                 // not an S1 success. The later physical materialization is another
                 // local receipt; foreign ledgers never mint a replacement result.
                 self.record_subject_commit(&tx, result_commit, 1)?;
                 crate::timing::measure("sqlite.commit", || tx.commit()).map_err(commit_error)?;
-                Ok(Some(PreparedTransition { admission, transition_ref }))
+                Ok(Some((PreparedTransition { admission, transition_ref }, true)))
             }, |error| matches!(error, ShenkoError::Storage(_)))?;
             match outcome {
                 Some(prepared) => return Ok(prepared),
@@ -2075,6 +2082,9 @@ impl Store {
             if !current { continue; }
             self.verify_admission_objects(&admission.payload_ref)?;
             checkpoint()?;
+            if kind == Some("subject.step_commit") {
+                self.mark_step_reorder(&admission)?;
+            }
             let Some(reservation) = self
                 .order_sealed_admission(admission.clone(), Vec::new(), Vec::new())?
             else {
@@ -2260,6 +2270,8 @@ impl Store {
                     reference,
                     transition.created_at,
                 )?;
+                tx.execute("DELETE FROM control_step_first_orders WHERE action_id=?1",
+                    [admission.action_id.to_string()]).map_err(storage_error)?;
                 self.record_subject_commit(&tx, local_commit, transition.updated.len() as i64)?;
                 crate::timing::measure("sqlite.commit", || tx.commit()).map_err(commit_error)?;
                 authority.materialized();
@@ -2267,6 +2279,37 @@ impl Store {
             },
             |error| matches!(error, ShenkoError::Storage(_)),
         )
+    }
+
+    // 与首次调用的清理互斥。若首次拒绝先删除行，旧调用方绝不能再拿副本提案。
+    pub(crate) fn mark_step_reorder(&self, admission: &CommitAdmission) -> Result<(), ShenkoError> {
+        self.ledger.with_mutation(|| {
+            let mut conn = self.ledger.conn.lock();
+            let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
+            let present: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM control_prepared_transitions WHERE action_id=?1 AND admission=?2)",
+                params![admission.action_id.to_string(), serde_json::to_string(admission)?], |row| row.get(0),
+            ).map_err(storage_error)?;
+            if !present { return Err(conflict("step preparation changed before ordering")); }
+            tx.execute("DELETE FROM control_step_first_orders WHERE action_id=?1",
+                [admission.action_id.to_string()]).map_err(storage_error)?;
+            tx.commit().map_err(commit_error)
+        }, |error| matches!(error, ShenkoError::Storage(_)))
+    }
+
+    pub(crate) fn discard_unsubmitted_step(&self, admission: &CommitAdmission) -> Result<(), ShenkoError> {
+        self.ledger.with_mutation(|| {
+            let mut conn = self.ledger.conn.lock();
+            let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
+            if !admission_materialized(&tx, admission)? && tx.execute(
+                "DELETE FROM control_step_first_orders WHERE action_id=?1 AND payload_digest=?2",
+                params![admission.action_id.to_string(), admission.payload_ref.digest.0],
+            ).map_err(storage_error)? == 1 {
+                tx.execute("DELETE FROM control_prepared_transitions WHERE action_id=?1 AND admission=?2",
+                    params![admission.action_id.to_string(), serde_json::to_string(admission)?]).map_err(storage_error)?;
+            }
+            tx.commit().map_err(commit_error)
+        }, |error| matches!(error, ShenkoError::Storage(_)))
     }
 
     /// Remove the preparation of an action the ordered log has refused for
@@ -2281,6 +2324,8 @@ impl Store {
                 let mut conn =
                     crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
                 let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
+                tx.execute("DELETE FROM control_step_first_orders WHERE action_id=?1 AND payload_digest=?2",
+                    params![admission.action_id.to_string(), admission.payload_ref.digest.0]).map_err(storage_error)?;
                 tx.execute(
                     "DELETE FROM control_prepared_transitions WHERE action_id=?1 AND admission=?2",
                     params![admission.action_id.to_string(), serde_json::to_string(admission)?],
@@ -2324,11 +2369,13 @@ impl Store {
                 if admission_materialized(&tx, admission)? {
                     return Ok(());
                 }
-                tx.execute(
-                    "DELETE FROM control_prepared_transitions WHERE action_id=?1 AND input_digest=?2",
-                    params![admission.action_id.to_string(), expected_digest.0],
-                )
-                .map_err(storage_error)?;
+                if tx.execute("DELETE FROM control_step_first_orders WHERE action_id=?1 AND payload_digest=?2",
+                    params![admission.action_id.to_string(), admission.payload_ref.digest.0]).map_err(storage_error)? == 1
+                {
+                    tx.execute("DELETE FROM control_prepared_transitions WHERE action_id=?1 AND input_digest=?2 AND admission=?3",
+                        params![admission.action_id.to_string(), expected_digest.0, serde_json::to_string(admission)?])
+                        .map_err(storage_error)?;
+                }
                 crate::timing::measure("sqlite.commit", || tx.commit()).map_err(commit_error)?;
                 Ok(())
             },
