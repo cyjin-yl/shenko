@@ -365,12 +365,21 @@ impl Store {
     }
 }
 
+/// What a page says of a note under its heading. A source that only names the
+/// saving itself is left out.
+pub fn note_text(entry: &MemoryEntry) -> String {
+    let mut text = entry.content.trim_end().to_owned();
+    if let Some(applicability) = entry.applicability.as_deref().filter(|text| !text.trim().is_empty()) {
+        text.push_str(&format!("\n\n适用：{applicability}"));
+    }
+    if let Some(source) = entry.source.as_deref().filter(|text| !text.starts_with("subject-intent:") && !text.starts_with("memory-intent:")) {
+        text.push_str(&format!("\n\n出处：{source}"));
+    }
+    text
+}
+
 fn note_section(entry: &MemoryEntry) -> Indexed {
-    let text = match &entry.applicability {
-        Some(applicability) => format!("{}\n\n适用：{applicability}", entry.content),
-        None => entry.content.clone(),
-    };
-    Indexed::new(MemorySection { page: None, heading: String::new(), text, entry_id: Some(entry.entry_id) })
+    Indexed::new(MemorySection { page: None, heading: String::new(), text: note_text(entry), entry_id: Some(entry.entry_id) })
 }
 
 #[cfg(test)]

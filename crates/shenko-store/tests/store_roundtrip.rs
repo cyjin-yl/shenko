@@ -752,6 +752,19 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
             {"kind": "image", "object": {"digest": picture}}, {"kind": "file", "object": {"digest": "blake3:other"}},
         ]}}).to_string()],
     )?;
+    // One from the browser, and one whose first digits are a room's number.
+    let (web, web_picture) = (EntityId::new(), format!("blake3:{}", "6a".repeat(32)));
+    let room = format!("12345678{}", &EntityId::new().to_string()[8..]);
+    for (id, payload) in [
+        (web.to_string(), serde_json::json!({"attachment_refs": [
+            {"digest": web_picture, "name": "a.png", "media_type": "image/png", "bytes": 3}]})),
+        (room, serde_json::json!({"attachments": [{"kind": "image", "object": {"digest": "blake3:unrelated"}}]})),
+    ] {
+        rusqlite::Connection::open(_dir.join("head.db"))?.execute(
+            "INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data) VALUES(?1,?2,'message','x',1,?3)",
+            rusqlite::params![id, agent.to_string(), serde_json::json!({"payload": payload}).to_string()],
+        )?;
+    }
     let revised_content = store.cas.seal_object(
         b"now the subject permits this retelling",
         "text/plain", "memory", "text", 1,
@@ -764,7 +777,8 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
         supersedes_entry_id: Some(intent_id),
         knowledge_kind: Some("confidentiality_request".into()),
         applicability: Some("later judgement".into()),
-        sources: vec![format!("conversation:later-private-room event {}", &shown.to_string()[..8])], page: None,
+        sources: vec![format!("conversation:later-private-room event {}", &shown.to_string()[..8]),
+            "conversation:12345678".into(), web.to_string()], page: None,
     }];
     revised_step.decision_ref = Some(store.cas.seal_object(
         &serde_json::to_vec(&revised_decision).unwrap(),
@@ -777,7 +791,12 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
     assert_eq!(revised.supersedes, Some(intent_id));
     // The picture of the message that the note names goes with the note.
     let source = revised.source.unwrap();
-    assert!(source.starts_with("conversation:later-private-room") && source.ends_with(&picture), "{source}");
+    assert!(source.starts_with("conversation:later-private-room") && source.ends_with(&format!("{picture},{web_picture}")), "{source}");
+    // Before the note has a page, its picture finds it as well.
+    let filter = shenko_store::memory::MemoryQueryFilter {
+        agent_id: Some(agent), knowledge_kinds: &[], scopes: &[], include_retired: false };
+    let found = store.search_memory_sections(agent, web_picture.trim_start_matches("blake3:"), &filter, 1)?;
+    assert_eq!(found.first().and_then(|hit| hit.section.entry_id), Some(revised_id));
     drop(store);
     let reopened = Arc::new(Store::open(_dir.join("head.db"), _dir.join("cas")).unwrap());
     let remembered = reopened.memory_entry(intent_id)?.expect("subject memory committed");

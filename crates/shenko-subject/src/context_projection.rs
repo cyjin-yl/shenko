@@ -2874,28 +2874,26 @@ fn window_compacted_through(window: &CommittedWindow) -> Option<u64> {
         .max()
 }
 
-/// Channel attachments carry their stored object, browser ones their digest.
 fn attached_numbers(payload: &serde_json::Value) -> Vec<String> {
-    let mut numbers: Vec<String> = ["attachments", "attachment_refs"]
-        .iter()
-        .filter_map(|key| payload.get(*key)?.as_array())
-        .flatten()
-        .filter_map(|file| file.pointer("/object/digest").or_else(|| file.get("digest"))?.as_str())
-        .map(str::to_owned)
-        .collect();
+    let mut numbers: Vec<String> =
+        shenko_store::attached_files(payload).map(|(number, _)| number.to_owned()).collect();
     numbers.sort_unstable();
     numbers.dedup();
     numbers
 }
 
-/// The other side of a channel message; not the subject's own account.
+/// The other side of a channel message, when the channel says it is one: not
+/// the subject's own account, and not a line of unknown origin.
 fn sender(payload: &serde_json::Value) -> Option<shenko_types::plugin_runtime::EventSender> {
     let actor: shenko_types::channel::ChannelActor = serde_json::from_value(payload.get("actor")?.clone()).ok()?;
-    if actor.own_account == Some(true) {
+    if actor.own_account != Some(false) {
         return None;
     }
     let names = [actor.display_name, actor.alias].into_iter().flatten().collect();
-    Some(shenko_types::plugin_runtime::EventSender { account: actor.platform_id, names })
+    let domain = ["provider", "tenant", "transport_identity_domain"]
+        .map(|key| payload.get(key).and_then(serde_json::Value::as_str).unwrap_or_default())
+        .join("/");
+    Some(shenko_types::plugin_runtime::EventSender { domain, account: actor.platform_id, names })
 }
 
 /// Dispatch `HookPointId::CONTEXT_COLLECT` under the leased hook graph with

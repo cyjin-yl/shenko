@@ -260,19 +260,22 @@ impl MemoryRecallHandler {
 
     /// The note that is most about a sender: one that has the account or a
     /// name in its heading or first line, before one that only mentions it.
-    fn about(&self, agent_id: EntityId, sender: &EventSender, said: &str) -> anyhow::Result<Option<(MemorySectionHit, bool)>> {
+    /// `sure` is false when the account could be somebody else's as well.
+    fn about(&self, agent_id: EntityId, sender: &EventSender, said: &str, sure: bool) -> anyhow::Result<Option<(MemorySectionHit, bool)>> {
         let names: Vec<String> =
             sender.names.iter().filter(|name| name.chars().count() > 1).map(|name| name.to_lowercase()).collect();
         let account = sender.account.to_lowercase();
         let filter = MemoryQueryFilter { agent_id: Some(agent_id), knowledge_kinds: &[], scopes: &[], include_retired: false };
-        let query = format!("{account} {} {said}", names.join(" "));
+        // What they quote must not become the exact words to look for.
+        let query = format!("{account} {} {said}", names.join(" ")).replace(['「', '『', '“', '"'], " ");
+        let has_account = |text: &str| sure && account.len() > 4 && holds_account(text, &account);
+        let named = |text: &str| has_account(text) || names.iter().any(|name| text.contains(name));
         let mut mentioned = None;
         for hit in self.store.search_memory_sections(agent_id, &query, &filter, LOOKED_AT)? {
             let text = hit.section.text.to_lowercase();
-            let by_account = account.len() > 4 && holds_account(&text, &account);
-            let named = |text: &str| by_account && holds_account(text, &account) || names.iter().any(|name| text.contains(name));
             let page = hit.section.page.as_deref().unwrap_or_default();
             let head = format!("{page}\n{}\n{}", hit.section.heading, text.lines().next().unwrap_or_default()).to_lowercase();
+            let by_account = has_account(&head) || has_account(&text);
             if named(&head) {
                 return Ok(Some((hit, by_account)));
             }
@@ -360,10 +363,14 @@ impl MemoryRecallHandler {
             if self.config.max_people == people.len() {
                 break;
             }
-            if !asked.insert(&sender.account) {
+            if !asked.insert((&sender.domain, &sender.account)) {
                 continue;
             }
-            let Some((hit, by_account)) = self.about(request.agent_id, sender, message_body(&event.text_preview))? else {
+            // Two places have this account here: a note that says no more
+            // than the number could be about either.
+            let sure = !request.selected_events.iter().filter_map(|other| other.sender.as_ref())
+                .any(|other| other.account == sender.account && other.domain != sender.domain);
+            let Some((hit, by_account)) = self.about(request.agent_id, sender, message_body(&event.text_preview), sure)? else {
                 continue;
             };
             let name = sender.names.first().map_or(sender.account.as_str(), String::as_str);
@@ -803,7 +810,8 @@ mod tests {
             note.created_at_ms = now_ms - 9 * 86_400_000;
             store.insert_memory_entry(&note).unwrap();
         }
-        let sender = |account: &str| Some(EventSender { account: account.into(), names: vec!["小木叶".into()] });
+        let sender = |account: &str| Some(EventSender {
+            domain: "qq//a".into(), account: account.into(), names: vec!["小木叶".into()] });
         phrase.selected_events[0].attached.clear();
         handler.config = MemoryRecallConfig::default();
         for (account, known) in [("A460FAFF", "小木叶（账号对得上）"), ("B7770000", "小木叶（只有名字一样）"),
@@ -812,6 +820,31 @@ mod tests {
             let text = handler.build_recall_text(&phrase, now_ms).unwrap().unwrap();
             assert!(text.contains(known) && text.contains("喜欢机械键盘") && !text.contains("看比赛"), "{text}");
         }
+
+        // The same number in another place is somebody else, so it proves nothing.
+        let mut both = phrase.clone();
+        both.selected_events[0].sender = sender("A460FAFF");
+        let mut other = both.selected_events[0].clone();
+        other.sender = Some(EventSender {
+            domain: "discord//b".into(), account: "A460FAFF".into(), names: vec!["小红帽".into()] });
+        both.selected_events.push(other);
+        let text = handler.build_recall_text(&both, now_ms).unwrap().unwrap();
+        assert!(text.contains("小木叶（只有名字一样）") && !text.contains("账号对得上") && !text.contains("小红帽"), "{text}");
+
+        // An account that only the page name has is enough, also when the
+        // message quotes the exact words of another note.
+        let knowledge = Arc::new(crate::GitKnowledgeStore::open(dir.join("pages")).unwrap());
+        let pages = crate::MemoryDocumentStore::open(store.clone(), knowledge).unwrap();
+        let mut own = MemoryEntry::new(agent_id, "爱吃辣");
+        own.created_at_ms = now_ms - 9 * 86_400_000;
+        own.git_path = Some("people/C35D0011.md".into());
+        store.insert_memory_entry(&own).unwrap();
+        pages.write_pages(agent_id, scope_id).unwrap();
+        phrase.selected_events[0].text_preview = "[user] 谁说的「喜欢机械键盘」".into();
+        phrase.selected_events[0].sender = Some(EventSender {
+            domain: "qq//a".into(), account: "C35D0011".into(), names: vec!["叶".into()] });
+        let text = handler.build_recall_text(&phrase, now_ms).unwrap().unwrap();
+        assert!(text.contains("叶（账号对得上）") && text.contains("爱吃辣"), "{text}");
 
         // Withdrawal removes the hook completely.
         fiber.dispose().await.unwrap();

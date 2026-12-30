@@ -298,6 +298,9 @@ pub struct SelectedEventSummary {
 /// The account behind a message, and the names it goes by.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventSender {
+    /// Where the account belongs: the same number elsewhere is someone else.
+    #[serde(default)]
+    pub domain: String,
     pub account: String,
     pub names: Vec<String>,
 }

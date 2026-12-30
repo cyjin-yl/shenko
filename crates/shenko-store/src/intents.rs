@@ -131,27 +131,40 @@ fn validate_memory_metadata(intent: &MemoryIntent) -> Result<(), ShenkoError> {
     Ok(())
 }
 
-/// The pictures of the messages that a note names by event id, whole or by its
-/// first eight digits: the note is found again when the same picture comes.
+/// The event ids in one source of a note: a whole one anywhere, and the first
+/// eight digits of one where the text says that they are an event.
+fn cited_events(source: &str) -> Vec<String> {
+    let mut said = false;
+    let mut ids = Vec::new();
+    for word in source.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').filter(|word| !word.is_empty()) {
+        let word = word.to_ascii_lowercase();
+        if word.parse::<EntityId>().is_ok()
+            || said && word.len() == 8 && word.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            ids.push(word);
+        } else {
+            said = matches!(word.as_str(), "event" | "events" | "event_id" | "event_ids" | "事件");
+        }
+    }
+    ids
+}
+
+/// The pictures of the messages that a note names by event id: the note is
+/// found again when the same picture comes.
 fn cited_pictures(tx: &Transaction<'_>, agent: &str, sources: &[String]) -> Result<Vec<String>, ShenkoError> {
     let mut pictures = Vec::new();
     let mut find = tx.prepare_cached(
         "SELECT data FROM inbox_events WHERE event_id>=?1 AND event_id<?2 AND agent_id=?3 LIMIT 2",
     ).map_err(crate::store::storage_error)?;
-    let ids = sources.iter()
-        .flat_map(|source| source.split(|c: char| !c.is_ascii_hexdigit() && c != '-'))
-        .filter(|word| word.len() == 8 || word.parse::<EntityId>().is_ok());
-    for id in ids {
-        let id = id.to_ascii_lowercase();
+    for id in sources.iter().flat_map(|source| cited_events(source)) {
         let rows = find.query_map([id.as_str(), &format!("{id}~"), agent], |row| row.get::<_, String>(0))
             .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(crate::store::storage_error)?;
         // Eight digits that fit two messages name neither.
         let [data] = rows.as_slice() else { continue };
         let event: serde_json::Value = serde_json::from_str(data)?;
-        for file in event.pointer("/payload/attachments").and_then(|files| files.as_array()).into_iter().flatten() {
-            if file["kind"] == "image"
-                && let Some(number) = file.pointer("/object/digest").and_then(|digest| digest.as_str())
+        for (number, picture) in crate::attached_files(&event["payload"]) {
+            if picture
                 && !pictures.iter().any(|known| known == number)
                 && !sources.iter().any(|source| source.contains(number))
             {

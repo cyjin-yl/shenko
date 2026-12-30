@@ -55,14 +55,7 @@ fn marker(entry_id: EntityId) -> String {
 
 /// Everything of a note after its heading line.
 fn note_body(entry: &MemoryEntry) -> String {
-    let mut body = format!("\n\n{}\n", entry.content.trim_end());
-    if let Some(applicability) = entry.applicability.as_deref().filter(|text| !text.trim().is_empty()) {
-        body.push_str(&format!("\n适用：{applicability}\n"));
-    }
-    if let Some(source) = entry.source.as_deref().filter(|text| !text.starts_with("subject-intent:")) {
-        body.push_str(&format!("\n出处：{source}\n"));
-    }
-    body
+    format!("\n\n{}\n", shenko_store::note_text(entry))
 }
 
 /// What a heading says after its time.
