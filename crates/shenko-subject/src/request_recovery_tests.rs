@@ -1883,7 +1883,7 @@ async fn reasoning_only_reply_controls_are_evidence_not_actions() {
     assert_eq!(inspect.reasoning.as_deref(), Some(reasoning));
 
     // 同一原生输出发生在空闲回合时只保留思考，不产生动作，也不消耗纠错。
-    let (_idle_dir, idle_store, idle_agent) = fixture();
+    let (idle_dir, idle_store, idle_agent) = fixture();
     let mut idle = state(idle_store.clone(), idle_agent)
         .unwrap()
         .with_broker(handle.clone());
@@ -1906,8 +1906,8 @@ async fn reasoning_only_reply_controls_are_evidence_not_actions() {
             .find(|item| matches!(item.kind, ItemKind::Assistant { .. }))
             .unwrap();
         assert!(raw.text.is_empty());
+        let history = history.with_native_reasoning(true);
         let replay = history
-            .with_native_reasoning(true)
             .read_event(raw.at.event_id)
             .unwrap()
             .unwrap();
@@ -1915,6 +1915,14 @@ async fn reasoning_only_reply_controls_are_evidence_not_actions() {
         assert_eq!(replay.text, reasoning);
         assert_eq!(replay.tokens, estimate_tokens(reasoning));
         assert!(replay.tokens > raw.tokens);
+        // An answer found earlier is taken as it is: no model response is read.
+        let rows = rusqlite::Connection::open(idle_dir.join("store.db")).unwrap();
+        rows.execute(
+            "INSERT INTO local_known_reasoning VALUES (?1,?2,1,1,'found earlier')",
+            (idle.head.branch_id.0.to_string(), i64::try_from(raw.at.seq).unwrap())).unwrap();
+        assert!(history.read_range(0, leaf).unwrap().iter()
+            .any(|item| item.kind == ItemKind::AssistantReasoning && item.text == "found earlier"));
+        rows.execute("DELETE FROM local_known_reasoning", []).unwrap();
     }
     let next_step = idle.head.next_step_id;
     execute_step(2, &[], &mut idle, &cancel).await.unwrap();

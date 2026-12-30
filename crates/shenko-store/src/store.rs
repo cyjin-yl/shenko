@@ -73,13 +73,10 @@ pub struct Store {
     /// A WAL reader for whole-store snapshot reads, opened on first use. It
     /// keeps full-table reads off `ledger.conn`, which every writer shares.
     pub(crate) snapshot_reader: Mutex<Option<Connection>>,
-    /// Chat-only reasoning verdicts by model outcome digest. A history read
-    /// classifies every assistant item; the outcome object (with the raw
-    /// provider response) is content-addressed, so its verdict never changes
-    /// and need not be re-read and re-parsed.
+    /// Reasoning found in past answers, shared with the read views of this store.
+    pub(crate) reasoning_memo: Arc<Mutex<crate::known_reasoning::ReasoningMemo>>,
     /// Set on a read view: the ledger that takes local rows found by its reads.
     pub(crate) writer: Option<std::sync::Weak<Ledger>>,
-    pub(crate) reasoning_memo: Mutex<crate::raw_session::ReasoningMemo>,
     pub(crate) fork_bounds: Mutex<std::collections::HashMap<EntityId, crate::subject_branches::ForkBounds>>,
 }
 
@@ -289,7 +286,7 @@ impl Store {
             private_history: false,
             snapshot_reader: Mutex::new(None),
             writer: None,
-            reasoning_memo: Mutex::new(Default::default()),
+            reasoning_memo: Arc::default(),
             fork_bounds: Mutex::new(Default::default()),
         };
         // Explicit migration of the sealed publication targets. It never
@@ -330,7 +327,7 @@ impl Store {
             cognition_fingerprint_memo: Mutex::new(Vec::new()),
             db_path: self.db_path.clone(),
             snapshot_reader: Mutex::new(None),
-            reasoning_memo: Mutex::new(Default::default()),
+            reasoning_memo: Arc::clone(&self.reasoning_memo),
             fork_bounds: Mutex::new(Default::default()),
         }))
     }

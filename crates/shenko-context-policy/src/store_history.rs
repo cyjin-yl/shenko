@@ -24,6 +24,7 @@ use shenko_store::{
     ContextWindowAppend, Store, StoredContextWindow, StoredDerivative, StoredSessionEvent, StoredWindowPage,
 };
 use shenko_store::finished_calls::{FinishedCall, FinishedCalls};
+use shenko_store::known_reasoning::KnownReasoning;
 use shenko_types::ids::{BranchId, EntityId};
 use shenko_types::object::ObjectRef;
 
@@ -74,6 +75,8 @@ pub type TokenCounter = Arc<dyn Fn(&str) -> u32 + Send + Sync>;
 /// restart/fork/replaced-store recovery derives it again from original rows.
 #[derive(Default)]
 pub struct HistoryProjectionCache {
+    #[cfg(test)]
+    outcomes_read: std::sync::atomic::AtomicUsize,
     inner: Mutex<ProjectionIndex>,
 }
 
@@ -96,8 +99,6 @@ struct ProjectionIndex {
     /// Final outcomes read since the last write to the store.
     unsaved: Vec<FinishedCall>,
     #[cfg(test)]
-    outcomes_read: usize,
-    #[cfg(test)]
     call_rows_scanned: usize,
     #[cfg(test)]
     restore_ids_evaluated: usize,
@@ -116,8 +117,6 @@ impl ProjectionIndex {
     /// Only a final outcome is kept: any other one may change without a
     /// change of the binding that the clock records.
     fn keep_outcome(&mut self, scope: EntityId, seq: i64, revision: u64, outcome: &Outcome) {
-        #[cfg(test)]
-        { self.outcomes_read += 1; }
         if let (CallStatus::Executed { ok }, operation_id, task_kind) = outcome {
             self.unsaved.push(FinishedCall { session_id: scope, seq, revision, ok: *ok,
                 operation_id: operation_id.clone(), task_kind: task_kind.clone() });
@@ -230,6 +229,26 @@ struct IndexedCall {
     item: HistoryItem,
 }
 
+impl IndexedCall {
+    fn outcome(&self) -> Option<Outcome> {
+        let (ItemKind::ToolCall { status, .. } | ItemKind::ToolResult { status, .. }) = &self.item.kind else { return None };
+        Some((*status, self.item.operation_id.clone(),
+            self.item.native_tool.as_ref().and_then(|fact| fact.task_kind.clone())))
+    }
+}
+
+/// The inclusive range of rows of each session, in reading order.
+fn session_ranges<'a>(events: impl IntoIterator<Item = &'a StoredSessionEvent>) -> Vec<(EntityId, i64, i64)> {
+    let mut ranges: Vec<(EntityId, i64, i64)> = Vec::new();
+    for event in events {
+        match ranges.last_mut() {
+            Some((scope, _, to)) if *scope == event.session_id => *to = event.seq,
+            _ => ranges.push((event.session_id, event.seq, event.seq)),
+        }
+    }
+    ranges
+}
+
 pub struct StoreHistory {
     store: Arc<Store>,
     session_id: EntityId,
@@ -331,13 +350,7 @@ impl StoreHistory {
                 (event, payload, binding)
             }).collect();
             let known = if rebuild {
-                let mut ranges: Vec<(EntityId, i64, i64)> = Vec::new();
-                for (event, _, _) in &calls {
-                    match ranges.last_mut() {
-                        Some((scope, _, to)) if *scope == event.session_id => *to = event.seq,
-                        _ => ranges.push((event.session_id, event.seq, event.seq)),
-                    }
-                }
+                let ranges = session_ranges(calls.iter().map(|(event, _, _)| event));
                 let bindings: Vec<String> = calls.iter().filter_map(|(_, _, binding)| binding.clone()).collect();
                 self.store.finished_calls(OUTCOME_RULES, &ranges, &bindings).map_err(storage)?
             } else { FinishedCalls::default() };
@@ -353,7 +366,7 @@ impl StoreHistory {
                         outcome
                     }
                 };
-                let mut item = self.item_with(event, Some(outcome))?;
+                let mut item = self.item_with(event, Some(outcome), &KnownReasoning::default())?;
                 if !matches!(item.kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. }) { continue; }
                 payload.text = String::new();
                 payload.evidence = None;
@@ -387,6 +400,8 @@ impl StoreHistory {
 
 
     fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<Outcome, StorageError> {
+        #[cfg(test)]
+        if payload.call_id.is_some() { self.cache.outcomes_read.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
         let op_id_of = |facts: &shenko_store::intents::SubjectCallEvidence| {
             facts
                 .operation
@@ -503,10 +518,11 @@ impl StoreHistory {
     }
 
     fn item(&self, event: StoredSessionEvent) -> Result<HistoryItem, StorageError> {
-        self.item_with(event, None)
+        self.item_with(event, None, &KnownReasoning::default())
     }
 
-    fn item_with(&self, event: StoredSessionEvent, outcome: Option<Outcome>) -> Result<HistoryItem, StorageError> {
+    fn item_with(&self, event: StoredSessionEvent, outcome: Option<Outcome>, known: &KnownReasoning)
+        -> Result<HistoryItem, StorageError> {
         crate::preparation::check_preparation()?;
         let seq = u64::try_from(event.seq)
             .map_err(|_| StorageError(format!("event {} has negative seq", event.event_id)))?;
@@ -547,6 +563,9 @@ impl StoreHistory {
             Some(outcome) => outcome,
             None => self.call_status(event.session_id, &payload)?,
         };
+        let reasoning = if self.native_reasoning && event.event_type == "assistant" {
+            self.store.historical_reasoning_only(&event, &payload.text, known).map_err(storage)?
+        } else { None };
         let native_tool = if let Some(exchange) = payload.native_exchange {
             let id = payload.call_id.as_deref().ok_or_else(|| storage("native call lacks provider id"))?;
             let name = payload.tool.as_deref().ok_or_else(|| storage("native call lacks tool name"))?;
@@ -584,14 +603,9 @@ impl StoreHistory {
             (ItemKind::ToolResult { .. }, Some(_), Some(receipt)) => receipt.to_string(),
             _ => payload.text,
         };
-        let (kind, text) = if self.native_reasoning && matches!(kind, ItemKind::Assistant { cancelled: false })
-            && let Some(reasoning) = self.store.historical_reasoning_only(
-                self.session_id, event.event_id, seq, &text,
-            ).map_err(storage)?
-        {
-            (ItemKind::AssistantReasoning, reasoning)
-        } else {
-            (kind, text)
+        let (kind, text) = match reasoning {
+            Some(reasoning) => (ItemKind::AssistantReasoning, reasoning),
+            None => (kind, text),
         };
         let conversation_key = match &kind {
             ItemKind::User => payload
@@ -850,12 +864,23 @@ impl HistorySource for StoreHistory {
         crate::preparation::check_preparation()?;
         let to = i64::try_from(to).unwrap_or(i64::MAX);
         let from = i64::try_from(from).map_err(storage)?;
-        self.store
-            .branch_history_range(self.session_id, from, to)
-            .map_err(storage)?
-            .into_iter()
-            .map(|event| self.item(event))
-            .collect()
+        let events = self.store.branch_history_range(self.session_id, from, to).map_err(storage)?;
+        let Some(last) = events.last() else { return Ok(Vec::new()) };
+        let known = if self.native_reasoning {
+            self.store.known_reasoning(&session_ranges(&events)).map_err(storage)?
+        } else { KnownReasoning::default() };
+        // The index follows the execution facts, so a long range does not look
+        // up every past call again.
+        let outcomes: HashMap<u64, Outcome> = {
+            let mut index = self.cache.inner.lock();
+            self.advance(&mut index, u64::try_from(last.seq).map_err(storage)?)?;
+            index.calls.range(u64::try_from(from).map_err(storage)?..)
+                .filter_map(|(seq, call)| Some((*seq, call.outcome()?))).collect()
+        };
+        events.into_iter().map(|event| {
+            let outcome = u64::try_from(event.seq).ok().and_then(|seq| outcomes.get(&seq)).cloned();
+            self.item_with(event, outcome, &known)
+        }).collect()
     }
 
     fn read_event(&self, event_id: EntityId) -> Result<Option<HistoryItem>, StorageError> {
@@ -2004,10 +2029,13 @@ mod projection_index_tests {
         drop(store);
         let reopened = Arc::new(Store::open(db, cas).unwrap());
         let history = StoreHistory::new(reopened, scope, Arc::new(crate::estimate_tokens));
+        let reads = || history.cache.outcomes_read.load(std::sync::atomic::Ordering::Relaxed);
         let rebuilt = history.call_items(last).unwrap();
         assert_eq!(rebuilt.len(), 2 + TAIL_BATCH);
         assert_eq!(history.cache.inner.lock().call_rows_scanned, 2 + TAIL_BATCH);
-        assert_eq!(history.cache.inner.lock().outcomes_read, 1, "only the unknown outcome is read again");
+        assert_eq!(reads(), 1, "only the unknown outcome is read again");
+        assert_eq!(history.read_range(0, last).unwrap().len(), rebuilt.len() + 2);
+        assert_eq!(reads(), 1, "a range takes the outcomes from the index");
         assert!(matches!(rebuilt.last().unwrap().kind, ItemKind::ToolCall { status: CallStatus::Unknown, .. }));
         assert!(matches!(rebuilt[0].kind,
             ItemKind::ToolCall { status: CallStatus::Executed { ok: true }, .. }));

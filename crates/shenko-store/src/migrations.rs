@@ -200,6 +200,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // local table only.
     conn.execute_batch(crate::ended_inferences::SCHEMA)?;
     conn.execute_batch(crate::finished_calls::SCHEMA)?;
+    conn.execute_batch(crate::known_reasoning::SCHEMA)?;
     conn.execute_batch(crate::obligation_free_decisions::SCHEMA)?;
     // Evidence-based forgetting (SPEC §51.7): append-only evidence and
     // receipt records plus the local deduplication key. Additive, own tables
