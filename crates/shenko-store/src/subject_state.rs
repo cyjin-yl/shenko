@@ -21,7 +21,7 @@ use shenko_types::inbox::{DND_ENDED_KIND, INTERRUPTION_PAGE_SIZE, SUBJECT_ATTENT
 use shenko_types::subject::{AttentionPolicy, AttentionState, PendingObligation, StepDecision, SubjectBranchHead, SubjectStep, PolicyKind, ObligationTerminalChange, ObligationTerminalOutcome, ObligationTerminalReceipt, ObligationTerminalState};
 use shenko_types::task::TaskResult;
 use shenko_types::{commit::CommitRef, output::OutputAction};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::store::Store;
 
@@ -993,9 +993,20 @@ impl Store {
         &self,
         rows: &[crate::cognition_archive::CognitionRow],
     ) -> anyhow::Result<()> {
+        self.validate_obligations(rows, &HashMap::new()).map(drop)
+    }
+
+    /// Validates the rows without reading the decisions in `known_free` and
+    /// returns the other decisions that turned out to hold no obligation, by
+    /// step. A decision with an obligation is never in that set, so a lost
+    /// projection or settlement of it is still found.
+    pub(crate) fn validate_obligations(
+        &self,
+        rows: &[crate::cognition_archive::CognitionRow],
+        known_free: &HashMap<String, String>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
         let read = |object: &shenko_types::object::ObjectRef| self.obligation_object_bytes(object);
         use anyhow::{Context, ensure};
-        use std::collections::HashMap;
         use shenko_types::object::ObjectRef;
         use shenko_types::subject::SubjectStepState;
         use crate::cognition_archive::CognitionRow;
@@ -1080,6 +1091,7 @@ impl Store {
         let mut applied: HashMap<String, (ObligationTerminalState, BranchId, u64)> = HashMap::new();
         let mut rejected = Vec::new();
         let mut bound_intents = HashSet::new();
+        let mut free = Vec::new();
         for step_row in steps.values() {
             // Unrelated legacy steps may predate the typed decision shape.
             // Only decisions claiming an obligation fact enter this contract.
@@ -1089,6 +1101,7 @@ impl Store {
             };
             if step.state != SubjectStepState::Committed { continue; }
             let Some(decision_ref) = &step.decision_ref else { continue };
+            if known_free.get(&step_row.key) == Some(&decision_ref.digest.0) { continue; }
             // A historical step may still hold a decision this store cannot
             // read: the object was never retained, and recovery keeps that
             // step degraded with its own blocked marker. That absence cannot
@@ -1108,7 +1121,10 @@ impl Store {
                 || value.pointer("/output/controls").and_then(serde_json::Value::as_array)
                     .is_some_and(|items| items.iter().any(|item| item.pointer("/action/kind")
                         .and_then(serde_json::Value::as_str) == Some("obligation_terminal")));
-            if !has_creation && !has_terminal { continue; }
+            if !has_creation && !has_terminal {
+                free.push((step_row.key.clone(), decision_ref.digest.0.clone()));
+                continue;
+            }
             let decision: StepDecision = serde_json::from_value(value)?;
             for created in &decision.pending_obligations {
                 if created.obligation_id != EntityId::nil() {
@@ -1199,7 +1215,7 @@ impl Store {
         {
             ensure!(bound_intents.contains(intent.key.as_str()), "unbound required terminal settlement");
         }
-        Ok(())
+        Ok(free)
     }
 
     /// Read a sealed object only when its bytes authenticate the reference

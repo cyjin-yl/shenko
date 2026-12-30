@@ -7930,7 +7930,8 @@ fn dispatcher_second_round_invalidated_snapshot_releases_permit() -> Result<()> 
 /// A single historical step must not make recovery cache (or even read) the
 /// unrelated input plans of every committed step: validation streams CAS
 /// objects and reads input plans only for steps that actually request a
-/// terminal obligation check.
+/// terminal obligation check. Decisions that an earlier start read are not
+/// read again.
 #[test]
 fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result<()> {
     use shenko_types::ids::EntityId;
@@ -7948,6 +7949,8 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
         store.commit_step_and_advance_head(&step, &head, next)?;
         steps.push((step.step_id, decision_ref, input_plan_ref));
     }
+
+    store.start_subject_dispatcher()?;
 
     // Turn the first step into a historical step: a readable schema-3
     // decision with no materialization marker.
@@ -7969,14 +7972,15 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
     conn.execute("DELETE FROM subject_intent_steps WHERE step_id=?1", [first_step_id.to_string()])?;
     drop(conn);
 
-    // Every input plan becomes a FIFO that only a writer serves on demand.
-    // Recovery reads decisions, never these input plans, so no writer must
-    // ever serve them.
+    // Every input plan and every decision that did not change since that
+    // start becomes a FIFO that only a writer serves on demand. Recovery needs
+    // none of them, so no writer must ever serve them.
     let mut fifos = Vec::new();
     let mut fifo_paths = Vec::new();
-    for (_, _, input_plan_ref) in &steps {
-        let path = store.cas.verified_object_path(input_plan_ref)?;
-        let bytes = store.cas.read_object(&input_plan_ref.digest)?;
+    let unchanged = steps[1..].iter().map(|(_, decision, _)| decision);
+    for object in steps.iter().map(|(_, _, input)| input).chain(unchanged) {
+        let path = store.cas.verified_object_path(object)?;
+        let bytes = store.cas.read_object(&object.digest)?;
         std::fs::remove_file(&path)?;
         let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
         assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
@@ -8003,7 +8007,7 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
     let dispatcher = std::thread::spawn(move || dispatcher_store.start_subject_dispatcher());
     let entered = entered_rx.recv_timeout(std::time::Duration::from_secs(5));
     dispatcher.join().map_err(|_| anyhow::anyhow!("dispatcher panicked"))??;
-    assert!(entered.is_err(), "dispatcher recovery read or cached an input plan it does not need");
+    assert!(entered.is_err(), "dispatcher recovery read an object it does not need");
     let marker: Option<String> = rusqlite::Connection::open(dir.join("shenko.db"))?.query_row(
         "SELECT migration FROM subject_intent_steps WHERE step_id=?1",
         [first_step_id.to_string()], |row| row.get(0)).ok();
@@ -8013,7 +8017,7 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
     let readers: Vec<_> = fifo_paths.iter().filter_map(|path| {
         std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()
     }).collect();
-    for _ in 0..64 { let _ = release_tx.send(()); }
+    for _ in 0..writers.len() { let _ = release_tx.send(()); }
     for writer in writers { let _ = writer.join(); }
     drop(readers);
     Ok(())

@@ -629,6 +629,7 @@ pub(crate) fn local_table(name: &str) -> bool {
             | "local_installation_provisioning"
             | "local_model_health"
             | "local_ended_inferences"
+            | "local_obligation_free_decisions"
             | "local_boundary_notices"
             | "stream_packs"
             | "stream_pack_messages"
