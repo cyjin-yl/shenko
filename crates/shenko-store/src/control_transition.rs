@@ -2028,7 +2028,7 @@ impl Store {
         let descriptors: Vec<String> = {
             let conn = self.ledger.conn.lock();
             let mut statement = conn
-                .prepare("SELECT admission FROM control_prepared_transitions ORDER BY rowid")
+                .prepare(UNAPPLIED_PREPARATIONS)
                 .map_err(storage_error)?;
             let mut descriptors = Vec::new();
             for row in statement.query_map([], |row| row.get(0)).map_err(storage_error)? {
@@ -2348,6 +2348,13 @@ impl Store {
         self.apply_step_transition(reference, step, head, next, &reservation, true)
     }
 }
+
+/// Preparations stay after their action is applied, so most rows are history.
+/// Both tables are matched through their action indexes: a restart must not
+/// read the whole history from a cold disk to find the few open rows.
+pub(crate) const UNAPPLIED_PREPARATIONS: &str = "SELECT admission FROM control_prepared_transitions WHERE rowid IN (
+    SELECT p.rowid FROM control_prepared_transitions p WHERE NOT EXISTS(
+        SELECT 1 FROM control_materializations m WHERE m.action_id=p.action_id)) ORDER BY rowid";
 
 pub(crate) fn prepared_transition_at(
     conn: &Connection,
