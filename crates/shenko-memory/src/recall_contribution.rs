@@ -231,6 +231,13 @@ fn related_snippet(text: &str, term: &str, limit: usize) -> String {
     bounded_excerpt(&snippet, limit)
 }
 
+/// Is the whole account in `text`, not as a part of a longer one?
+fn holds_account(text: &str, account: &str) -> bool {
+    let part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    text.match_indices(account)
+        .any(|(at, _)| !part(text[..at].chars().next_back()) && !part(text[at + account.len()..].chars().next()))
+}
+
 fn format_entry_line(entry: &MemoryEntry, now_ms: i64, snippet: &str) -> String {
     let age = relative_age_label(now_ms, entry.created_at_ms);
     let scope = entry.applicability.as_deref().map(|s| bounded_excerpt(s, 56));
@@ -262,8 +269,8 @@ impl MemoryRecallHandler {
         let mut mentioned = None;
         for hit in self.store.search_memory_sections(agent_id, &query, &filter, LOOKED_AT)? {
             let text = hit.section.text.to_lowercase();
-            let by_account = account.len() > 4 && text.contains(&account);
-            let named = |text: &str| by_account && text.contains(&account) || names.iter().any(|name| text.contains(name));
+            let by_account = account.len() > 4 && holds_account(&text, &account);
+            let named = |text: &str| by_account && holds_account(text, &account) || names.iter().any(|name| text.contains(name));
             let page = hit.section.page.as_deref().unwrap_or_default();
             let head = format!("{page}\n{}\n{}", hit.section.heading, text.lines().next().unwrap_or_default()).to_lowercase();
             if named(&head) {
@@ -799,7 +806,8 @@ mod tests {
         let sender = |account: &str| Some(EventSender { account: account.into(), names: vec!["小木叶".into()] });
         phrase.selected_events[0].attached.clear();
         handler.config = MemoryRecallConfig::default();
-        for (account, known) in [("A460FAFF", "小木叶（账号对得上）"), ("B7770000", "小木叶（只有名字一样）")] {
+        for (account, known) in [("A460FAFF", "小木叶（账号对得上）"), ("B7770000", "小木叶（只有名字一样）"),
+            ("460FAF", "小木叶（只有名字一样）")] {
             phrase.selected_events[0].sender = sender(account);
             let text = handler.build_recall_text(&phrase, now_ms).unwrap().unwrap();
             assert!(text.contains(known) && text.contains("喜欢机械键盘") && !text.contains("看比赛"), "{text}");

@@ -283,7 +283,21 @@ impl MemoryDocumentStore {
             append(texts.entry(path.clone()).or_insert_with(|| page_title(&path)), &note);
             homes.push(path);
         }
+        let mut all_read = page.is_empty();
         for entry in &work.remove {
+            // The subject may have moved it to another page since.
+            if !all_read && !texts.values().any(|text| find_note(text, entry).is_some()) {
+                all_read = true;
+                for record in self.store.memory_documents(agent_id, false)? {
+                    if !texts.contains_key(&record.path)
+                        && !record.path.starts_with(ENTRY_FILE_PREFIX)
+                        && let Some(text) = self.page_text(agent_id, &record.path)?
+                    {
+                        before.insert(record.path.clone(), text.clone());
+                        texts.insert(record.path, text);
+                    }
+                }
+            }
             for text in texts.values_mut() {
                 if let Some(range) = find_note(text, entry) {
                     text.replace_range(range, "");

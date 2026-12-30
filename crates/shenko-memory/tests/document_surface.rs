@@ -778,6 +778,26 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
     assert!(fixture.search("喜欢猫")?.iter().all(|hit| !hit.section.text.contains("喜欢猫")));
     assert_eq!(fixture.store.memory_entry(cat.entry_id)?.map(|entry| entry.content), Some("小明喜欢猫".into()));
 
+    // A note the subject moved to a page of its own leaves from there. What
+    // the filter leaves out does not decide how the rest is searched.
+    let mut moved_on = MemoryEntry::new(agent, "风铃 挂在 阳台");
+    moved_on.git_path = Some("家/阳台.md".into());
+    moved_on.kind = "place".into();
+    let exact = MemoryEntry::new(agent, "风铃挂在窗边");
+    for entry in [&moved_on, &exact] { fixture.store.insert_memory_entry(entry)?; }
+    fixture.documents.write_pages(agent, fixture.branch)?;
+    let kinds = ["place".to_owned()];
+    let filter = shenko_store::memory::MemoryQueryFilter { agent_id: Some(agent), knowledge_kinds: &kinds, scopes: &[], include_retired: false };
+    assert_eq!(fixture.store.search_memory_sections(agent, "「风铃挂在」", &filter, 5)?.len(), 1);
+    let text = page("家/阳台.md")?.context("the page of the note")?;
+    let at = text.find("## ").context("its heading")?;
+    fixture.publish_change("create", vec![Fixture::content("家/声音.md", &text[at..])])?;
+    fixture.publish_change("revise", vec![Fixture::content("家/阳台.md", "# 阳台\n\n搬走了。\n")])?;
+    moved_on.deleted = true;
+    fixture.store.insert_memory_entry(&moved_on)?;
+    assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.failed, 0);
+    assert!(fixture.search("阳台")?.iter().all(|hit| !hit.section.text.contains("风铃")));
+
     // An unmanaged file blocks the page: the note waits, then gets there.
     fixture.write_worktree("UNMANAGED.md", "外部未纳管改动\n".as_bytes())?;
     let late = MemoryEntry::new(agent, "写不进去也不能丢");

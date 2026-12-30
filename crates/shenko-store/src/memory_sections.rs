@@ -293,25 +293,20 @@ impl Store {
         sections.extend(known.waiting.values());
         sections.extend(&retired);
 
-        let filtered = !filter.knowledge_kinds.is_empty() || !filter.scopes.is_empty();
-        let mut hits = Vec::new();
-        for (score, at, matched) in rank(&sections, query) {
-            if hits.len() == limit {
-                break;
-            }
-            let section = &sections[at].section;
-            if filtered {
-                let entry = section.entry_id.map(|id| self.memory_entry(id)).transpose()?.flatten();
-                let wanted = |list: &[String], value: &str| list.is_empty() || list.iter().any(|one| one == value);
-                if !entry.is_some_and(|entry| {
-                    wanted(filter.knowledge_kinds, &entry.kind) && wanted(filter.scopes, &entry.scope)
-                }) {
-                    continue;
-                }
-            }
-            hits.push(MemorySectionHit { section: section.clone(), score, matched });
+        // Before the ranking: what is left out must not decide how it is done.
+        if !filter.knowledge_kinds.is_empty() || !filter.scopes.is_empty() {
+            let wanted: HashSet<EntityId> = self
+                .query_memory(None, &MemoryQueryFilter { agent_id: Some(agent_id), ..*filter }, i64::MAX as usize)?
+                .into_iter()
+                .map(|entry| entry.entry_id)
+                .collect();
+            sections.retain(|one| one.section.entry_id.is_some_and(|id| wanted.contains(&id)));
         }
-        Ok(hits)
+        Ok(rank(&sections, query)
+            .into_iter()
+            .take(limit)
+            .map(|(score, at, matched)| MemorySectionHit { section: sections[at].section.clone(), score, matched })
+            .collect())
     }
 
     /// Bring the index in line with the ledger. Returns the notes that a page
