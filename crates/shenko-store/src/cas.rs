@@ -281,6 +281,8 @@ impl ContentStore {
         codec_name: &str,
         codec_major: u32,
     ) -> Result<SealedObjectRef, ShenkoError> {
+        #[cfg(feature = "test-support")]
+        crate::test_support::cas_seal_hook(codec_name);
         let digest = Digest::blake3(data);
         // Eager logical dedup: merge a logically-identical object into the
         // canonical representative already sealed, instead of writing a
