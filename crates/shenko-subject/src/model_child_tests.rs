@@ -4943,7 +4943,10 @@ async fn continue_task_id_inherits_omitted_tools_and_respects_explicit_empty_too
 async fn queued_model_child_yields_without_live_worker_on_interactive_input() -> anyhow::Result<()> {
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher()?;
-    let (_broker, handle) = Broker::offline()?;
+    let (_broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:9".into(), "subject-model".into()),
+        1,
+    )?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
     let native = service(
         &store,
@@ -5005,7 +5008,10 @@ async fn queued_model_child_yields_without_live_worker_on_interactive_input() ->
 async fn paused_source_input_is_held_before_yielding_queued_model_child() -> anyhow::Result<()> {
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher()?;
-    let (_broker, handle) = Broker::offline()?;
+    let (_broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:9".into(), "subject-model".into()),
+        1,
+    )?;
     let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
     let native = service(
         &store,
