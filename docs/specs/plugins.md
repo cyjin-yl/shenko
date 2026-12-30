@@ -574,8 +574,8 @@ Shenko 自己的工具或另一个插件相同，命令名也不能与另一个�
     HTTP/MCP 端口（归一化为 `127.0.0.1`、禁用重定向与自动重试，排除 SSH 端口、宿主机局域网、云元数据与外部地址），
     除非宿主机管理员在 `<data-dir>/plugins/dynamic-mcp/allowed-origins.json` 中显式列明额外 origin。
   - `install_package` 只读取受管 `/home/...` 内的普通文件（拒绝 `..` 与符号链接），经完整 `shenko-compat`
-    清单/摘要校验后暂存到 `/home/vm-shared/.shenko-packages/<id>/<digest>/` 并在指定 `vm_name` 内以
-    `microvm_stdio` 运行；未指定 `vm_name` 时拒绝宿主直接执行，除非宿主机管理员在
+    清单/摘要校验后，经 SSH 送进指定 `vm_name` 的 `/workspace/.shenko-packages/<id>/<digest>/`，再以
+    `microvm_stdio` 运行（虚拟机重建后需重新安装）；未指定 `vm_name` 时拒绝宿主直接执行，除非宿主机管理员在
     `<data-dir>/plugins/dynamic-mcp/allowed-packages.json` 中显式放行确切包摘要。
 - **实时热挂载与合同不变性**：
   - 动态挂载状态以原子文件写入 `<data-dir>/plugins/dynamic-mcp/registry.json`（零 SQLite schema 变更）。
@@ -588,20 +588,19 @@ Shenko 自己的工具或另一个插件相同，命令名也不能与另一个�
   - `import_skill` 从 `/home/...` 读取带 YAML frontmatter（`name`/`description`）的标准 `SKILL.md` 文件或目录，
     经路径围栏与大小上限校验后导入 `CognitionCatalog` 为可启停、可由主体修订的 `UnitKind::Skill` 单元；
     不修改内核提示词，默认拒绝静默覆盖已有单元（显式 `update: true` 与新版本号才发布新修订），`toggle_skill` 切换启停。
-- **MicroVM 交互式后台 PTY 与统一主体家园（`plugins/microvm/` `1.3.0`）**：
-  - `microvm.pty/v1`（`vm-pty`）与只读 `microvm.pty_read/v1`（`vm-pty-read`）在目标 MicroVM 内通过隔离的
-    `ssh -F <ssh_config> -tt` 运行非阻塞后台交互会话（`pty_start` / `pty_read` / `pty_write` / `pty_signal` /
-    `pty_stop` / `pty_list`），将 stdout/stderr 写入有界环形缓冲并提供增量字节游标（`offset` → `next_offset`），
-    支持立即读取 OAuth 登录链接、写入 stdin、发送信号、自动空闲回收，并在 MicroVM 只读 WebUI 镜头中展示会话状态。
-  - `microvm.status/v2`、`microvm.manage/v2` 和 `microvm.exec/v2` 使用[统一主体家园](wasm-home.md#unified-db-home-20261226)。WASI `/home`、宿主插件与 guest `$HOME` 共用 `<data-dir>/home` 和独立的 `home.sqlite3`。`gh` 与 `mail` 的家园凭据可双向复用。按决定 0015 §8 排除凭据的检查点内容。**只运行可信镜像和工作负载，guest 可以读取及修改主体的全部家园凭据。** 管理 SSH 私钥保留在插件数据目录，不再支持导出到家园。
-  - 新建虚机通过 NoCloud 种子配置 `AuthorizedKeysFile /etc/ssh/authorized_keys/%u` 和家园环境变量。QEMU 使用 `shenko_home` 和 9p `cache=none`。Cloud-Hypervisor 需要本机可运行的 `virtiofsd`，vfkit 使用原生共享目录，其他平台的启动规格不等于已在该平台验证挂载。默认 `/shared` 链接到 `$HOME/vm-shared`，显式配置的独立目录另挂载。SSH 命令边界与后台同步将 guest 修改持久化，`home_sync=failed` 表示已执行的命令未确认完成同步，不应自动重放。具体后端、镜像、SSH 和 guest 挂载状态需分别核实。
-<a id="microvm-work-20261230"></a>
-  - **有版本的 `/work`（2026-12-30 owner：“我们的microvm引入layerfs”）**：每台虚拟机有一个 `/work` 文件夹，由[上游 LayerFS](https://github.com/Ephemeral-AI-Lab/layerfs) 保存提交和分支，插件不重写它的存储。`microvm.manage/v2` 的 `work_install` 下载固定版本（2.0.1）并核对 SHA-256，核对不过就什么也不装；插件包里不带它的程序，`config.json` 的 `layerfs` 可换成同样写法的其他版本。分支挂载在宿主上，再经 9p 共享给虚拟机，所以提交和回滚时虚拟机照常运行。
-    - 虚拟机运行时每 30 秒自动提交一次，停机时再提交一次，没有改动就不产生新提交。`work_commit` 立即提交并写上说明，自动提交抢先时，说明记在那一次提交上。虚拟机自己关机后，还挂着的 `/work` 照样被提交。`work_history` 列出各分支的提交，每个分支先给最近 30 次和更早的有说明的提交，再往前用 `commit` 接着看，`work_changes` 列出与某次提交的差别。
-    - `work_rollback` 先提交现状，再从选中的提交开出新分支换上去，原来的内容留在历史里。`/work` 里还有文件开着时拒绝回滚，并说明原因；换不上新分支就留在原来的内容。`destroy` 保留 `/work`；VM 停下以后，`work_delete` 才删除它和全部历史，空间在 LayerFS 自己的进程退出后收回。
-    - 已提交的内容在 LayerFS 进程被杀后仍在，最多丢失上次提交之后的改动；下一次自动提交会重新挂上最后的提交。上游不承诺断电不丢，插件也不作此承诺。
-    - 只在 Linux 宿主、普通用户、有 `fusermount3` 时可用，且只接入 QEMU 后端；不可用或挂载失败时虚拟机照常启动，状态写明原因。`/work` 不支持扩展属性、命名管道和修改属主。
-  - **系统盘**：`storage_mode` 为 `snapshot`（`qemu-img` 的 qcow2 分层，停机后可快照和回滚整个系统盘）或 `persistent`（不能回滚）。没有 `qemu-img` 时默认用 `persistent`，明确要求 `snapshot` 则报错。`disk_mib` 会真正扩大由镜像建立的磁盘，不缩小。
+<a id="microvm-hybridbox-20261230"></a>
+- **虚拟机由 Hybridbox 运行（`plugins/microvm/` `2.0.0`，2026-12-30 owner：“完全替代掉microvm的旧插件我们就不用维护太多虚拟化逻辑了”）**：
+  Shenko 不再维护虚拟化代码。插件只调用 [Hybridbox](https://github.com/SingularityX-Evolution/hybridbox)（MIT）的 `hbx --json`；原来的 QEMU、Firecracker、Cloud Hypervisor、vfkit、AVF 启动代码，镜像管理，家园共享和宿主上的 LayerFS `/work` 都已删除，没有保留旧格式。旧插件建的虚拟机不会被接管。
+  - **需要什么**：一个 Hybridbox 控制端，加至少一台能跑虚拟机的节点。Linux 节点需要 KVM、root 权限的主机组件，以及放在 ext4 或 XFS 上的状态目录；也可以用苹果芯片的 Mac。节点可以是别的机器，Shenko 所在的机器不必能跑虚拟机。插件不替所有者安装这些。
+  - **设置**：在插件数据目录的 `config.json` 写 `control_url`，按需写 `ca_file`、`issuer`、`client_id`，以及默认的 `node`、`environment`、`egress`。`hbx` 没有地址时会默认连厂商的云服务，所以插件在没有 `control_url` 时一次也不调用它。
+  - **客户端程序**：第一次使用时下载固定版本（0.3.5）并核对 SHA-256，不对就不安装；插件包里不带它。`config.json` 的 `release` 可以换成同样写法的其他版本。
+  - **登录**：`microvm.manage/v3` 的 `login` 给出网址，须在**同一台机器**的浏览器里 3 分钟内完成，因为登录结果送回本机端口。`hbx` 不续期，有效期由身份服务决定；过期后 `microvm.status/v3` 写明需要重新登录。登录凭据只在插件数据目录里。
+  - **操作**：`create`、`start`、`stop`、`resize`、`delete`，`snapshot` 只保存 `/workspace`。要回到某个快照，就用它新建一台虚拟机。默认不能联网；`creator` 经所有者运行 `hbx daemon` 的电脑上网，`relay` 用控制端里保存的出口。结果不确定时返回 `unknown`，不自动重做。
+  - **命令**：`microvm.exec/v3` 单次最长 5 分钟；`microvm.pty/v2` 和只读的 `microvm.pty_read/v2` 运行交互程序，输出留在有界缓冲里，按位置读取，5 分钟没有输入输出会被服务端关闭。
+  - **文件与凭据**：虚拟机看不到主体的家园，也看不到里面的登录凭据。`copy_in` 把 `/home/vm-shared` 下的内容送进 `/workspace`，`copy_out` 反过来；从虚拟机取回的包按不可信内容解开，不允许指向目录外的链接和设备文件。
+  - **给动态挂载用的 `vms.json`**：插件写出每台虚拟机固定主机指纹的 SSH 配置和已转发的端口，核心只读这一份。SSH 需要设置 `ca_file`，这是 `hbx` 的要求。端口转发随插件进程结束，重启后要用同一个 `host_port` 再开一次。
+  - **LayerFS**：Hybridbox 有 LayerFS 存储接口，但 0.3.5 的文档说明需要一个另外修改过的 LayerFS 客户端，现成的不能用。所以现在没有带版本的 `/work`，[LayerFS 的要求](durable-state.md#spec-10-2-1)仍未满足。
+  - **已验证到哪里**：客户端下载、登录、状态和没有节点时的拒绝已用真实的 0.3.5 控制端核对。创建、命令、终端、快照、转发的结果格式取自 0.3.5 源码，用替身程序测试；还没有在真实节点上开过虚拟机。
 
 ## 内核边界失败进入同一个 Store 日志（[§45.14](cognition-units.md#spec-45-14)）
 

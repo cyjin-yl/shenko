@@ -58,7 +58,7 @@ use shenko_types::{
 };
 
 use crate::{
-    dynamic_host::discover_mcp_tools,
+    dynamic_host::{copy_into_vm, discover_mcp_tools},
     plugin_host::PluginReconciler,
     skill_import::{SkillImportRequest, import_standard_skill, toggle_skill},
 };
@@ -70,8 +70,8 @@ const DISCOVER_TIMEOUT: Duration = Duration::from_secs(25);
 const PROMPT: &str = r#"plugin.manage/v1 dynamically lists, mounts, reloads, enables, disables, and unmounts plugins, MicroVM-confined MCP servers, and standard SKILL.md skills without restarting Shenko (zero confirmation gates, zero host escape).
 Input {"action":"list"|"mount_mcp"|"register"|"install_package"|"enable"|"disable"|"unmount"|"reload"|"import_skill"|"toggle_skill",...}:
 - list: {"action":"list"} — lists installed plugins, dynamic MicroVM MCP mounts (status, transport, offered tools, last error), and installed Skill units.
-- mount_mcp / register: {"action":"mount_mcp","id":"my-mcp","transport":"microvm_stdio"|"microvm_http","vm_name":"vm","program":"cli","args":["mcp"],"workdir":"/shared/app","env":{},"url":"http://127.0.0.1:23200/mcp","headers":{},"description":"...","version":"1.0.0","default_effect":"external"|"none","tools":[optional explicit tool overrides],"enabled":true} — mounts a confined MicroVM MCP server live; if tools are omitted, probes tools/list automatically.
-- install_package: {"action":"install_package","path":"/home/vm-shared/pkg","vm_name":"vm","enabled":true} — validates a shenko.plugin.v1 package under /home and mounts it confined inside vm_name (arbitrary binaries never run directly on the Shenko host).
+- mount_mcp / register: {"action":"mount_mcp","id":"my-mcp","transport":"microvm_stdio"|"microvm_http","vm_name":"vm","program":"cli","args":["mcp"],"workdir":"/workspace/app","env":{},"url":"http://127.0.0.1:23200/mcp","headers":{},"description":"...","version":"1.0.0","default_effect":"external"|"none","tools":[optional explicit tool overrides],"enabled":true} — mounts a confined MicroVM MCP server live; if tools are omitted, probes tools/list automatically.
+- install_package: {"action":"install_package","path":"/home/vm-shared/pkg","vm_name":"vm","enabled":true} — validates a shenko.plugin.v1 package under /home, copies it into vm_name and mounts it confined there (arbitrary binaries never run directly on the Shenko host).
 - enable / disable / unmount / reload: {"action":"enable"|"disable"|"unmount"|"reload","id":"...","rediscover":false} — toggles, unmounts, or hot-reloads live via Host::reconcile.
 - import_skill: {"action":"import_skill","path":"/home/vm-shared/my-skill","unit_id":"skill.my-skill","version":"1.0.0","enabled":true,"update":false} — imports a standard SKILL.md directory/file into Shenko's toggleable cognition units.
 - toggle_skill: {"action":"toggle_skill","unit_id":"skill.my-skill","enabled":true|false} — switches an imported Skill cognition unit on or off.
@@ -610,7 +610,7 @@ impl PluginManageHandler {
                 if let Some(vm) = vm_name {
                     validate_vm_name(&vm)?;
                     let _ = dynamic_mcp::resolve_microvm_ssh_config(data_dir, &vm)?;
-                    let (manifest, pkg_digest, _staged_host, guest_workdir) =
+                    let (manifest, pkg_digest, staged, guest_workdir) =
                         package::stage_microvm_package(data_dir, &source)?;
                     let run = manifest
                         .run
@@ -628,6 +628,8 @@ impl PluginManageHandler {
                         Some(&guest_workdir),
                         &BTreeMap::new(),
                     )?;
+                    copy_into_vm(data_dir, &vm, package::pack_directory(&staged)?, &guest_workdir)
+                        .await?;
                     let transport = DynamicMcpTransport::MicrovmStdio {
                         vm_name: vm.clone(),
                         program: guest_program,

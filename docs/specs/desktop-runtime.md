@@ -117,9 +117,9 @@ Both are cfg-gated real implementations against the system APIs:
 
 `computer.use` starts no virtual machine. The adapter for the LayerFS 1.0 SDK
 (`computer.use.vm`) was removed on 2026-12-30: upstream 2.0 no longer manages
-virtual machines, and nothing ever configured it. The `microvm` plugin owns
-virtual machines and their versioned `/work` folder, see
-[plugins.md](plugins.md#microvm-work-20261230).
+virtual machines, and nothing ever configured it. Hybridbox runs the virtual
+machines and the `microvm` plugin calls it, see
+[plugins.md](plugins.md#microvm-hybridbox-20261230).
 
 ## Native proof recipe (parent-serialized)
 

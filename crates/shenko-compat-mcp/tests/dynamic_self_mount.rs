@@ -612,6 +612,17 @@ async fn hot_mount_microvm_stdio_over_real_ssh_and_confined_package_install() ->
 
     // SAFETY: geteuid reads current process effective UID.
     let use_pam = if unsafe { libc::geteuid() } == 0 { "yes" } else { "no" };
+    // This sshd stands in for a VM: its `/workspace` is a folder of the fixture.
+    let workspace = ssh_root.join("workspace");
+    std::fs::create_dir(&workspace)?;
+    let as_vm = ssh_root.join("as-vm.sh");
+    std::fs::write(
+        &as_vm,
+        format!(
+            "exec sh -c \"$(printf %s \"$SSH_ORIGINAL_COMMAND\" | sed 's#/workspace#{}#g')\"\n",
+            workspace.display()
+        ),
+    )?;
     let sshd_cfg = ssh_root.join("sshd_config");
     std::fs::write(
         &sshd_cfg,
@@ -619,10 +630,11 @@ async fn hot_mount_microvm_stdio_over_real_ssh_and_confined_package_install() ->
             "ListenAddress 127.0.0.1\nPort {ssh_port}\nHostKey {}\nPidFile {}\n\
              AuthorizedKeysFile {}\nPasswordAuthentication no\n\
              KbdInteractiveAuthentication no\nUsePAM {use_pam}\nStrictModes no\n\
-             PermitRootLogin yes\nLogLevel ERROR\n",
+             PermitRootLogin yes\nLogLevel ERROR\nForceCommand sh {}\n",
             host_key.display(),
             ssh_root.join("sshd.pid").display(),
             auth_keys.display(),
+            as_vm.display(),
         ),
     )?;
     let mut sshd = Command::new(&sshd_bin)
@@ -738,6 +750,10 @@ async fn hot_mount_microvm_stdio_over_real_ssh_and_confined_package_install() ->
         let obs = &installed.result.as_ref().unwrap()["observation"];
         ensure!(obs["execution_boundary"] == "microvm_confined", "{obs:?}");
         ensure!(host.children.has_handler("pkg_demo.inbox", 1));
+        // The VM shares no folder with this machine: the package was copied into it.
+        let copies: Vec<_> = std::fs::read_dir(workspace.join(".shenko-packages/pkg-demo"))?
+            .collect::<std::io::Result<_>>()?;
+        ensure!(copies.len() == 1 && copies[0].path().join("server.py").is_file());
 
         // Clean unmount of both mounts.
         ensure!(
