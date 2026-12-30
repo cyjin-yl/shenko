@@ -876,6 +876,7 @@ impl HistoryHandler {
             &["user"]
         };
         let mut matched = Vec::new();
+        let mut web_outbound_by_event = std::collections::HashMap::new();
         let (rows_scanned, last_examined, scan_capped) = self.store.scan_branch_history_reverse(
             branch,
             scan_through,
@@ -892,9 +893,20 @@ impl HistoryHandler {
                         include_outbound && matches_conversation_outbound(&self.store, &value, &target)
                     }
                     "assistant" => {
-                        include_outbound
-                            && is_web_ui
-                            && resolve_web_ui_outbound_text(&self.store, &event, &value).is_some()
+                        if include_outbound && is_web_ui
+                            && let Some(resolved) = resolve_web_ui_outbound_text(
+                                &self.store,
+                                branch,
+                                scan_through,
+                                &event,
+                                &value,
+                            )
+                        {
+                            web_outbound_by_event.insert(event.event_id, resolved);
+                            true
+                        } else {
+                            false
+                        }
                     }
                     _ => false,
                 };
@@ -1069,8 +1081,7 @@ impl HistoryHandler {
                     }));
                 }
             } else if event.event_type == "assistant"
-                && let Some((step_id, body)) =
-                    resolve_web_ui_outbound_text(&self.store, event, value)
+                && let Some((step_id, body)) = web_outbound_by_event.get(&event.event_id)
             {
                 let (preview, truncated) = truncate_preview(body.trim(), MAX_PREVIEW_CHARS);
                 items.push(json!({
@@ -1679,29 +1690,63 @@ fn extract_outbound_attachments(obj: &Value) -> Vec<Value> {
 
 fn resolve_web_ui_outbound_text(
     store: &Store,
+    branch: EntityId,
+    through: i64,
     event: &shenko_store::StoredSessionEvent,
     value: &Value,
 ) -> Option<(Option<String>, String)> {
-    if let Some(step_str) = value.get("step_id").and_then(Value::as_str) {
-        let step_id = step_str.parse::<EntityId>().ok()?;
-        let branch_id = shenko_types::ids::BranchId(event.session_id.0);
-        let step = store.get_step(&branch_id, step_id).ok().flatten()?;
-        if step.state != shenko_types::subject::SubjectStepState::Committed {
-            return None;
-        }
-        let decision_ref = step.decision_ref.as_ref()?;
-        let mut budget = shenko_store::CasReadBudget { objects: 16, bytes: 2 * 1024 * 1024 };
-        let bytes = store.cas.read_budgeted(decision_ref, &mut budget).ok().flatten()?;
-        let decision = serde_json::from_slice::<shenko_types::subject::StepDecision>(&bytes).ok()?;
-        let text = decision.output.text.trim();
-        return (!text.is_empty()).then(|| (Some(step_str.to_owned()), text.to_owned()));
+    let step_str = value.get("step_id").and_then(Value::as_str)?;
+    let step_id = step_str.parse::<EntityId>().ok()?;
+    let branch_id = shenko_types::ids::BranchId(event.session_id.0);
+    let step = store.get_step(&branch_id, step_id).ok().flatten()?;
+    if step.state != shenko_types::subject::SubjectStepState::Committed {
+        return None;
     }
-    let text = value
-        .get("text")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some((None, text.to_owned()))
+    let decision_ref = step.decision_ref.as_ref()?;
+    let mut budget = shenko_store::CasReadBudget { objects: 16, bytes: 2 * 1024 * 1024 };
+    let bytes = store.cas.read_budgeted(decision_ref, &mut budget).ok().flatten()?;
+    let decision = serde_json::from_slice::<shenko_types::subject::StepDecision>(&bytes).ok()?;
+    // Mirror outbox::content_kind + web/src/threads.ts:229-240:
+    // schema_version >= 6 classifies empty direct_input_ids as inspect_content (excluded from web chat),
+    // while legacy schema_version < 6 falls back to checking whether the step staged a web_ui message.
+    let is_web_reply = if decision.output.schema_version >= 6 {
+        !decision.output.direct_input_ids.is_empty()
+    } else if !decision.output.direct_input_ids.is_empty() {
+        true
+    } else {
+        step_took_web_ui_input(store, branch, step_id, through)
+    };
+    if !is_web_reply {
+        return None;
+    }
+    let text = decision.output.text.trim();
+    (!text.is_empty()).then(|| (Some(step_str.to_owned()), text.to_owned()))
+}
+
+fn step_took_web_ui_input(
+    store: &Store,
+    branch: EntityId,
+    step_id: EntityId,
+    through: i64,
+) -> bool {
+    store
+        .history_message_inputs(branch, step_id, through)
+        .ok()
+        .is_some_and(|inputs| {
+            inputs.iter().any(|raw| {
+                serde_json::from_str::<Value>(raw).ok().is_some_and(|v| {
+                    let Some(inbox) = v.get("inbox_event") else {
+                        return false;
+                    };
+                    inbox.get("source").and_then(Value::as_str)
+                        == Some(shenko_types::inbox::WEB_INPUT_SOURCE)
+                        && inbox
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .is_none_or(|k| k == "message")
+                })
+            })
+        })
 }
 
 fn is_channel_send_operation(operation: &str) -> bool {
@@ -3979,52 +4024,53 @@ mod tests {
         assert_eq!(cap_item["text"], "这是最新走势图");
         assert_eq!(cap_item["attachments"][0]["ref"], "blake3:deadbeef");
 
-        // 7) web_ui conversation includes committed visible assistant replies and skips retired/empty steps.
+        // 7) web_ui conversation includes committed web_content / legacy web-input replies,
+        // and excludes schema-6 inspect_content (empty direct_input_ids), legacy background thoughts, and uncommitted steps.
+        let web_in_id = EntityId::new();
+        let web_raw_id = EntityId::new();
         store.append_subject_raw_fact(
             &head,
-            EntityId::new(),
+            web_raw_id,
             "user",
-            &json!({ "v": 1, "text": "网页上的问题", "inbox_event": { "event_id": EntityId::new(), "source": "web_ui", "kind": "message", "payload": { "text": "网页上的问题" } } }),
+            &json!({ "v": 1, "text": "网页上的问题", "inbox_event": { "event_id": web_in_id, "source": "web_ui", "kind": "message", "payload": { "text": "网页上的问题" } } }),
         )?;
         let dummy_ref = store.cas.seal_object(b"{}", "application/json", "test", "raw", 1)?.object;
-        let web_decision = shenko_types::subject::StepDecision {
-            schema_version: 1,
-            step_id: step_for_stage.step_id,
-            output: shenko_types::output::ParsedOutput {
-                direct_input_ids: vec![],
+        let conn = rusqlite::Connection::open(dir.join("shenko.db"))?;
+        let make_decision = |step_id: EntityId, out_ver: u32, direct_ids: Vec<EntityId>, text: &str| -> Result<shenko_types::object::ObjectRef> {
+            let dec = shenko_types::subject::StepDecision {
                 schema_version: 1,
-                step_id: step_for_stage.step_id,
-                raw_ref: dummy_ref.clone(),
-                text: "这是提交到网页的可见答复".into(),
-                controls: vec![],
-            },
-            identity_intent: None,
-            input_plan_ref: dummy_ref,
-            model_result_ref: None,
-            applied_steering_refs: vec![],
-            event_dispositions: vec![],
-            delegated_task_intents: vec![],
-            child_dialogue_intents: vec![],
-            memory_intents: vec![],
-            policy_intents: vec![],
-            publication_intents: vec![],
-            pending_obligations: vec![],
-            unknown_acknowledgements: vec![],
-            attention_policy: None,
-            evidence_refs: vec![],
-            successor_step_id: EntityId::new(),
+                step_id,
+                output: shenko_types::output::ParsedOutput {
+                    direct_input_ids: direct_ids,
+                    schema_version: out_ver,
+                    step_id,
+                    raw_ref: dummy_ref.clone(),
+                    text: text.into(),
+                    controls: vec![],
+                },
+                identity_intent: None,
+                input_plan_ref: dummy_ref.clone(),
+                model_result_ref: None,
+                applied_steering_refs: vec![],
+                event_dispositions: vec![],
+                delegated_task_intents: vec![],
+                child_dialogue_intents: vec![],
+                memory_intents: vec![],
+                policy_intents: vec![],
+                publication_intents: vec![],
+                pending_obligations: vec![],
+                unknown_acknowledgements: vec![],
+                attention_policy: None,
+                evidence_refs: vec![],
+                successor_step_id: EntityId::new(),
+            };
+            Ok(store.cas.seal_object(&serde_json::to_vec(&dec)?, "application/json", "test", "StepDecision", 1)?.object)
         };
-        let decision_obj = store.cas.seal_object(
-            &serde_json::to_vec(&web_decision)?,
-            "application/json",
-            "test",
-            "StepDecision",
-            1,
-        )?.object;
+        // 7a) Schema-6 web_content reply (non-empty direct_input_ids) -> INCLUDED.
         let mut committed_step = step_for_stage.clone();
         committed_step.state = shenko_types::subject::SubjectStepState::Committed;
-        committed_step.decision_ref = Some(decision_obj);
-        rusqlite::Connection::open(dir.join("shenko.db"))?.execute(
+        committed_step.decision_ref = Some(make_decision(committed_step.step_id, 6, vec![web_in_id], "这是提交到网页的可见答复")?);
+        conn.execute(
             "UPDATE subject_steps SET state='committed', data=?1 WHERE step_id=?2",
             rusqlite::params![serde_json::to_string(&committed_step)?, committed_step.step_id.to_string()],
         )?;
@@ -4034,12 +4080,71 @@ mod tests {
             "assistant",
             &json!({ "v": 1, "text": "raw unparsed", "step_id": committed_step.step_id.to_string() }),
         )?;
+        // 7b) Schema-6 inspect_content (empty direct_input_ids, e.g. idle thought / external channel turn) -> EXCLUDED.
+        let mut inspect_step = step_for_stage.clone();
+        inspect_step.step_id = EntityId::new();
+        inspect_step.step_no = step_for_stage.step_no + 1;
+        inspect_step.state = shenko_types::subject::SubjectStepState::Committed;
+        inspect_step.decision_ref = Some(make_decision(inspect_step.step_id, 6, vec![], "后台巡检思考不应混入网页回复")?);
+        conn.execute(
+            "INSERT INTO subject_steps(step_id, branch_id, step_no, state, data, updated_commit_seq) VALUES (?1, ?2, ?3, 'committed', ?4, 1)",
+            rusqlite::params![inspect_step.step_id.to_string(), branch.to_string(), inspect_step.step_no as i64, serde_json::to_string(&inspect_step)?],
+        )?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "assistant",
+            &json!({ "v": 1, "text": "后台巡检思考不应混入网页回复", "step_id": inspect_step.step_id.to_string() }),
+        )?;
+        // 7c) Legacy schema-5 background step without web_ui input -> EXCLUDED.
+        let mut legacy_idle = step_for_stage.clone();
+        legacy_idle.step_id = EntityId::new();
+        legacy_idle.step_no = step_for_stage.step_no + 2;
+        legacy_idle.state = shenko_types::subject::SubjectStepState::Committed;
+        legacy_idle.decision_ref = Some(make_decision(legacy_idle.step_id, 5, vec![], "旧版本无网页输入的自言自语")?);
+        conn.execute(
+            "INSERT INTO subject_steps(step_id, branch_id, step_no, state, data, updated_commit_seq) VALUES (?1, ?2, ?3, 'committed', ?4, 1)",
+            rusqlite::params![legacy_idle.step_id.to_string(), branch.to_string(), legacy_idle.step_no as i64, serde_json::to_string(&legacy_idle)?],
+        )?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "assistant",
+            &json!({ "v": 1, "text": "旧版本无网页输入的自言自语", "step_id": legacy_idle.step_id.to_string() }),
+        )?;
+        // 7d) Legacy schema-5 step with staged web_ui input -> INCLUDED.
+        let mut legacy_reply = step_for_stage.clone();
+        legacy_reply.step_id = EntityId::new();
+        legacy_reply.step_no = step_for_stage.step_no + 3;
+        legacy_reply.state = shenko_types::subject::SubjectStepState::Committed;
+        legacy_reply.decision_ref = Some(make_decision(legacy_reply.step_id, 5, vec![], "旧版本带网页输入的兼容答复")?);
+        conn.execute(
+            "INSERT INTO subject_steps(step_id, branch_id, step_no, state, data, updated_commit_seq) VALUES (?1, ?2, ?3, 'committed', ?4, 1)",
+            rusqlite::params![legacy_reply.step_id.to_string(), branch.to_string(), legacy_reply.step_no as i64, serde_json::to_string(&legacy_reply)?],
+        )?;
+        let web_raw_seq: i64 = conn.query_row(
+            "SELECT seq FROM session_events WHERE event_id=?1",
+            rusqlite::params![web_raw_id.to_string()],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "INSERT INTO subject_raw_inputs(step_id, source_event_id, raw_event_id, session_id, seq, commit_seq) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+            rusqlite::params![legacy_reply.step_id.to_string(), web_in_id.to_string(), web_raw_id.to_string(), branch.to_string(), web_raw_seq],
+        )?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "assistant",
+            &json!({ "v": 1, "text": "raw legacy", "step_id": legacy_reply.step_id.to_string() }),
+        )?;
+        // 7e) Uncommitted / missing step -> EXCLUDED.
         store.append_subject_raw_fact(
             &head,
             EntityId::new(),
             "assistant",
             &json!({ "v": 1, "text": "不应泄露的未提交答复", "step_id": EntityId::new().to_string() }),
         )?;
+        drop(conn);
         let web_frozen = handler.freeze(
             json!({ "op": "conversation", "conversation_id": "web_ui", "include_outbound": true, "limit": 20 }),
             branch,
@@ -4048,12 +4153,15 @@ mod tests {
         let (web_res, web_out) = handler.query(&web_frozen)?;
         assert_eq!(web_out, OperationOutcome::Succeeded, "{web_res}");
         let web_items = web_res["items"].as_array().unwrap();
-        assert_eq!(web_items.len(), 2, "web_ui must interleave inbound prompt and committed visible reply: {web_res}");
+        assert_eq!(web_items.len(), 3, "web_ui must include inbound + schema-6 web_content + legacy web reply, excluding inspect_content/idle/uncommitted: {web_res}");
         assert_eq!(web_items[0]["direction"], "inbound");
         assert_eq!(web_items[0]["text"], "网页上的问题");
         assert_eq!(web_items[1]["direction"], "outbound");
         assert_eq!(web_items[1]["source"], "web_ui");
         assert_eq!(web_items[1]["text"], "这是提交到网页的可见答复");
+        assert_eq!(web_items[2]["direction"], "outbound");
+        assert_eq!(web_items[2]["source"], "web_ui");
+        assert_eq!(web_items[2]["text"], "旧版本带网页输入的兼容答复");
 
         let _ = std::fs::remove_dir_all(dir);
         history_conversation_quote_author_uses_structured_metadata_not_body_text()?;
