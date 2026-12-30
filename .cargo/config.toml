@@ -1,6 +1,0 @@
-[env]
-# SQLite only syncs the data of its files when it is told that the system can.
-# Otherwise every commit also waits for a journal commit of the file system,
-# which takes most of the time on a hard disk. SQLite's own build enables this
-# wherever it finds fdatasync.
-LIBSQLITE3_FLAGS = "-DHAVE_FDATASYNC=1"

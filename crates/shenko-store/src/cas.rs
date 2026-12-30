@@ -2087,7 +2087,7 @@ mod tests {
         let sealed = store.seal_object(b"first", "text/plain", "test", "Test", 1)?;
         let path = store.object_path(&sealed.object.digest)?;
         let (shard, parent) = (path.parent().unwrap().to_path_buf(), path.parent().unwrap().parent().unwrap().to_path_buf());
-        assert_eq!(store.unsettled_directories(&path), [shard.clone()], "this store synced the shard's own entry");
+        assert_eq!(store.unsettled_directories(&path), std::slice::from_ref(&shard), "this store synced the shard's own entry");
         let beside = parent.join("zz").join("object");
         fs::create_dir(beside.parent().unwrap())?;
         assert_eq!(store.unsettled_directories(&beside), [beside.parent().unwrap().to_path_buf(), parent.clone()],

@@ -44,6 +44,8 @@ jobs:
     timeout-minutes: 60
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/.ci/target/rust
+      # The same SQLite build as a release, see release.yml.
+      LIBSQLITE3_FLAGS: -DHAVE_FDATASYNC=1
     steps:
       - uses: actions/checkout@v4
         with:
