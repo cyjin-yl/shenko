@@ -439,8 +439,16 @@ impl Node {
     }
 
     fn read_admission_object(conn: &Connection, reference: &ObjectRef) -> Result<Vec<u8>> {
-        let bytes: Vec<u8> = conn.query_row("SELECT bytes FROM objects WHERE digest=?1", [&reference.digest.0], |row| row.get(0))
-            .with_context(|| format!("control admission object missing: {}", reference.digest))?;
+        let bytes: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT bytes FROM objects WHERE digest=?1",
+                [&reference.digest.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let bytes = bytes.ok_or_else(|| {
+            anyhow::anyhow!("control admission object missing: {}", reference.digest)
+        })?;
         ensure!(u64::try_from(bytes.len())? == reference.bytes && Digest::blake3(&bytes) == reference.digest,
             "invalid control admission object");
         Ok(bytes)

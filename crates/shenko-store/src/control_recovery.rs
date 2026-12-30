@@ -529,22 +529,27 @@ impl Store {
         if let Some(outcome) = self.settled_control_recovery(grant)? {
             return Ok(Some(outcome));
         }
-        // 由调用方读取排序日志的根对象，避免本地 CAS 副本掩盖日志证据损坏。
+        // 仅当接收端 CAS 已持有根对象时才能走快速路径；空 CAS 接收端需退回完整路径
+        // 从 Node 封存归档所需的闭包对象，避免导出认知归档时命中 missing_object。
+        if !self.cas.object_exists(&grant.admission.payload_ref.digest) {
+            return Ok(None);
+        }
+        // 由调用方核验排序日志的根对象，避免本地 CAS 副本掩盖日志证据损坏。
         let bytes = load_root()?;
         ensure!(bytes.len() as u64 == grant.admission.payload_ref.bytes
             && Digest::blake3(&bytes) == grant.admission.payload_ref.digest,
             "chosen control envelope differs from its identity");
         let envelope: AdmissionEnvelope = serde_json::from_slice(&bytes)?;
         envelope.validate_identity(&grant.admission)?;
-        // S1 的旧原计划仍可重放。原生动作没有冻结结果时不能重新执行。
-        if let Some(action) = envelope.replay_action()
-            && (matches!(action, ReplayAction::StepCommit) || envelope.action.get("transition_ref").is_some())
-        {
+        // 所有可重放动作种类（含无冻结结果的 native.claim）都走完整路径核验前驱。
+        if envelope.replay_action().is_some() {
             return Ok(None);
         }
-        let historical = self.load_subject(grant.admission.subject_id)?.0.branch_id != grant.admission.branch_id;
+        if !self.cas.object_exists(&envelope.predecessor_ref.digest) {
+            return Ok(None);
+        }
         self.retain_reconciliation_debt(grant, Some(&envelope), None,
-            if historical { "historical admission evidence unverifiable" } else { "selected-plan recovery unavailable" },
+            "selected-plan recovery unavailable",
             Some("full predecessor closure not read: no applicable replay path".into()))?;
         Ok(Some(ControlRecoveryOutcome::ReconciliationRequired))
     }

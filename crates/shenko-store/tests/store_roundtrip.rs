@@ -4064,19 +4064,120 @@ fn unreplayable_control_action_records_debt_without_reading_predecessor_closure(
         "detail": {"reason": "test"},
         "task_id": null,
     });
-    envelope["predecessor_ref"]["digest"] = serde_json::to_value(Digest::blake3(b"absent predecessor"))?;
-    // 模拟只有 Node 保有根对象且前驱不可读的冷启动。
+    // 仅 Node 持有闭包而接收端 CAS 缺少根对象时，快速路径必须退回完整路径封存闭包。
+    let unsealed_bytes = serde_json::to_vec(&envelope)?;
+    let mut node_only_grant = original.clone();
+    node_only_grant.admission.payload_ref.bytes = unsealed_bytes.len() as u64;
+    node_only_grant.admission.payload_ref.digest = Digest::blake3(&unsealed_bytes);
+    assert!(!source.cas.object_exists(&node_only_grant.admission.payload_ref.digest));
+    assert_eq!(
+        source.reconcile_unreplayable_control_admission(&node_only_grant, || Ok(unsealed_bytes))?,
+        None,
+    );
+    // 接收端 CAS 已持有根对象与前驱对象时，快速路径跳过完整前驱解析且归档无 missing_object。
+    let unparsed_pred = source.cas.seal_object(
+        b"{\"legacy_unparsed_snapshot\":true}",
+        "application/json",
+        "commit-authority",
+        "legacy-unparsed-predecessor",
+        1,
+    )?.object;
+    envelope["predecessor_ref"] = serde_json::to_value(&unparsed_pred)?;
     let bytes = serde_json::to_vec(&envelope)?;
+    let payload = source.cas.seal_object(
+        &bytes,
+        "application/json",
+        "commit-authority",
+        "commit-admission",
+        1,
+    )?.object;
     let mut grant = original;
-    grant.admission.payload_ref.bytes = bytes.len() as u64;
-    grant.admission.payload_ref.digest = Digest::blake3(&bytes);
-    assert!(!source.cas.object_exists(&grant.admission.payload_ref.digest));
+    grant.admission.payload_ref = payload;
     assert_eq!(
         source.reconcile_unreplayable_control_admission(&grant, || Ok(bytes))?,
         Some(ControlRecoveryOutcome::ReconciliationRequired),
     );
     assert_eq!(source.pending_control_reconciliations(agent)?.len(), 1);
     assert!(!source.control_admission_applied_here(&grant.admission)?);
+    let archive = source.export_cognition(&Default::default())?;
+    assert!(
+        archive.manifest.gaps.iter().all(|gap| gap.kind != "missing_object"),
+        "fast path left missing_object gaps: {:?}",
+        archive.manifest.gaps,
+    );
+    Ok(())
+}
+
+#[test]
+fn native_claim_without_transition_ref_checks_corrupt_predecessor() -> Result<()> {
+    use shenko_store::ControlRecoveryOutcome;
+    use shenko_types::{authority::CommitAdmissionObject, ids::BranchId};
+    let (_dir, source, agent) = initialized_subject();
+    let chosen = canonical_source(&source, agent, true)?;
+    let (head, first) = source.load_subject(agent)?;
+    let result = recorded_result(&source, &head, first)?;
+    let next = shenko_types::ids::EntityId::new();
+    let step = committed_candidate_with(&source, result, next, vec![publication_intent()]);
+    assert!(source.commit_step_and_advance_head(&step, &head, next).is_err());
+    let original = chosen.lock().clone().context("chosen S1")?;
+
+    let mut envelope: serde_json::Value = serde_json::from_slice(
+        &source.cas.read_object(&original.admission.payload_ref.digest)?,
+    )?;
+    let corrupt_pred_bytes = b"{\"schema_version\":99,\"corrupt\":true}".to_vec();
+    let corrupt_pred = source.cas.seal_object(
+        &corrupt_pred_bytes,
+        "application/json",
+        "commit-authority",
+        "control-predecessor",
+        1,
+    )?.object;
+    envelope["action"] = serde_json::json!({
+        "kind": "native.claim",
+        "task_id": head.subject_root_task_id,
+    });
+    envelope["predecessor_ref"] = serde_json::to_value(&corrupt_pred)?;
+    let env_bytes = serde_json::to_vec(&envelope)?;
+    let env_ref = source.cas.seal_object(
+        &env_bytes,
+        "application/json",
+        "commit-authority",
+        "commit-admission",
+        1,
+    )?.object;
+    let mut grant = original;
+    grant.admission.payload_ref = env_ref.clone();
+    let objects = vec![
+        CommitAdmissionObject { reference: env_ref, bytes: env_bytes.clone() },
+        CommitAdmissionObject { reference: corrupt_pred, bytes: corrupt_pred_bytes },
+    ];
+
+    // 活跃分支：无 transition_ref 的 native.claim 不得走快速路径跳过前驱校验，必须 fail-closed。
+    assert_eq!(
+        source.reconcile_unreplayable_control_admission(&grant, || Ok(env_bytes.clone()))?,
+        None,
+    );
+    assert!(source.recover_control_admission(&grant, &objects, true).is_err());
+    assert!(source.pending_control_reconciliations(agent)?.is_empty());
+
+    // 历史分支：同样不走快速路径，保留真实前驱损坏诊断。
+    source.fork_subject_branch(&head, BranchId(shenko_types::ids::EntityId::new().0), "historical claim test")?;
+    assert_eq!(
+        source.reconcile_unreplayable_control_admission(&grant, || Ok(env_bytes))?,
+        None,
+    );
+    assert_eq!(
+        source.recover_control_admission(&grant, &objects, false)?,
+        ControlRecoveryOutcome::ReconciliationRequired,
+    );
+    let debts = source.pending_control_reconciliations(agent)?;
+    assert_eq!(debts.len(), 1);
+    assert_eq!(debts[0].payload["reason"], "historical admission evidence unverifiable");
+    let err_msg = debts[0].payload["evidence_error"].as_str().unwrap_or_default();
+    assert!(
+        !err_msg.is_empty() && !err_msg.contains("full predecessor closure not read"),
+        "expected real predecessor corruption error, got: {err_msg}",
+    );
     Ok(())
 }
 

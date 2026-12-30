@@ -2003,3 +2003,233 @@ fn heartbeat_renews_while_s1_prepare_freezes_scoped_read() -> Result<()> {
     joined?;
     Ok(())
 }
+
+struct CommitThenAbortProvider {
+    inner: Arc<RuntimeAuthority>,
+    chosen: Mutex<Option<CommitAuthorityGrant>>,
+}
+
+impl CommitAuthorityProvider for CommitThenAbortProvider {
+    fn source_id(&self) -> &str { self.inner.source_id() }
+    fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+        let grant = self.inner.prepare(admission)?;
+        if let Some(grant) = grant {
+            *self.chosen.lock() = Some(grant);
+            return Err(ShenkoError::other("simulated crash after node commit before local apply"));
+        }
+        Ok(None)
+    }
+    fn acquire(&self, grant: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+        self.inner.acquire(grant)
+    }
+    fn acquire_installed(
+        &self,
+        grant: Option<&CommitAuthorityGrant>,
+        permit: shenko_types::installation::InstallationPermit,
+    ) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+        self.inner.acquire_installed(grant, permit)
+    }
+    fn action_unmaterialized(&self, grant: &CommitAuthorityGrant) {
+        self.inner.action_unmaterialized(grant);
+    }
+}
+
+#[test]
+fn empty_cas_receiver_recovers_node_only_unreplayable_closure_and_exports_archive() -> Result<()> {
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let (task, event) = pending(&store, agent, None)?;
+    store.admit_native_task(&task, &event)?;
+    let rt = runtime(&fixture.0, &store)?;
+    let before_digests: std::collections::HashSet<Digest> =
+        store.cas.object_digests()?.into_iter().collect();
+    let provider = Arc::new(CommitThenAbortProvider {
+        inner: rt,
+        chosen: Mutex::new(None),
+    });
+    store.attach_commit_authority(provider.clone())?;
+    assert!(store.park_native_task(task.task_id, task.record_revision, "handler_failed", "node-only closure", true).is_err());
+    let grant = provider.chosen.lock().clone().context("committed native.park grant")?;
+
+    // 清空接收端 CAS 中本次准入产生的所有对象，模拟仅 Node 持有完整闭包。
+    let mut removed = Vec::new();
+    for digest in store.cas.object_digests()? {
+        if !before_digests.contains(&digest) {
+            store.cas.remove_object(&digest)?;
+            removed.push(digest);
+        }
+    }
+    assert!(!removed.is_empty());
+    assert!(!store.cas.object_exists(&grant.admission.payload_ref.digest));
+
+    // 同时验证全新空 CAS 目录的接收端也能经完整路径封存全部闭包对象且无 missing_object。
+    let empty_cas_dir = fixture.0.join("empty-cas");
+    let empty_db = fixture.0.join("empty-receiver.db");
+    std::fs::copy(fixture.0.join("shenko.db"), &empty_db)?;
+    let empty_store = Arc::new(Store::open(empty_db, empty_cas_dir)?);
+    assert!(empty_store.cas.object_digests()?.is_empty());
+    let node = crate::node_sync::open_node(&fixture.0, &store)?;
+    assert_eq!(
+        empty_store.reconcile_unreplayable_control_admission(&grant, || {
+            node.admission_envelope(&grant.admission.payload_ref)
+        })?,
+        None,
+    );
+    let node_objects = node.admission_objects(&grant.admission.payload_ref)?;
+    assert_eq!(
+        empty_store.recover_control_admission(&grant, &node_objects, false)?,
+        shenko_store::ControlRecoveryOutcome::ReconciliationRequired,
+    );
+    for object in &node_objects {
+        assert!(empty_store.cas.object_exists(&object.reference.digest));
+    }
+
+    // 真实 RuntimeAuthority::recover_before_consumers() 恢复并完整导出认知归档。
+    let cancel = CancellationToken::new();
+    let recovered_rt = RuntimeAuthority::attach(&fixture.0, &store, cancel)?;
+    let _ = recovered_rt.recover_before_consumers()?;
+    let debts = store.pending_control_reconciliations(agent)?;
+    assert_eq!(debts.len(), 1);
+    for object in &node_objects {
+        assert!(
+            store.cas.object_exists(&object.reference.digest),
+            "receiver CAS must seal node object {}",
+            object.reference.digest,
+        );
+    }
+    let archive = store.export_cognition(&Default::default())?;
+    assert!(
+        archive.manifest.gaps.iter().all(|gap| gap.kind != "missing_object"),
+        "expected full archive without missing_object gaps, got: {:?}",
+        archive.manifest.gaps,
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_node_root_object_row_skips_historical_reopen_and_refuses_live_branch() -> Result<()> {
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let (task, event) = pending(&store, agent, None)?;
+    store.admit_native_task(&task, &event)?;
+    let grant = {
+        let rt = runtime(&fixture.0, &store)?;
+        let provider = Arc::new(CommitThenAbortProvider {
+            inner: rt,
+            chosen: Mutex::new(None),
+        });
+        store.attach_commit_authority(provider.clone())?;
+        assert!(
+            store
+                .park_native_task(
+                    task.task_id,
+                    task.record_revision,
+                    "handler_failed",
+                    "missing root row",
+                    true,
+                )
+                .is_err()
+        );
+        provider
+            .chosen
+            .lock()
+            .clone()
+            .context("committed native.park grant")?
+    };
+    drop(store);
+    let digest = grant.admission.payload_ref.digest.0.clone();
+
+    // 删除 Node 根对象行（触发 QueryReturnedNoRows，而非字节损坏），先保留原行用于建立真实新分支。
+    let node_conn = rusqlite::Connection::open(fixture.0.join("node").join("node.sqlite3"))?;
+    let original_bytes: Vec<u8> = node_conn.query_row(
+        "SELECT bytes FROM objects WHERE digest=?1",
+        [&digest],
+        |row| row.get(0),
+    )?;
+    assert_eq!(node_conn.execute("DELETE FROM objects WHERE digest=?1", [&digest])?, 1);
+
+    // 1. 活跃分支缺根对象行必须 fail-closed 拒绝启动。
+    {
+        let store = Arc::new(Store::open(fixture.0.join("shenko.db"), fixture.0.join("cas"))?);
+        let live_rt = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
+        let live_err = live_rt
+            .recover_before_consumers()
+            .err()
+            .context("live branch must refuse missing node root object row")?;
+        assert!(
+            live_err.to_string().contains("control admission object missing"),
+            "unexpected live branch error: {live_err:#}",
+        );
+        assert!(store.pending_control_reconciliations(agent)?.is_empty());
+    }
+
+    // 2. 恢复原行让主节点完成真实可用性分叉，随后清除旧债务与进度并再次删除根对象行，
+    //    使该准入成为历史分支且 Node 根对象缺行。
+    node_conn.execute(
+        "INSERT INTO objects(digest,bytes) VALUES(?1,?2)",
+        rusqlite::params![&digest, &original_bytes],
+    )?;
+    let initial_debt_id = {
+        let store = Arc::new(Store::open(fixture.0.join("shenko.db"), fixture.0.join("cas"))?);
+        let fork_rt = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
+        assert!(fork_rt.recover_before_consumers()?);
+        let initial_debts = store.pending_control_reconciliations(agent)?;
+        assert_eq!(initial_debts.len(), 1);
+        assert_ne!(store.load_subject(agent)?.0.branch_id, grant.admission.branch_id);
+        initial_debts[0].event_id
+    };
+    rusqlite::Connection::open(fixture.0.join("shenko.db"))?
+        .execute("DELETE FROM inbox_events WHERE event_id=?1", [initial_debt_id.to_string()])?;
+    {
+        let store = Arc::new(Store::open(fixture.0.join("shenko.db"), fixture.0.join("cas"))?);
+        store.record_control_recovery_progress(0, "control:reset-for-missing-row")?;
+    }
+    assert_eq!(node_conn.execute("DELETE FROM objects WHERE digest=?1", [&digest])?, 1);
+
+    let hist_debt_id = {
+        let store = Arc::new(Store::open(fixture.0.join("shenko.db"), fixture.0.join("cas"))?);
+        let hist_rt = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
+        assert!(!hist_rt.recover_before_consumers()?);
+        let debts = store.pending_control_reconciliations(agent)?;
+        assert_eq!(debts.len(), 1);
+        assert_eq!(debts[0].payload["reason"], "historical admission evidence unverifiable");
+        assert!(
+            debts[0].payload["evidence_error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("control admission object missing")),
+            "expected missing object error, got: {:?}",
+            debts[0].payload["evidence_error"],
+        );
+        assert!(debts[0].payload["predecessor_ref"].is_null());
+        assert!(debts[0].payload["predecessor_fingerprint"].is_null());
+        assert_eq!(
+            store.settled_control_recovery(&grant)?,
+            Some(shenko_store::ControlRecoveryOutcome::ReconciliationRequired),
+        );
+        // 重开后跳过，不再重复报错或写入第二条债务。
+        assert!(!hist_rt.recover_before_consumers()?);
+        assert_eq!(store.pending_control_reconciliations(agent)?.len(), 1);
+        debts[0].event_id
+    };
+
+    // 3. 真正的 SQLite 故障（如 objects 表损坏/缺失）在历史分支也必须继续 fail-closed。
+    rusqlite::Connection::open(fixture.0.join("shenko.db"))?
+        .execute("DELETE FROM inbox_events WHERE event_id=?1", [hist_debt_id.to_string()])?;
+    {
+        let store = Arc::new(Store::open(fixture.0.join("shenko.db"), fixture.0.join("cas"))?);
+        store.record_control_recovery_progress(0, "control:reset-for-sqlite-fault")?;
+    }
+    {
+        let store = Arc::new(Store::open(fixture.0.join("shenko.db"), fixture.0.join("cas"))?);
+        let fault_rt = RuntimeAuthority::attach(&fixture.0, &store, CancellationToken::new())?;
+        // 附着成功后再破坏 objects 表，确保故障发生在 read_admission_object 的 SQLite 查询阶段。
+        node_conn.execute("DROP TABLE objects", [])?;
+        let fault_err = fault_rt
+            .recover_before_consumers()
+            .err()
+            .context("real SQLite failure must still fail closed on historical branch")?;
+        assert!(
+            !fault_err.to_string().contains("control admission object missing"),
+            "real SQLite failure must not be misclassified as missing object row: {fault_err:#}",
+        );
+    }
+    Ok(())
+}
