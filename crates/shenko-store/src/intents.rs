@@ -220,9 +220,24 @@ impl Store {
         scope_id: EntityId,
         call_id: EntityId,
     ) -> Result<Option<SubjectCallEvidence>, shenko_types::error::ShenkoError> {
+        let mut found = self.subject_call_evidence_batch(scope_id, &[call_id])?;
+        Ok(found.remove(&call_id))
+    }
+
+    /// Batch form of [`Self::subject_call_evidence`]: one snapshot and one
+    /// statement for every requested call id. The branch lineage is resolved
+    /// at most once for the whole batch instead of once per call.
+    pub fn subject_call_evidence_batch(
+        &self,
+        scope_id: EntityId,
+        call_ids: &[EntityId],
+    ) -> Result<std::collections::HashMap<EntityId, SubjectCallEvidence>, shenko_types::error::ShenkoError> {
+        if call_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
         let conn = self.ledger.conn.lock();
-        let row = conn.query_row(
-            "SELECT i.kind, i.contract, i.state, i.result_ref,
+        let mut stmt = conn.prepare_cached(
+            "SELECT i.intent_id, i.kind, i.contract, i.state, i.result_ref,
                     s.branch_id, s.step_no,
                     (h.branch_id = s.branch_id),
                     json_extract(t.data,'$.state.status'),
@@ -252,69 +267,80 @@ impl Store {
              LEFT JOIN operations o ON o.operation_id=CASE WHEN i.kind='publication'
                  THEN i.intent_id ELSE json_extract(t.data,'$.memos.native_operation_id') END
              LEFT JOIN task_results r ON r.task_id=i.intent_id AND r.kind='native_child'
-             WHERE i.intent_id=?1",
-            params![call_id.to_string()],
-            |row| Ok((
+             WHERE i.intent_id IN (SELECT value FROM json_each(?1))",
+        ).map_err(crate::store::storage_error)?;
+        let ids = serde_json::to_string(&call_ids.iter().map(EntityId::to_string).collect::<Vec<_>>())
+            .map_err(crate::store::storage_error)?;
+        let rows = stmt.query_map(params![ids], |row| Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, Option<bool>>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<u64>>(8)?,
-                row.get::<_, Option<bool>>(9)?,
-                row.get::<_, bool>(10)?,
-                row.get::<_, Option<String>>(11)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, Option<bool>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<u64>>(9)?,
+                row.get::<_, Option<bool>>(10)?,
+                row.get::<_, bool>(11)?,
                 row.get::<_, Option<String>>(12)?,
                 row.get::<_, Option<String>>(13)?,
                 row.get::<_, Option<String>>(14)?,
                 row.get::<_, Option<String>>(15)?,
-                row.get::<_, bool>(16)?,
-            )),
-        ).optional().map_err(crate::store::storage_error)?;
-        let Some((
-            kind, contract, dispatch_state, result_ref,
-            step_branch_id, step_no, in_active_branch,
-            task_state, task_revision, task_aborted, has_any_operation,
-            latest_reconciliation_state, memory_state, operation, result, task_park,
-            has_open_operation,
-        )) = row else {
-            return Ok(None);
-        };
-        let step_branch_id: EntityId = step_branch_id.parse().map_err(crate::store::storage_error)?;
-        let step_no = u64::try_from(step_no).map_err(crate::store::storage_error)?;
-        let visible = if step_branch_id == scope_id {
-            true
-        } else {
-            self.branch_lineage(&conn, scope_id)?
-                .into_iter()
-                .any(|segment| {
+                row.get::<_, Option<String>>(16)?,
+                row.get::<_, bool>(17)?,
+            )))
+            .map_err(crate::store::storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(crate::store::storage_error)?;
+        drop(stmt);
+        let mut lineage = None;
+        let mut evidence = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let (
+                intent_id, kind, contract, dispatch_state, result_ref,
+                step_branch_id, step_no, in_active_branch,
+                task_state, task_revision, task_aborted, has_any_operation,
+                latest_reconciliation_state, memory_state, operation, result, task_park,
+                has_open_operation,
+            ) = row;
+            let intent_id: EntityId = intent_id.parse().map_err(crate::store::storage_error)?;
+            let step_branch_id: EntityId = step_branch_id.parse().map_err(crate::store::storage_error)?;
+            let step_no = u64::try_from(step_no).map_err(crate::store::storage_error)?;
+            let visible = if step_branch_id == scope_id {
+                true
+            } else {
+                if lineage.is_none() {
+                    lineage = Some(self.branch_lineage(&conn, scope_id)?);
+                }
+                lineage.as_ref().is_some_and(|segments| segments.iter().any(|segment| {
                     segment.branch_id == step_branch_id
                         && segment.max_step_no.is_none_or(|max| step_no <= max)
-                })
-        };
-        if !visible {
-            return Ok(None);
+                }))
+            };
+            if !visible {
+                continue;
+            }
+            evidence.insert(intent_id, SubjectCallEvidence {
+                kind,
+                contract,
+                dispatch_state,
+                result_ref,
+                task_state,
+                task_revision,
+                task_aborted: task_aborted.unwrap_or(false),
+                task_park,
+                has_any_operation,
+                has_open_operation,
+                in_active_branch: in_active_branch.unwrap_or(true),
+                latest_reconciliation_state,
+                memory_state,
+                operation: operation.map(|data| serde_json::from_str(&data)).transpose()?,
+                task_result: result.map(|data| serde_json::from_str(&data)).transpose()?,
+            });
         }
-        Ok(Some(SubjectCallEvidence {
-            kind,
-            contract,
-            dispatch_state,
-            result_ref,
-            task_state,
-            task_revision,
-            task_aborted: task_aborted.unwrap_or(false),
-            task_park,
-            has_any_operation,
-            has_open_operation,
-            in_active_branch: in_active_branch.unwrap_or(true),
-            latest_reconciliation_state,
-            memory_state,
-            operation: operation.map(|data| serde_json::from_str(&data)).transpose()?,
-            task_result: result.map(|data| serde_json::from_str(&data)).transpose()?,
-        }))
+        Ok(evidence)
     }
 
     /// Same SQL transaction as decision, dispositions, head and successor.

@@ -8486,3 +8486,168 @@ fn s1_rechecks_the_selected_installation_after_the_unlocked_seal() -> Result<()>
     assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1);
     Ok(())
 }
+
+/// The context projection must resolve call evidence and verbatim history in
+/// batches. A branch with many committed call/result events previously issued
+/// one `subject_call_evidence` statement (and one point `branch_history_event`)
+/// per event; cold-disk production saw 94 multi-second such queries in two
+/// minutes inside `subject.project_and_budget`.
+#[cfg(feature = "test-support")]
+#[test]
+fn history_projection_batches_call_evidence_and_point_reads() -> Result<()> {
+    use shenko_context_policy::{
+        CallStatus, CostReport, HistorySource, ItemKind, PolicyManifest, PreparedWindow, Projected,
+        StoreHistory, StoreWindowLog, WindowBase, WindowEntry, WindowLedger, estimate_tokens,
+    };
+    use shenko_store::test_support::with_sqlite_work_observation;
+    use shenko_types::ids::EntityId;
+
+    const INTENTS: usize = 8;
+    let (_dir, store, agent) = initialized_subject();
+    store.start_subject_dispatcher()?;
+    let (head, planned) = store.load_subject(agent)?;
+    let scope = EntityId(head.branch_id.0);
+    let publications: Vec<_> = (0..INTENTS).map(|_| publication_intent()).collect();
+    let result = recorded_result(&store, &head, planned)?;
+    let next = EntityId::new();
+    let step = committed_candidate_with(&store, result, next, publications.clone());
+    store.commit_step_and_advance_head(&step, &head, next)?;
+    // Commit the matching result rows so the branch has call and result facts.
+    let (head, _) = store.load_subject(agent)?;
+    for intent in &publications {
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_result",
+            &serde_json::json!({
+                "v": 1, "text": "done", "call_id": intent.intent_id.to_string(),
+                "tool": "publication", "args_ref": "fixture",
+                "intent_id": intent.intent_id.to_string(),
+            }),
+        )?;
+    }
+    let history = StoreHistory::new(store.clone(), scope, Arc::new(estimate_tokens));
+    let leaf = history.leaf_seq()?.context("branch has raw events")?;
+    let call_evidence = |sql: &str| sql.contains("FROM subject_intents i");
+    let point_history = |sql: &str| sql.contains("FROM session_events WHERE event_id");
+
+    // 1. Range projection reads every call's evidence in one statement.
+    let (projected, work) = with_sqlite_work_observation(&store, || history.read_range(0, leaf));
+    let projected = projected?;
+    let calls = projected.iter().filter(|item| matches!(item.kind,
+        ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. })).count();
+    assert_eq!(calls, INTENTS * 2, "every committed call and its result are projected");
+    let evidence_reads = work.iter().filter(|statement| call_evidence(&statement.sql)).count();
+    assert_eq!(evidence_reads, 1, "range projection must batch call evidence, saw {evidence_reads}");
+    for intent in &publications {
+        let status = projected.iter().find_map(|item| match &item.kind {
+            ItemKind::ToolCall { call_id, status, .. } if *call_id == intent.intent_id.to_string() => Some(*status),
+            _ => None,
+        }).context("publication call projected")?;
+        assert_eq!(status, CallStatus::Pending, "an unarmed ready publication is pending");
+    }
+
+    // 2. The execution index advances its call rows in one evidence statement.
+    let indexed = StoreHistory::new(store.clone(), scope, Arc::new(estimate_tokens));
+    let (indexed_items, work) = with_sqlite_work_observation(&store, || indexed.call_items(leaf));
+    let indexed_items = indexed_items?;
+    assert_eq!(indexed_items.len(), INTENTS * 2);
+    let evidence_reads = work.iter().filter(|statement| call_evidence(&statement.sql)).count();
+    assert_eq!(evidence_reads, 1, "call index must batch call evidence, saw {evidence_reads}");
+
+    // 3. Projecting a cut window resolves every verbatim entry in one history
+    //    batch and one evidence batch instead of one point read per entry.
+    let ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(store.clone(), scope)));
+    let genesis = ledger.current()?;
+    let entries: Vec<WindowEntry> = projected.iter()
+        .map(|item| WindowEntry::Verbatim { at: item.at, tokens: item.tokens })
+        .collect();
+    let window = ledger.commit(PreparedWindow {
+        base: WindowBase {
+            source_window: genesis.id,
+            leaf_seq: leaf,
+            model_generation: ledger.model_generation()?,
+            policy_epoch: 0,
+        },
+        policy: PolicyManifest { id: "fixture".into(), version: "1".into(), ..PolicyManifest::default() },
+        entries,
+        carried_calls: vec![],
+        derivatives: vec![],
+        cost: CostReport::default(),
+    }, &history)?;
+    let (visible, work) = with_sqlite_work_observation(&store, || ledger.project(&window, &history));
+    let visible = visible?;
+    assert_eq!(visible.iter().filter(|entry| matches!(entry, Projected::Event(_))).count(), projected.len());
+    let evidence_reads = work.iter().filter(|statement| call_evidence(&statement.sql)).count();
+    let point_reads = work.iter().filter(|statement| point_history(&statement.sql)).count();
+    assert_eq!(evidence_reads, 1, "window projection must batch call evidence, saw {evidence_reads}");
+    assert_eq!(point_reads, 1, "window projection must read verbatim history in one batch, saw {point_reads}");
+    Ok(())
+}
+
+/// Batch reads equal the per-item reads for the same branch, its ancestors and
+/// branches outside its lineage.
+#[test]
+fn batch_call_evidence_and_history_match_single_reads_across_forks() -> Result<()> {
+    use shenko_types::ids::{BranchId, EntityId};
+
+    let (_dir, store, agent) = initialized_subject();
+    store.start_subject_dispatcher()?;
+    let (head, planned) = store.load_subject(agent)?;
+    let parent_scope = EntityId(head.branch_id.0);
+    let parent_publications: Vec<_> = (0..3).map(|_| publication_intent()).collect();
+    let result = recorded_result(&store, &head, planned)?;
+    let next = EntityId::new();
+    let step = committed_candidate_with(&store, result, next, parent_publications.clone());
+    store.commit_step_and_advance_head(&step, &head, next)?;
+    let (parent_head, _) = store.load_subject(agent)?;
+    let parent_events = store.branch_history_range(parent_scope, 0, i64::MAX)?;
+    assert!(!parent_events.is_empty());
+
+    // Fork the parent prefix into a child branch and commit there.
+    let child_branch = BranchId(EntityId::new().0);
+    let child_scope = EntityId(child_branch.0);
+    store.fork_subject_branch(&parent_head, child_branch, "batch equivalence")?;
+    let (child_head, child_planned) = store.load_subject(agent)?;
+    let child_publication = publication_intent();
+    let result = recorded_result(&store, &child_head, child_planned)?;
+    let child_next = EntityId::new();
+    let child_step = committed_candidate_with(&store, result, child_next, vec![child_publication.clone()]);
+    store.commit_step_and_advance_head(&child_step, &child_head, child_next)?;
+    let child_events = store.branch_history_range(child_scope, 0, i64::MAX)?;
+    let child_event = child_events.iter().find(|event| event.session_id == child_scope)
+        .context("child committed its own raw event")?;
+
+    let unknown = EntityId::new();
+    for scope in [parent_scope, child_scope] {
+        let ids: Vec<EntityId> = parent_publications.iter().map(|intent| intent.intent_id)
+            .chain([child_publication.intent_id, unknown]).collect();
+        let batch = store.subject_call_evidence_batch(scope, &ids)?;
+        for id in &ids {
+            assert_eq!(
+                format!("{:?}", batch.get(id)),
+                format!("{:?}", store.subject_call_evidence(scope, *id)?.as_ref()),
+                "batch call evidence differs for {id} on {scope}",
+            );
+        }
+        assert_eq!(batch.contains_key(&child_publication.intent_id), scope == child_scope,
+            "a child intent is visible only on its own branch");
+        assert!(!batch.contains_key(&unknown));
+        assert_eq!(batch.len(), parent_publications.len() + usize::from(scope == child_scope));
+
+        let mut event_ids: Vec<EntityId> = parent_events.iter().map(|event| event.event_id).collect();
+        event_ids.push(child_event.event_id);
+        event_ids.push(unknown);
+        let events = store.branch_history_events(scope, &event_ids)?;
+        for id in &event_ids {
+            assert_eq!(
+                events.get(id),
+                store.branch_history_event(scope, *id)?.as_ref(),
+                "batch history differs for {id} on {scope}",
+            );
+        }
+        assert_eq!(events.contains_key(&child_event.event_id), scope == child_scope);
+        assert_eq!(events.len(), parent_events.len() + usize::from(scope == child_scope));
+    }
+    Ok(())
+}

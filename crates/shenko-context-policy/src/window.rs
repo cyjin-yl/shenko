@@ -73,11 +73,16 @@ fn identities<'a>(
     derivatives: &'a [Derivative],
     history: &dyn HistorySource,
 ) -> Result<Vec<Option<InputIdentity<'a>>>, StorageError> {
+    let ids: Vec<EntityId> = entries.iter().filter_map(|entry| match entry {
+        WindowEntry::Verbatim { at, .. } => Some(at.event_id),
+        _ => None,
+    }).collect();
+    let mut resolved = history.read_events(&ids)?.into_iter();
     entries
         .iter()
         .map(|entry| match entry {
             WindowEntry::Verbatim { at, tokens } => {
-                let item = history.read_event(at.event_id)?
+                let item = resolved.next().flatten()
                     .filter(|item| item.at == *at)
                     .ok_or_else(|| StorageError(format!("raw event {} is missing for prefix identity", at.event_id)))?;
                 let status = match item.kind {
@@ -776,9 +781,16 @@ impl CommittedWindow {
             return Ok(crate::registry::raw_items(history)?.into_iter().map(Projected::Event).collect());
         }
         let entries = self.effective_entries(history, baseline)?;
+        // One batch resolves every verbatim entry against the same snapshot.
+        let ids: Vec<EntityId> = entries.iter().filter_map(|entry| match entry {
+            WindowEntry::Verbatim { at, .. } => Some(at.event_id),
+            _ => None,
+        }).collect();
+        let mut resolved = history.read_events(&ids)?.into_iter();
         entries.into_iter().map(|entry| match entry {
-                WindowEntry::Verbatim { at, .. } => history
-                    .read_event(at.event_id)?
+                WindowEntry::Verbatim { at, .. } => resolved
+                    .next()
+                    .flatten()
                     .filter(|item| item.at == at)
                     .map(Projected::Event)
                     .ok_or_else(|| StorageError(format!("raw event {} at seq {} is missing", at.event_id, at.seq))),

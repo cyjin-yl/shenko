@@ -303,6 +303,12 @@ pub trait HistorySource: Send + Sync {
     /// Items with `from <= seq <= to`, in order.
     fn read_range(&self, from: u64, to: u64) -> Result<Vec<HistoryItem>, StorageError>;
     fn read_event(&self, event_id: EntityId) -> Result<Option<HistoryItem>, StorageError>;
+    /// Items for several event ids in one call, aligned with `event_ids`
+    /// (`None` where the id is not visible). The default keeps the per-event
+    /// reads; durable adapters resolve the whole set in one snapshot.
+    fn read_events(&self, event_ids: &[EntityId]) -> Result<Vec<Option<HistoryItem>>, StorageError> {
+        event_ids.iter().map(|id| self.read_event(*id)).collect()
+    }
     fn leaf_seq(&self) -> Result<Option<u64>, StorageError>;
     /// Call metadata through a fixed raw boundary. Text/tokens are not used
     /// here: durable adapters may maintain an incremental execution index.

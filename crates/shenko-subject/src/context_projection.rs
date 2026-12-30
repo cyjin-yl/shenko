@@ -960,6 +960,15 @@ impl HistorySource for BoundedHistory<'_> {
             .read_event(id)?
             .filter(|item| self.leaf.is_some_and(|leaf| item.at.seq <= leaf)))
     }
+
+    fn read_events(&self, ids: &[EntityId]) -> Result<Vec<Option<HistoryItem>>, StorageError> {
+        Ok(self
+            .history
+            .read_events(ids)?
+            .into_iter()
+            .map(|item| item.filter(|item| self.leaf.is_some_and(|leaf| item.at.seq <= leaf)))
+            .collect())
+    }
 }
 
 fn storage_message(error: impl std::fmt::Display) -> StorageError {
@@ -1026,6 +1035,13 @@ impl HistorySource for RecordingHistory<'_> {
         }
         Ok(item)
     }
+    fn read_events(&self, ids: &[EntityId]) -> Result<Vec<Option<HistoryItem>>, StorageError> {
+        let items = self.history.read_events(ids)?;
+        for item in items.iter().flatten() {
+            self.observe(item)?;
+        }
+        Ok(items)
+    }
 }
 
 /// Adoption uses the worker's execution baseline for the prepared prefix.
@@ -1080,6 +1096,13 @@ impl HistorySource for AdoptionHistory<'_, '_> {
             self.restore(item)?;
         }
         Ok(item)
+    }
+    fn read_events(&self, ids: &[EntityId]) -> Result<Vec<Option<HistoryItem>>, StorageError> {
+        let mut items = self.history.read_events(ids)?;
+        for item in items.iter_mut().flatten() {
+            self.restore(item)?;
+        }
+        Ok(items)
     }
 }
 

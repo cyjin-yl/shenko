@@ -62,13 +62,23 @@ impl NativeMessages {
                 turns.entry(request).or_default().assistant = Some((i, item));
             }
         }
+        // Original calls missing from the projected window are resolved in
+        // one batch instead of one point read per receipt.
+        let raw_ids: Vec<EntityId> = turns.values()
+            .flat_map(|turn| turn.results.keys()
+                .filter(|id| !turn.calls.contains_key(id))
+                .map(|id| EntityId::derived("shenko.native-call-fact.v1", id.0.as_bytes())))
+            .collect();
+        let mut resolved: HashMap<EntityId, Option<HistoryItem>> = raw_ids.iter().copied()
+            .zip(history.read_events(&raw_ids).map_err(super::storage)?)
+            .collect();
         for (_, mut turn) in turns {
             if turn.results.is_empty() && turn.calls.is_empty() { continue; }
             // 经窗口裁剪后，首次呈现的真实回执仍须连回该分支、该窗口内的原调用。
             for (&id, (_, result)) in &turn.results {
                 if let std::collections::hash_map::Entry::Vacant(entry) = turn.calls.entry(id) {
                     let raw_id = EntityId::derived("shenko.native-call-fact.v1", id.0.as_bytes());
-                    let call = history.read_event(raw_id).map_err(super::storage)?
+                    let call = resolved.remove(&raw_id).flatten()
                         .filter(|call| call.at.seq < result.at.seq && matches!(call.kind, ItemKind::ToolCall { .. }))
                         .ok_or_else(|| ShenkoError::conflict("tool receipt has no original call in this branch"))?;
                     entry.insert(call);

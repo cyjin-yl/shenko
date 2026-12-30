@@ -683,6 +683,49 @@ impl Store {
         Ok(event)
     }
 
+    /// Batch form of [`Self::branch_history_event`]: one snapshot, one
+    /// statement and one ancestry walk for every requested id. Only events
+    /// visible in `branch` are returned.
+    pub fn branch_history_events(&self, branch: EntityId, event_ids: &[EntityId])
+        -> Result<HashMap<EntityId, StoredSessionEvent>, ShenkoError>
+    {
+        if event_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let mut conn = self.ledger.conn.lock();
+        let tx = conn.transaction().map_err(storage_error)?;
+        let ids = serde_json::to_string(&event_ids.iter().map(EntityId::to_string).collect::<Vec<_>>())
+            .map_err(storage_error)?;
+        let mut stmt = tx.prepare_cached(&format!(
+            "SELECT {} FROM session_events WHERE event_id IN (SELECT value FROM json_each(?1))",
+            crate::session_events::COLUMNS,
+        )).map_err(storage_error)?;
+        let rows = stmt.query_map([ids], crate::session_events::row).map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>().map_err(storage_error)?;
+        drop(stmt);
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            events.push(crate::session_events::parse_row(row)?);
+        }
+        let Some((first, last)) = events.iter().map(|event| event.seq).min()
+            .zip(events.iter().map(|event| event.seq).max())
+        else {
+            tx.commit().map_err(storage_error)?;
+            return Ok(HashMap::new());
+        };
+        let segments = self.history_segments(&tx, branch, first, last)?;
+        let mut visible = HashMap::with_capacity(events.len());
+        for event in events {
+            if segments.iter().any(|(scope, lower, upper)|
+                *scope == event.session_id && *lower <= event.seq && event.seq <= *upper)
+            {
+                visible.insert(event.event_id, event);
+            }
+        }
+        tx.commit().map_err(storage_error)?;
+        Ok(visible)
+    }
+
     /// Select only original call/result rows over the frozen ancestral prefix
     /// and this branch's suffix. The limit applies globally across segments;
     /// payloads and original evidence scopes remain uninterpreted and intact.

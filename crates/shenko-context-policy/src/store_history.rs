@@ -56,6 +56,20 @@ struct Payload {
     inbox_event: Option<serde_json::Value>,
 }
 
+/// Execution evidence resolved once for a batch of raw events: the subject
+/// intent facts and the native decision receipts are read in one statement
+/// each instead of one per event.
+#[derive(Default)]
+struct CallFacts {
+    evidence: HashMap<EntityId, shenko_store::intents::SubjectCallEvidence>,
+    receipts: HashMap<EntityId, StoredSessionEvent>,
+}
+
+fn item_payload(data: &str) -> Payload {
+    serde_json::from_str::<Payload>(data)
+        .unwrap_or_else(|_| Payload { text: data.to_owned(), ..Payload::default() })
+}
+
 /// Highest session event payload version this reader interprets.
 pub const PAYLOAD_VERSION: u32 = 1;
 
@@ -267,9 +281,13 @@ impl StoreHistory {
         for binding in changed {
             crate::preparation::check_preparation()?;
             let sequences = index.by_binding.get(&binding).cloned().unwrap_or_default();
+            // One evidence read for every refreshed call of this binding.
+            let payloads: Vec<&Payload> = sequences.iter().filter_map(|seq|
+                index.calls.get(seq).map(|call| &call.payload)).collect();
+            let facts = self.call_facts(&payloads)?;
             for seq in sequences {
                 if let Some(call) = index.calls.get_mut(&seq) {
-                    let (current, op_id, task_kind) = self.call_status(call.scope, &call.payload)?;
+                    let (current, op_id, task_kind) = self.call_status_with(call.scope, &call.payload, &facts)?;
                     if let Some(fact) = &mut call.item.native_tool { fact.task_kind = task_kind; }
                     call.item.operation_id = op_id;
                     match &mut call.item.kind {
@@ -292,12 +310,16 @@ impl StoreHistory {
             let page = self.store.branch_history_call_page(self.session_id,
                 i64::try_from(from).map_err(storage)?, i64::try_from(through).map_err(storage)?, 512)
                 .map_err(storage)?;
-            for event in page.events {
+            // Resolve execution facts for the whole page in one batch.
+            let page_payloads: Vec<Payload> = page.events.iter()
+                .map(|event| item_payload(&event.data)).collect();
+            let facts = self.call_facts(&page_payloads.iter().collect::<Vec<_>>())?;
+            for (event, item_payload) in page.events.into_iter().zip(page_payloads) {
                 #[cfg(test)]
                 { index.call_rows_scanned += 1; }
                 let mut payload = serde_json::from_str::<Payload>(&event.data).unwrap_or_default();
                 let scope = event.session_id;
-                let mut item = self.item(event)?;
+                let mut item = self.item_with(event, item_payload, &facts)?;
                 if !matches!(item.kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. }) { continue; }
                 payload.text = String::new();
                 payload.evidence = None;
@@ -329,7 +351,28 @@ impl StoreHistory {
     }
 
 
-    fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<(CallStatus, Option<String>, Option<String>), StorageError> {
+    /// Resolve the subject intent facts and native decision receipts a set of
+    /// payloads needs in one batch each, instead of one statement per event.
+    fn call_facts(&self, payloads: &[&Payload]) -> Result<CallFacts, StorageError> {
+        let mut intents = BTreeSet::new();
+        let mut receipts = BTreeSet::new();
+        for payload in payloads {
+            if let Some(id) = payload.intent_id.as_deref().and_then(|id| id.parse::<EntityId>().ok()) {
+                intents.insert(id);
+            }
+            if let Some(exchange) = &payload.native_exchange {
+                receipts.insert(EntityId::derived("shenko.native-decision-result.v1", exchange.action_id.0.as_bytes()));
+            }
+        }
+        let intents: Vec<EntityId> = intents.into_iter().collect();
+        let receipts: Vec<EntityId> = receipts.into_iter().collect();
+        Ok(CallFacts {
+            evidence: self.store.subject_call_evidence_batch(self.session_id, &intents).map_err(storage)?,
+            receipts: self.store.branch_history_events(self.session_id, &receipts).map_err(storage)?,
+        })
+    }
+
+    fn call_status_with(&self, scope: EntityId, payload: &Payload, facts: &CallFacts) -> Result<(CallStatus, Option<String>, Option<String>), StorageError> {
         let op_id_of = |facts: &shenko_store::intents::SubjectCallEvidence| {
             facts
                 .operation
@@ -347,7 +390,7 @@ impl StoreHistory {
         if let Some(exchange) = &payload.native_exchange {
             // S1 同事务生成的决定回执有独立身份。分支视图在 fork 处截断。
             let id = EntityId::derived("shenko.native-decision-result.v1", exchange.action_id.0.as_bytes());
-            if let Some(receipt) = self.store.branch_history_event(self.session_id, id).map_err(storage)? {
+            if let Some(receipt) = facts.receipts.get(&id) {
                 let result: Payload = serde_json::from_str(&receipt.data).map_err(storage)?;
                 if receipt.session_id == scope && receipt.event_type == "tool_result" && result.native_exchange.as_ref() == Some(exchange)
                     && result.call_id == payload.call_id && result.tool == payload.tool && result.intent_id == payload.intent_id
@@ -357,9 +400,9 @@ impl StoreHistory {
                     }
                     if evidence["status"].as_str() == Some("unknown") {
                         if let Some(id) = payload.intent_id.as_deref().and_then(|s| s.parse::<EntityId>().ok())
-                            && let Some(facts) = self.store.subject_call_evidence(self.session_id, id).map_err(storage)?
+                            && let Some(known) = facts.evidence.get(&id)
                         {
-                            return Ok(resolution(id, &facts));
+                            return Ok(resolution(id, known));
                         }
                         return Ok((CallStatus::Unknown, payload.operation_id.clone(), None));
                     }
@@ -369,10 +412,10 @@ impl StoreHistory {
         }
         Ok(match payload.intent_id.as_deref() {
             Some(id) => match id.parse::<EntityId>() {
-                Ok(id) => self.store.subject_call_evidence(self.session_id, id).map_err(storage)?
+                Ok(id) => facts.evidence.get(&id)
                     .map_or_else(
                         || (CallStatus::Unknown, payload.operation_id.clone(), None),
-                        |facts| resolution(id, &facts),
+                        |known| resolution(id, known),
                     ),
                 Err(_) => (CallStatus::Unknown, payload.operation_id.clone(), None),
             },
@@ -447,6 +490,12 @@ impl StoreHistory {
 
     fn item(&self, event: StoredSessionEvent) -> Result<HistoryItem, StorageError> {
         crate::preparation::check_preparation()?;
+        let payload = item_payload(&event.data);
+        let facts = self.call_facts(&[&payload])?;
+        self.item_with(event, payload, &facts)
+    }
+
+    fn item_with(&self, event: StoredSessionEvent, payload: Payload, facts: &CallFacts) -> Result<HistoryItem, StorageError> {
         let seq = u64::try_from(event.seq)
             .map_err(|_| StorageError(format!("event {} has negative seq", event.event_id)))?;
         let readable_in_full = event.readable_in_full();
@@ -466,8 +515,6 @@ impl StoreHistory {
                 tokens,
             });
         }
-        let payload = serde_json::from_str::<Payload>(&event.data)
-            .unwrap_or_else(|_| Payload { text: event.data.clone(), ..Payload::default() });
         // A newer payload shape is not guessed at with this reader: keep the
         // raw data verbatim under a versioned Other kind.
         if let Some(v) = payload.v.filter(|v| *v > PAYLOAD_VERSION) {
@@ -482,7 +529,7 @@ impl StoreHistory {
                 text: event.data,
             });
         }
-        let (call_status, operation_id, task_kind) = self.call_status(event.session_id, &payload)?;
+        let (call_status, operation_id, task_kind) = self.call_status_with(event.session_id, &payload, facts)?;
         let native_tool = if let Some(exchange) = payload.native_exchange {
             let id = payload.call_id.as_deref().ok_or_else(|| storage("native call lacks provider id"))?;
             let name = payload.tool.as_deref().ok_or_else(|| storage("native call lacks tool name"))?;
@@ -786,11 +833,13 @@ impl HistorySource for StoreHistory {
         crate::preparation::check_preparation()?;
         let to = i64::try_from(to).unwrap_or(i64::MAX);
         let from = i64::try_from(from).map_err(storage)?;
-        self.store
+        let events = self.store
             .branch_history_range(self.session_id, from, to)
-            .map_err(storage)?
-            .into_iter()
-            .map(|event| self.item(event))
+            .map_err(storage)?;
+        let payloads: Vec<Payload> = events.iter().map(|event| item_payload(&event.data)).collect();
+        let facts = self.call_facts(&payloads.iter().collect::<Vec<_>>())?;
+        events.into_iter().zip(payloads)
+            .map(|(event, payload)| self.item_with(event, payload, &facts))
             .collect()
     }
 
@@ -801,6 +850,25 @@ impl HistorySource for StoreHistory {
             .map_err(storage)?
             .map(|event| self.item(event))
             .transpose()
+    }
+
+    fn read_events(&self, event_ids: &[EntityId]) -> Result<Vec<Option<HistoryItem>>, StorageError> {
+        if event_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut events = self.store
+            .branch_history_events(self.session_id, event_ids)
+            .map_err(storage)?;
+        let mut payloads = HashMap::with_capacity(events.len());
+        for (id, event) in &events {
+            payloads.insert(*id, item_payload(&event.data));
+        }
+        let facts = self.call_facts(&payloads.values().collect::<Vec<_>>())?;
+        event_ids.iter().map(|id| {
+            let Some(event) = events.remove(id) else { return Ok::<_, StorageError>(None); };
+            let payload = payloads.remove(id).ok_or_else(|| storage("batch history payload missing"))?;
+            Ok(Some(self.item_with(event, payload, &facts)?))
+        }).collect()
     }
 
     fn call_items(&self, through: u64) -> Result<Vec<HistoryItem>, StorageError> {
