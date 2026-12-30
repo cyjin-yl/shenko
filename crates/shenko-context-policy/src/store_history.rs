@@ -596,6 +596,14 @@ impl StoreHistory {
         } else { None };
         let assistant_request = (event.event_type == "assistant").then_some(payload.request_id).flatten();
         let pair_id = native_tool.as_ref().map(|fact| fact.exchange.action_id.to_string()).or(payload.call_id);
+        // Resolve the recorded reasoning before `kind` moves `event.role` in
+        // its Other arm. `event_type == "assistant"` is exactly when `kind`
+        // becomes `ItemKind::Assistant { cancelled: false }`.
+        let reasoning = if self.native_reasoning && event.event_type == "assistant" {
+            self.reasoning_for(&event, &payload.text, facts).map_err(storage)?
+        } else {
+            None
+        };
         let kind = match (event.event_type.as_str(), pair_id) {
             ("system", _) => ItemKind::System,
             ("user", _) => ItemKind::User,
@@ -613,11 +621,6 @@ impl StoreHistory {
         let operation_id = matches!(kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. })
             .then_some(operation_id)
             .flatten();
-        let reasoning = if self.native_reasoning && matches!(kind, ItemKind::Assistant { cancelled: false }) {
-            self.reasoning_for(&event, &payload.text, facts).map_err(storage)?
-        } else {
-            None
-        };
         let text = match (&kind, &native_tool, payload.evidence) {
             (ItemKind::Other { .. }, _, _) => event.data,
             (ItemKind::ToolResult { .. }, Some(_), Some(receipt)) => receipt.to_string(),
