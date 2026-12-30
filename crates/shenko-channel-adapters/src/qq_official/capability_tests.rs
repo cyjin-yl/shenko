@@ -84,7 +84,7 @@ fn a_retract_without_anything_to_retract_is_refused() {
 fn a_retract_older_than_the_platform_window_is_refused_with_its_reason() {
     let plugin = plugin();
     QqOfficialChannel::remember_own_at(
-        &plugin.own_cache(),
+        plugin.own_cache(),
         chrono::Duration::minutes(30),
         "conversation-old",
         "message-3-min",
@@ -108,7 +108,7 @@ fn a_retract_older_than_the_platform_window_is_refused_with_its_reason() {
 fn a_retract_carries_the_audience_of_the_message_it_retracts() {
     let plugin = plugin();
     QqOfficialChannel::remember_own(
-        &plugin.own_cache(),
+        plugin.own_cache(),
         chrono::Duration::minutes(5),
         "conversation-2",
         "message-3",
@@ -132,7 +132,7 @@ fn a_retract_carries_the_audience_of_the_message_it_retracts() {
 fn a_message_outside_the_platform_window_is_not_addressable() {
     let plugin = plugin();
     QqOfficialChannel::remember_own(
-        &plugin.own_cache(),
+        plugin.own_cache(),
         chrono::Duration::minutes(5),
         "conversation-3",
         "message-old",
@@ -141,7 +141,7 @@ fn a_message_outside_the_platform_window_is_not_addressable() {
     );
     // The window passed.
     QqOfficialChannel::remember_own(
-        &plugin.own_cache(),
+        plugin.own_cache(),
         chrono::Duration::minutes(5),
         "conversation-4",
         "message-4",

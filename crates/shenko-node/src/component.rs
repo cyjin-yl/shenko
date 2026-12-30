@@ -527,6 +527,19 @@ fn renewal_commit_busy_timeout(deadline: Instant) -> Result<Duration> {
     Ok(left.saturating_sub(RENEWAL_DEADLINE_MARGIN).min(RENEWAL_COMMIT_BUSY_CAP))
 }
 
+/// One committed renewal, and whether its transaction saw no other voter.
+#[derive(Debug, Clone, Copy)]
+pub struct ComponentRenewal {
+    pub observed: Instant,
+    pub sole_voter: bool,
+}
+
+fn sole_voter(conn: &Connection) -> Result<bool> {
+    let node = Node::stored_node_id(conn)?;
+    Ok(Node::committed_config(conn)?.is_some_and(|config|
+        config.voters().into_iter().map(Some).eq([node])))
+}
+
 fn write_observation(
     tx: &rusqlite::Transaction<'_>,
     runtime_id: EntityId,
@@ -557,6 +570,26 @@ impl Node {
         Ok(observed)
     }
 
+    /// Whether the committed configuration names only this node. Then no other
+    /// node can select a successor when the observation expires, so its owner
+    /// may renew late.
+    pub fn is_sole_voter(&self) -> Result<bool> {
+        sole_voter(&self.conn)
+    }
+
+    /// The same question on a connection of its own, for an owner whose own
+    /// connection is still inside a late renewal. It needs no installation
+    /// permit, so contention over the permit cannot hide a changed membership.
+    pub fn sole_voter_check(&self) -> Result<impl Fn() -> Result<bool> + Clone + Send + 'static> {
+        let path = std::path::PathBuf::from(self.conn.path().context("the Node database has no file")?);
+        Ok(move || {
+            let conn = Connection::open_with_flags(&path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+            conn.busy_timeout(Duration::from_millis(250))?;
+            sole_voter(&conn)
+        })
+    }
+
     /// 复用登记连接，每次仍须重新取得安装许可并在写事务内核实所有者。
     /// 由宿主提供同步计时器，Node 无需依赖 Store。
     pub fn refresh_component_runtime<P>(
@@ -565,7 +598,7 @@ impl Node {
         candidate: Option<ComponentCandidate>,
         deadline: Instant,
         phase: impl Fn(&'static str) -> P,
-    ) -> Result<Instant> {
+    ) -> Result<ComponentRenewal> {
         let wait_until = (Instant::now() + renewal_wait(deadline)?).min(deadline);
         let permit = {
             let _phase = phase("node.renew.permit");
@@ -575,7 +608,7 @@ impl Node {
                 None => None,
             }
         };
-        let result: Result<Instant> = (|| {
+        let result: Result<ComponentRenewal> = (|| {
             let tx = {
                 let _phase = phase("node.renew.begin");
                 self.conn.busy_timeout(renewal_wait(deadline)?)?;
@@ -588,8 +621,9 @@ impl Node {
                 .transpose()?;
             let original = original.filter(|old| old.runtime_id == runtime_id)
                 .ok_or_else(|| ComponentUnavailable("runtime observation was superseded".into()))?;
+            let sole_voter = sole_voter(&tx)?;
             let age = chrono::Utc::now().signed_duration_since(original.observed_at);
-            available(age.to_std().is_ok_and(|age| age < COMPONENT_RENEWAL_WINDOW),
+            available(age.to_std().is_ok_and(|age| age < COMPONENT_RENEWAL_WINDOW) || sole_voter,
                 "runtime observation renewal window elapsed")?;
             renewal_wait(deadline)?;
             let observed = write_observation(&tx, runtime_id, candidate)?;
@@ -598,12 +632,12 @@ impl Node {
             tx.busy_timeout(renewal_commit_busy_timeout(deadline)?)?;
             tx.commit().context("commit runtime observation renewal")?;
             renewal_wait(deadline)?;
-            Ok(observed)
+            Ok(ComponentRenewal { observed, sole_voter })
         })();
         let restored = self.conn.busy_timeout(crate::NODE_BUSY_TIMEOUT);
-        let observed = result?;
+        let renewal = result?;
         restored?;
-        Ok(observed)
+        Ok(renewal)
     }
 
     /// Expiry is only local candidate evidence. It is NOT an authority lease

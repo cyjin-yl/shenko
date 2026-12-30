@@ -310,6 +310,9 @@ impl EndpointBinding {
         );
         if let Some(ucp) = &report.ucp {
             excluded.push(checked_url(&ucp.source.url, &options)?);
+            if let Some(well_known) = &report.ucp_discovery_source {
+                excluded.push(checked_url(&well_known.url, &options)?);
+            }
             if let Some(services) = ucp
                 .metadata
                 .pointer("/ucp/services")
@@ -703,7 +706,11 @@ impl RequestSigner {
                 "UCP/Web Bot Auth interoperability requires the published JWK kid to be its RFC 7638 thumbprint"
             );
         }
-        let agent_value = structured_string(&self.jwks_uri)?;
+        // The published JWKS is a static JWK Set, so the member declares
+        // type=jwks_uri; without it Web Bot Auth resolves the member as
+        // type=directory and looks for a signed directory at that origin. RFC
+        // 9421 §2.1.2 canonicalizes a covered member with its parameters.
+        let agent_value = format!("{};type=jwks_uri", structured_string(&self.jwks_uri)?);
         insert(
             request,
             "signature-agent",

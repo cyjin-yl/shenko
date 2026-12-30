@@ -87,8 +87,7 @@ async fn join_stopped_selection(selection: tokio::task::JoinHandle<Result<Select
 // Count permit queueing once. If SQLite is also busy, cap the backoff
 // at half the time left, subject to the minimum retry interval. Bound
 // fast failures to the permit cadence even when SQLITE_LOCKED is immediate.
-fn renewal_wake(observed: Instant, attempted: Instant, finished: Instant, contention: Option<&anyhow::Error>) -> Instant {
-    let deadline = observed + COMPONENT_RENEWAL_WINDOW;
+fn renewal_wake(observed: Instant, deadline: Instant, attempted: Instant, finished: Instant, contention: Option<&anyhow::Error>) -> Instant {
     let retry = attempted + Duration::from_millis(100);
     let wake = match contention {
         None => observed + Duration::from_secs(5),
@@ -101,9 +100,45 @@ fn renewal_wake(observed: Instant, attempted: Instant, finished: Instant, conten
     wake.min(deadline)
 }
 
+/// The time one renewal of a sole voter may take before it counts as failed.
+const UNHURRIED: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Returns when the runtime must stop: its observation expired and another
+/// voter may choose a successor. A node without other voters has nobody to
+/// make room for, so a slow disk may delay its renewal but must not end the
+/// subject. The renewal reports what it saw; once it is late, a separate read
+/// notices a changed membership even while the renewal itself cannot proceed.
+async fn renewal_expired(
+    mut renewed: tokio::sync::watch::Receiver<(Instant, bool)>,
+    sole_voter: impl Fn() -> Result<bool> + Clone + Send + 'static,
+) {
+    loop {
+        let (observed, alone) = *renewed.borrow_and_update();
+        tokio::select! {
+            _changed = renewed.changed() => {
+                if _changed.is_err() { return; }
+                continue;
+            }
+            _ = tokio::time::sleep_until((observed + COMPONENT_RENEWAL_WINDOW).into()) => {}
+        }
+        if !alone { return; }
+        // The read may stall as well. A renewal that succeeds meanwhile starts
+        // a new window, and its answer replaces this one.
+        let answer = tokio::select! {
+            biased;
+            _ = renewed.changed() => continue,
+            _answer = tokio::task::spawn_blocking(sole_voter.clone()) => _answer,
+        };
+        // An unreadable database is no evidence of another voter.
+        if matches!(answer, Ok(Ok(false))) { return; }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
 fn spawn_heartbeat(
     mut node: Node,
     mut observed: Instant,
+    mut alone: bool,
     runtime_id: EntityId,
     stop: CancellationToken,
     runtime: CancellationToken,
@@ -115,9 +150,12 @@ fn spawn_heartbeat(
     let diagnostics = tracing::dispatcher::get_default(Clone::clone);
     let renew = async move {
         let mut next_warning = observed;
+        let (renewals, renewed) = tokio::sync::watch::channel((observed, alone));
+        let expired = renewal_expired(renewed, node.sole_voter_check()?);
+        tokio::pin!(expired);
         while !stop.is_cancelled() {
-            let deadline = observed + COMPONENT_RENEWAL_WINDOW;
             let attempted = Instant::now();
+            let deadline = if alone { attempted + UNHURRIED } else { observed + COMPONENT_RENEWAL_WINDOW };
             ensure!(attempted < deadline, "runtime observation renewal deadline elapsed");
             let candidate = candidate.clone();
             let mut task = tokio::task::spawn_blocking(move || {
@@ -128,22 +166,25 @@ fn spawn_heartbeat(
                 (node, result)
             });
             // 阻塞池排队和文件系统停顿也计入预算。到期先停止运行，再收回原任务及其错误。
-            let joined = match tokio::time::timeout_at(deadline.into(), &mut task).await {
-                Ok(joined) => joined,
-                Err(_) => {
+            let (joined, late) = tokio::select! {
+                biased;
+                _joined = &mut task => (_joined, !alone && Instant::now() >= deadline),
+                _ = &mut expired => {
                     runtime.cancel();
-                    task.await
+                    (task.await, true)
                 }
             };
             let (connection, renewal) = joined.context("runtime observation task failed")?;
             node = connection;
             let contention = match renewal {
-                Ok(at) => {
-                    ensure!(Instant::now() < deadline, "runtime observation renewal completed too late");
-                    observed = at;
+                Ok(renewal) => {
+                    ensure!(!late, "runtime observation renewal completed too late");
+                    observed = renewal.observed;
+                    alone = renewal.sole_voter;
+                    renewals.send_replace((observed, alone));
                     None
                 }
-                Err(error) if shenko_node::node_contention(&error) && Instant::now() < deadline => {
+                Err(error) if shenko_node::node_contention(&error) && !late => {
                     if Instant::now() >= next_warning {
                         // A stalled stderr must not consume the renewal deadline.
                         let since_renewal_ms = observed.elapsed().as_millis();
@@ -159,16 +200,19 @@ fn spawn_heartbeat(
                 Err(error) => return Err(error.context("runtime observation could not be renewed")),
             };
             let now = Instant::now();
-            let wake = renewal_wake(observed, attempted, now, contention.as_ref());
+            let wake = renewal_wake(observed, deadline, attempted, now, contention.as_ref());
+            let mut late = false;
             if wake > now {
                 tokio::select! {
                     _ = stop.cancelled() => break,
+                    _ = &mut expired => late = true,
                     _ = tokio::time::sleep_until(wake.into()) => {},
                 }
             }
-            if let Some(error) = contention && Instant::now() >= deadline {
+            if let Some(error) = contention && (late || Instant::now() >= deadline) {
                 return Err(error.context("runtime observation could not be renewed before deadline"));
             }
+            ensure!(!late, "runtime observation renewal deadline elapsed");
         }
         Ok(())
     };
@@ -177,7 +221,7 @@ fn spawn_heartbeat(
     // the one in-flight SQLite call. Never detach that call on timeout.
     let observer = tokio::task::spawn_blocking(move || {
         let result = tokio::runtime::Builder::new_current_thread()
-            .enable_time().max_blocking_threads(1).thread_name("shenko-renew-io")
+            .enable_time().max_blocking_threads(4).thread_name("shenko-renew-io")
             .build()?.block_on(renew);
         drop(stop_runtime_on_exit);
         match &result {
@@ -208,7 +252,7 @@ pub async fn establish_runtime(
     let configured = profile.configured;
     let candidate = configured.then(|| eligibility.read().candidate(runtime_id, &profile_digest, None)).flatten();
     let initially_eligible = candidate.is_some();
-    let (node, observed) = tokio::task::spawn_blocking({
+    let (node, observed, alone) = tokio::task::spawn_blocking({
         let data_dir = data_dir.to_owned();
         let store = Arc::clone(store);
         let candidate = candidate.clone();
@@ -217,14 +261,16 @@ pub async fn establish_runtime(
             // replication worker can open this Node. Recovery-only startup
             // must not leave first initialization to competing consumers.
             let mut node = shenko_store::timing::measure("node.observation.open", || open_node(&data_dir, &store))?;
+            // Read before the observation starts to age.
+            let alone = node.is_sole_voter()?;
             let observed = node.advertise_component_runtime(runtime_id, candidate)?;
-            Ok::<_, anyhow::Error>((node, observed))
+            Ok::<_, anyhow::Error>((node, observed, alone))
         }
     })
     .await??;
     let heartbeat_cancel = cancel.child_token();
     let stop_heartbeat = heartbeat_cancel.clone().drop_guard();
-    let heartbeat = spawn_heartbeat(node, observed, runtime_id, heartbeat_cancel.clone(), cancel.clone(), move || {
+    let heartbeat = spawn_heartbeat(node, observed, alone, runtime_id, heartbeat_cancel.clone(), cancel.clone(), move || {
         configured.then(|| eligibility.read().candidate(runtime_id, &profile_digest, None)).flatten()
     });
     if !initially_eligible {

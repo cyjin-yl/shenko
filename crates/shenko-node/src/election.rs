@@ -636,7 +636,8 @@ pub(crate) fn state_number(conn: &Connection, key: &str) -> Result<u64> {
 
 pub(crate) fn set_state<T: Serialize>(tx: &Transaction<'_>, key: &str, value: &T) -> Result<()> {
     tx.execute(
-        "INSERT INTO node_election_state(k,v) VALUES(?1,?2) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+        "INSERT INTO node_election_state(k,v) VALUES(?1,?2)
+         ON CONFLICT(k) DO UPDATE SET v=excluded.v WHERE node_election_state.v <> excluded.v",
         params![key, text(value)?],
     )?;
     Ok(())
@@ -3345,6 +3346,30 @@ mod tests {
         })
         .unwrap();
         node
+    }
+
+    #[test]
+    fn identical_ballot_state_skips_updates_but_a_new_vote_survives_reopen() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("node");
+        let mut node = node(&path);
+        let proposer = node_id(&node);
+        let tx = node.conn.transaction()?;
+        set_state(&tx, "term", &"1")?;
+        set_state(&tx, "voted_for", &Some(proposer))?;
+        let before = tx.total_changes();
+        set_state(&tx, "term", &"1")?;
+        set_state(&tx, "voted_for", &Some(proposer))?;
+        assert_eq!(tx.total_changes(), before);
+        let next = EntityId::new();
+        set_state(&tx, "term", &"2")?;
+        set_state(&tx, "voted_for", &Some(next))?;
+        tx.commit()?;
+        drop(node);
+        let reopened = Node::open(&path)?;
+        assert_eq!(state_number(&reopened.conn, "term")?, 2);
+        assert_eq!(get_state(&reopened.conn, "voted_for")?, Some(Some(next)));
+        Ok(())
     }
 
     fn node_id(node: &Node) -> EntityId {

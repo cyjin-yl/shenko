@@ -629,6 +629,7 @@ pub(crate) fn local_table(name: &str) -> bool {
             | "local_installation_provisioning"
             | "local_model_health"
             | "local_ended_inferences"
+            | "local_boundary_notices"
             | "stream_packs"
             | "stream_pack_messages"
             | "cognition_stamp_counter"
@@ -1168,6 +1169,23 @@ fn scoped_read_ranges(
 /// transaction proves the read snapshot and the write snapshot are identical.
 fn read_data_version(conn: &Connection) -> Result<i64, ShenkoError> {
     conn.query_row("PRAGMA data_version", [], |row| row.get(0)).map_err(storage_error)
+}
+
+/// Compared on the *same writer connection*, inside each IMMEDIATE transaction.
+/// External commits move data_version; writes through this connection move
+/// total_changes. Track schema_version too: same-connection DDL need not change
+/// any rows. Rolled-back or unrelated activity may conservatively demand a retry.
+#[derive(PartialEq)]
+struct S1SealWitness { data_version: i64, total_changes: u64, schema_version: i64 }
+
+impl S1SealWitness {
+    fn read(conn: &Connection) -> Result<Self, ShenkoError> {
+        Ok(Self {
+            data_version: read_data_version(conn)?,
+            total_changes: conn.total_changes(),
+            schema_version: conn.query_row("PRAGMA schema_version", [], |r| r.get(0)).map_err(storage_error)?,
+        })
+    }
 }
 
 /// Stream the range of one typed scope. The predicate is a closed constant of
@@ -1873,7 +1891,14 @@ impl Store {
         // compute the ranges inside the write transaction instead.
         let path = self.db_path.as_os_str();
         let prefetch = self.capabilities.wal_mode && !path.is_empty() && path != ":memory:";
-        let attempts = if prefetch { 4u32 } else { 1u32 };
+        // A writer that races sealing invalidates the candidate, even on a
+        // single-connection Store. Never publish a stale prepared result.
+        let attempts = 4u32;
+        enum Capture {
+            Retry,
+            Existing(Box<PreparedTransition>),
+            Frozen(Box<RowTransition>, S1SealWitness),
+        }
         for attempt in 1..=attempts {
             let prefetched = if prefetch {
                 let mut reader = self.open_scoped_reader()?;
@@ -1889,13 +1914,12 @@ impl Store {
             } else {
                 None
             };
-            let authority = self.reserve_authority()?.with_read_conditions(
+            let mut authority = self.reserve_authority()?.with_read_conditions(
                 position.expected_tasks.clone(),
                 position.expected_steps.clone(),
             );
-            // `None` means the write transaction saw a newer commit than the
-            // frozen read snapshot and the attempt must retry.
-            let outcome = authority.with_mutation(&self.ledger, || -> Result<Option<PreparedTransition>, ShenkoError> {
+            // Read-set or ledger changes invalidate the unchosen plan.
+            let capture = authority.with_mutation(&self.ledger, || -> Result<Capture, ShenkoError> {
                 let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
                 let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
                 authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
@@ -1903,8 +1927,8 @@ impl Store {
                     Some((reader, _, _, witness)) => read_data_version(reader)? != *witness,
                     None => true,
                 };
-                if stale && attempt < attempts { return Ok(None); }
-                if let Some(prepared) = prepared_transition_at(&tx, action_id, &input_digest)? { return Ok(Some(prepared)); }
+                if prefetch && stale && attempt < attempts { return Ok(Capture::Retry); }
+                if let Some(prepared) = prepared_transition_at(&tx, action_id, &input_digest)? { return Ok(Capture::Existing(Box::new(prepared))); }
                 // A stale snapshot on the final attempt recomputes its scopes
                 // and ranges inside this write transaction (the pre-snapshot
                 // fast path stays the normal case).
@@ -1918,9 +1942,25 @@ impl Store {
                     let receipt = self.apply_step_commit_tx(&tx, step, head, next, commit)?;
                     Ok((receipt.updated, ()))
                 })?;
-                let result_commit = transition.result_commit;
-                let bytes = sealed_image_bytes(&transition)?;
-                let transition_ref = self.cas.seal_object(&bytes, "application/json", "commit-authority", CODEC, transition.schema_version)?.object;
+                // The evaluation has been rolled back to its savepoint. Capture
+                // both kinds of writer on this exact connection before dropping
+                // BEGIN IMMEDIATE: data_version witnesses external commits;
+                // total_changes witnesses our own shared writer connection.
+                let witness = S1SealWitness::read(&tx)?;
+                tx.rollback().map_err(storage_error)?;
+                Ok(Capture::Frozen(Box::new(transition), witness))
+            }, |error| matches!(error, ShenkoError::Storage(_)))?;
+            let (transition, witness) = match capture {
+                Capture::Retry => continue,
+                Capture::Existing(prepared) => return Ok(*prepared),
+                Capture::Frozen(transition, witness) => (transition, witness),
+            };
+            let result_commit = transition.result_commit;
+            // No Store mutex, transaction, Node reservation or installation
+            // permit spans the seals; only the shared CAS publication lease
+            // survives. Resume in the original lock order, with full checks.
+            let (transition_ref, payload_ref) = authority.seal_unordered_s1(&self.ledger, || {
+                let transition_ref = self.cas.seal_object(&sealed_image_bytes(transition.as_ref())?, "application/json", "commit-authority", CODEC, transition.schema_version)?.object;
                 let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
                     "schema_version":1,"kind":"store.control_admission","head":head,
                     "source_ledger_id":self.ledger.ledger_id(),"predecessor_ref":predecessor_ref,
@@ -1929,6 +1969,14 @@ impl Store {
                     "action":{"kind":"subject.step_commit","step":step,"expected_head":head,
                         "next_step_id":next,"transition_ref":transition_ref},
                 }))?, "application/json", "commit-authority", "commit-admission", 1)?.object;
+                Ok((transition_ref, payload_ref))
+            })?;
+            let outcome = authority.with_mutation(&self.ledger, || -> Result<Option<PreparedTransition>, ShenkoError> {
+                let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
+                let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
+                authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
+                if let Some(prepared) = prepared_transition_at(&tx, action_id, &input_digest)? { return Ok(Some(prepared)); }
+                if S1SealWitness::read(&tx)? != witness { return Ok(None); }
                 let admission = CommitAdmission { schema_version:1, subject_id:head.agent_id, branch_id:head.branch_id.clone(),
                     conflict_key:position.key.clone(), conflict_aliases:position.aliases.clone(), required_unconsumed:position.reads.clone(),
                     action_id, expected_parent:Some(head.committed_at), expected_head_revision:Some(head.record_revision),
@@ -1981,7 +2029,7 @@ impl Store {
         let descriptors: Vec<String> = {
             let conn = self.ledger.conn.lock();
             let mut statement = conn
-                .prepare("SELECT admission FROM control_prepared_transitions ORDER BY rowid")
+                .prepare(UNAPPLIED_PREPARATIONS)
                 .map_err(storage_error)?;
             let mut descriptors = Vec::new();
             for row in statement.query_map([], |row| row.get(0)).map_err(storage_error)? {
@@ -2302,6 +2350,13 @@ impl Store {
     }
 }
 
+/// Preparations stay after their action is applied, so most rows are history.
+/// Both tables are matched through their action indexes: a restart must not
+/// read the whole history from a cold disk to find the few open rows.
+pub(crate) const UNAPPLIED_PREPARATIONS: &str = "SELECT admission FROM control_prepared_transitions WHERE rowid IN (
+    SELECT p.rowid FROM control_prepared_transitions p WHERE NOT EXISTS(
+        SELECT 1 FROM control_materializations m WHERE m.action_id=p.action_id)) ORDER BY rowid";
+
 pub(crate) fn prepared_transition_at(
     conn: &Connection,
     action: EntityId,
@@ -2553,7 +2608,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path().join("upgrade.db"), dir.path().join("cas"))?;
         let conn = store.ledger.conn.lock();
-        conn.execute_batch("DROP INDEX inbox_authority_bound; DROP INDEX operations_unresolved")?;
+        conn.execute_batch("DROP INDEX inbox_authority_bound; DROP INDEX operations_unresolved;
+            DROP INDEX tasks_generation_yield")?;
         let agent = EntityId::new();
         conn.execute("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
             INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
@@ -2567,7 +2623,7 @@ mod tests {
         crate::migrations::run_migrations(&conn)?;
         assert_ne!(physical, schema_fingerprint(&conn)?);
         let after = layouts(&conn)?;
-        for name in ["inbox_events", "operations"] {
+        for name in ["inbox_events", "operations", "tasks"] {
             assert_eq!(before[name], after[name]);
         }
         // Exercise the actual bound query. Scanning all 4096 sibling receipts

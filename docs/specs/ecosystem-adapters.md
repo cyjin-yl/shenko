@@ -465,6 +465,10 @@ shenko compat disable compat.poppy
 才使用 HTTPS origin。网络故障、错误 issuer、无效 JSON 不伪装成无账号服务。选择的
 1.x 文档对应请求版本 `1.0`，旧版兼容 `0.4`；版本文档须同 origin、不可重定向且身份一致。
 公司声明 UCP 时读取同 origin 的 `/.well-known/ucp`，保留来源、时间、摘要和原始声明。
+该 profile 的 `ucp.version` 不是已实现版本时，按 UCP 版本选择读取它以
+`ucp.supported_versions` 声明的同 origin 版本文档：不得重定向，`ucp.version` 须等于
+所选键，且不再含 `supported_versions`；well-known 观察与选定文档的来源都保留。商家不
+提供已实现版本时不把未知版本当作兼容，只保留 well-known 观察，由协商拒绝。
 
 发现请求匿名，不带 Session、token、cookie，不使用环境代理或自动重试。每次连接前检查
 并固定 DNS，CLI/native 默认拒绝私网和非标准端口。发现单请求上限 12 秒、总时限 60 秒、
@@ -474,6 +478,8 @@ shenko compat disable compat.poppy
 连接保留每公司稳定的 opaque pairwise user ID 和 Session 身份。请求在最终 method、URL、
 Authorization、DPoP、UCP metadata 与幂等键确定后签名：短期委托密钥生成每请求新鲜的
 `Poppy-Session`，有 token 时绑定 `ath`，操作者密钥补齐 HTTP Message Signature。
+操作者签名的 `Signature-Agent` 成员声明 `type=jwks_uri` 并随成员值一起进入签名基串
+（RFC 9421 §2.1.2）；不声明时 Web Bot Auth 按 `directory` 解析，读不到已发布的 JWK Set。
 普通 Session 不授予账号访问。非浏览器网页 GET 始终不带账号 token；浏览器使用自己的
 商家 cookie。OAuth 端点使用 `private_key_jwt`，其 audience 是精确 issuer，不带 Poppy
 Session/version/extensions 头。

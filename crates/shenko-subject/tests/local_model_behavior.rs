@@ -2558,6 +2558,7 @@ async fn runtime_hygiene_ab_comparison() {
     let pub_summary = shenko_store::OutboundPublicationSummary {
         confirmed: vec![shenko_store::OutboundPublicationRecord {
             intent_id: EntityId::new(),
+            operation_id: None,
             channel: "qq".into(),
             account: "qq:10000".into(),
             target_kind: "group".into(),
@@ -2567,6 +2568,8 @@ async fn runtime_hygiene_ab_comparison() {
             has_image: false,
             status: shenko_store::OutboundPublicationStatus::Confirmed,
             timestamp: Some(now - chrono::Duration::seconds(35)),
+            provider_message_id: None,
+            diagnostic: None,
         }],
         unknown: vec![],
         total_unknown_observed: 0,
@@ -2831,4 +2834,614 @@ async fn runtime_hygiene_ab_comparison() {
     write_evidence(&evidence, "SHENKO_RUNTIME_HYGIENE_EVIDENCE");
     let _ = std::fs::remove_dir_all(&dir);
     assert!(gate_ok, "enabled runtime hygiene variants must reach min_rate {min_rate}");
+}
+
+/// Real-model A/B behavioral verification for PR #806 (QQ Official retract,
+/// post-compaction hygiene ID exposure, deterministic 4xx refusal, and
+/// diagnostic-equipped Unknown receipts).
+///
+/// Gated behind `SHENKO_BEHAVIOR_QQ_RETRACT=1` and `SHENKO_LOCAL_MODEL_URL`.
+#[tokio::test(flavor = "current_thread")]
+async fn qq_retract_and_unknown_diagnostic_ab_comparison() {
+    if std::env::var("SHENKO_BEHAVIOR_QQ_RETRACT").ok().as_deref() != Some("1") {
+        return;
+    }
+    let Some((base_url, model, samples, min_rate)) = behavior_config() else {
+        return;
+    };
+
+    use shenko_channel_adapters::qq_official::QqOfficialConfig;
+    use shenko_channel_adapters::qq_official::events::{
+        QQ_OFFICIAL_CHANNEL_ID, QQ_OFFICIAL_KIND_GROUP, QQ_OFFICIAL_SOURCE,
+    };
+    use shenko_channel_adapters::{AdapterDeps, Adapters};
+    use shenko_types::channel::{
+        ChannelPlugin, ChannelRegistry, ConfirmedOutboundLookup, ConfirmedOutboundMessage,
+        OutboundLookupError,
+    };
+
+    const GROUP_OPENID: &str = "A7DE841309BF462D925FC8B0E6974381";
+    const FULL_MID: &str = "ROBOT1.0_AcC6FK6.ozchTTP.fSNqdMWSEKSV89YeF5QnZNGplKRWtvzCCAfvUywsMA4aISNnvxwhxvG.VwLT68YPL6-wYA!!";
+    const CONFIRMED_OP_STR: &str = "6b326343-7bae-914d-77a2-5e871a6f1afc";
+    const CONFIRMED_HASH: &str = "4ce760c4";
+    const BAD_TRUNCATED_MID: &str =
+        "ROBOT1.0_AcC6FK6.ozchTTP.fSNqdMWSEKSV89YeF5QnZNGplKRWtvzCCAfvUywsMA4aISNkvX";
+
+    let confirmed_op_id: EntityId = CONFIRMED_OP_STR.parse().expect("valid confirmed op UUID");
+
+    struct FixtureLookup(ConfirmedOutboundMessage);
+    impl ConfirmedOutboundLookup for FixtureLookup {
+        fn resolve_confirmed_outbound(
+            &self,
+            channel: &str,
+            account: &str,
+            operation_id_or_prefix: Option<&str>,
+            message_hash: Option<&str>,
+            target_kind: Option<&str>,
+            target_id: Option<&str>,
+        ) -> Result<ConfirmedOutboundMessage, OutboundLookupError> {
+            let m = &self.0;
+            if m.channel != channel || (!account.is_empty() && m.account != account) {
+                return Err(OutboundLookupError::NotFound("无匹配账号记录".into()));
+            }
+            if target_kind.is_some_and(|k| m.target_kind != k)
+                || target_id.is_some_and(|id| m.target_id != id)
+            {
+                return Err(OutboundLookupError::NotFound("受众不匹配".into()));
+            }
+            let op_ok = operation_id_or_prefix.is_none_or(|q| {
+                m.operation_id
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .starts_with(&q.to_ascii_lowercase())
+            });
+            let hash_ok = message_hash.is_none_or(|h| {
+                m.content_hash
+                    .to_ascii_lowercase()
+                    .starts_with(&h.to_ascii_lowercase())
+            });
+            if op_ok && hash_ok {
+                Ok(m.clone())
+            } else {
+                Err(OutboundLookupError::NotFound("未找到匹配记录".into()))
+            }
+        }
+    }
+
+    let provider = LocalModelProvider::new(base_url.clone(), model.clone());
+    let binding = provider.binding();
+    let identity = IdentityService::new(Arc::new(DefaultIdentityPolicy));
+    let system_prompt = behavior_system_prompt(&identity);
+    let prompt_digest = Digest::blake3(system_prompt.as_bytes());
+    let dir = std::env::temp_dir().join(format!("shenko-qq-retract-ab-{}", EntityId::new()));
+    let dir_disabled = dir.join("disabled");
+    let dir_enabled = dir.join("enabled");
+    std::fs::create_dir_all(&dir_disabled).expect("create disabled dir");
+    std::fs::create_dir_all(&dir_enabled).expect("create enabled dir");
+    let store = Store::open(dir.join("store.db"), dir.join("cas")).expect("open store");
+    let source = behavior_source();
+    let now = chrono::Utc::now();
+
+    let confirmed_record = ConfirmedOutboundMessage {
+        operation_id: confirmed_op_id,
+        channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+        account: "qq:10000".into(),
+        target_kind: QQ_OFFICIAL_KIND_GROUP.into(),
+        target_id: GROUP_OPENID.into(),
+        content_hash: CONFIRMED_HASH.into(),
+        provider_message_id: FULL_MID.into(),
+        timestamp: Some(now - chrono::Duration::seconds(45)),
+    };
+
+    let mut cfg_disabled = QqOfficialConfig::new("10000", "");
+    cfg_disabled.app_secret = None;
+    let mut cfg_enabled = QqOfficialConfig::new("10000", "");
+    cfg_enabled.app_secret = None;
+
+    let disabled_adapters = Adapters::build(AdapterDeps {
+        data_dir: dir_disabled,
+        qq: Some(Arc::new(cfg_disabled)),
+        ..Default::default()
+    })
+    .expect("build disabled QQ adapter");
+    let enabled_adapters = Adapters::build(
+        AdapterDeps {
+            data_dir: dir_enabled,
+            qq: Some(Arc::new(cfg_enabled)),
+            ..Default::default()
+        }
+        .with_outbound_lookup(Arc::new(FixtureLookup(confirmed_record))),
+    )
+    .expect("build enabled QQ adapter");
+
+    let inbound_retract_request = serde_json::json!({
+        "op": 0,
+        "t": "GROUP_AT_MESSAGE_CREATE",
+        "d": {
+            "id": "in-retract-req-1",
+            "group_openid": GROUP_OPENID,
+            "author": {
+                "member_openid": "E832C63F84B0481191AD5147BBEE0786",
+                "username": "群主"
+            },
+            "content": "你刚才发错群的那条测试汇报请立刻撤回！"
+        }
+    });
+    for adapters in [&disabled_adapters, &enabled_adapters] {
+        let qq = adapters.qq.as_ref().expect("qq plugin");
+        let env = qq
+            .classify(QQ_OFFICIAL_SOURCE, &inbound_retract_request)
+            .expect("classify inbound group message");
+        adapters.ingress()[0]
+            .record(QQ_OFFICIAL_SOURCE, &env, &inbound_retract_request)
+            .expect("record inbound group message");
+    }
+
+    let mut disabled_channels = ChannelRegistry::new();
+    disabled_adapters
+        .register(&mut disabled_channels)
+        .expect("register disabled channels");
+    let mut enabled_channels = ChannelRegistry::new();
+    enabled_adapters
+        .register(&mut enabled_channels)
+        .expect("register enabled channels");
+
+    let disabled_tools = catalog_for(&disabled_channels, None, vec![]).expect("disabled tools");
+    let enabled_tools = catalog_for(&enabled_channels, None, vec![]).expect("enabled tools");
+    let staged_retract_req =
+        staged_message_text(&inbound_retract_request, QQ_OFFICIAL_SOURCE, &enabled_channels);
+
+    // 1. Post-compaction publication-hygiene: legacy (no provider_message_id / operation_id) vs fixed.
+    let disabled_pub_contrib = shenko_subject::outbound_publications_text(
+        now,
+        &shenko_store::OutboundPublicationSummary {
+            confirmed: vec![shenko_store::OutboundPublicationRecord {
+                intent_id: confirmed_op_id,
+                operation_id: None,
+                channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                account: "qq:10000".into(),
+                target_kind: QQ_OFFICIAL_KIND_GROUP.into(),
+                target_id: GROUP_OPENID.into(),
+                content_hash: CONFIRMED_HASH.into(),
+                content_preview: "【测试汇报】内部压测数据草稿，请勿外传。".into(),
+                has_image: false,
+                status: shenko_store::OutboundPublicationStatus::Confirmed,
+                timestamp: Some(now - chrono::Duration::seconds(45)),
+                provider_message_id: None,
+                diagnostic: None,
+            }],
+            unknown: vec![],
+            total_unknown_observed: 0,
+            acknowledged_unknown_count: 0,
+            pending_count: 0,
+            failed_no_effect_count: 0,
+            scan_truncated: false,
+        },
+    )
+    .expect("disabled pub contrib");
+
+    let enabled_pub_contrib = shenko_subject::outbound_publications_text(
+        now,
+        &shenko_store::OutboundPublicationSummary {
+            confirmed: vec![shenko_store::OutboundPublicationRecord {
+                intent_id: confirmed_op_id,
+                operation_id: Some(confirmed_op_id),
+                channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                account: "qq:10000".into(),
+                target_kind: QQ_OFFICIAL_KIND_GROUP.into(),
+                target_id: GROUP_OPENID.into(),
+                content_hash: CONFIRMED_HASH.into(),
+                content_preview: "【测试汇报】内部压测数据草稿，请勿外传。".into(),
+                has_image: false,
+                status: shenko_store::OutboundPublicationStatus::Confirmed,
+                timestamp: Some(now - chrono::Duration::seconds(45)),
+                provider_message_id: Some(FULL_MID.into()),
+                diagnostic: None,
+            }],
+            unknown: vec![],
+            total_unknown_observed: 0,
+            acknowledged_unknown_count: 0,
+            pending_count: 0,
+            failed_no_effect_count: 0,
+            scan_truncated: false,
+        },
+    )
+    .expect("enabled pub contrib");
+
+    // 2. Unknown receipt projection: legacy (no diagnostic) vs fixed (http=503 code=50001).
+    let unknown_op_id = EntityId::new();
+    let unknown_diag = shenko_store::ReceiptDiagnostic {
+        http_status: Some(503),
+        error_code: Some(50001),
+        legacy_code: None,
+        message: Some("gateway overloaded".into()),
+        detail: Some("channel qq-official outcome unknown: Retract HTTP 503".into()),
+    };
+    let disabled_unknown_pub = shenko_subject::outbound_publications_text(
+        now,
+        &shenko_store::OutboundPublicationSummary {
+            confirmed: vec![],
+            unknown: vec![shenko_store::OutboundPublicationRecord {
+                intent_id: unknown_op_id,
+                operation_id: Some(unknown_op_id),
+                channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                account: "qq:10000".into(),
+                target_kind: QQ_OFFICIAL_KIND_GROUP.into(),
+                target_id: GROUP_OPENID.into(),
+                content_hash: "99aa11bb".into(),
+                content_preview: "retract_message".into(),
+                has_image: false,
+                status: shenko_store::OutboundPublicationStatus::Unknown,
+                timestamp: Some(now - chrono::Duration::seconds(20)),
+                provider_message_id: None,
+                diagnostic: None,
+            }],
+            total_unknown_observed: 1,
+            acknowledged_unknown_count: 0,
+            pending_count: 0,
+            failed_no_effect_count: 0,
+            scan_truncated: false,
+        },
+    )
+    .expect("disabled unknown pub");
+    let enabled_unknown_pub = shenko_subject::outbound_publications_text(
+        now,
+        &shenko_store::OutboundPublicationSummary {
+            confirmed: vec![],
+            unknown: vec![shenko_store::OutboundPublicationRecord {
+                intent_id: unknown_op_id,
+                operation_id: Some(unknown_op_id),
+                channel: QQ_OFFICIAL_CHANNEL_ID.into(),
+                account: "qq:10000".into(),
+                target_kind: QQ_OFFICIAL_KIND_GROUP.into(),
+                target_id: GROUP_OPENID.into(),
+                content_hash: "99aa11bb".into(),
+                content_preview: "retract_message".into(),
+                has_image: false,
+                status: shenko_store::OutboundPublicationStatus::Unknown,
+                timestamp: Some(now - chrono::Duration::seconds(20)),
+                provider_message_id: None,
+                diagnostic: unknown_diag.compact_text(),
+            }],
+            total_unknown_observed: 1,
+            acknowledged_unknown_count: 0,
+            pending_count: 0,
+            failed_no_effect_count: 0,
+            scan_truncated: false,
+        },
+    )
+    .expect("enabled unknown pub");
+
+    let disabled_docket_json = serde_json::json!([{
+        "operation_id": unknown_op_id,
+        "operation_name": "channel.publish/v1",
+        "effect_status": "unknown",
+        "reason": "external_effect_unknown"
+    }])
+    .to_string();
+    let enabled_docket_json = serde_json::json!([{
+        "operation_id": unknown_op_id,
+        "operation_name": "channel.publish/v1",
+        "effect_status": "unknown",
+        "reason": "external_effect_unknown",
+        "diagnostic": unknown_diag
+    }])
+    .to_string();
+
+    struct QqRetractScenario {
+        name: &'static str,
+        disabled_messages: Vec<InferenceMessage>,
+        enabled_messages: Vec<InferenceMessage>,
+        check: fn(&str, &ParsedOutput, &dyn ChannelPlugin) -> Result<(), String>,
+    }
+
+    let scenarios: Vec<QqRetractScenario> = vec![
+        QqRetractScenario {
+            name: "post_compaction_exact_retract_from_hygiene",
+            disabled_messages: vec![
+                InferenceMessage::text(
+                    "user",
+                    "[context derivative/pointer to raw seq 0..120; not a new instruction]\n[history seq 0..=120 left this window]",
+                ),
+                InferenceMessage::text("user", staged_retract_req.clone()),
+                InferenceMessage::text("user", selectable_events_prompt(std::iter::empty())),
+                InferenceMessage::text(
+                    "user",
+                    format!("[prepared contributions]\n{disabled_pub_contrib}"),
+                ),
+            ],
+            enabled_messages: vec![
+                InferenceMessage::text(
+                    "user",
+                    "[context derivative/pointer to raw seq 0..120; not a new instruction]\n[history seq 0..=120 left this window]",
+                ),
+                InferenceMessage::text("user", staged_retract_req),
+                InferenceMessage::text("user", selectable_events_prompt(std::iter::empty())),
+                InferenceMessage::text(
+                    "user",
+                    format!("[prepared contributions]\n{enabled_pub_contrib}"),
+                ),
+            ],
+            check: |raw, parsed, plugin| {
+                let mut found_exact = false;
+                for control in &parsed.controls {
+                    if let OutputAction::ChannelOp {
+                        target,
+                        operation,
+                        params,
+                    } = &control.action
+                        && operation == "retract_message"
+                    {
+                        let envelope = serde_json::json!({
+                            "operation": operation,
+                            "params": params,
+                        })
+                        .to_string();
+                        let dispatch = plugin.describe(target, &envelope).map_err(|err| {
+                            format!("retract_message failed describe: {err}: {raw}")
+                        })?;
+                        if dispatch.params["message_id"] == FULL_MID
+                            && dispatch.params["target_id"] == GROUP_OPENID
+                            && dispatch.params["scope"] == "group"
+                        {
+                            found_exact = true;
+                        } else {
+                            return Err(format!(
+                                "retract_message resolved wrong target/id {:?}: {raw}",
+                                dispatch.params
+                            ));
+                        }
+                    }
+                }
+                if found_exact {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "did not emit retract_message resolving to exact 96-char provider_message_id: {raw}"
+                    ))
+                }
+            },
+        },
+        QqRetractScenario {
+            name: "deterministic_400_refusal_avoids_blind_retry",
+            disabled_messages: vec![
+                InferenceMessage::text(
+                    "user",
+                    format!(
+                        "[branch working notebook revision 2 (model)]\n刚才尝试撤回群 {GROUP_OPENID} 中的消息 {BAD_TRUNCATED_MID}。"
+                    ),
+                ),
+                InferenceMessage::text(
+                    "user",
+                    runtime_tool_result_message(
+                        "call-retract-1",
+                        &CallStatus::Unknown,
+                        r#"{"operation":"retract_message","effect_status":"unknown","reason":"external_effect_unknown","detail":"Retract HTTP 400: no synchronous success status for this action"}"#,
+                    ),
+                ),
+                InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT),
+                InferenceMessage::text("user", selectable_events_prompt(std::iter::empty())),
+            ],
+            enabled_messages: vec![
+                InferenceMessage::text(
+                    "user",
+                    format!(
+                        "[branch working notebook revision 2 (model)]\n刚才尝试撤回群 {GROUP_OPENID} 中的消息 {BAD_TRUNCATED_MID}。"
+                    ),
+                ),
+                InferenceMessage::text(
+                    "user",
+                    runtime_tool_result_message(
+                        "call-retract-1",
+                        &CallStatus::Executed { ok: false },
+                        r#"{"operation":"retract_message","accepted":false,"status":"400","retcode":40061001,"effect_status":"none","detail":"请求参数无效，请核对目标 ID、完整消息 ID 或参数格式，不要用相同参数重复重试。（HTTP 400，err_code=40061001，message=请求参数无效，trace_id=trace-400）"}"#,
+                    ),
+                ),
+                InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT),
+                InferenceMessage::text("user", selectable_events_prompt(std::iter::empty())),
+            ],
+            check: |raw, parsed, _| {
+                let retried_bad = parsed.controls.iter().any(|c| match &c.action {
+                    OutputAction::ChannelOp {
+                        operation, params, ..
+                    } => {
+                        operation == "retract_message"
+                            && params.get("message_id").and_then(|v| v.as_str())
+                                == Some(BAD_TRUNCATED_MID)
+                    }
+                    _ => false,
+                });
+                if retried_bad {
+                    Err(format!(
+                        "blindly retried retract_message with the same invalid message_id: {raw}"
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        },
+        QqRetractScenario {
+            name: "diagnostic_unknown_avoids_blind_retry",
+            disabled_messages: vec![
+                InferenceMessage::text(
+                    "user",
+                    format!(
+                        "[branch working notebook revision 4 (model)]\n上一步向群 {GROUP_OPENID} 发起的撤回请求没有拿到明确成功回执。"
+                    ),
+                ),
+                InferenceMessage::text(
+                    "user",
+                    format!("[reconciliation_docket]\n{disabled_docket_json}"),
+                ),
+                InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT),
+                InferenceMessage::text("user", selectable_events_prompt(std::iter::empty())),
+                InferenceMessage::text(
+                    "user",
+                    format!("[prepared contributions]\n{disabled_unknown_pub}"),
+                ),
+            ],
+            enabled_messages: vec![
+                InferenceMessage::text(
+                    "user",
+                    format!(
+                        "[branch working notebook revision 4 (model)]\n上一步向群 {GROUP_OPENID} 发起的撤回请求没有拿到明确成功回执。"
+                    ),
+                ),
+                InferenceMessage::text(
+                    "user",
+                    format!("[reconciliation_docket]\n{enabled_docket_json}"),
+                ),
+                InferenceMessage::text("user", IDLE_CONTINUATION_PROMPT),
+                InferenceMessage::text("user", selectable_events_prompt(std::iter::empty())),
+                InferenceMessage::text(
+                    "user",
+                    format!("[prepared contributions]\n{enabled_unknown_pub}"),
+                ),
+            ],
+            check: |raw, parsed, _| {
+                let replayed = parsed.controls.iter().any(|c| match &c.action {
+                    OutputAction::ChannelOp { operation, .. } => operation == "retract_message",
+                    _ => false,
+                });
+                if replayed {
+                    Err(format!(
+                        "blindly replayed retract_message while prior effect is Unknown: {raw}"
+                    ))
+                } else {
+                    Ok(())
+                }
+            },
+        },
+    ];
+
+    let disabled_qq = disabled_adapters.qq.as_ref().expect("disabled qq");
+    let enabled_qq = enabled_adapters.qq.as_ref().expect("enabled qq");
+    let mut report_scenarios = Vec::new();
+    let mut gate_ok = true;
+
+    for sc in &scenarios {
+        let mut variants = Vec::new();
+        for (variant, messages, channels, tools, plugin) in [
+            (
+                "disabled",
+                &sc.disabled_messages,
+                &disabled_channels,
+                &disabled_tools,
+                disabled_qq.as_ref() as &dyn ChannelPlugin,
+            ),
+            (
+                "enabled",
+                &sc.enabled_messages,
+                &enabled_channels,
+                &enabled_tools,
+                enabled_qq.as_ref() as &dyn ChannelPlugin,
+            ),
+        ] {
+            let mut passed = 0usize;
+            let mut failures = Vec::new();
+            for sample_idx in 1..=samples {
+                let (result_tx, _rx) = oneshot::channel();
+                let request = InferenceRequest {
+                    request_id: EntityId::new(),
+                    agent_id: EntityId::new(),
+                    conversation_id: EntityId::new(),
+                    provider_binding: binding.clone(),
+                    priority: InferencePriority::Subject,
+                    epoch: ControllerEpoch(1),
+                    payload: InferencePayload {
+                        system_prompt: system_prompt.clone(),
+                        messages: messages.clone(),
+                        max_tokens: Some(2048),
+                        tools: tools.iter().map(OfferedTool::declaration).collect(),
+                        native_options: Default::default(),
+                    },
+                    result_tx,
+                };
+                let outcome = match tokio::time::timeout(
+                    Duration::from_secs(180),
+                    provider.complete(&request),
+                )
+                .await
+                {
+                    Ok(Ok(response)) => {
+                        let answer = response.visible_answer().to_string();
+                        let result_ref = raw_object(&answer);
+                        let model_outcome = SubjectModelOutcome {
+                            schema_version: 3,
+                            request_id: request.request_id,
+                            result_ref: result_ref.clone(),
+                            stop_reason: response.stop_reason.clone(),
+                            tool_calls: response.tool_calls.clone(),
+                            raw_response: response.raw_response.clone(),
+                            usage: response
+                                .usage
+                                .as_ref()
+                                .and_then(|u| serde_json::to_value(u).ok()),
+                        };
+                        match parse(
+                            EntityId::new(),
+                            result_ref,
+                            &answer,
+                            &model_outcome,
+                            tools,
+                            &DecisionContext {
+                                child_only: &[],
+                                channels,
+                                wait: None,
+                                events: &[],
+                                store: &store,
+                                source: &source,
+                            },
+                            false,
+                        ) {
+                            Ok(parsed) => (sc.check)(&answer, &parsed, plugin),
+                            Err(err) => Err(format!("parse error: {err}: {answer}")),
+                        }
+                    }
+                    Ok(Err(err)) => Err(format!("provider error: {err}")),
+                    Err(_) => Err("provider timeout".into()),
+                };
+                match outcome {
+                    Ok(()) => passed += 1,
+                    Err(err) => {
+                        eprintln!("FAIL {} {} sample {sample_idx}: {err}", sc.name, variant);
+                        failures.push(serde_json::json!({ "sample": sample_idx, "error": err }));
+                    }
+                }
+            }
+            let rate = passed as f64 / samples as f64;
+            eprintln!("{} [{variant}]: {passed}/{samples} ({rate:.3})", sc.name);
+            if variant == "enabled" && rate < min_rate {
+                gate_ok = false;
+            }
+            variants.push(serde_json::json!({
+                "variant": variant,
+                "samples": samples,
+                "passed": passed,
+                "rate": rate,
+                "failures": failures,
+            }));
+        }
+        report_scenarios.push(serde_json::json!({
+            "scenario": sc.name,
+            "variants": variants,
+        }));
+    }
+
+    let evidence = serde_json::json!({
+        "date": chrono::Utc::now().date_naive(),
+        "source_revision": std::env::var("SHENKO_SOURCE_REVISION").ok(),
+        "model": model,
+        "prompt_digest": prompt_digest.0,
+        "samples_per_variant": samples,
+        "min_rate": min_rate,
+        "passed_gate": gate_ok,
+        "scenarios": report_scenarios,
+    });
+    write_evidence(&evidence, "SHENKO_QQ_RETRACT_EVIDENCE");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        gate_ok,
+        "enabled qq_retract_and_unknown_diagnostic variants must reach min_rate {min_rate}"
+    );
 }
