@@ -1,6 +1,6 @@
 //! Content-addressed object store.
 //! Objects are immutable; locators may change.
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -297,8 +297,7 @@ impl ContentStore {
         // An earlier process may have died between a link and its sync. One sync
         // here settles all of that; without it, every old object and directory
         // that is met again would wait for the disk on its own.
-        let started = std::time::SystemTime::now();
-        let settled = sync_file_system(&base).then_some(started);
+        let settled = settled_once(&base);
         Ok(Self {
             base,
             payload_read_bytes: AtomicU64::new(0),
@@ -1010,6 +1009,25 @@ impl ContentStore {
         metadata.is_file().then(|| SyncedLink::from_metadata(&metadata))
     }
 
+    /// Read the files that store this object as they are, without decoding.
+    pub(crate) fn read_stored_files(&self, digest: &Digest) -> io::Result<()> {
+        let mut next = Some(digest.clone());
+        for _ in 0..=cas_delta::MAX_DEPTH {
+            let Some(digest) = next.take() else { break };
+            let path = self.object_path(&digest).map_err(io::Error::other)?;
+            let mut file = match open_regular(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    let mut file = open_regular(&compact_path(&path))?;
+                    next = cas_delta::read_header(&mut file)?.base;
+                    file
+                }
+                opened => opened?,
+            };
+            io::copy(&mut file, &mut io::sink())?;
+        }
+        Ok(())
+    }
+
     fn verify_compact(&self, digest: &Digest, bytes: u64) -> io::Result<()> {
         if self.decode_compact(digest, 0, &mut io::sink())? == bytes { Ok(()) } else { Err(mismatch()) }
     }
@@ -1630,9 +1648,6 @@ fn mismatch() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "CAS object digest/size mismatch")
 }
 
-/// Make a directory entry change durable. Filesystem journaling alone is not
-/// a successful publication barrier. Unsupported platforms must reject the
-/// operation rather than report durable CAS/recovery publication without one.
 /// Make everything that the file system of `directory` holds durable at once.
 /// False where that cannot be done or proven.
 #[cfg(target_os = "linux")]
@@ -1645,6 +1660,27 @@ fn sync_file_system(directory: &Path) -> bool {
 #[cfg(not(target_os = "linux"))]
 fn sync_file_system(_directory: &Path) -> bool { false }
 
+/// When everything in the file system of `base` was last made durable by this
+/// process. Once is enough: this process syncs what it writes later itself.
+/// Several parts of a runtime open the same store again and again.
+fn settled_once(base: &Path) -> Option<std::time::SystemTime> {
+    static SETTLED: Mutex<BTreeMap<PathBuf, std::time::SystemTime>> = Mutex::new(BTreeMap::new());
+    let base = fs::canonicalize(base).ok()?;
+    let mut settled = SETTLED.lock();
+    if let Some(time) = settled.get(&base) { return Some(*time); }
+    let time = settle(&base)?;
+    settled.insert(base, time);
+    Some(time)
+}
+
+fn settle(base: &Path) -> Option<std::time::SystemTime> {
+    let started = std::time::SystemTime::now();
+    sync_file_system(base).then_some(started)
+}
+
+/// Make a directory entry change durable. Filesystem journaling alone is not
+/// a successful publication barrier. Unsupported platforms must reject the
+/// operation rather than report durable CAS/recovery publication without one.
 #[cfg(unix)]
 pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
     let directory = if directory.as_os_str().is_empty() { Path::new(".") } else { directory };
@@ -2093,7 +2129,8 @@ mod tests {
         assert_eq!(store.unsettled_directories(&beside), [beside.parent().unwrap().to_path_buf(), parent.clone()],
             "a shard that somebody else just created is not taken as durable");
         std::thread::sleep(std::time::Duration::from_millis(60));
-        let reopened = ContentStore::new(base)?;
+        // As a new process does.
+        let reopened = ContentStore { settled: settle(&base), ..ContentStore::new(base)? };
         let link = SyncedLink::from_metadata(&fs::metadata(&path)?);
         #[cfg(target_os = "linux")]
         assert!(reopened.is_link_synced(&sealed.object.digest, link), "opening settled what was there");
