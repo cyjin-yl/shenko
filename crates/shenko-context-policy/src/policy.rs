@@ -123,6 +123,9 @@ pub struct WindowBase {
 pub struct ContextInput<'a> {
     pub base: WindowBase,
     pub items: &'a [HistoryItem],
+    /// Effective entries from the active ledger head when it was produced by
+    /// this same policy (empty when uncut or committed by another policy).
+    pub prior_entries: &'a [WindowEntry],
     /// Hard room after reserving non-history material. The selection target
     /// in `caps` may be smaller on subsequent preparation rounds.
     pub reserved: &'a ModelCaps,

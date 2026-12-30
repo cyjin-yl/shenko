@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 model_generation: 0,
                 policy_epoch: 0,
             },
-            items: &items,
+            items: &items, prior_entries: &[],
             reserved: &caps,
             caps: &caps,
             used_tokens: 4096,

@@ -58,7 +58,7 @@ fn prepare(
             model_generation: 0,
             policy_epoch: 1,
         },
-        items,
+        items, prior_entries: &[],
         reserved: caps,
         caps,
         used_tokens: used,
@@ -169,7 +169,7 @@ fn feedback_is_once_per_committed_batch() -> Result<(), Box<dyn std::error::Erro
     let step_prepare = |items: &[HistoryItem], used: u32| {
         policy.prepare(&ContextInput {
             base: base_at(items),
-            items,
+            items, prior_entries: &[],
             reserved: &nonurgent_caps,
             caps: &nonurgent_caps,
             used_tokens: used,
@@ -242,6 +242,11 @@ fn feedback_is_once_per_committed_batch() -> Result<(), Box<dyn std::error::Erro
         .collect();
     assert_eq!(batch1_folds.len(), 8, "第一批受 8 项单批上限约束");
     let committed1 = multi_registry.commit(batch1, &multi_h)?;
+    // 模拟重启 / 替换策略实例 / 策略版本切换（清空内存中的 PenroState，使控制器重开，
+    // 但账本已提交的 Penro 窗口仍在）：下一批必须从账本当前窗口恢复前 8 项折叠并继续推进。
+    let fresh_policy = Arc::new(PenroCompactPolicy::default());
+    multi_registry.install(fresh_policy.clone())?;
+    assert!(fresh_policy.state.lock().unwrap().committed.is_none());
 
     for i in 10..12 {
         let id = format!("b{i}");
