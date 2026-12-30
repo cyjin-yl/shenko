@@ -166,6 +166,14 @@ that input left out of a page is neither dropped nor handled. Without this the
 subject saw one page and could not tell whether it was everything; the runtime
 knew there was a backlog and the subject did not.
 
+Its third reading, `perception.interruption`, tells the subject that it was not
+thinking for a time it did not choose: from its last committed thought until
+now, whether the program was off and started again or stayed on without
+finishing a thought, and the newest runtime error recorded in between. A restart
+shows it from two minutes, a running program from fifteen, because a rest the
+subject chose ends within ten. It gives no advice. The next committed thought
+ends it, at the latest with the next 30 s refresh.
+
 This production slice observes the installation catalogue and the host clock.
 Other passive providers can use `PerceptionObserver`, exact named registry registrations and
 `ArchivedPerceptionSource` under the same preparation lifecycle. Adding recurring
