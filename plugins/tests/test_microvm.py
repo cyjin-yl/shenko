@@ -12,6 +12,7 @@ End-to-end unit and integration tests for the self-contained `plugins/microvm/` 
 - Truthful VM process lifecycle and SSH command execution receipts
 """
 
+import errno
 import hashlib
 import http.server
 import io
@@ -313,9 +314,13 @@ class MicroVmPluginTests(unittest.TestCase):
         image = plugin_data / "small.raw"
         image.write_bytes(b"\0" * (1 << 20))
         base = {"path": str(image), "sha256": "a" * 64, "format": "raw", "id": "small"}
-        made = store.provision("layers", storage_mode="snapshot", disk_mib=256, base_image=base)
-        info = subprocess.run(["qemu-img", "info", "--output=json", made["disk_path"]], check=True, capture_output=True)
-        self.assertEqual(json.loads(info.stdout)["virtual-size"], 256 << 20)
+        store.provision("layers", storage_mode="snapshot", disk_mib=256, base_image=base)
+        def size():
+            disk = store.inspect("layers")["disk_path"]
+            info = subprocess.run(["qemu-img", "info", "--output=json", disk], check=True, capture_output=True)
+            return json.loads(info.stdout)["virtual-size"]
+
+        self.assertEqual(size(), 256 << 20)
 
         put(1)
         first = store.snapshot("layers", "one")["snapshot"]["id"]
@@ -327,6 +332,13 @@ class MicroVmPluginTests(unittest.TestCase):
         # What came later stays reachable.
         store.rollback("layers", second)
         self.assertTrue(holds(2))
+        store.rollback("layers", "snap-base")
+        self.assertEqual(size(), 256 << 20)
+        # A disk made when these layers had another name.
+        path = store._meta_path("layers")
+        path.write_text(path.read_text().replace('"snapshot"', '"layerfs"'))
+        self.assertEqual(store.list_snapshots("layers")["storage_mode"], "snapshot")
+        self.assertEqual(store.inspect("layers")["storage_mode"], "snapshot")
 
     def test_work_engine_is_installed_only_with_the_pinned_digest(self):
         _, plugin_data = self._make_shenko_tree()
@@ -396,11 +408,29 @@ class MicroVmPluginTests(unittest.TestCase):
         works.commit_regular("box", True)
         self.assertEqual(works.status("box")["last_error"], None)
         self.assertEqual((tree / "a").read_text(), "two")
-        with self.assertRaisesRegex(workspace.WorkspaceError, "stop VM"):
-            works.delete("box")
+        # A rollback whose mount fails leaves the content where it was.
+        mount = works._mount
+
+        def broken(vm, branch):
+            if branch != "b1" and branch != works._known(vm)["branch"]:
+                raise workspace.WorkspaceError("no mount today")
+            mount(vm, branch)
+
+        with mock.patch.object(works, "_mount", broken), self.assertRaisesRegex(workspace.WorkspaceError, "as it was"):
+            works.rollback("box", first["commit"])
+        works.commit_regular("box", True)
+        self.assertEqual((tree / "a").read_text(), "two")
+
         works.detach("box")
-        works.commit_regular("box", False)  # an ended VM's folder is not brought back
+        works.commit_regular("box", True)  # an old look at the VM does not bring it back after a stop
         self.assertFalse(works._mounted("box"))
+        # The VM starts without the folder: a later save must not hide that.
+        with mock.patch.object(works, "_mount", side_effect=workspace.WorkspaceError("no mount")):
+            with self.assertRaises(workspace.WorkspaceError):
+                works.attach("box")
+        works.commit_regular("box", True)
+        self.assertFalse(works._mounted("box"))
+        self.assertFalse(works.status("box")["attached"])
         works.attach("box")
         self.assertEqual((tree / "b").read_text(), "new")
 
@@ -412,13 +442,17 @@ class MicroVmPluginTests(unittest.TestCase):
             for text in "xyz":
                 (tree / "a").write_text(text)
                 works.commit_regular("box", False)
-            now = works.history("box")["branches"][0]
+            now = next(b for b in works.history("box")["branches"] if b["current"])
             self.assertEqual(len(now["commits"]), 2)
             self.assertEqual([item["label"] for item in now["older_labelled"]], ["named"])
             older = works.history("box", now["older"])["branches"]
             self.assertEqual([branch["branch"] for branch in older], [now["branch"]])
             self.assertEqual(older[0]["commits"][0]["commit"], now["older"])
-        works.detach("box")
+        # A mount that can't be cleared is one VM's error, and the loop goes on.
+        with mock.patch.object(workspace.os, "statvfs", side_effect=OSError(errno.ENOTCONN, "gone")), \
+                mock.patch.object(workspace.subprocess, "run", side_effect=subprocess.TimeoutExpired("fusermount3", 30)):
+            works.commit_regular("box", True)
+        self.assertIn("could not be cleared", works.status("box")["last_error"])
         self.assertEqual(works.delete("box")["outcome"], "deleted")
         works.compact_when_due()  # not possible yet, and that is no failure
         self.assertTrue((works.root / "compact-due").exists())
@@ -604,6 +638,11 @@ class MicroVmPluginTests(unittest.TestCase):
             # Calling start again is idempotent (and does not deadlock on vms.lock).
             again = mgr.manage({"action": "start", "name": "trial"})
             self.assertEqual(again["outcome"], "already_running")
+
+            # A running VM keeps its /work, whatever the mount looks like.
+            with mock.patch.object(mgr.workspaces, "delete") as gone, self.assertRaisesRegex(manager.MicroVmError, "stop it first"):
+                mgr.manage({"action": "work_delete", "name": "trial"})
+            gone.assert_not_called()
 
             # Truthful SSH execution receipts: refused, lost (unknown), exited, and bounded long output.
             refused = mgr.exec_ssh({"name": "trial", "command": "refused"})

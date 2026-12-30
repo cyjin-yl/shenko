@@ -339,7 +339,7 @@ class MicroVmManager:
                     "rollback_scope": rb_scope,
                     "cow_mechanism": storage_meta["cow_mechanism"],
                     "active_snapshot": storage_meta.get("active_head"),
-                    "work": self.workspaces.status(vm_name),
+                    "work": self._work_status(vm),
                     "snapshot_count": len(storage_meta.get("nodes", {})),
                     "network_mode": vm["network"]["mode"],
                     "bridge": vm["network"].get("bridge"),
@@ -539,6 +539,8 @@ class MicroVmManager:
                         work_dir = self.workspaces.attach(vm_name)
                     except (WorkspaceError, OSError) as error:
                         self.workspaces.errors[vm_name] = str(error)[:400]
+                else:
+                    self._detach_work(vm_name)
 
                 spec = driver.build_launch_spec(
                     vm=vm,
@@ -655,6 +657,12 @@ class MicroVmManager:
             raise MicroVmError(f"VM {vm_name!r} (pid {pid}) did not terminate")
         self._detach_work(vm_name)
         return {"outcome": "stopped", "vm": vm_name}
+
+    def _work_status(self, vm: dict[str, Any]) -> dict[str, Any]:
+        work = self.workspaces.status(vm["name"])
+        if vm["state"] == "running" and work["versioned"] and not work["attached"] and not work["last_error"]:
+            work["last_error"] = "this VM started without its /work; stop and start it to get it back"
+        return work
 
     def _detach_work(self, vm_name: str) -> None:
         try:
@@ -949,7 +957,12 @@ class MicroVmManager:
         elif action == "work_rollback" and commit:
             res = self.workspaces.rollback(vm_name, commit)
         elif action == "work_delete":
-            res = self.workspaces.delete(vm_name)
+            # Under the lock that starts VMs, so none begins to use it meanwhile.
+            with file_lock(self.lock_path):
+                vm = self._load_vms()["vms"].get(vm_name)
+                if vm is not None and self._reconcile_vm_state(vm)["state"] == "running":
+                    raise MicroVmError(f"VM {vm_name!r} uses its /work; stop it first")
+                res = self.workspaces.delete(vm_name)
         elif action in ("work_changes", "work_rollback"):
             raise MicroVmError(f"{action} needs commit, as work_history lists it")
         else:

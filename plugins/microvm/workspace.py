@@ -205,7 +205,12 @@ class Workspaces:
         except OSError as error:
             if error.errno not in (errno.ENOTCONN, errno.EIO, errno.ECONNABORTED):
                 raise WorkspaceError(f"{tree}: {error}") from error
-            subprocess.run(["fusermount3", "-u", "-z", str(tree)], capture_output=True, timeout=30)
+            try:
+                done = subprocess.run(["fusermount3", "-u", "-z", str(tree)], capture_output=True, text=True, timeout=30)
+            except subprocess.TimeoutExpired as late:
+                raise WorkspaceError(f"{tree}: the mount left behind could not be cleared in 30 seconds") from late
+            if done.returncode != 0:
+                raise WorkspaceError(f"{tree}: the mount left behind could not be cleared: {done.stderr.strip()[-300:]}") from error
             return False
         return os.path.ismount(tree)
 
@@ -236,10 +241,20 @@ class Workspaces:
                     self._run("branch", "fork", f"{STORE}/{vm}", "b1")
                 state[vm] = {"branch": "b1", "branches": ["b1"]}
                 write_json(self.state_path, state)
+            # Until this succeeds, the VM runs without the folder: the regular
+            # commit must not mount it later and make it look healthy.
+            self._set_attached(vm, False)
             if not self._mounted(vm):
                 self._mount(vm, state[vm]["branch"])
+            self._set_attached(vm, True)
             self.errors.pop(vm, None)
             return self.share_dir(vm)
+
+    def _set_attached(self, vm: str, attached: bool) -> None:
+        state = self._load()
+        if vm in state and state[vm].get("attached") != attached:
+            state[vm]["attached"] = attached
+            write_json(self.state_path, state)
 
     def names(self) -> list[str]:
         return list(self._load())
@@ -274,7 +289,9 @@ class Workspaces:
                 if vm not in self._load():
                     return
                 if not self._mounted(vm):
-                    if not running:
+                    # `running` may be old by now; a stop that came between has
+                    # taken the folder away, and it stays away.
+                    if not running or not self._known(vm).get("attached"):
                         return
                     # The process ended under a running VM: back to the last commit.
                     self._mount(vm, self._known(vm)["branch"])
@@ -288,6 +305,7 @@ class Workspaces:
             if vm in self._load() and self._mounted(vm):
                 self._commit(vm, AUTO_LABEL)
                 self._run("workspace", "unmount", self._mount_name(vm))
+            self._set_attached(vm, False)
 
     def history(self, vm: str, commit: str = "") -> dict[str, Any]:
         """Every branch with its commits, newest first, or only what is at and
@@ -356,19 +374,36 @@ class Workspaces:
                     self._run("workspace", "unmount", self._mount_name(vm))
                 except WorkspaceError as error:
                     raise WorkspaceError(f"nothing changed: a file in /work is still open. {error}") from error
+                self._mount_instead(vm, new, known["branch"])
             known["branch"] = new
             write_json(self.state_path, state)
-            if mounted:
-                self._mount(vm, new)
             return {"vm": vm, "commit": commit, "branch": new, "before": left}
 
+    def _mount_instead(self, vm: str, new: str, old: str) -> None:
+        """Mount `new`, or put `old` back. Which branch is current is written
+        only after this, so a failure never moves the content later."""
+        try:
+            self._mount(vm, new)
+        except (WorkspaceError, OSError) as error:
+            try:
+                if self._mounted(vm):  # it came up after all, too late to tell
+                    self._run("workspace", "unmount", f"host:{vm}-{new}", "--discard")
+                self._mount(vm, old)
+            except (WorkspaceError, OSError) as again:
+                raise WorkspaceError(
+                    f"not rolled back: {error}. /work is away for now, because its content from before could not be "
+                    f"mounted either: {again}. Nothing is lost; the regular commit tries again"
+                ) from error
+            raise WorkspaceError(f"not rolled back, /work is as it was before: {error}") from error
+
     def delete(self, vm: str) -> dict[str, Any]:
-        """Delete the folder and its whole history."""
+        """Delete the folder and its whole history. The caller makes sure that
+        no VM is using it."""
         with file_lock(self.lock_path):
             state = self._load()
             self._known(vm)
             if self._mounted(vm):
-                raise WorkspaceError(f"stop VM {vm!r} first")
+                self._run("workspace", "unmount", self._mount_name(vm), "--discard")
             self._run("project", "delete", f"{STORE}/{vm}")
             state.pop(vm)
             write_json(self.state_path, state)
@@ -408,7 +443,8 @@ class Workspaces:
         known = self._load().get(vm)
         if known is None:
             return {"versioned": False, "last_error": self.errors.get(vm)}
-        return {"versioned": True, "guest_path": "/work", "branch": known["branch"],
+        return {"versioned": True, "attached": bool(known.get("attached")),
+                "guest_path": "/work", "branch": known["branch"],
                 "commits_every_seconds": COMMIT_SECONDS, "last_error": self.errors.get(vm)}
 
 

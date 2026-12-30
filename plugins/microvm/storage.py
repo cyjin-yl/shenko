@@ -263,6 +263,8 @@ class VMStorage:
         meta = read_json(self._meta_path(vm_name))
         if not meta:
             raise StorageError(f"no storage metadata found for VM {vm_name!r}")
+        if meta["storage_mode"] == "layerfs" and meta["cow_mechanism"] == "qcow2_backing":
+            meta["storage_mode"] = "snapshot"  # the same disk layers, under their first name
         return meta
 
     def snapshot(self, vm_name: str, label: str = "") -> dict[str, Any]:
@@ -337,12 +339,7 @@ class VMStorage:
             previous_head = meta["active_head"]
             now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
-            # Discard the uncommitted active scratch delta (sealed snapshots stay intact in the DAG!).
             old_active_dir = Path(meta["active_layer"]["dir"])
-            if old_active_dir.exists() and not any(
-                Path(n["layer_path"]).parent == old_active_dir for n in meta["nodes"].values()
-            ):
-                shutil.rmtree(old_active_dir, ignore_errors=True)
 
             # Preserve previous head as a named historical branch if we moved backwards.
             if previous_head != snapshot_id:
@@ -354,6 +351,8 @@ class VMStorage:
                 vm_dir=self._vm_dir(vm_name),
                 parent_node=target,
             )
+            # The base image may be smaller than the disk that was asked for.
+            self._grow(Path(next_active["disk_path"]), "qcow2", int(meta["disk_mib"]))
             meta["active_head"] = snapshot_id
             meta["branches"][meta.get("active_branch") or "main"] = snapshot_id
             meta["active_layer"] = next_active
@@ -363,6 +362,11 @@ class VMStorage:
                 {"at": now, "op": "rollback", "from": previous_head, "to": snapshot_id}
             )
             write_json(self._meta_path(vm_name), meta)
+            # Now the layer without a snapshot can go; the snapshots stay.
+            if old_active_dir.exists() and not any(
+                Path(n["layer_path"]).parent == old_active_dir for n in meta["nodes"].values()
+            ):
+                shutil.rmtree(old_active_dir, ignore_errors=True)
             return {
                 "vm": vm_name,
                 "rolled_back_from": previous_head,
