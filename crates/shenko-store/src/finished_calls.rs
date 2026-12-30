@@ -8,7 +8,7 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-use rusqlite::{ErrorCode, Transaction, TransactionBehavior, params};
+use rusqlite::{Transaction, params};
 use shenko_types::{error::ShenkoError, ids::EntityId};
 
 use crate::store::{Store, storage_error};
@@ -88,8 +88,9 @@ impl Store {
         Ok(found)
     }
 
-    /// Keeps the outcomes for the next start.
-    pub fn remember_finished_calls(&self, rules: u32, calls: &[FinishedCall]) {
+    /// Keeps the outcomes for the next start. Returns false when the store is
+    /// busy: the caller has them still and can try again.
+    pub fn remember_finished_calls(&self, rules: u32, calls: &[FinishedCall]) -> bool {
         self.remember("outcomes of past calls", |tx| {
             let mut insert = tx.prepare_cached(
                 "INSERT OR REPLACE INTO local_finished_calls VALUES (?1,?2,?3,?4,?5,?6,?7)")?;
@@ -98,34 +99,21 @@ impl Store {
                     call.operation_id, call.task_kind])?;
             }
             Ok(())
-        });
+        })
     }
 
-    /// Writes local rows that can be rebuilt. Losing them only costs another
-    /// read, so a failure is reported and does not stop the caller. A read
-    /// view hands them to the store that it was opened from.
-    pub(crate) fn remember(&self, what: &str, write: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()>) {
+    /// Writes local rows that can be rebuilt, without waiting. Losing them
+    /// only costs another read, so a failure is reported and does not stop the
+    /// caller. A read view hands them to the store that it was opened from.
+    pub(crate) fn remember(&self, what: &str, write: impl FnOnce(&Transaction<'_>) -> rusqlite::Result<()>) -> bool {
         let ledger = match &self.writer {
             None => Arc::clone(&self.ledger),
-            Some(writer) => match writer.upgrade() { Some(ledger) => ledger, None => return },
+            Some(writer) => match writer.upgrade() { Some(ledger) => ledger, None => return true },
         };
-        // The writer closes only when the database itself is in doubt, not
-        // for rows that were taken back completely.
-        let taken_back = std::cell::Cell::new(false);
-        let result = ledger.with_mutation(
-            || {
-                let mut conn = ledger.conn.lock();
-                let result = conn.transaction_with_behavior(TransactionBehavior::Immediate)
-                    .and_then(|tx| { write(&tx)?; tx.commit() });
-                result.map_err(|error| {
-                    taken_back.set(conn.is_autocommit() && !matches!(error.sqlite_error_code(),
-                        Some(ErrorCode::SystemIoFailure | ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)));
-                    storage_error(error)
-                })
-            },
-            |_: &ShenkoError| !taken_back.get(),
-        );
-        if let Err(error) = result { tracing::warn!(%error, "{what} were not kept"); }
+        ledger.try_local_mutation(write).unwrap_or_else(|error| {
+            tracing::warn!(%error, "{what} were not kept");
+            true
+        })
     }
 }
 
@@ -136,7 +124,7 @@ mod tests {
     #[test]
     fn an_outcome_is_not_used_after_its_binding_changed() {
         let root = std::env::temp_dir().join(format!("shenko-finished-calls-{}", EntityId::new()));
-        let store = Store::open(root.join("shenko.db"), root.join("cas")).unwrap();
+        let store = std::sync::Arc::new(Store::open(root.join("shenko.db"), root.join("cas")).unwrap());
         let session_id = EntityId::new();
         let call = |seq| FinishedCall { session_id, seq, revision: 5, ok: true, operation_id: None, task_kind: None };
         store.remember_finished_calls(1, &[call(1), call(2), call(9)]);
@@ -149,13 +137,15 @@ mod tests {
         assert_eq!(known.get(session_id, 2, Some("changed")), None);
         assert_eq!(known.get(session_id, 9, None), None, "outside the range");
         assert_eq!(store.finished_calls(2, &[(session_id, 1, 2)], &bindings).unwrap().get(session_id, 1, None), None);
-        // A write that finds the database taken is given up; the store stays usable.
-        store.ledger.conn.lock().busy_timeout(std::time::Duration::ZERO).unwrap();
+        // A write that finds the store taken does not wait; the store stays usable.
+        let reclaiming = crate::roots::CasWriteFence::acquire(store.cas.base(), 0).unwrap();
+        assert!(!store.cancellable_history_view(|| false).unwrap().remember_finished_calls(1, &[call(20)]));
+        drop(reclaiming);
         let other = rusqlite::Connection::open(root.join("shenko.db")).unwrap();
         other.execute_batch("BEGIN IMMEDIATE").unwrap();
-        store.remember_finished_calls(1, &[call(20)]);
+        assert!(!store.remember_finished_calls(1, &[call(20)]));
         other.execute_batch("ROLLBACK").unwrap();
-        store.remember_finished_calls(1, &[call(21)]);
+        assert!(store.remember_finished_calls(1, &[call(21)]));
         let known = store.finished_calls(1, &[(session_id, 20, 21)], &[]).unwrap();
         assert_eq!((known.get(session_id, 20, None), known.get(session_id, 21, None)), (None, Some(&call(21))));
         // So is one that the database refuses.
