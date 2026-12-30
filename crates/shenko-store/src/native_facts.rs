@@ -511,4 +511,16 @@ mod lookup_tests {
         assert_eq!(plan.matches("USING COVERING INDEX").count(), 2, "{plan}");
         assert!(!plan.contains("SCAN control_prepared_transitions"), "{plan}");
     }
+
+    #[test]
+    fn a_restart_finds_old_requests_from_the_reselected_steps() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::initialize_schema(&conn).unwrap();
+        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {}",
+            crate::subject_request::RETIRED_INFERENCE_DEBTS)).unwrap();
+        let plan = statement.query_map(["agent"], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap().join("\n");
+        assert!(plan.contains("SCAN s USING INDEX subject_steps_reselected"), "{plan}");
+        assert!(plan.contains("SEARCH a USING INDEX idx_subject_request_step"), "{plan}");
+    }
 }
