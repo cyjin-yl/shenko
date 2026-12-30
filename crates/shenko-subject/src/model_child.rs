@@ -1052,6 +1052,8 @@ impl ModelChildHandler {
             if page.is_empty() {
                 break;
             }
+            // Every child step ever taken is read here, at every start.
+            store.cas.read_objects_ahead(page.iter().map(|operation| &operation.final_input_ref));
             for operation in &page {
                 let attempt = store.external_operation_attempt(operation.operation_id)?;
                 let step = read_step(&store, &operation.final_input_ref)?;

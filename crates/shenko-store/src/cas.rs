@@ -1093,12 +1093,12 @@ impl ContentStore {
     }
 
     /// Read the files that store this object as they are, without decoding.
-    pub(crate) fn read_stored_files(&self, digest: &Digest) -> io::Result<()> {
+    pub(crate) fn read_stored_files(&self, digest: &Digest, cancelled: &dyn Fn() -> bool) -> io::Result<()> {
         let mut next = Some(digest.clone());
         for _ in 0..=cas_delta::MAX_DEPTH {
             let Some(digest) = next.take() else { break };
             let path = self.object_path(&digest).map_err(io::Error::other)?;
-            let mut file = match open_regular(&path) {
+            let file = match open_regular(&path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     let mut file = open_regular(&compact_path(&path))?;
                     next = cas_delta::read_header(&mut file)?.base;
@@ -1106,7 +1106,7 @@ impl ContentStore {
                 }
                 opened => opened?,
             };
-            io::copy(&mut file, &mut io::sink())?;
+            io::copy(&mut crate::history_read_ahead::Stoppable { file, cancelled }, &mut io::sink())?;
         }
         Ok(())
     }
