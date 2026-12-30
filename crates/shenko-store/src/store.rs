@@ -315,6 +315,7 @@ impl Store {
 
     fn view_from_reader(&self, private_history: bool) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
+            document_reservation: None,
             ledger: Arc::new(self.ledger.read_view(self.open_reader()?)),
             private_history,
             cas: Arc::clone(&self.cas),
