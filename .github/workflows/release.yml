@@ -31,6 +31,9 @@ defaults:
 env:
   CARGO_BUILD_JOBS: '2'
   CARGO_INCREMENTAL: '0'
+  # SQLite only uses fdatasync when it is told that the system has it. Otherwise
+  # every commit also waits for a journal commit of the file system.
+  LIBSQLITE3_FLAGS: -DHAVE_FDATASYNC=1
 
 # Release packaging does not replace or weaken the six required PR CI checks in
 # .github/workflows/ci.yml. Releases build inside the exact pinned Rust

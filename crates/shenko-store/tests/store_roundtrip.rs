@@ -5186,6 +5186,15 @@ fn canonical_direct_native_chain_retains_original_e1_and_only_one_effect() -> Re
     let envelope: serde_json::Value = serde_json::from_slice(&source.cas.read_object(&arm.admission.payload_ref.digest)?)?;
     let arm_ref: ObjectRef = serde_json::from_value(envelope["action"]["transition_ref"].clone())?;
     assert_eq!(arm_ref.codec.major, 8);
+    // A new process checks this history ahead of the first result, and only once.
+    {
+        let ahead = Store::open(dir.join("head.db"), dir.join("cas"))?;
+        assert!(ahead.warm_native_history(&|| true).is_err(), "a stopping runtime does not wait for the whole history");
+        assert!(ahead.warm_native_history(&|| false)?);
+        let read = ahead.cas.payload_read_bytes();
+        assert!(ahead.warm_native_history(&|| false)?);
+        assert!(ahead.cas.payload_read_bytes() - read < read / 2, "{read}");
+    }
     // Independent receivers preserve each refused chosen fact. A concurrent
     // logical-key collision and a JSON UUID alias under another physical PK
     // must both invalidate absence; neither failure is repaired for reuse.

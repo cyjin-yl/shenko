@@ -118,6 +118,24 @@ fn is_blank(path: &str, text: &str) -> bool {
     body.trim() == page_title(path).trim()
 }
 
+fn journal_row(
+    entry: &MemoryEntry,
+    state: &str,
+    page: Option<&MemoryDocumentRecord>,
+    reason: Option<String>,
+) -> MemoryDocumentMigrationUpdate {
+    MemoryDocumentMigrationUpdate {
+        entry_id: entry.entry_id,
+        agent_id: entry.agent_id,
+        state: state.to_owned(),
+        document_id: page.map(|record| record.document_id),
+        path: page.map(|record| record.path.clone()),
+        digest: page.map(|record| record.digest.clone()),
+        commit: page.filter(|_| state == "migrated").map(|record| record.head_commit.clone()),
+        reason,
+    }
+}
+
 impl MemoryDocumentStore {
     /// Bring every page in line with the ledger. One failing page is journaled
     /// with its reason and does not hold the others back.
@@ -199,10 +217,12 @@ impl MemoryDocumentStore {
                 Err(error) => {
                     let reason = format!("{error:#}");
                     tracing::warn!(page, reason, "a memory page could not be written");
+                    let mut rows = Vec::with_capacity(work.add.len() + work.remove.len());
                     for entry in work.add.iter().chain(&work.remove) {
                         let held = self.page_of(entry.entry_id)?;
-                        self.journal(entry, "failed", held.as_ref(), Some(reason.clone()))?;
+                        rows.push(journal_row(entry, "failed", held.as_ref(), Some(reason.clone())));
                     }
+                    self.store.record_memory_document_migrations(&rows)?;
                     outcome.failed += work.add.len() + work.remove.len();
                 }
             }
@@ -380,16 +400,18 @@ impl MemoryDocumentStore {
         if !changes.is_empty() {
             self.publish_pages(agent_id, branch_id, page, work, changes)?;
         }
+        // One transaction for the page: every commit waits for the disk and
+        // makes a step that is being committed look again.
+        let mut rows = Vec::with_capacity(work.add.len() + work.remove.len());
         for (entry, path) in work.add.iter().zip(&homes) {
             let record = self
                 .store
                 .memory_document_at_path(agent_id, path)?
                 .ok_or_else(|| anyhow!("the published page {path} has no document"))?;
-            self.journal(entry, "migrated", Some(&record), None)?;
+            rows.push(journal_row(entry, "migrated", Some(&record), None));
         }
-        for entry in &work.remove {
-            self.journal(entry, "skipped", None, None)?;
-        }
+        rows.extend(work.remove.iter().map(|entry| journal_row(entry, "skipped", None, None)));
+        self.store.record_memory_document_migrations(&rows)?;
         Ok(())
     }
 
@@ -435,16 +457,7 @@ impl MemoryDocumentStore {
         page: Option<&MemoryDocumentRecord>,
         reason: Option<String>,
     ) -> Result<()> {
-        self.store.record_memory_document_migration(&MemoryDocumentMigrationUpdate {
-            entry_id: entry.entry_id,
-            agent_id: entry.agent_id,
-            state: state.to_owned(),
-            document_id: page.map(|record| record.document_id),
-            path: page.map(|record| record.path.clone()),
-            digest: page.map(|record| record.digest.clone()),
-            commit: page.filter(|_| state == "migrated").map(|record| record.head_commit.clone()),
-            reason,
-        })?;
+        self.store.record_memory_document_migrations(&[journal_row(entry, state, page, reason)])?;
         Ok(())
     }
 

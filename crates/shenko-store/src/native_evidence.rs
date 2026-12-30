@@ -428,6 +428,32 @@ impl Store {
         verify_accepted_evidence(tx, receipt, operation, attempt)
     }
 
+    /// Check the history of the latest arm before the first result needs it.
+    /// Later arms extend that history, so their own checks find its objects
+    /// verified and in memory. A new process otherwise reads all of it while
+    /// that result waits. Nothing is decided here: every check stays where it
+    /// is and compares the files again. Returns whether a history was checked.
+    pub fn warm_native_history(&self, cancelled: &dyn Fn() -> bool) -> anyhow::Result<bool> {
+        let _phase = crate::timing::Phase::new("native.history_warm");
+        let arm = {
+            let reader = self.open_reader()?;
+            let recent = reader.prepare("SELECT operation_id,attempt_id FROM attempts ORDER BY rowid DESC LIMIT 16")
+                .and_then(|mut statement| statement
+                    .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>())
+                .map_err(storage_error)?;
+            recent.into_iter().find_map(|(operation, attempt)| {
+                let (operation, _) = read_records(&reader, operation.parse().ok()?, attempt.parse().ok()?).ok()?;
+                self.local_native_fact(&reader, operation.prepared_commit, "native.arm").ok().flatten()
+                    .filter(|arm| crate::arming_transition::has_direct_claim(&arm.transition_ref))
+            })
+        };
+        let Some(arm) = arm else { return Ok(false) };
+        crate::roots::verified_predecessors_gated(&self.cas, std::slice::from_ref(&arm.admission.payload_ref),
+            crate::roots::ClosureGate::new(Some(cancelled), None))?;
+        Ok(true)
+    }
+
     /// A cold first E1 can walk the entire T1 history. Under the shared CAS
     /// lease, warm only the direct arm before excluding installation writers.
     /// No decision crosses this boundary. The real transaction rechecks the

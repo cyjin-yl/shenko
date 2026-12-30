@@ -1876,7 +1876,8 @@ fn heartbeat_renews_while_second_dispatcher_pass_reads_cold_cas() -> Result<()> 
     let domain = shenko_types::installation::InstallationDomain::open(&fixture.0)?;
     let mut renewed = false;
     let mut permit_free = false;
-    let deadline = Instant::now() + Duration::from_secs(8);
+    // A node without peers renews every 10 s, so wait for more than one round.
+    let deadline = Instant::now() + Duration::from_secs(25);
     while Instant::now() < deadline {
         if observation()? != before { renewed = true; }
         if !permit_free && let Some(permit) = domain.try_acquire()? {

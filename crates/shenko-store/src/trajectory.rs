@@ -2091,37 +2091,50 @@ impl Store {
         // 收件原件在 S0 之前就对会话可见。旧库可能只保留 raw session 中的暂存副本。
         // 合并时只排序行坐标，按各自持久归属读取正文；两个表的 rowid 不能互相比较。
         let conn = self.ledger.conn.lock();
-        let mut stmt = conn.prepare_cached(
-            "WITH arrivals(arrived, original, pos) AS (
-                SELECT i.created_at, 1, i.rowid FROM inbox_events i
-                WHERE i.agent_id=?1 AND i.kind IN ('message','media_priority')
-                  AND json_type(i.data,'$.payload.reply_target')='object'
-                UNION ALL
-                SELECT e.created_at, 0, e.rowid FROM session_events e JOIN raw_sessions r USING(session_id)
-                WHERE r.agent_id=?1 AND e.event_type='user'
-                  AND json_extract(e.data,'$.inbox_event.kind') IN ('message','media_priority')
-                  AND json_type(e.data,'$.inbox_event.payload.reply_target')='object'
-                  AND NOT EXISTS (SELECT 1 FROM inbox_events i WHERE i.agent_id=?1
-                    AND i.event_id=json_extract(e.data,'$.inbox_event.event_id')
-                    AND json_type(i.data,'$.payload.reply_target')='object')
-             ) SELECT original,pos FROM arrivals
-               ORDER BY julianday(arrived) DESC, original DESC, pos DESC",
-        )?;
-        let mut admitted = conn.prepare_cached("SELECT event_id, json_extract(data,'$.payload') FROM inbox_events WHERE rowid=?1")?;
-        let mut staged = conn.prepare_cached("SELECT json_extract(data,'$.inbox_event.event_id'), json_extract(data,'$.inbox_event.payload') FROM session_events WHERE rowid=?1")?;
-        let mut inbound = stmt.query([agent_key.as_str()])?;
+        // Both are read from the newest arrival back and end with the page: a
+        // subject's whole past does not fit in the page cache.
+        let mut admitted_times = conn.prepare_cached(
+            "SELECT julianday(created_at), rowid FROM inbox_events INDEXED BY inbox_conversation_time
+             WHERE agent_id=?1 AND CASE WHEN json_valid(data) THEN json_type(data,'$.payload.reply_target') END='object'
+               AND kind IN ('message','media_priority')
+             ORDER BY julianday(created_at) DESC, rowid DESC")?;
+        let mut staged_times = conn.prepare_cached(
+            "SELECT julianday(e.created_at), e.rowid FROM session_events e INDEXED BY session_conversation_time
+             WHERE e.event_type='user'
+               AND CASE WHEN json_valid(e.data) THEN json_type(e.data,'$.inbox_event.payload.reply_target') END='object'
+               AND EXISTS (SELECT 1 FROM raw_sessions r WHERE r.session_id=e.session_id AND r.agent_id=?1)
+               AND json_extract(e.data,'$.inbox_event.kind') IN ('message','media_priority')
+             ORDER BY julianday(e.created_at) DESC, e.rowid DESC")?;
+        type Arrival = (Option<f64>, i64);
+        let arrival = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Arrival> { Ok((row.get(0)?, row.get(1)?)) };
+        let mut admitted_times = admitted_times.query_map([agent_key.as_str()], arrival)?;
+        let mut staged_times = staged_times.query_map([agent_key.as_str()], arrival)?;
+        let mut admitted = conn.prepare_cached("SELECT event_id, json_extract(data,'$.payload') FROM inbox_events WHERE rowid=?1 AND agent_id=?2")?;
+        // Nearly every raw copy has its original. Looking for that only here
+        // keeps the walk from running on to the next copy without one.
+        let mut staged = conn.prepare_cached(
+            "SELECT json_extract(e.data,'$.inbox_event.event_id'), json_extract(e.data,'$.inbox_event.payload')
+             FROM session_events e WHERE e.rowid=?1 AND NOT EXISTS (SELECT 1 FROM inbox_events i WHERE i.agent_id=?2
+               AND i.event_id=json_extract(e.data,'$.inbox_event.event_id')
+               AND CASE WHEN json_valid(i.data) THEN json_type(i.data,'$.payload.reply_target') END='object')")?;
+        let (mut next_admitted, mut next_staged) = (admitted_times.next().transpose()?, staged_times.next().transpose()?);
         let mut seen = std::collections::HashSet::new();
         let mut arrival_index = 0i64;
         while seen.len() < limit {
-            let Some(row) = inbound.next()? else {
-                break;
+            // Of two that arrived together the original comes first.
+            let original = match (&next_admitted, &next_staged) {
+                (None, None) => break,
+                (Some((admitted, _)), Some((staged, _))) => admitted >= staged,
+                (admitted, _) => admitted.is_some(),
             };
-            let original: bool = row.get(0)?;
-            let pos: i64 = row.get(1)?;
+            let next = if original {
+                std::mem::replace(&mut next_admitted, admitted_times.next().transpose()?)
+            } else { std::mem::replace(&mut next_staged, staged_times.next().transpose()?) };
+            let Some((_, pos)) = next else { break };
             let source = if original { &mut admitted } else { &mut staged };
-            let (event_id, payload): (Option<String>, String) =
-                source.query_row([pos], |r| Ok((r.get(0)?, r.get(1)?)))?;
-            let Some(event_id) = event_id else { continue; };
+            let found: Option<(Option<String>, String)> =
+                source.query_row(rusqlite::params![pos, agent_key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let Some((Some(event_id), payload)) = found else { continue; };
             if seen.contains(&event_id) { continue; }
             // Only classified envelopes carry a reply audience; other inputs
             // (the owner's web input, unclassified frames) are not channel threads.

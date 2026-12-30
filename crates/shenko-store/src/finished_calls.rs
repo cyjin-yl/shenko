@@ -6,9 +6,9 @@
 //! execution clock it was read at: when the binding of its call changed later,
 //! the reader asks for the facts again.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, io::Read, sync::Arc};
 
-use rusqlite::{Transaction, params};
+use rusqlite::{OptionalExtension, Transaction, params};
 use shenko_types::{error::ShenkoError, ids::EntityId};
 
 use crate::store::{Store, storage_error};
@@ -24,7 +24,18 @@ CREATE TABLE IF NOT EXISTS local_finished_calls (
     task_kind TEXT,
     PRIMARY KEY (session_id, seq)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS local_call_pages (
+    session_id TEXT NOT NULL,
+    first_seq INTEGER NOT NULL,
+    last_seq INTEGER NOT NULL,
+    rules INTEGER NOT NULL,
+    body BLOB NOT NULL,
+    PRIMARY KEY (session_id, first_seq)
+);
 ";
+
+/// More than a page of call identities ever holds; a larger one is not read.
+const MAX_CALL_PAGE_BYTES: u64 = 16 << 20;
 
 /// The outcome of one call or result row of the history.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +97,43 @@ impl Store {
         }
         tx.commit().map_err(storage_error)?;
         Ok(found)
+    }
+
+    /// The kept page of calls that starts at `from`, if it ends by `through`,
+    /// and its last seq. The history of a branch only grows at its end, so a
+    /// full page stays as it is.
+    pub fn call_page(&self, rules: u32, session_id: EntityId, from: i64, through: i64)
+        -> Result<Option<(i64, Vec<u8>)>, ShenkoError> {
+        let page: Option<(i64, Vec<u8>)> = self.ledger.conn.lock().prepare_cached(
+            "SELECT last_seq, body FROM local_call_pages
+             WHERE session_id=?1 AND first_seq=?2 AND last_seq<=?3 AND rules=?4").map_err(storage_error)?
+            .query_row(params![session_id.to_string(), from, through, rules], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional().map_err(storage_error)?;
+        // An unreadable page is read from the history again.
+        Ok(page.and_then(|(last, body)| {
+            let mut plain = Vec::new();
+            zstd::stream::read::Decoder::new(body.as_slice()).ok()?.take(MAX_CALL_PAGE_BYTES)
+                .read_to_end(&mut plain).ok()?;
+            Some((last, plain))
+        }))
+    }
+
+    /// Keeps full pages of calls (first seq, last seq, body) for the next
+    /// start. Returns false when the store is busy.
+    pub fn remember_call_pages(&self, rules: u32, session_id: EntityId, pages: &[(i64, i64, Vec<u8>)]) -> bool {
+        let packed = pages.iter().map(|(first, last, body)| Ok((first, last, zstd::encode_all(body.as_slice(), 3)?)))
+            .collect::<std::io::Result<Vec<_>>>();
+        let packed = match packed {
+            Ok(packed) => packed,
+            Err(error) => { tracing::warn!(%error, "pages of past calls were not kept"); return true; }
+        };
+        self.remember("pages of past calls", |tx| {
+            let mut insert = tx.prepare_cached("INSERT OR REPLACE INTO local_call_pages VALUES (?1,?2,?3,?4,?5)")?;
+            for (first, last, body) in &packed {
+                insert.execute(params![session_id.to_string(), first, last, rules, body])?;
+            }
+            Ok(())
+        })
     }
 
     /// Keeps the outcomes for the next start. Returns false when the store is

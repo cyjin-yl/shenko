@@ -823,12 +823,22 @@ fn file_peers(data_dir: &std::path::Path) -> Result<Vec<shenko_ui::files::FilePe
         .collect())
 }
 
-/// Convert objects left by older versions once the subject is running. The
-/// task stops with the runtime and resumes at the next start.
+/// Once the subject is running, read the history that its first results need,
+/// then convert objects left by older versions. The task stops with the runtime
+/// and resumes at the next start.
 fn spawn_object_upkeep(store: &Arc<shenko_store::store::Store>, cancel: &tokio_util::sync::CancellationToken) {
     let store = Arc::clone(store);
     let cancel = cancel.clone();
     tokio::spawn(async move {
+        let warmed = tokio::task::spawn_blocking({
+            let (store, cancel) = (Arc::clone(&store), cancel.clone());
+            move || store.warm_native_history(&|| cancel.is_cancelled())
+        }).await;
+        match warmed {
+            Ok(Ok(checked)) => tracing::debug!(checked, "native history read ahead"),
+            Ok(Err(error)) => info!(%error, "native history not read ahead; the first result reads it"),
+            Err(error) => tracing::warn!(%error, "native history task failed"),
+        }
         tokio::select! {
             () = cancel.cancelled() => return,
             () = tokio::time::sleep(std::time::Duration::from_secs(120)) => {}
