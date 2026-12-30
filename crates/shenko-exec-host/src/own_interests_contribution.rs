@@ -11,7 +11,7 @@
 use std::{borrow::Cow, convert::Infallible, sync::Arc};
 
 use chrono::{DateTime, Utc};
-use cordis_core::{Context, InjectSpec, Plugin};
+use cordis_core::{Context, InjectSpec, Plugin, Service};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shenko_context_policy::contribution::ContributionPayload;
