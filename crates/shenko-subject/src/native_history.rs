@@ -64,12 +64,16 @@ impl NativeMessages {
         }
         // Original calls missing from the projected window are resolved in
         // one batch instead of one point read per receipt.
+        // A call id may repeat across turns' results, so dedupe before the
+        // batch read (which resolves each id once) and keep lookups by value.
+        let mut seen = HashSet::new();
         let raw_ids: Vec<EntityId> = turns.values()
             .flat_map(|turn| turn.results.keys()
                 .filter(|id| !turn.calls.contains_key(id))
                 .map(|id| EntityId::derived("shenko.native-call-fact.v1", id.0.as_bytes())))
+            .filter(|id| seen.insert(*id))
             .collect();
-        let mut resolved: HashMap<EntityId, Option<HistoryItem>> = raw_ids.iter().copied()
+        let resolved: HashMap<EntityId, Option<HistoryItem>> = raw_ids.iter().copied()
             .zip(history.read_events(&raw_ids).map_err(super::storage)?)
             .collect();
         for (_, mut turn) in turns {
@@ -78,7 +82,7 @@ impl NativeMessages {
             for (&id, (_, result)) in &turn.results {
                 if let std::collections::hash_map::Entry::Vacant(entry) = turn.calls.entry(id) {
                     let raw_id = EntityId::derived("shenko.native-call-fact.v1", id.0.as_bytes());
-                    let call = resolved.remove(&raw_id).flatten()
+                    let call = resolved.get(&raw_id).cloned().flatten()
                         .filter(|call| call.at.seq < result.at.seq && matches!(call.kind, ItemKind::ToolCall { .. }))
                         .ok_or_else(|| ShenkoError::conflict("tool receipt has no original call in this branch"))?;
                     entry.insert(call);
