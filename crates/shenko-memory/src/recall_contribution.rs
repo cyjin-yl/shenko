@@ -37,8 +37,11 @@ use shenko_types::ids::EntityId;
 use shenko_types::object::{ArtifactRef, Digest, SchemaRef, VersionRef};
 use shenko_types::plugin_runtime::{
     ContextCollectRequest, ContextContribution, ContributionKind, ContributionLifetime,
-    ContributionSlot, ContributionSource,
+    ContributionSlot, ContributionSource, EventSender,
 };
+
+/// How far down the search a note about a sender is looked for.
+const MAX_ABOUT: usize = 64;
 
 pub const UNIT_ID: &str = "continuity.recent-memory-recall";
 pub const CONTRIBUTION_KEY: &str = "memory.recent-recall";
@@ -144,6 +147,7 @@ impl MemoryRecallConfig {
             max_recent_entries: usize_field("max_recent_entries", def.max_recent_entries, 32)?,
             recent_window_hours: u64_field("recent_window_hours", def.recent_window_hours, 720)?,
             max_query_hits: usize_field("max_query_hits", def.max_query_hits, 16)?,
+            max_people: usize_field("max_people", def.max_people, 16)?,
             min_query_score: match obj.get("min_query_score") {
                 None => def.min_query_score,
                 Some(v) => v.as_f64().filter(|score| (0.0..=1_000.0).contains(score)).ok_or_else(|| {
@@ -414,7 +418,7 @@ impl MemoryRecallHandler {
                 .find(|&size| size <= limit)
                 .map_or(0, |size| size + 1) // 两节之间的换行
         };
-        let mut reserved = reserve(RELATED, &recalled, limit);
+        let reserved = reserve(RELATED, &recalled, limit);
         let for_people = reserve(PEOPLE, &people, limit.saturating_sub(reserved));
         let mut text = String::new();
         let mut used = 0;
@@ -789,6 +793,22 @@ mod tests {
         assert!(!handler.build_recall_text(&phrase, now_ms).unwrap().unwrap().contains("话题被带跑"));
         phrase.selected_events[0].attached = vec![number];
         assert!(handler.build_recall_text(&phrase, now_ms).unwrap().unwrap().contains("话题被带跑"));
+
+        // Who speaks brings the note about them before one that mentions them.
+        for text in ["今天小木叶也在群里看比赛", "小木叶：喜欢机械键盘，账号 A460FAFF"] {
+            let mut note = MemoryEntry::new(agent_id, format!("记一笔\n{text}"));
+            if text.starts_with('小') { note.content = text.into(); }
+            note.created_at_ms = now_ms - 9 * 86_400_000;
+            store.insert_memory_entry(&note).unwrap();
+        }
+        let sender = |account: &str| Some(EventSender { account: account.into(), names: vec!["小木叶".into()] });
+        phrase.selected_events[0].attached.clear();
+        handler.config = MemoryRecallConfig::default();
+        for (account, known) in [("A460FAFF", "小木叶（账号对得上）"), ("B7770000", "小木叶（只有名字一样）")] {
+            phrase.selected_events[0].sender = sender(account);
+            let text = handler.build_recall_text(&phrase, now_ms).unwrap().unwrap();
+            assert!(text.contains(known) && text.contains("喜欢机械键盘") && !text.contains("看比赛"), "{text}");
+        }
 
         // Withdrawal removes the hook completely.
         fiber.dispose().await.unwrap();
