@@ -716,7 +716,7 @@ fn dispatched_blocked_subject_intent_preserves_evidence_through_archive() -> Res
     let mut bytes = Vec::new();
     export.write_archive(&mut bytes)?;
 
-    // 1. Current schema (18) preserves all three dispatch_attempted classes across archive replication.
+    // 1. The current schema preserves all three dispatch_attempted classes across archive replication.
     let receiver = Store::open(root.join("receiver.db"), root.join("receiver-cas"))?;
     let imported = receiver.import_cognition_archive(&bytes[..], &CognitionImportOptions::default())?;
     assert!(imported.ack(EntityId::new()).verified);
@@ -933,7 +933,7 @@ fn upgraded_receiver_with_legacy_subject_intent_baseline_accepts_peer_continuati
         }
     }
 
-    // 2. Source advances `ready_id` to dispatched-refused and exports schema 18.
+    // 2. Source advances `ready_id` to dispatched-refused and exports the current schema.
     //    Upgraded receiver accepts the continuation cleanly with zero conflicts.
     {
         let conn = source.ledger.conn.lock();

@@ -8428,6 +8428,31 @@ fn s1_attention_fixture() -> Result<ScopedS1Fixture> {
     Ok(ScopedS1Fixture { dir, store, head, step, next })
 }
 
+/// A step commit that froze only its own input travels in an archive which an
+/// earlier reader refuses before it takes any object.
+#[test]
+fn a_step_that_froze_its_own_input_needs_the_current_archive_version() -> Result<()> {
+    let fixture = s1_attention_fixture()?;
+    fixture.store.commit_step_and_advance_head(&fixture.step, &fixture.head, fixture.next)?;
+    let mut export = fixture.store.export_cognition(&Default::default())?;
+    assert!(export.manifest.objects.iter().any(|object|
+        object.codec.name == "store-s1-transition" && object.codec.major == 10));
+    let mut bytes = Vec::new();
+    export.write_archive(&mut bytes)?;
+    let receiver = |name: &str| Store::open(fixture.dir.join(format!("{name}.db")), fixture.dir.join(name));
+    assert!(receiver("current")?.import_cognition_archive(&bytes[..], &Default::default())?
+        .ack(shenko_types::ids::EntityId::new()).verified);
+    export.manifest.schema = 18;
+    bytes.clear();
+    export.write_archive(&mut bytes)?;
+    let earlier = receiver("earlier")?;
+    let refusal = earlier.import_cognition_archive(&bytes[..], &Default::default())
+        .err().context("schema 18 took a transition it does not know")?;
+    assert!(format!("{refusal:#}").contains("cannot carry S1 codec 10"), "{refusal:#}");
+    assert!(earlier.cas.object_digests()?.is_empty());
+    Ok(())
+}
+
 /// Commit one `authority.bound` inbox row from an independent connection.
 /// Returns false when the Store writer holds the lock (inside the write
 /// transaction), so the hook can be installed for the whole prepare.

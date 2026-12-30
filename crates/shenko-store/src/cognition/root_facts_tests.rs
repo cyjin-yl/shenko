@@ -472,6 +472,19 @@ fn required_root_membership_preserves_historical_format_boundaries() -> Result<(
     validate_manifest_schema(&paged)?;
     paged.schema -= 1;
     assert!(validate_manifest_schema(&paged).is_err());
+    // The same for schema 19 and S1 codec 10; older archives keep codec 9.
+    let mut step = current.clone();
+    step.objects.push(crate::cognition_archive::CognitionObjectDescriptor {
+        digest: Digest::blake3(b"step transition"), bytes: 15, media_type: "application/json".into(),
+        store_namespace: "commit-authority".into(), codec: shenko_types::object::SchemaRef {
+            name: "store-s1-transition".into(), major: 10,
+            digest: Digest::blake3(b"store-s1-transition") },
+    });
+    validate_manifest_schema(&step)?;
+    step.schema = 18;
+    assert!(validate_manifest_schema(&step).is_err());
+    step.objects[0].codec.major = 9;
+    validate_manifest_schema(&step)?;
     let mut preceding = current;
     preceding.schema = ROOT_FACT_SCHEMA;
     validate_manifest_schema(&preceding)?;

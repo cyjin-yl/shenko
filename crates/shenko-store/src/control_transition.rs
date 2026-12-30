@@ -42,7 +42,7 @@ use crate::{
     store::{commit_error, storage_error},
 };
 
-const CODEC: &str = "store-s1-transition";
+pub(crate) const CODEC: &str = "store-s1-transition";
 #[path = "control_transition_capture.rs"]
 mod physical;
 #[path = "control_transition_native_reads.rs"]

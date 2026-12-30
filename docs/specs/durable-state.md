@@ -128,7 +128,7 @@ and it gets slower with every action.
 
 ## Cognition archive ([§5.4](nodes.md#spec-5-4)、[§36](durable-state.md#spec-36))
 
-`ARCHIVE_SCHEMA` is 18. Readers recognize exactly versions 2–7 and 10–18 (schema 18 adds `subject_intents.dispatch_attempted` so dispatched-but-refused intents keep their dispatch evidence across replication and archive recovery, while versions ≤17 default missing `dispatch_attempted` to `0`) and apply the
+`ARCHIVE_SCHEMA` is 19. Readers recognize exactly versions 2–7 and 10–19 (schema 19 may carry S1 codec 10, which an earlier version refuses before it reads a payload; schema 18 adds `subject_intents.dispatch_attempted` so dispatched-but-refused intents keep their dispatch evidence across replication and archive recovery, while versions ≤17 default missing `dispatch_attempted` to `0`) and apply the
 original version's format and fact ownership before reporting recovery. Two
 historical writers independently used 7: one declares both `dialogue_endpoints`
 and `dialogue_messages`, the other both `subject_branch_forks` and
@@ -1242,7 +1242,7 @@ S1 的行 schema / codec 8 按此收窄六张表（`control_transition.rs` 的 `
 
 schema / codec 9 再收窄四张随步数一直增长的表：`subject_steps` 只读本步；`subject_raw_inputs` 只读本步送入的输入；`subject_input_retirements` 只读本步的计划是否已退役；`subject_event_dispositions` 只读本步处置的事件在各分支上的处置。S1 对其他步骤只用到编号、分支和序号，写下后不再改变；本分支的新步骤由 head 行拦住。决定里引用的更早输入在冻结历史内查找，新的关联只会排在末尾之后。因此一次提交的开销不再随历史增长。schema 8 仍可读取。
 
-schema / codec 10 把 `inbox_events` 收窄到本步处置的事件。schema 9 仍冻结全部 `authority.bound` 事件，而主体每次启动都会增加一条；一个长期运行的安装已有 3260 条，每次提交都重读。换绑时 head 行与 `subject_authority_bindings` 必然改变，两者继续围栏本步。schema 9 仍可读取。
+schema / codec 10 把 `inbox_events` 收窄到本步处置的事件。schema 9 仍冻结全部 `authority.bound` 事件，而主体每次启动都会增加一条；一个长期运行的安装已有 3260 条，每次提交都重读。换绑时 head 行与 `subject_authority_bindings` 必然改变，两者继续围栏本步。`ARCHIVE_SCHEMA` 同步升为 19，旧 reader 在发布前拒绝。schema 9 仍可读取。
 
 ## 实现记录：S0→S1 并发已决对账案例处理（2026-12-20）
 
