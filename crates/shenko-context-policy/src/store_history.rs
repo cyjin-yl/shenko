@@ -23,7 +23,9 @@ use serde::Deserialize;
 use shenko_store::{
     ContextWindowAppend, Store, StoredContextWindow, StoredDerivative, StoredSessionEvent, StoredWindowPage,
 };
-use shenko_types::ids::EntityId;
+use shenko_store::finished_calls::{FinishedCall, FinishedCalls};
+use shenko_store::known_reasoning::KnownReasoning;
+use shenko_types::ids::{BranchId, EntityId};
 use shenko_types::object::ObjectRef;
 
 use crate::history::{
@@ -35,8 +37,8 @@ use crate::notes::{
     RolloverJournal,
 };
 use crate::RolloverRequest;
-use crate::policy::{Derivative, WINDOW_BODY_VERSION, WindowBase};
-use crate::window::{CommittedWindow, WindowAppend, WindowLog};
+use crate::policy::{Derivative, WINDOW_BODY_VERSION, WindowEntry};
+use crate::window::{CommittedWindow, WindowAppend, WindowLedger, WindowLog};
 
 #[derive(Clone, Default, Deserialize)]
 struct Payload {
@@ -59,6 +61,13 @@ struct Payload {
 /// Highest session event payload version this reader interprets.
 pub const PAYLOAD_VERSION: u32 = 1;
 
+/// Raise this when `call_status` derives another outcome from the same facts:
+/// the outcomes that earlier starts kept are then read again.
+const OUTCOME_RULES: u32 = 1;
+/// Outcomes kept in one write: many while the index is rebuilt, fewer later.
+const REBUILD_BATCH: usize = 4096;
+const TAIL_BATCH: usize = 256;
+
 /// Counter chosen by the caller; an estimate is not a measured tokenizer.
 pub type TokenCounter = Arc<dyn Fn(&str) -> u32 + Send + Sync>;
 
@@ -66,6 +75,8 @@ pub type TokenCounter = Arc<dyn Fn(&str) -> u32 + Send + Sync>;
 /// restart/fork/replaced-store recovery derives it again from original rows.
 #[derive(Default)]
 pub struct HistoryProjectionCache {
+    #[cfg(test)]
+    outcomes_read: std::sync::atomic::AtomicUsize,
     inner: Mutex<ProjectionIndex>,
 }
 
@@ -85,6 +96,8 @@ struct ProjectionIndex {
     /// Identities whose status was refreshed since the last restore check.
     touched: HashSet<String>,
     restore: Option<RestoreState>,
+    /// Final outcomes read since the last write to the store.
+    unsaved: Vec<FinishedCall>,
     #[cfg(test)]
     call_rows_scanned: usize,
     #[cfg(test)]
@@ -101,6 +114,15 @@ struct RestoreState {
 }
 
 impl ProjectionIndex {
+    /// Only a final outcome is kept: any other one may change without a
+    /// change of the binding that the clock records.
+    fn keep_outcome(&mut self, scope: EntityId, seq: i64, revision: u64, outcome: &Outcome) {
+        if let (CallStatus::Executed { ok }, operation_id, task_kind) = outcome {
+            self.unsaved.push(FinishedCall { session_id: scope, seq, revision, ok: *ok,
+                operation_id: operation_id.clone(), task_kind: task_kind.clone() });
+        }
+    }
+
     /// Record one call/result occurrence.
     fn index_occurrence(&mut self, item: &HistoryItem) {
         let seq = item.at.seq;
@@ -198,10 +220,33 @@ impl ProjectionIndex {
     }
 }
 
+/// Status, operation and native task kind of a call.
+type Outcome = (CallStatus, Option<String>, Option<String>);
+
 struct IndexedCall {
     scope: EntityId,
     payload: Payload,
     item: HistoryItem,
+}
+
+impl IndexedCall {
+    fn outcome(&self) -> Option<Outcome> {
+        let (ItemKind::ToolCall { status, .. } | ItemKind::ToolResult { status, .. }) = &self.item.kind else { return None };
+        Some((*status, self.item.operation_id.clone(),
+            self.item.native_tool.as_ref().and_then(|fact| fact.task_kind.clone())))
+    }
+}
+
+/// The inclusive range of rows of each session, in reading order.
+fn session_ranges<'a>(events: impl IntoIterator<Item = &'a StoredSessionEvent>) -> Vec<(EntityId, i64, i64)> {
+    let mut ranges: Vec<(EntityId, i64, i64)> = Vec::new();
+    for event in events {
+        match ranges.last_mut() {
+            Some((scope, _, to)) if *scope == event.session_id => *to = event.seq,
+            _ => ranges.push((event.session_id, event.seq, event.seq)),
+        }
+    }
+    ranges
 }
 
 pub struct StoreHistory {
@@ -268,8 +313,12 @@ impl StoreHistory {
             crate::preparation::check_preparation()?;
             let sequences = index.by_binding.get(&binding).cloned().unwrap_or_default();
             for seq in sequences {
-                if let Some(call) = index.calls.get_mut(&seq) {
-                    let (current, op_id, task_kind) = self.call_status(call.scope, &call.payload)?;
+                if let Some(call) = index.calls.get(&seq) {
+                    let scope = call.scope;
+                    let outcome = self.call_status(scope, &call.payload)?;
+                    index.keep_outcome(scope, i64::try_from(seq).map_err(storage)?, revision, &outcome);
+                    let (current, op_id, task_kind) = outcome;
+                    let Some(call) = index.calls.get_mut(&seq) else { continue };
                     if let Some(fact) = &mut call.item.native_tool { fact.task_kind = task_kind; }
                     call.item.operation_id = op_id;
                     match &mut call.item.kind {
@@ -284,6 +333,8 @@ impl StoreHistory {
                 }
             }
         }
+        // A rebuild takes the final outcomes of earlier runs from the store.
+        let rebuild = index.leaf.is_none();
         let mut from = index.leaf.map_or(0, |leaf| leaf.saturating_add(1));
         // SQLite selects call/result rows over original ancestral segments.
         // Fixed bounds and a global row limit avoid loading ordinary bodies.
@@ -292,12 +343,30 @@ impl StoreHistory {
             let page = self.store.branch_history_call_page(self.session_id,
                 i64::try_from(from).map_err(storage)?, i64::try_from(through).map_err(storage)?, 512)
                 .map_err(storage)?;
-            for event in page.events {
+            let calls: Vec<_> = page.events.into_iter().map(|event| {
+                let payload = serde_json::from_str::<Payload>(&event.data).unwrap_or_default();
+                let binding = payload.intent_id.as_ref().or(payload.operation_id.as_ref())
+                    .and_then(|id| id.parse::<EntityId>().ok()).map(|id| id.to_string());
+                (event, payload, binding)
+            }).collect();
+            let known = if rebuild {
+                let ranges = session_ranges(calls.iter().map(|(event, _, _)| event));
+                let bindings: Vec<String> = calls.iter().filter_map(|(_, _, binding)| binding.clone()).collect();
+                self.store.finished_calls(OUTCOME_RULES, &ranges, &bindings).map_err(storage)?
+            } else { FinishedCalls::default() };
+            for (event, mut payload, binding) in calls {
                 #[cfg(test)]
                 { index.call_rows_scanned += 1; }
-                let mut payload = serde_json::from_str::<Payload>(&event.data).unwrap_or_default();
                 let scope = event.session_id;
-                let mut item = self.item(event)?;
+                let outcome = match known.get(scope, event.seq, binding.as_deref()) {
+                    Some(call) => (CallStatus::Executed { ok: call.ok }, call.operation_id.clone(), call.task_kind.clone()),
+                    None => {
+                        let outcome = self.call_status(scope, &payload)?;
+                        index.keep_outcome(scope, event.seq, revision, &outcome);
+                        outcome
+                    }
+                };
+                let mut item = self.item_with(event, Some(outcome), &KnownReasoning::default())?;
                 if !matches!(item.kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. }) { continue; }
                 payload.text = String::new();
                 payload.evidence = None;
@@ -305,13 +374,15 @@ impl StoreHistory {
                 item.tokens = 0;
                 // 与 call_status 的读取顺序一致。意图同时是任务键，operations
                 // 触发器会同时标记任务键和操作键。提供者的 call_id 只用于配对。
-                if let Some(binding) = payload.intent_id.as_ref().or(payload.operation_id.as_ref())
-                    .and_then(|id| id.parse::<EntityId>().ok())
-                {
-                    index.by_binding.entry(binding.to_string()).or_default().push(item.at.seq);
+                if let Some(binding) = binding {
+                    index.by_binding.entry(binding).or_default().push(item.at.seq);
                 }
                 index.index_occurrence(&item);
                 index.calls.insert(item.at.seq, IndexedCall { scope, payload, item });
+            }
+            if index.unsaved.len() >= if rebuild && page.next_from.is_some() { REBUILD_BATCH } else { TAIL_BATCH } {
+                // A busy store takes them with the next page.
+                if self.store.remember_finished_calls(OUTCOME_RULES, &index.unsaved) { index.unsaved.clear(); }
             }
             match page.next_from {
                 Some(next) => {
@@ -329,7 +400,9 @@ impl StoreHistory {
     }
 
 
-    fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<(CallStatus, Option<String>, Option<String>), StorageError> {
+    fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<Outcome, StorageError> {
+        #[cfg(test)]
+        if payload.call_id.is_some() { self.cache.outcomes_read.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
         let op_id_of = |facts: &shenko_store::intents::SubjectCallEvidence| {
             facts
                 .operation
@@ -446,6 +519,11 @@ impl StoreHistory {
     }
 
     fn item(&self, event: StoredSessionEvent) -> Result<HistoryItem, StorageError> {
+        self.item_with(event, None, &KnownReasoning::default())
+    }
+
+    fn item_with(&self, event: StoredSessionEvent, outcome: Option<Outcome>, known: &KnownReasoning)
+        -> Result<HistoryItem, StorageError> {
         crate::preparation::check_preparation()?;
         let seq = u64::try_from(event.seq)
             .map_err(|_| StorageError(format!("event {} has negative seq", event.event_id)))?;
@@ -482,7 +560,13 @@ impl StoreHistory {
                 text: event.data,
             });
         }
-        let (call_status, operation_id, task_kind) = self.call_status(event.session_id, &payload)?;
+        let (call_status, operation_id, task_kind) = match outcome {
+            Some(outcome) => outcome,
+            None => self.call_status(event.session_id, &payload)?,
+        };
+        let reasoning = if self.native_reasoning && event.event_type == "assistant" {
+            self.store.historical_reasoning_only(&event, &payload.text, known).map_err(storage)?
+        } else { None };
         let native_tool = if let Some(exchange) = payload.native_exchange {
             let id = payload.call_id.as_deref().ok_or_else(|| storage("native call lacks provider id"))?;
             let name = payload.tool.as_deref().ok_or_else(|| storage("native call lacks tool name"))?;
@@ -520,14 +604,9 @@ impl StoreHistory {
             (ItemKind::ToolResult { .. }, Some(_), Some(receipt)) => receipt.to_string(),
             _ => payload.text,
         };
-        let (kind, text) = if self.native_reasoning && matches!(kind, ItemKind::Assistant { cancelled: false })
-            && let Some(reasoning) = self.store.historical_reasoning_only(
-                self.session_id, event.event_id, seq, &text,
-            ).map_err(storage)?
-        {
-            (ItemKind::AssistantReasoning, reasoning)
-        } else {
-            (kind, text)
+        let (kind, text) = match reasoning {
+            Some(reasoning) => (ItemKind::AssistantReasoning, reasoning),
+            None => (kind, text),
         };
         let conversation_key = match &kind {
             ItemKind::User => payload
@@ -786,12 +865,24 @@ impl HistorySource for StoreHistory {
         crate::preparation::check_preparation()?;
         let to = i64::try_from(to).unwrap_or(i64::MAX);
         let from = i64::try_from(from).map_err(storage)?;
-        self.store
-            .branch_history_range(self.session_id, from, to)
-            .map_err(storage)?
-            .into_iter()
-            .map(|event| self.item(event))
-            .collect()
+        let events = self.store.branch_history_range(self.session_id, from, to).map_err(storage)?;
+        let Some(last) = events.last() else { return Ok(Vec::new()) };
+        let known = if self.native_reasoning {
+            self.store.known_reasoning(&session_ranges(&events)).map_err(storage)?
+        } else { KnownReasoning::default() };
+        // The index follows the execution facts, so a long range does not look
+        // up every past call again.
+        let outcomes: HashMap<u64, Outcome> = {
+            let mut index = self.cache.inner.lock();
+            let last = u64::try_from(last.seq).map_err(storage)?;
+            self.advance(&mut index, last)?;
+            index.calls.range(u64::try_from(from).map_err(storage)?.min(last)..=last)
+                .filter_map(|(seq, call)| Some((*seq, call.outcome()?))).collect()
+        };
+        events.into_iter().map(|event| {
+            let outcome = u64::try_from(event.seq).ok().and_then(|seq| outcomes.get(&seq)).cloned();
+            self.item_with(event, outcome, &known)
+        }).collect()
     }
 
     fn read_event(&self, event_id: EntityId) -> Result<Option<HistoryItem>, StorageError> {
@@ -952,6 +1043,46 @@ impl StoreWindowLog {
         Ok(window)
     }
 
+    /// The first window for this empty scope, from the newest cut that an
+    /// ancestor branch made within the history this branch inherited.
+    fn nearest_cut(&self) -> Result<Option<CommittedWindow>, StorageError> {
+        let (mut branch, mut leaf) = (self.scope_id, u64::MAX);
+        while let Some(fork) = self.store.subject_branch_fork(BranchId(branch.0)).map_err(storage)? {
+            let Some(inherited) = fork.parent_history_leaf else { return Ok(None) };
+            leaf = leaf.min(u64::try_from(inherited).map_err(storage)?);
+            branch = EntityId(fork.parent_head.branch_id.0);
+            let log = Self::new(Arc::clone(&self.store), branch);
+            let mut before = i64::MAX.unsigned_abs();
+            while let Some((window, _)) = log.older(before)? {
+                before = window.generation;
+                if window.covers_through.is_none_or(|covered| covered > leaf) { continue; }
+                if window.holds_images() { return Ok(None); }
+                let ledger = WindowLedger::new(Arc::new(log));
+                let states = ledger.baseline(&window)?.states().clone();
+                let mut window = window.forked(states);
+                self.show_current_note(&mut window)?;
+                return Ok(Some(window));
+            }
+        }
+        Ok(None)
+    }
+
+    /// A carried cut shows the notebook as it was then. The journal of this
+    /// branch has what the notebook is now.
+    fn show_current_note(&self, window: &mut CommittedWindow) -> Result<(), StorageError> {
+        let Some(at) = window.entries.iter().position(|entry| matches!(entry, WindowEntry::Note { .. })) else { return Ok(()) };
+        match StoreNotesJournal::new(Arc::clone(&self.store), self.scope_id).visible().map_err(storage)?
+            .filter(|note| !note.text.trim().is_empty())
+        {
+            Some(note) => window.entries[at] = WindowEntry::Note {
+                revision: note.revision, source: note.source, tokens: crate::estimate_tokens(&note.text), text: note.text },
+            None => { window.entries.remove(at); }
+        }
+        window.cost.window_tokens = window.entries.iter().map(WindowEntry::tokens).sum();
+        window.cost.recompute_tokens = window.cost.window_tokens;
+        Ok(())
+    }
+
     /// Bounded page of committed window metadata, newest generation first:
     /// `before` excludes windows with `generation >= before`; at most `limit`
     /// windows are returned. Unlike [`WindowLog::all`], this never reads
@@ -985,7 +1116,9 @@ impl WindowLog for StoreWindowLog {
         }
         // Lazily persist genesis. Losing the race to another writer is fine:
         // whoever landed first is the genesis everyone then reads.
-        let genesis = CommittedWindow::genesis();
+        // A fork continues the history of its parent, so it starts from what
+        // the parent already cut instead of from the whole raw history.
+        let genesis = self.nearest_cut()?.unwrap_or_else(CommittedWindow::genesis);
         match self
             .store
             .append_context_window(self.scope_id, None, None, &Self::encode(&genesis)?)
@@ -1068,16 +1201,12 @@ impl WindowLog for StoreWindowLog {
             current == generation_u64 && profile.as_str() == profile_digest) {
             return Ok(());
         }
-        let mut root = CommittedWindow::genesis();
-        root.base = Some(WindowBase {
-            source_window: current.id, leaf_seq: 0,
-            model_generation: current.model_generation, policy_epoch: 0,
-        });
-        root.generation = current.generation + 1;
-        root.model_generation = u64::try_from(generation).map_err(storage)?;
+        let mut next = current.rebound(generation_u64);
+        self.show_current_note(&mut next)?;
+        WindowLedger::new(Arc::new(Self::new(Arc::clone(&self.store), self.scope_id))).bound_rebind(&current, &mut next)?;
         match self.store.rebind_context_model_generation(self.scope_id, current.id,
             i64::try_from(current.model_generation).map_err(storage)?, generation, profile_digest,
-            &Self::encode(&root)?).map_err(storage)? {
+            &Self::encode(&next)?).map_err(storage)? {
             ContextWindowAppend::Appended => Ok(()),
             ContextWindowAppend::HeadChanged => Err(storage("context head changed during model rebind")),
             ContextWindowAppend::ModelGenerationChanged { current } => Err(storage(format!("context model generation changed to {current} during rebind"))),
@@ -1564,7 +1693,7 @@ mod meta_page_tests {
         let other = StoreWindowLog::new(store, scope);
         let mut next = CommittedWindow::genesis();
         next.generation = genesis.generation + 1;
-        next.base = Some(WindowBase {
+        next.base = Some(crate::WindowBase {
             source_window: genesis.id, leaf_seq: 0,
             model_generation: genesis.model_generation, policy_epoch: 0,
         });
@@ -1630,7 +1759,7 @@ mod meta_page_tests {
             args_ref: "args".into(), status: CallStatus::Pending }, "call", 1);
         let ledger = WindowLedger::new(log.clone());
         let delta = ledger.commit(PreparedWindow {
-            base: WindowBase { source_window: v4, leaf_seq: 200, model_generation: 0, policy_epoch: 0 },
+            base: crate::WindowBase { source_window: v4, leaf_seq: 200, model_generation: 0, policy_epoch: 0 },
             policy: PolicyManifest { id: "fixture".into(), version: "1".into(), ..PolicyManifest::default() },
             entries: vec![WindowEntry::Pointer { from: 0, to: 200, note: "archived".into(), tokens: 1 }],
             carried_calls: vec![], derivatives: vec![], cost: CostReport::default(),
@@ -1648,7 +1777,7 @@ mod meta_page_tests {
         // A delta whose recorded source is not the window before it.
         let mut orphan = CommittedWindow::genesis();
         orphan.generation = delta.generation + 1;
-        orphan.base = Some(WindowBase { source_window: EntityId::new(), leaf_seq: 200, model_generation: 0, policy_epoch: 0 });
+        orphan.base = Some(crate::WindowBase { source_window: EntityId::new(), leaf_seq: 200, model_generation: 0, policy_epoch: 0 });
         orphan.entries = vec![WindowEntry::Pointer { from: 0, to: 200, note: "archived".into(), tokens: 1 }];
         orphan.call_states_delta = true;
         assert_eq!(log.append(delta.id, 0, &orphan).unwrap(), WindowAppend::Appended);
@@ -1674,7 +1803,7 @@ mod meta_page_tests {
         let mut window = CommittedWindow::genesis();
         window.id = EntityId::new();
         window.generation = genesis.generation + 1;
-        window.base = Some(WindowBase {
+        window.base = Some(crate::WindowBase {
             source_window: genesis.id,
             leaf_seq: 7,
             model_generation: genesis.model_generation,
@@ -1800,8 +1929,36 @@ mod projection_index_tests {
         store.commit(batch).unwrap();
         let parent_scope = scope;
         let scope = EntityId::new();
+        // The parent already cut this history, and then only changed its tools.
+        let parent = Arc::new(StoreWindowLog::new(store.clone(), parent_scope));
+        let parent_history = StoreHistory::new(store.clone(), parent_scope, Arc::new(crate::estimate_tokens));
+        let parent_ledger = WindowLedger::new(parent.clone());
+        let entry = crate::WindowEntry::Pointer { from: 0, to: 1, note: "archived".into(), tokens: 1 };
+        let notes = StoreNotesJournal::new(store.clone(), parent_scope);
+        notes.replace(0, "cleared before the fork", NoteSource::Tool).unwrap();
+        let written = WindowEntry::Note { revision: 1, source: NoteSource::Tool,
+            text: "cleared before the fork".into(), tokens: 5 };
+        let cut = parent_ledger.commit(crate::PreparedWindow {
+            base: crate::WindowBase { source_window: parent_ledger.current().unwrap().id, leaf_seq: 1,
+                model_generation: 0, policy_epoch: 0 },
+            policy: crate::PolicyManifest::default(), entries: vec![written, entry.clone()],
+            carried_calls: vec![], derivatives: vec![], cost: crate::CostReport::default(),
+        }, &parent_history).unwrap();
+        notes.replace(1, "written after the cut", NoteSource::Tool).unwrap();
+        for generation in 1..=6 { parent.rebind_model(generation, &format!("other tools {generation}")).unwrap(); }
+        let kept = parent.head().unwrap();
+        assert_eq!((&kept.entries[1..], kept.covers_through), (&cut.entries[1..], Some(1)));
+        assert!(matches!(&kept.entries[0], WindowEntry::Note { revision: 2, text, .. } if text == "written after the cut"));
+        assert!(parent.all().unwrap().iter().skip(2).any(|window| !window.call_states_delta),
+            "rebinds keep the limit on what a cold fold reads");
+        notes.clear(2).unwrap();
         let fork = store.fork_subject_branch(&head, BranchId(scope.0), "projection cache ancestry").unwrap();
         assert_eq!(fork.parent_history_leaf, Some(1));
+        let first = StoreWindowLog::new(store.clone(), scope).head().unwrap();
+        assert_eq!((first.entries, first.covers_through, first.generation), (vec![entry], Some(1), 0),
+            "a fork starts from the cut of its parent with its own notebook, not from the whole raw history");
+        assert_eq!(first.call_states, cut.call_states);
+        assert!(!first.call_states_delta);
         let cache = Arc::new(HistoryProjectionCache::default());
         let history = StoreHistory::with_cache(store.clone(), scope, Arc::new(crate::estimate_tokens), cache.clone());
         let first = history.call_items(1).unwrap();
@@ -1857,13 +2014,31 @@ mod projection_index_tests {
         assert!(matches!(calls[1].kind, ItemKind::ToolResult { status: CallStatus::Executed { ok: true }, .. }));
         assert_eq!(cache.inner.lock().call_rows_scanned, 2);
         assert_eq!(history.read_range(1, 3).unwrap()[2].text, "original result");
-        drop(history);
+        let (last, unknown) = (3 + TAIL_BATCH as u64, EntityId::new());
+        let mut more = WriteBatch::new();
+        for seq in 4..=last {
+            let operation = if seq == last { unknown } else { operation_id };
+            more.session_event_upserts.push(RawSessionEvent { event_id: EntityId::new(), session_id: scope,
+                seq: i64::try_from(seq).unwrap(), event_type: "tool_call".into(), role: "assistant".into(),
+                data: serde_json::json!({"v":1,"call_id":format!("later-{seq}"),"operation_id":operation}).to_string() });
+        }
+        store.commit(more).unwrap();
+        // The preparer warms the shared index through a view that only reads.
+        let warm = StoreHistory::with_cache(store.cancellable_history_view(|| false).unwrap(), scope,
+            Arc::new(crate::estimate_tokens), cache.clone());
+        warm.call_items(last).unwrap();
+        drop((warm, history));
         drop(store);
         let reopened = Arc::new(Store::open(db, cas).unwrap());
         let history = StoreHistory::new(reopened, scope, Arc::new(crate::estimate_tokens));
-        let rebuilt = history.call_items(3).unwrap();
-        assert_eq!(rebuilt.len(), 2);
-        assert_eq!(history.cache.inner.lock().call_rows_scanned, 2);
+        let reads = || history.cache.outcomes_read.load(std::sync::atomic::Ordering::Relaxed);
+        let rebuilt = history.call_items(last).unwrap();
+        assert_eq!(rebuilt.len(), 2 + TAIL_BATCH);
+        assert_eq!(history.cache.inner.lock().call_rows_scanned, 2 + TAIL_BATCH);
+        assert_eq!(reads(), 1, "only the unknown outcome is read again");
+        assert_eq!(history.read_range(0, last).unwrap().len(), rebuilt.len() + 2);
+        assert_eq!(reads(), 1, "a range takes the outcomes from the index");
+        assert!(matches!(rebuilt.last().unwrap().kind, ItemKind::ToolCall { status: CallStatus::Unknown, .. }));
         assert!(matches!(rebuilt[0].kind,
             ItemKind::ToolCall { status: CallStatus::Executed { ok: true }, .. }));
         drop(history);

@@ -73,11 +73,10 @@ pub struct Store {
     /// A WAL reader for whole-store snapshot reads, opened on first use. It
     /// keeps full-table reads off `ledger.conn`, which every writer shares.
     pub(crate) snapshot_reader: Mutex<Option<Connection>>,
-    /// Chat-only reasoning verdicts by model outcome digest. A history read
-    /// classifies every assistant item; the outcome object (with the raw
-    /// provider response) is content-addressed, so its verdict never changes
-    /// and need not be re-read and re-parsed.
-    pub(crate) reasoning_memo: Mutex<crate::raw_session::ReasoningMemo>,
+    /// Reasoning found in past answers, shared with the read views of this store.
+    pub(crate) reasoning_memo: Arc<Mutex<crate::known_reasoning::ReasoningMemo>>,
+    /// Set on a read view: the ledger that takes local rows found by its reads.
+    pub(crate) writer: Option<std::sync::Weak<Ledger>>,
     pub(crate) fork_bounds: Mutex<std::collections::HashMap<EntityId, crate::subject_branches::ForkBounds>>,
 }
 
@@ -286,7 +285,8 @@ impl Store {
             db_path: db_path.clone(),
             private_history: false,
             snapshot_reader: Mutex::new(None),
-            reasoning_memo: Mutex::new(Default::default()),
+            writer: None,
+            reasoning_memo: Arc::default(),
             fork_bounds: Mutex::new(Default::default()),
         };
         // Explicit migration of the sealed publication targets. It never
@@ -302,7 +302,7 @@ impl Store {
     /// A handle for display reads with a connection of its own. Every writer
     /// shares `ledger.conn` and can hold it for seconds; in WAL mode a second
     /// connection reads the last committed state meanwhile. The view refuses
-    /// every mutation. A database that no second connection can share is
+    /// every mutation; local rows that can be rebuilt go to the writer. A database that no second connection can share is
     /// returned unchanged.
     pub fn read_view(self: &Arc<Self>) -> Arc<Self> {
         let path = self.db_path.as_os_str();
@@ -317,6 +317,7 @@ impl Store {
         Ok(Arc::new(Self {
             document_reservation: None,
             ledger: Arc::new(self.ledger.read_view(self.open_reader()?)),
+            writer: Some(self.writer.clone().unwrap_or_else(|| Arc::downgrade(&self.ledger))),
             private_history,
             cas: Arc::clone(&self.cas),
             capabilities: self.capabilities.clone(),
@@ -326,7 +327,7 @@ impl Store {
             cognition_fingerprint_memo: Mutex::new(Vec::new()),
             db_path: self.db_path.clone(),
             snapshot_reader: Mutex::new(None),
-            reasoning_memo: Mutex::new(Default::default()),
+            reasoning_memo: Arc::clone(&self.reasoning_memo),
             fork_bounds: Mutex::new(Default::default()),
         }))
     }
