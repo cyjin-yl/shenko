@@ -176,14 +176,14 @@ fn adopt_prepared_batches_model_step_reads() {
             .object;
         let step = shenko_types::subject::SubjectStep {
             step_id,
-            branch_id: shenko_types::subject::BranchId(session),
+            branch_id: shenko_types::ids::BranchId(session.0),
             step_no: index + 1,
             expected_parent_commit: shenko_types::commit::CommitRef::new(
                 ledger_id,
                 shenko_types::ids::LedgerSeq::ZERO,
             ),
-            controller_epoch: shenko_types::subject::ControllerEpoch(0),
-            software_generation: shenko_types::subject::RuntimeGeneration("fixture".to_owned()),
+            controller_epoch: shenko_types::ids::ControllerEpoch(0),
+            software_generation: shenko_types::ids::RuntimeGeneration("fixture".to_owned()),
             state: shenko_types::subject::SubjectStepState::Committed,
             input_plan_ref: None,
             context_revision: None,
@@ -194,7 +194,7 @@ fn adopt_prepared_batches_model_step_reads() {
             decision_ref: None,
             commit_ref: None,
             retry_reason_ref: None,
-            record_revision: shenko_types::subject::RecordRevision(0),
+            record_revision: shenko_types::ids::RecordRevision(0),
             created_by_step_id: None,
         };
         rusqlite::Connection::open(&db)
