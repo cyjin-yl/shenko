@@ -716,3 +716,7 @@ pub fn reply_kinds() -> &'static [ReplyKind] {
 #[cfg(test)]
 #[path = "capability_tests.rs"]
 mod capability_tests;
+
+#[cfg(test)]
+#[path = "contract_tests.rs"]
+mod contract_tests;
