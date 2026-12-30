@@ -1570,9 +1570,72 @@ async fn deferred_channel_restage_preserves_first_projection() -> anyhow::Result
         "UPDATE subject_event_dispositions SET disposition='\"deferred\"' WHERE event_id=?1",
         [original.event_id.to_string()])?;
     let store = Arc::new(Store::open(dir.join("store.db"), dir.join("cas"))?);
+    // Bind verified identity and admin role AFTER step 1 staged `original`:
+    // restaging the undisposed input in step 2 must reuse its immutable step-1
+    // projection rather than failing with `already staged with different facts`.
+    let bound_person = EntityId::new();
+    let owner_prov = shenko_types::contacts::Provenance {
+        source: shenko_types::contacts::ClaimSource::Operator,
+        evidence_ref: Some("test:contacts-bind".into()),
+        observed_at_ms: None,
+    };
+    let owner_scope = shenko_types::contacts::ClaimScope {
+        kind: shenko_types::contacts::ClaimScopeKind::Operator,
+        reference: Some("qq".into()),
+    };
+    let bound_acct = shenko_types::contacts::PlatformAccount {
+        provider: "qq".into(),
+        account: "qq:10000".into(),
+        tenant: String::new(),
+        platform_user_id: "10000".into(),
+    };
+    store.admit_person_claim(
+        agent,
+        &shenko_types::contacts::PersonClaimInput {
+            person_id: bound_person,
+            kind: shenko_types::contacts::PersonClaimKind::Profile,
+            claim_key: "profile".into(),
+            payload: serde_json::json!({ "display_name": "林青" }),
+            provenance: owner_prov.clone(),
+            confidence: shenko_types::contacts::Confidence::verified(),
+            state: shenko_types::contacts::PersonClaimState::Confirmed,
+            scope: owner_scope.clone(),
+            slot_id: None,
+        },
+    )?;
+    store.admit_person_claim(
+        agent,
+        &shenko_types::contacts::PersonClaimInput {
+            person_id: bound_person,
+            kind: shenko_types::contacts::PersonClaimKind::PlatformAccount,
+            claim_key: bound_acct.key(),
+            payload: serde_json::to_value(&bound_acct)?,
+            provenance: owner_prov,
+            confidence: shenko_types::contacts::Confidence::verified(),
+            state: shenko_types::contacts::PersonClaimState::Confirmed,
+            scope: owner_scope,
+            slot_id: None,
+        },
+    )?;
+    store.set_admin_fact(
+        agent,
+        &shenko_types::contacts::AdminFactInput {
+            subject_kind: shenko_types::contacts::AdminSubjectKind::PlatformAccount,
+            subject_key: bound_acct.key(),
+            granted: true,
+            granted_by: "owner-test".into(),
+            reason: Some("owner qq account".into()),
+        },
+    )?;
     let legacy = store.prior_deferrals(agent, &[original.event_id])?;
     assert_eq!((legacy.len(), legacy[0].step_no, legacy[0].reason.as_deref()), (1, Some(1), None));
     let mut subject = state(store.clone(), agent)?;
+    // Verify a non-channel/unregistered restage also preserves its immutable row when re-presented.
+    assert!(
+        crate::staged_message_text_for_agent(&store, agent, &original.payload, &original.source, &subject.channels)
+            .contains("【已核实：林青"),
+        "fresh projections after contacts bind must reflect the new verified identity"
+    );
     let mut replayed = original.clone();
     replayed.created_at += chrono::Duration::seconds(5);
     let prepared = crate::context_projection::prepare_context(&mut subject, &[replayed])?

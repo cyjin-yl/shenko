@@ -656,6 +656,10 @@ impl HistoryHandler {
         } = *query;
         const CONVERSATION_SCAN_CHUNK: usize = 256;
         const CONVERSATION_MAX_SCAN: usize = 4_000;
+        let scan_through = match before_seq {
+            Some(seq) => seq.saturating_sub(1).min(through),
+            None => through,
+        };
 
         let target = if let Some(eid) = event_id {
             let Some(event) = self.store.branch_history_event(branch, eid)? else {
@@ -730,9 +734,9 @@ impl HistoryHandler {
                     ));
                 } else {
                     let mut candidates: Vec<(OriginConversation, EntityId)> = Vec::new();
-                    let (disc_scanned, _, disc_capped) = self.store.scan_branch_history_reverse(
+                    let (disc_scanned, disc_last_examined, disc_capped) = self.store.scan_branch_history_reverse(
                         branch,
-                        through,
+                        scan_through,
                         &["user", "tool_call"],
                         CONVERSATION_SCAN_CHUNK,
                         CONVERSATION_MAX_SCAN,
@@ -784,7 +788,14 @@ impl HistoryHandler {
                                     "items": [],
                                     "rows_scanned": disc_scanned,
                                     "scan_capped": disc_capped,
-                                    "next_cursor": Value::Null,
+                                    "next_cursor": if disc_capped {
+                                        disc_last_examined
+                                            .filter(|seq| *seq > 0)
+                                            .map(|seq| json!({ "before_seq": seq }))
+                                            .unwrap_or(Value::Null)
+                                    } else {
+                                        Value::Null
+                                    },
                                 }),
                                 OperationOutcome::Succeeded,
                             ));
@@ -854,10 +865,6 @@ impl HistoryHandler {
             }
         };
 
-        let scan_through = match before_seq {
-            Some(seq) => seq.saturating_sub(1).min(through),
-            None => through,
-        };
         let event_types: &[&str] = if include_outbound {
             &["user", "tool_call"]
         } else {
@@ -3957,6 +3964,53 @@ mod tests {
         assert_eq!(by_ev_outcome, OperationOutcome::Succeeded, "{by_ev_res}");
         assert_eq!(by_ev_res["items"].as_array().unwrap().len(), 2);
         assert_eq!(by_ev_res["items"][0]["text"], "新账号收到的提问");
+
+        // 5) Capped conversation discovery emits next_cursor and honors before_seq to reach older retained conversations.
+        let old_group_in = append_napcat_in("qq:55555", "GROUP_OLD_CAPPED", "U5", "古早成员", "4000条之前的旧消息")?;
+        let _ = old_group_in;
+        for i in 0..4_005 {
+            let fid = EntityId::new();
+            store.append_subject_raw_fact(
+                &head,
+                fid,
+                "user",
+                &json!({ "v": 1, "text": format!("filler-{i}") }),
+            )?;
+        }
+        let capped_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": "GROUP_OLD_CAPPED",
+                "account": "qq:55555",
+                "limit": 10
+            }),
+            branch,
+            agent,
+        )?;
+        let (capped_res, capped_outcome) = handler.query(&capped_frozen)?;
+        assert_eq!(capped_outcome, OperationOutcome::Succeeded, "{capped_res}");
+        assert_eq!(capped_res["items"].as_array().unwrap().len(), 0);
+        assert_eq!(capped_res["scan_capped"], true, "{capped_res}");
+        let next_before = capped_res["next_cursor"]["before_seq"]
+            .as_i64()
+            .expect("capped discovery must emit next_cursor.before_seq");
+        assert!(next_before > 0);
+        let resumed_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": "GROUP_OLD_CAPPED",
+                "account": "qq:55555",
+                "before_seq": next_before,
+                "limit": 10
+            }),
+            branch,
+            agent,
+        )?;
+        let (resumed_res, resumed_outcome) = handler.query(&resumed_frozen)?;
+        assert_eq!(resumed_outcome, OperationOutcome::Succeeded, "{resumed_res}");
+        let resumed_items = resumed_res["items"].as_array().unwrap();
+        assert_eq!(resumed_items.len(), 1, "{resumed_res}");
+        assert_eq!(resumed_items[0]["text"], "4000条之前的旧消息");
 
         let _ = std::fs::remove_dir_all(dir);
         Ok(())

@@ -1204,12 +1204,11 @@ pub fn staged_message_text(
 }
 
 fn stage_input(state: &SubjectLoopState, event: &InboxEvent) -> Result<SubjectHistoryInput, ShenkoError> {
-    // A deferred channel message may enter a later step after a projector
-    // upgrade. Keep the first exact source original AND its visible text;
-    // missing historical attribution must not be reinterpreted by new code.
-    if event.kind == InboxEventKind::Message
-        && state.channels.channel_for_source(&event.source).is_some()
-        && let Some(staged) = state.store.first_subject_input(state.agent_id, event.event_id)?
+    // A deferred or undisposed input may enter a later step after a projector
+    // upgrade or after `contacts bind` updates verified identity / admin facts.
+    // Reuse the first durable staged projection verbatim for any matching source
+    // delivery so restaging never conflicts with the earlier immutable row.
+    if let Some(staged) = state.store.first_subject_input(state.agent_id, event.event_id)?
         && same_source_delivery(&staged_original(&staged.data)?, event)
     {
         return Ok(SubjectHistoryInput {

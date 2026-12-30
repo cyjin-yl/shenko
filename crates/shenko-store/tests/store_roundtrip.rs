@@ -1851,9 +1851,44 @@ fn pending_inbox_summary_counts_input_beyond_the_selector_page() -> Result<()> {
         };
         store.admit_inbox_event(id, agent, "message", "qqofficial", &serde_json::to_value(&event)?)?;
     }
+    // Feishu app-scoped accounts (`feishu:<app_id>`) use open_ids in mentions:
+    // empty mentions still count as group_unmentioned, while unresolved non-empty
+    // mentions remain in direct_or_mentioned instead of claiming unmentioned.
+    for mentions in [vec![], vec!["ou_bot_open_id"]] {
+        let id = EntityId::new();
+        let payload = serde_json::json!({
+            "schema_version": 1,
+            "provider": "feishu",
+            "account": "feishu:cli_app_123",
+            "transport_identity_domain": "feishu_im_v1",
+            "conversation": "oc_group_1",
+            "message_id": format!("om-{id}"),
+            "received_at": chrono::Utc::now().to_rfc3339(),
+            "actor": { "platform_id": "ou_sender_1", "display_name": "同事甲", "own_account": false },
+            "content": { "text": "在吗", "mentions": mentions },
+            "reply_target": {
+                "kind": "chat",
+                "id": "oc_group_1",
+                "label": "飞书群",
+                "account": "feishu:cli_app_123",
+                "conversation": "oc_group_1",
+                "shape": "group"
+            }
+        });
+        let event = InboxEvent {
+            event_id: id,
+            kind: InboxEventKind::Message,
+            payload,
+            source: "feishu".into(),
+            created_at: chrono::Utc::now(),
+        };
+        store.admit_inbox_event(id, agent, "message", "feishu", &serde_json::to_value(&event)?)?;
+    }
     let waiting_after = store.pending_inbox_summary(agent)?;
     let qq = waiting_after.iter().find(|s| s.source == "qqofficial").expect("qqofficial summary");
     assert_eq!((qq.fresh, qq.direct_or_mentioned, qq.group_unmentioned, qq.returning), (4, 2, 2, 0));
+    let feishu = waiting_after.iter().find(|s| s.source == "feishu").expect("feishu summary");
+    assert_eq!((feishu.fresh, feishu.direct_or_mentioned, feishu.group_unmentioned, feishu.returning), (2, 1, 1, 0));
 
     assert_eq!(store.pending_inbox_events(agent, 2)?.len(), 2);
     assert_eq!(store.pending_inbox_summary(agent)?, waiting_after);

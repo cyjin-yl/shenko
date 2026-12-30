@@ -1648,7 +1648,9 @@ impl Store {
                    CASE WHEN e.priority<=1 AND i.kind='message'
                         THEN json_extract(i.data, '$.payload.account') END,
                    CASE WHEN e.priority<=1 AND i.kind='message'
-                        THEN json_extract(i.data, '$.payload.content.mentions') END
+                        THEN json_extract(i.data, '$.payload.content.mentions') END,
+                   CASE WHEN e.priority<=1 AND i.kind='message'
+                        THEN json_extract(i.data, '$.payload.content.segments') END
             FROM eligible e JOIN inbox_events i ON i.rowid=e.queued
             ORDER BY e.source"
             ))
@@ -1666,12 +1668,13 @@ impl Store {
                         row.get::<_, Option<String>>(4)?,
                         row.get::<_, Option<String>>(5)?,
                         row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
                     ))
                 },
             )
             .map_err(storage_error)?;
         for row in rows {
-            let (source, priority, kind, created_at, shape, account, mentions_json) =
+            let (source, priority, kind, created_at, shape, account, mentions_json, segments_json) =
                 row.map_err(storage_error)?;
             let entry = per_source
                 .entry(source.clone())
@@ -1688,7 +1691,7 @@ impl Store {
             }
             if priority <= 1 {
                 entry.fresh += 1;
-                if is_group_unmentioned(&kind, shape.as_deref(), account.as_deref(), mentions_json.as_deref()) {
+                if is_group_unmentioned(&kind, shape.as_deref(), account.as_deref(), mentions_json.as_deref(), segments_json.as_deref()) {
                     entry.group_unmentioned += 1;
                 } else {
                     entry.direct_or_mentioned += 1;
@@ -1706,19 +1709,48 @@ fn is_group_unmentioned(
     shape: Option<&str>,
     account: Option<&str>,
     mentions_json: Option<&str>,
+    segments_json: Option<&str>,
 ) -> bool {
     if kind != "message" || shape != Some("group") {
         return false;
     }
-    let own_id = account.and_then(|acct| acct.split_once(':').map(|(_, id)| id));
+    let segment_mentions_you = segments_json
+        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok())
+        .is_some_and(|segments| {
+            segments.iter().any(|seg| {
+                seg.get("kind").and_then(serde_json::Value::as_str) == Some("mention")
+                    && seg.get("is_you").and_then(serde_json::Value::as_bool) == Some(true)
+            })
+        });
+    if segment_mentions_you {
+        return false;
+    }
     let mentions: Vec<String> = mentions_json
         .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
         .unwrap_or_default();
-    !mentions.iter().any(|id| {
-        id == "all"
-            || own_id.is_some_and(|own| id == own)
-            || account.is_some_and(|acct| id == acct)
-    })
+    if mentions.is_empty() {
+        return true;
+    }
+    if mentions.iter().any(|id| id == "all") {
+        return false;
+    }
+    // Only user-ID-scoped account namespaces can prove a non-empty mention list
+    // does not target the bot; app-scoped accounts such as `feishu:<app_id>` use
+    // separate user open_ids in mentions, so preserve uncertainty instead of
+    // classifying them as unmentioned.
+    let resolved_bot_id = account.and_then(|acct| {
+        acct.strip_prefix("qq:")
+            .or_else(|| acct.strip_prefix("qq_official:"))
+            .or_else(|| acct.strip_prefix("napcat:"))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    });
+    let Some(own_id) = resolved_bot_id else {
+        return false;
+    };
+    !mentions
+        .iter()
+        .any(|id| id == own_id || account.is_some_and(|acct| id == acct))
 }
 
 impl Store {
