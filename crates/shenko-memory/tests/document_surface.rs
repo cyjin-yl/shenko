@@ -771,6 +771,26 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
     std::fs::remove_file(fixture.repo().join("UNMANAGED.md"))?;
     assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.written, 1);
 
+    // The process stops between the page and its journal, and the note is
+    // forgotten meanwhile: it still leaves the page.
+    let held = fixture.documents.document_of_entry(late.entry_id)?.context("the late note's page")?.path;
+    rusqlite::Connection::open(fixture.root.join("ledger.db"))?
+        .execute("DELETE FROM memory_document_migrations WHERE entry_id=?1", [late.entry_id.to_string()])?;
+    let mut forgotten = late.clone();
+    forgotten.deleted = true;
+    fixture.store.insert_memory_entry(&forgotten)?;
+    // A note corrected before it was ever written keeps the page it named.
+    let mut first = MemoryEntry::new(agent, "小红生日是三月");
+    first.git_path = Some("people/小红.md".into());
+    let mut second = MemoryEntry::new(agent, "小红生日是五月");
+    second.supersedes = Some(first.entry_id);
+    first.superseded_by = Some(second.entry_id);
+    fixture.store.insert_memory_entry(&first)?;
+    fixture.store.insert_memory_entry(&second)?;
+    assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.failed, 0);
+    assert!(!page(&held)?.is_some_and(|text| text.contains("写不进去也不能丢")));
+    assert!(page("people/小红.md")?.is_some_and(|text| text.contains("五月") && !text.contains("三月")));
+
     // A long page continues on the next one.
     for index in 0..3 {
         let mut long = MemoryEntry::new(agent, format!("{index}{}", "长".repeat(5000)));

@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use shenko_store::{
     ENTRY_FILE_PREFIX, MEMORY_DOC_OP_REVISE, MemoryDocumentMigrationUpdate, MemoryDocumentRecord, MemoryEntry,
 };
@@ -21,6 +21,8 @@ use crate::document::{
 /// A page this long continues on the next one: writing one note rewrites the
 /// whole page, and a page is meant to be read in one go.
 const PAGE_BYTES: usize = 32 * 1024;
+
+const HEADING_TIME: &str = "%Y-%m-%d %H:%M";
 
 /// What one pass did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -63,9 +65,14 @@ fn note_body(entry: &MemoryEntry) -> String {
     body
 }
 
+/// What a heading says after its time.
+fn heading_kind(entry: &MemoryEntry) -> String {
+    if entry.kind == "note" { String::new() } else { format!(" · {}", entry.kind) }
+}
+
 fn note(entry: &MemoryEntry) -> String {
-    let kind = if entry.kind == "note" { String::new() } else { format!(" · {}", entry.kind) };
-    format!("## {}{kind} {}{}", local_time(entry).format("%Y-%m-%d %H:%M"), marker(entry.entry_id), note_body(entry))
+    let time = local_time(entry).format(HEADING_TIME);
+    format!("## {time}{} {}{}", heading_kind(entry), marker(entry.entry_id), note_body(entry))
 }
 
 /// The bytes of a note on a page, while they are still the ones written here.
@@ -73,6 +80,9 @@ fn find_note(text: &str, entry: &MemoryEntry) -> Option<std::ops::Range<usize>> 
     let marker = marker(entry.entry_id);
     let at = text.find(&marker)?;
     let start = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    // Any time will do: the machine's time zone may have changed since.
+    let time = text[start..at].strip_prefix("## ")?.strip_suffix(' ')?.strip_suffix(&heading_kind(entry))?;
+    NaiveDateTime::parse_from_str(time, HEADING_TIME).ok()?;
     let rest = at + marker.len();
     let body = note_body(entry);
     text[rest..].starts_with(&body).then(|| start..rest + body.len())
@@ -124,10 +134,13 @@ impl MemoryDocumentStore {
             let held = self.page_of(entry.entry_id)?.filter(|record| !record.retired);
             let own_file = held.as_ref().filter(|record| record.path.starts_with(ENTRY_FILE_PREFIX));
             if entry.deleted || entry.superseded_by.is_some() {
-                let work = match (&held, own_file) {
-                    (Some(record), None) => pages.entry(record.path.clone()).or_default(),
-                    _ => pages.entry(String::new()).or_default(),
+                let page = match (&held, own_file) {
+                    (Some(record), None) => record.path.clone(),
+                    (_, Some(_)) => String::new(),
+                    // A pass that stopped before its journal may have written it.
+                    (None, None) => self.page_for(&entry, &placed)?,
                 };
+                let work = pages.entry(page).or_default();
                 work.files.extend(own_file.map(|record| record.path.clone()));
                 work.remove.push(entry);
                 continue;
@@ -200,7 +213,12 @@ impl MemoryDocumentStore {
             {
                 return Ok(record.path);
             }
-            earlier = self.store.memory_entry(id)?.and_then(|entry| entry.supersedes);
+            let Some(before) = self.store.memory_entry(id)? else { break };
+            // Replaced before it was ever written: the page it asked for.
+            if let Some(page) = before.git_path.as_deref().and_then(shenko_store::memory_page_path) {
+                return Ok(page);
+            }
+            earlier = before.supersedes;
             seen += 1;
         }
         Ok(day_page(entry))
@@ -373,6 +391,7 @@ mod tests {
         without.replace_range(range, "");
         assert!(!without.contains("小明喜欢猫") && find_note(&without, &other).is_some());
         assert!(find_note(&text.replace("喜欢猫", "喜欢狗"), &old).is_none(), "rewritten text belongs to the subject");
+        assert!(find_note(&text.replace("## 20", "## 小明 20"), &old).is_none(), "so does a rewritten heading");
         assert_eq!(part_path("people/小明.md", 2), "people/小明-2.md");
         assert!(is_blank("a/b.md", "---\ndocument_id: x\n---\n\n# b\n\n"));
     }
