@@ -14,7 +14,7 @@ pub(super) async fn install_device_sessions(
     // and session state across tasks.
     let computer_use_backend =
         Arc::new(shenko_exec_host::ComputerUseBackend::new(Arc::clone(store)));
-    let computer_use_handlers: [Arc<dyn shenko_kernel::task::NativeTaskHandler>; 6] = [
+    let computer_use_handlers: [Arc<dyn shenko_kernel::task::NativeTaskHandler>; 5] = [
         Arc::new(shenko_exec_host::ComputerUseSessionHandler::new(Arc::clone(
             &computer_use_backend,
         ))),
@@ -28,9 +28,6 @@ pub(super) async fn install_device_sessions(
             &computer_use_backend,
         ))),
         Arc::new(shenko_exec_host::ComputerUseCapabilitiesHandler::new(Arc::clone(
-            &computer_use_backend,
-        ))),
-        Arc::new(shenko_exec_host::ComputerUseVmHandler::new(Arc::clone(
             &computer_use_backend,
         ))),
     ];
