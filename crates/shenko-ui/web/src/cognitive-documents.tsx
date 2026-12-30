@@ -166,6 +166,13 @@ export function readerInstanceKey(entry: { document_id: string; revision: number
   return `${entry.document_id}:${entry.revision}:${generation}`;
 }
 
+export function clearCancelledExtra<T extends { key: string; loading: boolean }>(
+  prev: T | undefined,
+  cancelledKey: string,
+): T | undefined {
+  return prev?.key === cancelledKey ? undefined : prev;
+}
+
 export function createNavigationGuard() {
   let token = 0;
   let controller: AbortController | undefined;
@@ -305,7 +312,10 @@ export function CognitiveDocuments() {
   const hasMore = !query && truncated && (data?.total == null || entries.length < data.total);
 
   const pageGuard = React.useMemo(createNavigationGuard, []);
-  React.useEffect(() => () => pageGuard.cancel(), [pageGuard, listKey]);
+  React.useEffect(() => () => {
+    pageGuard.cancel();
+    setExtra(prev => clearCancelledExtra(prev, listKey));
+  }, [pageGuard, listKey]);
 
   const loadMore = React.useCallback(() => {
     if (!data || query || activeExtra?.loading) return;

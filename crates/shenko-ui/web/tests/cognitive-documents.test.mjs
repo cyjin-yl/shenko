@@ -6,7 +6,7 @@ const [docBundle, mdBundle] = await Promise.all([
   build({ entryPoints: ["src/cognitive-documents.tsx"], bundle: true, write: false, format: "esm", platform: "browser" }),
   build({ entryPoints: ["src/markdown.tsx"], bundle: true, write: false, format: "esm", platform: "browser" }),
 ]);
-const { directory, highlight, fetchDocuments, chooseCompareBase, resolveDocumentLink, mergeRevisionPages, createNavigationGuard, readerInstanceKey } = await import(
+const { directory, highlight, fetchDocuments, chooseCompareBase, resolveDocumentLink, mergeRevisionPages, createNavigationGuard, readerInstanceKey, clearCancelledExtra } = await import(
   `data:text/javascript;base64,${Buffer.from(docBundle.outputFiles[0].text).toString("base64")}`
 );
 const { inlineText } = await import(
@@ -116,4 +116,11 @@ test("compare base avoids self-diff, relative links open published targets, and 
     readerInstanceKey({ document_id: "doc-1", revision: 2 }, 1),
     readerInstanceKey({ document_id: "doc-1", revision: 2 }, 2),
   );
+  // Cancelling a listing clears its in-flight pagination state without clobbering a newer listing key.
+  assert.equal(clearCancelledExtra({ key: "tree:false::0", loading: true }, "tree:false::0"), undefined);
+  assert.deepEqual(
+    clearCancelledExtra({ key: "tree:true::0", loading: true }, "tree:false::0"),
+    { key: "tree:true::0", loading: true },
+  );
+  assert.equal(clearCancelledExtra(undefined, "tree:false::0"), undefined);
 });
