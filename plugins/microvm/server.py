@@ -399,7 +399,8 @@ class Machines:
     def ssh_config(self, name: str) -> Path:
         """Allow this plugin's key into the VM and write its pinned configuration."""
         box = self.box(name)
-        key, config = self.hbx.home / ".ssh" / "id_ed25519", self.ssh_path(name, box)
+        home, config = self.hbx.home, self.ssh_path(name, box)
+        key = home / ".ssh" / "id_ed25519"
         with self.lock:
             if not key.is_file():
                 try:
@@ -415,8 +416,14 @@ class Machines:
             raise self.hbx.refusal(code, "", err)
         for folder in (config.parent.parent, config.parent):
             folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        # Shenko addresses the VM by its name.
-        config.write_text(re.sub(r"\AHost .*", f"Host {name}", out), encoding="utf-8")
+        # Shenko addresses the VM by its name. `hbx ssh-proxy` looks for the
+        # pinned host key below its HOME, which whoever runs ssh does not share.
+        out, found = re.subn(
+            r"(?m)^(\s*ProxyCommand) ", lambda line: f'{line[1]} env HOME="{home}" HBX_NO_UPDATE_CHECK=1 ', out
+        )
+        if found != 1:
+            raise HbxError("hbx wrote an SSH configuration of a form this plugin does not know")
+        config.write_text(re.sub(r"\AHost .*", lambda _line: f"Host {name}", out), encoding="utf-8")
         config.chmod(0o600)
         self.publish()
         return config

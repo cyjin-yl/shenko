@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -75,7 +76,9 @@ elif verb == "terminal":
 elif args[:3] == ["ssh", "key", "add"]:
     print("{}")
 elif args[:2] == ["ssh", "config"]:
-    print("Host hbx-" + box + "\\n    ProxyCommand hbx --config " + sys.argv[2])
+    print("Host hbx-" + box + "\\n    ProxyCommand \\"" + sys.argv[0] + "\\" --config \\"" + sys.argv[2] + "\\" ssh-proxy " + box)
+elif verb == "ssh-proxy":
+    pass
 else:
     refuse("auth", "token expired", 3)
 ''' % sys.executable
@@ -217,6 +220,10 @@ class MicroVmPluginTests(unittest.TestCase):
         third = Path(self.mounts()["dev"]["network"]["ssh_config_path"])
         self.assertNotIn(str(third), (first, second))
         self.assertIn(str(self.machines.hbx.client), third.read_text())
+        # Whoever runs ssh has another HOME; hbx still finds its own.
+        line = third.read_text().split("ProxyCommand ")[1]
+        subprocess.run(["sh", "-c", line], env={"PATH": os.environ["PATH"], "HOME": "/nonexistent"}, check=True)
+        self.assertEqual(self.calls()[-1], ["ssh-proxy", "sbx-2"])
 
     def test_a_start_that_worked_stays_done_when_what_follows_fails(self) -> None:
         with mock.patch.object(server.subprocess, "run", side_effect=self.no_keygen(server.subprocess.run)):
