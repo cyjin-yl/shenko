@@ -1,7 +1,7 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "ssh-hosts",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Commands on the SSH hosts which the owner of this machine configured.",
   "run": {"program": "/usr/bin/python3", "args": ["-I", "server.py"], "env": ["PATH", "HOME"]},
   "tools": [

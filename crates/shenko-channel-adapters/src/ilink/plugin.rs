@@ -440,3 +440,7 @@ fn new_client_id() -> String {
 #[cfg(test)]
 #[path = "capability_tests.rs"]
 mod capability_tests;
+
+#[cfg(test)]
+#[path = "contract_tests.rs"]
+mod contract_tests;

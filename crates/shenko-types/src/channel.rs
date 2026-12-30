@@ -1016,6 +1016,38 @@ pub trait PreparedChannelSource: Send + Sync + 'static {
     ) -> Option<Arc<dyn ChannelPlugin>>;
 }
 
+/// The capability promises that ride on a target's own fields.
+///
+/// A `false` field is a promise NOT to attempt the action: the refusal happens
+/// here, before any plugin sees the target, so a channel that denies a
+/// capability can never arm one by accident. Both the installed handle and the
+/// reachability audit go through this one gate, so "the table says no" and
+/// "the plugin refuses" cannot drift apart.
+pub fn capability_gate(
+    capabilities: &ChannelCapabilities,
+    target: &PublicationTarget,
+) -> Result<(), ChannelError> {
+    if target.reply_to_message_id.is_some() && !capabilities.message_reference {
+        return Err(ChannelError::Rejected {
+            channel: target.channel.clone(),
+            detail: "此渠道不能引用指定消息".into(),
+        });
+    }
+    if target.image.is_some() && !capabilities.send_image {
+        return Err(ChannelError::Rejected {
+            channel: target.channel.clone(),
+            detail: "此渠道不能发送图片".into(),
+        });
+    }
+    if target.mention_all && !capabilities.mention_all {
+        return Err(ChannelError::Rejected {
+            channel: target.channel.clone(),
+            detail: "此渠道不支持 @全体成员".into(),
+        });
+    }
+    Ok(())
+}
+
 /// A discovered channel handle bound to the installed generation.
 ///
 /// Discovery returns this handle instead of a bare plugin: the plugin facts
@@ -1206,15 +1238,7 @@ impl InstalledChannel {
                 channel: self.plugin.channel_id().to_string(),
                 detail: error.to_string(),
             })?;
-        if target.reply_to_message_id.is_some() && !self.plugin.capabilities().message_reference {
-            return Err(ChannelError::Rejected { channel: target.channel.clone(), detail: "此渠道不能引用指定消息".into() });
-        }
-        if target.image.is_some() && !self.plugin.capabilities().send_image {
-            return Err(ChannelError::Rejected { channel: target.channel.clone(), detail: "此渠道不能发送图片".into() });
-        }
-        if target.mention_all && !self.plugin.capabilities().mention_all {
-            return Err(ChannelError::Rejected { channel: target.channel.clone(), detail: "此渠道不支持 @全体成员".into() });
-        }
+        capability_gate(&self.plugin.capabilities(), target)?;
         self.plugin.describe(target, content)
     }
 
