@@ -6,7 +6,7 @@ const [docBundle, mdBundle] = await Promise.all([
   build({ entryPoints: ["src/cognitive-documents.tsx"], bundle: true, write: false, format: "esm", platform: "browser" }),
   build({ entryPoints: ["src/markdown.tsx"], bundle: true, write: false, format: "esm", platform: "browser" }),
 ]);
-const { directory, highlight, fetchDocuments, chooseCompareBase, resolveDocumentLink, mergeRevisionPages, createNavigationGuard } = await import(
+const { directory, highlight, fetchDocuments, chooseCompareBase, resolveDocumentLink, mergeRevisionPages, createNavigationGuard, readerInstanceKey } = await import(
   `data:text/javascript;base64,${Buffer.from(docBundle.outputFiles[0].text).toString("base64")}`
 );
 const { inlineText } = await import(
@@ -108,4 +108,12 @@ test("compare base avoids self-diff, relative links open published targets, and 
   guard.cancel();
   assert.equal(guard.isCurrent(second.token), false);
   assert.equal(second.signal.aborted, true);
+  assert.notEqual(
+    readerInstanceKey({ document_id: "doc-1", revision: 2 }, 1),
+    readerInstanceKey({ document_id: "doc-1", revision: 3 }, 2),
+  );
+  assert.notEqual(
+    readerInstanceKey({ document_id: "doc-1", revision: 2 }, 1),
+    readerInstanceKey({ document_id: "doc-1", revision: 2 }, 2),
+  );
 });

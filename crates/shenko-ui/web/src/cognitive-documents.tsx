@@ -162,6 +162,10 @@ export function mergeRevisionPages<T extends { revision: number }>(existing: T[]
   return [...byRev.values()].sort((a, b) => a.revision - b.revision);
 }
 
+export function readerInstanceKey(entry: { document_id: string; revision: number }, generation: number): string {
+  return `${entry.document_id}:${entry.revision}:${generation}`;
+}
+
 export function createNavigationGuard() {
   let token = 0;
   let controller: AbortController | undefined;
@@ -183,14 +187,14 @@ export function createNavigationGuard() {
   };
 }
 
-function Reader({ entry, close, openPath, navError }: {
-  entry: Entry; close: () => void; openPath: (path: string) => void; navError?: string;
+function Reader({ entry, close, openPath, navError, reloadToken }: {
+  entry: Entry; close: () => void; openPath: (path: string) => void; navError?: string; reloadToken: number;
 }) {
   const [to, setTo] = React.useState(entry.revision);
   const [from, setFrom] = React.useState<number>();
   const [mode, setMode] = React.useState<"markdown" | "raw" | "diff">("markdown");
   const id = new URLSearchParams({ document_id: entry.document_id }).toString();
-  const history = useRead("revisions", `${id}&limit=${PAGE_LIMIT}`);
+  const history = useRead("revisions", `${id}&limit=${PAGE_LIMIT}`, reloadToken);
   const [older, setOlder] = React.useState<{ key: string; revisions: Version[]; truncated: boolean; error?: string; loading: boolean }>();
   const revGuard = React.useMemo(createNavigationGuard, []);
   React.useEffect(() => () => revGuard.cancel(), [revGuard]);
@@ -237,8 +241,8 @@ function Reader({ entry, close, openPath, navError }: {
     setTo(next);
     if (from === next) setFrom(undefined);
   };
-  const read = useRead("read", `${id}&revision=${to}`);
-  const delta = useRead("diff", mode === "diff" && base != null ? `${id}&from=${base}&to=${to}` : null);
+  const read = useRead("read", `${id}&revision=${to}`, reloadToken);
+  const delta = useRead("diff", mode === "diff" && base != null ? `${id}&from=${base}&to=${to}` : null, reloadToken);
   const doc = read.data?.document;
   const linkHandler = React.useMemo(
     () => doc ? { resolve: (href: string) => resolveDocumentLink(doc.path, href), open: openPath } : undefined,
@@ -300,8 +304,12 @@ export function CognitiveDocuments() {
   const truncated = activeExtra ? activeExtra.truncated : Boolean(data?.truncated);
   const hasMore = !query && truncated && (data?.total == null || entries.length < data.total);
 
+  const pageGuard = React.useMemo(createNavigationGuard, []);
+  React.useEffect(() => () => pageGuard.cancel(), [pageGuard, listKey]);
+
   const loadMore = React.useCallback(() => {
     if (!data || query || activeExtra?.loading) return;
+    const { token, signal } = pageGuard.next();
     const offset = entries.length;
     setExtra(prev => ({
       key: listKey,
@@ -310,7 +318,8 @@ export function CognitiveDocuments() {
       loading: true,
     }));
     const params = new URLSearchParams({ include_retired: String(retired), offset: String(offset), limit: String(PAGE_LIMIT) }).toString();
-    fetchDocuments("tree", params).then(next => {
+    fetchDocuments("tree", params, signal).then(next => {
+      if (!pageGuard.isCurrent(token)) return;
       if (data.tree_revision != null && next.tree_revision != null && next.tree_revision !== data.tree_revision) {
         reload();
         return;
@@ -320,6 +329,7 @@ export function CognitiveDocuments() {
         return { key: listKey, entries: [...prior, ...next.entries], truncated: next.truncated, loading: false };
       });
     }).catch(err => {
+      if (!pageGuard.isCurrent(token)) return;
       setExtra(prev => ({
         key: listKey,
         entries: prev?.key === listKey ? prev.entries : [],
@@ -328,13 +338,15 @@ export function CognitiveDocuments() {
         loading: false,
       }));
     });
-  }, [data, query, activeExtra?.loading, entries.length, listKey, retired]);
+  }, [data, query, activeExtra?.loading, entries.length, listKey, pageGuard, retired]);
 
+  const [openGeneration, bumpOpenGeneration] = React.useReducer(n => n + 1, 0);
   const navGuard = React.useMemo(createNavigationGuard, []);
   React.useEffect(() => () => navGuard.cancel(), [navGuard]);
   const navigate = React.useCallback((next: Entry | undefined) => {
     navGuard.cancel();
     setNavError(undefined);
+    if (next) bumpOpenGeneration();
     select(next);
   }, [navGuard]);
 
@@ -347,6 +359,7 @@ export function CognitiveDocuments() {
       .then(result => {
         if (!navGuard.isCurrent(token)) return;
         setNavError(undefined);
+        bumpOpenGeneration();
         select(result.document);
       })
       .catch(err => {
@@ -387,7 +400,7 @@ export function CognitiveDocuments() {
             {hasMore && <div className="cog-load-more"><Button size="sm" variant="ghost" disabled={activeExtra?.loading} onClick={loadMore}>{t("documents.loadMore")}</Button></div>}
           </>}
         </ScrollBox>
-        {selected ? <Reader key={selected.document_id} entry={selected} close={() => navigate(undefined)} openPath={openByPath} navError={navError} /> : <p className="cog-placeholder">{t("documents.choose")}</p>}
+        {selected ? <Reader key={readerInstanceKey(selected, openGeneration)} entry={selected} reloadToken={openGeneration} close={() => navigate(undefined)} openPath={openByPath} navError={navError} /> : <p className="cog-placeholder">{t("documents.choose")}</p>}
       </div>
     </>}
   </section>;
