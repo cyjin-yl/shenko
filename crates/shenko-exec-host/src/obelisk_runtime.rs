@@ -553,7 +553,25 @@ impl ObeliskRuntime {
         cancellation: CancellationToken,
     ) -> Result<ObeliskObservation> {
         let script = self.script(&request)?;
+        // Source-byte authentication happens before any local write, so an
+        // unverified or modified upstream can never reach index preparation.
         let installation = self.verify_installation()?;
+        self.execute_verified(request, script, installation, cancellation)
+            .await
+    }
+
+    /// The process bridge, entered only with an already authenticated upstream
+    /// source proof. Production reaches this exclusively through `execute`;
+    /// the seam exists so deadline, cancellation, output-budget, argument-vector
+    /// and owned-process cleanup behavior can be executed offline against a
+    /// local fixture program, without an audited upstream checkout or Node.
+    async fn execute_verified(
+        &self,
+        request: ObeliskQuery,
+        script: String,
+        installation: ObeliskInstallationProof,
+        cancellation: CancellationToken,
+    ) -> Result<ObeliskObservation> {
         let mut observation = ObeliskObservation {
             schema_version: 1,
             status: ObeliskRunStatus::Unavailable,

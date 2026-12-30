@@ -167,8 +167,10 @@ with the new digest increments the byte to 2. Both independent clicks survive;
 identical content is not deduplicated across different request identities.
 
 A new request with the old digest must return 409 `ARTIFACT_VERSION_STALE`.
-Then `POST "$BASE/rollback"` with
-`{"revision":<original binding revision>,"request_id":"restore-original"}`.
+回滚时使用 `POST "$BASE/rollback"`，其中 `revision` 指向要恢复的原始绑定，
+`expected_revision` 取自读者打开作品时 `GET "$BASE"` 返回的 `X-Artifact-Revision`。
+请求体为 `{"revision":<原始绑定修订>,"expected_revision":<面板内容修订>,"request_id":"restore-original"}`。
+首次提交时，若内容已更新，应返回 409，版本链保持不变。成功后原样重试应返回首次回执。
 Require original content/MIME/title/backend binding restored as a **new** revision,
 old/new revisions retained by `GET "$BASE/versions"`, and binary business byte
 still **2**. The retained legacy orphan shape is also covered by the permanent

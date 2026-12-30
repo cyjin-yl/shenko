@@ -645,3 +645,58 @@ bind no socket.
 | ID | 场景 | 验收范围 | 可判定结果 |
 | --- | --- | --- | --- |
 | S60-01 | 两个群的管理员分别请求 recent 与 history，工具结果驱动续步；另一次发送的原消息已被删除或属于其他会话 | native, failure, recovery | 每个请求只读取授权范围内的会话，续步与分页保留原范围；发送前重新核对原件，缺失或跨会话时不出站。 |
+
+<a id="appendix-channelplugin-current"></a>
+## 附录：现行 `ChannelPlugin` trait 逐行读法（规范性漂移校正，2026-12-27）
+
+§52 与 §57 的正文（含其中所有 `<!-- migrated-contract: … -->` 冻结块）按冻结字节保留，
+描述的是当时的合同快照。下列读法是**当前 `origin/main` 源码的逐行事实**，与快照冲突时以本附录为准。
+
+### A.1 trait 方法集与签名
+
+`crates/shenko-types/src/channel.rs:747` 定义 `pub trait ChannelPlugin: Send + Sync`，
+现行方法集共 15 项（11 项必需、4 项带默认实现）：
+
+| 方法 | 位置 | 必需/默认 | 现行签名 |
+| --- | --- | --- | --- |
+| `channel_id` | `channel.rs:749` | 必需 | `fn channel_id(&self) -> &str` |
+| `account_scope` | `channel.rs:756` | 必需 | `fn account_scope(&self) -> String` |
+| `capabilities` | `channel.rs:764` | 必需 | `fn capabilities(&self) -> ChannelCapabilities` |
+| `operations` | `channel.rs:772` | 默认 `&[]` | `fn operations(&self) -> &[ChannelOperation]` |
+| `sources` | `channel.rs:778` | 必需 | `fn sources(&self) -> &[String]` |
+| `kinds` | `channel.rs:781` | 必需 | `fn kinds(&self) -> &[ReplyKind]` |
+| `prompt_names` | `channel.rs:785` | 必需 | `fn prompt_names(&self) -> &str` |
+| `classify` | `channel.rs:794` | 必需 | `fn classify(&self, source: &str, raw: &Value) -> Option<ChannelEnvelope>` |
+| `staged_text` | `channel.rs:799` | 必需 | `fn staged_text(&self, envelope: &ChannelEnvelope) -> String` |
+| `resolve_reply` | `channel.rs:806` | 必需 | `fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget>` |
+| `resolve_reply_checked` | `channel.rs:810` | 默认转调 `resolve_reply` | `fn resolve_reply_checked(&self, kind: &str, id: &str) -> Result<PublicationTarget, String>` |
+| `resolve_operation` | `channel.rs:821` | 默认 `None` | `fn resolve_operation(&self, operation: &ChannelOperation, params: &Value) -> Option<PublicationTarget>` |
+| `describe` | `channel.rs:831` | 必需 | `fn describe(&self, target: &PublicationTarget, content: &str) -> Result<ChannelDispatch, ChannelError>` |
+| `dispatch` | `channel.rs:837` | 必需 | `fn dispatch(&self, dispatch: &ChannelDispatch, content: &str) -> BoxFuture<'static, Result<ChannelReceipt, ChannelError>>` |
+| `resolve_attachment` | `channel.rs:858` | 默认 `AttachmentError::Unsupported` | `fn resolve_attachment(&self, attachment: &ChannelAttachment) -> BoxFuture<'static, Result<ResolvedAttachment, AttachmentError>>` |
+
+（`BoxFuture` 是同文件 `crates/shenko-types/src/channel.rs:45` 定义的
+`pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>`，不是外部导入；
+行号对应 `origin/main` 的 `crates/shenko-types/src/channel.rs`。带默认实现的四项是
+`operations`、`resolve_reply_checked`、`resolve_operation`、`resolve_attachment`。）
+
+### A.2 §57.4 冻结快照已不描述现行适配器
+
+§57.4 的冻结正文记录「`feishu/plugin.rs:124-134`、`qq_official/plugin.rs:131-141` 声明
+`edit`/`retract`/`typing` 却产不出对应 `Send`」。该快照与现行代码不符，校正如下：
+
+- 路径已迁移：现行文件为 `crates/shenko-channel-adapters/src/feishu/plugin.rs` 与
+  `crates/shenko-channel-adapters/src/qq_official/plugin.rs`。
+- 飞书**确实**产出编辑/撤回派发：`crates/shenko-channel-adapters/src/feishu/plugin.rs:359`
+  起对 `FEISHU_KIND_EDIT | FEISHU_KIND_RECALL` 返回 `ChannelAction::Edit`（`edit_message`）或
+  `ChannelAction::Retract`（`recall_message`），`capabilities()`（同文件 `:235`）因此如实声明
+  `edit: true`、`retract: true`；`typing: false` 是显式不广告（同文件 `:248-254` 注释说明
+  「一次回复只产生一个效果」）。
+- QQ 官方适配器 `capabilities()`（`crates/shenko-channel-adapters/src/qq_official/plugin.rs:952`）
+  声明 `edit: false`（平台无编辑端点，`:963-968`）、`retract: true`、`typing: false`（`:970` 起同因）。
+
+### A.3 能力表与派发的关系
+
+`ChannelCapabilities` 描述 `describe` **能真正产出**的派发，不是平台理论能力；
+这是 `crates/shenko-channel-adapters/src/feishu/plugin.rs:248-254` 与
+`crates/shenko-channel-adapters/src/qq_official/plugin.rs:963-975` 注释里写明的现行约定。

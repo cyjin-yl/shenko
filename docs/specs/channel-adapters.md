@@ -99,12 +99,13 @@ napcat（QQ 私有协议，OneBot）由 ArchChannels 负责，不在本切片。
 
 ## 能力、健康与回执
 
-- `capabilities()` 按平台事实声明（iLink 的 edit/retract/typing/群全是
-  false），差异写进 `notes`，不夸大。
+- `capabilities()` 按平台事实声明（iLink 的 edit/retract/typing/群/主动投递全是
+  false：iLink 的发送必须带该会话入站消息给出的 `context_token`，没有入站上下文的
+  目标在 `describe` 就被拒绝），差异写进 `notes`，不夸大。
 - `HealthState` 在 connecting/ready/degraded/stopped 间迁移，记录
   `last_event_at`；健康经 `record_channel_fact` 上报。
 - QQ 按[调用指南](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)和具体动作判断。HTTP 200 的[单聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages.post.html)、[群聊](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages.post.html)及[频道](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/channel/message/send.html)发送须有非空 `id` 和 RFC3339 `timestamp`，可缺错误码。单独的零码不能证明已发出。[单聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_users_user_openid_messages_message_id.delete.html)和[群聊撤回](https://bot.q.qq.com/wiki/develop/api-v2/autogen/api/v2_groups_group_openid_messages_message_id.delete.html)接受 HTTP 200 空响应、`{}` 或明确零码，也接受 HTTP 204 无包体。
-- QQ 发送仅将 HTTP 200、400、401、403、404、405、429 中可确认的请求、权限、目标、内容或配额拒绝记为失败。依据[业务错误码](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)，不依据可变的错误文字。HTTP 400 的 `err_code=40022001`（频道不存在）可同时附带旧码 `code=11263`，保留两者并以 `err_code` 为准。明确拒绝的操作以失败、无效果结算，远端拒绝只证明请求已写出，本地拦截不声称已经写出。异步审核、去重、超时、断连、5xx、未识别的错误码、缺少动作证据、矛盾或畸形回执均保留为未知，须对账，不能据此重发。受理只证明平台接单。
+- QQ 发送仅将 HTTP 200、400、401、403、404、405、422、429 中可确认的请求、权限、目标、内容或配额拒绝记为失败。依据[业务错误码](https://bot.q.qq.com/wiki/develop/api-v2/dev-prepare/api-call-guide.html)，不依据可变的错误文字。HTTP 4xx 同时附带新版 `err_code` 与旧版 `code`（两者均非零，如 `err_code=40022001` 与 `code=11263`，或 `err_code=40012010` 与 `code=11253`）时保留两者并以 `err_code` 为主，不误判为冲突未知。撤回（`DELETE`）与管理/查询接口收到同步 HTTP 4xx（408 超时除外）属零外部副作用的明确拒绝，保留 `http_status`、`err_code`/`code`、`message` 与 `trace_id`；`retract_message` 除显式 `scope + target_id + message_id` 外，也支持按本机已确认出站的 `operation_id` / `intent_id` / `message_hash` 自动解析完整 `provider_message_id` 与目标（未找到或存在歧义时本地确定拒绝，不向平台发请求）。明确拒绝的操作以失败、无效果结算，远端拒绝只证明请求已写出，本地拦截不声称已经写出。异步审核、去重、超时（含 HTTP 408）、断连、5xx、未识别的发送错误码、缺少动作证据、矛盾或畸形回执均保留为未知，须对账，不能据此重发。受理只证明平台接单。
   获取令牌或仅上传文件（`srv_send_msg=false`）失败时，消息请求尚未发出。消息请求发出后，未知结果已有的 HTTP 状态、原响应和可用消息 ID 留在封存回执中供对账，不作为已发送的依据，不向界面或日志输出响应字段。发送结果未知时停止按会话撤回上一条消息，明确拒绝才保留原撤回目标。
 - 历史封存的 `qq-official` 发送未知回执（`operations` 为 `Reconciling / Unknown` 且 `evidence_receipts` 含封存的 `UnknownChannelResponse`）在启动对账（模型闸门之前即可独立执行 E1 重评）及 `shenko check --reconcile-qq-unknown`（离线维护须先取得停机目录锁 `RuntimeOwner`，运行中实例直接拒绝）时按严格单调递增游标分页只读重评：仅当现行 `message_verdict(Send, http_status, raw)` 确定性返回 `MessageVerdict::Refused`（例如历史 HTTP 400 同时含 `err_code=40022001` 与旧 `code=11263`）且无消息 ID 或矛盾回执时，在同一写事务内校验 `record_revision` 与完整证据清单未变化后，保留原回执不删改，追加一条确定性 E1 拒绝回执（`ObservationLevel::TransportWritten`）将操作结算为 `Resolved / Failed / EffectStatus::None`，并关闭关联对账单、由 `reconcile_subject_publications_batch()` 按 32 条批次持续排空结算任务与意图。仍为未知、超时、空体、5xx、并发新增证据或非 `qq-official` 操作绝不改写。
 - 飞书和 iLink 消息接口的明确拒绝保留平台响应和业务码，记录请求已写出。账号、目标等本地校验失败没有远端观察。

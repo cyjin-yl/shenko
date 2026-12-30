@@ -393,7 +393,11 @@ impl Store {
         let mut origin = OutputOrigin { request_id: step.active_request_id, ..Default::default() };
         let Some(request) = origin.request_id else { return Ok(origin) };
         if let Some(attempt) = self.subject_request_attempt(request)? {
-            if attempt.agent_id != agent || attempt.step_id != step.step_id || step.input_plan_ref.as_ref() != Some(&attempt.input_plan_ref)
+            let same_plan = match step.input_plan_ref.as_ref() {
+                Some(plan) => plan == &attempt.input_plan_ref,
+                None => self.retired_seal_matches(step, Some(&attempt.input_plan_ref))?,
+            };
+            if attempt.agent_id != agent || attempt.step_id != step.step_id || !same_plan
                 || step.active_attempt_id.is_some_and(|id| id != attempt.attempt_id) {
                 return Err(ShenkoError::conflict("output attempt differs from the sealed step"));
             }

@@ -1,7 +1,7 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "ssh-hosts",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Commands on the SSH hosts which the owner of this machine configured.",
   "run": {"program": "/usr/bin/python3", "args": ["-I", "server.py"], "env": ["PATH", "HOME"]},
   "tools": [
@@ -14,6 +14,23 @@
       "effect": "none",
       "timeout_secs": 20,
       "command": {"name": "ssh-hosts"}
+    },
+    {
+      "kind": "remote.fingerprints",
+      "version": 1,
+      "mcp_tool": "remote_fingerprints",
+      "description": "remote.fingerprints/v1 reads the public-key fingerprint of each configured SSH host, so the owner can check the identity of a computer before trusting it. Input {\"host\":\"name\" (optional; every configured host when left out),\"timeout_seconds\":1-120 (default 20)}. Answer {\"hosts\":[{\"host\",\"fingerprints\":[\"SHA256:...\"],\"note\"}]}. A host with an empty fingerprints list is not reachable or its key is unknown to this machine: nothing about it is proven.",
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "host": {"type": "string", "minLength": 1},
+          "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 120}
+        },
+        "additionalProperties": false
+      },
+      "effect": "none",
+      "timeout_secs": 180,
+      "command": {"name": "ssh-fingerprints"}
     },
     {
       "kind": "remote.run",

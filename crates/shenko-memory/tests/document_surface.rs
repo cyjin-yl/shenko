@@ -1136,6 +1136,47 @@ fn concurrent_publishers_restart_and_re_admission() -> Result<()> {
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
+#[test]
+fn corrupt_observation_is_retained_without_blocking_this_pass_or_restart() -> Result<()> {
+    let fixture = Fixture::open("observation-isolation")?;
+    let (agent, branch) = (fixture.agent, fixture.branch);
+    fixture.documents.ensure_default_entry(agent, branch)?;
+    fixture.write_worktree("broken.md", b"original")?;
+    fixture.documents.candidate_worktree(agent, branch)?;
+    let broken = fixture.store.memory_document_candidates_after(agent, 0, 1)?[0].1;
+    let original = fixture.store.memory_document_intent(broken)?.context("observation")?;
+    let digest = original.payload.changes[0].content_digest.clone().context("sealed candidate")?;
+    let object = fixture.store.cas.object_ref(
+        &shenko_types::object::Digest(digest), 0, "text/markdown", "memory-documents", "text", 1,
+    )?;
+    // 仍然是合法文本，不能将损坏后的字节按新摘要重新接纳。
+    std::fs::write(object.locator.strip_prefix("file://").context("CAS path")?, b"tampered")?;
+    std::fs::remove_file(fixture.repo().join("broken.md"))?;
+    fixture.write_worktree("healthy.md", b"healthy")?;
+    fixture.documents.candidate_worktree(agent, branch)?;
+    let before = fixture.commit_count()?;
+    let receipt = fixture.documents.admit_observation(agent, branch, "managed-memory-observation")?
+        .context("healthy observation must publish in the same pass")?;
+    assert_eq!(receipt.documents[0].path, "healthy.md");
+    assert_eq!(fixture.commit_count()?, before + 1);
+    let failed = fixture.store.memory_document_intent(broken)?.context("failure evidence")?;
+    assert_eq!(failed.state, MemoryDocumentIntentState::Failed);
+    assert_eq!(failed.payload, original.payload);
+    assert!(failed.reason.as_deref().is_some_and(|reason| reason.contains("digest mismatch")));
+    assert!(failed.receipt.is_none());
+    assert!(fixture.documents.read_current(agent, "broken.md")?.is_none());
+
+    let reopened = MemoryDocumentStore::open(fixture.store.clone(), fixture.knowledge.clone())?;
+    fixture.write_worktree("later.md", b"later")?;
+    reopened.candidate_worktree(agent, branch)?;
+    let later = reopened.admit_observation(agent, branch, "managed-memory-observation")?
+        .context("later observation after restart")?;
+    assert_eq!(later.documents[0].path, "later.md");
+    assert_eq!(fixture.commit_count()?, before + 2);
+    std::fs::remove_dir_all(&fixture.root)?;
+    Ok(())
+}
+
 /// Provenance: an unattested filesystem change is retained and never published, only the subject's own operation admits one, and a deleted document is an ordinary observation the resident reconciliation publishes.
 #[test]
 fn unattested_changes_are_retained_and_deletions_publish() -> Result<()> {
