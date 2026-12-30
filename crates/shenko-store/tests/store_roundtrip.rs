@@ -1888,7 +1888,7 @@ fn pending_inbox_summary_counts_input_beyond_the_selector_page() -> Result<()> {
     }
     // Feishu app-scoped accounts (`feishu:<app_id>`) use open_ids in mentions:
     // empty mentions still count as group_unmentioned, while unresolved non-empty
-    // mentions remain in direct_or_mentioned instead of claiming unmentioned.
+    // mentions stay in group_mention_unknown instead of claiming either @bot or unmentioned.
     for mentions in [vec![], vec!["ou_bot_open_id"]] {
         let id = EntityId::new();
         let payload = serde_json::json!({
@@ -1921,9 +1921,9 @@ fn pending_inbox_summary_counts_input_beyond_the_selector_page() -> Result<()> {
     }
     let waiting_after = store.pending_inbox_summary(agent)?;
     let qq = waiting_after.iter().find(|s| s.source == "qqofficial").expect("qqofficial summary");
-    assert_eq!((qq.fresh, qq.direct_or_mentioned, qq.group_unmentioned, qq.returning), (4, 2, 2, 0));
+    assert_eq!((qq.fresh, qq.direct_or_mentioned, qq.group_unmentioned, qq.group_mention_unknown, qq.returning), (4, 2, 2, 0, 0));
     let feishu = waiting_after.iter().find(|s| s.source == "feishu").expect("feishu summary");
-    assert_eq!((feishu.fresh, feishu.direct_or_mentioned, feishu.group_unmentioned, feishu.returning), (2, 1, 1, 0));
+    assert_eq!((feishu.fresh, feishu.direct_or_mentioned, feishu.group_unmentioned, feishu.group_mention_unknown, feishu.returning), (2, 0, 1, 1, 0));
 
     assert_eq!(store.pending_inbox_events(agent, 2)?.len(), 2);
     assert_eq!(store.pending_inbox_summary(agent)?, waiting_after);

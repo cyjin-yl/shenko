@@ -441,15 +441,19 @@ pub struct PendingSourceSummary {
     /// Interactive input with no disposition yet, regardless of age. The
     /// selector's one-hour freshness lane only orders selection; aged backlog
     /// is still waiting interactive input, not a returning deferral.
-    /// Always equals `direct_or_mentioned + group_unmentioned`.
+    /// Always equals `direct_or_mentioned + group_unmentioned + group_mention_unknown`.
     pub fresh: u64,
-    /// Direct chats, web_ui, group messages mentioning the bot or everyone,
+    /// Direct chats, web_ui, group messages verified to mention the bot or everyone,
     /// media priority, and direct system wake events.
     #[serde(default)]
     pub direct_or_mentioned: u64,
     /// Group chat messages without any mention of the bot or everyone.
     #[serde(default)]
     pub group_unmentioned: u64,
+    /// Group chat messages with non-empty mentions whose ownership cannot be resolved
+    /// (e.g. app-scoped namespaces such as `feishu:<app_id>` without `is_you` metadata).
+    #[serde(default)]
+    pub group_mention_unknown: u64,
     /// Everything else still eligible: deferred input whose review time has
     /// come, and non-interactive events.
     pub returning: u64,
@@ -1699,6 +1703,7 @@ impl Store {
                     fresh: 0,
                     direct_or_mentioned: 0,
                     group_unmentioned: 0,
+                    group_mention_unknown: 0,
                     returning: 0,
                     oldest_created_at: created_at.clone(),
                 });
@@ -1707,10 +1712,10 @@ impl Store {
             }
             if priority <= 1 {
                 entry.fresh += 1;
-                if is_group_unmentioned(&kind, shape.as_deref(), account.as_deref(), mentions_json.as_deref(), segments_json.as_deref()) {
-                    entry.group_unmentioned += 1;
-                } else {
-                    entry.direct_or_mentioned += 1;
+                match classify_fresh_mention(&kind, shape.as_deref(), account.as_deref(), mentions_json.as_deref(), segments_json.as_deref()) {
+                    FreshMentionBucket::DirectOrMentioned => entry.direct_or_mentioned += 1,
+                    FreshMentionBucket::GroupUnmentioned => entry.group_unmentioned += 1,
+                    FreshMentionBucket::GroupMentionUnknown => entry.group_mention_unknown += 1,
                 }
             } else {
                 entry.returning += 1;
@@ -1720,15 +1725,21 @@ impl Store {
     }
 }
 
-fn is_group_unmentioned(
+enum FreshMentionBucket {
+    DirectOrMentioned,
+    GroupUnmentioned,
+    GroupMentionUnknown,
+}
+
+fn classify_fresh_mention(
     kind: &str,
     shape: Option<&str>,
     account: Option<&str>,
     mentions_json: Option<&str>,
     segments_json: Option<&str>,
-) -> bool {
+) -> FreshMentionBucket {
     if kind != "message" || shape != Some("group") {
-        return false;
+        return FreshMentionBucket::DirectOrMentioned;
     }
     let segment_mentions_you = segments_json
         .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok())
@@ -1739,21 +1750,21 @@ fn is_group_unmentioned(
             })
         });
     if segment_mentions_you {
-        return false;
+        return FreshMentionBucket::DirectOrMentioned;
     }
     let mentions: Vec<String> = mentions_json
         .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
         .unwrap_or_default();
     if mentions.is_empty() {
-        return true;
+        return FreshMentionBucket::GroupUnmentioned;
     }
     if mentions.iter().any(|id| id == "all") {
-        return false;
+        return FreshMentionBucket::DirectOrMentioned;
     }
-    // Only user-ID-scoped account namespaces can prove a non-empty mention list
-    // does not target the bot; app-scoped accounts such as `feishu:<app_id>` use
-    // separate user open_ids in mentions, so preserve uncertainty instead of
-    // classifying them as unmentioned.
+    // Only user-ID-scoped account namespaces can prove whether a non-empty mention list
+    // targets the bot; app-scoped accounts such as `feishu:<app_id>` use separate user
+    // open_ids in mentions, so keep them in `GroupMentionUnknown` rather than asserting
+    // either direct mention or unmentioned.
     let resolved_bot_id = account.and_then(|acct| {
         acct.strip_prefix("qq:")
             .or_else(|| acct.strip_prefix("qq_official:"))
@@ -1762,11 +1773,16 @@ fn is_group_unmentioned(
             .filter(|id| !id.is_empty())
     });
     let Some(own_id) = resolved_bot_id else {
-        return false;
+        return FreshMentionBucket::GroupMentionUnknown;
     };
-    !mentions
+    if mentions
         .iter()
         .any(|id| id == own_id || account.is_some_and(|acct| id == acct))
+    {
+        FreshMentionBucket::DirectOrMentioned
+    } else {
+        FreshMentionBucket::GroupUnmentioned
+    }
 }
 
 impl Store {

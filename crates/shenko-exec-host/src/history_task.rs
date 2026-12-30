@@ -677,7 +677,11 @@ impl HistoryHandler {
                 ));
             };
             let parsed = serde_json::from_str::<Value>(&event.data).unwrap_or(Value::Null);
-            let Some(origin) = origin_conversation_from_value(&parsed) else {
+            let origin = match event.event_type.as_str() {
+                "tool_call" => origin_conversation_from_outbound(&self.store, &parsed),
+                _ => origin_conversation_from_value(&parsed),
+            };
+            let Some(origin) = origin else {
                 return Ok((
                     json!({
                         "schema_version": 1,
@@ -4265,6 +4269,21 @@ mod tests {
         assert_eq!(ambig_res["error"]["code"], "ambiguous_conversation");
         let convs = ambig_res["error"]["conversations"].as_array().unwrap();
         assert_eq!(convs.len(), 2, "{ambig_res}");
+        // Every suggested sample_event_id (here outbound tool_call event IDs) must itself resolve
+        // cleanly when passed back via event_id instead of failing with event_not_in_conversation.
+        for cand in convs {
+            let sample_eid = cand["sample_event_id"]
+                .as_str()
+                .expect("ambiguous conversation candidate must include sample_event_id");
+            let by_sample = handler.freeze(
+                json!({ "op": "conversation", "event_id": sample_eid, "limit": 20 }),
+                branch,
+                agent,
+            )?;
+            let (sample_res, sample_out) = handler.query(&by_sample)?;
+            assert_eq!(sample_out, OperationOutcome::Succeeded, "sample_event_id={sample_eid}: {sample_res}");
+            assert_eq!(sample_res["items"].as_array().unwrap().len(), 2, "{sample_res}");
+        }
 
         // 2) Explicit conversation_id + account disambiguates cleanly to that account's inbound+outbound only.
         let scoped_frozen = handler.freeze(

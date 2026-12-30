@@ -1249,8 +1249,31 @@ async fn run_trial(
         let decision: StepDecision =
             serde_json::from_slice(&store.cas.read_object(&decision_ref.digest)?)?;
 
+        // Record only spoken group message replies (`OutputAction::Reply` on `qqo-group`,
+        // or message-sending `send_*`/`reply_*` channel ops), excluding management operations
+        // like `member_info` / `group_info` which ride `publication_intents` via `ChannelOp`.
+        let reply_intent_ids: std::collections::HashSet<EntityId> = decision
+            .output
+            .controls
+            .iter()
+            .filter_map(|c| match &c.action {
+                shenko_types::output::OutputAction::Reply { target, .. }
+                    if target.id == GROUP_MAIN && target.kind == "qqo-group" =>
+                {
+                    Some(c.action_id)
+                }
+                shenko_types::output::OutputAction::ChannelOp { target, operation, .. }
+                    if target.id == GROUP_MAIN
+                        && ((operation.starts_with("send_") && operation != "send_input_notify")
+                            || operation.starts_with("reply_")) =>
+                {
+                    Some(c.action_id)
+                }
+                _ => None,
+            })
+            .collect();
         for pub_intent in &decision.publication_intents {
-            if pub_intent.target.id == GROUP_MAIN {
+            if pub_intent.target.id == GROUP_MAIN && reply_intent_ids.contains(&pub_intent.intent_id) {
                 group_replies.push(pub_intent.content.clone());
             }
         }
