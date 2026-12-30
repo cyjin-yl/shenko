@@ -3,16 +3,16 @@
 //! These gates are shared by export, archive import and control-predecessor
 //! validation. They retain the archive's existing schema and identity rules.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use shenko_types::ids::EntityId;
 
 use crate::cognition_archive::{CognitionGap, CognitionManifest, CognitionRow};
 use crate::store::Store;
 
 use crate::object_references::VerifiedObjectMap;
-use super::rows::{TABLES, read_table, spec_for};
+use super::rows::{TABLES, read_table_as_stored, read_table_keys, spec_for};
 use shenko_types::subject::SubjectBranchHead;
 use super::snapshot::fingerprint_of_manifest;
 
@@ -103,15 +103,21 @@ impl Store {
         self.validate_obligation_rows(&rows)
     }
 
+    /// The rows that prove the obligations. Of the inbox, that is only the
+    /// events an obligation came from: the inbox holds every message ever.
     pub(crate) fn obligation_recovery_rows(&self, conn: &rusqlite::Connection) -> Result<Vec<CognitionRow>> {
         let mut rows = Vec::new();
         for spec in TABLES.iter().filter(|spec| matches!(spec.name,
             "subject_obligations" | "subject_steps" | "subject_branch_heads" | "subject_head_history"
                 | "subject_branch_forks" | "subject_intents" | "subject_intent_steps"
-                | "channel_record_migrations" | "inbox_events"))
+                | "channel_record_migrations"))
         {
-            rows.extend(read_table(conn, spec)?);
+            rows.extend(read_table_as_stored(conn, spec)?);
         }
+        let origins: BTreeSet<String> = rows.iter().filter(|row| row.table == "subject_obligations")
+            .filter_map(|row| row.value("origin_event_id").map(str::to_owned)).collect();
+        let inbox = TABLES.iter().find(|spec| spec.name == "inbox_events").context("inbox table layout")?;
+        rows.extend(read_table_keys(conn, inbox, &origins.into_iter().collect::<Vec<_>>())?);
         Ok(rows)
     }
 }
@@ -574,4 +580,27 @@ pub(super) fn memory_intent_binding_gaps(rows: &[CognitionRow]) -> Vec<Cognition
         }
     }
     gaps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_reads_only_the_inbox_events_that_obligations_name() {
+        let root = std::env::temp_dir().join(format!("shenko-recovery-rows-{}", EntityId::new()));
+        let store = Store::open(root.join("shenko.db"), root.join("cas")).unwrap();
+        let conn = store.ledger.conn.lock();
+        conn.execute_batch("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at)
+                VALUES('origin','a','message','test',1,'{}','t'),('other','a','message','test',1,'{}','t');
+            INSERT INTO subject_obligations(obligation_id,agent_id,step_id,origin_event_id,description,
+                    resume_condition,state,decision_ref,created_seq,updated_seq)
+                VALUES('o','a','s','origin','d','r','open','{}',1,1)").unwrap();
+        let rows = store.obligation_recovery_rows(&conn).unwrap();
+        let events: Vec<_> = rows.iter().filter(|row| row.table == "inbox_events").map(|row| row.key.as_str()).collect();
+        assert_eq!(events, ["origin"]);
+        drop(conn);
+        drop(store);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

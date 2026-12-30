@@ -41,6 +41,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_subject_rejected_correction
     AND json_extract(data,'$.retry_reason_ref.codec.name')='SubjectContextReselection';
 "#;
 
+/// Few steps were ever chosen anew. Start from them: from the attempts, each
+/// one ever made costs a seek to its step.
+pub(crate) const RETIRED_INFERENCE_DEBTS: &str = "SELECT s.data, a.data FROM subject_steps s
+    CROSS JOIN subject_request_attempts a ON a.step_id=s.step_id
+    WHERE a.agent_id=?1 AND s.state='retired'
+      AND json_extract(s.data,'$.retry_reason_ref.codec.name') IN ('SubjectInferenceReselection','SubjectContextReselection')
+      AND (json_extract(a.data,'$.state')='dispatched'
+        OR COALESCE(json_extract(a.data,'$.resolved_terminal.outcome.termination.kind'), json_extract(a.data,'$.terminal.outcome.termination.kind'))='unknown')
+    ORDER BY a.created_commit_seq";
+
 pub enum InferenceReselection {
     Interrupted(&'static str),
     RejectedCorrection,
@@ -405,13 +415,7 @@ impl Store {
         agent: EntityId,
     ) -> Result<Vec<(shenko_types::subject::SubjectStep, SubjectRequestAttempt)>, ShenkoError> {
         let conn = self.ledger.conn.lock();
-        let mut query = conn.prepare_cached("SELECT s.data, a.data FROM subject_request_attempts a
-            JOIN subject_steps s ON s.step_id=a.step_id
-            WHERE a.agent_id=?1 AND s.state='retired'
-              AND json_extract(s.data,'$.retry_reason_ref.codec.name') IN ('SubjectInferenceReselection','SubjectContextReselection')
-              AND (json_extract(a.data,'$.state')='dispatched'
-                OR COALESCE(json_extract(a.data,'$.resolved_terminal.outcome.termination.kind'), json_extract(a.data,'$.terminal.outcome.termination.kind'))='unknown')
-            ORDER BY a.created_commit_seq").map_err(storage_error)?;
+        let mut query = conn.prepare_cached(RETIRED_INFERENCE_DEBTS).map_err(storage_error)?;
         let rows = query.query_map([agent.to_string()], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         }).map_err(storage_error)?;

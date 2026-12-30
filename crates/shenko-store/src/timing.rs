@@ -301,6 +301,10 @@ mod tests {
     use std::{sync::Mutex, time::Duration};
     use tracing::{Event, Metadata, Subscriber, span::{Attributes, Id, Record}};
 
+    /// The queue is one per process. A test that fills it on purpose would
+    /// make another one lose its lines.
+    static QUEUE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn slow_log_destination_drops_observations_without_blocking_sqlite() {
         use std::sync::atomic::AtomicBool;
@@ -325,6 +329,7 @@ mod tests {
             fn exit(&self, _: &Id) {}
         }
 
+        let _queue = QUEUE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (entered, observed) = mpsc::sync_channel(1);
         let (release, blocked) = mpsc::sync_channel(1);
         let subscriber = Blocked { first: AtomicBool::new(false), entered, release: Mutex::new(blocked) };
@@ -366,10 +371,16 @@ mod tests {
             fn enter(&self, _: &Id) {}
             fn exit(&self, _: &Id) {}
         }
+        let _queue = QUEUE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let lines = Lines::default();
         tracing::subscriber::with_default(lines.clone(), || {
             let mut conn = rusqlite::Connection::open_in_memory().unwrap();
             observe_statements(&mut conn);
+            // Another test's thread may have reached this log site first. It has
+            // no subscriber, so tracing remembered the site as disabled.
+            conn.query_row("WITH RECURSIVE first(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM first WHERE i<200000)
+                SELECT count(*) FROM first", [], |_| Ok(())).unwrap();
+            tracing::callsite::rebuild_interest_cache();
             conn.query_row("SELECT 1", [], |_| Ok(())).unwrap();
             conn.query_row("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<2000000)
                 SELECT count(*) FROM n WHERE i<>?1", ["private"], |_| Ok(())).unwrap();

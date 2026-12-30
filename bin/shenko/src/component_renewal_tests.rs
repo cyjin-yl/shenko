@@ -1,6 +1,7 @@
 use super::*;
 use rusqlite::Connection;
 use shenko_types::installation::InstallationDomain;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Fixture(PathBuf);
 
@@ -400,5 +401,29 @@ async fn heartbeat_renews_while_a_chunked_reader_keeps_node_locked() -> Result<(
     heartbeat.await??;
     joined?;
     renewed.context("heartbeat did not renew while the chunked reader kept node.sqlite3 locked")??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stalled_membership_read_is_not_started_again() -> Result<()> {
+    let expired_at = || Instant::now() - COMPONENT_RENEWAL_WINDOW;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(std::sync::Mutex::new(held));
+    let (renewals, renewed) = tokio::sync::watch::channel((expired_at(), true));
+    let counted = reads.clone();
+    let watchdog = tokio::spawn(renewal_expired(renewed, move || {
+        // Only the first read stalls. All of them find another voter.
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 { let _ = held.lock().unwrap().recv(); }
+        Ok(false)
+    }));
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        renewals.send((expired_at(), true))?;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    release.send(())?;
+    tokio::time::timeout(Duration::from_secs(5), watchdog).await??;
     Ok(())
 }
