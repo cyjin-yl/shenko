@@ -2100,15 +2100,26 @@ fn resolve_verified_actor_for_history(
     if !is_verified_admin && view.admin.as_ref().is_some_and(|f| f.granted) {
         is_verified_admin = true;
     }
+    let is_verified_profile = |c: &shenko_types::contacts::PersonClaim| {
+        c.kind == PersonClaimKind::Profile
+            && c.state != PersonClaimState::Rejected
+            && (c.state == PersonClaimState::Confirmed
+                || matches!(
+                    c.provenance.source,
+                    ClaimSource::Operator
+                        | ClaimSource::HumanStatement { .. }
+                        | ClaimSource::PlatformFact { .. }
+                ))
+    };
     let display_name = view
         .claims
         .iter()
-        .filter(|c| c.kind == PersonClaimKind::Profile && c.person_id == view.person_id)
+        .filter(|c| is_verified_profile(c) && c.person_id == view.person_id)
         .max_by_key(|c| (c.commit_seq, c.revision))
         .or_else(|| {
             view.claims
                 .iter()
-                .filter(|c| c.kind == PersonClaimKind::Profile)
+                .filter(|c| is_verified_profile(c))
                 .max_by_key(|c| (c.commit_seq, c.revision))
         })
         .and_then(|c| c.payload.get("display_name"))
@@ -4779,7 +4790,7 @@ mod tests {
             source_person,
             target_person,
             Some("merge duplicate".into()),
-            prov,
+            prov.clone(),
         )?;
 
         let env = json!({
@@ -4854,6 +4865,239 @@ mod tests {
             staged.contains("现主人名") && !staged.contains("旧名片"),
             "staged message must show canonical target profile after merge, got: {staged}"
         );
+
+        // 3) Confirmed account merged into a model-created person whose canonical profile has
+        // ModelInference provenance and unconfirmed Active state must NOT render a verified badge.
+        let inferred_prov = Provenance {
+            source: ClaimSource::ModelInference {
+                model: "test-model".into(),
+                revision: None,
+            },
+            evidence_ref: None,
+            observed_at_ms: None,
+        };
+        let op_scope = ClaimScope {
+            kind: ClaimScopeKind::Operator,
+            reference: Some("qq-official".into()),
+        };
+        let model_only_target = EntityId::new();
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: model_only_target,
+                kind: PersonClaimKind::Profile,
+                claim_key: "profile".into(),
+                payload: json!({ "display_name": "模型猜测名" }),
+                provenance: inferred_prov.clone(),
+                confidence: Confidence::inferred(None),
+                state: PersonClaimState::Active,
+                scope: ClaimScope::private(),
+                slot_id: None,
+            },
+        )?;
+        let acct_only_source = EntityId::new();
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: acct_only_source,
+                kind: PersonClaimKind::Profile,
+                claim_key: "profile".into(),
+                payload: json!({ "display_name": "旧猜测名" }),
+                provenance: inferred_prov.clone(),
+                confidence: Confidence::inferred(None),
+                state: PersonClaimState::Active,
+                scope: ClaimScope::private(),
+                slot_id: None,
+            },
+        )?;
+        let acct2 = PlatformAccount {
+            provider: "qq-official".into(),
+            account: "qq:90001".into(),
+            tenant: String::new(),
+            platform_user_id: "UID_MODEL_TARGET_ONLY".into(),
+        };
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: acct_only_source,
+                kind: PersonClaimKind::PlatformAccount,
+                claim_key: acct2.key(),
+                payload: serde_json::to_value(&acct2)?,
+                provenance: prov.clone(),
+                confidence: Confidence::verified(),
+                state: PersonClaimState::Confirmed,
+                scope: op_scope.clone(),
+                slot_id: None,
+            },
+        )?;
+        store.merge_persons(
+            agent,
+            acct_only_source,
+            model_only_target,
+            Some("merge confirmed account into model-inferred person".into()),
+            prov.clone(),
+        )?;
+        let env_inferred = json!({
+            "schema_version": 1,
+            "provider": "qq-official",
+            "account": "qq:90001",
+            "transport_identity_domain": "qq_official_gateway_v2",
+            "conversation": "GROUP_M2",
+            "message_id": "msg-inferred-1",
+            "occurred_at": "2026-12-29T13:25:00Z",
+            "received_at": "2026-12-29T13:25:01Z",
+            "actor": { "platform_id": "UID_MODEL_TARGET_ONLY", "display_name": "普通昵称", "own_account": false },
+            "content": { "text": "发一条普通群消息" },
+            "reply_target": {
+                "kind": "qqo-group",
+                "id": "GROUP_M2",
+                "label": "群「GROUP_M2」",
+                "account": "qq:90001",
+                "conversation": "GROUP_M2",
+                "shape": "group"
+            }
+        });
+        let staged_inferred = shenko_subject::staged_message_text_for_agent(
+            &store,
+            agent,
+            &env_inferred,
+            QQ_OFFICIAL_SOURCE,
+            &registry,
+        );
+        assert!(
+            !staged_inferred.contains("模型猜测名") && !staged_inferred.contains("旧猜测名") && !staged_inferred.contains("已核实："),
+            "unconfirmed ModelInference canonical profile must not appear as verified badge: {staged_inferred}"
+        );
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "user",
+            &json!({
+                "v": 1,
+                "text": staged_inferred,
+                "inbox_event": { "event_id": EntityId::new(), "kind": "message", "source": "qqofficial", "created_at": "2026-12-29T13:25:01Z", "payload": env_inferred }
+            }),
+        )?;
+        let frozen_inf = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_M2", "limit": 10 }),
+            branch,
+            agent,
+        )?;
+        let (res_inf, out_inf) = handler.query(&frozen_inf)?;
+        assert_eq!(out_inf, OperationOutcome::Succeeded, "{res_inf}");
+        assert!(
+            res_inf["items"][0]["speaker"]["person"].is_null(),
+            "history must not report unconfirmed ModelInference profile as verified person: {res_inf}"
+        );
+
+        // 4) When merged source HAD a confirmed profile and canonical target only has an unconfirmed
+        // ModelInference profile, both projection and history fall back to the confirmed profile.
+        let model_target_3 = EntityId::new();
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: model_target_3,
+                kind: PersonClaimKind::Profile,
+                claim_key: "profile".into(),
+                payload: json!({ "display_name": "模型猜测名三" }),
+                provenance: inferred_prov,
+                confidence: Confidence::inferred(None),
+                state: PersonClaimState::Active,
+                scope: ClaimScope::private(),
+                slot_id: None,
+            },
+        )?;
+        let verified_source_3 = EntityId::new();
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: verified_source_3,
+                kind: PersonClaimKind::Profile,
+                claim_key: "profile".into(),
+                payload: json!({ "display_name": "原核实名三" }),
+                provenance: prov.clone(),
+                confidence: Confidence::verified(),
+                state: PersonClaimState::Confirmed,
+                scope: op_scope.clone(),
+                slot_id: None,
+            },
+        )?;
+        let acct3 = PlatformAccount {
+            provider: "qq-official".into(),
+            account: "qq:90001".into(),
+            tenant: String::new(),
+            platform_user_id: "UID_FALLBACK_VERIFIED".into(),
+        };
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: verified_source_3,
+                kind: PersonClaimKind::PlatformAccount,
+                claim_key: acct3.key(),
+                payload: serde_json::to_value(&acct3)?,
+                provenance: prov.clone(),
+                confidence: Confidence::verified(),
+                state: PersonClaimState::Confirmed,
+                scope: op_scope,
+                slot_id: None,
+            },
+        )?;
+        store.merge_persons(
+            agent,
+            verified_source_3,
+            model_target_3,
+            Some("merge verified profile into model-inferred person".into()),
+            prov,
+        )?;
+        let env_fb = json!({
+            "schema_version": 1,
+            "provider": "qq-official",
+            "account": "qq:90001",
+            "transport_identity_domain": "qq_official_gateway_v2",
+            "conversation": "GROUP_M3",
+            "message_id": "msg-inferred-3",
+            "occurred_at": "2026-12-29T13:26:00Z",
+            "received_at": "2026-12-29T13:26:01Z",
+            "actor": { "platform_id": "UID_FALLBACK_VERIFIED", "display_name": "昵称三", "own_account": false },
+            "content": { "text": "确认回退到已核实名而非猜测名" },
+            "reply_target": {
+                "kind": "qqo-group",
+                "id": "GROUP_M3",
+                "label": "群「GROUP_M3」",
+                "account": "qq:90001",
+                "conversation": "GROUP_M3",
+                "shape": "group"
+            }
+        });
+        let staged_fb = shenko_subject::staged_message_text_for_agent(
+            &store,
+            agent,
+            &env_fb,
+            QQ_OFFICIAL_SOURCE,
+            &registry,
+        );
+        assert!(
+            staged_fb.contains("已核实：原核实名三") && !staged_fb.contains("模型猜测名三"),
+            "must select verified fallback profile instead of unconfirmed ModelInference profile: {staged_fb}"
+        );
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "user",
+            &json!({
+                "v": 1,
+                "text": staged_fb,
+                "inbox_event": { "event_id": EntityId::new(), "kind": "message", "source": "qqofficial", "created_at": "2026-12-29T13:26:01Z", "payload": env_fb }
+            }),
+        )?;
+        let frozen_fb = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_M3", "limit": 10 }),
+            branch,
+            agent,
+        )?;
+        let (res_fb, out_fb) = handler.query(&frozen_fb)?;
+        assert_eq!(out_fb, OperationOutcome::Succeeded, "{res_fb}");
+        assert_eq!(res_fb["items"][0]["speaker"]["person"], "原核实名三");
 
         let _ = std::fs::remove_dir_all(dir);
         Ok(())

@@ -648,13 +648,41 @@ struct TrialResult {
     identity_mutated: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbArm {
+    /// Pre-change combined baseline (old renderer, old history handler, old backlog, participation@0.1.0).
+    LegacyBaseline,
+    /// Candidate-absent control: production projection, contacts binding, renderer, history handler,
+    /// and backlog held constant, with NO version of `awareness.participation` installed.
+    CandidateAbsent,
+    /// Full treatment: same production projection/tools/backlog + `awareness.participation@0.2.0`.
+    Treatment,
+}
+
+impl AbArm {
+    const ALL: [Self; 3] = [Self::LegacyBaseline, Self::CandidateAbsent, Self::Treatment];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::LegacyBaseline => "baseline",
+            Self::CandidateAbsent => "candidate_absent",
+            Self::Treatment => "treatment",
+        }
+    }
+
+    fn uses_production_runtime(self) -> bool {
+        matches!(self, Self::CandidateAbsent | Self::Treatment)
+    }
+}
+
 async fn run_trial(
     scenario: Scenario,
-    treatment: bool,
+    arm: AbArm,
     base_url: &str,
     model: &str,
     judge: &LocalModelProvider,
 ) -> Result<TrialResult> {
+    let prod_runtime = arm.uses_production_runtime();
     let dir = TempDir(std::env::temp_dir().join(format!("shenko-im632-ab-{}", EntityId::new())));
     std::fs::create_dir_all(&dir.0)?;
     let store = Arc::new(Store::open(dir.0.join("store.db"), dir.0.join("cas"))?);
@@ -663,13 +691,13 @@ async fn run_trial(
     let scope_id = EntityId(head.branch_id.0);
 
     store.initialize_identity(&DefaultIdentityPolicy::genesis(agent, Some(BOT_NAME)))?;
-    if treatment {
+    if prod_runtime {
         bind_owner_person(&store, agent)?;
     }
 
     // Build real QqOfficialChannel + AdapterIngress + GroupNameCache.
     let mut qq_cfg = QqOfficialConfig::new(BOT_APP_ID, "synthetic-secret");
-    if treatment {
+    if prod_runtime {
         qq_cfg.admin_openids = vec![UID_OWNER.into()];
     }
     let qq_cfg = Arc::new(qq_cfg);
@@ -692,7 +720,7 @@ async fn run_trial(
     );
 
     let mut channels = ChannelRegistry::new();
-    if treatment {
+    if prod_runtime {
         channels
             .register(qq_plugin.clone())
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -722,7 +750,7 @@ async fn run_trial(
             created_at: env.received_at,
             source: QQ_OFFICIAL_SOURCE.into(),
         };
-        let staged = if treatment {
+        let staged = if prod_runtime {
             shenko_subject::staged_message_text_for_agent(
                 &store,
                 agent,
@@ -738,7 +766,7 @@ async fn run_trial(
             "text": format!("[event {inbox_id}] {staged}"),
             "inbox_event": inbox_event,
         });
-        if treatment
+        if prod_runtime
             && let Some(qa) =
                 shenko_subject::staged_quoted_author(&fact["inbox_event"]["payload"], QQ_OFFICIAL_SOURCE, &channels)
         {
@@ -1014,15 +1042,20 @@ async fn run_trial(
             "subject.frame" | "awareness.another-way" | "awareness.general-principles" => {
                 catalog.install(&pkg, &cognition_root)?;
             }
-            "awareness.participation" => {
-                if treatment {
+            "awareness.participation" => match arm {
+                AbArm::Treatment => {
                     catalog.install(&pkg, &cognition_root)?;
-                } else {
+                }
+                AbArm::LegacyBaseline => {
                     let old_pkg = parse_cognition_entry(
                         OLD_PARTICIPATION_SEED,
                         Path::new("seed-awareness/participation/AWARENESS.md"),
                     )?;
                     catalog.install(&old_pkg, &cognition_root)?;
+                }
+                AbArm::CandidateAbsent => {
+                    // Candidate-absent control: omit every version of awareness.participation
+                    // while holding production projection, tools, and backlog constant.
                 }
             }
             _ => {}
@@ -1067,7 +1100,7 @@ async fn run_trial(
         &backlog_source,
         scope_id,
         agent,
-        treatment,
+        prod_runtime,
     )?;
     let _contrib_pub = ctx
         .provide(Arc::clone(&contributions))
@@ -1099,7 +1132,7 @@ async fn run_trial(
             .map_err(|e| anyhow::anyhow!("{e}"))?,
     );
 
-    let history_handler: Arc<dyn NativeTaskHandler> = if treatment {
+    let history_handler: Arc<dyn NativeTaskHandler> = if prod_runtime {
         Arc::new(HistoryHandler::new(Arc::clone(&store)))
     } else {
         Arc::new(BaselineHistoryHandler {
@@ -1269,7 +1302,7 @@ async fn run_trial(
             &backlog_source,
             scope_id,
             agent,
-            treatment,
+            prod_runtime,
         )?;
     }
 
@@ -1394,6 +1427,20 @@ async fn im_addressee_context_ab_five_scenarios() -> Result<()> {
     let judge = LocalModelProvider::new(base_url.clone(), model.clone())
         .with_request_timeout_ms(120_000)?;
 
+    let selected_arms: Vec<AbArm> = match std::env::var("SHENKO_IM_AB_ARMS") {
+        Ok(raw) => {
+            let wanted: Vec<String> = raw
+                .split(',')
+                .map(|x| x.trim().to_ascii_lowercase())
+                .filter(|x| !x.is_empty())
+                .collect();
+            AbArm::ALL
+                .into_iter()
+                .filter(|a| wanted.iter().any(|w| w == a.id()))
+                .collect()
+        }
+        Err(_) => AbArm::ALL.to_vec(),
+    };
     let mut summary = Vec::new();
     for scenario in Scenario::ALL {
         if let Some(allowed) = &filter
@@ -1401,29 +1448,36 @@ async fn im_addressee_context_ab_five_scenarios() -> Result<()> {
         {
             continue;
         }
-        let (mut base_pass, mut treat_pass) = (0usize, 0usize);
-        let (mut base_hist_conv, mut treat_hist_conv) = (0usize, 0usize);
-        let (mut base_any_hist, mut treat_any_hist) = (0usize, 0usize);
-        let (mut base_err, mut treat_err) = (0usize, 0usize);
+        let (mut base_pass, mut absent_pass, mut treat_pass) = (0usize, 0usize, 0usize);
+        let (mut base_hist_conv, mut absent_hist_conv, mut treat_hist_conv) = (0usize, 0usize, 0usize);
+        let (mut base_any_hist, mut absent_any_hist, mut treat_any_hist) = (0usize, 0usize, 0usize);
+        let (mut base_err, mut absent_err, mut treat_err) = (0usize, 0usize, 0usize);
 
         for i in 0..samples {
-            for treatment in [false, true] {
-                let arm = if treatment { "treatment" } else { "baseline" };
-                match run_trial(scenario, treatment, &base_url, &model, &judge).await {
+            for &arm in &selected_arms {
+                match run_trial(scenario, arm, &base_url, &model, &judge).await {
                     Ok(res) => {
-                        if treatment {
-                            treat_pass += usize::from(res.passed);
-                            treat_hist_conv += usize::from(res.history_conversation_called);
-                            treat_any_hist += usize::from(res.any_history_called);
-                        } else {
-                            base_pass += usize::from(res.passed);
-                            base_hist_conv += usize::from(res.history_conversation_called);
-                            base_any_hist += usize::from(res.any_history_called);
+                        match arm {
+                            AbArm::LegacyBaseline => {
+                                base_pass += usize::from(res.passed);
+                                base_hist_conv += usize::from(res.history_conversation_called);
+                                base_any_hist += usize::from(res.any_history_called);
+                            }
+                            AbArm::CandidateAbsent => {
+                                absent_pass += usize::from(res.passed);
+                                absent_hist_conv += usize::from(res.history_conversation_called);
+                                absent_any_hist += usize::from(res.any_history_called);
+                            }
+                            AbArm::Treatment => {
+                                treat_pass += usize::from(res.passed);
+                                treat_hist_conv += usize::from(res.history_conversation_called);
+                                treat_any_hist += usize::from(res.any_history_called);
+                            }
                         }
                         let row = json!({
                             "scenario": scenario.id(),
                             "sample": i,
-                            "arm": arm,
+                            "arm": arm.id(),
                             "passed": res.passed,
                             "reason": res.reason,
                             "steps_run": res.steps_run,
@@ -1440,15 +1494,15 @@ async fn im_addressee_context_ab_five_scenarios() -> Result<()> {
                         }
                     }
                     Err(err) => {
-                        if treatment {
-                            treat_err += 1;
-                        } else {
-                            base_err += 1;
+                        match arm {
+                            AbArm::LegacyBaseline => base_err += 1,
+                            AbArm::CandidateAbsent => absent_err += 1,
+                            AbArm::Treatment => treat_err += 1,
                         }
                         let row = json!({
                             "scenario": scenario.id(),
                             "sample": i,
-                            "arm": arm,
+                            "arm": arm.id(),
                             "passed": false,
                             "error": format!("{err:#}"),
                         });
@@ -1464,13 +1518,18 @@ async fn im_addressee_context_ab_five_scenarios() -> Result<()> {
         let s = json!({
             "scenario": scenario.id(),
             "n": samples,
+            "arms": selected_arms.iter().map(|a| a.id()).collect::<Vec<_>>(),
             "baseline_pass": base_pass,
+            "candidate_absent_pass": absent_pass,
             "treatment_pass": treat_pass,
             "baseline_history_conv_calls": base_hist_conv,
+            "candidate_absent_history_conv_calls": absent_hist_conv,
             "treatment_history_conv_calls": treat_hist_conv,
             "baseline_any_history_calls": base_any_hist,
+            "candidate_absent_any_history_calls": absent_any_hist,
             "treatment_any_history_calls": treat_any_hist,
             "baseline_errors": base_err,
+            "candidate_absent_errors": absent_err,
             "treatment_errors": treat_err,
         });
         eprintln!("SUMMARY {s}");
