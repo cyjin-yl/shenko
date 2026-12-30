@@ -107,6 +107,25 @@ pub(crate) fn memory_document_roots(
             declare(cas, &digest, &mut roots, &mut seen)?;
         }
     }
+    let mut boundary_stmt = conn
+        .prepare("SELECT data FROM local_boundary_notices")
+        .map_err(db)?;
+    let notices = boundary_stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(db)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(db)?;
+    for raw in notices {
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw)
+            && let Some(diff_val) = value
+                .get("owner_maintenance")
+                .and_then(|m| m.get("diff_ref"))
+            && let Ok(diff_ref) = serde_json::from_value::<ObjectRef>(diff_val.clone())
+            && seen.insert(diff_ref.digest.0.clone())
+        {
+            roots.push(diff_ref);
+        }
+    }
     Ok(roots)
 }
 
@@ -1070,8 +1089,12 @@ impl Store {
             if intent.provenance.as_deref() == Some("owner_maintenance") {
                 let source: serde_json::Value = serde_json::from_str(&intent.summary)?;
                 let step = source["step_no"].as_u64().ok_or_else(|| ShenkoError::conflict("missing successor"))?;
-                let notice = serde_json::json!({"owner_maintenance":source, "committed":receipt});
-                tx.execute("INSERT INTO local_boundary_notices VALUES (?1,?2,?3,?4)",
+                let notice = serde_json::json!({
+                    "owner_maintenance": source,
+                    "outcome": "committed",
+                    "committed": receipt,
+                });
+                tx.execute("INSERT OR IGNORE INTO local_boundary_notices VALUES (?1,?2,?3,?4)",
                     params![operation_id.to_string(),intent.branch_id.to_string(),step,notice.to_string()]).map_err(db)?;
             }
             tx.execute(
@@ -2001,6 +2024,33 @@ impl Store {
         let conn = self.ledger.conn.lock();
         let mut query = conn.prepare("SELECT data FROM local_boundary_notices WHERE branch_id=?1 AND step_no=?2 ORDER BY rowid").map_err(db)?;
         query.query_map(params![branch.to_string(),step], |row| row.get(0)).map_err(db)?.collect::<rusqlite::Result<_>>().map_err(db)
+    }
+
+    /// Record a terminal non-commit maintenance disclosure notice under offline
+    /// custody (idempotent by operation_id). Never mutates the document tree.
+    pub fn record_maintenance_boundary_notice(
+        &self,
+        operation_id: EntityId,
+        branch: EntityId,
+        step: u64,
+        notice_json: &str,
+    ) -> Result<(), ShenkoError> {
+        if self.document_reservation.is_none() {
+            return Err(ShenkoError::conflict("maintenance notice requires offline custody"));
+        }
+        self.document_mutation(|| {
+            let mut conn = self.ledger.conn.lock();
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(db)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO local_boundary_notices VALUES (?1,?2,?3,?4)",
+                params![operation_id.to_string(), branch.to_string(), step, notice_json],
+            )
+            .map_err(db)?;
+            tx.commit().map_err(db)?;
+            Ok(())
+        })
     }
 }
 
