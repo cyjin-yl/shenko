@@ -259,6 +259,9 @@ impl AuthorityReservation {
         self.guard.as_ref().and_then(|guard| guard.installation_permit()).or(self.permit.as_ref())
     }
 
+    /// The next start finishes a plan of a process that is gone.
+    pub(crate) fn is_recovery(&self) -> bool { self.recovery }
+
     pub(crate) fn with_mutation<T, E: From<ShenkoError> + std::fmt::Debug>(
         &self, ledger: &crate::ledger::Ledger, write: impl FnOnce() -> Result<T, E>,
         storage_failure: impl FnOnce(&E) -> bool,

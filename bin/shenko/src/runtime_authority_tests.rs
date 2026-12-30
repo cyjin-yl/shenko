@@ -1134,41 +1134,53 @@ fn chosen_interrupted_wait_releases_sealed_parent_after_crash() -> Result<()> {
     Ok(())
 }
 
-/// A process that stops between the choice of a request arming and its Store
-/// commit goes on in the same history: the start records the arming and sends
-/// nothing.
+/// A process that stops between the choice of an action and its Store commit
+/// goes on in the same history: the start finishes what was chosen, sends
+/// nothing and leaves the task to be claimed again.
 #[test]
-fn chosen_request_arm_is_recorded_after_a_crash_without_a_branch() -> Result<()> {
-    const HELPER: &str = "SHENKO_REQUEST_ARM_CRASH_HELPER";
+fn chosen_action_is_finished_after_a_crash_without_a_branch() -> Result<()> {
+    const HELPER: &str = "SHENKO_CHOSEN_ACTION_CRASH_HELPER";
     if let Some(path) = std::env::var_os(HELPER) {
         let path = PathBuf::from(path);
         let store = Arc::new(Store::open(path.join("shenko.db"), path.join("cas"))?);
         let runtime = runtime(&path, &store)?;
+        let (action, agent, task): (String, EntityId, EntityId) = serde_json::from_slice(&std::fs::read(path.join("action"))?)?;
+        let claim = || store.claim_native_task(task, store.get_task(task)?.context("crash task missing")?.implementation_ref, false);
+        if action == "recover" { claim()?.context("claimed task")?; }
         store.attach_commit_authority(Arc::new(ExitAfterChosen { inner: runtime }))?;
-        let agent = std::fs::read_to_string(path.join("agent"))?.parse()?;
-        Fixture::arm(&store, agent, true)?;
+        match action.as_str() {
+            "arm" => { Fixture::arm(&store, agent, true)?; }
+            "claim" => { claim()?; }
+            _ => { store.recover_native_tasks()?; }
+        }
         anyhow::bail!("fault injection never reached a durable chosen action");
     }
-    let (fixture, store, agent) = Fixture::seeded()?;
-    std::fs::write(fixture.0.join("agent"), agent.to_string())?;
-    let (head, planned) = store.load_subject(agent)?;
-    drop(store);
-    let status = std::process::Command::new(std::env::current_exe()?)
-        .args(["--exact", "runtime_authority::tests::chosen_request_arm_is_recorded_after_a_crash_without_a_branch", "--nocapture"])
-        .env(HELPER, &fixture.0).status()?;
-    assert_eq!(status.code(), Some(71));
-    let store = fixture.open()?;
-    assert_eq!(store.load_subject(agent)?.1.state, SubjectStepState::Preparing);
-    assert!(store.subject_request_attempts_for_step(agent, planned.step_id)?.is_empty());
-    let authority = runtime(&fixture.0, &store)?;
-    let (reopened, step) = store.load_subject(agent)?;
-    assert_eq!((reopened.branch_id, step.step_id), (head.branch_id, planned.step_id));
-    assert!(store.pending_control_reconciliations(agent)?.is_empty());
-    assert_eq!(step.state, SubjectStepState::AwaitingModel);
-    let attempts = store.subject_request_attempts_for_step(agent, step.step_id)?;
-    assert_eq!(attempts.iter().map(|attempt| (Some(attempt.request_id), attempt.state)).collect::<Vec<_>>(),
-        [(step.active_request_id, SubjectRequestState::Armed)]);
-    assert!(!authority.recover_before_consumers()?);
+    for action in ["arm", "claim", "recover"] {
+        let (fixture, store, agent) = Fixture::seeded()?;
+        let (task, event) = pending(&store, agent, None)?;
+        store.admit_native_task(&task, &event)?;
+        std::fs::write(fixture.0.join("action"), serde_json::to_vec(&(action, agent, task.task_id))?)?;
+        let (head, planned) = store.load_subject(agent)?;
+        drop(store);
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "runtime_authority::tests::chosen_action_is_finished_after_a_crash_without_a_branch", "--nocapture"])
+            .env(HELPER, &fixture.0).status()?;
+        assert_eq!(status.code(), Some(71), "{action}");
+        let store = fixture.open()?;
+        assert!(store.subject_request_attempts_for_step(agent, planned.step_id)?.is_empty());
+        let authority = runtime(&fixture.0, &store)?;
+        let (reopened, step) = store.load_subject(agent)?;
+        assert_eq!((reopened.branch_id, step.step_id), (head.branch_id, planned.step_id), "{action}");
+        assert!(store.pending_control_reconciliations(agent)?.is_empty(), "{action}");
+        let attempts = store.subject_request_attempts_for_step(agent, step.step_id)?;
+        assert_eq!(attempts.iter().map(|attempt| (Some(attempt.request_id), attempt.state)).collect::<Vec<_>>(),
+            if action == "arm" { vec![(step.active_request_id, SubjectRequestState::Armed)] } else { Vec::new() });
+        let current = store.get_task(task.task_id)?.context("task missing")?;
+        assert_eq!(matches!(current.state, TaskState::Running { .. }), action == "claim", "{action}");
+        assert_eq!(store.recover_native_tasks()?, usize::from(action == "claim"), "{action}");
+        assert!(store.claim_native_task(task.task_id, current.implementation_ref, false)?.is_some(), "{action}");
+        assert!(!authority.recover_before_consumers()?);
+    }
     Ok(())
 }
 
@@ -1182,7 +1194,7 @@ fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown()
         store.attach_commit_authority(Arc::new(ExitAfterChosen { inner: runtime }))?;
         let task_id: EntityId = std::fs::read_to_string(path.join("task-id"))?.parse()?;
         let task = store.get_task(task_id)?.context("crash task missing")?;
-        store.claim_native_task(task_id, task.implementation_ref, false)?;
+        store.park_native_task(task_id, task.record_revision, "handler_failed", "no recovery from its plan", true)?;
         anyhow::bail!("fault injection never reached a durable chosen action");
     }
     let (fixture, store, agent, original_request) = Fixture::dispatched(true)?;

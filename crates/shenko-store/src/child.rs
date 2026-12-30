@@ -931,42 +931,46 @@ impl Store {
         let authority = self.reserve_task_batch_admission(positions, key, &serde_json::json!({
             "kind":"native.recover_batch", "snapshot":frozen,
         }))?;
-        authority.with_mutation(&self.ledger, || -> Result<usize> {
-            let mut conn = self.ledger.conn.lock();
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            authority.check(&tx, self.capabilities.incarnation, None)?;
-            self.check_dispatch_owner(&tx)?;
-            let NativeRecoveryPlan { snapshot: current, .. } = self.native_recovery_plan(&tx)?;
-            ensure!(serde_json::to_value(&current)? == frozen,
-                "native recovery scan changed after its atomic batch was prepared");
-            let selected: HashSet<_> = current.selected.into_iter().collect();
-            let commit = CommitRef::new(self.ledger.ledger_id(), self.ledger.allocate_seq(&tx)?);
-            let mut changed = 0;
-            for (_, mut task) in current.candidates {
-                if !selected.contains(&task.task_id) { continue; }
-                task.state = TaskState::Pending { checkpoint_ref: pending_checkpoint(&task.state) };
-                task.record_revision = task.record_revision.next();
-                if memo_flag(&task, NATIVE_CHILD) {
-                    task.memos.insert(NATIVE_RECOVERY.into(), true.into());
-                    task.dispatch_eligibility = if task.abort_request.is_some() {
-                        parked(task.task_id, "cancel_requested", None)
-                    } else if current.inactive_owners.contains(&task.task_id) {
-                        parked(task.task_id, "owner_inactive", None)
-                    } else { DispatchEligibility::Ready };
-                } else {
-                    task.memos.insert(NATIVE_PARK.into(), "legacy_unbound".into());
-                    task.dispatch_eligibility = parked(task.task_id, "legacy_unbound", None);
-                }
-                task.updated_commit = commit;
-                write_task(&tx, &task)?;
-                changed += 1;
+        authority.with_mutation(&self.ledger, || self.apply_native_recovery(&frozen, &authority), storage_failure)
+    }
+
+    pub(crate) fn apply_native_recovery(
+        &self, frozen: &serde_json::Value, authority: &crate::authority::AuthorityReservation,
+    ) -> Result<usize> {
+        let mut conn = self.ledger.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        authority.check(&tx, self.capabilities.incarnation, None)?;
+        if !authority.is_recovery() { self.check_dispatch_owner(&tx)?; }
+        let NativeRecoveryPlan { snapshot: current, .. } = self.native_recovery_plan(&tx)?;
+        ensure!(&serde_json::to_value(&current)? == frozen,
+            "native recovery scan changed after its atomic batch was prepared");
+        let selected: HashSet<_> = current.selected.into_iter().collect();
+        let commit = CommitRef::new(self.ledger.ledger_id(), self.ledger.allocate_seq(&tx)?);
+        let mut changed = 0;
+        for (_, mut task) in current.candidates {
+            if !selected.contains(&task.task_id) { continue; }
+            task.state = TaskState::Pending { checkpoint_ref: pending_checkpoint(&task.state) };
+            task.record_revision = task.record_revision.next();
+            if memo_flag(&task, NATIVE_CHILD) {
+                task.memos.insert(NATIVE_RECOVERY.into(), true.into());
+                task.dispatch_eligibility = if task.abort_request.is_some() {
+                    parked(task.task_id, "cancel_requested", None)
+                } else if current.inactive_owners.contains(&task.task_id) {
+                    parked(task.task_id, "owner_inactive", None)
+                } else { DispatchEligibility::Ready };
+            } else {
+                task.memos.insert(NATIVE_PARK.into(), "legacy_unbound".into());
+                task.dispatch_eligibility = parked(task.task_id, "legacy_unbound", None);
             }
-            authority.record_admission(&tx, commit)?;
-            child_log(&tx, self, commit, changed as i64)?;
-            tx.commit()?;
-            authority.materialized();
-            Ok(changed)
-        }, storage_failure)
+            task.updated_commit = commit;
+            write_task(&tx, &task)?;
+            changed += 1;
+        }
+        authority.record_admission(&tx, commit)?;
+        child_log(&tx, self, commit, changed as i64)?;
+        tx.commit()?;
+        authority.materialized();
+        Ok(changed)
     }
 
     /// A fork never transfers pending execution, so an unfinished task of an
@@ -1280,23 +1284,29 @@ impl Store {
             "kind":"native.claim", "task_id":task_id, "implementation":implementation,
             "settlement_only":settlement_only,
         }))?;
-        authority.with_mutation(&self.ledger,
-            || {
-                let mut conn = self.ledger.conn.lock();
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                authority.check(&tx, self.capabilities.incarnation, None)?;
-                self.check_dispatch_owner(&tx)?;
-                let claim = self.claim_native_task_tx(&tx, task_id, &implementation, settlement_only)?;
-                let replayed = match &claim {
-                    Some(claim) => authority.record_admission(&tx, claim.task.updated_commit)?,
-                    None => false,
-                };
-                tx.commit()?;
-                if claim.is_some() { authority.materialized(); }
-                Ok(if replayed { None } else { claim })
-            },
-            storage_failure,
-        )
+        let claimed = authority.with_mutation(&self.ledger,
+            || self.apply_native_claim(task_id, &implementation, settlement_only, &authority), storage_failure)?;
+        Ok(claimed.and_then(|(claim, replayed)| (!replayed).then_some(claim)))
+    }
+
+    /// The claim and whether its admission had been recorded before. A start
+    /// that finishes a chosen claim has no dispatcher yet; the claimed task is
+    /// then recovered like any other one its process left running.
+    pub(crate) fn apply_native_claim(
+        &self, task_id: EntityId, implementation: &ImplementationRef, settlement_only: bool,
+        authority: &crate::authority::AuthorityReservation,
+    ) -> Result<Option<(NativeTaskClaim, bool)>> {
+        let mut conn = self.ledger.conn.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        authority.check(&tx, self.capabilities.incarnation, None)?;
+        if !authority.is_recovery() { self.check_dispatch_owner(&tx)?; }
+        let Some(claim) = self.claim_native_task_tx(&tx, task_id, implementation, settlement_only)? else {
+            return Ok(None);
+        };
+        let replayed = authority.record_admission(&tx, claim.task.updated_commit)?;
+        tx.commit()?;
+        authority.materialized();
+        Ok(Some((claim, replayed)))
     }
 
     /// The claim CAS itself, usable inside an existing immediate transaction.
