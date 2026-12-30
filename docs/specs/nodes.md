@@ -233,9 +233,17 @@ local connection held the file. The worker retries it only
 while its last renewed observation stays at least ten seconds inside the
 30-second presence freshness window and stops once that margin is gone. Any
 other renewal error, including a superseded observation, still stops at once.
+The time limit makes room for a successor, so it applies only while the
+committed configuration names another voter. The only voter keeps retrying and
+renews late: a disk that stalls for longer than the window must not end the
+subject. The late renewal still requires the same runtime in the stored
+observation and checks the configuration in its own transaction. While it is
+late, a separate read checks the membership about once per second without the
+installation permit. When it finds another voter, the runtime stops.
 启动选主在安装写许可和写事务之外逐条核对历史 primary 的最大 epoch，
 每读完一条就释放 SQLite 读游标。提议新 primary 前在原写事务中复核完整
 前缀、任期、成员和选票。普通 Node 打开、安装写入和权威保留仍使用原许可。
+本地准备计划在应用后仍保留。恢复经动作索引只读取还没有本地应用记录的计划，不逐条核对全部历史。
 恢复按已选动作和本地准备计划的边界响应取消，不中断已经保留的结算。
 观测任务返回和所有者收回任务分别记录。单次阻塞 I/O 仍可能延迟收回，
 最后一次忙告警不能证明心跳已经返回或进程已经退出。
