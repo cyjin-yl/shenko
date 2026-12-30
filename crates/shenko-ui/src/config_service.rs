@@ -522,12 +522,16 @@ pub trait MemoryViewProvider: Send + Sync {
     ) -> Result<MemoryViewResult>;
 }
 
+mod cognitive_documents;
+pub use cognitive_documents::*;
+
 /// The one configuration service.
 pub struct ConfigService {
     store: Arc<Store>,
     /// Reads for display, on a connection the subject's writes do not hold.
     reads: Arc<Store>,
     namespaces: RwLock<BTreeMap<String, Arc<dyn ConfigNamespaceHandler>>>,
+    cognitive_documents: RwLock<Option<Arc<dyn CognitiveDocumentViewProvider>>>,
     memory_view: RwLock<Option<Arc<dyn MemoryViewProvider>>>,
 }
 
@@ -543,6 +547,7 @@ impl ConfigService {
             reads: store.read_view(),
             store,
             namespaces: RwLock::new(BTreeMap::new()),
+            cognitive_documents: RwLock::new(None),
             memory_view: RwLock::new(None),
         };
         for handler in crate::config_namespaces::builtin_namespaces(service.store()) {
@@ -556,6 +561,14 @@ impl ConfigService {
     pub fn register(&self, handler: Arc<dyn ConfigNamespaceHandler>) {
         let namespace = handler.descriptor().namespace;
         self.namespaces.write().insert(namespace, handler);
+    }
+
+    pub fn register_cognitive_documents(&self, provider: Arc<dyn CognitiveDocumentViewProvider>) {
+        *self.cognitive_documents.write() = Some(provider);
+    }
+
+    pub fn cognitive_documents(&self) -> Option<Arc<dyn CognitiveDocumentViewProvider>> {
+        self.cognitive_documents.read().clone()
     }
 
     /// Register the installed memory plugin's UI view provider.
@@ -731,12 +744,12 @@ impl ConfigService {
         handler.validate_desired(&request.logical_key, &request.desired).map_err(|error| ConfigError::Denied(error.to_string()))?;
         let entry = self.store.config_entry(&request.namespace, &request.logical_key)?;
         let base_revision = entry.as_ref().map(|entry| entry.desired_revision).unwrap_or(0);
-        if let Some(expected) = request.expected_base_revision {
-            if expected != base_revision {
-                return Err(ConfigError::BaseConfigStale(format!(
-                    "expected base revision {expected}, saved desired revision is {base_revision}"
-                )));
-            }
+        if let Some(expected) = request.expected_base_revision
+            && expected != base_revision
+        {
+            return Err(ConfigError::BaseConfigStale(format!(
+                "expected base revision {expected}, saved desired revision is {base_revision}"
+            )));
         }
         let desired_patch_ref = self.store.seal_config_object(&request.desired, "config-patch")?;
         let actor_ref = self
@@ -900,7 +913,7 @@ impl ConfigService {
                 detail: error.to_string(),
             }
         })? {
-            Settle::Settled { change, .. } => change,
+            Settle::Settled { change, .. } => *change,
             Settle::Kept { .. } => existing,
         };
         Ok(ConfigApplyResult { change: existing, replayed: true })
@@ -973,7 +986,7 @@ impl ConfigService {
             return Ok(None);
         };
         match self.settle_change(&change)? {
-            Settle::Settled { change, .. } => Ok(Some(change)),
+            Settle::Settled { change, .. } => Ok(Some(*change)),
             Settle::Kept { .. } => Ok(None),
         }
     }
@@ -1144,7 +1157,7 @@ impl ConfigService {
             .store
             .finish_config_change(change.change_id, "unknown", receipt, Vec::new())?;
         Ok(Settle::Settled {
-            change: settled,
+            change: Box::new(settled),
             outcome,
             detail,
         })
@@ -1204,7 +1217,7 @@ impl ConfigService {
 /// The outcome of deciding one unsettled change.
 enum Settle {
     Settled {
-        change: ConfigChange,
+        change: Box<ConfigChange>,
         outcome: String,
         detail: String,
     },
