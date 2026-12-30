@@ -1079,6 +1079,13 @@ async fn run_trial(
     for round in 1..=4usize {
         let (_, pending) = store.load_subject(agent)?;
         let retry_at_entry = pending.retry_reason_ref.clone();
+        // Round 1 uses the 40k ceiling for Scenario E so compaction genuinely drops
+        // the earlier GROUP_MAIN exchange; later rounds allow 64k so a bulky
+        // Baseline `history.query(op="list")` result fits without spurious budget errors.
+        let mut round_caps = caps.clone();
+        if compact_history && round > 1 {
+            round_caps.max_context_tokens = Some(64_000);
+        }
         let state = SubjectLoopState::new(
             agent,
             Arc::clone(&inbox),
@@ -1087,7 +1094,7 @@ async fn run_trial(
             channels.clone(),
         )?
         .with_broker(broker_handle.clone())
-        .with_model_capabilities(Some(caps.clone()))
+        .with_model_capabilities(Some(round_caps))
         .with_max_tokens(Some(2048))
         .with_hooks(supervisor.hooks.clone())
         .with_cognition_projection(Arc::clone(&catalog));
