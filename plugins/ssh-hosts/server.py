@@ -71,14 +71,21 @@ def _host_key(host, limit):
              if line.strip() and not line.startswith("#")]
     if lines:
         return lines
-    # No known_hosts entry: ask ssh itself, which will refuse an unknown host
-    # under StrictHostKeyChecking=yes. Its -v log is the only place the key is
-    # shown, and only as a fingerprint, never as a key line.
+    # No known_hosts entry: ask ssh itself without requesting any remote
+    # session or authentication. `-N` forbids remote command execution and
+    # disabling all auth methods stops right after host-key exchange, while
+    # `-v` still prints the server's host-key fingerprint into the log.
     with tempfile.NamedTemporaryFile("r", encoding="utf-8", errors="replace") as log:
         try:
             subprocess.run(
-                ["ssh", "-F", str(CONFIG), "-T", "-v", "-E", log.name, *options,
-                 "-o", "BatchMode=yes", "--", host, "true"],
+                ["ssh", "-F", str(CONFIG), "-N", "-T", "-v", "-E", log.name, *options,
+                 "-o", "BatchMode=yes",
+                 "-o", "PreferredAuthentications=none",
+                 "-o", "PubkeyAuthentication=no",
+                 "-o", "PasswordAuthentication=no",
+                 "-o", "KbdInteractiveAuthentication=no",
+                 "-o", "GSSAPIAuthentication=no",
+                 "--", host],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=limit,
             )
