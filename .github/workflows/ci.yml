@@ -62,10 +62,6 @@ jobs:
         with:
           workspaces: . -> .ci/target/rust
           shared-key: rust-1.98.1-workspace
-      - name: Check every workspace target with the lockfile
-        run: |
-          mkdir -p .ci/evidence
-          cargo check --workspace --all-targets --features shenko/compat-poppy --locked -j2 2>&1 | tee .ci/evidence/workspace-check.log
       - name: Build the pinned SSH WASI guest
         run: |
           rustup target add wasm32-wasip1 --toolchain 1.98.1
@@ -91,10 +87,35 @@ jobs:
             OUTPUT="$PWD/.ci/bash-wasi" \
             crates/shenko-wasm/ports/bash-wasi/build.sh
           echo "SHENKO_BASH_WASM=$PWD/.ci/bash-wasi/bash.wasm" >> "$GITHUB_ENV"
-      - name: Test the workspace, including real SSH, integration tests and doctests
-        # Retain every failing target in one run; pipefail keeps any failure.
+      - name: Build every workspace test, binary and example with the lockfile
         run: |
-          cargo test --workspace --features shenko/compat-poppy --locked --no-fail-fast -j2 2>&1 | tee .ci/evidence/workspace-test.log
+          mkdir -p .ci/evidence
+          cargo test --workspace --features shenko/compat-poppy --locked --no-run 2>&1 | tee .ci/evidence/workspace-build.log
+        env:
+          CARGO_BUILD_JOBS: '4'
+      - name: Test the workspace, including real SSH, integration tests and doctests
+        # The same packages and features in every group: nothing is built twice.
+        # A failing target stops no other, and any failure fails the step.
+        run: |
+          declare -A groups=(
+            [unit]='--lib --bins'
+            [integration-a-r]='--test [!s-z]*'
+            [integration-s-z]='--test [s-z]*'
+            [doc]='--doc'
+          )
+          set -f
+          declare -A running
+          for group in "${!groups[@]}"; do
+            cargo test --workspace --features shenko/compat-poppy --locked --no-fail-fast ${groups[$group]} \
+              > ".ci/evidence/workspace-test-$group.log" 2>&1 &
+            running[$group]=$!
+          done
+          failed=0
+          for group in "${!running[@]}"; do
+            wait "${running[$group]}" || { failed=1; echo "::error::$group tests failed"; }
+            echo "::group::$group"; cat ".ci/evidence/workspace-test-$group.log"; echo '::endgroup::'
+          done
+          exit "$failed"
       - name: Retire the owned tmux SSH fixture and retain its observations
         if: always()
         run: >-
