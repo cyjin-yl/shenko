@@ -2229,6 +2229,59 @@ impl Store {
         read_step(&self.ledger.conn.lock(), branch_id, step_id)
     }
 
+    /// Batch form of [`Self::get_step`]: one snapshot and one retirement
+    /// lookup for every requested step of `branch_id`.
+    pub fn subject_steps(
+        &self,
+        branch_id: &BranchId,
+        step_ids: &[EntityId],
+    ) -> Result<std::collections::HashMap<EntityId, SubjectStep>, ShenkoError> {
+        if step_ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let conn = self.ledger.conn.lock();
+        let ids = serde_json::to_string(&step_ids.iter().map(EntityId::to_string).collect::<Vec<_>>())
+            .map_err(storage_error)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT step_id, data FROM subject_steps
+             WHERE branch_id=?1 AND step_id IN (SELECT value FROM json_each(?2))",
+        ).map_err(storage_error)?;
+        let rows = stmt.query_map(params![branch_id.0.to_string(), ids], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }).map_err(storage_error)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(storage_error)?;
+        drop(stmt);
+        if rows.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let ids = serde_json::to_string(&rows.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>())
+            .map_err(storage_error)?;
+        let mut retired = std::collections::HashSet::new();
+        let mut stmt = conn.prepare_cached(
+            "SELECT step_id, digest FROM subject_input_retirements
+             WHERE step_id IN (SELECT value FROM json_each(?1))",
+        ).map_err(storage_error)?;
+        for row in stmt.query_map([ids], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }).map_err(storage_error)? {
+            retired.insert(row.map_err(storage_error)?);
+        }
+        drop(stmt);
+        let mut steps = std::collections::HashMap::with_capacity(rows.len());
+        for (step_id, json) in rows {
+            let mut step: SubjectStep = serde_json::from_str(&json)?;
+            if step.input_plan_ref.as_ref().is_some_and(|object|
+                retired.contains(&(step_id.clone(), object.digest.0.clone())))
+            {
+                step.input_plan_ref = None;
+            }
+            let id: EntityId = step_id.parse().map_err(storage_error)?;
+            steps.insert(id, step);
+        }
+        Ok(steps)
+    }
+
     /// Accepted S0 records, including retired attempts and steps preceding
     /// the current head. A CAS object without a committed step is not an S0.
     /// These existing records are the recovery source for transient usage;

@@ -114,3 +114,184 @@ fn window_over_store_survives_reopen_and_keeps_every_raw_event() {
     assert_eq!(seen, (0..raw.len() as u64).collect::<Vec<_>>(), "every raw event addressable");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// The window materialization path (`project` -> `read_events`) resolves
+/// every verbatim event's recorded step in one batch. Before the fix each
+/// assistant event issued its own point read
+/// (`SELECT data FROM subject_steps WHERE step_id=?1 AND branch_id=?2`) plus a
+/// point history read; now the whole set loads through one
+/// `step_id IN (SELECT ...)` query. This is the batch path the
+/// `adopt_prepared` request stage uses to project a committed window.
+#[test]
+fn adopt_prepared_batches_model_step_reads() {
+    let dir = std::env::temp_dir().join(format!("shenko-c20-adopt-{}", EntityId::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (db, cas) = (dir.join("shenko.db"), dir.join("cas"));
+    let session = EntityId::new();
+    let count: TokenCounter = Arc::new(|text: &str| 20 + text.len() as u32);
+    let store = Arc::new(Store::open(db.clone(), cas.clone()).unwrap());
+    let ledger_id = store.ledger.ledger_id();
+    // No WriteBatch path creates raw_sessions yet; stand in for that writer.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO raw_sessions (session_id, agent_id, started_at, data) VALUES (?1, ?2, '0', '{}')",
+            rusqlite::params![session.to_string(), session.to_string()],
+        )
+        .unwrap();
+
+    // Eight committed model steps, each with a sealed result and outcome
+    // object bound to the assistant fact below.
+    let mut assistant_ids = Vec::new();
+    let mut assistant_data = Vec::new();
+    for index in 0..8u64 {
+        let step_id = EntityId::new();
+        let request_id = EntityId::new();
+        let text = format!("answer {index}");
+        let result = store
+            .cas
+            .seal_object(text.as_bytes(), "text/plain", "fixture", "raw", 1)
+            .unwrap()
+            .object;
+        let outcome = store
+            .cas
+            .seal_object(
+                serde_json::to_vec(&serde_json::json!({
+                    "schema_version": 2,
+                    "tool_calls": [],
+                    "request_id": request_id,
+                    "result_ref": result,
+                    "stop_reason": "end_turn",
+                    "raw_response": "{\"fixture\":true,\"stop_reason\":\"end_turn\"}",
+                    "usage": null,
+                }))
+                .unwrap()
+                .as_slice(),
+                "application/json",
+                "model_outcomes",
+                "SubjectModelOutcome",
+                2,
+            )
+            .unwrap()
+            .object;
+        let step = shenko_types::subject::SubjectStep {
+            step_id,
+            branch_id: shenko_types::subject::BranchId(session),
+            step_no: index + 1,
+            expected_parent_commit: shenko_types::commit::CommitRef::new(
+                ledger_id,
+                shenko_types::ids::LedgerSeq::ZERO,
+            ),
+            controller_epoch: shenko_types::subject::ControllerEpoch(0),
+            software_generation: shenko_types::subject::RuntimeGeneration("fixture".to_owned()),
+            state: shenko_types::subject::SubjectStepState::Committed,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: Some(request_id),
+            active_attempt_id: None,
+            model_result_ref: Some(result),
+            model_outcome_ref: Some(outcome),
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: shenko_types::subject::RecordRevision(0),
+            created_by_step_id: None,
+        };
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "INSERT INTO subject_steps (step_id, branch_id, step_no, state, data, updated_commit_seq) VALUES (?1, ?2, ?3, 'committed', ?4, ?3)",
+                rusqlite::params![
+                    step_id.to_string(),
+                    session.to_string(),
+                    index as i64 + 1,
+                    serde_json::to_string(&step).unwrap()
+                ],
+            )
+            .unwrap();
+        assistant_ids.push(EntityId::new());
+        assistant_data.push(serde_json::json!({
+            "v": 1,
+            "text": text,
+            "step_id": step_id.to_string(),
+            "request_id": request_id.to_string(),
+            "model_result_ref": result,
+            "model_outcome_ref": outcome,
+        }));
+    }
+
+    // A committed raw history: the eight assistant facts, then user events.
+    let mut batch = WriteBatch::new();
+    let mut seq = 0i64;
+    for (index, event_id) in assistant_ids.iter().enumerate() {
+        batch.session_event_upserts.push(RawSessionEvent {
+            event_id: *event_id,
+            session_id: session,
+            seq,
+            event_type: "assistant".into(),
+            role: "assistant".into(),
+            data: serde_json::to_string(&assistant_data[index]).unwrap(),
+        });
+        seq += 1;
+    }
+    for index in 0..40 {
+        batch.session_event_upserts.push(RawSessionEvent {
+            event_id: EntityId::new(),
+            session_id: session,
+            seq,
+            event_type: "user".into(),
+            role: "user".into(),
+            data: serde_json::json!({"v": 1, "text": format!("question {index}")}).to_string(),
+        });
+        seq += 1;
+    }
+    store.commit(batch).unwrap();
+
+    let history = StoreHistory::new(store.clone(), session, count).with_native_reasoning(true);
+    let caps = ModelCaps { model_id: "text-only".into(), max_context: 1_000_000, vision: None };
+    let ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(store.clone(), session)));
+    let registry = PolicyRegistry::with_ledger(WindowLedger::new(Arc::new(StoreWindowLog::new(
+        store.clone(),
+        session,
+    ))));
+    registry
+        .install(Arc::new(BudgetCompact::new(BudgetConfig::default())))
+        .unwrap();
+    let candidate = registry
+        .prepare_candidate(&history, &caps, 0)
+        .expect("the committed window prepares");
+    registry.publish(candidate).expect("the candidate publishes");
+    let (window, _attempts) = shenko_store::test_support::with_sqlite_work_observation(&store, || {
+        registry.adopt_prepared(&history)
+    })
+    .0
+    .expect("adopt over the store-backed window succeeds")
+    .expect("a prepared candidate is adopted");
+    assert_eq!(window.generation, 1, "the committed window adopts once");
+
+    // Projecting the committed window resolves every verbatim event through
+    // the batch history read: one subject_steps batch, no per-event point
+    // step or point history read.
+    let (projected, work) = shenko_store::test_support::with_sqlite_work_observation(&store, || {
+        ledger.project(&window, &history)
+    });
+    let projected = projected.expect("the window projects");
+    assert!(!projected.is_empty(), "the window projects its verbatim events");
+    let sqls: Vec<&str> = work.iter().map(|work| work.sql.as_str()).collect();
+    let step_reads = sqls
+        .iter()
+        .filter(|sql| sql.contains("FROM subject_steps") && sql.contains("json_each"))
+        .count();
+    let point_step = sqls
+        .iter()
+        .filter(|sql| sql.contains("FROM subject_steps WHERE step_id=?1"))
+        .count();
+    let point_history = sqls
+        .iter()
+        .filter(|sql| sql.contains("FROM session_events WHERE event_id=?1"))
+        .count();
+    assert!(step_reads >= 1, "window steps load in one batch: {sqls:#?}");
+    assert_eq!(point_step, 0, "no per-event point step read: {sqls:#?}");
+    assert_eq!(point_history, 0, "no per-event point history read: {sqls:#?}");
+    let _ = std::fs::remove_dir_all(dir);
+}

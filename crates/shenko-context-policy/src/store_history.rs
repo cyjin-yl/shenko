@@ -63,6 +63,12 @@ struct Payload {
 struct CallFacts {
     evidence: HashMap<EntityId, shenko_store::intents::SubjectCallEvidence>,
     receipts: HashMap<EntityId, StoredSessionEvent>,
+    steps: HashMap<(EntityId, EntityId), shenko_types::subject::SubjectStep>,
+}
+
+#[derive(Deserialize)]
+struct ModelFactStep {
+    step_id: EntityId,
 }
 
 fn item_payload(data: &str) -> Payload {
@@ -313,7 +319,9 @@ impl StoreHistory {
             // Resolve execution facts for the whole page in one batch.
             let page_payloads: Vec<Payload> = page.events.iter()
                 .map(|event| item_payload(&event.data)).collect();
-            let facts = self.call_facts(&page_payloads.iter().collect::<Vec<_>>())?;
+            let page_events: Vec<&StoredSessionEvent> = page.events.iter().collect();
+            let page_facts: Vec<&Payload> = page_payloads.iter().collect();
+            let facts = self.facts_for(&page_events, &page_facts)?;
             for (event, item_payload) in page.events.into_iter().zip(page_payloads) {
                 #[cfg(test)]
                 { index.call_rows_scanned += 1; }
@@ -369,7 +377,50 @@ impl StoreHistory {
         Ok(CallFacts {
             evidence: self.store.subject_call_evidence_batch(self.session_id, &intents).map_err(storage)?,
             receipts: self.store.branch_history_events(self.session_id, &receipts).map_err(storage)?,
+            steps: HashMap::new(),
         })
+    }
+
+    /// Resolve every assistant event's recorded step in one batch per branch
+    /// instead of one `subject_steps` point read per event.
+    fn reasoning_steps(&self, events: &[&StoredSessionEvent])
+        -> Result<HashMap<(EntityId, EntityId), shenko_types::subject::SubjectStep>, StorageError>
+    {
+        if !self.native_reasoning {
+            return Ok(HashMap::new());
+        }
+        let mut wanted: HashMap<EntityId, BTreeSet<EntityId>> = HashMap::new();
+        for event in events {
+            if event.event_type != "assistant" {
+                continue;
+            }
+            if let Ok(fact) = serde_json::from_str::<ModelFactStep>(&event.data) {
+                wanted.entry(event.session_id).or_default().insert(fact.step_id);
+            }
+        }
+        let mut steps = HashMap::new();
+        for (session_id, ids) in wanted {
+            let ids: Vec<EntityId> = ids.into_iter().collect();
+            let branch = shenko_types::ids::BranchId(session_id.0);
+            for (step_id, step) in self.store.subject_steps(&branch, &ids).map_err(storage)? {
+                steps.insert((session_id, step_id), step);
+            }
+        }
+        Ok(steps)
+    }
+
+    fn facts_for(&self, events: &[&StoredSessionEvent], payloads: &[&Payload]) -> Result<CallFacts, StorageError> {
+        let mut facts = self.call_facts(payloads)?;
+        facts.steps = self.reasoning_steps(events)?;
+        Ok(facts)
+    }
+
+    fn reasoning_for(&self, event: &StoredSessionEvent, text: &str, facts: &CallFacts)
+        -> Result<Option<String>, shenko_types::error::ShenkoError>
+    {
+        let Ok(fact) = serde_json::from_str::<ModelFactStep>(&event.data) else { return Ok(None); };
+        let Some(step) = facts.steps.get(&(event.session_id, fact.step_id)) else { return Ok(None); };
+        self.store.historical_reasoning_for_event(event, step, text)
     }
 
     fn call_status_with(&self, scope: EntityId, payload: &Payload, facts: &CallFacts) -> Result<(CallStatus, Option<String>, Option<String>), StorageError> {
@@ -491,7 +542,7 @@ impl StoreHistory {
     fn item(&self, event: StoredSessionEvent) -> Result<HistoryItem, StorageError> {
         crate::preparation::check_preparation()?;
         let payload = item_payload(&event.data);
-        let facts = self.call_facts(&[&payload])?;
+        let facts = self.facts_for(&[&event], &[&payload])?;
         self.item_with(event, payload, &facts)
     }
 
@@ -562,19 +613,19 @@ impl StoreHistory {
         let operation_id = matches!(kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. })
             .then_some(operation_id)
             .flatten();
+        let reasoning = if self.native_reasoning && matches!(kind, ItemKind::Assistant { cancelled: false }) {
+            self.reasoning_for(&event, &payload.text, facts).map_err(storage)?
+        } else {
+            None
+        };
         let text = match (&kind, &native_tool, payload.evidence) {
             (ItemKind::Other { .. }, _, _) => event.data,
             (ItemKind::ToolResult { .. }, Some(_), Some(receipt)) => receipt.to_string(),
             _ => payload.text,
         };
-        let (kind, text) = if self.native_reasoning && matches!(kind, ItemKind::Assistant { cancelled: false })
-            && let Some(reasoning) = self.store.historical_reasoning_only(
-                self.session_id, event.event_id, seq, &text,
-            ).map_err(storage)?
-        {
-            (ItemKind::AssistantReasoning, reasoning)
-        } else {
-            (kind, text)
+        let (kind, text) = match reasoning {
+            Some(reasoning) => (ItemKind::AssistantReasoning, reasoning),
+            None => (kind, text),
         };
         let conversation_key = match &kind {
             ItemKind::User => payload
@@ -837,7 +888,9 @@ impl HistorySource for StoreHistory {
             .branch_history_range(self.session_id, from, to)
             .map_err(storage)?;
         let payloads: Vec<Payload> = events.iter().map(|event| item_payload(&event.data)).collect();
-        let facts = self.call_facts(&payloads.iter().collect::<Vec<_>>())?;
+        let event_refs: Vec<&StoredSessionEvent> = events.iter().collect();
+        let payload_refs: Vec<&Payload> = payloads.iter().collect();
+        let facts = self.facts_for(&event_refs, &payload_refs)?;
         events.into_iter().zip(payloads)
             .map(|(event, payload)| self.item_with(event, payload, &facts))
             .collect()
@@ -863,7 +916,9 @@ impl HistorySource for StoreHistory {
         for (id, event) in &events {
             payloads.insert(*id, item_payload(&event.data));
         }
-        let facts = self.call_facts(&payloads.values().collect::<Vec<_>>())?;
+        let event_refs: Vec<&StoredSessionEvent> = events.values().collect();
+        let payload_refs: Vec<&Payload> = payloads.values().collect();
+        let facts = self.facts_for(&event_refs, &payload_refs)?;
         event_ids.iter().map(|id| {
             let Some(event) = events.remove(id) else { return Ok::<_, StorageError>(None); };
             let payload = payloads.remove(id).ok_or_else(|| storage("batch history payload missing"))?;

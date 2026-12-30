@@ -8514,6 +8514,22 @@ fn history_projection_batches_call_evidence_and_point_reads() -> Result<()> {
     store.commit_step_and_advance_head(&step, &head, next)?;
     // Commit the matching result rows so the branch has call and result facts.
     let (head, _) = store.load_subject(agent)?;
+    let object = store.cas.seal_object(b"recorded answer", "text/plain", "fixture", "text", 1)?.object;
+    for index in 0..INTENTS {
+        // Assistant facts carry a model-step binding; native reasoning must
+        // resolve their steps in one batch, not one point read per event.
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "assistant",
+            &serde_json::json!({
+                "v": 1, "text": format!("answer {index}"),
+                "step_id": step.step_id.to_string(),
+                "request_id": EntityId::new().to_string(),
+                "model_result_ref": object, "model_outcome_ref": object,
+            }),
+        )?;
+    }
     for intent in &publications {
         store.append_subject_raw_fact(
             &head,
@@ -8526,10 +8542,13 @@ fn history_projection_batches_call_evidence_and_point_reads() -> Result<()> {
             }),
         )?;
     }
-    let history = StoreHistory::new(store.clone(), scope, Arc::new(estimate_tokens));
+    let history = StoreHistory::new(store.clone(), scope, Arc::new(estimate_tokens))
+        .with_native_reasoning(true);
     let leaf = history.leaf_seq()?.context("branch has raw events")?;
     let call_evidence = |sql: &str| sql.contains("FROM subject_intents i");
     let point_history = |sql: &str| sql.contains("FROM session_events WHERE event_id");
+    let step_read = |sql: &str| sql.contains("FROM subject_steps");
+    let point_step = |sql: &str| sql.contains("FROM subject_steps WHERE step_id=?1");
 
     // 1. Range projection reads every call's evidence in one statement.
     let (projected, work) = with_sqlite_work_observation(&store, || history.read_range(0, leaf));
@@ -8537,8 +8556,14 @@ fn history_projection_batches_call_evidence_and_point_reads() -> Result<()> {
     let calls = projected.iter().filter(|item| matches!(item.kind,
         ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. })).count();
     assert_eq!(calls, INTENTS * 2, "every committed call and its result are projected");
+    assert_eq!(projected.iter().filter(|item| matches!(item.kind, ItemKind::Assistant { cancelled: false })).count(), INTENTS);
     let evidence_reads = work.iter().filter(|statement| call_evidence(&statement.sql)).count();
     assert_eq!(evidence_reads, 1, "range projection must batch call evidence, saw {evidence_reads}");
+    let steps_reads = work.iter().filter(|statement| step_read(&statement.sql)).count();
+    assert_eq!(steps_reads, 1, "range projection must batch model steps, saw {steps_reads}");
+    assert!(work.iter().all(|statement| !point_step(&statement.sql)), "no per-event step point read");
+    let history_reads = work.iter().filter(|statement| point_history(&statement.sql)).count();
+    assert_eq!(history_reads, 0, "range projection must not re-read its events, saw {history_reads}");
     for intent in &publications {
         let status = projected.iter().find_map(|item| match &item.kind {
             ItemKind::ToolCall { call_id, status, .. } if *call_id == intent.intent_id.to_string() => Some(*status),
@@ -8548,7 +8573,8 @@ fn history_projection_batches_call_evidence_and_point_reads() -> Result<()> {
     }
 
     // 2. The execution index advances its call rows in one evidence statement.
-    let indexed = StoreHistory::new(store.clone(), scope, Arc::new(estimate_tokens));
+    let indexed = StoreHistory::new(store.clone(), scope, Arc::new(estimate_tokens))
+        .with_native_reasoning(true);
     let (indexed_items, work) = with_sqlite_work_observation(&store, || indexed.call_items(leaf));
     let indexed_items = indexed_items?;
     assert_eq!(indexed_items.len(), INTENTS * 2);
@@ -8580,8 +8606,11 @@ fn history_projection_batches_call_evidence_and_point_reads() -> Result<()> {
     assert_eq!(visible.iter().filter(|entry| matches!(entry, Projected::Event(_))).count(), projected.len());
     let evidence_reads = work.iter().filter(|statement| call_evidence(&statement.sql)).count();
     let point_reads = work.iter().filter(|statement| point_history(&statement.sql)).count();
+    let steps_reads = work.iter().filter(|statement| step_read(&statement.sql)).count();
     assert_eq!(evidence_reads, 1, "window projection must batch call evidence, saw {evidence_reads}");
     assert_eq!(point_reads, 1, "window projection must read verbatim history in one batch, saw {point_reads}");
+    assert_eq!(steps_reads, 1, "window projection must batch model steps, saw {steps_reads}");
+    assert!(work.iter().all(|statement| !point_step(&statement.sql)), "no per-event step point read");
     Ok(())
 }
 

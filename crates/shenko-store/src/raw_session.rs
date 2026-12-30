@@ -2078,18 +2078,17 @@ impl Store {
         String::from_utf8(bytes).map_err(|e| ShenkoError::storage(e.to_string()))
     }
 
-    /// 只读取该分支历史中与原请求、原始结果逐字绑定的纯思考。
-    pub fn historical_reasoning_only(
-        &self, scope: EntityId, event_id: EntityId, seq: u64, text: &str,
+    /// 只读取该分支历史中与原请求、原始结果逐字绑定的纯思考。事件来自调用方
+    /// 已读出的本分支历史，步骤由同批读取提供，不再逐事件点查。
+    pub fn historical_reasoning_for_event(
+        &self, event: &StoredSessionEvent, step: &SubjectStep, text: &str,
     ) -> Result<Option<String>, ShenkoError> {
         #[derive(serde::Deserialize)]
         struct ModelFact {
-            step_id: EntityId, request_id: EntityId, model_result_ref: ObjectRef, model_outcome_ref: ObjectRef,
+            request_id: EntityId, model_result_ref: ObjectRef, model_outcome_ref: ObjectRef,
         }
-        let Some(event) = self.branch_history_event(scope, event_id)? else { return Ok(None); };
-        if event.event_type != "assistant" || u64::try_from(event.seq).ok() != Some(seq) { return Ok(None); }
+        if event.event_type != "assistant" { return Ok(None); }
         let Ok(fact) = serde_json::from_str::<ModelFact>(&event.data) else { return Ok(None); };
-        let Some(step) = self.get_step(&BranchId(event.session_id.0), fact.step_id)? else { return Ok(None); };
         if step.active_request_id != Some(fact.request_id)
             || step.model_outcome_ref.as_ref() != Some(&fact.model_outcome_ref)
             || step.model_result_ref.as_ref() != Some(&fact.model_result_ref)
@@ -2099,7 +2098,7 @@ impl Store {
         // alone decides the verdict.
         let outcome_digest = &fact.model_outcome_ref.digest;
         if let Some(reasoning) = self.reasoning_memo.lock().get(outcome_digest, text) { return Ok(reasoning); }
-        let reasoning = self.recorded_model_outcome(&step)?.chat_reasoning_for_result(text);
+        let reasoning = self.recorded_model_outcome(step)?.chat_reasoning_for_result(text);
         self.reasoning_memo.lock().insert(outcome_digest.clone(), text, reasoning.as_deref());
         Ok(reasoning)
     }
