@@ -316,9 +316,9 @@ impl MemoryDocumentStore {
         // A retry of a failed page is a new durable operation, never a replay
         // of the failed one.
         let mut identity = format!("{agent_id}:{page}");
-        for entry in work.add.iter().chain(&work.remove) {
+        for (sign, entry) in work.add.iter().map(|entry| ('+', entry)).chain(work.remove.iter().map(|entry| ('-', entry))) {
             let attempts = self.store.memory_document_migration(entry.entry_id)?.map_or(0, |journal| journal.attempts);
-            identity.push_str(&format!(":{}:{}:{attempts}", entry.entry_id, entry.record_revision));
+            identity.push_str(&format!(":{sign}{}:{}:{attempts}", entry.entry_id, entry.record_revision));
         }
         let operation_id = EntityId::derived("memory-page", identity.as_bytes());
         self.submit(&MemoryDocumentChangeRequest {

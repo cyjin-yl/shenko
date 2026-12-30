@@ -87,10 +87,10 @@ async fn join_stopped_selection(selection: tokio::task::JoinHandle<Result<Select
 // Count permit queueing once. If SQLite is also busy, cap the backoff
 // at half the time left, subject to the minimum retry interval. Bound
 // fast failures to the permit cadence even when SQLITE_LOCKED is immediate.
-fn renewal_wake(observed: Instant, deadline: Instant, attempted: Instant, finished: Instant, contention: Option<&anyhow::Error>) -> Instant {
+fn renewal_wake(observed: Instant, deadline: Instant, attempted: Instant, finished: Instant, contention: Option<&anyhow::Error>, interval: Duration) -> Instant {
     let retry = attempted + Duration::from_millis(100);
     let wake = match contention {
-        None => observed + Duration::from_secs(5),
+        None => observed + interval,
         Some(error) if error.is::<shenko_node::NodeBusy>() => retry,
         Some(_) => {
             let remaining = deadline.saturating_duration_since(finished);
@@ -99,6 +99,11 @@ fn renewal_wake(observed: Instant, deadline: Instant, attempted: Instant, finish
     };
     wake.min(deadline)
 }
+
+/// Each renewal is a full disk sync. Other voters need the presence early
+/// enough to retry; without them it only has to stay fresh for local readers.
+const SHARED_INTERVAL: Duration = Duration::from_secs(5);
+const ALONE_INTERVAL: Duration = Duration::from_secs(shenko_node::COMPONENT_PRESENCE_FRESH_SECS as u64 / 3);
 
 /// The time one renewal of a sole voter may take before it counts as failed.
 const UNHURRIED: Duration = Duration::from_secs(24 * 60 * 60);
@@ -209,7 +214,8 @@ fn spawn_heartbeat(
                 Err(error) => return Err(error.context("runtime observation could not be renewed")),
             };
             let now = Instant::now();
-            let wake = renewal_wake(observed, deadline, attempted, now, contention.as_ref());
+            let wake = renewal_wake(observed, deadline, attempted, now, contention.as_ref(),
+                if alone { ALONE_INTERVAL } else { SHARED_INTERVAL });
             let mut late = false;
             if wake > now {
                 tokio::select! {

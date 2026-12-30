@@ -2442,24 +2442,29 @@ pub(crate) fn recent_reply_in_chat_hint_on(
         }
     }
     for (kind, chat_id) in chats {
+        // This runs while a step commits. Every range is one of time, so that
+        // it does not read a subject's whole past.
         let found: Option<(String, i64, bool)> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT si.payload,
                         MAX(0, CAST((julianday('now') - julianday(s.created_at)) * 1440 AS INTEGER)),
-                        EXISTS(SELECT 1 FROM inbox_events i WHERE i.agent_id=?1
+                        EXISTS(SELECT 1 FROM inbox_events i INDEXED BY inbox_conversation_time
+                            WHERE i.agent_id=?1 AND CASE WHEN json_valid(i.data) THEN json_type(i.data,'$.payload.reply_target') END='object'
                             AND json_extract(i.data,'$.payload.reply_target.id')=?2
                             AND COALESCE(json_extract(i.data,'$.payload.actor.own_account'),0) != 1
                             AND julianday(i.created_at) > julianday(s.created_at))
-                 FROM subject_intents si JOIN subject_steps s ON s.step_id=si.step_id
+                 FROM subject_steps s INDEXED BY subject_steps_started
+                 CROSS JOIN subject_intents si INDEXED BY subject_intents_replies ON s.step_id=si.step_id
                  WHERE si.agent_id=?1 AND si.kind='publication'
                    AND json_extract(si.payload,'$.target.id')=?2
                    AND json_extract(si.payload,'$.target.kind')=?3
                    AND si.step_id<>?4
                    AND julianday(s.created_at) >= julianday('now','-10 minutes')
                  ORDER BY si.created_seq DESC LIMIT 1",
-                params![agent_id.to_string(), chat_id, kind, current_step_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
+            .map_err(storage_error)?
+            .query_row(params![agent_id.to_string(), chat_id, kind, current_step_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .optional()
             .map_err(storage_error)?;
         if let Some((payload, minutes_ago, has_newer_inbound)) = found
@@ -2605,6 +2610,23 @@ mod pending_page_plan {
             // Unknown / missing chat metadata ids never panic and yield no hint.
             assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[shenko_types::ids::EntityId::new(), shenko_types::ids::EntityId::nil()]).unwrap().is_none());
             tx.commit().unwrap();
+        }
+        // Rows are not always written in the order of their times: a late
+        // publication of an old step does not hide the reply, and an old
+        // message copied in last does not hide a newer one.
+        {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("INSERT INTO subject_steps(step_id,branch_id,step_no,state,data,updated_commit_seq,created_at) VALUES('old','b',2,'committed','{}',1,datetime('now','-11 minutes'));
+                INSERT INTO subject_intents(intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,created_seq,updated_seq)
+                    SELECT 'late','old',agent_id,kind,contract,json_set(payload,'$.target.id','9002'),decision_ref,state,11,11 FROM subject_intents;").unwrap();
+            assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[e1]).unwrap().is_some());
+            for (id, chat, at) in [("new", "9001", "now"), ("copied", "9002", "-12 minutes")] {
+                tx.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at)
+                    SELECT ?1,agent_id,kind,source,0,json_set(data,'$.payload.reply_target.id',?2),
+                        CASE ?3 WHEN 'now' THEN datetime('now') ELSE datetime('now',?3) END FROM inbox_events WHERE event_id=?4",
+                    rusqlite::params![id, chat, at, e1.to_string()]).unwrap();
+            }
+            assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[e1]).unwrap().is_none());
         }
         // A newer non-own inbound in the same chat suppresses the hint.
         conn.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at) VALUES(?1,?2,'message','napcat',0,?3,datetime('now'))",
