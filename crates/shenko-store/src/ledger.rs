@@ -751,6 +751,47 @@ impl Ledger {
         self.with_installation_mutation(permit, true, write, storage_failure)
     }
 
+    /// Write local rows that can be rebuilt, if nothing else holds the store
+    /// now. It keeps every exclusion of an ordinary mutation and waits for
+    /// none of them, so a caller that may be cancelled can use it. Returns
+    /// false when the store was busy; nothing was written then.
+    pub(crate) fn try_local_mutation(
+        &self, write: impl FnOnce(&rusqlite::Transaction<'_>) -> rusqlite::Result<()>,
+    ) -> Result<bool, ShenkoError> {
+        let lease = |error| ShenkoError::storage(format!("CAS write lease: {error:#}"));
+        let Some(_publication) = crate::roots::CasWriteLease::try_acquire(&self.cas_base).map_err(lease)? else {
+            return Ok(false);
+        };
+        let _permit = match &self.installation {
+            None => None,
+            Some((domain, _, _)) => match domain.try_acquire().map_err(crate::store::storage_error)? {
+                Some(permit) => Some(permit),
+                None => return Ok(false),
+            },
+        };
+        let Some(mut open) = self.mutation_open.try_lock() else { return Ok(false) };
+        if !*open {
+            return Err(ShenkoError::storage("writer closed; reopen and query original operation"));
+        }
+        let Some(mut conn) = self.conn.try_lock() else { return Ok(false) };
+        // Another process may hold the database.
+        let waited: std::time::Duration = std::time::Duration::from_millis(
+            conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0)).map_err(crate::store::storage_error)?);
+        conn.busy_timeout(std::time::Duration::ZERO).map_err(crate::store::storage_error)?;
+        *open = false;
+        let result = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .and_then(|tx| { write(&tx)?; tx.commit() });
+        let restored = conn.busy_timeout(waited);
+        use rusqlite::ErrorCode;
+        let code = result.as_ref().err().and_then(rusqlite::Error::sqlite_error_code);
+        // The writer closes only when the database itself is in doubt, not
+        // for rows that were taken back completely.
+        *open = conn.is_autocommit() && restored.is_ok() && !matches!(code,
+            Some(ErrorCode::SystemIoFailure | ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase));
+        if *open && matches!(code, Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)) { return Ok(false); }
+        result.map(|()| true).map_err(crate::store::storage_error)
+    }
+
     /// Historical receipts and same-installation migration still serialize,
     /// but selection is not a prerequisite for preserving original facts.
     pub(crate) fn with_factual_mutation<T, E: From<ShenkoError>>(

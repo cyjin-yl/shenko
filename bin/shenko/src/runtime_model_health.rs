@@ -45,6 +45,11 @@ impl RuntimeModelHealth {
         self.eligibility.read().candidate(runtime_id, &self.profile_digest, None).is_some()
     }
 
+    pub(crate) fn restoration_evidence(&self, runtime_id: EntityId) -> Option<Digest> {
+        self.eligibility.read().candidate(runtime_id, &self.profile_digest, None)?.usability
+            .map(|evidence| evidence.evidence_digest)
+    }
+
     pub(crate) fn refusal(&self, runtime_id: EntityId) -> Option<serde_json::Value> {
         let eligibility = self.eligibility.read();
         let now = chrono::Utc::now();

@@ -29,53 +29,6 @@ use shenko_types::subject::{
 use crate::session_events::{COLUMNS, StoredSessionEvent, parse_row, row};
 use crate::store::{Store, checked_head, checked_head_mode, read_step, storage_error, validate_step_binding};
 
-/// Bounds on the reasoning memo: verdict count and retained reasoning text.
-/// The memo is cleared when either is exceeded.
-const REASONING_MEMO_ENTRIES: usize = 16_384;
-const REASONING_MEMO_TEXT_BYTES: usize = 8 << 20;
-
-/// What an outcome digest's chat-only reasoning resolves to.
-#[derive(Clone)]
-enum ReasoningVerdict {
-    Absent,
-    /// The reasoning equals the sealed result text, which the reader passes.
-    Sealed,
-    /// The sealed text was blank; the extracted reasoning is kept.
-    Extracted(std::sync::Arc<str>),
-}
-
-#[derive(Default)]
-pub(crate) struct ReasoningMemo {
-    verdicts: std::collections::HashMap<shenko_types::object::Digest, ReasoningVerdict>,
-    text_bytes: usize,
-}
-
-impl ReasoningMemo {
-    fn get(&self, digest: &shenko_types::object::Digest, text: &str) -> Option<Option<String>> {
-        Some(match self.verdicts.get(digest)? {
-            ReasoningVerdict::Absent => None,
-            ReasoningVerdict::Sealed => Some(text.to_owned()),
-            ReasoningVerdict::Extracted(reasoning) => Some(reasoning.to_string()),
-        })
-    }
-
-    fn insert(&mut self, digest: shenko_types::object::Digest, text: &str, reasoning: Option<&str>) {
-        let verdict = match reasoning {
-            None => ReasoningVerdict::Absent,
-            Some(reasoning) if reasoning == text => ReasoningVerdict::Sealed,
-            Some(reasoning) => ReasoningVerdict::Extracted(reasoning.into()),
-        };
-        let bytes = match &verdict { ReasoningVerdict::Extracted(reasoning) => reasoning.len(), _ => 0 };
-        if self.verdicts.len() >= REASONING_MEMO_ENTRIES || self.text_bytes + bytes > REASONING_MEMO_TEXT_BYTES {
-            self.verdicts.clear();
-            self.text_bytes = 0;
-        }
-        if bytes <= REASONING_MEMO_TEXT_BYTES && self.verdicts.insert(digest, verdict).is_none() {
-            self.text_bytes += bytes;
-        }
-    }
-}
-
 /// One read-only input projection for both durable selection and volatile
 /// native-result wakes. Its time comes from the original T2 task fact, never
 /// from the current dispatcher/restart clock.
@@ -2078,32 +2031,6 @@ impl Store {
         String::from_utf8(bytes).map_err(|e| ShenkoError::storage(e.to_string()))
     }
 
-    /// 只读取该分支历史中与原请求、原始结果逐字绑定的纯思考。
-    pub fn historical_reasoning_only(
-        &self, scope: EntityId, event_id: EntityId, seq: u64, text: &str,
-    ) -> Result<Option<String>, ShenkoError> {
-        #[derive(serde::Deserialize)]
-        struct ModelFact {
-            step_id: EntityId, request_id: EntityId, model_result_ref: ObjectRef, model_outcome_ref: ObjectRef,
-        }
-        let Some(event) = self.branch_history_event(scope, event_id)? else { return Ok(None); };
-        if event.event_type != "assistant" || u64::try_from(event.seq).ok() != Some(seq) { return Ok(None); }
-        let Ok(fact) = serde_json::from_str::<ModelFact>(&event.data) else { return Ok(None); };
-        let Some(step) = self.get_step(&BranchId(event.session_id.0), fact.step_id)? else { return Ok(None); };
-        if step.active_request_id != Some(fact.request_id)
-            || step.model_outcome_ref.as_ref() != Some(&fact.model_outcome_ref)
-            || step.model_result_ref.as_ref() != Some(&fact.model_result_ref)
-            || fact.model_result_ref.digest != shenko_types::object::Digest::blake3(text.as_bytes())
-        { return Ok(None); }
-        // The outcome binds the result digest checked above, so its digest
-        // alone decides the verdict.
-        let outcome_digest = &fact.model_outcome_ref.digest;
-        if let Some(reasoning) = self.reasoning_memo.lock().get(outcome_digest, text) { return Ok(reasoning); }
-        let reasoning = self.recorded_model_outcome(&step)?.chat_reasoning_for_result(text);
-        self.reasoning_memo.lock().insert(outcome_digest.clone(), text, reasoning.as_deref());
-        Ok(reasoning)
-    }
-
     /// Append the recorded model result of a step to the branch raw history.
     ///
     /// The sealed text and its provenance join the history in the SAME
@@ -2515,24 +2442,29 @@ pub(crate) fn recent_reply_in_chat_hint_on(
         }
     }
     for (kind, chat_id) in chats {
+        // This runs while a step commits. Every range is one of time, so that
+        // it does not read a subject's whole past.
         let found: Option<(String, i64, bool)> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT si.payload,
                         MAX(0, CAST((julianday('now') - julianday(s.created_at)) * 1440 AS INTEGER)),
-                        EXISTS(SELECT 1 FROM inbox_events i WHERE i.agent_id=?1
+                        EXISTS(SELECT 1 FROM inbox_events i INDEXED BY inbox_conversation_time
+                            WHERE i.agent_id=?1 AND CASE WHEN json_valid(i.data) THEN json_type(i.data,'$.payload.reply_target') END='object'
                             AND json_extract(i.data,'$.payload.reply_target.id')=?2
                             AND COALESCE(json_extract(i.data,'$.payload.actor.own_account'),0) != 1
                             AND julianday(i.created_at) > julianday(s.created_at))
-                 FROM subject_intents si JOIN subject_steps s ON s.step_id=si.step_id
+                 FROM subject_steps s INDEXED BY subject_steps_started
+                 CROSS JOIN subject_intents si INDEXED BY subject_intents_replies ON s.step_id=si.step_id
                  WHERE si.agent_id=?1 AND si.kind='publication'
                    AND json_extract(si.payload,'$.target.id')=?2
                    AND json_extract(si.payload,'$.target.kind')=?3
                    AND si.step_id<>?4
                    AND julianday(s.created_at) >= julianday('now','-10 minutes')
                  ORDER BY si.created_seq DESC LIMIT 1",
-                params![agent_id.to_string(), chat_id, kind, current_step_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
+            .map_err(storage_error)?
+            .query_row(params![agent_id.to_string(), chat_id, kind, current_step_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .optional()
             .map_err(storage_error)?;
         if let Some((payload, minutes_ago, has_newer_inbound)) = found
@@ -2678,6 +2610,23 @@ mod pending_page_plan {
             // Unknown / missing chat metadata ids never panic and yield no hint.
             assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[shenko_types::ids::EntityId::new(), shenko_types::ids::EntityId::nil()]).unwrap().is_none());
             tx.commit().unwrap();
+        }
+        // Rows are not always written in the order of their times: a late
+        // publication of an old step does not hide the reply, and an old
+        // message copied in last does not hide a newer one.
+        {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("INSERT INTO subject_steps(step_id,branch_id,step_no,state,data,updated_commit_seq,created_at) VALUES('old','b',2,'committed','{}',1,datetime('now','-11 minutes'));
+                INSERT INTO subject_intents(intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,created_seq,updated_seq)
+                    SELECT 'late','old',agent_id,kind,contract,json_set(payload,'$.target.id','9002'),decision_ref,state,11,11 FROM subject_intents;").unwrap();
+            assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[e1]).unwrap().is_some());
+            for (id, chat, at) in [("new", "9001", "now"), ("copied", "9002", "-12 minutes")] {
+                tx.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at)
+                    SELECT ?1,agent_id,kind,source,0,json_set(data,'$.payload.reply_target.id',?2),
+                        CASE ?3 WHEN 'now' THEN datetime('now') ELSE datetime('now',?3) END FROM inbox_events WHERE event_id=?4",
+                    rusqlite::params![id, chat, at, e1.to_string()]).unwrap();
+            }
+            assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[e1]).unwrap().is_none());
         }
         // A newer non-own inbound in the same chat suppresses the hint.
         conn.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at) VALUES(?1,?2,'message','napcat',0,?3,datetime('now'))",

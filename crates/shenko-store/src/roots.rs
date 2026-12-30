@@ -278,6 +278,20 @@ impl CasWriteLease {
         Self::acquire_gated(cas_base, None)
     }
 
+    /// None while reclamation holds the exclusive lease.
+    pub(crate) fn try_acquire(cas_base: &Path) -> Result<Option<Self>> {
+        let identity = shenko_types::installation::InstallationDomain::open(&cas_base.canonicalize()?)?;
+        let file = lease_file(cas_base)?;
+        match file.try_lock_shared() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let lease = Self { _file: file, identity };
+        lease.validate_cas(cas_base)?;
+        Ok(Some(lease))
+    }
+
     pub(crate) fn acquire_gated(cas_base: &Path, gate: Option<&ClosureGate<'_>>) -> Result<Self> {
         let identity = shenko_types::installation::InstallationDomain::open(&cas_base.canonicalize()?)?;
         let file = lease_file(cas_base)?;

@@ -1055,6 +1055,11 @@ fn admission_alias_is_a_consumed_position_across_terms() -> Result<()> {
     elect(&process, &[])?;
     let mut node = Node::open(&process.dir)?;
     ensure!(node.current_term()? > grant.proof["term"].as_u64().context("term")?);
+    let root_bytes = node.admission_envelope(&original.payload_ref)?;
+    assert_eq!(Digest::blake3(&root_bytes), original.payload_ref.digest);
+    let mut wrong_length = original.payload_ref.clone();
+    wrong_length.bytes += 1;
+    assert!(node.admission_envelope(&wrong_length).is_err());
     let replay = node.propose_admission(&original, &[])?.grant.context("replay")?;
     assert!(replay.replayed && replay.grant_id == grant.grant_id && replay.proof == grant.proof);
     let mut competing = original.clone();

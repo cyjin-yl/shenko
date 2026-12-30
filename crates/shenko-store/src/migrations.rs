@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 // Only these exact, non-unique access paths are local to the reader. SQLite
 // removes IF NOT EXISTS when it records their SQL in sqlite_schema.
-pub(crate) const LOCAL_SEEKS: [&str; 5] = [
+pub(crate) const LOCAL_SEEKS: [&str; 9] = [
     "inbox_authority_bound ON inbox_events(agent_id,event_id)
         WHERE source IS 'commit-authority' AND json_extract(data,'$.payload.kind') IS 'authority.bound'",
     "operations_unresolved ON operations(json_extract(data,'$.contract_ref.plugin_id'),
@@ -20,15 +20,21 @@ pub(crate) const LOCAL_SEEKS: [&str; 5] = [
     "subject_steps_reselected ON subject_steps(step_id)
         WHERE state='retired' AND json_extract(data,'$.retry_reason_ref.codec.name')
             IN ('SubjectInferenceReselection','SubjectContextReselection')",
+    // Retained control debts are a few rows among hundreds of thousands.
+    "inbox_reconciliations ON inbox_events(agent_id)
+        WHERE kind='system_event' AND source='commit-authority-reconciliation'",
+    // The recent-reply hint, by the time that each row names: rows are not
+    // always written in that order. An unreadable inbox row can still be kept.
+    "subject_steps_started ON subject_steps(julianday(created_at))",
+    "subject_intents_replies ON subject_intents(step_id) WHERE kind='publication'",
+    "inbox_conversation_time ON inbox_events(agent_id, julianday(created_at))
+        WHERE CASE WHEN json_valid(data) THEN json_type(data,'$.payload.reply_target') END='object'",
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {
     crate::ledger::initialize_commit_log(conn)?;
     // Step 1 (v1): base schema, incl. the legacy `memory_entries` table.
     conn.execute_batch(SCHEMA_V1)?;
-    for index in LOCAL_SEEKS {
-        conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {index}"))?;
-    }
     // Rebuildable call enumeration index; no raw fact or archive schema changes.
     conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_session_events_calls
         ON session_events(session_id, seq)
@@ -130,6 +136,9 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         tracing::warn!(error = %e, "FTS5 unavailable; memory search will use LIKE fallback");
     }
     conn.execute_batch(crate::intents::SCHEMA)?;
+    for index in LOCAL_SEEKS {
+        conn.execute_batch(&format!("CREATE INDEX IF NOT EXISTS {index}"))?;
+    }
     // Dispatch evidence on an already-created subject_intents table (#248).
     ensure_column(
         conn,
@@ -229,6 +238,9 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // Requests without a result that the engine no longer runs. Additive, own
     // local table only.
     conn.execute_batch(crate::ended_inferences::SCHEMA)?;
+    conn.execute_batch(crate::finished_calls::SCHEMA)?;
+    conn.execute_batch(crate::known_reasoning::SCHEMA)?;
+    conn.execute_batch(crate::obligation_free_decisions::SCHEMA)?;
     // Evidence-based forgetting (SPEC §51.7): append-only evidence and
     // receipt records plus the local deduplication key. Additive, own tables
     // only; the durable deletion tombstone uses the replicated

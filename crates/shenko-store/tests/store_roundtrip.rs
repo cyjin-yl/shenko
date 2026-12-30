@@ -3744,6 +3744,73 @@ fn canonical_follower(store: &Store, chosen: Arc<parking_lot::Mutex<Option<shenk
 }
 
 #[test]
+fn s0_rejects_invalid_request_and_revision_before_ordering() -> Result<()> {
+    use shenko_store::{SubjectRequestAttempt, SubjectRequestState};
+    use shenko_types::{ids::EntityId, object::Digest, subject::SubjectStepState};
+    let (_dir, store, agent) = initialized_subject();
+    let chosen = canonical_source(&store, agent, false)?;
+    let (head, planned) = store.load_subject(agent)?;
+    let mut step = canonical_subject::preparing_with_docket(&store, &head, planned, None, &[])?;
+    let request = SubjectRequestAttempt {
+        schema_version: 1, request_id: EntityId::new(), attempt_id: EntityId::new(), agent_id: agent,
+        step_id: step.step_id, send_id: None, state: SubjectRequestState::Armed,
+        input_plan_ref: step.input_plan_ref.clone().context("S0 plan")?,
+        payload_digest: Digest::blake3(b"payload"), provider_binding_digest: Digest::blake3(b"binding"),
+        terminal: None, resolved_terminal: None, created_commit: head.committed_at,
+    };
+    let revision = step.record_revision;
+    step.record_revision = revision.next();
+    step.state = SubjectStepState::AwaitingModel;
+    step.active_request_id = Some(request.request_id);
+    let arm = |revision, attempt: &SubjectRequestAttempt| {
+        store.upsert_step_arming_request(&step, &head, revision, None, attempt)
+    };
+    let mut invalid = request.clone();
+    invalid.state = SubjectRequestState::Dispatched;
+    assert!(arm(revision, &invalid).is_err());
+    invalid = request.clone();
+    invalid.step_id = EntityId::new();
+    assert!(arm(revision, &invalid).is_err());
+    assert!(arm(revision.next(), &request).is_err());
+    assert!(chosen.lock().is_none());
+    assert!(store.subject_request_attempt(request.request_id)?.is_none());
+    arm(revision, &request)?;
+    assert_eq!(chosen.lock().as_ref().context("ordered S0")?.admission.attempt_id, Some(request.attempt_id));
+    Ok(())
+}
+
+#[test]
+fn s1_only_a_definite_first_refusal_releases_the_preparation() -> Result<()> {
+    use shenko_types::ids::EntityId;
+    let fixture = NativeT2Fixture::new(false)?;
+    let store = &fixture.store;
+    let (head, first) = store.load_subject(fixture.agent)?;
+    let result = recorded_result(store, &head, first)?;
+    let next = EntityId::new();
+    let first = committed_candidate(store, result.clone(), next);
+    fixture.state.lock().fail_before_choose = true;
+    assert!(store.commit_step_and_advance_head(&first, &head, next).is_err());
+    assert!(!store.has_prepared_step_transition(&head)?);
+
+    let other = EntityId::new();
+    let second = committed_candidate(store, result, other);
+    fixture.state.lock().lose_reply = true;
+    assert!(store.commit_step_and_advance_head(&second, &head, other).is_err());
+    let chosen = fixture.chosen()?;
+    assert!(store.has_prepared_step_transition(&head)?);
+    // 第二次排序前被拒绝，不能抹掉第一次已经获选但丢了回执的计划。
+    fixture.state.lock().fail_before_choose = true;
+    assert!(store.commit_step_and_advance_head(&second, &head, other).is_err());
+    assert!(store.has_prepared_step_transition(&head)?);
+    assert!(store.commit_step_and_advance_head(&first, &head, next).is_err());
+    let objects = store.admission_objects(&chosen.admission.payload_ref)?;
+    assert_eq!(store.recover_control_admission(&chosen, &objects, true)?,
+        shenko_store::ControlRecoveryOutcome::RecoveredCanonical);
+    assert_eq!(store.load_subject(fixture.agent)?.0.next_step_id, other);
+    Ok(())
+}
+
+#[test]
 fn canonical_s1_recovers_identical_results_on_a_distinct_ledger_without_dispatch() -> Result<()> {
     use shenko_store::{ControlRecoveryOutcome, cognition::CognitionImportOptions};
     use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}, store::RawInboxEvent};
@@ -3963,7 +4030,8 @@ fn control_recovery_rejects_a_mismatched_controller_epoch_before_replay_or_debt(
     let objects = source.admission_objects(&grant.admission.payload_ref)?;
     grant.admission.controller_epoch.0 += 1;
 
-    let fast = source.reconcile_unreplayable_control_admission(&grant).err()
+    let fast = source.reconcile_unreplayable_control_admission(&grant, ||
+            Ok(source.cas.read_object(&grant.admission.payload_ref.digest)?)).err()
         .context("fast recovery accepted a different controller epoch")?;
     let full = source.recover_control_admission(&grant, &objects, true).err()
         .context("full recovery accepted a different controller epoch")?;
@@ -3987,7 +4055,8 @@ fn unreplayable_control_action_records_debt_without_reading_predecessor_closure(
     let step = committed_candidate_with(&source, result, next, vec![publication]);
     assert!(source.commit_step_and_advance_head(&step, &head, next).is_err());
     let original = chosen.lock().clone().context("chosen S1")?;
-    assert_eq!(source.reconcile_unreplayable_control_admission(&original)?, None);
+    assert_eq!(source.reconcile_unreplayable_control_admission(&original, ||
+            Ok(source.cas.read_object(&original.admission.payload_ref.digest)?))?, None);
     let mut envelope: serde_json::Value = serde_json::from_slice(
         &source.cas.read_object(&original.admission.payload_ref.digest)?)?;
     envelope["action"] = serde_json::json!({
@@ -3995,18 +4064,120 @@ fn unreplayable_control_action_records_debt_without_reading_predecessor_closure(
         "detail": {"reason": "test"},
         "task_id": null,
     });
-    envelope["predecessor_ref"]["digest"] = serde_json::to_value(Digest::blake3(b"absent predecessor"))?;
+    // 仅 Node 持有闭包而接收端 CAS 缺少根对象时，快速路径必须退回完整路径封存闭包。
+    let unsealed_bytes = serde_json::to_vec(&envelope)?;
+    let mut node_only_grant = original.clone();
+    node_only_grant.admission.payload_ref.bytes = unsealed_bytes.len() as u64;
+    node_only_grant.admission.payload_ref.digest = Digest::blake3(&unsealed_bytes);
+    assert!(!source.cas.object_exists(&node_only_grant.admission.payload_ref.digest));
+    assert_eq!(
+        source.reconcile_unreplayable_control_admission(&node_only_grant, || Ok(unsealed_bytes))?,
+        None,
+    );
+    // 接收端 CAS 已持有根对象与前驱对象时，快速路径跳过完整前驱解析且归档无 missing_object。
+    let unparsed_pred = source.cas.seal_object(
+        b"{\"legacy_unparsed_snapshot\":true}",
+        "application/json",
+        "commit-authority",
+        "legacy-unparsed-predecessor",
+        1,
+    )?.object;
+    envelope["predecessor_ref"] = serde_json::to_value(&unparsed_pred)?;
+    let bytes = serde_json::to_vec(&envelope)?;
     let payload = source.cas.seal_object(
-        &serde_json::to_vec(&envelope)?, "application/json", "commit-authority", "commit-admission", 1,
+        &bytes,
+        "application/json",
+        "commit-authority",
+        "commit-admission",
+        1,
     )?.object;
     let mut grant = original;
     grant.admission.payload_ref = payload;
     assert_eq!(
-        source.reconcile_unreplayable_control_admission(&grant)?,
+        source.reconcile_unreplayable_control_admission(&grant, || Ok(bytes))?,
         Some(ControlRecoveryOutcome::ReconciliationRequired),
     );
     assert_eq!(source.pending_control_reconciliations(agent)?.len(), 1);
     assert!(!source.control_admission_applied_here(&grant.admission)?);
+    let archive = source.export_cognition(&Default::default())?;
+    assert!(
+        archive.manifest.gaps.iter().all(|gap| gap.kind != "missing_object"),
+        "fast path left missing_object gaps: {:?}",
+        archive.manifest.gaps,
+    );
+    Ok(())
+}
+
+#[test]
+fn native_claim_without_transition_ref_checks_corrupt_predecessor() -> Result<()> {
+    use shenko_store::ControlRecoveryOutcome;
+    use shenko_types::{authority::CommitAdmissionObject, ids::BranchId};
+    let (_dir, source, agent) = initialized_subject();
+    let chosen = canonical_source(&source, agent, true)?;
+    let (head, first) = source.load_subject(agent)?;
+    let result = recorded_result(&source, &head, first)?;
+    let next = shenko_types::ids::EntityId::new();
+    let step = committed_candidate_with(&source, result, next, vec![publication_intent()]);
+    assert!(source.commit_step_and_advance_head(&step, &head, next).is_err());
+    let original = chosen.lock().clone().context("chosen S1")?;
+
+    let mut envelope: serde_json::Value = serde_json::from_slice(
+        &source.cas.read_object(&original.admission.payload_ref.digest)?,
+    )?;
+    let corrupt_pred_bytes = b"{\"schema_version\":99,\"corrupt\":true}".to_vec();
+    let corrupt_pred = source.cas.seal_object(
+        &corrupt_pred_bytes,
+        "application/json",
+        "commit-authority",
+        "control-predecessor",
+        1,
+    )?.object;
+    envelope["action"] = serde_json::json!({
+        "kind": "native.claim",
+        "task_id": head.subject_root_task_id,
+    });
+    envelope["predecessor_ref"] = serde_json::to_value(&corrupt_pred)?;
+    let env_bytes = serde_json::to_vec(&envelope)?;
+    let env_ref = source.cas.seal_object(
+        &env_bytes,
+        "application/json",
+        "commit-authority",
+        "commit-admission",
+        1,
+    )?.object;
+    let mut grant = original;
+    grant.admission.payload_ref = env_ref.clone();
+    let objects = vec![
+        CommitAdmissionObject { reference: env_ref, bytes: env_bytes.clone() },
+        CommitAdmissionObject { reference: corrupt_pred, bytes: corrupt_pred_bytes },
+    ];
+
+    // 活跃分支：无 transition_ref 的 native.claim 不得走快速路径跳过前驱校验，必须 fail-closed。
+    assert_eq!(
+        source.reconcile_unreplayable_control_admission(&grant, || Ok(env_bytes.clone()))?,
+        None,
+    );
+    assert!(source.recover_control_admission(&grant, &objects, true).is_err());
+    assert!(source.pending_control_reconciliations(agent)?.is_empty());
+
+    // 历史分支：同样不走快速路径，保留真实前驱损坏诊断。
+    source.fork_subject_branch(&head, BranchId(shenko_types::ids::EntityId::new().0), "historical claim test")?;
+    assert_eq!(
+        source.reconcile_unreplayable_control_admission(&grant, || Ok(env_bytes))?,
+        None,
+    );
+    assert_eq!(
+        source.recover_control_admission(&grant, &objects, false)?,
+        ControlRecoveryOutcome::ReconciliationRequired,
+    );
+    let debts = source.pending_control_reconciliations(agent)?;
+    assert_eq!(debts.len(), 1);
+    assert_eq!(debts[0].payload["reason"], "historical admission evidence unverifiable");
+    let err_msg = debts[0].payload["evidence_error"].as_str().unwrap_or_default();
+    assert!(
+        !err_msg.is_empty() && !err_msg.contains("full predecessor closure not read"),
+        "expected real predecessor corruption error, got: {err_msg}",
+    );
     Ok(())
 }
 
@@ -4233,7 +4404,8 @@ fn s1_capacity_original_plan_commits(retained_rows: bool, lose_reply: bool) -> R
         assert!(source.get_step(&head.branch_id, next)?.is_none());
         assert_eq!(conn.query_row("SELECT length(CAST(payload AS BLOB)) FROM capacity_delta", [], |row| row.get::<_, i64>(0))?, bytes);
         assert!(!source.control_admission_applied_here(&grant.admission)?);
-        assert_eq!(source.reconcile_unreplayable_control_admission(&grant)?, None);
+        assert_eq!(source.reconcile_unreplayable_control_admission(&grant, ||
+            Ok(source.cas.read_object(&grant.admission.payload_ref.digest)?))?, None);
         let objects = source.admission_objects(&grant.admission.payload_ref)?;
         assert_eq!(source.recover_control_admission(&grant, &objects, true)?, ControlRecoveryOutcome::RecoveredOriginal);
         source.load_subject(agent)?.0.committed_at
@@ -7965,7 +8137,8 @@ fn dispatcher_second_round_invalidated_snapshot_releases_permit() -> Result<()> 
 /// A single historical step must not make recovery cache (or even read) the
 /// unrelated input plans of every committed step: validation streams CAS
 /// objects and reads input plans only for steps that actually request a
-/// terminal obligation check.
+/// terminal obligation check. Decisions that an earlier start read are not
+/// read again.
 #[test]
 fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result<()> {
     use shenko_types::ids::EntityId;
@@ -7983,6 +8156,8 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
         store.commit_step_and_advance_head(&step, &head, next)?;
         steps.push((step.step_id, decision_ref, input_plan_ref));
     }
+
+    store.start_subject_dispatcher()?;
 
     // Turn the first step into a historical step: a readable schema-3
     // decision with no materialization marker.
@@ -8004,14 +8179,15 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
     conn.execute("DELETE FROM subject_intent_steps WHERE step_id=?1", [first_step_id.to_string()])?;
     drop(conn);
 
-    // Every input plan becomes a FIFO that only a writer serves on demand.
-    // Recovery reads decisions, never these input plans, so no writer must
-    // ever serve them.
+    // Every input plan and every decision that did not change since that
+    // start becomes a FIFO that only a writer serves on demand. Recovery needs
+    // none of them, so no writer must ever serve them.
     let mut fifos = Vec::new();
     let mut fifo_paths = Vec::new();
-    for (_, _, input_plan_ref) in &steps {
-        let path = store.cas.verified_object_path(input_plan_ref)?;
-        let bytes = store.cas.read_object(&input_plan_ref.digest)?;
+    let unchanged = steps[1..].iter().map(|(_, decision, _)| decision);
+    for object in steps.iter().map(|(_, _, input)| input).chain(unchanged) {
+        let path = store.cas.verified_object_path(object)?;
+        let bytes = store.cas.read_object(&object.digest)?;
         std::fs::remove_file(&path)?;
         let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
         assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
@@ -8035,10 +8211,13 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
     }).collect();
     drop(entered_tx);
     let dispatcher_store = Arc::clone(&store);
-    let dispatcher = std::thread::spawn(move || dispatcher_store.start_subject_dispatcher());
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done_tx.send(dispatcher_store.start_subject_dispatcher()));
     let entered = entered_rx.recv_timeout(std::time::Duration::from_secs(5));
-    dispatcher.join().map_err(|_| anyhow::anyhow!("dispatcher panicked"))??;
-    assert!(entered.is_err(), "dispatcher recovery read or cached an input plan it does not need");
+    // A dispatcher that reads one of them gets its bytes and ends too.
+    for _ in 0..writers.len() { let _ = release_tx.send(()); }
+    done_rx.recv_timeout(std::time::Duration::from_secs(30)).context("dispatcher did not end")??;
+    assert!(entered.is_err(), "dispatcher recovery read an object it does not need");
     let marker: Option<String> = rusqlite::Connection::open(dir.join("shenko.db"))?.query_row(
         "SELECT migration FROM subject_intent_steps WHERE step_id=?1",
         [first_step_id.to_string()], |row| row.get(0)).ok();
@@ -8048,7 +8227,6 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
     let readers: Vec<_> = fifo_paths.iter().filter_map(|path| {
         std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()
     }).collect();
-    for _ in 0..64 { let _ = release_tx.send(()); }
     for writer in writers { let _ = writer.join(); }
     drop(readers);
     Ok(())
