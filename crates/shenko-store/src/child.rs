@@ -1087,6 +1087,36 @@ impl Store {
         read_candidates_tx(&conn, after, limit)
     }
 
+    /// Model children that are armed or queued but have no live worker yet.
+    /// Their budget reservation is durable, so an interactive step that must
+    /// run ahead of background self-modification has to reach them too: a
+    /// yield that only walks in-flight workers leaves these parked in front of
+    /// the interactive request. Bounded so the scan stays finite.
+    pub fn queued_model_child_ids(&self, limit: usize) -> Result<Vec<EntityId>> {
+        if limit == 0 { return Ok(Vec::new()); }
+        let mut cursor: Option<(String, EntityId)> = None;
+        let mut ids = Vec::new();
+        loop {
+            let page = self.native_task_candidates_after(
+                cursor.as_ref().map(|(created, id)| (created.as_str(), *id)),
+                limit.min(256),
+            )?;
+            let count = page.len();
+            for (created, task) in page {
+                cursor = Some((created, task.task_id));
+                if task.kind != crate::external::MODEL_CHILD_KIND { continue; }
+                // Only an armed-or-queued child has a durable budget
+                // reservation without a live worker; a running child is
+                // reached through the worker table.
+                if matches!(task.state, TaskState::Pending { .. }) {
+                    ids.push(task.task_id);
+                    if ids.len() == limit { return Ok(ids); }
+                }
+            }
+            if count < limit.min(256) { return Ok(ids); }
+        }
+    }
+
     /// Last dispatchable candidate in scan order. A dispatcher records it when
     /// a round starts so continuously arriving later work cannot postpone the
     /// wrap past older tasks that become eligible meanwhile.

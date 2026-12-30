@@ -4937,3 +4937,149 @@ async fn continue_task_id_inherits_omitted_tools_and_respects_explicit_empty_too
     let _ = run.await;
     Ok(())
 }
+
+
+#[tokio::test]
+async fn queued_model_child_yields_without_live_worker_on_interactive_input() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = Broker::offline()?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &delegation(
+            "queued-yield-child",
+            "Report only the supplied facts.",
+            "Return this finite review.",
+            64,
+        ),
+    )
+    .await;
+    // Do NOT call native.run_once(): the child is armed/queued in Store without
+    // any live worker in NativeChildService::executions.
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("subject admitted a queued model child")?
+        .1;
+    assert!(store.queued_model_child_ids(0)?.is_empty());
+    assert_eq!(store.queued_model_child_ids(8)?, vec![task.task_id]);
+
+    let interactive = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"text": "urgent interactive input"}),
+        created_at: chrono::Utc::now(),
+        source: "web_ui".into(),
+    };
+    assert_eq!(
+        crate::loop_runner::yield_model_children_for_interactive_events(
+            Some(&native),
+            std::slice::from_ref(&interactive),
+        )?,
+        1,
+        "armed/queued model child must yield even before a live worker exists"
+    );
+    assert_eq!(
+        crate::loop_runner::yield_model_children_for_interactive_events(
+            Some(&native),
+            std::slice::from_ref(&interactive),
+        )?,
+        0,
+        "second interactive check is idempotent once yield is already requested"
+    );
+    assert!(store.native_generation_yield_request(task.task_id)?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn paused_source_input_is_held_before_yielding_queued_model_child() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = Broker::offline()?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
+    let _publication = publish_service(&mut subject, &native);
+    let review_after = chrono::Utc::now() + chrono::Duration::minutes(10);
+    commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "",
+        &[(
+            "dnd",
+            serde_json::json!({
+                "state": "off",
+                "sources": ["napcat"],
+                "reason": "pause napcat while working",
+                "review_after": review_after,
+            }),
+        )],
+    )
+    .await;
+    commit_output(
+        &store,
+        &mut subject,
+        2,
+        &[],
+        &delegation(
+            "paused-yield-child",
+            "Report only the supplied facts.",
+            "Return this finite review.",
+            64,
+        ),
+    )
+    .await;
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("subject admitted a queued model child")?
+        .1;
+
+    // A message from the paused source is held out of this window and must not yield the child.
+    let paused_event = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "muted channel chatter"}),
+        created_at: chrono::Utc::now(),
+        source: "napcat".into(),
+    };
+    let kept = crate::loop_runner::hold_paused_sources(&mut subject, vec![paused_event])?;
+    assert!(kept.is_empty(), "paused source must be held out of the window");
+    assert_eq!(
+        crate::loop_runner::yield_model_children_for_interactive_events(Some(&native), &kept)?,
+        0
+    );
+    assert!(store.native_generation_yield_request(task.task_id)?.is_none());
+
+    // An unpaused interactive source enters the window and yields the child.
+    let live_event = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "direct owner prompt"}),
+        created_at: chrono::Utc::now(),
+        source: "web_ui".into(),
+    };
+    let kept = crate::loop_runner::hold_paused_sources(&mut subject, vec![live_event])?;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        crate::loop_runner::yield_model_children_for_interactive_events(Some(&native), &kept)?,
+        1
+    );
+    assert!(store.native_generation_yield_request(task.task_id)?.is_some());
+    Ok(())
+}

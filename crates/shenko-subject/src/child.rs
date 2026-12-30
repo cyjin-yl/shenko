@@ -48,6 +48,9 @@ use std::{
 /// A slow child may keep a bounded number of managed executions alive; the
 /// dispatcher itself is never one of them.
 const MAX_INFLIGHT_EXECUTIONS: usize = 8;
+/// Upper bound on armed-or-queued model children swept when an interactive
+/// request asks the background to yield.
+const YIELD_SCAN_LIMIT: usize = 256;
 
 enum WorkerJob {
     /// Fresh T1 claim: run the handler, then settle the resolved operation.
@@ -439,15 +442,24 @@ impl NativeChildService {
     /// the original request keeps its inference lease until E1 exists, and the
     /// child then settles a terminal cancellation receipt at the safe boundary.
     pub fn request_model_child_yield(&self, reason: &str) -> Result<usize> {
-        let active: Vec<EntityId> = self
+        let mut targets: Vec<EntityId> = self
             .executions
             .lock()
             .workers
             .keys()
             .copied()
             .collect();
+        // A child that is armed or queued holds a durable budget reservation
+        // without a live worker. Yielding only the in-flight workers would
+        // leave it parked in front of the interactive request, so the
+        // interruption would be invisible exactly where it matters most.
+        for task_id in self.store.queued_model_child_ids(YIELD_SCAN_LIMIT)? {
+            if !targets.contains(&task_id) {
+                targets.push(task_id);
+            }
+        }
         let mut requested = 0;
-        for task_id in active {
+        for task_id in targets {
             let task = self.store.external_task(task_id)?;
             if task.kind == crate::model_child::MODEL_CHILD_KIND
                 && self.store.request_native_generation_yield(task_id, EntityId::new(), reason)?
