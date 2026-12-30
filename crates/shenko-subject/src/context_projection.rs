@@ -1076,7 +1076,14 @@ fn resolve_verified_actor(
     let display_name = view
         .claims
         .iter()
-        .find(|claim| claim.kind == PersonClaimKind::Profile)
+        .filter(|claim| claim.kind == PersonClaimKind::Profile && claim.person_id == view.person_id)
+        .max_by_key(|claim| (claim.commit_seq, claim.revision))
+        .or_else(|| {
+            view.claims
+                .iter()
+                .filter(|claim| claim.kind == PersonClaimKind::Profile)
+                .max_by_key(|claim| (claim.commit_seq, claim.revision))
+        })
         .and_then(|claim| claim.payload.get("display_name"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
@@ -1105,6 +1112,32 @@ fn resolve_verified_actor(
         (None, None) => None,
     };
     (is_verified_admin, person_label)
+}
+
+/// Resolve the structured original author of a quoted/replied inbound message
+/// through the owning channel plugin's durable reference ledger. Returns `None`
+/// whenever the message carries no structured `reply_to` reference.
+pub fn staged_quoted_author(
+    payload: &serde_json::Value,
+    source: &str,
+    channels: &shenko_types::channel::ChannelRegistry,
+) -> Option<String> {
+    let channel = channels.channel_for_source(source)?;
+    let envelope = channel.classify(source, payload).ok()??;
+    let has_reply_ref = envelope
+        .content
+        .reply_to
+        .as_deref()
+        .is_some_and(|r| !r.trim().is_empty());
+    if !has_reply_ref {
+        return None;
+    }
+    channel
+        .resolve_quoted_author(&envelope)
+        .ok()
+        .flatten()
+        .map(|author| author.trim().to_owned())
+        .filter(|author| !author.is_empty())
 }
 
 /// Render an inbound event using the owning channel plugin enriched with
@@ -1248,6 +1281,10 @@ fn stage_input(state: &SubjectLoopState, event: &InboxEvent) -> Result<SubjectHi
             if web {
                 text.push_str(&web_attachment_description(&state.store, &event.payload,
                     "（图片；是否传递画面由本轮封存请求的视觉能力与栅格验证决定）")?);
+            } else if let Some(quoted_author) =
+                staged_quoted_author(&event.payload, &event.source, &state.channels)
+            {
+                data["quoted_author"] = serde_json::Value::String(quoted_author);
             }
             data["text"] = serde_json::Value::String(text);
             // Untrusted ingress kinds never acquire system/assistant authority.

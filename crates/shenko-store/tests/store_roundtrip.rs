@@ -8348,3 +8348,72 @@ fn s1_rechecks_the_selected_installation_after_the_unlocked_seal() -> Result<()>
     assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1);
     Ok(())
 }
+
+#[test]
+fn scan_branch_history_reverse_preserves_pagination_at_branch_boundary() -> Result<()> {
+    use shenko_types::ids::{BranchId, EntityId};
+
+    let (_dir, store, agent) = initialized_subject();
+    let (parent_head, _) = store.load_subject(agent)?;
+
+    // Append 2 qualifying events on the parent branch (seq 0, 1).
+    let parent_ev0 = EntityId::new();
+    let parent_ev1 = EntityId::new();
+    store.append_subject_raw_fact(&parent_head, parent_ev0, "user", &serde_json::json!({"v":1,"text":"parent-0"}))?;
+    store.append_subject_raw_fact(&parent_head, parent_ev1, "user", &serde_json::json!({"v":1,"text":"parent-1"}))?;
+
+    // Fork a child branch and append exactly max_scan (= 2) qualifying events on the child segment (seq 2, 3).
+    let child_branch = BranchId(EntityId::new().0);
+    store.fork_subject_branch(&parent_head, child_branch, "scan-cap boundary fork")?;
+    let (child_head, _) = store.load_subject(agent)?;
+    let child_ev2 = EntityId::new();
+    let child_ev3 = EntityId::new();
+    store.append_subject_raw_fact(&child_head, child_ev2, "user", &serde_json::json!({"v":1,"text":"child-2"}))?;
+    store.append_subject_raw_fact(&child_head, child_ev3, "user", &serde_json::json!({"v":1,"text":"child-3"}))?;
+
+    let branch = EntityId(child_head.branch_id.0);
+    let mut page1_ids = Vec::new();
+    let (scanned1, last1, capped1) = store.scan_branch_history_reverse(
+        branch,
+        i64::MAX,
+        &["user"],
+        2,
+        2,
+        |ev| {
+            page1_ids.push(ev.event_id);
+            Ok(true)
+        },
+    )?;
+    assert_eq!(scanned1, 2);
+    assert_eq!(page1_ids, vec![child_ev3, child_ev2]);
+    assert!(last1.is_some_and(|seq| seq > 0));
+    assert!(
+        capped1,
+        "hitting max_scan on the child segment's lowest seq must report capped=true when ancestor segments remain"
+    );
+
+    // Continuation from last1 - 1 enters the parent segment cleanly.
+    let mut page2_ids = Vec::new();
+    let (scanned2, last2, _) = store.scan_branch_history_reverse(
+        branch,
+        last1.unwrap() - 1,
+        &["user"],
+        2,
+        2,
+        |ev| {
+            page2_ids.push(ev.event_id);
+            Ok(true)
+        },
+    )?;
+    assert_eq!(scanned2, 2);
+    assert_eq!(page2_ids, vec![parent_ev1, parent_ev0]);
+    // Once we pass the oldest qualifying row, pagination terminates cleanly.
+    if let Some(seq) = last2.filter(|seq| *seq > 0) {
+        let (scanned3, _, capped3) =
+            store.scan_branch_history_reverse(branch, seq - 1, &["user"], 2, 2, |_| Ok(true))?;
+        assert_eq!(scanned3, 0);
+        assert!(!capped3);
+    }
+
+    Ok(())
+}

@@ -316,7 +316,9 @@ impl Store {
         let mut scanned = 0usize;
         let mut last_examined = None;
         let mut capped = false;
-        'segments: for (scope, seg_lo, mut seg_hi) in segments.into_iter().rev() {
+        let rev_segments: Vec<_> = segments.into_iter().rev().collect();
+        'segments: for (seg_idx, (scope, seg_lo, mut seg_hi)) in rev_segments.iter().copied().enumerate() {
+            let has_older_segments = seg_idx + 1 < rev_segments.len();
             while seg_hi >= seg_lo {
                 if scanned >= max_scan {
                     capped = true;
@@ -347,7 +349,7 @@ impl Store {
                         return Ok((scanned, last_examined, false));
                     }
                     if scanned >= max_scan {
-                        if full_chunk && seg_hi >= seg_lo {
+                        if (full_chunk && seg_hi >= seg_lo) || has_older_segments {
                             capped = true;
                         }
                         break 'segments;

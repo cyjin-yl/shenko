@@ -847,6 +847,16 @@ pub trait ChannelPlugin: Send + Sync {
     /// that owns the platform.
     fn staged_text(&self, envelope: &ChannelEnvelope) -> String;
 
+    /// Resolve the structured original author of a quoted/replied message from
+    /// durable reference metadata (never by scraping message body text).
+    /// Returns `Some("own_account")` when quoting the subject's own outbound
+    /// message, `Some("<label>")` when quoting another participant, or `None`
+    /// when `envelope.content.reply_to` is absent or cannot be resolved from
+    /// durable records.
+    fn resolve_quoted_author(&self, _envelope: &ChannelEnvelope) -> Option<String> {
+        None
+    }
+
     /// Resolve a model-facing reply id back into a sealed publication target
     /// with full account scope.
     ///
@@ -1184,6 +1194,16 @@ impl InstalledChannel {
     pub fn staged_text(&self, envelope: &ChannelEnvelope) -> Result<String, ChannelBindingError> {
         self.ensure_bound()?;
         Ok(self.plugin.staged_text(envelope))
+    }
+
+    /// Resolve the structured original author of a quoted/replied message
+    /// through the running generation.
+    pub fn resolve_quoted_author(
+        &self,
+        envelope: &ChannelEnvelope,
+    ) -> Result<Option<String>, ChannelBindingError> {
+        self.ensure_bound()?;
+        Ok(self.plugin.resolve_quoted_author(envelope))
     }
 
     /// Resolve a model-facing reply id through the running generation.

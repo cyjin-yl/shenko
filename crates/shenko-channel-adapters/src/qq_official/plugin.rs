@@ -1390,13 +1390,19 @@ impl ChannelPlugin for QqOfficialChannel {
         // of the event id names the same message.
         let id = shenko_types::channel::envelope_event_id(QQ_OFFICIAL_SOURCE, envelope).to_string();
         let audience = audience.map(|audience| format!("message_id={} · {audience}", &id[..crate::ingress::SHORT_ID_LEN]));
-        let resolved_quote = envelope.content.reply_to.as_deref().and_then(|ref_idx| {
-            let conversation = envelope
-                .conversation
-                .as_deref()
-                .or_else(|| envelope.reply_target.as_ref().map(|t| t.id.as_str()))?;
-            self.ledger.lookup_message_ref(conversation, ref_idx).ok().flatten()
-        });
+        let resolved_quote = envelope
+            .content
+            .reply_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .and_then(|ref_idx| {
+                let conversation = envelope
+                    .conversation
+                    .as_deref()
+                    .or_else(|| envelope.reply_target.as_ref().map(|t| t.id.as_str()))?;
+                self.ledger.lookup_message_ref(conversation, ref_idx).ok().flatten()
+            });
         let quoted_other = resolved_quote.as_ref().and_then(|author| {
             (!author.is_own_account).then(|| {
                 format_speaker_label(
@@ -1419,6 +1425,29 @@ impl ChannelPlugin for QqOfficialChannel {
                 quoted_author,
             },
         )
+    }
+
+    fn resolve_quoted_author(&self, envelope: &ChannelEnvelope) -> Option<String> {
+        let ref_idx = envelope
+            .content
+            .reply_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())?;
+        let conversation = envelope
+            .conversation
+            .as_deref()
+            .or_else(|| envelope.reply_target.as_ref().map(|t| t.id.as_str()))?;
+        let author = self.ledger.lookup_message_ref(conversation, ref_idx).ok().flatten()?;
+        if author.is_own_account {
+            return Some("own_account".to_owned());
+        }
+        let label = format_speaker_label(
+            author.display_name.as_deref(),
+            author.alias.as_deref(),
+            &author.platform_id,
+        );
+        (!label.is_empty()).then_some(label)
     }
 
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget> {

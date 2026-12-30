@@ -45,7 +45,7 @@ pub mod native_output;
 pub use context_projection::{
     IDLE_CONTINUATION_PROMPT, input_model_caps, runtime_tool_result_message, selectable_event_text,
     selectable_events_prompt, staged_message_text, staged_message_text_for_agent,
-    web_attachments_text,
+    staged_quoted_author, web_attachments_text,
 };
 
 /// The stable system-prompt prefix every subject step ships: the subject

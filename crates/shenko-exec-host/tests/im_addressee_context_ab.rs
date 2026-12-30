@@ -732,16 +732,18 @@ async fn run_trial(
         } else {
             shenko_subject::staged_message_text(&inbox_event.payload, QQ_OFFICIAL_SOURCE, &channels)
         };
-        store.append_subject_raw_fact(
-            &head,
-            EntityId::new(),
-            "user",
-            &json!({
-                "v": 1,
-                "text": format!("[event {inbox_id}] {staged}"),
-                "inbox_event": inbox_event,
-            }),
-        )?;
+        let mut fact = json!({
+            "v": 1,
+            "text": format!("[event {inbox_id}] {staged}"),
+            "inbox_event": inbox_event,
+        });
+        if treatment
+            && let Some(qa) =
+                shenko_subject::staged_quoted_author(&fact["inbox_event"]["payload"], QQ_OFFICIAL_SOURCE, &channels)
+        {
+            fact["quoted_author"] = json!(qa);
+        }
+        store.append_subject_raw_fact(&head, EntityId::new(), "user", &fact)?;
         Ok(())
     };
 
