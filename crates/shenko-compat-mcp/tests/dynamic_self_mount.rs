@@ -277,7 +277,7 @@ impl Fixture {
             }
         });
         std::fs::write(
-            microvm_data.join("vms.json"),
+            microvm_data.join("mounts.json"),
             serde_json::to_vec_pretty(&vms)?,
         )?;
         Ok(ssh_cfg)

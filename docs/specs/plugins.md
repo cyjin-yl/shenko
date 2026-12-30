@@ -570,7 +570,7 @@ Shenko 自己的工具或另一个插件相同，命令名也不能与另一个�
 - **零宿主逃逸与传输围栏**：
   - `microvm_stdio` 只经具名 MicroVM 隔离的 `ssh -F <ssh_config> -T` 通道在 VM 内启动受限命令，
     对 `program`/`args`/`workdir`/`env` 执行严格字符校验与 POSIX 单引号转义，绝不在宿主机直接执行任意二进制。
-  - `microvm_http`（Streamable HTTP / SSE MCP）只允许访问具名 MicroVM 在 `vms.json` 中声明的回环转发
+  - `microvm_http`（Streamable HTTP / SSE MCP）只允许访问具名 MicroVM 在 `mounts.json` 中声明的回环转发
     HTTP/MCP 端口（归一化为 `127.0.0.1`、禁用重定向与自动重试，排除 SSH 端口、宿主机局域网、云元数据与外部地址），
     除非宿主机管理员在 `<data-dir>/plugins/dynamic-mcp/allowed-origins.json` 中显式列明额外 origin。
   - `install_package` 只读取受管 `/home/...` 内的普通文件（拒绝 `..` 与符号链接），经完整 `shenko-compat`
@@ -590,15 +590,15 @@ Shenko 自己的工具或另一个插件相同，命令名也不能与另一个�
     不修改内核提示词，默认拒绝静默覆盖已有单元（显式 `update: true` 与新版本号才发布新修订），`toggle_skill` 切换启停。
 <a id="microvm-hybridbox-20261230"></a>
 - **虚拟机由 Hybridbox 运行（`plugins/microvm/` `2.0.0`，2026-12-30 owner：“完全替代掉microvm的旧插件我们就不用维护太多虚拟化逻辑了”）**：
-  Shenko 不再维护虚拟化代码。插件只调用 [Hybridbox](https://github.com/SingularityX-Evolution/hybridbox)（MIT）的 `hbx --json`；原来的 QEMU、Firecracker、Cloud Hypervisor、vfkit、AVF 启动代码，镜像管理，家园共享和宿主上的 LayerFS `/work` 都已删除，没有保留旧格式。旧插件建的虚拟机不会被接管。
+  Shenko 不再维护虚拟化代码。插件只调用 [Hybridbox](https://github.com/SingularityX-Evolution/hybridbox)（MIT）的 `hbx --json`；原来的 QEMU、Firecracker、Cloud Hypervisor、vfkit、AVF 启动代码，镜像管理，家园共享和宿主上的 LayerFS `/work` 都已删除，没有保留旧格式。旧插件建的虚拟机不会被接管，它的清单 `vms.json` 和磁盘文件原样留着，新插件不读也不改。
   - **需要什么**：一个 Hybridbox 控制端，加至少一台能跑虚拟机的节点。Linux 节点需要 KVM、root 权限的主机组件，以及放在 ext4 或 XFS 上的状态目录；也可以用苹果芯片的 Mac。节点可以是别的机器，Shenko 所在的机器不必能跑虚拟机。插件不替所有者安装这些。
   - **设置**：在插件数据目录的 `config.json` 写 `control_url`，按需写 `ca_file`、`issuer`、`client_id`，以及默认的 `node`、`environment`、`egress`。`hbx` 没有地址时会默认连厂商的云服务，所以插件在没有 `control_url` 时一次也不调用它。
   - **客户端程序**：第一次使用时下载固定版本（0.3.5）并核对 SHA-256，不对就不安装；插件包里不带它。`config.json` 的 `release` 可以换成同样写法的其他版本。
-  - **登录**：`microvm.manage/v3` 的 `login` 给出网址，须在**同一台机器**的浏览器里 3 分钟内完成，因为登录结果送回本机端口。`hbx` 不续期，有效期由身份服务决定；过期后 `microvm.status/v3` 写明需要重新登录。登录凭据只在插件数据目录里。
-  - **操作**：`create`、`start`、`stop`、`resize`、`delete`，`snapshot` 只保存 `/workspace`。要回到某个快照，就用它新建一台虚拟机。默认不能联网；`creator` 经所有者运行 `hbx daemon` 的电脑上网，`relay` 用控制端里保存的出口。结果不确定时返回 `unknown`，不自动重做。
+  - **登录**：`microvm.manage/v3` 的 `login` 给出网址，须在**同一台机器**的浏览器里 3 分钟内完成，因为登录结果送回本机端口。`hbx` 不续期，有效期由身份服务决定；过期后 `microvm.status/v3` 写明需要重新登录。每个控制端（`control_url`、`ca_file`、`issuer`、`client_id` 的组合）各有自己的登录、SSH 密钥和 SSH 配置；改了设置就断开通向原控制端的转发和会话，并要求在新控制端登录。登录凭据只在插件数据目录里。
+  - **操作**：`create`、`start`、`stop`、`resize`、`delete`，`snapshot` 只保存 `/workspace`。要回到某个快照，就用它新建一台虚拟机。默认不能联网；`creator` 经所有者运行 `hbx daemon` 的电脑上网，`relay` 用控制端里保存的出口。结果不确定时返回结构化的 `outcome: "unknown"`，连同操作号和原因，Shenko 据此记为效果未知，不自动重做。已经成功的创建、启动等操作不会因为随后的 SSH 设置或刷新列表失败而变成失败，后者单独写明。
   - **命令**：`microvm.exec/v3` 单次最长 5 分钟；`microvm.pty/v2` 和只读的 `microvm.pty_read/v2` 运行交互程序，输出留在有界缓冲里，按位置读取，5 分钟没有输入输出会被服务端关闭。
   - **文件与凭据**：虚拟机看不到主体的家园，也看不到里面的 SSH 密钥、`gh` 和邮箱登录。`status`、`create` 的结果和 `exec` 的说明都写明这一点（2026-12-30 owner：“要提醒它这种隔离”）。需要已有登录时，在虚拟机外执行；在虚拟机里另建的登录，里面的程序都能读到，放在 `/workspace` 的还会进快照。`copy_in` 把 `/home/vm-shared` 下的内容送进 `/workspace`，`copy_out` 反过来；从虚拟机取回的包按不可信内容解开，不允许指向目录外的链接和设备文件。
-  - **给动态挂载用的 `vms.json`**：插件写出每台虚拟机固定主机指纹的 SSH 配置和已转发的端口，核心只读这一份。SSH 需要设置 `ca_file`，这是 `hbx` 的要求。端口转发随插件进程结束，重启后要用同一个 `host_port` 再开一次。
+  - **给动态挂载用的 `mounts.json`**：插件写出每台虚拟机固定主机指纹的 SSH 配置和已转发的端口，核心只读这一份。SSH 需要设置 `ca_file`，这是 `hbx` 的要求。SSH 配置按虚拟机编号存放，同名重建的虚拟机不会沿用旧的。端口只在转发真的开着时列出：停机或删除被接受后才关闭转发，转发进程自己退出时立即撤下，都不依赖能否连上控制端。转发随插件进程结束，重启后要用同一个 `host_port` 再开一次。
   - **LayerFS**：Hybridbox 有 LayerFS 存储接口，但 0.3.5 的文档说明需要一个另外修改过的 LayerFS 客户端，现成的不能用。所以现在没有带版本的 `/work`，[LayerFS 的要求](durable-state.md#spec-10-2-1)仍未满足。
   - **已验证到哪里**：客户端下载、登录、状态和没有节点时的拒绝已用真实的 0.3.5 控制端核对。创建、命令、终端、快照、转发的结果格式取自 0.3.5 源码，用替身程序测试；还没有在真实节点上开过虚拟机。
 

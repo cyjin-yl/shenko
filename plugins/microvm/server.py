@@ -1,7 +1,7 @@
 """Virtual machines for the subject, run by Hybridbox. MCP on stdio, plus a page.
 
 Shenko keeps no hypervisor code. This file turns the plugin's tools into `hbx`
-calls (hbx.py), keeps interactive sessions (terminal.py), and writes `vms.json`:
+calls (hbx.py), keeps interactive sessions (terminal.py), and writes `mounts.json`:
 the names, SSH configurations and forwarded ports that Shenko's own MCP mounts
 read (crates/shenko-compat/src/dynamic_mcp.rs).
 """
@@ -20,16 +20,20 @@ import tarfile
 import threading
 import time
 import uuid
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from hbx import Hbx, HbxError
 from terminal import KEYS, Terminals
 
-READY_SECONDS = 240
+# plugin.json gives microvm_manage 300 s. What follows a start or a creation
+# shares what is left, and never costs its result.
+MANAGE_SECONDS = 280
+READY_SECONDS = 200
+AFTER_SECONDS = 70
 SHOWN_CHARS = 60_000
 COPY_BYTES = 256 << 20
 WORKSPACE = "/workspace"
@@ -39,6 +43,7 @@ ISOLATION = (
     f"VM, and a snapshot keeps it when it is below {WORKSPACE}."
 )
 SHARED = "/home/vm-shared"
+SAFE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}")
 
 
 def clipped(raw: str) -> str:
@@ -51,19 +56,110 @@ def clipped(raw: str) -> str:
     return f"{text[:half]}\n[{left_out} characters left out]\n{text[-half:]}"
 
 
+class Forward(NamedTuple):
+    process: subprocess.Popen
+    vm: str
+    box: str
+    guest_port: int
+    host_port: int
+
+    def end(self) -> None:
+        self.process.terminate()
+        try:
+            self.process.wait(5)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+
+
+class Capped(io.BytesIO):
+    """A buffer that refuses to grow past what may be copied."""
+
+    def write(self, data: Any) -> int:
+        if self.tell() + len(data) > COPY_BYTES:
+            raise too_large()
+        return super().write(data)
+
+
+def too_large() -> HbxError:
+    return HbxError(f"more than {COPY_BYTES >> 20} MiB; copy a smaller part")
+
+
 class Machines:
     def __init__(self, data: Path):
         self.data = data
         self.hbx = Hbx(data)
         self.terminals = Terminals(self.hbx)
-        self.forwards: dict[tuple[str, int], tuple[subprocess.Popen, int]] = {}
+        self.forwards: list[Forward] = []
         self.recent: deque[tuple[float, str, str, str]] = deque(maxlen=30)
         self.lock = threading.RLock()
+        # The VMs last seen, by name, and the control plane they are on. No
+        # forward outlives the program that opened it.
+        try:
+            known = json.loads((data / "mounts.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            known = {}
+        self.plane: str | None = known.get("plane")
+        self.boxes: dict[str, str] = {name: one["id"] for name, one in known.get("vms", {}).items()}
+        self.publish()
+
+    def follow_settings(self) -> None:
+        """Another control plane has other VMs: let go of everything that leads
+        to those of the one before."""
+        plane = self.hbx.plane()
+        with self.lock:
+            if plane == self.plane:
+                return
+            self.plane, self.boxes = plane, {}
+            closing, self.forwards = self.forwards, []
+            self.publish()
+        for one in closing:
+            one.end()
+        for session in list(self.terminals.sessions.values()):
+            session.process.kill()
+
+    def publish(self) -> None:
+        """Write what Shenko's MCP mounts need to reach each VM."""
+        with self.lock:
+            records = {}
+            for name, box in self.boxes.items():
+                network: dict[str, Any] = {
+                    "forwarded_ports": [{"host": "127.0.0.1", **one} for one in self.open_forwards(box)]
+                }
+                config = self.ssh_path(name, box)
+                if config.is_file():
+                    network["ssh_config_path"] = str(config)
+                records[name] = {"id": box, "network": network}
+            part = self.data / "mounts.json.part"
+            part.write_text(json.dumps({"plane": self.plane, "vms": records}, indent=1), encoding="utf-8")
+            part.replace(self.data / "mounts.json")
+
+    def ssh_path(self, name: str, box: str) -> Path:
+        """One VM's SSH configuration. A new VM of the same name has another."""
+        return self.data / "ssh" / name / f"{self.plane}-{box}" / "ssh_config"
 
     # What Hybridbox says now.
 
     def catalog(self) -> dict[str, Any]:
-        return self.hbx.ask("catalog")
+        plane = self.plane
+        found = self.hbx.ask("catalog")
+        boxes = found.get("sandboxes") or []
+        count = Counter(box["name"] for box in boxes)
+        with self.lock:
+            if plane == self.plane:
+                # A name that two VMs share leads to neither.
+                self.boxes = {
+                    box["name"]: box["id"] for box in boxes
+                    if count[box["name"]] == 1 and SAFE.fullmatch(box["name"]) and SAFE.fullmatch(box["id"])
+                }
+                self.publish()
+        return found
+
+    def box(self, name: str) -> str:
+        """The id of the VM that has this name now."""
+        self.catalog()
+        if box := self.boxes.get(name):
+            return box
+        raise HbxError(f"there is no single VM {name!r}", "not_found")
 
     def status(self, name: str | None = None) -> dict[str, Any]:
         settings = self.hbx.settings()
@@ -81,7 +177,6 @@ class Machines:
         except HbxError as exc:
             return {**answer, "reason": str(exc), "code": exc.code}
         vms = [self.describe(box) for box in found.get("sandboxes") or []]
-        self.write_vms(vms)
         if name and not (vms := [vm for vm in vms if vm["name"] == name]):
             raise HbxError(f"there is no VM {name!r}", "not_found")
         nodes = [
@@ -113,24 +208,8 @@ class Machines:
             "network": network.get("egress_mode") or "offline",
             "from_snapshot": box.get("from_snapshot_id"),
             "listening": box.get("listening_ports") or [],
-            "forwards": self.open_forwards(box["name"]),
+            "forwards": self.open_forwards(box["id"]),
         }
-
-    def write_vms(self, vms: list[dict[str, Any]]) -> None:
-        """Publish what Shenko's MCP mounts need to reach each VM."""
-        records = {}
-        for vm in vms:
-            network: dict[str, Any] = {
-                "forwarded_ports": [{"host": "127.0.0.1", **one} for one in vm["forwards"]]
-            }
-            config = self.data / "ssh" / vm["name"] / "ssh_config"
-            if config.is_file():
-                network["ssh_config_path"] = str(config)
-            records[vm["name"]] = {"id": vm["id"], "network": network}
-        with self.lock:
-            part = self.data / "vms.json.part"
-            part.write_text(json.dumps({"vms": records}, indent=1), encoding="utf-8")
-            part.replace(self.data / "vms.json")
 
     # Lifecycle.
 
@@ -138,6 +217,7 @@ class Machines:
         action, name = asked["action"], asked.get("name", "")
         if action not in ("login", "snapshots", "snapshot_delete") and not name:
             raise HbxError(f"{action} needs the name of a VM")
+        self.hbx.answer_within(MANAGE_SECONDS)
         try:
             answer = getattr(self, f"do_{action}")(name, asked)
         except HbxError as exc:
@@ -145,7 +225,12 @@ class Machines:
             raise
         self.recent.append((time.time(), name, action, "ok"))
         if action not in ("login", "snapshots"):
-            answer = {**answer, "vms": self.status().get("vms", [])}
+            # It is done; a list that can't be read now doesn't change that.
+            try:
+                now = self.status()
+                answer = {**answer, "vms": now["vms"], **({"vms_note": now["reason"]} if "reason" in now else {})}
+            except Exception as exc:
+                answer = {**answer, "vms_note": f"not listed: {exc}"[:300]}
         return answer
 
     def do_login(self, _name: str, _asked: dict[str, Any]) -> dict[str, Any]:
@@ -156,10 +241,14 @@ class Machines:
         }
 
     def lifecycle(self, verb: str, name: str, *more: str) -> dict[str, Any]:
+        self.hbx.install()
+        ready = int(min(READY_SECONDS, self.hbx.left(MANAGE_SECONDS) - AFTER_SECONDS))
+        if ready < 30:
+            raise HbxError(f"no time was left to {verb}; nothing was asked for, so do it again", "try_later")
         return {
             "operation": self.hbx.ask(
                 verb, name, *more, "--idempotency-key", f"shenko-{uuid.uuid4()}",
-                "--ready-timeout", f"{READY_SECONDS}s", timeout=READY_SECONDS + 30,
+                "--ready-timeout", f"{ready}s", timeout=ready + 20,
             )
         }
 
@@ -186,8 +275,10 @@ class Machines:
         return {**answer, "ssh": self.try_ssh(name)}
 
     def do_stop(self, name: str, asked: dict[str, Any]) -> dict[str, Any]:
-        self.close_forwards(name)
-        return self.lifecycle("force-stop" if asked.get("force") else "stop", name)
+        box = self.box(name)
+        answer = self.lifecycle("force-stop" if asked.get("force") else "stop", box)
+        self.close_forwards(lambda one: one.box == box)
+        return answer
 
     def do_resize(self, name: str, asked: dict[str, Any]) -> dict[str, Any]:
         if not (asked.get("vcpus") and asked.get("memory_mib")):
@@ -195,9 +286,11 @@ class Machines:
         return self.lifecycle("resize", name, "--cpu", str(asked["vcpus"]), "--memory", str(asked["memory_mib"]))
 
     def do_delete(self, name: str, _asked: dict[str, Any]) -> dict[str, Any]:
-        self.close_forwards(name)
-        answer = self.lifecycle("delete", name, "--yes")
-        (self.data / "ssh" / name / "ssh_config").unlink(missing_ok=True)
+        box = self.box(name)
+        answer = self.lifecycle("delete", box, "--yes")
+        self.ssh_path(name, box).unlink(missing_ok=True)
+        self.publish()
+        self.close_forwards(lambda one: one.box == box)
         return answer
 
     def do_snapshot(self, name: str, asked: dict[str, Any]) -> dict[str, Any]:
@@ -219,49 +312,77 @@ class Machines:
 
     # Ports.
 
-    def open_forwards(self, name: str) -> list[dict[str, int]]:
-        with self.lock:
-            for key in [key for key, (process, _) in self.forwards.items() if process.poll() is not None]:
-                del self.forwards[key]
-            return [
-                {"guest_port": guest, "host_port": here}
-                for (vm, guest), (_, here) in self.forwards.items()
-                if vm == name
-            ]
+    def open_forwards(self, box: str) -> list[dict[str, int]]:
+        return [
+            {"guest_port": one.guest_port, "host_port": one.host_port}
+            for one in self.forwards if one.box == box and one.process.poll() is None
+        ]
 
-    def close_forwards(self, name: str, port: int | None = None) -> None:
+    def close_forwards(self, which: Any) -> None:
+        """Take the ports back first: nobody may be sent to one that is closing."""
         with self.lock:
-            for key in [key for key in self.forwards if key[0] == name and port in (None, key[1])]:
-                process, _ = self.forwards.pop(key)
-                process.terminate()
+            closing = [one for one in self.forwards if which(one)]
+            if not closing:
+                return
+            self.forwards = [one for one in self.forwards if one not in closing]
+            self.publish()
+        for one in closing:
+            one.end()
+
+    def forwarded(self, box: str, asked: dict[str, Any]) -> dict[str, int] | None:
+        for one in self.open_forwards(box):
+            if one["guest_port"] == asked["port"]:
+                if asked.get("host_port") in (None, 0, one["host_port"]):
+                    return one
+                raise HbxError(
+                    f"port {asked['port']} is already forwarded to {one['host_port']} here; unforward it first", "conflict"
+                )
+        return None
 
     def do_forward(self, name: str, asked: dict[str, Any]) -> dict[str, Any]:
         port = asked.get("port")
         if not port:
             raise HbxError("forward needs the port inside the VM")
-        with self.lock:
-            for one in self.open_forwards(name):
-                if one["guest_port"] == port:
-                    return one
-            process = self.hbx.start("port-forward", name, f"{asked.get('host_port', 0)}:{port}")
+        box, plane = self.box(name), self.plane
+        if there := self.forwarded(box, asked):
+            return there
+        process = self.hbx.start("port-forward", box, f"{asked.get('host_port', 0)}:{port}")
+        timer = threading.Timer(self.hbx.left(60), process.kill)
+        timer.start()
+        try:
             # The answer is one JSON object; the program then stays to forward.
-            timer = threading.Timer(60, process.kill)
-            timer.start()
-            said = b""
+            said, bound = b"", None
             for line in process.stdout:
                 said += line
                 if bound := whole_object(said):
-                    timer.cancel()
-                    here = urlsplit(f"//{bound['forwards'][0]['listen']}").port
-                    self.forwards[(name, port)] = (process, here)
-                    for pipe in (process.stdout, process.stderr):
-                        threading.Thread(target=pipe.read, daemon=True).start()
-                    return {"guest_port": port, "host_port": here}
+                    break
+            if not bound:
+                raise self.hbx.refusal(process.wait(), "", process.stderr.read().decode(errors="replace"))
+            new = Forward(process, name, box, port, urlsplit(f"//{bound['forwards'][0]['listen']}").port)
+            with self.lock:
+                if plane != self.plane:
+                    raise HbxError("the control plane was changed meanwhile", "conflict")
+                if there := self.forwarded(box, asked):
+                    process.kill()
+                    return there
+                self.forwards.append(new)
+                self.publish()
+        except BaseException:
+            process.kill()
+            raise
+        finally:
             timer.cancel()
-            raise self.hbx.refusal(process.wait(), "", process.stderr.read().decode(errors="replace"))
+        for pipe in (process.stdout, process.stderr):
+            threading.Thread(target=pipe.read, daemon=True).start()
+        threading.Thread(target=self.watch_forward, args=(new,), daemon=True).start()
+        return {"guest_port": port, "host_port": new.host_port}
+
+    def watch_forward(self, one: Forward) -> None:
+        one.process.wait()
+        self.close_forwards(lambda other: other is one)
 
     def do_unforward(self, name: str, asked: dict[str, Any]) -> dict[str, Any]:
-        self.close_forwards(name, asked.get("port"))
+        self.close_forwards(lambda one: one.vm == name and asked.get("port") in (None, one.guest_port))
         return {}
 
     # SSH, for Shenko's MCP mounts and for copying files.
@@ -269,30 +390,35 @@ class Machines:
     def try_ssh(self, name: str) -> str:
         try:
             return str(self.ssh_config(name))
-        except HbxError as exc:
-            return f"not set up: {exc}"
+        except Exception as exc:
+            return f"not set up: {exc}. The VM itself is not affected; the action ssh tries again."
 
     def do_ssh(self, name: str, _asked: dict[str, Any]) -> dict[str, Any]:
         return {"ssh_config": str(self.ssh_config(name))}
 
     def ssh_config(self, name: str) -> Path:
         """Allow this plugin's key into the VM and write its pinned configuration."""
-        key = self.hbx.home / ".ssh" / "id_ed25519"
+        box = self.box(name)
+        key, config = self.hbx.home / ".ssh" / "id_ed25519", self.ssh_path(name, box)
         with self.lock:
             if not key.is_file():
-                subprocess.run(
-                    ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "shenko", "-f", str(key)],
-                    check=True, capture_output=True,
-                )
-            self.hbx.ask("ssh", "key", "add", name, "--key", f"{key}.pub")
-            code, out, err = self.hbx.run("ssh", "config", name, "--identity", str(key), "--write")
-            if code or not out.startswith("Host "):
-                raise self.hbx.refusal(code, "", err)
-            config = self.data / "ssh" / name / "ssh_config"
-            config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            # Shenko addresses the VM by its name.
-            config.write_text(re.sub(r"\AHost .*", f"Host {name}", out), encoding="utf-8")
-            config.chmod(0o600)
+                try:
+                    subprocess.run(
+                        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "shenko", "-f", str(key)],
+                        check=True, capture_output=True, timeout=20,
+                    )
+                except (OSError, subprocess.SubprocessError) as exc:
+                    raise HbxError(f"no SSH key could be made: {exc}") from exc
+        self.hbx.ask("ssh", "key", "add", box, "--key", f"{key}.pub")
+        code, out, err = self.hbx.run("ssh", "config", box, "--identity", str(key), "--write")
+        if code or not out.startswith("Host "):
+            raise self.hbx.refusal(code, "", err)
+        for folder in (config.parent.parent, config.parent):
+            folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # Shenko addresses the VM by its name.
+        config.write_text(re.sub(r"\AHost .*", f"Host {name}", out), encoding="utf-8")
+        config.chmod(0o600)
+        self.publish()
         return config
 
     def shared(self, path: str) -> Path:
@@ -307,16 +433,21 @@ class Machines:
         return found
 
     def over_ssh(self, name: str, command: str, stdin: bytes = b"") -> bytes:
-        config = self.data / "ssh" / name / "ssh_config"
+        config = self.ssh_path(name, self.box(name))
         if not config.is_file():
             config = self.ssh_config(name)
-        with subprocess.Popen(
-            ["ssh", "-F", str(config), "-T", "-o", "BatchMode=yes", "--", name, command],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        ) as ssh:
+        limit = self.hbx.left(MANAGE_SECONDS)
+        try:
+            started = subprocess.Popen(
+                ["ssh", "-F", str(config), "-T", "-o", "BatchMode=yes", "--", name, command],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+        except OSError as exc:
+            raise HbxError(f"ssh cannot be started: {exc}") from exc
+        with started as ssh:
             said: list[bytes] = []
             threading.Thread(target=lambda: said.append(ssh.stderr.read()), daemon=True).start()
-            timer = threading.Timer(READY_SECONDS, ssh.kill)
+            timer = threading.Timer(limit, ssh.kill)
             timer.start()
             sender = threading.Thread(target=self._send_all, args=(ssh, stdin), daemon=True)
             sender.start()
@@ -324,7 +455,7 @@ class Machines:
                 out = ssh.stdout.read(COPY_BYTES + 1)
                 if len(out) > COPY_BYTES:
                     ssh.kill()
-                    raise HbxError(f"more than {COPY_BYTES >> 20} MiB; copy a smaller part")
+                    raise too_large()
                 code = ssh.wait()
             finally:
                 timer.cancel()
@@ -344,11 +475,20 @@ class Machines:
         source = self.shared(asked.get("path", ""))
         if not source.exists():
             raise HbxError(f"{asked['path']} does not exist", "not_found")
-        packed = io.BytesIO()
-        with tarfile.open(fileobj=packed, mode="w:gz") as archive:
-            archive.add(source, arcname=source.name)
-        if packed.tell() > COPY_BYTES:
-            raise HbxError(f"more than {COPY_BYTES >> 20} MiB; copy a smaller part")
+        packed, size = Capped(), 0
+
+        def counted(member: tarfile.TarInfo) -> tarfile.TarInfo:
+            nonlocal size
+            size += member.size
+            if size > COPY_BYTES:
+                raise too_large()
+            return member
+
+        try:
+            with tarfile.open(fileobj=packed, mode="w:gz") as archive:
+                archive.add(source, arcname=source.name, filter=counted)
+        except (OSError, tarfile.TarError) as exc:
+            raise HbxError(f"{asked['path']} cannot be read: {exc}") from exc
         self.over_ssh(name, f"tar -xzf - -C {WORKSPACE}", packed.getvalue())
         return {"copied": f"{WORKSPACE}/{source.name}"}
 
@@ -360,12 +500,18 @@ class Machines:
         packed = self.over_ssh(name, f"tar -czf - -C {WORKSPACE} -- {quoted}")
         target = self.shared(SHARED)
         target.mkdir(parents=True, exist_ok=True)
-        with tarfile.open(fileobj=io.BytesIO(packed), mode="r:gz") as archive:
-            members = archive.getmembers()
-            if sum(member.size for member in members) > COPY_BYTES:
-                raise HbxError(f"more than {COPY_BYTES >> 20} MiB; copy a smaller part")
-            # What a VM sends is not trusted: no links out, no devices, no odd modes.
-            archive.extractall(target, members, filter="data")
+        try:
+            with tarfile.open(fileobj=io.BytesIO(packed), mode="r:gz") as archive:
+                members, size = [], 0
+                for member in archive:
+                    size += member.size
+                    if size > COPY_BYTES:
+                        raise too_large()
+                    members.append(member)
+                # What a VM sends is not trusted: no links out, no devices, no odd modes.
+                archive.extractall(target, members, filter="data")
+        except (OSError, EOFError, tarfile.TarError) as exc:
+            raise HbxError(f"what the VM sent cannot be unpacked here: {exc}") from exc
         return {"copied": f"{SHARED}/{source.relative_to(WORKSPACE)}"}
 
     # Commands.
@@ -425,8 +571,7 @@ class Machines:
     def shutdown(self) -> None:
         for session in list(self.terminals.sessions.values()):
             session.process.kill()
-        for process, _ in list(self.forwards.values()):
-            process.terminate()
+        self.close_forwards(lambda _one: True)
 
 
 def whole_object(raw: bytes) -> dict[str, Any] | None:
@@ -510,17 +655,36 @@ TOOLS = {
 }
 
 
+# Shenko records these as things done outside it.
+CHANGES = {"microvm_manage", "microvm_exec", "microvm_pty"}
+
+
+def uncertain(name: str, asked: dict[str, Any], answer: dict[str, Any]) -> bool:
+    """Whether nobody knows what a call did. Shenko must then not record a result."""
+    if name not in CHANGES:
+        return False
+    ended = answer.get("ended")
+    if name == "microvm_pty":
+        # A session that is told to stop has no result of its own to miss.
+        ended = asked["action"] != "stop" and isinstance(ended, dict) and ended["state"]
+    return "unknown" in (answer.get("code"), ended)
+
+
 def call(machines: Machines, name: str, asked: dict[str, Any]) -> dict[str, Any]:
     try:
+        machines.follow_settings()
         answer, failed = TOOLS[name](machines, asked), False
     except HbxError as exc:
         answer, failed = {"error": str(exc)[:900], "code": exc.code}, True
         if exc.answer:
             answer["operation"] = exc.answer
     except Exception as exc:
-        answer, failed = {"error": f"{type(exc).__name__}: {exc}"[:900], "code": "failed"}, True
+        answer, failed = {"error": f"{type(exc).__name__}: {exc}"[:900], "code": "unknown" if name in CHANGES else "failed"}, True
+    unknown = uncertain(name, asked, answer)
+    if unknown:
+        answer["outcome"] = "unknown"
     result = {"content": [{"type": "text", "text": json.dumps(answer, ensure_ascii=False)}], "isError": failed}
-    if name == "page" and not failed:
+    if unknown or (name == "page" and not failed):
         result["structuredContent"] = answer
     return result
 

@@ -39,6 +39,9 @@ def call(id, args):
         with open(args["source"], "rb") as file: result["content"][0]["text"] = file.read().decode()
         result["content"] += [{"type": "image", "mimeType": "image/png", "data": "AAEC", "_meta": {"shenko/seconds": at}} for at in (0.5, 1.5)]
     if do == "structured": result["structuredContent"] = {"rows": [1, 2]}
+    if do == "unsure":
+        answer = {"error": "still pending", "operation": {"id": "op-1"}, "outcome": "unknown"}
+        result = {"content": [{"type": "text", "text": json.dumps(answer)}], "structuredContent": answer, "isError": True}
     send({"result": result, "id": id})
 for line in sys.stdin:
     message = json.loads(line)
@@ -187,6 +190,11 @@ async fn one_lost_answer_ends_only_its_own_call() -> Result<()> {
     let (lost, other) = (lost?, other?);
     ensure!(lost.outcome == "unknown" && text(&lost).contains("did not answer within 2 seconds"), "{lost:?}");
     ensure!(other.outcome == "succeeded" && text(&other).contains("1.0 "), "{other:?}");
+    // A plugin that answers but does not know what it did: no result either.
+    let unsure = host.call("fixture.write", 1, "unsure").await?;
+    let settled = host.store.external_operation(unsure.operation_id)?;
+    ensure!(unsure.outcome == "unknown" && text(&unsure).matches("op-1").count() == 1, "{unsure:?}");
+    ensure!(settled.effect_status == EffectStatus::Unknown && settled.outcome.is_none(), "{settled:?}");
     // An answer beyond the frame limit ends its call at once and says why.
     let started = Instant::now();
     let huge = host.call("fixture.read", 1, "huge").await?;

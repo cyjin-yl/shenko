@@ -10,8 +10,10 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1] / "microvm"
 sys.path.insert(0, str(PLUGIN_DIR))
@@ -24,7 +26,10 @@ home = os.environ["HOME"]
 args = [a for a in sys.argv[1:] if a != "--json"]
 assert args[0] == "--config"
 args = args[2:]
-with open(home + "/calls", "a") as calls:
+root = os.path.dirname(home)
+told = json.load(open(root + "/told")) if os.path.exists(root + "/told") else {}
+box = told.get("id", "sbx-1")
+with open(root + "/calls", "a") as calls:
     calls.write(json.dumps(args) + "\\n")
 def refuse(code, message, exit_code):
     print(json.dumps({"error": {"code": code, "message": message}}), file=sys.stderr)
@@ -32,9 +37,11 @@ def refuse(code, message, exit_code):
 def b64(raw):
     return base64.b64encode(raw).decode()
 verb = args[0]
-if verb == "catalog":
+if verb in told.get("refused", []):
+    refuse("conflict", "the node said no", 5)
+elif verb == "catalog":
     print(json.dumps({"nodes": [{"id": "n1", "name": "studio", "capabilities": []}], "operations": [], "storage": [],
-        "sandboxes": [{"id": "sbx-1", "name": "dev", "node_id": "n1", "observed": "running", "desired": "running",
+        "sandboxes": [] if told.get("empty") else [{"id": box, "name": "dev", "node_id": "n1", "observed": "running", "desired": "running",
                        "readiness": "ready", "resources": {"vcpu": 2, "memory_mib": 2048, "disk_gib": 4}}]}, indent=2))
 elif verb == "create":
     if args[1] == "slow":
@@ -42,16 +49,24 @@ elif verb == "create":
         print("sandbox sbx-9: starting VM", file=sys.stderr)
         refuse("runtime_error", "operation op-1 still pending: context deadline exceeded", 1)
     print(json.dumps({"id": "op-2", "state": "succeeded"}))
+elif verb in ("start", "stop", "delete"):
+    print(json.dumps({"id": "op-3", "state": "succeeded"}))
 elif verb == "exec":
+    if args[-1] == "lose it":
+        print(json.dumps({"stdout": "", "stderr": "", "exit_code": 0, "state": "unknown", "error": "node lost"}))
+        sys.exit(1)
     ran = subprocess.run(args[args.index("--") + 1:], input=sys.stdin.buffer.read() if "--stdin" in args else b"", capture_output=True)
     print(json.dumps({"stdout": b64(ran.stdout), "stderr": b64(ran.stderr), "exit_code": ran.returncode, "state": "completed"}))
     sys.exit(ran.returncode)
 elif verb == "port-forward":
-    print(json.dumps({"sandbox": "sbx-1", "forwards": [{"sandbox": "sbx-1", "listen": "127.0.0.1:45678", "remote_port": 8000}]}, indent=2), flush=True)
+    print(json.dumps({"sandbox": box, "forwards": [{"sandbox": box, "listen": "127.0.0.1:45678", "remote_port": 8000}]}, indent=2), flush=True)
     sys.stdin.read()
 elif verb == "terminal":
     shell = subprocess.Popen(["bash"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     asked = json.loads(sys.stdin.readline())
+    if b"garbage" in base64.b64decode(asked["data"]):
+        print('{"type": "output", "da', flush=True)
+        sys.stdin.read()
     shell.stdin.write(base64.b64decode(asked["data"])); shell.stdin.flush()
     typed = json.loads(sys.stdin.readline())
     out, _ = shell.communicate(base64.b64decode(typed["data"]))
@@ -60,7 +75,7 @@ elif verb == "terminal":
 elif args[:3] == ["ssh", "key", "add"]:
     print("{}")
 elif args[:2] == ["ssh", "config"]:
-    print("Host hbx-sbx-1\\n    User sbx")
+    print("Host hbx-" + box + "\\n    ProxyCommand hbx --config " + sys.argv[2])
 else:
     refuse("auth", "token expired", 3)
 ''' % sys.executable
@@ -84,8 +99,17 @@ class MicroVmPluginTests(unittest.TestCase):
         self.settings(control_url="https://vm.example.test", release=self.release)
         self.machines = server.Machines(self.data)
         self.addCleanup(self.machines.shutdown)
-        self.machines.hbx.client.parent.mkdir()
+        self.sign_in()
+
+    def sign_in(self) -> None:
+        self.machines.hbx.client.parent.mkdir(parents=True)
         self.machines.hbx.client.write_text("{}")
+
+    def tell(self, **told: object) -> None:
+        (self.machines.hbx.root / "told").write_text(json.dumps(told))
+
+    def mounts(self) -> dict:
+        return json.loads((self.data / "mounts.json").read_text())["vms"]
 
     def settings(self, **values: object) -> None:
         (self.data / "config.json").write_text(json.dumps(values))
@@ -95,7 +119,7 @@ class MicroVmPluginTests(unittest.TestCase):
         return result["isError"], json.loads(result["content"][0]["text"])
 
     def calls(self) -> list[list[str]]:
-        path = self.machines.hbx.home / "calls"
+        path = self.machines.hbx.root / "calls"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
     def test_nothing_is_called_or_downloaded_without_an_address_or_a_matching_checksum(self) -> None:
@@ -108,7 +132,7 @@ class MicroVmPluginTests(unittest.TestCase):
         wrong = {**self.release, "sha256": dict.fromkeys(self.release["sha256"], "0" * 64)}
         self.settings(control_url="https://vm.example.test", release=wrong)
         self.assertIn("nothing was installed", self.call("microvm_exec", name="dev", command="id")[1]["error"])
-        self.assertEqual(sorted(p.name for p in self.machines.hbx.home.iterdir()), [".hbx", ".ssh"])
+        self.assertEqual([p.name for p in self.machines.hbx.root.iterdir() if p.is_file()], [])
 
     def test_a_command_keeps_its_own_exit_code_and_input(self) -> None:
         failed, answer = self.call("microvm_exec", name="dev", command="cat; echo no >&2; exit 4", stdin="你好")
@@ -116,26 +140,100 @@ class MicroVmPluginTests(unittest.TestCase):
         self.assertEqual((answer["ended"], answer["exit_code"]), ("exited", 4))
         self.assertEqual((answer["stdout"], answer["stderr"]), ("你好", "no\n"))
 
-    def test_a_pending_creation_is_unknown_and_names_its_operation(self) -> None:
+    def test_what_nobody_knows_is_not_reported_as_a_result(self) -> None:
         failed, answer = self.call("microvm_manage", action="create", name="slow")
         self.assertTrue(failed)
         self.assertEqual((answer["code"], answer["operation"]["id"]), ("unknown", "op-1"))
         self.assertEqual([call[0] for call in self.calls()], ["create"])
         self.assertIn("offline", self.calls()[0])
+        for tool, asked in (
+            ("microvm_manage", {"action": "create", "name": "slow"}), ("microvm_exec", {"name": "dev", "command": "lose it"}),
+        ):
+            said = server.call(self.machines, tool, asked)
+            self.assertEqual(said["structuredContent"]["outcome"], "unknown")
+            # Shenko shows the answer once when both forms are the same.
+            self.assertEqual(said["structuredContent"], json.loads(said["content"][0]["text"]))
+        self.assertNotIn("structuredContent", server.call(self.machines, "microvm_exec", {"name": "dev", "command": "exit 1"}))
 
-    def test_a_vm_and_its_port_reach_shenko_through_vms_json(self) -> None:
-        self.call("microvm_exec", name="dev", command="true")
+    def test_a_vm_and_its_port_reach_shenko_through_mounts_json(self) -> None:
+        # What the plugin before this one kept about its own VMs stays as it was.
+        (self.data / "vms.json").write_text('{"vms": {"old": {"disk": "old.qcow2"}}}')
+        self.tell(empty=True)
+        self.assertEqual(self.call("microvm_status")[1]["vms"], [])
+        self.assertIn("old.qcow2", (self.data / "vms.json").read_text())
+        self.tell()
         failed, answer = self.call("microvm_manage", action="create", name="dev", snapshot_id="snap-1")
         self.assertFalse(failed, answer)
         self.assertIn("SSH keys", answer["isolation"])
         failed, answer = self.call("microvm_manage", action="forward", name="dev", port=8000)
         self.assertEqual((failed, answer["host_port"]), (False, 45678))
-        network = json.loads((self.data / "vms.json").read_text())["vms"]["dev"]["network"]
+        network = self.mounts()["dev"]["network"]
         self.assertEqual(network["forwarded_ports"], [{"host": "127.0.0.1", "guest_port": 8000, "host_port": 45678}])
         self.assertTrue(Path(network["ssh_config_path"]).read_text().startswith("Host dev\n"))
         self.assertIn("8000 → 45678", json.dumps(self.call("page", locale="en")[1], ensure_ascii=False))
-        self.call("microvm_manage", action="unforward", name="dev")
-        self.assertEqual(json.loads((self.data / "vms.json").read_text())["vms"]["dev"]["network"]["forwarded_ports"], [])
+
+    def test_a_port_is_published_exactly_while_it_is_open(self) -> None:
+        ports = lambda: [one["host_port"] for one in self.mounts()["dev"]["network"]["forwarded_ports"]]
+        self.call("microvm_manage", action="forward", name="dev", port=8000)
+        self.assertEqual(self.call("microvm_manage", action="forward", name="dev", port=8000, host_port=9)[1]["code"], "conflict")
+        self.tell(refused=["stop", "delete"])
+        for action in ("stop", "delete"):
+            self.assertTrue(self.call("microvm_manage", action=action, name="dev")[0])
+            self.assertEqual((ports(), self.machines.forwards[0].process.poll()), ([45678], None))
+        # The service can't be asked: the port is taken back all the same.
+        self.tell(refused=["catalog"])
+        failed, answer = self.call("microvm_manage", action="unforward", name="dev")
+        self.assertEqual((failed, ports()), (False, []))
+        self.assertIn("said no", answer["vms_note"])
+        self.tell()
+        self.call("microvm_manage", action="forward", name="dev", port=8000)
+        self.machines.forwards[0].process.kill()
+        for _ in range(100):
+            if not ports():
+                break
+            time.sleep(0.05)
+        self.assertEqual(ports(), [])
+
+    def test_nothing_leads_to_a_vm_of_before(self) -> None:
+        self.call("microvm_manage", action="start", name="dev")
+        first = self.mounts()["dev"]["network"]["ssh_config_path"]
+        # Another VM took the name.
+        self.tell(id="sbx-2")
+        self.call("microvm_status")
+        self.assertNotIn("ssh_config_path", self.mounts()["dev"]["network"])
+        self.call("microvm_manage", action="ssh", name="dev")
+        second = self.mounts()["dev"]["network"]["ssh_config_path"]
+        self.assertNotEqual(first, second)
+        # Another control plane: signed out there, and nothing of the first is left.
+        self.call("microvm_manage", action="forward", name="dev", port=8000)
+        open_port = self.machines.forwards[0].process
+        self.settings(control_url="https://other.example.test", release=self.release)
+        asked = len(self.calls())
+        self.assertEqual(self.call("microvm_exec", name="dev", command="id")[1]["code"], "sign_in")
+        self.assertEqual((self.mounts(), len(self.calls())), ({}, asked))
+        self.assertIsNotNone(open_port.poll())
+        self.sign_in()
+        self.call("microvm_manage", action="ssh", name="dev")
+        third = Path(self.mounts()["dev"]["network"]["ssh_config_path"])
+        self.assertNotIn(str(third), (first, second))
+        self.assertIn(str(self.machines.hbx.client), third.read_text())
+
+    def test_a_start_that_worked_stays_done_when_what_follows_fails(self) -> None:
+        with mock.patch.object(server.subprocess, "run", side_effect=self.no_keygen(server.subprocess.run)):
+            failed, answer = self.call("microvm_manage", action="start", name="dev")
+        self.assertEqual((failed, answer["operation"]["id"]), (False, "op-3"))
+        self.assertIn("not set up", answer["ssh"])
+        with mock.patch.object(server, "MANAGE_SECONDS", 90):
+            self.assertEqual(self.call("microvm_manage", action="start", name="dev")[1]["code"], "try_later")
+        self.assertEqual([call[0] for call in self.calls()].count("start"), 1)
+
+    @staticmethod
+    def no_keygen(run):
+        def refused(line, *more, **named):
+            if line[0] == "ssh-keygen":
+                raise FileNotFoundError("ssh-keygen")
+            return run(line, *more, **named)
+        return refused
 
     def test_an_interactive_program_is_typed_into_and_read_by_position(self) -> None:
         _, begun = self.call("microvm_pty", action="start", name="dev", command="read x; echo got $x; exit 3", wait_ms=0)
@@ -146,6 +244,13 @@ class MicroVmPluginTests(unittest.TestCase):
         with session.changed:
             session.changed.wait_for(lambda: session.ended, 5)
         self.assertEqual(session.summary()["ended"], {"state": "completed", "exit_code": 3, "error": ""})
+        self.tell(refused=["terminal"])
+        _, begun = self.call("microvm_pty", action="start", name="dev", command="id", wait_ms=5000)
+        self.assertEqual((begun["ended"]["state"], begun.get("outcome")), ("refused", None))
+        self.tell()
+        # An answer that breaks off ends the session instead of keeping its place.
+        _, begun = self.call("microvm_pty", action="start", name="dev", command="garbage", wait_ms=5000)
+        self.assertEqual((begun["running"], begun["ended"]["state"], begun["outcome"]), (False, "unknown", "unknown"))
 
     def test_copying_stays_inside_the_shared_folder(self) -> None:
         shared = self.root / "home" / "vm-shared"
@@ -155,6 +260,11 @@ class MicroVmPluginTests(unittest.TestCase):
         for path in ("/home/secret", "/home/vm-shared/../secret", "/home/vm-shared/out/secret"):
             with self.assertRaises(hbx.HbxError, msg=path):
                 self.machines.shared(path)
+        (shared / "big").write_bytes(os.urandom(3000))
+        for limit, sent in ((1000, 0), (4000, 1)):
+            with mock.patch.object(server, "COPY_BYTES", limit), mock.patch.object(self.machines, "over_ssh") as over_ssh:
+                self.call("microvm_manage", action="copy_in", name="dev", path="/home/vm-shared/big")
+            self.assertEqual(over_ssh.call_count, sent)
         self.assertEqual(self.machines.shared("/home/vm-shared/a/b"), shared.resolve() / "a" / "b")
 
 

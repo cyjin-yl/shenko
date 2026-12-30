@@ -28,12 +28,16 @@ class Session:
         self.ended: dict[str, Any] | None = None
         self.changed = threading.Condition()
         self.process = hbx.start("terminal", vm, "--cols", str(cols), "--rows", str(rows))
-        threading.Thread(target=self._listen, daemon=True).start()
         self.complaint = b""
+        threading.Thread(target=self._listen, daemon=True).start()
         threading.Thread(target=self._complain, daemon=True).start()
         if command:
             # The shell is replaced, so the program's end is the session's end.
-            self.write(f"exec sh -c {shlex.quote(command)}\n".encode())
+            try:
+                self.write(f"exec sh -c {shlex.quote(command)}\n".encode())
+            except HbxError:
+                self.process.kill()
+                raise
 
     def _complain(self) -> None:
         for line in self.process.stderr:
@@ -41,27 +45,40 @@ class Session:
 
     def _listen(self) -> None:
         ended = {"state": "unknown", "exit_code": None, "error": "the connection ended without a result"}
-        for line in self.process.stdout:
-            message = json.loads(line)
-            if message["type"] == "exit":
-                ended = {
-                    "state": message.get("state") or "unknown",
-                    "exit_code": message.get("exit_code") if message.get("state") == "completed" else None,
-                    "error": message.get("error", ""),
-                }
-            elif message["type"] == "output":
-                with self.changed:
-                    self.output += base64.b64decode(message.get("data") or "")
-                    extra = max(0, len(self.output) - KEPT_BYTES)
-                    del self.output[:extra]
-                    self.dropped += extra
-                    self.changed.notify_all()
+        try:
+            for line in self.process.stdout:
+                ended = self._take(json.loads(line)) or ended
+        except Exception as exc:
+            ended = {"state": "unknown", "exit_code": None, "error": f"hbx sent something unreadable: {exc}"[:300]}
+            self.process.kill()
+        # Whatever happened, the session ends: its readers and its place are waiting.
         code = self.process.wait()
         with self.changed:
             if ended["state"] != "completed" and self.complaint:
-                ended["error"] = str(self.hbx.refusal(code, "", self.complaint.decode(errors="replace")))
+                said = self.hbx.refusal(code, "", self.complaint.decode(errors="replace"))
+                ended["error"] = str(said)
+                if said.code in ("sign_in", "not_found", "conflict") and not self.dropped + len(self.output):
+                    ended["state"] = "refused"  # Nothing was started.
             self.ended = ended
             self.changed.notify_all()
+
+    def _take(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        """Keep what was printed, or return how it ended."""
+        if message["type"] == "exit":
+            state = message.get("state") or "unknown"
+            return {
+                "state": state,
+                "exit_code": message.get("exit_code") if state == "completed" else None,
+                "error": message.get("error", ""),
+            }
+        if message["type"] == "output":
+            with self.changed:
+                self.output += base64.b64decode(message.get("data") or "")
+                extra = max(0, len(self.output) - KEPT_BYTES)
+                del self.output[:extra]
+                self.dropped += extra
+                self.changed.notify_all()
+        return None
 
     def _send(self, message: dict[str, Any]) -> None:
         try:
