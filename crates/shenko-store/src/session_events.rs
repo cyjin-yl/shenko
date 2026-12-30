@@ -132,11 +132,19 @@ impl Store {
         let limit = i64::try_from(limit)
             .map_err(|_| ShenkoError::other("session limit exceeds SQLite INTEGER"))?;
         let conn = self.ledger.conn.lock();
-        let mut stmt = conn.prepare_cached(
+        // A nullable-cursor OR prevents the composite index from seeking to
+        // session_id: repeated pages would rescan the already-read prefix.
+        // Keep both shapes explicit, including an unbounded first page.
+        let sql = if after.is_some() {
             "SELECT session_id, agent_id, started_at, data FROM raw_sessions
-             WHERE agent_id = ?1 AND (?2 IS NULL OR session_id > ?2)
-             ORDER BY session_id LIMIT ?3",
-        ).map_err(|e| ShenkoError::storage(e.to_string()))?;
+             WHERE agent_id = ?1 AND session_id > ?2
+             ORDER BY session_id LIMIT ?3"
+        } else {
+            "SELECT session_id, agent_id, started_at, data FROM raw_sessions
+             WHERE agent_id = ?1 ORDER BY session_id LIMIT ?3"
+        };
+        let mut stmt = conn.prepare_cached(sql)
+            .map_err(|e| ShenkoError::storage(e.to_string()))?;
         let rows = stmt.query_map(params![agent_id.to_string(), after.map(|id| id.to_string()), limit], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))
         }).map_err(|e| ShenkoError::storage(e.to_string()))?
@@ -556,3 +564,6 @@ fn filter_json(filter: &SessionEventFilter) -> Result<(String, String, i64), She
             .map_err(|_| ShenkoError::other("history limit exceeds SQLite INTEGER"))?,
     ))
 }
+
+#[cfg(test)]
+mod tests;
