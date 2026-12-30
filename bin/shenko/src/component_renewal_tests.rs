@@ -276,12 +276,15 @@ fn queued_permit_and_slow_commit_do_not_pay_the_wait_twice() -> Result<()> {
     assert!(busy.is::<shenko_node::NodeBusy>());
     let start = observed + Duration::from_secs(5);
     let queued = start + Duration::from_millis(250);
-    assert!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, start, queued, Some(&busy)) <= queued);
-    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, start, start, Some(&busy)), start + Duration::from_millis(100));
-    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, observed, observed + Duration::from_secs(3), None), start);
+    assert!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, start, queued, Some(&busy), SHARED_INTERVAL) <= queued);
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, start, start, Some(&busy), SHARED_INTERVAL), start + Duration::from_millis(100));
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, observed, observed + Duration::from_secs(3), None, SHARED_INTERVAL), start);
+    // A node with no other voter writes less often, and still before its presence is stale.
+    let alone = renewal_wake(observed, observed + UNHURRIED, observed, observed, None, ALONE_INTERVAL);
+    assert_eq!(alone - observed, Duration::from_secs(shenko_node::COMPONENT_PRESENCE_FRESH_SECS as u64) / 3);
     let deadline = observed + COMPONENT_RENEWAL_WINDOW;
     let late = deadline - Duration::from_millis(25);
-    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, late, late, Some(&busy)), deadline);
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, late, late, Some(&busy), SHARED_INTERVAL), deadline);
     Ok(())
 }
 
@@ -309,14 +312,14 @@ fn permit_then_reader_contention_preserves_a_retry_before_expiry() -> Result<()>
     // Only the clock inputs are synthetic. Feed both actual errors through
     // the same schedule without a sub-second constraint on the test machine.
     let start = deadline - Duration::from_millis(1200);
-    let attempt = renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, start, start + Duration::from_millis(80), Some(&busy));
+    let attempt = renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, start, start + Duration::from_millis(80), Some(&busy), SHARED_INTERVAL);
     let finished = attempt + Duration::from_millis(250);
-    let wake = renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, attempt, finished, Some(&blocked));
+    let wake = renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, attempt, finished, Some(&blocked), SHARED_INTERVAL);
     assert!(wake > finished && wake < deadline);
     let early = observed + Duration::from_secs(5);
-    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, early, early, Some(&blocked)), early + Duration::from_secs(1));
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, early, early, Some(&blocked), SHARED_INTERVAL), early + Duration::from_secs(1));
     let late = deadline - Duration::from_millis(25);
-    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, late, late, Some(&blocked)), deadline);
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, late, late, Some(&blocked), SHARED_INTERVAL), deadline);
     reader.execute_batch("ROLLBACK")?;
     assert_eq!(observation(&reader)?, before);
     node.refresh_component_runtime(id, None, deadline, |_| ())?;

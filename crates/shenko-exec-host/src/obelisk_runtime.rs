@@ -42,7 +42,9 @@ const KNOWN_PROVIDERS: &[&str] = &[
     "zcode",
 ];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ObeliskProvider {
     Codex,
@@ -109,7 +111,7 @@ pub struct ObeliskConfig {
     pub limits: ObeliskLimits,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ObeliskMessageCursor {
     pub timestamp: Option<String>,
@@ -126,19 +128,22 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ObeliskQuery {
     Script {
+        #[schemars(length(max = QUERY_MAX_BYTES), regex(pattern = r"\S"))]
         script: String,
     },
     Sessions {
         #[serde(default)]
         provider: Option<ObeliskProvider>,
         #[serde(default = "default_limit")]
+        #[schemars(range(min = 1, max = 100))]
         limit: usize,
     },
     Search {
+        #[schemars(length(min = 1, max = 4096))]
         query: String,
         #[serde(default)]
         provider: Option<ObeliskProvider>,
@@ -151,6 +156,7 @@ pub enum ObeliskQuery {
         #[serde(default)]
         before: Option<String>,
         #[serde(default = "default_limit")]
+        #[schemars(range(min = 1, max = 100))]
         limit: usize,
         #[serde(default)]
         include_inactive: bool,
@@ -162,6 +168,7 @@ pub enum ObeliskQuery {
         #[serde(default)]
         cursor: Option<ObeliskMessageCursor>,
         #[serde(default = "default_limit")]
+        #[schemars(range(min = 1, max = 100))]
         limit: usize,
         #[serde(default)]
         include_inactive: bool,
@@ -169,8 +176,10 @@ pub enum ObeliskQuery {
     RawPage {
         message_uuid: String,
         #[serde(default)]
+        #[schemars(range(max = 1_u64 << 52))]
         offset_utf16: usize,
         #[serde(default = "default_raw_limit")]
+        #[schemars(range(min = 1, max = 65536))]
         limit_utf16: usize,
         #[serde(default)]
         include_inactive: bool,
@@ -179,6 +188,7 @@ pub enum ObeliskQuery {
         #[serde(default)]
         after_path: Option<String>,
         #[serde(default = "default_limit")]
+        #[schemars(range(min = 1, max = 100))]
         limit: usize,
     },
 }
