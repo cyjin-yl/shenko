@@ -82,7 +82,9 @@ impl ContextPolicy for LiveCompactPolicy {
     }
 
     fn should_compact(&self, trigger: &TriggerInput<'_>) -> bool {
-        trigger.used_tokens as f32 > trigger.caps.max_context as f32 * self.config.trigger_ratio
+        // f32 在大窗口上无法区分相邻整数，"一半加一"会漏触发；比较用 f64 精确进行。
+        f64::from(trigger.used_tokens)
+            > f64::from(trigger.caps.max_context) * f64::from(self.config.trigger_ratio)
     }
 
     fn prepare(&self, input: &ContextInput<'_>) -> Result<PreparedWindow, PolicyError> {

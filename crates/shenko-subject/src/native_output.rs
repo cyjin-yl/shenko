@@ -335,8 +335,7 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                     .ok_or_else(|| format!("未知的渠道管理操作 {}", op.operation))?;
                 declared.validate_params(&op.params)
                     .map_err(|error| format!("操作 {} 的参数不符合要求：{error}", op.operation))?;
-                let target = handle.resolve_operation(declared, &op.params).map_err(|e| e.to_string())?
-                    .ok_or("渠道无法解析此操作的目标")?;
+                let target = handle.resolve_operation_checked(declared, &op.params)?;
                 if target.channel != *channel || target.account != *account { return Err("渠道返回了另一个账号或通道".into()); }
                 Ok(OutputAction::ChannelOp { target, operation: op.operation, params: op.params })
             } else {

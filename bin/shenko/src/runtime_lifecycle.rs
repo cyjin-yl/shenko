@@ -22,6 +22,7 @@ pub(crate) struct RuntimeState {
     /// Fully installed, recovered subject work crossed the host stop gate.
     /// Recovery-only UI availability does not establish this fact.
     pub(crate) incarnation_started: bool,
+    pub(crate) shutdown_gc: Option<(Arc<shenko_store::Store>, u64)>,
 }
 
 pub(crate) async fn run(
@@ -138,6 +139,16 @@ pub(crate) async fn run(
             },
         }
     };
+    // The full CAS scan holds a writer fence. Only use the quiet window
+    // after workers and renewal have joined, never on a recovery handoff.
+    if !rebuilding && result.is_ok() && let Some((store, minimum)) = state.shutdown_gc.take() {
+        match tokio::task::spawn_blocking(move || store.maintain_retired_objects(minimum)).await {
+            Ok(Ok(Some(report))) => tracing::info!(?report, "shutdown object GC completed"),
+            Ok(Ok(None)) => {}
+            Ok(Err(error)) => tracing::warn!(%error, "shutdown object GC skipped"),
+            Err(error) => tracing::warn!(%error, "shutdown object GC worker failed"),
+        }
+    }
     // Classify once, after cleanup can no longer replace a genuine storage
     // failure with an earlier authority-recovery wrapper.
     let result = match state.active_authority {
