@@ -81,6 +81,13 @@ estimated:
 
 | Phase | Measured boundary |
 | --- | --- |
+| `subject.step_start`, `subject.identity_and_hooks` | 刷新贡献、校验恢复状态，然后为计划中的步读取身份、封存钩子图并观察等待状态。 |
+| `subject.route`, `subject.attention_and_docket` | 路由、额度选择和能力探测，然后读取注意力与待对账事项。 |
+| `subject.resolve_cognition`, `subject.stage_inputs`, `subject.context_hooks` | 解析认知单元、暂存输入、收集上下文钩子贡献。 |
+| `subject.context_projection` | 同步构建上下文，包含 `subject.context_setup`、每轮 `subject.project_and_budget` 与必要时的 `subject.context_select`。 |
+| `subject.adopt_commit`, `subject.publish`, `subject.post_effect` | S1 成功后装入后继和回执、发布已提交输出、等待提交后钩子。 |
+| `subject.task_cancellations`, `subject.resource_policies`, `subject.interrupt_policy` | 步末分别处理取消、资源策略和中断观察。 |
+| `authority.held`, `authority.propose` | 查询节点已持有的摘要，然后提议控制值，必要时等待复制。 |
 | `native.claim`, `native.arm`, `native.dispatch_commit`, `native.t2` | The corresponding canonical Store call, including its nested preparation, admission and application. Native arm may atomically record its original dispatch marker. |
 | `canonical.prepare`, `subject.prepare_s1` | Frozen transition preparation, including predecessor capture. Existing prepared plans can return earlier. |
 | `control.predecessor` | Complete predecessor construction. |
@@ -97,6 +104,11 @@ estimated:
 | `canonical.admission`, `authority.order`, `authority.acquire` | Sealed action ordering and authority acquisition. |
 | `canonical.apply`, `subject.apply_s1` | Validation and application of an admitted transition. |
 | `materialize.rows` | Precondition checks, exact writes and postcondition checks as distinct nested phases. |
+
+`subject.step` 和跨 `await` 的 `Span` 各自是独立根。步首尾的根记录用同一
+`subject_id`、`operation_id` 和时间区间关联，恢复同一步时还要区分各次调用。
+同步 `Phase` 只把同线程栈内的工作计为子项。计算步内空白时，用各区间在该步内
+覆盖的并集，直接相加会重复计算。失去记录的部分仍然未知。
 
 The report lists every observed scope and groups complete pairs by phase
 within one process, with sample count and nearest-rank p50/p95/max. A single

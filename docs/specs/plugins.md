@@ -373,7 +373,8 @@ handler（在册者以 `PointMajorMismatch` 拒绝，必须先撤销），而已
 
 - **感官**是一种被动感知：渠道取回附件的字节后，宿主把对象编号作为 `source` 交给声明了该类型的工具，
   结果封存在附件的 `perceived` 里，与消息一起到达主体。这种工具必须没有效果，并接受存储对象。
-  一条消息的一个附件最多等 20 秒；没等到、失败或没有感官时，主体得到原件编号，可以自己打开。
+  一条消息的所有附件合计最多等 20 秒；预算用完后，后面的附件不再等，直接保留原件编号，主体可以自己打开。
+  没等到、失败或没有感官时同样如此。
   插件还没启动完时到达的消息也是这样。
 - **随包认知**是 awareness、perception 或 Skill 的 Markdown 单元，插件启用时装入同一个安装权威。
   已经装过的单元保留主体自己的版本和取舍，插件更新不改动它。它提供一种注意，不是命令。
@@ -1241,3 +1242,16 @@ Seed 可带 [§44.2](plugins.md#spec-44-2) 所列的若干小 awareness。其说
 - **音乐**用 `audio.notes` 写成音符：每行是开始秒数、同时响起的音名、时长，一次最多 60 秒。它用 Spotify 的 Basic Pitch 模型在本机计算。速度和调性不给猜测值：合成旋律上的自动猜测是错的，主体可以从音符自己判断。它不是感官，只在主体想知道音符时使用。
 - **程序不在包里**：ffmpeg、yt-dlp、语音识别、音符模型在首次使用时下载到 `SHENKO_PLUGIN_DATA`，核对 sha256。
 - **只连接公网地址**：直接下载时每次重定向都重新检查。
+
+<a id="oxr-plugin-20261227"></a>
+## 文档版面识别插件（2026-12-27）
+
+[`plugins/oxr`](../../plugins/oxr/plugin.json) 把一份 PDF/PNG/JPEG 交给一个独立部署的 SoMarkAI/OXR 服务或命令，按页读回文本与版式。内核与插件包里都没有识别引擎、Python 依赖或模型权重。
+
+- **工具合同是 `oxr.parse/v1`**（命令 `oxr-parse`），另有 `oxr.read/v1`、`oxr.jobs/v1`、`oxr.cancel/v1`、`oxr.status/v1`。`document` 命名空间属于 Shenko，插件不得占用，所以它不叫 `document.parse`。
+- **服务由部署配置，模型不选。** 设置来自环境变量 `OXR_TRANSPORT`、`OXR_MODE`、`OXR_ENDPOINT`、`OXR_API_KEY`、`OXR_MODEL`、`OXR_CLI`、`OXR_CLI_ARGS`、`OXR_REQUEST_TIMEOUT`、`OXR_POLL_TIMEOUT`、`OXR_POLL_INTERVAL`、`OXR_MAX_OPEN_JOBS`、`OXR_MAX_PAGES`、`OXR_MAX_SOURCE_BYTES`，或插件数据目录里的 `oxr.json`；环境变量优先，变量名必须列在 `run.env` 里才会传进插件进程。未绑定服务时 `oxr.parse` 返回 `state: "unavailable"`、`provider.missing` 与 `provider.guide`，`isError` 为 false，不发送、不伪造、不崩溃。
+- **输入是宿主为本次调用打开的文件路径。** 按文件头判定 PDF/PNG/JPEG 并计算 sha256；`pages`（如 `1-5,8`）只决定任务保留哪些页，服务端仍然解析整份文档。
+- **任务有界、可续、可取消。** 记录在 `SHENKO_PLUGIN_DATA/jobs/<job>.json`，状态为 `queued` / `running` / `succeeded` / `failed` / `cancelled` / `unknown`。同一份文档加同一页范围再次调用会续跑同一个任务，不会重复上传；只有显式 `fresh: true` 才重新上传。同时打开的任务数受 `OXR_MAX_OPEN_JOBS` 限制，超出时拒绝并说明原因。
+- **没看到结果就不重发。** 上传后没拿到任务号（超时、连接中断、5xx）记为 `unknown` 并带 `outcome: "unknown"`，不会自动重发。`oxr.cancel` 只停本地等待与回读，不声称停掉了服务端任务。
+- **每页都能指回原件。** `oxr.read` 按 `offset` / `limit` 分窗返回页号、文本、版式块（`order` / `type` / `text` / `format` / `bbox`）、页面尺寸与 `source_sha256`，`next_offset` 为 null 表示读完；单次回答有字节上限，页窗不会撑破它。
+- **纯标准库、离线可测。** 插件只用 Python 3 标准库；`plugins/tests/test_oxr.py` 用假命令 provider 覆盖未绑定、页范围、续跑、取消、unknown、任务上限与分窗回读，不需要真实服务。

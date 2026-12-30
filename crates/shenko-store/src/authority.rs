@@ -274,6 +274,25 @@ impl AuthorityReservation {
         }
         result
     }
+
+    /// Keep CAS publication custody while serializing/sealing a speculative S1
+    /// transition. Neither closure may run with a Store mutex or transaction
+    /// held: the normal acquisition path verifies the selected Store on resume.
+    pub(crate) fn seal_unordered_s1<T>(&mut self, ledger: &crate::ledger::Ledger,
+        seal: impl FnOnce() -> Result<T, ShenkoError>,
+    ) -> Result<T, ShenkoError> {
+        debug_assert!(self.admission.is_none() && self.grant.is_none() && !self.recovery);
+        self.guard = None;
+        self.permit = None;
+        let sealed = seal()?;
+        if let Some(provider) = &self.provider {
+            self.guard = Some(acquire_ordered(ledger, provider.as_ref(), None)?);
+        } else {
+            self.permit = ledger.acquire_installation(true)?;
+        }
+        Ok(sealed)
+    }
+
     pub(crate) fn admission(&self) -> Option<&CommitAdmission> {
         self.admission.as_ref()
     }

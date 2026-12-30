@@ -486,3 +486,89 @@ fn out_of_sync_fts_tail_is_detected_and_repaired() {
         1
     );
 }
+
+fn miss_in_place_updates(fx: &Fixture) {
+    {
+        let store = Store::open(fx.db.clone(), fx.cas.clone()).unwrap();
+        seed_store(
+            &store,
+            "BeforeMemory",
+            "MemoryTail",
+            "BeforeEvent",
+            "EventTail",
+        );
+    }
+    let conn = Connection::open(&fx.db).unwrap();
+    let tails = || -> (i64, i64) {
+        conn.query_row(
+            "SELECT (SELECT max(rowid) FROM memory_entries),
+                    (SELECT max(rowid) FROM session_events)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+    };
+    let before = tails();
+    conn.execute_batch(
+        r#"DROP TRIGGER memory_entries_au;
+           DROP TRIGGER session_events_fts_au;
+           UPDATE memory_entries SET content='AfterMemory' WHERE rowid=(SELECT min(rowid) FROM memory_entries);
+           UPDATE session_events SET data='{"text":"AfterEvent"}' WHERE seq=1;"#,
+    )
+    .unwrap();
+    assert_eq!(tails(), before);
+    assert_eq!(
+        fts_match_count(&conn, "memory_entries_fts", "BeforeMemory"),
+        1
+    );
+    assert_eq!(
+        fts_match_count(&conn, "session_events_fts", "BeforeEvent"),
+        1
+    );
+}
+
+fn assert_updates_repaired(fx: &Fixture) {
+    let _store = Store::open(fx.db.clone(), fx.cas.clone()).unwrap();
+    let conn = Connection::open(&fx.db).unwrap();
+    for (table, old, new) in [
+        ("memory_entries_fts", "BeforeMemory", "AfterMemory"),
+        ("session_events_fts", "BeforeEvent", "AfterEvent"),
+    ] {
+        assert_eq!(fts_match_count(&conn, table, new), 1, "{table}");
+        assert_eq!(fts_match_count(&conn, table, old), 0, "{table}");
+    }
+}
+
+#[test]
+fn missing_update_triggers_are_detected_with_unchanged_rowid_tails() {
+    let fx = fixture("missed-updates");
+    miss_in_place_updates(&fx);
+    assert_updates_repaired(&fx);
+}
+
+#[test]
+fn interrupted_repair_rolls_back_trigger_creation_before_reopen() {
+    let fx = fixture("interrupted-updates");
+    miss_in_place_updates(&fx);
+    {
+        let mut conn = Connection::open(&fx.db).unwrap();
+        // Fail the final marker upsert after each rebuild. FTS migrations are
+        // best effort, so run_migrations still succeeds.
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER interrupt_repair BEFORE INSERT ON fts_index_state
+             BEGIN SELECT RAISE(ABORT, 'interrupt repair'); END;",
+        )
+        .unwrap();
+        assert_eq!(rebuilds(&trace_run_migrations(&mut conn)), 2);
+        let restored: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type='trigger'
+                 AND name IN ('memory_entries_au', 'session_events_fts_au')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(restored, 0);
+    }
+    assert_updates_repaired(&fx);
+}

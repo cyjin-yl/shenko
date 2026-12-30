@@ -558,6 +558,13 @@ pub(crate) async fn start(
         // The host stop latch and this ownership transfer share one admission
         // boundary. A stop during installation cannot certify prior recovery.
         state.incarnation_started = true;
+        if let Ok(value) = std::env::var("SHENKO_SHUTDOWN_GC_MIN_STEPS") {
+            match value.parse::<u64>() {
+                Ok(0) => {}
+                Ok(minimum) => state.shutdown_gc = Some((Arc::clone(&store), minimum)),
+                Err(error) => tracing::warn!(%error, "invalid SHENKO_SHUTDOWN_GC_MIN_STEPS, skipping GC"),
+            }
+        }
         task
     });
     let started = subject_task.is_some();

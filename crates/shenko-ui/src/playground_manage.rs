@@ -329,6 +329,7 @@ impl PlaygroundManageHandler {
                     input
                         .source_revision
                         .context("rollback needs source_revision")?,
+                    None,
                 )?,
             ),
             "list" => None,

@@ -345,7 +345,11 @@ fn public_action_executes_wasi_and_reopen_replays_original_receipt() -> anyhow::
     let publish_b = json!({"revision": newer.revision, "request_id": "reader-publish-b", "manifest_digest": candidate_b});
     let (status, published_b) = http(&app, "POST", &publish_uri, serde_json::to_vec(&publish_b)?).await;
     assert_eq!(status, StatusCode::OK, "{published_b}");
-    let rollback_request = json!({"revision": record.revision, "request_id": "reader-rollback"});
+    let stale = json!({"revision": 1, "expected_revision": record.revision, "request_id": "stale-rollback"});
+    let before = pg.revisions(id)?;
+    assert_eq!(http(&app, "POST", &rollback_uri, serde_json::to_vec(&stale)?).await.0, StatusCode::CONFLICT);
+    assert_eq!(pg.revisions(id)?, before);
+    let rollback_request = json!({"revision": record.revision, "expected_revision": newer.revision, "request_id": "reader-rollback"});
     let (status, rolled_back) = http(&app, "POST", &rollback_uri, serde_json::to_vec(&rollback_request)?).await;
     assert_eq!(status, StatusCode::OK, "{rolled_back}");
     pg.put(id, "newer after rollback".into(), "text/plain".into(), b"keep this draft")?;
@@ -379,6 +383,9 @@ fn public_action_executes_wasi_and_reopen_replays_original_receipt() -> anyhow::
     let mut changed_publish = publish_a;
     changed_publish["manifest_digest"] = candidate_b;
     assert_eq!(http(&app, "POST", &publish_uri, serde_json::to_vec(&changed_publish)?).await.0, StatusCode::CONFLICT);
+    let mut changed_rollback = rollback_request.clone();
+    changed_rollback["expected_revision"] = json!(record.revision);
+    assert_eq!(http(&app, "POST", &rollback_uri, serde_json::to_vec(&changed_rollback)?).await.0, StatusCode::CONFLICT);
     let mut changed_rollback = rollback_request;
     changed_rollback["revision"] = json!(newer.revision);
     assert_eq!(http(&app, "POST", &rollback_uri, serde_json::to_vec(&changed_rollback)?).await.0, StatusCode::CONFLICT);

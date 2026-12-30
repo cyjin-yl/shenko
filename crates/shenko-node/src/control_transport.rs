@@ -28,6 +28,12 @@ const OBJECT_DIGEST_PAGE_SIZE: usize = 2048;
 /// small chunk: the renewal waits for one bounded chunk and commits before
 /// the next chunk starts.
 const HELD_DIGEST_CHUNK: usize = 16;
+
+fn held_digest_sql(count: usize) -> String {
+    let placeholders = vec!["?"; count].join(",");
+    format!("SELECT digest FROM objects WHERE digest IN ({placeholders})")
+}
+
 pub(crate) const CONTROL_TRANSPORT_SCHEMA: &str = "
 CREATE TABLE node_control_admission_keys(conflict_key TEXT PRIMARY KEY,idx INTEGER NOT NULL);
 CREATE UNIQUE INDEX node_control_admission_index ON node_control_admissions(idx);
@@ -480,14 +486,10 @@ impl Node {
         unseen.sort_unstable();
         let mut found = Vec::new();
         for page in unseen.chunks(HELD_DIGEST_CHUNK) {
-            let placeholders = vec!["?"; page.len()].join(",");
-            let mut statement = self.conn.prepare(&format!(
-                "SELECT digest FROM objects WHERE digest IN ({placeholders})"
-            ))?;
-            let names: Vec<&str> = page.iter().map(|digest| digest.0.as_str()).collect();
-            let params: Vec<&dyn rusqlite::ToSql> =
-                names.iter().map(|name| name as &dyn rusqlite::ToSql).collect();
-            let rows = statement.query_map(params.as_slice(), |row| row.get::<_, String>(0))?;
+            // Reuse the compiled query, never the cursor or its read lock.
+            let mut statement = self.conn.prepare_cached(&held_digest_sql(page.len()))?;
+            let names = page.iter().map(|digest| digest.0.as_str());
+            let rows = statement.query_map(rusqlite::params_from_iter(names), |row| row.get::<_, String>(0))?;
             for digest in rows { found.push(Digest(digest?)); }
         }
         self.seen.remember_held(found.iter().cloned());
@@ -538,6 +540,10 @@ impl Node {
         let Some(object) = Self::control_object_position(conn, &reference.digest)? else {
             return Ok(false);
         };
+        Self::control_marker_at(conn, reference, object)
+    }
+
+    fn control_marker_at(conn: &Connection, reference: &ObjectRef, object: i64) -> Result<bool> {
         // The digest keeps a renumbered object from borrowing another marker.
         let mut bytes: Option<u64> = conn
             .query_row(
@@ -589,13 +595,12 @@ impl Node {
         seen: &ControlObjectMemory,
     ) -> Result<Vec<ObjectRef>> {
         let mut verified = Vec::new();
-        let mut pending = vec![(root.clone(), false)];
+        // 整次遍历在同一事务中，objects 只追加。把首次查得的行号留到子树验证完毕。
+        let mut pending = vec![(root.clone(), None::<i64>)];
         let mut visiting = BTreeSet::new();
         while let Some((reference, finish)) = pending.pop() {
             let key = (reference.digest.clone(), reference.media_type.clone());
-            if finish {
-                let object = Self::control_object_position(tx, &reference.digest)?
-                    .context("verified control object lost its position")?;
+            if let Some(object) = finish {
                 tx.execute("INSERT OR REPLACE INTO node_control_closures(object,media_type,digest,bytes) VALUES(?1,?2,?3,?4)",
                     params![object,reference.media_type,reference.digest.0,i64::try_from(reference.bytes)?])?;
                 visiting.remove(&key);
@@ -605,7 +610,9 @@ impl Node {
             if seen.closure_seen(&reference)? {
                 continue;
             }
-            if Self::control_closure_present_conn(tx, &reference)? {
+            let object = Self::control_object_position(tx, &reference.digest)?
+                .with_context(|| format!("control admission object missing: {}", reference.digest))?;
+            if Self::control_marker_at(tx, &reference, object)? {
                 verified.push(reference);
                 continue;
             }
@@ -615,8 +622,8 @@ impl Node {
             );
             let bytes: Vec<u8> = tx
                 .query_row(
-                    "SELECT bytes FROM objects WHERE digest=?1",
-                    [&reference.digest.0],
+                    "SELECT bytes FROM objects WHERE rowid=?1",
+                    [object],
                     |row| row.get(0),
                 )
                 .with_context(|| {
@@ -631,8 +638,8 @@ impl Node {
             {
                 collect_admission_references(&serde_json::from_slice(&bytes)?, &mut children);
             }
-            pending.push((reference, true));
-            pending.extend(children.into_iter().map(|reference| (reference, false)));
+            pending.push((reference, Some(object)));
+            pending.extend(children.into_iter().map(|reference| (reference, None)));
         }
         Ok(verified)
     }
@@ -1454,8 +1461,8 @@ mod admission_object_tests {
                 } if callback_selects.load(std::sync::atomic::Ordering::Relaxed) == 2
                     && callback_commits.load(std::sync::atomic::Ordering::Relaxed) == 0 =>
                 {
-                    // Preparing the second chunk statement happens only after
-                    // the first chunk finished and its statement was dropped.
+                    // The short tail is prepared after all full chunks have
+                    // returned their statement to the cache.
                     let writer = callback_writer.lock().unwrap().take().unwrap();
                     writer
                         .execute_batch(
@@ -1473,10 +1480,13 @@ mod admission_object_tests {
 
         let actual = node.held_object_digests(&digests).unwrap();
         assert_eq!(actual, expected);
-        assert!(
-            selects.load(std::sync::atomic::Ordering::Relaxed) >= 4,
-            "the probe never split into bounded chunks"
-        );
+        // SQLite authorizes on prepare. Three full pages share one compiled
+        // query and the four remaining digests use a second query.
+        assert_eq!(selects.load(std::sync::atomic::Ordering::Relaxed), 2);
+        for (size, runs) in [(HELD_DIGEST_CHUNK, 3), (4, 1)] {
+            let stmt = node.conn.prepare_cached(&held_digest_sql(size)).unwrap();
+            assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), runs);
+        }
         assert_eq!(commits.load(std::sync::atomic::Ordering::Relaxed), 1);
         let committed: String = node
             .conn

@@ -10,12 +10,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params, types::ValueRef};
 use serde::Serialize;
 
-use shenko_types::object::Digest;
-use shenko_types::subject::SubjectStep;
+use shenko_types::object::{Digest, ObjectRef};
+use shenko_types::subject::{StepDecision, SubjectStep, SubjectStepState};
 
 use crate::cas::DigestSearch;
 use crate::roots::CasWriteFence;
@@ -75,9 +75,44 @@ struct InputCandidate {
     step_id: String,
     branch_id: String,
     digest: Digest,
+    decision: Option<ObjectRef>,
 }
 
 impl Store {
+    /// Run at most once per clean shutdown, after subject and heartbeat teardown.
+    /// The watermark counts unretired old terminal steps on one branch. Zero disables GC.
+    pub fn maintain_retired_objects(&self, watermark: u64) -> Result<Option<ObjectGcReport>> {
+        if watermark == 0 { return Ok(None); }
+        let policy = ObjectGcPolicy { max_objects: 64, fence_wait_ms: 0, ..Default::default() };
+        let Some(conn) = self.ledger.conn.try_lock() else { return Ok(None); };
+        let due: bool = conn.query_row(
+            "WITH heads AS (SELECT branch_id, MAX(step_no) AS tip FROM subject_steps GROUP BY branch_id)
+             SELECT EXISTS(SELECT 1 FROM subject_steps s JOIN heads USING(branch_id)
+               WHERE s.state IN ('committed','retired') AND s.step_no <= tip - ?1
+                 AND json_extract(s.data,'$.input_plan_ref.digest') IS NOT NULL
+                 AND NOT EXISTS (SELECT 1 FROM subject_input_retirements r WHERE r.step_id=s.step_id)
+               GROUP BY branch_id HAVING COUNT(*) >= ?2)",
+            params![policy.retain_recent_steps, watermark], |row| row.get(0))?;
+        drop(conn);
+        if !due { return Ok(None); }
+        self.reclaim_retired_objects(&policy).map(Some)
+    }
+
+    /// A missing seal is historical only with a matching durable retirement.
+    pub fn input_plan_pruned(&self, step: &SubjectStep) -> Result<bool, shenko_types::error::ShenkoError> {
+        self.retired_seal_matches(step, step.input_plan_ref.as_ref())
+    }
+
+    pub(crate) fn retired_seal_matches(&self, step: &SubjectStep, seal: Option<&ObjectRef>) -> Result<bool, shenko_types::error::ShenkoError> {
+        if !matches!(step.state, SubjectStepState::Committed | SubjectStepState::Retired) { return Ok(false); }
+        self.ledger.conn.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM subject_input_retirements r JOIN subject_steps s USING(step_id,branch_id)
+              WHERE r.step_id=?1 AND r.branch_id=?2 AND s.state IN ('committed','retired')
+                AND r.digest=json_extract(s.data,'$.input_plan_ref.digest') AND (?3 IS NULL OR r.digest=?3))",
+            params![step.step_id.to_string(), step.branch_id.0.to_string(), seal.map(|p| &p.digest.0)],
+            |row| row.get(0)).map_err(crate::store::storage_error)
+    }
+
     /// Retire old terminal input plans and release their root objects in one
     /// bounded pass.  This is an explicit maintenance operation: callers can
     /// schedule it after a subject step or expose it through an operator CLI.
@@ -107,6 +142,15 @@ impl Store {
                     "SELECT step_id,branch_id,step_no,state,data
                        FROM subject_steps
                       WHERE state IN ('committed','retired')
+                        AND step_id NOT IN (SELECT step_id FROM subject_request_attempts
+                          WHERE state NOT IN ('terminal',json_quote('terminal')) OR json_extract(data,'$.state') IS NOT 'terminal'
+                             OR COALESCE(json_extract(data,'$.resolved_terminal.outcome.termination.kind'),
+                                         json_extract(data,'$.terminal.outcome.termination.kind'),'unknown') NOT IN ('provider_terminal','never_dispatched','transport_rejected'))
+                        AND step_id NOT IN (SELECT json_extract(data,'$.created_by_step_id') FROM tasks
+                          WHERE json_extract(data,'$.created_by_step_id') IS NOT NULL
+                            AND json_extract(data,'$.state.status') IS NOT 'terminal')
+                        AND step_id NOT IN (SELECT step_id FROM subject_intents WHERE state != 'settled'
+                          OR intent_id IN (SELECT operation_id FROM reconciliation_cases WHERE state != 'resolved'))
                       ORDER BY CASE WHEN EXISTS(
                           SELECT 1 FROM subject_input_retirements r
                            WHERE r.step_id=subject_steps.step_id
@@ -130,8 +174,11 @@ impl Store {
                         Ok(step) => step,
                         Err(_) => continue,
                     };
+                    if step.step_id.to_string() != step_id || step.branch_id.0.to_string() != branch_id
+                        || step.step_no != step_no || !matches!(step.state, SubjectStepState::Committed | SubjectStepState::Retired) { continue; }
                     let Some(input) = step.input_plan_ref else { continue; };
-                    candidates.push(InputCandidate { step_id, branch_id, digest: input.digest });
+                    if !self.cas.object_exists(&input.digest) { continue; }
+                    candidates.push(InputCandidate { step_id, branch_id, digest: input.digest, decision: step.decision_ref });
                     if candidates.len() >= policy.max_objects { break; }
                 }
             }
@@ -148,6 +195,10 @@ impl Store {
                         params![candidate.step_id, candidate.branch_id, candidate.digest.0,
                             seq, "terminal input plan outside recovery window"],
                     )?;
+                    ensure!(tx.query_row("SELECT EXISTS(SELECT 1 FROM subject_input_retirements
+                        WHERE step_id=?1 AND branch_id=?2 AND digest=?3)",
+                        params![candidate.step_id, candidate.branch_id, candidate.digest.0], |r| r.get::<_, bool>(0))?,
+                        "conflicting input retirement");
                 }
                 if inserted > 0 {
                     let ledger_id: String = tx.query_row(
@@ -186,9 +237,24 @@ impl Store {
         let own: HashSet<&Digest> = pending.iter().map(|candidate| &candidate.digest).collect();
         if !own.is_empty() {
             let wanted = DigestSearch::new(own.iter().copied());
+            let decisions: HashMap<_, _> = pending.iter().filter_map(|candidate|
+                candidate.decision.as_ref().map(|d| (&d.digest, *candidate))).collect();
             for object in self.cas.object_digests()? {
-                if own.contains(&object) { continue; }
-                self.cas.digest_matches(&object, &wanted, &mut cas_referenced)?;
+                if let Some(candidate) = decisions.get(&object) {
+                    let reference = candidate.decision.as_ref().context("missing decision")?;
+                    let bytes = self.obligation_object_bytes(reference)?;
+                    if !historical_seal(reference, &bytes).is_some_and(|(id, digest)|
+                        id == candidate.step_id && digest == candidate.digest)
+                    {
+                        wanted.find(&bytes, &mut cas_referenced);
+                    } else {
+                        let mut value: serde_json::Value = serde_json::from_slice(&bytes)?;
+                        value.as_object_mut().context("decision object")?.remove("input_plan_ref");
+                        wanted.find(&serde_json::to_vec(&value)?, &mut cas_referenced);
+                    }
+                } else {
+                    self.cas.digest_matches(&object, &wanted, &mut cas_referenced)?;
+                }
             }
         }
         let pinned = crate::roots::pinned_objects(&self.cas)?;
@@ -220,6 +286,20 @@ impl Store {
         }
         Ok(report)
     }
+}
+
+/// The step row independently roots S0 until retirement. A decision's copy
+/// records identity only, except when terminal obligation validation needs
+/// the actual snapshot. Unknown schemas and repeated references stay strong.
+pub(crate) fn historical_seal(reference: &ObjectRef, bytes: &[u8]) -> Option<(String, Digest)> {
+    if reference.codec.name != "StepDecision" || reference.store_namespace != "decisions" { return None; }
+    let decision: StepDecision = serde_json::from_slice(bytes).ok()?;
+    if !crate::channel::ADMITTED_DECISION_SCHEMA_VERSIONS.contains(&decision.schema_version)
+        || !crate::subject_state::obligation_requests(&decision).ok()?.is_empty()
+        || serde_json::to_vec(&decision).ok()? != bytes { return None; }
+    let digest = decision.input_plan_ref.digest;
+    let text = std::str::from_utf8(bytes).ok()?;
+    (text.matches(&digest.0).count() == 1).then(|| (decision.step_id.to_string(), digest))
 }
 
 const STEP_TABLES: [&str; 2] = ["subject_steps", "subject_request_attempts"];
@@ -269,7 +349,7 @@ fn directly_referenced(conn: &Connection, candidates: &[InputCandidate]) -> Resu
             // A step's own rows name its plan by definition; there only the
             // other fields of its record count.
             if let Some(own) = own && let Some(plan) = candidate_plans.get(own.as_str()) && found.contains(*plan) {
-                let mut value: serde_json::Value = serde_json::from_str(&row.get::<_, String>("data")?).unwrap_or_default();
+                let mut value: serde_json::Value = serde_json::from_str(&row.get::<_, String>("data")?)?;
                 if let Some(object) = value.as_object_mut() { object.remove("input_plan_ref"); }
                 found.clear();
                 wanted.find(&serde_json::to_vec(&value)?, &mut found);
@@ -313,7 +393,7 @@ mod tests {
         let candidate = InputCandidate {
             step_id: "retired".into(),
             branch_id: "branch".into(),
-            digest: digest.clone(),
+            digest: digest.clone(), decision: None,
         };
         let candidates = [candidate];
         assert!(directly_referenced(&conn, &candidates)?.is_empty());
@@ -335,7 +415,7 @@ mod tests {
              CREATE TABLE subject_request_attempts(step_id TEXT, data TEXT);",
         )?;
         let candidates: Vec<InputCandidate> = (0..64).map(|n| InputCandidate {
-            step_id: format!("step-{n}"), branch_id: "branch".into(),
+            step_id: format!("step-{n}"), branch_id: "branch".into(), decision: None,
             digest: Digest::blake3(format!("plan {n}").as_bytes()),
         }).collect();
         for candidate in &candidates {
@@ -365,9 +445,25 @@ mod tests {
     fn a_plan_named_by_a_ledger_row_survives_the_pass_that_retires_it() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let store = Store::open(dir.path().join("gc.db"), dir.path().join("cas"))?;
+        let plans = seed_plans(&store, 3)?;
+        store.ledger.conn.lock().execute(
+            "INSERT INTO memory_entries(entry_id,agent_id,kind,content) VALUES('carrier','a','note',?1)",
+            [serde_json::to_string(&serde_json::json!({"context_ref": plans[0]}))?],
+        )?;
+
+        let report = store.reclaim_retired_objects(&ObjectGcPolicy { retain_recent_steps: 1, ..Default::default() })?;
+
+        assert_eq!((report.candidates, report.retained_references, report.released), (2, 1, 1), "{report:?}");
+        assert!(store.cas.object_exists(&plans[0].digest), "a referenced plan was deleted");
+        assert!(!store.cas.object_exists(&plans[1].digest));
+        assert!(store.cas.object_exists(&plans[2].digest));
+        Ok(())
+    }
+
+    fn seed_plans(store: &Store, count: u64) -> Result<Vec<ObjectRef>> {
         let branch = shenko_types::ids::BranchId::new();
         let mut plans = Vec::new();
-        for step_no in 1..=3u64 {
+        for step_no in 1..=count {
             let plan = store.cas.seal_object(format!("plan {step_no}").as_bytes(), "application/json", "gc", "plan", 1)?.object;
             let step = SubjectStep {
                 step_id: shenko_types::ids::EntityId::new(), branch_id: branch.clone(), step_no,
@@ -388,17 +484,47 @@ mod tests {
             )?;
             plans.push(plan);
         }
-        store.ledger.conn.lock().execute(
-            "INSERT INTO memory_entries(entry_id,agent_id,kind,content) VALUES('carrier','a','note',?1)",
-            [serde_json::to_string(&serde_json::json!({"context_ref": plans[0]}))?],
-        )?;
+        Ok(plans)
+    }
 
+    #[test]
+    fn shutdown_watermark_yields_to_writers_and_caps_one_pass() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("gc.db"), dir.path().join("cas"))?;
+        let plans = seed_plans(&store, 130)?;
+        assert!(store.maintain_retired_objects(0)?.is_none());
+        assert!(store.maintain_retired_objects(67)?.is_none());
+        let writer = crate::roots::CasWriteLease::acquire(store.cas.base())?;
+        assert!(store.maintain_retired_objects(66).is_err());
+        drop(writer);
+        let report = store.maintain_retired_objects(66)?.context("maintenance due")?;
+        assert_eq!((report.candidates, report.released), (64, 64));
+        assert!(store.maintain_retired_objects(66)?.is_none());
+        assert!(plans[64..].iter().all(|plan| store.cas.object_exists(&plan.digest)));
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_dispatched_and_live_plans_are_never_retired() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("gc.db"), dir.path().join("cas"))?;
+        let plans = seed_plans(&store, 5)?;
+        {
+            let conn = store.ledger.conn.lock();
+            for (number, state, kind) in [(1, "terminal", "unknown"), (2, "dispatched", "unknown"),
+                (4, "terminal", "provider_terminal")] {
+                let data = serde_json::json!({"state": state, "terminal":{"outcome":{"termination":{"kind":kind}}}});
+                conn.execute("INSERT INTO subject_request_attempts SELECT step_id,'a',step_id,'attempt',NULL,
+                    json_quote(?2),'plan','payload','provider',?3,1,1 FROM subject_steps WHERE step_no=?1",
+                    params![number, state, data.to_string()])?;
+            }
+            conn.execute("UPDATE subject_steps SET state='awaiting_model',data=json_set(data,'$.state','awaiting_model') WHERE step_no=3", [])?;
+        }
         let report = store.reclaim_retired_objects(&ObjectGcPolicy { retain_recent_steps: 1, ..Default::default() })?;
-
-        assert_eq!((report.candidates, report.retained_references, report.released), (2, 1, 1), "{report:?}");
-        assert!(store.cas.object_exists(&plans[0].digest), "a referenced plan was deleted");
-        assert!(!store.cas.object_exists(&plans[1].digest));
-        assert!(store.cas.object_exists(&plans[2].digest));
+        assert_eq!((report.retired, report.released), (1, 1));
+        for (index, plan) in plans.iter().enumerate() {
+            assert_eq!(store.cas.object_exists(&plan.digest), index != 3);
+        }
         Ok(())
     }
 }
