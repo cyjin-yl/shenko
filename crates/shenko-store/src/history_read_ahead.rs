@@ -57,7 +57,7 @@ fn read(cas: &ContentStore, front: &Mutex<Front>, changed: &Condvar, cancelled: 
         state.reading += 1;
         drop(state);
         let (mut objects, mut hints) = (Vec::new(), Vec::new());
-        let read = if follow { scan(cas, &digest, &mut objects, &mut hints) } else { cas.read_stored_files(&digest) };
+        let read = if follow { scan(cas, &digest, &mut objects, &mut hints, cancelled) } else { cas.read_stored_files(&digest, cancelled) };
         // Most bare digests name no object. Looking for them reads directories.
         hints.retain(|hint| matches!(cas.object_len(hint), Ok(Some(_))));
         state = front.lock();
@@ -70,8 +70,23 @@ fn read(cas: &ContentStore, front: &Mutex<Front>, changed: &Condvar, cancelled: 
     changed.notify_all();
 }
 
-fn scan(cas: &ContentStore, digest: &Digest, objects: &mut Vec<ObjectRef>, hints: &mut Vec<Digest>) -> std::io::Result<()> {
-    let mut file = cas.open_retained_object(digest)?;
+/// Fails at the next chunk once cancelled, so no large file delays a shutdown.
+pub(crate) struct Stoppable<'a, R> {
+    pub(crate) file: R,
+    pub(crate) cancelled: &'a dyn Fn() -> bool,
+}
+
+impl<R: std::io::Read> std::io::Read for Stoppable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if (self.cancelled)() { return Err(std::io::Error::other("read-ahead cancelled")); }
+        self.file.read(buf)
+    }
+}
+
+fn scan(cas: &ContentStore, digest: &Digest, objects: &mut Vec<ObjectRef>, hints: &mut Vec<Digest>,
+    cancelled: &dyn Fn() -> bool,
+) -> std::io::Result<()> {
+    let mut file = Stoppable { file: cas.open_retained_object(digest)?, cancelled };
     crate::cognition::collect_references_from_json_stream(std::io::BufReader::new(&mut file), objects, hints);
     std::io::copy(&mut file, &mut std::io::sink()).map(|_| ())
 }

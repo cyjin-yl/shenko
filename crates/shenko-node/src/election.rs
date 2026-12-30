@@ -656,6 +656,15 @@ pub(crate) fn get_state<T: for<'a> Deserialize<'a>>(
         .transpose()
 }
 
+/// The highest primary epoch in one exact control prefix. A hint: another
+/// prefix at that index makes the next campaign read everything again.
+#[derive(Serialize, Deserialize)]
+struct PrimaryEpochs {
+    through: crate::ControlFrontier,
+    max_epoch: u64,
+}
+const PRIMARY_EPOCHS: &str = "primary_epochs";
+
 fn sorted_unique(values: &[VoterId]) -> Vec<VoterId> {
     let set: BTreeSet<VoterId> = values.iter().copied().collect();
     set.into_iter().collect()
@@ -837,9 +846,15 @@ impl Node {
         let mut statement = conn.prepare_cached(
             "SELECT idx,data FROM node_control_log WHERE kind='primary' AND idx>?1 AND idx<=?2 ORDER BY idx LIMIT 1",
         )?;
+        // Every start campaigns. Read on from the last campaign's prefix, if
+        // this log still has it: each earlier record costs a disk seek.
+        let known = get_state::<PrimaryEpochs>(conn, PRIMARY_EPOCHS)?.filter(|known| known.through.index <= through
+            && Self::control_frontier_at(conn, known.through.index).is_ok_and(|now| now == known.through));
+        let (mut cursor, mut max) = match known {
+            Some(known) => (i64::try_from(known.through.index)?, known.max_epoch),
+            None => (0, 0),
+        };
         let through = i64::try_from(through)?;
-        let mut cursor = 0;
-        let mut max = 0u64;
         while let Some((index, raw)) = statement.query_row([cursor, through], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         }).optional()? {
@@ -2010,6 +2025,7 @@ impl Node {
             _ => {
                 ensure!(Self::last_log_position(&tx)?.0 == frontier.index, "control log exceeds committed prefix");
                 checkpoint()?;
+                set_state(&tx, PRIMARY_EPOCHS, &PrimaryEpochs { through: frontier, max_epoch })?;
                 Self::commit_primary(&tx, term, candidate, &config, &votes, max_epoch)?
             }
         };
@@ -3681,7 +3697,7 @@ mod tests {
         let mut replacement = None;
         let outcome = first.tally_with_checkpoint(old, || {
             checks += 1;
-            // 第一次检查在扫描前，第二次在两条真实历史记录之间。
+            // 第一次检查在扫描前，第二次在读过一条真实历史记录之后。
             if checks == 2 {
                 other.refresh_component_runtime(runtime, None, observed + crate::COMPONENT_RENEWAL_WINDOW, |_| ())?;
                 replacement = Some(other.campaign()?.term);
@@ -3691,6 +3707,20 @@ mod tests {
         assert!(!outcome.elected);
         assert!(first.fencing_token()?.is_none());
         assert_eq!(other.tally(replacement.context("missing replacement campaign")?)?.claim.unwrap().epoch, 3);
+        let read = |node: &mut Node| -> Result<_> {
+            let term = node.campaign()?.term;
+            let mut checks = 0;
+            let epoch = node.tally_with_checkpoint(term, || { checks += 1; Ok(()) })?.claim.context("no claim")?.epoch;
+            Ok((epoch, checks - 2)) // One check before the scan, one after it.
+        };
+        assert_eq!(read(&mut other)?, (4, 1), "only the record since the last campaign");
+        let mut known: PrimaryEpochs = get_state(&other.conn, PRIMARY_EPOCHS)?.context("no hint")?;
+        known.through.digest = Digest::blake3(b"another branch");
+        known.max_epoch = 90;
+        let tx = other.conn.transaction()?;
+        set_state(&tx, PRIMARY_EPOCHS, &known)?;
+        tx.commit()?;
+        assert_eq!(read(&mut other)?, (5, 4), "a hint about another log is not believed");
         Ok(())
     }
 
