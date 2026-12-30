@@ -662,7 +662,7 @@ impl HistoryHandler {
         };
 
         let target = if let Some(eid) = event_id {
-            let Some(event) = self.store.branch_history_event(branch, eid)? else {
+            let Some(event) = self.store.resolve_branch_history_event(branch, eid)? else {
                 return Ok((
                     json!({
                         "schema_version": 1,
@@ -865,8 +865,13 @@ impl HistoryHandler {
             }
         };
 
+        let is_web_ui = target.conversation_id == "web_ui";
         let event_types: &[&str] = if include_outbound {
-            &["user", "tool_call"]
+            if is_web_ui {
+                &["user", "assistant"]
+            } else {
+                &["user", "tool_call"]
+            }
         } else {
             &["user"]
         };
@@ -885,6 +890,11 @@ impl HistoryHandler {
                     "user" => matches_conversation_user(&value, &target),
                     "tool_call" => {
                         include_outbound && matches_conversation_outbound(&self.store, &value, &target)
+                    }
+                    "assistant" => {
+                        include_outbound
+                            && is_web_ui
+                            && resolve_web_ui_outbound_text(&self.store, &event, &value).is_some()
                     }
                     _ => false,
                 };
@@ -1031,11 +1041,17 @@ impl HistoryHandler {
                         "mention_all": op_out.mention_all,
                         "text": preview,
                         "truncated": truncated,
+                        "attachments": op_out.attachments,
                         "delivery_status": delivery_status,
                     }));
                 } else {
                     let args = serde_json::from_str::<Value>(args_text).unwrap_or(Value::Null);
-                    let body = args["text"].as_str().unwrap_or(args_text);
+                    let attachments = extract_outbound_attachments(&args);
+                    let body = match args.get("text").and_then(Value::as_str) {
+                        Some(text) => text,
+                        None if args.is_object() => "",
+                        None => args_text,
+                    };
                     let (preview, truncated) = truncate_preview(body.trim(), MAX_PREVIEW_CHARS);
                     items.push(json!({
                         "seq": event.seq,
@@ -1048,9 +1064,26 @@ impl HistoryHandler {
                         "mention_all": args["mention_all"].as_bool().unwrap_or(false),
                         "text": preview,
                         "truncated": truncated,
+                        "attachments": attachments,
                         "delivery_status": delivery_status,
                     }));
                 }
+            } else if event.event_type == "assistant"
+                && let Some((step_id, body)) =
+                    resolve_web_ui_outbound_text(&self.store, event, value)
+            {
+                let (preview, truncated) = truncate_preview(body.trim(), MAX_PREVIEW_CHARS);
+                items.push(json!({
+                    "seq": event.seq,
+                    "event_id": event.event_id,
+                    "direction": "outbound",
+                    "source": "web_ui",
+                    "step_id": step_id,
+                    "created_at": created_at,
+                    "text": preview,
+                    "truncated": truncated,
+                    "delivery_status": "committed",
+                }));
             }
         }
 
@@ -1609,6 +1642,66 @@ struct ChannelOpOutbound {
     body: String,
     reply_to_message_id: Value,
     mention_all: bool,
+    attachments: Vec<Value>,
+}
+
+fn extract_outbound_attachments(obj: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(map) = obj.as_object() else {
+        return out;
+    };
+    for key in ["image", "video", "audio", "voice", "file", "media", "file_info"] {
+        if let Some(val) = map.get(key) {
+            let keep = match val {
+                Value::Null => false,
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Array(arr) => !arr.is_empty(),
+                Value::Object(m) => !m.is_empty(),
+                _ => true,
+            };
+            if keep {
+                out.push(json!({
+                    "kind": if key == "file_info" { "media" } else { key },
+                    "ref": val,
+                }));
+            }
+        }
+    }
+    if let Some(arr) = map.get("attachments").and_then(Value::as_array) {
+        for item in arr {
+            if !item.is_null() {
+                out.push(item.clone());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_web_ui_outbound_text(
+    store: &Store,
+    event: &shenko_store::StoredSessionEvent,
+    value: &Value,
+) -> Option<(Option<String>, String)> {
+    if let Some(step_str) = value.get("step_id").and_then(Value::as_str) {
+        let step_id = step_str.parse::<EntityId>().ok()?;
+        let branch_id = shenko_types::ids::BranchId(event.session_id.0);
+        let step = store.get_step(&branch_id, step_id).ok().flatten()?;
+        if step.state != shenko_types::subject::SubjectStepState::Committed {
+            return None;
+        }
+        let decision_ref = step.decision_ref.as_ref()?;
+        let mut budget = shenko_store::CasReadBudget { objects: 16, bytes: 2 * 1024 * 1024 };
+        let bytes = store.cas.read_budgeted(decision_ref, &mut budget).ok().flatten()?;
+        let decision = serde_json::from_slice::<shenko_types::subject::StepDecision>(&bytes).ok()?;
+        let text = decision.output.text.trim();
+        return (!text.is_empty()).then(|| (Some(step_str.to_owned()), text.to_owned()));
+    }
+    let text = value
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some((None, text.to_owned()))
 }
 
 fn is_channel_send_operation(operation: &str) -> bool {
@@ -1780,6 +1873,7 @@ fn resolve_channel_op_outbound(store: &Store, value: &Value) -> Option<ChannelOp
     }
     let params = args.get("params")?;
     let body = extract_channel_op_body(operation, params);
+    let attachments = extract_outbound_attachments(params);
     let reply_to_message_id = params
         .pointer("/message_reference/message_id")
         .or_else(|| params.get("reply_to"))
@@ -1813,6 +1907,7 @@ fn resolve_channel_op_outbound(store: &Store, value: &Value) -> Option<ChannelOp
             body,
             reply_to_message_id,
             mention_all,
+            attachments,
         });
     }
 
@@ -1844,6 +1939,7 @@ fn resolve_channel_op_outbound(store: &Store, value: &Value) -> Option<ChannelOp
         body,
         reply_to_message_id,
         mention_all,
+        attachments,
     })
 }
 
@@ -3814,7 +3910,153 @@ mod tests {
         assert_eq!(ambig_outcome, OperationOutcome::Failed);
         assert_eq!(ambig_res["error"]["code"], "ambiguous_conversation");
 
+        // 5) Resolving by inbox event_id (from staged subject_raw_inputs) finds the branch-visible conversation.
+        let inbox_only_id = EntityId::new();
+        let inbox_ev = shenko_types::inbox::InboxEvent {
+            event_id: inbox_only_id,
+            kind: shenko_types::inbox::InboxEventKind::Message,
+            source: "qqofficial".into(),
+            created_at: chrono::Utc::now(),
+            payload: json!({
+                "schema_version": 1,
+                "provider": "qq-official",
+                "account": "qq:90001",
+                "conversation": "GROUP_A",
+                "message_id": "M_INBOX_MAP",
+                "actor": { "platform_id": "U2", "display_name": "小李" },
+                "content": { "text": "按收件箱ID查会话" },
+                "reply_target": { "kind": "qqo-group", "id": "GROUP_A", "label": "群「GROUP_A」", "account": "qq:90001", "conversation": "GROUP_A", "shape": "group" }
+            }),
+        };
+        let (_, step_for_stage) = store.load_subject(agent)?;
+        let staged_rows = store.stage_subject_inputs(
+            &head,
+            &step_for_stage,
+            &[shenko_store::SubjectHistoryInput {
+                event_id: inbox_only_id,
+                event_type: "user".into(),
+                data: json!({ "v": 1, "text": "按收件箱ID查会话", "inbox_event": inbox_ev }),
+            }],
+        )?;
+        assert_ne!(staged_rows[0].event_id, inbox_only_id);
+        let by_inbox_frozen = handler.freeze(
+            json!({ "op": "conversation", "event_id": inbox_only_id, "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (by_inbox_res, by_inbox_out) = handler.query(&by_inbox_frozen)?;
+        assert_eq!(by_inbox_out, OperationOutcome::Succeeded, "{by_inbox_res}");
+        assert_eq!(by_inbox_res["conversation"]["conversation_id"], "GROUP_A");
+
+        // 6) Image-only and captioned outbound send_* calls preserve attachment descriptors.
+        let img_only_args = json!({ "audience": "qqo-group", "id": "GROUP_A", "text": "", "image": "/home/chart.png" });
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &json!({ "v": 1, "tool": tool_name, "call_id": "call-img-only", "text": img_only_args.to_string() }),
+        )?;
+        let img_cap_args = json!({ "audience": "qqo-group", "id": "GROUP_A", "text": "这是最新走势图", "image": "blake3:deadbeef" });
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &json!({ "v": 1, "tool": tool_name, "call_id": "call-img-cap", "text": img_cap_args.to_string() }),
+        )?;
+        let img_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_A", "account": "qq:90001", "include_outbound": true, "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (img_res, img_out) = handler.query(&img_frozen)?;
+        assert_eq!(img_out, OperationOutcome::Succeeded, "{img_res}");
+        let img_items = img_res["items"].as_array().unwrap();
+        let only_item = img_items.iter().find(|it| it["call_id"] == "call-img-only").expect("image-only outbound item");
+        assert_eq!(only_item["text"], "");
+        assert_eq!(only_item["attachments"][0]["kind"], "image");
+        assert_eq!(only_item["attachments"][0]["ref"], "/home/chart.png");
+        let cap_item = img_items.iter().find(|it| it["call_id"] == "call-img-cap").expect("captioned image outbound item");
+        assert_eq!(cap_item["text"], "这是最新走势图");
+        assert_eq!(cap_item["attachments"][0]["ref"], "blake3:deadbeef");
+
+        // 7) web_ui conversation includes committed visible assistant replies and skips retired/empty steps.
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "user",
+            &json!({ "v": 1, "text": "网页上的问题", "inbox_event": { "event_id": EntityId::new(), "source": "web_ui", "kind": "message", "payload": { "text": "网页上的问题" } } }),
+        )?;
+        let dummy_ref = store.cas.seal_object(b"{}", "application/json", "test", "raw", 1)?.object;
+        let web_decision = shenko_types::subject::StepDecision {
+            schema_version: 1,
+            step_id: step_for_stage.step_id,
+            output: shenko_types::output::ParsedOutput {
+                direct_input_ids: vec![],
+                schema_version: 1,
+                step_id: step_for_stage.step_id,
+                raw_ref: dummy_ref.clone(),
+                text: "这是提交到网页的可见答复".into(),
+                controls: vec![],
+            },
+            identity_intent: None,
+            input_plan_ref: dummy_ref,
+            model_result_ref: None,
+            applied_steering_refs: vec![],
+            event_dispositions: vec![],
+            delegated_task_intents: vec![],
+            child_dialogue_intents: vec![],
+            memory_intents: vec![],
+            policy_intents: vec![],
+            publication_intents: vec![],
+            pending_obligations: vec![],
+            unknown_acknowledgements: vec![],
+            attention_policy: None,
+            evidence_refs: vec![],
+            successor_step_id: EntityId::new(),
+        };
+        let decision_obj = store.cas.seal_object(
+            &serde_json::to_vec(&web_decision)?,
+            "application/json",
+            "test",
+            "StepDecision",
+            1,
+        )?.object;
+        let mut committed_step = step_for_stage.clone();
+        committed_step.state = shenko_types::subject::SubjectStepState::Committed;
+        committed_step.decision_ref = Some(decision_obj);
+        rusqlite::Connection::open(dir.join("shenko.db"))?.execute(
+            "UPDATE subject_steps SET state='committed', data=?1 WHERE step_id=?2",
+            rusqlite::params![serde_json::to_string(&committed_step)?, committed_step.step_id.to_string()],
+        )?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "assistant",
+            &json!({ "v": 1, "text": "raw unparsed", "step_id": committed_step.step_id.to_string() }),
+        )?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "assistant",
+            &json!({ "v": 1, "text": "不应泄露的未提交答复", "step_id": EntityId::new().to_string() }),
+        )?;
+        let web_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "web_ui", "include_outbound": true, "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (web_res, web_out) = handler.query(&web_frozen)?;
+        assert_eq!(web_out, OperationOutcome::Succeeded, "{web_res}");
+        let web_items = web_res["items"].as_array().unwrap();
+        assert_eq!(web_items.len(), 2, "web_ui must interleave inbound prompt and committed visible reply: {web_res}");
+        assert_eq!(web_items[0]["direction"], "inbound");
+        assert_eq!(web_items[0]["text"], "网页上的问题");
+        assert_eq!(web_items[1]["direction"], "outbound");
+        assert_eq!(web_items[1]["source"], "web_ui");
+        assert_eq!(web_items[1]["text"], "这是提交到网页的可见答复");
+
         let _ = std::fs::remove_dir_all(dir);
+        history_conversation_quote_author_uses_structured_metadata_not_body_text()?;
         Ok(())
     }
 
@@ -4013,10 +4255,10 @@ mod tests {
         assert_eq!(resumed_items[0]["text"], "4000条之前的旧消息");
 
         let _ = std::fs::remove_dir_all(dir);
+        history_conversation_includes_channel_op_sends_and_excludes_admin_ops()?;
         Ok(())
     }
 
-    #[test]
     fn history_conversation_quote_author_uses_structured_metadata_not_body_text() -> Result<()> {
         let (dir, store, agent, _, _) = crate::test_fixture::store_with_subject("history-quote-ref")?;
         let (head, _) = store.load_subject(agent)?;
@@ -4118,7 +4360,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
     fn history_conversation_includes_channel_op_sends_and_excludes_admin_ops() -> Result<()> {
         let (dir, store, agent, _, _) = crate::test_fixture::store_with_subject("history-op-send")?;
         let (head, step) = store.load_subject(agent)?;

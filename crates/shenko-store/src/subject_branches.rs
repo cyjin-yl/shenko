@@ -681,6 +681,60 @@ impl Store {
         Ok(event)
     }
 
+    /// Resolve an event on `branch` by either its raw-history `session_events.event_id`
+    /// or its inbox `subject_raw_inputs.source_event_id` mapping, enforcing branch visibility.
+    pub fn resolve_branch_history_event(
+        &self,
+        branch: EntityId,
+        event_id: EntityId,
+    ) -> Result<Option<StoredSessionEvent>, ShenkoError> {
+        if let Some(event) = self.branch_history_event(branch, event_id)? {
+            return Ok(Some(event));
+        }
+        let mut conn = self.ledger.conn.lock();
+        let tx = conn.transaction().map_err(storage_error)?;
+        let mut stmt = tx
+            .prepare(
+                "SELECT raw_event_id FROM subject_raw_inputs
+                  WHERE source_event_id=?1 ORDER BY commit_seq ASC",
+            )
+            .map_err(storage_error)?;
+        let raw_ids: Vec<String> = stmt
+            .query_map([event_id.to_string()], |row| row.get(0))
+            .map_err(storage_error)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(storage_error)?;
+        drop(stmt);
+        let mut resolved = None;
+        for raw_id in raw_ids {
+            let event = tx
+                .query_row(
+                    &format!(
+                        "SELECT {} FROM session_events WHERE event_id=?1",
+                        crate::session_events::COLUMNS
+                    ),
+                    [&raw_id],
+                    crate::session_events::row,
+                )
+                .optional()
+                .map_err(storage_error)?
+                .map(crate::session_events::parse_row)
+                .transpose()?;
+            if let Some(event) = event {
+                let visible = self
+                    .history_segments(&tx, branch, event.seq, event.seq)?
+                    .iter()
+                    .any(|(scope, _, _)| *scope == event.session_id);
+                if visible {
+                    resolved = Some(event);
+                    break;
+                }
+            }
+        }
+        tx.commit().map_err(storage_error)?;
+        Ok(resolved)
+    }
+
     /// Select only original call/result rows over the frozen ancestral prefix
     /// and this branch's suffix. The limit applies globally across segments;
     /// payloads and original evidence scopes remain uninterpreted and intact.
