@@ -381,7 +381,8 @@ impl StoreHistory {
                 index.calls.insert(item.at.seq, IndexedCall { scope, payload, item });
             }
             if index.unsaved.len() >= if rebuild && page.next_from.is_some() { REBUILD_BATCH } else { TAIL_BATCH } {
-                self.store.remember_finished_calls(OUTCOME_RULES, &std::mem::take(&mut index.unsaved));
+                // A busy store takes them with the next page.
+                if self.store.remember_finished_calls(OUTCOME_RULES, &index.unsaved) { index.unsaved.clear(); }
             }
             match page.next_from {
                 Some(next) => {

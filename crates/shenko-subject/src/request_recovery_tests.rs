@@ -1915,14 +1915,28 @@ async fn reasoning_only_reply_controls_are_evidence_not_actions() {
         assert_eq!(replay.text, reasoning);
         assert_eq!(replay.tokens, estimate_tokens(reasoning));
         assert!(replay.tokens > raw.tokens);
-        // An answer found earlier is taken as it is: no model response is read.
+        // An answer found earlier is taken as it is, for exactly the fact and
+        // the text that it was found for: no model response is read.
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct Fact {
+            step_id: EntityId, request_id: EntityId,
+            model_result_ref: shenko_types::object::ObjectRef, model_outcome_ref: shenko_types::object::ObjectRef,
+        }
+        let event = idle_store.branch_history_event(EntityId(idle.head.branch_id.0), raw.at.event_id).unwrap().unwrap();
+        let fact: Fact = serde_json::from_str(&event.data).unwrap();
+        let fact = shenko_types::object::Digest::blake3(&serde_json::to_vec(&fact).unwrap());
         let rows = rusqlite::Connection::open(idle_dir.join("store.db")).unwrap();
-        rows.execute(
-            "INSERT INTO local_known_reasoning VALUES (?1,?2,1,1,'found earlier')",
-            (idle.head.branch_id.0.to_string(), i64::try_from(raw.at.seq).unwrap())).unwrap();
-        assert!(history.read_range(0, leaf).unwrap().iter()
-            .any(|item| item.kind == ItemKind::AssistantReasoning && item.text == "found earlier"));
+        let found = |fact: &str| {
+            rows.execute("INSERT OR REPLACE INTO local_known_reasoning VALUES (?1,?2,?3,1,1,'found earlier')",
+                (idle.head.branch_id.0.to_string(), event.seq, fact)).unwrap();
+            history.read_range(0, leaf).unwrap().into_iter().find(|item| item.kind == ItemKind::AssistantReasoning).unwrap().text
+        };
+        assert_eq!(found(&fact.0), "found earlier");
+        assert_eq!(found("another fact"), reasoning);
         rows.execute("DELETE FROM local_known_reasoning", []).unwrap();
+        let none = idle_store.known_reasoning(&[]).unwrap();
+        assert_eq!(idle_store.historical_reasoning_only(&event, "", &none).unwrap().as_deref(), Some(reasoning));
+        assert_eq!(idle_store.historical_reasoning_only(&event, "another text", &none).unwrap(), None);
     }
     let next_step = idle.head.next_step_id;
     execute_step(2, &[], &mut idle, &cancel).await.unwrap();
