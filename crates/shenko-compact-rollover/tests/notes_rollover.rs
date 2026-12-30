@@ -93,7 +93,7 @@ fn prepare_against(
     let items = history.snapshot();
     let input = ContextInput {
         base,
-        items: &items,
+        items: &items, prior_entries: &[],
         reserved: &CAPS, caps: &CAPS,
         used_tokens: items.iter().map(|item| item.tokens).sum(),
         rollover,

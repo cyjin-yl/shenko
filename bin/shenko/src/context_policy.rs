@@ -82,6 +82,12 @@ pub fn catalog() -> Vec<PolicyEntry> {
             default_config: json!(shenko_compact_live::LiveCompactConfig::default()),
             manifest: || shenko_compact_live::LiveCompactPolicy::default().manifest(),
         },
+        PolicyEntry {
+            id: shenko_compact_live::PENRO_POLICY_ID,
+            default_enabled: false,
+            default_config: json!(shenko_compact_live::PenroCompactConfig::default()),
+            manifest: || shenko_compact_live::PenroCompactPolicy::default().manifest(),
+        },
     ]
 }
 
@@ -110,6 +116,7 @@ pub enum PolicyRuntime {
     Snap(shenko_compact_snap::SnapConfig),
     Rollover(shenko_compact_rollover::RolloverConfig),
     Live(shenko_compact_live::LiveCompactConfig),
+    Penro(shenko_compact_live::PenroCompactConfig),
 }
 
 /// The manifest document of a strategy — the artifact a built-in
@@ -310,13 +317,11 @@ pub fn runtime_from_config(id: &str, config: &Value) -> Result<PolicyRuntime, St
         shenko_compact_live::POLICY_ID => Ok(PolicyRuntime::Live(
             shenko_compact_live::LiveCompactPolicy::config_from_json(config)?,
         )),
+        shenko_compact_live::PENRO_POLICY_ID => Ok(PolicyRuntime::Penro(
+            shenko_compact_live::PenroCompactPolicy::config_from_json(config)?,
+        )),
         other => Err(format!("unknown context strategy {other}")),
     }
-}
-
-/// The identity of a new scope, used when a chain is created for a branch.
-pub fn new_scope_id() -> EntityId {
-    EntityId::new()
 }
 
 /// The strategies this product can install, with their manifest facts.
@@ -649,7 +654,6 @@ async fn watch_installed_policy(ctx: Context, watch: PolicyWatch) -> Result<()> 
     let worker_stop = stop.clone();
     let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
     let (finished_tx, finished_rx) = oneshot::channel::<Result<()>>();
-    let worker_ctx = ctx.clone();
     ctx.run(async move {
         let mut ready = Some(ready_tx);
         // The exact configuration document the resident was started from.
@@ -803,6 +807,13 @@ async fn spawn_resident(watch: &PolicyWatch, runtime: PolicyRuntime) -> Result<R
             policy: watch
                 .plugins
                 .spawn(shenko_compact_live::LiveCompactPlugin, config)
+                .await?,
+            tool: None,
+        }),
+        PolicyRuntime::Penro(config) => Ok(Resident {
+            policy: watch
+                .plugins
+                .spawn(shenko_compact_live::PenroCompactPlugin, config)
                 .await?,
             tool: None,
         }),
@@ -1012,7 +1023,7 @@ mod installed_policy_tests {
         let (dir, store, mut writer) = fixture("live-policy");
         let root = dir.join("policy-units");
         // 从只有原三个策略的节点升级，比较缺失、默认停用和显式启用的实际窗口。
-        for policy in installed_policies(&writer)?.iter().filter(|p| p.id != LIVE) {
+        for policy in installed_policies(&writer)?.iter().filter(|p| p.default_enabled) {
             import_record(&mut writer, policy, &policy.config, true, &root)?;
         }
         let order = [
@@ -1041,6 +1052,8 @@ mod installed_policy_tests {
         assert_eq!(baseline.0.policy.id, shenko_compact_budget::POLICY_ID);
 
         let records = reconcile_units(&mut writer, &root)?;
+        let penro = records.iter().find(|p| p.id == shenko_compact_live::PENRO_POLICY_ID).unwrap();
+        assert!(penro.installed && !penro.enabled);
         let live = records.iter().find(|p| p.id == LIVE).unwrap();
         assert!(live.installed && !live.enabled);
         let report = strategy_report();
@@ -1079,6 +1092,108 @@ mod installed_policy_tests {
         wait_for("停用 Live", || installed_epoch(&registry, LIVE).is_none()).await;
         assert_eq!(registry.installed(), initial);
         assert_eq!(preference_order(&reconcile_units(&mut writer, &root)?), order);
+        assert_eq!(registry.ledger().current()?.id, committed.id);
+        supervisor.stop().await?;
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn penro_compact_is_opt_in_and_leaves_the_other_strategies_alone() -> Result<()> {
+        use shenko_compact_live::PENRO_POLICY_ID as PENRO;
+
+        let (dir, store, mut writer) = fixture("penro-policy");
+        let root = dir.join("policy-units");
+
+        // 全新节点：新增单元按默认停用安装，四个既有策略的启停状态原样保留。
+        let fresh = reconcile_units(&mut writer, &root)?;
+        let states = |records: &[InstalledPolicy]| -> Vec<(String, bool)> {
+            records.iter().map(|policy| (policy.id.clone(), policy.enabled)).collect()
+        };
+        assert_eq!(states(&fresh), vec![
+            (shenko_compact_budget::POLICY_ID.to_string(), true),
+            (shenko_compact_snap::POLICY_ID.to_string(), true),
+            (shenko_compact_rollover::POLICY_ID.to_string(), true),
+            (shenko_compact_live::POLICY_ID.to_string(), false),
+            (PENRO.to_string(), false),
+        ]);
+        let penro = fresh.iter().find(|policy| policy.id == PENRO).expect("目录含 penro-compact");
+        assert_eq!(penro.unit_id, unit_id(PENRO));
+        assert!(penro.installed && !penro.enabled);
+        assert_eq!(preference_order(&fresh).len(), 3);
+        assert!(!preference_order(&fresh).iter().any(|id| id == PENRO));
+        let report = strategy_report();
+        let entry = report.as_array().unwrap().iter().find(|p| p["id"] == PENRO).unwrap();
+        assert_eq!(entry["default_enabled"], false);
+        assert_eq!(entry["contract"], shenko_context_policy::CONTRACT_VERSION);
+        assert_eq!(entry["default_config"], penro.config);
+
+        // 已有节点再次对账：记录已存在时保留原有启停状态。
+        set_enabled(&mut writer, shenko_compact_snap::POLICY_ID, false)?;
+        let upgraded = reconcile_units(&mut writer, &root)?;
+        for (id, enabled) in [
+            (shenko_compact_budget::POLICY_ID, true),
+            (shenko_compact_snap::POLICY_ID, false),
+            (shenko_compact_rollover::POLICY_ID, true),
+            (shenko_compact_live::POLICY_ID, false),
+            (PENRO, false),
+        ] {
+            let record = upgraded.iter().find(|policy| policy.id == id).unwrap();
+            assert_eq!(record.enabled, enabled, "{id}");
+        }
+
+        let node = Node::open_inspect(&dir.join("node"))?.unwrap();
+        let (supervisor, registry, _observers) =
+            observe_policies(store, Arc::new(Mutex::new(node))).await;
+        assert!(installed_epoch(&registry, PENRO).is_none(), "默认停用的单元不安装任何策略");
+        let before = registry.installed();
+
+        // 非法配置在写入安装记录之前就被拒绝。
+        let configure = |config: Value| policy_command(&dir, ContextPolicyCommand::Config {
+            id: PENRO.into(), config: config.to_string(),
+        });
+        configure(json!({"trigger_ratio": 0.5, "preset": "paper-v1", "rates": [8.0, 2.0, 12.0]}))?;
+        assert!(configure(json!({"trigger_ratio": 2})).is_err());
+        assert!(configure(json!({"rates": [1.0, 2.0, 3.0]})).is_err());
+        assert!(configure(json!([])).is_err());
+        let record = installed_policies(&writer)?.into_iter().find(|p| p.id == PENRO).unwrap();
+        assert_eq!(record.config["trigger_ratio"], 0.5);
+        assert_eq!(record.config["preset"], "paper-v1");
+        let Ok(PolicyRuntime::Penro(config)) = runtime_config(&record) else {
+            anyhow::bail!("未加载 Penro 配置");
+        };
+        assert_eq!(config.rates, [8., 2., 12.]);
+
+        policy_command(&dir, ContextPolicyCommand::Enable { id: PENRO.into() })?;
+        wait_for("启用 penro-compact", || installed_epoch(&registry, PENRO).is_some()).await;
+        // 启用一个新单元不改动其它策略的安装纪元。
+        for (manifest, epoch) in &before {
+            assert_eq!(installed_epoch(&registry, &manifest.id), Some(*epoch), "{}", manifest.id);
+        }
+
+        let caps = shenko_context_policy::ModelCaps {
+            model_id: "fixture".into(), max_context: 20_000, vision: None,
+        };
+        registry.apply_preference(vec![PENRO.into()]);
+        assert!(registry.should_compact(&caps, 10_001));
+        assert!(!registry.should_compact(&caps, 10_000));
+        let history = shenko_context_policy::MemoryHistory::new();
+        use shenko_context_policy::{ItemKind, CallStatus, estimate_tokens};
+        let status = CallStatus::Executed { ok: true };
+        history.append(ItemKind::ToolCall {
+            call_id: "old".into(), tool: "workspace.read".into(), args_ref: "args".into(), status,
+        }, "{}", 1);
+        let text = "sample\n".repeat(10_800);
+        let tokens = estimate_tokens(&text);
+        history.append(ItemKind::ToolResult { call_id: "old".into(), status }, text, tokens);
+        history.append(ItemKind::User, "继续", 2);
+        let (window, _) = registry.prepare(&history, &caps, tokens + 3)?;
+        assert_eq!(window.policy, penro.manifest);
+        let committed = registry.commit(window, &history)?;
+
+        policy_command(&dir, ContextPolicyCommand::Disable { id: PENRO.into() })?;
+        wait_for("停用 penro-compact", || installed_epoch(&registry, PENRO).is_none()).await;
+        assert_eq!(registry.installed(), before);
         assert_eq!(registry.ledger().current()?.id, committed.id);
         supervisor.stop().await?;
         std::fs::remove_dir_all(dir)?;

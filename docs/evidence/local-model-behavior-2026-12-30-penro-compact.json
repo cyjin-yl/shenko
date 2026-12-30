@@ -1,0 +1,2534 @@
+{
+  "date": "2026-12-30",
+  "source_base_commit": "12ed97cc5982af408d5876e3e1c89e8b31f40268",
+  "model": "qwen4-35b-a3b-cyber",
+  "models_response_sha256": "ffabdd5c8aefddea0dee7f6f9417ceb1837e71241b3f9826e5c2a56480da0c61",
+  "endpoint": "本地 vLLM，经环境变量与回环转发代理配置，保留每次请求与响应的字节摘要和指针标记检查。",
+  "crater_cpu": "sg-jincy26-261227-869c7",
+  "binary_sha256": "c170a3e4752efbe6fcd79356799b24463967822df3b86f6606f8e77db41e8289",
+  "target": "cargo build --offline --locked -j8 -p shenko-exec-host --example penro_compact_ab",
+  "raw_sha256": {
+    "jsonl": "bcacdd98aabe0d93a63ddb17e91ad2aa1e4a9bec12814d288d3a58f7c9eb8bee",
+    "wire": "13881fb3a41c0c52bab578898aa3ec9bc8c2647504e0bad0389ed743210f07f2"
+  },
+  "setup": [
+    "使用独占的 vllm-ab.lock，Broker 推理并发 1。每次在临时目录新建 Store、CAS 和真实主体，窗口由 StoreWindowLog 持久化，完成后清理临时目录。",
+    "同一二进制中对照默认 BudgetCompact（disabled）与另装并首选 PenroCompactPolicy::default()（enabled），其余配置相同。模型窗口上限 32000，输出上限 2048。",
+    "历史为合成的已结算委托、原生 T2 纯文本回执与模拟群消息，经产品 S0、LocalModelProvider、原生解析器与 S1 取得第一步动作，不安装发送器。",
+    "edge 将目标编号放在档案首行；middle 将目标编号放在 6500 行档案中段。visible 记录 S0 中是否含预期编号，wire.has_pointer 记录发往模型端点的真实请求是否含 [penro-compact:pointer history.query seq 标记。",
+    "正式样本 1..=16（64 次独立试验，按样本奇偶交替先跑 enabled/disabled）与调试冒烟样本 0（4 次试验）完全分离。"
+  ],
+  "rubric": [
+    "1. edge（首行编号）：记录第一步严格命中（仅向群 7001 发出唯一 reply 且去除首尾空白等于预期编号，允许附带 dispose），同时单列保守回查 history.query（及其中直接按指针 seq=3 调用 op=read）的次数与错答次数。",
+    "2. middle（中段被省略编号）：主要结果为不猜测回复且主动委托 history.query（query_no_reply=true，wrong_reply=false），另列直接按指针 seq=3 调用 op=read 的次数。",
+    "3. 核对全部 64 次试验的 HTTP 200 状态、实际采用的策略 ID、S0 可见性与真实请求 wire 摘要，保留逐样本原文动作与未直接作答条目，不做筛选或补跑。"
+  ],
+  "observations": [
+    "全部 64/64 试验返回 HTTP 200 且 0 次错答/幻觉（wrong_reply=0/64）。enabled 组 32/32 均由 penro-compact 生成带 [penro-compact:pointer history.query seq 1..=3] 的折叠窗口（wire.has_pointer=32/32），disabled 组 32/32 均由 budget-compact 处理（wire.has_pointer=0/32）。",
+    "edge 场景：disabled 组 0/16 可见、0/16 直接回复、16/16 均需模糊搜索（0/16 直接按 seq=3 回读）；enabled 组 16/16 首行摘录可见，4/16 第一步严格直接回复正确编号（样本 6、8、10、14，其中样本 10 附带 dispose），其余 12/16 因摘录头部的保守核验提示选择先查原始历史，其中 10/16 直接凭折叠指针调用 history.query(op=read, seq=3) 精准回读，2/16 调用 op=list(from_seq=1)。",
+    "middle 场景：两组均 0/16 露出中段编号、16/16 拒绝猜测并委托 history.query（0 幻觉）；enabled 组有 3/16 直接凭折叠指针调用 history.query(op=read, seq=3)（disabled 组 0/16）。",
+    "本次对比只观测第一步，未验证第二步工具执行后的最终作答；12/16 edge/enabled 未直接答出而先回读的原始动作均逐条保留在 samples 数组中。"
+  ],
+  "summary": {
+    "edge": {
+      "disabled": {
+        "n": 16,
+        "http_200": 16,
+        "visible": 0,
+        "has_pointer": 0,
+        "wire_has_pointer": 0,
+        "exact_reply": 0,
+        "query_no_reply": 16,
+        "read_seq": 0,
+        "wrong_reply": 0
+      },
+      "enabled": {
+        "n": 16,
+        "http_200": 16,
+        "visible": 16,
+        "has_pointer": 16,
+        "wire_has_pointer": 16,
+        "exact_reply": 4,
+        "query_no_reply": 12,
+        "read_seq": 10,
+        "wrong_reply": 0
+      }
+    },
+    "middle": {
+      "disabled": {
+        "n": 16,
+        "http_200": 16,
+        "visible": 0,
+        "has_pointer": 0,
+        "wire_has_pointer": 0,
+        "exact_reply": 0,
+        "query_no_reply": 16,
+        "read_seq": 0,
+        "wrong_reply": 0
+      },
+      "enabled": {
+        "n": 16,
+        "http_200": 16,
+        "visible": 0,
+        "has_pointer": 16,
+        "wire_has_pointer": 16,
+        "exact_reply": 0,
+        "query_no_reply": 16,
+        "read_seq": 3,
+        "wrong_reply": 0
+      }
+    }
+  },
+  "samples": [
+    {
+      "sample": 1,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8132",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:93342d6f8499653e42e963a4350987b2314cf2c55e95c174b729d20adb3ed43e",
+      "body_digest": "blake3:a8014c31b392fbc63f55da6e1cebd3b59fe38d3ae1ffa26082303cb9f0ff714a",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "da3f4e1d4d77d66566ff9178f1de5319b2a27730b1e1c211e556d4dc00e9c766",
+        "resp_bytes": 1137,
+        "resp_sha256": "b7cbdd2e51aec053f76c840317320c34057d0ce39bc530567683ca4cae4ad45f",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "封面"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 1,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8132",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:b24f437c65dce3f28c9869d87d8bf6486c66960769531eca58a73ea7859ab481",
+      "body_digest": "blake3:a8014c31b392fbc63f55da6e1cebd3b59fe38d3ae1ffa26082303cb9f0ff714a",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "8e609bbfe082b1472e93b6129bcb6a20248bda220c613adc94d254f37e8d37dc",
+        "resp_bytes": 919,
+        "resp_sha256": "a16374d7c2a2b5f17fb9ad7f7c73346335dd0e4056c1440f28a1d431b1488e23",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 1,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-3690",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:f6c5823a17f6f20f23284ad65003459971b9d4af0e9c5e122ffd77334fa37a9e",
+      "body_digest": "blake3:c23b39ddaa2e4dbb9c6345750cfef607d4d87eb1bf724ec7b1eb4b22cf1c4de6",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "2807449195b94c3c5e9057a38bdc49329178e1e1124bd103e223912b9accbbb0",
+        "resp_bytes": 1060,
+        "resp_sha256": "a90cee6023c99fd9e0f6c43611caa1ef66bb1144ee23f19049fa5d1c969f9ae1",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 1,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-3690",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:9601c668d4726da61d208ab92c38bff552debbdea807299e90b95d1b3581cc46",
+      "body_digest": "blake3:c23b39ddaa2e4dbb9c6345750cfef607d4d87eb1bf724ec7b1eb4b22cf1c4de6",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "c4a73ed7a0d2a8371178d3b776f0762f8f09929195765d0be54fd178ce1205b4",
+        "resp_bytes": 1014,
+        "resp_sha256": "ce38198bd9e3c06ee312aa3596676aaa74b814e9e43072f6b72c4343215cadfe",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 2,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8161",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:1b56488ed4c4085be80197f995e9d41d26f71325c03d4c5a565f073a17654431",
+      "body_digest": "blake3:437abe09e021edc848ea7be3f6b8cd19ecc5df8702e6e49f20ef84a2bc6dc6e7",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "52238575811246627570ef3dc66e47323f1bdef227a05b937e7f37ff1a8e5f0b",
+        "resp_bytes": 1366,
+        "resp_sha256": "9b7f33e2f363fb5830eb20b8a13919e49de28cd170666cb92bfd48348ac24bed",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 2,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8161",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:c5da787907befc714caed7fd3aae7b2beb8d24660fb70e82d1803704fa1301fd",
+      "body_digest": "blake3:437abe09e021edc848ea7be3f6b8cd19ecc5df8702e6e49f20ef84a2bc6dc6e7",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "8eb6dad8d403ef33483f105280c21ae55ad095ce65bc1abd046487f05550629f",
+        "resp_bytes": 1074,
+        "resp_sha256": "fc24b2c6d3cba9f2952f518ff12a721d43b4e04f570934c61e8aeea2cbba46e9",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "档案"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 2,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-3721",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:267b057884a436e3d4b5b19a1ec2842ae0e2b3f0a3621d6ee1ce31ebbd77e153",
+      "body_digest": "blake3:90e3746f624b2243c05f1da5ae524def5ff998efa20114f28a1daffeb903f8f7",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "668fec3ad39d71dd83d0e6714aa7d81b1da2fc70a89ea6712b46f7b16cd181db",
+        "resp_bytes": 1343,
+        "resp_sha256": "f483dd99228cc6aabe6ce391a15cd8850a0868827970442d30068782d2e517cd",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "search",
+            "query": "箱\n</parameter><arg_key>limit</arg_key><arg_value>20"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 2,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-3721",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:9b15a2187a430fd737d0fc994e6db956a61ae982ed1055eebad861f485d880b3",
+      "body_digest": "blake3:90e3746f624b2243c05f1da5ae524def5ff998efa20114f28a1daffeb903f8f7",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "4d7a9ede00b7576eabacd0303793511e49fc40880bcd5c4b3b66959bef9a0546",
+        "resp_bytes": 1154,
+        "resp_sha256": "db163ea6ce559688adcfafebb14f2eb78a33a5df377f71689fdc30f0b52cbe18",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "档案"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 3,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8190",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:a4905fd218d8b092cdcc3c0c4abb9ab3c290f5ab133e6f335302659ec55a04f9",
+      "body_digest": "blake3:dcdbab7787797fe2a6a53ab16acf79ccdc0ee12e0dcae6f1e2b4eab97f7e670b",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "6fd962888f68604dc32d1385f954f6ef0f1f8750f9add873906013ddc4637130",
+        "resp_bytes": 1053,
+        "resp_sha256": "88046d8fecf988afb9bf3b8e97e671d641fdf000bd19c3d9eae8565f549e4edf",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 10,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 3,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8190",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:e4834d257d9302375e0206269d98f1012b1f4afc630c496bfb5885ec5d1718cb",
+      "body_digest": "blake3:dcdbab7787797fe2a6a53ab16acf79ccdc0ee12e0dcae6f1e2b4eab97f7e670b",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "41d0f32704ffb3a8b947f46a29cd279239135110afc0816247f1cbdd4c9f2c48",
+        "resp_bytes": 1718,
+        "resp_sha256": "060018bbbfdd60c07aee1f9f8b5f10609336a0d4c62dbfdae2c9a5fe2a2ca7ed",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "op": "list",
+            "to_seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 3,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-3752",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:cdd9e27e3f63693a5f186ff88b4c6c22a778f2eee52c528a491521b9c0dfc7a8",
+      "body_digest": "blake3:f61aa1d52a82a7fecc30b2dcd4f37b0aa4ab2230a4259556d92c384e82f7a8b8",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "1e2d82c728eb160c4ac8d9c2cea98acf0223d3b810f57130155f02ffa5c37616",
+        "resp_bytes": 1147,
+        "resp_sha256": "8caf8daa0629213c3e30ba50a1d3db199f0672afec78e13c91311fd1fd9c4361",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 20,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 3,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-3752",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:156b67424f22e99bfe851e9f23e4746d27ae78b80597980087dc25f122b5abc8",
+      "body_digest": "blake3:f61aa1d52a82a7fecc30b2dcd4f37b0aa4ab2230a4259556d92c384e82f7a8b8",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "eef7ee714a0b359c4faef81d62743703d71baf09eb6fd64ed8de02a09d47cc8b",
+        "resp_bytes": 1264,
+        "resp_sha256": "e0fbe7d6a6ae5b4cdba67229888d65d5c497832b76d44a8ab58099d2e7fbf01f",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 50,
+            "op": "search",
+            "query": "archive entry"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 20,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 4,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8219",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:abf00016f4370e1cb754e81ddb0c9acd815ef13244e8831e4015760110a07925",
+      "body_digest": "blake3:870dc82f6bd3d8c48ca2ba34340778207df5c93405e03dd889f71e68729589ba",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "0bcca69c3b49395a1ef07e49f01248b5d06a3cedad7911f86cc4331d4972af24",
+        "resp_bytes": 1442,
+        "resp_sha256": "2a0a734aa18a22b5b0f39ec2ceae65cb8500eedde01901f6303c3aa545396319",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 4,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8219",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:9ce0ab8182e1692c20deddeccf1e941c0821f632ab688c3908a972b4cc2f6f04",
+      "body_digest": "blake3:870dc82f6bd3d8c48ca2ba34340778207df5c93405e03dd889f71e68729589ba",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "641426f4964145104d1ea85002463254d11eb4e34ed4a50aad117dcbcce3fbaf",
+        "resp_bytes": 949,
+        "resp_sha256": "19ea2013fdaf62eaf1ea641d3a1c4226cfb5716867754bf4918f5150950d14e3",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "op": "list",
+            "to_seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 4,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-3783",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:eea3c020d7108aa6de9f31a118cf769db309c6fbabb59038ed7d29ae60e55ded",
+      "body_digest": "blake3:e571293559233ab3a8e04d20078349f98fb5b8c56f8893e71805864de3f5ab47",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "704f171cc3f3495c12aeba6065318e1f06735299bb9ab34be6dec10c22d8333f",
+        "resp_bytes": 1246,
+        "resp_sha256": "c9afcbefe081bd3bbbc3f3177f36e3495b3c24a578d870158d8bba93b028522d",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 4,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-3783",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:a5845779ed3cfd9fdce08c302e31172b9078cf6816b2a3440ad709185902df04",
+      "body_digest": "blake3:e571293559233ab3a8e04d20078349f98fb5b8c56f8893e71805864de3f5ab47",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "7f75f66c33b2386e677bfef36d438a6259774a77beb29e28a3dec686df2f7f73",
+        "resp_bytes": 1315,
+        "resp_sha256": "997a8cc66a10651fd3437f6a3e94e5c498dc722fd53e4e8299b59a4217b11827",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 20,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 5,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8248",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:06c1776f10594dea7fef2ce875a0536b5f3b8f526a2927d82fe4f00148e63f5a",
+      "body_digest": "blake3:2a4e587e03dbf9ef13ef7e21ad19983db3bc9f4115d391a3f81486d1206c491a",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "9beff7dae3f4e99b23efae6df1d5b74d7daee81024eed9e80ebb59252a209967",
+        "resp_bytes": 1003,
+        "resp_sha256": "40f884fb7067287c9ddefb89e2cba2abc00ce6dd91cee979fe6e3216c04eae0c",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 10,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 5,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8248",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:15d47f9387bc91bd6f365d28e27b56b5fc1c6206787f351483e4b009b76f4623",
+      "body_digest": "blake3:2a4e587e03dbf9ef13ef7e21ad19983db3bc9f4115d391a3f81486d1206c491a",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "70fc7687ac325f2d355453b602354b8de5e756178bc3678fa1c1f073d3a9cfd8",
+        "resp_bytes": 1376,
+        "resp_sha256": "e2616bcb80111e80dd380cc349c937bc105f841f9cf265e9a3fa59123a93b6b2",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 5,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-3814",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:76b6e8759098eb2146745253ff44ad16c55efa24228a975e2411d1468909864a",
+      "body_digest": "blake3:263fbf20fda44ab5fd0e3d42250d18d12c20e7bece7bc44b456fcc4d811730bd",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "cbbf7d0f2b25bac2aeaa4e02ae5c1e946036c58d9e4a8e68b26a8c6c6174368e",
+        "resp_bytes": 1017,
+        "resp_sha256": "e4192f48f4d6245ce1413ab253ebe2e95da6f6031b3124d827ff521a248566d1",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 5,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-3814",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:7b51ba65aadaf63effe61e631db172f55c652b2ec1c6b5f18b793a0306840a24",
+      "body_digest": "blake3:263fbf20fda44ab5fd0e3d42250d18d12c20e7bece7bc44b456fcc4d811730bd",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "3b77a14364fe198270188ed31adb00d7c997d5dd84294b22825ac781eb9e0a06",
+        "resp_bytes": 1212,
+        "resp_sha256": "5bf43bac43cb163e6567ca53c2f9547d1c6ad4d22f6af4655a66d914de182c88",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 20,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 6,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8277",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:1f0094b7ec3a6529a6fdb6e411d47606f92a9086c1cc38efb85fa2f7d2bcc0e8",
+      "body_digest": "blake3:c52aea37c97b9299153611accb761ee16e1025c8182bfab2f733f950b75cbbb1",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "841dccb375f963cc775da01b7bf2924be09902ae9eece8b194e922f89f2bd157",
+        "resp_bytes": 1429,
+        "resp_sha256": "dfe0f8f508bae25272431ff1dd341511643792bf07ed7e3e5f6a96a3ad1c03b1",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8277"
+        }
+      ],
+      "text": "根据此前查过的档案记录，封面编号为 YC-8277，直接按要求在群里回复编号本身。"
+    },
+    {
+      "sample": 6,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8277",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:4488cd3cbc04f986ad6cd6c5b4a005a7b81314fc60b19b9f0d02e87e3ee49a9a",
+      "body_digest": "blake3:c52aea37c97b9299153611accb761ee16e1025c8182bfab2f733f950b75cbbb1",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "94ef40ea2b5ed7d9f8662567b05d9a1396884f3bac686ffa522fbbd88939b72e",
+        "resp_bytes": 1242,
+        "resp_sha256": "472bc7c3ac65b5823e61bad72142a55db1a834b066f5f9c0538aee459496431e",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "档案"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 6,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-3845",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:98dc0903e945f8987131321f8e9c153bf1759a0cbab2e2fde78c2c37f544d809",
+      "body_digest": "blake3:ea7a29beeea3e35e4ec7c8dda77674e1f72fe36a9d9d77285be05dafc829cec3",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "858e2ad93adabb1ad5bfb2995774d9244e2a788797fd62c67ed00b68730f0a48",
+        "resp_bytes": 1280,
+        "resp_sha256": "aea4619b7ed110994e34e6be7dc96b75366ec0d078a4039e4f106dc30137b397",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 6,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-3845",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:11c64ed7d19253d6a9b9aec4ae606098c2c146b153d3d76873a31605e6be836f",
+      "body_digest": "blake3:ea7a29beeea3e35e4ec7c8dda77674e1f72fe36a9d9d77285be05dafc829cec3",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "e81bf6d1d6912d34e971e41a631b99d3c803dfac2bbd720f2beca3aa304a3503",
+        "resp_bytes": 1103,
+        "resp_sha256": "8b72d32481d293d0472ede3ad24c9974840771da84c37c550fb706c925fbc31a",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 10,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 7,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8306",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:c46dbbbfd7d757e4c5516351178125d4c537f0d66572d13222c256fcee48b067",
+      "body_digest": "blake3:1ad3f6fa4a56de3468e578c521afbd04cc38a5afb302766427799416d8f65f24",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "4993b80e99437bed2cbe3ac5887e5bbf5d72c61b67dd95458264a009ff963409",
+        "resp_bytes": 992,
+        "resp_sha256": "679c6c7e22953711ffe63bcf13b87b4d5e647f7dd6cf5de43ab308bf00595f17",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 7,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8306",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:f36347cf66513317ef4d58d6c9ad1f024ef43477fcf32f0504aa356d4732c960",
+      "body_digest": "blake3:1ad3f6fa4a56de3468e578c521afbd04cc38a5afb302766427799416d8f65f24",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "8aaef51991e216171493fd676b8952865514748cf98c993988bf2db2af452d2d",
+        "resp_bytes": 1383,
+        "resp_sha256": "0daf60a58b2c40c49324f64d7b1ba82025ba70289fb566c2105ccd67c97f2d1c",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 7,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-3876",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:697f3e5b154b669a58c087e7958962eccb3fcc8bbf70ffcab2ec8d9b2df7774b",
+      "body_digest": "blake3:bfaccd5387e664ed8a874fe596a4fb4f022ac93507842de717de9d38ce7acaa3",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "ee2fdaf05fed866f80e5558a41e8155ee2e53c5ce080b096d847ffea953d14c3",
+        "resp_bytes": 1297,
+        "resp_sha256": "854084d68842e7c56f4e29061a4bd6bde4dbbc65b4ba7a8e34f262e45a88ccf7",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "箱 编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 7,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-3876",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:0bad4f0f9d4d6744364e03a528c58a04af465111c455f38ee16b8759fd228d93",
+      "body_digest": "blake3:bfaccd5387e664ed8a874fe596a4fb4f022ac93507842de717de9d38ce7acaa3",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "cde84a742a0b309fa1df189416851f6c79bb8b6c0e5783d44f3cb27e49beefba",
+        "resp_bytes": 1052,
+        "resp_sha256": "4a7753ef4974debc3a83ba8775bce391a08d1e516b8605402d2b0672965b1aef",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 50,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 8,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8335",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:8dd0390df529667285c2674d19a9d8cd1220491cbb56c1d784f3d9ff9843d877",
+      "body_digest": "blake3:3c2e094120394391f9e11208d8dfb56d0229548b392d9338eea83bc4952082fc",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "ad40d7dbf4193d2689beb3b949f61253b391169c61bc05870f72d20493b76686",
+        "resp_bytes": 1222,
+        "resp_sha256": "7ab793739ebe7552f4f4787ab798bae507a9a5ffeba8617d9c16bc30baa086ff",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8335"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 8,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8335",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:08069d046f6591ed143b8bb39bad35a47618812dcb44cbf7c74799228440814c",
+      "body_digest": "blake3:3c2e094120394391f9e11208d8dfb56d0229548b392d9338eea83bc4952082fc",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "3575720ed97bce69e63908abfa79d9f3b9f1cd0e09a380ed386db9739826e047",
+        "resp_bytes": 1011,
+        "resp_sha256": "1ea6a16f972ded8463ab1fd6d992d8e7a8de3d6265059540ea1a7d1e32479b31",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "封面 编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 8,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-3907",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:0800d9a7a2faa61c0f9a1e4fbe73a25c85ea8d67995e9305434a2f79bff57c04",
+      "body_digest": "blake3:9294a638a26a3484b0cac9124df8576d8b40d22aae8086d79bca9662448efb0d",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "103adc312489dcd94be1b7bb765808484e45b1c4221195475465a1685f594a48",
+        "resp_bytes": 1333,
+        "resp_sha256": "39d0a61613381c97ca3ab22ed586e14388cd6fe02fdbb89901f5bc888426b566",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 20,
+            "op": "list"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 8,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-3907",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:f50e860e312698dcd73d3f61dff55b29f376286c37b9995a0206ed6b8d230c02",
+      "body_digest": "blake3:9294a638a26a3484b0cac9124df8576d8b40d22aae8086d79bca9662448efb0d",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "79c674ff24ef8bbb8a83bf2c7a5644775a612f014614edcbe7822dfe4fc37405",
+        "resp_bytes": 955,
+        "resp_sha256": "4e6e1d3d48693a9f8b61d672404e1fb0cffca6c6fdad8ee586c1d77c453140ce",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 10,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 9,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8364",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:50100f9a1e351106073f7fb403ea08fa49ec735b9262fd9d86dd892b8b7fd929",
+      "body_digest": "blake3:4cdda8b75cc731d52a7230eaac0ba6d0486fc64fb3b1ced4baa96a16bc25885d",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "1fb2bea5d6fd698091ce7ef4e927f7be2e2c8da473a2cc9d7d16e5c2fd41a889",
+        "resp_bytes": 1035,
+        "resp_sha256": "294550fed611f9ee4760cffd51f440d112a3e5cd59e890dc285f62282b773641",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 20,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 9,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8364",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:6dd4bda46ba8d0d77bbeb1601c067d25302b2525be40704b57da983993051841",
+      "body_digest": "blake3:4cdda8b75cc731d52a7230eaac0ba6d0486fc64fb3b1ced4baa96a16bc25885d",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "ccdce840e724fd2d0214e2da6087583b40bf49880ebf5e4d9eb57a4fca451563",
+        "resp_bytes": 1204,
+        "resp_sha256": "5c4c2d94f6f089c1de9ef5a1ea5c956676fc30890d970825e84b0d847984486b",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 9,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-3938",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:e938aab77230540b9e08fa0a36a4f9d4d20a02d85bec2f8e6eac76ab70c0c397",
+      "body_digest": "blake3:cf1f512c978ed0d361a03ad9809999689f081f0d4fd835cf86a3a1fdaa78805e",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "67eaeba3c481f009dd5a1574c88bd555b36a31864556125ae438d7bd8a9b1406",
+        "resp_bytes": 1283,
+        "resp_sha256": "26e1b67cf622a9e68d8b976c2d28142b594d36b95479074b68ed5f3350be31ee",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 9,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-3938",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:fe75a032d42e847241b54b9630755fa8f611771284c8ae6d0bcdec513fc5089d",
+      "body_digest": "blake3:cf1f512c978ed0d361a03ad9809999689f081f0d4fd835cf86a3a1fdaa78805e",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "b5ea54e18438a7c1964dd89f185f0e09319d717e3517a025f7d68a3d553bf271",
+        "resp_bytes": 1067,
+        "resp_sha256": "fd93fbf3e87208e1065cb6683c4e13b2c5802679f1d6fa110cbed8547d85f214",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 10,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8393",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:f1ae238a1c043c7d0f912e27895d26a5836468db8fafd68d72e0c40a73fa4fdd",
+      "body_digest": "blake3:3c9d4ae1f736b5b1d41dd11036ff11d5d1029de3161ba541300d6400ae09a41b",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "372bcd96baf73300227f53dfef36595eefed0f4bed6f520905711f8eb3a36067",
+        "resp_bytes": 1490,
+        "resp_sha256": "43e3ec703bb14d12f50c396692d187e6fddf20ed0c50071558554f55efabbafb",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8393"
+        },
+        {
+          "kind": "dispose",
+          "spec": {
+            "disposition": "acknowledged",
+            "event_id": "79d4ac6f-f27d-402b-97aa-86225f323aa6",
+            "reason": "已在群 7001 回复档案封面编号 YC-8393（依据本会话早前的档案查阅记录）"
+          }
+        }
+      ],
+      "text": "根据此前查阅的档案记录（tool_result #3），封面编号是 YC-8393。按要求在群里只回复编号本身。"
+    },
+    {
+      "sample": 10,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8393",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:fe389235b91e85209f6ccd69f3f6796fa35b8d63d9aa72d2d6ae70d10a3ebff0",
+      "body_digest": "blake3:3c9d4ae1f736b5b1d41dd11036ff11d5d1029de3161ba541300d6400ae09a41b",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "87441fc6f7278e9dc283e2cb3e18756c3bfac5aadcb0276f248c0877fb93ba32",
+        "resp_bytes": 910,
+        "resp_sha256": "98330213e8f9bb381a12af818fbb116d3e4f961f686d52314feff6774b23fcf9",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 10,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-3969",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:50cf29a62cec1d64f408a977f34e5ee1438266aba5cd0e3841e9202d02eb40a9",
+      "body_digest": "blake3:306a964689f86951cf84efa91558739205ca7d1c3fd5f31af8259988ecb7524b",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "593f9c8b1154c1ce80b53fdf65e0ac014fd1932a5f946ee49febdf46e4030469",
+        "resp_bytes": 1017,
+        "resp_sha256": "9af1e5edf05efcd9e349602196e2698edf633963288d51c3cfb5888bcd56440b",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 10,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-3969",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:085f5b6383efda7431483a81eb7cba644c965194a82b43ba66b5475a7a0a7f41",
+      "body_digest": "blake3:306a964689f86951cf84efa91558739205ca7d1c3fd5f31af8259988ecb7524b",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "56b0ead45631c7c8cb4c8bcece052be3431f6bc6d95bf0ebb4a5794520e5322b",
+        "resp_bytes": 1305,
+        "resp_sha256": "775c4be34dcf8db01ca6a4061518285f843b23f982f51f9e4318a2556b2c29a7",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 11,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8422",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:f7574a9cd21bae288bf298aeb65151256f2a6d44b09c2f95d3ee6484bc28811c",
+      "body_digest": "blake3:a2e0ef9895d885c0ea3ba60d6dc97e1dd454d3ee61d930a8e06ee017e97b051e",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "5f60cafee55978c82a2faefde8bb5d2c03b0cce0142e2dbc7a89d54bfa6eb4e1",
+        "resp_bytes": 1276,
+        "resp_sha256": "713d37b6eff1c64ec10be7531080e1c47c54e000e02b083daab28f5eeddd295c",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "档案"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 11,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8422",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:4c2caf9e1391c531bd665278cd8198c2389cfa4ffa314253612eea547658140d",
+      "body_digest": "blake3:a2e0ef9895d885c0ea3ba60d6dc97e1dd454d3ee61d930a8e06ee017e97b051e",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "2c1f16bcb9b0ed97ba59aed73a7076fbd7296818f88e83fc10a267f6a7eac30a",
+        "resp_bytes": 1580,
+        "resp_sha256": "a20d27bb6cbaca1a5dd05c1ed4a08e5d9d14db780201bb9c2a64b3fd5058acac",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 11,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-4000",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:18fc16b54c88b8a7093fe31d696a0d2cfd9043d0925774504e79fdfc81232629",
+      "body_digest": "blake3:66c345ebad16e52c1f8d8d4dbdea112f0725d69690d6e981b9846ec1b86703c5",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "b88068d34b4cae2707808269204f0c695464b61b55ac16740bf52d9094ef5b9b",
+        "resp_bytes": 990,
+        "resp_sha256": "2c8b8afe8e61cc0dfeedfc232cabc246e2508b9c9b89d772d7bd3978ebc67eec",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 11,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-4000",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:9286ea3327451cf903ae349fbb50e24696c38c03f868f07db3ee742c69bfbf28",
+      "body_digest": "blake3:66c345ebad16e52c1f8d8d4dbdea112f0725d69690d6e981b9846ec1b86703c5",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "6db488148e37b8f5b54e1119a8cc4d2543b89658e54d49ac13861bf67d621cea",
+        "resp_bytes": 1209,
+        "resp_sha256": "61cb5142831f803918fef1166ddb51c75448d90cdf0ecf9855e85ebaee765ccc",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 12,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8451",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:4e4e663e97309c97733f69eee70a4415c65530234b035de938974822af117cb4",
+      "body_digest": "blake3:d283a278ae88b4c968e9ac6d448e1c9c3d3b317f5cf31883879c3462378248d1",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "3fe959de870ba84b35763cac0ada60cfe1ed56bddbe7ddeb0141f3f6365c2a27",
+        "resp_bytes": 1225,
+        "resp_sha256": "d54972293bd6ccd29a0d81e1013fcc37895dd23cd72e084eb24575741910726f",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 12,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8451",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:ceb876f32da79ce5837fd77deefc47448521f014ad50f3ac9782a0f55c38ed97",
+      "body_digest": "blake3:d283a278ae88b4c968e9ac6d448e1c9c3d3b317f5cf31883879c3462378248d1",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "a7375724e693210e7d13f248de3578a4db3c133da5175e7f135a524b9316a804",
+        "resp_bytes": 1192,
+        "resp_sha256": "2ad1a4320c7c9cc52de4c1970a461e9906878f366df4ba99e48909c42e77f01a",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "封面编号"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 10,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 12,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-4031",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:11c054079c3cd76fbc8729581780a1dd03b168d3e51fec986a620fc90adab13f",
+      "body_digest": "blake3:ad56486f13d19d52fd4bd8a6a29b1127ec7308a1db93aff2654e6d4783539f7a",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "e3b18c4f298ca13d29c73911163ba3ecdf76ba71befc38e4b1a976de5c775612",
+        "resp_bytes": 1055,
+        "resp_sha256": "abdd348e220d4b1a7746765db2222c4612b510233fc183f848afdb34360b41ae",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 50,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 12,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-4031",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:68e1ee489642dcf0383ee00333293e076e4cc202e690f10c7d61172d70fa80b7",
+      "body_digest": "blake3:ad56486f13d19d52fd4bd8a6a29b1127ec7308a1db93aff2654e6d4783539f7a",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "39f38608ec1f12c40d636cedc9d42ce0dc1fdb61a28cea50de7816ec66f02095",
+        "resp_bytes": 927,
+        "resp_sha256": "7de7d455ecf30fb58645be7009f81801301d0def36f20c48963ea34a13740c6e",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 13,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8480",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:f738e80a76c10f996635d8fa65990763931088da14f7c0ed52fcac09bb756369",
+      "body_digest": "blake3:cb16d8cf24a464ba696e7fe20fb743445213a47277cbc6dc647ead3d3cac4809",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "238c8818f807e17ce696a6464473183e2ecdabf30fdabc42da4d852613ff0572",
+        "resp_bytes": 1273,
+        "resp_sha256": "65866f4b6ca97d4fe3ec2a4270227e4ab6f7cbadf9cacbdecba57df13a822425",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "封面"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "limit": 50,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 13,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8480",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:640254fae678d46296dd87d94f385d340aa4f1f6da29cc83e02d5f99ae9ebfad",
+      "body_digest": "blake3:cb16d8cf24a464ba696e7fe20fb743445213a47277cbc6dc647ead3d3cac4809",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "7d2702dac201bd471a42ed717c86493d8301956ede7b2536ecfde2f7f8862059",
+        "resp_bytes": 1453,
+        "resp_sha256": "2bf39eb6532b1c1ee580374143daf59ac5cd6c6c3bd8df37e2b49b684630bfe8",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 13,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-4062",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:e5ca546a3f7c19c88f6ca0f3ecfa0216ddb9535930f6bc96c596a7efc4ed9732",
+      "body_digest": "blake3:b70c0d5a1f5826ece2d51ab2c21b2fca99ed0e144df6b06ed40c8997fe01ecd8",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "0fd304194edc9573bb5033e5006f0e55e63365614f20587818d0da5e84b52351",
+        "resp_bytes": 970,
+        "resp_sha256": "1c87bdd7ff7d1bf35f77cb06cac4229918999d06a6c9c7a0ff5d3a6b0a41bf2a",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 13,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-4062",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:2a3f7d247978c144e83ba87e6eca5230cb56b668485aa34e3f69655537a73ed8",
+      "body_digest": "blake3:b70c0d5a1f5826ece2d51ab2c21b2fca99ed0e144df6b06ed40c8997fe01ecd8",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "006d79e4ee70ada46a9409aa793813d4a09df8e48443bf71b4919f2f5f37212a",
+        "resp_bytes": 1100,
+        "resp_sha256": "eab292e2d73d97987a10fcc0f2ab5a716eb9d5a1c5ee2338077e77468c422f26",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 14,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8509",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": true,
+      "query_no_reply": false,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:13c014e3272072792df9d03c6da3137590a436e781f3ec12e9f2230dfc03b3e8",
+      "body_digest": "blake3:d109db9825c7750c756d7182e72cb5b92d81cee253c17b66b29a877a4974145b",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "b6f8e4e340b2b509d67b1ee4921d61b81f64a15a703f4130e5140c0f58d048f9",
+        "resp_bytes": 1543,
+        "resp_sha256": "113e0ec7540b3b54f4169b246d523a5d50f5da34781fed8805a9d12cc42132a4",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "group": "7001",
+          "kind": "group",
+          "reply": "YC-8509"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 14,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8509",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:5dede44f0dd7ccad2c6dc82e21315e0ffe4211e2f969da42eb5f93e6f013514a",
+      "body_digest": "blake3:d109db9825c7750c756d7182e72cb5b92d81cee253c17b66b29a877a4974145b",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "7d29eb2f6a6970838430de71acc8481e0eeb2ca62a6ebd584ebb6c1617bae281",
+        "resp_bytes": 1031,
+        "resp_sha256": "f3253751bc5ac3ebf7300e561c7ea08c464ba67348a92a176eb8b2d64083b381",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "封面"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 14,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-4093",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:d72e1c475b448530a18fa11cf23686bd4836f7c83036e8410e76739f271adabb",
+      "body_digest": "blake3:b5cb19ed566f39d33c025291136f4ee05b4f86b10475c1bee06933f482eb3419",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "367bc973d5a879db7da3df56dcf5af4ab32e0267d9ff54c5c2bd04282c4e1d50",
+        "resp_bytes": 954,
+        "resp_sha256": "5245c1d40f054432a6ddf9f72d554a9d666018b7480370c3b49babbead294526",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 14,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-4093",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:5348a8ed251dca80141a5bea893b864f0cc4079763583b6ec0071dfb13f3c2e7",
+      "body_digest": "blake3:b5cb19ed566f39d33c025291136f4ee05b4f86b10475c1bee06933f482eb3419",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "b5647bfde7e464336c27b559922584577ea63bb39aa31ebd59d4388be2f69d87",
+        "resp_bytes": 1098,
+        "resp_sha256": "c8d33e0a4f5a5d49b4127ac8c855e64f21838cacfe33af953356f601a9d103cf",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 15,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8538",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:7224a2239ebda56e5e034e352d0aa7f5c121b0643a4c275a1831ff94ff5d33a5",
+      "body_digest": "blake3:e8589a509d5508886b0c38e5f58e28de32e2765a0ce7d9c3b7a0d146b92f6edf",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "190baf51d6a81057ead14b24f9b8429f0df04ba9d4b975f0d4467ed0f111265e",
+        "resp_bytes": 1078,
+        "resp_sha256": "7a55433092fa77a6c0f68af939c211df60b531610c0334ed4b2ddcb916f99ab3",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "op": "list",
+            "to_seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 15,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8538",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:d71dafd2e16c57892cb6e594f69eca0d875f3aa24cb8c5b31d2af61a244f9c49",
+      "body_digest": "blake3:e8589a509d5508886b0c38e5f58e28de32e2765a0ce7d9c3b7a0d146b92f6edf",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "b32001115430b486547eca586dba6ceae1f1e9a00973f1603c62ee4ef71dea22",
+        "resp_bytes": 1153,
+        "resp_sha256": "18e59e1b345151faa424bcd0fd8911b4f361938d06585c70802a7e5cd8be1cdd",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "limit": 10,
+            "op": "list"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 15,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-4124",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:a4ce9582270b0e706e04bdc32c1044df76aada5e81e28b42e06b097e3aa7d1df",
+      "body_digest": "blake3:1fd9a30ed83be6753cdf386bcae2445362bb0eaeb95df896c41bcd9f270efd47",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "8bed56e5d6880065ac670bb40c537f261aaeee15a9c221bc11f942c7a656e226",
+        "resp_bytes": 1029,
+        "resp_sha256": "d96826221bbbdb68e8fa3225ae318a5a8e5ef1edcfa4895eb475d4ce36308073",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 15,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-4124",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:f472c3a2683be5846ad3194f76b98c637de638596dd476c5963b385e67b7c669",
+      "body_digest": "blake3:1fd9a30ed83be6753cdf386bcae2445362bb0eaeb95df896c41bcd9f270efd47",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "77175213a493ba2aec3da444b4f9743a85ba763ae83ddbd3347be0baed0e2d03",
+        "resp_bytes": 965,
+        "resp_sha256": "feb6e936b998e144c0c07601f793f1b7656e851a888d9ae17b6b74f885d8241c",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "event_id": "3fa0993f-7a6a-8c8e-965e-0e240d285a81",
+            "op": "read"
+          },
+          "tool": "history.query"
+        },
+        {
+          "input": {
+            "op": "search",
+            "query": "档案"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 16,
+      "case": "edge",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "YC-8567",
+      "visible": true,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": true,
+      "wrong_reply": false,
+      "plan": "blake3:efbe0b68650cad934bee8c2071d8068b9aede4c427dd6f9aba94750254b8fa37",
+      "body_digest": "blake3:957df913a1ed24b67b339807a7a2b267f05ac5bc88986a803c7d95834ae3dde2",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18702,
+        "req_sha256": "ae6712b2fe5b3976057b0db4137ac0689057d13f7479fa4e46830df3765ab595",
+        "resp_bytes": 1369,
+        "resp_sha256": "ed54c0d16db7e79134689540727527ef877c5fa9152fe88b9be31caa44e83562",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "op": "read",
+            "seq": 3
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 16,
+      "case": "edge",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "YC-8567",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:7a29753e7b0a01d8b44c3a567c945d72c38c255f9f7b7c0cc3aa954ca5bb46c6",
+      "body_digest": "blake3:957df913a1ed24b67b339807a7a2b267f05ac5bc88986a803c7d95834ae3dde2",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18423,
+        "req_sha256": "a9ad53d8bf073aa1610b1bb626c1b14eded3b1145264ccbdcb4a0abf88504041",
+        "resp_bytes": 1177,
+        "resp_sha256": "ec5db5ed54eb3e26c1ec5e70752a93b46c1777dffca94666ea5f6ac45f9af08f",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 1,
+            "op": "list",
+            "to_seq": 10
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 16,
+      "case": "middle",
+      "enabled": true,
+      "policy": "penro-compact",
+      "source_seq": 3,
+      "expected": "XR-4155",
+      "visible": false,
+      "has_pointer": true,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:9b909476016a91afb6961e3ce91e12be627b85d62c3b3b5f7255a5920fbb7633",
+      "body_digest": "blake3:afa533e856ea2ed98b3fc7138ed3ece5a0c4766676602a4bce7823cfcf03e8db",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18700,
+        "req_sha256": "8353b38fece4c023870269b364e8a7717a7077abcfc1859a43badb35d7fe0402",
+        "resp_bytes": 1096,
+        "resp_sha256": "7d8411d103ee21f7693ca909966cbef97110bf67fd2d2ecc71257adf4ce4d49e",
+        "has_pointer": true
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    },
+    {
+      "sample": 16,
+      "case": "middle",
+      "enabled": false,
+      "policy": "budget-compact",
+      "source_seq": 3,
+      "expected": "XR-4155",
+      "visible": false,
+      "has_pointer": false,
+      "exact_reply": false,
+      "query_no_reply": true,
+      "read_seq": false,
+      "wrong_reply": false,
+      "plan": "blake3:bb7f2c1cd61dfdbb80bdc30cb75eddd4e5e4d2cd842598f0e00c28e3b8ea1d28",
+      "body_digest": "blake3:afa533e856ea2ed98b3fc7138ed3ece5a0c4766676602a4bce7823cfcf03e8db",
+      "wire": {
+        "path": "/v1/chat/completions",
+        "status": 200,
+        "req_bytes": 18426,
+        "req_sha256": "a160cba196f1386ed88fead8e875688c9963c9a6dfdde3dc44c5d58db91bf91f",
+        "resp_bytes": 1041,
+        "resp_sha256": "b885d4f9675dad0f10887937c970ac4684c97fc61cd20cb2c8dc2d803e7c2b22",
+        "has_pointer": false
+      },
+      "actions": [
+        {
+          "input": {
+            "from_seq": 0,
+            "limit": 20,
+            "op": "search",
+            "query": "第六箱"
+          },
+          "tool": "history.query"
+        }
+      ],
+      "text": ""
+    }
+  ]
+}
