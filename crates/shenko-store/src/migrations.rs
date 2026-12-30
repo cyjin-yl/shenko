@@ -24,11 +24,11 @@ pub(crate) const LOCAL_SEEKS: [&str; 9] = [
     "inbox_reconciliations ON inbox_events(agent_id)
         WHERE kind='system_event' AND source='commit-authority-reconciliation'",
     // The recent-reply hint, by the time that each row names: rows are not
-    // always written in that order.
+    // always written in that order. An unreadable inbox row can still be kept.
     "subject_steps_started ON subject_steps(julianday(created_at))",
     "subject_intents_replies ON subject_intents(step_id) WHERE kind='publication'",
     "inbox_conversation_time ON inbox_events(agent_id, julianday(created_at))
-        WHERE json_type(data,'$.payload.reply_target')='object'",
+        WHERE CASE WHEN json_valid(data) THEN json_type(data,'$.payload.reply_target') END='object'",
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {

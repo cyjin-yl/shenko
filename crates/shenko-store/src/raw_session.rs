@@ -2449,7 +2449,7 @@ pub(crate) fn recent_reply_in_chat_hint_on(
                 "SELECT si.payload,
                         MAX(0, CAST((julianday('now') - julianday(s.created_at)) * 1440 AS INTEGER)),
                         EXISTS(SELECT 1 FROM inbox_events i INDEXED BY inbox_conversation_time
-                            WHERE i.agent_id=?1 AND json_type(i.data,'$.payload.reply_target')='object'
+                            WHERE i.agent_id=?1 AND CASE WHEN json_valid(i.data) THEN json_type(i.data,'$.payload.reply_target') END='object'
                             AND json_extract(i.data,'$.payload.reply_target.id')=?2
                             AND COALESCE(json_extract(i.data,'$.payload.actor.own_account'),0) != 1
                             AND julianday(i.created_at) > julianday(s.created_at))
