@@ -93,6 +93,7 @@ impl ContextPolicy for LiveCompactPolicy {
         let mut previous = None;
         let mut has_pending = false;
         for item in items {
+            input.check_cancelled()?;
             if previous.is_some_and(|seq| seq >= item.at.seq) {
                 return Err(PolicyError::NoReduction);
             }

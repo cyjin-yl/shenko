@@ -313,6 +313,7 @@ impl ContextPolicy for NotesRollover {
         let mut segments = Vec::new();
         let mut dropped: Option<(usize, usize)> = None;
         for (index, unit) in units.iter().enumerate() {
+            input.check_cancelled()?;
             let keep = index < system_units
                 || index >= keep_from
                 || unit_is_unfinished(&items[unit.clone()], &unresolved);
@@ -351,6 +352,7 @@ impl ContextPolicy for NotesRollover {
 
         let mut entries = Vec::new();
         for seg in segments {
+            input.check_cancelled()?;
             match seg {
                 Segment::Verbatim(range) => {
                     entries.extend(
