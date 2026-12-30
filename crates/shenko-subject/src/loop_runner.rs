@@ -2408,7 +2408,7 @@ pub(super) fn append_step_context(
         .unwrap_or_default();
     if !attempted.is_empty() {
         prompt.text.push_str(
-            "\n\n你之前派发过、但没生效的请求（这些已经真的派发出去，不是没装工具；下面是派发时看到的具体原因）：\n",
+            "\n\n先前已经派发出去、但没能生效的请求（附当时记录的具体原因）：\n",
         );
         for intent in &attempted {
             prompt.text.push_str(&format!(
@@ -2418,7 +2418,7 @@ pub(super) fn append_step_context(
                 intent
                     .result_ref
                     .as_deref()
-                    .unwrap_or("dispatched without a recorded reason")
+                    .unwrap_or("已派发，但未记下具体原因")
             ));
         }
     }
