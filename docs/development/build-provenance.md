@@ -199,7 +199,8 @@ ancestor of the candidate.
 [`.github/workflows/nightly.yml`](../../.github/workflows/nightly.yml) adds the
 longer work that is not a per-PR gate: the all-features workspace suite, the
 ignored obligation-partition proof, the native SSH helper recovery/refusal
-proofs, and the complete pinned Proto-UI compiler suite. The opt-in
+proofs, the [survival drill](../../scripts/survival_drill.py) (the real program
+against kills, a lost model, a full disk and a wrong clock), and the complete pinned Proto-UI compiler suite. The opt-in
 [real single-node journey](../../.github/workflows/real-single-node.yml)
 (`workflow_dispatch` or the `run-real-model` label) pins the Qwen3-0.6B model
 `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a` and the

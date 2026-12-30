@@ -1161,6 +1161,15 @@ async fn fetch_models_document(
     Some((models_path, normalized))
 }
 
+/// Whether the machine answered that no program holds the engine's port. A
+/// timeout or a failed name lookup says nothing about the engine.
+async fn nothing_listens(client: &reqwest::Client, base_url: &str) -> bool {
+    let Err(error) = client.get(base_url).send().await else { return false };
+    std::iter::successors(Some(&error as &dyn std::error::Error), |error| error.source())
+        .filter_map(|error| error.downcast_ref::<std::io::Error>())
+        .any(|error| error.kind() == std::io::ErrorKind::ConnectionRefused)
+}
+
 pub(crate) async fn engine_load(client: &reqwest::Client, profile: &ProviderProfile,
     base_url: &str, api_key: Option<&str>, model: &str) -> Option<EngineLoad> {
     if matches!(profile.backend_family, BackendFamily::Anthropic) {
@@ -1171,6 +1180,10 @@ pub(crate) async fn engine_load(client: &reqwest::Client, profile: &ProviderProf
     }).await;
     if let Some(load) = model_load(&document, model) {
         return Some(load);
+    }
+    if nothing_listens(client, base_url).await {
+        return Some(EngineLoad { in_flight: 0, engine_in_flight: 0,
+            samples: vec!["connection refused: the engine that held the request is gone".into()] });
     }
     let mut load = engine_wide_load(&document, model)?;
     let (models_path, models_doc) = fetch_models_document(client, profile, base_url, api_key).await?;
@@ -2174,7 +2187,10 @@ mod tests {
         }
         assert!(local.engine_load("model-a").await.is_none());
 
+        // 6. Nobody holds the port any more: whatever ran there has ended.
         server.abort();
+        let _ = server.await;
+        assert_eq!(local.engine_load("model-a").await.unwrap().engine_in_flight, 0);
     }
 
     #[test]
