@@ -1109,6 +1109,7 @@ pub struct SubjectLoopState {
     /// backoff an expiry applies before the step is re-run.
     pub(super) context_preparer_watchdog: crate::observability::ContextPreparerWatchdog,
     pub(super) context_preparer_backoff: std::time::Duration,
+    pub(super) context_preparer_shutdown_wait: std::time::Duration,
     pub(super) recent_rounds: crate::own_time::RecentRounds,
     /// Optional explicit override for constitution projection mode. When `None`,
     /// the subject reads the latest adopted `shenko.subject/constitution_mode`
@@ -1221,6 +1222,7 @@ impl SubjectLoopState {
             log_throttle: crate::observability::SubjectLogThrottle::from_env(),
             context_preparer_watchdog: crate::observability::ContextPreparerWatchdog::from_env(),
             context_preparer_backoff: std::time::Duration::ZERO,
+            context_preparer_shutdown_wait: std::time::Duration::from_millis(500),
             recent_rounds: crate::own_time::RecentRounds::default(),
             constitution_mode: None,
             quiet: None,
@@ -1251,6 +1253,12 @@ impl SubjectLoopState {
     /// 即使运行时正在同步读取，也能从宿主信号线程取消准备器。
     pub fn with_preparation_stop(mut self, stop: tokio_util::sync::CancellationToken) -> Self {
         self.preparation_stop = stop;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_context_preparer_shutdown_wait(mut self, wait: std::time::Duration) -> Self {
+        self.context_preparer_shutdown_wait = wait;
         self
     }
 

@@ -567,20 +567,28 @@ enum PreparationFailure {
 type PreparationResult =
     Result<Result<PreparedObservation, PreparationFailure>, tokio::task::JoinError>;
 
+const PREPARER_QUEUED: u8 = 0;
+const PREPARER_RUNNING: u8 = 1;
+const PREPARER_CANCELLED: u8 = 2;
+const PREPARER_FINISHED: u8 = 3;
+
 /// One owned worker. Only the live subject publishes its result; aborting a
 /// running blocking task cannot preempt strategy code, but dropping its owner
 /// cannot leave a worker that later publishes into the registry.
 pub(super) struct ContextPreparer {
     source: PreparationSource,
     stop: tokio_util::sync::CancellationToken,
-    task: tokio::task::JoinHandle<Result<PreparedObservation, PreparationFailure>>,
+    state: Arc<std::sync::atomic::AtomicU8>,
+    task: Option<tokio::task::JoinHandle<Result<PreparedObservation, PreparationFailure>>>,
     completed: Option<PreparationResult>,
 }
 
 impl Drop for ContextPreparer {
     fn drop(&mut self) {
         self.stop.cancel();
-        self.task.abort();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -626,13 +634,39 @@ fn launch_context_preparer(
     let host_stop = state.preparation_stop.clone();
     let worker_source = source.clone();
     check_preparer_admission(state)?;
+    let state_flag = Arc::new(std::sync::atomic::AtomicU8::new(PREPARER_QUEUED));
+    let worker_state = Arc::clone(&state_flag);
     let task = tokio::task::spawn_blocking(move || {
+        if worker_state
+            .compare_exchange(
+                PREPARER_QUEUED,
+                PREPARER_RUNNING,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(PreparationFailure::Cancelled);
+        }
+        struct FinishGuard(Arc<std::sync::atomic::AtomicU8>);
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                self.0.store(PREPARER_FINISHED, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let _finish = FinishGuard(worker_state);
         shenko_context_policy::with_preparation_stop(
             move || worker_stop.is_cancelled() || host_stop.is_cancelled(),
             || run_context_preparer(&registry, store, &worker_source, cache),
         )
     });
-    Ok(ContextPreparer { source, stop, task, completed: None })
+    Ok(ContextPreparer {
+        source,
+        stop,
+        state: state_flag,
+        task: Some(task),
+        completed: None,
+    })
 }
 
 fn run_context_preparer(
@@ -702,19 +736,59 @@ fn run_context_preparer(
     })
 }
 
-/// 取消排队任务并等待已启动的线程释放读事务。纠错轮询可中途离开此等待，
-/// 因此在确认完成前一直由主体持有 JoinHandle。
+/// 取消排队任务并在有界时间内等待已启动的线程释放读事务。
+/// - 若原子状态转换赢得尚未开始的排队任务（QUEUED -> CANCELLED），直接返回，
+///   不等待阻塞线程池空出，避免阻塞线程反过来等待主体退出时互等。
+/// - 若策略已在运行且超出有界等待仍不响应取消，则转为受监督的后台回收并放弃所有
+///   发布权，确保原始退出错误落盘且收件箱按约定关闭。
 pub(super) async fn stop_context_preparer(state: &mut SubjectLoopState) {
-    if let Some(preparer) = &mut state.context_preparer {
-        preparer.stop.cancel();
-        preparer.task.abort();
-        if preparer.completed.is_none() && let Err(error) = (&mut preparer.task).await
-            && !error.is_cancelled()
-        {
+    let Some(mut preparer) = state.context_preparer.take() else {
+        return;
+    };
+    preparer.stop.cancel();
+    let Some(mut task) = preparer.task.take() else {
+        return;
+    };
+    task.abort();
+    if preparer.completed.is_some() {
+        return;
+    }
+    if preparer
+        .state
+        .compare_exchange(
+            PREPARER_QUEUED,
+            PREPARER_CANCELLED,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+        || preparer.state.load(std::sync::atomic::Ordering::Acquire) == PREPARER_FINISHED
+    {
+        return;
+    }
+    let wait = state.context_preparer_shutdown_wait;
+    match tokio::time::timeout(wait, &mut task).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) if !error.is_cancelled() => {
             tracing::warn!(%error, "context preparer failed during shutdown");
         }
+        Ok(Err(_)) => {}
+        Err(_) => {
+            let leaf = preparer.source.leaf;
+            tracing::warn!(
+                timeout_ms = wait.as_millis() as u64,
+                ?leaf,
+                "context preparer did not yield within shutdown wait; detaching under supervision without late publication"
+            );
+            tokio::spawn(async move {
+                if let Err(error) = task.await
+                    && !error.is_cancelled()
+                {
+                    tracing::warn!(%error, ?leaf, "detached context preparer failed after shutdown");
+                }
+            });
+        }
     }
-    state.context_preparer.take();
 }
 
 /// Wait without an inference permit or S0 seal. Keep completion until the
@@ -734,10 +808,13 @@ pub(super) async fn wait_for_context_preparer(
     if preparer.completed.is_some() {
         return;
     }
+    let Some(task) = preparer.task.as_mut() else {
+        return;
+    };
     tokio::select! {
         biased;
         _ = cancel.cancelled() => { stop_context_preparer(state).await; }
-        result = &mut preparer.task => { preparer.completed = Some(result); }
+        result = task => { preparer.completed = Some(result); }
     }
 }
 
@@ -783,6 +860,9 @@ pub(super) async fn wait_for_context_preparer_bounded(
     if preparer.completed.is_some() {
         return PreparerWait::Settled;
     }
+    let Some(task) = preparer.task.as_mut() else {
+        return PreparerWait::Settled;
+    };
     let watchdog = state.context_preparer_watchdog;
     let started = std::time::Instant::now();
     tokio::select! {
@@ -791,7 +871,7 @@ pub(super) async fn wait_for_context_preparer_bounded(
         // The underscore prefix is the select! convention this codebase uses:
         // the macro's expansion rebinds the poll output, and an unprefixed name
         // is a redundant binding that the forced lint reports.
-        _result = &mut preparer.task => {
+        _result = task => {
             preparer.completed = Some(_result);
             state.context_preparer_backoff = std::time::Duration::ZERO;
             return PreparerWait::Settled;
@@ -2166,7 +2246,7 @@ fn select_context_window(
         preparer
             .completed
             .take()
-            .or_else(|| (&mut preparer.task).now_or_never())
+            .or_else(|| preparer.task.as_mut().and_then(|task| task.now_or_never()))
     });
     let mut preparation_error = None;
     let mut failed_attempts = Vec::new();
