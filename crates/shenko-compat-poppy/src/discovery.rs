@@ -100,10 +100,15 @@ pub struct DiscoveryReport {
     pub metadata: Value,
     pub capabilities: DeclaredCapabilities,
     pub oauth: OAuthDiscovery,
-    /// The initial well-known observation, when `ucp` was selected from
+    /// The initial well-known observation source, when `ucp` was selected from
     /// `supported_versions`. Connections persisted before this field omit it.
     #[serde(default)]
     pub ucp_discovery_source: Option<DiscoverySource>,
+    /// The full initial well-known UCP document (source + raw declarations),
+    /// retained alongside `ucp` when `ucp` was selected from `supported_versions`.
+    /// Older persisted connections omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ucp_discovery_document: Option<DiscoveredDocument>,
     /// The selected profile, which may come from `supported_versions`. A fetched
     /// profile is discovered only, never negotiated or executed.
     pub ucp: Option<DiscoveredDocument>,
@@ -197,7 +202,7 @@ async fn discover_using(
             "Poppy company issuer changed between protocol versions"
         );
     }
-    let (ucp_discovery_source, ucp) = if advertises_ucp(&metadata)? {
+    let (ucp_discovery_source, ucp_discovery_document, ucp) = if advertises_ucp(&metadata)? {
         let well_known = company_url.join(UCP_PATH)?;
         let response = fetcher.get(well_known.clone(), false).await?;
         ensure!(
@@ -212,6 +217,7 @@ async fn discover_using(
             // not claim a mutual capability intersection or follow advertised
             // services.
             None => (
+                None,
                 None,
                 Some(DiscoveredDocument {
                     source: source(&response),
@@ -234,8 +240,13 @@ async fn discover_using(
                     selected_ucp.get("supported_versions").is_none(),
                     "versioned UCP profile must not contain supported_versions"
                 );
+                let initial_source = source(&response);
                 (
-                    Some(source(&response)),
+                    Some(initial_source.clone()),
+                    Some(DiscoveredDocument {
+                        source: initial_source,
+                        metadata: profile,
+                    }),
                     Some(DiscoveredDocument {
                         source: source(&selected),
                         metadata: value,
@@ -244,7 +255,7 @@ async fn discover_using(
             }
         }
     } else {
-        (None, None)
+        (None, None, None)
     };
     // `selected` may be a version URL. Its company origin was checked against
     // the final main well-known domain before selection.
@@ -267,6 +278,7 @@ async fn discover_using(
         capabilities,
         oauth,
         ucp_discovery_source,
+        ucp_discovery_document,
         ucp,
     })
 }
@@ -1097,26 +1109,92 @@ mod tests {
     #[test]
     fn selects_the_implemented_ucp_version_from_supported_versions() -> Result<()> {
         tokio::runtime::Builder::new_current_thread().enable_all().build()?.block_on(async {
+            let initial_schema = "https://shop.example/ucp/schemas/initial-only.json";
+            let selected_schema = "https://shop.example/ucp/schemas/selected-only.json";
+            let initial_body = json!({"ucp": {
+                "version": "2026-12-01",
+                "supported_versions": {UCP_VERSION: VERSIONED_UCP},
+                "services": {crate::ucp::SHOPPING_SERVICE: [{"version": "2026-12-01", "transport": "rest",
+                    "endpoint": "https://shop.example/ucp/v2", "schema": initial_schema}]},
+                "capabilities": {"dev.ucp.shopping.checkout": [{"version": "2026-12-01"}]},
+                "payment_handlers": {}
+            }});
+            let selected_body = json!({"ucp": {
+                "version": UCP_VERSION,
+                "services": {crate::ucp::SHOPPING_SERVICE: [{"version": UCP_VERSION, "transport": "mcp",
+                    "endpoint": "https://shop.example/ucp/mcp", "schema": selected_schema}]},
+                "capabilities": {"dev.ucp.shopping.checkout": [{"version": UCP_VERSION}]},
+                "payment_handlers": {}
+            }});
             let mut queue = company_documents()?;
-            queue.push_back(fixture(WELL_KNOWN_UCP, false, 200, newer_profile(VERSIONED_UCP))?);
-            queue.push_back(fixture(
-                VERSIONED_UCP,
-                false,
-                200,
-                json!({"ucp": {"version": UCP_VERSION,
-                    "services": {crate::ucp::SHOPPING_SERVICE: [{"version": UCP_VERSION, "transport": "mcp",
-                        "endpoint": "https://shop.example/ucp/mcp"}]},
-                    "payment_handlers": {}}}),
-            )?);
+            queue.push_back(fixture(WELL_KNOWN_UCP, false, 200, initial_body)?);
+            queue.push_back(fixture(VERSIONED_UCP, false, 200, selected_body)?);
             let fetcher = FixtureFetcher(Mutex::new(queue));
             let report = discover_queue(&fetcher).await?;
-            let selected = report.ucp.context("missing selected UCP profile")?;
+            // Both initial well-known and selected leaf documents survive JSON round-trip.
+            let encoded = serde_json::to_string(&report)?;
+            let roundtrip: DiscoveryReport = serde_json::from_str(&encoded)?;
+            let selected = roundtrip.ucp.as_ref().context("missing selected UCP profile")?;
             assert_eq!(selected.source.url, VERSIONED_UCP);
             assert_eq!(selected.metadata["ucp"]["version"], UCP_VERSION);
-            // The initial observation is retained, not replaced by the selection.
-            let initial = report.ucp_discovery_source.context("missing well-known UCP source")?;
-            assert_eq!(initial.url, WELL_KNOWN_UCP);
-            assert!(initial.body_sha256.is_some());
+            assert_eq!(
+                selected.metadata["ucp"]["capabilities"]["dev.ucp.shopping.checkout"][0]["version"],
+                UCP_VERSION
+            );
+            let initial_doc = roundtrip
+                .ucp_discovery_document
+                .as_ref()
+                .context("missing retained well-known UCP document")?;
+            assert_eq!(initial_doc.source.url, WELL_KNOWN_UCP);
+            assert!(initial_doc.source.body_sha256.is_some());
+            assert_eq!(initial_doc.metadata["ucp"]["version"], "2026-12-01");
+            assert_eq!(
+                initial_doc.metadata["ucp"]["supported_versions"][UCP_VERSION],
+                VERSIONED_UCP
+            );
+            assert_eq!(
+                initial_doc.metadata["ucp"]["services"][crate::ucp::SHOPPING_SERVICE][0]["schema"],
+                initial_schema
+            );
+            let initial_src = roundtrip
+                .ucp_discovery_source
+                .as_ref()
+                .context("missing well-known UCP source")?;
+            assert_eq!(initial_src.url, WELL_KNOWN_UCP);
+            assert_eq!(initial_src.body_sha256, initial_doc.source.body_sha256);
+
+            // Both profile URLs and each document's unique schema URL are excluded from
+            // non-browser website GETs while ordinary pages remain accessible.
+            let check_web = |rep: &DiscoveryReport, url_str: &str| -> Result<()> {
+                let binding = crate::transport::EndpointBinding::website_page(
+                    rep,
+                    url_str,
+                    DiscoveryOptions::default(),
+                )?;
+                let parsed = Url::parse(url_str)?;
+                binding.validate("GET", &parsed)
+            };
+            for blocked in [WELL_KNOWN_UCP, VERSIONED_UCP, initial_schema, selected_schema] {
+                assert!(
+                    check_web(&roundtrip, blocked).is_err(),
+                    "expected UCP URL to be excluded from website_page: {blocked}"
+                );
+            }
+            assert!(
+                check_web(&roundtrip, "https://shop.example/products/shoe").is_ok(),
+                "ordinary merchant web page must remain accessible"
+            );
+
+            // Older persisted connections omitting ucp_discovery_document deserialize cleanly
+            // and still exclude the retained ucp_discovery_source URL.
+            let mut legacy_json: Value = serde_json::from_str(&encoded)?;
+            legacy_json.as_object_mut().unwrap().remove("ucp_discovery_document");
+            let legacy: DiscoveryReport = serde_json::from_value(legacy_json)?;
+            assert!(legacy.ucp_discovery_document.is_none());
+            assert!(check_web(&legacy, WELL_KNOWN_UCP).is_err());
+            assert!(check_web(&legacy, selected_schema).is_err());
+            assert!(check_web(&legacy, "https://shop.example/products/shoe").is_ok());
+
             ensure!(fetcher.0.lock().map_err(|_| anyhow::anyhow!("fixture queue was poisoned"))?.is_empty(), "unconsumed fixture response");
             Ok(())
         })
@@ -1189,6 +1267,7 @@ mod tests {
             assert_eq!(observed.source.url, WELL_KNOWN_UCP);
             assert_eq!(observed.metadata["ucp"]["version"], "2026-12-01");
             assert!(report.ucp_discovery_source.is_none());
+            assert!(report.ucp_discovery_document.is_none());
             let error = crate::ucp::NegotiatedProfile::from_business(
                 &observed.metadata,
                 &crate::ucp::PlatformProfile::new(

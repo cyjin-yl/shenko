@@ -48,7 +48,7 @@ fn prepare(items: &[HistoryItem], keep: usize) -> Result<PreparedWindow, PolicyE
             model_generation: 0,
             policy_epoch: 1,
         },
-        items,
+        items, prior_entries: &[],
         reserved: &caps,
         caps: &caps,
         used_tokens: items.iter().map(|i| i.tokens).sum(),

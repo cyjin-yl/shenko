@@ -669,12 +669,17 @@ impl PolicyRegistry {
         let head = self.ledger.current()?;
         // An uncut, complete window consists solely of the raw policy input.
         // A delta or a cut window must still resolve its own execution baseline.
-        let (current, items) = if head.is_uncut() {
+        let (current, effective, items) = if head.is_uncut() {
             let items = raw_items(history)?;
-            (items.iter().map(|item| u64::from(item.tokens)).sum(), items)
+            (
+                items.iter().map(|item| u64::from(item.tokens)).sum(),
+                Vec::new(),
+                items,
+            )
         } else {
-            let current = entry_tokens(&self.ledger.effective_entries(&head, history)?);
-            (current, raw_items(history)?)
+            let effective = self.ledger.effective_entries(&head, history)?;
+            let current = entry_tokens(&effective);
+            (current, effective, raw_items(history)?)
         };
         let ceiling = current - current.div_ceil(GAIN_DIVISOR);
         let items = &items[..];
@@ -689,8 +694,22 @@ impl PolicyRegistry {
                 });
                 continue;
             }
-            let input =
-                ContextInput { base: self.base(items, epoch)?, items, reserved, caps, used_tokens, rollover };
+            let prior_entries: &[WindowEntry] = if !head.is_uncut()
+                && head.policy_id.as_deref() == Some(manifest.id.as_str())
+            {
+                &effective
+            } else {
+                &[]
+            };
+            let input = ContextInput {
+                base: self.base(items, epoch)?,
+                items,
+                prior_entries,
+                reserved,
+                caps,
+                used_tokens,
+                rollover,
+            };
             crate::preparation::check_preparation()?;
             let result = policy.prepare(&input).and_then(|window| {
                 let actual = entry_tokens(&window.entries);
@@ -1021,17 +1040,21 @@ impl PolicyRegistry {
     ) -> Result<CommittedWindow, CommitError> {
         // Held across the ledger commit so uninstall/replace cannot interleave.
         let state = self.state.lock();
-        let live = state
+        let Some(live) = state
             .installed
             .iter()
-            .any(|i| i.manifest.id == prepared.policy.id && i.epoch == prepared.base.policy_epoch);
-        if !live {
+            .find(|i| i.manifest.id == prepared.policy.id && i.epoch == prepared.base.policy_epoch)
+        else {
             return Err(CommitError::StalePolicy {
                 policy: prepared.policy.id,
                 epoch: prepared.base.policy_epoch,
             });
-        }
-        self.ledger.commit(prepared, history)
+        };
+        let policy = Arc::clone(&live.policy);
+        let window = self.ledger.commit(prepared, history)?;
+        drop(state);
+        policy.on_window_committed(&window);
+        Ok(window)
     }
 }
 

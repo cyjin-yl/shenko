@@ -130,7 +130,7 @@ async fn a_few_non_bmp_characters_are_escaped_and_keep_the_strategy_usable() {
             model_generation: 0,
             policy_epoch: 0,
         },
-        items: &mostly, reserved: &VISION, caps: &VISION, used_tokens: used, rollover: false,
+        items: &mostly, prior_entries: &[], reserved: &VISION, caps: &VISION, used_tokens: used, rollover: false,
     }).unwrap_err();
     assert!(matches!(error, PolicyError::FrameUnreadable(detail)
         if detail.starts_with(&format!("{missing} of {present}"))));
@@ -194,7 +194,7 @@ async fn snapcompact_renders_frames_and_uninstalls_independently() {
             policy_epoch: 0,
         };
         let input =
-            ContextInput { base, items: &raw, reserved: &VISION, caps: &VISION, used_tokens: used, rollover: false };
+            ContextInput { base, items: &raw, prior_entries: &[], reserved: &VISION, caps: &VISION, used_tokens: used, rollover: false };
         SnapCompact::new(config).prepare(&input).unwrap()
     };
     let a = ledger.commit(cut(2000, ledger.current().unwrap().id, 0), &h).unwrap();
@@ -306,7 +306,7 @@ fn snapcompact_compacts_unknown_calls_with_recoverable_pointer_note() {
                 model_generation: 0,
                 policy_epoch: 0,
             },
-            items: &items,
+            items: &items, prior_entries: &[],
             reserved: &VISION, caps: &VISION,
             used_tokens: used,
             rollover: false,
@@ -366,7 +366,7 @@ fn sealed_attachment_occurs_only_in_its_archived_record_and_keeps_coverage() {
     let policy = SnapCompact::new(SnapConfig { tail_ratio: 0.001, columns: 56, ..Default::default() });
     let result = policy.prepare(&ContextInput {
         base: WindowBase { source_window: EntityId::nil(), leaf_seq: 3, model_generation: 0, policy_epoch: 0 },
-        items: &items, reserved: &VISION, caps: &VISION, used_tokens: 4096, rollover: false,
+        items: &items, prior_entries: &[], reserved: &VISION, caps: &VISION, used_tokens: 4096, rollover: false,
     }).unwrap();
     assert!(matches!(result.entries.as_slice(), [WindowEntry::Verbatim { at: first, .. },
         WindowEntry::Pointer { from: 1, to: 2, .. }, WindowEntry::Image { from: 1, to: 2, tokens: 60, .. },

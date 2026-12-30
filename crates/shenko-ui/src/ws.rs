@@ -6,7 +6,7 @@
 //! (pre-S1, only when a real producer is wired — never faked), validated
 //! semantic documents derived from committed text, and web input
 //! receipts/views. Capability facts are negotiated per connection.
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use axum::{
@@ -19,6 +19,7 @@ use axum::{
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use shenko_store::Store;
 use shenko_store::intents::CommittedPosition;
 use shenko_store::output_parts::InspectStreamIdentity;
 use shenko_subject::outbox::OutboxMessage;
@@ -119,7 +120,7 @@ fn committed_timeline_message(out: OutboxMessage, replayed: bool) -> TimelineMes
 /// than append.
 fn committed_timeline_messages(state: &WsState, out: OutboxMessage, replayed: bool) -> Vec<TimelineMessage> {
     let mut base = committed_timeline_message(out.clone(), replayed);
-    let Some(store) = &state.store else {
+    let Some(store) = state.read_store() else {
         return vec![base];
     };
     let Some(subject_id) = state.subject_id else {
@@ -413,7 +414,10 @@ pub struct WsState {
     pub subject_tx: std::sync::Arc<broadcast::Sender<TimelineMessage>>,
     pub outbox_tx: Option<std::sync::Arc<broadcast::Sender<OutboxMessage>>>,
     pub live: Arc<LiveStatus>,
-    pub store: Option<Arc<shenko_store::Store>>,
+    pub store: Option<Arc<Store>>,
+    // UiServer attaches the store after construction. Bind its view on first
+    // use, before the socket starts polling, and share it with older pages.
+    read_store: OnceLock<Arc<Store>>,
     /// Real genesis subject identity shared with `/api/self`; never a browser-
     /// supplied actor or a hard-coded "primary" alias.
     pub subject_id: Option<EntityId>,
@@ -456,8 +460,17 @@ struct ResumeCursor {
 }
 
 impl WsState {
+    fn read_store(&self) -> Option<&Arc<Store>> {
+        let store = self.store.as_ref()?;
+        Some(self.read_store.get_or_init(|| {
+            // build_router already supplies a read view. Direct users of
+            // ws_state() can still have the writer here.
+            if store.ledger.writer_is_open() { store.read_view() } else { Arc::clone(store) }
+        }))
+    }
+
     pub(crate) fn timeline_head(&self) -> Option<(EntityId, EntityId)> {
-        let (head, _) = self.store.as_ref()?.load_subject(self.subject_id?).ok()?;
+        let (head, _) = self.read_store()?.load_subject(self.subject_id?).ok()?;
         Some((EntityId(head.branch_id.0), head.next_step_id))
     }
 
@@ -466,7 +479,7 @@ impl WsState {
     /// it, otherwise at the newest page. A page never starts at the first step
     /// because the ledger holds thousands of them.
     fn replay_start(&self, resume: Option<ResumeCursor>, branch: Option<EntityId>) -> LaneStart {
-        let newest = self.store.as_ref().zip(self.subject_id).map_or_else(Vec::new, |(store, subject)|
+        let newest = self.read_store().zip(self.subject_id).map_or_else(Vec::new, |(store, subject)|
             store.committed_positions_before(subject, None, RESUME_STEPS).unwrap_or_else(|error| {
                 warn!(%error, "newest committed steps unavailable");
                 Vec::new()
@@ -486,7 +499,7 @@ impl WsState {
     /// The committed steps just before a position, oldest first, as the same
     /// messages the live lane sends.
     fn timeline_page(&self, caps: Option<&SurfaceCapabilities>, before: CommittedPosition) -> anyhow::Result<serde_json::Value> {
-        let (Some(store), Some(subject)) = (&self.store, self.subject_id) else {
+        let (Some(store), Some(subject)) = (self.read_store(), self.subject_id) else {
             anyhow::bail!("no committed timeline on this connection");
         };
         let mut positions = store.committed_positions_before(subject, Some(before), TIMELINE_PAGE + 1)?;
@@ -515,6 +528,7 @@ impl WsState {
             outbox_tx: None,
             live: Arc::new(LiveStatus::new()),
             store: None,
+            read_store: OnceLock::new(),
             subject_id: None,
             input: None,
             presentation: None,
@@ -690,7 +704,14 @@ async fn serve_socket(
 
     let head = state.timeline_head();
     // 先取坐标，再发 hello。浏览器收到 hello 会读取快照，这样连接间隙的收件也能追回。
-    let subject_store = state.store.as_ref().zip(state.subject_id);
+    let subject_store = state.read_store().zip(state.subject_id);
+    // Submission lookups also traverse the lineage. Keep the service with
+    // the real inbox and writer exclusively for submit/action/withdraw.
+    let input_reader = state.input.as_ref().map(|input| match (subject_store, &state.presentation) {
+        (Some((store, subject)), Some(presentation)) =>
+            WebInputService::new(Arc::clone(store), subject, None, Arc::clone(presentation)),
+        _ => Arc::clone(input),
+    });
     let mut inbox_revision = subject_store.and_then(|(store, id)| store.conversation_inbox_revision(id).ok());
     let mut last_read_model_fp = subject_store.and_then(|(store, id)| store.trajectory_revision(id).ok());
     let start = state.replay_start(resume, head.map(|(branch, _)| branch));
@@ -711,7 +732,7 @@ async fn serve_socket(
             "documents": state.presentation.is_some(),
             "attachments": state.input.is_some(),
             "durable_input_receipts": state.input.is_some(),
-            "committed_replay": state.store.is_some() && state.subject_id.is_some(),
+            "committed_replay": state.read_store().is_some() && state.subject_id.is_some(),
             "streaming": state.stream.is_some(),
         },
         "surface": caps,
@@ -719,18 +740,12 @@ async fn serve_socket(
     send_json(socket, &mut stats.sent, "hello", &hello).await?;
 
     let mut identity_revision: Option<u64> = None;
-    let mut committed = CommittedLane {
-        cursor: start.cursor,
-        history: std::collections::VecDeque::new(),
-        caught_up: false,
-        poll_at: tokio::time::Instant::now(),
-        page: None,
-    };
+    let mut committed = CommittedLane::new(start.cursor);
     // Newest committed output observed by this connection. A later
     // `client_hello` re-degrades its documents for the renegotiated surface,
     // so a richer client is not left holding the baseline fallback.
     let mut last_committed: Option<OutboxMessage> = None;
-    let mut stream_cursor = match (&state.store, state.subject_id) {
+    let mut stream_cursor = match (state.read_store(), state.subject_id) {
         (Some(store), Some(subject)) => store.live_output_replay_start(subject).unwrap_or_else(|error| {
             warn!(%error, "live replay start unavailable; replaying durable stream from beginning");
             None
@@ -812,7 +827,7 @@ async fn serve_socket(
                 let chunk = chunk?;
                 let origin = InspectStreamIdentity { message: chunk.part.message_id, request: chunk.part.request_id,
                     attempt: chunk.part.attempt_id, stream: chunk.part.stream_id };
-                let disposition = match (&state.store, state.subject_id) {
+                let disposition = match (state.read_store(), state.subject_id) {
                     (Some(store), Some(subject_id)) => {
                         stream_part_disposition(store, subject_id, origin)
                     }
@@ -847,7 +862,7 @@ async fn serve_socket(
                 }
             }, if inspect_enabled => {
                 inspect_ready = false;
-                if let (Some(store), Some(subject)) = (&state.store, state.subject_id) {
+                if let (Some(store), Some(subject)) = (state.read_store(), state.subject_id) {
                     let result = store.live_inspect_reasoning_after(subject, inspect_cursor);
                     match result {
                         Ok(parts) => {
@@ -879,7 +894,7 @@ async fn serve_socket(
                 });
                 if let Some((Some(origin), frames)) = frames && !frames.is_empty() {
                     // A step that already committed or was superseded shows its own record.
-                    let live = matches!((&state.store, state.subject_id), (Some(store), Some(subject))
+                    let live = matches!((state.read_store(), state.subject_id), (Some(store), Some(subject))
                         if stream_part_disposition(store, subject, origin) == StreamStepDisposition::EmitLive);
                     if live {
                         active_stream_messages.insert(origin);
@@ -889,8 +904,8 @@ async fn serve_socket(
                     }
                 }
             }
-            _ = state_poll.tick(), if state.store.is_some() && state.subject_id.is_some() => {
-                if let (Some(store), Some(subject_id)) = (&state.store, state.subject_id) {
+            _ = state_poll.tick(), if state.read_store().is_some() && state.subject_id.is_some() => {
+                if let (Some(store), Some(subject_id)) = (state.read_store(), state.subject_id) {
                     if !active_stream_messages.is_empty() {
                         let retired: Vec<_> = active_stream_messages.iter()
                             .filter_map(|origin| {
@@ -960,7 +975,7 @@ async fn serve_socket(
                                 && query.kind == "query_submission"
                                 && !query.submission_id.is_empty()
                             {
-                                match &state.input {
+                                match &input_reader {
                                     Some(input) => {
                                         let input = Arc::clone(input);
                                         let unavailable = SubmissionView::unavailable(&query.submission_id, query.send_epoch);
@@ -1005,7 +1020,7 @@ async fn serve_socket(
                             send_json(socket, &mut stats.sent, "action", &reply).await?;
                         } else if let Ok(query) = serde_json::from_str::<InspectSubscription>(&text)
                             && query.schema_version == 2 && query.kind == "inspect_subscription" {
-                            inspect_enabled = query.enabled && state.store.is_some() && state.stream.is_some();
+                            inspect_enabled = query.enabled && state.read_store().is_some() && state.stream.is_some();
                             inspect_cursor = 0;
                             inspect_ready = inspect_enabled;
                             tool_cursor = Default::default();
@@ -1123,11 +1138,47 @@ struct CommittedLane {
     cursor: (u64, Option<EntityId>),
     history: std::collections::VecDeque<OutboxMessage>,
     caught_up: bool,
+    last_empty_commit_seq: Option<u64>,
     poll_at: tokio::time::Instant,
     /// The receiver future is dropped whenever another branch of the socket
     /// loop is ready. The running read is kept, so frequent stream chunks
     /// can neither starve it nor start it again.
-    page: Option<tokio::task::JoinHandle<anyhow::Result<Vec<OutboxMessage>>>>,
+    page: Option<tokio::task::JoinHandle<anyhow::Result<CommittedPage>>>,
+}
+
+struct CommittedPage {
+    messages: Vec<OutboxMessage>,
+    empty_at: Option<u64>,
+}
+
+impl CommittedLane {
+    fn new(cursor: (u64, Option<EntityId>)) -> Self {
+        Self {
+            cursor,
+            history: std::collections::VecDeque::new(),
+            caught_up: false,
+            last_empty_commit_seq: None,
+            poll_at: tokio::time::Instant::now(),
+            page: None,
+        }
+    }
+}
+
+fn committed_page(
+    store: &Store, subject: EntityId, (seq, step): (u64, Option<EntityId>), last_empty: Option<u64>,
+) -> anyhow::Result<CommittedPage> {
+    // Sample BEFORE the scan. S1, forks and imports advance the receiving
+    // ledger in the same transaction. A racing commit can cause an extra
+    // scan, but cannot be hidden behind a newer empty watermark.
+    let current = store.current_commit_seq()?;
+    let messages = if last_empty == Some(current) {
+        Vec::new()
+    } else {
+        shenko_subject::outbox::committed_after(store, subject, seq, step, 64)?
+    };
+    // An import can span multiple pages at one sequence. Only an empty
+    // page proves there is nothing left after this exact cursor.
+    Ok(CommittedPage { empty_at: messages.is_empty().then_some(current), messages })
 }
 
 /// One event of the committed replay lane: a durable message (with whether it
@@ -1146,7 +1197,7 @@ async fn recv_committed(
     wake: &mut Option<broadcast::Receiver<OutboxMessage>>,
     lag: &mut u64,
 ) -> Result<CommittedReplay, Disconnect> {
-    let Some(store) = &state.store else {
+    let Some(store) = state.read_store() else {
         return recv_outbox(wake, lag).await.map(|m| CommittedReplay::Message(Box::new(m), false))
             .ok_or_else(|| Disconnect::failure("outbox", "channel closed"));
     };
@@ -1169,12 +1220,14 @@ async fn recv_committed(
         }
         let page = lane.page.get_or_insert_with(|| {
             let (reader, (seq, step)) = (std::sync::Arc::clone(store), lane.cursor);
-            tokio::task::spawn_blocking(move ||
-                shenko_subject::outbox::committed_after(&reader, subject_id, seq, step, 64))
+            let last_empty = lane.last_empty_commit_seq;
+            tokio::task::spawn_blocking(move || committed_page(&reader, subject_id, (seq, step), last_empty))
         });
         let read = page.await.map_err(anyhow::Error::from).and_then(|page| page);
         lane.page = None;
-        lane.history.extend(read.map_err(|e| Disconnect::failure("committed_replay", e))?);
+        let page = read.map_err(|e| Disconnect::failure("committed_replay", e))?;
+        lane.last_empty_commit_seq = page.empty_at;
+        lane.history.extend(page.messages);
         lane.poll_at = tokio::time::Instant::now();
         if lane.history.is_empty() {
             let just_caught_up = !lane.caught_up;
@@ -1216,7 +1269,12 @@ async fn recv_stream(
                 _ = tokio::time::sleep_until(*poll_at) => {}
             }
         }
-        match sink.parts_after(cursor.as_ref(), 64) {
+        let parts = match (state.read_store(), state.subject_id) {
+            (Some(store), Some(subject)) => store.output_parts_after(subject, cursor.as_ref(), 64).map_err(Into::into),
+            // A standalone sink can supply its own store and subject.
+            _ => sink.parts_after(cursor.as_ref(), 64),
+        };
+        match parts {
             Ok(parts) if !parts.is_empty() => {
                 // 一次唤醒可能覆盖多页，直到读空才重新等待。
                 *poll_at = tokio::time::Instant::now();
@@ -1246,6 +1304,13 @@ async fn recv_wake<T: Clone>(rx: &mut Option<broadcast::Receiver<T>>, lag: &mut 
         Err(broadcast::error::RecvError::Closed) => { *rx = None; None }
     }
 }
+
+#[cfg(test)]
+#[path = "../../shenko-store/tests/support/canonical_subject.rs"]
+mod canonical_subject;
+#[cfg(test)]
+#[path = "../../shenko-store/tests/support/subject_genesis.rs"]
+mod subject_genesis;
 
 #[cfg(test)]
 mod tests {
@@ -1498,6 +1563,98 @@ mod tests {
         assert!(WebInputService::history(state.store.as_ref().context("fixture has no Store")?, subject, None, 10).is_err());
         assert_eq!(database.query_row("SELECT COUNT(*) FROM retained_unavailable_submissions", [],
             |row| row.get::<_, i64>(0))?, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn committed_replay_does_not_wait_for_the_writer_connection() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let (dir, state, _input, _rx) = service_state();
+        let writer = Arc::clone(state.store.as_ref().context("missing writer")?);
+        assert!(writer.capabilities.wal_mode);
+        let (locked, ready) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let holder = tokio::task::spawn_blocking(move || {
+            let mut locked = Some(locked);
+            // Statement completion runs synchronously under ledger.conn.
+            shenko_store::test_support::with_sqlite_statement_completion(&writer, move |_| {
+                if let Some(signal) = locked.take() {
+                    let _ = signal.send(());
+                    wait.recv_timeout(Duration::from_secs(10)).expect("writer was never released");
+                }
+            }, || writer.current_commit_seq()).0
+        });
+        tokio::time::timeout(Duration::from_secs(3), ready).await??;
+        let mut lane = CommittedLane::new((0, None));
+        let result = tokio::time::timeout(Duration::from_secs(3),
+            recv_committed(&state, &mut lane, &mut None, &mut 0)).await;
+        release.send(())?;
+        holder.await??;
+        assert!(matches!(result??, CommittedReplay::CaughtUp));
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_replay_skips_lineage_until_local_wake_or_silent_import() -> anyhow::Result<()> {
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("shenko-ws-commits-{}", EntityId::new()));
+        std::fs::create_dir_all(&dir)?;
+        let source = Arc::new(Store::open(dir.join("source.db"), dir.join("source-cas"))?);
+        let subject = subject_genesis::initialize_subject_in_with_route(&source, b"{}", None)?;
+        let mut state = WsState::new();
+        state.store = Some(Arc::clone(&source));
+        state.subject_id = Some(subject);
+        let (tx, rx) = broadcast::channel(1);
+        let mut wake = Some(rx);
+        let mut lag = 0;
+        let mut lane = CommittedLane::new((0, None));
+        assert!(matches!(recv_committed(&state, &mut lane, &mut wake, &mut lag).await?, CommittedReplay::CaughtUp));
+        let reader = state.read_store().context("missing reader")?;
+        assert_eq!(lane.last_empty_commit_seq, Some(source.current_commit_seq()?));
+        for _ in 0..2 {
+            let (page, statements) = shenko_store::test_support::with_sqlite_work_observation(reader, ||
+                committed_page(reader, subject, lane.cursor, lane.last_empty_commit_seq));
+            assert!(page?.messages.is_empty());
+            assert_eq!(statements.len(), 1, "idle replay should only check the receiving sequence");
+            assert!(statements[0].sql.contains("commit_log"));
+        }
+
+        let (head, planned) = source.load_subject(subject)?;
+        let step_id = planned.step_id;
+        let recorded = canonical_subject::recorded_result_with_docket(&source, &head, planned, None, &[])?;
+        let next = EntityId::new();
+        let step = canonical_subject::committed_candidate_with(&source, recorded, next, vec![]);
+        let receipt = source.commit_step_and_advance_head(&step, &head, next)?;
+        let out = shenko_subject::outbox::committed_after(&source, subject, 0, None, 1)?.pop().context("missing S1")?;
+        // Make a deadline fallback impossible for the local delivery.
+        lane.poll_at = tokio::time::Instant::now() + Duration::from_secs(30);
+        tx.send(out)?;
+        let live = tokio::time::timeout(Duration::from_secs(3),
+            recv_committed(&state, &mut lane, &mut wake, &mut lag)).await??;
+        assert!(matches!(live, CommittedReplay::Message(out, false) if out.step_id == step_id));
+        assert_eq!(lane.last_empty_commit_seq, None);
+
+        // A second ledger imports the same decision without any outbox wake.
+        let mut archive = Vec::new();
+        source.write_cognition_archive(&Default::default(), None, &mut archive)?;
+        let receiver = Arc::new(Store::open(dir.join("receiver.db"), dir.join("receiver-cas"))?);
+        let mut remote = WsState::new();
+        remote.store = Some(Arc::clone(&receiver));
+        remote.subject_id = Some(subject);
+        let mut lane = CommittedLane::new((0, None));
+        assert!(matches!(recv_committed(&remote, &mut lane, &mut None, &mut lag).await?, CommittedReplay::CaughtUp));
+        let deadline = lane.poll_at;
+        let before = receiver.current_commit_seq()?;
+        receiver.import_cognition_archive(&archive[..], &Default::default())?;
+        let after = receiver.current_commit_seq()?;
+        assert!(after > before);
+        let imported = tokio::time::timeout_at(deadline + Duration::from_secs(2),
+            recv_committed(&remote, &mut lane, &mut None, &mut lag)).await??;
+        assert!(tokio::time::Instant::now() >= deadline);
+        assert!(matches!(imported, CommittedReplay::Message(out, false)
+            if out.step_id == step_id && out.replay_seq == after && out.commit_ref == receipt.commit_ref));
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 
