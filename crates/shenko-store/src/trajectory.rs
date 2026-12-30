@@ -10,7 +10,7 @@
 //! result or a future plugin's record all read the same way. Missing or
 //! unreadable evidence is reported as such, never filled in.
 use crate::Store;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -125,6 +125,21 @@ pub struct StepRuntimeError {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extra: Option<Value>,
+}
+
+/// The time since the subject's last finished thought.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SinceLastThought {
+    pub at: chrono::DateTime<chrono::Utc>,
+    /// Another start of the program finished that thought.
+    pub restarted: bool,
+    /// The newest runtime error recorded after it.
+    pub last_error: Option<String>,
+}
+
+fn utc(text: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::parse_from_rfc3339(text).map(|at| at.to_utc()).ok().or_else(||
+        chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").map(|at| at.and_utc()).ok())
 }
 
 struct RecentStepRow {
@@ -1129,6 +1144,27 @@ impl Store {
             collected
         };
         Ok(rows)
+    }
+
+    /// When the subject last finished a thought, and what is known since then.
+    /// `None` before its first one.
+    pub fn since_last_thought(&self, agent_id: EntityId) -> Result<Option<SinceLastThought>> {
+        let last: Option<(String, i64)> = {
+            let conn = self.ledger.conn.lock();
+            conn.query_row(
+                "SELECT c.incarnation, unixepoch(c.created_at) FROM subject_branch_heads h
+                 JOIN subject_steps s ON s.step_id=h.committed_step_id
+                 JOIN commit_log c ON c.seq=json_extract(s.data,'$.commit_ref.seq')
+                 WHERE h.agent_id=?1",
+                [agent_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?
+        };
+        let Some((incarnation, at)) = last else { return Ok(None) };
+        let at = chrono::DateTime::from_timestamp(at, 0).context("commit time is out of range")?;
+        let last_error = self.recent_runtime_errors(agent_id, 1)?.pop()
+            .filter(|error| error.at.as_deref().and_then(utc).is_some_and(|raised| raised >= at))
+            .map(|error| error.message);
+        Ok(Some(SinceLastThought { at, restarted: incarnation != self.capabilities.incarnation.to_string(), last_error }))
     }
 
     /// Recent durable `runtime_error` events across the subject's active branch lineage.

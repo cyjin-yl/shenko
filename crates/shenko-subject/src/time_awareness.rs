@@ -27,6 +27,44 @@ pub fn time_awareness_text(now: chrono::DateTime<chrono::Utc>) -> String {
     )
 }
 
+/// A gap the subject did not choose: its own rests end within ten minutes.
+const UNCHOSEN_GAP_MINUTES: i64 = 15;
+const RESTART_GAP_MINUTES: i64 = 2;
+/// Characters of a recorded error shown with a gap.
+const GAP_ERROR_CHARS: usize = 200;
+
+/// The model-facing text of an interruption of the subject's own thinking, or
+/// nothing when it went on as usual. Only facts: when, how long, and what the
+/// program recorded about it.
+pub fn interruption_text(
+    now: chrono::DateTime<chrono::Utc>,
+    since: &shenko_store::trajectory::SinceLastThought,
+) -> Option<String> {
+    let minutes = (now - since.at).num_minutes();
+    if minutes < if since.restarted { RESTART_GAP_MINUTES } else { UNCHOSEN_GAP_MINUTES } {
+        return None;
+    }
+    let lasted = match minutes {
+        0..120 => format!("{minutes} 分钟"),
+        120..2_880 => format!("约 {} 小时", minutes / 60),
+        _ => format!("约 {} 天", minutes / 1_440),
+    };
+    let what = if since.restarted {
+        "程序停过，后来重新启动了"
+    } else {
+        "程序一直开着，但没有一轮思考完成"
+    };
+    let why = since.last_error.as_ref().map_or_else(|| "原因没有记下来".to_string(), |error| {
+        let shown: String = error.chars().take(GAP_ERROR_CHARS).collect();
+        format!("最近记下的错误：{shown}")
+    });
+    Some(format!(
+        "[你中间停过] 从 {from} 到 {to}（UTC，{lasted}）你没有在想。{what}；{why}。这不是你选的，停着的时候别人发来的消息都留着。",
+        from = since.at.format("%Y-%m-%d %H:%M"),
+        to = now.format("%Y-%m-%d %H:%M"),
+    ))
+}
+
 /// Sources listed by name in one backlog reading; the rest are summed.
 const MAX_LISTED_SOURCES: usize = 8;
 
@@ -105,6 +143,21 @@ mod tests {
         assert!(text.contains("2026-12-05 18:14（UTC，星期六）"), "{text}");
         assert!(text.contains("不是现在"), "{text}");
         assert!(text.contains("接收时间只是收到时刻"), "{text}");
+    }
+
+    #[test]
+    fn an_interruption_is_told_with_its_length_and_known_cause_and_a_chosen_rest_is_not() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-30T10:21:00Z").unwrap().to_utc();
+        let since = |minutes, restarted, error: Option<&str>| shenko_store::trajectory::SinceLastThought {
+            at: now - chrono::TimeDelta::minutes(minutes), restarted, last_error: error.map(str::to_owned),
+        };
+        let told = super::interruption_text(now, &since(19, true, None)).unwrap();
+        assert!(told.contains("从 2026-12-30 10:02 到 2026-12-30 10:21（UTC，19 分钟）"), "{told}");
+        assert!(told.contains("重新启动") && told.contains("原因没有记下来"), "{told}");
+        let told = super::interruption_text(now, &since(180, false, Some("模型连不上"))).unwrap();
+        assert!(told.contains("约 3 小时") && told.contains("模型连不上") && !told.contains("重新启动"), "{told}");
+        assert_eq!(super::interruption_text(now, &since(10, false, None)), None);
+        assert_eq!(super::interruption_text(now, &since(1, true, None)), None);
     }
 
     #[test]
