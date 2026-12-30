@@ -145,10 +145,11 @@ def render_page(manager: MicroVmManager, arguments: dict[str, Any]) -> dict[str,
         return {"node_id": node_id, "kind": kind, "props": props, "children": list(children)}
 
     def work_line(work: dict[str, Any]) -> str:
+        if work["last_error"]:
+            return f"{word['work_failed']}: {work['last_error']}"
         if not work["versioned"]:
             return word["none"]
-        return f"{word['work_failed']}: {work['last_error']}" if work["last_error"] else word["work_saved"].format(
-            work["commits_every_seconds"])
+        return word["work_saved"].format(work["commits_every_seconds"])
 
     snap = manager.status()
     host = snap["host"]

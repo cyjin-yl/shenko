@@ -620,6 +620,7 @@ class MicroVmManager:
                 vm["pid"] = None
                 state["vms"][vm_name] = vm
                 self._save_vms(state)
+                self._detach_work(vm_name)
                 return {"outcome": "already_stopped", "vm": vm_name}
 
             if not force:
@@ -652,11 +653,14 @@ class MicroVmManager:
             self.sync_subject_home()
         if still_alive:
             raise MicroVmError(f"VM {vm_name!r} (pid {pid}) did not terminate")
+        self._detach_work(vm_name)
+        return {"outcome": "stopped", "vm": vm_name}
+
+    def _detach_work(self, vm_name: str) -> None:
         try:
             self.workspaces.detach(vm_name)
         except (WorkspaceError, OSError) as error:
             self.workspaces.errors[vm_name] = str(error)[:400]
-        return {"outcome": "stopped", "vm": vm_name}
 
     def destroy(self, vm_name: str) -> dict[str, Any]:
         vm_name = validate_vm_name(vm_name)
@@ -939,7 +943,7 @@ class MicroVmManager:
         if action == "work_commit":
             res = self.workspaces.commit(vm_name, str(arguments.get("label") or ""))
         elif action == "work_history":
-            return self.workspaces.history(vm_name)
+            return self.workspaces.history(vm_name, commit)
         elif action == "work_changes" and commit:
             return self.workspaces.changes(vm_name, commit)
         elif action == "work_rollback" and commit:

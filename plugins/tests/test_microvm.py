@@ -393,14 +393,31 @@ class MicroVmPluginTests(unittest.TestCase):
         # The engine's process ends under a running VM: the next save brings it back.
         subprocess.run(["pkill", "-9", "-f", str(works.root)], check=False)
         time.sleep(1)
-        works.commit_running("box")
+        works.commit_regular("box", True)
         self.assertEqual(works.status("box")["last_error"], None)
         self.assertEqual((tree / "a").read_text(), "two")
         with self.assertRaisesRegex(workspace.WorkspaceError, "stop VM"):
             works.delete("box")
         works.detach("box")
+        works.commit_regular("box", False)  # an ended VM's folder is not brought back
+        self.assertFalse(works._mounted("box"))
         works.attach("box")
         self.assertEqual((tree / "b").read_text(), "new")
+
+        # The VM ends by itself: its last changes are saved, and old saves stay in reach.
+        (tree / "a").write_text("good")
+        works.commit_regular("box", True)
+        self.assertFalse(works.commit("box", "named")["changed"])  # the label is kept all the same
+        with mock.patch.object(workspace, "HISTORY_ROWS", 2):
+            for text in "xyz":
+                (tree / "a").write_text(text)
+                works.commit_regular("box", False)
+            now = works.history("box")["branches"][0]
+            self.assertEqual(len(now["commits"]), 2)
+            self.assertEqual([item["label"] for item in now["older_labelled"]], ["named"])
+            older = works.history("box", now["older"])["branches"]
+            self.assertEqual([branch["branch"] for branch in older], [now["branch"]])
+            self.assertEqual(older[0]["commits"][0]["commit"], now["older"])
         works.detach("box")
         self.assertEqual(works.delete("box")["outcome"], "deleted")
         works.compact_when_due()  # not possible yet, and that is no failure
