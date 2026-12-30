@@ -173,7 +173,15 @@ function demoState(): UiState {
         stop_reason: 'stop',
         has_reasoning: true,
         reasoning: '先核对两次启动耗时的差异，确认重试次数归零后再决定是否写入长期记忆。',
-        inputs: [{ kind: 'web_input', source: 'owner', content: '昨天留下的那条线索值得继续，先查配置同步的时序。' }],
+        inputs: [
+          { kind: 'web_input', source: 'owner', content: '昨天留下的那条线索值得继续，先查配置同步的时序。' },
+          {
+            kind: 'message', source: 'qq-official', event_id: 'demo-event-2',
+            preview: '周末聚餐吗？',
+            model_text: '[平台发送时间 2026-12-30T09:00:00Z] [event demo-event-2] [发言者 示例群友（群名片 小例） · QQ 群「示例群」回复目标 audience=qqo-group id=demo-group] 周末聚餐吗？',
+            actor: { display_name: '示例群友', group_alias: '小例', group_name: '示例群' },
+          },
+        ],
         system_prompts: [{ kind: 'subject_frame', label: 'subject.frame@0.1.0', content: '持续思考循环边界与诚实报告约定。' }],
         controls: [
           { action_id: 'demo-call-bash', action: { kind: 'delegate' }, tool_call: { id: 'demo-call-1', name: 'bash', arguments: JSON.stringify({ command: "grep -rn 'retry' /history/startup | tail -5" }) } },
