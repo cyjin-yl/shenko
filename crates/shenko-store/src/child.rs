@@ -1108,7 +1108,7 @@ impl Store {
                 // Only an armed-or-queued child has a durable budget
                 // reservation without a live worker; a running child is
                 // reached through the worker table.
-                if matches!(task.state, TaskState::Pending { .. }) {
+                if matches!(task.state, TaskState::Pending { .. }) && !task.memos.contains_key(NATIVE_GENERATION_YIELD) {
                     ids.push(task.task_id);
                     if ids.len() == limit { return Ok(ids); }
                 }
@@ -1912,7 +1912,7 @@ impl Store {
             let Some(task) = read_task(&conn, task_id)? else { return Ok(false); };
             let head = read_head(&conn, task.agent_id)?;
             if task.is_terminal()
-                || !task.is_running()
+                || !matches!(task.state, TaskState::Pending { .. } | TaskState::Running { .. })
                 || task.memos.contains_key(NATIVE_GENERATION_YIELD)
                 || !task_in_current_branch(&conn, &task, &head)?
             {
@@ -1934,7 +1934,7 @@ impl Store {
                 let Some(mut task) = read_task(&tx, task_id)? else { return Ok(false); };
                 let head = read_head(&tx, task.agent_id)?;
                 if task.is_terminal()
-                    || !task.is_running()
+                    || !matches!(task.state, TaskState::Pending { .. } | TaskState::Running { .. })
                     || task.memos.contains_key(NATIVE_GENERATION_YIELD)
                     || !task_in_current_branch(&tx, &task, &head)?
                 {
