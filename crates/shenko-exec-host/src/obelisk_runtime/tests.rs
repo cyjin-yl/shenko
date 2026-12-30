@@ -380,12 +380,49 @@ async fn asynchronous_deadline_flow() -> Result<()> {
 //
 // The scenarios above need an audited upstream checkout and a real Node CLI.
 // These execute the same host bridge against a local fixture program instead,
-// so deadline, cancellation, output budget, argument-vector and owned-process
-// cleanup behavior are covered on every machine, with no network and no Node.
+// so deadline, cancellation, output budget, argument-vector, Node env scrub,
+// and owned-process cleanup behavior are covered on every machine, with no
+// network and no Node.
 // ---------------------------------------------------------------------------
 #[cfg(unix)]
 mod offline {
     use super::*;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvSentinelGuard {
+        saved: Vec<(&'static str, Option<OsString>)>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl EnvSentinelGuard {
+        fn set(entries: &[(&'static str, &str)]) -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+            let mut saved = Vec::with_capacity(entries.len());
+            for &(key, value) in entries {
+                saved.push((key, std::env::var_os(key)));
+                // SAFETY: serialized by ENV_LOCK for this test scope and restored on Drop.
+                unsafe { std::env::set_var(key, value) };
+            }
+            Self { saved, _lock: lock }
+        }
+    }
+
+    impl Drop for EnvSentinelGuard {
+        fn drop(&mut self) {
+            for (key, previous) in self.saved.drain(..).rev() {
+                // SAFETY: ENV_LOCK is still held while restoring test sentinels.
+                unsafe {
+                    match previous {
+                        Some(value) => std::env::set_var(key, value),
+                        None => std::env::remove_var(key),
+                    }
+                }
+            }
+        }
+    }
 
     fn offline_bridge(body: &str) -> Result<(Fixture, ObeliskRuntime)> {
         let directory =
@@ -396,13 +433,14 @@ mod offline {
         let entrypoint = source_checkout.join("packages/cli/src/obelisk.ts");
         std::fs::create_dir_all(entrypoint.parent().context("entrypoint has no parent")?)?;
         // The fixture stands in for the audited CLI: it validates the exact argument
-        // vector the host composes, then behaves as the scenario requires.
+        // vector the host composes, emits presence-only markers (never raw env values)
+        // for OBELISK_HOME and the scrubbed Node variables, then runs the scenario body.
         std::fs::write(
             &entrypoint,
             format!(
                 // /bin/sh <entrypoint> --query <path>: the entrypoint is $0, so the
                 // host-composed vector contributes exactly two positional arguments.
-                "#!/bin/sh\nset -eu\nif [ \"$#\" -ne 2 ] || [ \"$1\" != \"--query\" ]; then echo \"unexpected argv: $*\" >&2; exit 64; fi\nif [ -z \"${{OBELISK_HOME:-}}\" ]; then echo 'OBELISK_HOME is unset' >&2; exit 65; fi\nenv | sort >&2\n{body}\n"
+                "#!/bin/sh\nset -eu\nif [ \"$#\" -ne 2 ] || [ \"$1\" != \"--query\" ]; then echo \"unexpected argv: $*\" >&2; exit 64; fi\nif [ -z \"${{OBELISK_HOME:-}}\" ]; then echo 'OBELISK_HOME is unset' >&2; exit 65; fi\nprintf 'env_check:obelisk_home=%s,node_options=%s,node_path=%s\\n' \"${{OBELISK_HOME:+set}}\" \"${{NODE_OPTIONS:+set}}\" \"${{NODE_PATH:+set}}\" >&2\n{body}\n"
             ),
         )?;
         let source_root = directory.join("pi");
@@ -459,35 +497,71 @@ mod offline {
         }
     }
 
-    /// A zombie has already been terminated; only a live entry is a leaked process.
-    fn process_gone(pid: u32) -> bool {
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return true;
+    /// Check whether `pid` is gone (absent or already terminated zombie/dead).
+    /// Fails on unexpected read/parse/probe errors instead of silently treating
+    /// missing procfs or I/O errors as proof of process termination.
+    #[cfg(target_os = "linux")]
+    fn process_gone(pid: u32) -> Result<bool> {
+        let path = format!("/proc/{pid}/stat");
+        let stat = match std::fs::read_to_string(&path) {
+            Ok(stat) => stat,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error).with_context(|| format!("read {path}")),
         };
-        let Some(state) = stat
+        let state = stat
             .rsplit_once(')')
             .and_then(|(_, rest)| rest.split_whitespace().next())
-        else {
-            return true;
-        };
-        matches!(state, "Z" | "X")
+            .with_context(|| format!("malformed procfs stat for pid {pid}"))?;
+        Ok(matches!(state, "Z" | "X"))
     }
 
-    async fn await_gone(pids: &[u32]) -> bool {
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn process_gone(pid: u32) -> Result<bool> {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .with_context(|| format!("probe process liveness via ps for pid {pid}"))?;
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if stdout.trim().is_empty() {
+                return Ok(true);
+            }
+            anyhow::bail!("ps failed for pid {pid}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        let state = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if state.is_empty() {
+            return Ok(true);
+        }
+        Ok(state.starts_with('Z') || state.starts_with('X'))
+    }
+
+    async fn await_gone(pids: &[u32]) -> Result<bool> {
         for _ in 0..40 {
-            if pids.iter().copied().all(process_gone) {
-                return true;
+            let mut all_gone = true;
+            for &pid in pids {
+                if !process_gone(pid)? {
+                    all_gone = false;
+                    break;
+                }
+            }
+            if all_gone {
+                return Ok(true);
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        false
+        Ok(false)
     }
 
-    const SLOW_BODY: &str = "sleep 60 &\nchild=$!\nprintf '%s %s\\n' \"$$\" \"$child\" >> \"$OBELISK_HOME/pids.txt\"\nwait \"$child\"";
+    // Publish both PIDs atomically via rename so readers never observe an empty
+    // or half-written pids.txt file.
+    const SLOW_BODY: &str = "sleep 60 &\nchild=$!\nprintf '%s %s\\n' \"$$\" \"$child\" > \"$OBELISK_HOME/pids.tmp\"\nmv \"$OBELISK_HOME/pids.tmp\" \"$OBELISK_HOME/pids.txt\"\nwait \"$child\"";
 
     #[test]
-    fn offline_bridge_success_keeps_an_explicit_argument_vector_and_no_inherited_runtime_env()
-    -> Result<()> {
+    fn offline_bridge_success_keeps_explicit_argv_and_scrubs_node_env() -> Result<()> {
+        let _env_guard = EnvSentinelGuard::set(&[
+            ("NODE_OPTIONS", "--shenko-offline-sentinel-node-options"),
+            ("NODE_PATH", "/shenko-offline-sentinel-node-path"),
+        ]);
         run_scenario(async {
             let (_fixture, runtime) = offline_bridge(
                 "printf '%s' '{\"schema_version\":1,\"data\":{\"ok\":true},\"index_observation\":{\"refresh_complete\":true}}'",
@@ -515,15 +589,18 @@ mod offline {
                 !query_path.exists(),
                 "the query file must not survive the observation"
             );
-            // No implicit credential or runtime inheritance: only OBELISK_HOME is
-            // added, and Node's ambient injection vectors are removed.
+            // OBELISK_HOME is injected and pre-set NODE_OPTIONS / NODE_PATH sentinels
+            // are stripped before spawn, verified via presence-only markers without
+            // dumping ambient environment values.
             assert!(
-                observation.process.stderr.contains("OBELISK_HOME="),
+                observation
+                    .process
+                    .stderr
+                    .contains("env_check:obelisk_home=set,node_options=,node_path="),
                 "{}",
                 observation.process.stderr
             );
-            assert!(!observation.process.stderr.contains("NODE_OPTIONS="));
-            assert!(!observation.process.stderr.contains("NODE_PATH="));
+            assert!(!observation.process.stderr.contains("shenko-offline-sentinel"));
             Ok(())
         })
     }
@@ -559,7 +636,7 @@ mod offline {
                 .collect::<Result<_>>()?;
             assert_eq!(pids.len(), 2, "fixture did not record its process group");
             assert!(
-                await_gone(&pids).await,
+                await_gone(&pids).await?,
                 "deadline left live processes behind: {pids:?}"
             );
             Ok(())
@@ -572,12 +649,15 @@ mod offline {
             let (_fixture, runtime) = offline_bridge(SLOW_BODY)?;
             let cancellation = CancellationToken::new();
             let trigger = cancellation.clone();
-            // Cancel only once the fixture has recorded its own process group, so
-            // the assertion measures this host's cleanup rather than a start race.
+            // Cancel only once the fixture has atomically published both PIDs in
+            // pids.txt, so the assertion measures process-group cleanup rather than
+            // a start race.
             let recorded = runtime.config().index_home.join("pids.txt");
             tokio::spawn(async move {
                 for _ in 0..400 {
-                    if recorded.exists() {
+                    if let Ok(text) = std::fs::read_to_string(&recorded)
+                        && text.split_whitespace().count() == 2
+                    {
                         break;
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -599,8 +679,13 @@ mod offline {
                 .split_whitespace()
                 .map(|pid| pid.parse().context("fixture pid is not numeric"))
                 .collect::<Result<_>>()?;
+            assert_eq!(
+                pids.len(),
+                2,
+                "fixture did not record both shell and descendant pids before cancellation"
+            );
             assert!(
-                await_gone(&pids).await,
+                await_gone(&pids).await?,
                 "cancellation left live processes behind: {pids:?}"
             );
             Ok(())
@@ -659,9 +744,9 @@ mod offline {
             assert_eq!(
                 captured.len(),
                 4096,
-                "the retained prefix must equal the budget"
+                "truncated prefix must match configured stdout budget"
             );
-            assert!(captured.iter().all(|byte| *byte == b'a'));
+            assert!(captured.iter().all(|&byte| byte == b'a'));
             Ok(())
         })
     }
