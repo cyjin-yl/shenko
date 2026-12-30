@@ -3172,7 +3172,7 @@ fn native_results_from_floor_sql(columns: &str, nearest: &str) -> String {
              SELECT f.parent_branch_id, l.depth + 1
              FROM subject_branch_forks f
              JOIN lineage l ON f.branch_id = l.branch_id
-             WHERE l.depth < 64
+             WHERE l.depth < (SELECT COUNT(*) FROM subject_branch_forks)
          )
          SELECT {columns} FROM inbox_events i
          WHERE i.agent_id=?1 AND i.kind='task_result' AND i.source='native-child'

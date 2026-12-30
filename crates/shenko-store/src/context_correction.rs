@@ -230,7 +230,7 @@ impl Store {
                 SELECT f.parent_branch_id, l.depth + 1
                 FROM subject_branch_forks f
                 JOIN lineage l ON f.branch_id = l.branch_id
-                WHERE l.depth < 64
+                WHERE l.depth < (SELECT COUNT(*) FROM subject_branch_forks)
             )
             UPDATE inbox_events SET consumed=0
             WHERE agent_id=?1 AND event_id IN (

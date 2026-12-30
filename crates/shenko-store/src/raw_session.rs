@@ -299,7 +299,7 @@ pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
                  SELECT f.parent_branch_id, l.depth + 1
                  FROM subject_branch_forks f
                  JOIN lineage l ON f.branch_id = l.branch_id
-                 WHERE l.depth < 64
+                 WHERE l.depth < (SELECT COUNT(*) FROM subject_branch_forks)
              ),
              -- Only three kinds of original can be on the page: unconsumed
              -- ones, a retiring batch handed back in ?3, and ones whose

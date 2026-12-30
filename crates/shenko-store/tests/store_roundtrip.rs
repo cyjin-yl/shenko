@@ -7388,6 +7388,18 @@ fn ready_native_results_follow_lineage_from_a_settled_floor() {
     dispose(&child, fifth, r#""deferred""#);
     let (rows, _) = store.ready_native_result_page(agent, cursor.as_ref(), 8).unwrap();
     assert_eq!(ids(rows), [fifth]);
+
+    // However often the subject was forked, its first branch still counts.
+    let mut newest = child;
+    for _ in 0..70 {
+        let next = EntityId::new().to_string();
+        conn.execute("INSERT INTO subject_branch_forks(branch_id,agent_id,parent_branch_id,data,created_commit_seq)
+             VALUES(?1,?2,?3,'{}',1)", rusqlite::params![next, agent.to_string(), newest]).unwrap();
+        newest = next;
+    }
+    conn.execute("UPDATE subject_branch_heads SET branch_id=?1 WHERE agent_id=?2",
+        rusqlite::params![newest, agent.to_string()]).unwrap();
+    assert_eq!(ids(store.ready_native_result_rows(agent, 8).unwrap()), [fifth]);
 }
 
 /// Per-call idempotency, per-task operation counts and the UI's per-second
