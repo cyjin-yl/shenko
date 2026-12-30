@@ -527,6 +527,12 @@ fn renewal_commit_busy_timeout(deadline: Instant) -> Result<Duration> {
     Ok(left.saturating_sub(RENEWAL_DEADLINE_MARGIN).min(RENEWAL_COMMIT_BUSY_CAP))
 }
 
+fn sole_voter(conn: &Connection) -> Result<bool> {
+    let node = Node::stored_node_id(conn)?;
+    Ok(Node::committed_config(conn)?.is_some_and(|config|
+        config.voters().into_iter().map(Some).eq([node])))
+}
+
 fn write_observation(
     tx: &rusqlite::Transaction<'_>,
     runtime_id: EntityId,
@@ -555,6 +561,13 @@ impl Node {
         let observed = write_observation(&tx, runtime_id, candidate)?;
         tx.commit()?;
         Ok(observed)
+    }
+
+    /// Whether the committed configuration names only this node. Then no other
+    /// node can select a successor when the observation expires, so its owner
+    /// may renew late. A changed configuration needs this same database.
+    pub fn is_sole_voter(&self) -> Result<bool> {
+        sole_voter(&self.conn)
     }
 
     /// 复用登记连接，每次仍须重新取得安装许可并在写事务内核实所有者。
@@ -589,7 +602,7 @@ impl Node {
             let original = original.filter(|old| old.runtime_id == runtime_id)
                 .ok_or_else(|| ComponentUnavailable("runtime observation was superseded".into()))?;
             let age = chrono::Utc::now().signed_duration_since(original.observed_at);
-            available(age.to_std().is_ok_and(|age| age < COMPONENT_RENEWAL_WINDOW),
+            available(age.to_std().is_ok_and(|age| age < COMPONENT_RENEWAL_WINDOW) || sole_voter(&tx)?,
                 "runtime observation renewal window elapsed")?;
             renewal_wait(deadline)?;
             let observed = write_observation(&tx, runtime_id, candidate)?;

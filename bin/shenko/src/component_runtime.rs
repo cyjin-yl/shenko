@@ -87,8 +87,7 @@ async fn join_stopped_selection(selection: tokio::task::JoinHandle<Result<Select
 // Count permit queueing once. If SQLite is also busy, cap the backoff
 // at half the time left, subject to the minimum retry interval. Bound
 // fast failures to the permit cadence even when SQLITE_LOCKED is immediate.
-fn renewal_wake(observed: Instant, attempted: Instant, finished: Instant, contention: Option<&anyhow::Error>) -> Instant {
-    let deadline = observed + COMPONENT_RENEWAL_WINDOW;
+fn renewal_wake(observed: Instant, deadline: Instant, attempted: Instant, finished: Instant, contention: Option<&anyhow::Error>) -> Instant {
     let retry = attempted + Duration::from_millis(100);
     let wake = match contention {
         None => observed + Duration::from_secs(5),
@@ -100,6 +99,9 @@ fn renewal_wake(observed: Instant, attempted: Instant, finished: Instant, conten
     };
     wake.min(deadline)
 }
+
+/// The time one renewal of a sole voter may take before it counts as failed.
+const UNHURRIED: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn spawn_heartbeat(
     mut node: Node,
@@ -115,16 +117,21 @@ fn spawn_heartbeat(
     let diagnostics = tracing::dispatcher::get_default(Clone::clone);
     let renew = async move {
         let mut next_warning = observed;
+        // Expiry lets other voters choose a successor. A node without other
+        // voters has nobody to make room for: a slow disk may delay its
+        // renewal, but must not end the subject. The renewal itself checks
+        // the configuration again in its own transaction.
+        let mut alone = node.is_sole_voter().unwrap_or(false);
         while !stop.is_cancelled() {
-            let deadline = observed + COMPONENT_RENEWAL_WINDOW;
             let attempted = Instant::now();
+            let deadline = if alone { attempted + UNHURRIED } else { observed + COMPONENT_RENEWAL_WINDOW };
             ensure!(attempted < deadline, "runtime observation renewal deadline elapsed");
             let candidate = candidate.clone();
             let mut task = tokio::task::spawn_blocking(move || {
                 let _phase = shenko_store::timing::Phase::new("node.renew");
                 let result = node.refresh_component_runtime(
                     runtime_id, candidate(), deadline, shenko_store::timing::Phase::new,
-                );
+                ).and_then(|at| Ok((at, node.is_sole_voter()?)));
                 (node, result)
             });
             // 阻塞池排队和文件系统停顿也计入预算。到期先停止运行，再收回原任务及其错误。
@@ -138,9 +145,10 @@ fn spawn_heartbeat(
             let (connection, renewal) = joined.context("runtime observation task failed")?;
             node = connection;
             let contention = match renewal {
-                Ok(at) => {
+                Ok((at, sole)) => {
                     ensure!(Instant::now() < deadline, "runtime observation renewal completed too late");
                     observed = at;
+                    alone = sole;
                     None
                 }
                 Err(error) if shenko_node::node_contention(&error) && Instant::now() < deadline => {
@@ -159,7 +167,7 @@ fn spawn_heartbeat(
                 Err(error) => return Err(error.context("runtime observation could not be renewed")),
             };
             let now = Instant::now();
-            let wake = renewal_wake(observed, attempted, now, contention.as_ref());
+            let wake = renewal_wake(observed, deadline, attempted, now, contention.as_ref());
             if wake > now {
                 tokio::select! {
                     _ = stop.cancelled() => break,

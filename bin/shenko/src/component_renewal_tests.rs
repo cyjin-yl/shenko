@@ -204,6 +204,24 @@ async fn permit_contention_cannot_extend_budget_or_revive_replaced_owner() -> Re
     Ok(())
 }
 
+/// Nobody can succeed the only voter, so a disk that stalls past the window
+/// delays its renewal and does not end the runtime.
+#[tokio::test]
+async fn the_only_voter_renews_late() -> Result<()> {
+    let (fixture, mut node, reader) = Fixture::new()?;
+    node.handle(shenko_node::Request::Initialize { node_id: EntityId::new(), identity: None })?;
+    node.ensure_member_configuration()?;
+    let id = EntityId::new();
+    let observed = node.advertise_component_runtime(id, None)?;
+    reader.execute("UPDATE meta SET v=json_set(v,'$.observed_at','2026-01-01T00:00:00Z') WHERE k='component_candidate'", [])?;
+    let permit = InstallationDomain::open(&fixture.0)?.acquire()?;
+    let expired = observed.checked_sub(COMPONENT_RENEWAL_WINDOW * 2).context("the clock is too young")?;
+    renew_after_retry(node, expired, id, &reader, || {
+        drop(permit);
+        Ok(())
+    }).await
+}
+
 #[test]
 fn queued_permit_and_slow_commit_do_not_pay_the_wait_twice() -> Result<()> {
     let (fixture, mut node, _reader) = Fixture::new()?;
@@ -215,12 +233,12 @@ fn queued_permit_and_slow_commit_do_not_pay_the_wait_twice() -> Result<()> {
     assert!(busy.is::<shenko_node::NodeBusy>());
     let start = observed + Duration::from_secs(5);
     let queued = start + Duration::from_millis(250);
-    assert!(renewal_wake(observed, start, queued, Some(&busy)) <= queued);
-    assert_eq!(renewal_wake(observed, start, start, Some(&busy)), start + Duration::from_millis(100));
-    assert_eq!(renewal_wake(observed, observed, observed + Duration::from_secs(3), None), start);
+    assert!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, start, queued, Some(&busy)) <= queued);
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, start, start, Some(&busy)), start + Duration::from_millis(100));
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, observed, observed + Duration::from_secs(3), None), start);
     let deadline = observed + COMPONENT_RENEWAL_WINDOW;
     let late = deadline - Duration::from_millis(25);
-    assert_eq!(renewal_wake(observed, late, late, Some(&busy)), deadline);
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, late, late, Some(&busy)), deadline);
     Ok(())
 }
 
@@ -248,14 +266,14 @@ fn permit_then_reader_contention_preserves_a_retry_before_expiry() -> Result<()>
     // Only the clock inputs are synthetic. Feed both actual errors through
     // the same schedule without a sub-second constraint on the test machine.
     let start = deadline - Duration::from_millis(1200);
-    let attempt = renewal_wake(observed, start, start + Duration::from_millis(80), Some(&busy));
+    let attempt = renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, start, start + Duration::from_millis(80), Some(&busy));
     let finished = attempt + Duration::from_millis(250);
-    let wake = renewal_wake(observed, attempt, finished, Some(&blocked));
+    let wake = renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, attempt, finished, Some(&blocked));
     assert!(wake > finished && wake < deadline);
     let early = observed + Duration::from_secs(5);
-    assert_eq!(renewal_wake(observed, early, early, Some(&blocked)), early + Duration::from_secs(1));
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, early, early, Some(&blocked)), early + Duration::from_secs(1));
     let late = deadline - Duration::from_millis(25);
-    assert_eq!(renewal_wake(observed, late, late, Some(&blocked)), deadline);
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, late, late, Some(&blocked)), deadline);
     reader.execute_batch("ROLLBACK")?;
     assert_eq!(observation(&reader)?, before);
     node.refresh_component_runtime(id, None, deadline, |_| ())?;
