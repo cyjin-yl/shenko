@@ -864,6 +864,7 @@ fn report(handler: Value) -> DiscoveryReport {
             authorization_server: None,
         },
         ucp_discovery_source: None,
+            ucp_discovery_document: None,
         ucp: Some(DiscoveredDocument {
             source: DiscoverySource {
                 requested_url: "https://merchant.example/.well-known/ucp".into(),
