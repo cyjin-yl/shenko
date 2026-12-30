@@ -5600,6 +5600,7 @@ async fn continue_task_id_inherits_omitted_tools_and_respects_explicit_empty_too
 
 #[tokio::test]
 async fn queued_model_child_yields_without_live_worker_on_interactive_input() -> anyhow::Result<()> {
+    assert_claimed_but_unregistered_running_model_child_is_yielded().await?;
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher()?;
     let (_broker, handle) = Broker::with_local_provider(
@@ -5665,6 +5666,7 @@ async fn queued_model_child_yields_without_live_worker_on_interactive_input() ->
 
 #[tokio::test]
 async fn queued_model_child_ids_skips_non_model_and_yielded_backlogs_with_bound() -> anyhow::Result<()> {
+    assert_active_model_child_scan_bounds_page_and_advances_cursor().await?;
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher()?;
     let (_broker, handle) = Broker::with_local_provider(
@@ -5723,8 +5725,7 @@ async fn queued_model_child_ids_skips_non_model_and_yielded_backlogs_with_bound(
     Ok(())
 }
 
-#[tokio::test]
-async fn paused_source_input_is_held_before_yielding_queued_model_child() -> anyhow::Result<()> {
+async fn assert_paused_source_input_is_held_before_yielding_queued_model_child() -> anyhow::Result<()> {
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher()?;
     let (_broker, handle) = Broker::with_local_provider(
@@ -5929,8 +5930,7 @@ async fn inactive_owner_and_conflict_race_are_skipped_by_yield_without_failing_l
     Ok(())
 }
 
-#[tokio::test]
-async fn claimed_but_unregistered_running_model_child_is_yielded() -> anyhow::Result<()> {
+async fn assert_claimed_but_unregistered_running_model_child_is_yielded() -> anyhow::Result<()> {
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher()?;
     let (_broker, handle) = Broker::with_local_provider(
@@ -5966,8 +5966,7 @@ async fn claimed_but_unregistered_running_model_child_is_yielded() -> anyhow::Re
     Ok(())
 }
 
-#[tokio::test]
-async fn active_model_child_scan_bounds_page_and_advances_cursor() -> anyhow::Result<()> {
+async fn assert_active_model_child_scan_bounds_page_and_advances_cursor() -> anyhow::Result<()> {
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher()?;
     let (_broker, handle) = Broker::with_local_provider(
@@ -6143,6 +6142,7 @@ async fn answered_continuation_yielding_before_step_zero_preserves_answer_and_bu
 
 #[tokio::test]
 async fn real_subject_loop_holds_paused_source_without_yielding_then_yields_on_live_input() -> anyhow::Result<()> {
+    assert_paused_source_input_is_held_before_yielding_queued_model_child().await?;
     let (_dir, store, agent) = fixture();
     store.start_subject_dispatcher()?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;

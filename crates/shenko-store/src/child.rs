@@ -3299,10 +3299,8 @@ mod dispatch_index_tests {
             assert!(ready.first().is_some_and(|detail|
                 detail.starts_with("SEARCH i USING INDEX inbox_native_results (agent_id=? AND rowid>?)")), "{ready:?}");
         }
-    }
-
-    #[test]
-    fn active_model_child_index_upgrades_in_place_and_bounds_scan_over_task_history() {
+        // In-place upgrade on an existing Store lacking tasks_active_model_child
+        // must add the partial index and keep reads bounded over 4,096 historical rows.
         let conn = Connection::open_in_memory().unwrap();
         crate::migrations::run_migrations(&conn).unwrap();
         conn.execute_batch("DROP INDEX tasks_active_model_child").unwrap();
