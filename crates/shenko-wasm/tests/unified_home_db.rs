@@ -3,7 +3,7 @@
 //! 1. Real WASI preview1 writes under `/home` (including `.config/gh/hosts.yml`,
 //!    `.config/mail/accounts.json`, and regular notes) persist immediately into
 //!    `home.sqlite3` with `is_secret_excluded` classification, and external DB
-//!    updates (simulating MicroVM `$HOME` token refreshes) are immediately
+//!    updates (such as a host plugin refreshing a token) are immediately
 //!    observed by subsequent WASI runs.
 //! 2. `HomeCheckpointStore::capture` excludes credential/login paths per
 //!    Decision 0015 §8 (listing only path names, never sealing secret bytes into
@@ -153,17 +153,7 @@ fn wasi_writes_persist_to_home_db_and_reflect_external_updates() -> Result<()> {
     );
 
     let refreshed = b"refreshed";
-    if std::env::var_os("SHENKO_QEMU_HOME_E2E").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../plugins/tests/qemu_home_roundtrip.py");
-        let status = std::process::Command::new("python3")
-            .args(["-I", "-B"]).arg(fixture).arg(&data_dir).status()?;
-        ensure!(status.success(), "QEMU home roundtrip failed");
-        let row = db.get(".config/gh/hosts.yml")?.expect("guest refresh in DB");
-        ensure!(row.is_secret_excluded && row.content_blob.as_deref() == Some(refreshed.as_slice()));
-    } else {
-        db.put_file(".config/gh/hosts.yml", refreshed, 0o600, gh.mtime_ms + 5_000)?;
-    }
+    db.put_file(".config/gh/hosts.yml", refreshed, 0o600, gh.mtime_ms + 5_000)?;
 
     // 4. Next WASI run immediately observes the refreshed token through /home preopen.
     let mut reader = WasmRuntime::with_mounts(vec![home_mount()])?;

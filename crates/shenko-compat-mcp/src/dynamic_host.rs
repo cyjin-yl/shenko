@@ -51,7 +51,7 @@ use shenko_types::{
     plugin_runtime::{CapabilityUsability, NativeCapabilityDeclaration},
     task::{ImplementationRef, TaskRecord},
 };
-use tokio::sync::{Notify, watch};
+use tokio::{io::AsyncWriteExt as _, sync::{Notify, watch}};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::{
@@ -64,6 +64,7 @@ use crate::{
 };
 
 const START_LIMIT: Duration = Duration::from_secs(30);
+const COPY_LIMIT: Duration = Duration::from_secs(120);
 const EXIT_LIMIT: Duration = Duration::from_secs(3);
 const DRAIN_LIMIT: Duration = Duration::from_secs(30);
 const BACKOFF_LIMIT: Duration = Duration::from_secs(60);
@@ -130,16 +131,9 @@ impl RunningTransport {
     }
 }
 
-fn spawn_confined_ssh_bridge(
-    data_dir: &Path,
-    vm_name: &str,
-    program: &str,
-    args: &[String],
-    workdir: Option<&str>,
-    env: &std::collections::BTreeMap<String, String>,
-) -> Result<Box<dyn ChildWrapper>> {
+/// One command inside a named VM, over the SSH configuration its plugin wrote.
+fn vm_ssh_command(data_dir: &Path, vm_name: &str, remote_cmd: &str) -> Result<tokio::process::Command> {
     let ssh_config = dynamic_mcp::resolve_microvm_ssh_config(data_dir, vm_name)?;
-    let remote_cmd = dynamic_mcp::build_confined_microvm_stdio_command(program, args, workdir, env)?;
     let mut command = tokio::process::Command::new("ssh");
     command
         .arg("-F")
@@ -151,7 +145,7 @@ fn spawn_confined_ssh_bridge(
     command
         .arg("--")
         .arg(vm_name)
-        .arg(&remote_cmd)
+        .arg(remote_cmd)
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -161,6 +155,46 @@ fn spawn_confined_ssh_bridge(
             command.env(keep, val);
         }
     }
+    Ok(command)
+}
+
+/// Unpack a tar stream into `directory` inside a named VM.
+pub(crate) async fn copy_into_vm(data_dir: &Path, vm_name: &str, packed: Vec<u8>, directory: &str) -> Result<()> {
+    let target = dynamic_mcp::posix_single_quote(directory);
+    let remote_cmd = format!("mkdir -p {target} && tar -xf - -C {target}");
+    let mut child = vm_ssh_command(data_dir, vm_name, &remote_cmd)?.kill_on_drop(true).spawn()?;
+    let mut stdin = child.stdin.take().context("ssh has no standard input")?;
+    let copy = async {
+        let sent = async {
+            stdin.write_all(&packed).await?;
+            drop(stdin);
+            std::io::Result::Ok(())
+        };
+        // A remote side that ended early explains itself in its own output.
+        let (_sent, ended) = tokio::join!(sent, child.wait_with_output());
+        ended
+    };
+    let ended = tokio::time::timeout(COPY_LIMIT, copy)
+        .await
+        .with_context(|| format!("copying the package into VM {vm_name:?} took too long"))??;
+    ensure!(
+        ended.status.success(),
+        "copy the package into VM {vm_name:?}: {}",
+        String::from_utf8_lossy(&ended.stderr).trim()
+    );
+    Ok(())
+}
+
+fn spawn_confined_ssh_bridge(
+    data_dir: &Path,
+    vm_name: &str,
+    program: &str,
+    args: &[String],
+    workdir: Option<&str>,
+    env: &std::collections::BTreeMap<String, String>,
+) -> Result<Box<dyn ChildWrapper>> {
+    let remote_cmd = dynamic_mcp::build_confined_microvm_stdio_command(program, args, workdir, env)?;
+    let command = vm_ssh_command(data_dir, vm_name, &remote_cmd)?;
     let mut wrapped = CommandWrap::from(command);
     #[cfg(unix)]
     wrapped.wrap(process_wrap::tokio::ProcessGroup::leader());

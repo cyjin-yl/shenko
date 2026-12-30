@@ -398,7 +398,7 @@ impl P1Host {
 
     /// Attach `<data-dir>/home.sqlite3` when `/home` is a direct writable mount
     /// and replay is disabled. Synchronizes any external updates (e.g. from
-    /// MicroVM `$HOME` or host plugins) into the projection immediately.
+    /// host plugins) into the projection immediately.
     pub fn attach_default_home_db(&mut self, home_dir: &Path) -> Result<()> {
         if self.replay_io.is_some() {
             return Ok(());

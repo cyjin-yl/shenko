@@ -573,7 +573,7 @@ section and keep claiming a verified recovery.
 <!-- /migrated-contract: SPEC:10.2 -->
 
 <a id="layerfs-2-20261230"></a>
-> **现行做法（2026-12-30）**：上游 2.0 不再管理虚拟机，也不再需要 Docker 才能挂载文件夹。LayerFS 现在运行在宿主上，由 `microvm` 插件把分支共享给虚拟机，见[有版本的 `/work`](plugins.md#microvm-work-20261230)。下面 §10.2.1 针对 v1.0.0 的部署方式、BoxLite 候选和虚拟机内 Docker 条件只作历史记录；“直接用原版、不重写”“`layerfs_committed` 不等于 `product_durable`”“WASM 状态独立”继续有效。
+> **现行做法（2026-12-30）**：上游 2.0 不再管理虚拟机，也不再需要 Docker 才能挂载文件夹。同日稍后，虚拟机改由 Hybridbox 运行，宿主上的 LayerFS `/work` 随旧插件删除，现在**没有**可用的 LayerFS 工作区，见[虚拟机由 Hybridbox 运行](plugins.md#microvm-hybridbox-20261230)。下面 §10.2.1 针对 v1.0.0 的部署方式、BoxLite 候选和虚拟机内 Docker 条件只作历史记录；“直接用原版、不重写”“`layerfs_committed` 不等于 `product_durable`”“WASM 状态独立”继续有效。
 
 <a id="spec-10-2-1"></a>
 <!-- migrated-contract: SPEC:10.2.1 -->

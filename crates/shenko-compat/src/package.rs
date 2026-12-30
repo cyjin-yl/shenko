@@ -687,9 +687,9 @@ fn change_files(node: &Node, data_dir: &Path) -> Result<std::fs::File> {
     Ok(lock)
 }
 
-/// Stage and validate a plugin package directory or `.tar.gz` archive into a
-/// MicroVM shared directory (`<data_dir>/home/vm-shared/.shenko-packages/<id>/<digest>/`)
-/// without executing anything on the host.
+/// Validate a plugin package directory or `.tar.gz` archive and keep it at
+/// `<data_dir>/plugins/dynamic-mcp/packages/<id>/<digest>/`, to be copied into
+/// a VM. Nothing of it is executed on the host.
 ///
 /// Reuses the exact `Staging` and `Manifest::validate` invariants (no symlinks,
 /// no special files, bounded file count and bytes, reserved namespaces, shell
@@ -698,7 +698,7 @@ pub fn stage_microvm_package(
     data_dir: &Path,
     source: &Path,
 ) -> Result<(Manifest, Digest, PathBuf, String)> {
-    let shared_root = data_dir.join("home").join("vm-shared").join(".shenko-packages");
+    let shared_root = data_dir.join("plugins/dynamic-mcp/packages");
     std::fs::create_dir_all(&shared_root)?;
     let mut staging = Staging::new(&shared_root)?;
     if source.is_dir() {
@@ -726,8 +726,15 @@ pub fn stage_microvm_package(
             let _ = dir.sync_all();
         }
     }
-    let guest_workdir = format!("/shared/.shenko-packages/{id}/{hex}");
+    let guest_workdir = format!("/workspace/.shenko-packages/{id}/{hex}");
     Ok((manifest, digest, target, guest_workdir))
+}
+
+/// A staged package as one tar stream, for a VM that shares no folder with us.
+pub fn pack_directory(directory: &Path) -> Result<Vec<u8>> {
+    let mut archive = tar::Builder::new(Vec::new());
+    archive.append_dir_all(".", directory)?;
+    Ok(archive.into_inner()?)
 }
 
 /// Inspect a plugin package without installing it, returning its validated

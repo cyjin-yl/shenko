@@ -511,7 +511,7 @@ pub fn build_confined_microvm_stdio_command(
 
 fn load_microvm_record(data_dir: &Path, vm_name: &str) -> Result<Value> {
     validate_vm_name(vm_name)?;
-    let vms_path = package::plugin_data_dir(data_dir, "microvm").join("vms.json");
+    let vms_path = package::plugin_data_dir(data_dir, "microvm").join("mounts.json");
     ensure!(
         vms_path.is_file(),
         "MicroVM state file not found at {}; create a MicroVM first",
@@ -612,7 +612,7 @@ fn parse_http_url_parts(raw: &str) -> Result<(String, String, u16, String)> {
 ///
 /// Allows ONLY:
 /// 1. Loopback (`127.0.0.1` / `localhost`, normalized to `127.0.0.1`) on an
-///    exact forwarded HTTP/MCP port declared for `vm_name` in `vms.json`
+///    exact forwarded HTTP/MCP port declared for `vm_name` in `mounts.json`
 ///    (excluding the VM's SSH port and any undeclared host port); OR
 /// 2. An origin (`scheme://host:port`) explicitly listed in host-admin's
 ///    `<data_dir>/plugins/dynamic-mcp/allowed-origins.json`.
@@ -781,7 +781,7 @@ mod tests {
                 }
             }
         });
-        std::fs::write(microvm_data.join("vms.json"), serde_json::to_vec_pretty(&vms).unwrap()).unwrap();
+        std::fs::write(microvm_data.join("mounts.json"), serde_json::to_vec_pretty(&vms).unwrap()).unwrap();
         ssh_cfg
     }
 

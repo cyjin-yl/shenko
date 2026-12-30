@@ -8,14 +8,11 @@
 //!
 //! - WASI `/home` syscalls (`shenko-wasm::p1`), via immediate write-through and
 //!   `PRAGMA data_version` change detection;
-//! - Host MCP plugins (`shenko-compat-mcp`, e.g. `github`, `mail`);
-//! - MicroVM `$HOME` (`plugins/microvm`, mounting the live projection with
-//!   `9p cache=none` / `virtiofs` and synchronizing bidirectionally through the
-//!   same `home.sqlite3` schema).
+//! - Host MCP plugins (`shenko-compat-mcp`, e.g. `github`, `mail`).
 //!
 //! Per Decision 0015 §8, credential and login paths (`.ssh`, `.config/gh`,
 //! `.config/mail`, `.gnupg`, `.aws`, etc.) remain live, durable, and shared
-//! across WASI `/home` and MicroVM `$HOME` in `home_files`, while carrying
+//! across WASI `/home` and host plugins in `home_files`, while carrying
 //! `is_secret_excluded = 1` so immutable version chains and CAS checkpoints
 //! exclude their contents and never delete live credentials on restore.
 
@@ -1552,7 +1549,7 @@ mod tests {
         let r_noop = db.sync_bidirectional(&home_dir)?;
         assert_eq!(r_noop, HomeSyncReport::default());
 
-        // 3. Projection edits (e.g. MicroVM token refresh) & deletions flow back to DB;
+        // 3. Projection edits (e.g. a plugin's token refresh) & deletions flow back to DB;
         //    symlinks are stored verbatim without following outside /home.
         for name in ["a_%", "aXy", "A_%"] {
             db.put_file(&format!("{name}/data"), b"v1", 0o600, now)?;
