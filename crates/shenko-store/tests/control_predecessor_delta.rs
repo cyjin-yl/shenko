@@ -6,7 +6,6 @@
 //! what it lacks with point lookups instead of a whole-table scan, and it
 //! reconstructs the admitted read scope from the shipped closure alone.
 
-use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use shenko_store::store::Store;
@@ -107,54 +106,32 @@ fn scoped_predecessor_proof_does_not_grow_with_the_object_library() -> Result<()
         "a predecessor root's size must not grow with unrelated history");
     assert!(!large_objects.iter().any(|object| others.contains(&object.reference.digest)),
         "an unrelated object must never enter an admission closure");
-    assert!(!store.admission_closure(&large_ref)?.iter().any(|object| object.digest == others[0]),
+    assert!(!store.admission_closure(&large_ref, |_| Ok(false))?.iter().any(|object| object.digest == others[0]),
         "an unrelated object is never something a receiver must be asked for");
     Ok(())
 }
 
-/// A receiver answers "which of these do you already have" with a digest list,
-/// and the payloads then stream one object at a time. A receiver that holds
-/// everything ships no bytes, and a corrupt held object still fails closed.
+/// A receiver answers "do you hold this and everything below it". The sender
+/// neither reads nor ships such a subtree; what it ships it verifies.
 #[test]
-fn admission_transport_probes_by_digest_and_streams_only_unheld_bytes() -> Result<()> {
+fn a_held_subtree_is_neither_read_nor_shipped() -> Result<()> {
     let (_dir, store) = tmp_dir("transport")?;
     let (head, task) = subject(&store, "transport")?;
     let predecessor = store.prepare_control_predecessor_for_admission(&head, &[task], &[])?;
 
-    let missing: Vec<Digest> = store.admission_closure(&predecessor)?.into_iter()
-        .map(|object| object.digest).collect();
-    assert!(!missing.is_empty(), "the action's own objects are still discovered");
-    // Hold a proper subset: the streamed digests are exactly the unheld ones.
-    let split = missing.len() / 2;
-    let held: HashSet<Digest> = missing.iter().take(split).cloned().collect();
-    let mut streamed: Vec<Digest> = Vec::new();
-    for object in store.stream_admission_objects(&predecessor, &held)? {
-        streamed.push(object?.reference.digest);
-    }
-    let expected: HashSet<Digest> = missing.iter().skip(split).cloned().collect();
-    assert_eq!(streamed.into_iter().collect::<HashSet<_>>(), expected,
-        "only the unheld objects' bytes travel");
-
-    let everything: HashSet<Digest> = missing.iter().cloned().collect();
-    let mut verified_held = 0;
-    for object in store.stream_admission_objects(&predecessor, &everything)? {
-        object?;
-        verified_held += 1;
-    }
-    assert_eq!(verified_held, 0, "a receiver holding the closure ships no bytes");
-
-    // Corrupt one held object on disk: the action still fails closed, because
-    // every object of the closure is verified when it is produced.
-    let hex = missing[0].hex();
-    let damaged_path = store.cas.base().join(&hex[..2]).join(&hex[2..4]).join(hex);
-    let original = std::fs::read(&damaged_path)?;
-    std::fs::write(&damaged_path, b"corrupted".repeat(original.len() / 9 + 1))?;
-    let corrupt_refusal = match store.stream_admission_objects(&predecessor, &everything) {
-        Ok(mut stream) => stream.any(|object| object.is_err()),
-        Err(_) => true,
-    };
-    assert!(corrupt_refusal, "a corrupt held object is still verified and refused");
-    std::fs::write(&damaged_path, &original)?;
+    let all = store.admission_closure(&predecessor, |_| Ok(false))?;
+    assert!(all.len() > 1 && all[0].digest == predecessor.digest, "the root leads its own closure");
+    let below = |object: &ObjectRef| Ok(object.digest != predecessor.digest);
+    let hex = all[1].digest.hex();
+    let path = store.cas.base().join(&hex[..2]).join(&hex[2..4]).join(hex);
+    let original = std::fs::read(&path)?;
+    std::fs::write(&path, vec![b'x'; original.len()])?;
+    assert!(store.admission_closure(&predecessor, |_| Ok(false)).is_err(), "what would travel is verified");
+    let root = store.admission_closure(&predecessor, below)?;
+    assert_eq!(root.iter().map(|object| &object.digest).collect::<Vec<_>>(), [&predecessor.digest]);
+    assert_eq!(store.read_admission_objects(root).collect::<Result<Vec<_>>>()?.len(), 1);
+    assert!(store.admission_closure(&predecessor, |_| anyhow::bail!("receiver unavailable")).is_err());
+    std::fs::write(&path, &original)?;
     Ok(())
 }
 

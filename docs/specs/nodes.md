@@ -141,7 +141,9 @@ all eligible acknowledgement receipts, and replication proofs are bounded
 before acceptance. Large frozen plan content is retained in Node CAS, outside
 entry metadata. Complete typed JSON reference closures are verified before an
 ACK; opaque bytes are not guessed to be JSON graphs. Immutable closure markers
-let later transfers skip already verified subtrees. A marker is stored at its
+let later transfers skip already verified subtrees. The sender asks for them
+first: it neither reads nor sends a subtree this Node has verified, so one
+action costs its own new objects, not the whole graph it refers to. A marker is stored at its
 object's arrival position, so marking new objects appends instead of touching one
 random page per object; markers written before storage schema 12 stay in their
 older table and still count. A future object collector must drop the markers of

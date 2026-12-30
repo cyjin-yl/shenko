@@ -290,6 +290,10 @@ Inspect reports `input_plan_pruned` for a matching retirement. The decision
 retains the seal identity and direct input IDs. Grants require complete input
 ancestry, and obligation settlements retain their original S0 for validation.
 
+At a start the store proves its obligations from their rows, the decisions of
+all committed steps and, of the inbox, only the events those obligations came
+from. The decisions are read before the installation permit is taken.
+
 Snapshots and closure discovery interpret retirement rows as lifecycle facts:
 they omit only the retired input field while retaining every result, decision,
 receipt and other row reference. Recovery of a retained or active step still

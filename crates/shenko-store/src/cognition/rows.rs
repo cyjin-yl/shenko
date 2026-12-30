@@ -1381,18 +1381,10 @@ pub(crate) fn archive_rows(conn: &rusqlite::Connection) -> Result<Vec<CognitionR
 
 /// Read one replicated table.
 pub(super) fn read_table(conn: &rusqlite::Connection, spec: &TableSpec) -> Result<Vec<CognitionRow>> {
-    let columns = spec.columns.join(", ");
     // Root applications are append-only, including a relay's local entries.
     let order = if spec.name == "cognitive_root_applications" { "id".into() } else { spec.key.join(", ") };
-    let mut statement = conn
-        .prepare_cached(&format!("SELECT {columns} FROM {table} ORDER BY {order}", table = spec.name))
-        .map_err(db)?;
+    let mut rows = read_table_by(conn, spec, &order)?;
     let key_indices = key_indices(spec);
-    let mut rows: Vec<CognitionRow> = Vec::new();
-    let mut cursor = statement.query([]).map_err(db)?;
-    while let Some(row) = cursor.next().map_err(db)? {
-        rows.push(row_value(row, spec, &key_indices)?);
-    }
     if spec.name == "subject_output_parts" {
         use crate::stream_packs::{Source, agents, since};
         for agent in agents(conn, Source::Text)? {
@@ -1405,6 +1397,26 @@ pub(super) fn read_table(conn: &rusqlite::Connection, spec: &TableSpec) -> Resul
         let chunk = |row: &CognitionRow| row.value("chunk_seq").and_then(|value| value.parse::<i64>().ok());
         rows.sort_by(|a, b| spec.key[..4].iter().map(|name| a.value(name)).cmp(spec.key[..4].iter().map(|name| b.value(name)))
             .then_with(|| chunk(a).cmp(&chunk(b))));
+    }
+    Ok(rows)
+}
+
+/// Rows of one table in the order they lie on disk. In key order each row is
+/// a separate disk seek.
+pub(super) fn read_table_as_stored(conn: &rusqlite::Connection, spec: &TableSpec) -> Result<Vec<CognitionRow>> {
+    read_table_by(conn, spec, "rowid")
+}
+
+fn read_table_by(conn: &rusqlite::Connection, spec: &TableSpec, order: &str) -> Result<Vec<CognitionRow>> {
+    let columns = spec.columns.join(", ");
+    let mut statement = conn
+        .prepare_cached(&format!("SELECT {columns} FROM {table} ORDER BY {order}", table = spec.name))
+        .map_err(db)?;
+    let key_indices = key_indices(spec);
+    let mut rows: Vec<CognitionRow> = Vec::new();
+    let mut cursor = statement.query([]).map_err(db)?;
+    while let Some(row) = cursor.next().map_err(db)? {
+        rows.push(row_value(row, spec, &key_indices)?);
     }
     Ok(rows)
 }
