@@ -7074,9 +7074,30 @@ async fn a_chosen_quiet_lasts_until_something_happens() -> anyhow::Result<()> {
     assert!(read.contains("这里还有 2 轮，你都只写了继续等待"));
     assert!(stay_quiet(&mut subject).await?, "an input it put off is not news");
 
-    store.retain_inbox_event(agent, &message("噗噗在吗"))?;
+    let chatter = channel_message_event("napcat", "group", "9001", vec![], "今天好冷");
+    store.retain_inbox_event(agent, &chatter)?;
     assert!(!stay_quiet(&mut subject).await?, "a new message is news");
-    assert!(subject.quiet.is_none());
+    // It reads the message at once, does nothing with it, and is quiet again
+    // without choosing it a second time. The deadline does not move.
+    let deadline = subject.semantic_wait.as_ref().unwrap().deadline_at;
+    let read_it = |event: &shenko_types::inbox::InboxEvent| serde_json::json!({"event_id":event.event_id,"disposition":"acknowledged"});
+    commit_tools(&store, &mut subject, 6, std::slice::from_ref(&chatter), "看过了。", &[("dispose", read_it(&chatter))]).await;
+    assert!(stay_quiet(&mut subject).await?, "reading does not undo the quiet");
+    assert_eq!(subject.semantic_wait.as_ref().unwrap().deadline_at, deadline);
+
+    // An answer on the web is an action: another thought comes first.
+    let answer = recorded_decision_output(&store, &subject);
+    let mut web = chatter.clone();
+    web.source = "web_ui".into();
+    assert!(crate::own_time::settles(&answer, &[chatter]) && !crate::own_time::settles(&answer, &[web]));
+
+    // Ending the wait ends the quiet, too.
+    let call = message("噗噗在吗");
+    store.retain_inbox_event(agent, &call)?;
+    assert!(!stay_quiet(&mut subject).await?);
+    let end = serde_json::json!({"action":"end","reason":"有人找我"});
+    commit_tools(&store, &mut subject, 7, std::slice::from_ref(&call), "在。", &[("dispose", read_it(&call)), ("semantic_wait", end)]).await;
+    assert!(subject.quiet.is_none() && subject.quiet_wait.is_none());
     Ok(())
 }
 
