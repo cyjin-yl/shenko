@@ -476,6 +476,7 @@ fn minority_agreement_survives_reopen_and_supersession_fences_original_branch() 
     let replacement_runtime = EntityId::new();
     let observed = a.advertise_component_runtime(replacement_runtime, None)?;
     let deadline = observed + shenko_node::COMPONENT_RENEWAL_WINDOW;
+    assert!(!a.is_sole_voter()?, "other voters may select a successor");
     let superseded = a
         .refresh_component_runtime(old_runtime, None, deadline, |_| ())
         .err()

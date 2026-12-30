@@ -13,6 +13,7 @@ use std::{
     time::Instant,
 };
 
+pub const OFFLINE_FENCE: &str = ".shenko-offline-fence";
 pub const MUTATION_LOCK_FILENAME: &str = ".shenko-installation-mutation.lock";
 /// Cross-process commit-phase lock. Held only while a writer has released the
 /// mutation permit for its durable commit; ordinary writers in other processes
@@ -86,6 +87,7 @@ pub struct InstallationDomain {
 /// owned until Drop; a physical writer receives this exact ownership value.
 #[derive(Debug)]
 pub struct InstallationPermit {
+    offline: bool,
     domain: InstallationDomain,
     file: File,
     // Field order releases the descriptor before handing on its local turn.
@@ -177,6 +179,22 @@ impl InstallationDomain {
         }
     }
 
+    /// Offline recovery alone may reopen a fenced installation. Unlike a
+    /// bounded observer it must also exclude the released commit phase.
+    pub fn try_acquire_offline(&self) -> io::Result<Option<InstallationPermit>> {
+        let file = self.lock_file()?;
+        let Some(turn) = LocalTurn::take(self.identity, Some(Instant::now())) else { return Ok(None) };
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error),
+        }
+        if self.commit_in_progress()? { return Ok(None); }
+        let permit = InstallationPermit { offline: true, domain: self.clone(), file, _turn: turn };
+        permit.validate(self)?;
+        Ok(Some(permit))
+    }
+
     pub fn acquire(&self) -> io::Result<InstallationPermit> {
         loop {
             {
@@ -246,7 +264,13 @@ impl InstallationDomain {
     }
 
     fn checked_permit(&self, file: File, turn: LocalTurn) -> io::Result<InstallationPermit> {
+        match std::fs::symlink_metadata(self.root.join(OFFLINE_FENCE)) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err(io::Error::other("installation fenced for offline recovery")),
+        }
         let permit = InstallationPermit {
+            offline: false,
             domain: self.clone(),
             file,
             _turn: turn,
@@ -257,6 +281,8 @@ impl InstallationDomain {
 }
 
 impl InstallationPermit {
+    pub fn is_offline(&self) -> bool { self.offline }
+
     pub fn root(&self) -> &Path {
         self.domain.root()
     }

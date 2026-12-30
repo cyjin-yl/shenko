@@ -499,4 +499,16 @@ mod lookup_tests {
             ["ledger", "1"], |row| row.get(3)).unwrap();
         assert!(plan.contains("USING INDEX control_materializations_result"), "{plan}");
     }
+
+    #[test]
+    fn a_restart_finds_open_preparations_from_the_action_indexes() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::store::initialize_schema(&conn).unwrap();
+        let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {}",
+            crate::control_transition::UNAPPLIED_PREPARATIONS)).unwrap();
+        let plan = statement.query_map([], |row| row.get::<_, String>(3)).unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>().unwrap().join("\n");
+        assert_eq!(plan.matches("USING COVERING INDEX").count(), 2, "{plan}");
+        assert!(!plan.contains("SCAN control_prepared_transitions"), "{plan}");
+    }
 }

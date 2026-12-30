@@ -954,6 +954,14 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
             &serde_json::json!({"v":1,"text":"completed answer"}),
         )
         .unwrap();
+    // A committed maintenance receipt survives reopen and must reach the actual provider wire.
+    let notice = serde_json::json!({"owner_maintenance":{"operator_uid":42,"reason":"fixture-567",
+        "subject_authored":false,"before":"v1","after":"v2","unknown_effects":["pending-567"]},
+        "committed":{"tree_revision":2}}).to_string();
+    rusqlite::Connection::open(dir.join("store.db")).unwrap().execute(
+        "INSERT INTO local_boundary_notices VALUES (?1,?2,?3,?4)",
+        rusqlite::params![EntityId::new().to_string(), EntityId(subject.head.branch_id.0).to_string(), subject.step.step_no, notice],
+    ).unwrap();
     let prepared = crate::context_projection::prepare_context(&mut subject, &[])
         .unwrap()
         .expect("fixture projection must fit");
@@ -962,6 +970,8 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
     let estimate = crate::context_projection::estimate_payload_tokens(&prepared.payload, 0);
     assert_eq!(prepared.context.estimated_input_tokens, estimate);
     let body = wire(prepared.payload).await;
+    assert!(body["messages"].as_array().unwrap().iter().any(|message|
+        message["content"].as_str().is_some_and(|text| text.contains(&notice))));
     assert_eq!(body["messages"][0]["role"], "user");
     assert_eq!(body["messages"][1]["role"], "assistant");
     assert_eq!(body["messages"][1]["content"], "completed answer");
@@ -13111,4 +13121,99 @@ async fn obligation_branch_history_scoped_refusal_child_hints_and_cancel_cleanup
         !prompt_step4.contains(&cancel_intent.intent_id.to_string()),
         "settled cancel intent must not linger in projected prompt: {prompt_step4}"
     );
+}
+
+
+#[tokio::test]
+async fn bounded_maintenance_notices_dispatch_within_small_window_and_preserve_diff_ref()
+-> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        // Small window where raw before/after bodies (3 * 64 KiB) would exhaust budget
+        // immediately if embedded uncompressed.
+        max_context_tokens: Some(advertised_for(5200, 16)),
+        vision: None,
+    };
+    let mut subject = state(store.clone(), agent)?
+        .with_broker(handle)
+        .with_model_capabilities(Some(capabilities.clone()));
+    subject.max_tokens = Some(16);
+    let admitted = crate::context_projection::input_model_caps(&capabilities, 16)
+        .ok_or_else(|| anyhow::anyhow!("missing input_model_caps"))?;
+    let branch = EntityId(subject.head.branch_id.0);
+
+    let mut diff_refs = Vec::new();
+    let conn = rusqlite::Connection::open(dir.join("store.db"))?;
+    for idx in 0..3usize {
+        let before = format!("before-{idx}-{}", "A".repeat(32_768));
+        let after = format!("after-{idx}-{}", "B".repeat(32_768));
+        let diff_payload = serde_json::json!({
+            "schema": "shenko.owner-maintenance-diff.v1",
+            "path": format!("notes/doc-{idx}.md"),
+            "before": before,
+            "after": after,
+        });
+        let diff_ref = store
+            .cas
+            .seal_object(
+                &serde_json::to_vec(&diff_payload)?,
+                "application/json",
+                "owner-maintenance",
+                "shenko.owner-maintenance-diff",
+                1,
+            )?
+            .object;
+        let hex = diff_ref.digest.canonical_blake3_hex().ok_or_else(|| anyhow::anyhow!("missing blake3 hex"))?;
+        let notice = serde_json::json!({
+            "owner_maintenance": {
+                "operation_id": EntityId::new(),
+                "operator_uid": 1000 + idx,
+                "subject_authored": false,
+                "path": format!("notes/doc-{idx}.md"),
+                "reason": format!("maintenance-reason-{idx}-{}", "R".repeat(4000)),
+                "old_version": idx as u64 + 1,
+                "unknown_effects": [format!("pending-effect-{idx}")],
+                "diff_ref": diff_ref,
+                "diff_object_path": format!("/objects/{hex}"),
+            },
+            "outcome": "committed",
+            "committed": { "tree_revision": idx as u64 + 2 },
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO local_boundary_notices VALUES (?1,?2,?3,?4)",
+            rusqlite::params![EntityId::new().to_string(), branch.to_string(), subject.step.step_no, notice],
+        )?;
+        diff_refs.push((diff_ref, idx));
+    }
+    drop(conn);
+
+    // Must fit within the small admitted window and build a dispatchable first request.
+    let prepared = crate::context_projection::prepare_context(&mut subject, &[])?
+        .ok_or_else(|| anyhow::anyhow!("bounded maintenance notices must fit small model window"))?;
+    let estimated_tokens = prepared
+        .context
+        .estimated_input_tokens
+        .ok_or_else(|| anyhow::anyhow!("estimated_input_tokens must be populated"))?;
+    assert!(
+        estimated_tokens <= admitted.max_context,
+        "estimated {} exceeded admitted {}",
+        estimated_tokens,
+        admitted.max_context
+    );
+    let joined = serde_json::to_string(&prepared.payload.messages)?;
+    for (diff_ref, idx) in &diff_refs {
+        assert!(joined.contains(&format!("maintenance-reason-{idx}")));
+        assert!(joined.contains(&format!("pending-effect-{idx}")));
+        assert!(joined.contains(&diff_ref.digest.0));
+        // Subject can read back the exact full before/after diff from CAS using diff_ref.
+        let roundtrip: serde_json::Value =
+            serde_json::from_slice(&store.cas.read_object(&diff_ref.digest)?)?;
+        assert_eq!(roundtrip["path"], format!("notes/doc-{idx}.md"));
+        assert!(roundtrip["before"].as_str().is_some_and(|s| s.starts_with(&format!("before-{idx}-"))));
+        assert!(roundtrip["after"].as_str().is_some_and(|s| s.starts_with(&format!("after-{idx}-"))));
+    }
+    Ok(())
 }
