@@ -248,7 +248,9 @@ fn adopt_prepared_batches_model_step_reads() {
     store.commit(batch).unwrap();
 
     let history = StoreHistory::new(store.clone(), session, count).with_native_reasoning(true);
-    let caps = ModelCaps { model_id: "text-only".into(), max_context: 1_000_000, vision: None };
+    // The window is already over half the limit so BudgetCompact must reduce it.
+    let used: u32 = history.read_range(0, u64::MAX).unwrap().iter().map(|item| item.tokens).sum();
+    let caps = ModelCaps { model_id: "text-only".into(), max_context: 1000, vision: None };
     let ledger = WindowLedger::new(Arc::new(StoreWindowLog::new(store.clone(), session)));
     let registry = PolicyRegistry::with_ledger(WindowLedger::new(Arc::new(StoreWindowLog::new(
         store.clone(),
@@ -258,7 +260,7 @@ fn adopt_prepared_batches_model_step_reads() {
         .install(Arc::new(BudgetCompact::new(BudgetConfig::default())))
         .unwrap();
     let candidate = registry
-        .prepare_candidate(&history, &caps, 0)
+        .prepare_candidate(&history, &caps, used)
         .expect("the committed window prepares");
     registry.publish(candidate).expect("the candidate publishes");
     let (window, _attempts) = shenko_store::test_support::with_sqlite_work_observation(&store, || {

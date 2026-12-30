@@ -8556,7 +8556,15 @@ fn history_projection_batches_call_evidence_and_point_reads() -> Result<()> {
     let calls = projected.iter().filter(|item| matches!(item.kind,
         ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. })).count();
     assert_eq!(calls, INTENTS * 2, "every committed call and its result are projected");
-    assert_eq!(projected.iter().filter(|item| matches!(item.kind, ItemKind::Assistant { cancelled: false })).count(), INTENTS);
+    // The committed step itself appended one assistant model-result fact; count
+    // only the INTENTS assistant facts this fixture appended.
+    assert_eq!(
+        projected.iter()
+            .filter(|item| matches!(item.kind, ItemKind::Assistant { cancelled: false })
+                && item.text.starts_with("answer "))
+            .count(),
+        INTENTS
+    );
     let evidence_reads = work.iter().filter(|statement| call_evidence(&statement.sql)).count();
     assert_eq!(evidence_reads, 1, "range projection must batch call evidence, saw {evidence_reads}");
     let steps_reads = work.iter().filter(|statement| step_read(&statement.sql)).count();
@@ -8639,6 +8647,15 @@ fn batch_call_evidence_and_history_match_single_reads_across_forks() -> Result<(
     store.fork_subject_branch(&parent_head, child_branch, "batch equivalence")?;
     let (child_head, child_planned) = store.load_subject(agent)?;
     let child_publication = publication_intent();
+    // S0 validation compares the branch history leaf (own events or the
+    // fork's inherited parent leaf) against session_leaf_seq. Give the child
+    // its own event at seq 0 (matching the parent's leaf 0) before recording.
+    store.append_subject_raw_fact(
+        &child_head,
+        EntityId::new(),
+        "user",
+        &serde_json::json!({ "v": 1, "text": "child fork event" }),
+    )?;
     let result = recorded_result(&store, &child_head, child_planned)?;
     let child_next = EntityId::new();
     let child_step = committed_candidate_with(&store, result, child_next, vec![child_publication.clone()]);
