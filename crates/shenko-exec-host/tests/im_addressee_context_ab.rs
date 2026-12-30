@@ -970,8 +970,8 @@ async fn run_trial(
     ))));
     if compact_history {
         policy_registry.install(Arc::new(BudgetCompact::new(BudgetConfig {
-            trigger_ratio: 0.25,
-            recent_ratio: 0.08,
+            trigger_ratio: 0.65,
+            recent_ratio: 0.06,
             include_handoff_digest: false,
             handoff_digest_max_chars: 0,
             anchor_conversations: 0,
@@ -1060,7 +1060,7 @@ async fn run_trial(
 
     let caps = ProviderCapabilities {
         binding: broker_handle.binding().clone(),
-        max_context_tokens: Some(if compact_history { 14_000 } else { 64_000 }),
+        max_context_tokens: Some(if compact_history { 40_000 } else { 64_000 }),
         vision: None,
     };
 
@@ -1159,7 +1159,10 @@ async fn run_trial(
             }
         }
 
-        if !delegated_lookup || !group_replies.is_empty() || steps_run >= 3 {
+        let has_tool_error = decision.output.controls.iter().any(|c| {
+            matches!(c.action, shenko_types::output::OutputAction::ToolError { .. })
+        });
+        if (!delegated_lookup && !has_tool_error) || !group_replies.is_empty() || steps_run >= 3 {
             break;
         }
 
