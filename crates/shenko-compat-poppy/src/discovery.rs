@@ -283,7 +283,7 @@ fn ucp_version_url(
     if version == UCP_VERSION {
         return Ok(None);
     }
-    let Some(versions) = object_field(&profile, "ucp")?.get("supported_versions") else {
+    let Some(versions) = object_field(profile, "ucp")?.get("supported_versions") else {
         return Ok(None);
     };
     let versions = versions
