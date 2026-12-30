@@ -312,6 +312,7 @@ pub struct NativeChildService {
     scan: std::sync::Mutex<ScanState>,
     // 容量耗尽可暂停派发游标，不能同时暂停超时和交付检查。
     sweep: parking_lot::Mutex<ScanState>,
+    yield_scan_cursor: parking_lot::Mutex<Option<(String, EntityId)>>,
     tool_timeout: std::time::Duration,
     worker_runtime: OnceLock<tokio::runtime::Handle>,
 }
@@ -337,6 +338,7 @@ impl NativeChildService {
             executions: parking_lot::Mutex::new(Executions::default()),
             scan: std::sync::Mutex::new(ScanState::default()),
             sweep: Default::default(),
+            yield_scan_cursor: parking_lot::Mutex::new(None),
             tool_timeout: std::time::Duration::from_secs(std::env::var("SHENKO_NATIVE_TOOL_TIMEOUT_SECS")
                 .ok().and_then(|v| v.parse().ok()).filter(|v| (1..=86400).contains(v)).unwrap_or(900)),
             worker_runtime: OnceLock::new(),
@@ -459,7 +461,13 @@ impl NativeChildService {
         // without a live worker. Yielding only the in-flight workers would
         // leave it parked in front of the interactive request, so the
         // interruption would be invisible exactly where it matters most.
-        for task_id in self.store.queued_model_child_ids(YIELD_SCAN_LIMIT)? {
+        let cursor = self.yield_scan_cursor.lock().clone();
+        let (scanned, next_cursor) = self.store.active_model_child_ids_after(
+            cursor.as_ref().map(|(created, id)| (created.as_str(), *id)),
+            YIELD_SCAN_LIMIT,
+        )?;
+        *self.yield_scan_cursor.lock() = next_cursor;
+        for task_id in scanned {
             if !targets.contains(&task_id) {
                 targets.push(task_id);
             }
@@ -491,7 +499,7 @@ impl NativeChildService {
                     already_terminal: vec![],
                 });
             }
-            if self.store.native_generation_yield_request(task_id)?.is_some() {
+            if task.is_running() && self.store.native_generation_yield_request(task_id)?.is_some() {
                 return Ok(TaskCancellation {
                     cancelled: vec![task_id],
                     already_terminal: vec![],

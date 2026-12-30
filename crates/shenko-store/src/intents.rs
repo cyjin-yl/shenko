@@ -727,12 +727,14 @@ impl Store {
             .and_then(|rows| rows.last())
             .and_then(|row| row.get("question"))
             .is_some_and(|q| !q.is_null());
+        let inherited_question_answered = result["pending_owner_answers"].as_array()
+            .is_some_and(|rows| !rows.is_empty());
         let dialogue_clean = result["dialogue"]["undelivered"].as_array().is_some_and(|a| a.is_empty())
             && result["dialogue"]["unsettled"].as_array().is_some_and(|a| a.is_empty());
         Ok(result["schema_version"] == 1 && result["task_id"] == id
             && result["termination"] == "cancelled"
             && result.get("question").is_some_and(serde_json::Value::is_null)
-            && !last_record_has_question
+            && (!last_record_has_question || inherited_question_answered)
             && dialogue_clean
             && result["continuation"]["continue_task_id"] == id
             && result["continuation"]["owner_answer_required"] == false)

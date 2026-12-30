@@ -846,7 +846,7 @@ pub(crate) fn yield_model_children_for_interactive_events(
 /// A pause that names no source covers every source. A pause whose review
 /// time has passed is over, and the held facts are released into the next
 /// step.
-fn hold_paused_sources(
+pub(crate) fn hold_paused_sources(
     state: &mut SubjectLoopState,
     events: Vec<InboxEvent>,
 ) -> Result<Vec<InboxEvent>, ShenkoError> {

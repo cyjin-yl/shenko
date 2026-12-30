@@ -859,6 +859,9 @@ struct ChildHistory {
     records: Vec<ModelChildStepRecord>,
     /// How many leading records were inherited from an earlier run.
     inherited_count: usize,
+    /// Owner answers submitted on an earlier continuation that yielded before
+    /// executing its own step 0, preserved so no submitted answer is ever lost.
+    pending_owner_answers: Vec<String>,
     /// The own step operations of this run, by step index.
     operations: BTreeMap<u32, OperationRecord>,
     /// The number of steps THIS run has taken.
@@ -1415,6 +1418,12 @@ impl ModelChildHandler {
             if index == history.inherited_count {
                 // The owner's answer belongs to the same discussion: it is
                 // the next user turn after the inherited transcript.
+                for answer in &history.pending_owner_answers {
+                    messages.push(InferenceMessage::text(
+                        "user",
+                        format!("[owner 回答]\n{answer}"),
+                    ));
+                }
                 if let Some(answer) = &contract.spec.owner_answer {
                     messages.push(InferenceMessage::text(
                         "user",
@@ -1502,6 +1511,12 @@ impl ModelChildHandler {
             }
         }
         if history.inherited_count >= history.records.len() {
+            for answer in &history.pending_owner_answers {
+                messages.push(InferenceMessage::text(
+                    "user",
+                    format!("[owner 回答]\n{answer}"),
+                ));
+            }
             if let Some(answer) = &contract.spec.owner_answer {
                 messages.push(InferenceMessage::text(
                     "user",
@@ -1596,9 +1611,9 @@ impl ModelChildHandler {
     fn inherited_transcript(
         &self,
         contract: &FrozenModelChild,
-    ) -> Result<(Vec<ModelChildStepRecord>, ModelChildBudget, u64, u32)> {
+    ) -> Result<(Vec<ModelChildStepRecord>, Vec<String>, ModelChildBudget, u64, u32)> {
         let Some(previous_id) = contract.continued_from else {
-            return Ok((vec![], contract.budget.clone(), 0, 0));
+            return Ok((vec![], vec![], contract.budget.clone(), 0, 0));
         };
         let previous = self.store.external_task(previous_id)?;
         ensure!(
@@ -1648,11 +1663,15 @@ impl ModelChildHandler {
         )?;
         let own_usage = self.store.model_child_own_budget_usage(previous_id)?;
         let reserved = own_usage.reserved_tokens;
+        let pending_owner_answers: Vec<String> = value
+            .get("pending_owner_answers")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
         let tool_calls = value
             .get("reserved_tool_calls").or_else(|| value.get("tool_calls"))
             .and_then(|value| value.as_u64())
             .unwrap_or(0) as u32;
-        Ok((records, budget, reserved, tool_calls))
+        Ok((records, pending_owner_answers, budget, reserved, tool_calls))
     }
 
     // T1 and send-boundary commits advance the mutable record revision even
@@ -1785,7 +1804,7 @@ impl ModelChildHandler {
         // read per run serves every step.
         let team = self.team_view(&contract)?;
         let mut history = self.history(&contract)?;
-        let (inherited, previous_budget, previous_reserved, previous_tool_calls) =
+        let (inherited, inherited_owner_answers, previous_budget, previous_reserved, previous_tool_calls) =
             self.inherited_transcript(&contract)?;
         if contract.continued_from.is_some() {
             // A continuation may only spend what the run it continues has
@@ -1809,6 +1828,7 @@ impl ModelChildHandler {
                 .last()
                 .map(|record| record.step_index + 1)
                 .unwrap_or(0);
+            history.pending_owner_answers = inherited_owner_answers;
             history.records = inherited;
             history.records.extend(own);
             history.next_index = own_next.max(inherited_next);
@@ -3034,6 +3054,15 @@ impl ModelChildHandler {
                     .saturating_sub(history.reserved_tool_calls),
             })
         });
+        let unconsumed_owner_answers: Vec<String> = if history.records.len() == history.inherited_count {
+            let mut carried = history.pending_owner_answers.clone();
+            if let Some(ans) = &contract.spec.owner_answer {
+                carried.push(ans.clone());
+            }
+            carried
+        } else {
+            Vec::new()
+        };
         let result = serde_json::json!({
             "schema_version": 1,
             "task_id": contract.task_id,
@@ -3041,6 +3070,7 @@ impl ModelChildHandler {
             "answer": answer,
             "question": question,
             "continuation": continuation,
+            "pending_owner_answers": unconsumed_owner_answers,
             "model": contract.spec.model,
             "provider_binding": contract.provider_binding,
             "steps": history.records.len(),
