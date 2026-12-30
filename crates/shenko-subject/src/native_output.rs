@@ -31,6 +31,9 @@ struct Remember {
     /// 记忆的来源引用，只保留出处。
     #[serde(default)]
     sources: Vec<String>,
+    /// 写到哪一页，例如「people/小明」「黑话/音乐」。页名自己起，没有就新建，有就接着写；省略时写进当天的日记页。
+    #[serde(default)]
+    page: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -230,7 +233,7 @@ pub fn catalog_for(
 ) -> Result<Vec<OfferedTool>, ShenkoError> {
     let artifact = shenko_kernel::native_artifact::native_artifact_digest().map_err(|e| ShenkoError::storage(e.to_string()))?;
     let mut tools = vec![
-        subject_tool::<Remember>("remember", "记下一条自己的长期记忆。可以用 knowledge_kind、applicability、sources 标明类型、适用情境和出处；如果要替换以前记错或过时的条目，填 supersedes_entry_id。", &artifact),
+        subject_tool::<Remember>("remember", "记下一条自己的长期记忆。记忆是一本自己的笔记：同一个人、同一件事可以用 page 写在同一页，之后也按页读到。可以用 knowledge_kind、applicability、sources 标明类型、适用情境和出处；如果要替换以前记错或过时的条目，填 supersedes_entry_id。", &artifact),
         subject_tool::<DispositionSpec>("dispose", "记一下你怎么处理了这一轮的消息：单条传 event_id，批量传 event_ids。reason 都可以省略（非 acknowledged 省略时默认记为 no action needed）。如果最近刚在同一个会话回复过且没有新消息，结果里会附带 recent_reply_in_chat 提醒，仅供参考，不会拦截。", &artifact),
         subject_tool::<ObligationSpec>("obligation", "记下一件打算持续跟进的事，可以关联到这一轮或之前某条消息。", &artifact),
         subject_tool::<ObligationTerminalChange>("obligation_terminal", "把这轮列出来的待办标成已完成或已取消，并写明原因。", &artifact),
@@ -381,12 +384,16 @@ fn decode(call: &ProviderToolCall, tool: &OfferedTool, ctx: &DecisionContext<'_>
                         || remember.sources.iter().any(|source| source.trim().is_empty() || source.len() > 512) {
                         return Err("remember 的 knowledge_kind、applicability 或 sources 超出范围".to_owned());
                     }
+                    if remember.page.as_deref().is_some_and(|page| shenko_store::memory_page_path(page).is_none()) {
+                        return Err("remember 的 page 不能用作页名：写成「people/小明」这样，不要用空的一段、.. 或反斜杠，也不要放在 knowledge、objects、legacy 下面".to_owned());
+                    }
                     Ok(OutputAction::Remember {
                         text: remember_text,
                         supersedes_entry_id: remember.supersedes_entry_id,
                         knowledge_kind: remember.knowledge_kind,
                         applicability: remember.applicability,
                         sources: remember.sources,
+                        page: remember.page,
                     })
                 }
                 "identity" => {

@@ -25,7 +25,7 @@ fn intent(kind: MemoryIntentKind) -> MemoryIntent {
         supersedes_entry_id: None,
         knowledge_kind: None,
         applicability: None,
-        sources: Vec::new(),
+        sources: Vec::new(), page: None,
     }
 }
 

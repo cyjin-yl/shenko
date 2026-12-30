@@ -877,7 +877,7 @@ pub(crate) fn yield_model_children_for_interactive_events(
 /// A pause that names no source covers every source. A pause whose review
 /// time has passed is over, and the held facts are released into the next
 /// step.
-fn hold_paused_sources(
+pub(crate) fn hold_paused_sources(
     state: &mut SubjectLoopState,
     events: Vec<InboxEvent>,
 ) -> Result<Vec<InboxEvent>, ShenkoError> {
@@ -1146,7 +1146,9 @@ pub struct SubjectLoopState {
     /// the subject reads the latest adopted `shenko.subject/constitution_mode`
     /// configuration from Store and defaults to `Auto`.
     pub(super) constitution_mode: Option<ConstitutionProjectionMode>,
-    /// Set by a committed step that chose to be quiet, for that wait only.
+    /// The wait the subject chose to be quiet in; it holds until that wait ends.
+    pub(super) quiet_wait: Option<EntityId>,
+    /// Set while it is actually quiet, by the committed step that settled.
     pub(super) quiet: Option<crate::own_time::Quiet>,
 }
 
@@ -1256,6 +1258,7 @@ impl SubjectLoopState {
             context_preparer_shutdown_wait: std::time::Duration::from_millis(500),
             recent_rounds: crate::own_time::RecentRounds::default(),
             constitution_mode: None,
+            quiet_wait: None,
             quiet: None,
         };
         state.refresh_contributions()?;
@@ -1777,10 +1780,6 @@ async fn run_subject_loop_owned(
             Ok(events) => events.into_iter().flatten().collect(),
             Err(error) => break Err(error),
         };
-        let native = state.plugin_context.try_service::<crate::NativeChildService>().ok();
-        if let Err(error) = yield_model_children_for_interactive_events(native.as_ref(), &events) {
-            break Err(error);
-        }
         // The subject's own attention decision holds a source out of this
         // window. The facts are not lost: they are held durably and come back
         // when the pause ends (AW14). The harness does not decide
@@ -1789,6 +1788,15 @@ async fn run_subject_loop_owned(
             Ok(events) => events,
             Err(error) => break Err(error),
         };
+        // Only an input that actually enters this window may interrupt the
+        // subject's background work. A source the subject itself paused is
+        // held out above, so it must not yield a running child either: the
+        // interruption is a scheduling decision about THIS window, not a
+        // side effect of a message the subject chose not to look at.
+        let native = state.plugin_context.try_service::<crate::NativeChildService>().ok();
+        if let Err(error) = yield_model_children_for_interactive_events(native.as_ref(), &events) {
+            break Err(error);
+        }
         // 活动步骤可以在恢复时读回原终局，或自行核对后开启新推理。
         if state.step.state == SubjectStepState::RetryPending {
             match retry_continuation(&mut state, None, false, &cancel) {
@@ -2587,10 +2595,6 @@ pub(super) fn append_step_context(
     }
 
     prompt.finish_section("留意变动反馈", "Store · semantic_wait_receipt");
-    if let Some(text) = state.recent_rounds.text(chrono::Utc::now()) {
-        prompt.text.push_str(&text);
-    }
-    prompt.finish_section("最近的时间", "SubjectLoopState · recent_rounds");
 
     // Once per committed window, when the observed pressure crosses the
     // installed notes strategy's own threshold. This is a capability
@@ -3960,7 +3964,7 @@ async fn execute_step_with_hooks(
     let mut steer_specs = vec![];
     for control in &output.controls {
         match &control.action {
-            OutputAction::Remember { text, supersedes_entry_id, knowledge_kind, applicability, sources } => {
+            OutputAction::Remember { text, supersedes_entry_id, knowledge_kind, applicability, sources, page } => {
                 let content_ref = seal_step_object(
                     &store,
                     seq,
@@ -3980,6 +3984,7 @@ async fn execute_step_with_hooks(
                         knowledge_kind: knowledge_kind.clone(),
                         applicability: applicability.clone(),
                         sources: sources.clone(),
+                        page: page.clone(),
                     },
                     text.clone(),
                 ));
@@ -4488,9 +4493,10 @@ async fn execute_step_with_hooks(
             state.semantic_wait = store.semantic_wait(state.agent_id)?;
             state.semantic_wait_receipt = store.semantic_wait_receipt(step_id)?;
             let now = chrono::Utc::now();
-            state.recent_rounds.record(now, input.events.is_empty() && crate::own_time::only_waited(&decision.output));
+            state.recent_rounds.record(now, crate::own_time::Round::of(&decision.output, &input.events));
+            state.quiet_wait = crate::own_time::quiet_wait(state.quiet_wait, state.semantic_wait.as_ref(), &decision.output);
             state.quiet = state.semantic_wait.as_ref()
-                .filter(|wait| wait.is_active() && crate::own_time::chose_quiet(&decision.output))
+                .filter(|wait| state.quiet_wait == Some(wait.wait_id) && crate::own_time::settles(&decision.output, &input.events))
                 .map(|wait| crate::own_time::Quiet::until(wait, input.context.source.leaf_seq, now));
 
             // Read our committed receipt, not latest profile. Its revision and

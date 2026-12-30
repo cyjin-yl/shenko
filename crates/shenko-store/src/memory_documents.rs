@@ -394,6 +394,9 @@ pub struct MemoryDocumentMigrationUpdate {
     pub document_id: Option<EntityId>,
     pub path: Option<String>,
     pub digest: Option<String>,
+    /// The commit that put the entry on its page. With it, the entry itself
+    /// names that page.
+    pub commit: Option<String>,
     pub reason: Option<String>,
 }
 
@@ -535,6 +538,20 @@ fn parse_id(value: &str, what: &str) -> Result<EntityId, ShenkoError> {
 /// components, no reserved prefix, no control bytes.
 pub fn is_valid_document_path(path: &str) -> bool {
     validate_document_path(path).is_ok()
+}
+
+/// Where entries used to live, one file each, before memory had pages.
+pub const ENTRY_FILE_PREFIX: &str = "legacy/entries/";
+
+/// The repository path of the page the subject names, or `None` when the name
+/// cannot be one. `people/小明`, `/memory/people/小明` and `people/小明.md` are
+/// the same page.
+pub fn memory_page_path(name: &str) -> Option<String> {
+    let name = name.trim();
+    let name = name.strip_prefix("/memory/").unwrap_or(name);
+    let path = if name.ends_with(".md") { name.to_owned() } else { format!("{name}.md") };
+    let named = path.rsplit('/').next().is_some_and(|file| !file.starts_with('.'));
+    (named && !path.starts_with("legacy/") && is_valid_document_path(&path)).then_some(path)
 }
 
 /// Validate a complete document change payload: every path of the change set
@@ -1503,27 +1520,10 @@ impl Store {
             return Ok(Vec::new());
         }
         let conn = self.ledger.conn.lock();
-        // Migration runs once. A later forget/correction retires the original
-        // copy for search, never a document the subject edited or moved. Keep
-        // the committed tree and migration receipt intact, even on a rebuild.
         let mut stmt = conn
             .prepare(
-                "WITH hits AS (
-                    SELECT document_id, path, revision, digest,
-                           retired OR (revision=1 AND (document_id, path, digest) IN (
-                               SELECT m.document_id, m.path, m.digest
-                                 FROM memory_document_migrations m
-                                 JOIN memory_entries e ON e.entry_id=m.entry_id AND e.agent_id=m.agent_id
-                                WHERE m.agent_id=?1 AND m.state='migrated'
-                                  AND m.document_id IS NOT NULL AND m.digest IS NOT NULL
-                                  AND m.path='legacy/entries/' || m.entry_id || '.md'
-                                  AND (e.deleted<>0 OR e.superseded_by IS NOT NULL)
-                           )) AS is_retired
-                      FROM memory_document_index
-                     WHERE agent_id=?1 AND body LIKE ?3 ESCAPE '\\'
-                 )
-                 SELECT document_id, path, revision, digest, is_retired FROM hits
-                  WHERE ?2 OR is_retired=0
+                "SELECT document_id, path, revision, digest, retired FROM memory_document_index
+                  WHERE agent_id=?1 AND body LIKE ?3 ESCAPE '\\' AND (?2 OR retired=0)
                   ORDER BY revision DESC, document_id LIMIT ?4",
             )
             .map_err(db)?;
@@ -1631,7 +1631,16 @@ impl Store {
             validate_digest(digest)?;
         }
         self.ledger.with_mutation(|| {
-            self.ledger.conn.lock().execute(
+            let mut conn = self.ledger.conn.lock();
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+            if let Some(commit) = &update.commit {
+                // The entry names the page that holds its text.
+                tx.execute(
+                    "UPDATE memory_entries SET git_commit=?2, git_path=?3 WHERE entry_id=?1",
+                    params![update.entry_id.to_string(), commit, update.path],
+                ).map_err(db)?;
+            }
+            tx.execute(
                 "INSERT INTO memory_document_migrations
                     (entry_id, agent_id, state, document_id, path, digest, reason, attempts,
                      updated_at_ms)
@@ -1652,6 +1661,7 @@ impl Store {
                     now_ms(),
                 ],
             ).map_err(db)?;
+            tx.commit().map_err(db)?;
             Ok(())
         }, storage_failure)
     }
@@ -1703,20 +1713,14 @@ impl Store {
         .transpose()
     }
 
-    /// Legacy entries still to migrate: unmigrated, or failed with a real
-    /// reason. Already-migrated entries never appear again, so the entry
-    /// projection cannot resume writing what the document surface owns.
-    ///
-    /// The order is fair rather than by identity: never-attempted entries
-    /// first, then failed ones by their most recent attempt. An entry whose
-    /// migration keeps failing moves to the back of the queue on every
-    /// attempt, so one permanently broken entry cannot hold the whole page
-    /// and starve every entry behind it, while still staying retryable.
+    /// Entries whose page does not say what the ledger says, oldest first: not
+    /// written yet, written to a file of their own before memory had pages, or
+    /// still on a page after a later fact replaced them or they were forgotten.
     ///
     /// With `due_at_ms`, a failed entry waits after each attempt: 10 seconds,
     /// doubled per attempt, at most one hour. Every attempt leaves a durable
     /// intent, so a resident loop must not repeat them at its own rate.
-    pub fn pending_memory_document_migration_page(
+    pub fn entries_off_their_page(
         &self,
         agent_id: EntityId,
         due_at_ms: Option<i64>,
@@ -1729,10 +1733,12 @@ impl Store {
                     "SELECT m.entry_id FROM memory_entries m
                       LEFT JOIN memory_document_migrations j ON j.entry_id = m.entry_id
                       WHERE m.agent_id=?1
-                        AND (j.entry_id IS NULL OR (j.state='failed' AND (?3 IS NULL
-                          OR j.updated_at_ms + MIN(3600000, 5000 << MIN(j.attempts, 10)) <= ?3)))
-                      ORDER BY (j.entry_id IS NOT NULL),
-                        COALESCE(j.updated_at_ms, 0), m.entry_id
+                        AND (j.entry_id IS NULL
+                          OR (j.state='migrated' AND (m.deleted<>0 OR m.superseded_by IS NOT NULL
+                            OR j.path LIKE 'legacy/entries/%'))
+                          OR (j.state='failed' AND (?3 IS NULL
+                            OR j.updated_at_ms + MIN(3600000, 5000 << MIN(j.attempts, 10)) <= ?3)))
+                      ORDER BY m.created_at_ms, m.entry_id
                       LIMIT ?2",
                 )
                 .map_err(db)?;
@@ -1755,35 +1761,6 @@ impl Store {
                     .ok_or_else(|| ShenkoError::not_found("memory entry"))
             })
             .collect()
-    }
-
-    /// How many legacy entries of one subject still have no document.
-    pub fn unmigrated_memory_entry_count(&self, agent_id: EntityId) -> Result<usize, ShenkoError> {
-        let conn = self.ledger.conn.lock();
-        conn.query_row(
-            "SELECT COUNT(*) FROM memory_entries m
-              LEFT JOIN memory_document_migrations j ON j.entry_id = m.entry_id
-              WHERE m.agent_id=?1 AND (j.entry_id IS NULL OR j.state='failed')",
-            [agent_id.to_string()],
-            |row| row.get::<_, i64>(0),
-        )
-        .map(|count| count as usize)
-        .map_err(db)
-    }
-
-    /// How many entries of one subject already migrated. Migration progress
-    /// is observable rather than inferred from the file tree.
-    pub fn migrated_memory_document_count(&self, agent_id: EntityId) -> Result<u64, ShenkoError> {
-        let conn = self.ledger.conn.lock();
-        let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM memory_document_migrations
-                  WHERE agent_id=?1 AND state='migrated'",
-                params![agent_id.to_string()],
-                |row| row.get(0),
-            )
-            .map_err(db)?;
-        Ok(u64::try_from(count).unwrap_or(u64::MAX))
     }
 
     /// The published document tree state. An absent row means no document

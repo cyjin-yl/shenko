@@ -723,7 +723,7 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
         supersedes_entry_id: None,
         knowledge_kind: Some("confidentiality_request".into()),
         applicability: Some("current relationship; subject may revise".into()),
-        sources: vec!["conversation:private-room".into()],
+        sources: vec!["conversation:private-room".into()], page: None,
     }];
     step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&decision).unwrap(),
         "application/json", "decisions", "StepDecision", 8).unwrap().object);
@@ -756,7 +756,7 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
         supersedes_entry_id: Some(intent_id),
         knowledge_kind: Some("confidentiality_request".into()),
         applicability: Some("later judgement".into()),
-        sources: vec!["conversation:later-private-room".into()],
+        sources: vec!["conversation:later-private-room".into()], page: None,
     }];
     revised_step.decision_ref = Some(store.cas.seal_object(
         &serde_json::to_vec(&revised_decision).unwrap(),
@@ -817,7 +817,7 @@ fn competing_subject_memory_saves_isolate_the_second_supersession() -> Result<()
             supersedes_entry_id,
             knowledge_kind: None,
             applicability: None,
-            sources: Vec::new(),
+            sources: Vec::new(), page: None,
         }];
         let sealed = store.cas.seal_object(
             &serde_json::to_vec(&decision)?,
@@ -886,7 +886,7 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
         "memory", "text", 1).unwrap().object;
     decision.memory_intents = vec![MemoryIntent {
         intent_id, kind: MemoryIntentKind::Save, scope: "subject".into(), content_ref: Some(content),
-        supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(),
+        supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(), page: None,
     }];
     step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&decision).unwrap(),
         "application/json", "decisions", "StepDecision", 8).unwrap().object);
@@ -903,7 +903,7 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
     let terminal = EntityId::new();
     let payload = serde_json::to_string(&MemoryIntent {
         intent_id: unusable, kind: MemoryIntentKind::Correct, scope: "subject".into(), content_ref: None,
-        supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(),
+        supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(), page: None,
     })?;
     let decision_ref = serde_json::to_string(step.decision_ref.as_ref().unwrap())?;
     let seq = store.current_commit_seq().unwrap() as i64;
@@ -934,7 +934,7 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
         let missing_payload = serde_json::to_string(&MemoryIntent {
             intent_id: missing, kind: MemoryIntentKind::Save, scope: "subject".into(),
             content_ref: decision.memory_intents[0].content_ref.clone(),
-            supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(),
+            supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(), page: None,
         })?;
         connection.execute(
             "INSERT INTO subject_intents
@@ -945,7 +945,7 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
         let terminal_payload = serde_json::to_string(&MemoryIntent {
             intent_id: terminal, kind: MemoryIntentKind::Save, scope: "subject".into(),
             content_ref: decision.memory_intents[0].content_ref.clone(),
-            supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(),
+            supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(), page: None,
         })?;
         connection.execute(
             "INSERT INTO subject_intents
@@ -7633,7 +7633,7 @@ fn deterministic_non_external_statuses_and_cross_fork_lineage() -> Result<()> {
         supersedes_entry_id: None,
         knowledge_kind: Some("note".into()),
         applicability: None,
-        sources: vec![],
+        sources: vec![], page: None,
     });
     decision.child_dialogue_intents.push(DialogueIntent {
         intent_id: late_dialogue_id,
@@ -7686,7 +7686,7 @@ fn deterministic_non_external_statuses_and_cross_fork_lineage() -> Result<()> {
             supersedes_entry_id: None,
             knowledge_kind: None,
             applicability: None,
-            sources: vec![],
+            sources: vec![], page: None,
         })?;
         let decision_ref = serde_json::to_string(step.decision_ref.as_ref().unwrap())?;
         let seq = store.current_commit_seq()? as i64;

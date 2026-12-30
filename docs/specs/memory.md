@@ -17,7 +17,7 @@
 
 ## 1. 职责边界
 
-记忆层负责：请求的持久接纳（intent）、提交为可检索记忆条目（entry）、检索（中文子串/FTS + 以匹配为中心的预览）、语义遗忘（tombstone）、真实取代（supersession）、Git 文本知识库投影（[§10.3](memory.md#spec-10-3)）与二进制对象指针（[§10.5](memory.md#spec-10-5)）。SQLite 台账 + CAS 是真相；Git 是可读投影，可重建、可替换，永不做真相裁决。 此处是现有 entry 实现；2026-12-14 新默认的文档编辑/提交语义见[文档化默认记忆](#document-first-memory-20261214)，不改变原始事实权威。
+记忆层负责：请求的持久接纳（intent）、提交为可检索记忆条目（entry）、检索（中文子串/FTS + 以匹配为中心的预览）、语义遗忘（tombstone）、真实取代（supersession）、写到记忆页（[决定 0016](../decisions/0016-memory-pages-2026-12-30.md)）与二进制对象指针（[§10.5](memory.md#spec-10-5)）。SQLite 台账 + CAS 是真相；条目是不改的原始记录，主体读到的当前记忆是[页](#document-first-memory-20261214)。
 
 不负责：原始会话存储（raw session，Ledger/ArchLedger）、受众过滤（[§6](subject-runtime.md#spec-6)/R104：无 audience ACL）、研究 worker 的 bank/intervention（ArchResearch 在同一合同接口上扩展）。
 
@@ -51,10 +51,10 @@ Store 的持久操作协议由 `MEMORY_OP_*` 定义；未知操作在接纳前�
 
 Rust（`shenko-memory`）：
 - `MemoryBackend` trait：`retain/reflect/correct/forget/recall/read/lineage/flush/health`。可替换后端（R010：QMD/OpenViking/Hindsight 等是同一合同的其它实现）。
-- `StoreMemoryBackend`：台账真相实现；`with_knowledge(git)` 附加 Git 投影。
+- `StoreMemoryBackend`：台账真相实现；`with_knowledge(git)` 附加页所在的 Git 仓库，用于健康状态。
 - `MemoryRequest`（完整信封）、`RecallQuery`（无受众）、`MemoryHit`/`MatchExcerpt`、`RetainOutcome`/`ForgetOutcome`/`MemoryHealth`/`FlushOutcome`。
 - `MemoryWorker` + `MemoryWorkerPlugin`（Cordis）：常驻 drain，间隔 5s，token 关闭即停；不阻塞主体循环，不持台账写锁。
-- `GitKnowledgeStore`：`open(data_dir/memory)`（缺 `.git` 时初始化，恢复复制来的数据目录同样成立）、`sync_entry`、`sync_pending`、`record_pointer`、`health`。
+- `GitKnowledgeStore`：`open(data_dir/memory)`（缺 `.git` 时初始化，恢复复制来的数据目录同样成立）、`record_pointer`、`health`。
 
 原生 child（shenko-exec-host/src/memory_task.rs；只查旧 entry 台账。文档记忆在 WASM 空间里用普通 unix 工具直接查 `/memory`）：
 - `memory.query/v1`，只读、仅本主体（task.agent_id 必须是活体主体分支）、有界。op：
@@ -71,7 +71,7 @@ Rust（`shenko-memory`）：
 
 - 冲突（base_revision/信封不一致/idempotency 重放字段不一致）：持久 `conflicted` 行 + commit_log；无写入发生；双方证据保留供主体裁决。
 - 处理失败：intent 行 `failed` + reason；重放返回 `AlreadyProcessed`，不重复副作用。
-- Git 同步失败：只记日志，永不回滚台账提交、永不伪造 Git ref；下次 `sync_pending` 重试。
+- 某一页写不进去：条目已提交，不回滚；原因记入 `memory_document_migrations`，隔 10 秒起逐次加倍、最多一小时后重试，不影响其他页。
 - 断电或被杀后：启动时打开记忆仓库会清除中断的 Git 命令留下的锁文件，读不出的索引从最后一次提交重建。打开仓库的只有拥有该安装的运行时，此时没有正在执行的 Git 命令。
 - 崩溃恢复：`process_intent` 以 `memory_intents` 持久状态为准重建 in-process 队列（`process_all` 同时 drain 队列与 durable pending）。
 - 跨节点归档导入：定位符比较按内容尾段，相同的 bytes 不产生冲突。
@@ -211,7 +211,7 @@ WASM 空间改为[版本链](../decisions/0015-unified-wasm-space-2026-12-23.md#
 <a id="document-first-memory-20261214"></a>
 ## 文档化默认记忆（2026-12-14）
 
-[决定 0014](../decisions/0014-document-first-memory-2026-12-14.md) 是目标合同。前文 §1–7 描述较早的 entry/intent/Git 投影实现，它仍在运行；文档工作面已经落地并与它并存，见下方实现状态；迁移保留其事实与操作语义，但不再把 entry ID 文件当成默认认知组织单位。这里在默认组织和写入方向上补充 §10.3、§12.2，不改变 §12.4、§45.12、原始会话真相和内核 3。尚无新运行验收。
+[决定 0014](../decisions/0014-document-first-memory-2026-12-14.md) 是目标合同。前文 §1–7 描述原始条目与请求；条目的正文写到页上，页是当前认知的组织单位（[决定 0016](../decisions/0016-memory-pages-2026-12-30.md)）。这里在默认组织和写入方向上补充 §10.3、§12.2，不改变 §12.4、§45.12、原始会话真相和内核 3。尚无新运行验收。
 
 ### 家园与文档的所有权
 
@@ -247,9 +247,13 @@ owner 正常运行时只读（含 CLI、WebUI、远端入口）；可在对话�
 
 主体自行选择有意义的经历、主题、当前结论、反例和未解问题；可将整理交给有限 child，经同一 broker 和真实预算。默认策略可有轻量的整理机会（例如会话接续、积累或冲突出现），不要求固定凌晨时间、固定周期或每轮推理。整理不独立拥有长期目标，不阻塞即时 IM，不强迫整理全部经历，不将工作日志当作已验证结论。用来源链接回到原事实，区分推断、观察、承诺和不确定性；未获知的事实不能伪造。当前的 context/检索机制继续可用，按 [上下文合同](context-policies.md#document-memory-context-20261214) 选择性使用文档。
 
-### 从旧 entry 实现迁移
+### 条目怎样到页上
 
-先从实际旧库及 Git/对象闭包只读核对当前、历史、退休条目与未完成 intent，生成可核对迁移清单。先保留原 ID、来源、修订、退休关系、原文、附件和旧读取接口；未能合理分类的存入可读的待整理文档或保留旧视图，不由迁移器猜测语义。主体以后逐渐整理，不以一次昂贵全量模型推理为首启条件。迁移结果按稳定操作 ID 幂等发布，成功复核与可恢复闭包后才切换默认读取，旧库不作为第二套可写知识源；失败保留原版本并报告。新实现不长期双写两种事实，不造空目录冒充迁移完成。
+`remember` 的 `page` 写页名；省略时写进当天的 `journal/YYYY-MM-DD.md`，取代旧条目时写在旧条目所在的那一页。每条在页上是一段，标题行带时间与条目编号。被取代的段落就地换成新的，被遗忘的段落离开页面；主体改写过的文字不再自动改动。一页约 32 KiB，满了续到 `名字-2.md`。
+
+页名可以有目录，不能用 `..`、空的一段、反斜杠或以点开头的文件名，也不能放在 `knowledge/`、`objects/`、`legacy/` 下。
+
+页出现之前，每条各占一个文件。它们按记下的日期搬进日记页，不猜主题；已被取代或遗忘的不再上页，按编号仍可读回。搬完后 `legacy/` 与 `knowledge/` 从当前树移除，字节留在历史里。
 
 ### 实现状态（2026-12-15，issue #566）
 
@@ -259,9 +263,8 @@ owner 正常运行时只读（含 CLI、WebUI、远端入口）；可在对话�
 候选：候选先封入 CAS、按主体与分支登记持久 intent（含预期树版本与出处），再一次性
 提交整组路径、核对已提交字节并写入回执。按合同，裸文件或外部 Git 变化不能自行成为当前认知；现有实现尚未做到：常驻 worker 会把在受管 memory 目录观察到的改动当作主体的改动发布，与[决定 0015](../decisions/0015-unified-wasm-space-2026-12-23.md#publication)不符，待修。合同要求：
 未纳管的工作树改动与外部 head 都被拒绝并保留候选，中断在 Git 提交与台账落账之间
-的发布按"仅本组路径差异"恢复。旧 entry 一次性迁移到 `legacy/entries/<entry_id>.md`
-并由迁移日志记账（原文、kind、scope、来源、supersession、退休标记全部保留），迁移
-失败保留旧状态；已迁移条目不再重复投影。中文全文检索、按路径/稳定 ID 读回、版本
+的发布按"仅本组路径差异"恢复。条目写到页上由 `shenko-memory` 的 `pages` 模块完成，
+`memory_document_migrations` 记下每条所在的页、失败原因与重试次数。中文全文检索、按路径/稳定 ID 读回、版本
 导航与索引重建均基于已提交版本；并发发布、重启与回放都保持唯一当前树。
 
 ### 验收（目标；实现状态见上节，逐项验收证据待取得）

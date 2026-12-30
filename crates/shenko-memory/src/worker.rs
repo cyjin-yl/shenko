@@ -1,5 +1,5 @@
 //! The memory worker — a real resident service that drains the durable
-//! memory intent queue and keeps the Git knowledge repository in sync.
+//! memory intent queue and writes the notes onto their pages.
 //!
 //! accepted ≠ remembered. Acceptance makes the request durable;
 //! this worker turns accepted requests into committed memory entries and
@@ -75,8 +75,8 @@ impl MemoryWorker {
     }
 
     /// Reconcile the durable document queue once: seed the default entry on a
-    /// first boot, publish accepted change intents, migrate a bounded page of
-    /// legacy entries and record what the worktree holds as candidates. Every
+    /// first boot, publish accepted change intents, record what the worktree
+    /// holds as candidates, and write new notes onto their pages. Every
     /// step is idempotent and a failure is recorded with its reason, never as
     /// a commit.
     pub fn flush_documents(&self) -> Result<(), anyhow::Error> {
@@ -87,7 +87,6 @@ impl MemoryWorker {
             .unwrap_or_else(EntityId::nil);
         documents.ensure_default_entry(self.agent_id, branch)?;
         let published = documents.publish_pending(self.agent_id)?;
-        let migrated = documents.migrate_due_legacy_entries(self.agent_id, branch, 64)?;
         // Observe this subject's managed memory directory, then admit the
         // observation as the subject's own change under the reconciliation's
         // durable operation provenance, and publish it through the same
@@ -105,10 +104,13 @@ impl MemoryWorker {
         } else {
             false
         };
-        if published > 0 || migrated.migrated > 0 || admitted {
+        // Last, so a page is written over a tree whose changes are published.
+        let now = chrono::Utc::now().timestamp_millis();
+        let pages = documents.write_due_pages(self.agent_id, branch, Some(now))?;
+        if published > 0 || admitted || pages != Default::default() {
             tracing::info!(
                 agent = %self.agent_id,
-                published, migrated = migrated.migrated, admitted,
+                published, admitted, written = pages.written, removed = pages.removed, failed = pages.failed,
                 "memory document surface reconciled"
             );
         }
