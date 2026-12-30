@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 // Only these exact, non-unique access paths are local to the reader. SQLite
 // removes IF NOT EXISTS when it records their SQL in sqlite_schema.
-pub(crate) const LOCAL_SEEKS: [&str; 5] = [
+pub(crate) const LOCAL_SEEKS: [&str; 6] = [
     "inbox_authority_bound ON inbox_events(agent_id,event_id)
         WHERE source IS 'commit-authority' AND json_extract(data,'$.payload.kind') IS 'authority.bound'",
     "operations_unresolved ON operations(json_extract(data,'$.contract_ref.plugin_id'),
@@ -16,6 +16,10 @@ pub(crate) const LOCAL_SEEKS: [&str; 5] = [
     // The step-end interrupt policy needs recent yields even from terminal tasks.
     "tasks_generation_yield ON tasks(json_extract(data,'$.agent_id'), updated_commit_seq DESC, task_id DESC)
         WHERE json_extract(data,'$.memos.native_generation_yield') IS NOT NULL",
+    // A start looks for the open requests of steps whose input was chosen anew.
+    "subject_steps_reselected ON subject_steps(step_id)
+        WHERE state='retired' AND json_extract(data,'$.retry_reason_ref.codec.name')
+            IN ('SubjectInferenceReselection','SubjectContextReselection')",
     // Interactive ingress yields only active unyielded model children; indexing
     // that exact slice keeps pre-step scans O(log N + page) regardless of history.
     "tasks_active_model_child ON tasks(created_at, task_id)
@@ -133,6 +137,35 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         tracing::warn!(error = %e, "FTS5 unavailable; memory search will use LIKE fallback");
     }
     conn.execute_batch(crate::intents::SCHEMA)?;
+    // Dispatch evidence on an already-created subject_intents table (#248).
+    ensure_column(
+        conn,
+        "subject_intents",
+        "dispatch_attempted",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    // Preserve reliable refusal evidence from pre-#248 databases while leaving
+    // capability-missing or ambiguous rows at 0 (unbound / unknown).
+    conn.execute(
+        "UPDATE subject_intents
+            SET dispatch_attempted = 1
+          WHERE state = 'blocked'
+            AND dispatch_attempted = 0
+            AND contract = ?1
+            AND result_ref LIKE 'resource-share refused:%'",
+        rusqlite::params![crate::intents::RESOURCE_SHARE_CONTRACT],
+    )?;
+    conn.execute(
+        "UPDATE subject_intents
+            SET dispatch_attempted = 2
+          WHERE state = 'blocked'
+            AND dispatch_attempted = 0
+            AND contract = ?1
+            AND (result_ref LIKE 'resource-share target revision changed:%'
+                 OR result_ref LIKE 'resource-share intent has no typed preferences%'
+                 OR result_ref LIKE 'resource-share payload identity or kind differs%')",
+        rusqlite::params![crate::intents::RESOURCE_SHARE_CONTRACT],
+    )?;
     conn.execute_batch(crate::capability::SCHEMA)?;
     // Step 4 (memory v3): open knowledge kinds separate from the operation
     // kind, provenance/applicability/confidence, supersession, Git knowledge
@@ -156,6 +189,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // Cognition replication bookkeeping. It is local state, not
     // a replicated fact, so it never enters a snapshot fingerprint.
     conn.execute_batch(crate::cognition::COGNITION_SCHEMA)?;
+    migrate_subject_intent_baselines(conn)?;
     // Cognitive atoms: one canonical content registry and one
     // append-only attitude ledger, plus the insert-only mapping that points
     // at a legacy row's original bytes. Additive: no existing table gains a
@@ -1321,3 +1355,50 @@ CREATE TRIGGER IF NOT EXISTS session_events_fts_au AFTER UPDATE ON session_event
     INSERT INTO session_events_fts(rowid, data) VALUES (new.rowid, new.data);
 END;
 "#;
+
+/// Extend persisted 12-column `subject_intents` replication baselines in
+/// `cognition_baselines` with the inferred `dispatch_attempted` column so
+/// upgraded receivers match their migrated live rows without false conflicts.
+fn migrate_subject_intent_baselines(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT peer_id, entity_key, row_values
+           FROM cognition_baselines
+          WHERE table_name = 'subject_intents'",
+    )?;
+    let updates: Vec<(String, String, String)> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .filter_map(|row| row.ok())
+        .filter_map(|(peer_id, entity_key, raw)| {
+            let mut values: Vec<(String, Option<String>)> = serde_json::from_str(&raw).ok()?;
+            if crate::cognition::rows::normalize_legacy_subject_intent_values(&mut values) {
+                let updated = serde_json::to_string(&values).ok()?;
+                Some((peer_id, entity_key, updated))
+            } else {
+                None
+            }
+        })
+        .collect();
+    drop(stmt);
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for (peer_id, entity_key, updated) in updates {
+        tx.execute(
+            "UPDATE cognition_baselines
+                SET row_values = ?1
+              WHERE peer_id = ?2
+                AND table_name = 'subject_intents'
+                AND entity_key = ?3",
+            rusqlite::params![updated, peer_id, entity_key],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}

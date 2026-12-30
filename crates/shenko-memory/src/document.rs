@@ -172,6 +172,18 @@ impl MemoryDocumentStore {
     }
 
     /// The durable tree state: head commit and applied change-set count.
+    /// Verify that the Git worktree contains no unmanaged dirty or untracked
+    /// non-reserved files before admitting or recovering an offline revision.
+    pub fn verify_clean_worktree(&self) -> Result<()> {
+        for (status, dirty) in self.knowledge.status_entries()? {
+            if is_reserved_path(&dirty) || status.ends_with(' ') {
+                continue;
+            }
+            anyhow::bail!("unmanaged worktree change present: {dirty}");
+        }
+        Ok(())
+    }
+
     pub fn tree_state(&self) -> Result<MemoryDocumentTreeState> {
         Ok(self.store.memory_document_tree()?)
     }

@@ -14,7 +14,7 @@ use shenko_types::object::{Digest, ObjectRef, SchemaRef};
 use crate::cognition_archive::{
     CognitionGap, CognitionManifest, CognitionObjectDescriptor, CognitionRow,
 };
-use crate::object_references::{ObjectKey, VerifiedObjectMap, object_key, opaque_object};
+use crate::object_references::{VerifiedObjectMap, opaque_object};
 use crate::store::Store;
 
 /// Everything of a descriptor but its digest, with the priority of the
@@ -162,24 +162,6 @@ impl Store {
     /// verifies every object, and keeps no descriptor of it.
     pub(crate) fn missing_from_closure(&self, roots: &[ObjectRef]) -> BTreeSet<Digest> {
         crate::roots::object_closure_with(&self.cas, roots, |_, _| {}).missing
-    }
-
-    /// Every object the closure of `roots` reaches, in first-visit order,
-    /// with its declared reference but without its payload bytes.
-    ///
-    /// Each object is still read and hashed once by the shared traversal, so
-    /// this is an inventory of verified objects rather than a list of claims;
-    /// it only declines to retain the payload for the caller.
-    pub(crate) fn collect_closure_references(
-        &self,
-        roots: &[ObjectRef],
-    ) -> Result<(Vec<ObjectRef>, Vec<Digest>)> {
-        let mut order: Vec<ObjectRef> = Vec::new();
-        let mut seen: HashSet<ObjectKey> = HashSet::new();
-        let closure = crate::roots::object_closure_with(&self.cas, roots, |object, _| {
-            if object_key(&object.digest).is_some_and(|key| seen.insert(key)) { order.push(object.clone()); }
-        });
-        Ok((order, closure.missing.into_iter().collect()))
     }
 
     fn collect_closure_inner(

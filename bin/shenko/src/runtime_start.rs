@@ -451,6 +451,7 @@ pub(crate) async fn start(
     // ingress, native-worker or UI lifetimes.
     let subject_broker = broker_handle.clone();
     let make_subject = {
+        let preparation_stop = host_stop.preparation_stop.clone();
         let store = Arc::clone(&store);
         let inbox = Arc::clone(&subject_inbox);
         let identity_context = identity_context.clone();
@@ -462,6 +463,7 @@ pub(crate) async fn start(
             agent_id, Arc::clone(&inbox), Arc::clone(&store),
             identity_context.clone(), channel_registry.clone(),
         )?
+        .with_preparation_stop(preparation_stop.clone())
         .with_output_end_required(require_output_end)
         .with_broker(subject_broker.clone())
         .with_model_capabilities(capabilities.clone())

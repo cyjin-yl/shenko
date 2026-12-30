@@ -15,6 +15,35 @@ use crate::history::StorageError;
 use crate::policy::{ModelCaps, PolicyManifest, PreparedWindow};
 use crate::registry::Attempt;
 
+// 同步准备的动态作用域只覆盖当前阻塞线程。嵌套调用和 panic 都恢复原值，
+// 后续复用线程的工作不会继承取消，也不改动策略版本或已封存的上下文。
+type StopCheck = Box<dyn Fn() -> bool>;
+thread_local! {
+    static PREPARATION_STOP: std::cell::RefCell<Option<StopCheck>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 为一次同步准备绑定所属任务的取消检查。
+pub fn with_preparation_stop<T>(stop: impl Fn() -> bool + 'static, work: impl FnOnce() -> T) -> T {
+    struct Restore(Option<StopCheck>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PREPARATION_STOP.set(self.0.take());
+        }
+    }
+    let _restore = Restore(PREPARATION_STOP.replace(Some(Box::new(stop))));
+    work()
+}
+
+/// 长时间运行的同步策略在可安全放弃派生结果的边界检查此信号。
+pub fn preparation_cancelled() -> bool {
+    PREPARATION_STOP.with_borrow(|stop| stop.as_ref().is_some_and(|check| check()))
+}
+
+pub(crate) fn check_preparation() -> Result<(), StorageError> {
+    if preparation_cancelled() { return Err(StorageError("context preparation cancelled".into())); }
+    Ok(())
+}
+
 /// The revisions a prepared window is bound to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreparationBinding {

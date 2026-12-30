@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::io::{self, BufReader, Read};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -649,6 +650,33 @@ pub(crate) struct ClosureWalk {
     pub(crate) missing: BTreeSet<Digest>,
 }
 
+/// The verified closure of `root` without the subtrees `held` accepts. A
+/// refused question stops the walk.
+pub(crate) fn object_closure_beyond(
+    cas: &ContentStore,
+    root: &ObjectRef,
+    held: &mut dyn FnMut(&ObjectRef) -> Result<bool>,
+    on_verified: impl FnMut(&ObjectRef, bool),
+) -> Result<ClosureWalk> {
+    let mut refused = None;
+    let mut ask = |object: &ObjectRef| match held(object) {
+        Ok(true) => ControlFlow::Continue(true),
+        Ok(false) => ControlFlow::Continue(false),
+        Err(error) => {
+            refused = Some(error);
+            ControlFlow::Break(())
+        }
+    };
+    let walk = object_closure_visit(
+        cas,
+        std::slice::from_ref(root),
+        &mut ClosureBudget::default(),
+        ClosureVisitOptions { held: Some(&mut ask), ..Default::default() },
+        on_verified,
+    );
+    match refused { Some(error) => Err(error), None => Ok(walk) }
+}
+
 /// Visit verified declarations without a second CAS traversal. The boolean
 /// distinguishes schemas that declare required children from generic JSON.
 /// Collectors need no metadata allocation; archive writers retain declarations.
@@ -958,6 +986,9 @@ fn stream_object(
         && object.digest.0.strip_prefix("blake3:") == Some(reader.hash.finalize().to_hex().as_str())
 }
 
+/// `Break` when the question itself failed.
+type HeldQuestion<'a> = dyn FnMut(&ObjectRef) -> ControlFlow<(), bool> + 'a;
+
 #[derive(Default)]
 struct ClosureVisitOptions<'a> {
     predecessors: Option<&'a BTreeSet<shenko_types::native_evidence::NativeEvidenceObjectIdentity>>,
@@ -966,6 +997,8 @@ struct ClosureVisitOptions<'a> {
     optional_out: Option<&'a mut HashSet<Digest>>,
     /// Receives each bare digest that named no object.
     absent_out: Option<&'a mut Vec<ObjectKey>>,
+    /// Whether the receiver already holds this object and everything below it.
+    held: Option<&'a mut HeldQuestion<'a>>,
 }
 
 fn object_closure_visit(
@@ -981,6 +1014,7 @@ fn object_closure_visit(
         optional_inventory,
         mut optional_out,
         mut absent_out,
+        mut held,
     } = options;
     let mut out = ClosureWalk::default();
     if !exact_aliases && !budget.queue(roots.len()) { return out; }
@@ -1029,6 +1063,13 @@ fn object_closure_visit(
             if expansion == 0 || expanded & expansion != 0 {
                 if exact_aliases { on_verified(object, expansion > 1); }
                 continue;
+            }
+        }
+        if let Some(held) = held.as_deref_mut() {
+            match held(object) {
+                ControlFlow::Continue(true) => continue,
+                ControlFlow::Continue(false) => {}
+                ControlFlow::Break(()) => break,
             }
         }
         // Refuse inconsistent lengths before allocating or hashing payloads.
