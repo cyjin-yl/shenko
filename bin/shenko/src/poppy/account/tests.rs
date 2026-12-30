@@ -82,6 +82,7 @@ fn fixture_connection() -> Connection {
                 }),
             },
             ucp_discovery_source: None,
+            ucp_discovery_document: None,
             ucp: None,
         },
         user_id: uuid::Uuid::new_v4().to_string(),
