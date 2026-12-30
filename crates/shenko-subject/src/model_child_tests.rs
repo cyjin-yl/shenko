@@ -5596,3 +5596,659 @@ async fn continue_task_id_inherits_omitted_tools_and_respects_explicit_empty_too
     let _ = run.await;
     Ok(())
 }
+
+
+#[tokio::test]
+async fn queued_model_child_yields_without_live_worker_on_interactive_input() -> anyhow::Result<()> {
+    assert_claimed_but_unregistered_running_model_child_is_yielded().await?;
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:9".into(), "subject-model".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
+    let _publication = publish_service(&mut subject, &native);
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &delegation(
+            "queued-yield-child",
+            "Report only the supplied facts.",
+            "Return this finite review.",
+            64,
+        ),
+    )
+    .await;
+    // Do NOT call native.run_once(): the child is armed/queued in Store without
+    // any live worker in NativeChildService::executions.
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("subject admitted a queued model child")?
+        .1;
+    assert!(store.queued_model_child_ids(0)?.is_empty());
+    assert_eq!(store.queued_model_child_ids(8)?, vec![task.task_id]);
+
+    let interactive = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"text": "urgent interactive input"}),
+        created_at: chrono::Utc::now(),
+        source: "web_ui".into(),
+    };
+    assert_eq!(
+        crate::loop_runner::yield_model_children_for_interactive_events(
+            Some(&native),
+            std::slice::from_ref(&interactive),
+        )?,
+        1,
+        "armed/queued model child must yield even before a live worker exists"
+    );
+    assert_eq!(
+        crate::loop_runner::yield_model_children_for_interactive_events(
+            Some(&native),
+            std::slice::from_ref(&interactive),
+        )?,
+        0,
+        "second interactive check is idempotent once yield is already requested"
+    );
+    assert!(store.native_generation_yield_request(task.task_id)?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_model_child_ids_skips_non_model_and_yielded_backlogs_with_bound() -> anyhow::Result<()> {
+    assert_active_model_child_scan_bounds_page_and_advances_cursor().await?;
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:9".into(), "subject-model".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
+    let _publication = publish_service(&mut subject, &native);
+
+    // Admit non-model pending tool tasks plus two queued model children without starting workers.
+    super::commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "",
+        &[
+            ("history.query", serde_json::json!({"op": "recent", "limit": 1})),
+            ("history.query", serde_json::json!({"op": "recent", "limit": 2})),
+        ],
+    )
+    .await;
+    commit_output(
+        &store,
+        &mut subject,
+        2,
+        &[],
+        &delegation("first-queued-child", "Facts A.", "Finish A.", 64),
+    )
+    .await;
+    commit_output(
+        &store,
+        &mut subject,
+        3,
+        &[],
+        &delegation("second-queued-child", "Facts B.", "Finish B.", 64),
+    )
+    .await;
+
+    let both = store.queued_model_child_ids(8)?;
+    assert_eq!(both.len(), 2, "only pending model.child tasks are returned");
+    assert_eq!(store.queued_model_child_ids(1)?, vec![both[0]], "limit caps returned IDs");
+
+    // Mark the first queued child as already yielding; SQL skips it and returns the second within limit=1.
+    assert!(store.request_native_generation_yield(both[0], EntityId::new(), "interactive_input")?);
+    assert_eq!(
+        store.queued_model_child_ids(1)?,
+        vec![both[1]],
+        "non-model tasks and already-yielded children must not starve eligible queued children"
+    );
+    Ok(())
+}
+
+async fn assert_paused_source_input_is_held_before_yielding_queued_model_child() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:9".into(), "subject-model".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(
+        &store,
+        handle.clone(),
+        subject.head.software_generation.clone(),
+    );
+    let _publication = publish_service(&mut subject, &native);
+    let review_after = chrono::Utc::now() + chrono::Duration::minutes(10);
+    super::commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "",
+        &[(
+            "dnd",
+            serde_json::json!({
+                "state": "off",
+                "sources": ["napcat"],
+                "reason": "pause napcat while working",
+                "review_after": review_after,
+            }),
+        )],
+    )
+    .await;
+    commit_output(
+        &store,
+        &mut subject,
+        2,
+        &[],
+        &delegation(
+            "paused-yield-child",
+            "Report only the supplied facts.",
+            "Return this finite review.",
+            64,
+        ),
+    )
+    .await;
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("subject admitted a queued model child")?
+        .1;
+
+    // A message from the paused source is held out of this window and must not yield the child.
+    let paused_event = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "muted channel chatter"}),
+        created_at: chrono::Utc::now(),
+        source: "napcat".into(),
+    };
+    let kept = crate::loop_runner::hold_paused_sources(&mut subject, vec![paused_event])?;
+    assert!(kept.is_empty(), "paused source must be held out of the window");
+    assert_eq!(
+        crate::loop_runner::yield_model_children_for_interactive_events(Some(&native), &kept)?,
+        0
+    );
+    assert!(store.native_generation_yield_request(task.task_id)?.is_none());
+
+    // An unpaused interactive source enters the window and yields the child.
+    let live_event = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "direct owner prompt"}),
+        created_at: chrono::Utc::now(),
+        source: "web_ui".into(),
+    };
+    let kept = crate::loop_runner::hold_paused_sources(&mut subject, vec![live_event])?;
+    assert_eq!(kept.len(), 1);
+    assert_eq!(
+        crate::loop_runner::yield_model_children_for_interactive_events(Some(&native), &kept)?,
+        1
+    );
+    assert!(store.native_generation_yield_request(task.task_id)?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn inactive_owner_and_conflict_race_are_skipped_by_yield_without_failing_loop() -> anyhow::Result<()> {
+    use shenko_types::authority::{
+        CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard, CommitAuthorityProvider,
+        CommitAuthorityStamp,
+    };
+    use shenko_types::error::ShenkoError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct LocalGuard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for LocalGuard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+
+    struct RaceOrStorageAuthority {
+        stamp: CommitAuthorityStamp,
+        store: Arc<Store>,
+        cancel_target: EntityId,
+        storage_fail: Arc<AtomicBool>,
+        raced: AtomicBool,
+    }
+    impl CommitAuthorityProvider for RaceOrStorageAuthority {
+        fn source_id(&self) -> &str { &self.stamp.source_id }
+        fn prepare(&self, admission: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> {
+            if self.storage_fail.load(Ordering::Acquire) {
+                return Err(ShenkoError::Storage("simulated sqlite io error".into()));
+            }
+            if admission.conflict_key.contains("generation-yield")
+                && !self.raced.swap(true, Ordering::AcqRel)
+            {
+                let task = self.store.external_task(self.cancel_target)
+                    .map_err(|e| ShenkoError::Storage(e.to_string()))?;
+                let _ = self.store.park_native_task(
+                    self.cancel_target,
+                    task.record_revision,
+                    "owner_inactive",
+                    "owner became inactive during race",
+                    false,
+                );
+                return Err(ShenkoError::conflict("owner revoked before yield grant"));
+            }
+            Ok(None)
+        }
+        fn acquire(&self, _grant: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            Ok(Box::new(LocalGuard(self.stamp.clone())))
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:9".into(), "subject-model".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &format!(
+            "{}\n{}\n{}",
+            delegation("child-race-1", "Brief.", "Race task 1.", 64),
+            delegation("child-race-2", "Brief.", "Race task 2.", 64),
+            delegation("child-race-3", "Brief.", "Race task 3.", 64),
+        ),
+    )
+    .await;
+    let tasks: Vec<_> = store
+        .native_task_candidates_after(None, 8)?
+        .into_iter()
+        .map(|(_, t)| t)
+        .collect();
+    assert_eq!(tasks.len(), 3);
+
+    // Parked child must be treated as ineligible and skipped cleanly.
+    assert!(store.park_native_task(tasks[1].task_id, tasks[1].record_revision, "paused", "parked for test", true)?);
+    assert!(!store.request_native_generation_yield(tasks[1].task_id, EntityId::new(), "interactive")?);
+
+    // Under commit authority, a Conflict when target becomes ineligible during reservation returns Ok(false).
+    let storage_fail = Arc::new(AtomicBool::new(false));
+    let stamp = CommitAuthorityStamp {
+        source_id: "yield-race-test-authority".into(),
+        holder_id: EntityId::new(),
+        subject_id: agent,
+        branch_id: subject.head.branch_id.clone(),
+        revision: shenko_types::object::Digest::blake3(b"yield-race-rev-1"),
+    };
+    store.attach_commit_authority(Arc::new(RaceOrStorageAuthority {
+        stamp,
+        store: store.clone(),
+        cancel_target: tasks[0].task_id,
+        storage_fail: storage_fail.clone(),
+        raced: AtomicBool::new(false),
+    }))?;
+    store.activate_runtime_authority(&subject.head)?;
+    assert!(
+        !store.request_native_generation_yield(tasks[0].task_id, EntityId::new(), "interactive")?,
+        "conflict on task becoming ineligible during reservation must return Ok(false)"
+    );
+    // Verify real Storage errors on an eligible child (tasks[2]) are NOT swallowed.
+    storage_fail.store(true, Ordering::Release);
+    let err = store
+        .request_native_generation_yield(tasks[2].task_id, EntityId::new(), "interactive")
+        .err()
+        .context("storage failure must propagate")?;
+    assert!(err.to_string().contains("simulated sqlite io error"), "{err:#}");
+    storage_fail.store(false, Ordering::Release);
+    assert!(store.park_native_task(tasks[2].task_id, tasks[2].record_revision, "paused", "parked for clean skip check", true)?);
+    assert_eq!(
+        native.request_model_child_yield("interactive")?,
+        0,
+        "inactive/parked children must not crash interactive yield"
+    );
+    Ok(())
+}
+
+async fn assert_claimed_but_unregistered_running_model_child_is_yielded() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:9".into(), "subject-model".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &delegation("claimed-gap-child", "Brief.", "Claimed before registration.", 64),
+    )
+    .await;
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("queued model child")?
+        .1;
+
+    let implementation = offered_implementation(&native, crate::model_child::MODEL_CHILD_KIND);
+    let claimed = store.claim_native_task(task.task_id, implementation, false)?;
+    assert!(claimed.is_some(), "claim must transition task to Running");
+    assert!(store.external_task(task.task_id)?.is_running());
+
+    assert_eq!(native.request_model_child_yield("interactive")?, 1);
+    assert!(store.native_generation_yield_request(task.task_id)?.is_some());
+    assert_eq!(native.request_model_child_yield("interactive")?, 0);
+    Ok(())
+}
+
+async fn assert_active_model_child_scan_bounds_page_and_advances_cursor() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:9".into(), "subject-model".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &format!(
+            "{}\n{}\n{}",
+            delegation("scan-1", "Brief.", "Scan task 1.", 64),
+            delegation("scan-2", "Brief.", "Scan task 2.", 64),
+            delegation("scan-3", "Brief.", "Scan task 3.", 64),
+        ),
+    )
+    .await;
+
+    let (page1, cursor1) = store.active_model_child_ids_after(None, 2)?;
+    assert_eq!(page1.len(), 2, "page 1 bounded to limit=2");
+    let c1 = cursor1.as_ref().context("full page must return continuation cursor")?;
+
+    let (page2, cursor2) = store.active_model_child_ids_after(Some((c1.0.as_str(), c1.1)), 2)?;
+    assert_eq!(page2.len(), 1, "page 2 returns remaining child");
+    assert!(cursor2.is_none(), "short final page wraps cursor to None");
+    assert!(!page1.contains(&page2[0]));
+
+    assert_eq!(native.request_model_child_yield("interactive")?, 3);
+    assert_eq!(native.request_model_child_yield("interactive")?, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancel_task_on_yielded_pending_child_arms_durable_abort_fence() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new("http://127.0.0.1:9".into(), "subject-model".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &delegation("yield-then-cancel", "Brief.", "Yielded then cancelled while pending.", 64),
+    )
+    .await;
+    let task = store
+        .native_task_candidates_after(None, 8)?
+        .pop()
+        .context("queued model child")?
+        .1;
+
+    assert_eq!(native.request_model_child_yield("interactive")?, 1);
+    assert!(store.native_generation_yield_request(task.task_id)?.is_some());
+    assert!(store.external_task(task.task_id)?.abort_request.is_none());
+
+    let cancellation = native.cancel_task(task.task_id, "owner explicitly cancelled")?;
+    assert_eq!(cancellation.cancelled, vec![task.task_id]);
+    assert!(
+        store.external_task(task.task_id)?.abort_request.is_some(),
+        "explicit cancel_task on yielded Pending child must arm durable abort_request"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn answered_continuation_yielding_before_step_zero_preserves_answer_and_budget() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (wires_tx, mut wires_rx) = tokio::sync::mpsc::unbounded_channel();
+    let server = tokio::spawn(async move {
+        for (text, calls) in [
+            ("", vec![("ask".to_owned(), serde_json::json!({"question":"要观察哪个数据集？"}))]),
+            ("数据集 alpha 的最终结论", vec![]),
+        ] {
+            let (mut socket, wire) = read_wire(&listener).await;
+            wires_tx.send(wire).unwrap();
+            reply_calls(&mut socket, text, &calls).await;
+        }
+    });
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint.clone(), "subject-model".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        &delegation("answer-keep-child", "只报告观察事实。", "观察一次实验并交回结论。", 64),
+    )
+    .await;
+    let t1 = store.native_task_candidates_after(None, 8)?.pop().context("t1")?.1;
+    let run = tokio::spawn(broker.run());
+    drive_until(&native, || store.native_task_result(t1.task_id).unwrap().is_some(), || "t1".into()).await;
+    let _w1 = wires_rx.recv().await.context("t1 wire")?;
+    let t1_res = store.native_task_result(t1.task_id)?.context("t1 result")?;
+    assert_eq!(t1_res.result.as_ref().unwrap()["termination"], "needs_decision");
+    assert_eq!(t1_res.result.as_ref().unwrap()["continuation"]["owner_answer_required"], true);
+
+    let t2_args = serde_json::json!({
+        "goal": "观察一次实验并交回结论。",
+        "system_prompt": "只报告观察事实。",
+        "model": "answer-keep-child",
+        "max_tokens": 64,
+        "budget": {"max_total_tokens": 505, "max_steps": 4, "max_tool_calls": 4},
+        "continue_task_id": t1.task_id,
+        "owner_answer": "数据集是 alpha。",
+    });
+    commit_output(&store, &mut subject, 2, &[], &format!("[delegate] {t2_args}")).await;
+    let t2 = store.native_task_candidates_after(None, 8)?.pop().context("t2")?.1;
+    assert_eq!(native.request_model_child_yield("interactive before step 0")?, 1);
+    drive_until(&native, || store.native_task_result(t2.task_id).unwrap().is_some(), || "t2".into()).await;
+    assert!(wires_rx.try_recv().is_err(), "yielded T2 must not send any provider generation");
+
+    let t2_res = store.native_task_result(t2.task_id)?.context("t2 result")?;
+    assert!(matches!(t2_res.outcome, TaskOutcome::Cancelled));
+    let t2_payload = t2_res.result.as_ref().context("t2 payload")?;
+    assert_eq!(t2_payload["steps"], 1, "T2 inherits T1 step count without executing any new step");
+    assert_eq!(t2_payload["continuation"]["owner_answer_required"], false);
+    assert_eq!(t2_payload["pending_owner_answers"], serde_json::json!(["数据集是 alpha。"]));
+    assert_eq!(t2_payload["continuation"]["remaining_total_tokens"], serde_json::json!(505));
+
+    let t3_args = serde_json::json!({
+        "goal": "观察一次实验并交回结论。",
+        "system_prompt": "只报告观察事实。",
+        "model": "answer-keep-child",
+        "max_tokens": 64,
+        "budget": {"max_total_tokens": 505, "max_steps": 4, "max_tool_calls": 4},
+        "continue_task_id": t2.task_id,
+    });
+    commit_output(&store, &mut subject, 3, &[], &format!("[delegate] {t3_args}")).await;
+    let t3 = store.native_task_candidates_after(None, 8)?.pop().context("t3")?.1;
+    drive_until(&native, || store.native_task_result(t3.task_id).unwrap().is_some(), || "t3".into()).await;
+    let w3 = wires_rx.recv().await.context("t3 wire")?;
+    let w3_str = serde_json::to_string(&w3)?;
+    assert!(
+        w3_str.contains("数据集是 alpha。"),
+        "T3 must preserve T2 unconsumed owner_answer in its prompt: {w3_str}"
+    );
+    let t3_res = store.native_task_result(t3.task_id)?.context("t3 result")?;
+    assert!(matches!(t3_res.outcome, TaskOutcome::Succeeded));
+    assert_eq!(store.model_child_budget_usage(t1.task_id)?.reserved_tokens, 512);
+    assert_eq!(store.model_child_budget_usage(t2.task_id)?.reserved_tokens, 505);
+
+    native.close_and_join(0).await;
+    drop(native);
+    drop(subject);
+    drop(handle);
+    run.abort();
+    let _ = run.await;
+    server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_subject_loop_holds_paused_source_without_yielding_then_yields_on_live_input() -> anyhow::Result<()> {
+    assert_paused_source_input_is_held_before_yielding_queued_model_child().await?;
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let (broker, handle) = Broker::with_local_provider(
+        LocalModelProvider::new(endpoint, "subject-model".into()),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let native = service(&store, handle.clone(), subject.head.software_generation.clone());
+    let _publication = publish_service(&mut subject, &native);
+
+    let review_after = chrono::Utc::now() + chrono::Duration::minutes(10);
+    super::commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "",
+        &[(
+            "dnd",
+            serde_json::json!({
+                "state": "off",
+                "sources": ["napcat"],
+                "reason": "mute napcat during background work",
+                "review_after": review_after,
+            }),
+        )],
+    )
+    .await;
+    commit_output(
+        &store,
+        &mut subject,
+        2,
+        &[],
+        &delegation("loop-yield-child", "Brief.", "Background task.", 64),
+    )
+    .await;
+    let child = store.native_task_candidates_after(None, 8)?.pop().context("child")?.1;
+
+    // 1. Enqueue a paused napcat message BEFORE starting the real loop so step 3
+    //    deterministically drains it, holds it out via hold_paused_sources, and does NOT yield.
+    let inbox_tx = subject.inbox.sender();
+    inbox_tx.send(InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "muted napcat message 1"}),
+        created_at: chrono::Utc::now(),
+        source: "napcat".into(),
+    }).await?;
+
+    let store_for_server = store.clone();
+    let child_id = child.task_id;
+    let inbox_for_server = inbox_tx.clone();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        // Step 3 (paused-only batch): child must NOT be yielded and muted text must stay held.
+        let (mut sock1, wire1) = read_wire(&listener).await;
+        let yielded_1 = store_for_server.native_generation_yield_request(child_id)?.is_some();
+        let wire1_str = serde_json::to_string(&wire1)?;
+
+        // Enqueue a mixed batch (paused napcat + live web_ui) BEFORE releasing step 3,
+        // so step 4 deterministically drains both, holds napcat, and yields child BEFORE gen 2.
+        inbox_for_server.send(InboxEvent {
+            event_id: EntityId::new(),
+            kind: InboxEventKind::Message,
+            payload: serde_json::json!({"v": 1, "text": "muted napcat message 2"}),
+            created_at: chrono::Utc::now(),
+            source: "napcat".into(),
+        }).await?;
+        inbox_for_server.send(InboxEvent {
+            event_id: EntityId::new(),
+            kind: InboxEventKind::Message,
+            payload: serde_json::json!({"v": 1, "text": "urgent live owner prompt"}),
+            created_at: chrono::Utc::now(),
+            source: "web_ui".into(),
+        }).await?;
+        reply(&mut sock1, "subject-model").await;
+
+        // Step 4 (mixed batch): child MUST already be yielded before step 4 generation begins.
+        let (mut sock2, wire2) = read_wire(&listener).await;
+        let yielded_2 = store_for_server.native_generation_yield_request(child_id)?.is_some();
+        let wire2_str = serde_json::to_string(&wire2)?;
+        reply(&mut sock2, "subject-model").await;
+
+        let _ = done_tx.send((yielded_1, wire1_str, yielded_2, wire2_str));
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let broker_run = tokio::spawn(broker.run());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let loop_task = tokio::spawn(crate::loop_runner::run_subject_loop(subject, cancel.clone()));
+
+    let (yielded_1, wire1_str, yielded_2, wire2_str) = tokio::time::timeout(Duration::from_secs(15), done_rx)
+        .await
+        .context("real subject loop did not reach both generations")??;
+    assert!(!yielded_1, "paused-only napcat batch must NOT yield queued model child");
+    assert!(!wire1_str.contains("muted napcat message 1"), "paused napcat must stay held out of step 3");
+    assert!(yielded_2, "mixed paused+live batch must yield queued model child BEFORE step 4 generation");
+    assert!(wire2_str.contains("urgent live owner prompt"), "live web_ui message must enter step 4");
+    assert!(!wire2_str.contains("muted napcat message 2"), "paused napcat in mixed batch must stay held");
+
+    cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), loop_task).await;
+    broker_run.abort();
+    let _ = broker_run.await;
+    server.await??;
+    Ok(())
+}
