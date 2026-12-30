@@ -744,6 +744,14 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
         &store.cas.read_object(&revised_step.decision_ref.as_ref().unwrap().digest).unwrap(),
     ).unwrap();
     let revised_id = EntityId::new();
+    let shown = EntityId::new();
+    let picture = format!("blake3:{}", "5e".repeat(32));
+    rusqlite::Connection::open(_dir.join("head.db"))?.execute(
+        "INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data) VALUES(?1,?2,'message','qq',1,?3)",
+        rusqlite::params![shown.to_string(), agent.to_string(), serde_json::json!({"payload": {"attachments": [
+            {"kind": "image", "object": {"digest": picture}}, {"kind": "file", "object": {"digest": "blake3:other"}},
+        ]}}).to_string()],
+    )?;
     let revised_content = store.cas.seal_object(
         b"now the subject permits this retelling",
         "text/plain", "memory", "text", 1,
@@ -756,7 +764,7 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
         supersedes_entry_id: Some(intent_id),
         knowledge_kind: Some("confidentiality_request".into()),
         applicability: Some("later judgement".into()),
-        sources: vec!["conversation:later-private-room".into()], page: None,
+        sources: vec![format!("conversation:later-private-room event {}", &shown.to_string()[..8])], page: None,
     }];
     revised_step.decision_ref = Some(store.cas.seal_object(
         &serde_json::to_vec(&revised_decision).unwrap(),
@@ -765,7 +773,11 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
     store.commit_step_and_advance_head(&revised_step, &revised_head, revised_next).unwrap();
     assert_eq!(store.settle_subject_memory().unwrap(), 1);
     assert_eq!(store.memory_entry(intent_id).unwrap().unwrap().superseded_by, Some(revised_id));
-    assert_eq!(store.memory_entry(revised_id).unwrap().unwrap().supersedes, Some(intent_id));
+    let revised = store.memory_entry(revised_id).unwrap().unwrap();
+    assert_eq!(revised.supersedes, Some(intent_id));
+    // The picture of the message that the note names goes with the note.
+    let source = revised.source.unwrap();
+    assert!(source.starts_with("conversation:later-private-room") && source.ends_with(&picture), "{source}");
     drop(store);
     let reopened = Arc::new(Store::open(_dir.join("head.db"), _dir.join("cas")).unwrap());
     let remembered = reopened.memory_entry(intent_id)?.expect("subject memory committed");
@@ -775,7 +787,7 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
     assert!(remembered.created_at_ms > 0);
     assert_eq!(remembered.superseded_by, Some(revised_id));
     let revision = reopened.memory_entry(revised_id)?.expect("revised subject memory committed");
-    assert_eq!(revision.source.as_deref(), Some("conversation:later-private-room"));
+    assert!(revision.source.as_deref().is_some_and(|source| source.starts_with("conversation:later-private-room")));
     assert_eq!(revision.supersedes, Some(intent_id));
     let history = StoreHistory::new(reopened, EntityId(head.branch_id.0), Arc::new(estimate_tokens));
     let settled = history.read_range(0, u64::MAX).unwrap();

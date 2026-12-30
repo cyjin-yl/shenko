@@ -2874,6 +2874,30 @@ fn window_compacted_through(window: &CommittedWindow) -> Option<u64> {
         .max()
 }
 
+/// Channel attachments carry their stored object, browser ones their digest.
+fn attached_numbers(payload: &serde_json::Value) -> Vec<String> {
+    let mut numbers: Vec<String> = ["attachments", "attachment_refs"]
+        .iter()
+        .filter_map(|key| payload.get(*key)?.as_array())
+        .flatten()
+        .filter_map(|file| file.pointer("/object/digest").or_else(|| file.get("digest"))?.as_str())
+        .map(str::to_owned)
+        .collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
+/// The other side of a channel message; not the subject's own account.
+fn sender(payload: &serde_json::Value) -> Option<shenko_types::plugin_runtime::EventSender> {
+    let actor: shenko_types::channel::ChannelActor = serde_json::from_value(payload.get("actor")?.clone()).ok()?;
+    if actor.own_account == Some(true) {
+        return None;
+    }
+    let names = [actor.display_name, actor.alias].into_iter().flatten().collect();
+    Some(shenko_types::plugin_runtime::EventSender { account: actor.platform_id, names })
+}
+
 /// Dispatch `HookPointId::CONTEXT_COLLECT` under the leased hook graph with
 /// neutral structural step facts so any installed continuity/recall plugin can
 /// contribute bounded context material without coupling to `shenko-subject`.
@@ -2910,6 +2934,8 @@ async fn dispatch_context_collect(
                 source: event.source.clone(),
                 conversation_key: shenko_context_policy::conversation_key_for_inbox_event(event),
                 text_preview: preview,
+                attached: attached_numbers(&event.payload),
+                sender: sender(&event.payload),
             }
         })
         .collect();

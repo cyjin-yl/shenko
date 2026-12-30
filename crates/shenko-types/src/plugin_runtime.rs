@@ -286,6 +286,20 @@ pub struct SelectedEventSummary {
     pub conversation_key: Option<String>,
     #[serde(default)]
     pub text_preview: String,
+    /// Content numbers (`blake3:…`) of the files that came with it, so that the
+    /// same picture is known again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attached: Vec<String>,
+    /// Who sent it, as the platform reported it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<EventSender>,
+}
+
+/// The account behind a message, and the names it goes by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventSender {
+    pub account: String,
+    pub names: Vec<String>,
 }
 
 /// Neutral structural input dispatched on `context.collect` during S0 context

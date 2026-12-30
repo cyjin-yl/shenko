@@ -131,6 +131,37 @@ fn validate_memory_metadata(intent: &MemoryIntent) -> Result<(), ShenkoError> {
     Ok(())
 }
 
+/// The pictures of the messages that a note names by event id, whole or by its
+/// first eight digits: the note is found again when the same picture comes.
+fn cited_pictures(tx: &Transaction<'_>, agent: &str, sources: &[String]) -> Result<Vec<String>, ShenkoError> {
+    let mut pictures = Vec::new();
+    let mut find = tx.prepare_cached(
+        "SELECT data FROM inbox_events WHERE event_id>=?1 AND event_id<?2 AND agent_id=?3 LIMIT 2",
+    ).map_err(crate::store::storage_error)?;
+    let ids = sources.iter()
+        .flat_map(|source| source.split(|c: char| !c.is_ascii_hexdigit() && c != '-'))
+        .filter(|word| word.len() == 8 || word.parse::<EntityId>().is_ok());
+    for id in ids {
+        let id = id.to_ascii_lowercase();
+        let rows = find.query_map([id.as_str(), &format!("{id}~"), agent], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(crate::store::storage_error)?;
+        // Eight digits that fit two messages name neither.
+        let [data] = rows.as_slice() else { continue };
+        let event: serde_json::Value = serde_json::from_str(data)?;
+        for file in event.pointer("/payload/attachments").and_then(|files| files.as_array()).into_iter().flatten() {
+            if file["kind"] == "image"
+                && let Some(number) = file.pointer("/object/digest").and_then(|digest| digest.as_str())
+                && !pictures.iter().any(|known| known == number)
+                && !sources.iter().any(|source| source.contains(number))
+            {
+                pictures.push(number.to_owned());
+            }
+        }
+    }
+    Ok(pictures)
+}
+
 /// Validate the dedicated subject representation before changing either row.
 /// Missing or unusable request bindings are local refusals; database failures
 /// still abort the transaction rather than being reported as a settled item.
@@ -187,7 +218,9 @@ fn subject_memory_entry(
         source: Some(if intent.sources.is_empty() {
             format!("subject-intent:{id}")
         } else {
-            intent.sources.join(",")
+            let mut sources = intent.sources.clone();
+            sources.extend(cited_pictures(tx, agent, &intent.sources)?);
+            sources.join(",")
         }), source_ref: None,
         applicability: request.applicability, confidence: request.confidence,
         record_revision: 0, created_at_ms: request.created_at_ms, updated_commit_seq: None,

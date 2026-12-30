@@ -584,6 +584,7 @@ mod tests {
                 source: "demo_chan".into(),
                 conversation_key: Some(conv.to_string()),
                 text_preview: "[用户A · 群 alpha] 我的报告呢".into(),
+                attached: Vec::new(), sender: None,
             }],
         };
 
@@ -662,6 +663,7 @@ mod tests {
                 source: "demo_chan".into(),
                 conversation_key: Some(conv_a.clone()),
                 text_preview: row.data,
+                attached: Vec::new(), sender: None,
             }
         }).collect();
         assert_eq!(anchor.build_anchor_text(&burst).unwrap().as_deref(), Some(text.as_str()));
