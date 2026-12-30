@@ -67,7 +67,7 @@ use shenko_types::contacts::{
     AdminFactInput, AdminSubjectKind, ClaimScope, ClaimScopeKind, ClaimSource, Confidence,
     PersonClaimInput, PersonClaimKind, PersonClaimState, PlatformAccount, Provenance,
 };
-use shenko_types::ids::{ControllerEpoch, EntityId, RuntimeGeneration};
+use shenko_types::ids::{ControllerEpoch, EntityId};
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
 use shenko_types::operation::OperationRecord;
 use shenko_types::output::PublicationTarget;
@@ -955,7 +955,7 @@ async fn run_trial(
         }
     }
 
-    let supervisor = Supervisor::new(RuntimeGeneration("im632-ab".into()));
+    let supervisor = Supervisor::new(head.software_generation.clone());
     supervisor
         .publish_services()
         .await
@@ -1004,7 +1004,7 @@ async fn run_trial(
         supervisor
             .spawn(
                 NativeChildPlugin,
-                (Arc::clone(&store), RuntimeGeneration("im632-ab".into())),
+                (Arc::clone(&store), head.software_generation.clone()),
             )
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?,
@@ -1189,7 +1189,7 @@ async fn run_trial(
         )?;
     }
 
-    let judge_binding = broker_handle.binding().clone();
+    let judge_binding = judge.binding();
     broker_handle.request_stop();
     let _ = tokio::time::timeout(Duration::from_secs(5), broker_task).await;
     for fiber in fibers {
