@@ -12,6 +12,7 @@ pub mod cli;
 mod cli_browser;
 mod cli_channels;
 mod cli_dispatch;
+mod maintenance;
 mod cli_root;
 mod cli_tools;
 mod compat;
@@ -59,6 +60,16 @@ pub mod workspace_tools;
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Offline revision of one existing document. Read the reviewed replacement as JSON on stdin.
+    Maintenance {
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        reason: String,
+        /// Explicitly finish this interrupted maintenance operation and release its fence.
+        #[arg(long)]
+        resume: Option<shenko_types::ids::EntityId>,
+    },
     /// Resume an immutable, installation-owned process handoff request.
     #[command(hide = true)]
     CompleteUpdate { request: PathBuf, digest: String },
@@ -342,6 +353,9 @@ pub fn run_cli() -> Result<()> {
 /// Run one host while retaining exclusive installation ownership until every
 /// active/retired Tokio runtime is joined. Handoff adopts the existing locked FD.
 pub fn run_owned(command: Command, data_dir: PathBuf) -> Result<()> {
+    if let Command::Maintenance { path, reason, resume } = command {
+        return maintenance::run(&data_dir, path, reason, resume);
+    }
     if let Some(output) = cli_dispatch::configured_ssh_public_identity_output(&command)? {
         println!("{output}");
         return Ok(());
