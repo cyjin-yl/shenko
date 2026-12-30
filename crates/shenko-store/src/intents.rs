@@ -1136,15 +1136,12 @@ impl Store {
                 // created message as an undelivered intent.
                 tx.execute("UPDATE subject_intents SET state=CASE WHEN EXISTS(SELECT 1 FROM operations o WHERE o.operation_id=subject_intents.intent_id) THEN 'unknown' ELSE 'ready' END, owner=NULL,revision=revision+1,updated_seq=?1 WHERE state='claimed' AND NOT (kind='dialogue' AND contract=?2)",params![seq.0 as i64, crate::child::CHILD_DIALOGUE_CONTRACT])?;
                 self.intent_log(&tx,CommitRef::new(self.ledger.ledger_id(),seq))?;
+                // In this transaction: a start that took ownership can not fail afterwards.
+                crate::obligation_free_decisions::record(&tx, &plan.free)?;
                 tx.commit()?;
                 Ok(true)
             }, storage_failure)?;
-            // The record below takes the permit again.
-            drop(authority);
-            if applied {
-                self.record_obligation_free_decisions(&plan.free)?;
-                return Ok(());
-            }
+            if applied { return Ok(()); }
         }
     }
 

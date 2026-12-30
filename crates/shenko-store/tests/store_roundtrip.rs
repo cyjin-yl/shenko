@@ -8004,9 +8004,12 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
     }).collect();
     drop(entered_tx);
     let dispatcher_store = Arc::clone(&store);
-    let dispatcher = std::thread::spawn(move || dispatcher_store.start_subject_dispatcher());
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done_tx.send(dispatcher_store.start_subject_dispatcher()));
     let entered = entered_rx.recv_timeout(std::time::Duration::from_secs(5));
-    dispatcher.join().map_err(|_| anyhow::anyhow!("dispatcher panicked"))??;
+    // A dispatcher that reads one of them gets its bytes and ends too.
+    for _ in 0..writers.len() { let _ = release_tx.send(()); }
+    done_rx.recv_timeout(std::time::Duration::from_secs(30)).context("dispatcher did not end")??;
     assert!(entered.is_err(), "dispatcher recovery read an object it does not need");
     let marker: Option<String> = rusqlite::Connection::open(dir.join("shenko.db"))?.query_row(
         "SELECT migration FROM subject_intent_steps WHERE step_id=?1",
@@ -8017,7 +8020,6 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
     let readers: Vec<_> = fifo_paths.iter().filter_map(|path| {
         std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()
     }).collect();
-    for _ in 0..writers.len() { let _ = release_tx.send(()); }
     for writer in writers { let _ = writer.join(); }
     drop(readers);
     Ok(())
