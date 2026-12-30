@@ -803,6 +803,9 @@ complete model list that omits the configured model, or a typed attributable
 invalid conflicting metadata, transport failures and the 15-second probe timeout
 remain unknown; no error-string keyword decides health.
 
+A start whose retained evidence for the same binding is still valid, with no
+failure history, does not wait for this probe; the monitor makes it at once.
+
 An owned monitor probes every 30 seconds. Retained observations have a 15-minute
 validity window measured from the observation, never from a heartbeat. Ordinary
 broker completion also feeds the shared state after the original receipt is
