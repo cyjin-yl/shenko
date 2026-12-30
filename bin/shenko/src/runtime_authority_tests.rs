@@ -2062,9 +2062,11 @@ fn empty_cas_receiver_recovers_node_only_unreplayable_closure_and_exports_archiv
     assert!(!store.cas.object_exists(&grant.admission.payload_ref.digest));
 
     // 同时验证全新空 CAS 目录的接收端也能经完整路径封存全部闭包对象且无 missing_object。
+    // 用 VACUUM INTO 导出含 WAL 全部已提交页的完整副本，避免只复制 shenko.db 漏掉未 checkpoint 页面。
     let empty_cas_dir = fixture.0.join("empty-cas");
     let empty_db = fixture.0.join("empty-receiver.db");
-    std::fs::copy(fixture.0.join("shenko.db"), &empty_db)?;
+    rusqlite::Connection::open(fixture.0.join("shenko.db"))?
+        .execute("VACUUM INTO ?1", [empty_db.to_string_lossy().as_ref()])?;
     let empty_store = Arc::new(Store::open(empty_db, empty_cas_dir)?);
     assert!(empty_store.cas.object_digests()?.is_empty());
     let node = crate::node_sync::open_node(&fixture.0, &store)?;
