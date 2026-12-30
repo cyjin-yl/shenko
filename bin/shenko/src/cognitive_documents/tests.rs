@@ -56,10 +56,8 @@ async fn cognitive_documents_through_owner_router() -> Result<()> {
         )?;
         drop(home);
         let branch = store.current_subject_branch(agent)?.context("no branch")?;
-        let documents = Arc::new(MemoryDocumentStore::open(
-            store.clone(),
-            Arc::new(GitKnowledgeStore::open(root.join("memory"))?),
-        )?);
+        let knowledge = Arc::new(GitKnowledgeStore::open(root.join("memory"))?);
+        let documents = Arc::new(MemoryDocumentStore::open(store.clone(), knowledge.clone())?);
         documents.ensure_default_entry(agent, branch)?;
         let publish = |op: &str, path: &str, text: Option<&str>| -> Result<EntityId> {
             let operation_id = EntityId::new();
@@ -93,9 +91,11 @@ async fn cognitive_documents_through_owner_router() -> Result<()> {
         )?;
         publish("create", "notes/old.md", Some("# 往事\n旧事\n"))?;
         publish("retire", "notes/old.md", None)?;
+        let ui_store = store.read_view();
+        let ui_documents = Arc::new(MemoryDocumentStore::open(ui_store.clone(), knowledge.clone())?);
         let provider = Arc::new(StoreGitCognitiveDocumentViewProvider {
-            documents: documents.clone(),
-            store: store.read_view(),
+            documents: ui_documents,
+            store: ui_store,
         });
         let config = Arc::new(ConfigService::new(store.clone()));
         config.register_cognitive_documents(provider.clone());
@@ -214,13 +214,69 @@ async fn cognitive_documents_through_owner_router() -> Result<()> {
             );
             assert_eq!(hit["excerpt"]["truncated_before"], true);
         }
+        // Offset pagination reaches entries beyond a truncated page, and a held
+        // subject writer connection never blocks read-only UI listing/search/read.
+        let page1 = get(&app, "?limit=1", StatusCode::OK).await?;
+        assert_eq!(page1["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(page1["entries"][0]["path"], "MEMORY.md");
+        assert_eq!(page1["total"], 2);
+        assert_eq!(page1["truncated"], true);
+        let page2 = get(&app, "?limit=1&offset=1", StatusCode::OK).await?;
+        assert_eq!(page2["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(page2["entries"][0]["path"], "notes/topic.md");
+        assert_eq!(page2["truncated"], false);
+        let capped_revs = get(
+            &app,
+            &format!("/revisions?document_id={id}&limit=1"),
+            StatusCode::OK,
+        )
+        .await?;
+        assert_eq!(capped_revs["revisions"].as_array().unwrap().len(), 1);
+        assert_eq!(capped_revs["revisions"][0]["revision"], 2);
+        {
+            use std::time::Duration;
+            assert!(store.capabilities.wal_mode);
+            let writer = Arc::clone(&store);
+            let (locked, ready) = tokio::sync::oneshot::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            let holder = tokio::task::spawn_blocking(move || {
+                let mut locked = Some(locked);
+                shenko_store::test_support::with_sqlite_statement_completion(
+                    &writer,
+                    move |_| {
+                        if let Some(signal) = locked.take() {
+                            let _ = signal.send(());
+                            wait.recv_timeout(Duration::from_secs(10))
+                                .expect("writer connection was never released");
+                        }
+                    },
+                    || writer.current_commit_seq(),
+                )
+                .0
+            });
+            tokio::time::timeout(Duration::from_secs(5), ready).await??;
+            let read_result = tokio::time::timeout(Duration::from_secs(5), async {
+                let live_tree = get(&app, "?limit=1&offset=1", StatusCode::OK).await?;
+                assert_eq!(live_tree["entries"][0]["path"], "notes/topic.md");
+                let live_search = get(&app, "/search?q=alpha", StatusCode::OK).await?;
+                assert_eq!(live_search["entries"][0]["document_id"], id);
+                let live_read = get(&app, "/read?path=notes%2Ftopic.md", StatusCode::OK).await?;
+                assert_eq!(live_read["document"]["document_id"], id);
+                Ok::<(), anyhow::Error>(())
+            })
+            .await;
+            let _ = release.send(());
+            holder.await??;
+            read_result
+                .context("UI document browse/search stalled while subject writer lock was held")??;
+        }
         let other = EntityId::new();
         assert!(
             provider
                 .read_current(other, DocumentKey::Id(id.parse()?))?
                 .is_none()
         );
-        assert!(provider.revisions(other, id.parse()?)?.is_none());
+        assert!(provider.revisions(other, id.parse()?, 50)?.is_none());
         assert!(provider.diff(other, id.parse()?, 1, 2)?.is_none());
         let before = documents.tree_state()?;
         for paused in [false, true] {

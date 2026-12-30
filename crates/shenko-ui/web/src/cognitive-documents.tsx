@@ -102,33 +102,89 @@ function DocumentList({ entries, prefix = "", query, selected, choose }: {
   </>;
 }
 
-function RevisionPicker({ versions, value, change, label }: {
-  versions: Version[]; value: number; change: (n: number) => void; label: string;
+const RESERVED_DOC_PREFIXES = new Set([".git", ".shenko", ".candidate", ".staging"]);
+
+export function chooseCompareBase(
+  versions: readonly Pick<Version, "revision">[],
+  to: number,
+  manualFrom?: number,
+): number | undefined {
+  if (manualFrom != null && manualFrom !== to && versions.some(v => v.revision === manualFrom)) {
+    return manualFrom;
+  }
+  const earlier = versions.findLast(v => v.revision < to);
+  if (earlier) return earlier.revision;
+  const other = versions.find(v => v.revision !== to);
+  return other?.revision ?? versions[0]?.revision;
+}
+
+export function resolveDocumentLink(currentPath: string, href: string): string | null {
+  const trimmed = href.trim();
+  if (!trimmed || /^[a-z][a-z0-9+.-]*:/i.test(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("#")) {
+    return null;
+  }
+  const clean = trimmed.split(/[?#]/, 1)[0];
+  if (!clean) return null;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(clean);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\\") || /[\u0000-\u001f\u007f]/.test(decoded)) return null;
+  const base = currentPath.split("/").slice(0, -1);
+  for (const segment of decoded.split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      if (base.length === 0) return null;
+      base.pop();
+      continue;
+    }
+    base.push(segment);
+  }
+  if (base.length === 0 || RESERVED_DOC_PREFIXES.has(base[0])) return null;
+  const resolved = base.join("/");
+  return resolved.length <= 512 ? resolved : null;
+}
+
+function RevisionPicker({ versions, value, change, label, exclude }: {
+  versions: Version[]; value: number; change: (n: number) => void; label: string; exclude?: number;
 }) {
   return <label>{label} <select value={value} onChange={event => change(Number(event.currentTarget.value))}>
-    {versions.map(v => <option key={v.revision} value={v.revision}>r{v.revision} · {new Date(v.created_at).toLocaleDateString()} · {v.summary}</option>)}
+    {versions.map(v => <option key={v.revision} value={v.revision} disabled={exclude === v.revision}>r{v.revision} · {new Date(v.created_at).toLocaleDateString()} · {v.summary}</option>)}
   </select></label>;
 }
 
-function Reader({ entry, close }: { entry: Entry; close: () => void }) {
+function Reader({ entry, close, openPath, navError }: {
+  entry: Entry; close: () => void; openPath: (path: string) => void; navError?: string;
+}) {
   const [to, setTo] = React.useState(entry.revision);
   const [from, setFrom] = React.useState<number>();
   const [mode, setMode] = React.useState<"markdown" | "raw" | "diff">("markdown");
   const id = new URLSearchParams({ document_id: entry.document_id }).toString();
   const history = useRead("revisions", id);
   const versions = history.data?.revisions ?? [];
-  const base = from ?? versions.findLast(v => v.revision < to)?.revision ?? versions[0]?.revision;
+  const base = chooseCompareBase(versions, to, from);
+  const changeTo = (next: number) => {
+    setTo(next);
+    if (from === next) setFrom(undefined);
+  };
   const read = useRead("read", `${id}&revision=${to}`);
   const delta = useRead("diff", mode === "diff" && base != null ? `${id}&from=${base}&to=${to}` : null);
   const doc = read.data?.document;
+  const linkHandler = React.useMemo(
+    () => doc ? { resolve: (href: string) => resolveDocumentLink(doc.path, href), open: openPath } : undefined,
+    [doc?.path, openPath],
+  );
   return <section className="cog-reader">
     <header className="cog-tools">
       <Button size="sm" variant="ghost" onClick={close}>{t("documents.back")}</Button>
-      {versions.length > 0 && <RevisionPicker versions={versions} value={to} change={setTo} label={t("documents.revision")} />}
-      {mode === "diff" && base != null && <RevisionPicker versions={versions} value={base} change={setFrom} label={t("documents.compareFrom")} />}
+      {versions.length > 0 && <RevisionPicker versions={versions} value={to} change={changeTo} label={t("documents.revision")} />}
+      {mode === "diff" && base != null && <RevisionPicker versions={versions} value={base} change={setFrom} label={t("documents.compareFrom")} exclude={to} />}
       {(["markdown", "raw", "diff"] as const).map(view => <Button key={view} size="sm" variant="ghost" disabled={mode === view || (view === "diff" && versions.length < 2)} onClick={() => setMode(view)}>{t(`documents.${view}`)}</Button>)}
     </header>
     <ScrollBox key={`${mode}:${base}:${to}`} className="cog-scroll" viewportClassName="cog-page">
+      {navError && <p role="alert">{navError}</p>}
       {history.error && <p role="alert">{history.error}</p>}
       {read.error ? <p role="alert">{read.error}</p> : !doc ? t("common.loading") : <>
         <h2>{doc.path}</h2>
@@ -142,7 +198,7 @@ function Reader({ entry, close }: { entry: Entry; close: () => void }) {
             ? <a key={i} href={ref} target="_blank" rel="noreferrer noopener">{ref}</a>
             : <span key={i}>{t("memory.source", { source: ref })}</span>)}
         </div>
-        {mode === "markdown" ? <Markdown text={doc.body} /> : mode === "raw" ? <pre>{doc.body}</pre>
+        {mode === "markdown" ? <Markdown text={doc.body} linkHandler={linkHandler} /> : mode === "raw" ? <pre>{doc.body}</pre>
           : delta.error ? <p role="alert">{delta.error}</p> : !delta.data ? t("common.loading")
           : <pre className="cog-diff">{delta.data.diff || t("documents.identical")}</pre>}
       </>}
@@ -150,33 +206,107 @@ function Reader({ entry, close }: { entry: Entry; close: () => void }) {
   </section>;
 }
 
+const PAGE_LIMIT = 200;
+
 export function CognitiveDocuments() {
   const [retired, setRetired] = React.useState(false);
   const [input, setInput] = React.useState("");
   const [query, setQuery] = React.useState("");
+  const [pathInput, setPathInput] = React.useState("");
   const [selected, select] = React.useState<Entry>();
+  const [navError, setNavError] = React.useState<string>();
   const [refresh, reload] = React.useReducer(n => n + 1, 0);
-  const listing = useRead(query ? "search" : "tree", new URLSearchParams({ q: query, include_retired: String(retired), limit: "200" }).toString(), refresh);
+  const [extra, setExtra] = React.useState<{ key: string; entries: Entry[]; truncated: boolean; error?: string; loading: boolean }>();
+  const listKey = `${query ? "search" : "tree"}:${retired}:${query}:${refresh}`;
+  const listing = useRead(query ? "search" : "tree", new URLSearchParams({ q: query, include_retired: String(retired), limit: String(PAGE_LIMIT) }).toString(), refresh);
   const { data, error } = listing;
+  const activeExtra = extra?.key === listKey ? extra : undefined;
+  const entries = React.useMemo(() => {
+    if (!data) return [];
+    if (query || !activeExtra?.entries.length) return data.entries;
+    const seen = new Set(data.entries.map(e => e.document_id));
+    return [...data.entries, ...activeExtra.entries.filter(e => !seen.has(e.document_id))];
+  }, [data, query, activeExtra]);
+  const truncated = activeExtra ? activeExtra.truncated : Boolean(data?.truncated);
+  const hasMore = !query && truncated && (data?.total == null || entries.length < data.total);
+
+  const loadMore = React.useCallback(() => {
+    if (!data || query || activeExtra?.loading) return;
+    const offset = entries.length;
+    setExtra(prev => ({
+      key: listKey,
+      entries: prev?.key === listKey ? prev.entries : [],
+      truncated: prev?.key === listKey ? prev.truncated : data.truncated,
+      loading: true,
+    }));
+    const params = new URLSearchParams({ include_retired: String(retired), offset: String(offset), limit: String(PAGE_LIMIT) }).toString();
+    fetchDocuments("tree", params).then(next => {
+      if (data.tree_revision != null && next.tree_revision != null && next.tree_revision !== data.tree_revision) {
+        reload();
+        return;
+      }
+      setExtra(prev => {
+        const prior = prev?.key === listKey ? prev.entries : [];
+        return { key: listKey, entries: [...prior, ...next.entries], truncated: next.truncated, loading: false };
+      });
+    }).catch(err => {
+      setExtra(prev => ({
+        key: listKey,
+        entries: prev?.key === listKey ? prev.entries : [],
+        truncated: prev?.key === listKey ? prev.truncated : data.truncated,
+        error: String(err.message ?? err),
+        loading: false,
+      }));
+    });
+  }, [data, query, activeExtra?.loading, entries.length, listKey, retired]);
+
+  const openByPath = React.useCallback((rawPath: string) => {
+    const trimmed = rawPath.trim();
+    if (!trimmed) return;
+    setNavError(undefined);
+    fetchDocuments("read", new URLSearchParams({ path: trimmed }).toString())
+      .then(result => {
+        setNavError(undefined);
+        select(result.document);
+      })
+      .catch(err => {
+        const msg = String(err.message ?? err);
+        setNavError(msg.includes("404") ? t("documents.linkNotFound", { path: trimmed }) : msg);
+      });
+  }, []);
+
   return <section className="files-main cog-main" aria-label={t("documents.title")}>
     <div className="cog-tools">
       <strong><Icon name="lock" size={13} /> {t("documents.title")} · {t("files.mode.ro")}</strong>
-      <form role="search" onSubmit={event => { event.preventDefault(); select(undefined); setQuery(input.trim()); reload(); }}>
+      <form role="search" onSubmit={event => { event.preventDefault(); setNavError(undefined); select(undefined); setQuery(input.trim()); reload(); }}>
         <input className="inspector-search" type="search" aria-label={t("documents.search")} placeholder={t("documents.search")} value={input}
           onChange={event => { setInput(event.currentTarget.value); if (!event.currentTarget.value) { setQuery(""); select(undefined); } }} />
         <button className="files-crumb" type="submit" aria-label={t("documents.search")}><Icon name="search" size={15} /></button>
       </form>
-      <label><input type="checkbox" checked={retired} onChange={event => { setRetired(event.currentTarget.checked); select(undefined); }} /> {t("documents.includeRetired")}</label>
-      <Button size="sm" variant="ghost" onClick={() => { select(undefined); reload(); }}>{t("endpoint.refresh")}</Button>
+      <form onSubmit={event => { event.preventDefault(); openByPath(pathInput); }}>
+        <input className="inspector-search" type="text" aria-label={t("documents.openPath")} placeholder={t("documents.openPath")} value={pathInput}
+          onChange={event => setPathInput(event.currentTarget.value)} />
+        <button className="files-crumb" type="submit">{t("documents.open")}</button>
+      </form>
+      <label><input type="checkbox" checked={retired} onChange={event => { setRetired(event.currentTarget.checked); setNavError(undefined); select(undefined); }} /> {t("documents.includeRetired")}</label>
+      <Button size="sm" variant="ghost" onClick={() => { setNavError(undefined); select(undefined); reload(); }}>{t("endpoint.refresh")}</Button>
     </div>
     {error ? <p role="alert">{error}</p> : !data ? <p>{t("common.loading")}</p> : <>
-      {data.truncated && <p className="cog-notice" role="status">{t("files.truncated")} {data.total != null && `${data.entries.length} / ${data.total}`}</p>}
+      {navError && !selected && <p role="alert">{navError}</p>}
+      {activeExtra?.error && <p role="alert">{activeExtra.error}</p>}
+      {truncated && <p className="cog-notice" role="status">
+        <span>{t("files.truncated")} {data.total != null && `${entries.length} / ${data.total}`}</span>
+        {hasMore && <Button size="sm" variant="ghost" disabled={activeExtra?.loading} onClick={loadMore}>{t("documents.loadMore")}</Button>}
+      </p>}
       <div className="cog-browser" data-reading={Boolean(selected)}>
         <ScrollBox className="cog-scroll cog-list" viewportClassName="cog-directory">
           {query && <p>{t("documents.results", { query })}</p>}
-          {data.entries.length === 0 ? <p>{t("common.empty")}</p> : <DocumentList entries={data.entries} query={query} selected={selected?.document_id} choose={select} />}
+          {entries.length === 0 ? <p>{t("common.empty")}</p> : <>
+            <DocumentList entries={entries} query={query} selected={selected?.document_id} choose={entry => { setNavError(undefined); select(entry); }} />
+            {hasMore && <div className="cog-load-more"><Button size="sm" variant="ghost" disabled={activeExtra?.loading} onClick={loadMore}>{t("documents.loadMore")}</Button></div>}
+          </>}
         </ScrollBox>
-        {selected ? <Reader key={selected.document_id} entry={selected} close={() => select(undefined)} /> : <p className="cog-placeholder">{t("documents.choose")}</p>}
+        {selected ? <Reader key={selected.document_id} entry={selected} close={() => { setNavError(undefined); select(undefined); }} openPath={openByPath} navError={navError} /> : <p className="cog-placeholder">{t("documents.choose")}</p>}
       </div>
     </>}
   </section>;

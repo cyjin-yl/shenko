@@ -2,11 +2,15 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
 
-const bundle = await build({
-  entryPoints: ["src/cognitive-documents.tsx"], bundle: true, write: false, format: "esm", platform: "browser",
-});
-const { directory, highlight, fetchDocuments } = await import(
-  `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString("base64")}`
+const [docBundle, mdBundle] = await Promise.all([
+  build({ entryPoints: ["src/cognitive-documents.tsx"], bundle: true, write: false, format: "esm", platform: "browser" }),
+  build({ entryPoints: ["src/markdown.tsx"], bundle: true, write: false, format: "esm", platform: "browser" }),
+]);
+const { directory, highlight, fetchDocuments, chooseCompareBase, resolveDocumentLink } = await import(
+  `data:text/javascript;base64,${Buffer.from(docBundle.outputFiles[0].text).toString("base64")}`
+);
+const { inlineText } = await import(
+  `data:text/javascript;base64,${Buffer.from(mdBundle.outputFiles[0].text).toString("base64")}`
 );
 
 test("document directories preserve duplicate retired filenames and Chinese hit positions", () => {
@@ -39,4 +43,49 @@ test("the document reader uses only GET, preserves truncation, and distinguishes
   await assert.rejects(fetchDocuments("diff", "from=1&to=2"), /503/);
   assert.deepEqual(calls.map(request => new URL(request.url).pathname), ["", "/search", "/read", "/revisions", "/diff"].map(s => `/api/memory/documents${s}`));
   assert.ok(calls.every(request => request.method === "GET" && request.cache === "no-store"));
+});
+
+test("compare base avoids self-diff, relative links open published targets, and offset pagination reaches truncated entries", async context => {
+  const two = [{ revision: 1 }, { revision: 2 }];
+  assert.equal(chooseCompareBase(two, 1), 2);
+  assert.equal(chooseCompareBase(two, 2), 1);
+  assert.equal(chooseCompareBase(two, 1, 1), 2);
+  assert.equal(chooseCompareBase([{ revision: 1 }, { revision: 2 }, { revision: 3 }], 2, 2), 1);
+  assert.equal(chooseCompareBase([{ revision: 1 }, { revision: 2 }, { revision: 3 }], 1, 3), 3);
+
+  assert.equal(resolveDocumentLink("MEMORY.md", "projects/proto-ui.md"), "projects/proto-ui.md");
+  assert.equal(resolveDocumentLink("projects/proto-ui.md", "../MEMORY.md#top"), "MEMORY.md");
+  assert.equal(resolveDocumentLink("projects/proto-ui.md", "./sub%20note.md?x=1"), "projects/sub note.md");
+  assert.equal(resolveDocumentLink("MEMORY.md", "../outside.md"), null);
+  assert.equal(resolveDocumentLink("MEMORY.md", "https://example.org/x"), null);
+  assert.equal(resolveDocumentLink("MEMORY.md", "javascript:alert(1)"), null);
+  assert.equal(resolveDocumentLink("MEMORY.md", "/api/memory/documents"), null);
+
+  const opened = [];
+  const nodes = inlineText(
+    "Read [Topic](projects/proto-ui.md) and [Site](https://example.org) and [Bad](../outside.md)",
+    { resolve: href => resolveDocumentLink("MEMORY.md", href), open: target => opened.push(target) },
+  );
+  const linkButton = nodes.find(node => node && typeof node === "object" && node.type === "button");
+  assert.ok(linkButton, "expected relative document link to render as an interactive button");
+  linkButton.props.onClick();
+  assert.deepEqual(opened, ["projects/proto-ui.md"]);
+  const external = nodes.find(node => node && typeof node === "object" && node.type === "a");
+  assert.equal(external?.props?.href, "https://example.org");
+  assert.ok(nodes.some(node => node && typeof node === "object" && node.props?.children === "[Bad](../outside.md)"));
+
+  const urls = [];
+  context.mock.method(globalThis, "fetch", async url => {
+    urls.push(String(url));
+    if (String(url).includes("offset=200")) {
+      return Response.json({ available: true, entries: [{ document_id: "d201", path: "notes/doc-201.md", revision: 1 }], truncated: false, total: 201 });
+    }
+    return Response.json({ available: true, document: { document_id: "d201", path: "notes/doc-201.md", revision: 1, body: "# 201", source_refs: [] } });
+  });
+  const page2 = await fetchDocuments("tree", "include_retired=false&offset=200&limit=200");
+  assert.equal(page2.entries[0].path, "notes/doc-201.md");
+  const direct = await fetchDocuments("read", "path=projects%2Fproto-ui.md");
+  assert.equal(direct.document.body, "# 201");
+  assert.ok(urls[0].includes("offset=200"));
+  assert.ok(urls[1].includes("/api/memory/documents/read?path=projects%2Fproto-ui.md"));
 });

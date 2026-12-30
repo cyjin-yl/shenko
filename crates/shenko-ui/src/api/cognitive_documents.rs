@@ -59,6 +59,8 @@ async fn project(
 pub(super) struct Listing {
     #[serde(default)]
     include_retired: bool,
+    #[serde(default)]
+    offset: usize,
     limit: Option<usize>,
     q: Option<String>,
 }
@@ -76,6 +78,7 @@ pub(super) async fn tree(State(state): State<ApiState>, Query(query): Query<List
         Ok(Some(json!(p.tree(
             agent,
             query.include_retired,
+            query.offset,
             query.limit()
         )?)))
     })
@@ -134,6 +137,15 @@ pub(super) async fn read(State(state): State<ApiState>, Query(query): Query<Read
 #[derive(Deserialize)]
 pub(super) struct History {
     document_id: EntityId,
+    limit: Option<usize>,
+}
+
+impl History {
+    fn limit(&self) -> usize {
+        self.limit
+            .unwrap_or(crate::config_namespaces::MAX_PAGE_LIMIT)
+            .clamp(1, crate::config_namespaces::MAX_PAGE_LIMIT)
+    }
 }
 
 pub(super) async fn revisions(
@@ -141,7 +153,7 @@ pub(super) async fn revisions(
     Query(query): Query<History>,
 ) -> Reply {
     project(state, move |p, agent| {
-        Ok(p.revisions(agent, query.document_id)?
+        Ok(p.revisions(agent, query.document_id, query.limit())?
             .map(|versions| json!({"revisions":versions})))
     })
     .await

@@ -2104,6 +2104,9 @@ code.row-sub, code.row-title { font-size: 12px; }
 .cog-page pre { font: 13px/1.6 var(--font-mono); white-space: pre-wrap; }
 .cog-badges { flex-wrap: wrap; margin: 8px 0 18px; font-size: 11px; color: var(--muted); }
 .cog-badges > * { padding: 3px 6px; border-radius: var(--r-1); background: var(--sunken); }
+.cog-doc-link { display: inline; padding: 0; border: 0; background: transparent; color: var(--accent-color); font: inherit; text-decoration: underline; cursor: pointer; }
+.cog-notice { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.cog-load-more { margin-top: 8px; width: 100%; }
 @container (max-width: 580px) {
   .cog-browser { grid-template-columns: minmax(0, 1fr); }
   .cog-browser[data-reading="true"] .cog-list, .cog-placeholder { display: none; }

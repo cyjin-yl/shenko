@@ -65,13 +65,19 @@ pub enum DocumentKey {
 }
 
 pub trait CognitiveDocumentViewProvider: Send + Sync {
-    fn tree(&self, agent_id: EntityId, include_retired: bool, limit: usize)
-    -> Result<DocumentTree>;
+    fn tree(
+        &self,
+        agent_id: EntityId,
+        include_retired: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<DocumentTree>;
     fn read_current(&self, agent_id: EntityId, key: DocumentKey) -> Result<Option<DocumentBody>>;
     fn revisions(
         &self,
         agent_id: EntityId,
         document_id: EntityId,
+        limit: usize,
     ) -> Result<Option<Vec<DocumentVersion>>>;
     fn read_revision(
         &self,

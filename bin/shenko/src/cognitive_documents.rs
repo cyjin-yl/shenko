@@ -1,13 +1,15 @@
 //! Project only published versions. No filesystem paths or candidate bytes are opened by the UI.
 use anyhow::{Context, Result, ensure};
 use shenko_memory::MemoryDocumentStore;
-use shenko_store::{MemoryDocumentRecord, MemoryDocumentRevisionRecord, Store};
+use shenko_store::{
+    MemoryDocumentIntentRecord, MemoryDocumentRecord, MemoryDocumentRevisionRecord, Store,
+};
 use shenko_types::ids::EntityId;
 use shenko_ui::config_service::{
     CognitiveDocumentViewProvider, DocumentBody, DocumentEntry, DocumentKey, DocumentSearch,
     DocumentTree, DocumentVersion, MatchExcerpt,
 };
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 pub(crate) struct StoreGitCognitiveDocumentViewProvider {
     pub documents: Arc<MemoryDocumentStore>,
@@ -22,15 +24,22 @@ impl StoreGitCognitiveDocumentViewProvider {
             .is_some_and(|d| d.agent_id == agent))
     }
 
-    fn version(
+    fn version_with_cache(
         &self,
         agent: EntityId,
         row: MemoryDocumentRevisionRecord,
+        intents: &mut HashMap<EntityId, MemoryDocumentIntentRecord>,
     ) -> Result<DocumentVersion> {
-        let intent = self
-            .store
-            .memory_document_intent(row.operation_id)?
-            .context("missing document operation")?;
+        let intent = match intents.entry(row.operation_id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                let loaded = self
+                    .store
+                    .memory_document_intent(row.operation_id)?
+                    .context("missing document operation")?;
+                slot.insert(loaded)
+            }
+        };
         ensure!(
             intent.agent_id == agent,
             "document operation belongs to another subject"
@@ -55,11 +64,20 @@ impl StoreGitCognitiveDocumentViewProvider {
             git_commit: row.head_commit,
             operation_id: row.operation_id,
             created_at: row.created_at_ms,
-            summary: intent.summary,
-            source_refs: intent.sources,
-            provenance: intent.provenance,
+            summary: intent.summary.clone(),
+            source_refs: intent.sources.clone(),
+            provenance: intent.provenance.clone(),
             retired: publication.retired,
         })
+    }
+
+    fn version(
+        &self,
+        agent: EntityId,
+        row: MemoryDocumentRevisionRecord,
+    ) -> Result<DocumentVersion> {
+        let mut intents = HashMap::new();
+        self.version_with_cache(agent, row, &mut intents)
     }
 
     fn entry(&self, record: MemoryDocumentRecord, historical: bool) -> Result<DocumentEntry> {
@@ -117,7 +135,13 @@ impl StoreGitCognitiveDocumentViewProvider {
 }
 
 impl CognitiveDocumentViewProvider for StoreGitCognitiveDocumentViewProvider {
-    fn tree(&self, agent: EntityId, include_retired: bool, limit: usize) -> Result<DocumentTree> {
+    fn tree(
+        &self,
+        agent: EntityId,
+        include_retired: bool,
+        offset: usize,
+        limit: usize,
+    ) -> Result<DocumentTree> {
         let state = self.documents.tree_state()?;
         let mut records = self.documents.list(agent, include_retired)?;
         let total = records.len();
@@ -129,8 +153,9 @@ impl CognitiveDocumentViewProvider for StoreGitCognitiveDocumentViewProvider {
                 b.document_id,
             ))
         });
-        let entries = records
+        let entries: Vec<DocumentEntry> = records
             .into_iter()
+            .skip(offset)
             .take(limit)
             .map(|r| self.entry(r, false))
             .collect::<Result<_>>()?;
@@ -139,9 +164,9 @@ impl CognitiveDocumentViewProvider for StoreGitCognitiveDocumentViewProvider {
             "document tree changed during listing"
         );
         Ok(DocumentTree {
+            truncated: offset.saturating_add(entries.len()) < total,
             entries,
             total,
-            truncated: total > limit,
             tree_revision: state.tree_revision,
             head_commit: state.head_commit,
             status: if total == 0 { "empty" } else { "published" }.into(),
@@ -183,14 +208,23 @@ impl CognitiveDocumentViewProvider for StoreGitCognitiveDocumentViewProvider {
             .transpose()
     }
 
-    fn revisions(&self, agent: EntityId, id: EntityId) -> Result<Option<Vec<DocumentVersion>>> {
+    fn revisions(
+        &self,
+        agent: EntityId,
+        id: EntityId,
+        limit: usize,
+    ) -> Result<Option<Vec<DocumentVersion>>> {
         if !self.owned(agent, id)? {
             return Ok(None);
         }
-        self.documents
-            .revisions(id)?
-            .into_iter()
-            .map(|row| self.version(agent, row))
+        let mut rows = self.documents.revisions(id)?;
+        if rows.len() > limit {
+            let keep_from = rows.len() - limit;
+            rows.drain(..keep_from);
+        }
+        let mut intents = HashMap::new();
+        rows.into_iter()
+            .map(|row| self.version_with_cache(agent, row, &mut intents))
             .collect::<Result<_>>()
             .map(Some)
     }

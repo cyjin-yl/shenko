@@ -346,27 +346,27 @@
     "react_dom": "19.3.1"
   },
   "web_root": "/tmp/shenko-swarm/wt/sw3b/crates/shenko-ui/web",
-  "built_at": "2026-12-30T06:47:46.090Z",
+  "built_at": "2026-12-30T08:31:10.915Z",
   "artifacts": {
     "theme-bootstrap.js": {
       "bytes": 770,
       "sha256": "6fe832f8731ccbcebfc746413f6d197ed6d3abadaa8c74e032e234b0283e1f4d"
     },
     "app.js": {
-      "bytes": 843146,
-      "sha256": "70e538ca88e39d76583bc8855a5360b8aca608bae8eccd3dc1d03a1ef6357571"
+      "bytes": 846573,
+      "sha256": "917da09b2365f8da62f7c85997d6f348340de3424ec389d095df6f9506f6c8e7"
     },
-    "chunks/chunk-4SUPXVSO.js": {
-      "bytes": 86612,
-      "sha256": "d7808ee71add8c43155457e85d13e5053d09a2ff1cc47277897113cf85dc2519"
+    "chunks/chunk-CDQYNJCZ.js": {
+      "bytes": 87043,
+      "sha256": "e92f631a51bb9a0347f8b8dca7151a98169b9132d7bec3fbca804c89773b743e"
     },
-    "chunks/demo-controller-TYENU7NC.js": {
+    "chunks/demo-controller-2ZD2IZBF.js": {
       "bytes": 32581,
-      "sha256": "bf051dd8c95cf481fd60bd04a3002b97ebd8446f7f349c76b47df90e89dc78db"
+      "sha256": "e0dbde165eb04f9a51b9d1037cc238b0137010f35e8ee84752cf7fcfb0fe4021"
     },
     "app.css": {
-      "bytes": 118294,
-      "sha256": "401dd956eff61b34a9eff20ff119e03080596fbeff4b0ae2e718b7329afdf3da"
+      "bytes": 118593,
+      "sha256": "c332cd8fa5ba04ec9ddfbc5610f67dbc85c1e4e4f5bfe63882a0a901423ad524"
     },
     "proto-ui-style.css": {
       "bytes": 294,
