@@ -1,6 +1,5 @@
 //! Content-addressed object store.
 //! Objects are immutable; locators may change.
-use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -74,6 +73,12 @@ pub struct ContentStore {
     /// full disk-byte verification (`verify_file`) ALWAYS runs unconditionally.
     #[cfg(unix)]
     synced_links: RwLock<HashMap<Digest, SyncedLink>>,
+    /// Everything that the file system held at this time was durable when this
+    /// store opened.
+    settled: Option<std::time::SystemTime>,
+    /// Shard directories younger than that whose own entry this store synced.
+    /// There are at most 256 + 65536 of them.
+    synced_shards: RwLock<HashSet<PathBuf>>,
     /// Larger objects this process already verified, by the stored files it
     /// read. A replaced or modified file has another identity.
     #[cfg(unix)]
@@ -119,7 +124,7 @@ pub(super) struct PendingObjectGraph<'a> {
     cas: &'a ContentStore,
     // Every object has two digest shards. The set is bounded by that fixed
     // directory namespace, not by the number of historical objects.
-    directories: BTreeSet<(Reverse<usize>, PathBuf)>,
+    directories: BTreeSet<PathBuf>,
     #[cfg(unix)]
     pending_synced: Vec<(Digest, SyncedLink)>,
     staged: HashMap<Digest, StagedObject>,
@@ -178,7 +183,7 @@ impl PendingObjectGraph<'_> {
             #[cfg(unix)]
             let pending_synced = &mut self.pending_synced;
             let existing = cas.admit_existing(data, &digest, &path, None, |path, _synced_link| {
-                note_directories(directories, &cas.base, path);
+                directories.extend(cas.unsettled_directories(path));
                 #[cfg(unix)]
                 if let Some(link) = _synced_link {
                     pending_synced.push((digest.clone(), link));
@@ -209,7 +214,7 @@ impl PendingObjectGraph<'_> {
         sync_together(&staged.values().map(|object| &object.output).collect::<Vec<_>>(), std::thread::Builder::new)?;
         for (digest, object) in staged {
             self.cas.link_temporary(&object.temporary, &object.path, &digest, object.bytes)?;
-            note_directories(&mut self.directories, &self.cas.base, &object.path);
+            self.directories.extend(self.cas.unsettled_directories(&object.path));
             #[cfg(unix)]
             {
                 let path = object.path.clone();
@@ -223,10 +228,7 @@ impl PendingObjectGraph<'_> {
 
     fn finish(mut self) -> io::Result<()> {
         self.link_staged()?;
-        // Sync all leaf links before their ancestors, including CAS base last.
-        for (_, directory) in self.directories {
-            sync_directory(&directory)?;
-        }
+        self.cas.sync_directories(&self.directories)?;
         #[cfg(unix)]
         if !self.pending_synced.is_empty() {
             let mut synced = self.cas.synced_links.write();
@@ -257,14 +259,6 @@ fn sync_together(files: &[&fs::File], worker: impl Fn() -> std::thread::Builder)
     })
 }
 
-/// Every directory from an object up to the base of its store.
-fn note_directories(directories: &mut BTreeSet<(Reverse<usize>, PathBuf)>, base: &Path, path: &Path) {
-    for directory in path.ancestors().skip(1) {
-        directories.insert((Reverse(directory.components().count()), directory.to_path_buf()));
-        if directory == base { break; }
-    }
-}
-
 impl ContentStore {
     /// Attach to an existing object directory without creating or syncing it.
     /// Used by inspection commands that must not initialize installation state.
@@ -273,6 +267,7 @@ impl ContentStore {
             return Err(ShenkoError::not_found("CAS directory does not exist"));
         }
         let dedup = RwLock::new(crate::dedup::DedupIndex::new(&base));
+        let settled = None;
         Ok(Self {
             base,
             payload_read_bytes: AtomicU64::new(0),
@@ -281,6 +276,8 @@ impl ContentStore {
             predecessor_memo: Default::default(),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
+            settled,
+            synced_shards: RwLock::default(),
             #[cfg(unix)]
             verified_objects: RwLock::new(HashMap::new()),
             dedup,
@@ -297,6 +294,11 @@ impl ContentStore {
                 .map_err(|error| ShenkoError::storage(format!("CAS directory sync: {error}")))?;
         }
         let dedup = RwLock::new(crate::dedup::DedupIndex::new(&base));
+        // An earlier process may have died between a link and its sync. One sync
+        // here settles all of that; without it, every old object and directory
+        // that is met again would wait for the disk on its own.
+        let started = std::time::SystemTime::now();
+        let settled = sync_file_system(&base).then_some(started);
         Ok(Self {
             base,
             payload_read_bytes: AtomicU64::new(0),
@@ -305,6 +307,8 @@ impl ContentStore {
             predecessor_memo: Default::default(),
             #[cfg(unix)]
             synced_links: RwLock::new(HashMap::new()),
+            settled,
+            synced_shards: RwLock::default(),
             #[cfg(unix)]
             verified_objects: RwLock::new(HashMap::new()),
             dedup,
@@ -334,7 +338,8 @@ impl ContentStore {
 
     #[cfg(unix)]
     fn is_link_synced(&self, digest: &Digest, link: SyncedLink) -> bool {
-        self.synced_links.read().get(digest).copied() == Some(link)
+        self.settled.is_some_and(|settled| link.settled_before(settled))
+            || self.synced_links.read().get(digest).copied() == Some(link)
     }
 
     #[cfg(unix)]
@@ -1323,14 +1328,43 @@ impl ContentStore {
         Ok(())
     }
 
-    fn sync_object_directories(&self, path: &Path) -> io::Result<()> {
-        // Publication can race another writer creating either shard. Sync
-        // each link up to the already admitted root, not only the leaf.
-        for directory in path.parent().expect("CAS object has a parent").ancestors() {
-            sync_directory(directory)?;
-            if directory == self.base { break; }
+    /// The directories to sync before a new link at `path` is durable: its own,
+    /// and above it each one whose entry for the next is not durable yet.
+    /// Another writer may have just created a shard, so finding it is not enough.
+    fn unsettled_directories(&self, path: &Path) -> Vec<PathBuf> {
+        let mut unsettled = Vec::new();
+        for directory in path.ancestors().skip(1) {
+            unsettled.push(directory.to_path_buf());
+            if directory == self.base || self.synced_shards.read().contains(directory) { break; }
+            let created = fs::metadata(directory).and_then(|metadata| metadata.created());
+            if let (Some(settled), Ok(created)) = (self.settled, created)
+                && created + std::time::Duration::from_millis(20) < settled { break; }
+        }
+        unsettled
+    }
+
+    /// Sync these directories together: apart, each would wait for a commit of
+    /// the file system of its own. Nothing names the objects in them before all
+    /// have ended.
+    fn sync_directories<'a>(&self, directories: impl IntoIterator<Item = &'a PathBuf>) -> io::Result<()> {
+        let directories: Vec<&PathBuf> = directories.into_iter().collect();
+        for part in directories.chunks(STAGED_OBJECTS) {
+            let open = part.iter().map(fs::File::open).collect::<io::Result<Vec<_>>>()?;
+            sync_together(&open.iter().collect::<Vec<_>>(), std::thread::Builder::new)?;
+        }
+        // An entry is durable once the directory that holds it is.
+        let synced: HashSet<&PathBuf> = directories.iter().copied().collect();
+        let mut shards = self.synced_shards.write();
+        for directory in &directories {
+            if directory.parent().is_some_and(|parent| synced.contains(&parent.to_path_buf())) {
+                shards.insert((*directory).clone());
+            }
         }
         Ok(())
+    }
+
+    fn sync_object_directories(&self, path: &Path) -> io::Result<()> {
+        self.sync_directories(&self.unsettled_directories(path))
     }
 
     pub fn object_exists(&self, digest: &Digest) -> bool {
@@ -1599,6 +1633,18 @@ fn mismatch() -> io::Error {
 /// Make a directory entry change durable. Filesystem journaling alone is not
 /// a successful publication barrier. Unsupported platforms must reject the
 /// operation rather than report durable CAS/recovery publication without one.
+/// Make everything that the file system of `directory` holds durable at once.
+/// False where that cannot be done or proven.
+#[cfg(target_os = "linux")]
+fn sync_file_system(directory: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    // Safety: the descriptor is open for the whole call.
+    fs::File::open(directory).is_ok_and(|directory| unsafe { libc::syncfs(directory.as_raw_fd()) } == 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_file_system(_directory: &Path) -> bool { false }
+
 #[cfg(unix)]
 pub(crate) fn sync_directory(directory: &Path) -> io::Result<()> {
     let directory = if directory.as_os_str().is_empty() { Path::new(".") } else { directory };
@@ -2030,6 +2076,30 @@ mod tests {
         let mut found = HashSet::new();
         cas.digest_matches(&parent.digest, &DigestSearch::new([&child.digest, &parent.digest]), &mut found)?;
         assert_eq!(found, HashSet::from([child.digest]));
+        Ok(())
+    }
+
+    #[test]
+    fn only_new_shards_make_an_object_wait_for_their_parents() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let base = root.path().join("cas");
+        let store = ContentStore::new(base.clone())?;
+        let sealed = store.seal_object(b"first", "text/plain", "test", "Test", 1)?;
+        let path = store.object_path(&sealed.object.digest)?;
+        let (shard, parent) = (path.parent().unwrap().to_path_buf(), path.parent().unwrap().parent().unwrap().to_path_buf());
+        assert_eq!(store.unsettled_directories(&path), [shard.clone()], "this store synced the shard's own entry");
+        let beside = parent.join("zz").join("object");
+        fs::create_dir(beside.parent().unwrap())?;
+        assert_eq!(store.unsettled_directories(&beside), [beside.parent().unwrap().to_path_buf(), parent.clone()],
+            "a shard that somebody else just created is not taken as durable");
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let reopened = ContentStore::new(base)?;
+        let link = SyncedLink::from_metadata(&fs::metadata(&path)?);
+        #[cfg(target_os = "linux")]
+        assert!(reopened.is_link_synced(&sealed.object.digest, link), "opening settled what was there");
+        if fs::metadata(&shard)?.created().is_ok() {
+            assert_eq!(reopened.unsettled_directories(&path), [shard]);
+        }
         Ok(())
     }
 
