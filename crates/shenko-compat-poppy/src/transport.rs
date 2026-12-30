@@ -24,7 +24,7 @@ use sha2::{Digest as _, Sha256};
 use url::Url;
 
 use crate::{
-    discovery::{DiscoveryOptions, DiscoveryReport, http},
+    discovery::{DiscoveredDocument, DiscoveryOptions, DiscoveryReport, http},
     session::{OperatorSigner, SessionIdentity, SessionSigner},
 };
 
@@ -309,21 +309,12 @@ impl EndpointBinding {
                 .collect::<Result<Vec<_>>>()?,
         );
         if let Some(ucp) = &report.ucp {
-            excluded.push(checked_url(&ucp.source.url, &options)?);
-            if let Some(well_known) = &report.ucp_discovery_source {
-                excluded.push(checked_url(&well_known.url, &options)?);
-            }
-            if let Some(services) = ucp
-                .metadata
-                .pointer("/ucp/services")
-                .and_then(Value::as_object)
-            {
-                for service in services.values().filter_map(Value::as_array).flatten() {
-                    if let Some(schema) = service.get("schema").and_then(Value::as_str) {
-                        excluded.push(checked_url(schema, &options)?);
-                    }
-                }
-            }
+            exclude_ucp_document(ucp, &options, &mut excluded)?;
+        }
+        if let Some(initial) = &report.ucp_discovery_document {
+            exclude_ucp_document(initial, &options, &mut excluded)?;
+        } else if let Some(well_known) = &report.ucp_discovery_source {
+            excluded.push(checked_url(&well_known.url, &options)?);
         }
         if let Some(auth) = &report.oauth.authorization_server {
             excluded.push(checked_url(&auth.source.url, &options)?);
@@ -542,6 +533,26 @@ fn openapi_routes(
         "OpenAPI description has no callable routes"
     );
     Ok(routes)
+}
+
+fn exclude_ucp_document(
+    doc: &DiscoveredDocument,
+    options: &DiscoveryOptions,
+    excluded: &mut Vec<Url>,
+) -> Result<()> {
+    excluded.push(checked_url(&doc.source.url, options)?);
+    if let Some(services) = doc
+        .metadata
+        .pointer("/ucp/services")
+        .and_then(Value::as_object)
+    {
+        for service in services.values().filter_map(Value::as_array).flatten() {
+            if let Some(schema) = service.get("schema").and_then(Value::as_str) {
+                excluded.push(checked_url(schema, options)?);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn checked_url(value: &str, options: &DiscoveryOptions) -> Result<Url> {

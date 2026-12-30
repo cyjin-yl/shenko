@@ -467,7 +467,7 @@ shenko compat disable compat.poppy
 公司声明 UCP 时读取同 origin 的 `/.well-known/ucp`，保留来源、时间、摘要和原始声明。
 该 profile 的 `ucp.version` 不是已实现版本时，按 UCP 版本选择读取它以
 `ucp.supported_versions` 声明的同 origin 版本文档：不得重定向，`ucp.version` 须等于
-所选键，且不再含 `supported_versions`；well-known 观察与选定文档的来源都保留。商家不
+所选键，且不再含 `supported_versions`；well-known 原始观察文档（来源、摘要与原始声明）与选定文档都保留。商家不
 提供已实现版本时不把未知版本当作兼容，只保留 well-known 观察，由协商拒绝。
 
 发现请求匿名，不带 Session、token、cookie，不使用环境代理或自动重试。每次连接前检查
