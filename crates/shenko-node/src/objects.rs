@@ -115,10 +115,13 @@ mod tests {
             }
         }
         let digest = Digest::blake3(&tools);
+        conn.execute_batch("CREATE TEMP TABLE frame AS SELECT digest,bytes FROM objects")?;
         for damage in ["x'00'", "zeroblob(64)", "substr(bytes,1,40)"] {
-            conn.execute(&format!("UPDATE objects SET bytes={damage} WHERE digest=?1"), [&digest.0])?;
+            conn.execute(&format!("UPDATE objects SET bytes=(SELECT {damage} FROM frame WHERE digest=?1) WHERE digest=?1"), [&digest.0])?;
             assert!(read(conn, &digest).is_err(), "{damage}");
         }
+        conn.execute("UPDATE objects SET bytes=(SELECT bytes FROM frame WHERE digest=?1) WHERE digest=?1", [&digest.0])?;
+        assert_eq!(read(conn, &digest)?, Some(tools));
         assert_eq!(read(conn, &Digest::blake3(b"absent"))?, None);
         Ok(())
     }

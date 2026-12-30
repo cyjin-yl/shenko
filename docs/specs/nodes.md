@@ -147,7 +147,7 @@ action costs its own new objects, not the whole graph it refers to. A marker is 
 object's arrival position, so marking new objects appends instead of touching one
 random page per object; markers written before storage schema 12 stay in their
 older table and still count. Since storage schema 13 a row holds an object of 1 KiB to
-32 MiB as one zstd frame when that is smaller. This is a storage form only: digests,
+32 MiB as one zstd frame when that saves at least an eighth of it. This is a storage form only: digests,
 lengths, transfers and references name the original bytes, and rows written before stay
 plain. A future object collector must drop the markers of
 whatever it removes. Cached prefix digests and

@@ -612,6 +612,10 @@ impl Node {
             if locked == 0 {
                 tx.execute_batch(NODE_TABLES)?;
             }
+            // Before every later step: the one to schema 10 stores objects.
+            if locked <= 12 {
+                tx.execute_batch(objects::COMPRESSED_OBJECTS_SCHEMA)?;
+            }
             if locked <= 1 {
                 tx.execute_batch(RECEIPT_TABLE)?;
                 set(&tx, "installation", &EntityId::new())?;
@@ -662,9 +666,6 @@ impl Node {
                 tx.execute_batch(control_transport::CONTROL_CLOSURE_ORDER_SCHEMA)?;
                 let last: i64 = tx.query_row("SELECT coalesce(max(rowid),0) FROM objects", [], |row| row.get(0))?;
                 set(&tx, control_transport::LAST_OBJECT_MARKED_BY_DIGEST, &last)?;
-            }
-            if locked <= 12 {
-                tx.execute_batch(objects::COMPRESSED_OBJECTS_SCHEMA)?;
             }
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", STORAGE_SCHEMA)?;
