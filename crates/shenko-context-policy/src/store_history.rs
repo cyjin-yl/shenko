@@ -873,8 +873,9 @@ impl HistorySource for StoreHistory {
         // up every past call again.
         let outcomes: HashMap<u64, Outcome> = {
             let mut index = self.cache.inner.lock();
-            self.advance(&mut index, u64::try_from(last.seq).map_err(storage)?)?;
-            index.calls.range(u64::try_from(from).map_err(storage)?..)
+            let last = u64::try_from(last.seq).map_err(storage)?;
+            self.advance(&mut index, last)?;
+            index.calls.range(u64::try_from(from).map_err(storage)?.min(last)..=last)
                 .filter_map(|(seq, call)| Some((*seq, call.outcome()?))).collect()
         };
         events.into_iter().map(|event| {

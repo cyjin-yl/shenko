@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 // Only these exact, non-unique access paths are local to the reader. SQLite
 // removes IF NOT EXISTS when it records their SQL in sqlite_schema.
-pub(crate) const LOCAL_SEEKS: [&str; 5] = [
+pub(crate) const LOCAL_SEEKS: [&str; 6] = [
     "inbox_authority_bound ON inbox_events(agent_id,event_id)
         WHERE source IS 'commit-authority' AND json_extract(data,'$.payload.kind') IS 'authority.bound'",
     "operations_unresolved ON operations(json_extract(data,'$.contract_ref.plugin_id'),
@@ -20,6 +20,9 @@ pub(crate) const LOCAL_SEEKS: [&str; 5] = [
     "subject_steps_reselected ON subject_steps(step_id)
         WHERE state='retired' AND json_extract(data,'$.retry_reason_ref.codec.name')
             IN ('SubjectInferenceReselection','SubjectContextReselection')",
+    // Retained control debts are a few rows among hundreds of thousands.
+    "inbox_reconciliations ON inbox_events(agent_id)
+        WHERE kind='system_event' AND source='commit-authority-reconciliation'",
 ];
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {

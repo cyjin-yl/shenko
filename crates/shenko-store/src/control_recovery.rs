@@ -618,9 +618,10 @@ impl Store {
     pub fn pending_control_reconciliations(&self, agent_id: EntityId) -> Result<Vec<InboxEvent>> {
         let rows: Vec<(String, String)> = {
             let conn = self.ledger.conn.lock();
-            let mut statement = conn.prepare("SELECT event_id,data FROM inbox_events
-                WHERE agent_id=?1 AND source=?2 AND kind='system_event' ORDER BY rowid")?;
-            statement.query_map(params![agent_id.to_string(), CONTROL_RECONCILIATION_SOURCE],
+            // Literal terms: only they select the index of the retained debts.
+            let mut statement = conn.prepare(&format!("SELECT event_id,data FROM inbox_events INDEXED BY inbox_reconciliations
+                WHERE agent_id=?1 AND kind='system_event' AND source='{CONTROL_RECONCILIATION_SOURCE}' ORDER BY rowid"))?;
+            statement.query_map(params![agent_id.to_string()],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
