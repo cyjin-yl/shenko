@@ -482,9 +482,21 @@ pub struct SubjectContextRef {
     // `null` would read as a changed seal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_revision: Option<u64>,
-    /// 有界历史中依赖的执行键。空集合表示没有依赖，缺字段的旧计划仍校验全局时钟。
+    /// Read from plans that listed every execution their history depends on.
+    /// The list repeated immutable history and grew with it, so new plans
+    /// leave it out; admission takes it from [`HistoryBindings`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_bindings: Option<std::collections::BTreeSet<String>>,
+}
+
+/// Every execution that the history of `scope` up to `leaf` depends on. That
+/// history never changes, so the set belongs to these two coordinates and not
+/// to one plan. It lives as long as the store handle: a handle that has not
+/// projected this history compares the whole execution clock instead.
+pub(crate) struct HistoryBindings {
+    scope: EntityId,
+    leaf: Option<u64>,
+    bindings: std::collections::BTreeSet<String>,
 }
 
 /// The canonical runtime feedback for a rejected control result.
@@ -1028,6 +1040,13 @@ impl Store {
         Self::first_input_through(&conn, branch, source_event_id, i64::MAX)
     }
 
+    /// Keep what a projected history depends on until its plan is admitted.
+    pub fn remember_history_bindings(
+        &self, scope: EntityId, leaf: Option<u64>, bindings: std::collections::BTreeSet<String>,
+    ) {
+        *self.history_bindings.lock() = Some(HistoryBindings { scope, leaf, bindings });
+    }
+
     /// 历史工具返回原始事件 ID，输入投影还会给出收件 ID。两者都必须在
     /// 本次封存的分支前缀中存在，不能借此重新投递输入或引用分叉后的事件。
     pub fn obligation_origin_in_history(&self, source: &SubjectContextRef, id: EntityId)
@@ -1249,10 +1268,15 @@ impl Store {
         match context.execution_revision {
             Some(revision) => {
                 let (current, changed) = self.context_execution_changes_tx(tx, Some(revision))?;
-                let stale = match &context.execution_bindings {
+                let projected = self.history_bindings.lock();
+                let bindings = context.execution_bindings.as_ref().or_else(|| projected.as_ref()
+                    .filter(|history| (history.scope, history.leaf) == (context.scope_id, context.leaf_seq))
+                    .map(|history| &history.bindings));
+                let stale = match bindings {
                     Some(bindings) => changed.iter().any(|id| bindings.contains(id)),
                     None => current != revision,
                 };
+                drop(projected);
                 if stale {
                     return Err(ShenkoError::ResnapshotRequired {
                         reason: format!("S0 execution facts changed since projection ({revision} to {current})"),

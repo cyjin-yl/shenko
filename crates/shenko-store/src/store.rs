@@ -80,6 +80,8 @@ pub struct Store {
     /// Set on a read view: the ledger that takes local rows found by its reads.
     pub(crate) writer: Option<std::sync::Weak<Ledger>>,
     pub(crate) fork_bounds: Mutex<std::collections::HashMap<EntityId, crate::subject_branches::ForkBounds>>,
+    /// What the latest projected history depends on.
+    pub(crate) history_bindings: Mutex<Option<crate::raw_session::HistoryBindings>>,
 }
 
 /// Acquire before any enclosing installation/Node/SQLite reservation, and
@@ -291,6 +293,7 @@ impl Store {
             reasoning_memo: Arc::default(),
             section_index: Arc::default(),
             fork_bounds: Mutex::new(Default::default()),
+            history_bindings: Mutex::new(None),
         };
         // Explicit migration of the sealed publication targets. It never
         // aborts the open: a record that cannot be converted stays
@@ -333,6 +336,7 @@ impl Store {
             reasoning_memo: Arc::clone(&self.reasoning_memo),
             section_index: Arc::clone(&self.section_index),
             fork_bounds: Mutex::new(Default::default()),
+            history_bindings: Mutex::new(None),
         }))
     }
 

@@ -3062,24 +3062,29 @@ async fn unrelated_execution_writes_allow_projection_and_s0() -> anyhow::Result<
 }
 
 #[test]
-fn newly_bound_intent_and_legacy_watermark_reject_stale_s0() -> anyhow::Result<()> {
-    let (_dir, store, agent) = fixture();
+fn newly_bound_intent_and_unprojected_history_reject_stale_s0() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
     let mut subject = state(store.clone(), agent)?;
     let intent = EntityId::new();
     store.append_subject_raw_fact(&subject.head, EntityId::new(), "tool_call", &serde_json::json!({
         "v":1, "call_id":"provider-id", "intent_id":intent, "tool":"fixture"
     }))?;
     let step = sealed_preparing_step(&mut subject, &[], false);
-    let mut legacy = super::frozen_input(&store, &step)?;
-    assert_eq!(legacy.context.source.execution_bindings.take(), Some([intent.to_string()].into()));
-    let mut old_step = step.clone();
-    old_step.input_plan_ref = Some(super::seal_step_object(&store, step.step_no,
-        &serde_json::to_vec(&legacy)?, "application/json", "input_plans", "subject_step_input", 14)?);
-    // 只有水位线的旧计划仍必须拒绝无关的执行写入。
+    // The plan names its history and leaves out what that history depends on.
+    let sealed = super::frozen_input(&store, &step)?;
+    assert_eq!(sealed.context.source.execution_bindings, None);
+    let mut listed = sealed;
+    listed.context.source.execution_bindings = Some([intent.to_string()].into());
+    let mut listed_step = step.clone();
+    listed_step.input_plan_ref = Some(super::seal_step_object(&store, step.step_no,
+        &serde_json::to_vec(&listed)?, "application/json", "input_plans", "subject_step_input", 14)?);
     let mut batch = shenko_types::store::WriteBatch::new();
     batch.operation_upserts.push(fixture_operation_record(&store, EntityId::new(), subject.head.committed_at)?);
     store.commit(batch)?;
-    assert!(matches!(store.upsert_step(&old_step, &subject.head, RecordRevision(0)),
+    // A handle that has not projected this history refuses any execution
+    // write; a plan that still lists its dependencies needs no memory.
+    let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
+    assert!(matches!(reopened.upsert_step(&step, &subject.head, RecordRevision(0)),
         Err(ShenkoError::ResnapshotRequired { reason }) if reason.contains("execution facts")));
     // 首次写入的新操作通过 task_id 命中已投影的意图，operation_id 和提供者 ID 均不同。
     let mut operation = fixture_operation_record(&store, EntityId::new(), subject.head.committed_at)?;
@@ -3087,8 +3092,10 @@ fn newly_bound_intent_and_legacy_watermark_reject_stale_s0() -> anyhow::Result<(
     let mut batch = shenko_types::store::WriteBatch::new();
     batch.operation_upserts.push(operation);
     store.commit(batch)?;
-    assert!(matches!(store.upsert_step(&step, &subject.head, RecordRevision(0)),
-        Err(ShenkoError::ResnapshotRequired { reason }) if reason.contains("execution facts")));
+    for step in [&step, &listed_step] {
+        assert!(matches!(store.upsert_step(step, &subject.head, RecordRevision(0)),
+            Err(ShenkoError::ResnapshotRequired { reason }) if reason.contains("execution facts")));
+    }
     Ok(())
 }
 
@@ -3288,7 +3295,6 @@ fn legacy_plan_without_watermark_keeps_the_global_equation() {
     // Downgrade the sealed plan to the legacy shape: no execution watermark.
     let mut legacy = serde_json::to_value(super::frozen_input(&store, &step).unwrap()).unwrap();
     legacy["context"].as_object_mut().unwrap().remove("obligation_frontier_digest");
-    legacy["context"]["source"].as_object_mut().unwrap().remove("execution_bindings");
     legacy["context"]["source"]
         .as_object_mut()
         .unwrap()
@@ -4948,7 +4954,6 @@ fn correction_capacity_waits_cancels_reopens_and_never_seals_an_oversized_tail()
         let mut legacy_parent = serde_json::to_value(&parent)?;
         legacy_parent["context"].as_object_mut().unwrap().remove("obligation_frontier_digest");
         legacy_parent["context"]["source"].as_object_mut().unwrap().remove("execution_revision");
-        legacy_parent["context"]["source"].as_object_mut().unwrap().remove("execution_bindings");
         legacy_parent["context"]["payload_layout"].as_object_mut().unwrap().remove("fresh_input_tokens");
         legacy_parent["context"]["capabilities"]["max_context_tokens"] =
             serde_json::json!(advertised_for(legacy_limit, 64));
