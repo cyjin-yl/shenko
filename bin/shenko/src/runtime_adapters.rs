@@ -27,7 +27,8 @@ pub(super) async fn install(
             .map_err(|error| anyhow::anyhow!(error))?;
         let adapters = shenko_channel_adapters::register_adapters(
             channel_registry,
-            file.into_deps(data_dir.to_path_buf()),
+            file.into_deps(data_dir.to_path_buf())
+                .with_outbound_lookup(store.outbound_lookup_for(agent_id)),
         )
         .map_err(|error| anyhow::anyhow!(error))?;
         for observation in adapters.observations() {

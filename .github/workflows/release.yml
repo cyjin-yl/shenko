@@ -174,7 +174,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version-file: .node-version
 
       - name: Build the pinned shell module
         run: |

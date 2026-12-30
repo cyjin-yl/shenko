@@ -84,9 +84,11 @@ impl Card {
         while let Some(line) = lines.next() {
             let edge = first || lines.peek().is_none();
             first = false;
+            // 失败结果的末行是诊断尾巴：先保留它，再做去重。
+            let last = failed && lines.peek().is_none();
             // 普通行再看一次，以识别恰好由同一行重复带来的标识符。
             let new = seen.insert(line);
-            if !new && !ordinary.remove(line) {
+            if !last && !new && !ordinary.remove(line) {
                 continue;
             }
             if seen.len() > 16_384 {
