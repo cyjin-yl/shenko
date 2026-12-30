@@ -1242,6 +1242,8 @@ S1 的行 schema / codec 8 按此收窄六张表（`control_transition.rs` 的 `
 
 schema / codec 9 再收窄四张随步数一直增长的表：`subject_steps` 只读本步；`subject_raw_inputs` 只读本步送入的输入；`subject_input_retirements` 只读本步的计划是否已退役；`subject_event_dispositions` 只读本步处置的事件在各分支上的处置。S1 对其他步骤只用到编号、分支和序号，写下后不再改变；本分支的新步骤由 head 行拦住。决定里引用的更早输入在冻结历史内查找，新的关联只会排在末尾之后。因此一次提交的开销不再随历史增长。schema 8 仍可读取。
 
+schema / codec 10 把 `inbox_events` 收窄到本步处置的事件。schema 9 仍冻结全部 `authority.bound` 事件，而主体每次启动都会增加一条；一个长期运行的安装已有 3260 条，每次提交都重读。换绑时 head 行与 `subject_authority_bindings` 必然改变，两者继续围栏本步。schema 9 仍可读取。
+
 ## 实现记录：S0→S1 并发已决对账案例处理（2026-12-20）
 
 遵循 X11，存储层（`Store::commit_step_and_advance_head` 与 `acknowledge_unknown_effect`）继续严格拒绝任何直接携带已决（`resolved` 或 `acknowledged_unknown`）对账案例的 `unknown_acknowledgements` 提交（返回 `conflict: reconciliation case is already decided`），绝不将 `resolved` 降级为 `acknowledged_unknown`。当某案例在 S0 封印时处于未决状态，但在该步 S1 提交前已由确定 E1 证据或先前提交决定时，主体运行时先做协议校验（包括拒绝同一步对同一 `case_id` 的重复 `reconcile` 控制），随后在 S1 组装阶段及一次有界并发冲突重试中跳过该过期确认并保留原 `decision.output` 不可变；原生工具回执明确写入 `status: "already_decided"` 与当前权威状态（非错误、非未完成调用），并在提交后写入 `reconciliation_acknowledgement_superseded` 运行时记录，使同一步其余动作正常推进。这些实现记录不改变上方迁移保存的合同原文。

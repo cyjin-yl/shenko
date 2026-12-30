@@ -8718,6 +8718,7 @@ fn s1_prepare_releases_the_installation_permit_across_cas_sealing() -> Result<()
         let n = seals.clone();
         let writer = store.clone();
         let db = dir.join("shenko.db");
+        let other = Store::open(db.clone(), dir.join("cas")).unwrap();
         let domain = InstallationDomain::for_store(&db, &dir.join("cas")).unwrap().unwrap();
         shenko_store::test_support::set_cas_seal_hook(Some(Arc::new(move |codec| {
             if codec != "store-s1-transition" { return; }
@@ -8726,7 +8727,9 @@ fn s1_prepare_releases_the_installation_permit_across_cas_sealing() -> Result<()
             assert!(domain.try_acquire().unwrap().is_some(), "renewal starved at S1 seal");
             match ordinal {
                 0 => { writer.commit(WriteBatch::new()).expect("ordinary writer blocked"); },
-                1 => assert!(try_insert_inbox_bound_row(&db, agent, "racing-external-seal-writer")),
+                1 => { other.commit(WriteBatch::new()).expect("another handle blocked"); },
+                // Leaves nothing that the step reads or writes.
+                2 => assert!(try_insert_inbox_bound_row(&db, agent, "racing-external-seal-writer")),
                 _ => {}
             }
         })));
@@ -8737,7 +8740,7 @@ fn s1_prepare_releases_the_installation_permit_across_cas_sealing() -> Result<()
     });
     let seals = result.recv_timeout(Duration::from_secs(15))
         .context("S1 did not complete after the seal: installation/Store lock order")??;
-    assert_eq!(seals, 3, "both racing writers must invalidate the frozen transition");
+    assert_eq!(seals, 3, "both racing commits must invalidate the frozen transition, and an unrelated row must not");
     assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1);
     let reopened = Store::open(fixture.dir.join("shenko.db"), fixture.dir.join("cas"))?;
     assert_eq!(reopened.load_subject(agent)?.0.committed_step_no, 1);
