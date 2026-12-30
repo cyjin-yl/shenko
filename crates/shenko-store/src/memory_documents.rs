@@ -1457,53 +1457,60 @@ impl Store {
         }
     }
 
-    /// Record one migration journal row. The journal is idempotent per entry
+    /// Record migration journal rows, all or none. The journal is idempotent per entry
     /// id and is only ever written after a real publish or a real failure,
     /// so a retry never double-counts or rewrites history.
-    pub fn record_memory_document_migration(
+    pub fn record_memory_document_migrations(
         &self,
-        update: &MemoryDocumentMigrationUpdate,
+        updates: &[MemoryDocumentMigrationUpdate],
     ) -> Result<(), ShenkoError> {
-        if !matches!(update.state.as_str(), "migrated" | "failed" | "skipped") {
-            return Err(ShenkoError::conflict(format!(
-                "unknown memory document migration state: {}",
-                update.state
-            )));
+        for update in updates {
+            if !matches!(update.state.as_str(), "migrated" | "failed" | "skipped") {
+                return Err(ShenkoError::conflict(format!(
+                    "unknown memory document migration state: {}",
+                    update.state
+                )));
+            }
+            if let Some(digest) = &update.digest {
+                validate_digest(digest)?;
+            }
         }
-        if let Some(digest) = &update.digest {
-            validate_digest(digest)?;
+        if updates.is_empty() {
+            return Ok(());
         }
         self.ledger.with_mutation(|| {
             let mut conn = self.ledger.conn.lock();
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
-            if let Some(commit) = &update.commit {
-                // The entry names the page that holds its text.
+            for update in updates {
+                if let Some(commit) = &update.commit {
+                    // The entry names the page that holds its text.
+                    tx.execute(
+                        "UPDATE memory_entries SET git_commit=?2, git_path=?3 WHERE entry_id=?1",
+                        params![update.entry_id.to_string(), commit, update.path],
+                    ).map_err(db)?;
+                }
                 tx.execute(
-                    "UPDATE memory_entries SET git_commit=?2, git_path=?3 WHERE entry_id=?1",
-                    params![update.entry_id.to_string(), commit, update.path],
+                    "INSERT INTO memory_document_migrations
+                        (entry_id, agent_id, state, document_id, path, digest, reason, attempts,
+                         updated_at_ms)
+                     VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8)
+                     ON CONFLICT(entry_id) DO UPDATE SET state=excluded.state,
+                        document_id=excluded.document_id, path=excluded.path,
+                        digest=excluded.digest, reason=excluded.reason,
+                        attempts=memory_document_migrations.attempts+1,
+                        updated_at_ms=excluded.updated_at_ms",
+                    params![
+                        update.entry_id.to_string(),
+                        update.agent_id.to_string(),
+                        update.state,
+                        update.document_id.map(|id| id.to_string()),
+                        update.path,
+                        update.digest,
+                        update.reason,
+                        now_ms(),
+                    ],
                 ).map_err(db)?;
             }
-            tx.execute(
-                "INSERT INTO memory_document_migrations
-                    (entry_id, agent_id, state, document_id, path, digest, reason, attempts,
-                     updated_at_ms)
-                 VALUES(?1,?2,?3,?4,?5,?6,?7,1,?8)
-                 ON CONFLICT(entry_id) DO UPDATE SET state=excluded.state,
-                    document_id=excluded.document_id, path=excluded.path,
-                    digest=excluded.digest, reason=excluded.reason,
-                    attempts=memory_document_migrations.attempts+1,
-                    updated_at_ms=excluded.updated_at_ms",
-                params![
-                    update.entry_id.to_string(),
-                    update.agent_id.to_string(),
-                    update.state,
-                    update.document_id.map(|id| id.to_string()),
-                    update.path,
-                    update.digest,
-                    update.reason,
-                    now_ms(),
-                ],
-            ).map_err(db)?;
             tx.commit().map_err(db)?;
             Ok(())
         }, storage_failure)

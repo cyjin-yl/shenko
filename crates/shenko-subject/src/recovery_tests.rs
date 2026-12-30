@@ -12751,6 +12751,59 @@ async fn duplicate_reconcile_control_for_one_case_is_rejected_even_if_resolved()
     );
 }
 
+/// Somebody else always writes while a step is sealed on a slow disk. Rows the
+/// step never read must not make it start over until it gives up.
+#[tokio::test]
+async fn a_step_commits_while_others_keep_writing() {
+    use shenko_types::authority::{CommitAdmission, CommitAuthorityGrant, CommitAuthorityGuard, CommitAuthorityProvider, CommitAuthorityStamp};
+    use shenko_types::{error::ShenkoError, object::Digest};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Guard(CommitAuthorityStamp);
+    impl CommitAuthorityGuard for Guard {
+        fn stamp(&self) -> Option<&CommitAuthorityStamp> { Some(&self.0) }
+    }
+    /// The step takes its authority again right after each seal.
+    struct Busy { stamp: CommitAuthorityStamp, store: Arc<Store>, writes: AtomicUsize }
+    impl CommitAuthorityProvider for Busy {
+        fn source_id(&self) -> &str { &self.stamp.source_id }
+        fn prepare(&self, _: &CommitAdmission) -> Result<Option<CommitAuthorityGrant>, ShenkoError> { Ok(None) }
+        fn acquire(&self, _: Option<&CommitAuthorityGrant>) -> Result<Box<dyn CommitAuthorityGuard>, ShenkoError> {
+            self.writes.fetch_add(1, Ordering::AcqRel);
+            self.store.record_memory_document_migrations(&[shenko_store::MemoryDocumentMigrationUpdate {
+                entry_id: EntityId::new(), agent_id: self.stamp.subject_id, state: "skipped".into(), ..Default::default()
+            }])?;
+            Ok(Box::new(Guard(self.stamp.clone())))
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let busy = Arc::new(Busy {
+        stamp: CommitAuthorityStamp {
+            source_id: "fixture.busy".into(), holder_id: EntityId::new(), subject_id: agent,
+            branch_id: subject.head.branch_id.clone(), revision: Digest::blake3(b"fixture.busy"),
+        },
+        store: store.clone(), writes: AtomicUsize::new(0),
+    });
+    store.attach_commit_authority(busy.clone()).unwrap();
+    store.activate_runtime_authority(&subject.head).unwrap();
+    (subject.head, subject.step) = store.load_subject(agent).unwrap();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let seq = subject.step.step_no;
+    execute_step(seq, &[], &mut subject, &cancelled).await.unwrap();
+    let body = chat_body("still here", &[]);
+    record_result_with_response(&store, &mut subject, "still here", &body);
+
+    let before = busy.writes.load(Ordering::Acquire);
+    let open = tokio_util::sync::CancellationToken::new();
+    let committed = execute_step(seq, &[], &mut subject, &open).await;
+    assert!(busy.writes.load(Ordering::Acquire) > before);
+    assert!(committed.expect("unrelated writes must not refuse the step").is_some());
+    assert_eq!(subject.step.step_no, seq + 1);
+}
+
 #[tokio::test]
 async fn authority_ungranted_toctou_between_prepare_and_apply_retries_cleanly() {
     use shenko_types::{

@@ -722,23 +722,23 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
     let old = format!("legacy/entries/{}.md", moved.entry_id);
     fixture.publish_change("create", vec![Fixture::content(&old, "以前单独一个文件的事")])?;
     let held = fixture.store.memory_document_at_path(agent, &old)?.context("the old file")?;
-    fixture.store.record_memory_document_migration(&shenko_store::MemoryDocumentMigrationUpdate {
+    fixture.store.record_memory_document_migrations(&[shenko_store::MemoryDocumentMigrationUpdate {
         entry_id: moved.entry_id,
         agent_id: agent,
         state: "migrated".into(),
         document_id: Some(held.document_id),
         path: Some(old.clone()),
         ..Default::default()
-    })?;
+    }])?;
     // Before the move, the note and its file are found once, a forgotten one never.
     let mut gone = MemoryEntry::new(agent, "忘掉的蓝色风铃");
     let old = format!("legacy/entries/{}.md", gone.entry_id);
     fixture.publish_change("create", vec![Fixture::content(&old, "---\nid: x\n---\n忘掉的蓝色风铃")])?;
     let held = fixture.store.memory_document_at_path(agent, &old)?.context("the forgotten file")?;
-    fixture.store.record_memory_document_migration(&shenko_store::MemoryDocumentMigrationUpdate {
+    fixture.store.record_memory_document_migrations(&[shenko_store::MemoryDocumentMigrationUpdate {
         entry_id: gone.entry_id, agent_id: agent, state: "migrated".into(),
         document_id: Some(held.document_id), path: Some(old), ..Default::default()
-    })?;
+    }])?;
     gone.deleted = true;
     fixture.store.insert_memory_entry(&gone)?;
     assert_eq!(fixture.search("单独一个文件")?.iter().filter(|hit| hit.section.text.contains("单独一个文件")).count(), 1);
@@ -898,14 +898,14 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
     let held = fixture.store.memory_document_at_path(agent, &old)?.context("the rewritten file")?;
     own.deleted = true;
     fixture.store.insert_memory_entry(&own)?;
-    fixture.store.record_memory_document_migration(&shenko_store::MemoryDocumentMigrationUpdate {
+    fixture.store.record_memory_document_migrations(&[shenko_store::MemoryDocumentMigrationUpdate {
         entry_id: own.entry_id,
         agent_id: agent,
         state: "migrated".into(),
         document_id: Some(held.document_id),
         path: Some(old),
         ..Default::default()
-    })?;
+    }])?;
     // While its bytes are missing it waits alone; the others still move.
     let lost = bytes_of(held.digest)?;
     let kept = std::fs::read(&lost)?;

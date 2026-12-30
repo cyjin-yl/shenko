@@ -363,7 +363,50 @@ impl RowTransition {
             subject_id: Some(self.original_head.agent_id), action_id: Some(self.action_id),
             ..Default::default()
         });
-        let _preconditions = crate::timing::Phase::new("materialize.preconditions");
+        let mut direct_head = self.check_predecessor(tx)?;
+        let _writes = crate::timing::Phase::new("materialize.writes");
+        tx.execute_batch("PRAGMA defer_foreign_keys=ON")
+            .map_err(storage_error)?;
+        let physical = physical::Observer::start(tx, BTreeMap::new(), BTreeSet::new(), false);
+        for table in &self.tables {
+            apply_table(tx, table, sequence)?;
+        }
+        let mut physical = physical.finish();
+        if let Some(error) = physical.refusal.take() { return Err(error); }
+        drop(_writes);
+        let _postconditions = crate::timing::Phase::new("materialize.postconditions");
+        for table in &self.tables {
+            if self.followed_head(table) {
+                if direct_head.take() != Some(current_image(tx, table, self.schema_version)?) {
+                    return Err(invalid("native action changed the live subject head"));
+                }
+                continue;
+            }
+            let mut expected = table.before.clone();
+            for change in &table.changes {
+                if let Some(after) = &change.after {
+                    expected.rows.insert(change.key.clone(), after.clone());
+                } else {
+                    expected.rows.remove(&change.key);
+                }
+            }
+            // The precondition proved the range of an untouched table already.
+            let range_differs = match &table.read_range {
+                Some(range) if !physical.tables.contains(&expected.table.name) => range.after != range.before,
+                Some(range) => read_range_digest(tx, &expected.table, range.scope.as_ref())? != range.after,
+                None => false,
+            };
+            if current_image(tx, table, self.schema_version)? != expected || range_differs {
+                return Err(invalid(format!("applied writes differ from frozen result for {}", expected.table.name)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Does every row and range this transition was computed from still stand?
+    /// Returns the live subject head when the transition only followed it.
+    fn check_predecessor(&self, tx: &Transaction<'_>) -> Result<Option<Image>, ShenkoError> {
+        let _phase = crate::timing::Phase::new("materialize.preconditions");
         self.validate_capture_shape()?;
         if matches!(self.schema_version, NATIVE_SUBJECT_READ_SCHEMA | NATIVE_OPERATION_READ_SCHEMA
             | NATIVE_ANCESTRY_READ_SCHEMA | NATIVE_DIRECT_COMPLETION_READ_SCHEMA) {
@@ -420,44 +463,7 @@ impl RowTransition {
                 return Err(conflict(format!("read range differs for {}", table.before.table.name)));
             }
         }
-        drop(_preconditions);
-        let _writes = crate::timing::Phase::new("materialize.writes");
-        tx.execute_batch("PRAGMA defer_foreign_keys=ON")
-            .map_err(storage_error)?;
-        let physical = physical::Observer::start(tx, BTreeMap::new(), BTreeSet::new(), false);
-        for table in &self.tables {
-            apply_table(tx, table, sequence)?;
-        }
-        let mut physical = physical.finish();
-        if let Some(error) = physical.refusal.take() { return Err(error); }
-        drop(_writes);
-        let _postconditions = crate::timing::Phase::new("materialize.postconditions");
-        for table in &self.tables {
-            if self.followed_head(table) {
-                if direct_head.take() != Some(current_image(tx, table, self.schema_version)?) {
-                    return Err(invalid("native action changed the live subject head"));
-                }
-                continue;
-            }
-            let mut expected = table.before.clone();
-            for change in &table.changes {
-                if let Some(after) = &change.after {
-                    expected.rows.insert(change.key.clone(), after.clone());
-                } else {
-                    expected.rows.remove(&change.key);
-                }
-            }
-            // The precondition proved the range of an untouched table already.
-            let range_differs = match &table.read_range {
-                Some(range) if !physical.tables.contains(&expected.table.name) => range.after != range.before,
-                Some(range) => read_range_digest(tx, &expected.table, range.scope.as_ref())? != range.after,
-                None => false,
-            };
-            if current_image(tx, table, self.schema_version)? != expected || range_differs {
-                return Err(invalid(format!("applied writes differ from frozen result for {}", expected.table.name)));
-            }
-        }
-        Ok(())
+        Ok(direct_head)
     }
 
     /// Bind the frozen rows to the public S1 identities, independently of the
@@ -1178,7 +1184,7 @@ fn read_data_version(conn: &Connection) -> Result<i64, ShenkoError> {
 /// Compared on the *same writer connection*, inside each IMMEDIATE transaction.
 /// External commits move data_version; writes through this connection move
 /// total_changes. Track schema_version too: same-connection DDL need not change
-/// any rows. Rolled-back or unrelated activity may conservatively demand a retry.
+/// any rows. A difference only says that somebody wrote.
 #[derive(PartialEq)]
 struct S1SealWitness { data_version: i64, total_changes: u64, schema_version: i64 }
 
@@ -1981,7 +1987,23 @@ impl Store {
                 let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
                 authority.check(&tx, self.capabilities.incarnation, Some(head.agent_id))?;
                 if let Some(prepared) = prepared_transition_at(&tx, action_id, &input_digest)? { return Ok(Some((prepared, false))); }
-                if S1SealWitness::read(&tx)? != witness { return Ok(None); }
+                let now = S1SealWitness::read(&tx)?;
+                if now != witness {
+                    // Somebody wrote while the plan was sealed. On a slow disk
+                    // somebody always does, so only what the plan was computed
+                    // from decides: the rows and ranges its application checks
+                    // again, and the commit number it was given.
+                    let mut still = now.schema_version == witness.schema_version
+                        && self.ledger.allocate_seq(&tx)? == result_commit.seq;
+                    if still {
+                        still = match transition.check_predecessor(&tx) {
+                            Ok(_) => true,
+                            Err(ShenkoError::Conflict(_)) => false,
+                            Err(error) => return Err(error),
+                        };
+                    }
+                    if !still { return Ok(None); }
+                }
                 let admission = CommitAdmission { schema_version:1, subject_id:head.agent_id, branch_id:head.branch_id.clone(),
                     conflict_key:position.key.clone(), conflict_aliases:position.aliases.clone(), required_unconsumed:position.reads.clone(),
                     action_id, expected_parent:Some(head.committed_at), expected_head_revision:Some(head.record_revision),
