@@ -408,6 +408,20 @@ async fn unknown_dispatch_recovery_keeps_capacity_and_original_evidence() {
                 .len(),
             1
         );
+        // The step is planned anew; its old request stays a debt of a restart
+        // until the engine was seen to have ended it. The outcome never changes.
+        store.reselect_inference_input(&subject.head, &subject.step,
+            shenko_store::subject_request::InferenceReselection::Interrupted("test")).unwrap();
+        let charged = || {
+            let (_broker, handle) = broker();
+            super::super::restore_inference_accounting(&store, agent, &handle).unwrap();
+            handle.active_count()
+        };
+        assert_eq!((store.retired_inference_debts(agent).unwrap().len(), charged()), (1, 1));
+        store.record_ended_inferences(&[(attempt.request_id, vec!["idle".into()])]).unwrap();
+        assert_eq!((store.retired_inference_debts(agent).unwrap().len(), charged()), (0, 0));
+        let unknown = store.subject_request_attempt(attempt.request_id).unwrap().unwrap();
+        assert_eq!(serde_json::to_value(unknown).unwrap(), serde_json::to_value(retained).unwrap());
     }
 }
 

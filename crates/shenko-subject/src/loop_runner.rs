@@ -738,6 +738,7 @@ fn validate_resume(
 pub fn restore_inference_accounting(store: &Arc<shenko_store::Store>, agent_id: EntityId,
     broker: &shenko_broker::broker::BrokerHandle) -> Result<(), ShenkoError>
 {
+    let _phase = shenko_store::timing::Phase::new("start.request_accounting");
     let (_, step) = store.load_subject(agent_id)?;
     let current = store.subject_request_attempts_for_step(agent_id, step.step_id)?;
     let retired = store.retired_inference_debts(agent_id)?;
