@@ -807,3 +807,185 @@ fn dispatched_blocked_subject_intent_preserves_evidence_through_archive() -> Res
     assert_eq!(mig_attempted[0].result_ref.as_deref(), Some("resource-share refused: capacity locked"));
     Ok(())
 }
+
+#[test]
+fn upgraded_receiver_with_legacy_subject_intent_baseline_accepts_peer_continuation() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let source = Store::open(root.join("source.db"), root.join("source-cas"))?;
+    let agent = EntityId::new();
+    let branch = shenko_types::ids::BranchId::new();
+    let step = EntityId::new();
+    let ready_id = EntityId::new();
+    let refused_id = EntityId::new();
+    let payload = serde_json::json!({"op":"set_target","target":0.5}).to_string();
+    let step_rec = shenko_types::subject::SubjectStep {
+        step_id: step,
+        branch_id: branch.clone(),
+        step_no: 1,
+        expected_parent_commit: shenko_types::commit::CommitRef::new(source.ledger.ledger_id(), LedgerSeq(0)),
+        controller_epoch: shenko_types::ids::ControllerEpoch(1),
+        software_generation: shenko_types::ids::RuntimeGeneration::new("test"),
+        state: SubjectStepState::Committed,
+        input_plan_ref: None,
+        context_revision: None,
+        active_request_id: None,
+        active_attempt_id: None,
+        model_result_ref: None,
+        model_outcome_ref: None,
+        decision_ref: None,
+        commit_ref: None,
+        retry_reason_ref: None,
+        record_revision: shenko_types::ids::RecordRevision(1),
+        created_by_step_id: None,
+    };
+    let step_json = serde_json::to_string(&step_rec)?;
+    let dec_obj = source.cas.seal_object(b"{}", "application/json", "test", "raw", 1)?.object;
+    let dec = serde_json::to_string(&dec_obj)?;
+    {
+        let conn = source.ledger.conn.lock();
+        conn.execute(
+            "INSERT INTO subject_steps (step_id,branch_id,step_no,state,record_revision,data,updated_commit_seq,created_at)
+             VALUES (?1,?2,1,'committed',1,?3,1,'2026-12-30T00:00:00Z')",
+            rusqlite::params![step.to_string(), branch.0.to_string(), step_json],
+        )?;
+        conn.execute(
+            "INSERT INTO subject_intents (intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,revision,created_seq,updated_seq,result_ref,dispatch_attempted)
+             VALUES (?1,?2,?3,'policy',?4,?5,?6,'ready',1,1,1,NULL,0)",
+            rusqlite::params![ready_id.to_string(), step.to_string(), agent.to_string(), crate::intents::RESOURCE_SHARE_CONTRACT, payload, dec],
+        )?;
+        conn.execute(
+            "INSERT INTO subject_intents (intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,revision,created_seq,updated_seq,result_ref,dispatch_attempted)
+             VALUES (?1,?2,?3,'policy',?4,?5,?6,'blocked',1,2,2,'resource-share refused: capacity locked',1)",
+            rusqlite::params![refused_id.to_string(), step.to_string(), agent.to_string(), crate::intents::RESOURCE_SHARE_CONTRACT, payload, dec],
+        )?;
+    }
+
+    // Receiver initially imports the source's rows, then we simulate a pre-#248
+    // database on disk: no `dispatch_attempted` column and 12-column JSON in
+    // `cognition_baselines`.
+    let receiver_db = root.join("receiver.db");
+    let receiver_cas = root.join("receiver-cas");
+    let initial_export = source.export_cognition(&Default::default())?;
+    let mut initial_bytes = Vec::new();
+    initial_export.write_archive(&mut initial_bytes)?;
+    {
+        let receiver = Store::open(receiver_db.clone(), receiver_cas.clone())?;
+        let report = receiver.import_cognition_archive(&initial_bytes[..], &CognitionImportOptions::default())?;
+        assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+    }
+    {
+        let conn = rusqlite::Connection::open(&receiver_db)?;
+        conn.execute_batch(
+            "CREATE TABLE subject_intents_pre248 (
+                intent_id TEXT PRIMARY KEY, step_id TEXT NOT NULL, agent_id TEXT NOT NULL,
+                kind TEXT NOT NULL, contract TEXT NOT NULL, payload TEXT NOT NULL,
+                decision_ref TEXT NOT NULL, state TEXT NOT NULL, owner TEXT,
+                revision INTEGER NOT NULL, created_seq INTEGER NOT NULL,
+                updated_seq INTEGER NOT NULL, result_ref TEXT
+            );
+            INSERT INTO subject_intents_pre248
+                (intent_id, step_id, agent_id, kind, contract, payload, decision_ref, state, owner, revision, created_seq, updated_seq, result_ref)
+            SELECT intent_id, step_id, agent_id, kind, contract, payload, decision_ref, state, owner, revision, created_seq, updated_seq, result_ref
+              FROM subject_intents;
+            DROP TABLE subject_intents;
+            ALTER TABLE subject_intents_pre248 RENAME TO subject_intents;",
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT peer_id, entity_key, row_values FROM cognition_baselines WHERE table_name = 'subject_intents'",
+        )?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        drop(stmt);
+        assert_eq!(rows.len(), 2);
+        for (peer_id, entity_key, raw) in rows {
+            let mut vals: Vec<(String, Option<String>)> = serde_json::from_str(&raw)?;
+            vals.retain(|(name, _)| name != "dispatch_attempted");
+            assert_eq!(vals.len(), 12);
+            conn.execute(
+                "UPDATE cognition_baselines SET row_values = ?1 WHERE peer_id = ?2 AND table_name = 'subject_intents' AND entity_key = ?3",
+                rusqlite::params![serde_json::to_string(&vals)?, peer_id, entity_key],
+            )?;
+        }
+    }
+
+    // 1. Reopening migrates both `subject_intents` and `cognition_baselines` to 13 columns.
+    let receiver = Store::open(receiver_db, receiver_cas)?;
+    {
+        let conn = receiver.ledger.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT entity_key, row_values FROM cognition_baselines WHERE table_name = 'subject_intents'",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), 2);
+        for (key, raw) in rows {
+            let vals: Vec<(String, Option<String>)> = serde_json::from_str(&raw)?;
+            assert_eq!(vals.len(), 13, "baseline {key} should be migrated to 13 columns");
+            let ev = vals.iter().find(|(k, _)| k == "dispatch_attempted").and_then(|(_, v)| v.as_deref());
+            if key == refused_id.to_string() {
+                assert_eq!(ev, Some("1"));
+            } else {
+                assert_eq!(ev, Some("0"));
+            }
+        }
+    }
+
+    // 2. Source advances `ready_id` to dispatched-refused and exports schema 18.
+    //    Upgraded receiver accepts the continuation cleanly with zero conflicts.
+    {
+        let conn = source.ledger.conn.lock();
+        conn.execute(
+            "UPDATE subject_intents
+                SET state = 'blocked', revision = 2, updated_seq = 3,
+                    result_ref = 'resource-share refused: broker busy', dispatch_attempted = 1
+              WHERE intent_id = ?1",
+            rusqlite::params![ready_id.to_string()],
+        )?;
+    }
+    let next_export = source.export_cognition(&Default::default())?;
+    let mut next_bytes = Vec::new();
+    next_export.write_archive(&mut next_bytes)?;
+    let report = receiver.import_cognition_archive(&next_bytes[..], &CognitionImportOptions::default())?;
+    assert!(report.conflicts.is_empty(), "expected clean continuation, got {:?}", report.conflicts);
+    assert_eq!(report.updated, 1);
+    assert_eq!(receiver.attempted_but_blocked_subject_intents(agent, &branch, 16)?.len(), 2);
+
+    // 3. Even if a legacy 12-column baseline is read directly without migration,
+    //    `read_baseline` normalizes it and accepts a subsequent peer continuation.
+    {
+        let conn = receiver.ledger.conn.lock();
+        let raw: String = conn.query_row(
+            "SELECT row_values FROM cognition_baselines WHERE table_name = 'subject_intents' AND entity_key = ?1",
+            rusqlite::params![refused_id.to_string()],
+            |row| row.get(0),
+        )?;
+        let mut vals: Vec<(String, Option<String>)> = serde_json::from_str(&raw)?;
+        vals.retain(|(name, _)| name != "dispatch_attempted");
+        assert_eq!(vals.len(), 12);
+        conn.execute(
+            "UPDATE cognition_baselines SET row_values = ?1 WHERE table_name = 'subject_intents' AND entity_key = ?2",
+            rusqlite::params![serde_json::to_string(&vals)?, refused_id.to_string()],
+        )?;
+    }
+    {
+        let conn = source.ledger.conn.lock();
+        conn.execute(
+            "UPDATE subject_intents
+                SET state = 'settled', revision = 2, updated_seq = 4,
+                    result_ref = 'resource-share applied: rev 2'
+              WHERE intent_id = ?1",
+            rusqlite::params![refused_id.to_string()],
+        )?;
+    }
+    let third_export = source.export_cognition(&Default::default())?;
+    let mut third_bytes = Vec::new();
+    third_export.write_archive(&mut third_bytes)?;
+    let report3 = receiver.import_cognition_archive(&third_bytes[..], &CognitionImportOptions::default())?;
+    assert!(report3.conflicts.is_empty(), "expected read_baseline fallback, got {:?}", report3.conflicts);
+    assert_eq!(report3.updated, 1);
+    assert_eq!(receiver.attempted_but_blocked_subject_intents(agent, &branch, 16)?.len(), 1);
+    Ok(())
+}

@@ -178,6 +178,7 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // Cognition replication bookkeeping. It is local state, not
     // a replicated fact, so it never enters a snapshot fingerprint.
     conn.execute_batch(crate::cognition::COGNITION_SCHEMA)?;
+    migrate_subject_intent_baselines(conn)?;
     // Cognitive atoms: one canonical content registry and one
     // append-only attitude ledger, plus the insert-only mapping that points
     // at a legacy row's original bytes. Additive: no existing table gains a
@@ -1343,3 +1344,50 @@ CREATE TRIGGER IF NOT EXISTS session_events_fts_au AFTER UPDATE ON session_event
     INSERT INTO session_events_fts(rowid, data) VALUES (new.rowid, new.data);
 END;
 "#;
+
+/// Extend persisted 12-column `subject_intents` replication baselines in
+/// `cognition_baselines` with the inferred `dispatch_attempted` column so
+/// upgraded receivers match their migrated live rows without false conflicts.
+fn migrate_subject_intent_baselines(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare(
+        "SELECT peer_id, entity_key, row_values
+           FROM cognition_baselines
+          WHERE table_name = 'subject_intents'",
+    )?;
+    let updates: Vec<(String, String, String)> = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .filter_map(|row| row.ok())
+        .filter_map(|(peer_id, entity_key, raw)| {
+            let mut values: Vec<(String, Option<String>)> = serde_json::from_str(&raw).ok()?;
+            if crate::cognition::rows::normalize_legacy_subject_intent_values(&mut values) {
+                let updated = serde_json::to_string(&values).ok()?;
+                Some((peer_id, entity_key, updated))
+            } else {
+                None
+            }
+        })
+        .collect();
+    drop(stmt);
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction()?;
+    for (peer_id, entity_key, updated) in updates {
+        tx.execute(
+            "UPDATE cognition_baselines
+                SET row_values = ?1
+              WHERE peer_id = ?2
+                AND table_name = 'subject_intents'
+                AND entity_key = ?3",
+            rusqlite::params![updated, peer_id, entity_key],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}

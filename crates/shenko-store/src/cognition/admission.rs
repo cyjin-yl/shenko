@@ -289,30 +289,9 @@ pub(super) fn migrate_legacy_rows(manifest: &mut CognitionManifest) -> Vec<Cogni
 /// historical default `"0"`; malformed layouts remain untouched so the row
 /// layout gate still rejects them fail-closed.
 pub(super) fn migrate_dispatch_evidence_rows(manifest: &mut CognitionManifest) {
-    let Some(spec) = spec_for("subject_intents") else {
-        return;
-    };
-    let legacy_columns = &spec.columns[..spec.columns.len() - 1];
     for row in &mut manifest.rows {
-        if row.table != "subject_intents" || row.values.len() != legacy_columns.len() {
-            continue;
-        }
-        if row
-            .values
-            .iter()
-            .zip(legacy_columns)
-            .all(|((name, _), expected)| name.as_str() == *expected)
-        {
-            let state = row.value("state").unwrap_or_default();
-            let inferred = if state == "blocked" {
-                crate::intents::IntentDispatchEvidence::from_legacy_blocked(
-                    row.value("contract").unwrap_or_default(),
-                    row.value("result_ref"),
-                )
-            } else {
-                crate::intents::IntentDispatchEvidence::Unbound
-            };
-            row.values.push(("dispatch_attempted".into(), Some(inferred.as_archive_str().into())));
+        if row.table == "subject_intents" {
+            super::rows::normalize_legacy_subject_intent_values(&mut row.values);
         }
     }
 }
