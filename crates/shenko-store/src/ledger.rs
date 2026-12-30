@@ -673,6 +673,15 @@ impl Ledger {
         Ok(Some(permit))
     }
 
+    /// Re-acquire the permit for a reservation that suspended while holding
+    /// the Store writer slot, bypassing its own registered yield phase.
+    pub(crate) fn acquire_installation_after_yield(&self, selected: bool) -> Result<Option<InstallationPermit>, ShenkoError> {
+        let Some((domain, _, _)) = &self.installation else { return Ok(None); };
+        let permit = domain.acquire_after_yield().map_err(crate::store::storage_error)?;
+        if selected { self.check_selected_installation(&permit)?; }
+        Ok(Some(permit))
+    }
+
     pub(crate) fn check_selected_installation(&self, permit: &InstallationPermit) -> Result<(), ShenkoError> {
         self.check_installation_selection(permit, true)
     }
@@ -803,6 +812,19 @@ impl Ledger {
     ) -> Result<MutationOpen<'a>, ShenkoError> {
         publication.validate_cas(&self.cas_base)
             .map_err(|error| ShenkoError::storage(format!("CAS publication custody: {error:#}")))?;
+        // Take the mutation slot BEFORE acquiring the permit. A suspended
+        // mutation holds this slot while it has yielded its installation
+        // permit; if an ordinary writer acquired the permit first and then
+        // waited on this slot, the suspended mutation's resume would wait for
+        // a permit held by a writer blocked on the slot (mutual wait). Taking
+        // the slot first means a competing writer blocks without holding the
+        // permit, so resume always makes progress.
+        let mut open = self.mutation_open.lock();
+        if !*open {
+            return Err(ShenkoError::storage(
+                "writer closed; reopen and query original operation",
+            ));
+        }
         let owned = if borrowed.is_none() { self.acquire_installation(selected)? } else { None };
         {
             let permit = borrowed.or(owned.as_ref());
@@ -813,12 +835,6 @@ impl Ledger {
                 // selection under the same lock; only a borrowed one needs it.
                 if selected && owned.is_none() { self.check_selected_installation(permit)?; }
             }
-        }
-        let mut open = self.mutation_open.lock();
-        if !*open {
-            return Err(ShenkoError::storage(
-                "writer closed; reopen and query original operation",
-            ));
         }
         *open = false;
         // Arm the owned permit so a slow closure can release it during its

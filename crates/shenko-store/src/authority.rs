@@ -121,6 +121,10 @@ pub(crate) struct AuthorityReservation {
     /// Only unbound standalone authority keeps the physical permit here;
     /// otherwise the actual provider guard owns it before its Node lock.
     permit: Option<shenko_types::installation::InstallationPermit>,
+    /// Yield phase held while `suspend` has released the guard and permit.
+    /// Ordinary acquirers wait on it; the bounded renewal may still acquire
+    /// the permit. Cleared after `resume` re-acquires the permit.
+    yield_guard: Option<shenko_types::installation::InstallationCommit>,
     /// Declared last so provider guard/physical permit retire before CAS
     /// ownership, including action_unmaterialized in our Drop implementation.
     _publication: crate::roots::CasWriteLease,
@@ -143,7 +147,7 @@ impl AuthorityRuntime {
         Ok(AuthorityReservation {
             guard,
             provider, recorded: AtomicBool::new(false), admission: None, grant: None, expected_tasks: Vec::new(), expected_steps: Vec::new(), recovery: false,
-            permit,
+            permit, yield_guard: None,
             _publication: publication,
         })
     }
@@ -178,7 +182,7 @@ impl AuthorityRuntime {
         let mut reservation = AuthorityReservation { guard: None, provider: Some(provider.clone()),
             recorded: AtomicBool::new(false), admission: Some(admission), grant,
             expected_tasks: Vec::new(), expected_steps: Vec::new(), recovery: false,
-            permit: None, _publication: publication };
+            permit: None, yield_guard: None, _publication: publication };
         match acquire(reservation.grant()) {
             Ok(guard) => reservation.guard = Some(guard),
             Err(error) if is_model_evidence_fenced(&error) => {
@@ -293,8 +297,11 @@ impl AuthorityReservation {
     /// does not admit another Store writer; `resume` and a fresh `check` must
     /// precede the durable commit.
     pub(crate) fn suspend(&mut self) {
-        self.guard = None;
-        self.permit = None;
+        if let Some(guard) = self.guard.take() {
+            self.yield_guard = guard.suspend();
+        } else if let Some(permit) = self.permit.take() {
+            self.yield_guard = Some(permit.suspend_for_yield());
+        }
     }
 
     /// Re-acquire the installation permit and provider reservation after
@@ -303,8 +310,13 @@ impl AuthorityReservation {
     /// re-validates the stamp with `check` before committing.
     pub(crate) fn resume(&mut self, ledger: &crate::ledger::Ledger) -> Result<(), ShenkoError> {
         let selected = self.grant.as_ref().is_none_or(|grant| !grant.replayed);
+        let yielded = self.yield_guard.is_some();
         let permit = crate::timing::measure("authority.installation_wait", || {
-            ledger.acquire_installation(selected)
+            if yielded {
+                ledger.acquire_installation_after_yield(selected)
+            } else {
+                ledger.acquire_installation(selected)
+            }
         })?;
         let provider = self.provider.clone();
         let grant = self.grant.clone();
@@ -323,6 +335,9 @@ impl AuthorityReservation {
             }
             (None, permit) => { self.permit = permit; }
         }
+        // Clear the yield phase only after the permit and guard are held
+        // again, so ordinary acquirers cannot take the permit in between.
+        self.yield_guard = None;
         Ok(())
     }
 
@@ -354,7 +369,8 @@ impl AuthorityReservation {
     fn unbound(permit: Option<shenko_types::installation::InstallationPermit>,
         publication: crate::roots::CasWriteLease) -> Self {
         Self { guard: None, provider: None, recorded: AtomicBool::new(false),
-            admission: None, grant: None, expected_tasks: Vec::new(), expected_steps: Vec::new(), recovery: false, permit, _publication: publication }
+            admission: None, grant: None, expected_tasks: Vec::new(), expected_steps: Vec::new(), recovery: false, permit,
+            yield_guard: None, _publication: publication }
     }
 
     pub(crate) fn check(
@@ -844,7 +860,7 @@ impl Store {
             if !is_model_evidence_fenced(error) { provider.action_unmaterialized(&grant); }
         })?;
         Ok(AuthorityReservation { guard: Some(guard), provider: Some(provider), recorded: AtomicBool::new(false), admission: Some(grant.admission.clone()),
-            grant: Some(grant), expected_tasks, expected_steps, recovery: true, permit: None, _publication: publication })
+            grant: Some(grant), expected_tasks, expected_steps, recovery: true, permit: None, yield_guard: None, _publication: publication })
     }
 
     /// Reuse the same typed closure verifier as cognition replication. Every

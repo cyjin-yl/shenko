@@ -136,6 +136,18 @@ impl NodeAuthorityGuard {
         self.node.conn.execute_batch("COMMIT")?;
         Ok(())
     }
+
+    /// Suspend this reservation for a slow authority-independent Store phase:
+    /// roll back and close the reserved Node connection (releasing its
+    /// RESERVED write lock), then yield the installation permit with the yield
+    /// phase registered so ordinary acquirers wait while the bounded renewal
+    /// may still acquire the permit.
+    pub fn suspend(mut self) -> Option<shenko_types::installation::InstallationCommit> {
+        let permit = self.permit.take();
+        let _ = self.node.conn.execute_batch("ROLLBACK");
+        drop(self);
+        permit.map(|permit| permit.suspend_for_yield())
+    }
 }
 
 impl Drop for NodeAuthorityGuard {

@@ -8286,8 +8286,13 @@ fn s1_prepare_releases_the_installation_permit_across_cas_sealing() -> Result<()
         let observer = InstallationDomain::for_store(&dir.join("shenko.db"), &dir.join("cas"))?
             .context("fixture store must be an installed database")?;
         let mut state = watcher_gate.state.lock().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while *state != SealState::Sealing {
-            state = watcher_gate.cv.wait(state).unwrap();
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            anyhow::ensure!(!left.is_zero(), "commit never reached the transition seal");
+            let (next, timed_out) = watcher_gate.cv.wait_timeout(state, left).unwrap();
+            state = next;
+            anyhow::ensure!(!timed_out.timed_out(), "commit never reached the transition seal");
         }
         // The commit thread is inside the seal: the permit must be acquirable
         // for the bounded renewal, not held across the cold-storage wait.
@@ -8299,9 +8304,28 @@ fn s1_prepare_releases_the_installation_permit_across_cas_sealing() -> Result<()
         Ok(())
     });
 
+    // A competing ordinary writer must not deadlock behind the suspended
+    // reservation (it blocks on the mutation slot, not on the yielded permit)
+    // and must complete once the commit finishes.
+    let competing_store = Arc::clone(&fixture.store);
+    let competing = std::thread::spawn(move || -> Result<()> {
+        competing_store.record_control_recovery_progress(0, "competing-writer")?;
+        Ok(())
+    });
+
     let result = fixture.store.commit_step_and_advance_head(&fixture.step, &fixture.head, fixture.next);
+    // Wake the observer even if the commit failed before the hook so neither
+    // side can hang waiting on the other.
+    {
+        let mut state = gate.state.lock().unwrap();
+        if *state == SealState::Idle {
+            *state = SealState::Released;
+            gate.cv.notify_all();
+        }
+    }
     shenko_store::test_support::set_cas_seal_hook(None);
     watcher.join().expect("permit observer panicked")?;
+    competing.join().expect("competing writer panicked")?;
     result?;
     assert!(observed.load(Ordering::SeqCst),
         "the installation permit must be acquirable while the S1 seal is in flight");

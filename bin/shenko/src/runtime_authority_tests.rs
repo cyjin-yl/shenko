@@ -1926,3 +1926,107 @@ fn heartbeat_renews_while_s1_prepare_freezes_scoped_read() -> Result<()> {
     joined?;
     Ok(())
 }
+
+/// A slow S1 transition CAS seal (cold storage) must not starve the real
+/// runtime observation renewal: the commit yields the installation permit and
+/// closes its Node authority write transaction across the seal, so the
+/// heartbeat's `refresh_component_runtime` refreshes the observation within
+/// the window while the seal is blocked, a competing ordinary writer does not
+/// deadlock behind the suspended reservation, and the step commits exactly
+/// once.
+#[test]
+fn heartbeat_renews_while_s1_prepare_seals_transition_cas() -> Result<()> {
+    use shenko_node::{ModelEligibility, ModelUsabilityEvidence, ModelUsabilityOutcome, ModelUsabilitySource};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let profile = shenko_seed::ModelProfile {
+        provider: Some("fixture".into()), model: Some("fixture-model".into()),
+        configured: true, capacity: shenko_seed::ModelCapacity::Unprobed,
+    };
+    let profile_digest = Digest::blake3(&serde_json::to_vec(&profile)?);
+    let mut eligibility = ModelEligibility::default();
+    let now = chrono::Utc::now();
+    eligibility.observe(profile_digest, ModelUsabilityOutcome::Available, ModelUsabilityEvidence {
+        evidence_digest: Digest::blake3(b"fixture-evidence"),
+        source: ModelUsabilitySource::CapabilityProbe,
+        observed_at: now - chrono::Duration::seconds(1),
+        valid_until: now + chrono::Duration::minutes(15),
+    })?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let cancel = CancellationToken::new();
+    let selection = runtime.block_on(crate::node_sync::establish_runtime(
+        &fixture.0, &store, &cancel, EntityId::new(), &profile,
+        Arc::new(parking_lot::RwLock::new(eligibility)), std::future::pending(),
+    ))?;
+    let (authority, heartbeat) = match selection {
+        crate::node_sync::RuntimeSelection::Selected { authority, heartbeat, .. } => (authority, heartbeat),
+        _ => anyhow::bail!("fixture runtime was not selected"),
+    };
+    authority.activate()?;
+    let (head, step, next) = prepared_fixture_step(&store, agent)?;
+    let observation = || -> Result<String> {
+        let conn = rusqlite::Connection::open(fixture.0.join("node").join("node.sqlite3"))?;
+        conn.busy_timeout(Duration::from_secs(1))?;
+        Ok(conn.query_row("SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))?)
+    };
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let armed = Arc::new(AtomicBool::new(true));
+    let commit = {
+        let store = Arc::clone(&store);
+        let armed = Arc::clone(&armed);
+        std::thread::spawn(move || -> Result<()> {
+            let entered = std::sync::Mutex::new(Some(entered_tx));
+            let release = std::sync::Mutex::new(Some(release_rx));
+            shenko_store::test_support::set_cas_seal_hook(Some(Arc::new(move |codec: &str| {
+                if codec != "store-s1-transition" { return; }
+                if !armed.swap(false, Ordering::SeqCst) { return; }
+                if let Some(tx) = entered.lock().unwrap().take() { let _ = tx.send(()); }
+                if let Some(rx) = release.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(30));
+                }
+            })));
+            let result = store.commit_step_and_advance_head(&step, &head, next);
+            shenko_store::test_support::set_cas_seal_hook(None);
+            result.map(|_| ()).map_err(anyhow::Error::from)
+        })
+    };
+    if entered_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+        // Wake the hook if it arrives late, then surface the real failure.
+        let _ = release_tx.send(());
+        let result = commit.join().map_err(|_| anyhow::anyhow!("commit thread panicked"))?;
+        result?;
+        anyhow::bail!("S1 transition seal did not start");
+    }
+    // A competing ordinary writer blocks on the mutation slot without holding
+    // the yielded permit, so the renewal below still runs and the writer
+    // finishes after the commit.
+    let competing_store = Arc::clone(&store);
+    let competing_done = Arc::new(AtomicBool::new(false));
+    let competing_done_flag = Arc::clone(&competing_done);
+    let competing = std::thread::spawn(move || -> Result<()> {
+        competing_store.record_control_recovery_progress(0, "competing-writer")?;
+        competing_done_flag.store(true, Ordering::SeqCst);
+        Ok(())
+    });
+    let before = observation()?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut renewed = false;
+    while Instant::now() < deadline {
+        if observation()? != before { renewed = true; break; }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let competing_while_blocked = competing_done.load(Ordering::SeqCst);
+    release_tx.send(())?;
+    commit.join().map_err(|_| anyhow::anyhow!("commit thread panicked"))??;
+    competing.join().map_err(|_| anyhow::anyhow!("competing writer panicked"))??;
+    cancel.cancel();
+    let joined = runtime.block_on(heartbeat).map_err(anyhow::Error::from).and_then(std::convert::identity);
+    assert!(renewed, "heartbeat did not renew while the S1 transition seal was blocked");
+    assert!(!competing_while_blocked, "competing writer completed while the mutation slot was held");
+    assert_eq!(store.load_subject(agent)?.0.committed_step_no, 1,
+        "the step must commit exactly once");
+    joined?;
+    Ok(())
+}

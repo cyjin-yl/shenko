@@ -450,6 +450,10 @@ impl CommitAuthorityGuard for ReservedAuthority {
     fn installation_permit(&self) -> Option<&shenko_types::installation::InstallationPermit> {
         self._reservation.installation_permit()
     }
+
+    fn suspend(self: Box<Self>) -> Option<shenko_types::installation::InstallationCommit> {
+        self._reservation.suspend()
+    }
 }
 
 fn is_availability(snapshot: &shenko_node::NodeAuthoritySnapshot) -> bool {

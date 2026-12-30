@@ -220,6 +220,24 @@ impl InstallationDomain {
         }
     }
 
+    /// Re-acquire the exclusive permit for the owner of an open yield phase.
+    /// Ordinary acquirers wait on that phase, but its owner must take the
+    /// permit back; it still waits for a bounded observer (the renewal) that
+    /// acquired the permit meanwhile.
+    pub fn acquire_after_yield(&self) -> io::Result<InstallationPermit> {
+        let file = self.lock_file()?;
+        let turn = LocalTurn::take(self.identity, None)
+            .ok_or_else(|| io::Error::other("installation queue closed without granting a turn"))?;
+        loop {
+            match file.lock() {
+                Ok(()) => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        self.checked_permit(file, turn)
+    }
+
     fn commit_in_progress(&self) -> io::Result<bool> {
         let file = self.commit_file()?;
         match file.try_lock() {
@@ -285,6 +303,15 @@ impl InstallationPermit {
         // Field drop order releases the file descriptor before the local turn.
         drop(self);
         InstallationCommit { identity, commit_file }
+    }
+
+    /// Yield the exclusive permit while a reservation suspends but keeps its
+    /// Store writer connection open. Registers the yield phase exactly like
+    /// the commit phase so ordinary acquirers wait while the bounded renewal
+    /// may still acquire the permit. Drop the returned guard only after the
+    /// permit has been re-acquired with `acquire_after_yield`.
+    pub fn suspend_for_yield(self) -> InstallationCommit {
+        self.release_for_commit()
     }
 
     pub fn validate(&self, domain: &InstallationDomain) -> io::Result<()> {

@@ -80,6 +80,13 @@ pub trait CommitAuthorityGuard {
     fn stamp(&self) -> Option<&CommitAuthorityStamp>;
 
     fn installation_permit(&self) -> Option<&crate::installation::InstallationPermit> { None }
+
+    /// Suspend this reservation: release its source/Node lock and yield its
+    /// physical installation permit with the yield phase registered, so
+    /// ordinary acquirers wait while the bounded renewal may still acquire the
+    /// permit. The returned guard must be dropped only after the permit has
+    /// been re-acquired.
+    fn suspend(self: Box<Self>) -> Option<crate::installation::InstallationCommit> { None }
 }
 
 /// A held source reservation for one parent-to-child availability transition.
@@ -101,6 +108,10 @@ struct InstalledAuthorityGuard {
 impl CommitAuthorityGuard for InstalledAuthorityGuard {
     fn stamp(&self) -> Option<&CommitAuthorityStamp> { self.source.stamp() }
     fn installation_permit(&self) -> Option<&crate::installation::InstallationPermit> { Some(&self.permit) }
+    fn suspend(self: Box<Self>) -> Option<crate::installation::InstallationCommit> {
+        let _ = self.source.suspend();
+        Some(self.permit.suspend_for_yield())
+    }
 }
 
 pub trait CommitAuthorityProvider: Send + Sync {
