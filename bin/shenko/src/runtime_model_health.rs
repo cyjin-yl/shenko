@@ -172,7 +172,9 @@ impl RuntimeModelHealth {
     pub(crate) fn spawn_monitor(self: &Arc<Self>, cancel: CancellationToken) -> tokio::task::JoinHandle<()> {
         let health = Arc::clone(self);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + PROBE_INTERVAL, PROBE_INTERVAL);
+            let probed = health.last_probe.lock().is_some();
+            let first = tokio::time::Instant::now() + if probed { PROBE_INTERVAL } else { Duration::ZERO };
+            let mut interval = tokio::time::interval_at(first, PROBE_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
@@ -243,7 +245,9 @@ pub(crate) async fn initial_probe(profile: &shenko_seed::ModelProfile, store: Ar
             chrono::Utc::now(), &serde_json::json!({"configuration_error":error,"generation_started":false})) {
             tracing::warn!(%retain_error, "invalid model configuration remains ineligible without a retained diagnostic");
         }
-    } else if profile.configured {
+    } else if profile.configured && !health.eligibility.read().is_settled_available_at(chrono::Utc::now()) {
+        // A proof from before the restart that still holds is as good as it
+        // was then; the monitor asks again at once instead of the start.
         health.probe_once(cancel).await;
     }
     Ok(health)
