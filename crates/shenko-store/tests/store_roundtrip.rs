@@ -4138,7 +4138,7 @@ fn control_recovery_rejects_a_mismatched_controller_epoch_before_replay_or_debt(
     let objects = source.admission_objects(&grant.admission.payload_ref)?;
     grant.admission.controller_epoch.0 += 1;
 
-    let fast = source.reconcile_unreplayable_control_admission(&grant, ||
+    let fast = source.recover_from_admission_envelope(&grant, true, ||
             Ok(source.cas.read_object(&grant.admission.payload_ref.digest)?)).err()
         .context("fast recovery accepted a different controller epoch")?;
     let full = source.recover_control_admission(&grant, &objects, true).err()
@@ -4163,7 +4163,7 @@ fn unreplayable_control_action_records_debt_without_reading_predecessor_closure(
     let step = committed_candidate_with(&source, result, next, vec![publication]);
     assert!(source.commit_step_and_advance_head(&step, &head, next).is_err());
     let original = chosen.lock().clone().context("chosen S1")?;
-    assert_eq!(source.reconcile_unreplayable_control_admission(&original, ||
+    assert_eq!(source.recover_from_admission_envelope(&original, true, ||
             Ok(source.cas.read_object(&original.admission.payload_ref.digest)?))?, None);
     let mut envelope: serde_json::Value = serde_json::from_slice(
         &source.cas.read_object(&original.admission.payload_ref.digest)?)?;
@@ -4179,7 +4179,7 @@ fn unreplayable_control_action_records_debt_without_reading_predecessor_closure(
     node_only_grant.admission.payload_ref.digest = Digest::blake3(&unsealed_bytes);
     assert!(!source.cas.object_exists(&node_only_grant.admission.payload_ref.digest));
     assert_eq!(
-        source.reconcile_unreplayable_control_admission(&node_only_grant, || Ok(unsealed_bytes))?,
+        source.recover_from_admission_envelope(&node_only_grant, true, || Ok(unsealed_bytes))?,
         None,
     );
     // 接收端 CAS 已持有根对象与前驱对象时，快速路径跳过完整前驱解析且归档无 missing_object。
@@ -4202,7 +4202,7 @@ fn unreplayable_control_action_records_debt_without_reading_predecessor_closure(
     let mut grant = original;
     grant.admission.payload_ref = payload;
     assert_eq!(
-        source.reconcile_unreplayable_control_admission(&grant, || Ok(bytes))?,
+        source.recover_from_admission_envelope(&grant, true, || Ok(bytes))?,
         Some(ControlRecoveryOutcome::ReconciliationRequired),
     );
     assert_eq!(source.pending_control_reconciliations(agent)?.len(), 1);
@@ -4262,7 +4262,7 @@ fn native_claim_without_transition_ref_checks_corrupt_predecessor() -> Result<()
 
     // 活跃分支：无 transition_ref 的 native.claim 不得走快速路径跳过前驱校验，必须 fail-closed。
     assert_eq!(
-        source.reconcile_unreplayable_control_admission(&grant, || Ok(env_bytes.clone()))?,
+        source.recover_from_admission_envelope(&grant, true, || Ok(env_bytes.clone()))?,
         None,
     );
     assert!(source.recover_control_admission(&grant, &objects, true).is_err());
@@ -4271,7 +4271,7 @@ fn native_claim_without_transition_ref_checks_corrupt_predecessor() -> Result<()
     // 历史分支：同样不走快速路径，保留真实前驱损坏诊断。
     source.fork_subject_branch(&head, BranchId(shenko_types::ids::EntityId::new().0), "historical claim test")?;
     assert_eq!(
-        source.reconcile_unreplayable_control_admission(&grant, || Ok(env_bytes))?,
+        source.recover_from_admission_envelope(&grant, true, || Ok(env_bytes))?,
         None,
     );
     assert_eq!(
@@ -4512,7 +4512,7 @@ fn s1_capacity_original_plan_commits(retained_rows: bool, lose_reply: bool) -> R
         assert!(source.get_step(&head.branch_id, next)?.is_none());
         assert_eq!(conn.query_row("SELECT length(CAST(payload AS BLOB)) FROM capacity_delta", [], |row| row.get::<_, i64>(0))?, bytes);
         assert!(!source.control_admission_applied_here(&grant.admission)?);
-        assert_eq!(source.reconcile_unreplayable_control_admission(&grant, ||
+        assert_eq!(source.recover_from_admission_envelope(&grant, true, ||
             Ok(source.cas.read_object(&grant.admission.payload_ref.digest)?))?, None);
         let objects = source.admission_objects(&grant.admission.payload_ref)?;
         assert_eq!(source.recover_control_admission(&grant, &objects, true)?, ControlRecoveryOutcome::RecoveredOriginal);

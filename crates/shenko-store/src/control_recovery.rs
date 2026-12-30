@@ -1,5 +1,6 @@
 //! Preserve a chosen control action without inventing a foreign Store commit.
 //! Frozen S1, native T1/dispatch and native T2 may materialize their exact predecessor.
+//! On its own ledger, a chosen S1 or request arming is committed from its plan.
 //! Other unapplied actions remain evidence for reconciliation; no replay here
 //! grants permission to execute an external attempt.
 use anyhow::{Context as _, Result, ensure};
@@ -9,7 +10,7 @@ use shenko_types::{
     authority::{CommitAdmission, CommitAdmissionObject, CommitAuthorityGrant},
     commit::CommitRef,
     error::ShenkoError,
-    ids::EntityId,
+    ids::{EntityId, RecordRevision},
     inbox::{InboxEvent, InboxEventKind},
     object::{Digest, ObjectRef},
     operation::EffectStatus,
@@ -519,12 +520,13 @@ impl Store {
     }
 
     /// Resolve an unapplied action kind that has no canonical replay path
-    /// from its small admission envelope alone. Reading and verifying a
-    /// legacy whole-snapshot predecessor closure cannot change the outcome:
-    /// the action always becomes retained reconciliation debt. Returning
-    /// `None` leaves recoverable action kinds to the full recovery path.
-    pub fn reconcile_unreplayable_control_admission(
-        &self, grant: &CommitAuthorityGrant, load_root: impl FnOnce() -> Result<Vec<u8>>,
+    /// from its small admission envelope alone: `try_original` commits a
+    /// request arming, every other one becomes retained reconciliation debt.
+    /// Reading and verifying a legacy whole-snapshot predecessor closure
+    /// cannot change the outcome. Returning `None` leaves recoverable action
+    /// kinds to the full recovery path.
+    pub fn recover_from_admission_envelope(
+        &self, grant: &CommitAuthorityGrant, try_original: bool, load_root: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<Option<ControlRecoveryOutcome>> {
         if let Some(outcome) = self.settled_control_recovery(grant)? {
             return Ok(Some(outcome));
@@ -548,10 +550,44 @@ impl Store {
         if !self.cas.object_exists(&envelope.predecessor_ref.digest) {
             return Ok(None);
         }
+        if try_original && self.recover_request_arm(grant, &envelope)? {
+            return Ok(Some(ControlRecoveryOutcome::RecoveredOriginal));
+        }
         self.retain_reconciliation_debt(grant, Some(&envelope), None,
             "selected-plan recovery unavailable",
             Some("full predecessor closure not read: no applicable replay path".into()))?;
         Ok(Some(ControlRecoveryOutcome::ReconciliationRequired))
+    }
+
+    /// Commit a chosen request arming on the ledger that planned it. It reads
+    /// only the head and the previous step, and the commit compares both with
+    /// the live rows. Nothing is sent: the armed request is what a process that
+    /// stopped just after this commit leaves behind, and the subject settles it
+    /// as never sent. `false` when the action is another one or no longer fits.
+    fn recover_request_arm(&self, grant: &CommitAuthorityGrant, envelope: &AdmissionEnvelope) -> Result<bool> {
+        if envelope.action["kind"] != "subject.request_arm" || envelope.source_ledger_id != self.ledger.ledger_id() {
+            return Ok(false);
+        }
+        let head = self.load_subject(grant.admission.subject_id)?.0;
+        if serde_json::to_value(&head)? != serde_json::to_value(&envelope.head)?
+            || envelope.action["expected_head"] != serde_json::to_value(&head)?
+        {
+            return Ok(false);
+        }
+        let step = SubjectStep::deserialize(&envelope.action["step"])?;
+        let revision = RecordRevision::deserialize(&envelope.action["expected_revision"])?;
+        let send = Option::<EntityId>::deserialize(&envelope.action["claim_send"])?;
+        let attempt = crate::SubjectRequestAttempt::deserialize(&envelope.action["attempt"])?;
+        let reservation = self.reserve_recovered_admission(grant.clone(),
+            envelope.expected_tasks.clone(), envelope.expected_steps.clone())?;
+        match reservation.with_mutation(&self.ledger,
+            || self.try_upsert_step(&step, &head, revision, send, Some(&attempt), &reservation),
+            |error| matches!(error, ShenkoError::Storage(_)),
+        ) {
+            Ok(_) => Ok(true),
+            Err(ShenkoError::Conflict(_) | ShenkoError::NotFound(_) | ShenkoError::ResnapshotRequired { .. }) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn retain_control_reconciliation(

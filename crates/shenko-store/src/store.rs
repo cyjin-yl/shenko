@@ -1025,7 +1025,7 @@ impl Store {
         Ok((head, previous))
     }
 
-    fn try_upsert_step(
+    pub(crate) fn try_upsert_step(
         &self,
         step: &SubjectStep,
         expected_head: &SubjectBranchHead,

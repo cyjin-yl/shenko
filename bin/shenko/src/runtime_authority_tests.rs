@@ -26,8 +26,13 @@ impl Fixture {
     }
     fn dispatched(explicit_attempt: bool) -> Result<(Self, Arc<Store>, EntityId, SubjectRequestAttempt)> {
         let (fixture, store, agent) = Self::seeded()?;
+        let request = Self::arm(&store, agent, explicit_attempt)?;
+        store.mark_subject_request_dispatched(request.request_id)?;
+        Ok((fixture, store, agent, request))
+    }
+    fn arm(store: &Arc<Store>, agent: EntityId, explicit_attempt: bool) -> Result<SubjectRequestAttempt> {
         let (head, mut step) = store.load_subject(agent)?;
-        let plan = crate::recovery_integration_tests::prepare_fixture_s0(&store, &head, &step);
+        let plan = crate::recovery_integration_tests::prepare_fixture_s0(store, &head, &step);
         let old_revision = step.record_revision;
         step.state = SubjectStepState::Preparing;
         step.input_plan_ref = Some(plan.clone());
@@ -45,8 +50,7 @@ impl Fixture {
         step.active_attempt_id = explicit_attempt.then_some(request.attempt_id);
         step.record_revision = old_revision.next();
         store.upsert_step_arming_request(&step, &head, old_revision, None, &request)?;
-        store.mark_subject_request_dispatched(request.request_id)?;
-        Ok((fixture, store, agent, request))
+        Ok(request)
     }
     fn open(&self) -> Result<Arc<Store>> {
         Ok(Arc::new(Store::open(self.0.join("shenko.db"), self.0.join("cas"))?))
@@ -1130,6 +1134,44 @@ fn chosen_interrupted_wait_releases_sealed_parent_after_crash() -> Result<()> {
     Ok(())
 }
 
+/// A process that stops between the choice of a request arming and its Store
+/// commit goes on in the same history: the start records the arming and sends
+/// nothing.
+#[test]
+fn chosen_request_arm_is_recorded_after_a_crash_without_a_branch() -> Result<()> {
+    const HELPER: &str = "SHENKO_REQUEST_ARM_CRASH_HELPER";
+    if let Some(path) = std::env::var_os(HELPER) {
+        let path = PathBuf::from(path);
+        let store = Arc::new(Store::open(path.join("shenko.db"), path.join("cas"))?);
+        let runtime = runtime(&path, &store)?;
+        store.attach_commit_authority(Arc::new(ExitAfterChosen { inner: runtime }))?;
+        let agent = std::fs::read_to_string(path.join("agent"))?.parse()?;
+        Fixture::arm(&store, agent, true)?;
+        anyhow::bail!("fault injection never reached a durable chosen action");
+    }
+    let (fixture, store, agent) = Fixture::seeded()?;
+    std::fs::write(fixture.0.join("agent"), agent.to_string())?;
+    let (head, planned) = store.load_subject(agent)?;
+    drop(store);
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", "runtime_authority::tests::chosen_request_arm_is_recorded_after_a_crash_without_a_branch", "--nocapture"])
+        .env(HELPER, &fixture.0).status()?;
+    assert_eq!(status.code(), Some(71));
+    let store = fixture.open()?;
+    assert_eq!(store.load_subject(agent)?.1.state, SubjectStepState::Preparing);
+    assert!(store.subject_request_attempts_for_step(agent, planned.step_id)?.is_empty());
+    let authority = runtime(&fixture.0, &store)?;
+    let (reopened, step) = store.load_subject(agent)?;
+    assert_eq!((reopened.branch_id, step.step_id), (head.branch_id, planned.step_id));
+    assert!(store.pending_control_reconciliations(agent)?.is_empty());
+    assert_eq!(step.state, SubjectStepState::AwaitingModel);
+    let attempts = store.subject_request_attempts_for_step(agent, step.step_id)?;
+    assert_eq!(attempts.iter().map(|attempt| (Some(attempt.request_id), attempt.state)).collect::<Vec<_>>(),
+        [(step.active_request_id, SubjectRequestState::Armed)]);
+    assert!(!authority.recover_before_consumers()?);
+    Ok(())
+}
+
 #[test]
 fn chosen_unmaterialized_action_reopens_on_a_real_branch_with_original_unknown() -> Result<()> {
     const HELPER: &str = "SHENKO_AUTHORITY_CRASH_HELPER";
@@ -2072,7 +2114,7 @@ fn empty_cas_receiver_recovers_node_only_unreplayable_closure_and_exports_archiv
     assert!(empty_store.cas.object_digests()?.is_empty());
     let node = crate::node_sync::open_node(&fixture.0, &store)?;
     assert_eq!(
-        empty_store.reconcile_unreplayable_control_admission(&grant, || {
+        empty_store.recover_from_admission_envelope(&grant, true, || {
             node.admission_envelope(&grant.admission.payload_ref)
         })?,
         None,
