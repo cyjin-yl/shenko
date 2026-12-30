@@ -2739,13 +2739,74 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
             initial.context.budget_input_tokens.unwrap(),
         )
         .unwrap();
-    // Interrupt after S0. No input may be disposed just because the window
-    // has committed a compact derivative.
+    // Shutdown before S0 must refuse sealing a new step.
+    let pre_close = tokio_util::sync::CancellationToken::new();
+    pre_close.cancel();
+    assert!(execute_step(1, &events, &mut subject, &pre_close).await.unwrap().is_none());
+    let (_, still_planned) = store.load_subject(agent).unwrap();
+    assert_eq!(still_planned.state, SubjectStepState::Planned);
+    assert!(still_planned.input_plan_ref.is_none());
+
+    // Interrupt deterministically right after S0 seals (BeforeInference),
+    // before broker dispatch or S1. No input may be disposed just because
+    // the window has committed a compact derivative.
+    struct CancelAfterS0Hook {
+        token: tokio_util::sync::CancellationToken,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl HookHandler for CancelAfterS0Hook {
+        async fn handle(&self, _payload: &HookPayload) -> anyhow::Result<HookResult> {
+            if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.token.cancel();
+            }
+            Ok(HookResult::NoChange)
+        }
+    }
     let close = tokio_util::sync::CancellationToken::new();
-    close.cancel();
-    execute_step(1, &events, &mut subject, &close)
-        .await
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let hooks = Arc::new(HookRegistry::new());
+    hooks
+        .declare_point(HookPointContract::standard(HookPointId::SUBJECT_BEFORE_INFERENCE))
         .unwrap();
+    let hook_artifact = shenko_types::object::Digest::blake3(b"test:hook/cancel-after-s0".as_slice());
+    let _hook_reg = hooks
+        .register(HookEntry::new(
+            HookSpec {
+                hook_id: EntityId::new(),
+                plugin_id: EntityId::new(),
+                point: HookPointId::SUBJECT_BEFORE_INFERENCE,
+                name: "cancel-after-s0".into(),
+                schema_version: HOOK_SCHEMA_VERSION,
+                point_major: STANDARD_HOOK_POINT_MAJOR,
+                implementation: shenko_types::object::VersionedRef {
+                    artifact: shenko_types::object::ArtifactRef {
+                        digest: hook_artifact.clone(),
+                        locator: "test:hook/cancel-after-s0".into(),
+                    },
+                    symbol: "hook.cancel_after_s0.handle".into(),
+                    schema: shenko_types::object::SchemaRef {
+                        name: "hook-payload-v1".into(),
+                        major: HOOK_SCHEMA_VERSION,
+                        digest: hook_artifact,
+                    },
+                },
+                after: vec![],
+                before: vec![],
+                requires: vec![],
+                possible_model_call: false,
+                deterministic: false,
+            },
+            Arc::new(CancelAfterS0Hook {
+                token: close.clone(),
+                armed: armed.clone(),
+            }),
+        ))
+        .unwrap();
+    subject = subject.with_hooks(hooks.clone());
+    assert!(execute_step(1, &events, &mut subject, &close).await.unwrap().is_none());
+    assert!(close.is_cancelled(), "BeforeInference sync point must trigger after S0");
+    armed.store(false, std::sync::atomic::Ordering::SeqCst);
     let frozen = super::frozen_input(&store, &subject.step).unwrap();
     assert!(matches!(
         frozen.context.selection,
@@ -3971,20 +4032,19 @@ impl shenko_context_policy::ContextPolicy for GatedContextPolicy {
             .calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.gate.entered.notify_one();
-        let (released, _) = self
-            .gate
-            .wake
-            .wait_timeout_while(
-                self.gate.released.lock().unwrap(),
-                std::time::Duration::from_secs(10),
-                |released| !*released,
-            )
-            .unwrap();
-        if !*released {
-            return Err(shenko_context_policy::PolicyError::Other(
-                "fixture gate timed out".into(),
-            ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut released = self.gate.released.lock().unwrap();
+        while !*released {
+            if let Err(error) = input.check_cancelled() {
+                self.gate.finished.notify_one();
+                return Err(error);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(shenko_context_policy::PolicyError::Other("fixture gate timed out".into()));
+            }
+            (released, _) = self.gate.wake.wait_timeout(released, std::time::Duration::from_millis(10)).unwrap();
         }
+        drop(released);
         let result = if self.fail {
             Err(shenko_context_policy::PolicyError::NoReduction)
         } else {
@@ -4462,23 +4522,213 @@ async fn context_preparer_wait_expires_retries_and_never_seals_the_stalled_step(
     Ok(())
 }
 
-/// A cancelled subject still ends the bounded wait and releases the worker,
-/// exactly as the unbounded path always did.
+#[test]
+fn context_preparer_shutdown_refuses_queued_and_new_work() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build()?
+        .block_on(async {
+            let (mut subject, gate, _release) = gated_context_subject(16384, false)?;
+            let host = CancellationToken::new();
+            subject = subject.with_preparation_stop(host.clone());
+            // 占满阻塞池，保证第一次准备已经入队却不可能开始执行。
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered.send(());
+                held.recv_timeout(Duration::from_secs(10))
+            });
+            ready.await?;
+            assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
+            assert!(subject.context_preparer.is_some());
+            host.cancel();
+            // 保持唯一阻塞线程不放行：原子取消赢得排队任务后必须立即返回，不能互等。
+            let live = CancellationToken::new();
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                crate::context_projection::stop_context_preparer(&mut subject),
+            )
+            .await?;
+            assert!(subject.context_preparer.is_none());
+            assert!(matches!(
+                crate::context_projection::prepare_context(&mut subject, &[]),
+                Err(ShenkoError::ResnapshotRequired { .. })
+            ));
+            // 现在才放行占位线程，确认已排队的任务出队后不会进入策略读取。
+            release.send(())?;
+            blocker.await??;
+            tokio::task::spawn_blocking(|| ()).await?;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::context_projection::wait_for_context_preparer(&mut subject, &live),
+            )
+            .await?;
+            assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(subject.context_preparer.is_none());
+            assert!(!subject.context_registry.prepared_candidate_pending());
+            assert!(!tokio::task::spawn_blocking(shenko_context_policy::preparation_cancelled).await?);
+            Ok(())
+        })
+}
+
+/// 主体取消必须等到活跃策略返回。无需测试放行，退出后也不能发布或封口。
 #[tokio::test]
 async fn bounded_context_preparer_wait_releases_its_worker_on_cancellation()
 -> anyhow::Result<()> {
-    let (mut subject, gate, release) = gated_context_subject(16384, false)?;
-    assert!(crate::context_projection::prepare_context(&mut subject, &[]).unwrap().is_none());
-    gate.entered.notified().await;
+    use std::time::Duration;
+    let (mut subject, gate, _release) = gated_context_subject(16384, false)?;
+    let agent = subject.agent_id;
+    let scope = EntityId(subject.head.branch_id.0);
+    let planned = subject.step.step_id;
+    let dir = subject.store.cas.base().parent().unwrap().to_owned();
+    let events = [message("staged input survives preparer shutdown")];
     let cancel = tokio_util::sync::CancellationToken::new();
-    cancel.cancel();
-    assert!(matches!(
-        crate::context_projection::wait_for_context_preparer_bounded(&mut subject, &cancel).await,
-        crate::context_projection::PreparerWait::Cancelled
-    ));
+    {
+        let attempt = execute_step(1, &events, &mut subject, &cancel);
+        tokio::pin!(attempt);
+        tokio::select! {
+            _ = &mut attempt => panic!("step ended before policy entry"),
+            _entered = tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()) => _entered?,
+        }
+        cancel.cancel();
+        assert!(tokio::time::timeout(Duration::from_secs(2), attempt).await??.is_none());
+    }
+    tokio::time::timeout(Duration::from_secs(1), gate.finished.notified()).await?;
     assert!(subject.context_preparer.is_none());
-    // Let the blocked worker finish so dropping the runtime joins it.
+    assert!(!subject.context_registry.prepared_candidate_pending());
+    let history = subject.store.branch_history_range(scope, 1, i64::MAX)?;
+    assert!(history.iter().any(|row| row.data.contains("staged input survives preparer shutdown")));
+    drop(subject);
+    let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
+    let (head, step) = reopened.load_subject(agent)?;
+    assert_eq!(head.committed_step_no, 0);
+    assert_eq!(step.step_id, planned);
+    assert_eq!(step.state, SubjectStepState::Planned);
+    assert!(step.input_plan_ref.is_none());
+    assert_eq!(reopened.branch_history_range(scope, 1, i64::MAX)?, history);
+    Ok(())
+}
+
+/// 不响应取消的阻塞策略在主体退出时受有界等待约束：不能卡死退出错误落盘与收件箱关闭，
+/// 事后放行也不得迟到发布候选窗口。
+#[tokio::test]
+async fn unresponsive_context_preparer_does_not_block_error_journaling_or_inbox_close()
+-> anyhow::Result<()> {
+    use std::time::Duration;
+
+    struct UnresponsiveContextPolicy {
+        gate: Arc<PreparationGate>,
+        budget: shenko_compact_budget::BudgetCompact,
+    }
+
+    impl shenko_context_policy::ContextPolicy for UnresponsiveContextPolicy {
+        fn manifest(&self) -> shenko_context_policy::PolicyManifest {
+            self.budget.manifest()
+        }
+        fn availability(
+            &self,
+            caps: &shenko_context_policy::ModelCaps,
+        ) -> shenko_context_policy::Availability {
+            self.budget.availability(caps)
+        }
+        fn should_compact(&self, _: &shenko_context_policy::TriggerInput<'_>) -> bool {
+            true
+        }
+        fn prepare(
+            &self,
+            input: &shenko_context_policy::ContextInput<'_>,
+        ) -> Result<shenko_context_policy::PreparedWindow, shenko_context_policy::PolicyError> {
+            self.gate.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.gate.entered.notify_one();
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut released = self.gate.released.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                if std::time::Instant::now() >= deadline {
+                    self.gate.finished.notify_one();
+                    return Err(shenko_context_policy::PolicyError::Other(
+                        "unresponsive fixture gate timed out".into(),
+                    ));
+                }
+                (released, _) = self
+                    .gate
+                    .wake
+                    .wait_timeout(released, Duration::from_millis(10))
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            drop(released);
+            let result = self.budget.prepare(input);
+            self.gate.finished.notify_one();
+            result
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    let (offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let caps = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(advertised_for(8192 - 64, 64)),
+        vision: None,
+    };
+    let mut subject = state(store.clone(), agent)?
+        .with_broker(handle)
+        .with_model_capabilities(Some(caps))
+        .with_context_preparer_shutdown_wait(Duration::from_millis(50));
+    subject.max_tokens = Some(64);
+    for index in 0..4 {
+        store.append_subject_raw_fact(
+            &subject.head,
+            EntityId::new(),
+            "user",
+            &serde_json::json!({"v":1,"text":format!("old-{index}-{}", "x".repeat(256))}),
+        )?;
+    }
+    let gate = Arc::new(PreparationGate::default());
+    let release = PreparationRelease(gate.clone());
+    subject
+        .context_registry
+        .install(Arc::new(UnresponsiveContextPolicy {
+            gate: gate.clone(),
+            budget: shenko_compact_budget::BudgetCompact::new(
+                shenko_compact_budget::BudgetConfig {
+                    trigger_ratio: 0.1,
+                    recent_ratio: 0.01,
+                    ..Default::default()
+                },
+            ),
+        }))?;
+    let inbox = Arc::clone(&subject.inbox);
+    let registry = Arc::clone(&subject.context_registry);
+    // 让收件箱先有一条消息推动 step 1 投影并触发后台策略，同时离线 broker 会在派发时
+    // 返回错误终止主循环，测试主体退出记录与收件箱关闭是否被不响应的策略卡住。
+    inbox.sender().send(message("trigger step with unresponsive preparer")).await?;
+
+    let loop_task = tokio::spawn(super::run_subject_loop(
+        subject,
+        tokio_util::sync::CancellationToken::new(),
+    ));
+    // 等后台准备器确定进入阻塞策略后，再断开 offline broker 触发主循环错误退出，
+    // 避免主循环在准备线程调度之前抢先取消排队任务。
+    tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+    drop(offline);
+    // 策略仍在阻塞未放行，主循环仍必须在有界等待后退出并完成落盘与关闭收件箱。
+    let outcome = tokio::time::timeout(Duration::from_secs(5), loop_task).await??;
+    assert!(outcome.is_err(), "offline broker must terminate loop with error");
+    assert!(inbox.is_closing(), "inbox must be closed on subject loop exit");
+    let errors = store.recent_runtime_errors(agent, 10)?;
+    assert!(
+        !errors.is_empty(),
+        "original subject loop error must be durably journaled despite unresponsive preparer"
+    );
+
+    // 事后放行阻塞策略，确认后台监督回收完成且无迟到候选发布。
     release.release();
+    tokio::time::timeout(Duration::from_secs(2), gate.finished.notified()).await?;
+    tokio::task::yield_now().await;
+    assert!(
+        !registry.prepared_candidate_pending(),
+        "late detached preparer must never publish into registry"
+    );
     Ok(())
 }
 

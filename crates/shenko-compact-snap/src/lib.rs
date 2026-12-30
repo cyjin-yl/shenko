@@ -331,6 +331,7 @@ impl ContextPolicy for SnapCompact {
         // stream normalized glyphs through a count-only layout. No page is
         // painted until every span and pointer has passed the budget gate.
         for (index, unit) in units.iter().enumerate() {
+            input.check_cancelled()?;
             if !keep(index, unit) {
                 start.get_or_insert(unit.start);
                 continue;
@@ -413,6 +414,7 @@ impl ContextPolicy for SnapCompact {
         let mut cursor = 0;
         let verbatim = |item: &HistoryItem| WindowEntry::Verbatim { at: item.at, tokens: item.tokens };
         for (range, pointer) in spans {
+            input.check_cancelled()?;
             entries.extend(items[cursor..range.start].iter().map(verbatim));
             entries.push(pointer);
             cursor = range.end;

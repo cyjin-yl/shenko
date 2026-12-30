@@ -1100,6 +1100,8 @@ pub struct SubjectLoopState {
     prepared_model: Option<PreparedSubjectModel>,
     pub(super) context_registry: Arc<shenko_context_policy::PolicyRegistry>,
     pub(super) context_preparer: Option<ContextPreparer>,
+    pub(super) preparation_stop: tokio_util::sync::CancellationToken,
+    pub(super) subject_stop: tokio_util::sync::CancellationToken,
     pub(super) context_history_cache: Arc<shenko_context_policy::HistoryProjectionCache>,
     /// Pinned for one step, after replaying all accepted S0 usage into this
     /// service instance. A hot replacement must replay before collection.
@@ -1138,6 +1140,7 @@ pub struct SubjectLoopState {
     /// backoff an expiry applies before the step is re-run.
     pub(super) context_preparer_watchdog: crate::observability::ContextPreparerWatchdog,
     pub(super) context_preparer_backoff: std::time::Duration,
+    pub(super) context_preparer_shutdown_wait: std::time::Duration,
     pub(super) recent_rounds: crate::own_time::RecentRounds,
     /// Optional explicit override for constitution projection mode. When `None`,
     /// the subject reads the latest adopted `shenko.subject/constitution_mode`
@@ -1231,6 +1234,8 @@ impl SubjectLoopState {
             model_capabilities: None,
             context_registry,
             context_preparer: None,
+            preparation_stop: tokio_util::sync::CancellationToken::new(),
+            subject_stop: tokio_util::sync::CancellationToken::new(),
             context_history_cache: Arc::new(shenko_context_policy::HistoryProjectionCache::default()),
             contribution_registry: None,
             goals: vec![],
@@ -1248,6 +1253,7 @@ impl SubjectLoopState {
             log_throttle: crate::observability::SubjectLogThrottle::from_env(),
             context_preparer_watchdog: crate::observability::ContextPreparerWatchdog::from_env(),
             context_preparer_backoff: std::time::Duration::ZERO,
+            context_preparer_shutdown_wait: std::time::Duration::from_millis(500),
             recent_rounds: crate::own_time::RecentRounds::default(),
             constitution_mode: None,
             quiet: None,
@@ -1273,6 +1279,18 @@ impl SubjectLoopState {
         }
         self.contribution_registry = current;
         Ok(())
+    }
+
+    /// 即使运行时正在同步读取，也能从宿主信号线程取消准备器。
+    pub fn with_preparation_stop(mut self, stop: tokio_util::sync::CancellationToken) -> Self {
+        self.preparation_stop = stop;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_context_preparer_shutdown_wait(mut self, wait: std::time::Duration) -> Self {
+        self.context_preparer_shutdown_wait = wait;
+        self
     }
 
     pub fn with_broker(mut self, broker: shenko_broker::broker::BrokerHandle) -> Self {
@@ -1786,7 +1804,9 @@ async fn run_subject_loop_owned(
         // Execute one subject step (S0 → AwaitingModel → Committed)
         let retry_seal_at_entry = state.step.retry_reason_ref.clone();
         let executed_step_id = state.step.step_id;
-        let outcome = execute_step_with_hooks(seq, &events, &mut state, &cancel, hooks_ref.as_ref()).await;
+        let outcome = Box::pin(execute_step_with_hooks(
+            seq, &events, &mut state, &cancel, hooks_ref.as_ref(),
+        )).await;
         if !model_eligible() {
             break outcome.map(|_| ());
         }
@@ -1892,6 +1912,8 @@ async fn run_subject_loop_owned(
         tokio::task::yield_now().await;
     };
 
+    // 先取消仍在为后续步骤预备的只读工作，再做退出记录与收件箱结算。
+    crate::context_projection::stop_context_preparer(&mut state).await;
     // A Store boundary can refuse an in-progress pass after this writer's
     // owner explicitly closed admission. Preserve the durable step as-is;
     // cancellation alone, another writer's closure, an Unknown result or a
@@ -2882,6 +2904,7 @@ async fn execute_step_with_hooks(
     cancel: &tokio_util::sync::CancellationToken,
     hooks_ref: Option<&HookSnapshot>,
 ) -> Result<Option<CommitRef>, ShenkoError> {
+    state.subject_stop = cancel.clone();
     // The whole step is one reported phase. A step that returned without
     // sealing an S0 was indistinguishable from a step that did nothing; this
     // bound is what makes "the subject spent five minutes and never dispatched"
@@ -4519,7 +4542,7 @@ pub(super) async fn execute_step(
         .clone()
         .or_else(|| state.plugin_context.try_service::<HookRegistry>().ok());
     let hooks = registry.as_ref().map(|registry| registry.snapshot());
-    execute_step_with_hooks(seq, events, state, cancel, hooks.as_ref()).await
+    Box::pin(execute_step_with_hooks(seq, events, state, cancel, hooks.as_ref())).await
 }
 
 /// A protocol rejection is conclusive, unlike an unknown provider outcome.
