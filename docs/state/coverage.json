@@ -281,7 +281,7 @@
         "crates/shenko-memory/src/knowledge.rs#GitKnowledgeStore",
         "crates/shenko-memory/src/backend.rs#StoreMemoryBackend",
         "crates/shenko-memory/src/knowledge.rs#tests::open_leaves_no_executable_hook_samples",
-        "crates/shenko-memory/src/knowledge.rs#tests::projection_pages_pass_4096_acked_rows_and_keep_retired_work",
+        "crates/shenko-memory/tests/document_surface.rs#notes_live_on_named_pages_and_the_generated_files_go",
         "crates/shenko-memory/src/worker.rs#MemoryWorkerPlugin",
         "crates/shenko-memory/tests/intent_flow.rs#accepted_intent_commits_and_is_searchable_by_chinese_substring",
         "crates/shenko-memory/tests/intent_flow.rs#forget_hides_from_search_but_keeps_original_text_after_reopen",
@@ -627,9 +627,8 @@
         "crates/shenko-memory/src/knowledge.rs#GitKnowledgeStore",
         "crates/shenko-wasm/src/tool.rs#NAMED_TARGETS",
         "crates/shenko-seed/src/bootstrap.rs#home_capabilities",
-        "crates/shenko-memory/src/knowledge.rs#tests::failed_projection_does_not_starve_and_stale_revision_cannot_ack",
         "crates/shenko-memory/src/knowledge.rs#tests::open_leaves_no_executable_hook_samples",
-        "crates/shenko-memory/src/knowledge.rs#tests::projection_pages_pass_4096_acked_rows_and_keep_retired_work",
+        "crates/shenko-memory/tests/document_surface.rs#notes_live_on_named_pages_and_the_generated_files_go",
         "crates/shenko-seed/src/bootstrap.rs#CapabilityStatus::NotImplemented"
       ],
       "audit_evidence_refs": [
@@ -14124,7 +14123,7 @@
       "crates/shenko-store/src/migrations.rs#MEMORY_INTENTS_SCHEMA": [
         "docs/specs/memory.md#spec-12-2"
       ],
-      "crates/shenko-store/src/memory_git_ack.rs#Store::mark_memory_git": [
+      "crates/shenko-memory/src/pages.rs#MemoryDocumentStore::write_pages": [
         "docs/specs/memory.md#spec-10-3"
       ],
       "crates/shenko-store/src/migrations.rs#run_migrations": [
@@ -42247,7 +42246,7 @@
       },
       "87779fa89469588c47ae2a2b702ceae037f95b78d8bf85ce3b36084eb5d280ad": {
         "symbol_refs": [
-          "crates/shenko-store/src/memory_git_ack.rs#Store::mark_memory_git"
+          "crates/shenko-memory/src/pages.rs#MemoryDocumentStore::write_pages"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {

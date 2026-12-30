@@ -136,6 +136,9 @@ pub struct MemoryIntent {
     /// never participate in recall admission or filtering.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<String>,
+    /// The memory page the subject named; absent means the page of that day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

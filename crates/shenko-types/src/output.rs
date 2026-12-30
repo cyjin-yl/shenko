@@ -1123,6 +1123,9 @@ pub enum OutputAction {
         applicability: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sources: Vec<String>,
+        /// The memory page this goes on; absent means the page of that day.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<String>,
     },
     Delegate {
         text: String,

@@ -4,7 +4,7 @@
 //! The document-first memory contract (docs/specs/memory.md, decision 0014)
 //! and issue #566: the subject organizes Markdown documents; every file operation
 //! is a candidate that must pass one durable intent chain to become current
-//! memory; legacy entries migrate once and stay readable; a bare file or Git
+//! memory; notes land on named pages and stay readable; a bare file or Git
 //! change never becomes current.
 //!
 //! Each test owns its own data directory and its own repository, so the whole
@@ -695,225 +695,91 @@ fn move_split_retire_and_refused_destinations_keep_one_identity() -> Result<()> 
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
-/// Migration: one pass over legacy entries, journaled and idempotent, with the old interfaces intact, and both a forgotten entry and one a later fact superseded kept as readable history rather than current knowledge.
+/// Notes live on pages people can read: the page the subject named, the page
+/// of the note a new one replaces, or the page of the day. Nothing generated
+/// is left beside them, and a failed page waits instead of losing its notes.
 #[test]
-fn legacy_entries_migrate_once_with_their_retirement() -> Result<()> {
-    let fixture = Fixture::open("legacy_entries_migrate_once_with_their_retirement")?;
-    // legacy_entries_migrate_once_and_stay_readable
+fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
+    let fixture = Fixture::open("notes-on-pages")?;
     let agent = fixture.agent;
-
-    // A real legacy history: one fact revised twice, one forgotten fact.
-    let mut first = MemoryEntry::new(agent, "第一版事实 需要修订");
-    first.kind = "note".into();
-    first.scope = "personal".into();
-    first.source = Some("conversation:legacy".into());
-    let mut second = MemoryEntry::new(agent, "第二版事实 已经修订");
-    second.supersedes = Some(first.entry_id);
-    first.superseded_by = Some(second.entry_id);
-    let mut forgotten = MemoryEntry::new(agent, "被遗忘的旧事实 仍可读回");
-    forgotten.deleted = true;
-    for entry in [&mut first, &mut second, &mut forgotten] {
-        fixture.store.insert_memory_entry(entry)?;
-    }
-
-    // Before migration the legacy projection still writes the entry view.
-    assert_eq!(fixture.knowledge.sync_pending(&fixture.store, agent)?, 3);
-    let projected = fixture.git(&["show", &format!("HEAD:{}", entry_path(&first))])?;
-    assert!(projected.contains("第一版事实"));
-
-    // Migration copies every entry into a readable document once.
-    let outcome = fixture.documents.migrate_legacy_entries(agent, fixture.branch, 64)?;
-    assert_eq!((outcome.migrated, outcome.failed, outcome.remaining), (3, 0, 0));
-    assert_eq!(fixture.documents.migrated_entry_count(agent)?, 3);
-
-    for entry in [&first, &second, &forgotten] {
-        let document = fixture
-            .documents
-            .document_of_entry(entry.entry_id)?
-            .with_context(|| format!("entry {} must have a document", entry.entry_id))?;
-        assert_eq!(document.path, format!("legacy/entries/{}.md", entry.entry_id));
-        let read = fixture
-            .documents
-            .read_current(agent, &document.document_id.to_string())?
-            .context("the migrated document must be readable")?;
-        let text = String::from_utf8(read.body.clone())?;
-        assert!(text.contains(&entry.content), "the original text must be preserved");
-        assert!(text.contains(&format!("entry_id: {}", entry.entry_id)));
-        assert!(text.contains("document_id: "));
-        // The old interfaces still answer with the same bytes.
-        let stored = fixture
-            .store
-            .memory_entry(entry.entry_id)?
-            .context("the legacy entry must stay readable")?;
-        assert_eq!(stored.content, entry.content);
-    }
-
-    // A second pass migrates nothing: no dual write of the same fact.
-    let again = fixture.documents.migrate_legacy_entries(agent, fixture.branch, 64)?;
-    assert_eq!((again.migrated, again.failed), (0, 0));
-    assert!(
-        fixture.store.pending_memory_git_page(agent, None, 4096)?.is_empty(),
-        "a migrated entry must not be projected again"
-    );
-
-    // The supersession chain still reads back through the old interface.
-    let lineage = fixture.store.memory_supersession_lineage(first.entry_id)?;
-    assert_eq!(lineage.len(), 2);
-    assert_eq!(lineage[0].content, "第一版事实 需要修订");
-
-    // A failed migration keeps the old state and reports the reason.
-    let failure = Fixture::open("migration-failure")?;
-    let mut entry = MemoryEntry::new(failure.agent, "迁移失败也要保留原文");
-    failure.store.insert_memory_entry(&entry)?;
-    let _ = &mut entry;
-    // An unmanaged worktree file blocks the publish: nothing may be adopted.
-    failure.write_worktree("UNMANAGED.md", "外部未纳管改动\n".as_bytes())?;
-    let failed = failure.documents.migrate_legacy_entries(failure.agent, failure.branch, 64)?;
-    assert_eq!((failed.migrated, failed.failed), (0, 1));
-    let journal = failure
-        .store
-        .memory_document_migration(entry.entry_id)?
-        .context("the failure must be journaled")?;
-    assert_eq!(journal.state, "failed");
-    assert!(journal.reason.as_deref().is_some_and(|reason| !reason.is_empty()));
-    let stored = failure
-        .store
-        .memory_entry(entry.entry_id)?
-        .context("the legacy entry must stay readable after a failed migration")?;
-    assert_eq!(stored.content, "迁移失败也要保留原文");
-    assert!(failure.documents.document_of_entry(entry.entry_id)?.is_none());
-    let documents = failure.documents.list(failure.agent, false)?;
-    assert!(documents.is_empty(), "a failed migration must create no document");
-
-    // The resident worker waits before it tries the entry again: every
-    // attempt leaves a durable intent.
-    let now = chrono::Utc::now().timestamp_millis();
-    let page = |due| failure.store.pending_memory_document_migration_page(failure.agent, Some(due), 64);
-    assert!(page(now)?.is_empty());
-    assert_eq!(page(now + 11_000)?.len(), 1);
-
-    // Once the obstruction is gone, the retry completes.
-    std::fs::remove_file(failure.repo().join("UNMANAGED.md"))?;
-    let retried = failure.documents.migrate_legacy_entries(failure.agent, failure.branch, 64)?;
-    assert_eq!((retried.migrated, retried.failed), (1, 0));
-    let document = failure
-        .documents
-        .document_of_entry(entry.entry_id)?
-        .context("the retried migration must produce a document")?;
-    let read = failure
-        .documents
-        .read_current(failure.agent, &document.path)?
-        .context("the retried document must be readable")?;
-    assert!(String::from_utf8(read.body)?.contains("迁移失败也要保留原文"));
-    // a_forgotten_entry_migrates_as_a_retired_document
-    let fixture = Fixture::open("tombstone-migration")?;
-    let mut forgotten = MemoryEntry::new(fixture.agent, "被遗忘的旧事实 仍可读回");
-    forgotten.kind = "note".into();
-    forgotten.scope = "personal".into();
-    forgotten.deleted = true;
-    fixture.store.insert_memory_entry(&forgotten)?;
-
-    let outcome = fixture.documents.migrate_legacy_entries(fixture.agent, fixture.branch, 64)?;
-    assert_eq!((outcome.migrated, outcome.failed), (1, 0));
-    let document = fixture
-        .documents
-        .document_of_entry(forgotten.entry_id)?
-        .context("the migrated document must exist")?;
-    assert!(document.retired, "a forgotten entry must not become current knowledge");
-    assert!(
-        fixture.documents.list(fixture.agent, false)?.iter().all(|row| row.document_id != document.document_id),
-        "the default surface must not serve the tombstone"
-    );
-    assert!(fixture.documents.search(fixture.agent, "被遗忘的旧事实", 10, false)?.is_empty());
-    let including_retired = fixture.documents.search(fixture.agent, "被遗忘的旧事实", 10, true)?;
-    assert_eq!(including_retired.len(), 1, "its bytes stay searchable on request");
-    let read = fixture
-        .documents
-        .read_current(fixture.agent, document.document_id.to_string().as_str())?
-        .context("the tombstone stays readable by identity")?;
-    assert!(String::from_utf8(read.body.clone())?.contains("被遗忘的旧事实"));
-    assert_eq!(fixture.documents.rebuild_index()?, 1);
-    assert!(fixture.documents.search(fixture.agent, "被遗忘的旧事实", 10, false)?.is_empty());
-    assert_eq!(fixture.documents.search(fixture.agent, "被遗忘的旧事实", 10, true)?.len(), 1);
-    // superseded_entries_migrate_as_history_not_current_knowledge
-    let fixture = Fixture::open("superseded-migration")?;
-    let agent = fixture.agent;
-    let mut first = MemoryEntry::new(agent, "第一版事实 已被取代");
-    let mut second = MemoryEntry::new(agent, "第二版事实 现行有效");
-    second.supersedes = Some(first.entry_id);
-    first.superseded_by = Some(second.entry_id);
-    for entry in [&mut first, &mut second] {
-        fixture.store.insert_memory_entry(entry)?;
-    }
-
-    let outcome = fixture.documents.migrate_legacy_entries(agent, fixture.branch, 64)?;
-    assert_eq!((outcome.migrated, outcome.failed), (2, 0));
-    // The obsolete predecessor stays readable, as history.
-    let older = fixture
-        .documents
-        .document_of_entry(first.entry_id)?
-        .context("the superseded entry must have a document")?;
-    assert!(older.retired, "a superseded fact is not current knowledge");
-    assert!(fixture.documents.search(agent, "第一版事实", 10, false)?.is_empty());
-    assert_eq!(fixture.documents.search(agent, "第一版事实", 10, true)?.len(), 1);
-    let history = fixture
-        .documents
-        .read_current(agent, &older.document_id.to_string())?
-        .context("the superseded bytes must stay readable")?;
-    assert!(String::from_utf8(history.body)?.contains("第一版事实"));
-    // The corrected fact is current knowledge.
-    let newer = fixture
-        .documents
-        .document_of_entry(second.entry_id)?
-        .context("the correcting fact must have a document")?;
-    assert!(!newer.retired);
-    let hits = fixture.documents.search(agent, "第二版事实", 10, false)?;
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].record.document_id, newer.document_id);
-    // The old interfaces keep their own answer.
-    let entries = fixture.store.search_memory("第一版事实", 10)?;
-    assert!(entries.is_empty(), "the entry search also excludes a superseded fact");
-    let _ = std::fs::remove_dir_all(&fixture.root);
-    Ok(())
-}
-
-#[test]
-fn legacy_document_search_tracks_late_retirement_but_keeps_subject_edits() -> Result<()> {
-    let fixture = Fixture::open("late-retirement")?;
-    let agent = fixture.agent;
-    let mut old = MemoryEntry::new(agent, "待修订的原文");
-    let mut forgotten = MemoryEntry::new(agent, "待遗忘的原文");
-    let mut edited = MemoryEntry::new(agent, "待整理的原文");
-    for entry in [&old, &forgotten, &edited] {
-        fixture.store.insert_memory_entry(entry)?;
-    }
-    assert_eq!(fixture.documents.migrate_legacy_entries(agent, fixture.branch, 64)?.migrated, 3);
-    let path = format!("legacy/entries/{}.md", edited.entry_id);
-    fixture.publish_change("revise", vec![Fixture::content(&path, "主体独立整理的笔记")])?;
-    let head = fixture.head()?;
-    let mut replacement = MemoryEntry::new(agent, "修订后的事实");
-    replacement.supersedes = Some(old.entry_id);
-    old.superseded_by = Some(replacement.entry_id);
-    forgotten.deleted = true;
-    edited.deleted = true;
-    for entry in [&replacement, &old, &forgotten, &edited] {
-        fixture.store.insert_memory_entry(entry)?;
-    }
-
-    let check = || -> Result<()> {
-        assert!(fixture.documents.search(agent, "原文", 10, false)?.is_empty());
-        let history = fixture.documents.search(agent, "原文", 10, true)?;
-        assert_eq!(history.len(), 2);
-        assert!(history.iter().all(|hit| hit.record.retired && hit.excerpt.match_visible));
-        let live = fixture.documents.search(agent, "主体独立整理", 1, false)?;
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].record.path, path);
-        assert_eq!(fixture.head()?, head);
-        Ok(())
+    let page = |path: &str| -> Result<Option<String>> {
+        fixture.documents.read_current(agent, path)?.map(|read| Ok(String::from_utf8(read.body)?)).transpose()
     };
-    check()?;
-    fixture.documents.rebuild_index()?;
-    check()?;
+    let mut moved = MemoryEntry::new(agent, "以前单独一个文件的事");
+    let mut plain = MemoryEntry::new(agent, "没有指定页的事");
+    let mut cat = MemoryEntry::new(agent, "小明喜欢猫");
+    cat.git_path = Some("people/小明.md".into());
+    for entry in [&mut moved, &mut plain, &mut cat] {
+        fixture.store.insert_memory_entry(entry)?;
+    }
+
+    // An installation from before pages: one file per entry, twice.
+    let old = format!("legacy/entries/{}.md", moved.entry_id);
+    fixture.publish_change("create", vec![Fixture::content(&old, "以前单独一个文件的事")])?;
+    let held = fixture.store.memory_document_at_path(agent, &old)?.context("the old file")?;
+    fixture.store.record_memory_document_migration(&shenko_store::MemoryDocumentMigrationUpdate {
+        entry_id: moved.entry_id,
+        agent_id: agent,
+        state: "migrated".into(),
+        document_id: Some(held.document_id),
+        path: Some(old.clone()),
+        ..Default::default()
+    })?;
+    let twin = format!("knowledge/personal/note/{}.md", moved.entry_id);
+    fixture.write_worktree(&twin, b"twin")?;
+    fixture.git(&["add", "--", &twin])?;
+    fixture.git(&["commit", "-q", "-m", "twin"])?;
+
+    let outcome = fixture.documents.write_pages(agent, fixture.branch)?;
+    assert_eq!((outcome.written, outcome.removed, outcome.failed), (3, 0, 0));
+    assert!(!fixture.repo().join("legacy").exists() && !fixture.repo().join("knowledge").exists());
+    let day = fixture.documents.document_of_entry(plain.entry_id)?.context("the day page")?;
+    assert!(day.path.starts_with("journal/"), "{}", day.path);
+    let text = page(&day.path)?.context("the day page is readable")?;
+    assert!(text.contains("没有指定页的事") && text.contains("以前单独一个文件的事"));
+    assert_eq!(fixture.documents.document_of_entry(moved.entry_id)?.map(|page| page.path), Some(day.path.clone()));
+    let stored = fixture.store.memory_entry(cat.entry_id)?.context("the entry stays")?;
+    assert_eq!(stored.git_path.as_deref(), Some("people/小明.md"));
+    let head = fixture.head()?;
+    assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?, Default::default());
+    assert_eq!(fixture.head()?, head, "a pass with nothing to do writes nothing");
+
+    // A replacement stands where the old note stood; a forgotten note leaves.
+    let mut dog = MemoryEntry::new(agent, "小明其实喜欢狗");
+    dog.supersedes = Some(cat.entry_id);
+    cat.superseded_by = Some(dog.entry_id);
+    plain.deleted = true;
+    for entry in [&mut dog, &mut cat, &mut plain] {
+        fixture.store.insert_memory_entry(entry)?;
+    }
+    let outcome = fixture.documents.write_pages(agent, fixture.branch)?;
+    assert_eq!((outcome.written, outcome.removed, outcome.failed), (1, 2, 0));
+    let text = page("people/小明.md")?.context("the page stays")?;
+    assert!(text.contains("喜欢狗") && !text.contains("喜欢猫"));
+    assert!(!page(&day.path)?.context("the day page stays")?.contains("没有指定页的事"));
+    assert!(fixture.documents.search(agent, "喜欢猫", 10, false)?.is_empty());
+    assert_eq!(fixture.store.memory_entry(cat.entry_id)?.map(|entry| entry.content), Some("小明喜欢猫".into()));
+
+    // An unmanaged file blocks the page: the note waits, then gets there.
+    fixture.write_worktree("UNMANAGED.md", "外部未纳管改动\n".as_bytes())?;
+    let late = MemoryEntry::new(agent, "写不进去也不能丢");
+    fixture.store.insert_memory_entry(&late)?;
+    assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.failed, 1);
+    let now = chrono::Utc::now().timestamp_millis();
+    assert!(fixture.store.entries_off_their_page(agent, Some(now), 64)?.is_empty());
+    assert_eq!(fixture.store.entries_off_their_page(agent, Some(now + 11_000), 64)?.len(), 1);
+    std::fs::remove_file(fixture.repo().join("UNMANAGED.md"))?;
+    assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.written, 1);
+
+    // A long page continues on the next one.
+    for index in 0..3 {
+        let mut long = MemoryEntry::new(agent, format!("{index}{}", "长".repeat(5000)));
+        long.git_path = Some("长篇.md".into());
+        fixture.store.insert_memory_entry(&long)?;
+    }
+    assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.written, 3);
+    assert!(page("长篇.md")?.is_some_and(|text| text.len() <= 33 * 1024));
+    assert!(page("长篇-2.md")?.is_some_and(|text| text.contains("2长")));
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
@@ -1669,18 +1535,4 @@ fn durable_evidence_survives_roots_and_recovery() -> Result<()> {
     assert_eq!(hits[0].record.revision, 2);
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
-}
-
-fn entry_path(entry: &MemoryEntry) -> String {
-    let scope: String = entry
-        .scope
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    let kind: String = entry
-        .kind
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    format!("knowledge/{scope}/{kind}/{}.md", entry.entry_id)
 }

@@ -2160,7 +2160,7 @@ fn contribution_final_budget_keeps_image_estimate() -> anyhow::Result<()> {
         binding: handle.binding().clone(),
         max_context_tokens: Some(16384),
         vision: Some(shenko_broker::request::ProviderVisionCaps {
-            max_image_context: 4096,
+            max_image_context: 8192,
             patch_px: 1,
             max_images_per_request: None,
             video_clip_frames: None,
@@ -5734,6 +5734,7 @@ async fn native_output_end_binds_visible_text_to_the_complete_raw_result() {
             knowledge_kind,
             applicability,
             sources,
+            page,
         } = &control.action
         else {
             panic!("fixture must produce one remember action");
@@ -5768,7 +5769,7 @@ async fn native_output_end_binds_visible_text_to_the_complete_raw_result() {
                 supersedes_entry_id: *supersedes_entry_id,
                 knowledge_kind: knowledge_kind.clone(),
                 applicability: applicability.clone(),
-                sources: sources.clone(),
+                sources: sources.clone(), page: page.clone(),
             }],
             policy_intents: vec![],
             publication_intents: vec![],

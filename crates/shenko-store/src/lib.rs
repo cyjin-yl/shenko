@@ -42,7 +42,6 @@ pub mod sealed_json;
 pub mod roots;
 pub mod ledger;
 pub mod memory;
-pub mod memory_git_ack;
 pub mod memory_documents;
 pub mod research;
 pub mod identity;

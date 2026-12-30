@@ -167,7 +167,8 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
     // migration reads subject_intents.
     ensure_memory_knowledge_columns(conn)?;
     ensure_memory_intent_envelope(conn)?;
-    crate::memory_git_ack::ensure_memory_git_ack_schema(conn)?;
+    // The per-entry Git projection is gone; pages are the readable form.
+    conn.execute_batch("DROP TABLE IF EXISTS memory_git_ack;")?;
     // Document-first memory surface (decision 0014): the subject's organized
     // Markdown documents, their durable change intents and receipts, the
     // rebuildable search index and the one-way legacy migration journal.
@@ -870,7 +871,7 @@ fn ensure_memory_columns(conn: &Connection) -> Result<()> {
     )?;
     ensure_column(conn, "memory_entries", "updated_commit_seq", "INTEGER")?;
 
-/// Backfill millisecond timestamps for rows written by the legacy schema.
+    // Backfill millisecond timestamps for rows written by the older schema.
     conn.execute_batch(
         "UPDATE memory_entries
             SET created_at_ms = CAST(strftime('%s', created_at) AS INTEGER) * 1000

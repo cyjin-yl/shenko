@@ -2404,6 +2404,7 @@ mod time_awareness_real_store {
                 knowledge_kind: None,
                 applicability: None,
                 sources: Vec::new(),
+                page: None,
             }
         }
 

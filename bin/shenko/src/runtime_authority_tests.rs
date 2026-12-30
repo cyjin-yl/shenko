@@ -2064,7 +2064,9 @@ fn empty_cas_receiver_recovers_node_only_unreplayable_closure_and_exports_archiv
     // 同时验证全新空 CAS 目录的接收端也能经完整路径封存全部闭包对象且无 missing_object。
     let empty_cas_dir = fixture.0.join("empty-cas");
     let empty_db = fixture.0.join("empty-receiver.db");
-    std::fs::copy(fixture.0.join("shenko.db"), &empty_db)?;
+    // The file alone lacks what still sits in the write-ahead log.
+    rusqlite::Connection::open(fixture.0.join("shenko.db"))?
+        .execute("VACUUM INTO ?1", [empty_db.to_string_lossy()])?;
     let empty_store = Arc::new(Store::open(empty_db, empty_cas_dir)?);
     assert!(empty_store.cas.object_digests()?.is_empty());
     let node = crate::node_sync::open_node(&fixture.0, &store)?;

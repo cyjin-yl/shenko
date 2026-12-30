@@ -125,6 +125,9 @@ fn validate_memory_metadata(intent: &MemoryIntent) -> Result<(), ShenkoError> {
             "memory sources allow at most 16 non-empty 512-byte references",
         ));
     }
+    if intent.page.as_deref().is_some_and(|page| crate::memory_page_path(page).is_none()) {
+        return Err(ShenkoError::conflict("memory page is not a usable page name"));
+    }
     Ok(())
 }
 
@@ -189,7 +192,8 @@ fn subject_memory_entry(
         applicability: request.applicability, confidence: request.confidence,
         record_revision: 0, created_at_ms: request.created_at_ms, updated_commit_seq: None,
         deleted: false, superseded_by: None, supersedes: request.supersedes_entry_id,
-        git_commit: None, git_path: None,
+        git_commit: None,
+        git_path: intent.page.as_deref().and_then(crate::memory_page_path),
     })
 }
 

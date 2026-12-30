@@ -277,23 +277,10 @@ impl StoreMemoryBackend {
         }
     }
 
-    /// Attach the Git knowledge repository so every committed fact is also
-    /// written as an explainable text commit.
+    /// Attach the Git repository that holds the pages, for its health.
     pub fn with_knowledge(mut self, git: Arc<crate::knowledge::GitKnowledgeStore>) -> Self {
         self.git = Some(git);
         self
-    }
-
-    fn knowledge_sync(&self, entry: &MemoryEntry) -> bool {
-        let Some(git) = &self.git else { return true };
-        if let Err(error) = git.sync_projected_entry(&self.store, entry) {
-            // The Git knowledge repo is explainable text, not the truth of
-            // record: a sync failure is logged, never fails the durable
-            // commit and never fabricates a Git ref.
-            tracing::warn!(error = %error, entry_id = %entry.entry_id, "memory knowledge sync failed");
-            return false;
-        }
-        true
     }
 
     /// The durable reason of a conflicted admission replay, if any.
@@ -328,7 +315,6 @@ impl MemoryBackend for StoreMemoryBackend {
         }
         match self.worker.process_intent(request.intent_id)? {
             ProcessOutcome::Committed(entry) => {
-                self.knowledge_sync(&entry);
                 Ok(RetainOutcome::Committed { entry, superseded: None })
             }
             ProcessOutcome::Conflicted { reason, current_revision } => {
@@ -366,7 +352,6 @@ impl MemoryBackend for StoreMemoryBackend {
         }
         match self.worker.process_intent(request.intent_id)? {
             ProcessOutcome::Committed(entry) => {
-                self.knowledge_sync(&entry);
                 let superseded = request.supersedes_entry_id;
                 Ok(RetainOutcome::Committed { entry, superseded })
             }
@@ -399,7 +384,7 @@ impl MemoryBackend for StoreMemoryBackend {
                     supersedes_entry_id: None,
                     knowledge_kind: None,
                     applicability: None,
-                    sources: Vec::new(),
+                    sources: Vec::new(), page: None,
                 },
                 target,
             )
@@ -446,10 +431,7 @@ impl MemoryBackend for StoreMemoryBackend {
         let mut outcome = FlushOutcome { committed: 0, failed: 0, conflicts: 0 };
         for id in pending {
             match self.worker.process_intent(id) {
-                Ok(ProcessOutcome::Committed(entry)) => {
-                    if !self.knowledge_sync(&entry) { outcome.failed += 1; }
-                    outcome.committed += 1;
-                }
+                Ok(ProcessOutcome::Committed(_)) => outcome.committed += 1,
                 Ok(ProcessOutcome::Conflicted { .. }) => outcome.conflicts += 1,
                 Ok(ProcessOutcome::Failed(_)) => outcome.failed += 1,
                 Ok(_) => {}
@@ -457,12 +439,6 @@ impl MemoryBackend for StoreMemoryBackend {
                     tracing::warn!(error = %error, intent_id = %id, "memory flush failed");
                     outcome.failed += 1;
                 }
-            }
-        }
-        if let Some(git) = &self.git {
-            if let Err(error) = git.sync_pending(&self.store, agent_id) {
-                tracing::warn!(error = %error, "memory knowledge sync failed");
-                outcome.failed += 1;
             }
         }
         Ok(outcome)

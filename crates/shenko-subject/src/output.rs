@@ -393,6 +393,7 @@ pub(super) fn parse_turn_output(
                             knowledge_kind: remember.knowledge_kind,
                             applicability: remember.applicability,
                             sources: remember.sources,
+                            page: remember.page,
                         }
                     }
                     "[dispose" => {
@@ -531,6 +532,7 @@ struct RememberPayload {
     applicability: Option<String>,
     #[serde(default)]
     sources: Vec<String>,
+    page: Option<String>,
 }
 
 fn parse_remember(value: &str, line_no: u64) -> Result<RememberPayload, ShenkoError> {
@@ -544,6 +546,7 @@ fn parse_remember(value: &str, line_no: u64) -> Result<RememberPayload, ShenkoEr
             knowledge_kind: None,
             applicability: None,
             sources: Vec::new(),
+            page: None,
         }
     };
     if payload.text.trim().is_empty() {
@@ -561,6 +564,9 @@ fn parse_remember(value: &str, line_no: u64) -> Result<RememberPayload, ShenkoEr
         || payload.sources.iter().any(|source| source.trim().is_empty() || source.len() > 512)
     {
         return Err(invalid(line_no, "remember sources allow at most 16 non-empty 512-byte references"));
+    }
+    if payload.page.as_deref().is_some_and(|page| shenko_store::memory_page_path(page).is_none()) {
+        return Err(invalid(line_no, "remember page is not a usable page name"));
     }
     Ok(payload)
 }
