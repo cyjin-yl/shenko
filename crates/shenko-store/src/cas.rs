@@ -122,6 +122,34 @@ pub(super) struct PendingObjectGraph<'a> {
     directories: BTreeSet<(Reverse<usize>, PathBuf)>,
     #[cfg(unix)]
     pending_synced: Vec<(Digest, SyncedLink)>,
+    staged: HashMap<Digest, StagedObject>,
+}
+
+/// Staged files are synced together. On a journaling file system each sync
+/// waits for a commit of its own, unless the others wait for the same one.
+const STAGED_OBJECTS: usize = 32;
+
+/// A new object that is written, but neither synced nor linked.
+struct StagedObject {
+    output: fs::File,
+    temporary: PathBuf,
+    path: PathBuf,
+    bytes: u64,
+}
+
+impl StagedObject {
+    fn write(base: &Path, path: &Path, data: &[u8]) -> io::Result<Self> {
+        let temporary = base.join(format!(".object-{}", shenko_types::ids::EntityId::new()));
+        let output = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        let mut staged = Self { output, temporary, path: path.to_path_buf(), bytes: data.len() as u64 };
+        staged.output.write_all(data)?;
+        Ok(staged)
+    }
+}
+
+impl Drop for StagedObject {
+    // Cleanup owns only a staging file successfully created here.
+    fn drop(&mut self) { let _ = fs::remove_file(&self.temporary); }
 }
 
 impl PendingObjectGraph<'_> {
@@ -145,22 +173,27 @@ impl PendingObjectGraph<'_> {
             return Ok(existing);
         }
         let path = cas.object_path(&digest)?;
-        let directories = &mut self.directories;
-        #[cfg(unix)]
-        let pending_synced = &mut self.pending_synced;
-        cas.write_object_bytes(data, &digest, &path, None, |path, _synced_link| {
-            let parent = path.parent().ok_or_else(||
-                io::Error::new(io::ErrorKind::InvalidInput, "CAS object has no parent"))?;
-            for directory in parent.ancestors() {
-                directories.insert((Reverse(directory.components().count()), directory.to_path_buf()));
-                if directory == cas.base { break; }
-            }
+        if !self.staged.contains_key(&digest) {
+            let directories = &mut self.directories;
             #[cfg(unix)]
-            if let Some(link) = _synced_link {
-                pending_synced.push((digest.clone(), link));
+            let pending_synced = &mut self.pending_synced;
+            let existing = cas.admit_existing(data, &digest, &path, None, |path, _synced_link| {
+                note_directories(directories, &cas.base, path);
+                #[cfg(unix)]
+                if let Some(link) = _synced_link {
+                    pending_synced.push((digest.clone(), link));
+                }
+                Ok(())
+            })?;
+            if !existing {
+                let staged = StagedObject::write(&cas.base, &path, data)
+                    .map_err(|error| ShenkoError::storage(format!("CAS staging creation: {error}")))?;
+                self.staged.insert(digest.clone(), staged);
+                if self.staged.len() >= STAGED_OBJECTS {
+                    self.link_staged().map_err(|error| ShenkoError::storage(format!("CAS object sealing: {error}")))?;
+                }
             }
-            Ok(())
-        })?;
+        }
         let object = ContentStore::object_reference(&path, digest, data.len() as u64,
             media_type, namespace, codec_name, codec_major);
         if dedup_applies {
@@ -169,8 +202,30 @@ impl PendingObjectGraph<'_> {
         Ok(object)
     }
 
-    fn finish(self) -> io::Result<()> {
-        // write_object_bytes already attempted each owned staging unlink.
+    /// Sync the staged bytes together, then link each one: a linked object
+    /// always has its bytes on disk.
+    fn link_staged(&mut self) -> io::Result<()> {
+        let staged = std::mem::take(&mut self.staged);
+        std::thread::scope(|scope| {
+            let syncs: Vec<_> = staged.values().map(|object| scope.spawn(|| object.output.sync_all())).collect();
+            syncs.into_iter().try_for_each(|sync| sync.join().map_err(|_| io::Error::other("CAS sync worker failed"))?)
+        })?;
+        for (digest, object) in staged {
+            self.cas.link_temporary(&object.temporary, &object.path, &digest, object.bytes)?;
+            note_directories(&mut self.directories, &self.cas.base, &object.path);
+            #[cfg(unix)]
+            {
+                let path = object.path.clone();
+                // Removing the staging link changes the ctime this records.
+                drop(object);
+                self.pending_synced.push((digest, SyncedLink::from_metadata(&fs::metadata(path)?)));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<()> {
+        self.link_staged()?;
         // Sync all leaf links before their ancestors, including CAS base last.
         for (_, directory) in self.directories {
             sync_directory(&directory)?;
@@ -183,6 +238,14 @@ impl PendingObjectGraph<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// Every directory from an object up to the base of its store.
+fn note_directories(directories: &mut BTreeSet<(Reverse<usize>, PathBuf)>, base: &Path, path: &Path) {
+    for directory in path.ancestors().skip(1) {
+        directories.insert((Reverse(directory.components().count()), directory.to_path_buf()));
+        if directory == base { break; }
     }
 }
 
@@ -345,9 +408,10 @@ impl ContentStore {
             directories: BTreeSet::new(),
             #[cfg(unix)]
             pending_synced: Vec::new(),
+            staged: HashMap::new(),
         };
         let root = build(&mut graph)?;
-        graph.finish().map_err(|error| ShenkoError::storage(format!("CAS graph directory sync: {error}")))?;
+        graph.finish().map_err(|error| ShenkoError::storage(format!("CAS graph publication: {error}")))?;
         Ok(self.seal_object(&root, media_type, namespace, codec_name, codec_major)?)
     }
 
@@ -356,6 +420,32 @@ impl ContentStore {
         #[cfg(unix)] directories: impl FnOnce(&Path, Option<SyncedLink>) -> io::Result<()>,
         #[cfg(not(unix))] directories: impl FnOnce(&Path, Option<()>) -> io::Result<()>,
     ) -> Result<(), ShenkoError> {
+        if self.admit_existing(data, digest, path, family, directories)? { return Ok(()); }
+        let staged = StagedObject::write(&self.base, path, data)
+            .map_err(|error| ShenkoError::storage(format!("CAS staging creation: {error}")))?;
+        (|| {
+            staged.output.sync_all()?;
+            self.link_temporary(&staged.temporary, path, digest, staged.bytes)?;
+            self.sync_object_directories(path)
+        })().map_err(|error| ShenkoError::storage(format!("CAS object sealing: {error}")))?;
+        drop(staged);
+        // Record link metadata AFTER removing the staging link so the
+        // st_nlink decrement's ctime update is captured on the first
+        // deduplicated hit.
+        #[cfg(unix)]
+        if let Ok(meta) = fs::metadata(path) {
+            self.record_synced_link(digest, SyncedLink::from_metadata(&meta));
+        }
+        Ok(())
+    }
+
+    /// Verify an object that is already stored, or store it compactly if its
+    /// family is. Returns false when its plain file is still to be written.
+    fn admit_existing(
+        &self, data: &[u8], digest: &Digest, path: &Path, family: Option<&str>,
+        #[cfg(unix)] directories: impl FnOnce(&Path, Option<SyncedLink>) -> io::Result<()>,
+        #[cfg(not(unix))] directories: impl FnOnce(&Path, Option<()>) -> io::Result<()>,
+    ) -> Result<bool, ShenkoError> {
         let result = match fs::File::open(path) {
             Ok(mut existing) => {
                 // Always verify full on-disk bytes even for deduplicated hits;
@@ -377,47 +467,24 @@ impl ContentStore {
                     }
                 })
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound
-                && let Some(compact) = self.admit_compact(data, digest, path, family).transpose() =>
-            {
-                compact.and_then(|compact| {
-                    #[cfg(unix)]
-                    {
-                        let link = SyncedLink::from_metadata(&fs::metadata(&compact)?);
-                        if self.is_link_synced(digest, link) { return Ok(()); }
-                        directories(&compact, Some(link))
-                    }
-                    #[cfg(not(unix))]
-                    directories(&compact, None)
-                })
-            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                let temporary = self.base.join(format!(".object-{}", shenko_types::ids::EntityId::new()));
-                let mut output = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)
-                    .map_err(|error| ShenkoError::storage(format!("CAS staging creation: {error}")))?;
-                let result = (|| {
-                    output.write_all(data)?;
-                    output.sync_all()?;
-                    self.link_temporary(&temporary, path, digest, data.len() as u64)?;
-                    directories(path, None)
-                })();
-                drop(output);
-                // Cleanup owns only a staging file successfully created here.
-                let _ = fs::remove_file(&temporary);
-                #[cfg(unix)]
-                if result.is_ok()
-                    && let Ok(meta) = fs::metadata(path)
-                {
-                    // Record link metadata AFTER removing the staging link so
-                    // the st_nlink decrement's ctime update is captured on the
-                    // first deduplicated hit.
-                    self.record_synced_link(digest, SyncedLink::from_metadata(&meta));
+                match self.admit_compact(data, digest, path, family).transpose() {
+                    None => return Ok(false),
+                    Some(compact) => compact.and_then(|compact| {
+                        #[cfg(unix)]
+                        {
+                            let link = SyncedLink::from_metadata(&fs::metadata(&compact)?);
+                            if self.is_link_synced(digest, link) { return Ok(()); }
+                            directories(&compact, Some(link))
+                        }
+                        #[cfg(not(unix))]
+                        directories(&compact, None)
+                    }),
                 }
-                result
             }
             Err(error) => Err(error),
         };
-        result.map_err(|error| ShenkoError::storage(format!("CAS object sealing: {error}")))
+        result.map(|()| true).map_err(|error| ShenkoError::storage(format!("CAS object sealing: {error}")))
     }
 
     fn object_reference(
@@ -1977,11 +2044,10 @@ mod tests {
         repaired.sync_all()?;
         drop(repaired);
 
-        // Make a required child directory unavailable after its object has
-        // been linked, but before finish. A real filesystem error at that
-        // barrier must prevent even starting the ordinary root publication.
+        // Make a required child directory unavailable before finish. A real
+        // filesystem error at that barrier must prevent even starting the
+        // ordinary root publication.
         let new_child = b"new child bytes";
-        let moved = directory.path().join("withheld-shard");
         let mut withheld = None;
         let mut root_digest = None;
         let failed = cas.seal_graph_root("application/json", "test", "graph", 1, |graph| {
@@ -1989,15 +2055,18 @@ mod tests {
             let second = graph.write_object(new_child, "text/plain", "test", "raw", 1)?;
             let root = serde_json::to_vec(&serde_json::json!({"children":[first, second]}))?;
             root_digest = Some(Digest::blake3(&root));
-            let shard = cas.object_path(&Digest::blake3(new_child))?.parent().unwrap().to_path_buf();
-            fs::rename(&shard, &moved)?;
+            let path = cas.object_path(&Digest::blake3(new_child))?;
+            assert!(!path.exists(), "an object is linked only after its bytes are synced");
+            let shard = path.parent().unwrap().to_path_buf();
+            fs::create_dir_all(shard.parent().unwrap())?;
+            fs::write(&shard, b"no directory")?;
             withheld = Some(shard);
             Ok(root)
         });
-        assert!(format!("{:#}", failed.unwrap_err()).contains("CAS graph directory sync"));
+        assert!(format!("{:#}", failed.unwrap_err()).contains("CAS graph publication"));
         let root_digest = root_digest.unwrap();
         assert!(!cas.object_exists(&root_digest));
-        fs::rename(&moved, withheld.unwrap())?;
+        fs::remove_file(withheld.unwrap())?;
         assert_eq!(fs::read(&existing_path)?, original);
         for entry in fs::read_dir(&base)? {
             assert!(!entry?.file_name().to_string_lossy().starts_with(".object-"));
