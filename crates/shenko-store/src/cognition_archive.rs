@@ -73,11 +73,12 @@ pub const ARCHIVE_MAGIC: &str = "shenko-cognition-archive/1";
 /// follows a later S1 on the same subject branch and authority.
 /// 第 16 版有两种独立写入的历史：分页 predecessor 或 T1 发布读见证。
 /// 第 17 版允许同一归档同时携带两者。
-pub const ARCHIVE_SCHEMA: u32 = 17;
+pub const ARCHIVE_SCHEMA: u32 = 18;
 pub(crate) const ROOT_FACT_SCHEMA: u32 = 14;
 const DIRECT_COMPLETION_SCHEMA: u32 = 15;
 pub(crate) const PAGED_INVENTORY_SCHEMA: u32 = 16;
 pub(crate) const DELTA_SCOPE_SCHEMA: u32 = 17;
+pub(crate) const DISPATCH_EVIDENCE_SCHEMA: u32 = 18;
 
 pub(crate) const ROOT_FACT_CLASSES: &[&str] = &[
     "evidence_receipt_conflicts", "cognitive_root_nodes", "cognitive_root_requests",
@@ -114,6 +115,12 @@ pub(crate) fn validate_manifest_schema(manifest: &CognitionManifest) -> Result<(
         "schema-{} archive cannot carry native arm codec 8/9", manifest.schema);
     ensure!(manifest.schema != 16 || !(paged && publication),
         "schema-16 archive combines two distinct producer formats");
+    let carries_dispatch_evidence = manifest.rows.iter().any(|row| {
+        row.table == "subject_intents"
+            && row.values.iter().any(|(name, _)| name == "dispatch_attempted")
+    });
+    ensure!(manifest.schema >= DISPATCH_EVIDENCE_SCHEMA || !carries_dispatch_evidence,
+        "schema-{} archive cannot carry subject_intents.dispatch_attempted", manifest.schema);
     // Flags preserve historical duplicate declarations without allocating or
     // mistaking a repeated class for its missing companion.
     let mut dialogue = 0u8;

@@ -10646,6 +10646,270 @@ async fn typed_resource_share_updates_broker_and_returns_a_visible_revision() ->
     Ok(())
 }
 
+/// #248: a dispatched-then-refused policy is not the same fact as one this
+/// installation never dispatched. It must not be projected as "nothing was
+/// executed, external impact unknown": the dispatch evidence and the observed
+/// refusal reason are the fact.
+#[tokio::test]
+async fn dispatched_but_refused_policy_is_not_projected_as_unbound() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:1".into(),
+            "resource-policy-fixture".into(),
+        ),
+        1,
+    )?;
+    // No incarnation is observed on purpose: the broker refuses the apply with
+    // a concrete reason after the dispatcher really tried it.
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let event = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "把更多算力分给探索任务"}),
+        source: "napcat".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let arguments = serde_json::json!({"kind":"resource_share", "description":"提高主体上下文的重建权重",
+        "target_revision":0, "resource_share":{"subject_rebuild_weight":4,"children_rebuild_weight":1,"reset":false}});
+    let request_id = commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[event],
+        "",
+        &[("policy", arguments.clone())],
+    )
+    .await;
+    let intent_id = shenko_types::output::ProviderToolCall {
+        id: "call_0".into(),
+        name: "policy".into(),
+        arguments: arguments.to_string(),
+    }
+    .action_id(request_id);
+    // The committed step normally drives the ready intent itself; this second
+    // pass is the crash-retry path and must find nothing left to do.
+    crate::resource_policy::dispatch_ready_resource_policies(&store, Some(&handle))?;
+
+    let intent = store
+        .committed_intent(intent_id)?
+        .context("resource-share intent missing")?;
+    assert_eq!(intent.state, "blocked");
+    let reason = intent.result_ref.clone().unwrap_or_default();
+    assert!(
+        reason.contains("resource-share refused"),
+        "the refusal keeps its real reason: {reason}"
+    );
+    // The dispatch really reached the broker, so it is no longer "unbound".
+    assert!(
+        store.unbound_subject_intents(agent, 8)?.is_empty(),
+        "a dispatched intent must not be listed as never dispatched"
+    );
+    let attempted = store.attempted_but_blocked_subject_intents(agent, &subject.head.branch_id, 8)?;
+    assert_eq!(attempted.len(), 1, "one dispatched-and-refused fact");
+    assert_eq!(attempted[0].intent_id, intent_id);
+    assert_eq!(attempted[0].kind, "policy");
+    assert_eq!(
+        attempted[0].contract,
+        shenko_store::intents::RESOURCE_SHARE_CONTRACT
+    );
+
+    let mut prompt = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    let suffix = prompt.text;
+    assert!(
+        prompt
+            .sections
+            .iter()
+            .any(|section| section.label == "已派发未生效"),
+        "the projected section names the dispatch evidence: {:?}",
+        prompt.sections
+    );
+    assert!(
+        suffix.contains("resource-share refused"),
+        "the subject sees the observed refusal reason: {suffix}"
+    );
+    assert!(
+        !suffix.contains("有没有产生外部影响还不确定"),
+        "an attempted dispatch must not be described as never executed: {suffix}"
+    );
+    handle.request_stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_revision_and_missing_broker_project_distinct_blocked_reasons() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let mut subject = state(store.clone(), agent)?;
+
+    // 1. Missing broker (no inference broker attached) -> unbound / capability not installed.
+    let missing_args = serde_json::json!({
+        "kind": "resource_share",
+        "description": "在无 broker 环境下调整权重",
+        "target_revision": 0,
+        "resource_share": {"subject_rebuild_weight": 3, "children_rebuild_weight": 1, "reset": false}
+    });
+    let req_missing = commit_tools(&store, &mut subject, 1, &[], "", &[("policy", missing_args.clone())]).await;
+    let missing_id = shenko_types::output::ProviderToolCall {
+        id: "call_0".into(),
+        name: "policy".into(),
+        arguments: missing_args.to_string(),
+    }
+    .action_id(req_missing);
+    crate::resource_policy::dispatch_ready_resource_policies(&store, None)?;
+
+    assert_eq!(store.unbound_subject_intents(agent, 8)?.len(), 1);
+    assert_eq!(store.unbound_subject_intents(agent, 8)?[0].intent_id, missing_id);
+    assert!(store.pre_dispatch_refused_subject_intents(agent, &subject.head.branch_id, 8)?.is_empty());
+    assert!(store.attempted_but_blocked_subject_intents(agent, &subject.head.branch_id, 8)?.is_empty());
+
+    // 2. Installed broker, but request carries stale target_revision (expected 99, actual 0) ->
+    //    pre-dispatch validation refusal, NOT "capability not installed".
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:1".into(),
+            "resource-policy-stale-rev".into(),
+        ),
+        1,
+    )?;
+    subject = subject.with_broker(handle.clone());
+    let stale_args = serde_json::json!({
+        "kind": "resource_share",
+        "description": "带过期版本调整权重",
+        "target_revision": 99,
+        "resource_share": {"subject_rebuild_weight": 4, "children_rebuild_weight": 1, "reset": false}
+    });
+    let req_stale = commit_tools(&store, &mut subject, 2, &[], "", &[("policy", stale_args.clone())]).await;
+    let stale_id = shenko_types::output::ProviderToolCall {
+        id: "call_0".into(),
+        name: "policy".into(),
+        arguments: stale_args.to_string(),
+    }
+    .action_id(req_stale);
+    crate::resource_policy::dispatch_ready_resource_policies(&store, Some(&handle))?;
+
+    let unbound = store.unbound_subject_intents(agent, 8)?;
+    let pre_refused = store.pre_dispatch_refused_subject_intents(agent, &subject.head.branch_id, 8)?;
+    let attempted = store.attempted_but_blocked_subject_intents(agent, &subject.head.branch_id, 8)?;
+    assert_eq!(unbound.len(), 1);
+    assert_eq!(unbound[0].intent_id, missing_id);
+    assert_eq!(pre_refused.len(), 1);
+    assert_eq!(pre_refused[0].intent_id, stale_id);
+    assert!(attempted.is_empty());
+
+    let mut prompt = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    assert!(prompt.sections.iter().any(|s| s.label == "未绑定意图"));
+    assert!(prompt.sections.iter().any(|s| s.label == "派发前未通过"));
+    let text = &prompt.text;
+    let unbound_pos = text.find("还没装对应工具").ok_or_else(|| anyhow::anyhow!("missing unbound header"))?;
+    let pre_pos = text.find("动手前校验未通过").ok_or_else(|| anyhow::anyhow!("missing pre-dispatch header"))?;
+    let missing_pos = text.find(&format!("[intent {missing_id}]")).ok_or_else(|| anyhow::anyhow!("missing unbound intent_id"))?;
+    let stale_pos = text.find(&format!("[intent {stale_id}]")).ok_or_else(|| anyhow::anyhow!("missing stale intent_id"))?;
+    assert!(missing_pos > unbound_pos && missing_pos < pre_pos);
+    assert!(stale_pos > pre_pos);
+    assert!(text[pre_pos..].contains("resource-share target revision changed: expected 99, actual 0"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn blocked_policy_projection_is_branch_scoped_and_newest_first() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let subject = state(store.clone(), agent)?;
+    let current_branch = subject.head.branch_id.clone();
+    let other_branch = shenko_types::ids::BranchId::new();
+    let cur_step = EntityId::new();
+    let other_step = EntityId::new();
+    let mut cur_ids = Vec::new();
+    let mut other_ids = Vec::new();
+    let payload = serde_json::json!({"kind":"resource_share"}).to_string();
+    let dec_obj = store.cas.seal_object(b"{}", "application/json", "test", "raw", 1)?.object;
+    let dec = serde_json::to_string(&dec_obj)?;
+    let make_step_json = |step_id: EntityId, branch_id: &shenko_types::ids::BranchId| -> anyhow::Result<String> {
+        let step_rec = shenko_types::subject::SubjectStep {
+            step_id,
+            branch_id: branch_id.clone(),
+            step_no: 99,
+            expected_parent_commit: shenko_types::commit::CommitRef::new(store.ledger.ledger_id(), shenko_types::ids::LedgerSeq(0)),
+            controller_epoch: shenko_types::ids::ControllerEpoch(1),
+            software_generation: shenko_types::ids::RuntimeGeneration::new("test"),
+            state: SubjectStepState::Committed,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: shenko_types::ids::RecordRevision(1),
+            created_by_step_id: None,
+        };
+        Ok(serde_json::to_string(&step_rec)?)
+    };
+    let cur_step_json = make_step_json(cur_step, &current_branch)?;
+    let other_step_json = make_step_json(other_step, &other_branch)?;
+    {
+        let conn = rusqlite::Connection::open(dir.join("store.db"))?;
+        conn.execute(
+            "INSERT INTO subject_steps (step_id,branch_id,step_no,state,record_revision,data,updated_commit_seq,created_at)
+             VALUES (?1,?2,99,'committed',1,?3,1,'2026-12-30T00:00:00Z')",
+            rusqlite::params![cur_step.to_string(), current_branch.0.to_string(), cur_step_json],
+        )?;
+        conn.execute(
+            "INSERT INTO subject_steps (step_id,branch_id,step_no,state,record_revision,data,updated_commit_seq,created_at)
+             VALUES (?1,?2,99,'committed',1,?3,2,'2026-12-30T00:00:00Z')",
+            rusqlite::params![other_step.to_string(), other_branch.0.to_string(), other_step_json],
+        )?;
+        for seq in 1..=10i64 {
+            let id = EntityId::new();
+            cur_ids.push(id);
+            conn.execute(
+                "INSERT INTO subject_intents (intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,revision,created_seq,updated_seq,result_ref,dispatch_attempted)
+                 VALUES (?1,?2,?3,'policy',?4,?5,?6,'blocked',1,?7,?7,?8,1)",
+                rusqlite::params![
+                    id.to_string(), cur_step.to_string(), agent.to_string(),
+                    shenko_store::intents::RESOURCE_SHARE_CONTRACT, payload, dec,
+                    seq, format!("resource-share refused: current branch #{seq}")
+                ],
+            )?;
+        }
+        for seq in 11..=20i64 {
+            let id = EntityId::new();
+            other_ids.push(id);
+            conn.execute(
+                "INSERT INTO subject_intents (intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,revision,created_seq,updated_seq,result_ref,dispatch_attempted)
+                 VALUES (?1,?2,?3,'policy',?4,?5,?6,'blocked',1,?7,?7,?8,1)",
+                rusqlite::params![
+                    id.to_string(), other_step.to_string(), agent.to_string(),
+                    shenko_store::intents::RESOURCE_SHARE_CONTRACT, payload, dec,
+                    seq, format!("resource-share refused: other branch #{seq}")
+                ],
+            )?;
+        }
+    }
+
+    let projected = store.attempted_but_blocked_subject_intents(agent, &current_branch, 8)?;
+    assert_eq!(projected.len(), 8);
+    // Newest 8 on current_branch (seq 10 down to 3); seq 1 & 2 and all other_branch rows excluded.
+    assert_eq!(projected[0].intent_id, cur_ids[9]);
+    assert_eq!(projected[1].intent_id, cur_ids[8]);
+    assert_eq!(projected[7].intent_id, cur_ids[2]);
+    assert!(!projected.iter().any(|i| other_ids.contains(&i.intent_id)));
+
+    let mut prompt = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    assert!(prompt.text.contains(&format!("[intent {}]", cur_ids[9])));
+    assert!(prompt.text.contains(&format!("[intent {}]", cur_ids[8])));
+    assert!(!prompt.text.contains(&format!("[intent {}]", cur_ids[0])));
+    assert!(!prompt.text.contains("other branch #"));
+    Ok(())
+}
+
 /// The `[policy]` control line is part of the output protocol: the subject
 /// can ask, and the parser keeps the request's own words.
 #[test]
