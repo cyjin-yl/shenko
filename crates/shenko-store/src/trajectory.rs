@@ -1446,19 +1446,25 @@ impl InspectPayload<'_> {
 /// available through the bounded raw payload and the sealed request itself.
 const INSPECT_MODEL_TEXT_MAX_CHARS: usize = 8192;
 
-/// The `[event <id>] ` marker each staged input begins with. A model message
-/// may carry one leading `[<time label> <time>] ` prefix before it.
-fn model_message_event_id(text: &str) -> Option<&str> {
-    let rest = if text.starts_with("[event ") {
-        text
-    } else if text.starts_with('[') {
-        text.split_once("] ")?.1
-    } else {
-        return None;
-    };
-    let id = rest.strip_prefix("[event ")?.split_once(']')?.0;
-    id.parse::<EntityId>().ok()?;
-    Some(id)
+/// The `[event <id>]` marker each staged input carries. The marker is not
+/// necessarily at byte zero: staged projections may lead with a time or
+/// source label, so scan bracket groups from the start of the text. Returns
+/// the parsed id and the byte offset just past the marker's closing `]`.
+fn model_message_event_marker(text: &str) -> Option<(EntityId, usize)> {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while bytes.get(start) == Some(&b'[') {
+        let end = text[start + 1..].find(']')? + start + 1;
+        let group = &text[start + 1..end];
+        if let Some(id) = group.strip_prefix("event ").and_then(|id| id.parse::<EntityId>().ok()) {
+            return Some((id, end + 1));
+        }
+        start = end + 1;
+        while bytes.get(start) == Some(&b' ') {
+            start += 1;
+        }
+    }
+    None
 }
 
 fn model_message_text(message: &Value) -> Option<String> {
@@ -1481,7 +1487,7 @@ fn model_message_text(message: &Value) -> Option<String> {
 /// repeated in history is represented by its fresh occurrence.
 fn model_input_texts(
     messages: &[&serde_json::value::RawValue],
-) -> std::collections::HashMap<String, String> {
+) -> std::collections::HashMap<EntityId, String> {
     let mut texts = std::collections::HashMap::new();
     for raw in messages {
         let source = raw.get();
@@ -1497,8 +1503,8 @@ fn model_input_texts(
             continue;
         }
         let Some(text) = model_message_text(&message) else { continue };
-        let Some(event_id) = model_message_event_id(&text) else { continue };
-        texts.insert(event_id.to_owned(), text);
+        let Some((event_id, _)) = model_message_event_marker(&text) else { continue };
+        texts.insert(event_id, text);
     }
     texts
 }
@@ -1598,7 +1604,10 @@ fn extract_step_s0_facts(frozen: InspectInput<'_>) -> Result<(Vec<StepPerturbati
                 }
                 None => (String::new(), None),
             };
-            let model_text = model_texts.get(&event_id)
+            let model_text = event_id
+                .parse::<EntityId>()
+                .ok()
+                .and_then(|id| model_texts.get(&id))
                 .map(|text| truncate_chars(text, INSPECT_MODEL_TEXT_MAX_CHARS));
             let actor = input_actor(event);
             inputs.push(StepPerturbation {
