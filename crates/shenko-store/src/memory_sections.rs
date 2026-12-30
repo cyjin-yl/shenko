@@ -158,12 +158,14 @@ fn heading_entry(line: &str) -> Option<EntityId> {
 fn split_page(path: &str, text: &str, note: impl Fn(EntityId) -> Option<String>) -> Vec<MemorySection> {
     let body = text.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---\n")).map_or(text, |(_, body)| body);
     let mut sections = Vec::new();
-    let mut heading = (String::new(), None);
+    // The last field: a heading that is itself the words of a note.
+    let mut heading = (String::new(), None, false);
     let mut passage = String::new();
     let mut fenced = false;
     let (mut at, mut note_end) = (0, 0);
-    let mut close = |heading: &(String, Option<EntityId>), passage: &mut String| {
+    let mut close = |heading: &(String, Option<EntityId>, bool), passage: &mut String| {
         let text = passage.trim();
+        let text = if text.is_empty() && heading.2 { heading.0.as_str() } else { text };
         if !text.is_empty() {
             sections.push(MemorySection {
                 page: Some(path.to_owned()),
@@ -184,14 +186,15 @@ fn split_page(path: &str, text: &str, note: impl Fn(EntityId) -> Option<String>)
             close(&heading, &mut passage);
             let words = heading_entry(line).and_then(|id| Some((id, note(id)?)));
             let mut entry = words.as_ref().map(|(id, _)| *id);
-            if start < note_end {
+            let of_note = start < note_end;
+            if of_note {
                 entry = entry.or(heading.1);
             } else if let Some((_, words)) = words {
                 let rest = &body[at..];
                 let inside = rest.trim_start();
                 note_end = if inside.starts_with(words.trim()) { at + rest.len() - inside.len() + words.trim().len() } else { 0 };
             }
-            heading = (title.split("<!--").next().unwrap_or(title).trim().to_owned(), entry);
+            heading = (title.split("<!--").next().unwrap_or(title).trim().to_owned(), entry, of_note);
             continue;
         }
         if line.trim().is_empty() && passage.chars().count() > SECTION_CHARS {
@@ -404,6 +407,11 @@ mod tests {
         let page = format!("## 2026-12-30 10:00 <!-- {id} -->\n\n# 计划\n\n去海边。\n\n## 后来\n\n下雨了。\n");
         let owners = split_page("a.md", &page, |_| Some("# 计划\n\n去海边。".into()));
         assert_eq!(owners.iter().map(|one| one.entry_id).collect::<Vec<_>>(), [Some(id), None]);
+
+        // A note that is nothing but a heading is still found.
+        let page = format!("# a\n\n## 2026-12-30 10:00 <!-- {id} -->\n\n# 花生过敏\n\n## 空的\n");
+        let only = split_page("a.md", &page, |_| Some("# 花生过敏".into()));
+        assert_eq!(only.iter().map(|one| (one.text.as_str(), one.entry_id)).collect::<Vec<_>>(), [("花生过敏", Some(id))]);
 
         let indexed: Vec<Indexed> = sections.into_iter().map(Indexed::new).collect();
         let all: Vec<&Indexed> = indexed.iter().collect();
