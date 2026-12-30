@@ -118,8 +118,8 @@ struct VerifiedFiles {
 }
 
 /// Provisional child references for one internal graph construction. There is
-/// no SealedObjectRef here: only seal_graph_root can finish the directory
-/// barrier and then publish the root through the ordinary durable path.
+/// no SealedObjectRef here: only seal_graph_root returns one, after the root and
+/// everything it names passed the directory barrier.
 pub(super) struct PendingObjectGraph<'a> {
     cas: &'a ContentStore,
     // Every object has two digest shards. The set is bounded by that fixed
@@ -159,13 +159,16 @@ struct StagedObject {
     temporary: PathBuf,
     path: PathBuf,
     bytes: u64,
+    /// Objects are linked in the order in which they were staged, so one that
+    /// names others never appears before them.
+    order: usize,
 }
 
 impl StagedObject {
-    fn write(base: &Path, path: &Path, data: &[u8]) -> io::Result<Self> {
+    fn write(base: &Path, path: &Path, data: &[u8], order: usize) -> io::Result<Self> {
         let temporary = base.join(format!(".object-{}", shenko_types::ids::EntityId::new()));
         let output = fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
-        let mut staged = Self { output, temporary, path: path.to_path_buf(), bytes: data.len() as u64 };
+        let mut staged = Self { output, temporary, path: path.to_path_buf(), bytes: data.len() as u64, order };
         staged.output.write_all(data)?;
         Ok(staged)
     }
@@ -188,24 +191,24 @@ impl<'a> PendingObjectGraph<'a> {
         }
     }
 
-    /// Stage one JSON object in the form that `seal_object` would give it.
+    /// Stage one object in the form that `seal_object` would give it.
     /// While the graph lives, this thread must seal nothing outside it.
-    fn write_action_object(&mut self, data: &[u8], codec: &str, codec_major: u32) -> Result<ObjectRef, ShenkoError> {
+    fn write_sealed(
+        &mut self, data: &[u8], media_type: &str, namespace: &str, codec: &str, codec_major: u32,
+    ) -> Result<ObjectRef, ShenkoError> {
         #[cfg(feature = "test-support")]
         crate::test_support::cas_seal_hook(codec);
-        const MEDIA_TYPE: &str = "application/json";
-        const NAMESPACE: &str = "commit-authority";
         let digest = Digest::blake3(data);
         let path = self.cas.object_path(&digest)?;
-        if cas_delta::eligible(MEDIA_TYPE, data.len()) && !path.exists() {
-            self.stage_compact(data, &digest, &path, &format!("{NAMESPACE}/{codec}"))
+        if cas_delta::eligible(media_type, data.len()) && !path.exists() {
+            self.stage_compact(data, &digest, &path, &format!("{namespace}/{codec}"))
                 .map_err(|error| ShenkoError::storage(format!("CAS object sealing: {error}")))?;
             if self.staged.contains_key(&digest) {
                 return Ok(ContentStore::object_reference(&path, digest, data.len() as u64,
-                    MEDIA_TYPE, NAMESPACE, codec, codec_major));
+                    media_type, namespace, codec, codec_major));
             }
         }
-        self.write_object(data, MEDIA_TYPE, NAMESPACE, codec, codec_major)
+        self.write_object(data, media_type, namespace, codec, codec_major)
     }
 
     /// Leaves nothing staged when the object exists or gains nothing.
@@ -224,7 +227,7 @@ impl<'a> PendingObjectGraph<'a> {
             members.dependents.push(dependents);
             if let Some(shard) = shard { members.dependents.push(fs::File::open(shard)?); }
         }
-        let staged = StagedObject::write(&self.cas.base, &compact, &encoded.bytes)?;
+        let staged = StagedObject::write(&self.cas.base, &compact, &encoded.bytes, self.staged.len())?;
         self.staged.insert(digest.clone(), staged);
         members.chains.push((family.to_owned(), encoded, digest.clone()));
         Ok(())
@@ -263,7 +266,7 @@ impl<'a> PendingObjectGraph<'a> {
                 Ok(())
             })?;
             if !existing {
-                let staged = StagedObject::write(&cas.base, &path, data)
+                let staged = StagedObject::write(&cas.base, &path, data, self.staged.len())
                     .map_err(|error| ShenkoError::storage(format!("CAS staging creation: {error}")))?;
                 self.staged.insert(digest.clone(), staged);
                 if self.staged.len() >= STAGED_OBJECTS {
@@ -285,6 +288,8 @@ impl<'a> PendingObjectGraph<'a> {
         let staged = std::mem::take(&mut self.staged);
         let dependents = self.compact.as_mut().map(|members| std::mem::take(&mut members.dependents)).unwrap_or_default();
         sync_together(&staged.values().map(|object| &object.output).chain(&dependents).collect::<Vec<_>>(), std::thread::Builder::new)?;
+        let mut staged = staged.into_iter().collect::<Vec<_>>();
+        staged.sort_unstable_by_key(|(_, object)| object.order);
         for (digest, object) in staged {
             self.cas.link_temporary(&object.temporary, &object.path, &digest, object.bytes)?;
             self.directories.extend(self.cas.unsettled_directories(&object.path));
@@ -492,8 +497,10 @@ impl ContentStore {
     }
 
     /// The control predecessor builder keeps provisional references inside
-    /// this closure. Its serialized root is not published until every child
-    /// directory barrier succeeds. The caller must retain its existing CAS
+    /// this closure. The root reaches the disk together with its children: it is
+    /// linked last, and its reference is returned only after the barrier for all
+    /// of them. A power loss before that can keep the root without a child, but
+    /// then nothing names it. The caller must retain its existing CAS
     /// publication custody; no lease is acquired beneath an enclosing lock.
     pub(super) fn seal_graph_root(
         &self, media_type: &str, namespace: &str, codec_name: &str, codec_major: u32,
@@ -501,8 +508,16 @@ impl ContentStore {
     ) -> Result<SealedObjectRef> {
         let mut graph = PendingObjectGraph::new(self);
         let root = build(&mut graph)?;
+        let object = graph.write_sealed(&root, media_type, namespace, codec_name, codec_major)?;
         graph.finish().map_err(|error| ShenkoError::storage(format!("CAS graph publication: {error}")))?;
-        Ok(self.seal_object(&root, media_type, namespace, codec_name, codec_major)?)
+        Ok(SealedObjectRef {
+            object,
+            sealed_at: chrono::Utc::now(),
+            sealed_commit: shenko_types::commit::CommitRef {
+                ledger_id: shenko_types::ids::EntityId::nil(),
+                seq: shenko_types::ids::LedgerSeq::ZERO,
+            },
+        })
     }
 
     /// Seal a transition and the admission envelope that names it. Both reach
@@ -512,8 +527,8 @@ impl ContentStore {
         envelope: impl FnOnce(&ObjectRef) -> Result<Vec<u8>, ShenkoError>,
     ) -> Result<(ObjectRef, ObjectRef), ShenkoError> {
         let mut graph = PendingObjectGraph::new(self);
-        let transition_ref = graph.write_action_object(transition, codec, codec_major)?;
-        let payload_ref = graph.write_action_object(&envelope(&transition_ref)?, "commit-admission", 1)?;
+        let transition_ref = graph.write_sealed(transition, "application/json", "commit-authority", codec, codec_major)?;
+        let payload_ref = graph.write_sealed(&envelope(&transition_ref)?, "application/json", "commit-authority", "commit-admission", 1)?;
         graph.finish().map_err(|error| ShenkoError::storage(format!("CAS action publication: {error}")))?;
         Ok((transition_ref, payload_ref))
     }
@@ -524,7 +539,7 @@ impl ContentStore {
         #[cfg(not(unix))] directories: impl FnOnce(&Path, Option<()>) -> io::Result<()>,
     ) -> Result<(), ShenkoError> {
         if self.admit_existing(data, digest, path, family, directories)? { return Ok(()); }
-        let staged = StagedObject::write(&self.base, path, data)
+        let staged = StagedObject::write(&self.base, path, data, 0)
             .map_err(|error| ShenkoError::storage(format!("CAS staging creation: {error}")))?;
         (|| {
             staged.output.sync_all()?;

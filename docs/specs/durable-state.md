@@ -523,6 +523,11 @@ recovered node replays the same units instead of re-streaming.
   be reported as durable success and does not promise rollback of files
   already created. This change does not make Windows Store usable or prove
   crash/power-loss recovery on any platform.
+- A sealed graph reaches the disk in one piece: its children and its root are
+  synced together, linked in that order, and their directories are synced
+  together. The root's reference is returned only after all of that. A power
+  loss before it can leave unnamed objects, also a root without a child;
+  sealing the same graph again writes what is missing.
 - `ObjectClosureIncomplete` and `Conflict` on the generic path roll the
   whole batch back; nothing partial commits.
 - A conflicting unit keeps the complete local unit and reports every
