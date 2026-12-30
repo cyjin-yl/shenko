@@ -153,7 +153,7 @@
       "kind": "microvm.exec",
       "version": 3,
       "mcp_tool": "microvm_exec",
-      "description": "microvm.exec/v3 runs one shell command in a running VM. Input {\"name\":\"VM name\",\"command\":\"shell command\",\"stdin\":\"optional text\",\"timeout_seconds\":1-300 (default 60)}. Answer {\"vm\",\"ended\":\"exited\"|\"unknown\",\"exit_code\",\"stdout\",\"stderr\",\"note\"}. unknown means the command may have run or may still be running: check its effect before repeating it. For something long, start it in the background in the VM or use microvm.pty. In your shell this tool is `vm-ssh <name> \"<command>\"`.",
+      "description": "microvm.exec/v3 runs one shell command in a running VM. Input {\"name\":\"VM name\",\"command\":\"shell command\",\"stdin\":\"optional text\",\"timeout_seconds\":1-300 (default 60)}. Answer {\"vm\",\"ended\":\"exited\"|\"unknown\",\"exit_code\",\"stdout\",\"stderr\",\"note\"}. unknown means the command may have run or may still be running: check its effect before repeating it. For something long, start it in the background in the VM or use microvm.pty. The VM is separate from your home: ~/.ssh keys, gh and mail logins and saved passwords are not there, so ssh, git over SSH or gh inside it fail until it has a login of its own. To use the logins you already have, run the command outside the VM. In your shell this tool is `vm-ssh <name> \"<command>\"`.",
       "input_schema": {
         "type": "object",
         "properties": {

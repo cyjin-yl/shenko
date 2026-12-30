@@ -127,6 +127,7 @@ class MicroVmPluginTests(unittest.TestCase):
         self.call("microvm_exec", name="dev", command="true")
         failed, answer = self.call("microvm_manage", action="create", name="dev", snapshot_id="snap-1")
         self.assertFalse(failed, answer)
+        self.assertIn("SSH keys", answer["isolation"])
         failed, answer = self.call("microvm_manage", action="forward", name="dev", port=8000)
         self.assertEqual((failed, answer["host_port"]), (False, 45678))
         network = json.loads((self.data / "vms.json").read_text())["vms"]["dev"]["network"]

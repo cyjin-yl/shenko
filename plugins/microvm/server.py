@@ -33,6 +33,10 @@ READY_SECONDS = 240
 SHOWN_CHARS = 60_000
 COPY_BYTES = 256 << 20
 WORKSPACE = "/workspace"
+ISOLATION = (
+    "A VM has its own files. Your home, SSH keys, gh and mail logins are not in it. A login you create or copy there "
+    f"can be read by everything that runs in the VM, and a snapshot keeps it when it is below {WORKSPACE}."
+)
 SHARED = "/home/vm-shared"
 
 
@@ -89,7 +93,7 @@ class Machines:
             for node in found.get("nodes") or []
             if not node.get("revoked")
         ]
-        return {**answer, "signed_in": True, "nodes": nodes, "vms": vms, "sessions": self.terminals.list(name)}
+        return {**answer, "signed_in": True, "isolation": ISOLATION, "nodes": nodes, "vms": vms, "sessions": self.terminals.list(name)}
 
     def describe(self, box: dict[str, Any]) -> dict[str, Any]:
         network, resources = box.get("network_policy") or {}, box.get("resources") or {}
@@ -174,7 +178,7 @@ class Machines:
         if egress == "creator":
             flags += ["--egress-node", "auto"]
         answer = self.lifecycle("create", name, *flags)
-        return {**answer, "ssh": self.try_ssh(name)}
+        return {**answer, "ssh": self.try_ssh(name), "isolation": ISOLATION}
 
     def do_start(self, name: str, _asked: dict[str, Any]) -> dict[str, Any]:
         answer = self.lifecycle("start", name)
