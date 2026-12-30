@@ -112,6 +112,7 @@ async fn renewal_expired(
     mut renewed: tokio::sync::watch::Receiver<(Instant, bool)>,
     sole_voter: impl Fn() -> Result<bool> + Clone + Send + 'static,
 ) {
+    let mut reading = None;
     loop {
         let (observed, alone) = *renewed.borrow_and_update();
         tokio::select! {
@@ -123,12 +124,20 @@ async fn renewal_expired(
         }
         if !alone { return; }
         // The read may stall as well. A renewal that succeeds meanwhile starts
-        // a new window, and its answer replaces this one.
+        // a new window. The stalled read stays the only one: each new one would
+        // take another of the few threads that the renewal itself needs.
+        let (started, read) = reading.get_or_insert_with(|| {
+            (Instant::now(), tokio::task::spawn_blocking(sole_voter.clone()))
+        });
+        let started = *started;
         let answer = tokio::select! {
             biased;
             _ = renewed.changed() => continue,
-            _answer = tokio::task::spawn_blocking(sole_voter.clone()) => _answer,
+            _answer = read => _answer,
         };
+        reading = None;
+        // The renewal has read the membership since: this answer is older.
+        if started < observed { continue; }
         // An unreadable database is no evidence of another voter.
         if matches!(answer, Ok(Ok(false))) { return; }
         tokio::time::sleep(Duration::from_secs(1)).await;
