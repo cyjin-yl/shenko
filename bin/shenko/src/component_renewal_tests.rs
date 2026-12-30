@@ -1,6 +1,7 @@
 use super::*;
 use rusqlite::Connection;
 use shenko_types::installation::InstallationDomain;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Fixture(PathBuf);
 
@@ -28,9 +29,10 @@ async fn renew_after_retry(
     node: Node, observed: Instant, id: EntityId, reader: &Connection, release: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let before = observation(reader)?;
+    let alone = node.is_sole_voter()?;
     let runtime = CancellationToken::new();
     let (attempt, mut started) = tokio::sync::mpsc::unbounded_channel();
-    let heartbeat = spawn_heartbeat(node, observed, id, runtime.child_token(), runtime.clone(), move || {
+    let heartbeat = spawn_heartbeat(node, observed, alone, id, runtime.child_token(), runtime.clone(), move || {
         let _ = attempt.send(());
         None
     });
@@ -58,7 +60,7 @@ async fn renewal_retries_while_the_host_cannot_poll_timers() -> Result<()> {
     writer.execute_batch("BEGIN IMMEDIATE")?;
     let runtime = CancellationToken::new();
     let (tx, rx) = std::sync::mpsc::channel();
-    let heartbeat = spawn_heartbeat(node, at, id, runtime.child_token(), runtime.clone(), move || {
+    let heartbeat = spawn_heartbeat(node, at, false, id, runtime.child_token(), runtime.clone(), move || {
         let _ = tx.send(());
         None
     });
@@ -108,7 +110,7 @@ async fn blocked_contention_warning_cannot_delay_renewal() -> Result<()> {
     let (release, blocked) = mpsc::channel();
     let subscriber = tracing_subscriber::registry().with(SlowSink(entered, Mutex::new(blocked)));
     tracing::subscriber::set_global_default(subscriber)?;
-    let heartbeat = spawn_heartbeat(node, at, id, runtime.child_token(), runtime.clone(), || None);
+    let heartbeat = spawn_heartbeat(node, at, false, id, runtime.child_token(), runtime.clone(), || None);
     let seen = warned.recv_timeout(Duration::from_secs(5));
     drop(permit);
     let progress = tokio::time::timeout(Duration::from_secs(5), async {
@@ -163,7 +165,7 @@ async fn reader_blocks_commit_until_deadline_without_late_renewal() -> Result<()
     reader.execute_batch("BEGIN")?;
     let before = observation(&reader)?;
     let runtime = CancellationToken::new();
-    let heartbeat = spawn_heartbeat(node, observed, id, runtime.child_token(), runtime.clone(), || None);
+    let heartbeat = spawn_heartbeat(node, observed, false, id, runtime.child_token(), runtime.clone(), || None);
     tokio::time::timeout(COMPONENT_RENEWAL_WINDOW + Duration::from_secs(2), runtime.cancelled()).await?;
     let elapsed = observed.elapsed();
     assert!(elapsed >= COMPONENT_RENEWAL_WINDOW);
@@ -183,7 +185,7 @@ async fn permit_contention_cannot_extend_budget_or_revive_replaced_owner() -> Re
     let permit = InstallationDomain::open(&fixture.0)?.acquire()?;
     let runtime = CancellationToken::new();
     let deadline = Instant::now() + Duration::from_millis(500);
-    let heartbeat = spawn_heartbeat(node, deadline - COMPONENT_RENEWAL_WINDOW, id,
+    let heartbeat = spawn_heartbeat(node, deadline - COMPONENT_RENEWAL_WINDOW, false, id,
         runtime.child_token(), runtime.clone(), || None);
     tokio::time::timeout(Duration::from_secs(2), runtime.cancelled()).await?;
     assert!(Instant::now() >= deadline);
@@ -196,11 +198,70 @@ async fn permit_contention_cannot_extend_budget_or_revive_replaced_owner() -> Re
     Node::open(&fixture.0.join("node"))?.advertise_component_runtime(EntityId::new(), None)?;
     let replacement = observation(&reader)?;
     let runtime = CancellationToken::new();
-    let heartbeat = spawn_heartbeat(original, observed, id, runtime.child_token(), runtime.clone(), || None);
+    let heartbeat = spawn_heartbeat(original, observed, false, id, runtime.child_token(), runtime.clone(), || None);
     let failure = tokio::time::timeout(Duration::from_secs(2), heartbeat).await??
         .expect_err("superseded runtime");
     assert!(failure.is::<ComponentUnavailable>() && runtime.is_cancelled(), "{failure:#}");
     assert_eq!(observation(&reader)?, replacement);
+    Ok(())
+}
+
+/// Nobody can succeed the only voter, so a disk that stalls past the window
+/// delays its renewal and does not end the runtime.
+#[tokio::test]
+async fn the_only_voter_renews_late() -> Result<()> {
+    let (fixture, mut node, reader) = Fixture::new()?;
+    node.handle(shenko_node::Request::Initialize { node_id: EntityId::new(), identity: None })?;
+    node.ensure_member_configuration()?;
+    let id = EntityId::new();
+    let observed = node.advertise_component_runtime(id, None)?;
+    reader.execute("UPDATE meta SET v=json_set(v,'$.observed_at','2026-01-01T00:00:00Z') WHERE k='component_candidate'", [])?;
+    let permit = InstallationDomain::open(&fixture.0)?.acquire()?;
+    let expired = observed.checked_sub(COMPONENT_RENEWAL_WINDOW * 2).context("the clock is too young")?;
+    renew_after_retry(node, expired, id, &reader, || {
+        drop(permit);
+        Ok(())
+    }).await
+}
+
+/// The permit never becomes free, so no renewal can report the new voter.
+#[tokio::test]
+async fn a_new_voter_ends_the_late_renewal_of_a_former_only_voter() -> Result<()> {
+    let (fixture, mut node, writer) = Fixture::new()?;
+    node.handle(shenko_node::Request::Initialize { node_id: EntityId::new(), identity: None })?;
+    let mut joined = node.ensure_member_configuration()?;
+    let id = EntityId::new();
+    let observed = node.advertise_component_runtime(id, None)?;
+    let _permit = InstallationDomain::open(&fixture.0)?.acquire()?;
+    let runtime = CancellationToken::new();
+    let expired = observed.checked_sub(COMPONENT_RENEWAL_WINDOW).context("the clock is too young")?;
+    let heartbeat = spawn_heartbeat(node, expired, true, id, runtime.child_token(), runtime.clone(), || None);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!runtime.is_cancelled(), "the only voter waits");
+    joined.joint_new = Some(vec![EntityId::new()]);
+    joined.digest = Digest::blake3(&serde_json::to_vec(&serde_json::json!({
+        "members": joined.members, "joint_new": joined.joint_new }))?);
+    writer.execute("UPDATE node_member_configs SET data=?1", [serde_json::to_string(&joined)?])?;
+    let failure = tokio::time::timeout(Duration::from_secs(5), heartbeat).await??
+        .expect_err("another voter may choose a successor");
+    assert!(runtime.is_cancelled() && shenko_node::node_contention(&failure), "{failure:#}");
+    Ok(())
+}
+
+/// With other voters, a locked Node file must not delay the stop.
+#[tokio::test]
+async fn a_locked_node_file_cannot_hide_the_deadline() -> Result<()> {
+    let (_fixture, mut node, holder) = Fixture::new()?;
+    let id = EntityId::new();
+    node.advertise_component_runtime(id, None)?;
+    holder.execute_batch("BEGIN EXCLUSIVE")?;
+    let runtime = CancellationToken::new();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let heartbeat = spawn_heartbeat(node, deadline - COMPONENT_RENEWAL_WINDOW, false, id,
+        runtime.child_token(), runtime.clone(), || None);
+    tokio::time::timeout(Duration::from_secs(2), runtime.cancelled()).await?;
+    holder.execute_batch("ROLLBACK")?;
+    heartbeat.await?.expect_err("the Node file was held past the deadline");
     Ok(())
 }
 
@@ -215,12 +276,15 @@ fn queued_permit_and_slow_commit_do_not_pay_the_wait_twice() -> Result<()> {
     assert!(busy.is::<shenko_node::NodeBusy>());
     let start = observed + Duration::from_secs(5);
     let queued = start + Duration::from_millis(250);
-    assert!(renewal_wake(observed, start, queued, Some(&busy)) <= queued);
-    assert_eq!(renewal_wake(observed, start, start, Some(&busy)), start + Duration::from_millis(100));
-    assert_eq!(renewal_wake(observed, observed, observed + Duration::from_secs(3), None), start);
+    assert!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, start, queued, Some(&busy), SHARED_INTERVAL) <= queued);
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, start, start, Some(&busy), SHARED_INTERVAL), start + Duration::from_millis(100));
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, observed, observed + Duration::from_secs(3), None, SHARED_INTERVAL), start);
+    // A node with no other voter writes less often, and still before its presence is stale.
+    let alone = renewal_wake(observed, observed + UNHURRIED, observed, observed, None, ALONE_INTERVAL);
+    assert_eq!(alone - observed, Duration::from_secs(shenko_node::COMPONENT_PRESENCE_FRESH_SECS as u64) / 3);
     let deadline = observed + COMPONENT_RENEWAL_WINDOW;
     let late = deadline - Duration::from_millis(25);
-    assert_eq!(renewal_wake(observed, late, late, Some(&busy)), deadline);
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, late, late, Some(&busy), SHARED_INTERVAL), deadline);
     Ok(())
 }
 
@@ -248,14 +312,14 @@ fn permit_then_reader_contention_preserves_a_retry_before_expiry() -> Result<()>
     // Only the clock inputs are synthetic. Feed both actual errors through
     // the same schedule without a sub-second constraint on the test machine.
     let start = deadline - Duration::from_millis(1200);
-    let attempt = renewal_wake(observed, start, start + Duration::from_millis(80), Some(&busy));
+    let attempt = renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, start, start + Duration::from_millis(80), Some(&busy), SHARED_INTERVAL);
     let finished = attempt + Duration::from_millis(250);
-    let wake = renewal_wake(observed, attempt, finished, Some(&blocked));
+    let wake = renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, attempt, finished, Some(&blocked), SHARED_INTERVAL);
     assert!(wake > finished && wake < deadline);
     let early = observed + Duration::from_secs(5);
-    assert_eq!(renewal_wake(observed, early, early, Some(&blocked)), early + Duration::from_secs(1));
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, early, early, Some(&blocked), SHARED_INTERVAL), early + Duration::from_secs(1));
     let late = deadline - Duration::from_millis(25);
-    assert_eq!(renewal_wake(observed, late, late, Some(&blocked)), deadline);
+    assert_eq!(renewal_wake(observed, observed + COMPONENT_RENEWAL_WINDOW, late, late, Some(&blocked), SHARED_INTERVAL), deadline);
     reader.execute_batch("ROLLBACK")?;
     assert_eq!(observation(&reader)?, before);
     node.refresh_component_runtime(id, None, deadline, |_| ())?;
@@ -327,7 +391,7 @@ async fn heartbeat_renews_while_a_chunked_reader_keeps_node_locked() -> Result<(
     });
     held.recv_timeout(Duration::from_secs(5)).context("reader never held SHARED")?;
     let runtime = CancellationToken::new();
-    let heartbeat = spawn_heartbeat(node, observed, id, runtime.child_token(), runtime.clone(), || None);
+    let heartbeat = spawn_heartbeat(node, observed, false, id, runtime.child_token(), runtime.clone(), || None);
     let renewed = tokio::time::timeout(Duration::from_secs(6), async {
         loop {
             if observation(&check)? != before { return Ok::<_, anyhow::Error>(()); }
@@ -340,5 +404,29 @@ async fn heartbeat_renews_while_a_chunked_reader_keeps_node_locked() -> Result<(
     heartbeat.await??;
     joined?;
     renewed.context("heartbeat did not renew while the chunked reader kept node.sqlite3 locked")??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stalled_membership_read_is_not_started_again() -> Result<()> {
+    let expired_at = || Instant::now() - COMPONENT_RENEWAL_WINDOW;
+    let reads = Arc::new(AtomicUsize::new(0));
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Arc::new(std::sync::Mutex::new(held));
+    let (renewals, renewed) = tokio::sync::watch::channel((expired_at(), true));
+    let counted = reads.clone();
+    let watchdog = tokio::spawn(renewal_expired(renewed, move || {
+        // Only the first read stalls. All of them find another voter.
+        if counted.fetch_add(1, Ordering::SeqCst) == 0 { let _ = held.lock().unwrap().recv(); }
+        Ok(false)
+    }));
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        renewals.send((expired_at(), true))?;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    release.send(())?;
+    tokio::time::timeout(Duration::from_secs(5), watchdog).await??;
     Ok(())
 }

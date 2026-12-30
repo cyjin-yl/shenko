@@ -22,13 +22,16 @@ struct StopState {
 #[derive(Clone)]
 pub(crate) struct HostStop {
     state: watch::Sender<StopState>,
+    // 信号线程可以直接停下只读准备，主体结算仍由运行时有序驱动。
+    pub(crate) preparation_stop: CancellationToken,
     retired_replication: Arc<parking_lot::Mutex<Vec<thread::JoinHandle<()>>>>,
+    last_restoration: Arc<parking_lot::Mutex<Option<shenko_types::object::Digest>>>,
 }
 
 impl Default for HostStop {
     fn default() -> Self {
         let (state, _) = watch::channel(StopState::default());
-        Self { state, retired_replication: Default::default() }
+        Self { state, preparation_stop: CancellationToken::new(), retired_replication: Default::default(), last_restoration: Default::default() }
     }
 }
 
@@ -66,12 +69,24 @@ impl HostStop {
         Some(started)
     }
 
+    /// 同一份可用性证据只能在这个宿主进程内触发一次恢复重建。
+    pub(crate) fn claim_restoration(&self, evidence: shenko_types::object::Digest) -> bool {
+        self.start_if_running(|| {
+            let mut last = self.last_restoration.lock();
+            if last.as_ref() == Some(&evidence) { return false; }
+            *last = Some(evidence);
+            true
+        }).unwrap_or(false)
+    }
+
     pub(crate) fn request(&self) {
+        self.preparation_stop.cancel();
         self.state.send_modify(|state| state.requested = true);
         tracing::info!("host shutdown signal observed; no replacement runtime will start");
     }
 
     fn failed(&self, error: String) {
+        self.preparation_stop.cancel();
         self.state.send_modify(|state| {
             state.observation_failure.get_or_insert(error);
         });

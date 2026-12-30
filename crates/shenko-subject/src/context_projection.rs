@@ -533,7 +533,7 @@ fn adopt_error(error: shenko_context_policy::CommitError) -> ShenkoError {
     }
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct PreparationSource {
     native_history_reasoning: bool,
     window_id: EntityId,
@@ -558,6 +558,7 @@ struct PreparationBaseline {
 }
 
 enum PreparationFailure {
+    Cancelled,
     Policy(shenko_context_policy::PrepareError),
     /// An execution fact the worker read changed before it finished.
     ObservationMoved,
@@ -566,18 +567,28 @@ enum PreparationFailure {
 type PreparationResult =
     Result<Result<PreparedObservation, PreparationFailure>, tokio::task::JoinError>;
 
+const PREPARER_QUEUED: u8 = 0;
+const PREPARER_RUNNING: u8 = 1;
+const PREPARER_CANCELLED: u8 = 2;
+const PREPARER_FINISHED: u8 = 3;
+
 /// One owned worker. Only the live subject publishes its result; aborting a
 /// running blocking task cannot preempt strategy code, but dropping its owner
 /// cannot leave a worker that later publishes into the registry.
 pub(super) struct ContextPreparer {
     source: PreparationSource,
-    task: tokio::task::JoinHandle<Result<PreparedObservation, PreparationFailure>>,
+    stop: tokio_util::sync::CancellationToken,
+    state: Arc<std::sync::atomic::AtomicU8>,
+    task: Option<tokio::task::JoinHandle<Result<PreparedObservation, PreparationFailure>>>,
     completed: Option<PreparationResult>,
 }
 
 impl Drop for ContextPreparer {
     fn drop(&mut self) {
-        self.task.abort();
+        self.stop.cancel();
+        if let Some(task) = &self.task {
+            task.abort();
+        }
     }
 }
 
@@ -598,77 +609,185 @@ impl Drop for PreparerCompletion {
     }
 }
 
+fn check_preparer_stop() -> Result<(), PreparationFailure> {
+    if shenko_context_policy::preparation_cancelled() { return Err(PreparationFailure::Cancelled); }
+    Ok(())
+}
+
+fn check_preparer_admission(state: &SubjectLoopState) -> Result<(), ShenkoError> {
+    if state.subject_stop.is_cancelled() || state.preparation_stop.is_cancelled() {
+        // S0 与纠错都已有保留原步骤、放弃本轮投影的路径。
+        return Err(ShenkoError::ResnapshotRequired { reason: "context preparation stopped".into() });
+    }
+    Ok(())
+}
+
 fn launch_context_preparer(
-    registry: &Arc<shenko_context_policy::PolicyRegistry>,
-    store: Arc<Store>,
-    scope_id: EntityId,
+    state: &SubjectLoopState,
     source: PreparationSource,
-    cache: Arc<shenko_context_policy::HistoryProjectionCache>,
-) -> ContextPreparer {
-    let registry = Arc::clone(registry);
-    let used_tokens = source.used_tokens;
-    // The heavy work itself is a subject phase, not a Store one: a window that
-    // timed out here was invisible while the subject waited for it.
-    let worker_leaf = source.leaf;
-    let reserved = source.reserved.clone();
-    let target = source.caps.clone();
+) -> Result<ContextPreparer, ShenkoError> {
+    let registry = Arc::clone(&state.context_registry);
+    let store = Arc::clone(&state.store);
+    let cache = Arc::clone(&state.context_history_cache);
+    let stop = state.subject_stop.child_token();
+    let worker_stop = stop.clone();
+    let host_stop = state.preparation_stop.clone();
+    let worker_source = source.clone();
+    check_preparer_admission(state)?;
+    let state_flag = Arc::new(std::sync::atomic::AtomicU8::new(PREPARER_QUEUED));
+    let worker_state = Arc::clone(&state_flag);
     let task = tokio::task::spawn_blocking(move || {
-        let _work = shenko_store::timing::Phase::new("subject.preparer_work");
-        let _completion = PreparerCompletion { started: std::time::Instant::now(), leaf: worker_leaf };
-        let policy_error = |error| {
-            PreparationFailure::Policy(shenko_context_policy::PrepareError::Storage(
-                storage_message(error),
-            ))
-        };
-        let history = StoreHistory::with_cache(Arc::clone(&store), scope_id, Arc::new(estimate_tokens), cache)
-            .with_native_reasoning(source.native_history_reasoning);
-        // Build the call metadata in the owned background worker before the
-        // first adoption needs it on S0. Later workers advance only its tail.
-        if let Some(leaf) = source.leaf {
-            history.call_items(leaf).map_err(|error| PreparationFailure::Policy(
-                shenko_context_policy::PrepareError::Storage(error)))?;
-        }
-        let observed = RecordingHistory {
-            history: BoundedHistory {
-                history: &history,
-                leaf: source.leaf,
-            },
-            calls: parking_lot::Mutex::new(HashMap::new()),
-            moved: std::sync::atomic::AtomicBool::new(false),
-        };
-        let candidate = registry.prepare_candidate_with_target(&observed, &reserved, used_tokens, &target);
-        // The prefix through `leaf` is immutable raw history; only the call
-        // statuses it carries can move. Re-reading them after the run proves
-        // every status the worker used still holds, so the observation is the
-        // state now. Writes elsewhere in the ledger (other subjects, ingress,
-        // this subject's own S0) do not touch it and must not discard it.
-        if let Some(leaf) = source.leaf
-            && let Err(error) = observed.call_items(leaf)
-            && !observed.moved.load(std::sync::atomic::Ordering::Relaxed)
+        if worker_state
+            .compare_exchange(
+                PREPARER_QUEUED,
+                PREPARER_RUNNING,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_err()
         {
-            return Err(PreparationFailure::Policy(
-                shenko_context_policy::PrepareError::Storage(error)));
+            return Err(PreparationFailure::Cancelled);
         }
-        if observed.moved.load(std::sync::atomic::Ordering::Relaxed) {
-            return Err(PreparationFailure::ObservationMoved);
+        struct FinishGuard(Arc<std::sync::atomic::AtomicU8>);
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                self.0.store(PREPARER_FINISHED, std::sync::atomic::Ordering::Release);
+            }
         }
-        let before = store.current_commit_seq().map_err(policy_error)?;
-        tracing::debug!(source_commit_seq = before, leaf = ?source.leaf,
-            call_observations = observed.calls.lock().len(),
-            "context policy prepared against a stable execution observation");
-        Ok(PreparedObservation {
-            candidate: candidate.map_err(PreparationFailure::Policy)?,
-            baseline: PreparationBaseline {
-                source_commit_seq: before,
-                leaf: source.leaf,
-                calls: observed.calls.into_inner(),
-            },
-        })
+        let _finish = FinishGuard(worker_state);
+        shenko_context_policy::with_preparation_stop(
+            move || worker_stop.is_cancelled() || host_stop.is_cancelled(),
+            || run_context_preparer(&registry, store, &worker_source, cache),
+        )
     });
-    ContextPreparer {
+    Ok(ContextPreparer {
         source,
-        task,
+        stop,
+        state: state_flag,
+        task: Some(task),
         completed: None,
+    })
+}
+
+fn run_context_preparer(
+    registry: &shenko_context_policy::PolicyRegistry,
+    store: Arc<Store>,
+    source: &PreparationSource,
+    cache: Arc<shenko_context_policy::HistoryProjectionCache>,
+) -> Result<PreparedObservation, PreparationFailure> {
+    // 阻塞池可能排队很久，出队时必须在计时和任何读取之前重新检查。
+    check_preparer_stop()?;
+    let scope_id = registry.ledger().scope_id();
+    let _work = shenko_store::timing::Phase::new("subject.preparer_work");
+    let _completion = PreparerCompletion { started: std::time::Instant::now(), leaf: source.leaf };
+    let policy_error = |error| {
+        PreparationFailure::Policy(shenko_context_policy::PrepareError::Storage(
+            storage_message(error),
+        ))
+    };
+    let store = store.cancellable_history_view(shenko_context_policy::preparation_cancelled)
+        .map_err(|error| PreparationFailure::Policy(shenko_context_policy::PrepareError::Storage(storage_message(error))))?;
+    let history = StoreHistory::with_cache(Arc::clone(&store), scope_id, Arc::new(estimate_tokens), cache)
+        .with_native_reasoning(source.native_history_reasoning);
+    // Build the call metadata in the owned background worker before the
+    // first adoption needs it on S0. Later workers advance only its tail.
+    if let Some(leaf) = source.leaf {
+        history.call_items(leaf).map_err(|error| PreparationFailure::Policy(
+            shenko_context_policy::PrepareError::Storage(error)))?;
+    }
+    check_preparer_stop()?;
+    let observed = RecordingHistory {
+        history: BoundedHistory {
+            history: &history,
+            leaf: source.leaf,
+        },
+        calls: parking_lot::Mutex::new(HashMap::new()),
+        moved: std::sync::atomic::AtomicBool::new(false),
+    };
+    let candidate = registry.prepare_candidate_with_target(&observed, &source.reserved, source.used_tokens, &source.caps);
+    check_preparer_stop()?;
+    // The prefix through `leaf` is immutable raw history; only the call
+    // statuses it carries can move. Re-reading them after the run proves
+    // every status the worker used still holds, so the observation is the
+    // state now. Writes elsewhere in the ledger (other subjects, ingress,
+    // this subject's own S0) do not touch it and must not discard it.
+    if let Some(leaf) = source.leaf
+        && let Err(error) = observed.call_items(leaf)
+        && !observed.moved.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return Err(PreparationFailure::Policy(
+            shenko_context_policy::PrepareError::Storage(error)));
+    }
+    if observed.moved.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(PreparationFailure::ObservationMoved);
+    }
+    check_preparer_stop()?;
+    let before = store.current_commit_seq().map_err(policy_error)?;
+    tracing::debug!(source_commit_seq = before, leaf = ?source.leaf,
+        call_observations = observed.calls.lock().len(),
+        "context policy prepared against a stable execution observation");
+    Ok(PreparedObservation {
+        candidate: candidate.map_err(PreparationFailure::Policy)?,
+        baseline: PreparationBaseline {
+            source_commit_seq: before,
+            leaf: source.leaf,
+            calls: observed.calls.into_inner(),
+        },
+    })
+}
+
+/// 取消排队任务并在有界时间内等待已启动的线程释放读事务。
+/// - 若原子状态转换赢得尚未开始的排队任务（QUEUED -> CANCELLED），直接返回，
+///   不等待阻塞线程池空出，避免阻塞线程反过来等待主体退出时互等。
+/// - 若策略已在运行且超出有界等待仍不响应取消，则转为受监督的后台回收并放弃所有
+///   发布权，确保原始退出错误落盘且收件箱按约定关闭。
+pub(super) async fn stop_context_preparer(state: &mut SubjectLoopState) {
+    let Some(mut preparer) = state.context_preparer.take() else {
+        return;
+    };
+    preparer.stop.cancel();
+    let Some(mut task) = preparer.task.take() else {
+        return;
+    };
+    task.abort();
+    if preparer.completed.is_some() {
+        return;
+    }
+    if preparer
+        .state
+        .compare_exchange(
+            PREPARER_QUEUED,
+            PREPARER_CANCELLED,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_ok()
+        || preparer.state.load(std::sync::atomic::Ordering::Acquire) == PREPARER_FINISHED
+    {
+        return;
+    }
+    let wait = state.context_preparer_shutdown_wait;
+    match tokio::time::timeout(wait, &mut task).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) if !error.is_cancelled() => {
+            tracing::warn!(%error, "context preparer failed during shutdown");
+        }
+        Ok(Err(_)) => {}
+        Err(_) => {
+            let leaf = preparer.source.leaf;
+            tracing::warn!(
+                timeout_ms = wait.as_millis() as u64,
+                ?leaf,
+                "context preparer did not yield within shutdown wait; detaching under supervision without late publication"
+            );
+            tokio::spawn(async move {
+                if let Err(error) = task.await
+                    && !error.is_cancelled()
+                {
+                    tracing::warn!(%error, ?leaf, "detached context preparer failed after shutdown");
+                }
+            });
+        }
     }
 }
 
@@ -679,7 +798,7 @@ pub(super) async fn wait_for_context_preparer(
     cancel: &tokio_util::sync::CancellationToken,
 ) {
     if cancel.is_cancelled() {
-        state.context_preparer.take();
+        stop_context_preparer(state).await;
         return;
     }
     let Some(preparer) = state.context_preparer.as_mut() else {
@@ -689,10 +808,13 @@ pub(super) async fn wait_for_context_preparer(
     if preparer.completed.is_some() {
         return;
     }
+    let Some(task) = preparer.task.as_mut() else {
+        return;
+    };
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => { state.context_preparer.take(); }
-        result = &mut preparer.task => { preparer.completed = Some(result); }
+        _ = cancel.cancelled() => { stop_context_preparer(state).await; }
+        result = task => { preparer.completed = Some(result); }
     }
 }
 
@@ -728,7 +850,7 @@ pub(super) async fn wait_for_context_preparer_bounded(
     cancel: &tokio_util::sync::CancellationToken,
 ) -> PreparerWait {
     if cancel.is_cancelled() {
-        state.context_preparer.take();
+        stop_context_preparer(state).await;
         return PreparerWait::Cancelled;
     }
     let Some(preparer) = state.context_preparer.as_mut() else {
@@ -738,15 +860,18 @@ pub(super) async fn wait_for_context_preparer_bounded(
     if preparer.completed.is_some() {
         return PreparerWait::Settled;
     }
+    let Some(task) = preparer.task.as_mut() else {
+        return PreparerWait::Settled;
+    };
     let watchdog = state.context_preparer_watchdog;
     let started = std::time::Instant::now();
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => { state.context_preparer.take(); return PreparerWait::Cancelled; }
+        _ = cancel.cancelled() => { stop_context_preparer(state).await; return PreparerWait::Cancelled; }
         // The underscore prefix is the select! convention this codebase uses:
         // the macro's expansion rebinds the poll output, and an unprefixed name
         // is a redundant binding that the forced lint reports.
-        _result = &mut preparer.task => {
+        _result = task => {
             preparer.completed = Some(_result);
             state.context_preparer_backoff = std::time::Duration::ZERO;
             return PreparerWait::Settled;
@@ -782,7 +907,7 @@ pub(super) async fn wait_for_context_preparer_bounded(
     state.context_preparer_backoff = watchdog.next_backoff(backoff);
     tokio::select! {
         biased;
-        _ = cancel.cancelled() => { state.context_preparer.take(); return PreparerWait::Cancelled; }
+        _ = cancel.cancelled() => { stop_context_preparer(state).await; return PreparerWait::Cancelled; }
         _ = tokio::time::sleep(backoff) => {}
     }
     PreparerWait::Expired
@@ -854,6 +979,9 @@ struct RecordingHistory<'a> {
 
 impl RecordingHistory<'_> {
     fn observe(&self, item: &HistoryItem) -> Result<(), StorageError> {
+        if shenko_context_policy::preparation_cancelled() {
+            return Err(storage_message("context preparation cancelled"));
+        }
         let status = match &item.kind {
             ItemKind::ToolCall { status, .. } | ItemKind::ToolResult { status, .. } => *status,
             _ => return Ok(()),
@@ -995,7 +1123,7 @@ pub fn selectable_event_text(
     let at = prior.step_no.map_or_else(String::new, |n| format!(" step {n}"));
     match prior.reason.as_deref() {
         Some(crate::loop_runner::AUTO_DEFER_REASON)
-        | Some("本轮未明确处置；系统保留待复查，未推定主体决定忽略") => format!(
+        | Some(crate::loop_runner::LEGACY_AUTO_DEFER_REASON) => format!(
             "{event_id}（这条消息之前给你看过，不是新来的——就算前面聊天里找不到了，也以这里为准。上次是在{at}看过的，当时没来得及处理，先帮你留到了现在）"
         ),
         None => format!(
@@ -1293,8 +1421,24 @@ fn stage_input(state: &SubjectLoopState, event: &InboxEvent) -> Result<SubjectHi
     // Every staged input cites the durable event identity it came from, so a
     // control or reply can bind to the exact fact and two
     // same-source deliveries can be told apart in the model history.
-    let text = data["text"].as_str().unwrap_or_default().to_owned();
-    data["text"] = serde_json::Value::String(format!("[event {}] {text}", event.event_id));
+    // Fresh direct native tool results settle automatically as paired
+    // `tool_result` messages and do not require manual `dispose`, so omit the
+    // `[event <uuid>]` text prefix while keeping `data["inbox_event"]` intact.
+    let omit_event_prefix = event_type == "tool_result"
+        && state.store.is_direct_native_tool_result(event)
+        && state
+            .store
+            .prior_deferrals(state.agent_id, std::slice::from_ref(&event.event_id))
+            .ok()
+            .is_none_or(|rows| {
+                rows.iter().all(|prior| {
+                    crate::loop_runner::is_system_auto_defer_reason(prior.reason.as_deref())
+                })
+            });
+    if !omit_event_prefix {
+        let text = data["text"].as_str().unwrap_or_default().to_owned();
+        data["text"] = serde_json::Value::String(format!("[event {}] {text}", event.event_id));
+    }
     Ok(SubjectHistoryInput { event_id: event.event_id, event_type: event_type.into(), data })
 }
 
@@ -2253,6 +2397,7 @@ fn select_context_window(
             recompactions,
         });
     }
+    check_preparer_admission(state)?;
     let mut preparation_source = PreparationSource {
         native_history_reasoning,
         window_id: window.id,
@@ -2275,7 +2420,7 @@ fn select_context_window(
         preparer
             .completed
             .take()
-            .or_else(|| (&mut preparer.task).now_or_never())
+            .or_else(|| preparer.task.as_mut().and_then(|task| task.now_or_never()))
     });
     let mut preparation_error = None;
     let mut failed_attempts = Vec::new();
@@ -2286,7 +2431,11 @@ fn select_context_window(
             .context_preparer
             .take()
             .ok_or_else(|| ShenkoError::conflict("completed context preparation lost its owner"))?;
+        check_preparer_admission(state)?;
         let result = match completed {
+            Ok(Err(PreparationFailure::Cancelled)) => return Err(ShenkoError::ResnapshotRequired {
+                reason: "context preparer cancelled".into(),
+            }),
             Ok(Ok(prepared)) => {
                 let result = registry
                     .publish(prepared.candidate)
@@ -2399,6 +2548,7 @@ fn select_context_window(
                     }
                 } else {
                     if state.context_preparer.is_none() {
+                        check_preparer_admission(state)?;
                         if additional {
                             let (next, cap) = state.store.reserve_subject_context_recompaction(
                                 &state.head, boundary,
@@ -2411,10 +2561,7 @@ fn select_context_window(
                                 vision.max_image_context = vision.max_image_context.min(cap);
                             }
                         }
-                        state.context_preparer = Some(launch_context_preparer(
-                            &registry, Arc::clone(&state.store), registry.ledger().scope_id(),
-                            preparation_source, Arc::clone(&state.context_history_cache),
-                        ));
+                        state.context_preparer = Some(launch_context_preparer(state, preparation_source)?);
                     }
                     ContextSelection::Preparing { attempts: Vec::new() }
                 }
@@ -3152,16 +3299,35 @@ fn prepare_context_inner(
     // historical event IDs in `[dispose]` and triggering CONTROL_PROTOCOL_INVALID.
     // deferred 事件回来时看起来与新输入相同。说明哪些以前见过；读取失败
     // 只会丢掉标记，不改变事件本身。
-    let event_ids: Vec<EntityId> = recovered.iter().map(|event| event.event_id).collect();
-    let prior = if event_ids.is_empty() {
+    // Direct native tool results (context.notebook, bash, memory.query, etc.)
+    // are already delivered as native `tool_result` messages paired with their
+    // `tool_call` and settle automatically on S1 commit; do not advertise fresh
+    // deliveries as pending inbound events that require manual `dispose`.
+    // Preserve visibility whenever the subject explicitly deferred one earlier.
+    let all_event_ids: Vec<EntityId> = recovered.iter().map(|event| event.event_id).collect();
+    let prior = if all_event_ids.is_empty() {
         Vec::new()
     } else {
-        state.store.prior_deferrals(state.agent_id, &event_ids).unwrap_or_else(|error| {
+        state.store.prior_deferrals(state.agent_id, &all_event_ids).unwrap_or_else(|error| {
             tracing::warn!(%error, "prior deferrals unavailable for the selectable-event line");
             Vec::new()
         })
     };
-    prompt.text.push_str(&selectable_events_prompt(recovered.iter().map(|event| {
+    let explicit_prior_deferrals: std::collections::HashSet<EntityId> = prior
+        .iter()
+        .filter(|deferral| {
+            !crate::loop_runner::is_system_auto_defer_reason(deferral.reason.as_deref())
+        })
+        .map(|deferral| deferral.event_id)
+        .collect();
+    let selectable_events: Vec<&InboxEvent> = recovered
+        .iter()
+        .filter(|event| {
+            !state.store.is_direct_native_tool_result(event)
+                || explicit_prior_deferrals.contains(&event.event_id)
+        })
+        .collect();
+    prompt.text.push_str(&selectable_events_prompt(selectable_events.iter().map(|event| {
         (
             event.event_id,
             prior.iter().find(|prior| prior.event_id == event.event_id),
@@ -3214,6 +3380,11 @@ fn prepare_context_inner(
         &shenko_context_policy::contribution::scope_wide(scope_id),
         hook_contributions,
     )?;
+    let raw_boundary_notices = state.store.boundary_notices(scope_id, state.step.step_no)?;
+    let boundary_notices = format_bounded_boundary_notices(
+        &raw_boundary_notices,
+        caps.as_ref().map(|c| c.max_context),
+    );
     let mut contribution_estimate = 0;
     let (contribution_material, contributions, contribution_omissions, contribution_tokens) =
         match collected {
@@ -3233,7 +3404,7 @@ fn prepare_context_inner(
         None => (None, Vec::new(), Vec::new(), 0),
     };
     let mut selection = ContextSelection::Retained;
-    let mut adopted = switched && window.policy_id.is_some();
+    let mut adopted = switched && window.is_adopted();
     let mut trigger_at_entry = None;
     // A burst of large images can make the fresh input exceed the admitted
     // context by itself: the policy window replaces history but never the
@@ -3263,6 +3434,10 @@ fn prepare_context_inner(
         }
         if let Some(text) = &contribution_material {
             payload.messages.push(InferenceMessage::text("user", text.clone()));
+            payload_layout.contribution_message_count += 1;
+        }
+        for notice in &boundary_notices {
+            payload.messages.push(InferenceMessage::text("user", notice.clone()));
             payload_layout.contribution_message_count += 1;
         }
         let declared = u32::try_from(contribution_tokens).unwrap_or(u32::MAX);
@@ -3431,6 +3606,173 @@ fn fold_runtime_error_facts(projection: Vec<Projected>) -> Vec<Projected> {
     }
     flush(&mut folded, &mut errors);
     folded
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn compact_boundary_notice_value(raw: &str, reason_chars: usize, max_unknown: usize) -> serde_json::Value {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return serde_json::json!({
+            "raw_preview": truncate_chars(raw, reason_chars.max(48)),
+            "omitted_for_budget": true,
+        });
+    };
+    let maint = value.get("owner_maintenance");
+    let committed = value.get("committed");
+    let operator_uid = maint.and_then(|m| m.get("operator_uid")).cloned();
+    let operation_id = maint.and_then(|m| m.get("operation_id")).cloned();
+    let path = maint.and_then(|m| m.get("path")).cloned();
+    let reason = maint
+        .and_then(|m| m.get("reason"))
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_chars(s, reason_chars));
+    let old_version = maint.and_then(|m| m.get("old_version")).cloned();
+    let new_version = committed
+        .and_then(|c| c.get("tree_revision"))
+        .or_else(|| value.get("tree_revision"))
+        .cloned();
+    let outcome = value
+        .get("outcome")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if committed.is_some_and(|c| !c.is_null()) {
+                "committed".to_owned()
+            } else {
+                "failed".to_owned()
+            }
+        });
+    let failure_reason = value
+        .get("failure_reason")
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_chars(s, reason_chars));
+    let (unknown_preview, unknown_total) = match maint.and_then(|m| m.get("unknown_effects")).and_then(|v| v.as_array()) {
+        Some(items) => (
+            items.iter().take(max_unknown).cloned().collect::<Vec<_>>(),
+            items.len(),
+        ),
+        None => (Vec::new(), 0),
+    };
+    let diff_digest = maint
+        .and_then(|m| m.get("diff_ref"))
+        .and_then(|d| d.get("digest"))
+        .cloned();
+    let diff_object_path = maint.and_then(|m| m.get("diff_object_path")).cloned();
+    let diff_ref = maint.and_then(|m| m.get("diff_ref")).cloned();
+    let mut obj = serde_json::json!({
+        "operation_id": operation_id,
+        "operator_uid": operator_uid,
+        "subject_authored": false,
+        "path": path,
+        "reason": reason,
+        "old_version": old_version,
+        "version": new_version,
+        "outcome": outcome,
+        "unknown_effects": unknown_preview,
+        "unknown_effects_total": unknown_total,
+    });
+    if let Some(reason_err) = failure_reason {
+        obj["failure_reason"] = serde_json::json!(reason_err);
+    }
+    if let Some(ref_val) = diff_ref {
+        obj["diff_ref"] = ref_val;
+    } else if let Some(digest) = diff_digest {
+        obj["diff_digest"] = digest;
+    }
+    if let Some(object_path) = diff_object_path {
+        obj["diff_object_path"] = object_path;
+    }
+    obj
+}
+
+/// Enforce an explicit total token budget across all owner-maintenance boundary
+/// notices placed in the first-request uncompressible section so large documents
+/// or repeated maintenance operations on the same step never exhaust small model
+/// windows while preserving operator, reason, version, outcome, unresolved
+/// effects, and exact CAS diff references.
+fn format_bounded_boundary_notices(raw_notices: &[String], max_context: Option<u32>) -> Vec<String> {
+    if raw_notices.is_empty() {
+        return Vec::new();
+    }
+    let total_budget: u32 = max_context
+        .map(|limit| (limit / 5).clamp(160, 1536))
+        .unwrap_or(1536);
+    let raw_tokens: u32 = raw_notices.iter().map(|n| estimate_tokens(n)).sum();
+    if raw_tokens <= total_budget {
+        return raw_notices.to_vec();
+    }
+    for (reason_chars, max_unknown, full_diff_ref) in [
+        (240usize, 8usize, true),
+        (96, 4, true),
+        (48, 2, false),
+        (24, 1, false),
+    ] {
+        let items: Vec<serde_json::Value> = raw_notices
+            .iter()
+            .map(|raw| {
+                let mut item = compact_boundary_notice_value(raw, reason_chars, max_unknown);
+                if !full_diff_ref
+                    && let Some(map) = item.as_object_mut()
+                    && let Some(digest) = map
+                        .remove("diff_ref")
+                        .and_then(|v| v.get("digest").cloned())
+                {
+                    map.insert("diff_digest".into(), digest);
+                }
+                item
+            })
+            .collect();
+        let combined = serde_json::json!({
+            "owner_maintenance_notices": items,
+            "total_notices": raw_notices.len(),
+            "truncated_for_budget": true,
+        })
+        .to_string();
+        if estimate_tokens(&combined) <= total_budget {
+            return vec![combined];
+        }
+    }
+    // Extreme multi-notice fallback: retain as many compact head+tail entries as fit
+    // and list the exact count so the prompt strictly respects total_budget.
+    let mut kept = Vec::new();
+    for raw in raw_notices {
+        let mut entry = compact_boundary_notice_value(raw, 20, 1);
+        if let Some(map) = entry.as_object_mut()
+            && let Some(digest) = map
+                .remove("diff_ref")
+                .and_then(|v| v.get("digest").cloned())
+        {
+            map.insert("diff_digest".into(), digest);
+        }
+        kept.push(entry);
+        let probe = serde_json::json!({
+            "owner_maintenance_notices": kept,
+            "total_notices": raw_notices.len(),
+            "omitted_notices": raw_notices.len().saturating_sub(kept.len()),
+            "truncated_for_budget": true,
+        })
+        .to_string();
+        if estimate_tokens(&probe) > total_budget {
+            kept.pop();
+            break;
+        }
+    }
+    let summary = serde_json::json!({
+        "owner_maintenance_notices": kept,
+        "total_notices": raw_notices.len(),
+        "omitted_notices": raw_notices.len().saturating_sub(kept.len()),
+        "truncated_for_budget": true,
+    })
+    .to_string();
+    vec![summary]
 }
 
 #[cfg(test)]

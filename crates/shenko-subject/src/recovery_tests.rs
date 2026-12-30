@@ -954,6 +954,14 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
             &serde_json::json!({"v":1,"text":"completed answer"}),
         )
         .unwrap();
+    // A committed maintenance receipt survives reopen and must reach the actual provider wire.
+    let notice = serde_json::json!({"owner_maintenance":{"operator_uid":42,"reason":"fixture-567",
+        "subject_authored":false,"before":"v1","after":"v2","unknown_effects":["pending-567"]},
+        "committed":{"tree_revision":2}}).to_string();
+    rusqlite::Connection::open(dir.join("store.db")).unwrap().execute(
+        "INSERT INTO local_boundary_notices VALUES (?1,?2,?3,?4)",
+        rusqlite::params![EntityId::new().to_string(), EntityId(subject.head.branch_id.0).to_string(), subject.step.step_no, notice],
+    ).unwrap();
     let prepared = crate::context_projection::prepare_context(&mut subject, &[])
         .unwrap()
         .expect("fixture projection must fit");
@@ -962,6 +970,8 @@ async fn idle_history_reopens_as_new_anthropic_turn_not_assistant_prefill() {
     let estimate = crate::context_projection::estimate_payload_tokens(&prepared.payload, 0);
     assert_eq!(prepared.context.estimated_input_tokens, estimate);
     let body = wire(prepared.payload).await;
+    assert!(body["messages"].as_array().unwrap().iter().any(|message|
+        message["content"].as_str().is_some_and(|text| text.contains(&notice))));
     assert_eq!(body["messages"][0]["role"], "user");
     assert_eq!(body["messages"][1]["role"], "assistant");
     assert_eq!(body["messages"][1]["content"], "completed answer");
@@ -2682,6 +2692,19 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
         resumed.context.source.window_generation,
         source.window_generation
     );
+    // Another output budget is another profile. The carried window was not
+    // prepared for it, so a wanted preparation starts, as a first round.
+    reopened.previous_window_id = Some(window_id);
+    reopened.context_registry.install(Arc::new(MispricedPointerPolicy::with_recompaction(16, 1)))?;
+    reopened.max_tokens = Some(9);
+    let rebound = crate::context_projection::prepare_context(&mut reopened, &[])
+        .unwrap()
+        .expect("fixture projection must fit");
+    assert_ne!(rebound.context.source.window_id, window_id);
+    assert!(matches!(rebound.context.selection,
+        crate::context_projection::ContextSelection::Preparing { .. }));
+    assert_eq!(store.subject_context_recompactions(&reopened.head.branch_id, reopened.step.step_id, 0)?, 0);
+    crate::context_projection::stop_context_preparer(&mut reopened).await;
     drop((reopened, offline));
     Ok(())
 }
@@ -2792,13 +2815,74 @@ async fn budget_fresh_batch_survives_uncommitted_reopen_and_successful_s1() -> a
             initial.context.budget_input_tokens.unwrap(),
         )
         .unwrap();
-    // Interrupt after S0. No input may be disposed just because the window
-    // has committed a compact derivative.
+    // Shutdown before S0 must refuse sealing a new step.
+    let pre_close = tokio_util::sync::CancellationToken::new();
+    pre_close.cancel();
+    assert!(execute_step(1, &events, &mut subject, &pre_close).await.unwrap().is_none());
+    let (_, still_planned) = store.load_subject(agent).unwrap();
+    assert_eq!(still_planned.state, SubjectStepState::Planned);
+    assert!(still_planned.input_plan_ref.is_none());
+
+    // Interrupt deterministically right after S0 seals (BeforeInference),
+    // before broker dispatch or S1. No input may be disposed just because
+    // the window has committed a compact derivative.
+    struct CancelAfterS0Hook {
+        token: tokio_util::sync::CancellationToken,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+    #[async_trait::async_trait]
+    impl HookHandler for CancelAfterS0Hook {
+        async fn handle(&self, _payload: &HookPayload) -> anyhow::Result<HookResult> {
+            if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.token.cancel();
+            }
+            Ok(HookResult::NoChange)
+        }
+    }
     let close = tokio_util::sync::CancellationToken::new();
-    close.cancel();
-    execute_step(1, &events, &mut subject, &close)
-        .await
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let hooks = Arc::new(HookRegistry::new());
+    hooks
+        .declare_point(HookPointContract::standard(HookPointId::SUBJECT_BEFORE_INFERENCE))
         .unwrap();
+    let hook_artifact = shenko_types::object::Digest::blake3(b"test:hook/cancel-after-s0".as_slice());
+    let _hook_reg = hooks
+        .register(HookEntry::new(
+            HookSpec {
+                hook_id: EntityId::new(),
+                plugin_id: EntityId::new(),
+                point: HookPointId::SUBJECT_BEFORE_INFERENCE,
+                name: "cancel-after-s0".into(),
+                schema_version: HOOK_SCHEMA_VERSION,
+                point_major: STANDARD_HOOK_POINT_MAJOR,
+                implementation: shenko_types::object::VersionedRef {
+                    artifact: shenko_types::object::ArtifactRef {
+                        digest: hook_artifact.clone(),
+                        locator: "test:hook/cancel-after-s0".into(),
+                    },
+                    symbol: "hook.cancel_after_s0.handle".into(),
+                    schema: shenko_types::object::SchemaRef {
+                        name: "hook-payload-v1".into(),
+                        major: HOOK_SCHEMA_VERSION,
+                        digest: hook_artifact,
+                    },
+                },
+                after: vec![],
+                before: vec![],
+                requires: vec![],
+                possible_model_call: false,
+                deterministic: false,
+            },
+            Arc::new(CancelAfterS0Hook {
+                token: close.clone(),
+                armed: armed.clone(),
+            }),
+        ))
+        .unwrap();
+    subject = subject.with_hooks(hooks.clone());
+    assert!(execute_step(1, &events, &mut subject, &close).await.unwrap().is_none());
+    assert!(close.is_cancelled(), "BeforeInference sync point must trigger after S0");
+    armed.store(false, std::sync::atomic::Ordering::SeqCst);
     let frozen = super::frozen_input(&store, &subject.step).unwrap();
     assert!(matches!(
         frozen.context.selection,
@@ -4024,20 +4108,19 @@ impl shenko_context_policy::ContextPolicy for GatedContextPolicy {
             .calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.gate.entered.notify_one();
-        let (released, _) = self
-            .gate
-            .wake
-            .wait_timeout_while(
-                self.gate.released.lock().unwrap(),
-                std::time::Duration::from_secs(10),
-                |released| !*released,
-            )
-            .unwrap();
-        if !*released {
-            return Err(shenko_context_policy::PolicyError::Other(
-                "fixture gate timed out".into(),
-            ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut released = self.gate.released.lock().unwrap();
+        while !*released {
+            if let Err(error) = input.check_cancelled() {
+                self.gate.finished.notify_one();
+                return Err(error);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(shenko_context_policy::PolicyError::Other("fixture gate timed out".into()));
+            }
+            (released, _) = self.gate.wake.wait_timeout(released, std::time::Duration::from_millis(10)).unwrap();
         }
+        drop(released);
         let result = if self.fail {
             Err(shenko_context_policy::PolicyError::NoReduction)
         } else {
@@ -4515,23 +4598,213 @@ async fn context_preparer_wait_expires_retries_and_never_seals_the_stalled_step(
     Ok(())
 }
 
-/// A cancelled subject still ends the bounded wait and releases the worker,
-/// exactly as the unbounded path always did.
+#[test]
+fn context_preparer_shutdown_refuses_queued_and_new_work() -> anyhow::Result<()> {
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+
+    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build()?
+        .block_on(async {
+            let (mut subject, gate, _release) = gated_context_subject(16384, false)?;
+            let host = CancellationToken::new();
+            subject = subject.with_preparation_stop(host.clone());
+            // 占满阻塞池，保证第一次准备已经入队却不可能开始执行。
+            let (entered, ready) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = entered.send(());
+                held.recv_timeout(Duration::from_secs(10))
+            });
+            ready.await?;
+            assert!(crate::context_projection::prepare_context(&mut subject, &[])?.is_none());
+            assert!(subject.context_preparer.is_some());
+            host.cancel();
+            // 保持唯一阻塞线程不放行：原子取消赢得排队任务后必须立即返回，不能互等。
+            let live = CancellationToken::new();
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                crate::context_projection::stop_context_preparer(&mut subject),
+            )
+            .await?;
+            assert!(subject.context_preparer.is_none());
+            assert!(matches!(
+                crate::context_projection::prepare_context(&mut subject, &[]),
+                Err(ShenkoError::ResnapshotRequired { .. })
+            ));
+            // 现在才放行占位线程，确认已排队的任务出队后不会进入策略读取。
+            release.send(())?;
+            blocker.await??;
+            tokio::task::spawn_blocking(|| ()).await?;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::context_projection::wait_for_context_preparer(&mut subject, &live),
+            )
+            .await?;
+            assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(subject.context_preparer.is_none());
+            assert!(!subject.context_registry.prepared_candidate_pending());
+            assert!(!tokio::task::spawn_blocking(shenko_context_policy::preparation_cancelled).await?);
+            Ok(())
+        })
+}
+
+/// 主体取消必须等到活跃策略返回。无需测试放行，退出后也不能发布或封口。
 #[tokio::test]
 async fn bounded_context_preparer_wait_releases_its_worker_on_cancellation()
 -> anyhow::Result<()> {
-    let (mut subject, gate, release) = gated_context_subject(16384, false)?;
-    assert!(crate::context_projection::prepare_context(&mut subject, &[]).unwrap().is_none());
-    gate.entered.notified().await;
+    use std::time::Duration;
+    let (mut subject, gate, _release) = gated_context_subject(16384, false)?;
+    let agent = subject.agent_id;
+    let scope = EntityId(subject.head.branch_id.0);
+    let planned = subject.step.step_id;
+    let dir = subject.store.cas.base().parent().unwrap().to_owned();
+    let events = [message("staged input survives preparer shutdown")];
     let cancel = tokio_util::sync::CancellationToken::new();
-    cancel.cancel();
-    assert!(matches!(
-        crate::context_projection::wait_for_context_preparer_bounded(&mut subject, &cancel).await,
-        crate::context_projection::PreparerWait::Cancelled
-    ));
+    {
+        let attempt = execute_step(1, &events, &mut subject, &cancel);
+        tokio::pin!(attempt);
+        tokio::select! {
+            _ = &mut attempt => panic!("step ended before policy entry"),
+            _entered = tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()) => _entered?,
+        }
+        cancel.cancel();
+        assert!(tokio::time::timeout(Duration::from_secs(2), attempt).await??.is_none());
+    }
+    tokio::time::timeout(Duration::from_secs(1), gate.finished.notified()).await?;
     assert!(subject.context_preparer.is_none());
-    // Let the blocked worker finish so dropping the runtime joins it.
+    assert!(!subject.context_registry.prepared_candidate_pending());
+    let history = subject.store.branch_history_range(scope, 1, i64::MAX)?;
+    assert!(history.iter().any(|row| row.data.contains("staged input survives preparer shutdown")));
+    drop(subject);
+    let reopened = Store::open(dir.join("store.db"), dir.join("cas"))?;
+    let (head, step) = reopened.load_subject(agent)?;
+    assert_eq!(head.committed_step_no, 0);
+    assert_eq!(step.step_id, planned);
+    assert_eq!(step.state, SubjectStepState::Planned);
+    assert!(step.input_plan_ref.is_none());
+    assert_eq!(reopened.branch_history_range(scope, 1, i64::MAX)?, history);
+    Ok(())
+}
+
+/// 不响应取消的阻塞策略在主体退出时受有界等待约束：不能卡死退出错误落盘与收件箱关闭，
+/// 事后放行也不得迟到发布候选窗口。
+#[tokio::test]
+async fn unresponsive_context_preparer_does_not_block_error_journaling_or_inbox_close()
+-> anyhow::Result<()> {
+    use std::time::Duration;
+
+    struct UnresponsiveContextPolicy {
+        gate: Arc<PreparationGate>,
+        budget: shenko_compact_budget::BudgetCompact,
+    }
+
+    impl shenko_context_policy::ContextPolicy for UnresponsiveContextPolicy {
+        fn manifest(&self) -> shenko_context_policy::PolicyManifest {
+            self.budget.manifest()
+        }
+        fn availability(
+            &self,
+            caps: &shenko_context_policy::ModelCaps,
+        ) -> shenko_context_policy::Availability {
+            self.budget.availability(caps)
+        }
+        fn should_compact(&self, _: &shenko_context_policy::TriggerInput<'_>) -> bool {
+            true
+        }
+        fn prepare(
+            &self,
+            input: &shenko_context_policy::ContextInput<'_>,
+        ) -> Result<shenko_context_policy::PreparedWindow, shenko_context_policy::PolicyError> {
+            self.gate.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.gate.entered.notify_one();
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            let mut released = self.gate.released.lock().unwrap_or_else(|e| e.into_inner());
+            while !*released {
+                if std::time::Instant::now() >= deadline {
+                    self.gate.finished.notify_one();
+                    return Err(shenko_context_policy::PolicyError::Other(
+                        "unresponsive fixture gate timed out".into(),
+                    ));
+                }
+                (released, _) = self
+                    .gate
+                    .wake
+                    .wait_timeout(released, Duration::from_millis(10))
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            drop(released);
+            let result = self.budget.prepare(input);
+            self.gate.finished.notify_one();
+            result
+        }
+    }
+
+    let (_dir, store, agent) = fixture();
+    let (offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let caps = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        max_context_tokens: Some(advertised_for(8192 - 64, 64)),
+        vision: None,
+    };
+    let mut subject = state(store.clone(), agent)?
+        .with_broker(handle)
+        .with_model_capabilities(Some(caps))
+        .with_context_preparer_shutdown_wait(Duration::from_millis(50));
+    subject.max_tokens = Some(64);
+    for index in 0..4 {
+        store.append_subject_raw_fact(
+            &subject.head,
+            EntityId::new(),
+            "user",
+            &serde_json::json!({"v":1,"text":format!("old-{index}-{}", "x".repeat(256))}),
+        )?;
+    }
+    let gate = Arc::new(PreparationGate::default());
+    let release = PreparationRelease(gate.clone());
+    subject
+        .context_registry
+        .install(Arc::new(UnresponsiveContextPolicy {
+            gate: gate.clone(),
+            budget: shenko_compact_budget::BudgetCompact::new(
+                shenko_compact_budget::BudgetConfig {
+                    trigger_ratio: 0.1,
+                    recent_ratio: 0.01,
+                    ..Default::default()
+                },
+            ),
+        }))?;
+    let inbox = Arc::clone(&subject.inbox);
+    let registry = Arc::clone(&subject.context_registry);
+    // 让收件箱先有一条消息推动 step 1 投影并触发后台策略，同时离线 broker 会在派发时
+    // 返回错误终止主循环，测试主体退出记录与收件箱关闭是否被不响应的策略卡住。
+    inbox.sender().send(message("trigger step with unresponsive preparer")).await?;
+
+    let loop_task = tokio::spawn(super::run_subject_loop(
+        subject,
+        tokio_util::sync::CancellationToken::new(),
+    ));
+    // 等后台准备器确定进入阻塞策略后，再断开 offline broker 触发主循环错误退出，
+    // 避免主循环在准备线程调度之前抢先取消排队任务。
+    tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+    drop(offline);
+    // 策略仍在阻塞未放行，主循环仍必须在有界等待后退出并完成落盘与关闭收件箱。
+    let outcome = tokio::time::timeout(Duration::from_secs(5), loop_task).await??;
+    assert!(outcome.is_err(), "offline broker must terminate loop with error");
+    assert!(inbox.is_closing(), "inbox must be closed on subject loop exit");
+    let errors = store.recent_runtime_errors(agent, 10)?;
+    assert!(
+        !errors.is_empty(),
+        "original subject loop error must be durably journaled despite unresponsive preparer"
+    );
+
+    // 事后放行阻塞策略，确认后台监督回收完成且无迟到候选发布。
     release.release();
+    tokio::time::timeout(Duration::from_secs(2), gate.finished.notified()).await?;
+    tokio::task::yield_now().await;
+    assert!(
+        !registry.prepared_candidate_pending(),
+        "late detached preparer must never publish into registry"
+    );
     Ok(())
 }
 
@@ -5210,8 +5483,7 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
             .unwrap()
             .object,
     );
-    // A successor collision happens after identity insertion inside S1. It must
-    // roll back the identity, receipt and event disposition as well as the head.
+    // 后继不得复用当前步。拒绝后身份、回执、事件处置和 head 都保持原样。
     assert!(
         store
             .commit_step_and_advance_head(&step, &head, step.step_id)
@@ -6073,7 +6345,7 @@ pub(super) fn assert_native_result_retains(
             events: &input.events,
             store,
             source: &input.context.source,
-            wait: wait_id,
+            wait: input.semantic_wait.as_ref(),
         },
         false,
     )
@@ -9687,6 +9959,8 @@ fn an_unmentioned_input_is_recorded_as_not_acted_on() {
         &[event.clone(), other.clone()],
         &mut authored,
         None,
+        |_| false,
+        &std::collections::HashMap::new(),
     );
     assert_eq!(dispositions.len(), 2);
     let undecided = dispositions
@@ -10444,6 +10718,270 @@ async fn typed_resource_share_updates_broker_and_returns_a_visible_revision() ->
         "the next step sees the receipt: {suffix}"
     );
     handle.request_stop();
+    Ok(())
+}
+
+/// #248: a dispatched-then-refused policy is not the same fact as one this
+/// installation never dispatched. It must not be projected as "nothing was
+/// executed, external impact unknown": the dispatch evidence and the observed
+/// refusal reason are the fact.
+#[tokio::test]
+async fn dispatched_but_refused_policy_is_not_projected_as_unbound() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:1".into(),
+            "resource-policy-fixture".into(),
+        ),
+        1,
+    )?;
+    // No incarnation is observed on purpose: the broker refuses the apply with
+    // a concrete reason after the dispatcher really tried it.
+    let mut subject = state(store.clone(), agent)?.with_broker(handle.clone());
+    let event = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::Message,
+        payload: serde_json::json!({"v": 1, "text": "把更多算力分给探索任务"}),
+        source: "napcat".into(),
+        created_at: chrono::Utc::now(),
+    };
+    let arguments = serde_json::json!({"kind":"resource_share", "description":"提高主体上下文的重建权重",
+        "target_revision":0, "resource_share":{"subject_rebuild_weight":4,"children_rebuild_weight":1,"reset":false}});
+    let request_id = commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[event],
+        "",
+        &[("policy", arguments.clone())],
+    )
+    .await;
+    let intent_id = shenko_types::output::ProviderToolCall {
+        id: "call_0".into(),
+        name: "policy".into(),
+        arguments: arguments.to_string(),
+    }
+    .action_id(request_id);
+    // The committed step normally drives the ready intent itself; this second
+    // pass is the crash-retry path and must find nothing left to do.
+    crate::resource_policy::dispatch_ready_resource_policies(&store, Some(&handle))?;
+
+    let intent = store
+        .committed_intent(intent_id)?
+        .context("resource-share intent missing")?;
+    assert_eq!(intent.state, "blocked");
+    let reason = intent.result_ref.clone().unwrap_or_default();
+    assert!(
+        reason.contains("resource-share refused"),
+        "the refusal keeps its real reason: {reason}"
+    );
+    // The dispatch really reached the broker, so it is no longer "unbound".
+    assert!(
+        store.unbound_subject_intents(agent, 8)?.is_empty(),
+        "a dispatched intent must not be listed as never dispatched"
+    );
+    let attempted = store.attempted_but_blocked_subject_intents(agent, &subject.head.branch_id, 8)?;
+    assert_eq!(attempted.len(), 1, "one dispatched-and-refused fact");
+    assert_eq!(attempted[0].intent_id, intent_id);
+    assert_eq!(attempted[0].kind, "policy");
+    assert_eq!(
+        attempted[0].contract,
+        shenko_store::intents::RESOURCE_SHARE_CONTRACT
+    );
+
+    let mut prompt = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    let suffix = prompt.text;
+    assert!(
+        prompt
+            .sections
+            .iter()
+            .any(|section| section.label == "已派发未生效"),
+        "the projected section names the dispatch evidence: {:?}",
+        prompt.sections
+    );
+    assert!(
+        suffix.contains("resource-share refused"),
+        "the subject sees the observed refusal reason: {suffix}"
+    );
+    assert!(
+        !suffix.contains("有没有产生外部影响还不确定"),
+        "an attempted dispatch must not be described as never executed: {suffix}"
+    );
+    handle.request_stop();
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_revision_and_missing_broker_project_distinct_blocked_reasons() -> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let mut subject = state(store.clone(), agent)?;
+
+    // 1. Missing broker (no inference broker attached) -> unbound / capability not installed.
+    let missing_args = serde_json::json!({
+        "kind": "resource_share",
+        "description": "在无 broker 环境下调整权重",
+        "target_revision": 0,
+        "resource_share": {"subject_rebuild_weight": 3, "children_rebuild_weight": 1, "reset": false}
+    });
+    let req_missing = commit_tools(&store, &mut subject, 1, &[], "", &[("policy", missing_args.clone())]).await;
+    let missing_id = shenko_types::output::ProviderToolCall {
+        id: "call_0".into(),
+        name: "policy".into(),
+        arguments: missing_args.to_string(),
+    }
+    .action_id(req_missing);
+    crate::resource_policy::dispatch_ready_resource_policies(&store, None)?;
+
+    assert_eq!(store.unbound_subject_intents(agent, 8)?.len(), 1);
+    assert_eq!(store.unbound_subject_intents(agent, 8)?[0].intent_id, missing_id);
+    assert!(store.pre_dispatch_refused_subject_intents(agent, &subject.head.branch_id, 8)?.is_empty());
+    assert!(store.attempted_but_blocked_subject_intents(agent, &subject.head.branch_id, 8)?.is_empty());
+
+    // 2. Installed broker, but request carries stale target_revision (expected 99, actual 0) ->
+    //    pre-dispatch validation refusal, NOT "capability not installed".
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:1".into(),
+            "resource-policy-stale-rev".into(),
+        ),
+        1,
+    )?;
+    subject = subject.with_broker(handle.clone());
+    let stale_args = serde_json::json!({
+        "kind": "resource_share",
+        "description": "带过期版本调整权重",
+        "target_revision": 99,
+        "resource_share": {"subject_rebuild_weight": 4, "children_rebuild_weight": 1, "reset": false}
+    });
+    let req_stale = commit_tools(&store, &mut subject, 2, &[], "", &[("policy", stale_args.clone())]).await;
+    let stale_id = shenko_types::output::ProviderToolCall {
+        id: "call_0".into(),
+        name: "policy".into(),
+        arguments: stale_args.to_string(),
+    }
+    .action_id(req_stale);
+    crate::resource_policy::dispatch_ready_resource_policies(&store, Some(&handle))?;
+
+    let unbound = store.unbound_subject_intents(agent, 8)?;
+    let pre_refused = store.pre_dispatch_refused_subject_intents(agent, &subject.head.branch_id, 8)?;
+    let attempted = store.attempted_but_blocked_subject_intents(agent, &subject.head.branch_id, 8)?;
+    assert_eq!(unbound.len(), 1);
+    assert_eq!(unbound[0].intent_id, missing_id);
+    assert_eq!(pre_refused.len(), 1);
+    assert_eq!(pre_refused[0].intent_id, stale_id);
+    assert!(attempted.is_empty());
+
+    let mut prompt = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    assert!(prompt.sections.iter().any(|s| s.label == "未绑定意图"));
+    assert!(prompt.sections.iter().any(|s| s.label == "派发前未通过"));
+    let text = &prompt.text;
+    let unbound_pos = text.find("还没装对应工具").ok_or_else(|| anyhow::anyhow!("missing unbound header"))?;
+    let pre_pos = text.find("动手前校验未通过").ok_or_else(|| anyhow::anyhow!("missing pre-dispatch header"))?;
+    let missing_pos = text.find(&format!("[intent {missing_id}]")).ok_or_else(|| anyhow::anyhow!("missing unbound intent_id"))?;
+    let stale_pos = text.find(&format!("[intent {stale_id}]")).ok_or_else(|| anyhow::anyhow!("missing stale intent_id"))?;
+    assert!(missing_pos > unbound_pos && missing_pos < pre_pos);
+    assert!(stale_pos > pre_pos);
+    assert!(text[pre_pos..].contains("resource-share target revision changed: expected 99, actual 0"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn blocked_policy_projection_is_branch_scoped_and_newest_first() -> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let subject = state(store.clone(), agent)?;
+    let current_branch = subject.head.branch_id.clone();
+    let other_branch = shenko_types::ids::BranchId::new();
+    let cur_step = EntityId::new();
+    let other_step = EntityId::new();
+    let mut cur_ids = Vec::new();
+    let mut other_ids = Vec::new();
+    let payload = serde_json::json!({"kind":"resource_share"}).to_string();
+    let dec_obj = store.cas.seal_object(b"{}", "application/json", "test", "raw", 1)?.object;
+    let dec = serde_json::to_string(&dec_obj)?;
+    let make_step_json = |step_id: EntityId, branch_id: &shenko_types::ids::BranchId| -> anyhow::Result<String> {
+        let step_rec = shenko_types::subject::SubjectStep {
+            step_id,
+            branch_id: branch_id.clone(),
+            step_no: 99,
+            expected_parent_commit: shenko_types::commit::CommitRef::new(store.ledger.ledger_id(), shenko_types::ids::LedgerSeq(0)),
+            controller_epoch: shenko_types::ids::ControllerEpoch(1),
+            software_generation: shenko_types::ids::RuntimeGeneration::new("test"),
+            state: SubjectStepState::Committed,
+            input_plan_ref: None,
+            context_revision: None,
+            active_request_id: None,
+            active_attempt_id: None,
+            model_result_ref: None,
+            model_outcome_ref: None,
+            decision_ref: None,
+            commit_ref: None,
+            retry_reason_ref: None,
+            record_revision: shenko_types::ids::RecordRevision(1),
+            created_by_step_id: None,
+        };
+        Ok(serde_json::to_string(&step_rec)?)
+    };
+    let cur_step_json = make_step_json(cur_step, &current_branch)?;
+    let other_step_json = make_step_json(other_step, &other_branch)?;
+    {
+        let conn = rusqlite::Connection::open(dir.join("store.db"))?;
+        conn.execute(
+            "INSERT INTO subject_steps (step_id,branch_id,step_no,state,record_revision,data,updated_commit_seq,created_at)
+             VALUES (?1,?2,99,'committed',1,?3,1,'2026-12-30T00:00:00Z')",
+            rusqlite::params![cur_step.to_string(), current_branch.0.to_string(), cur_step_json],
+        )?;
+        conn.execute(
+            "INSERT INTO subject_steps (step_id,branch_id,step_no,state,record_revision,data,updated_commit_seq,created_at)
+             VALUES (?1,?2,99,'committed',1,?3,2,'2026-12-30T00:00:00Z')",
+            rusqlite::params![other_step.to_string(), other_branch.0.to_string(), other_step_json],
+        )?;
+        for seq in 1..=10i64 {
+            let id = EntityId::new();
+            cur_ids.push(id);
+            conn.execute(
+                "INSERT INTO subject_intents (intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,revision,created_seq,updated_seq,result_ref,dispatch_attempted)
+                 VALUES (?1,?2,?3,'policy',?4,?5,?6,'blocked',1,?7,?7,?8,1)",
+                rusqlite::params![
+                    id.to_string(), cur_step.to_string(), agent.to_string(),
+                    shenko_store::intents::RESOURCE_SHARE_CONTRACT, payload, dec,
+                    seq, format!("resource-share refused: current branch #{seq}")
+                ],
+            )?;
+        }
+        for seq in 11..=20i64 {
+            let id = EntityId::new();
+            other_ids.push(id);
+            conn.execute(
+                "INSERT INTO subject_intents (intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,revision,created_seq,updated_seq,result_ref,dispatch_attempted)
+                 VALUES (?1,?2,?3,'policy',?4,?5,?6,'blocked',1,?7,?7,?8,1)",
+                rusqlite::params![
+                    id.to_string(), other_step.to_string(), agent.to_string(),
+                    shenko_store::intents::RESOURCE_SHARE_CONTRACT, payload, dec,
+                    seq, format!("resource-share refused: other branch #{seq}")
+                ],
+            )?;
+        }
+    }
+
+    let projected = store.attempted_but_blocked_subject_intents(agent, &current_branch, 8)?;
+    assert_eq!(projected.len(), 8);
+    // Newest 8 on current_branch (seq 10 down to 3); seq 1 & 2 and all other_branch rows excluded.
+    assert_eq!(projected[0].intent_id, cur_ids[9]);
+    assert_eq!(projected[1].intent_id, cur_ids[8]);
+    assert_eq!(projected[7].intent_id, cur_ids[2]);
+    assert!(!projected.iter().any(|i| other_ids.contains(&i.intent_id)));
+
+    let mut prompt = crate::loop_runner::SystemPrompt::default();
+    crate::loop_runner::append_step_context(&subject, &[], &[], &mut prompt);
+    assert!(prompt.text.contains(&format!("[intent {}]", cur_ids[9])));
+    assert!(prompt.text.contains(&format!("[intent {}]", cur_ids[8])));
+    assert!(!prompt.text.contains(&format!("[intent {}]", cur_ids[0])));
+    assert!(!prompt.text.contains("other branch #"));
     Ok(())
 }
 
@@ -12681,7 +13219,7 @@ async fn semantic_wait_start_rejection_discloses_active_wait_details() {
     let ctx = crate::native_output::DecisionContext {
         child_only: &[],
         channels: &subject.channels,
-        wait: Some(active.wait_id),
+        wait: Some(&active),
         events: &sealed.events,
         store: &store,
         source: &sealed.context.source,
@@ -13175,4 +13713,678 @@ async fn obligation_branch_history_scoped_refusal_child_hints_and_cancel_cleanup
         !prompt_step4.contains(&cancel_intent.intent_id.to_string()),
         "settled cancel intent must not linger in projected prompt: {prompt_step4}"
     );
+}
+
+#[tokio::test]
+async fn direct_native_tool_result_auto_settles_without_manual_dispose_while_model_child_stays_visible()
+-> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let service = Arc::new(crate::NativeChildService::new(
+        store.clone(),
+        subject.head.software_generation.clone(),
+    ));
+    service.install(Arc::new(GatedHandler {
+        store: store.clone(),
+        started,
+        release,
+        hold_reconcile: false,
+    }))?;
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    let open = tokio_util::sync::CancellationToken::new();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+
+    // Step 1: subject invokes a direct native tool (`cognition.unit.read`).
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "[delegate:cognition.unit.read:1] {\"hold\":false}\n查询单元。",
+    )
+    .await;
+    let task_id = store.native_task_candidates_after(None, 8)?[0].1.task_id;
+    service.run_once().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while store.native_task_result(task_id).unwrap().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("direct native tool did not finish T2");
+    let t2 = store.native_task_result(task_id)?.context("direct T2")?;
+    let direct_event = store.inbox_event_original(agent, t2.result_id)?.context("direct inbox")?;
+    assert!(store.is_direct_native_tool_result(&direct_event));
+    // Succeeded direct native tool result must NOT wake a quiet subject.
+    assert!(
+        !store.quiet_subject_has_news(
+            agent,
+            &subject.head.branch_id,
+            0,
+            chrono::Utc::now() - chrono::Duration::seconds(5),
+        )?,
+        "succeeded direct native tool result must not falsely wake quiet=true"
+    );
+
+    // Step 2: S0 stages the tool_result into session_events, omits its event_id from
+    // `[本轮待处置事件]`, and S1 auto-acknowledges it without any manual `dispose` call.
+    execute_step(2, std::slice::from_ref(&direct_event), &mut subject, &cancelled).await?;
+    let frozen2 = super::frozen_input(&store, &subject.step)?;
+    let step_ctx2 = frozen2
+        .context
+        .payload_layout
+        .as_ref()
+        .unwrap()
+        .step_context(&frozen2.payload)
+        .unwrap();
+    assert!(
+        step_ctx2.contains(&crate::context_projection::selectable_events_prompt(
+            std::iter::empty()
+        )),
+        "direct native tool result must not be advertised in selectable events: {step_ctx2}"
+    );
+    assert!(
+        !step_ctx2.contains(&direct_event.event_id.to_string()),
+        "direct native tool event_id must not appear in [本轮待处置事件]: {step_ctx2}"
+    );
+    let body2 = chat_body("查完了。\n[end]", &[]);
+    record_result_with_response(&store, &mut subject, "查完了。\n[end]", &body2);
+    execute_step(2, &[], &mut subject, &open).await?.context("step 2 commits")?;
+    assert!(
+        store.event_disposition_commit(agent, direct_event.event_id)?.is_some(),
+        "direct native tool result must be terminally settled on S1 without manual dispose"
+    );
+    assert!(
+        store.pending_inbox_events(agent, 16)?.is_empty(),
+        "settled direct native tool result must not reappear in pending inbox"
+    );
+
+    // Contrast: a `model-child` dialogue event STILL wakes quiet subjects and appears in `[本轮待处置事件]`.
+    let child_dialogue = shenko_types::inbox::InboxEvent {
+        event_id: EntityId::new(),
+        kind: shenko_types::inbox::InboxEventKind::SystemEvent,
+        source: "model-child".into(),
+        payload: serde_json::json!({"kind": "child_question", "text": "需要确认下一步方案"}),
+        created_at: chrono::Utc::now(),
+    };
+    store.retain_inbox_event(agent, &child_dialogue)?;
+    assert!(store.quiet_subject_has_news(
+        agent,
+        &subject.head.branch_id,
+        0,
+        chrono::Utc::now() - chrono::Duration::seconds(5),
+    )?);
+    execute_step(3, std::slice::from_ref(&child_dialogue), &mut subject, &cancelled).await?;
+    let frozen3 = super::frozen_input(&store, &subject.step)?;
+    let step_ctx3 = frozen3
+        .context
+        .payload_layout
+        .as_ref()
+        .unwrap()
+        .step_context(&frozen3.payload)
+        .unwrap();
+    assert!(
+        step_ctx3.contains(&child_dialogue.event_id.to_string()),
+        "model-child dialogue event must stay visible in [本轮待处置事件]: {step_ctx3}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicitly_deferred_direct_native_tool_wakes_on_review_stays_visible_and_survives_unmentioned_step()
+-> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    store.start_subject_dispatcher()?;
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let service = Arc::new(crate::NativeChildService::new(
+        store.clone(),
+        subject.head.software_generation.clone(),
+    ));
+    service.install(Arc::new(GatedHandler {
+        store: store.clone(),
+        started,
+        release,
+        hold_reconcile: false,
+    }))?;
+    let _publication = subject.plugin_context.provide(service.clone()).unwrap();
+    let open = tokio_util::sync::CancellationToken::new();
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+
+    // Step 1: subject invokes a direct native tool (`cognition.unit.read`) and it succeeds.
+    let step1_id = subject.step.step_id;
+    commit_output(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "[delegate:cognition.unit.read:1] {\"hold\":false}\n查询单元。",
+    )
+    .await;
+    let task_id = store.native_task_candidates_after(None, 8)?[0].1.task_id;
+    service.run_once().await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while store.native_task_result(task_id).unwrap().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("direct native tool did not finish T2");
+    let t2 = store.native_task_result(task_id)?.context("direct T2")?;
+    let direct_event = store.inbox_event_original(agent, t2.result_id)?.context("direct inbox")?;
+    assert!(store.is_direct_native_tool_result(&direct_event));
+
+    // Simulate a pre-upgrade DB row where the subject explicitly deferred this
+    // direct native tool receipt with its own reason, priority, and due review_after.
+    let since = chrono::Utc::now() - chrono::Duration::seconds(10);
+    let due_review = chrono::Utc::now() - chrono::Duration::seconds(1);
+    {
+        let conn = rusqlite::Connection::open(dir.join("store.db"))?;
+        conn.execute(
+            "INSERT INTO subject_event_dispositions(branch_id,event_id,step_id,disposition,commit_seq)
+             VALUES(?1,?2,?3,?4,1)",
+            rusqlite::params![
+                subject.head.branch_id.0.to_string(),
+                direct_event.event_id.to_string(),
+                step1_id.to_string(),
+                serde_json::json!({
+                    "event_id": direct_event.event_id,
+                    "disposition": "deferred",
+                    "reason": "等发布完再核对结果",
+                    "priority": "high",
+                    "review_after": due_review.to_rfc3339(),
+                })
+                .to_string(),
+            ],
+        )?;
+    }
+
+    // 1. Due explicit deferral wakes quiet subject (both unfiltered and mentions_only).
+    assert!(
+        store.quiet_subject_has_news(agent, &subject.head.branch_id, 0, since)?,
+        "due explicit deferral on direct native tool must wake quiet subject"
+    );
+    let mentions_filter = WakeFilter { mentions_only: true, ..Default::default() };
+    assert!(
+        store.quiet_subject_has_news_with_filter(
+            agent,
+            &subject.head.branch_id,
+            0,
+            since,
+            Some(&mentions_filter),
+        )?,
+        "due explicit deferral on direct native tool must wake filtered quiet subject"
+    );
+    assert!(
+        store
+            .pending_inbox_events(agent, 16)?
+            .iter()
+            .any(|(id, _)| *id == direct_event.event_id),
+        "explicitly deferred direct native tool must remain in pending inbox"
+    );
+
+    // 2. Step 2 S0 projects it visibly with the subject's prior deferral reason;
+    //    subject does NOT mention it in Step 2 -> S1 must preserve the deferral
+    //    instead of overwriting with Acknowledged or AUTO_DEFER_REASON.
+    execute_step(2, std::slice::from_ref(&direct_event), &mut subject, &cancelled).await?;
+    let frozen2 = super::frozen_input(&store, &subject.step)?;
+    let step_ctx2 = frozen2
+        .context
+        .payload_layout
+        .as_ref()
+        .unwrap()
+        .step_context(&frozen2.payload)
+        .unwrap();
+    assert!(
+        step_ctx2.contains(&direct_event.event_id.to_string())
+            && step_ctx2.contains("等发布完再核对结果"),
+        "explicitly deferred direct native tool must stay visible with its reason: {step_ctx2}"
+    );
+    let body2 = chat_body("先忙别的。\n[end]", &[]);
+    record_result_with_response(&store, &mut subject, "先忙别的。\n[end]", &body2);
+    execute_step(2, &[], &mut subject, &open).await?.context("step 2 commits")?;
+
+    assert!(
+        store.event_disposition_commit(agent, direct_event.event_id)?.is_none(),
+        "unmentioned explicitly deferred direct native tool must not be overwritten as Acknowledged"
+    );
+    assert!(
+        store
+            .pending_inbox_events(agent, 16)?
+            .iter()
+            .any(|(id, _)| *id == direct_event.event_id),
+        "unmentioned explicitly deferred direct native tool must stay pending after review step"
+    );
+    let preserved = store.prior_deferral_dispositions(agent, &[direct_event.event_id])?;
+    assert_eq!(preserved.len(), 1);
+    assert_eq!(preserved[0].reason.as_deref(), Some("等发布完再核对结果"));
+    assert_eq!(preserved[0].priority, Some(EventPriority::High));
+
+    // 3. Step 3 S0 STILL shows it visibly, and an explicit dispose settles it terminally.
+    execute_step(3, std::slice::from_ref(&direct_event), &mut subject, &cancelled).await?;
+    let frozen3 = super::frozen_input(&store, &subject.step)?;
+    let step_ctx3 = frozen3
+        .context
+        .payload_layout
+        .as_ref()
+        .unwrap()
+        .step_context(&frozen3.payload)
+        .unwrap();
+    assert!(
+        step_ctx3.contains(&direct_event.event_id.to_string())
+            && step_ctx3.contains("等发布完再核对结果"),
+        "preserved explicit deferral must stay visible on subsequent S0: {step_ctx3}"
+    );
+    let body3 = chat_body(
+        "核对完了。\n[end]",
+        &[(
+            "dispose",
+            serde_json::json!({
+                "event_id": direct_event.event_id,
+                "disposition": "acknowledged",
+            }),
+        )],
+    );
+    record_result_with_response(&store, &mut subject, "核对完了。\n[end]", &body3);
+    execute_step(3, &[], &mut subject, &open).await?.context("step 3 commits")?;
+    assert!(
+        store.event_disposition_commit(agent, direct_event.event_id)?.is_some(),
+        "explicit dispose must terminally settle the previously deferred direct tool result"
+    );
+    assert!(store.pending_inbox_events(agent, 16)?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn semantic_wait_expired_start_midstep_continue_reason_and_replace_default_secs()
+-> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:1".into(),
+            "wait-ux-fixture".into(),
+        ),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+    let cancelled = tokio_util::sync::CancellationToken::new();
+    cancelled.cancel();
+    let open = tokio_util::sync::CancellationToken::new();
+
+    // Step 1: start a 3-second wait.
+    commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[],
+        "开始等待。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({"action": "start", "condition": "等待回复", "max_wait_secs": 3}),
+        )],
+    )
+    .await;
+    let first = store.semantic_wait(agent)?.expect("active wait");
+    assert!(first.is_active());
+
+    // Step 2: continue with optional `reason` is accepted.
+    let step2 = subject.step.step_id;
+    commit_tools(
+        &store,
+        &mut subject,
+        2,
+        &[],
+        "继续等。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({"action": "continue", "reason": "对方还没回", "quiet": false}),
+        )],
+    )
+    .await;
+    assert!(matches!(
+        store.semantic_wait_receipt(step2)?.expect("step 2 receipt").outcome,
+        SemanticWaitOutcome::Continued
+    ));
+
+    // Step 3: replace omitting `max_wait_secs` inherits duration without extending deadline.
+    let step3 = subject.step.step_id;
+    commit_tools(
+        &store,
+        &mut subject,
+        3,
+        &[],
+        "收窄条件。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({"action": "replace", "condition": "只等管理员确认", "reason": "收窄关注范围"}),
+        )],
+    )
+    .await;
+    assert!(matches!(
+        store.semantic_wait_receipt(step3)?.expect("step 3 receipt").outcome,
+        SemanticWaitOutcome::Replaced
+    ));
+    let replaced = store.semantic_wait(agent)?.expect("replaced wait");
+    assert_eq!(replaced.deadline_at, first.deadline_at);
+
+    // Step 4: S0 sees active wait, then deadline elapses before S1 commits `continue` ->
+    // settles smoothly as Expired (`is_error = false`, never revived).
+    execute_step(4, &[], &mut subject, &cancelled).await?;
+    let step4 = subject.step.step_id;
+    let body4 = chat_body(
+        "再等等。",
+        &[("semantic_wait", serde_json::json!({"action": "continue", "quiet": true}))],
+    );
+    record_result_with_response(&store, &mut subject, "再等等。", &body4);
+    std::thread::sleep(std::time::Duration::from_millis(3200));
+    execute_step(4, &[], &mut subject, &open).await?.expect("step 4 commits");
+    assert!(matches!(
+        store.semantic_wait_receipt(step4)?.expect("step 4 receipt").outcome,
+        SemanticWaitOutcome::Expired
+    ));
+    assert!(matches!(
+        store.semantic_wait(agent)?.expect("expired wait").status,
+        SemanticWaitStatus::Expired { .. }
+    ));
+    assert!(subject.quiet.is_none(), "expired wait must not enter quiet sleep");
+    let step4_tool = store
+        .session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?
+        .into_iter()
+        .filter(|e| e.event_type == "tool_result")
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.data).ok())
+        .find(|d| d["step_id"] == serde_json::json!(step4) && d["tool"] == "semantic_wait")
+        .expect("step 4 semantic_wait tool_result");
+    assert_eq!(step4_tool["is_error"], false, "mid-step expired continue must not be an error: {step4_tool}");
+
+    // Step 5: S0 sees just-expired wait, model still calls `continue` -> settles smoothly as Expired.
+    let step5 = subject.step.step_id;
+    commit_tools(
+        &store,
+        &mut subject,
+        5,
+        &[],
+        "继续。",
+        &[("semantic_wait", serde_json::json!({"action": "continue"}))],
+    )
+    .await;
+    assert!(matches!(
+        store.semantic_wait_receipt(step5)?.expect("step 5 receipt").outcome,
+        SemanticWaitOutcome::Expired
+    ));
+
+    // Step 6 + Step 7 (Adjacent Boundary 1): S0 freezes a 2s active wait,
+    // deadline passes before S1 parses an in-flight SAME-condition `start(quiet=true)`.
+    // The subject never saw expiry, so the stale `start` must be rejected (no silent 600s renewal).
+    commit_tools(
+        &store,
+        &mut subject,
+        6,
+        &[],
+        "开短等待。",
+        &[("semantic_wait", serde_json::json!({"action": "start", "condition": "守候管理员确认", "max_wait_secs": 2}))],
+    )
+    .await;
+    let short_wait = store.semantic_wait(agent)?.expect("short wait");
+    execute_step(7, &[], &mut subject, &cancelled).await?;
+    assert!(
+        super::frozen_input(&store, &subject.step)?
+            .semantic_wait
+            .as_ref()
+            .is_some_and(|w| w.is_active()),
+        "step 7 S0 must freeze the still-active short wait before mid-step expiry"
+    );
+    let step7 = subject.step.step_id;
+    let body7 = chat_body(
+        "重复开始等待。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({"action": "start", "condition": "守候管理员确认", "max_wait_secs": 600, "quiet": true}),
+        )],
+    );
+    record_result_with_response(&store, &mut subject, "重复开始等待。", &body7);
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    execute_step(7, &[], &mut subject, &open).await?.expect("step 7 commits");
+    let step7_receipt = store.semantic_wait_receipt(step7)?.expect("step 7 receipt");
+    assert!(
+        matches!(step7_receipt.outcome, SemanticWaitOutcome::Expired),
+        "in-flight start from Active S0 must not start a new wait; got {:?}",
+        step7_receipt.outcome
+    );
+    let step7_tool = store
+        .session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?
+        .into_iter()
+        .filter(|e| e.event_type == "tool_result")
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.data).ok())
+        .find(|d| d["step_id"] == serde_json::json!(step7) && d["tool"] == "semantic_wait")
+        .expect("step 7 semantic_wait tool_result");
+    assert_eq!(step7_tool["is_error"], true, "in-flight start during active S0 must return ToolError: {step7_tool}");
+    assert!(subject.quiet.is_none(), "rejected in-flight start must not enter 600s quiet sleep");
+    let still_short = store.semantic_wait(agent)?.expect("expired short wait");
+    assert_eq!(still_short.wait_id, short_wait.wait_id);
+    assert!(matches!(still_short.status, SemanticWaitStatus::Expired { .. }));
+
+    // Step 8 (Adjacent Boundary 2): S0 observes the wait as ALREADY Expired;
+    // the subject sees expiry and starts a new wait with the EXACT SAME condition -> accepted.
+    execute_step(8, &[], &mut subject, &cancelled).await?;
+    assert!(
+        matches!(
+            super::frozen_input(&store, &subject.step)?
+                .semantic_wait
+                .as_ref()
+                .map(|w| &w.status),
+            Some(SemanticWaitStatus::Expired { .. })
+        ),
+        "step 8 S0 must observe the prior wait as already Expired"
+    );
+    let step8 = subject.step.step_id;
+    let body8 = chat_body(
+        "看到到期后重新开始等待。",
+        &[(
+            "semantic_wait",
+            serde_json::json!({"action": "start", "condition": "守候管理员确认", "max_wait_secs": 60, "quiet": true}),
+        )],
+    );
+    record_result_with_response(&store, &mut subject, "看到到期后重新开始等待。", &body8);
+    execute_step(8, &[], &mut subject, &open).await?.expect("step 8 commits");
+    assert!(matches!(
+        store.semantic_wait_receipt(step8)?.expect("step 8 receipt").outcome,
+        SemanticWaitOutcome::Started
+    ));
+    let newest = store.semantic_wait(agent)?.expect("new wait after observed expiry");
+    assert_ne!(newest.wait_id, short_wait.wait_id);
+    assert!(newest.is_active());
+    assert_eq!(newest.condition, "守候管理员确认");
+    assert!(subject.quiet.is_some(), "new post-expiry quiet wait must enter quiet sleep");
+    let prior_row = store.semantic_wait_by_id(short_wait.wait_id)?.expect("old wait retained");
+    assert!(matches!(prior_row.status, SemanticWaitStatus::Expired { .. }));
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispose_native_tool_resolves_short_prefix_and_rejects_ambiguous_or_missing()
+-> anyhow::Result<()> {
+    let (_dir, store, agent) = fixture();
+    let (_broker, handle) = shenko_broker::broker::Broker::with_local_provider(
+        shenko_broker::local_provider::LocalModelProvider::new(
+            "http://127.0.0.1:1".into(),
+            "dispose-prefix-fixture".into(),
+        ),
+        1,
+    )?;
+    let mut subject = state(store.clone(), agent)?.with_broker(handle);
+
+    let mut e1 = message("第一条");
+    e1.event_id = "d60fa98d-1111-4111-8111-111111111111".parse().unwrap();
+    let mut e2 = message("第二条");
+    e2.event_id = "a1b2c3d4-2222-4222-8222-222222222222".parse().unwrap();
+    let mut e3 = message("第三条");
+    e3.event_id = "f0e1d2c3-3333-4333-8333-333333333333".parse().unwrap();
+    for ev in [&e1, &e2, &e3] {
+        store.retain_inbox_event(agent, ev)?;
+    }
+
+    // Step 1: single 8-char prefix in event_id + mixed prefix/full in event_ids commit full UUIDs.
+    commit_tools(
+        &store,
+        &mut subject,
+        1,
+        &[e1.clone(), e2.clone(), e3.clone()],
+        "已处理。",
+        &[
+            ("dispose", serde_json::json!({"event_id": "d60fa98d", "disposition": "acknowledged"})),
+            (
+                "dispose",
+                serde_json::json!({
+                    "event_ids": ["a1b2c3d4", e3.event_id.to_string()],
+                    "disposition": "ignored",
+                    "reason": "批量处理",
+                }),
+            ),
+        ],
+    )
+    .await;
+    for ev in [&e1, &e2, &e3] {
+        assert!(
+            store.event_disposition_commit(agent, ev.event_id)?.is_some(),
+            "full UUID {} must be committed from short prefix",
+            ev.event_id
+        );
+    }
+
+    // Step 2: ambiguous 8-char prefix & missing prefix both return ToolError listing conflicts.
+    let mut dup1 = message("碰撞一");
+    dup1.event_id = "cafe1234-aaaa-4aaa-8aaa-aaaaaaaaaaaa".parse().unwrap();
+    let mut dup2 = message("碰撞二");
+    dup2.event_id = "cafe1234-bbbb-4bbb-8bbb-bbbbbbbbbbbb".parse().unwrap();
+    store.retain_inbox_event(agent, &dup1)?;
+    store.retain_inbox_event(agent, &dup2)?;
+    let step2 = subject.step.step_id;
+    commit_tools(
+        &store,
+        &mut subject,
+        2,
+        &[dup1.clone(), dup2.clone()],
+        "尝试处置。",
+        &[
+            ("dispose", serde_json::json!({"event_id": "cafe1234", "disposition": "acknowledged"})),
+            ("dispose", serde_json::json!({"event_id": "99998888", "disposition": "ignored"})),
+        ],
+    )
+    .await;
+    let errors: Vec<serde_json::Value> = store
+        .session_events_range(EntityId(subject.head.branch_id.0), 0, i64::MAX)?
+        .into_iter()
+        .filter(|e| e.event_type == "tool_result")
+        .filter_map(|e| serde_json::from_str::<serde_json::Value>(&e.data).ok())
+        .filter(|d| d["step_id"] == serde_json::json!(step2) && d["tool"] == "dispose" && d["is_error"] == true)
+        .collect();
+    assert_eq!(errors.len(), 2, "expected 2 ToolErrors, got {errors:#?}");
+    assert!(errors.iter().any(|d| {
+        let text = d["text"].as_str().unwrap_or_default();
+        text.contains("歧义") && text.contains(&dup1.event_id.to_string()) && text.contains(&dup2.event_id.to_string())
+    }));
+    assert!(errors.iter().any(|d| d["text"].as_str().unwrap_or_default().contains("未匹配")));
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_maintenance_notices_dispatch_within_small_window_and_preserve_diff_ref()
+-> anyhow::Result<()> {
+    let (dir, store, agent) = fixture();
+    let (_offline, handle) = shenko_broker::broker::Broker::offline()?;
+    let capabilities = shenko_broker::request::ProviderCapabilities {
+        binding: handle.binding().clone(),
+        // Small window where raw before/after bodies (3 * 64 KiB) would exhaust budget
+        // immediately if embedded uncompressed.
+        max_context_tokens: Some(advertised_for(5200, 16)),
+        vision: None,
+    };
+    let mut subject = state(store.clone(), agent)?
+        .with_broker(handle)
+        .with_model_capabilities(Some(capabilities.clone()));
+    subject.max_tokens = Some(16);
+    let admitted = crate::context_projection::input_model_caps(&capabilities, 16)
+        .ok_or_else(|| anyhow::anyhow!("missing input_model_caps"))?;
+    let branch = EntityId(subject.head.branch_id.0);
+
+    let mut diff_refs = Vec::new();
+    let conn = rusqlite::Connection::open(dir.join("store.db"))?;
+    for idx in 0..3usize {
+        let before = format!("before-{idx}-{}", "A".repeat(32_768));
+        let after = format!("after-{idx}-{}", "B".repeat(32_768));
+        let diff_payload = serde_json::json!({
+            "schema": "shenko.owner-maintenance-diff.v1",
+            "path": format!("notes/doc-{idx}.md"),
+            "before": before,
+            "after": after,
+        });
+        let diff_ref = store
+            .cas
+            .seal_object(
+                &serde_json::to_vec(&diff_payload)?,
+                "application/json",
+                "owner-maintenance",
+                "shenko.owner-maintenance-diff",
+                1,
+            )?
+            .object;
+        let hex = diff_ref.digest.canonical_blake3_hex().ok_or_else(|| anyhow::anyhow!("missing blake3 hex"))?;
+        let notice = serde_json::json!({
+            "owner_maintenance": {
+                "operation_id": EntityId::new(),
+                "operator_uid": 1000 + idx,
+                "subject_authored": false,
+                "path": format!("notes/doc-{idx}.md"),
+                "reason": format!("maintenance-reason-{idx}-{}", "R".repeat(4000)),
+                "old_version": idx as u64 + 1,
+                "unknown_effects": [format!("pending-effect-{idx}")],
+                "diff_ref": diff_ref,
+                "diff_object_path": format!("/objects/{hex}"),
+            },
+            "outcome": "committed",
+            "committed": { "tree_revision": idx as u64 + 2 },
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO local_boundary_notices VALUES (?1,?2,?3,?4)",
+            rusqlite::params![EntityId::new().to_string(), branch.to_string(), subject.step.step_no, notice],
+        )?;
+        diff_refs.push((diff_ref, idx));
+    }
+    drop(conn);
+
+    // Must fit within the small admitted window and build a dispatchable first request.
+    let prepared = crate::context_projection::prepare_context(&mut subject, &[])?
+        .ok_or_else(|| anyhow::anyhow!("bounded maintenance notices must fit small model window"))?;
+    let estimated_tokens = prepared
+        .context
+        .estimated_input_tokens
+        .ok_or_else(|| anyhow::anyhow!("estimated_input_tokens must be populated"))?;
+    assert!(
+        estimated_tokens <= admitted.max_context,
+        "estimated {} exceeded admitted {}",
+        estimated_tokens,
+        admitted.max_context
+    );
+    let joined = serde_json::to_string(&prepared.payload.messages)?;
+    for (diff_ref, idx) in &diff_refs {
+        assert!(joined.contains(&format!("maintenance-reason-{idx}")));
+        assert!(joined.contains(&format!("pending-effect-{idx}")));
+        assert!(joined.contains(&diff_ref.digest.0));
+        // Subject can read back the exact full before/after diff from CAS using diff_ref.
+        let roundtrip: serde_json::Value =
+            serde_json::from_slice(&store.cas.read_object(&diff_ref.digest)?)?;
+        assert_eq!(roundtrip["path"], format!("notes/doc-{idx}.md"));
+        assert!(roundtrip["before"].as_str().is_some_and(|s| s.starts_with(&format!("before-{idx}-"))));
+        assert!(roundtrip["after"].as_str().is_some_and(|s| s.starts_with(&format!("after-{idx}-"))));
+    }
+    Ok(())
 }

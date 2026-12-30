@@ -4832,6 +4832,7 @@ dependencies = [
  "ring",
  "rusqlite",
  "russh",
+ "schemars",
  "serde",
  "serde_ignored",
  "serde_json",

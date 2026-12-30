@@ -1340,7 +1340,7 @@ fn semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1() -> R
         .expect("exact receipt");
     assert!(matches!(
         receipt3.outcome,
-        SemanticWaitOutcome::Rejected { .. }
+        SemanticWaitOutcome::Expired
     ));
     let expired = store.semantic_wait(agent).unwrap().unwrap();
     assert!(matches!(expired.status, SemanticWaitStatus::Expired { .. }));
@@ -1380,7 +1380,7 @@ fn semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1() -> R
     let mut distinct = committed_candidate(&reopened, result, next);
     let next_wait_id = EntityId::new();
     attach_wait(&mut distinct, &reopened, &SemanticWaitChange::Start {
-        condition: condition.clone(), max_wait_secs: 120,
+        condition: condition.clone(), max_wait_secs: 2,
         wake_filter: None,
     }, next_wait_id);
     reopened.commit_step_and_advance_head(&distinct, &head, next).unwrap();
@@ -1400,6 +1400,41 @@ fn semantic_wait_is_durable_and_a_stale_change_settles_without_failing_s1() -> R
     assert_eq!(migrated.deadline_at, before_migration.deadline_at);
     assert!(matches!(receiver.semantic_wait_receipt(distinct.step_id).unwrap().unwrap().outcome,
         SemanticWaitOutcome::Started));
+
+    // Adjacent boundary at S1: S0 seals the still-active wait, then the
+    // deadline passes mid-step before S1 commits a same-condition Start ->
+    // rejected (never renews without the subject observing expiry).
+    let (head_stale, stale_planned) = reopened.load_subject(agent).unwrap();
+    let stale_result =
+        recorded_result_with_wait(&reopened, &head_stale, stale_planned, Some(before_migration))?;
+    std::thread::sleep(std::time::Duration::from_millis(2200));
+    let next_stale = EntityId::new();
+    let mut stale_step = committed_candidate(&reopened, stale_result, next_stale);
+    attach_wait(
+        &mut stale_step,
+        &reopened,
+        &SemanticWaitChange::Start {
+            condition: condition.clone(),
+            max_wait_secs: 600,
+            wake_filter: None,
+        },
+        EntityId::new(),
+    );
+    reopened
+        .commit_step_and_advance_head(&stale_step, &head_stale, next_stale)
+        .unwrap();
+    let stale_receipt = reopened
+        .semantic_wait_receipt(stale_step.step_id)
+        .unwrap()
+        .expect("stale start receipt");
+    assert!(
+        matches!(stale_receipt.outcome, SemanticWaitOutcome::Rejected { .. }),
+        "in-flight Start from Active S0 must be rejected after mid-step expiry, got {:?}",
+        stale_receipt.outcome
+    );
+    let after_stale = reopened.semantic_wait(agent).unwrap().unwrap();
+    assert_eq!(after_stale.wait_id, next_wait_id);
+    assert!(matches!(after_stale.status, SemanticWaitStatus::Expired { .. }));
     Ok(())
 }
 
@@ -3786,6 +3821,73 @@ fn canonical_follower(store: &Store, chosen: Arc<parking_lot::Mutex<Option<shenk
 }
 
 #[test]
+fn s0_rejects_invalid_request_and_revision_before_ordering() -> Result<()> {
+    use shenko_store::{SubjectRequestAttempt, SubjectRequestState};
+    use shenko_types::{ids::EntityId, object::Digest, subject::SubjectStepState};
+    let (_dir, store, agent) = initialized_subject();
+    let chosen = canonical_source(&store, agent, false)?;
+    let (head, planned) = store.load_subject(agent)?;
+    let mut step = canonical_subject::preparing_with_docket(&store, &head, planned, None, &[])?;
+    let request = SubjectRequestAttempt {
+        schema_version: 1, request_id: EntityId::new(), attempt_id: EntityId::new(), agent_id: agent,
+        step_id: step.step_id, send_id: None, state: SubjectRequestState::Armed,
+        input_plan_ref: step.input_plan_ref.clone().context("S0 plan")?,
+        payload_digest: Digest::blake3(b"payload"), provider_binding_digest: Digest::blake3(b"binding"),
+        terminal: None, resolved_terminal: None, created_commit: head.committed_at,
+    };
+    let revision = step.record_revision;
+    step.record_revision = revision.next();
+    step.state = SubjectStepState::AwaitingModel;
+    step.active_request_id = Some(request.request_id);
+    let arm = |revision, attempt: &SubjectRequestAttempt| {
+        store.upsert_step_arming_request(&step, &head, revision, None, attempt)
+    };
+    let mut invalid = request.clone();
+    invalid.state = SubjectRequestState::Dispatched;
+    assert!(arm(revision, &invalid).is_err());
+    invalid = request.clone();
+    invalid.step_id = EntityId::new();
+    assert!(arm(revision, &invalid).is_err());
+    assert!(arm(revision.next(), &request).is_err());
+    assert!(chosen.lock().is_none());
+    assert!(store.subject_request_attempt(request.request_id)?.is_none());
+    arm(revision, &request)?;
+    assert_eq!(chosen.lock().as_ref().context("ordered S0")?.admission.attempt_id, Some(request.attempt_id));
+    Ok(())
+}
+
+#[test]
+fn s1_only_a_definite_first_refusal_releases_the_preparation() -> Result<()> {
+    use shenko_types::ids::EntityId;
+    let fixture = NativeT2Fixture::new(false)?;
+    let store = &fixture.store;
+    let (head, first) = store.load_subject(fixture.agent)?;
+    let result = recorded_result(store, &head, first)?;
+    let next = EntityId::new();
+    let first = committed_candidate(store, result.clone(), next);
+    fixture.state.lock().fail_before_choose = true;
+    assert!(store.commit_step_and_advance_head(&first, &head, next).is_err());
+    assert!(!store.has_prepared_step_transition(&head)?);
+
+    let other = EntityId::new();
+    let second = committed_candidate(store, result, other);
+    fixture.state.lock().lose_reply = true;
+    assert!(store.commit_step_and_advance_head(&second, &head, other).is_err());
+    let chosen = fixture.chosen()?;
+    assert!(store.has_prepared_step_transition(&head)?);
+    // 第二次排序前被拒绝，不能抹掉第一次已经获选但丢了回执的计划。
+    fixture.state.lock().fail_before_choose = true;
+    assert!(store.commit_step_and_advance_head(&second, &head, other).is_err());
+    assert!(store.has_prepared_step_transition(&head)?);
+    assert!(store.commit_step_and_advance_head(&first, &head, next).is_err());
+    let objects = store.admission_objects(&chosen.admission.payload_ref)?;
+    assert_eq!(store.recover_control_admission(&chosen, &objects, true)?,
+        shenko_store::ControlRecoveryOutcome::RecoveredCanonical);
+    assert_eq!(store.load_subject(fixture.agent)?.0.next_step_id, other);
+    Ok(())
+}
+
+#[test]
 fn canonical_s1_recovers_identical_results_on_a_distinct_ledger_without_dispatch() -> Result<()> {
     use shenko_store::{ControlRecoveryOutcome, cognition::CognitionImportOptions};
     use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}, store::RawInboxEvent};
@@ -4005,7 +4107,8 @@ fn control_recovery_rejects_a_mismatched_controller_epoch_before_replay_or_debt(
     let objects = source.admission_objects(&grant.admission.payload_ref)?;
     grant.admission.controller_epoch.0 += 1;
 
-    let fast = source.reconcile_unreplayable_control_admission(&grant).err()
+    let fast = source.reconcile_unreplayable_control_admission(&grant, ||
+            Ok(source.cas.read_object(&grant.admission.payload_ref.digest)?)).err()
         .context("fast recovery accepted a different controller epoch")?;
     let full = source.recover_control_admission(&grant, &objects, true).err()
         .context("full recovery accepted a different controller epoch")?;
@@ -4029,7 +4132,8 @@ fn unreplayable_control_action_records_debt_without_reading_predecessor_closure(
     let step = committed_candidate_with(&source, result, next, vec![publication]);
     assert!(source.commit_step_and_advance_head(&step, &head, next).is_err());
     let original = chosen.lock().clone().context("chosen S1")?;
-    assert_eq!(source.reconcile_unreplayable_control_admission(&original)?, None);
+    assert_eq!(source.reconcile_unreplayable_control_admission(&original, ||
+            Ok(source.cas.read_object(&original.admission.payload_ref.digest)?))?, None);
     let mut envelope: serde_json::Value = serde_json::from_slice(
         &source.cas.read_object(&original.admission.payload_ref.digest)?)?;
     envelope["action"] = serde_json::json!({
@@ -4037,18 +4141,120 @@ fn unreplayable_control_action_records_debt_without_reading_predecessor_closure(
         "detail": {"reason": "test"},
         "task_id": null,
     });
-    envelope["predecessor_ref"]["digest"] = serde_json::to_value(Digest::blake3(b"absent predecessor"))?;
+    // 仅 Node 持有闭包而接收端 CAS 缺少根对象时，快速路径必须退回完整路径封存闭包。
+    let unsealed_bytes = serde_json::to_vec(&envelope)?;
+    let mut node_only_grant = original.clone();
+    node_only_grant.admission.payload_ref.bytes = unsealed_bytes.len() as u64;
+    node_only_grant.admission.payload_ref.digest = Digest::blake3(&unsealed_bytes);
+    assert!(!source.cas.object_exists(&node_only_grant.admission.payload_ref.digest));
+    assert_eq!(
+        source.reconcile_unreplayable_control_admission(&node_only_grant, || Ok(unsealed_bytes))?,
+        None,
+    );
+    // 接收端 CAS 已持有根对象与前驱对象时，快速路径跳过完整前驱解析且归档无 missing_object。
+    let unparsed_pred = source.cas.seal_object(
+        b"{\"legacy_unparsed_snapshot\":true}",
+        "application/json",
+        "commit-authority",
+        "legacy-unparsed-predecessor",
+        1,
+    )?.object;
+    envelope["predecessor_ref"] = serde_json::to_value(&unparsed_pred)?;
+    let bytes = serde_json::to_vec(&envelope)?;
     let payload = source.cas.seal_object(
-        &serde_json::to_vec(&envelope)?, "application/json", "commit-authority", "commit-admission", 1,
+        &bytes,
+        "application/json",
+        "commit-authority",
+        "commit-admission",
+        1,
     )?.object;
     let mut grant = original;
     grant.admission.payload_ref = payload;
     assert_eq!(
-        source.reconcile_unreplayable_control_admission(&grant)?,
+        source.reconcile_unreplayable_control_admission(&grant, || Ok(bytes))?,
         Some(ControlRecoveryOutcome::ReconciliationRequired),
     );
     assert_eq!(source.pending_control_reconciliations(agent)?.len(), 1);
     assert!(!source.control_admission_applied_here(&grant.admission)?);
+    let archive = source.export_cognition(&Default::default())?;
+    assert!(
+        archive.manifest.gaps.iter().all(|gap| gap.kind != "missing_object"),
+        "fast path left missing_object gaps: {:?}",
+        archive.manifest.gaps,
+    );
+    Ok(())
+}
+
+#[test]
+fn native_claim_without_transition_ref_checks_corrupt_predecessor() -> Result<()> {
+    use shenko_store::ControlRecoveryOutcome;
+    use shenko_types::{authority::CommitAdmissionObject, ids::BranchId};
+    let (_dir, source, agent) = initialized_subject();
+    let chosen = canonical_source(&source, agent, true)?;
+    let (head, first) = source.load_subject(agent)?;
+    let result = recorded_result(&source, &head, first)?;
+    let next = shenko_types::ids::EntityId::new();
+    let step = committed_candidate_with(&source, result, next, vec![publication_intent()]);
+    assert!(source.commit_step_and_advance_head(&step, &head, next).is_err());
+    let original = chosen.lock().clone().context("chosen S1")?;
+
+    let mut envelope: serde_json::Value = serde_json::from_slice(
+        &source.cas.read_object(&original.admission.payload_ref.digest)?,
+    )?;
+    let corrupt_pred_bytes = b"{\"schema_version\":99,\"corrupt\":true}".to_vec();
+    let corrupt_pred = source.cas.seal_object(
+        &corrupt_pred_bytes,
+        "application/json",
+        "commit-authority",
+        "control-predecessor",
+        1,
+    )?.object;
+    envelope["action"] = serde_json::json!({
+        "kind": "native.claim",
+        "task_id": head.subject_root_task_id,
+    });
+    envelope["predecessor_ref"] = serde_json::to_value(&corrupt_pred)?;
+    let env_bytes = serde_json::to_vec(&envelope)?;
+    let env_ref = source.cas.seal_object(
+        &env_bytes,
+        "application/json",
+        "commit-authority",
+        "commit-admission",
+        1,
+    )?.object;
+    let mut grant = original;
+    grant.admission.payload_ref = env_ref.clone();
+    let objects = vec![
+        CommitAdmissionObject { reference: env_ref, bytes: env_bytes.clone() },
+        CommitAdmissionObject { reference: corrupt_pred, bytes: corrupt_pred_bytes },
+    ];
+
+    // 活跃分支：无 transition_ref 的 native.claim 不得走快速路径跳过前驱校验，必须 fail-closed。
+    assert_eq!(
+        source.reconcile_unreplayable_control_admission(&grant, || Ok(env_bytes.clone()))?,
+        None,
+    );
+    assert!(source.recover_control_admission(&grant, &objects, true).is_err());
+    assert!(source.pending_control_reconciliations(agent)?.is_empty());
+
+    // 历史分支：同样不走快速路径，保留真实前驱损坏诊断。
+    source.fork_subject_branch(&head, BranchId(shenko_types::ids::EntityId::new().0), "historical claim test")?;
+    assert_eq!(
+        source.reconcile_unreplayable_control_admission(&grant, || Ok(env_bytes))?,
+        None,
+    );
+    assert_eq!(
+        source.recover_control_admission(&grant, &objects, false)?,
+        ControlRecoveryOutcome::ReconciliationRequired,
+    );
+    let debts = source.pending_control_reconciliations(agent)?;
+    assert_eq!(debts.len(), 1);
+    assert_eq!(debts[0].payload["reason"], "historical admission evidence unverifiable");
+    let err_msg = debts[0].payload["evidence_error"].as_str().unwrap_or_default();
+    assert!(
+        !err_msg.is_empty() && !err_msg.contains("full predecessor closure not read"),
+        "expected real predecessor corruption error, got: {err_msg}",
+    );
     Ok(())
 }
 
@@ -4275,7 +4481,8 @@ fn s1_capacity_original_plan_commits(retained_rows: bool, lose_reply: bool) -> R
         assert!(source.get_step(&head.branch_id, next)?.is_none());
         assert_eq!(conn.query_row("SELECT length(CAST(payload AS BLOB)) FROM capacity_delta", [], |row| row.get::<_, i64>(0))?, bytes);
         assert!(!source.control_admission_applied_here(&grant.admission)?);
-        assert_eq!(source.reconcile_unreplayable_control_admission(&grant)?, None);
+        assert_eq!(source.reconcile_unreplayable_control_admission(&grant, ||
+            Ok(source.cas.read_object(&grant.admission.payload_ref.digest)?))?, None);
         let objects = source.admission_objects(&grant.admission.payload_ref)?;
         assert_eq!(source.recover_control_admission(&grant, &objects, true)?, ControlRecoveryOutcome::RecoveredOriginal);
         source.load_subject(agent)?.0.committed_at
@@ -8007,7 +8214,8 @@ fn dispatcher_second_round_invalidated_snapshot_releases_permit() -> Result<()> 
 /// A single historical step must not make recovery cache (or even read) the
 /// unrelated input plans of every committed step: validation streams CAS
 /// objects and reads input plans only for steps that actually request a
-/// terminal obligation check.
+/// terminal obligation check. Decisions that an earlier start read are not
+/// read again.
 #[test]
 fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result<()> {
     use shenko_types::ids::EntityId;
@@ -8025,6 +8233,8 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
         store.commit_step_and_advance_head(&step, &head, next)?;
         steps.push((step.step_id, decision_ref, input_plan_ref));
     }
+
+    store.start_subject_dispatcher()?;
 
     // Turn the first step into a historical step: a readable schema-3
     // decision with no materialization marker.
@@ -8046,14 +8256,15 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
     conn.execute("DELETE FROM subject_intent_steps WHERE step_id=?1", [first_step_id.to_string()])?;
     drop(conn);
 
-    // Every input plan becomes a FIFO that only a writer serves on demand.
-    // Recovery reads decisions, never these input plans, so no writer must
-    // ever serve them.
+    // Every input plan and every decision that did not change since that
+    // start becomes a FIFO that only a writer serves on demand. Recovery needs
+    // none of them, so no writer must ever serve them.
     let mut fifos = Vec::new();
     let mut fifo_paths = Vec::new();
-    for (_, _, input_plan_ref) in &steps {
-        let path = store.cas.verified_object_path(input_plan_ref)?;
-        let bytes = store.cas.read_object(&input_plan_ref.digest)?;
+    let unchanged = steps[1..].iter().map(|(_, decision, _)| decision);
+    for object in steps.iter().map(|(_, _, input)| input).chain(unchanged) {
+        let path = store.cas.verified_object_path(object)?;
+        let bytes = store.cas.read_object(&object.digest)?;
         std::fs::remove_file(&path)?;
         let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())?;
         assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
@@ -8077,10 +8288,13 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
     }).collect();
     drop(entered_tx);
     let dispatcher_store = Arc::clone(&store);
-    let dispatcher = std::thread::spawn(move || dispatcher_store.start_subject_dispatcher());
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done_tx.send(dispatcher_store.start_subject_dispatcher()));
     let entered = entered_rx.recv_timeout(std::time::Duration::from_secs(5));
-    dispatcher.join().map_err(|_| anyhow::anyhow!("dispatcher panicked"))??;
-    assert!(entered.is_err(), "dispatcher recovery read or cached an input plan it does not need");
+    // A dispatcher that reads one of them gets its bytes and ends too.
+    for _ in 0..writers.len() { let _ = release_tx.send(()); }
+    done_rx.recv_timeout(std::time::Duration::from_secs(30)).context("dispatcher did not end")??;
+    assert!(entered.is_err(), "dispatcher recovery read an object it does not need");
     let marker: Option<String> = rusqlite::Connection::open(dir.join("shenko.db"))?.query_row(
         "SELECT migration FROM subject_intent_steps WHERE step_id=?1",
         [first_step_id.to_string()], |row| row.get(0)).ok();
@@ -8090,7 +8304,6 @@ fn dispatcher_recovery_streams_without_caching_unrelated_input_plans() -> Result
     let readers: Vec<_> = fifo_paths.iter().filter_map(|path| {
         std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path).ok()
     }).collect();
-    for _ in 0..64 { let _ = release_tx.send(()); }
     for writer in writers { let _ = writer.join(); }
     drop(readers);
     Ok(())
@@ -8295,6 +8508,151 @@ fn s1_prepare_falls_back_inside_the_transaction_after_repeated_stale_snapshots()
     assert_eq!(inserts.load(Ordering::SeqCst), 4,
         "each attempt must observe one concurrent commit before the in-transaction fallback");
     assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1);
+    Ok(())
+}
+
+#[test]
+fn direct_native_tool_results_do_not_wake_quiet_and_legacy_auto_deferred_are_filtered() -> Result<()> {
+    use shenko_types::{ids::EntityId, inbox::{InboxEvent, InboxEventKind}};
+
+    let (dir, store, agent) = initialized_subject();
+    let (head, step) = store.load_subject(agent)?;
+    let since = chrono::Utc::now() - chrono::Duration::seconds(5);
+    assert!(!store.quiet_subject_has_news(agent, &head.branch_id, 0, since)?);
+
+    // 1. Direct native tool (context.notebook) succeeds -> does NOT wake quiet subject.
+    let mut direct_task = recovery_task(&store, agent, 1, false);
+    direct_task.kind = "context.notebook".into();
+    direct_task.memos.insert(shenko_store::child::NATIVE_INPUT.into(), serde_json::json!("object"));
+    let mut batch = WriteBatch::new();
+    batch.task_upserts.push(direct_task.clone());
+    store.commit(batch)?;
+    store.start_subject_dispatcher()?;
+    let claim = store.claim_native_task(direct_task.task_id, direct_task.implementation_ref, false)?
+        .context("direct native task claim")?;
+    let (operation, _) = native_t2_evidence(&store, &claim)?;
+    let direct_t2 = store.complete_native_task(&claim, &operation)?.context("direct T2")?;
+    let direct_event = store.inbox_event_original(agent, direct_t2.result_id)?.context("direct inbox")?;
+    assert!(store.is_direct_native_tool_result(&direct_event));
+    assert!(
+        store.pending_inbox_events(agent, 16)?.iter().any(|(id, _)| *id == direct_t2.result_id),
+        "fresh undisposed direct native tool result must remain selectable for tool_result delivery"
+    );
+    assert!(!store.quiet_subject_has_news(agent, &head.branch_id, 0, since)?,
+        "succeeded direct native tool result must not wake quiet subject");
+    let mentions_filter = shenko_types::subject::WakeFilter { mentions_only: true, ..Default::default() };
+    assert!(!store.quiet_subject_has_news_with_filter(agent, &head.branch_id, 0, since, Some(&mentions_filter))?);
+
+    // 2. Legacy auto-deferred direct native tool row in DB is excluded from pending_inbox_events.
+    {
+        let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+        conn.execute(
+            "INSERT INTO subject_event_dispositions(branch_id,event_id,step_id,disposition,commit_seq)
+             VALUES(?1,?2,?3,?4,1)",
+            rusqlite::params![
+                head.branch_id.0.to_string(),
+                direct_t2.result_id.to_string(),
+                step.step_id.to_string(),
+                serde_json::json!({
+                    "event_id": direct_t2.result_id,
+                    "disposition": "deferred",
+                    "reason": "本轮未明确处置；系统保留待复查，未推定主体决定忽略",
+                }).to_string(),
+            ],
+        )?;
+    }
+    let pending_ids: Vec<EntityId> = store.pending_inbox_events(agent, 16)?.into_iter().map(|(id, _)| id).collect();
+    assert!(!pending_ids.contains(&direct_t2.result_id),
+        "legacy auto-deferred direct native tool result must be filtered from pending inbox");
+
+    // 2b. Subject explicit deferral (custom reason + due review_after) on a
+    // succeeded direct native tool result MUST remain pending and MUST wake
+    // quiet subjects (both unfiltered and mentions_only wake_filter).
+    let due_review_after = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+    {
+        let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+        conn.execute(
+            "UPDATE subject_event_dispositions SET disposition=?1 WHERE branch_id=?2 AND event_id=?3",
+            rusqlite::params![
+                serde_json::json!({
+                    "event_id": direct_t2.result_id,
+                    "disposition": "deferred",
+                    "reason": "等发布完再核对结果",
+                    "priority": "high",
+                    "review_after": due_review_after,
+                }).to_string(),
+                head.branch_id.0.to_string(),
+                direct_t2.result_id.to_string(),
+            ],
+        )?;
+    }
+    let pending_explicit: Vec<EntityId> = store.pending_inbox_events(agent, 16)?.into_iter().map(|(id, _)| id).collect();
+    assert!(pending_explicit.contains(&direct_t2.result_id),
+        "explicitly deferred direct native tool result must stay pending when due");
+    assert!(store.quiet_subject_has_news(agent, &head.branch_id, 0, since)?,
+        "explicitly deferred direct native tool result must wake quiet subject when review_after is due");
+    assert!(store.quiet_subject_has_news_with_filter(agent, &head.branch_id, 0, since, Some(&mentions_filter))?,
+        "explicitly deferred direct native tool result must wake filtered quiet subject when review_after is due");
+    let preserved = store.prior_deferral_dispositions(agent, &[direct_t2.result_id])?;
+    assert_eq!(preserved.len(), 1);
+    assert_eq!(preserved[0].reason.as_deref(), Some("等发布完再核对结果"));
+    assert_eq!(preserved[0].priority, Some(shenko_types::subject::EventPriority::High));
+    // Restore legacy auto-deferral on direct_t2 before step 3 so step 3 isolates model.child wakeup.
+    {
+        let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+        conn.execute(
+            "UPDATE subject_event_dispositions SET disposition=?1 WHERE branch_id=?2 AND event_id=?3",
+            rusqlite::params![
+                serde_json::json!({
+                    "event_id": direct_t2.result_id,
+                    "disposition": "deferred",
+                    "reason": "本轮未明确处置；系统保留待复查，未推定主体决定忽略",
+                }).to_string(),
+                head.branch_id.0.to_string(),
+                direct_t2.result_id.to_string(),
+            ],
+        )?;
+    }
+
+    // 3. model.child T2 completion STILL wakes quiet subject and is NOT treated as a direct native tool.
+    let mut child_task = recovery_task(&store, agent, 2, false);
+    child_task.kind = shenko_store::external::MODEL_CHILD_KIND.into();
+    child_task.state = shenko_types::task::TaskState::Terminal {
+        outcome_ref: direct_t2.evidence_ref.clone(),
+    };
+    child_task.terminal_at = Some(chrono::Utc::now());
+    let mut batch = WriteBatch::new();
+    batch.task_upserts.push(child_task.clone());
+    store.commit(batch)?;
+    let mut child_t2 = direct_t2.clone();
+    child_t2.result_id = EntityId::new();
+    child_t2.task_id = child_task.task_id;
+    {
+        let conn = rusqlite::Connection::open(dir.join("head.db"))?;
+        conn.execute(
+            "INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data)
+             VALUES(?1,?2,'task_result','native-child',0,?3)",
+            rusqlite::params![
+                child_t2.result_id.to_string(),
+                agent.to_string(),
+                serde_json::to_string(&child_t2)?,
+            ],
+        )?;
+    }
+    let child_event = store.inbox_event_original(agent, child_t2.result_id)?.context("model.child inbox")?;
+    assert!(!store.is_direct_native_tool_result(&child_event));
+    assert!(store.quiet_subject_has_news(agent, &head.branch_id, 0, since)?,
+        "model.child completion must still wake quiet subject");
+
+    // 4. model-child dialogue system_event is unaffected and never classified as direct tool result.
+    let dialogue = InboxEvent {
+        event_id: EntityId::new(),
+        kind: InboxEventKind::SystemEvent,
+        source: "model-child".into(),
+        payload: serde_json::json!({"kind":"child_question","text":"need confirmation"}),
+        created_at: chrono::Utc::now(),
+    };
+    assert!(!store.is_direct_native_tool_result(&dialogue));
     Ok(())
 }
 

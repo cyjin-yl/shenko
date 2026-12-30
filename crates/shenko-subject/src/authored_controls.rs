@@ -64,6 +64,36 @@ fn parse_json<T: serde::de::DeserializeOwned>(
 /// one input event selected into this step's S0.
 pub(super) fn parse_disposition(value: &str, line_no: impl ControlLocation) -> Result<DispositionSpec, ShenkoError> {
     let spec: DispositionSpec = parse_json(value, line_no, "dispose")?;
+    validate_disposition_spec(spec, line_no)
+}
+
+/// Native `dispose` tool parser: resolves unambiguous 8–35 char hex/hyphen
+/// `event_id` / `event_ids` prefixes against the current step's visible events
+/// into full canonical UUIDs before validating `DispositionSpec`.
+pub(super) fn parse_disposition_with_candidates(
+    value: &str,
+    line_no: impl ControlLocation,
+    candidates: &[EntityId],
+) -> Result<DispositionSpec, ShenkoError> {
+    let raw: serde_json::Value = parse_json(value, line_no, "dispose")?;
+    let resolved = shenko_types::output::resolve_disposition_args(raw, candidates)
+        .map_err(|reason| invalid(line_no, &reason))?;
+    let spec: DispositionSpec = serde_json::from_value(resolved).map_err(|error| {
+        let category = match error.classify() {
+            serde_json::error::Category::Io => "read",
+            serde_json::error::Category::Syntax => "syntax",
+            serde_json::error::Category::Data => "field/type",
+            serde_json::error::Category::Eof => "incomplete",
+        };
+        invalid(line_no, &format!("dispose JSON {category} error: {error}"))
+    })?;
+    validate_disposition_spec(spec, line_no)
+}
+
+fn validate_disposition_spec(
+    spec: DispositionSpec,
+    line_no: impl ControlLocation,
+) -> Result<DispositionSpec, ShenkoError> {
     let targets = spec.target_event_ids();
     if targets.is_empty() {
         return Err(invalid(line_no, "dispose requires event_id or a non-empty event_ids array"));

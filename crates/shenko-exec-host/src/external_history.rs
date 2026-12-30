@@ -41,7 +41,7 @@ const SESSION_SCAN_BUDGET: usize = 256;
 /// Portable logical origin, independent of the current node and local path.
 /// A configured root label plus relative source key is legitimate when the
 /// upstream has no native session ID, but is not a claim of native identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExternalHistorySource {
     pub provider: String,
@@ -121,9 +121,18 @@ struct TextChunk {
     text: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// JSON Schema treats format:uuid as an annotation. Accept the same simple,
+/// hyphenated, braced and URN forms as EntityId deserialization.
+pub const ENTITY_ID_PATTERN: &str = concat!(
+    r"^(?:[0-9a-fA-F]{32}|(?:urn:uuid:)?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",
+    r"|\{[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\})$",
+);
+
+#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct ArchiveCursor {
+    #[schemars(regex(pattern = ENTITY_ID_PATTERN))]
     pub archive_session_id: EntityId,
+    #[schemars(range(min = 0))]
     pub next_seq: i64,
 }
 

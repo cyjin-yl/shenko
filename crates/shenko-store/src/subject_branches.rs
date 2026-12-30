@@ -652,6 +652,8 @@ impl Store {
         // Keep the fork bounds and every ancestral segment in one snapshot.
         // A long policy scan must not queue behind (or block) the Store writer.
         let path = self.db_path.as_os_str();
+        // 准备器已独占带进度回调的只读连接，另开连接会丢失取消信号。
+        if self.private_history { return read(&mut self.ledger.conn.lock(), true); }
         if from < to && self.capabilities.wal_mode && !path.is_empty() && path != ":memory:" {
             match self.open_reader() {
                 Ok(mut reader) => return read(&mut reader, true),

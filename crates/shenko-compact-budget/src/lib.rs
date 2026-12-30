@@ -225,6 +225,7 @@ impl ContextPolicy for BudgetCompact {
         let mut mandatory_cost = 0_u32;
         let mut at = 0;
         while at < units.len() {
+            input.check_cancelled()?;
             if mandatory[at] {
                 for item in &items[units[at].clone()] {
                     mandatory_cost = mandatory_cost.saturating_add(item.tokens);
@@ -367,6 +368,7 @@ impl ContextPolicy for BudgetCompact {
 
         let mut entries = Vec::new();
         for seg in segments {
+            input.check_cancelled()?;
             match seg {
                 Segment::Verbatim(range) => {
                     entries.extend(

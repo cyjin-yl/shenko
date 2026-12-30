@@ -108,6 +108,10 @@ pub enum ShenkoError {
     #[error("protocol error: {0}")]
     Protocol(#[from] ProtocolError),
 
+    /// 仅供授权方 prepare 返回。本次调用尚未提交提案，不能证明此前的调用未获选。
+    #[error("admission not submitted: {0}")]
+    AdmissionNotSubmitted(#[source] Box<ShenkoError>),
+
     #[error("storage error: {0}")]
     Storage(String),
 

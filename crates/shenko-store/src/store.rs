@@ -49,6 +49,7 @@ pub struct SubjectBinding {
 
 pub struct Store {
     pub ledger: Arc<Ledger>,
+    pub(crate) document_reservation: Option<(Arc<shenko_types::installation::InstallationPermit>, StorePublication)>,
     pub cas: Arc<ContentStore>,
     pub capabilities: StoreCapabilities,
     /// A separate SQLite admission transaction orders complete file/Git/row
@@ -68,14 +69,14 @@ pub struct Store {
     pub(crate) cognition_fingerprint_memo: Mutex<Vec<crate::cognition::FingerprintMemo>>,
     /// Database file this handle opened; read-only snapshot readers open it.
     pub(crate) db_path: PathBuf,
+    pub(crate) private_history: bool,
     /// A WAL reader for whole-store snapshot reads, opened on first use. It
     /// keeps full-table reads off `ledger.conn`, which every writer shares.
     pub(crate) snapshot_reader: Mutex<Option<Connection>>,
-    /// Chat-only reasoning verdicts by model outcome digest. A history read
-    /// classifies every assistant item; the outcome object (with the raw
-    /// provider response) is content-addressed, so its verdict never changes
-    /// and need not be re-read and re-parsed.
-    pub(crate) reasoning_memo: Mutex<crate::raw_session::ReasoningMemo>,
+    /// Reasoning found in past answers, shared with the read views of this store.
+    pub(crate) reasoning_memo: Arc<Mutex<crate::known_reasoning::ReasoningMemo>>,
+    /// Set on a read view: the ledger that takes local rows found by its reads.
+    pub(crate) writer: Option<std::sync::Weak<Ledger>>,
     pub(crate) fork_bounds: Mutex<std::collections::HashMap<EntityId, crate::subject_branches::ForkBounds>>,
 }
 
@@ -273,6 +274,7 @@ impl Store {
         )?;
 
         let store = Self {
+            document_reservation: None,
             ledger,
             cas,
             capabilities,
@@ -281,8 +283,10 @@ impl Store {
             error_journal_dropped: AtomicU64::new(0),
             cognition_fingerprint_memo: Mutex::new(Vec::new()),
             db_path: db_path.clone(),
+            private_history: false,
             snapshot_reader: Mutex::new(None),
-            reasoning_memo: Mutex::new(Default::default()),
+            writer: None,
+            reasoning_memo: Arc::default(),
             fork_bounds: Mutex::new(Default::default()),
         };
         // Explicit migration of the sealed publication targets. It never
@@ -298,30 +302,54 @@ impl Store {
     /// A handle for display reads with a connection of its own. Every writer
     /// shares `ledger.conn` and can hold it for seconds; in WAL mode a second
     /// connection reads the last committed state meanwhile. The view refuses
-    /// every mutation. A database that no second connection can share is
+    /// every mutation; local rows that can be rebuilt go to the writer. A database that no second connection can share is
     /// returned unchanged.
     pub fn read_view(self: &Arc<Self>) -> Arc<Self> {
         let path = self.db_path.as_os_str();
         if path.is_empty() || path == ":memory:" || !self.capabilities.wal_mode { return Arc::clone(self); }
-        let open = || -> Result<Self> {
-            Ok(Self {
-                ledger: Arc::new(self.ledger.read_view(self.open_reader()?)),
-                cas: Arc::clone(&self.cas),
-                capabilities: self.capabilities.clone(),
-                cognition_import_gate: Mutex::new(Connection::open_in_memory()?),
-                semantic_wait_clock: Mutex::new(WaitClock::new()),
-                error_journal_dropped: AtomicU64::new(0),
-                cognition_fingerprint_memo: Mutex::new(Vec::new()),
-                db_path: self.db_path.clone(),
-                snapshot_reader: Mutex::new(None),
-                reasoning_memo: Mutex::new(Default::default()),
-                fork_bounds: Mutex::new(Default::default()),
-            })
-        };
-        open().map_or_else(|error| {
+        self.view_from_reader(false).unwrap_or_else(|error| {
             tracing::warn!(%error, "no separate read connection; display reads share the writer's");
             Arc::clone(self)
-        }, Arc::new)
+        })
+    }
+
+    fn view_from_reader(&self, private_history: bool) -> Result<Arc<Self>> {
+        Ok(Arc::new(Self {
+            document_reservation: None,
+            ledger: Arc::new(self.ledger.read_view(self.open_reader()?)),
+            writer: Some(self.writer.clone().unwrap_or_else(|| Arc::downgrade(&self.ledger))),
+            private_history,
+            cas: Arc::clone(&self.cas),
+            capabilities: self.capabilities.clone(),
+            cognition_import_gate: Mutex::new(Connection::open_in_memory()?),
+            semantic_wait_clock: Mutex::new(WaitClock::new()),
+            error_journal_dropped: AtomicU64::new(0),
+            cognition_fingerprint_memo: Mutex::new(Vec::new()),
+            db_path: self.db_path.clone(),
+            snapshot_reader: Mutex::new(None),
+            reasoning_memo: Arc::clone(&self.reasoning_memo),
+            fork_bounds: Mutex::new(Default::default()),
+        }))
+    }
+
+    /// 长扫描独占只读连接。进度回调随连接释放，绝不装在共享写者上。
+    pub fn cancellable_history_view(self: &Arc<Self>, cancelled: impl Fn() -> bool + Send + 'static)
+        -> Result<Arc<Self>>
+    {
+        let path = self.db_path.as_os_str();
+        // 匿名库无法从另一个连接打开，只在历史条目边界协作取消。
+        if path.is_empty() || path == ":memory:" { return Ok(Arc::clone(self)); }
+        let view = self.view_from_reader(true)?;
+        {
+            let conn = view.ledger.conn.lock();
+            conn.busy_timeout(std::time::Duration::from_secs(1))?;
+            conn.progress_handler(2000, Some(cancelled));
+            let id: String = conn.query_row(
+                "SELECT ledger_id FROM ledger_identity WHERE singleton=1", [], |row| row.get(0),
+            )?;
+            ensure!(id == self.ledger.ledger_id().to_string(), "history reader ledger identity changed");
+        }
+        Ok(view)
     }
 
     /// Open another read-only connection to this database.
@@ -779,11 +807,29 @@ impl Store {
         claim_send: Option<EntityId>,
         attempt: &crate::subject_request::SubjectRequestAttempt,
     ) -> Result<CommitReceipt, ShenkoError> {
-        let previous = self.get_step(&expected_head.branch_id, step.step_id)?
-            .ok_or_else(|| ShenkoError::not_found("registered request step"))?;
-        if previous.state == SubjectStepState::RetryPending && !self.retry_may_replace_request(&previous, step)? {
-            return Err(ShenkoError::conflict("retry requires a new identity and conclusive evidence for the original request"));
+        attempt.validate_arm()?;
+        if attempt.agent_id != expected_head.agent_id || attempt.send_id != claim_send
+            || !crate::subject_request::request_owns_step(attempt, step)
+        {
+            return Err(ShenkoError::conflict("request attempt does not bind the S0 step and send"));
         }
+        // 在排序前排除已知的非法转移。事务在调用授权方前结束，写入时再核对可变事实。
+        let previous = {
+            let mut conn = self.ledger.conn.lock();
+            let tx = conn.transaction().map_err(storage_error)?;
+            let (_, previous) = self.validate_step_update(&tx, step, expected_head, expected_revision)?;
+            self.subject_request_exists(&tx, attempt)?;
+            if crate::quota::quota_gate_open(&tx)? {
+                let eligible = match claim_send {
+                    Some(send) => crate::quota::quota_send_claimable(&tx, attempt.request_id, send,
+                        crate::quota::subject_sealed_output_limit(self, &tx, step)?)?,
+                    None => false,
+                };
+                if !eligible { return Err(ShenkoError::conflict(
+                    "recovery_blocked: request has no armed quota reservation; reconcile before dispatch")); }
+            }
+            previous
+        };
         let authority = self.reserve_admission(expected_head, crate::authority::AdmissionPosition {
             key: crate::authority::request_position(&previous), arm_request_id: Some(attempt.request_id),
             aliases: vec![format!("step/{}/revision/{}", step.step_id, previous.record_revision.0)],
@@ -807,23 +853,13 @@ impl Store {
         )
     }
 
-    fn try_upsert_step(
-        &self,
-        step: &SubjectStep,
-        expected_head: &SubjectBranchHead,
-        expected_revision: RecordRevision,
-        claim_send: Option<EntityId>,
-        attempt: Option<&crate::subject_request::SubjectRequestAttempt>,
-        authority: &crate::authority::AuthorityReservation,
-    ) -> Result<CommitReceipt, ShenkoError> {
-        let mut conn = self.ledger.conn.lock();
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(storage_error)?;
-        authority.check(&tx, self.capabilities.incarnation, Some(expected_head.agent_id))?;
-        let head = checked_head(&tx, expected_head)?;
+    fn validate_step_update(
+        &self, tx: &rusqlite::Transaction<'_>, step: &SubjectStep,
+        expected_head: &SubjectBranchHead, expected_revision: RecordRevision,
+    ) -> Result<(SubjectBranchHead, SubjectStep), ShenkoError> {
+        let head = checked_head(tx, expected_head)?;
         validate_step_binding(&head, step)?;
-        let previous = read_step(&tx, &head.branch_id, step.step_id)?
+        let previous = read_step(tx, &head.branch_id, step.step_id)?
             .ok_or_else(|| ShenkoError::not_found("registered subject step"))?;
         validate_step_binding(&head, &previous)?;
         use SubjectStepState::*;
@@ -839,7 +875,7 @@ impl Store {
         );
         if !legal
             || previous.record_revision != expected_revision
-            || step.record_revision.0 != expected_revision.0 + 1
+            || expected_revision.0.checked_add(1) != Some(step.record_revision.0)
             || step.created_by_step_id != previous.created_by_step_id
             || (previous.state != Planned
                 && ((step.input_plan_ref != previous.input_plan_ref
@@ -906,7 +942,7 @@ impl Store {
                 return Err(ShenkoError::conflict("original dispatch lacks reconciliation evidence"));
             }
             if let shenko_types::subject::InferenceRetryFact::RuntimeReconciled { attempt_id, dispatch_lost_ref } = &next_evidence.fact {
-                let attempt = self.read_subject_request_tx(&tx, original_request_id)?
+                let attempt = self.read_subject_request_tx(tx, original_request_id)?
                     .ok_or_else(|| ShenkoError::conflict("original request attempt missing"))?;
                 let eligible = match (&attempt.state, attempt.latest_terminal()) {
                     // 旧版本队列关闭时也可能记录 DispatchLost。写事务内的 Armed 行仍未跨越派发边界。
@@ -918,7 +954,7 @@ impl Store {
                             .is_some_and(shenko_types::subject::refusal_is_about_input),
                     _ => false,
                 };
-                let materialized = crate::subject_request::step_has_effects(&tx, step.step_id)?;
+                let materialized = crate::subject_request::step_has_effects(tx, step.step_id)?;
                 if dispatch_lost_ref != prev_obj || attempt.attempt_id != *attempt_id || attempt.agent_id != head.agent_id
                     || attempt.step_id != step.step_id || Some(&attempt.input_plan_ref) != step.input_plan_ref.as_ref() || !eligible || materialized {
                     return Err(ShenkoError::conflict("original attempt or step effects changed during inference recovery"));
@@ -932,14 +968,14 @@ impl Store {
         }
         if previous.state == RetryPending && step.state == AwaitingModel
             && let Some(id) = previous.active_request_id
-            && let Some(original) = self.read_subject_request_tx(&tx, id)?
+            && let Some(original) = self.read_subject_request_tx(tx, id)?
             && original.latest_terminal().is_some_and(|t| t.outcome.pointer("/termination/kind").and_then(|v| v.as_str()) == Some("provider_terminal")
                 && t.outcome["status"] == "success") {
             return Err(ShenkoError::conflict("original provider terminal arrived before retry admission"));
         }
         if previous.state == RetryPending && step.state == ResultRecorded {
             let request_id = previous.active_request_id.ok_or_else(|| ShenkoError::conflict("late result has no original request"))?;
-            let attempt = self.read_subject_request_tx(&tx, request_id)?.ok_or_else(|| ShenkoError::conflict("late request missing"))?;
+            let attempt = self.read_subject_request_tx(tx, request_id)?.ok_or_else(|| ShenkoError::conflict("late request missing"))?;
             let terminal = attempt.latest_terminal().filter(|t| t.outcome.pointer("/termination/kind").and_then(|v| v.as_str()) == Some("provider_terminal"))
                 .ok_or_else(|| ShenkoError::conflict("late original has no provider terminal"))?;
             let raw = terminal.result_ref.as_ref().ok_or_else(|| ShenkoError::conflict("late original missing sealed response"))?;
@@ -977,6 +1013,26 @@ impl Store {
                 return Err(ShenkoError::conflict("request is not proven safe to retry"));
             }
         }
+        self.verify_step_objects(step)?;
+        Ok((head, previous))
+    }
+
+    fn try_upsert_step(
+        &self,
+        step: &SubjectStep,
+        expected_head: &SubjectBranchHead,
+        expected_revision: RecordRevision,
+        claim_send: Option<EntityId>,
+        attempt: Option<&crate::subject_request::SubjectRequestAttempt>,
+        authority: &crate::authority::AuthorityReservation,
+    ) -> Result<CommitReceipt, ShenkoError> {
+        let mut conn = self.ledger.conn.lock();
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(storage_error)?;
+        authority.check(&tx, self.capabilities.incarnation, Some(expected_head.agent_id))?;
+        use SubjectStepState::*;
+        let (head, previous) = self.validate_step_update(&tx, step, expected_head, expected_revision)?;
         // Once any quota policy is recorded, dispatch into AwaitingModel is
         // allowed only through the exact send the admitting gate selected:
         // its lineage to this immutable request plus its
@@ -1007,7 +1063,6 @@ impl Store {
                 ));
             }
         }
-        self.verify_step_objects(step)?;
         if previous.state == Planned {
             self.validate_subject_context(&tx, &head, step)?;
         }
@@ -1247,7 +1302,8 @@ impl Store {
             let tasks = position.expected_tasks.clone();
             let steps = position.expected_steps.clone();
             match self.prepare_step_transition(step, expected_head, next_step_id, position.clone()) {
-                Ok(prepared) => {
+                Ok((prepared, fresh)) => {
+                    if !fresh { self.mark_step_reorder(&prepared.admission)?; }
                     let authority = self.reserve_sealed_admission(prepared.admission.clone(), tasks, steps)?;
                     let applied = self.apply_step_transition(&prepared.transition_ref,
                         step, expected_head, next_step_id, &authority, false);
@@ -1276,6 +1332,17 @@ impl Store {
                     // enter this path. The ordinary transaction still checks
                     // the original head, step and live authority reservation.
                     self.journal_capture_budget_refusal(expected_head, step, &error);
+                    // 容量不足可能发生在捕获回调之前。回滚试写完整 S1，避免已知的
+                    // 意图绑定、处置或后继冲突在普通路径排序后才暴露。
+                    let authority = self.reserve_authority()?;
+                    authority.with_mutation(&self.ledger, || {
+                        let mut conn = self.ledger.conn.lock();
+                        let tx = crate::timing::immediate(&mut conn).map_err(storage_error)?;
+                        authority.check(&tx, self.capabilities.incarnation, Some(expected_head.agent_id))?;
+                        let commit = CommitRef::new(self.ledger.ledger_id(), self.ledger.allocate_seq(&tx)?);
+                        self.apply_step_commit_tx(&tx, step, expected_head, next_step_id, commit)?;
+                        tx.rollback().map_err(storage_error)
+                    }, |error| matches!(error, ShenkoError::Storage(_)))?;
                 }
                 Err(error) => return Err(error),
             }
@@ -1346,7 +1413,9 @@ impl Store {
         validate_step_binding(&head, &previous)?;
         if previous.state != SubjectStepState::ResultRecorded
             || step.state != SubjectStepState::Committed
-            || step.record_revision.0 != previous.record_revision.0 + 1
+            || previous.record_revision.0.checked_add(1) != Some(step.record_revision.0)
+            || next_step_id == EntityId::nil() || next_step_id == step.step_id
+            || step.step_no == u64::MAX || head.record_revision.0 == u64::MAX
             || step.active_request_id != previous.active_request_id
             || step.active_attempt_id != previous.active_attempt_id
             || step.model_result_ref != previous.model_result_ref
@@ -2133,6 +2202,62 @@ impl Store {
                     step_no: step_no.and_then(|n| u64::try_from(n).ok()),
                     reason,
                 });
+            }
+        }
+        Ok(found)
+    }
+
+    /// Full nearest deferral dispositions on this lineage, preserving authored
+    /// reason, priority and review_after (and decoding legacy bare `"deferred"`
+    /// rows without inventing a reason).
+    pub fn prior_deferral_dispositions(
+        &self,
+        agent_id: EntityId,
+        event_ids: &[EntityId],
+    ) -> Result<Vec<shenko_types::subject::EventDisposition>, ShenkoError> {
+        use shenko_types::subject::{Disposition, EventDisposition};
+        let conn = self.ledger.conn.lock();
+        let mut stmt = conn
+            .prepare_cached(
+                "WITH RECURSIVE lineage(branch_id, depth) AS (
+                 SELECT h.branch_id, 0 FROM subject_branch_heads h WHERE h.agent_id=?1
+                 UNION ALL
+                 SELECT f.parent_branch_id, l.depth + 1
+                 FROM subject_branch_forks f
+                 JOIN lineage l ON f.branch_id = l.branch_id
+                 WHERE l.depth < 64
+             )
+             SELECT d.disposition
+             FROM subject_event_dispositions d
+             JOIN lineage l ON l.branch_id=d.branch_id
+             WHERE d.event_id=?2
+               AND (d.disposition='\"deferred\"'
+                    OR json_extract(d.disposition,'$.disposition')='deferred')
+             ORDER BY l.depth ASC LIMIT 1",
+            )
+            .map_err(storage_error)?;
+        let mut found = Vec::new();
+        for event_id in event_ids {
+            let raw: Option<String> = stmt
+                .query_row(params![agent_id.to_string(), event_id.to_string()], |row| {
+                    row.get(0)
+                })
+                .optional()
+                .map_err(storage_error)?;
+            let Some(raw) = raw else { continue };
+            let disposition = if raw == "\"deferred\"" {
+                EventDisposition {
+                    event_id: *event_id,
+                    disposition: Disposition::Deferred,
+                    reason: None,
+                    priority: None,
+                    review_after: None,
+                }
+            } else {
+                serde_json::from_str::<EventDisposition>(&raw)?
+            };
+            if disposition.disposition == Disposition::Deferred {
+                found.push(disposition);
             }
         }
         Ok(found)
@@ -3229,6 +3354,48 @@ mod read_view_tests {
         assert!(store.capabilities.wal_mode);
         let timeout: i64 = store.ledger.conn.lock().query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
         assert_eq!(timeout, 5000);
+        Ok(())
+    }
+
+    #[test]
+    fn context_preparer_interrupts_only_its_private_history_transaction() -> Result<()> {
+        use std::sync::atomic::AtomicBool;
+        let dir = tempfile::tempdir()?;
+        let db = dir.path().join("store.db");
+        let cas = dir.path().join("cas");
+        let store = Arc::new(Store::open(db.clone(), cas.clone())?);
+        let stop = Arc::new(AtomicBool::new(false));
+        let check = Arc::clone(&stop);
+        let reader = store.cancellable_history_view(move || check.load(Ordering::Acquire))?;
+        let mut writer = store.ledger.conn.lock();
+        let write = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write.execute("INSERT INTO subject_dispatch_owner(singleton,owner) VALUES(1,'retained')", [])?;
+        {
+            let mut conn = reader.ledger.conn.lock();
+            let tx = conn.transaction()?;
+            // 先启动游标并取得一行，随后让 SQLite 在同一条语句中观察取消。
+            let mut query = tx.prepare("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000000) SELECT i FROM n")?;
+            let mut rows = query.query([])?;
+            assert!(rows.next()?.is_some());
+            stop.store(true, Ordering::Release);
+            let error = loop {
+                match rows.next() {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => anyhow::bail!("history scan ignored cancellation"),
+                    Err(error) => break error,
+                }
+            };
+            assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::OperationInterrupted));
+        }
+        assert!(reader.ledger.conn.lock().is_autocommit());
+        drop(reader);
+        write.commit()?;
+        drop(writer);
+        drop(store);
+        let reopened = Store::open(db, cas)?;
+        let owner: String = reopened.ledger.conn.lock().query_row(
+            "SELECT owner FROM subject_dispatch_owner WHERE singleton=1", [], |row| row.get(0))?;
+        assert_eq!(owner, "retained");
         Ok(())
     }
 

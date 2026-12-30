@@ -120,6 +120,7 @@ export function resolveInspectFacets(placement: InspectFacetPlugin['placement'])
 }
 
 function itemText(item: StepInspectItemDto): string {
+  if (typeof item.model_text === 'string' && item.model_text) return item.model_text;
   if (typeof item.content === 'string' && item.content) return item.content;
   if (typeof item.text === 'string' && item.text) return item.text;
   if (typeof item.preview === 'string' && item.preview) return item.preview;
@@ -130,6 +131,15 @@ function itemText(item: StepInspectItemDto): string {
     try { return JSON.stringify(item.payload, null, 2); } catch { return String(item.payload); }
   }
   return '';
+}
+
+function actorTags(actor: StepInspectItemDto['actor']): string[] {
+  if (!actor) return [];
+  const tags: string[] = [];
+  if (actor.display_name) tags.push(t('inspect.actorDisplayName', { name: actor.display_name }));
+  if (actor.group_alias) tags.push(t('inspect.actorGroupAlias', { alias: actor.group_alias }));
+  if (actor.group_name) tags.push(t('inspect.actorGroupName', { name: actor.group_name }));
+  return tags;
 }
 
 function StepInputsFacet({ step }: { step?: StepInspectDto }) {
@@ -159,6 +169,9 @@ function StepInputsFacet({ step }: { step?: StepInspectDto }) {
                     {item.source && <span className="muted">{item.source}</span>}
                     {item.label && <span className="muted">{item.label}</span>}
                     {(item.timestamp ?? item.at) && <span className="muted is-mono">{String(item.timestamp ?? item.at)}</span>}
+                    {actorTags(item.actor).map((tag) => (
+                      <span key={tag} className="muted inspect-actor-tag">{tag}</span>
+                    ))}
                   </div>
                   <pre className="work-row-text">{itemText(item)}</pre>
                 </li>

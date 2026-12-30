@@ -42,6 +42,7 @@ tokio-tungstenite = { workspace = true }
 futures = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true
 rusqlite = { workspace = true }
 # The self-learning proof consumer reads a stopped installation the way the

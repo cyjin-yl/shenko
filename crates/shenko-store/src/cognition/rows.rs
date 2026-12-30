@@ -200,6 +200,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
             "created_seq",
             "updated_seq",
             "result_ref",
+            "dispatch_attempted",
         ],
         local_seq: None,
         kind: RowKind::SubjectIntent,
@@ -1381,18 +1382,10 @@ pub(crate) fn archive_rows(conn: &rusqlite::Connection) -> Result<Vec<CognitionR
 
 /// Read one replicated table.
 pub(super) fn read_table(conn: &rusqlite::Connection, spec: &TableSpec) -> Result<Vec<CognitionRow>> {
-    let columns = spec.columns.join(", ");
     // Root applications are append-only, including a relay's local entries.
     let order = if spec.name == "cognitive_root_applications" { "id".into() } else { spec.key.join(", ") };
-    let mut statement = conn
-        .prepare_cached(&format!("SELECT {columns} FROM {table} ORDER BY {order}", table = spec.name))
-        .map_err(db)?;
+    let mut rows = read_table_by(conn, spec, &order)?;
     let key_indices = key_indices(spec);
-    let mut rows: Vec<CognitionRow> = Vec::new();
-    let mut cursor = statement.query([]).map_err(db)?;
-    while let Some(row) = cursor.next().map_err(db)? {
-        rows.push(row_value(row, spec, &key_indices)?);
-    }
     if spec.name == "subject_output_parts" {
         use crate::stream_packs::{Source, agents, since};
         for agent in agents(conn, Source::Text)? {
@@ -1405,6 +1398,26 @@ pub(super) fn read_table(conn: &rusqlite::Connection, spec: &TableSpec) -> Resul
         let chunk = |row: &CognitionRow| row.value("chunk_seq").and_then(|value| value.parse::<i64>().ok());
         rows.sort_by(|a, b| spec.key[..4].iter().map(|name| a.value(name)).cmp(spec.key[..4].iter().map(|name| b.value(name)))
             .then_with(|| chunk(a).cmp(&chunk(b))));
+    }
+    Ok(rows)
+}
+
+/// Rows of one table in the order they lie on disk. In key order each row is
+/// a separate disk seek.
+pub(super) fn read_table_as_stored(conn: &rusqlite::Connection, spec: &TableSpec) -> Result<Vec<CognitionRow>> {
+    read_table_by(conn, spec, "rowid")
+}
+
+fn read_table_by(conn: &rusqlite::Connection, spec: &TableSpec, order: &str) -> Result<Vec<CognitionRow>> {
+    let columns = spec.columns.join(", ");
+    let mut statement = conn
+        .prepare_cached(&format!("SELECT {columns} FROM {table} ORDER BY {order}", table = spec.name))
+        .map_err(db)?;
+    let key_indices = key_indices(spec);
+    let mut rows: Vec<CognitionRow> = Vec::new();
+    let mut cursor = statement.query([]).map_err(db)?;
+    while let Some(row) = cursor.next().map_err(db)? {
+        rows.push(row_value(row, spec, &key_indices)?);
     }
     Ok(rows)
 }
@@ -1641,6 +1654,43 @@ pub(super) fn update_row(
     Ok(())
 }
 
+/// Extend a legacy 12-column `subject_intents` value list (predating
+/// `dispatch_attempted`) with the inferred `dispatch_attempted` column.
+/// Returns `true` when the row matched the exact 12-column legacy layout
+/// and was extended; malformed layouts are left untouched.
+pub(crate) fn normalize_legacy_subject_intent_values(
+    values: &mut Vec<(String, Option<String>)>,
+) -> bool {
+    let Some(spec) = spec_for("subject_intents") else {
+        return false;
+    };
+    let legacy_columns = &spec.columns[..spec.columns.len() - 1];
+    if values.len() != legacy_columns.len() {
+        return false;
+    }
+    if !values
+        .iter()
+        .zip(legacy_columns)
+        .all(|((name, _), expected)| name.as_str() == *expected)
+    {
+        return false;
+    }
+    let state = memory_row_value(values, "state").unwrap_or_default();
+    let inferred = if state == "blocked" {
+        crate::intents::IntentDispatchEvidence::from_legacy_blocked(
+            memory_row_value(values, "contract").unwrap_or_default(),
+            memory_row_value(values, "result_ref"),
+        )
+    } else {
+        crate::intents::IntentDispatchEvidence::Unbound
+    };
+    values.push((
+        "dispatch_attempted".into(),
+        Some(inferred.as_archive_str().into()),
+    ));
+    true
+}
+
 /// The value the peer last delivered for one fact.
 pub(super) fn read_baseline(
     tx: &Transaction<'_>,
@@ -1657,9 +1707,14 @@ pub(super) fn read_baseline(
         .optional()
         .map_err(db)?;
     match stored {
-        Some(json) => serde_json::from_str(&json)
-            .map(Some)
-            .map_err(|error| anyhow!("invalid cognition baseline: {error}")),
+        Some(json) => {
+            let mut values: Vec<(String, Option<String>)> = serde_json::from_str(&json)
+                .map_err(|error| anyhow!("invalid cognition baseline: {error}"))?;
+            if table == "subject_intents" {
+                normalize_legacy_subject_intent_values(&mut values);
+            }
+            Ok(Some(values))
+        }
         None => Ok(None),
     }
 }

@@ -29,53 +29,6 @@ use shenko_types::subject::{
 use crate::session_events::{COLUMNS, StoredSessionEvent, parse_row, row};
 use crate::store::{Store, checked_head, checked_head_mode, read_step, storage_error, validate_step_binding};
 
-/// Bounds on the reasoning memo: verdict count and retained reasoning text.
-/// The memo is cleared when either is exceeded.
-const REASONING_MEMO_ENTRIES: usize = 16_384;
-const REASONING_MEMO_TEXT_BYTES: usize = 8 << 20;
-
-/// What an outcome digest's chat-only reasoning resolves to.
-#[derive(Clone)]
-enum ReasoningVerdict {
-    Absent,
-    /// The reasoning equals the sealed result text, which the reader passes.
-    Sealed,
-    /// The sealed text was blank; the extracted reasoning is kept.
-    Extracted(std::sync::Arc<str>),
-}
-
-#[derive(Default)]
-pub(crate) struct ReasoningMemo {
-    verdicts: std::collections::HashMap<shenko_types::object::Digest, ReasoningVerdict>,
-    text_bytes: usize,
-}
-
-impl ReasoningMemo {
-    fn get(&self, digest: &shenko_types::object::Digest, text: &str) -> Option<Option<String>> {
-        Some(match self.verdicts.get(digest)? {
-            ReasoningVerdict::Absent => None,
-            ReasoningVerdict::Sealed => Some(text.to_owned()),
-            ReasoningVerdict::Extracted(reasoning) => Some(reasoning.to_string()),
-        })
-    }
-
-    fn insert(&mut self, digest: shenko_types::object::Digest, text: &str, reasoning: Option<&str>) {
-        let verdict = match reasoning {
-            None => ReasoningVerdict::Absent,
-            Some(reasoning) if reasoning == text => ReasoningVerdict::Sealed,
-            Some(reasoning) => ReasoningVerdict::Extracted(reasoning.into()),
-        };
-        let bytes = match &verdict { ReasoningVerdict::Extracted(reasoning) => reasoning.len(), _ => 0 };
-        if self.verdicts.len() >= REASONING_MEMO_ENTRIES || self.text_bytes + bytes > REASONING_MEMO_TEXT_BYTES {
-            self.verdicts.clear();
-            self.text_bytes = 0;
-        }
-        if bytes <= REASONING_MEMO_TEXT_BYTES && self.verdicts.insert(digest, verdict).is_none() {
-            self.text_bytes += bytes;
-        }
-    }
-}
-
 /// One read-only input projection for both durable selection and volatile
 /// native-result wakes. Its time comes from the original T2 task fact, never
 /// from the current dispatcher/restart clock.
@@ -423,6 +376,23 @@ pub(super) const PENDING_INBOX_ELIGIBLE: &str = "WITH RECURSIVE
                    SELECT 1 FROM web_input_withdrawals w
                    WHERE w.agent_id=i.agent_id AND w.event_id=i.event_id
                      AND w.result='\"withdrawn_before_presentation\"')
+               AND NOT (
+                   i.kind='task_result' AND i.source='native-child'
+                   AND COALESCE(
+                       json_type(d.disposition)='object'
+                       AND json_extract(d.disposition,'$.disposition')='deferred'
+                       AND json_extract(d.disposition,'$.reason') IN (
+                           '上一轮没来得及处理，先替你留着，不算忽略',
+                           '本轮未明确处置；系统保留待复查，未推定主体决定忽略'
+                       ),
+                       0
+                   )
+                   AND EXISTS (
+                       SELECT 1 FROM tasks t
+                       WHERE t.task_id=json_extract(i.data,'$.task_id')
+                         AND COALESCE(json_extract(t.data,'$.kind'),'')<>'model.child'
+                   )
+               )
                AND (i.consumed=0 OR i.event_id IN (SELECT value FROM json_each(?3)) OR d.disposition='\"deferred\"'
                     OR json_extract(d.disposition,'$.disposition')='deferred')
                AND (d.disposition IS NULL OR d.disposition='\"deferred\"'
@@ -1573,6 +1543,28 @@ impl Store {
         self.quiet_subject_has_news_with_filter(agent_id, branch, after_seq, since, None)
     }
 
+    /// Whether `event` is a direct native tool's `task_result` (such as
+    /// `context.notebook`, `bash`, `memory.query`, or `issue.submit`) rather
+    /// than an asynchronous `model.child` run or external inbound event.
+    ///
+    /// Direct native tool results are delivered to the model as native
+    /// `tool_result` messages paired with their `tool_call`, so they do not
+    /// require manual `dispose` and settle automatically on S1 commit.
+    pub fn is_direct_native_tool_result(&self, event: &shenko_types::inbox::InboxEvent) -> bool {
+        if event.kind != shenko_types::inbox::InboxEventKind::TaskResult
+            || event.source != "native-child"
+        {
+            return false;
+        }
+        let Ok(result) =
+            serde_json::from_value::<shenko_types::task::TaskResult>(event.payload.clone())
+        else {
+            return false;
+        };
+        self.external_task(result.task_id)
+            .is_ok_and(|task| task.kind != crate::external::MODEL_CHILD_KIND)
+    }
+
     /// Same quiet wakeup rule as `quiet_subject_has_news`, with an optional
     /// subject-chosen `wake_filter` over pending input rows. When `wake_filter`
     /// is `None` (or unconstrained), the SQL and verdict are byte-for-byte the
@@ -1586,9 +1578,22 @@ impl Store {
         let conn = self.ledger.conn.lock();
         let input: bool = match wake_filter.filter(|f| !f.is_unconstrained()) {
             None => conn.prepare_cached(&format!("{PENDING_INBOX_ELIGIBLE}
-                SELECT EXISTS(SELECT 1 FROM eligible e JOIN effective_disp d ON d.event_id=e.event_id
-                    WHERE d.commit_seq IS NULL
-                       OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4))"))
+                SELECT EXISTS(SELECT 1 FROM eligible e
+                    JOIN effective_disp d ON d.event_id=e.event_id
+                    JOIN inbox_events i ON i.event_id=e.event_id
+                    WHERE (
+                        (d.commit_seq IS NULL
+                         AND NOT (
+                             i.kind='task_result' AND i.source='native-child'
+                             AND COALESCE(json_extract(i.data,'$.outcome'),'')='succeeded'
+                             AND EXISTS (
+                                 SELECT 1 FROM tasks t
+                                 WHERE t.task_id=json_extract(i.data,'$.task_id')
+                                   AND COALESCE(json_extract(t.data,'$.kind'),'')<>'model.child'
+                             )
+                         ))
+                        OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4)
+                    ))"))
                 .and_then(|mut stmt| stmt.query_row(
                     params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]", since.to_rfc3339()], |row| row.get(0)))
                 .map_err(storage_error)?,
@@ -1597,8 +1602,19 @@ impl Store {
                     SELECT e.source, i.data FROM eligible e
                     JOIN effective_disp d ON d.event_id=e.event_id
                     JOIN inbox_events i ON i.event_id=e.event_id
-                    WHERE d.commit_seq IS NULL
-                       OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4)"))
+                    WHERE (
+                        (d.commit_seq IS NULL
+                         AND NOT (
+                             i.kind='task_result' AND i.source='native-child'
+                             AND COALESCE(json_extract(i.data,'$.outcome'),'')='succeeded'
+                             AND EXISTS (
+                                 SELECT 1 FROM tasks t
+                                 WHERE t.task_id=json_extract(i.data,'$.task_id')
+                                   AND COALESCE(json_extract(t.data,'$.kind'),'')<>'model.child'
+                             )
+                         ))
+                        OR julianday(json_extract(d.disposition,'$.review_after'))>julianday(?4)
+                    )"))
                     .map_err(storage_error)?;
                 let mut rows = stmt.query(
                     params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]", since.to_rfc3339()])
@@ -2113,32 +2129,6 @@ impl Store {
         String::from_utf8(bytes).map_err(|e| ShenkoError::storage(e.to_string()))
     }
 
-    /// 只读取该分支历史中与原请求、原始结果逐字绑定的纯思考。
-    pub fn historical_reasoning_only(
-        &self, scope: EntityId, event_id: EntityId, seq: u64, text: &str,
-    ) -> Result<Option<String>, ShenkoError> {
-        #[derive(serde::Deserialize)]
-        struct ModelFact {
-            step_id: EntityId, request_id: EntityId, model_result_ref: ObjectRef, model_outcome_ref: ObjectRef,
-        }
-        let Some(event) = self.branch_history_event(scope, event_id)? else { return Ok(None); };
-        if event.event_type != "assistant" || u64::try_from(event.seq).ok() != Some(seq) { return Ok(None); }
-        let Ok(fact) = serde_json::from_str::<ModelFact>(&event.data) else { return Ok(None); };
-        let Some(step) = self.get_step(&BranchId(event.session_id.0), fact.step_id)? else { return Ok(None); };
-        if step.active_request_id != Some(fact.request_id)
-            || step.model_outcome_ref.as_ref() != Some(&fact.model_outcome_ref)
-            || step.model_result_ref.as_ref() != Some(&fact.model_result_ref)
-            || fact.model_result_ref.digest != shenko_types::object::Digest::blake3(text.as_bytes())
-        { return Ok(None); }
-        // The outcome binds the result digest checked above, so its digest
-        // alone decides the verdict.
-        let outcome_digest = &fact.model_outcome_ref.digest;
-        if let Some(reasoning) = self.reasoning_memo.lock().get(outcome_digest, text) { return Ok(reasoning); }
-        let reasoning = self.recorded_model_outcome(&step)?.chat_reasoning_for_result(text);
-        self.reasoning_memo.lock().insert(outcome_digest.clone(), text, reasoning.as_deref());
-        Ok(reasoning)
-    }
-
     /// Append the recorded model result of a step to the branch raw history.
     ///
     /// The sealed text and its provenance join the history in the SAME
@@ -2280,6 +2270,10 @@ impl Store {
                     }
                     OutputAction::SemanticWait { change, quiet } => {
                         let (state, reference): (String, Option<String>) = tx.query_row("SELECT state,result_ref FROM subject_intents WHERE intent_id=?1", [action.to_string()], |r| Ok((r.get(0)?, r.get(1)?))).map_err(storage_error)?;
+                        let expired = reference
+                            .as_deref()
+                            .is_some_and(|r| r.starts_with("semantic-wait:expired:"));
+                        let effective_quiet = *quiet && !expired;
                         let filter = match change {
                             shenko_types::subject::SemanticWaitChange::Start { wake_filter, .. }
                             | shenko_types::subject::SemanticWaitChange::Continue { wake_filter, .. }
@@ -2287,10 +2281,14 @@ impl Store {
                             shenko_types::subject::SemanticWaitChange::End { .. } => None,
                         };
                         serde_json::json!({
-                            "status":state,
-                            "receipt":reference.map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))),
-                            "quiet": quiet,
-                            "effective_wakeup_rule": shenko_types::subject::wakeup_rule_note(*quiet, filter),
+                            "status": state,
+                            "receipt": reference.map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::String(s))),
+                            "quiet": effective_quiet,
+                            "effective_wakeup_rule": if expired {
+                                "该语义等待已到时限自然结束，本轮不再保持静默；如需继续等待可用 action=\"start\" 开启新的等待。".to_owned()
+                            } else {
+                                shenko_types::subject::wakeup_rule_note(*quiet, filter)
+                            },
                         })
                     }
                     OutputAction::Reconcile { spec } => {
@@ -2542,24 +2540,29 @@ pub(crate) fn recent_reply_in_chat_hint_on(
         }
     }
     for (kind, chat_id) in chats {
+        // This runs while a step commits. Every range is one of time, so that
+        // it does not read a subject's whole past.
         let found: Option<(String, i64, bool)> = tx
-            .query_row(
+            .prepare_cached(
                 "SELECT si.payload,
                         MAX(0, CAST((julianday('now') - julianday(s.created_at)) * 1440 AS INTEGER)),
-                        EXISTS(SELECT 1 FROM inbox_events i WHERE i.agent_id=?1
+                        EXISTS(SELECT 1 FROM inbox_events i INDEXED BY inbox_conversation_time
+                            WHERE i.agent_id=?1 AND CASE WHEN json_valid(i.data) THEN json_type(i.data,'$.payload.reply_target') END='object'
                             AND json_extract(i.data,'$.payload.reply_target.id')=?2
                             AND COALESCE(json_extract(i.data,'$.payload.actor.own_account'),0) != 1
                             AND julianday(i.created_at) > julianday(s.created_at))
-                 FROM subject_intents si JOIN subject_steps s ON s.step_id=si.step_id
+                 FROM subject_steps s INDEXED BY subject_steps_started
+                 CROSS JOIN subject_intents si INDEXED BY subject_intents_replies ON s.step_id=si.step_id
                  WHERE si.agent_id=?1 AND si.kind='publication'
                    AND json_extract(si.payload,'$.target.id')=?2
                    AND json_extract(si.payload,'$.target.kind')=?3
                    AND si.step_id<>?4
                    AND julianday(s.created_at) >= julianday('now','-10 minutes')
                  ORDER BY si.created_seq DESC LIMIT 1",
-                params![agent_id.to_string(), chat_id, kind, current_step_id.to_string()],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
+            .map_err(storage_error)?
+            .query_row(params![agent_id.to_string(), chat_id, kind, current_step_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .optional()
             .map_err(storage_error)?;
         if let Some((payload, minutes_ago, has_newer_inbound)) = found
@@ -2705,6 +2708,23 @@ mod pending_page_plan {
             // Unknown / missing chat metadata ids never panic and yield no hint.
             assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[shenko_types::ids::EntityId::new(), shenko_types::ids::EntityId::nil()]).unwrap().is_none());
             tx.commit().unwrap();
+        }
+        // Rows are not always written in the order of their times: a late
+        // publication of an old step does not hide the reply, and an old
+        // message copied in last does not hide a newer one.
+        {
+            let tx = conn.transaction().unwrap();
+            tx.execute_batch("INSERT INTO subject_steps(step_id,branch_id,step_no,state,data,updated_commit_seq,created_at) VALUES('old','b',2,'committed','{}',1,datetime('now','-11 minutes'));
+                INSERT INTO subject_intents(intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,created_seq,updated_seq)
+                    SELECT 'late','old',agent_id,kind,contract,json_set(payload,'$.target.id','9002'),decision_ref,state,11,11 FROM subject_intents;").unwrap();
+            assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[e1]).unwrap().is_some());
+            for (id, chat, at) in [("new", "9001", "now"), ("copied", "9002", "-12 minutes")] {
+                tx.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at)
+                    SELECT ?1,agent_id,kind,source,0,json_set(data,'$.payload.reply_target.id',?2),
+                        CASE ?3 WHEN 'now' THEN datetime('now') ELSE datetime('now',?3) END FROM inbox_events WHERE event_id=?4",
+                    rusqlite::params![id, chat, at, e1.to_string()]).unwrap();
+            }
+            assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[e1]).unwrap().is_none());
         }
         // A newer non-own inbound in the same chat suppresses the hint.
         conn.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at) VALUES(?1,?2,'message','napcat',0,?3,datetime('now'))",
