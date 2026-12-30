@@ -403,17 +403,17 @@ impl Store {
             let result_commit = transition.rows.result_commit;
             let bytes = serde_json::to_vec(&transition)?;
             if bytes.len() > MAX_IMAGE_BYTES { return Err(conflict("dispatch exceeds the 64 MiB admission budget")); }
-            let transition_ref = self.cas.seal_object(&bytes, "application/json", "commit-authority", CODEC, 2)?.object;
-            let envelope = serde_json::json!({
-                "schema_version":1,"kind":"store.control_admission","head":head,
-                "source_ledger_id":self.ledger.ledger_id(),"predecessor_ref":predecessor_ref,
-                "expected_tasks":position.expected_tasks,"snapshot_tasks":position.snapshot_tasks,"expected_steps":[],
-                "action":{"kind":"native.dispatch","task_id":plan.task.task_id,"transition_ref":transition_ref},
-            });
             let ancestry = validate_native_ancestry(&transition.rows, &plan.task, false)?;
-            validate_native_ancestry_envelope(&envelope, &ancestry)?;
-            let payload_ref = self.cas.seal_object(&serde_json::to_vec(&envelope)?,
-                "application/json", "commit-authority", "commit-admission", 1)?.object;
+            let (transition_ref, payload_ref) = self.cas.seal_action(CODEC, 2, &bytes, |transition_ref| {
+                let envelope = serde_json::json!({
+                    "schema_version":1,"kind":"store.control_admission","head":head,
+                    "source_ledger_id":self.ledger.ledger_id(),"predecessor_ref":predecessor_ref,
+                    "expected_tasks":position.expected_tasks,"snapshot_tasks":position.snapshot_tasks,"expected_steps":[],
+                    "action":{"kind":"native.dispatch","task_id":plan.task.task_id,"transition_ref":transition_ref},
+                });
+                validate_native_ancestry_envelope(&envelope, &ancestry)?;
+                Ok(serde_json::to_vec(&envelope)?)
+            })?;
             let admission = CommitAdmission {
                 schema_version:1, subject_id:head.agent_id, branch_id:head.branch_id.clone(), action_id,
                 conflict_key:position.key.clone(), conflict_aliases:position.aliases.clone(), required_unconsumed:position.reads.clone(),

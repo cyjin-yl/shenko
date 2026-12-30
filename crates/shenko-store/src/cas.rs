@@ -128,6 +128,25 @@ pub(super) struct PendingObjectGraph<'a> {
     #[cfg(unix)]
     pending_synced: Vec<(Digest, SyncedLink)>,
     staged: HashMap<Digest, StagedObject>,
+    /// Compact members and the lock under which they were encoded. It is held
+    /// until they are durable, so no removal can take a base away before.
+    compact: Option<CompactMembers>,
+}
+
+struct CompactMembers {
+    _forms: fs::File,
+    /// What names each member as a dependent of its base. Synced with the
+    /// staged bytes, so before the member itself appears.
+    dependents: Vec<fs::File>,
+    /// The members per family, for the next object to find its base.
+    chains: Vec<(String, Encoded, Digest)>,
+}
+
+/// The compact form of one object.
+struct Encoded {
+    position: u32,
+    base: Option<Digest>,
+    bytes: Vec<u8>,
 }
 
 /// Staged files are synced together. On a journaling file system each sync
@@ -157,7 +176,60 @@ impl Drop for StagedObject {
     fn drop(&mut self) { let _ = fs::remove_file(&self.temporary); }
 }
 
-impl PendingObjectGraph<'_> {
+impl<'a> PendingObjectGraph<'a> {
+    fn new(cas: &'a ContentStore) -> Self {
+        Self {
+            cas,
+            directories: BTreeSet::new(),
+            #[cfg(unix)]
+            pending_synced: Vec::new(),
+            staged: HashMap::new(),
+            compact: None,
+        }
+    }
+
+    /// Stage one JSON object in the form that `seal_object` would give it.
+    /// While the graph lives, this thread must seal nothing outside it.
+    fn write_action_object(&mut self, data: &[u8], codec: &str, codec_major: u32) -> Result<ObjectRef, ShenkoError> {
+        #[cfg(feature = "test-support")]
+        crate::test_support::cas_seal_hook(codec);
+        const MEDIA_TYPE: &str = "application/json";
+        const NAMESPACE: &str = "commit-authority";
+        let digest = Digest::blake3(data);
+        let path = self.cas.object_path(&digest)?;
+        if cas_delta::eligible(MEDIA_TYPE, data.len()) && !path.exists() {
+            self.stage_compact(data, &digest, &path, &format!("{NAMESPACE}/{codec}"))
+                .map_err(|error| ShenkoError::storage(format!("CAS object sealing: {error}")))?;
+            if self.staged.contains_key(&digest) {
+                return Ok(ContentStore::object_reference(&path, digest, data.len() as u64,
+                    MEDIA_TYPE, NAMESPACE, codec, codec_major));
+            }
+        }
+        self.write_object(data, MEDIA_TYPE, NAMESPACE, codec, codec_major)
+    }
+
+    /// Leaves nothing staged when the object exists or gains nothing.
+    fn stage_compact(&mut self, data: &[u8], digest: &Digest, path: &Path, family: &str) -> io::Result<()> {
+        let members = match &mut self.compact {
+            Some(members) => members,
+            none => none.insert(CompactMembers {
+                _forms: self.cas.lock_forms()?, dependents: Vec::new(), chains: Vec::new(),
+            }),
+        };
+        let compact = compact_path(path);
+        if compact.exists() || members.chains.iter().any(|(known, ..)| known == family) { return Ok(()); }
+        let Some(encoded) = self.cas.encode_compact(data, digest, family)? else { return Ok(()) };
+        if let Some(base) = &encoded.base {
+            let (dependents, shard) = self.cas.name_dependent(base, digest)?;
+            members.dependents.push(dependents);
+            if let Some(shard) = shard { members.dependents.push(fs::File::open(shard)?); }
+        }
+        let staged = StagedObject::write(&self.cas.base, &compact, &encoded.bytes)?;
+        self.staged.insert(digest.clone(), staged);
+        members.chains.push((family.to_owned(), encoded, digest.clone()));
+        Ok(())
+    }
+
     pub(super) fn write_object(
         &mut self, data: &[u8], media_type: &str, namespace: &str,
         codec_name: &str, codec_major: u32,
@@ -211,7 +283,8 @@ impl PendingObjectGraph<'_> {
     /// always has its bytes on disk.
     fn link_staged(&mut self) -> io::Result<()> {
         let staged = std::mem::take(&mut self.staged);
-        sync_together(&staged.values().map(|object| &object.output).collect::<Vec<_>>(), std::thread::Builder::new)?;
+        let dependents = self.compact.as_mut().map(|members| std::mem::take(&mut members.dependents)).unwrap_or_default();
+        sync_together(&staged.values().map(|object| &object.output).chain(&dependents).collect::<Vec<_>>(), std::thread::Builder::new)?;
         for (digest, object) in staged {
             self.cas.link_temporary(&object.temporary, &object.path, &digest, object.bytes)?;
             self.directories.extend(self.cas.unsettled_directories(&object.path));
@@ -235,6 +308,9 @@ impl PendingObjectGraph<'_> {
             for (digest, link) in self.pending_synced {
                 remember_synced(&mut synced, digest, link);
             }
+        }
+        for (family, encoded, digest) in self.compact.iter().flat_map(|members| &members.chains) {
+            self.cas.extend_chain(family, encoded, digest);
         }
         Ok(())
     }
@@ -423,16 +499,23 @@ impl ContentStore {
         &self, media_type: &str, namespace: &str, codec_name: &str, codec_major: u32,
         build: impl FnOnce(&mut PendingObjectGraph<'_>) -> Result<Vec<u8>>,
     ) -> Result<SealedObjectRef> {
-        let mut graph = PendingObjectGraph {
-            cas: self,
-            directories: BTreeSet::new(),
-            #[cfg(unix)]
-            pending_synced: Vec::new(),
-            staged: HashMap::new(),
-        };
+        let mut graph = PendingObjectGraph::new(self);
         let root = build(&mut graph)?;
         graph.finish().map_err(|error| ShenkoError::storage(format!("CAS graph publication: {error}")))?;
         Ok(self.seal_object(&root, media_type, namespace, codec_name, codec_major)?)
+    }
+
+    /// Seal a transition and the admission envelope that names it. Both reach
+    /// the disk together: the caller holds the installation's writers back.
+    pub(crate) fn seal_action(
+        &self, codec: &str, codec_major: u32, transition: &[u8],
+        envelope: impl FnOnce(&ObjectRef) -> Result<Vec<u8>, ShenkoError>,
+    ) -> Result<(ObjectRef, ObjectRef), ShenkoError> {
+        let mut graph = PendingObjectGraph::new(self);
+        let transition_ref = graph.write_action_object(transition, codec, codec_major)?;
+        let payload_ref = graph.write_action_object(&envelope(&transition_ref)?, "commit-admission", 1)?;
+        graph.finish().map_err(|error| ShenkoError::storage(format!("CAS action publication: {error}")))?;
+        Ok((transition_ref, payload_ref))
     }
 
     fn write_object_bytes(
@@ -1187,6 +1270,15 @@ impl ContentStore {
         if compact.exists() {
             return if self.load_compact(digest, 0)? == data { Ok(Some(compact)) } else { Err(mismatch()) };
         }
+        let Some(encoded) = self.encode_compact(data, digest, family)? else { return Ok(None) };
+        self.publish_compact(digest, &compact, &encoded.bytes, encoded.base.as_ref())?;
+        self.extend_chain(family, &encoded, digest);
+        Ok(Some(compact))
+    }
+
+    /// `None` when the compact form would gain nothing. The caller holds the
+    /// forms lock.
+    fn encode_compact(&self, data: &[u8], digest: &Digest, family: &str) -> io::Result<Option<Encoded>> {
         let (position, base) = {
             let mut chains = self.chains.lock();
             let chain = chains.entry(family.to_owned()).or_insert_with(|| self.read_chain(family));
@@ -1207,16 +1299,30 @@ impl ContentStore {
                 base = None;
             }
         }
-        let Some(encoded) = encoded else { return Ok(None) };
-        self.publish_compact(digest, &compact, &encoded, base.as_ref())?;
+        Ok(encoded.map(|bytes| Encoded { position, base, bytes }))
+    }
+
+    /// Let the next object of the family find this durable one.
+    fn extend_chain(&self, family: &str, encoded: &Encoded, digest: &Digest) {
         let chain = {
             let mut chains = self.chains.lock();
             let chain = chains.entry(family.to_owned()).or_default();
-            chain.push(position, base.as_ref(), digest);
+            chain.push(encoded.position, encoded.base.as_ref(), digest);
             chain.clone()
         };
         self.write_chain(family, &chain);
-        Ok(Some(compact))
+    }
+
+    /// Name `digest` as encoded against `base`, not yet durably. Also returns
+    /// the shard to sync when the list is new.
+    fn name_dependent(&self, base: &Digest, digest: &Digest) -> io::Result<(fs::File, Option<PathBuf>)> {
+        let dependents = suffixed(&self.object_path(base).map_err(io::Error::other)?, DEPENDENTS_SUFFIX);
+        let created = !dependents.exists();
+        let mut file = no_follow(fs::OpenOptions::new().create(true).append(true)).open(&dependents)?;
+        if !file.metadata()?.is_file() { return Err(mismatch()); }
+        // A crash can leave half a line; never continue it.
+        file.write_all(format!("\n{}\n", digest.0).as_bytes())?;
+        Ok((file, if created { Some(shard_of(&dependents)?.to_owned()) } else { None }))
     }
 
     /// Serialize everything that changes which files an object consists of:
@@ -1232,14 +1338,9 @@ impl ContentStore {
     /// removal of the base can always find it.
     fn publish_compact(&self, digest: &Digest, compact: &Path, encoded: &[u8], base: Option<&Digest>) -> io::Result<()> {
         if let Some(base) = base {
-            let dependents = suffixed(&self.object_path(base).map_err(io::Error::other)?, DEPENDENTS_SUFFIX);
-            let created = !dependents.exists();
-            let mut file = no_follow(fs::OpenOptions::new().create(true).append(true)).open(&dependents)?;
-            if !file.metadata()?.is_file() { return Err(mismatch()); }
-            // A crash can leave half a line; never continue it.
-            file.write_all(format!("\n{}\n", digest.0).as_bytes())?;
+            let (file, shard) = self.name_dependent(base, digest)?;
             file.sync_data()?;
-            if created { sync_directory(shard_of(&dependents)?)?; }
+            if let Some(shard) = shard { sync_directory(&shard)?; }
         }
         self.publish_file(compact, encoded)?;
         #[cfg(unix)]
@@ -2020,6 +2121,32 @@ mod tests {
         }
         assert!(seal_plan(&cas, 0).is_err(), "a damaged object is not silently replaced");
         assert_eq!(cas.read_object(&seal_plan(&cas, 2)?.digest)?, plan(2), "later objects start over");
+        Ok(())
+    }
+
+    #[test]
+    fn an_action_is_stored_as_if_its_two_objects_were_sealed_alone() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let (together, alone) = (ContentStore::new(directory.path().join("a"))?, ContentStore::new(directory.path().join("b"))?);
+        for n in [0, 1, 2, 1] {
+            let transition = plan(n);
+            let (first, second) = together.seal_action("transition", 7, &transition,
+                |reference| Ok(serde_json::to_vec(&serde_json::json!({"transition": reference.digest, "text": String::from_utf8_lossy(&transition)}))?))?;
+            let envelope = together.read_object(&second.digest)?;
+            assert_eq!(together.read_object(&first.digest)?, transition);
+            for (object, bytes, codec) in [(&first, &transition, "transition"), (&second, &envelope, "commit-admission")] {
+                let single = alone.seal_object(bytes, "application/json", "commit-authority", codec, object.codec.major)?.object;
+                assert_eq!((&single.digest, &single.codec), (&object.digest, &object.codec));
+                assert_eq!(fs::read(compact_path(&together.object_path(&object.digest)?))?,
+                    fs::read(compact_path(&alone.object_path(&object.digest)?))?);
+            }
+        }
+        // The lock is free again, and a base still knows who needs it.
+        let base = Digest::blake3(&plan(0));
+        assert!(together.remove_object(&base)?);
+        assert_eq!(together.read_object(&Digest::blake3(&plan(1)))?, plan(1));
+        assert!(fs::read_dir(directory.path().join("a"))?.flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().starts_with(".object-")));
         Ok(())
     }
 

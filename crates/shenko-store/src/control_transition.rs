@@ -1972,16 +1972,14 @@ impl Store {
             // permit spans the seals; only the shared CAS publication lease
             // survives. Resume in the original lock order, with full checks.
             let (transition_ref, payload_ref) = authority.seal_unordered_s1(&self.ledger, || {
-                let transition_ref = self.cas.seal_object(&sealed_image_bytes(transition.as_ref())?, "application/json", "commit-authority", CODEC, transition.schema_version)?.object;
-                let payload_ref = self.cas.seal_object(&serde_json::to_vec(&serde_json::json!({
+                self.cas.seal_action(CODEC, transition.schema_version, &sealed_image_bytes(transition.as_ref())?, |transition_ref| Ok(serde_json::to_vec(&serde_json::json!({
                     "schema_version":1,"kind":"store.control_admission","head":head,
                     "source_ledger_id":self.ledger.ledger_id(),"predecessor_ref":predecessor_ref,
                     "expected_tasks":position.expected_tasks,"snapshot_tasks":position.snapshot_tasks,
                     "expected_steps":position.expected_steps,
                     "action":{"kind":"subject.step_commit","step":step,"expected_head":head,
                         "next_step_id":next,"transition_ref":transition_ref},
-                }))?, "application/json", "commit-authority", "commit-admission", 1)?.object;
-                Ok((transition_ref, payload_ref))
+                }))?))
             })?;
             let outcome = authority.with_mutation(&self.ledger, || -> Result<Option<(PreparedTransition, bool)>, ShenkoError> {
                 let mut conn = crate::timing::measure("sqlite.mutex_wait", || self.ledger.conn.lock());
