@@ -23,6 +23,7 @@ use serde::Deserialize;
 use shenko_store::{
     ContextWindowAppend, Store, StoredContextWindow, StoredDerivative, StoredSessionEvent, StoredWindowPage,
 };
+use shenko_store::finished_calls::{FinishedCall, FinishedCalls};
 use shenko_types::ids::{BranchId, EntityId};
 use shenko_types::object::ObjectRef;
 
@@ -59,6 +60,13 @@ struct Payload {
 /// Highest session event payload version this reader interprets.
 pub const PAYLOAD_VERSION: u32 = 1;
 
+/// Raise this when `call_status` derives another outcome from the same facts:
+/// the outcomes that earlier starts kept are then read again.
+const OUTCOME_RULES: u32 = 1;
+/// Outcomes kept in one write: many while the index is rebuilt, fewer later.
+const REBUILD_BATCH: usize = 4096;
+const TAIL_BATCH: usize = 256;
+
 /// Counter chosen by the caller; an estimate is not a measured tokenizer.
 pub type TokenCounter = Arc<dyn Fn(&str) -> u32 + Send + Sync>;
 
@@ -85,6 +93,10 @@ struct ProjectionIndex {
     /// Identities whose status was refreshed since the last restore check.
     touched: HashSet<String>,
     restore: Option<RestoreState>,
+    /// Final outcomes read since the last write to the store.
+    unsaved: Vec<FinishedCall>,
+    #[cfg(test)]
+    outcomes_read: usize,
     #[cfg(test)]
     call_rows_scanned: usize,
     #[cfg(test)]
@@ -101,6 +113,17 @@ struct RestoreState {
 }
 
 impl ProjectionIndex {
+    /// Only a final outcome is kept: any other one may change without a
+    /// change of the binding that the clock records.
+    fn keep_outcome(&mut self, scope: EntityId, seq: i64, revision: u64, outcome: &Outcome) {
+        #[cfg(test)]
+        { self.outcomes_read += 1; }
+        if let (CallStatus::Executed { ok }, operation_id, task_kind) = outcome {
+            self.unsaved.push(FinishedCall { session_id: scope, seq, revision, ok: *ok,
+                operation_id: operation_id.clone(), task_kind: task_kind.clone() });
+        }
+    }
+
     /// Record one call/result occurrence.
     fn index_occurrence(&mut self, item: &HistoryItem) {
         let seq = item.at.seq;
@@ -198,6 +221,9 @@ impl ProjectionIndex {
     }
 }
 
+/// Status, operation and native task kind of a call.
+type Outcome = (CallStatus, Option<String>, Option<String>);
+
 struct IndexedCall {
     scope: EntityId,
     payload: Payload,
@@ -265,8 +291,12 @@ impl StoreHistory {
         for binding in changed {
             let sequences = index.by_binding.get(&binding).cloned().unwrap_or_default();
             for seq in sequences {
-                if let Some(call) = index.calls.get_mut(&seq) {
-                    let (current, op_id, task_kind) = self.call_status(call.scope, &call.payload)?;
+                if let Some(call) = index.calls.get(&seq) {
+                    let scope = call.scope;
+                    let outcome = self.call_status(scope, &call.payload)?;
+                    index.keep_outcome(scope, i64::try_from(seq).map_err(storage)?, revision, &outcome);
+                    let (current, op_id, task_kind) = outcome;
+                    let Some(call) = index.calls.get_mut(&seq) else { continue };
                     if let Some(fact) = &mut call.item.native_tool { fact.task_kind = task_kind; }
                     call.item.operation_id = op_id;
                     match &mut call.item.kind {
@@ -281,6 +311,8 @@ impl StoreHistory {
                 }
             }
         }
+        // A rebuild takes the final outcomes of earlier runs from the store.
+        let rebuild = index.leaf.is_none();
         let mut from = index.leaf.map_or(0, |leaf| leaf.saturating_add(1));
         // SQLite selects call/result rows over original ancestral segments.
         // Fixed bounds and a global row limit avoid loading ordinary bodies.
@@ -288,12 +320,32 @@ impl StoreHistory {
             let page = self.store.branch_history_call_page(self.session_id,
                 i64::try_from(from).map_err(storage)?, i64::try_from(through).map_err(storage)?, 512)
                 .map_err(storage)?;
+            let known = if rebuild {
+                let mut ranges: Vec<(EntityId, i64, i64)> = Vec::new();
+                for event in &page.events {
+                    match ranges.last_mut() {
+                        Some((scope, _, to)) if *scope == event.session_id => *to = event.seq,
+                        _ => ranges.push((event.session_id, event.seq, event.seq)),
+                    }
+                }
+                self.store.finished_calls(OUTCOME_RULES, &ranges).map_err(storage)?
+            } else { FinishedCalls::default() };
             for event in page.events {
                 #[cfg(test)]
                 { index.call_rows_scanned += 1; }
                 let mut payload = serde_json::from_str::<Payload>(&event.data).unwrap_or_default();
                 let scope = event.session_id;
-                let mut item = self.item(event)?;
+                let binding = payload.intent_id.as_ref().or(payload.operation_id.as_ref())
+                    .and_then(|id| id.parse::<EntityId>().ok()).map(|id| id.to_string());
+                let outcome = match known.get(scope, event.seq, binding.as_deref()) {
+                    Some(call) => (CallStatus::Executed { ok: call.ok }, call.operation_id.clone(), call.task_kind.clone()),
+                    None => {
+                        let outcome = self.call_status(scope, &payload)?;
+                        index.keep_outcome(scope, event.seq, revision, &outcome);
+                        outcome
+                    }
+                };
+                let mut item = self.item_with(event, Some(outcome))?;
                 if !matches!(item.kind, ItemKind::ToolCall { .. } | ItemKind::ToolResult { .. }) { continue; }
                 payload.text = String::new();
                 payload.evidence = None;
@@ -301,13 +353,14 @@ impl StoreHistory {
                 item.tokens = 0;
                 // 与 call_status 的读取顺序一致。意图同时是任务键，operations
                 // 触发器会同时标记任务键和操作键。提供者的 call_id 只用于配对。
-                if let Some(binding) = payload.intent_id.as_ref().or(payload.operation_id.as_ref())
-                    .and_then(|id| id.parse::<EntityId>().ok())
-                {
-                    index.by_binding.entry(binding.to_string()).or_default().push(item.at.seq);
+                if let Some(binding) = binding {
+                    index.by_binding.entry(binding).or_default().push(item.at.seq);
                 }
                 index.index_occurrence(&item);
                 index.calls.insert(item.at.seq, IndexedCall { scope, payload, item });
+            }
+            if index.unsaved.len() >= if rebuild && page.next_from.is_some() { REBUILD_BATCH } else { TAIL_BATCH } {
+                self.store.remember_finished_calls(OUTCOME_RULES, &std::mem::take(&mut index.unsaved));
             }
             match page.next_from {
                 Some(next) => {
@@ -325,7 +378,7 @@ impl StoreHistory {
     }
 
 
-    fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<(CallStatus, Option<String>, Option<String>), StorageError> {
+    fn call_status(&self, scope: EntityId, payload: &Payload) -> Result<Outcome, StorageError> {
         let op_id_of = |facts: &shenko_store::intents::SubjectCallEvidence| {
             facts
                 .operation
@@ -442,6 +495,10 @@ impl StoreHistory {
     }
 
     fn item(&self, event: StoredSessionEvent) -> Result<HistoryItem, StorageError> {
+        self.item_with(event, None)
+    }
+
+    fn item_with(&self, event: StoredSessionEvent, outcome: Option<Outcome>) -> Result<HistoryItem, StorageError> {
         let seq = u64::try_from(event.seq)
             .map_err(|_| StorageError(format!("event {} has negative seq", event.event_id)))?;
         let readable_in_full = event.readable_in_full();
@@ -477,7 +534,10 @@ impl StoreHistory {
                 text: event.data,
             });
         }
-        let (call_status, operation_id, task_kind) = self.call_status(event.session_id, &payload)?;
+        let (call_status, operation_id, task_kind) = match outcome {
+            Some(outcome) => outcome,
+            None => self.call_status(event.session_id, &payload)?,
+        };
         let native_tool = if let Some(exchange) = payload.native_exchange {
             let id = payload.call_id.as_deref().ok_or_else(|| storage("native call lacks provider id"))?;
             let name = payload.tool.as_deref().ok_or_else(|| storage("native call lacks tool name"))?;
@@ -1887,13 +1947,25 @@ mod projection_index_tests {
         assert!(matches!(calls[1].kind, ItemKind::ToolResult { status: CallStatus::Executed { ok: true }, .. }));
         assert_eq!(cache.inner.lock().call_rows_scanned, 2);
         assert_eq!(history.read_range(1, 3).unwrap()[2].text, "original result");
+        let (last, unknown) = (3 + TAIL_BATCH as u64, EntityId::new());
+        let mut more = WriteBatch::new();
+        for seq in 4..=last {
+            let operation = if seq == last { unknown } else { operation_id };
+            more.session_event_upserts.push(RawSessionEvent { event_id: EntityId::new(), session_id: scope,
+                seq: i64::try_from(seq).unwrap(), event_type: "tool_call".into(), role: "assistant".into(),
+                data: serde_json::json!({"v":1,"call_id":format!("later-{seq}"),"operation_id":operation}).to_string() });
+        }
+        store.commit(more).unwrap();
+        history.call_items(last).unwrap();
         drop(history);
         drop(store);
         let reopened = Arc::new(Store::open(db, cas).unwrap());
         let history = StoreHistory::new(reopened, scope, Arc::new(crate::estimate_tokens));
-        let rebuilt = history.call_items(3).unwrap();
-        assert_eq!(rebuilt.len(), 2);
-        assert_eq!(history.cache.inner.lock().call_rows_scanned, 2);
+        let rebuilt = history.call_items(last).unwrap();
+        assert_eq!(rebuilt.len(), 2 + TAIL_BATCH);
+        assert_eq!(history.cache.inner.lock().call_rows_scanned, 2 + TAIL_BATCH);
+        assert_eq!(history.cache.inner.lock().outcomes_read, 1, "only the unknown outcome is read again");
+        assert!(matches!(rebuilt.last().unwrap().kind, ItemKind::ToolCall { status: CallStatus::Unknown, .. }));
         assert!(matches!(rebuilt[0].kind,
             ItemKind::ToolCall { status: CallStatus::Executed { ok: true }, .. }));
         drop(history);
