@@ -115,15 +115,20 @@ async fn renewal_expired(
     loop {
         let (observed, alone) = *renewed.borrow_and_update();
         tokio::select! {
-            changed = renewed.changed() => {
-                if changed.is_err() { return; }
+            _changed = renewed.changed() => {
+                if _changed.is_err() { return; }
                 continue;
             }
             _ = tokio::time::sleep_until((observed + COMPONENT_RENEWAL_WINDOW).into()) => {}
         }
         if !alone { return; }
-        let answer = tokio::task::spawn_blocking(sole_voter.clone()).await;
-        if renewed.has_changed().unwrap_or(false) { continue; }
+        // The read may stall as well. A renewal that succeeds meanwhile starts
+        // a new window, and its answer replaces this one.
+        let answer = tokio::select! {
+            biased;
+            _ = renewed.changed() => continue,
+            _answer = tokio::task::spawn_blocking(sole_voter.clone()) => _answer,
+        };
         // An unreadable database is no evidence of another voter.
         if matches!(answer, Ok(Ok(false))) { return; }
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -163,7 +168,7 @@ fn spawn_heartbeat(
             // 阻塞池排队和文件系统停顿也计入预算。到期先停止运行，再收回原任务及其错误。
             let (joined, late) = tokio::select! {
                 biased;
-                joined = &mut task => (joined, !alone && Instant::now() >= deadline),
+                _joined = &mut task => (_joined, !alone && Instant::now() >= deadline),
                 _ = &mut expired => {
                     runtime.cancel();
                     (task.await, true)
@@ -216,7 +221,7 @@ fn spawn_heartbeat(
     // the one in-flight SQLite call. Never detach that call on timeout.
     let observer = tokio::task::spawn_blocking(move || {
         let result = tokio::runtime::Builder::new_current_thread()
-            .enable_time().max_blocking_threads(2).thread_name("shenko-renew-io")
+            .enable_time().max_blocking_threads(4).thread_name("shenko-renew-io")
             .build()?.block_on(renew);
         drop(stop_runtime_on_exit);
         match &result {

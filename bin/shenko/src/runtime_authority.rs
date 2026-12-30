@@ -494,12 +494,14 @@ impl CommitAuthorityProvider for RuntimeAuthority {
             .store
             .upgrade()
             .ok_or_else(|| authority_fenced("authority Store was disposed"))?;
-        // The predecessor carries this action's own read scope, so its closure
-        // is bounded by that scope. Carry only the bytes this Node does not
-        // hold yet, learned by one point lookup per object instead of scanning
-        // the Node's whole object table; it verifies the closure itself.
-        let mut objects = measure("authority.closure", || store.admission_closure(&admission.payload_ref))
-            .map_err(|error| self.failure(error, term))?;
+        // An action adds a few objects to a graph this Node has verified
+        // before. Read and carry only what it lacks; it verifies the closure
+        // itself before it orders the action.
+        let mut objects = measure("authority.closure", || {
+            let mut node = Node::open_timed(&self.data_dir.join("node"), shenko_store::timing::Phase::new)?;
+            node.share_object_memory(self.seen_objects.clone());
+            store.admission_closure(&admission.payload_ref, |reference| node.admission_subtree_held(reference))
+        }).map_err(|error| self.failure(error, term))?;
         let digests: Vec<_> = objects.iter().map(|object| object.digest.clone()).collect();
         let held = measure("authority.held", || {
             let mut node = Node::open_timed(&self.data_dir.join("node"), shenko_store::timing::Phase::new)?;
