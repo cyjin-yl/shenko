@@ -49,6 +49,7 @@ pub struct SubjectBinding {
 
 pub struct Store {
     pub ledger: Arc<Ledger>,
+    pub(crate) document_reservation: Option<(Arc<shenko_types::installation::InstallationPermit>, StorePublication)>,
     pub cas: Arc<ContentStore>,
     pub capabilities: StoreCapabilities,
     /// A separate SQLite admission transaction orders complete file/Git/row
@@ -273,6 +274,7 @@ impl Store {
         )?;
 
         let store = Self {
+            document_reservation: None,
             ledger,
             cas,
             capabilities,
@@ -305,6 +307,7 @@ impl Store {
         if path.is_empty() || path == ":memory:" || !self.capabilities.wal_mode { return Arc::clone(self); }
         let open = || -> Result<Self> {
             Ok(Self {
+                document_reservation: None,
                 ledger: Arc::new(self.ledger.read_view(self.open_reader()?)),
                 cas: Arc::clone(&self.cas),
                 capabilities: self.capabilities.clone(),
