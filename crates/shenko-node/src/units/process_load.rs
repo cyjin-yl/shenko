@@ -309,12 +309,10 @@ impl<'a> Source<'a> {
         ensure!(external_artifact_of(&version.descriptor).is_none(),
             "PROCESS_LOAD_CLOSURE: external artifact bytes are not transferred by UnitPackage");
         if let Some(bytes) = self.objects.get(&unit.artifact_digest) { return Ok(Arc::clone(bytes)); }
-        let size: Option<u64> = self.conn.query_row("SELECT length(bytes) FROM objects WHERE digest=?1",
-            [&unit.artifact_digest.0], |row| row.get(0)).optional()?;
+        let size = crate::objects::length(self.conn, &unit.artifact_digest)?;
         ensure!(size.is_some_and(|size| size <= MAX_ARTIFACT_BYTES as u64),
             "PROCESS_LOAD_CLOSURE: inline artifact is missing or exceeds the package byte bound");
-        let bytes: Vec<u8> = self.conn.query_row("SELECT bytes FROM objects WHERE digest=?1",
-            [&unit.artifact_digest.0], |row| row.get(0))?;
+        let bytes = crate::objects::read(self.conn, &unit.artifact_digest)?.context("inline artifact missing")?;
         ensure!(Some(bytes.len() as u64) == size && Digest::blake3(&bytes) == unit.artifact_digest,
             "PROCESS_LOAD_CLOSURE: selected artifact bytes are corrupt");
         let bytes: Arc<[u8]> = bytes.into();

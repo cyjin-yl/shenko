@@ -34,6 +34,8 @@ pub use branch_binding::SubjectBranchProjection;
 mod control;
 pub use control::*;
 mod control_transport;
+
+mod objects;
 pub use control_transport::*;
 mod cognition;
 pub use cognition::*;
@@ -49,7 +51,7 @@ const NODE_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30
 const INSPECT_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 const SCHEMA: u32 = 1; // Record/wire schema; storage migrations are separate.
-const STORAGE_SCHEMA: u32 = 12;
+const STORAGE_SCHEMA: u32 = 13;
 const APPLICATION_ID: u32 = 0x53484e4b; // SHNK, not a filename-based adoption rule.
 const NODE_TABLES: &str = "
 CREATE TABLE meta(k TEXT PRIMARY KEY,v TEXT NOT NULL);
@@ -660,6 +662,9 @@ impl Node {
                 tx.execute_batch(control_transport::CONTROL_CLOSURE_ORDER_SCHEMA)?;
                 let last: i64 = tx.query_row("SELECT coalesce(max(rowid),0) FROM objects", [], |row| row.get(0))?;
                 set(&tx, control_transport::LAST_OBJECT_MARKED_BY_DIGEST, &last)?;
+            }
+            if locked <= 12 {
+                tx.execute_batch(objects::COMPRESSED_OBJECTS_SCHEMA)?;
             }
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", STORAGE_SCHEMA)?;
@@ -1315,11 +1320,7 @@ impl Node {
         {
             return evidence_only(tx, receipt_seq, "invalid", "task_contract_input_conflict");
         }
-        let bytes: Vec<u8> = tx.query_row(
-            "SELECT bytes FROM objects WHERE digest=?1",
-            [&t.input_ref.digest.0],
-            |r| r.get(0),
-        )?;
+        let bytes = objects::read(&tx, &t.input_ref.digest)?.context("task input object missing")?;
         if Digest::blake3(&bytes) != t.input_ref.digest {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1461,6 +1462,9 @@ fn expected_schema(version: u32) -> Result<&'static SchemaObjects> {
     }
     if version >= 12 {
         expected.execute_batch(control_transport::CONTROL_CLOSURE_ORDER_SCHEMA)?;
+    }
+    if version >= 13 {
+        expected.execute_batch(objects::COMPRESSED_OBJECTS_SCHEMA)?;
     }
     let objects = schema_objects(&expected)?;
     Ok(known.get_or_init(|| objects))
@@ -1690,14 +1694,7 @@ pub fn running_manifest() -> Result<Manifest> {
 // separate filesystem CAS publication window or shared temporary filename.
 fn seal(tx: &Transaction<'_>, bytes: &[u8], media: &str, codec: &str) -> Result<ObjectRef> {
     let digest = Digest::blake3(bytes);
-    let old: Option<Vec<u8>> = tx
-        .query_row(
-            "SELECT bytes FROM objects WHERE digest=?1",
-            [&digest.0],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(old) = old {
+    if let Some(old) = objects::read(tx, &digest)? {
         if old != bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1706,10 +1703,7 @@ fn seal(tx: &Transaction<'_>, bytes: &[u8], media: &str, codec: &str) -> Result<
             .into());
         }
     } else {
-        tx.execute(
-            "INSERT INTO objects VALUES(?1,?2)",
-            params![digest.0, bytes],
-        )?;
+        objects::insert(tx, &digest, bytes)?;
     }
     Ok(ObjectRef {
         digest: digest.clone(),

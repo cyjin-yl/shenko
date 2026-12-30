@@ -436,14 +436,7 @@ impl Node {
                 fact.unit_id
             ),
         }
-        let bytes: Vec<u8> = self
-            .conn
-            .query_row(
-                "SELECT bytes FROM objects WHERE digest=?1",
-                [&fact.artifact_digest.0],
-                |row| row.get(0),
-            )
-            .optional()?
+        let bytes = crate::objects::read(&self.conn, &fact.artifact_digest)?
             .with_context(|| {
                 format!(
                     "PLUGIN_LOAD_ARTIFACT: {} inline artifact bytes are not retained",

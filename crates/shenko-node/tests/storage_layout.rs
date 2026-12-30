@@ -21,7 +21,7 @@ fn slot_acknowledgements_are_looked_up_by_index_after_an_upgrade() {
     assert!(plan().starts_with("SEARCH"), "{}", plan());
 
     open().execute_batch(
-        "DROP INDEX node_control_acknowledgement_slot; DROP TABLE node_control_closures; PRAGMA user_version=10;").unwrap();
+        "DROP INDEX node_control_acknowledgement_slot; DROP TABLE node_control_closures; ALTER TABLE objects DROP COLUMN compressed; PRAGMA user_version=10;").unwrap();
     assert!(plan().starts_with("SCAN"), "{}", plan());
     // A start recognizes its own older node, then takes it and upgrades it.
     assert!(Node::open_inspect(&dir).is_err());

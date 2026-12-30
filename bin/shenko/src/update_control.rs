@@ -383,7 +383,7 @@ mod launch_tests {
         let node = data.join("node");
         drop(Node::open(&node)?);
         rusqlite::Connection::open(node.join("node.sqlite3"))?.execute_batch(
-            "DROP TABLE node_control_closures; DELETE FROM meta WHERE k='last_object_marked_by_digest'; PRAGMA user_version=11;")?;
+            "DROP TABLE node_control_closures; ALTER TABLE objects DROP COLUMN compressed; DELETE FROM meta WHERE k='last_object_marked_by_digest'; PRAGMA user_version=11;")?;
         assert!(Node::open_inspect(&node).is_err());
 
         let _owner = acquire_launch_owner(&data)?;

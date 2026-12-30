@@ -4,6 +4,7 @@ use crate::{
     ControlEntry,
     control::{collect_admission_references, control_value_digest},
     election::{control_kind_name, state_number},
+    objects,
 };
 use anyhow::{Context as _, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -402,20 +403,10 @@ impl Node {
                     && object.reference.digest == Digest::blake3(&object.bytes),
                 "control object digest or length mismatch"
             );
-            let existing: Option<Vec<u8>> = tx
-                .query_row(
-                    "SELECT bytes FROM objects WHERE digest=?1",
-                    [&object.reference.digest.0],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(existing) = existing {
+            if let Some(existing) = objects::read(tx, &object.reference.digest)? {
                 ensure!(existing == object.bytes, "control CAS digest collision")
             } else {
-                tx.execute(
-                    "INSERT INTO objects(digest,bytes) VALUES(?1,?2)",
-                    params![object.reference.digest.0, object.bytes],
-                )?;
+                objects::insert(tx, &object.reference.digest, &object.bytes)?;
             }
         }
         Ok(())
@@ -439,16 +430,9 @@ impl Node {
     }
 
     fn read_admission_object(conn: &Connection, reference: &ObjectRef) -> Result<Vec<u8>> {
-        let bytes: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT bytes FROM objects WHERE digest=?1",
-                [&reference.digest.0],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let bytes = bytes.ok_or_else(|| {
-            anyhow::anyhow!("control admission object missing: {}", reference.digest)
-        })?;
+        let bytes = objects::read(conn, &reference.digest)
+            .context("invalid control admission object")?
+            .with_context(|| format!("control admission object missing: {}", reference.digest))?;
         ensure!(u64::try_from(bytes.len())? == reference.bytes && Digest::blake3(&bytes) == reference.digest,
             "invalid control admission object");
         Ok(bytes)
@@ -520,9 +504,7 @@ impl Node {
         if is_json_reference(reference) { return Ok(false); }
         // Bytes that are not JSON have nothing below them. They need no second
         // copy, but their first admission still has to check the digest.
-        let held = self.conn.prepare_cached("SELECT length(bytes) FROM objects WHERE digest=?1")?
-            .query_row([&reference.digest.0], |row| row.get::<_, u64>(0)).optional()?
-            == Some(reference.bytes);
+        let held = objects::length(&self.conn, &reference.digest)? == Some(reference.bytes);
         if held { self.seen.remember_held(std::iter::once(reference.digest.clone())); }
         Ok(held)
     }
@@ -650,15 +632,9 @@ impl Node {
                 visiting.insert(key),
                 "control content graph contains a cycle"
             );
-            let bytes: Vec<u8> = tx
-                .query_row(
-                    "SELECT bytes FROM objects WHERE rowid=?1",
-                    [object],
-                    |row| row.get(0),
-                )
-                .with_context(|| {
-                    format!("control admission object missing: {}", reference.digest)
-                })?;
+            let bytes = objects::read_at(tx, object)
+                .context("invalid control admission object")?
+                .with_context(|| format!("control admission object missing: {}", reference.digest))?;
             ensure!(
                 reference.bytes == bytes.len() as u64 && reference.digest == Digest::blake3(&bytes),
                 "invalid control admission object"
@@ -678,15 +654,7 @@ impl Node {
         digest: &Digest,
         total: u64,
     ) -> Result<ControlObjectProgress> {
-        let size: Option<u64> = self
-            .conn
-            .query_row(
-                "SELECT length(bytes) FROM objects WHERE digest=?1",
-                [&digest.0],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(size) = size {
+        if let Some(size) = objects::length(&self.conn, digest)? {
             ensure!(size == total, "control object size conflicts");
             return Ok(ControlObjectProgress {
                 complete: true,
@@ -732,14 +700,7 @@ impl Node {
         );
         i64::try_from(chunk.total).context("control object exceeds SQLite size range")?;
         let tx = crate::installation::begin_write(&mut self.conn, self.installation.as_ref())?;
-        let present: Option<u64> = tx
-            .query_row(
-                "SELECT length(bytes) FROM objects WHERE digest=?1",
-                [&chunk.digest.0],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(size) = present {
+        if let Some(size) = objects::length(&tx, &chunk.digest)? {
             ensure!(size == chunk.total, "control object size conflicts");
             tx.commit()?;
             return Ok(ControlObjectProgress {
@@ -797,10 +758,7 @@ impl Node {
                 Digest::blake3(&complete) == chunk.digest,
                 "completed control object digest mismatch"
             );
-            tx.execute(
-                "INSERT INTO objects(digest,bytes) VALUES(?1,?2)",
-                params![chunk.digest.0, complete],
-            )?;
+            objects::insert(&tx, &chunk.digest, &complete)?;
             tx.execute(
                 "DELETE FROM node_control_object_chunks WHERE digest=?1",
                 [&chunk.digest.0],
@@ -816,11 +774,7 @@ impl Node {
     /// Read direct typed references after a bounded transfer completed. The
     /// caller walks this closure locally; no unbounded reference list is sent.
     pub fn control_object_children(&self, reference: &ObjectRef) -> Result<Vec<ObjectRef>> {
-        let bytes: Vec<u8> = self.conn.query_row(
-            "SELECT bytes FROM objects WHERE digest=?1",
-            [&reference.digest.0],
-            |row| row.get(0),
-        )?;
+        let bytes = objects::read(&self.conn, &reference.digest)?.context("control object missing")?;
         ensure!(
             reference.bytes == bytes.len() as u64 && reference.digest == Digest::blake3(&bytes),
             "control object reference mismatch"
@@ -837,20 +791,10 @@ impl Node {
         digest: &Digest,
         offset: u64,
     ) -> Result<ControlObjectChunk> {
-        let (total, bytes): (u64, Vec<u8>) = self.conn.query_row(
-            "SELECT length(bytes),substr(bytes,?2,?3) FROM objects WHERE digest=?1",
-            params![
-                digest.0,
-                i64::try_from(
-                    offset
-                        .checked_add(1)
-                        .context("control object offset overflow")?
-                )?,
-                i64::try_from(CONTROL_CHUNK_BYTES)?
-            ],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let total = objects::length(&self.conn, digest)?.context("control object missing")?;
         ensure!(offset <= total, "control object cursor is past the content");
+        let bytes = objects::read_range(&self.conn, digest, usize::try_from(offset)?, CONTROL_CHUNK_BYTES)?
+            .context("control object missing")?;
         Ok(ControlObjectChunk {
             digest: digest.clone(),
             total,
@@ -1149,11 +1093,8 @@ impl Node {
     }
 
     fn native_evidence_object_conn(conn: &Connection, reference: &ObjectRef) -> Result<CommitAdmissionObject> {
-        let bytes: Vec<u8> = conn.query_row(
-            "SELECT bytes FROM objects WHERE digest=?1",
-            [&reference.digest.0],
-            |row| row.get(0),
-        ).with_context(|| format!("native E1 predecessor or observation object missing: {}", reference.digest))?;
+        let bytes = objects::read(conn, &reference.digest)?
+            .with_context(|| format!("native E1 predecessor or observation object missing: {}", reference.digest))?;
         ensure!(reference.bytes == bytes.len() as u64 && reference.digest == Digest::blake3(&bytes),
             "native E1 predecessor or observation object differs from its reference");
         Ok(CommitAdmissionObject { reference: reference.clone(), bytes })
@@ -1615,7 +1556,7 @@ mod admission_object_tests {
         let old = object_reference(&node.conn, b"old", "text/plain");
         node.conn.execute("INSERT INTO node_control_object_closures(digest,media_type,bytes) VALUES(?1,'text/plain',3)",
             [&old.digest.0]).unwrap();
-        node.conn.execute_batch("DROP TABLE node_control_closures; PRAGMA user_version=11;").unwrap();
+        node.conn.execute_batch("DROP TABLE node_control_closures; ALTER TABLE objects DROP COLUMN compressed; PRAGMA user_version=11;").unwrap();
         node.conn.execute("DELETE FROM meta WHERE k=?1", [LAST_OBJECT_MARKED_BY_DIGEST]).unwrap();
         drop(node);
 
@@ -1638,10 +1579,12 @@ mod admission_object_tests {
         let connection = Connection::open_in_memory().unwrap();
         connection
             .execute_batch(
-                "CREATE TABLE objects(digest TEXT PRIMARY KEY,bytes BLOB NOT NULL);
+                "CREATE TABLE objects(digest TEXT PRIMARY KEY,bytes BLOB NOT NULL,compressed INTEGER NOT NULL DEFAULT 0);
                  CREATE TABLE reads(digest TEXT PRIMARY KEY,count INTEGER NOT NULL);",
             )
             .unwrap();
+        // The authorizer sees a statement when it is prepared.
+        connection.set_prepared_statement_cache_capacity(0);
         let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted_reads = reads.clone();
         connection.authorizer(Some(move |context: rusqlite::hooks::AuthContext<'_>| {

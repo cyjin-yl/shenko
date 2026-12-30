@@ -961,11 +961,7 @@ impl Node {
     }
 
     pub(super) fn object_bytes(&self, digest: &Digest) -> Result<Vec<u8>> {
-        let bytes: Vec<u8> = self.conn.query_row(
-            "SELECT bytes FROM objects WHERE digest=?1",
-            [&digest.0],
-            |r| r.get(0),
-        )?;
+        let bytes = crate::objects::read(&self.conn, digest)?.context("stored object missing")?;
         ensure!(
             Digest::blake3(&bytes) == *digest,
             "stored object corruption"

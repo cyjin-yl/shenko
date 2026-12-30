@@ -613,12 +613,7 @@ impl Node {
         if !bound {
             return Ok(false);
         }
-        let bytes: Option<Vec<u8>> = conn.query_row(
-            "SELECT bytes FROM objects WHERE digest=?1",
-            [&digest.0],
-            |r| r.get(0),
-        ).optional()?;
-        Ok(bytes.is_some_and(|bytes| Digest::blake3(&bytes) == *digest))
+        Ok(crate::objects::read(conn, digest)?.is_some_and(|bytes| Digest::blake3(&bytes) == *digest))
     }
 
     /// Register an observation about one unit version.
@@ -657,10 +652,7 @@ impl Node {
             bail!("unit version is not retained on this node");
         };
         let mut stored: StoredVersion = serde_json::from_str(&data)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO objects(digest,bytes) VALUES(?1,?2)",
-            params![digest.0, bytes],
-        )?;
+        if crate::objects::length(&tx, &digest)?.is_none() { crate::objects::insert(&tx, &digest, bytes)?; }
         let mut entries = stored
             .unit
             .config
