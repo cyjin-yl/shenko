@@ -441,6 +441,11 @@ fn unchanged_files_are_not_read_again_and_swapped_directories_are() -> Result<()
     fs::remove_file(&copy)?;
     let second = store.capture("second")?;
     ensure!(!second.published && second.objects_sealed == 0, "an unchanged file was read again");
+    // What a new checkpoint stands on is there, also for files it did not read.
+    fs::write(home.join("edited"), b"middle")?;
+    let repaired = store.capture("repaired")?;
+    ensure!(repaired.published && copy.exists(), "the missing copy was not made again");
+    store.verify(&repaired.manifest)?;
 
     fs::write(home.join("edited"), b"after!")?;
     fs::rename(home.join("a"), home.join("c"))?;

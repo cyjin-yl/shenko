@@ -317,9 +317,8 @@ impl CognitiveDocumentViewProvider for StoreGitCognitiveDocumentViewProvider {
 /// 400 characters of a page around `word` in one of its passages.
 fn excerpt(text: &str, passage: &str, word: &str) -> MatchExcerpt {
     let start = text.find(passage).unwrap_or(0);
-    let lower = text[start..].to_lowercase();
-    let word_at = (!word.is_empty()).then(|| lower.find(word)).flatten();
-    let at = text[..start].chars().count() + word_at.map_or(0, |byte| lower[..byte].chars().count());
+    let word_at = shenko_store::find_word(&text[start..], word);
+    let at = text[..start].chars().count() + word_at.as_ref().map_or(0, |word| word.start);
     let start_char = at.saturating_sub(100);
     let mut rest = text.chars().skip(start_char);
     let preview: String = rest.by_ref().take(400).collect();

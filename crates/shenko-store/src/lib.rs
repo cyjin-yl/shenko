@@ -102,7 +102,7 @@ pub use roots::*;
 pub use ledger::*;
 pub use memory::*;
 pub use memory_documents::*;
-pub use memory_sections::{MemorySection, MemorySectionHit};
+pub use memory_sections::{find_word, MemorySection, MemorySectionHit};
 pub use research::*;
 pub use session_events::*;
 pub use context_windows::*;

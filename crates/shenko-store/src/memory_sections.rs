@@ -109,6 +109,20 @@ fn gram(word: &str) -> u32 {
     word.bytes().fold(0x811c_9dc5, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193))
 }
 
+/// Where `word`, given in lower case, first is in `text`, in characters.
+/// Lower case can have more characters than the text itself.
+pub fn find_word(text: &str, word: &str) -> Option<std::ops::Range<usize>> {
+    let last = word.len().checked_sub(1)?;
+    let mut lower = String::with_capacity(text.len());
+    let mut from = Vec::with_capacity(text.len());
+    for (index, c) in text.chars().enumerate() {
+        lower.extend(c.to_lowercase());
+        from.resize(lower.len(), index);
+    }
+    let at = lower.find(word)?;
+    Some(from[at]..from[at + last] + 1)
+}
+
 impl Indexed {
     fn new(section: MemorySection) -> Self {
         let mut counts: HashMap<u32, f32> = HashMap::new();
@@ -168,10 +182,11 @@ fn split_page(path: &str, text: &str, note: impl Fn(EntityId) -> Option<String>)
         let title = line.strip_prefix("## ").or_else(|| line.strip_prefix("# ")).filter(|_| !fenced);
         if let Some(title) = title {
             close(&heading, &mut passage);
-            let mut entry = heading_entry(line);
+            let words = heading_entry(line).and_then(|id| Some((id, note(id)?)));
+            let mut entry = words.as_ref().map(|(id, _)| *id);
             if start < note_end {
                 entry = entry.or(heading.1);
-            } else if let Some(words) = entry.and_then(&note) {
+            } else if let Some((_, words)) = words {
                 let rest = &body[at..];
                 let inside = rest.trim_start();
                 note_end = if inside.starts_with(words.trim()) { at + rest.len() - inside.len() + words.trim().len() } else { 0 };
@@ -305,7 +320,18 @@ impl Store {
         let documents = self.memory_documents(agent_id, false)?;
         let current: HashSet<EntityId> = documents.iter().map(|document| document.document_id).collect();
         known.pages.retain(|id, _| current.contains(id));
+        let mut on_pages: HashSet<EntityId> = HashSet::new();
         for document in documents {
+            // A file of one note that was never edited says what the note says.
+            let old_note = document.path.strip_prefix(crate::ENTRY_FILE_PREFIX)
+                .and_then(|name| name.strip_suffix(".md")?.parse::<EntityId>().ok());
+            if let Some(id) = old_note {
+                if document.revision == 1 {
+                    known.pages.remove(&document.document_id);
+                    continue;
+                }
+                on_pages.insert(id);
+            }
             if known.pages.get(&document.document_id)
                 .is_some_and(|(path, digest, _)| *path == document.path && *digest == document.digest)
             {
@@ -320,17 +346,21 @@ impl Store {
                     continue;
                 }
             };
-            let note = |id| self.memory_entry(id).ok().flatten().map(|entry| entry.content);
+            // A heading can be edited: only a note of this subject counts.
+            let note = |id| self.memory_entry(id).ok().flatten()
+                .filter(|entry| entry.agent_id == agent_id).map(|entry| entry.content);
             let sections =
                 split_page(&document.path, &String::from_utf8_lossy(&bytes), note).into_iter().map(Indexed::new).collect();
             known.pages.insert(document.document_id, (document.path, document.digest, sections));
         }
+        // A page can be out before its journal says so: the note is shown once.
+        on_pages.extend(known.pages.values().flat_map(|(_, _, sections)| sections).filter_map(|one| one.section.entry_id));
         let mut hidden = HashSet::new();
         let mut waiting = HashSet::new();
         for entry in self.entries_off_their_page(agent_id, None, usize::MAX)? {
             if entry.deleted || entry.superseded_by.is_some() {
                 hidden.insert(entry.entry_id);
-            } else {
+            } else if !on_pages.contains(&entry.entry_id) {
                 waiting.insert(entry.entry_id);
                 known.waiting.entry(entry.entry_id).or_insert_with(|| note_section(&entry));
             }

@@ -1147,7 +1147,8 @@ impl Store {
     }
 
     /// When the subject last finished a thought, and what is known since then.
-    /// `None` before its first one.
+    /// `None` before its first one, and after it came here from another node:
+    /// the time of that commit is not in this ledger.
     pub fn since_last_thought(&self, agent_id: EntityId) -> Result<Option<SinceLastThought>> {
         let last: Option<(String, i64)> = {
             let conn = self.ledger.conn.lock();
@@ -1155,8 +1156,8 @@ impl Store {
                 "SELECT c.incarnation, unixepoch(c.created_at) FROM subject_branch_heads h
                  JOIN subject_steps s ON s.step_id=h.committed_step_id
                  JOIN commit_log c ON c.seq=json_extract(s.data,'$.commit_ref.seq')
-                 WHERE h.agent_id=?1",
-                [agent_id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
+                 WHERE h.agent_id=?1 AND json_extract(s.data,'$.commit_ref.ledger_id')=?2",
+                [agent_id.to_string(), self.ledger.ledger_id().to_string()], |row| Ok((row.get(0)?, row.get(1)?)),
             ).optional()?
         };
         let Some((incarnation, at)) = last else { return Ok(None) };

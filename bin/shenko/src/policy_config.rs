@@ -1253,7 +1253,7 @@ pub struct StoreGitMemoryViewProvider(pub Arc<Store>);
 fn as_on_its_page(mut note: shenko_store::MemoryEntry, passage: &shenko_store::MemorySection) -> shenko_store::MemoryEntry {
     if let Some(page) = &passage.page {
         note.git_path = Some(page.clone());
-        if !note.content.contains(&passage.text) && !passage.text.starts_with(note.content.trim()) {
+        if !passage.text.starts_with(note.content.trim()) {
             note.content.clone_from(&passage.text);
         }
     }

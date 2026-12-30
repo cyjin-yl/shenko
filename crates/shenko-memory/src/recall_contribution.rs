@@ -40,8 +40,8 @@ use shenko_types::plugin_runtime::{
     ContributionSlot, ContributionSource, EventSender,
 };
 
-/// How far down the search a note about a sender is looked for.
-const MAX_ABOUT: usize = 64;
+/// How far down a search passages are looked at. One note can have many.
+const LOOKED_AT: usize = 64;
 
 pub const UNIT_ID: &str = "continuity.recent-memory-recall";
 pub const CONTRIBUTION_KEY: &str = "memory.recent-recall";
@@ -201,12 +201,10 @@ fn related_snippet(text: &str, term: &str, limit: usize) -> String {
         return bounded_excerpt(text, limit);
     }
     // bounded_excerpt 在给定长度之外追加省略号，先为它留一位。
-    let lower = text.to_lowercase();
-    let Some(at) = lower.find(term).filter(|_| !term.is_empty()) else {
+    let Some(std::ops::Range { start, end }) = shenko_store::find_word(text, term) else {
         return bounded_excerpt(text, limit - 1);
     };
-    let (start, len) = (lower[..at].chars().count(), term.chars().count());
-    let end = start + len;
+    let len = end - start;
     if end < limit {
         return bounded_excerpt(text, limit - 1);
     }
@@ -262,7 +260,7 @@ impl MemoryRecallHandler {
         let filter = MemoryQueryFilter { agent_id: Some(agent_id), knowledge_kinds: &[], scopes: &[], include_retired: false };
         let query = format!("{account} {} {said}", names.join(" "));
         let mut mentioned = None;
-        for hit in self.store.search_memory_sections(agent_id, &query, &filter, MAX_ABOUT)? {
+        for hit in self.store.search_memory_sections(agent_id, &query, &filter, LOOKED_AT)? {
             let text = hit.section.text.to_lowercase();
             let by_account = account.len() > 4 && text.contains(&account);
             let named = |text: &str| by_account && text.contains(&account) || names.iter().any(|name| text.contains(name));
@@ -334,11 +332,8 @@ impl MemoryRecallHandler {
         let mut pictured = Vec::new();
         if self.config.max_query_hits > 0 {
             for event in &request.selected_events {
-                // What is listed above already may fill the first places.
                 found.extend(self.store.search_memory_sections(
-                    request.agent_id, message_body(&event.text_preview), &filter,
-                    self.config.max_query_hits + seen_ids.len(),
-                )?);
+                    request.agent_id, message_body(&event.text_preview), &filter, LOOKED_AT)?);
                 // A page that names this very file is about it.
                 for number in &event.attached {
                     let number = number.rsplit(':').next().unwrap_or(number);
@@ -838,6 +833,8 @@ mod tests {
         assert!(snippet.starts_with(opening) && snippet.contains('…') && snippet.ends_with(term));
         assert_eq!(related_snippet(&long, term, 4), term);
         assert_eq!(related_snippet(&long, term, 0), "");
+        // Lower case of the first letter is two characters.
+        assert!(related_snippet(&format!("İ{}橘猫", "甲".repeat(180)), "橘猫", 180).ends_with("橘猫"));
     }
 
     #[test]

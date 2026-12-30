@@ -466,6 +466,8 @@ class MicroVmManager:
                 "storage_mode": storage_meta["storage_mode"],
                 "rollback_supported": False,
                 "network": net_plan,
+                # The guest's own setup, written once, mounts /work.
+                "mounts_work": True,
                 "shared_mount": shared,
                 "subject_home": subject_home,
                 "image": base_image["id"] if base_image else None,
@@ -534,7 +536,7 @@ class MicroVmManager:
                 # Only the QEMU backends share it. A failure here must not
                 # keep the VM from starting; the status tells it.
                 work_dir = None
-                if driver.name.startswith("qemu") and self.workspaces.installed():
+                if driver.name.startswith("qemu") and self.workspaces.installed() and vm.get("mounts_work"):
                     try:
                         work_dir = self.workspaces.attach(vm_name)
                     except (WorkspaceError, OSError) as error:
@@ -661,6 +663,8 @@ class MicroVmManager:
 
     def _work_status(self, vm: dict[str, Any]) -> dict[str, Any]:
         work = self.workspaces.status(vm["name"])
+        if self.workspaces.installed() and not vm.get("mounts_work"):
+            work["last_error"] = "this VM is older than /work and does not mount it; a new VM does"
         if vm["state"] == "running" and work["versioned"] and not work["attached"] and not work["last_error"]:
             work["last_error"] = "this VM started without its /work; stop and start it to get it back"
         return work

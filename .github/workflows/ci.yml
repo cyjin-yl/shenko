@@ -98,7 +98,7 @@ jobs:
         # A failing target stops no other, and any failure fails the step.
         run: |
           declare -A groups=(
-            [unit]='--lib --bins'
+            [unit]='--lib --bins --example obelisk_acceptance'
             [integration-a-r]='--test [!s-z]*'
             [integration-s-z]='--test [s-z]*'
             [doc]='--doc'
@@ -106,14 +106,13 @@ jobs:
           set -f
           declare -A running
           for group in "${!groups[@]}"; do
-            cargo test --workspace --features shenko/compat-poppy --locked --no-fail-fast ${groups[$group]} \
-              > ".ci/evidence/workspace-test-$group.log" 2>&1 &
+            (cargo test --workspace --features shenko/compat-poppy --locked --no-fail-fast ${groups[$group]} 2>&1 \
+              | tee ".ci/evidence/workspace-test-$group.log" | sed -u "s/^/[$group] /") &
             running[$group]=$!
           done
           failed=0
           for group in "${!running[@]}"; do
             wait "${running[$group]}" || { failed=1; echo "::error::$group tests failed"; }
-            echo "::group::$group"; cat ".ci/evidence/workspace-test-$group.log"; echo '::endgroup::'
           done
           exit "$failed"
       - name: Retire the owned tmux SSH fixture and retain its observations

@@ -730,13 +730,26 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
         path: Some(old.clone()),
         ..Default::default()
     })?;
+    // Before the move, the note and its file are found once, a forgotten one never.
+    let mut gone = MemoryEntry::new(agent, "忘掉的蓝色风铃");
+    let old = format!("legacy/entries/{}.md", gone.entry_id);
+    fixture.publish_change("create", vec![Fixture::content(&old, "---\nid: x\n---\n忘掉的蓝色风铃")])?;
+    let held = fixture.store.memory_document_at_path(agent, &old)?.context("the forgotten file")?;
+    fixture.store.record_memory_document_migration(&shenko_store::MemoryDocumentMigrationUpdate {
+        entry_id: gone.entry_id, agent_id: agent, state: "migrated".into(),
+        document_id: Some(held.document_id), path: Some(old), ..Default::default()
+    })?;
+    gone.deleted = true;
+    fixture.store.insert_memory_entry(&gone)?;
+    assert_eq!(fixture.search("单独一个文件")?.iter().filter(|hit| hit.section.text.contains("单独一个文件")).count(), 1);
+    assert!(fixture.search("蓝色风铃")?.iter().all(|hit| !hit.section.text.contains("风铃")));
     let twin = format!("knowledge/personal/note/{}.md", moved.entry_id);
     fixture.write_worktree(&twin, b"twin")?;
     fixture.git(&["add", "--", &twin])?;
     fixture.git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "twin"])?;
 
     let outcome = fixture.documents.write_pages(agent, fixture.branch)?;
-    assert_eq!((outcome.written, outcome.removed, outcome.failed), (3, 0, 0));
+    assert_eq!((outcome.written, outcome.removed, outcome.failed), (3, 1, 0));
     assert!(!fixture.repo().join("legacy").exists() && !fixture.repo().join("knowledge").exists());
     let day = fixture.documents.document_of_entry(plain.entry_id)?.context("the day page")?;
     assert!(day.path.starts_with("journal/"), "{}", day.path);
@@ -781,6 +794,7 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
     let held = fixture.documents.document_of_entry(late.entry_id)?.context("the late note's page")?.path;
     rusqlite::Connection::open(fixture.root.join("ledger.db"))?
         .execute("DELETE FROM memory_document_migrations WHERE entry_id=?1", [late.entry_id.to_string()])?;
+    assert_eq!(fixture.search("写不进去")?.iter().filter(|hit| hit.section.text.contains("写不进去")).count(), 1);
     let mut forgotten = late.clone();
     forgotten.deleted = true;
     fixture.store.insert_memory_entry(&forgotten)?;
