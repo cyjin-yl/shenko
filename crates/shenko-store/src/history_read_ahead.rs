@@ -34,11 +34,27 @@ impl Front {
 
 /// Returns how many objects were read. Unreadable ones are left to the check.
 pub(crate) fn read_ahead(cas: &ContentStore, root: &ObjectRef, cancelled: &(dyn Fn() -> bool + Sync)) -> usize {
-    let front = Mutex::new(Front::default());
-    front.lock().add(root.digest.clone(), true);
+    let mut front = Front::default();
+    front.add(root.digest.clone(), true);
+    run(cas, front, cancelled)
+}
+
+impl ContentStore {
+    /// Bring these objects into memory, without what they refer to, before a
+    /// caller reads them one after the other.
+    pub fn read_objects_ahead<'a>(&self, objects: impl IntoIterator<Item = &'a ObjectRef>) {
+        let mut front = Front::default();
+        for object in objects { front.add(object.digest.clone(), false); }
+        run(self, front, &|| false);
+    }
+}
+
+fn run(cas: &ContentStore, front: Front, cancelled: &(dyn Fn() -> bool + Sync)) -> usize {
+    let readers = if front.waiting.iter().any(|(_, follow)| *follow) { READERS } else { READERS.min(front.waiting.len()) };
+    let front = Mutex::new(front);
     let changed = Condvar::new();
     std::thread::scope(|scope| {
-        for _ in 1..READERS {
+        for _ in 1..readers {
             if std::thread::Builder::new().spawn_scoped(scope, || read(cas, &front, &changed, cancelled)).is_err() { break; }
         }
         read(cas, &front, &changed, cancelled);
@@ -107,5 +123,7 @@ mod tests {
         let root = seal(&serde_json::to_vec(&children).unwrap());
         assert_eq!(read_ahead(&cas, &root, &|| false), 23);
         assert_eq!(read_ahead(&cas, &root, &|| true), 0);
+        cas.read_objects_ahead([]);
+        cas.read_objects_ahead(&children);
     }
 }

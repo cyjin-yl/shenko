@@ -741,6 +741,7 @@ pub fn restore_inference_accounting(store: &Arc<shenko_store::Store>, agent_id: 
     let (_, step) = store.load_subject(agent_id)?;
     let current = store.subject_request_attempts_for_step(agent_id, step.step_id)?;
     let retired = store.retired_inference_debts(agent_id)?;
+    store.cas.read_objects_ahead(retired.iter().map(|(_, attempt)| &attempt.input_plan_ref));
     for (original, attempt) in current.into_iter().map(|attempt| (step.clone(), attempt)).chain(retired) {
         if attempt.agent_id != agent_id || original.step_id != attempt.step_id {
             return Err(ShenkoError::conflict("original request does not own its frozen step"));
