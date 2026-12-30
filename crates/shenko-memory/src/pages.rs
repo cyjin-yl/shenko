@@ -130,10 +130,23 @@ impl MemoryDocumentStore {
         let mut outcome = PageOutcome::default();
         let mut pages: BTreeMap<String, PageWork> = BTreeMap::new();
         let mut placed: HashMap<EntityId, String> = HashMap::new();
-        for entry in self.store.entries_off_their_page(agent_id, due_at_ms, 4096)? {
+        for mut entry in self.store.entries_off_their_page(agent_id, due_at_ms, 4096)? {
             let held = self.page_of(entry.entry_id)?.filter(|record| !record.retired);
             let own_file = held.as_ref().filter(|record| record.path.starts_with(ENTRY_FILE_PREFIX));
-            if entry.deleted || entry.superseded_by.is_some() {
+            // The subject rewrote it there: that text moves, not the first one,
+            // and it stays when the note itself is replaced or forgotten.
+            let mut rewritten = false;
+            if let Some(record) = own_file.filter(|record| record.revision > 1)
+                && let Some(read) = self.read_current(agent_id, &record.path)?
+            {
+                let text = String::from_utf8_lossy(&read.body).into_owned();
+                entry.content = text
+                    .strip_prefix("---\n")
+                    .and_then(|rest| rest.split_once("\n---\n"))
+                    .map_or(text.clone(), |(_, body)| body.trim().to_owned());
+                rewritten = true;
+            }
+            if !rewritten && (entry.deleted || entry.superseded_by.is_some()) {
                 let page = match (&held, own_file) {
                     (Some(record), None) => record.path.clone(),
                     (_, Some(_)) => String::new(),
@@ -153,18 +166,7 @@ impl MemoryDocumentStore {
             let page = self.page_for(&entry, &placed)?;
             placed.insert(entry.entry_id, page.clone());
             let work = pages.entry(page).or_default();
-            let mut entry = entry;
-            if let Some(record) = own_file {
-                work.files.push(record.path.clone());
-                if record.revision > 1 && let Some(read) = self.read_current(agent_id, &record.path)? {
-                    // The subject rewrote it there: that text moves, not the first one.
-                    let text = String::from_utf8_lossy(&read.body).into_owned();
-                    entry.content = text
-                        .strip_prefix("---\n")
-                        .and_then(|rest| rest.split_once("\n---\n"))
-                        .map_or(text.clone(), |(_, body)| body.trim().to_owned());
-                }
-            }
+            work.files.extend(own_file.map(|record| record.path.clone()));
             work.add.push(entry);
         }
         for (page, work) in pages {
@@ -256,10 +258,16 @@ impl MemoryDocumentStore {
                     texts.iter().find_map(|(path, text)| Some((path.clone(), find_note(text, &old)?)))
             {
                 if let Some(text) = texts.get_mut(&path) {
-                    text.replace_range(range, &note);
+                    let mut without = text.clone();
+                    without.replace_range(range.clone(), "");
+                    if without.len() + note.len() <= PAGE_BYTES || is_blank(&path, &without) {
+                        text.replace_range(range, &note);
+                        homes.push(path);
+                        continue;
+                    }
+                    // It outgrew its page and goes where a new note would.
+                    *text = without;
                 }
-                homes.push(path);
-                continue;
             }
             let mut path = part_path(page, part);
             if texts.get(&path).is_some_and(|text| text.len() + note.len() > PAGE_BYTES) {

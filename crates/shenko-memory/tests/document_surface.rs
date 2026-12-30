@@ -791,15 +791,48 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
     assert!(!page(&held)?.is_some_and(|text| text.contains("写不进去也不能丢")));
     assert!(page("people/小红.md")?.is_some_and(|text| text.contains("五月") && !text.contains("三月")));
 
+    // What the subject wrote over an old file stays when its note is forgotten.
+    let mut own = MemoryEntry::new(agent, "最初的说法");
+    let old = format!("legacy/entries/{}.md", own.entry_id);
+    fixture.publish_change("create", vec![Fixture::content(&old, "最初的说法")])?;
+    fixture.publish_change("revise", vec![Fixture::content(&old, "后来自己重写的一大段")])?;
+    let held = fixture.store.memory_document_at_path(agent, &old)?.context("the rewritten file")?;
+    own.deleted = true;
+    fixture.store.insert_memory_entry(&own)?;
+    fixture.store.record_memory_document_migration(&shenko_store::MemoryDocumentMigrationUpdate {
+        entry_id: own.entry_id,
+        agent_id: agent,
+        state: "migrated".into(),
+        document_id: Some(held.document_id),
+        path: Some(old),
+        ..Default::default()
+    })?;
+    for _ in 0..2 {
+        assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.failed, 0);
+        assert!(page(&day.path)?.is_some_and(|text| text.contains("后来自己重写的一大段")));
+    }
+
     // A long page continues on the next one.
+    let mut middle = None;
     for index in 0..3 {
         let mut long = MemoryEntry::new(agent, format!("{index}{}", "长".repeat(5000)));
         long.git_path = Some("长篇.md".into());
         fixture.store.insert_memory_entry(&long)?;
+        if index == 1 { middle = Some(long); }
     }
     assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.written, 3);
     assert!(page("长篇.md")?.is_some_and(|text| text.len() <= 33 * 1024));
     assert!(page("长篇-2.md")?.is_some_and(|text| text.contains("2长")));
+    // So does a note that outgrows its page when it is corrected.
+    let mut middle = middle.context("the second long note")?;
+    let mut longer = MemoryEntry::new(agent, format!("改{}", "长".repeat(6000)));
+    longer.supersedes = Some(middle.entry_id);
+    middle.superseded_by = Some(longer.entry_id);
+    fixture.store.insert_memory_entry(&longer)?;
+    fixture.store.insert_memory_entry(&middle)?;
+    assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.failed, 0);
+    assert!(page("长篇.md")?.is_some_and(|text| text.contains("0长") && !text.contains("1长")));
+    assert!(page("长篇-3.md")?.is_some_and(|text| text.contains("改长")));
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }
