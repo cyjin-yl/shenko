@@ -388,10 +388,13 @@ mod tests {
         let page = format!(
             "---\ndocument_id: x\n---\n\n# 小明\n\n第一次见面在群里。\n\n## 2026-12-30 10:00 <!-- {id} -->\n\n他养了一只橘猫，叫年糕。\n\n```\n# 不是标题\n```\n\n## 工作\n\n在做 shenko 的浏览器插件。\n"
         );
-        let sections = split_page("people/小明.md", &page, |_| None);
+        let sections = split_page("people/小明.md", &page, |_| Some("他养了一只橘猫，叫年糕。".into()));
         assert_eq!(sections.iter().map(|one| one.heading.as_str()).collect::<Vec<_>>(), ["小明", "2026-12-30 10:00", "工作"]);
         assert_eq!(sections[1].entry_id, Some(id));
         assert!(sections[1].text.contains("# 不是标题"));
+
+        // An id that is no note of this subject says nothing.
+        assert_eq!(split_page("people/小明.md", &page, |_| None)[1].entry_id, None);
 
         // A heading inside the note is the note's; one after it is the page's.
         let page = format!("## 2026-12-30 10:00 <!-- {id} -->\n\n# 计划\n\n去海边。\n\n## 后来\n\n下雨了。\n");
