@@ -35,8 +35,9 @@ pub(super) enum Round {
 
 impl Round {
     pub(super) fn of(output: &ParsedOutput, events: &[InboxEvent]) -> Self {
-        // The web conversation is answered in the visible text itself.
-        let answered = !output.text.trim().is_empty() && events.iter().any(|event| event.source == "web_ui");
+        // The web conversation is answered in the visible text itself, also in
+        // a later round that only brought the result of a tool.
+        let answered = !output.text.trim().is_empty() && !output.direct_input_ids.is_empty();
         if answered || !only_waited(output) { Self::Acted }
         else if events.is_empty() { Self::Waited }
         else { Self::ReadAndWaited }
