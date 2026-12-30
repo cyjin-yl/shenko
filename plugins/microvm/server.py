@@ -34,8 +34,9 @@ SHOWN_CHARS = 60_000
 COPY_BYTES = 256 << 20
 WORKSPACE = "/workspace"
 ISOLATION = (
-    "A VM has its own files. Your home, SSH keys, gh and mail logins are not in it. A login you create or copy there "
-    f"can be read by everything that runs in the VM, and a snapshot keeps it when it is below {WORKSPACE}."
+    "A VM has its own files. Your home, SSH keys, gh and mail logins are not in it. Use them outside and copy_in only "
+    "the result, such as a cloned folder. A login you create or copy there can be read by everything that runs in the "
+    f"VM, and a snapshot keeps it when it is below {WORKSPACE}."
 )
 SHARED = "/home/vm-shared"
 
