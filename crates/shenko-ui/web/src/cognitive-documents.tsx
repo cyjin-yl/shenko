@@ -1,0 +1,183 @@
+import * as React from "react";
+import { text as t } from "./messages";
+import { Button, ScrollBox } from "./ui-kit";
+import { Markdown } from "./markdown";
+import { Icon } from "./icons";
+
+interface Version {
+  document_id: string;
+  path: string;
+  revision: number;
+  retired: boolean;
+  created_at: number;
+  git_commit: string;
+  operation_id: string;
+  summary: string;
+  source_refs: string[];
+  provenance: string | null;
+}
+interface Entry extends Version {
+  title: string;
+  excerpt?: { preview: string; truncated_before: boolean; truncated_after: boolean; match_visible: boolean };
+}
+interface Listing { entries: Entry[]; truncated: boolean; total?: number; tree_revision?: number }
+type ReadResults = {
+  tree: Listing;
+  search: Listing;
+  revisions: { revisions: Version[] };
+  read: { document: Entry & { body: string } };
+  diff: { diff: string };
+};
+
+export async function fetchDocuments<K extends keyof ReadResults>(kind: K, params: string, signal?: AbortSignal): Promise<ReadResults[K]> {
+  const suffix = kind === "tree" ? "" : `/${kind}`;
+  const response = await fetch(`/api/memory/documents${suffix}?${params}`, { cache: "no-store", signal });
+  if (!response.ok) throw new Error(t("documents.failed", { status: String(response.status) }));
+  const result = await response.json();
+  if (result?.available === false) throw new Error(t("documents.unavailable"));
+  const valid = kind === "diff" ? typeof result?.diff === "string"
+    : kind === "read" ? typeof result?.document?.body === "string" && Array.isArray(result.document.source_refs)
+    : kind === "revisions" ? Array.isArray(result?.revisions)
+    : Array.isArray(result?.entries) && typeof result.truncated === "boolean";
+  if (result?.available !== true || !valid) throw new Error(t("files.invalidResponse"));
+  return result;
+}
+
+// A response is visible only for its own selection, even before effect cleanup.
+function useRead<K extends keyof ReadResults>(kind: K, params: string | null, refresh = 0): { data?: ReadResults[K]; error?: string } {
+  const key = `${kind}:${refresh}:${params}`;
+  const [result, setResult] = React.useState<{ key: string; data?: ReadResults[K]; error?: string }>();
+  React.useEffect(() => {
+    if (params === null) return;
+    const controller = new AbortController();
+    fetchDocuments(kind, params, controller.signal).then(data => {
+      if (!controller.signal.aborted) setResult({ key, data });
+    }).catch(error => {
+      if (!controller.signal.aborted) setResult({ key, error: String(error.message ?? error) });
+    });
+    return () => controller.abort();
+  }, [kind, params, key]);
+  return result?.key === key ? result : {};
+}
+
+export function highlight(preview: string, query: string) {
+  // SQLite LIKE folds ASCII only. Keep Unicode offsets intact, including emoji.
+  const fold = (s: string) => s.replace(/[A-Z]/g, c => c.toLowerCase());
+  const at = query ? fold(preview).indexOf(fold(query)) : -1;
+  if (at < 0) return [preview, "", ""];
+  return [preview.slice(0, at), preview.slice(at, at + query.length), preview.slice(at + query.length)];
+}
+
+export function directory(entries: Entry[], prefix: string) {
+  const folders = new Set<string>();
+  const files: Entry[] = [];
+  for (const entry of entries) {
+    if (!entry.path.startsWith(prefix)) continue;
+    const rest = entry.path.slice(prefix.length);
+    const slash = rest.indexOf("/");
+    if (slash < 0) files.push(entry);
+    else folders.add(rest.slice(0, slash + 1));
+  }
+  return { folders: [...folders], files };
+}
+
+function DocumentList({ entries, prefix = "", query, selected, choose }: {
+  entries: Entry[]; prefix?: string; query: string; selected?: string; choose: (entry: Entry) => void;
+}) {
+  const { folders, files } = query ? { folders: [], files: entries } : directory(entries, prefix);
+  return <>
+    {folders.map(folder => <details key={folder} className="cog-folder">
+      <summary><Icon name="folder" size={14} /> {folder}</summary>
+      <DocumentList entries={entries} prefix={prefix + folder} query={query} selected={selected} choose={choose} />
+    </details>)}
+    {files.map(entry => {
+      const excerpt = entry.excerpt;
+      const [before, match, after] = highlight(excerpt?.preview ?? "", excerpt?.match_visible ? query : "");
+      return <button type="button" key={entry.document_id} className="cog-entry" aria-pressed={selected === entry.document_id} onClick={() => choose(entry)}>
+        <span><Icon name="file" size={14} /> {query ? entry.path : entry.path.slice(prefix.length)}</span>
+        <small>r{entry.revision} {entry.retired && t("documents.retired")}</small>
+        {excerpt && <span className="cog-preview">{excerpt.truncated_before && "…"}{before}{match && <mark>{match}</mark>}{after}{excerpt.truncated_after && "…"}</span>}
+      </button>;
+    })}
+  </>;
+}
+
+function RevisionPicker({ versions, value, change, label }: {
+  versions: Version[]; value: number; change: (n: number) => void; label: string;
+}) {
+  return <label>{label} <select value={value} onChange={event => change(Number(event.currentTarget.value))}>
+    {versions.map(v => <option key={v.revision} value={v.revision}>r{v.revision} · {new Date(v.created_at).toLocaleDateString()} · {v.summary}</option>)}
+  </select></label>;
+}
+
+function Reader({ entry, close }: { entry: Entry; close: () => void }) {
+  const [to, setTo] = React.useState(entry.revision);
+  const [from, setFrom] = React.useState<number>();
+  const [mode, setMode] = React.useState<"markdown" | "raw" | "diff">("markdown");
+  const id = new URLSearchParams({ document_id: entry.document_id }).toString();
+  const history = useRead("revisions", id);
+  const versions = history.data?.revisions ?? [];
+  const base = from ?? versions.findLast(v => v.revision < to)?.revision ?? versions[0]?.revision;
+  const read = useRead("read", `${id}&revision=${to}`);
+  const delta = useRead("diff", mode === "diff" && base != null ? `${id}&from=${base}&to=${to}` : null);
+  const doc = read.data?.document;
+  return <section className="cog-reader">
+    <header className="cog-tools">
+      <Button size="sm" variant="ghost" onClick={close}>{t("documents.back")}</Button>
+      {versions.length > 0 && <RevisionPicker versions={versions} value={to} change={setTo} label={t("documents.revision")} />}
+      {mode === "diff" && base != null && <RevisionPicker versions={versions} value={base} change={setFrom} label={t("documents.compareFrom")} />}
+      {(["markdown", "raw", "diff"] as const).map(view => <Button key={view} size="sm" variant="ghost" disabled={mode === view || (view === "diff" && versions.length < 2)} onClick={() => setMode(view)}>{t(`documents.${view}`)}</Button>)}
+    </header>
+    <ScrollBox key={`${mode}:${base}:${to}`} className="cog-scroll" viewportClassName="cog-page">
+      {history.error && <p role="alert">{history.error}</p>}
+      {read.error ? <p role="alert">{read.error}</p> : !doc ? t("common.loading") : <>
+        <h2>{doc.path}</h2>
+        <div className="cog-badges">
+          <span>r{doc.revision} · {new Date(doc.created_at).toLocaleString()}</span>
+          {(entry.retired || doc.retired) && <span>{t("documents.retired")}</span>}
+          <span title={doc.git_commit}>{doc.git_commit.slice(0, 12)}</span>
+          <span title={doc.operation_id}>{doc.summary}</span>
+          {doc.provenance && <span>{doc.provenance}</span>}
+          {doc.source_refs.map((ref, i) => /^https?:\/\//i.test(ref)
+            ? <a key={i} href={ref} target="_blank" rel="noreferrer noopener">{ref}</a>
+            : <span key={i}>{t("memory.source", { source: ref })}</span>)}
+        </div>
+        {mode === "markdown" ? <Markdown text={doc.body} /> : mode === "raw" ? <pre>{doc.body}</pre>
+          : delta.error ? <p role="alert">{delta.error}</p> : !delta.data ? t("common.loading")
+          : <pre className="cog-diff">{delta.data.diff || t("documents.identical")}</pre>}
+      </>}
+    </ScrollBox>
+  </section>;
+}
+
+export function CognitiveDocuments() {
+  const [retired, setRetired] = React.useState(false);
+  const [input, setInput] = React.useState("");
+  const [query, setQuery] = React.useState("");
+  const [selected, select] = React.useState<Entry>();
+  const [refresh, reload] = React.useReducer(n => n + 1, 0);
+  const listing = useRead(query ? "search" : "tree", new URLSearchParams({ q: query, include_retired: String(retired), limit: "200" }).toString(), refresh);
+  const { data, error } = listing;
+  return <section className="files-main cog-main" aria-label={t("documents.title")}>
+    <div className="cog-tools">
+      <strong><Icon name="lock" size={13} /> {t("documents.title")} · {t("files.mode.ro")}</strong>
+      <form role="search" onSubmit={event => { event.preventDefault(); select(undefined); setQuery(input.trim()); reload(); }}>
+        <input className="inspector-search" type="search" aria-label={t("documents.search")} placeholder={t("documents.search")} value={input}
+          onChange={event => { setInput(event.currentTarget.value); if (!event.currentTarget.value) { setQuery(""); select(undefined); } }} />
+        <button className="files-crumb" type="submit" aria-label={t("documents.search")}><Icon name="search" size={15} /></button>
+      </form>
+      <label><input type="checkbox" checked={retired} onChange={event => { setRetired(event.currentTarget.checked); select(undefined); }} /> {t("documents.includeRetired")}</label>
+      <Button size="sm" variant="ghost" onClick={() => { select(undefined); reload(); }}>{t("endpoint.refresh")}</Button>
+    </div>
+    {error ? <p role="alert">{error}</p> : !data ? <p>{t("common.loading")}</p> : <>
+      {data.truncated && <p className="cog-notice" role="status">{t("files.truncated")} {data.total != null && `${data.entries.length} / ${data.total}`}</p>}
+      <div className="cog-browser" data-reading={Boolean(selected)}>
+        <ScrollBox className="cog-scroll cog-list" viewportClassName="cog-directory">
+          {query && <p>{t("documents.results", { query })}</p>}
+          {data.entries.length === 0 ? <p>{t("common.empty")}</p> : <DocumentList entries={data.entries} query={query} selected={selected?.document_id} choose={select} />}
+        </ScrollBox>
+        {selected ? <Reader key={selected.document_id} entry={selected} close={() => select(undefined)} /> : <p className="cog-placeholder">{t("documents.choose")}</p>}
+      </div>
+    </>}
+  </section>;
+}

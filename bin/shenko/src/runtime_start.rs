@@ -305,7 +305,7 @@ pub(crate) async fn start(
                 agent_id,
                 Arc::clone(&store),
                 Some(memory_knowledge),
-                Some(memory_documents),
+                Some(Arc::clone(&memory_documents)),
             ),
         )
         .await?;
@@ -492,6 +492,13 @@ pub(crate) async fn start(
     // Namespaces register their handlers on this service; without a
     // handler a namespace is not advertised.
     let config_service = Arc::clone(&installed.config_service);
+
+    config_service.register_cognitive_documents(Arc::new(
+        crate::cognitive_documents::StoreGitCognitiveDocumentViewProvider {
+            documents: memory_documents,
+            store: store.read_view(),
+        },
+    ));
 
     // 7. Start WebUI
     let ui = shenko_ui::server::UiServer::new(port)
