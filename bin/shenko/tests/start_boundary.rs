@@ -488,7 +488,7 @@ fn fenced_dispatcher_park_reopens_the_same_process() -> Result<()> {
     let mut observer = Observer::new(&root)?;
     let port = TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
     let mut runtime = start(&root, &data, port, None, observer.address, "park")?;
-    let identity = ready(&mut runtime, port)?;
+    let identity = ready(&mut runtime, port).with_context(|| runtime_log(&root, "park"))?;
     observer.requests.recv_timeout(Duration::from_secs(90))?;
     let agent = identity["subject_id"].as_str().context("subject")?.parse()?;
     let store = shenko_store::Store::open(data.join("shenko.db"), data.join("cas"))?;
