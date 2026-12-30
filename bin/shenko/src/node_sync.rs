@@ -208,7 +208,7 @@ pub fn open_node(data_dir: &Path, store: &Store) -> Result<Node> {
 /// The subject identity this installation's durable facts currently bind, if
 /// exactly one local subject exists. The binding is projected from committed
 /// genesis/head facts; nothing writes it directly.
-fn bound_subject_identity(store: &Store) -> Result<Option<shenko_node::Identity>> {
+pub(crate) fn bound_subject_identity(store: &Store) -> Result<Option<shenko_node::Identity>> {
     Ok(store
         .installation_binding()?
         .subject

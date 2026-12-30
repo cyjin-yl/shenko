@@ -3056,6 +3056,11 @@ fn prepare_context_inner(
         &shenko_context_policy::contribution::scope_wide(scope_id),
         hook_contributions,
     )?;
+    let raw_boundary_notices = state.store.boundary_notices(scope_id, state.step.step_no)?;
+    let boundary_notices = format_bounded_boundary_notices(
+        &raw_boundary_notices,
+        caps.as_ref().map(|c| c.max_context),
+    );
     let mut contribution_estimate = 0;
     let (contribution_material, contributions, contribution_omissions, contribution_tokens) =
         match collected {
@@ -3105,6 +3110,10 @@ fn prepare_context_inner(
         }
         if let Some(text) = &contribution_material {
             payload.messages.push(InferenceMessage::text("user", text.clone()));
+            payload_layout.contribution_message_count += 1;
+        }
+        for notice in &boundary_notices {
+            payload.messages.push(InferenceMessage::text("user", notice.clone()));
             payload_layout.contribution_message_count += 1;
         }
         let declared = u32::try_from(contribution_tokens).unwrap_or(u32::MAX);
@@ -3273,6 +3282,173 @@ fn fold_runtime_error_facts(projection: Vec<Projected>) -> Vec<Projected> {
     }
     flush(&mut folded, &mut errors);
     folded
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+fn compact_boundary_notice_value(raw: &str, reason_chars: usize, max_unknown: usize) -> serde_json::Value {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return serde_json::json!({
+            "raw_preview": truncate_chars(raw, reason_chars.max(48)),
+            "omitted_for_budget": true,
+        });
+    };
+    let maint = value.get("owner_maintenance");
+    let committed = value.get("committed");
+    let operator_uid = maint.and_then(|m| m.get("operator_uid")).cloned();
+    let operation_id = maint.and_then(|m| m.get("operation_id")).cloned();
+    let path = maint.and_then(|m| m.get("path")).cloned();
+    let reason = maint
+        .and_then(|m| m.get("reason"))
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_chars(s, reason_chars));
+    let old_version = maint.and_then(|m| m.get("old_version")).cloned();
+    let new_version = committed
+        .and_then(|c| c.get("tree_revision"))
+        .or_else(|| value.get("tree_revision"))
+        .cloned();
+    let outcome = value
+        .get("outcome")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if committed.is_some_and(|c| !c.is_null()) {
+                "committed".to_owned()
+            } else {
+                "failed".to_owned()
+            }
+        });
+    let failure_reason = value
+        .get("failure_reason")
+        .and_then(|v| v.as_str())
+        .map(|s| truncate_chars(s, reason_chars));
+    let (unknown_preview, unknown_total) = match maint.and_then(|m| m.get("unknown_effects")).and_then(|v| v.as_array()) {
+        Some(items) => (
+            items.iter().take(max_unknown).cloned().collect::<Vec<_>>(),
+            items.len(),
+        ),
+        None => (Vec::new(), 0),
+    };
+    let diff_digest = maint
+        .and_then(|m| m.get("diff_ref"))
+        .and_then(|d| d.get("digest"))
+        .cloned();
+    let diff_object_path = maint.and_then(|m| m.get("diff_object_path")).cloned();
+    let diff_ref = maint.and_then(|m| m.get("diff_ref")).cloned();
+    let mut obj = serde_json::json!({
+        "operation_id": operation_id,
+        "operator_uid": operator_uid,
+        "subject_authored": false,
+        "path": path,
+        "reason": reason,
+        "old_version": old_version,
+        "version": new_version,
+        "outcome": outcome,
+        "unknown_effects": unknown_preview,
+        "unknown_effects_total": unknown_total,
+    });
+    if let Some(reason_err) = failure_reason {
+        obj["failure_reason"] = serde_json::json!(reason_err);
+    }
+    if let Some(ref_val) = diff_ref {
+        obj["diff_ref"] = ref_val;
+    } else if let Some(digest) = diff_digest {
+        obj["diff_digest"] = digest;
+    }
+    if let Some(object_path) = diff_object_path {
+        obj["diff_object_path"] = object_path;
+    }
+    obj
+}
+
+/// Enforce an explicit total token budget across all owner-maintenance boundary
+/// notices placed in the first-request uncompressible section so large documents
+/// or repeated maintenance operations on the same step never exhaust small model
+/// windows while preserving operator, reason, version, outcome, unresolved
+/// effects, and exact CAS diff references.
+fn format_bounded_boundary_notices(raw_notices: &[String], max_context: Option<u32>) -> Vec<String> {
+    if raw_notices.is_empty() {
+        return Vec::new();
+    }
+    let total_budget: u32 = max_context
+        .map(|limit| (limit / 5).clamp(160, 1536))
+        .unwrap_or(1536);
+    let raw_tokens: u32 = raw_notices.iter().map(|n| estimate_tokens(n)).sum();
+    if raw_tokens <= total_budget {
+        return raw_notices.to_vec();
+    }
+    for (reason_chars, max_unknown, full_diff_ref) in [
+        (240usize, 8usize, true),
+        (96, 4, true),
+        (48, 2, false),
+        (24, 1, false),
+    ] {
+        let items: Vec<serde_json::Value> = raw_notices
+            .iter()
+            .map(|raw| {
+                let mut item = compact_boundary_notice_value(raw, reason_chars, max_unknown);
+                if !full_diff_ref
+                    && let Some(map) = item.as_object_mut()
+                    && let Some(digest) = map
+                        .remove("diff_ref")
+                        .and_then(|v| v.get("digest").cloned())
+                {
+                    map.insert("diff_digest".into(), digest);
+                }
+                item
+            })
+            .collect();
+        let combined = serde_json::json!({
+            "owner_maintenance_notices": items,
+            "total_notices": raw_notices.len(),
+            "truncated_for_budget": true,
+        })
+        .to_string();
+        if estimate_tokens(&combined) <= total_budget {
+            return vec![combined];
+        }
+    }
+    // Extreme multi-notice fallback: retain as many compact head+tail entries as fit
+    // and list the exact count so the prompt strictly respects total_budget.
+    let mut kept = Vec::new();
+    for raw in raw_notices {
+        let mut entry = compact_boundary_notice_value(raw, 20, 1);
+        if let Some(map) = entry.as_object_mut()
+            && let Some(digest) = map
+                .remove("diff_ref")
+                .and_then(|v| v.get("digest").cloned())
+        {
+            map.insert("diff_digest".into(), digest);
+        }
+        kept.push(entry);
+        let probe = serde_json::json!({
+            "owner_maintenance_notices": kept,
+            "total_notices": raw_notices.len(),
+            "omitted_notices": raw_notices.len().saturating_sub(kept.len()),
+            "truncated_for_budget": true,
+        })
+        .to_string();
+        if estimate_tokens(&probe) > total_budget {
+            kept.pop();
+            break;
+        }
+    }
+    let summary = serde_json::json!({
+        "owner_maintenance_notices": kept,
+        "total_notices": raw_notices.len(),
+        "omitted_notices": raw_notices.len().saturating_sub(kept.len()),
+        "truncated_for_budget": true,
+    })
+    .to_string();
+    vec![summary]
 }
 
 #[cfg(test)]
