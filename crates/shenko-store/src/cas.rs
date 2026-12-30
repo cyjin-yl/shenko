@@ -206,10 +206,7 @@ impl PendingObjectGraph<'_> {
     /// always has its bytes on disk.
     fn link_staged(&mut self) -> io::Result<()> {
         let staged = std::mem::take(&mut self.staged);
-        std::thread::scope(|scope| {
-            let syncs: Vec<_> = staged.values().map(|object| scope.spawn(|| object.output.sync_all())).collect();
-            syncs.into_iter().try_for_each(|sync| sync.join().map_err(|_| io::Error::other("CAS sync worker failed"))?)
-        })?;
+        sync_together(&staged.values().map(|object| &object.output).collect::<Vec<_>>(), std::thread::Builder::new)?;
         for (digest, object) in staged {
             self.cas.link_temporary(&object.temporary, &object.path, &digest, object.bytes)?;
             note_directories(&mut self.directories, &self.cas.base, &object.path);
@@ -239,6 +236,25 @@ impl PendingObjectGraph<'_> {
         }
         Ok(())
     }
+}
+
+/// Sync every file, each on a thread of its own as far as the system has
+/// threads to give; this one syncs the rest. Returns after all have ended.
+fn sync_together(files: &[&fs::File], worker: impl Fn() -> std::thread::Builder) -> io::Result<()> {
+    std::thread::scope(|scope| {
+        let mut syncs = Vec::with_capacity(files.len());
+        let mut rest = files;
+        while let [file, others @ ..] = rest {
+            // The last one needs no other thread.
+            if others.is_empty() { break; }
+            let Ok(sync) = worker().spawn_scoped(scope, || file.sync_all()) else { break };
+            syncs.push(sync);
+            rest = others;
+        }
+        let own = rest.iter().try_for_each(|file| file.sync_all());
+        syncs.into_iter().map(|sync| sync.join().unwrap_or_else(|_| Err(io::Error::other("CAS sync worker failed"))))
+            .fold(own, io::Result::and)
+    })
 }
 
 /// Every directory from an object up to the base of its store.
@@ -2014,6 +2030,26 @@ mod tests {
         let mut found = HashSet::new();
         cas.digest_matches(&parent.digest, &DigestSearch::new([&child.digest, &parent.digest]), &mut found)?;
         assert_eq!(found, HashSet::from([child.digest]));
+        Ok(())
+    }
+
+    #[test]
+    fn objects_are_synced_without_threads_and_a_failed_sync_is_returned() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let good = fs::File::create(directory.path().join("object"))?;
+        // No address space holds this stack: every thread is refused.
+        let refused = || std::thread::Builder::new().stack_size(1 << 60);
+        assert!(refused().spawn(|| ()).is_err());
+        sync_together(&[&good, &good, &good], refused)?;
+        #[cfg(target_os = "linux")]
+        {
+            // procfs does not support fsync.
+            let bad = fs::File::open("/proc/self/status")?;
+            for worker in [std::thread::Builder::new as fn() -> _, refused] {
+                assert!(sync_together(&[&good, &bad, &good], worker).is_err());
+                assert!(sync_together(&[&good, &good, &bad], worker).is_err());
+            }
+        }
         Ok(())
     }
 

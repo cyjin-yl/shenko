@@ -2442,44 +2442,31 @@ pub(crate) fn recent_reply_in_chat_hint_on(
         }
     }
     for (kind, chat_id) in chats {
-        // Both walks go back from the last row written and end at the first
-        // one that is too old: this runs while a step commits, so it must not
-        // read a subject's whole past.
-        let mut found: Option<(String, i64, bool)> = None;
-        let mut intents = tx.prepare_cached(
-            "SELECT s.created_at,
-                    MAX(0, CAST((julianday('now') - julianday(s.created_at)) * 1440 AS INTEGER)),
-                    si.kind='publication' AND si.step_id<>?2 AND json_extract(si.payload,'$.target.id')=?3
-                        AND json_extract(si.payload,'$.target.kind')=?4,
-                    si.payload
-             FROM subject_intents si CROSS JOIN subject_steps s ON s.step_id=si.step_id
-             WHERE si.agent_id=?1 ORDER BY si.rowid DESC",
-        ).map_err(storage_error)?;
-        let mut rows = intents.query(params![agent_id.to_string(), current_step_id.to_string(), chat_id, kind])
+        // This runs while a step commits. Every range is one of time, so that
+        // it does not read a subject's whole past.
+        let found: Option<(String, i64, bool)> = tx
+            .prepare_cached(
+                "SELECT si.payload,
+                        MAX(0, CAST((julianday('now') - julianday(s.created_at)) * 1440 AS INTEGER)),
+                        EXISTS(SELECT 1 FROM inbox_events i INDEXED BY inbox_conversation_time
+                            WHERE i.agent_id=?1 AND json_type(i.data,'$.payload.reply_target')='object'
+                            AND json_extract(i.data,'$.payload.reply_target.id')=?2
+                            AND COALESCE(json_extract(i.data,'$.payload.actor.own_account'),0) != 1
+                            AND julianday(i.created_at) > julianday(s.created_at))
+                 FROM subject_steps s INDEXED BY subject_steps_started
+                 CROSS JOIN subject_intents si INDEXED BY subject_intents_replies ON s.step_id=si.step_id
+                 WHERE si.agent_id=?1 AND si.kind='publication'
+                   AND json_extract(si.payload,'$.target.id')=?2
+                   AND json_extract(si.payload,'$.target.kind')=?3
+                   AND si.step_id<>?4
+                   AND julianday(s.created_at) >= julianday('now','-10 minutes')
+                 ORDER BY si.created_seq DESC LIMIT 1",
+            )
+            .map_err(storage_error)?
+            .query_row(params![agent_id.to_string(), chat_id, kind, current_step_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()
             .map_err(storage_error)?;
-        while let Some(row) = rows.next().map_err(storage_error)? {
-            let minutes_ago: i64 = row.get(1).map_err(storage_error)?;
-            if minutes_ago >= 10 { break; }
-            if !row.get::<_, Option<bool>>(2).map_err(storage_error)?.unwrap_or(false) { continue; }
-            let replied_at: String = row.get(0).map_err(storage_error)?;
-            let mut arrivals = tx.prepare_cached(
-                "SELECT julianday(created_at) > julianday(?2),
-                        json_extract(data,'$.payload.reply_target.id')=?3
-                            AND COALESCE(json_extract(data,'$.payload.actor.own_account'),0) != 1
-                 FROM inbox_events INDEXED BY idx_channel_inbox_arrivals
-                 WHERE agent_id=?1 AND kind IN ('message','media_priority')
-                   AND json_type(data,'$.payload.reply_target')='object' ORDER BY rowid DESC",
-            ).map_err(storage_error)?;
-            let mut inbound = arrivals.query(params![agent_id.to_string(), replied_at, chat_id]).map_err(storage_error)?;
-            let mut newer = false;
-            while let Some(row) = inbound.next().map_err(storage_error)? {
-                if !row.get::<_, bool>(0).map_err(storage_error)? { break; }
-                newer = row.get::<_, Option<bool>>(1).map_err(storage_error)?.unwrap_or(false);
-                if newer { break; }
-            }
-            found = Some((row.get(3).map_err(storage_error)?, minutes_ago, newer));
-            break;
-        }
         if let Some((payload, minutes_ago, has_newer_inbound)) = found
             && !has_newer_inbound
         {
@@ -2624,12 +2611,21 @@ mod pending_page_plan {
             assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[shenko_types::ids::EntityId::new(), shenko_types::ids::EntityId::nil()]).unwrap().is_none());
             tx.commit().unwrap();
         }
-        // The walk ends at the first step that is too old, even if a row before it would match.
+        // Rows are not always written in the order of their times: a late
+        // publication of an old step does not hide the reply, and an old
+        // message copied in last does not hide a newer one.
         {
             let tx = conn.transaction().unwrap();
             tx.execute_batch("INSERT INTO subject_steps(step_id,branch_id,step_no,state,data,updated_commit_seq,created_at) VALUES('old','b',2,'committed','{}',1,datetime('now','-11 minutes'));
-                INSERT INTO subject_intents(rowid,intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,created_seq,updated_seq)
-                    SELECT rowid+1,'old','old',agent_id,'memory',contract,'{}',decision_ref,state,11,11 FROM subject_intents;").unwrap();
+                INSERT INTO subject_intents(intent_id,step_id,agent_id,kind,contract,payload,decision_ref,state,created_seq,updated_seq)
+                    SELECT 'late','old',agent_id,kind,contract,json_set(payload,'$.target.id','9002'),decision_ref,state,11,11 FROM subject_intents;").unwrap();
+            assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[e1]).unwrap().is_some());
+            for (id, chat, at) in [("new", "9001", "now"), ("copied", "9002", "-12 minutes")] {
+                tx.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at)
+                    SELECT ?1,agent_id,kind,source,0,json_set(data,'$.payload.reply_target.id',?2),
+                        CASE ?3 WHEN 'now' THEN datetime('now') ELSE datetime('now',?3) END FROM inbox_events WHERE event_id=?4",
+                    rusqlite::params![id, chat, at, e1.to_string()]).unwrap();
+            }
             assert!(recent_reply_in_chat_hint_on(&tx, agent, shenko_types::ids::EntityId::new(), &[e1]).unwrap().is_none());
         }
         // A newer non-own inbound in the same chat suppresses the hint.
