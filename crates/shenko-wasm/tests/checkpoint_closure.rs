@@ -409,3 +409,65 @@ fn head_journal_and_ownership_are_strict() -> Result<()> {
     fs::remove_dir_all(&root).ok();
     Ok(())
 }
+
+/// A start must not read a large home again. Whatever really changed is still
+/// recorded, including two directories that swapped names: their files keep
+/// their size and change time.
+#[cfg(unix)]
+#[test]
+fn unchanged_files_are_not_read_again_and_swapped_directories_are() -> Result<()> {
+    let root = temp_dir("seen");
+    let home = root.join("home");
+    fs::create_dir_all(home.join("a"))?;
+    fs::create_dir_all(home.join("b"))?;
+    fs::create_dir_all(root.join("memory"))?;
+    fs::write(home.join("a/note"), b"first")?;
+    fs::write(home.join("b/note"), b"other")?;
+    fs::write(home.join("edited"), b"before")?;
+    let settled = std::time::Duration::from_millis(300);
+    std::thread::sleep(settled * 2);
+    let cas = ContentStore::new(root.join("cas")).expect("cas");
+    let store = store_for(&cas, &root, EntityId::new()).settled_after(settled);
+    let first = store.capture("first")?;
+    let entries = |manifest: &shenko_wasm::checkpoint::CheckpointManifest| manifest.mounts[HOME_GUEST_PATH].entries.clone();
+    let before = entries(&first.manifest);
+
+    // Only a capture that opens the file would notice the missing copy.
+    let copy = cas.verified_object_path(&shenko_types::object::ObjectRef {
+        digest: before["a/note"].digest.clone(), bytes: 5, media_type: String::new(),
+        store_namespace: String::new(), locator: String::new(),
+        codec: shenko_types::object::SchemaRef { name: String::new(), major: 1, digest: before["a/note"].digest.clone() },
+    })?;
+    fs::remove_file(&copy)?;
+    let second = store.capture("second")?;
+    ensure!(!second.published && second.objects_sealed == 0, "an unchanged file was read again");
+    // What a new checkpoint stands on is there, also for files it did not read.
+    fs::write(home.join("edited"), b"middle")?;
+    let repaired = store.capture("repaired")?;
+    ensure!(repaired.published && copy.exists(), "the missing copy was not made again");
+    store.verify(&repaired.manifest)?;
+
+    fs::write(home.join("edited"), b"after!")?;
+    fs::rename(home.join("a"), home.join("c"))?;
+    fs::rename(home.join("b"), home.join("a"))?;
+    fs::rename(home.join("c"), home.join("b"))?;
+    let third = store.capture("third")?;
+    let after = entries(&third.manifest);
+    ensure!(third.published && after["edited"].digest != before["edited"].digest, "an edit was missed");
+    ensure!(after["a/note"].digest == before["b/note"].digest && after["b/note"].digest == before["a/note"].digest,
+        "swapped directories kept the old contents");
+
+    // The live file is the only copy of its bytes now. A restore that removes
+    // it stores them first.
+    fs::rename(home.join("b"), root.join("aside"))?;
+    let without = store.capture("without")?;
+    fs::rename(root.join("aside"), home.join("b"))?;
+    std::thread::sleep(settled * 2);
+    let with = store.capture("with")?;
+    fs::remove_file(&copy)?;
+    store.restore(&without.manifest, "older")?;
+    ensure!(!home.join("b/note").exists());
+    store.verify(&with.manifest)?;
+    fs::remove_dir_all(&root)?;
+    Ok(())
+}

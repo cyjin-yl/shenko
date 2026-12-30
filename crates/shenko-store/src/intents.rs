@@ -125,7 +125,54 @@ fn validate_memory_metadata(intent: &MemoryIntent) -> Result<(), ShenkoError> {
             "memory sources allow at most 16 non-empty 512-byte references",
         ));
     }
+    if intent.page.as_deref().is_some_and(|page| crate::memory_page_path(page).is_none()) {
+        return Err(ShenkoError::conflict("memory page is not a usable page name"));
+    }
     Ok(())
+}
+
+/// The event ids in one source of a note: a whole one anywhere, and the first
+/// eight digits of one where the text says that they are an event.
+fn cited_events(source: &str) -> Vec<String> {
+    let mut said = false;
+    let mut ids = Vec::new();
+    for word in source.split(|c: char| !c.is_alphanumeric() && c != '-' && c != '_').filter(|word| !word.is_empty()) {
+        let word = word.to_ascii_lowercase();
+        if word.parse::<EntityId>().is_ok()
+            || said && word.len() == 8 && word.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            ids.push(word);
+        } else {
+            said = matches!(word.as_str(), "event" | "events" | "event_id" | "event_ids" | "事件");
+        }
+    }
+    ids
+}
+
+/// The pictures of the messages that a note names by event id: the note is
+/// found again when the same picture comes.
+fn cited_pictures(tx: &Transaction<'_>, agent: &str, sources: &[String]) -> Result<Vec<String>, ShenkoError> {
+    let mut pictures = Vec::new();
+    let mut find = tx.prepare_cached(
+        "SELECT data FROM inbox_events WHERE event_id>=?1 AND event_id<?2 AND agent_id=?3 LIMIT 2",
+    ).map_err(crate::store::storage_error)?;
+    for id in sources.iter().flat_map(|source| cited_events(source)) {
+        let rows = find.query_map([id.as_str(), &format!("{id}~"), agent], |row| row.get::<_, String>(0))
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(crate::store::storage_error)?;
+        // Eight digits that fit two messages name neither.
+        let [data] = rows.as_slice() else { continue };
+        let event: serde_json::Value = serde_json::from_str(data)?;
+        for (number, picture) in crate::attached_files(&event["payload"]) {
+            if picture
+                && !pictures.iter().any(|known| known == number)
+                && !sources.iter().any(|source| source.contains(number))
+            {
+                pictures.push(number.to_owned());
+            }
+        }
+    }
+    Ok(pictures)
 }
 
 /// Validate the dedicated subject representation before changing either row.
@@ -184,12 +231,15 @@ fn subject_memory_entry(
         source: Some(if intent.sources.is_empty() {
             format!("subject-intent:{id}")
         } else {
-            intent.sources.join(",")
+            let mut sources = intent.sources.clone();
+            sources.extend(cited_pictures(tx, agent, &intent.sources)?);
+            sources.join(",")
         }), source_ref: None,
         applicability: request.applicability, confidence: request.confidence,
         record_revision: 0, created_at_ms: request.created_at_ms, updated_commit_seq: None,
         deleted: false, superseded_by: None, supersedes: request.supersedes_entry_id,
-        git_commit: None, git_path: None,
+        git_commit: None,
+        git_path: intent.page.as_deref().and_then(crate::memory_page_path),
     })
 }
 

@@ -4,9 +4,9 @@
 //! Surfaces a bounded, provenance-bearing index of:
 //! 1. Recently committed live `memory_entries` (so a `remember` written minutes
 //!    ago does not vanish into a cold warehouse across compactions);
-//! 2. Lightweight full-text/substring recall of older live `memory_entries`
-//!    matching non-trivial terms from the step's selected events (no hardcoded
-//!    domain keywords, no audience/channel/group filter — R104 compliant);
+//! 2. Older passages of memory that fit what was just said, found by the same
+//!    search as `memory.query` (no hardcoded domain keywords, no
+//!    audience/channel/group filter — R104 compliant);
 //! 3. A bounded preview of the committed `MEMORY.md` document when present
 //!    (document-memory context contract).
 //!
@@ -32,13 +32,16 @@ use shenko_kernel::hooks::{
     HOOK_SCHEMA_VERSION, HookEntry, HookHandler, HookPayload, HookPointId, HookRegistry,
     HookResult, HookSpec, STANDARD_HOOK_POINT_MAJOR,
 };
-use shenko_store::{MemoryEntry, MemoryQueryFilter, Store};
+use shenko_store::{MemoryEntry, MemoryQueryFilter, MemorySectionHit, Store};
 use shenko_types::ids::EntityId;
 use shenko_types::object::{ArtifactRef, Digest, SchemaRef, VersionRef};
 use shenko_types::plugin_runtime::{
     ContextCollectRequest, ContextContribution, ContributionKind, ContributionLifetime,
-    ContributionSlot, ContributionSource,
+    ContributionSlot, ContributionSource, EventSender,
 };
+
+/// How far down a search passages are looked at. One note can have many.
+const LOOKED_AT: usize = 64;
 
 pub const UNIT_ID: &str = "continuity.recent-memory-recall";
 pub const CONTRIBUTION_KEY: &str = "memory.recent-recall";
@@ -53,14 +56,19 @@ fn hook_id() -> EntityId {
     EntityId::derived("shenko.continuity.recent-memory-recall.hook.v1", b"context.collect")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryRecallConfig {
     /// Maximum recent live `memory_entries` listed in the recent-memory index.
     pub max_recent_entries: usize,
     /// Age window (hours) for the recent-memory index.
     pub recent_window_hours: u64,
-    /// Maximum older live `memory_entries` surfaced via lightweight query recall.
+    /// Maximum older passages surfaced because they fit what was said.
     pub max_query_hits: usize,
+    /// Maximum speakers for whom the note that is most about them is shown.
+    pub max_people: usize,
+    /// How well a passage must fit: 1 is one word in common that is in no
+    /// other passage, or a few words that are in several.
+    pub min_query_score: f64,
     /// Include a bounded preview of the committed `MEMORY.md` document if present.
     pub include_memory_index_doc: bool,
     /// Maximum characters per memory entry snippet.
@@ -77,6 +85,8 @@ impl Default for MemoryRecallConfig {
             max_recent_entries: 8,
             recent_window_hours: 24,
             max_query_hits: 4,
+            max_people: 3,
+            min_query_score: 1.0,
             include_memory_index_doc: true,
             max_snippet_chars: 180,
             max_doc_preview_chars: 600,
@@ -92,6 +102,8 @@ impl MemoryRecallConfig {
             "max_recent_entries": d.max_recent_entries,
             "recent_window_hours": d.recent_window_hours,
             "max_query_hits": d.max_query_hits,
+            "max_people": d.max_people,
+            "min_query_score": d.min_query_score,
             "include_memory_index_doc": d.include_memory_index_doc,
             "max_snippet_chars": d.max_snippet_chars,
             "max_doc_preview_chars": d.max_doc_preview_chars,
@@ -135,6 +147,13 @@ impl MemoryRecallConfig {
             max_recent_entries: usize_field("max_recent_entries", def.max_recent_entries, 32)?,
             recent_window_hours: u64_field("recent_window_hours", def.recent_window_hours, 720)?,
             max_query_hits: usize_field("max_query_hits", def.max_query_hits, 16)?,
+            max_people: usize_field("max_people", def.max_people, 16)?,
+            min_query_score: match obj.get("min_query_score") {
+                None => def.min_query_score,
+                Some(v) => v.as_f64().filter(|score| (0.0..=1_000.0).contains(score)).ok_or_else(|| {
+                    "recent-memory-recall min_query_score must be a number in 0..=1000".to_string()
+                })?,
+            },
             include_memory_index_doc: bool_field(
                 "include_memory_index_doc",
                 def.include_memory_index_doc,
@@ -160,64 +179,10 @@ struct MemoryRecallHandler {
     config: MemoryRecallConfig,
 }
 
-/// Prefer short, explicitly delimited phrases before longer unquoted spans.
-/// Delimiters express search boundaries only, never authorship.
-fn extract_query_terms(request: &ContextCollectRequest) -> Vec<String> {
-    let mut candidates = Vec::new();
-    for event in &request.selected_events {
-        // Strip leading `[header] ` prefix added by `staged_message_text` so
-        // sender nicknames / bracket metadata do not dominate query terms.
-        let body = event
-            .text_preview
-            .strip_prefix('[')
-            .unwrap_or_default()
-            .split_once("] ")
-            .map_or(event.text_preview.as_str(), |(_, rest)| rest);
-        for (open, close) in [('「', '」'), ('『', '』'), ('“', '”'), ('‘', '’'), ('"', '"')] {
-            let mut rest = body;
-            while let Some((_, tail)) = rest.split_once(open)
-                && let Some((phrase, after)) = tail.split_once(close)
-            {
-                let phrase = phrase.trim();
-                let len = phrase.chars().count();
-                if (2..=32).contains(&len) {
-                    candidates.push((false, std::cmp::Reverse(len), phrase));
-                }
-                rest = after;
-            }
-        }
-        for raw in body.split(|c: char| {
-            c.is_whitespace()
-                || c.is_ascii_punctuation()
-                || matches!(
-                    c,
-                    '，' | '。' | '？' | '！' | '：' | '；' | '、' | '（' | '）' | '【' | '】'
-                        | '“' | '”' | '‘' | '’' | '《' | '》' | '·' | '—' | '…'
-                        | '「' | '」' | '『' | '』'
-                )
-        }) {
-            let token = raw.trim();
-            let len = token.chars().count();
-            if (2..=32).contains(&len) {
-                candidates.push((true, std::cmp::Reverse(len), token));
-            }
-        }
-    }
-    candidates.sort_unstable();
-    let mut seen = BTreeSet::new();
-    candidates.into_iter()
-        .filter(|(_, _, term)| seen.insert(*term))
-        .take(3)
-        .map(|(unquoted, _, term)| {
-            // Store splits bare whitespace into independently ranked terms.
-            // Only its double-quoted form preserves a multiword phrase.
-            if !unquoted && term.contains(char::is_whitespace) {
-                format!("\"{term}\"")
-            } else {
-                term.to_owned()
-            }
-        })
-        .collect()
+/// What was said, without the leading `[header] ` that `staged_message_text`
+/// puts before it.
+fn message_body(preview: &str) -> &str {
+    preview.strip_prefix('[').and_then(|rest| rest.split_once("] ")).map_or(preview, |(_, body)| body)
 }
 
 fn relative_age_label(now_ms: i64, created_at_ms: i64) -> String {
@@ -236,10 +201,10 @@ fn related_snippet(text: &str, term: &str, limit: usize) -> String {
         return bounded_excerpt(text, limit);
     }
     // bounded_excerpt 在给定长度之外追加省略号，先为它留一位。
-    let Some((start, len)) = crate::excerpt::locate_match(text, term) else {
+    let Some(std::ops::Range { start, end }) = shenko_store::find_word(text, term) else {
         return bounded_excerpt(text, limit - 1);
     };
-    let end = start + len;
+    let len = end - start;
     if end < limit {
         return bounded_excerpt(text, limit - 1);
     }
@@ -266,6 +231,13 @@ fn related_snippet(text: &str, term: &str, limit: usize) -> String {
     bounded_excerpt(&snippet, limit)
 }
 
+/// Is the whole account in `text`, not as a part of a longer one?
+fn holds_account(text: &str, account: &str) -> bool {
+    let part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    text.match_indices(account)
+        .any(|(at, _)| !part(text[..at].chars().next_back()) && !part(text[at + account.len()..].chars().next()))
+}
+
 fn format_entry_line(entry: &MemoryEntry, now_ms: i64, snippet: &str) -> String {
     let age = relative_age_label(now_ms, entry.created_at_ms);
     let scope = entry.applicability.as_deref().map(|s| bounded_excerpt(s, 56));
@@ -284,6 +256,52 @@ impl MemoryRecallHandler {
             artifact_digest: None,
             kind: ContributionKind::Reminder,
         }
+    }
+
+    /// The note that is most about a sender: one that has the account or a
+    /// name in its heading or first line, before one that only mentions it.
+    /// `sure` is false when the account could be somebody else's as well.
+    fn about(&self, agent_id: EntityId, sender: &EventSender, said: &str, sure: bool) -> anyhow::Result<Option<(MemorySectionHit, bool)>> {
+        let names: Vec<String> =
+            sender.names.iter().filter(|name| name.chars().count() > 1).map(|name| name.to_lowercase()).collect();
+        let account = sender.account.to_lowercase();
+        let filter = MemoryQueryFilter { agent_id: Some(agent_id), knowledge_kinds: &[], scopes: &[], include_retired: false };
+        // What they quote must not become the exact words to look for.
+        let query = format!("{account} {} {said}", names.join(" ")).replace(['「', '『', '“', '"'], " ");
+        let has_account = |text: &str| sure && account.len() > 4 && holds_account(text, &account);
+        let named = |text: &str| has_account(text) || names.iter().any(|name| text.contains(name));
+        let mut mentioned = None;
+        for hit in self.store.search_memory_sections(agent_id, &query, &filter, LOOKED_AT)? {
+            let text = hit.section.text.to_lowercase();
+            let page = hit.section.page.as_deref().unwrap_or_default();
+            let head = format!("{page}\n{}\n{}", hit.section.heading, text.lines().next().unwrap_or_default()).to_lowercase();
+            let by_account = has_account(&head) || has_account(&text);
+            if named(&head) {
+                return Ok(Some((hit, by_account)));
+            }
+            if mentioned.is_none() && named(&text) {
+                mentioned = Some((hit, by_account));
+            }
+        }
+        Ok(mentioned)
+    }
+
+    /// One line for a passage, around the first of `words` that is in it.
+    /// `None` when its note is listed already.
+    fn hit_line(
+        &self,
+        hit: &MemorySectionHit,
+        words: &[String],
+        now_ms: i64,
+        seen_ids: &mut BTreeSet<EntityId>,
+    ) -> anyhow::Result<Option<String>> {
+        let word = words.first().map_or(String::new(), |word| word.to_lowercase());
+        let snippet = related_snippet(&hit.section.text, &word, self.config.max_snippet_chars);
+        Ok(match hit.section.entry_id {
+            Some(id) if !seen_ids.insert(id) => None,
+            Some(id) => self.store.memory_entry(id)?.map(|entry| format_entry_line(&entry, now_ms, &snippet)),
+            None => Some(format!("- [{} · {}] {snippet}", hit.section.page.as_deref().unwrap_or_default(), hit.section.heading)),
+        })
     }
 
     fn build_recall_text(
@@ -319,30 +337,62 @@ impl MemoryRecallHandler {
             }
         }
 
-        // 2. Lightweight recall of older live entries matching current turn terms.
-        let mut recalled = Vec::new();
-        if self.config.max_query_hits > 0 && !request.selected_events.is_empty() {
-            for term in extract_query_terms(request) {
-                if recalled.len() >= self.config.max_query_hits {
-                    break;
-                }
-                let remaining = self.config.max_query_hits - recalled.len();
-                // A recent entry or an earlier term may occupy the entire
-                // first page. Reserve space before deduplicating by entry.
-                let hits = self.store.query_memory(Some(&term), &filter, remaining + seen_ids.len())?;
-                for entry in hits {
-                    if seen_ids.insert(entry.entry_id) {
-                        let snippet = related_snippet(&entry.content, &term, self.config.max_snippet_chars);
-                        recalled.push(format_entry_line(&entry, now_ms, &snippet));
-                        if recalled.len() >= self.config.max_query_hits {
-                            break;
-                        }
-                    }
+        // 2. Older passages that fit what was said, each message on its own.
+        let mut found = Vec::new();
+        let mut pictured = Vec::new();
+        if self.config.max_query_hits > 0 {
+            for event in &request.selected_events {
+                found.extend(self.store.search_memory_sections(
+                    request.agent_id, message_body(&event.text_preview), &filter, LOOKED_AT)?);
+                // A page that names this very file is about it.
+                for number in &event.attached {
+                    let number = number.rsplit(':').next().unwrap_or(number);
+                    let mut about = self.store.search_memory_sections(
+                        request.agent_id, number, &filter, self.config.max_query_hits)?;
+                    about.retain(|hit| hit.section.text.contains(number));
+                    about.iter_mut().for_each(|hit| hit.matched.clear());
+                    pictured.extend(about);
                 }
             }
         }
+        // 3. For each person who speaks, the note that is most about them.
+        let mut people: Vec<String> = Vec::new();
+        let mut asked = BTreeSet::new();
+        for event in &request.selected_events {
+            let Some(sender) = &event.sender else { continue };
+            if self.config.max_people == people.len() {
+                break;
+            }
+            if !asked.insert((&sender.domain, &sender.account)) {
+                continue;
+            }
+            // Two places have this account here: a note that says no more
+            // than the number could be about either.
+            let sure = !request.selected_events.iter().filter_map(|other| other.sender.as_ref())
+                .any(|other| other.account == sender.account && other.domain != sender.domain);
+            let Some((hit, by_account)) = self.about(request.agent_id, sender, message_body(&event.text_preview), sure)? else {
+                continue;
+            };
+            let name = sender.names.first().map_or(sender.account.as_str(), String::as_str);
+            let known = if by_account { "账号对得上" } else { "只有名字一样" };
+            if let Some(line) = self.hit_line(&hit, &sender.names, now_ms, &mut seen_ids)? {
+                people.push(format!("- {name}（{known}）{}", line.trim_start_matches('-')));
+            }
+        }
+        found.retain(|hit| f64::from(hit.score) >= self.config.min_query_score);
+        found.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut recalled: Vec<String> = Vec::new();
+        for hit in pictured.into_iter().chain(found) {
+            if recalled.len() == self.config.max_query_hits {
+                break;
+            }
+            let Some(line) = self.hit_line(&hit, &hit.matched, now_ms, &mut seen_ids)? else { continue };
+            if !recalled.contains(&line) {
+                recalled.push(line);
+            }
+        }
 
-        // 3. Committed MEMORY.md document preview (only committed, non-retired).
+        // 4. Committed MEMORY.md document preview (only committed, non-retired).
         let mut doc_preview: Option<(u64, String)> = None;
         if self.config.include_memory_index_doc && self.config.max_doc_preview_chars > 0
             && let Some(doc) = self
@@ -361,19 +411,24 @@ impl MemoryRecallHandler {
             }
         }
 
-        if recent.is_empty() && recalled.is_empty() && doc_preview.is_none() {
+        if recent.is_empty() && recalled.is_empty() && people.is_empty() && doc_preview.is_none() {
             return Ok(None);
         }
 
-        const RECENT: &str = "[最近记下来的事] 你的笔记摘要，时间与出处不等于原话本人。读全文按 entry_id 用 memory.query，核对原话用 history.query。";
+        const RECENT: &str = "[最近记下来的事] 你的笔记摘要，时间与出处不等于原话本人。读全文用 memory.query，核对原话用 history.query。";
+        const PEOPLE: &str = "[说话的人] 你的笔记里提到过他们。名字一样不一定是同一个人，账号一样才是。看全文用 memory.query。";
         const RELATED: &str = "[翻到的相关笔记] 按关键词匹配出来的旧笔记，别直接把里面的经历安到眼下说话的人头上。看全文用 memory.query，查原话用 history.query。";
         let limit = self.config.max_total_chars;
-        // 按检索顺序为首条能连同标题、出处一起放下的命中预留空间。
-        let header_size = RELATED.chars().count() + 1;
-        let reserved = recalled.iter()
-            .map(|row| header_size + row.chars().count())
-            .find(|&size| size <= limit)
-            .map_or(0, |size| size + 1); // 两节之间的换行
+        // 按检索顺序为每节首条能连同标题、出处一起放下的命中预留空间。
+        let reserve = |header: &str, rows: &[String], limit: usize| {
+            let header_size = header.chars().count() + 1;
+            rows.iter()
+                .map(|row| header_size + row.chars().count())
+                .find(|&size| size <= limit)
+                .map_or(0, |size| size + 1) // 两节之间的换行
+        };
+        let reserved = reserve(RELATED, &recalled, limit);
+        let for_people = reserve(PEOPLE, &people, limit.saturating_sub(reserved));
         let mut text = String::new();
         let mut used = 0;
         let mut append = |header: &str, row: &str, cap: usize| {
@@ -393,9 +448,13 @@ impl MemoryRecallHandler {
         for entry in &recent {
             let snippet = bounded_excerpt(&entry.content, self.config.max_snippet_chars);
             let line = format_entry_line(entry, now_ms, &snippet);
-            if append(header, &line, limit.saturating_sub(reserved)) {
+            if append(header, &line, limit.saturating_sub(reserved + for_people)) {
                 header = "";
             }
+        }
+        header = PEOPLE;
+        for person in &people {
+            if append(header, person, limit.saturating_sub(reserved)) { header = ""; }
         }
         header = RELATED;
         for hit in &recalled {
@@ -651,6 +710,7 @@ mod tests {
                 source: "web_ui".into(),
                 conversation_key: Some("web_ui".into()),
                 text_preview: "[user] 查一下此前讨论的「量子纠错」参数，能否确认最早记录，给我原始出处".into(),
+                attached: Vec::new(), sender: None,
             }],
         };
 
@@ -733,6 +793,59 @@ mod tests {
         assert!(text.contains("[翻到的相关笔记]") && text.contains("白色纸船") && text.contains("原稿"), "{text}");
         assert!(!text.contains("[最近记下来的事]"), "{text}");
 
+        // A picture without a word finds the note that names it.
+        let number = format!("blake3:{}", "5e".repeat(32));
+        let mut meme = MemoryEntry::new(agent_id, format!("「纸船开走了」是说话题被带跑。图 {number}"));
+        meme.created_at_ms = now_ms - 9 * 86_400_000;
+        store.insert_memory_entry(&meme).unwrap();
+        phrase.selected_events[0].text_preview = "[user] （附 7.jpg）".into();
+        assert!(!handler.build_recall_text(&phrase, now_ms).unwrap().unwrap().contains("话题被带跑"));
+        phrase.selected_events[0].attached = vec![number];
+        assert!(handler.build_recall_text(&phrase, now_ms).unwrap().unwrap().contains("话题被带跑"));
+
+        // Who speaks brings the note about them before one that mentions them.
+        for text in ["今天小木叶也在群里看比赛", "小木叶：喜欢机械键盘，账号 A460FAFF，小号 abcde_2"] {
+            let mut note = MemoryEntry::new(agent_id, format!("记一笔\n{text}"));
+            if text.starts_with('小') { note.content = text.into(); }
+            note.created_at_ms = now_ms - 9 * 86_400_000;
+            store.insert_memory_entry(&note).unwrap();
+        }
+        let sender = |account: &str| Some(EventSender {
+            domain: "qq//a".into(), account: account.into(), names: vec!["小木叶".into()] });
+        phrase.selected_events[0].attached.clear();
+        handler.config = MemoryRecallConfig::default();
+        for (account, known) in [("A460FAFF", "小木叶（账号对得上）"), ("B7770000", "小木叶（只有名字一样）"),
+            ("460FAF", "小木叶（只有名字一样）"), ("abcde", "小木叶（只有名字一样）"), ("abcde_2", "小木叶（账号对得上）")] {
+            phrase.selected_events[0].sender = sender(account);
+            let text = handler.build_recall_text(&phrase, now_ms).unwrap().unwrap();
+            assert!(text.contains(known) && text.contains("喜欢机械键盘") && !text.contains("看比赛"), "{text}");
+        }
+
+        // The same number in another place is somebody else, so it proves nothing.
+        let mut both = phrase.clone();
+        both.selected_events[0].sender = sender("A460FAFF");
+        let mut other = both.selected_events[0].clone();
+        other.sender = Some(EventSender {
+            domain: "discord//b".into(), account: "A460FAFF".into(), names: vec!["小红帽".into()] });
+        both.selected_events.push(other);
+        let text = handler.build_recall_text(&both, now_ms).unwrap().unwrap();
+        assert!(text.contains("小木叶（只有名字一样）") && !text.contains("账号对得上") && !text.contains("小红帽"), "{text}");
+
+        // An account that only the page name has is enough, also when the
+        // message quotes the exact words of another note.
+        let knowledge = Arc::new(crate::GitKnowledgeStore::open(dir.join("pages")).unwrap());
+        let pages = crate::MemoryDocumentStore::open(store.clone(), knowledge).unwrap();
+        let mut own = MemoryEntry::new(agent_id, "爱吃辣");
+        own.created_at_ms = now_ms - 9 * 86_400_000;
+        own.git_path = Some("people/C35D0011.md".into());
+        store.insert_memory_entry(&own).unwrap();
+        pages.write_pages(agent_id, scope_id).unwrap();
+        phrase.selected_events[0].text_preview = "[user] 谁说的「喜欢机械键盘」".into();
+        phrase.selected_events[0].sender = Some(EventSender {
+            domain: "qq//a".into(), account: "C35D0011".into(), names: vec!["叶".into()] });
+        let text = handler.build_recall_text(&phrase, now_ms).unwrap().unwrap();
+        assert!(text.contains("叶（账号对得上）") && text.contains("爱吃辣"), "{text}");
+
         // Withdrawal removes the hook completely.
         fiber.dispose().await.unwrap();
         let after = supervisor
@@ -761,6 +874,8 @@ mod tests {
         assert!(snippet.starts_with(opening) && snippet.contains('…') && snippet.ends_with(term));
         assert_eq!(related_snippet(&long, term, 4), term);
         assert_eq!(related_snippet(&long, term, 0), "");
+        // Lower case of the first letter is two characters.
+        assert!(related_snippet(&format!("İ{}橘猫", "甲".repeat(180)), "橘猫", 180).ends_with("橘猫"));
     }
 
     #[test]

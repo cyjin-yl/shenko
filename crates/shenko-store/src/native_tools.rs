@@ -109,7 +109,7 @@ impl Store {
                     && decision.publication_intents.iter().any(|i| i.intent_id == id && i.target == *target
                         && i.content == shenko_types::channel::channel_operation_content(operation, params)
                         && i.reply_grant_id.is_none()) => { publications.insert(id); }
-                (ToolExecutor::Subject { .. }, OutputAction::Remember { text, supersedes_entry_id, knowledge_kind, applicability, sources })
+                (ToolExecutor::Subject { .. }, OutputAction::Remember { text, supersedes_entry_id, knowledge_kind, applicability, sources, page })
                     if call.name == "remember" => {
                     // 原始参数必须原样解码成已封存的动作：显式 null、缺省和字节都保留。
                     let mut candidate = serde_json::Map::new();
@@ -120,7 +120,7 @@ impl Store {
                         || !decision.memory_intents.iter().any(|i| i.intent_id == id
                             && i.content_ref.as_ref().is_some_and(|r| r.digest == Digest::blake3(text.as_bytes()))
                             && i.supersedes_entry_id == *supersedes_entry_id && i.knowledge_kind == *knowledge_kind
-                            && i.applicability == *applicability && i.sources == *sources) { return Err(invalid()); }
+                            && i.applicability == *applicability && i.sources == *sources && i.page == *page) { return Err(invalid()); }
                     memories.insert(id);
                 }
                 (ToolExecutor::Subject { .. }, OutputAction::Participation { spec, target }) => {

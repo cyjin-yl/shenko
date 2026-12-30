@@ -1,8 +1,8 @@
 {
   "schema": "shenko.plugin.v1",
   "id": "microvm",
-  "version": "1.2.0",
-  "description": "Self-contained portable MicroVM plugin for Shenko. Runs locally on Linux (KVM), macOS (Virtualization/HVF), Android (AVF/KVM), or QEMU-TCG software fallback with zero external hypervisor dependency. Mounts Shenko's unified DB-backed subject home (`shenko_home`, cache=none) directly at guest `$HOME` so WASI `/home` credentials (e.g. `gh`, `mail`) reuse seamlessly across WASI and MicroVM while keeping host secrets and databases strictly isolated. Supports persistent disks or self-contained LayerFS CoW snapshot/rollback, self-managed SHA-256 verified guest images, user-mode NAT or owner-configured host LAN bridge uplink, isolated per-VM SSH, backward-compatible `/shared -> $HOME/vm-shared`, and a read-only WebUI lens.",
+  "version": "1.3.0",
+  "description": "Self-contained portable MicroVM plugin for Shenko. Runs locally on Linux (KVM), macOS (Virtualization/HVF), Android (AVF/KVM), or QEMU-TCG software fallback with zero external hypervisor dependency. Mounts Shenko's unified DB-backed subject home (`shenko_home`, cache=none) directly at guest `$HOME` so WASI `/home` credentials (e.g. `gh`, `mail`) reuse seamlessly across WASI and MicroVM while keeping host secrets and databases strictly isolated. Supports persistent disks or disk snapshots with rollback, a versioned `/work` folder kept by LayerFS (downloaded and SHA-256 verified on request) with commits and rollback while the VM runs, self-managed SHA-256 verified guest images, user-mode NAT or owner-configured host LAN bridge uplink, isolated per-VM SSH, backward-compatible `/shared -> $HOME/vm-shared`, and a read-only WebUI lens.",
   "run": {
     "program": "/usr/bin/python3",
     "args": ["-I", "server.py"],
@@ -29,7 +29,7 @@
       "kind": "microvm.manage",
       "version": 2,
       "mcp_tool": "microvm_manage",
-      "description": "microvm.manage/v2 manages local Shenko MicroVMs, self-managed SHA-256 images, LayerFS CoW snapshots/rollbacks, virtual network uplinks, and isolated per-VM SSH provisioning. Only use trusted guest images and workloads. Guests have read/write access to the subject home including live login credentials. Management SSH keys stay outside the guest home. Input {\"action\":\"status\"|\"probe\"|\"create\"|\"start\"|\"stop\"|\"restart\"|\"destroy\"|\"snapshot\"|\"rollback\"|\"snapshots\"|\"images\"|\"image_pull\"|\"image_rollback\"|\"ssh_info\"|\"ssh_provision\"|\"network_info\",\"name\":\"vm-name\" (for VM actions),\"vcpus\":1-16,\"memory_mib\":128-32768,\"disk_mib\":256-131072,\"storage_mode\":\"layerfs\"|\"persistent\",\"network_mode\":\"user_nat\"|\"host_bridge\"|\"isolated\",\"bridge\":\"owner-configured-bridge-name\",\"backend\":\"auto\"|\"qemu-kvm\"|\"firecracker\"|\"cloud-hypervisor\"|\"apple-vf\"|\"android-avf\"|\"qemu-tcg\",\"image\":\"image-id\",\"url\":\"https://...\",\"sha256\":\"64-hex\",\"arch\":\"x86_64\"|\"aarch64\",\"label\":\"snapshot label\",\"snapshot_id\":\"snap-...\",\"force\":false}. Quotas are enforced against live host CPU/RAM/disk headroom and running VMs. Persistent disk VMs honestly report rollback_supported=false and refuse snapshot/rollback; overlay_tree fallback or raw-disk backends report rollback_supported=false for VM root disk. Guest-side block_host_lan nftables is best-effort without host-side firewall enforcement. In your shell this tool is `vm <action> [name]`.",
+      "description": "microvm.manage/v2 manages local Shenko MicroVMs, self-managed SHA-256 images, system disk snapshots, the versioned /work folder, virtual network uplinks, and isolated per-VM SSH provisioning. Only use trusted guest images and workloads. Guests have read/write access to the subject home including live login credentials. Management SSH keys stay outside the guest home. Input {\"action\":\"status\"|\"probe\"|\"create\"|\"start\"|\"stop\"|\"restart\"|\"destroy\"|\"snapshot\"|\"rollback\"|\"snapshots\"|\"images\"|\"image_pull\"|\"image_rollback\"|\"ssh_info\"|\"ssh_provision\"|\"network_info\"|\"work_install\"|\"work_commit\"|\"work_history\"|\"work_changes\"|\"work_rollback\"|\"work_delete\",\"name\":\"vm-name\" (for VM actions),\"vcpus\":1-16,\"memory_mib\":128-32768,\"disk_mib\":256-131072,\"storage_mode\":\"snapshot\"|\"persistent\",\"network_mode\":\"user_nat\"|\"host_bridge\"|\"isolated\",\"bridge\":\"owner-configured-bridge-name\",\"backend\":\"auto\"|\"qemu-kvm\"|\"firecracker\"|\"cloud-hypervisor\"|\"apple-vf\"|\"android-avf\"|\"qemu-tcg\",\"image\":\"image-id\",\"url\":\"https://...\",\"sha256\":\"64-hex\",\"arch\":\"x86_64\"|\"aarch64\",\"label\":\"snapshot label\",\"snapshot_id\":\"snap-...\",\"commit\":\"id from work_history\",\"force\":false}. Quotas are enforced against live host CPU/RAM/disk headroom and running VMs. `snapshot`/`rollback` are about the whole system disk (storage_mode snapshot) and need the VM stopped. `/work` inside the VM is a folder with versions: work_install downloads its engine once (about 470 MB, 150 MB on disk; status shows when it is done), then every VM started on a QEMU backend has it. It is saved every 30 seconds while the VM runs; work_commit saves now with a label, work_history lists the saves (with commit: that one and older ones), work_changes shows what differs from one, work_rollback puts /work back to one while the VM keeps running (close open files there first), and what was there before stays in the history. destroy keeps /work; work_delete removes it with its history. No extended attributes, named pipes or chown in /work. Guest-side block_host_lan nftables is best-effort without host-side firewall enforcement. In your shell this tool is `vm <action> [name]`.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -51,14 +51,20 @@
               "image_rollback",
               "ssh_info",
               "ssh_provision",
-              "network_info"
+              "network_info",
+              "work_install",
+              "work_commit",
+              "work_history",
+              "work_changes",
+              "work_rollback",
+              "work_delete"
             ]
           },
           "name": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"},
           "vcpus": {"type": "integer", "minimum": 1, "maximum": 16},
           "memory_mib": {"type": "integer", "minimum": 128, "maximum": 32768},
           "disk_mib": {"type": "integer", "minimum": 256, "maximum": 131072},
-          "storage_mode": {"type": "string", "enum": ["layerfs", "persistent"]},
+          "storage_mode": {"type": "string", "enum": ["snapshot", "persistent"]},
           "network_mode": {"type": "string", "enum": ["user_nat", "host_bridge", "isolated"]},
           "bridge": {"type": "string", "minLength": 1, "maxLength": 64},
           "backend": {
@@ -70,6 +76,7 @@
           "sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
           "arch": {"type": "string", "enum": ["x86_64", "aarch64"]},
           "label": {"type": "string", "maxLength": 128},
+          "commit": {"type": "string", "pattern": "^[0-9a-f]{8,72}$"},
           "snapshot_id": {"type": "string", "minLength": 1, "maxLength": 64},
           "force": {"type": "boolean"}
         },

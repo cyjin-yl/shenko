@@ -223,7 +223,7 @@ fn attach_memory_save(
         supersedes_entry_id: None,
         knowledge_kind: None,
         applicability: None,
-        sources: Vec::new(),
+        sources: Vec::new(), page: None,
     });
     step.decision_ref = Some(
         store

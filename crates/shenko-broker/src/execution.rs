@@ -357,6 +357,8 @@ fn journal_provider_error(
         ("INFERENCE_OBSERVATION_STOPPED", "runtime shutdown closed the local provider observation; remote termination is unconfirmed and the original request remains Unknown".into())
     } else if let Some(idle) = error.downcast_ref::<crate::compat::StreamIdleTimeout>() {
         ("INFERENCE_TRANSPORT_TIMEOUT", format!("{idle}; remote termination is unconfirmed and the original request must be reconciled"))
+    } else if never_connected(error) {
+        ("INFERENCE_PROVIDER_UNAVAILABLE", "the provider could not be reached; the request was never sent".into())
     } else if error.downcast_ref::<reqwest::Error>().is_some_and(|error| error.is_timeout()) {
         let limit = request.provider_binding.local_request_timeout_ms()
             .map(|milliseconds| format!(" after the sealed {milliseconds} ms observation limit"))
@@ -645,7 +647,13 @@ pub(crate) fn failure_status(error: &anyhow::Error) -> InferenceStatus {
             LocalDispatchError::JournalOpenFailed(_) => InferenceStatus::Failed,
         };
     }
+    if never_connected(error) { return InferenceStatus::Unavailable; }
     InferenceStatus::Failed
+}
+
+/// No connection was made, so the request body never left this process.
+fn never_connected(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect)
 }
 
 pub(crate) fn failure_result(
@@ -666,7 +674,7 @@ pub(crate) fn failure_result(
         InferenceStatus::InvalidRequest { .. } => TerminationEvidence::never_dispatched(),
         // A local failure that provably happened before the provider call is
         // never dispatched; its capacity releases instead of staying debt.
-        _ if error.downcast_ref::<LocalDispatchError>().is_some() => {
+        _ if error.is::<LocalDispatchError>() || never_connected(error) => {
             TerminationEvidence::never_dispatched()
         }
         _ => TerminationEvidence::unknown(),
@@ -1132,6 +1140,15 @@ mod tests {
         assert_eq!(result.status, InferenceStatus::Failed);
         assert_eq!(result.termination.kind, TerminationKind::Unknown);
         assert_eq!(crate::health::inference_usability(&result), crate::health::BindingUsability::Unknown);
+
+        // A connection that was never made is not an unknown remote outcome:
+        // as one it held the only slot after the service was back.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let refused = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            .block_on(reqwest::Client::builder().no_proxy().build().unwrap().get(format!("http://{closed}")).send()).unwrap_err();
+        let result = failure_result(&request, RequestPurpose::Subject, &anyhow::Error::new(refused), None);
+        assert_eq!(result.status, InferenceStatus::Unavailable);
+        assert_eq!(result.termination.kind, TerminationKind::NeverDispatched);
 
         // The local dispatch-boundary failures map to never-dispatched.
         let missing = anyhow::Error::new(LocalDispatchError::NoProviderRuntime);

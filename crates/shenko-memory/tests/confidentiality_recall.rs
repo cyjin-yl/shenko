@@ -35,7 +35,7 @@ fn confidentiality_remains_recallable_and_can_be_revised_from_another_context() 
     assert!(
         recalled
             .iter()
-            .any(|hit| hit.entry.entry_id == first.entry_id)
+            .any(|hit| hit.entry.as_ref().is_some_and(|entry| entry.entry_id == first.entry_id))
     );
 
     // The subject may change its judgement later. Revision keeps the old text.

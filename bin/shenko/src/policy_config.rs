@@ -1249,6 +1249,44 @@ impl ConfigNamespaceHandler for ChannelsRuntimeNamespace {
 /// concrete memory backend schema.
 pub struct StoreGitMemoryViewProvider(pub Arc<Store>);
 
+/// A note as its page shows it now: the subject may have edited it there.
+fn as_on_its_page(mut note: shenko_store::MemoryEntry, passage: &shenko_store::MemorySection) -> shenko_store::MemoryEntry {
+    if let Some(page) = &passage.page {
+        note.git_path = Some(page.clone());
+        if !passage.text.starts_with(note.content.trim()) {
+            note.content.clone_from(&passage.text);
+        }
+    }
+    note
+}
+
+fn page_item(section: shenko_store::MemorySection) -> MemoryViewItem {
+    let page = section.page.unwrap_or_default();
+    MemoryViewItem {
+        id: format!("{page}#{}", section.heading),
+        kind: "page".into(),
+        scope: "personal".into(),
+        content: section.text,
+        status: "current".into(),
+        confidence: None,
+        applicability: None,
+        source: None,
+        source_ref: None,
+        record_revision: 0,
+        created_at_ms: 0,
+        superseded_by: None,
+        supersedes: None,
+        facets: Vec::new(),
+        backing_link: Some(MemoryBackingLink {
+            kind: "file_mount".into(),
+            label: "在文件中查看".into(),
+            mount_id: Some("mount:/memory".into()),
+            relative_path: Some(page),
+            ref_id: None,
+        }),
+    }
+}
+
 impl MemoryViewProvider for StoreGitMemoryViewProvider {
     fn descriptor(&self) -> MemoryProviderDescriptor {
         MemoryProviderDescriptor {
@@ -1275,13 +1313,28 @@ impl MemoryViewProvider for StoreGitMemoryViewProvider {
             scopes: &query.scopes,
             include_retired: query.include_retired,
         };
-        let entries = self
-            .0
-            .query_memory(query.text.as_deref(), &filter, query.limit)?;
+        // A passage the subject wrote on a page itself is no note.
+        let found: Vec<Result<shenko_store::MemoryEntry, shenko_store::MemorySection>> =
+            match query.text.as_deref().filter(|text| !text.trim().is_empty()) {
+                None => self.0.query_memory(None, &filter, query.limit)?.into_iter().map(Ok).collect(),
+                Some(text) => self
+                    .0
+                    .search_memory_sections(agent_id, text, &filter, query.limit)?
+                    .into_iter()
+                    .map(|hit| {
+                        let note = hit.section.entry_id.map(|id| self.0.memory_entry(id)).transpose()?.flatten();
+                        Ok(note.map(|note| as_on_its_page(note, &hit.section)).ok_or(hit.section))
+                    })
+                    .collect::<Result<_>>()?,
+            };
         let summary = self.0.memory_summary_counts(agent_id)?;
-        let items = entries
+        let items = found
             .into_iter()
-            .map(|entry| {
+            .map(|found| {
+                let entry = match found {
+                    Ok(entry) => entry,
+                    Err(section) => return page_item(section),
+                };
                 let status = if entry.deleted {
                     "forgotten"
                 } else if entry.superseded_by.is_some() {

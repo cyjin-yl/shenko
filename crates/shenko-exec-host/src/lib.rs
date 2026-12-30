@@ -74,6 +74,7 @@ pub mod clock_contribution;
 pub mod conversation_anchor;
 mod contribution_refresh;
 pub mod inflight_tasks_contribution;
+pub mod own_interests_contribution;
 pub mod publication_hygiene_contribution;
 
 pub mod awareness_host;
@@ -125,9 +126,6 @@ pub use desktop_windows::*;
 pub mod desktop_macos;
 #[cfg(target_os = "macos")]
 pub use desktop_macos::*;
-
-pub mod layerfs;
-pub use layerfs::*;
 
 #[cfg(target_os = "linux")]
 pub mod takeover_proof;

@@ -3,14 +3,14 @@
 //!
 //! memory requests are admitted durably before any
 //! entry exists, processed by a real worker, searched with Chinese-aware
-//! retrieval and match-centred excerpts, semantically forgotten with
+//! retrieval by passage, semantically forgotten with
 //! monotonic tombstones, corrected with real supersession, and maintained as
 //! explainable text commits in the managed Git knowledge repository
 //!  Operation kinds and open knowledge-kind strings are
 //! separate at every layer.
 pub mod backend;
-pub mod excerpt;
 pub mod knowledge;
+pub mod pages;
 pub mod pinned;
 pub mod document;
 pub mod memory_store;
@@ -24,12 +24,12 @@ pub use backend::{
     MemoryRequest, MemoryRevisionDisclosure, MemorySupersessionStatus, RecallQuery,
     RetainOutcome, StoreMemoryBackend,
 };
-pub use excerpt::{excerpt_for, MatchExcerpt};
 pub use knowledge::GitKnowledgeStore;
 pub use document::{
-    MemoryDocumentChangeRequest, MemoryDocumentFileChange, MemoryDocumentHit, MemoryDocumentRead,
-    MemoryDocumentMigrationOutcome, MemoryDocumentPublishOutcome, MemoryDocumentStore,
+    MemoryDocumentChangeRequest, MemoryDocumentFileChange, MemoryDocumentRead,
+    MemoryDocumentPublishOutcome, MemoryDocumentStore,
 };
 pub use memory_store::{AcceptedRef, MemoryStore, ProcessOutcome, QueuedIntent};
+pub use pages::PageOutcome;
 pub use worker::{MemoryWorker, MemoryWorkerPlugin};
 pub use intervention::*;

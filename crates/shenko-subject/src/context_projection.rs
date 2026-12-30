@@ -2874,6 +2874,28 @@ fn window_compacted_through(window: &CommittedWindow) -> Option<u64> {
         .max()
 }
 
+fn attached_numbers(payload: &serde_json::Value) -> Vec<String> {
+    let mut numbers: Vec<String> =
+        shenko_store::attached_files(payload).map(|(number, _)| number.to_owned()).collect();
+    numbers.sort_unstable();
+    numbers.dedup();
+    numbers
+}
+
+/// The other side of a channel message, when the channel says it is one: not
+/// the subject's own account, and not a line of unknown origin.
+fn sender(payload: &serde_json::Value) -> Option<shenko_types::plugin_runtime::EventSender> {
+    let actor: shenko_types::channel::ChannelActor = serde_json::from_value(payload.get("actor")?.clone()).ok()?;
+    if actor.own_account != Some(false) {
+        return None;
+    }
+    let names = [actor.display_name, actor.alias].into_iter().flatten().collect();
+    let domain = ["provider", "tenant", "transport_identity_domain"]
+        .map(|key| payload.get(key).and_then(serde_json::Value::as_str).unwrap_or_default())
+        .join("/");
+    Some(shenko_types::plugin_runtime::EventSender { domain, account: actor.platform_id, names })
+}
+
 /// Dispatch `HookPointId::CONTEXT_COLLECT` under the leased hook graph with
 /// neutral structural step facts so any installed continuity/recall plugin can
 /// contribute bounded context material without coupling to `shenko-subject`.
@@ -2910,6 +2932,8 @@ async fn dispatch_context_collect(
                 source: event.source.clone(),
                 conversation_key: shenko_context_policy::conversation_key_for_inbox_event(event),
                 text_preview: preview,
+                attached: attached_numbers(&event.payload),
+                sender: sender(&event.payload),
             }
         })
         .collect();
@@ -3093,6 +3117,12 @@ fn prepare_context_inner(
     prompt.text.push_str("[这一轮的现场情况]");
     prompt.finish_section("本轮运行记录", "shenko-subject · context_projection");
     append_step_context(state, &awareness, &[], &mut prompt);
+    // About its own time, so only when nothing new came in: next to a group
+    // conversation the same words read as a push to join it.
+    if recovered.is_empty() && let Some(text) = state.recent_rounds.text(chrono::Utc::now()) {
+        prompt.text.push_str(&text);
+        prompt.finish_section("最近的时间", "SubjectLoopState · recent_rounds");
+    }
     let listening = state.store.listening_conversations(state.agent_id, EntityId(state.head.branch_id.0)).map_err(storage)?;
     if !listening.is_empty() {
         prompt.text.push_str("\n下面这些会话目前约好了只听不说，除非对方重新招呼你：\n");

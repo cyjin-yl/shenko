@@ -13,7 +13,6 @@ fn newer_unrelated_facts_do_not_crowd_out_scoped_recall() {
     ).join(format!("scoped-recall-{}", EntityId::new()));
     std::fs::create_dir(&root).unwrap();
     let store = Arc::new(Store::open(root.join("ledger.db"), root.join("cas")).unwrap());
-    assert!(store.capabilities.fts5_available, "exercise the actual FTS path");
     let agent = EntityId::new();
     let other_agent = EntityId::new();
     let memory = MemoryStore::with_store(agent, Arc::clone(&store));
@@ -49,15 +48,15 @@ fn newer_unrelated_facts_do_not_crowd_out_scoped_recall() {
     retired.deleted = true;
     store.insert_memory_entry(&retired).unwrap();
 
-    // ASCII uses FTS rank, CJK uses literal LIKE, and empty text uses listing.
-    // All three must apply the same ownership/kind/scope/retirement boundary.
+    // Latin and Chinese text are ranked, and empty text uses listing.
+    // All must apply the same ownership/kind/scope/retirement boundary.
     for text in ["scopedneedle", "精确命中", ""] {
         let mut query = RecallQuery::new(text);
         query.knowledge_kinds = vec!["commitment".into()];
         query.scopes = vec!["project".into()];
         query.limit = 2;
         let hits = memory.recall(&query).unwrap();
-        let mut ids = hits.iter().map(|hit| hit.entry.entry_id).collect::<Vec<_>>();
+        let mut ids = hits.iter().filter_map(|hit| Some(hit.entry.as_ref()?.entry_id)).collect::<Vec<_>>();
         ids.sort();
         let mut wanted = expected.clone();
         wanted.sort();
@@ -65,12 +64,12 @@ fn newer_unrelated_facts_do_not_crowd_out_scoped_recall() {
         query.limit = 1;
         let limited = memory.recall(&query).unwrap();
         assert_eq!(limited.len(), 1, "query {text:?}");
-        assert!(expected.contains(&limited[0].entry.entry_id));
+        assert!(limited[0].entry.as_ref().is_some_and(|entry| expected.contains(&entry.entry_id)));
         query.limit = 3;
         query.include_retired = true;
         let with_retired = memory.recall(&query).unwrap();
         assert_eq!(with_retired.len(), 3, "query {text:?}");
-        assert!(with_retired.iter().any(|hit| hit.entry.entry_id == retired.entry_id));
+        assert!(with_retired.iter().any(|hit| hit.entry.as_ref().is_some_and(|entry| entry.entry_id == retired.entry_id)));
     }
     // Readback keeps its established id-based access to retired content.
     assert!(memory.read(retired.entry_id).unwrap().unwrap().deleted);

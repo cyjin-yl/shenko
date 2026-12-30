@@ -6,7 +6,6 @@ use crate::browser::handlers::{
 use crate::computer_use::{
     ComputerUseBackend, ComputerUseCapabilitiesHandler, ComputerUseInputHandler,
     ComputerUseLeaseHandler, ComputerUseObserveHandler, ComputerUseSessionHandler,
-    ComputerUseVmHandler,
 };
 use crate::contact_task::NapCatContactsHandler;
 use crate::memory_task::MemoryHandler;
@@ -65,11 +64,6 @@ fn computer_use_contracts_match_the_real_provider_boundaries() -> anyhow::Result
         &ComputerUseCapabilitiesHandler::new(backend.clone()),
         "computer.use.capabilities",
         None,
-    )?;
-    assert_contract(
-        &ComputerUseVmHandler::new(backend.clone()),
-        "computer.use.vm",
-        Some("vm_lifecycle"),
     )?;
     assert_contract(
         &ComputerUseSessionHandler::new(backend.clone()),

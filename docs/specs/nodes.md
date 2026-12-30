@@ -895,6 +895,11 @@ callback for an earlier explicit generation refusal. A genuinely newer successfu
 generation can supersede an older refusal; stale metadata cannot undo that
 success. All original observations remain in the local evidence chain.
 
+A clock that was put back by more than five minutes leaves every remembered
+time in the future. The next observation then replaces those times and the
+cooldowns made from them; recorded failures stay. Without this the subject
+would be silent until the old time comes round again.
+
 ## Implementation appendix: bind identity before resident startup
 
 The installation owner must finish the existing `open_node` identity/verified

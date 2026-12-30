@@ -281,7 +281,7 @@
         "crates/shenko-memory/src/knowledge.rs#GitKnowledgeStore",
         "crates/shenko-memory/src/backend.rs#StoreMemoryBackend",
         "crates/shenko-memory/src/knowledge.rs#tests::open_leaves_no_executable_hook_samples",
-        "crates/shenko-memory/src/knowledge.rs#tests::projection_pages_pass_4096_acked_rows_and_keep_retired_work",
+        "crates/shenko-memory/tests/document_surface.rs#notes_live_on_named_pages_and_the_generated_files_go",
         "crates/shenko-memory/src/worker.rs#MemoryWorkerPlugin",
         "crates/shenko-memory/tests/intent_flow.rs#accepted_intent_commits_and_is_searchable_by_chinese_substring",
         "crates/shenko-memory/tests/intent_flow.rs#forget_hides_from_search_but_keeps_original_text_after_reopen",
@@ -627,9 +627,8 @@
         "crates/shenko-memory/src/knowledge.rs#GitKnowledgeStore",
         "crates/shenko-wasm/src/tool.rs#NAMED_TARGETS",
         "crates/shenko-seed/src/bootstrap.rs#home_capabilities",
-        "crates/shenko-memory/src/knowledge.rs#tests::failed_projection_does_not_starve_and_stale_revision_cannot_ack",
         "crates/shenko-memory/src/knowledge.rs#tests::open_leaves_no_executable_hook_samples",
-        "crates/shenko-memory/src/knowledge.rs#tests::projection_pages_pass_4096_acked_rows_and_keep_retired_work",
+        "crates/shenko-memory/tests/document_surface.rs#notes_live_on_named_pages_and_the_generated_files_go",
         "crates/shenko-seed/src/bootstrap.rs#CapabilityStatus::NotImplemented"
       ],
       "audit_evidence_refs": [
@@ -982,25 +981,15 @@
       ],
       "evidence_level": "none",
       "implementation_refs": [
-        "crates/shenko-exec-host/src/layerfs.rs#LAYERFS_SDK_PIN",
-        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter",
-        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::start_vm",
-        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::commit_receipt",
-        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::capabilities",
-        "crates/shenko-exec-host/src/computer_use.rs#VmVerb",
+        "plugins/microvm/workspace.py#Workspaces",
         "crates/shenko-exec-host/src/computer_use.rs#X11Provider::state",
-        "crates/shenko-exec-host/src/computer_use.rs#tests::capability_discovery_binds_platforms_and_layerfs_prerequisites",
+        "plugins/tests/test_microvm.py#MicroVmPluginTests::test_work_folder_versions_with_the_real_engine",
         "crates/shenko-wasm/src/state.rs#WasmStateManifest",
         "crates/shenko-wasm/src/state.rs#WasmStateProvider",
         "crates/shenko-wasm/src/state.rs#WasmStateProvider::capture",
         "crates/shenko-wasm/src/state.rs#WasmStateProvider::restore",
         "crates/shenko-wasm/src/state.rs#WasmStateProvider::verify",
-        "crates/shenko-wasm/src/state.rs#WasmStateRegistry",
-        "scripts/layerfs-companion.mjs#PIN",
-        "scripts/layerfs-companion.mjs#guestCapabilities",
-        "scripts/layerfs-companion.mjs#guestCapabilities::probe",
-        "scripts/layerfs-companion.mjs#loadPinnedSdk",
-        "scripts/layerfs-companion.mjs#loadVmProvider"
+        "crates/shenko-wasm/src/state.rs#WasmStateRegistry"
       ],
       "audit_evidence_refs": [
         "crates/shenko-exec-host/src/layerfs.rs:34 const LAYERFS_SDK_PIN = v1.0.0@2aaf2552ce21154928b9f9c83582e41a637f5910",
@@ -1736,6 +1725,7 @@
         "crates/shenko-store/src/migrations.rs#FTS_SCHEMA",
         "crates/shenko-exec-host/src/history_task.rs#FrozenQuery",
         "crates/shenko-store/src/memory.rs#Store::query_memory",
+        "crates/shenko-store/src/memory_sections.rs#Store::search_memory_sections",
         "crates/shenko-store/src/memory.rs#like_pattern",
         "crates/shenko-store/src/memory.rs#tests::fts_index_serves_ascii_and_repairs_on_reopen",
         "crates/shenko-store/src/migrations.rs#SESSION_EVENT_FTS_SCHEMA",
@@ -3832,7 +3822,7 @@
       ],
       "evidence_level": "none",
       "implementation_refs": [
-        "scripts/boxlite_vm_applicability.py#main::evidence"
+        "plugins/microvm/workspace.py#Workspaces"
       ],
       "audit_evidence_refs": [
         "docs/specs/desktop-runtime.md §34.1-§34.7 (lines 222-345) — research with pinned mainline b59b8c1f39e45e49adede56a65749a431d1380e7 and release v0.10.7, explicit '尚未决定必须采用，也未开始开发', covering persistent workspace/snapshot/mounts (34.3), Computer Use/REPL/remote agent (34.4), network and proxy (34.5), device matrix and size accounting (34.6)",
@@ -4031,9 +4021,7 @@
       ],
       "evidence_level": "none",
       "implementation_refs": [
-        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::commit_receipt",
-        "crates/shenko-exec-host/src/layerfs.rs#LAYERFS_SDK_PIN",
-        "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter"
+        "plugins/microvm/workspace.py#Workspaces"
       ],
       "audit_evidence_refs": [
         "crates/shenko-exec-host/src/layerfs.rs:34 LAYERFS_SDK_PIN, :426 LayerFsAdapter, :489 commit_receipt ('layerfs_committed only — never product_durable'), :543 durability note",
@@ -11133,13 +11121,8 @@
       "crates/shenko-exec-host/src/history_task.rs#<HistoryHandler as NativeTaskHandler>::effect_contracts": [
         "docs/specs/durable-state.md#spec-36"
       ],
-      "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::commit_receipt": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "crates/shenko-exec-host/src/layerfs.rs#LayerFsGuestCapabilities": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "crates/shenko-exec-host/src/layerfs.rs#LayerFsVmState": [
+      "plugins/microvm/workspace.py#Workspaces": [
+        "docs/specs/desktop-runtime.md#spec-34",
         "docs/specs/durable-state.md#spec-10-2-1"
       ],
       "crates/shenko-exec-host/src/lib.rs#awareness_host": [
@@ -11194,10 +11177,6 @@
       "crates/shenko-exec-host/src/lib.rs#desktop_windows": [
         "docs/specs/desktop-runtime.md#spec-24-1",
         "docs/specs/desktop-runtime.md#spec-24-3"
-      ],
-      "crates/shenko-exec-host/src/lib.rs#layerfs": [
-        "docs/specs/desktop-runtime.md#spec-34",
-        "docs/specs/durable-state.md#spec-10-2-1"
       ],
       "crates/shenko-exec-host/src/lib.rs#life_identity": [
         "docs/specs/contacts.md#spec-15-2-1"
@@ -12638,7 +12617,7 @@
       "crates/shenko-memory/src/backend.rs#StoreMemoryBackend::with_knowledge": [
         "docs/specs/memory.md#spec-10-3"
       ],
-      "crates/shenko-memory/src/excerpt.rs#excerpt_for": [
+      "crates/shenko-store/src/memory_sections.rs#Store::search_memory_sections": [
         "docs/specs/context-policies.md#spec-12-3"
       ],
       "crates/shenko-memory/src/intervention.rs#MemoryInterventionPolicy": [
@@ -12648,13 +12627,6 @@
         "docs/specs/memory.md#spec-10-5"
       ],
       "crates/shenko-memory/src/lib.rs#backend": [
-        "docs/specs/context-policies.md#spec-12-3",
-        "docs/specs/memory.md#spec-10-3",
-        "docs/specs/memory.md#spec-10-5",
-        "docs/specs/memory.md#spec-12-2",
-        "docs/specs/memory.md#spec-12-4"
-      ],
-      "crates/shenko-memory/src/lib.rs#excerpt": [
         "docs/specs/context-policies.md#spec-12-3",
         "docs/specs/memory.md#spec-10-3",
         "docs/specs/memory.md#spec-10-5",
@@ -12707,11 +12679,9 @@
         "docs/specs/memory.md#spec-12-4"
       ],
       "crates/shenko-memory/src/memory_store.rs#MemoryStore::recall": [
+        "docs/specs/context-policies.md#spec-12-3",
         "docs/specs/memory.md#spec-12-1",
         "docs/specs/subject-runtime.md#spec-6"
-      ],
-      "crates/shenko-memory/src/memory_store.rs#MemoryStore::search": [
-        "docs/specs/context-policies.md#spec-12-3"
       ],
       "crates/shenko-memory/src/memory_store.rs#ProcessOutcome": [
         "docs/specs/memory.md#spec-12-2"
@@ -14124,7 +14094,7 @@
       "crates/shenko-store/src/migrations.rs#MEMORY_INTENTS_SCHEMA": [
         "docs/specs/memory.md#spec-12-2"
       ],
-      "crates/shenko-store/src/memory_git_ack.rs#Store::mark_memory_git": [
+      "crates/shenko-memory/src/pages.rs#MemoryDocumentStore::write_pages": [
         "docs/specs/memory.md#spec-10-3"
       ],
       "crates/shenko-store/src/migrations.rs#run_migrations": [
@@ -17290,55 +17260,6 @@
       ],
       "scripts/check_kernel_boundary.py#workspace_graph": [
         "docs/specs/kernel.md#kernel-7"
-      ],
-      "scripts/layerfs-companion.mjs#EXPECTED_EXPORTS": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#PIN": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#REQUIRED_EXPORTS": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#VERSION": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#event": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#fail": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#fs": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#guestCapabilities": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#loadPinnedSdk": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#loadVmProvider": [
-        "docs/specs/desktop-runtime.md#spec-34",
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#main": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#main::commands::commit_receipt": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#ok": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#path": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#readline": [
-        "docs/specs/durable-state.md#spec-10-2-1"
-      ],
-      "scripts/layerfs-companion.mjs#send": [
-        "docs/specs/durable-state.md#spec-10-2-1"
       ],
       "crates/shenko-broker/src/model_catalog.rs#discover": [
         "docs/specs/web-interface.md#spec-61-1"
@@ -37928,7 +37849,6 @@
       "2d2e262c5bbbd65ce9bdb4c43d7f66a384d4b6c6c2d86e7f6e7ac464410800ae": {
         "symbol_refs": [
           "crates/shenko-memory/src/lib.rs#backend",
-          "crates/shenko-memory/src/lib.rs#excerpt",
           "crates/shenko-memory/src/lib.rs#intervention",
           "crates/shenko-memory/src/lib.rs#intervention_runtime",
           "crates/shenko-memory/src/lib.rs#knowledge",
@@ -38666,7 +38586,7 @@
       },
       "3d2b883efbd9cd92b5db430c32ba820a5b8cb1c5949dd932228328e419ebe497": {
         "symbol_refs": [
-          "crates/shenko-exec-host/src/layerfs.rs#LayerFsGuestCapabilities"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -39223,7 +39143,7 @@
       },
       "48c5bc9fe044b45a909988b8caa5b0ab3250a3efbb8cddb602e4150fc500de3b": {
         "symbol_refs": [
-          "crates/shenko-memory/src/memory_store.rs#MemoryStore::search"
+          "crates/shenko-memory/src/memory_store.rs#MemoryStore::recall"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -39699,7 +39619,7 @@
       },
       "52f8bbc446e121d52ce721d5ff4398019fb8962eac822877b7f6ec8430f50350": {
         "symbol_refs": [
-          "crates/shenko-exec-host/src/layerfs.rs#LayerFsAdapter::commit_receipt"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -41147,7 +41067,7 @@
       },
       "720f25666a02945b2e8cd78f90c6da4d4a7e86f4362f300f375ecf19887a4e2d": {
         "symbol_refs": [
-          "scripts/layerfs-companion.mjs#loadVmProvider"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -41202,7 +41122,7 @@
       },
       "7360a9b4de3830d4fc5d92746d7dcca6691b3f82aa3c4404fb07ddba8f5c1fe0": {
         "symbol_refs": [
-          "crates/shenko-memory/src/lib.rs#excerpt"
+          "crates/shenko-store/src/memory_sections.rs#Store::search_memory_sections"
         ],
         "binding_scope": "module_declaration",
         "citation_locations": {
@@ -41370,21 +41290,7 @@
       },
       "77b419df943888a1d702cb050510d167b0b554e4e52f0b1df327f02c1201ac7f": {
         "symbol_refs": [
-          "scripts/layerfs-companion.mjs#EXPECTED_EXPORTS",
-          "scripts/layerfs-companion.mjs#PIN",
-          "scripts/layerfs-companion.mjs#REQUIRED_EXPORTS",
-          "scripts/layerfs-companion.mjs#VERSION",
-          "scripts/layerfs-companion.mjs#event",
-          "scripts/layerfs-companion.mjs#fail",
-          "scripts/layerfs-companion.mjs#fs",
-          "scripts/layerfs-companion.mjs#guestCapabilities",
-          "scripts/layerfs-companion.mjs#loadPinnedSdk",
-          "scripts/layerfs-companion.mjs#loadVmProvider",
-          "scripts/layerfs-companion.mjs#main",
-          "scripts/layerfs-companion.mjs#ok",
-          "scripts/layerfs-companion.mjs#path",
-          "scripts/layerfs-companion.mjs#readline",
-          "scripts/layerfs-companion.mjs#send"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "compilation_unit_declarations",
         "citation_locations": {
@@ -42229,7 +42135,7 @@
       },
       "86e9d890f6b5d7cdeecc37bcf1f267d35211f7fd40dfb154dede83492e6614ab": {
         "symbol_refs": [
-          "crates/shenko-exec-host/src/layerfs.rs#LayerFsVmState"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "enclosing_declaration",
         "citation_locations": {
@@ -42247,7 +42153,7 @@
       },
       "87779fa89469588c47ae2a2b702ceae037f95b78d8bf85ce3b36084eb5d280ad": {
         "symbol_refs": [
-          "crates/shenko-store/src/memory_git_ack.rs#Store::mark_memory_git"
+          "crates/shenko-memory/src/pages.rs#MemoryDocumentStore::write_pages"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -43567,7 +43473,7 @@
       },
       "9feb8eb07215fb62b122eecf7bb22fc09c8f6e7e68b23c9fb617465bfea5992d": {
         "symbol_refs": [
-          "crates/shenko-exec-host/src/lib.rs#layerfs"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "module_declaration",
         "citation_locations": {
@@ -43741,7 +43647,7 @@
       },
       "a4d6633dd9c50f74f6aebccff5a3d0c68a605bda8f30e9aa733fe37374884874": {
         "symbol_refs": [
-          "scripts/layerfs-companion.mjs#main::commands::commit_receipt"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -43938,7 +43844,6 @@
       "a9e334b908553e72703f1c22c288d9d9bcdc044f1111569e3d6b37b93b1d1708": {
         "symbol_refs": [
           "crates/shenko-memory/src/lib.rs#backend",
-          "crates/shenko-memory/src/lib.rs#excerpt",
           "crates/shenko-memory/src/lib.rs#intervention",
           "crates/shenko-memory/src/lib.rs#intervention_runtime",
           "crates/shenko-memory/src/lib.rs#knowledge",
@@ -45799,7 +45704,7 @@
       },
       "d0943bf3e82b9547294eb58e0be56d5be4b7d25b22d8868b6f254d9a136c4f9b": {
         "symbol_refs": [
-          "crates/shenko-memory/src/excerpt.rs#excerpt_for"
+          "crates/shenko-store/src/memory_sections.rs#Store::search_memory_sections"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -45961,7 +45866,7 @@
       },
       "d467eaad78f031ba4b2aefc931eca6f6284e350951da31efc5954d01cb6daba4": {
         "symbol_refs": [
-          "scripts/layerfs-companion.mjs#guestCapabilities"
+          "plugins/microvm/workspace.py#Workspaces"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {

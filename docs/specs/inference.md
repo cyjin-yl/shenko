@@ -54,7 +54,7 @@ SSE 心跳、空增量和 usage 帧都不能续期。非流式请求使用同一
 
 历史 revision 4 的显式绑定保留总 HTTP 时限。历史 revision 3 本地绑定继续
 使用原有 180,000 ms 总时限。变更期限或绑定版本只影响新封存的请求。所有版本在
-没有远端终局证据时都记录 `Unknown`，保留原 request、回执和容量欠账。诊断日志按
+没有远端终局证据时都记录 `Unknown`，保留原 request、回执和容量欠账。连接没有建立起来不属于这种情况：请求正文没有离开本进程，记 `Unavailable` 与 `NeverDispatched`，不留欠账。诊断日志按
 实际原因区分流式空闲超时和总 HTTP 超时。观察时限独立于模型输出 token 预算。
 
 生产 pi-ai 桥使用 `scripts/providers/package-lock.json` 固定的 SDK。工具调用的参数增量、终局的调用 ID 和名称、原始 HTTP 响应各自留存。历史调用及工具回执以 `toolCall`、`toolResult` 交给 SDK。桥禁用 SDK 自动重试，重试次数与未知结果沿用 Shenko 原请求的账本。`SHENKO_PI_AI_TIMEOUT_MS` 可覆盖本地观察窗口，正文、思考和有效工具增量都会续期。
@@ -86,6 +86,12 @@ provider 的执行 future 若以 Rust unwind 结束，broker 将该原请求记�
 接收任何新 dispatch。历史 conclusive 回执按原 binding/payload 对账，未知
 回执与原始 send marker 不能因换 runtime 而获得新的发送许可。
 
+`Unknown` 欠账占着计算席位，直到引擎自己的负载读数说明它不在跑了，或引擎的端口
+已经没有程序在听。有的引擎不提供负载读数，托管服务从不提供；这样的欠账在读不到
+负载、连接也早已断开的情况下，等满一个流式空闲时限（`SHENKO_STREAM_IDLE_TIMEOUT_MS`，
+默认 240 秒）后让出席位。结果仍记 `Unknown`，不重发原请求。不这样做，一次断线
+就会让只有一个席位的主体永远沉默。
+
 ### 四个原生后端
 
 NInfer、Strata、vLLM、1Cat-vLLM 各自有 profile 构造器（`profile::native_backends::*`）与原生命名空间（`native.ninfer`、`native.strata`、`native.vllm`、`native.1cat`）。命名空间本身不是能力保证：`BackendCapabilitySnapshot` 里的每个 operation 只有在**探测响应里被后端自己声明**时才是 `Available`，否则是带原因的 `Unknown`。1Cat 的 `/v1/sm70/acceleration` 诊断响应与 `/v1/models` 元数据都作为原始证据保留。
@@ -102,7 +108,7 @@ NInfer、Strata、vLLM、1Cat-vLLM 各自有 profile 构造器（`profile::nativ
 - 身份由部署给出：`ResourceDomainIdentity { domain_id, engine_identity, engine_incarnation, epoch }`。URL 不是身份：同一 resident engine 的多个 URL、模型别名、Chat/Responses/Anthropic 入口必须绑定同一 `domain_id`（`ResourceDomainRegistry::bind_alias`）。
 - 显式别名优先于 profile 自带的 `resource_domain_id`，所以第二个 URL 拿不到第二份满额预算。
 - `engine_incarnation` 在相同 `engine_identity` 范围内唯一（供应商范围内的字符串，不是全局身份）：同一范围内把它声明给第二个 domain 会在 `register` / `resolve` / `observe_incarnation` 处被拒绝（"engine incarnation … is already bound to resource domain …"），并由 `incarnation_conflicts()` 报告。
-- 未知结果被隔离而不是释放：`ResourceDomain::quarantine` 记录欠账；被隔离的额度仍算在途，`effective_compute_capacity` 从可用预算里扣掉在途额度与可强制的外部预留，而这个数值就是 `ResourceDomain::try_admit` 在真实派发路径上执行的同一预算（`compute_budget()` 给出分解）；原始终止证据通过 `reconcile_recorded` 归还额度。引擎自报的在途请求数也是证据：引擎正在跑 N 个请求时，未知欠账里最多 N 笔还可能在跑，超出的部分归还计算额度，推理结果仍记为未知。引擎读不到或数据不完整时全部保留。归还时把请求与引擎原始数据写入本地表 `local_ended_inferences`，重启后这些请求不再占用计算额度。
+- 未知结果被隔离而不是释放：`ResourceDomain::quarantine` 记录欠账；被隔离的额度仍算在途，`effective_compute_capacity` 从可用预算里扣掉在途额度与可强制的外部预留，而这个数值就是 `ResourceDomain::try_admit` 在真实派发路径上执行的同一预算（`compute_budget()` 给出分解）；原始终止证据通过 `reconcile_recorded` 归还额度。引擎自报的在途请求数也是证据：引擎正在跑 N 个请求时，未知欠账里最多 N 笔还可能在跑，超出的部分归还计算额度，推理结果仍记为未知。目标机器明确拒绝连接（端口上没有程序在听）也是证据：原来那个引擎已经不在，欠账全部归还。超时、域名解析失败、引擎读不到或数据不完整时全部保留。归还时把请求与引擎原始数据写入本地表 `local_ended_inferences`，重启后这些请求不再占用计算额度。
 
 ## 计算与驻留分开
 
@@ -742,6 +748,6 @@ Provider 可自动依赖以下分别可安装、可查阅的单元，命名为�
 
 `GET /api/capacity` 读取 broker 的真实物理域，分别报告 configured compute、强制执行限额、保守余量、后端当前有效槽位、compute 占用与未知欠账、KV 容量及占用、容量来源和 hard-guarantee 状态。没有附着 broker 时返回 `unavailable` 与空域列表；未知容量保持 `null`，不显示为 0 或无限大。估计置信区间没有实测下界/上界时保持 `null`，只说明保守余量政策。
 
-`Estimated` compute 与 KV 准入限额保留 25% 余量，`Measured` 与 `Configured` 不改变硬上限。compute 或 KV 容量未知时，第一次准入启动 300 秒谨慎窗口：窗口内最多一个并发请求；窗口结束仍未知则拒绝新准入，直到真实容量证据到达。诊断面分别显示 pending、active、window_expired、截止时间与原因。
+`Estimated` compute 与 KV 准入限额保留 25% 余量，`Measured` 与 `Configured` 不改变硬上限。compute 或 KV 容量未知时，一次最多放行一个请求，并一直这样继续，直到真实容量证据到达（[资源规格](quota-resources.md)的“容量未知”模式）。不知道容量只限制并发，绝不拒绝准入：从不报告容量的引擎也必须能一直服务主体。此前的 300 秒窗口在过期后拒绝全部请求，已于 2026-12-30 废除。诊断面显示是否处于这种模式及原因。
 
 部署侧可显式提供 `SHENKO_BROKER_KV_CAPACITY_TOKENS`（正整数 token 数，标为 `Configured`；0 或非法值启动报错；若后续探针未报 KV 容量则继续保留该显式配置）以及可选的 `SHENKO_BROKER_KV_BLOCK_SIZE`（正整数 tokens/block；仅在未设 `SHENKO_BROKER_KV_CAPACITY_TOKENS` 且引擎未报告权威 KV 几何文档时，结合 `/metrics` 中与当前绑定模型匹配或引擎全局的 `onecat_kv_cache_blocks_total` 计算 `Configured` 容量，未配置时绝不猜测 `block_size`）。`ProbeScope::Full` 控制面探测除 `vllm:cache_config_info`、SGLang `max_total_num_tokens` 与 llama.cpp `total_slots * n_ctx_per_seq` 外，还对 `OneCat` 以及在缺少 `vllm:cache_config_info` 且先前证据已出现 1Cat 特征（`/metrics` 含 `onecat_*` 指标或 `/v1/models` 存在 `owned_by` 含 `1cat`/`onecat` 的条目）的 `OpenAiCompatible` / `Vllm` 端点读取 `GET /v1/1cat/status`（`schema_version == "1cat-status/v1"`，404 或不可达静默忽略），采纳 `kv.capacity_tokens`（或缺失时 `kv.blocks_total * kv.block_size`）作为 `Configured` KV 驻留池容量，绝不将 `max_model_len` 或 `effective_max_context` 当作 KV 容量。

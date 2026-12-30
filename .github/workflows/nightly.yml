@@ -71,6 +71,14 @@ jobs:
         # Continue through later targets and doctests; pipefail keeps failure.
         run: |
           cargo test --workspace --all-features --locked --no-fail-fast -j2 2>&1 | tee .ci/evidence/workspace-test.log
+      # The real program against kills, a lost model, a full disk and a wrong
+      # clock. Its summary names every disaster and how long recovery took.
+      - name: Run the survival drill
+        if: ${{ !cancelled() }}
+        run: |
+          cargo build -p shenko --bin shenko --all-features --locked -j2
+          python3 scripts/survival_drill.py --binary .ci/target/nightly/debug/shenko \
+            --evidence-dir .ci/evidence/survival-drill
       - name: Retire the owned tmux SSH fixture and retain its observations
         if: always()
         run: >-

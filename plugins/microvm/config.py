@@ -121,7 +121,7 @@ class NetworkConfig:
 class PluginConfig:
     data_dir: Path
     default_backend: str = "auto"
-    default_storage_mode: str = "layerfs"
+    default_storage_mode: str = "snapshot"
     default_vcpus: int | None = None
     default_memory_mib: int | None = None
     default_disk_mib: int | None = None
@@ -133,6 +133,7 @@ class PluginConfig:
     shared_dir: Path | None = None
     subject_home_dir: Path | None = None
     storage_dir: Path | None = None
+    layerfs: dict[str, Any] | None = None
     network: NetworkConfig = field(default_factory=NetworkConfig)
 
     @classmethod
@@ -161,7 +162,7 @@ class PluginConfig:
         return cls(
             data_dir=data_dir,
             default_backend=str(raw.get("default_backend") or "auto"),
-            default_storage_mode=str(raw.get("default_storage_mode") or "layerfs"),
+            default_storage_mode=str(raw.get("default_storage_mode") or "snapshot"),
             default_vcpus=(int(raw["default_vcpus"]) if raw.get("default_vcpus") is not None else None),
             default_memory_mib=(
                 int(raw["default_memory_mib"]) if raw.get("default_memory_mib") is not None else None
@@ -181,6 +182,7 @@ class PluginConfig:
                 else None
             ),
             storage_dir=(Path(storage_raw) if isinstance(storage_raw, str) and storage_raw.strip() else None),
+            layerfs=(raw["layerfs"] if isinstance(raw.get("layerfs"), dict) else None),
             network=network,
         )
 

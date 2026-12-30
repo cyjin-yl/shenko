@@ -30,7 +30,6 @@ use shenko_types::subject::{MemoryIntent, MemoryIntentKind};
 use crate::backend::{
     MemoryHit, MemoryRequest, MemoryRevisionDisclosure, MemorySupersessionStatus, RecallQuery,
 };
-use crate::excerpt::excerpt_for;
 
 /// Stable reference returned to callers after an intent is accepted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,7 +260,7 @@ impl MemoryStore {
                 supersedes_entry_id: None,
                 knowledge_kind: None,
                 applicability: None,
-                sources: Vec::new(),
+                sources: Vec::new(), page: None,
             },
             entry_id,
             content: request.content.clone(),
@@ -434,7 +433,7 @@ impl MemoryStore {
                         supersedes_entry_id: None,
                         knowledge_kind: None,
                         applicability: None,
-                        sources: Vec::new(),
+                        sources: Vec::new(), page: None,
                     },
                     entry_id,
                     content: stored.record.content.clone(),
@@ -526,22 +525,6 @@ impl MemoryStore {
         Ok(committed)
     }
 
-    /// Search persisted memory. Delegates to the store, which
-    /// selects FTS5 or a LIKE substring scan. Live facts only.
-    pub fn search(
-        &self,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<MemoryEntry>, anyhow::Error> {
-        let store = self.store.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("memory store has no persistence backend; use with_store()")
-        })?;
-        if query.trim().is_empty() { return Ok(Vec::new()); }
-        store.query_memory(Some(query), &shenko_store::MemoryQueryFilter {
-            agent_id: Some(self.agent_id), ..Default::default()
-        }, limit).map_err(|e| anyhow::anyhow!("search memory: {e}"))
-    }
-
     /// Recent persisted memory entries, newest first.
     pub fn list(&self, limit: usize) -> Result<Vec<MemoryEntry>, anyhow::Error> {
         let store = self.store.as_ref().ok_or_else(|| {
@@ -564,37 +547,41 @@ impl MemoryStore {
             .map_err(|e| anyhow::anyhow!("read memory: {e}"))
     }
 
-    /// Recall with match-centred excerpts. There is no audience ACL: the
-    /// subject's own knowledge is never hidden from the subject by the
-    /// current chat audience.
+    /// The passages that fit best, or the newest notes when the text is empty.
+    /// There is no audience ACL: the subject's own knowledge is never hidden
+    /// from the subject by the current chat audience.
     pub fn recall(&self, query: &RecallQuery) -> Result<Vec<MemoryHit>, anyhow::Error> {
         let store = self.store.as_ref().ok_or_else(|| {
             anyhow::anyhow!("memory store has no persistence backend; use with_store()")
         })?;
-        let entries = store.query_memory(Some(&query.text), &shenko_store::MemoryQueryFilter {
+        let filter = shenko_store::MemoryQueryFilter {
             agent_id: Some(self.agent_id),
             knowledge_kinds: &query.knowledge_kinds,
             scopes: &query.scopes,
             include_retired: query.include_retired,
-        }, query.limit.max(1)).map_err(|e| anyhow::anyhow!("recall memory: {e}"))?;
-        let mut hits = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let excerpt = if query.text.trim().is_empty() {
-                None
-            } else {
-                Some(excerpt_for(&entry.content, &query.text))
-            };
-            let supersession = if entry.superseded_by.is_some() {
-                MemorySupersessionStatus::Superseded
-            } else if entry.supersedes.is_some() {
-                MemorySupersessionStatus::Superseding
-            } else {
-                MemorySupersessionStatus::Current
-            };
-            let revision = self.revision_projection(store.as_ref(), &entry)?;
-            hits.push(MemoryHit { entry, excerpt, supersession, revision });
+        };
+        if query.text.trim().is_empty() {
+            return store.query_memory(None, &filter, query.limit.max(1))?.into_iter().map(|entry| {
+                self.hit(store, None, String::new(), entry.content.clone(), Vec::new(), Some(entry))
+            }).collect();
         }
-        Ok(hits)
+        store.search_memory_sections(self.agent_id, &query.text, &filter, query.limit.max(1))?.into_iter().map(|found| {
+            let entry = found.section.entry_id.map(|id| store.memory_entry(id)).transpose()?.flatten();
+            self.hit(store, found.section.page, found.section.heading, found.section.text, found.matched, entry)
+        }).collect()
+    }
+
+    fn hit(
+        &self, store: &Store, page: Option<String>, heading: String, text: String, matched: Vec<String>,
+        entry: Option<MemoryEntry>,
+    ) -> Result<MemoryHit, anyhow::Error> {
+        let supersession = match &entry {
+            Some(entry) if entry.superseded_by.is_some() => MemorySupersessionStatus::Superseded,
+            Some(entry) if entry.supersedes.is_some() => MemorySupersessionStatus::Superseding,
+            _ => MemorySupersessionStatus::Current,
+        };
+        let revision = entry.as_ref().map(|entry| self.revision_projection(store, entry)).transpose()?.flatten();
+        Ok(MemoryHit { page, heading, text, matched, entry, supersession, revision })
     }
 
     /// The default projection of one recalled fact's retained revisions.

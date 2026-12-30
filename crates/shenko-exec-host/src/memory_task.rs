@@ -22,7 +22,7 @@ use shenko_types::{
 };
 use std::sync::Arc;
 
-const CONTRACT: &[u8] = b"shenko.memory.query/v1: immutable own-subject memory reads; no external effects; bounded match-centred excerpts; no audience acl";
+const CONTRACT: &[u8] = b"shenko.memory.query/v1: immutable own-subject memory reads; no external effects; whole passages, best first; no audience acl";
 const MAX_QUERY_BYTES: usize = 4096;
 const MAX_FILTER_VALUES: usize = 8;
 const MAX_FILTER_VALUE_BYTES: usize = 64;
@@ -43,6 +43,8 @@ struct MemoryInput {
     op: MemoryOp,
     query: Option<String>,
     entry_id: Option<EntityId>,
+    /// For read: a page of memory, as search names it.
+    page: Option<String>,
     #[schemars(range(min = 1, max = 50))]
     limit: Option<usize>,
     #[serde(default)]
@@ -65,6 +67,9 @@ enum FrozenMemoryQuery {
     },
     Read {
         entry_id: EntityId,
+    },
+    ReadPage {
+        page: String,
     },
     Lineage {
         entry_id: EntityId,
@@ -122,13 +127,14 @@ impl MemoryHandler {
             op,
             query,
             entry_id,
+            page,
             limit,
             mut knowledge_kinds,
             mut scopes,
             include_retired,
         } = serde_json::from_value(value)?;
         let limit_was_specified = limit.is_some();
-        let limit = limit.unwrap_or(20);
+        let limit = limit.unwrap_or(8);
         ensure!((1..=MAX_LIMIT).contains(&limit), "limit must be 1..=50");
         for values in [&knowledge_kinds, &scopes] {
             ensure!(values.len() <= MAX_FILTER_VALUES, "too many filter values");
@@ -145,7 +151,7 @@ impl MemoryHandler {
         scopes.dedup();
         let query = match op {
             MemoryOp::Search => {
-                ensure!(entry_id.is_none(), "search does not accept an entry pointer");
+                ensure!(entry_id.is_none() && page.is_none(), "search takes a query; read takes entry_id or page");
                 let query = query.context("search requires query")?;
                 let query = query.trim();
                 ensure!(!query.is_empty(), "search query must not be empty");
@@ -165,14 +171,19 @@ impl MemoryHandler {
                 ensure!(
                     query.is_none() && !include_retired && !limit_was_specified
                         && knowledge_kinds.is_empty() && scopes.is_empty(),
-                    "read accepts exactly one entry_id without search filters"
+                    "read accepts exactly one entry_id or page without search filters"
                 );
-                let entry_id = entry_id.context("read requires entry_id")?;
-                FrozenMemoryQuery::Read { entry_id }
+                match (entry_id, page) {
+                    (Some(entry_id), None) => FrozenMemoryQuery::Read { entry_id },
+                    (None, Some(page)) => FrozenMemoryQuery::ReadPage {
+                        page: shenko_store::memory_page_path(&page).context("that is not the name of a page")?,
+                    },
+                    _ => anyhow::bail!("read requires either entry_id or page"),
+                }
             }
             MemoryOp::Lineage => {
                 ensure!(
-                    query.is_none() && !include_retired && !limit_was_specified
+                    query.is_none() && page.is_none() && !include_retired && !limit_was_specified
                         && knowledge_kinds.is_empty() && scopes.is_empty(),
                     "lineage accepts exactly one entry_id without search filters"
                 );
@@ -297,27 +308,33 @@ impl MemoryHandler {
             MemorySupersessionStatus::Superseded => "superseded",
             MemorySupersessionStatus::Superseding => "superseding",
         };
-        serde_json::json!({
-            "entry_id": hit.entry.entry_id,
-            "kind": hit.entry.kind,
-            "scope": hit.entry.scope,
-            "record_revision": hit.entry.record_revision,
-            "deleted": hit.entry.deleted,
-            "superseded_by": hit.entry.superseded_by,
-            "supersedes": hit.entry.supersedes,
-            "source": hit.entry.source,
-            "applicability": hit.entry.applicability,
-            "confidence": hit.entry.confidence,
-            "git_commit": hit.entry.git_commit,
-            "git_path": hit.entry.git_path,
-            "supersession_status": status,
-            // The default revision projection: older revisions collapse to
-            // their count and the latest modification time. Their text is
-            // read through an explicit lineage/read, never injected here.
-            "revision_disclosure": hit.revision,
-            "excerpt": hit.excerpt,
-            "match_visible": hit.excerpt.as_ref().map(|e| e.match_visible),
-        })
+        let mut found = serde_json::json!({
+            "page": hit.page,
+            "heading": hit.heading,
+            "text": hit.text,
+            "matched": hit.matched,
+        });
+        if let (Some(entry), Some(fields)) = (&hit.entry, found.as_object_mut()) {
+            let serde_json::Value::Object(note) = serde_json::json!({
+                "entry_id": entry.entry_id,
+                "kind": entry.kind,
+                "scope": entry.scope,
+                "record_revision": entry.record_revision,
+                "deleted": entry.deleted,
+                "superseded_by": entry.superseded_by,
+                "supersedes": entry.supersedes,
+                "source": entry.source,
+                "confidence": entry.confidence,
+                "supersession_status": status,
+                // Older revisions collapse to their count and the latest
+                // modification time. Their text is read through lineage/read.
+                "revision_disclosure": hit.revision,
+            }) else {
+                return found;
+            };
+            fields.extend(note);
+        }
+        found
     }
 
     fn query(&self, frozen: &FrozenMemoryInput) -> Result<(serde_json::Value, OperationOutcome)> {
@@ -384,6 +401,26 @@ impl MemoryHandler {
                         OperationOutcome::Failed,
                     )),
                 }
+            }
+            FrozenMemoryQuery::ReadPage { page } => {
+                let record = self.store.memory_document_at_path(frozen.agent_id, page)?;
+                let Some(record) = record.filter(|record| !record.retired) else {
+                    return Ok((
+                        serde_json::json!({"schema_version": 1, "op": "read", "page": page, "status": "not_found"}),
+                        OperationOutcome::Failed,
+                    ));
+                };
+                let bytes = self.store.cas.read_object(&Digest(record.digest.clone()))?;
+                Ok((
+                    serde_json::json!({
+                        "schema_version": 1,
+                        "op": "read",
+                        "page": record.path,
+                        "revision": record.revision,
+                        "content": String::from_utf8_lossy(&bytes),
+                    }),
+                    OperationOutcome::Succeeded,
+                ))
             }
             FrozenMemoryQuery::Lineage { entry_id } => {
                 let chain = backend.lineage(*entry_id)?;
@@ -521,7 +558,7 @@ impl NativeTaskHandler for MemoryHandler {
             role_revision: "native-memory-reader/1".into(),
             authority_refs: vec!["store.memory_entries.read.own_subject/v1".into()],
             prompt_section: Some(
-                "memory.query/v1 用来只读翻查自己的长期记忆。搜索：{\"op\":\"search\",\"query\":\"深刻\"}；读全文用 op=read 并传 entry_id；查改写历程用 op=lineage 并传 entry_id。可按 knowledge_kinds/scopes 过滤，传 include_retired=true 可连带看已经取代或忘掉的旧条目。search 只给命中附近的预览，没看到不代表正文里没有，要看全用 read。没查回来之前，别把印象当成核实过的事实。"
+                "memory.query/v1 用来只读翻查自己的长期记忆。搜索：{\"op\":\"search\",\"query\":\"他家那只橘猫叫什么\"}，词或整句话都行，最像的排在前面；要一字不差就给词加引号。每条结果是完整的一段，带着它所在的页 page。读整页用 op=read 并传 page，读一条旧笔记传 entry_id；查改写历程用 op=lineage 并传 entry_id。可按 knowledge_kinds/scopes 过滤，传 include_retired=true 可连带看已经取代或忘掉的旧条目。没查回来之前，别把印象当成核实过的事实。"
                     .into(),
             ),
         })
@@ -558,7 +595,7 @@ impl NativeTaskHandler for MemoryHandler {
             capability_id: "native.memory.query".into(),
             version: "1".into(),
             description: "Search, read and trace the subject's own durable memory without audience filtering".into(),
-            usage: Some("delegate:memory.query:1 {\"op\":\"search\",\"query\":\"...\",\"limit\":20}; use op=read or op=lineage with entry_id".into()),
+            usage: Some("delegate:memory.query:1 {\"op\":\"search\",\"query\":\"...\",\"limit\":8}; use op=read with page or entry_id, op=lineage with entry_id".into()),
         }]
     }
 
@@ -609,7 +646,7 @@ fn memory_query_usability() -> CapabilityUsability {
         ],
         limitations: vec![
             "read-only: saving and revising facts uses the subject's remember action".into(),
-            "search previews are bounded; a missing preview phrase is not proof that the full entry lacks it".into(),
+            "search ranks by shared words; nothing found is not proof that nothing was written".into(),
             "sources and scopes are provenance, never audience ACLs".into(),
         ],
         recovery: Some("read the exact entry_id or lineage; inspect the original memory intent when a result is incomplete".into()),

@@ -298,20 +298,19 @@ fn caller_supplied_transport_descriptors_are_refused() -> Result<()> {
 #[test]
 fn cancellation_ends_a_guest_blocked_in_a_socket_read() -> Result<()> {
     let (listener, port) = loopback();
+    let cancel = WasiCancellation::default();
+    let handle = cancel.clone();
     let peer = std::thread::spawn(move || {
-        // Accept and stay silent: the guest never gets its data.
+        // Accept and stay silent: the guest never gets its data. Cancelling
+        // before the connection would end the run without one.
         let (_stream, _) = listener.accept().expect("peer accept");
+        std::thread::sleep(Duration::from_millis(100));
+        handle.cancel();
         std::thread::sleep(Duration::from_millis(1500));
     });
 
     let module = wat::parse_str(BLOCKED_READ_WAT)?;
     let mut runtime = runtime("cancel");
-    let cancel = WasiCancellation::default();
-    let handle = cancel.clone();
-    let trigger = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        handle.cancel();
-    });
 
     let mut command = WasiCommand::new(std::io::empty(), std::io::empty(), std::io::empty());
     command.network = Some(NetworkAdmission::for_installed_target("127.0.0.1", port)?);
@@ -324,7 +323,6 @@ fn cancellation_ends_a_guest_blocked_in_a_socket_read() -> Result<()> {
     let started = Instant::now();
     let outcome = runtime.run_wasi_module(&module, command)?;
     let elapsed = started.elapsed();
-    trigger.join().expect("cancel thread");
     peer.join().expect("peer thread");
     assert_eq!(outcome, WasiRunOutcome::Cancelled);
     assert!(

@@ -82,6 +82,7 @@ def _build_qemu_argv(
     network_plan: dict[str, Any],
     kernel_path: Path | None,
     initrd_path: Path | None,
+    work_dir: Path | None = None,
 ) -> LaunchSpec:
     vcpus = int(vm["quota"]["vcpus"])
     mem_mib = int(vm["quota"]["memory_mib"])
@@ -142,6 +143,14 @@ def _build_qemu_argv(
         argv += [
             "-fsdev", f"local,id=fs_shared,path={shared_dir},security_model=mapped-xattr",
             "-device", "virtio-9p-pci,fsdev=fs_shared,mount_tag=shenko_shared",
+        ]
+
+    # The versioned /work folder. LayerFS keeps no extended attributes, so the
+    # guest's files belong to the host user; the branch is a mount of its own.
+    if work_dir is not None:
+        argv += [
+            "-fsdev", f"local,id=fs_work,path={work_dir},security_model=none,multidevs=remap",
+            "-device", "virtio-9p-pci,fsdev=fs_work,mount_tag=shenko_work",
         ]
 
     # Network uplink + isolated loopback SSH & declared MCP HTTP forwards.
@@ -239,6 +248,7 @@ class QemuKvmBackend(BackendDriver):
             network_plan=kwargs["network_plan"],
             kernel_path=kwargs.get("kernel_path"),
             initrd_path=kwargs.get("initrd_path"),
+            work_dir=kwargs.get("work_dir"),
         )
 
 
@@ -463,6 +473,7 @@ class MacosVirtualizationBackend(BackendDriver):
             network_plan=kwargs["network_plan"],
             kernel_path=kwargs.get("kernel_path"),
             initrd_path=kwargs.get("initrd_path"),
+            work_dir=kwargs.get("work_dir"),
         )
 
 
@@ -579,6 +590,7 @@ class QemuTcgBackend(BackendDriver):
             network_plan=kwargs["network_plan"],
             kernel_path=kwargs.get("kernel_path"),
             initrd_path=kwargs.get("initrd_path"),
+            work_dir=kwargs.get("work_dir"),
         )
 
 

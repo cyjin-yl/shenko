@@ -183,7 +183,7 @@ paths, draft state, and local evidence do not bypass a job.
 
 | Check | Main command | What it proves here | Retained evidence |
 | --- | --- | --- | --- |
-| `rust` | `cargo check --workspace --all-targets --features shenko/compat-poppy --locked -j2`, then `cargo test --workspace --features shenko/compat-poppy --locked --no-fail-fast -j2` | The workspace compiles and its tests/doctests run under Rust 1.98.1; the sha-pinned WASI SDK builds the SSH WASI guest; the optional DSH adapter is installed from its lock and tested | `rust-evidence`, `dsh-native-evidence` |
+| `rust` | `cargo test --workspace --features shenko/compat-poppy --locked --no-run`, then the same command with `--no-fail-fast` in place of `--no-run` for four groups at once: `--lib --bins --example obelisk_acceptance` (that example has tests of its own), `--test '[!s-z]*'`, `--test '[s-z]*'` and `--doc` | The workspace compiles and its tests/doctests run under Rust 1.98.1; the sha-pinned WASI SDK builds the SSH WASI guest; the optional DSH adapter is installed from its lock and tested | `rust-evidence`, `dsh-native-evidence` |
 | `clippy-ratchet` | [`scripts/ci/base_ref.py`](../../scripts/ci/base_ref.py), then [`scripts/ci/clippy_ratchet.py`](../../scripts/ci/clippy_ratchet.py) `--base <independent SHA>` | Real production and all-target diagnostics are compared with the immutable PR/merge/push baseline; new warnings, unwrap/expect growth, suppressions, ignored tests, or lint-policy changes fail. The baseline must be a full nonzero ancestor SHA, not the candidate itself | `clippy-ratchet-evidence` |
 | `docs` | `python3 scripts/check_docs.py` and `python3 scripts/observe_longrun_test.py` | Current documents, anchors, stable identities, links, and archive hashes are intact; the C19 recorder integrity and real-process concurrency cases run | job log |
 | `docs-migration` | `python3 scripts/check_docs.py --verify-migration` | Original migrated contract blocks remain conserved; this is a separate gate from current references | job log |
@@ -199,7 +199,8 @@ ancestor of the candidate.
 [`.github/workflows/nightly.yml`](../../.github/workflows/nightly.yml) adds the
 longer work that is not a per-PR gate: the all-features workspace suite, the
 ignored obligation-partition proof, the native SSH helper recovery/refusal
-proofs, and the complete pinned Proto-UI compiler suite. The opt-in
+proofs, the [survival drill](../../scripts/survival_drill.py) (the real program
+against kills, a lost model, a full disk and a wrong clock), and the complete pinned Proto-UI compiler suite. The opt-in
 [real single-node journey](../../.github/workflows/real-single-node.yml)
 (`workflow_dispatch` or the `run-real-model` label) pins the Qwen3-0.6B model
 `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a` and the

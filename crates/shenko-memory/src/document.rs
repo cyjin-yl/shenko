@@ -49,8 +49,7 @@ use shenko_types::error::ShenkoError;
 use shenko_types::ids::EntityId;
 use shenko_types::object::Digest;
 
-use crate::excerpt::excerpt_for;
-use crate::knowledge::{DocumentTreeChange, GitKnowledgeStore, render_entry};
+use crate::knowledge::{DocumentTreeChange, GitKnowledgeStore};
 use crate::pinned::PinnedParent;
 
 /// Maximum bytes one document candidate may carry. A larger write is refused
@@ -120,13 +119,6 @@ pub struct MemoryDocumentRead {
     pub body: Vec<u8>,
 }
 
-/// A search hit over the current document surface.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MemoryDocumentHit {
-    pub record: MemoryDocumentRecord,
-    pub excerpt: crate::excerpt::MatchExcerpt,
-}
-
 /// What one publish call did. Nothing here implies a commit that did not
 /// produce a verified receipt.
 #[derive(Debug, Clone, PartialEq)]
@@ -143,18 +135,10 @@ pub enum MemoryDocumentPublishOutcome {
     Failed { reason: String },
 }
 
-/// The result of one migration pass over legacy entries.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct MemoryDocumentMigrationOutcome {
-    pub migrated: usize,
-    pub failed: usize,
-    pub remaining: usize,
-}
-
 /// The subject's organized document working surface.
 pub struct MemoryDocumentStore {
-    store: Arc<Store>,
-    knowledge: Arc<GitKnowledgeStore>,
+    pub(crate) store: Arc<Store>,
+    pub(crate) knowledge: Arc<GitKnowledgeStore>,
     /// 每个主体已经持久接纳或隔离的连续观察位置。
     admitted_through: parking_lot::Mutex<HashMap<EntityId, i64>>,
 }
@@ -702,9 +686,13 @@ impl MemoryDocumentStore {
                             .with_context(|| format!("publish document {}", change.path))?;
                     }
                 }
-                None => pinned
-                    .remove()
-                    .with_context(|| format!("remove document {}", change.path))?,
+                None => {
+                    pinned
+                        .remove()
+                        .with_context(|| format!("remove document {}", change.path))?;
+                    drop(pinned);
+                    crate::knowledge::remove_empty_parents(self.knowledge.root(), &change.path);
+                }
             }
         }
         for change in &resolved {
@@ -1276,203 +1264,12 @@ impl MemoryDocumentStore {
         Ok(self.store.memory_documents(agent_id, include_retired)?)
     }
 
-    /// Chinese-capable full-text search over the current documents, with a
-    /// match-centred excerpt read from the committed bytes.
-    pub fn search(
-        &self,
-        agent_id: EntityId,
-        query: &str,
-        limit: usize,
-        including_retired: bool,
-    ) -> Result<Vec<MemoryDocumentHit>> {
-        let hits = self
-            .store
-            .search_memory_documents(agent_id, query, limit, including_retired)?;
-        let mut results = Vec::with_capacity(hits.len());
-        for hit in hits {
-            // The hit's own version, not whichever row is current when the
-            // bytes are read: a revision that lands mid-search must not pair
-            // the old text with the new version's metadata.
-            let record = self
-                .store
-                .memory_document_revision(hit.document_id, hit.revision)?
-                .ok_or_else(|| anyhow!("indexed document has no published version"))?;
-            let bytes = self
-                .store
-                .cas
-                .read_object(&Digest(hit.digest.clone()))
-                .context("read indexed document bytes")?;
-            let text = String::from_utf8_lossy(&bytes);
-            results.push(MemoryDocumentHit {
-                record: MemoryDocumentRecord {
-                    document_id: record.document_id,
-                    agent_id,
-                    path: record.path,
-                    revision: record.revision,
-                    digest: record.digest,
-                    head_commit: record.head_commit,
-                    retired: hit.retired,
-                    created_at_ms: record.created_at_ms,
-                    updated_at_ms: record.created_at_ms,
-                },
-                excerpt: excerpt_for(&text, query),
-            });
-        }
-        Ok(results)
-    }
-
-    /// Rebuild the search index from the committed versions. A lost index
-    /// costs search, never a document.
-    pub fn rebuild_index(&self) -> Result<usize> {
-        Ok(self.store.rebuild_memory_document_index()?)
-    }
-
-    /// Migrate one bounded page of legacy memory entries into documents.
-    ///
-    /// The entry's original text, kind, scope, source, applicability,
-    /// confidence, supersession and tombstone are preserved verbatim in the
-    /// document body; the entry id stays in the frontmatter and in the
-    /// migration journal, so the old read interfaces keep working. A failed
-    /// entry is journaled as failed and keeps its old state; the ledger never
-    /// claims a migration that did not publish.
-    pub fn migrate_legacy_entries(
-        &self,
-        agent_id: EntityId,
-        branch_id: EntityId,
-        limit: usize,
-    ) -> Result<MemoryDocumentMigrationOutcome> {
-        self.migrate_entries(agent_id, branch_id, None, limit)
-    }
-
-    /// The same page for the resident worker: an entry which failed waits
-    /// for its delay before the next attempt.
-    pub(crate) fn migrate_due_legacy_entries(
-        &self,
-        agent_id: EntityId,
-        branch_id: EntityId,
-        limit: usize,
-    ) -> Result<MemoryDocumentMigrationOutcome> {
-        self.migrate_entries(agent_id, branch_id, Some(chrono::Utc::now().timestamp_millis()), limit)
-    }
-
-    fn migrate_entries(
-        &self,
-        agent_id: EntityId,
-        branch_id: EntityId,
-        due_at_ms: Option<i64>,
-        limit: usize,
-    ) -> Result<MemoryDocumentMigrationOutcome> {
-        let pending = self
-            .store
-            .pending_memory_document_migration_page(agent_id, due_at_ms, limit)?;
-        let mut outcome = MemoryDocumentMigrationOutcome::default();
-        for entry in pending {
-            let path = format!("legacy/entries/{}.md", entry.entry_id);
-            // The operation identity is deterministic per attempt: a retry of
-            // a failed entry must be a new durable operation, not a replay of
-            // the failed one.
-            let attempts = self
-                .store
-                .memory_document_migration(entry.entry_id)?
-                .map_or(0, |journal| journal.attempts);
-            let operation_id = EntityId::derived(
-                "memory-document-migration",
-                format!(
-                    "{}:{}:{}:{}",
-                    entry.entry_id, entry.record_revision, entry.content, attempts
-                )
-                .as_bytes(),
-            );
-            let mut body = legacy_entry_document(&entry);
-            // The entry search excludes both a forgotten entry and one a
-            // later fact superseded; the document surface keeps the same
-            // answer, with the bytes readable as history.
-            let obsolete = entry.deleted || entry.superseded_by.is_some();
-            if entry.deleted {
-                body.push_str("\n\n> 该记忆已被遗忘，仅作历史保留。\n");
-            } else if entry.superseded_by.is_some() {
-                body.push_str("\n\n> 该记忆已被修订取代，仅作历史保留。\n");
-            }
-            let request = MemoryDocumentChangeRequest {
-                operation_id,
-                agent_id,
-                branch_id,
-                op: MEMORY_DOC_OP_CREATE.to_string(),
-                changes: vec![MemoryDocumentFileChange {
-                    path: path.clone(),
-                    content: Some(body.clone().into_bytes()),
-                    retired: obsolete,
-                }],
-                expected_head: None,
-                summary: format!("migrate legacy memory entry {}", entry.entry_id),
-                sources: vec![format!("memory-entry:{}", entry.entry_id)],
-                provenance: Some(format!("memory-entry:{}", entry.entry_id)),
-            };
-            let result = self
-                .submit(&request)
-                .and_then(|_| self.publish(operation_id))
-                .and_then(|outcome| match outcome {
-                    MemoryDocumentPublishOutcome::Committed(receipt)
-                    | MemoryDocumentPublishOutcome::Replayed(receipt) => Ok(receipt),
-                    MemoryDocumentPublishOutcome::Rejected { reason }
-                    | MemoryDocumentPublishOutcome::Conflicted { reason }
-                    | MemoryDocumentPublishOutcome::Failed { reason } => Err(anyhow!(reason)),
-                });
-            match result {
-                Ok(receipt) => {
-                    let (document_id, digest) = match receipt.documents.first() {
-                        Some(entry) => (entry.document_id.clone(), entry.digest.clone()),
-                        None => (String::new(), None),
-                    };
-                    let mut update = shenko_store::MemoryDocumentMigrationUpdate {
-                        entry_id: entry.entry_id,
-                        agent_id,
-                        state: "migrated".to_string(),
-                        document_id: document_id.parse().ok(),
-                        path: Some(path.clone()),
-                        digest,
-                        reason: None,
-                    };
-                    if entry.deleted {
-                        // A forgotten entry migrates as a retired version: its
-                        // text stays readable and its tombstone is not served
-                        // as current knowledge again.
-                        update.state = "migrated".to_string();
-                    }
-                    self.store.record_memory_document_migration(&update)?;
-                    outcome.migrated += 1;
-                }
-                Err(error) => {
-                    self.store.record_memory_document_migration(
-                        &shenko_store::MemoryDocumentMigrationUpdate {
-                            entry_id: entry.entry_id,
-                            agent_id,
-                            state: "failed".to_string(),
-                            document_id: None,
-                            path: Some(path.clone()),
-                            digest: None,
-                            reason: Some(format!("{error:#}")),
-                        },
-                    )?;
-                    outcome.failed += 1;
-                }
-            }
-        }
-        outcome.remaining = self.store.unmigrated_memory_entry_count(agent_id)?;
-        Ok(outcome)
-    }
-
-    /// The document a legacy entry migrated into, for old-id read-back.
+    /// The page that holds an entry, for reading it back by its old id.
     pub fn document_of_entry(
         &self,
         entry_id: EntityId,
     ) -> Result<Option<MemoryDocumentRecord>> {
         Ok(self.store.memory_document_by_entry(entry_id)?)
-    }
-
-    /// How many legacy entries of one subject already migrated.
-    pub fn migrated_entry_count(&self, agent_id: EntityId) -> Result<u64> {
-        Ok(self.store.migrated_memory_document_count(agent_id)?)
     }
 
     fn seal_candidate(&self, path: &str, bytes: &[u8]) -> Result<String> {
@@ -1723,24 +1520,6 @@ fn classify_intake(
     }
 }
 
-/// Render one legacy entry as the document that preserves it. The entry's
-/// facts stay verbatim and addressable; the migration never guesses a topic,
-/// a directory or a title.
-fn legacy_entry_document(entry: &shenko_store::MemoryEntry) -> String {
-    let mut body = render_entry(entry);
-    // The stable identity line lets a later move keep this history.
-    let document_id = EntityId::derived(
-        "memory-document-migration",
-        format!("{}:{}", entry.entry_id, entry.record_revision).as_bytes(),
-    );
-    if !body.starts_with("---\n") {
-        body = format!("---\ndocument_id: {document_id}\n---\n\n{body}");
-    } else {
-        body = body.replacen("---\n", &format!("---\ndocument_id: {document_id}\n"), 1);
-    }
-    body
-}
-
 /// Add (or keep) the stable identity line of one document body. A file that
 /// already declares an id keeps its exact bytes, so an unchanged rewrite
 /// stays a no-op.
@@ -1863,26 +1642,5 @@ mod tests {
             MEMORY_DOC_OP_MERGE
         );
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn legacy_document_preserves_every_entry_fact() {
-        let mut entry = shenko_store::MemoryEntry::new(EntityId::new(), "原始正文");
-        entry.kind = "confidentiality_request".into();
-        entry.scope = "personal".into();
-        entry.source = Some("conversation:abc".into());
-        entry.applicability = Some("只在办公室".into());
-        entry.confidence = Some(0.5);
-        let body = legacy_entry_document(&entry);
-        assert!(body.contains("entry_id: "));
-        assert!(body.contains("document_id: "));
-        assert!(body.contains("kind: confidentiality_request"));
-        assert!(body.contains("scope: personal"));
-        assert!(body.contains("source: conversation:abc"));
-        assert!(body.contains("applicability: 只在办公室"));
-        assert!(body.contains("confidence: 0.5"));
-        assert!(body.ends_with("原始正文\n"));
-        // The same entry renders the same document identity every time.
-        assert_eq!(legacy_entry_document(&entry), body);
     }
 }

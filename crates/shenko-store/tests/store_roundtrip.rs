@@ -723,7 +723,7 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
         supersedes_entry_id: None,
         knowledge_kind: Some("confidentiality_request".into()),
         applicability: Some("current relationship; subject may revise".into()),
-        sources: vec!["conversation:private-room".into()],
+        sources: vec!["conversation:private-room".into()], page: None,
     }];
     step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&decision).unwrap(),
         "application/json", "decisions", "StepDecision", 8).unwrap().object);
@@ -744,6 +744,27 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
         &store.cas.read_object(&revised_step.decision_ref.as_ref().unwrap().digest).unwrap(),
     ).unwrap();
     let revised_id = EntityId::new();
+    let shown = EntityId::new();
+    let picture = format!("blake3:{}", "5e".repeat(32));
+    rusqlite::Connection::open(_dir.join("head.db"))?.execute(
+        "INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data) VALUES(?1,?2,'message','qq',1,?3)",
+        rusqlite::params![shown.to_string(), agent.to_string(), serde_json::json!({"payload": {"attachments": [
+            {"kind": "image", "object": {"digest": picture}}, {"kind": "file", "object": {"digest": "blake3:other"}},
+        ]}}).to_string()],
+    )?;
+    // One from the browser, and one whose first digits are a room's number.
+    let (web, web_picture) = (EntityId::new(), format!("blake3:{}", "6a".repeat(32)));
+    let room = format!("12345678{}", &EntityId::new().to_string()[8..]);
+    for (id, payload) in [
+        (web.to_string(), serde_json::json!({"attachment_refs": [
+            {"digest": web_picture, "name": "a.png", "media_type": "image/png", "bytes": 3}]})),
+        (room, serde_json::json!({"attachments": [{"kind": "image", "object": {"digest": "blake3:unrelated"}}]})),
+    ] {
+        rusqlite::Connection::open(_dir.join("head.db"))?.execute(
+            "INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data) VALUES(?1,?2,'message','x',1,?3)",
+            rusqlite::params![id, agent.to_string(), serde_json::json!({"payload": payload}).to_string()],
+        )?;
+    }
     let revised_content = store.cas.seal_object(
         b"now the subject permits this retelling",
         "text/plain", "memory", "text", 1,
@@ -756,7 +777,8 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
         supersedes_entry_id: Some(intent_id),
         knowledge_kind: Some("confidentiality_request".into()),
         applicability: Some("later judgement".into()),
-        sources: vec!["conversation:later-private-room".into()],
+        sources: vec![format!("conversation:later-private-room event {}", &shown.to_string()[..8]),
+            "conversation:12345678".into(), web.to_string()], page: None,
     }];
     revised_step.decision_ref = Some(store.cas.seal_object(
         &serde_json::to_vec(&revised_decision).unwrap(),
@@ -765,7 +787,16 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
     store.commit_step_and_advance_head(&revised_step, &revised_head, revised_next).unwrap();
     assert_eq!(store.settle_subject_memory().unwrap(), 1);
     assert_eq!(store.memory_entry(intent_id).unwrap().unwrap().superseded_by, Some(revised_id));
-    assert_eq!(store.memory_entry(revised_id).unwrap().unwrap().supersedes, Some(intent_id));
+    let revised = store.memory_entry(revised_id).unwrap().unwrap();
+    assert_eq!(revised.supersedes, Some(intent_id));
+    // The picture of the message that the note names goes with the note.
+    let source = revised.source.unwrap();
+    assert!(source.starts_with("conversation:later-private-room") && source.ends_with(&format!("{picture},{web_picture}")), "{source}");
+    // Before the note has a page, its picture finds it as well.
+    let filter = shenko_store::memory::MemoryQueryFilter {
+        agent_id: Some(agent), knowledge_kinds: &[], scopes: &[], include_retired: false };
+    let found = store.search_memory_sections(agent, web_picture.trim_start_matches("blake3:"), &filter, 1)?;
+    assert_eq!(found.first().and_then(|hit| hit.section.entry_id), Some(revised_id));
     drop(store);
     let reopened = Arc::new(Store::open(_dir.join("head.db"), _dir.join("cas")).unwrap());
     let remembered = reopened.memory_entry(intent_id)?.expect("subject memory committed");
@@ -775,7 +806,7 @@ fn memory_receipt_resolves_the_same_raw_call_after_reopen() -> Result<()> {
     assert!(remembered.created_at_ms > 0);
     assert_eq!(remembered.superseded_by, Some(revised_id));
     let revision = reopened.memory_entry(revised_id)?.expect("revised subject memory committed");
-    assert_eq!(revision.source.as_deref(), Some("conversation:later-private-room"));
+    assert!(revision.source.as_deref().is_some_and(|source| source.starts_with("conversation:later-private-room")));
     assert_eq!(revision.supersedes, Some(intent_id));
     let history = StoreHistory::new(reopened, EntityId(head.branch_id.0), Arc::new(estimate_tokens));
     let settled = history.read_range(0, u64::MAX).unwrap();
@@ -817,7 +848,7 @@ fn competing_subject_memory_saves_isolate_the_second_supersession() -> Result<()
             supersedes_entry_id,
             knowledge_kind: None,
             applicability: None,
-            sources: Vec::new(),
+            sources: Vec::new(), page: None,
         }];
         let sealed = store.cas.seal_object(
             &serde_json::to_vec(&decision)?,
@@ -886,7 +917,7 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
         "memory", "text", 1).unwrap().object;
     decision.memory_intents = vec![MemoryIntent {
         intent_id, kind: MemoryIntentKind::Save, scope: "subject".into(), content_ref: Some(content),
-        supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(),
+        supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(), page: None,
     }];
     step.decision_ref = Some(store.cas.seal_object(&serde_json::to_vec(&decision).unwrap(),
         "application/json", "decisions", "StepDecision", 8).unwrap().object);
@@ -903,7 +934,7 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
     let terminal = EntityId::new();
     let payload = serde_json::to_string(&MemoryIntent {
         intent_id: unusable, kind: MemoryIntentKind::Correct, scope: "subject".into(), content_ref: None,
-        supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(),
+        supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(), page: None,
     })?;
     let decision_ref = serde_json::to_string(step.decision_ref.as_ref().unwrap())?;
     let seq = store.current_commit_seq().unwrap() as i64;
@@ -934,7 +965,7 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
         let missing_payload = serde_json::to_string(&MemoryIntent {
             intent_id: missing, kind: MemoryIntentKind::Save, scope: "subject".into(),
             content_ref: decision.memory_intents[0].content_ref.clone(),
-            supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(),
+            supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(), page: None,
         })?;
         connection.execute(
             "INSERT INTO subject_intents
@@ -945,7 +976,7 @@ fn one_unusable_subject_memory_intent_does_not_wedge_the_batch() -> Result<()> {
         let terminal_payload = serde_json::to_string(&MemoryIntent {
             intent_id: terminal, kind: MemoryIntentKind::Save, scope: "subject".into(),
             content_ref: decision.memory_intents[0].content_ref.clone(),
-            supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(),
+            supersedes_entry_id: None, knowledge_kind: None, applicability: None, sources: Vec::new(), page: None,
         })?;
         connection.execute(
             "INSERT INTO subject_intents
@@ -7633,7 +7664,7 @@ fn deterministic_non_external_statuses_and_cross_fork_lineage() -> Result<()> {
         supersedes_entry_id: None,
         knowledge_kind: Some("note".into()),
         applicability: None,
-        sources: vec![],
+        sources: vec![], page: None,
     });
     decision.child_dialogue_intents.push(DialogueIntent {
         intent_id: late_dialogue_id,
@@ -7686,7 +7717,7 @@ fn deterministic_non_external_statuses_and_cross_fork_lineage() -> Result<()> {
             supersedes_entry_id: None,
             knowledge_kind: None,
             applicability: None,
-            sources: vec![],
+            sources: vec![], page: None,
         })?;
         let decision_ref = serde_json::to_string(step.decision_ref.as_ref().unwrap())?;
         let seq = store.current_commit_seq()? as i64;

@@ -14,6 +14,10 @@
 //! eligibility, per source, and how long the oldest has waited. A step only
 //! ever sees one bounded page of its inbox; without this reading the subject
 //! could not know that thousands of messages were still queued behind it.
+//!
+//! The third, `perception.interruption`, appears only after a time in which
+//! the subject did not think without having chosen it: the program was off or
+//! no thought finished. It is gone once the next thought is committed.
 
 use std::{borrow::Cow, convert::Infallible, sync::Arc, time::Duration};
 
@@ -131,6 +135,12 @@ impl ContributionProvider for ClockContributionProvider {
                     now,
                 )?),
                 Err(error) => tracing::warn!(%error, "inbox backlog reading skipped"),
+            }
+            match self.store.since_last_thought(agent_id) {
+                Ok(since) => if let Some(text) = since.and_then(|since| shenko_subject::interruption_text(now, &since)) {
+                    batch.push(self.reading(scope, "perception.interruption", "interruption", &text, now)?);
+                },
+                Err(error) => tracing::warn!(error=%format!("{error:#}"), "interruption reading skipped"),
             }
         }
         Ok(batch)

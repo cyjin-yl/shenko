@@ -47,7 +47,7 @@ fn a_revised_fact_shows_old_count_and_latest_time_not_old_text() {
     let hits = memory.recall(&query).unwrap();
     assert_eq!(hits.len(), 1, "default recall surfaces the live head only");
     let hit = &hits[0];
-    assert_eq!(hit.entry.entry_id, third.entry_id);
+    assert_eq!(hit.entry.as_ref().map(|entry| entry.entry_id), Some(third.entry_id));
     let revision = hit
         .revision
         .as_ref()

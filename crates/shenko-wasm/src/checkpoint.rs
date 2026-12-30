@@ -50,6 +50,9 @@ pub const RESTORE_INTENT_FORMAT: &str = "shenko-home-restore-intent/1";
 pub const CHECKPOINT_DIR: &str = "home-checkpoints";
 pub const HEAD_FILE: &str = "head";
 pub const JOURNAL_FILE: &str = "journal.jsonl";
+/// Which file on disk each entry of the head was read from. A cache: without
+/// it, or when it names another head, every file is read again.
+const SEEN_FILE: &str = "seen-files.json";
 pub const INTENT_FILE: &str = "restore-intent.json";
 /// Append-only record of completed restores. It is a root for reclamation:
 /// the closure a restore replaced (its `safety`) stays readable instead of
@@ -247,6 +250,7 @@ pub struct HomeCheckpointStore<'a> {
     data_dir: &'a Path,
     installation_id: EntityId,
     mounts: Vec<(String, PathBuf)>,
+    settled_after: std::time::Duration,
 }
 
 impl<'a> HomeCheckpointStore<'a> {
@@ -281,7 +285,19 @@ impl<'a> HomeCheckpointStore<'a> {
             data_dir,
             installation_id,
             mounts,
+            settled_after: std::time::Duration::from_secs(120),
         })
+    }
+
+    /// How long a file has to be left alone before its change time vouches for
+    /// its contents. A write through a memory mapping is stamped only once per
+    /// write-back, about every 35 seconds, so the default is well above that.
+    /// The shell and its tools can't map a file for shared writing. A native
+    /// program that does, on a host where write-back is off or held up for
+    /// longer than this, can hide such a write until the file changes again.
+    pub fn settled_after(mut self, time: std::time::Duration) -> Self {
+        self.settled_after = time;
+        self
     }
 
     /// Guest paths this store covers, in declaration order.
@@ -537,7 +553,16 @@ impl<'a> HomeCheckpointStore<'a> {
     /// published head does not already hold, and publish the closure unless
     /// the captured view equals that head. An unchanged view writes nothing.
     pub fn capture(&self, reason: &str) -> Result<CaptureOutcome> {
-        let parent = self.head()?;
+        let head = self.head()?;
+        let seen = head.as_ref().and_then(|head| self.seen_files(head)).unwrap_or_default();
+        self.capture_with(reason, head, seen)
+    }
+
+    /// `known_seen` are the files whose contents need no reading.
+    fn capture_with(&self, reason: &str, parent: Option<Digest>, known_seen: SeenFiles) -> Result<CaptureOutcome> {
+        let settled_unix_ms = now_unix_ms().saturating_sub(self.settled_after.as_millis() as u64);
+        let mut unread = Vec::new();
+        let mut seen = SeenFiles::new();
         let previous = parent.as_ref().map(|head| self.manifest(head)).transpose()?;
         let custom_excludes = load_custom_secret_excludes(self.data_dir)?;
         let mut mounts = BTreeMap::new();
@@ -570,6 +595,10 @@ impl<'a> HomeCheckpointStore<'a> {
             let mut ctx = CaptureContext {
                 cas: self.cas,
                 known,
+                known_seen: known_seen.get(guest),
+                seen: seen.entry(guest.clone()).or_default(),
+                unread: &mut unread,
+                settled_unix_ms,
                 exclude_secrets,
                 custom_excludes: &custom_excludes,
                 entries: &mut entries,
@@ -601,6 +630,7 @@ impl<'a> HomeCheckpointStore<'a> {
         if let (Some(head), Some(previous)) = (&parent, previous)
             && previous.mounts == manifest.mounts
         {
+            if seen != known_seen { self.remember_seen(head, seen); }
             return Ok(CaptureOutcome {
                 manifest: previous,
                 id: head.clone(),
@@ -608,6 +638,12 @@ impl<'a> HomeCheckpointStore<'a> {
                 objects_sealed: stats.objects,
                 bytes: stats.bytes,
             });
+        }
+
+        // A new checkpoint must be restorable: a file taken on trust is read
+        // after all when the copy it stands for is gone.
+        if unread.iter().any(|(digest, bytes)| self.cas.object_size(digest) != Some(*bytes)) {
+            return self.capture_with(reason, parent, SeenFiles::new());
         }
 
         let bytes = serde_json::to_vec(&manifest).expect("checkpoint manifest serialize");
@@ -631,6 +667,7 @@ impl<'a> HomeCheckpointStore<'a> {
         append_durable(&journal, &line)
             .with_context(|| format!("publish checkpoint journal {}", journal.display()))?;
         self.publish_head(&id, parent.as_ref())?;
+        self.remember_seen(&id, seen);
 
         Ok(CaptureOutcome {
             manifest,
@@ -639,6 +676,22 @@ impl<'a> HomeCheckpointStore<'a> {
             objects_sealed: stats.objects,
             bytes: stats.bytes,
         })
+    }
+
+    fn seen_files(&self, head: &Digest) -> Option<SeenFiles> {
+        let bytes = std::fs::read(self.record_dir().join(SEEN_FILE)).ok()?;
+        let seen: SeenHead = serde_json::from_slice(&bytes).ok()?;
+        (seen.head == *head).then_some(seen.files)
+    }
+
+    fn remember_seen(&self, head: &Digest, files: SeenFiles) {
+        let path = self.record_dir().join(SEEN_FILE);
+        let written = serde_json::to_vec(&SeenHead { head: head.clone(), files })
+            .map_err(anyhow::Error::from)
+            .and_then(|bytes| write_atomic(&path, &bytes));
+        if let Err(error) = written {
+            tracing::warn!(error=%format!("{error:#}"), "the next checkpoint will read every file again");
+        }
     }
 
     fn publish_head(&self, id: &Digest, expected_old: Option<&Digest>) -> Result<()> {
@@ -780,7 +833,9 @@ impl<'a> HomeCheckpointStore<'a> {
             );
         }
 
-        let safety = self.capture(&format!("pre-restore: {reason}"))?;
+        // The files are about to be replaced, so every one is read, and its
+        // stored copy checked, before the first is touched.
+        let safety = self.capture_with(&format!("pre-restore: {reason}"), self.head()?, SeenFiles::new())?;
         let intent = RestoreIntent {
             format: RESTORE_INTENT_FORMAT.into(),
             checkpoint: target_id.clone(),
@@ -950,9 +1005,26 @@ struct CaptureStats {
     bytes: u64,
 }
 
+/// Guest path to file path to `(inode, change time in ns)`.
+/// Device, inode and change time.
+type FileStamp = (u64, u64, i64);
+type SeenFiles = BTreeMap<String, BTreeMap<String, FileStamp>>;
+
+#[derive(Serialize, Deserialize)]
+struct SeenHead {
+    head: Digest,
+    files: SeenFiles,
+}
+
 struct CaptureContext<'a> {
     cas: &'a ContentStore,
     known: Option<&'a MountTree>,
+    known_seen: Option<&'a BTreeMap<String, FileStamp>>,
+    seen: &'a mut BTreeMap<String, FileStamp>,
+    /// The copies that stand for files this capture did not read.
+    unread: &'a mut Vec<(Digest, u64)>,
+    /// A change time before this one can be relied on.
+    settled_unix_ms: u64,
     exclude_secrets: bool,
     custom_excludes: &'a [String],
     entries: &'a mut BTreeMap<String, CheckpointEntry>,
@@ -1019,6 +1091,23 @@ fn capture_dir(
             let child = Dir::from_std_file(child);
             capture_dir(ctx, &child, &rel, depth + 1)?;
         } else if file_type.is_file() {
+            let known_file = ctx
+                .known
+                .and_then(|tree| tree.entries.get(&rel))
+                .filter(|entry| entry.kind == CheckpointEntryKind::File && entry.bytes == metadata.len());
+            // Most files are the ones the last checkpoint read. The kernel
+            // stamps the change time at every write, rename and mode change.
+            let stamp = settled_stamp(&metadata, ctx.settled_unix_ms);
+            if let Some(stamp) = stamp { ctx.seen.insert(rel.clone(), stamp); }
+            if let Some(entry) = known_file
+                && stamp.is_some()
+                && ctx.known_seen.and_then(|seen| seen.get(&rel)).copied() == stamp
+            {
+                let entry = entry.clone();
+                ctx.unread.push((entry.digest.clone(), entry.bytes));
+                ctx.entries.insert(rel, entry);
+                continue;
+            }
             // The file is read through the admitted handle. A file whose
             // identity changes underneath the capture makes the view unstable,
             // and that is refused instead of published.
@@ -1036,10 +1125,6 @@ fn capture_dir(
                 digest: Digest::blake3(b""),
                 target: None,
             };
-            let known_file = ctx
-                .known
-                .and_then(|tree| tree.entries.get(&rel))
-                .filter(|entry| entry.kind == CheckpointEntryKind::File && entry.bytes == recorded.bytes);
             let unchanged = match known_file {
                 Some(entry) => {
                     let mut hash = blake3::Hasher::new();
@@ -1100,6 +1185,22 @@ fn file_identity(metadata: &Metadata) -> (u64, Option<i128>, u64) {
     #[cfg(not(unix))]
     {
         (metadata.len(), modified, 0)
+    }
+}
+
+/// Identity of the file behind an entry. `None` when it changed so recently
+/// that a later write may carry the same stamp.
+fn settled_stamp(metadata: &Metadata, settled_unix_ms: u64) -> Option<FileStamp> {
+    #[cfg(unix)]
+    {
+        let changed = metadata.ctime().checked_mul(1_000_000_000)?.checked_add(metadata.ctime_nsec())?;
+        let settled = i64::try_from(settled_unix_ms).ok()?;
+        (changed / 1_000_000 < settled).then_some((metadata.dev(), metadata.ino(), changed))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (metadata, settled_unix_ms);
+        None
     }
 }
 

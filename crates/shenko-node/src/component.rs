@@ -86,6 +86,8 @@ pub enum ModelUsabilityOutcome {
     Unknown,
 }
 
+const CLOCK_PUT_BACK: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
+
 /// Local, binding-specific eligibility. A heartbeat never renews evidence.
 /// Unknown preserves the original expiry. Metadata and generation failures
 /// have separate histories: seeing a model in /models cannot prove that this
@@ -144,6 +146,17 @@ impl ModelEligibility {
         // whose callback was delayed. Unknown does not advance a definitive
         // watermark either. Within generation, newer conclusive evidence wins;
         // a newer generation also supersedes an older metadata observation.
+        // A callback can be late by one request, never by this much: the clock
+        // was put back. Times from before that say nothing about now, and
+        // waiting for them to pass could take days.
+        if self.last_observed_at.is_some_and(|last| last - evidence.observed_at > CLOCK_PUT_BACK) {
+            self.last_observed_at = None;
+            self.last_capability_at = None;
+            self.last_generation_at = None;
+            self.half_open_until = None;
+            self.next_recovery_probe_after = None;
+            self.retry_after = None;
+        }
         let last = if generation { self.last_generation_at }
             else { self.last_capability_at.max(self.last_generation_at) };
         if last.is_some_and(|last| evidence.observed_at < last) { return Ok(()); }

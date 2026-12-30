@@ -31,6 +31,18 @@ pub struct WebAttachment {
     pub bytes: u64,
 }
 
+/// The stored files of a message, each with whether it is a picture. Channel
+/// messages carry the stored object, browser ones a [`WebAttachment`].
+pub fn attached_files(payload: &serde_json::Value) -> impl Iterator<Item = (&str, bool)> {
+    let files = |key: &str| payload.get(key).and_then(|files| files.as_array()).into_iter().flatten();
+    let channel = files("attachments")
+        .filter_map(|file| Some((file.pointer("/object/digest")?.as_str()?, file["kind"] == "image")));
+    let web = files("attachment_refs").filter_map(|file| {
+        Some((file.get("digest")?.as_str()?, file["media_type"].as_str().is_some_and(|kind| kind.starts_with("image/"))))
+    });
+    channel.chain(web)
+}
+
 impl WebAttachment {
     /// Shape checks that need no storage: a usable name, a `type/subtype`
     /// media type and a size within the browser path's bound.

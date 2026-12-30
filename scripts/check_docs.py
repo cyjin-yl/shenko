@@ -311,7 +311,7 @@ def resolve_trace(reference, contract=False):
 
 for symbol, references in trace_symbols.items():
     source_path = Path(symbol.partition('#')[0])
-    check(bool(source_path.parts) and source_path.parts[0] in {'bin', 'crates', 'mobile', 'scripts'}
+    check(bool(source_path.parts) and source_path.parts[0] in {'bin', 'crates', 'mobile', 'plugins', 'scripts'}
           and source_path.suffix in {'.rs', '.ts', '.tsx', '.js', '.mjs', '.py'},
           f'Trace owner must be a first-party code declaration: {symbol}')
     resolve_trace(symbol)

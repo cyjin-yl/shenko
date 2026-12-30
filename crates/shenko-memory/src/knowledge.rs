@@ -14,12 +14,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, ensure};
-use shenko_store::{MemoryEntry, Store};
 use shenko_types::ids::EntityId;
 
 use crate::backend::GitHealth;
 
-const GIT_AUTHOR: &str = "Shenko Memory <memory@shenko.local>";
 
 /// One path a publication writes or removes.
 pub(crate) struct DocumentTreeChange<'a> {
@@ -188,123 +186,42 @@ impl GitKnowledgeStore {
         directory
     }
 
-    /// The whole-repository publication lock. The legacy entry projection
-    /// and the document surface commit into the same repository, so both
-    /// serialize their read/write/ack boundary on this one guard.
+    /// The whole-repository publication lock. Everything that
+    /// commits into this repository serializes on this one guard.
     pub fn publication_guard(&self) -> std::sync::Arc<std::sync::Mutex<()>> {
         std::sync::Arc::clone(&self.projection)
     }
 
-    /// Write the text form of one entry and commit it. Returns
-    /// `(commit, repo-relative path)`. A rewrite of unchanged content is a
-    /// no-op: the existing commit is kept, nothing is fabricated.
-    pub fn sync_entry(&self, entry: &MemoryEntry) -> Result<(String, String)> {
-        let _guard = self.projection.lock().map_err(|_| anyhow::anyhow!("memory Git projection lock poisoned"))?;
-        self.sync_entry_locked(entry)
-    }
-
-    fn sync_entry_locked(&self, entry: &MemoryEntry) -> Result<(String, String)> {
-        let path = self.entry_path(entry);
-        let body = render_entry(entry);
-        let pinned = crate::pinned::PinnedParent::open(&self.root, Path::new(&path), true)
-            .with_context(|| format!("pin parent directory for memory projection {path}"))?
-            .ok_or_else(|| anyhow::anyhow!("missing parent directory for memory projection {path}"))?;
-        // This is a projection of committed memory, not an import channel.
-        // Preserve a divergent working/index candidate instead of silently
-        // overwriting it. An exact candidate may be a previous interrupted
-        // projection; retrying those same bytes is safe.
-        let existing = pinned
-            .read_regular()
-            .with_context(|| format!("memory projection is not a regular file: {path}"))?;
-        let indexed = self.run_git(&["ls-files", "--stage", "--", &path])?;
-        let indexed = if indexed.is_empty() {
-            None
-        } else {
-            let mut lines = indexed.lines();
-            let metadata = lines.next().and_then(|line| line.split_once('\t')).map(|(metadata, _)| metadata);
-            ensure!(
-                lines.next().is_none() && metadata.is_some_and(|metadata| metadata.starts_with("100644 ") && metadata.ends_with(" 0")),
-                "memory projection index has an incompatible entry: {path}"
-            );
-            Some(self.run_git_bytes(&["show", &format!(":{path}")])?)
-        };
-        let staged = self.run_git(&["diff", "--cached", "--name-only", "--no-renames", "--", &path])?;
-        let unchanged = existing.as_deref() == Some(body.as_bytes());
-        let safe = if unchanged {
-            staged.is_empty() || indexed.as_deref() == Some(body.as_bytes())
-        } else {
-            staged.is_empty() && existing == indexed
-        };
-        ensure!(safe, "memory projection conflict at {path}: divergent working or staged candidate retained");
-        if !unchanged {
-            pinned.write_staged(body.as_bytes())?;
-        }
-        self.run_git(&["add", "--", &path])?;
-        let status = self.run_git(&["status", "--porcelain", "--", &path])?;
-        if status.trim().is_empty() {
-            let head = self.head_commit()?;
-            ensure!(self.run_git_bytes(&["show", &format!("{head}:{path}")])?.as_slice() == body.as_bytes(), "Git HEAD does not contain projected memory bytes");
-            return Ok((head, path));
-        }
-        let message = format!(
-            "memory: {} {} rev {}",
-            if entry.deleted { "forget" } else { "retain" },
-            entry.entry_id,
-            entry.record_revision,
-        );
-        self.run_git(&[
-            "-c",
-            &format!("user.name={}", GIT_AUTHOR),
-            "-c",
-            &format!("user.email={}", GIT_AUTHOR),
-            "commit",
-            "--quiet",
-            "-m",
-            &message,
-            "--",
-            &path,
-        ])?;
-        let commit = self.head_commit()?;
-        ensure!(self.run_git_bytes(&["show", &format!("{commit}:{path}")])?.as_slice() == body.as_bytes(), "Git commit does not contain projected memory bytes");
-        Ok((commit, path))
-    }
-
-    /// Project one exact revision and acknowledge only the actual committed
-    /// text. Serialize the reload/write/ack boundary within this repository.
-    pub fn sync_projected_entry(&self, store: &Store, entry: &MemoryEntry) -> Result<bool> {
-        let _guard = self.projection.lock().map_err(|_| anyhow::anyhow!("memory Git projection lock poisoned"))?;
-        let current = store.memory_entry(entry.entry_id)?.context("memory entry vanished")?;
-        if current.record_revision != entry.record_revision { return Ok(false); }
-        match self.sync_entry_locked(&current) {
-            Ok((commit,path)) => Ok(store.mark_memory_git(current.entry_id,current.record_revision,&commit,&path)?),
-            Err(error) => {
-                store.record_memory_git_failure(current.entry_id,current.record_revision)
-                    .with_context(||format!("record Git projection failure after {error:#}"))?;
-                Err(error)
+    /// Remove generated files below these directories from the worktree and
+    /// from the current tree in one commit. A file that no longer holds its
+    /// committed bytes, or that `keep` names, stays.
+    pub(crate) fn drop_generated(&self, below: &[&str], keep: impl Fn(&str) -> bool) -> Result<()> {
+        let _guard = self.projection.lock().map_err(|_| anyhow::anyhow!("memory Git publication lock poisoned"))?;
+        let edited: std::collections::HashSet<String> = self
+            .status_entries()?
+            .into_iter()
+            .filter(|(status, _)| status != " D")
+            .map(|(_, path)| path)
+            .collect();
+        let mut args = vec!["ls-files", "-z", "--"];
+        args.extend(below);
+        let listed = self.run_git_bytes(&args)?;
+        let paths: Vec<String> = listed
+            .split(|byte| *byte == 0)
+            .filter(|path| !path.is_empty())
+            .map(|path| String::from_utf8_lossy(path).into_owned())
+            .filter(|path| !edited.contains(path) && !keep(path))
+            .collect();
+        for path in &paths {
+            if let Some(pinned) = crate::pinned::PinnedParent::open(&self.root, Path::new(path), false)? {
+                pinned.remove()?;
             }
+            remove_empty_parents(&self.root, path);
         }
-    }
-
-    /// Drain all keyset pages, including retired rows. Failed entries remain
-    /// retryable; continue past them and report failure after the scan.
-    pub fn sync_pending(&self, store: &Store, agent: EntityId) -> Result<usize> {
-        let mut after = None;
-        let mut synced = 0;
-        let mut failures = Vec::new();
-        loop {
-            let pending = store.pending_memory_git_page(agent, after, 256)?;
-            if pending.is_empty() { break; }
-            for entry in pending {
-                after = Some(entry.entry_id);
-                match self.sync_projected_entry(store,&entry) {
-                    Ok(true) => synced += 1,
-                    Ok(false) => {},
-                    Err(error) => failures.push(format!("{} rev {}: {error:#}",entry.entry_id,entry.record_revision)),
-                }
-            }
-        }
-        ensure!(failures.is_empty(), "memory Git projection failures: {}", failures.join("; "));
-        Ok(synced)
+        let changes: Vec<DocumentTreeChange<'_>> =
+            paths.iter().map(|path| DocumentTreeChange { path, bytes: None }).collect();
+        self.commit_paths(&changes, "memory: pages replace the generated entry files")?;
+        Ok(())
     }
 
     /// Write a versioned object pointer for a binary attachment.
@@ -343,12 +260,6 @@ impl GitKnowledgeStore {
             (Some(self.head_commit()?),self.run_git(&["rev-list","--count","HEAD"])?.trim().parse()?)
         };
         Ok(GitHealth { repository, head, commits })
-    }
-
-    fn entry_path(&self, entry: &MemoryEntry) -> String {
-        let scope = sanitize(&entry.scope);
-        let kind = sanitize(&entry.kind);
-        format!("knowledge/{scope}/{kind}/{}.md", entry.entry_id)
     }
 
     pub(crate) fn head_commit(&self) -> Result<String> {
@@ -621,75 +532,21 @@ impl GitKnowledgeStore {
     }
 }
 
-/// Render one entry as Markdown with a small YAML frontmatter block. The
-/// frontmatter stays hand-readable: every value is one plain line.
-pub(crate) fn render_entry(entry: &MemoryEntry) -> String {
-    let mut out = String::with_capacity(entry.content.len() + 512);
-    out.push_str("---\n");
-    out.push_str(&format!("entry_id: {}\n", entry.entry_id));
-    out.push_str(&format!("kind: {}\n", entry.kind));
-    out.push_str(&format!("scope: {}\n", entry.scope));
-    if let Some(source) = &entry.source {
-        out.push_str(&format!("source: {}\n", source));
-    }
-    if let Some(applicability) = &entry.applicability {
-        out.push_str(&format!("applicability: {}\n", applicability));
-    }
-    if let Some(confidence) = entry.confidence {
-        out.push_str(&format!("confidence: {confidence}\n"));
-    }
-    if let Some(previous) = entry.supersedes {
-        out.push_str(&format!("supersedes: {previous}\n"));
-    }
-    if let Some(next) = entry.superseded_by {
-        out.push_str(&format!("superseded_by: {next}\n"));
-    }
-    out.push_str(&format!("record_revision: {}\n", entry.record_revision));
-    out.push_str(&format!("deleted: {}\n", entry.deleted));
-    out.push_str("---\n");
-    out.push('\n');
-    out.push_str(&entry.content);
-    if !entry.content.ends_with('\n') {
-        out.push('\n');
-    }
-    out
-}
-
-/// Keep repo paths safe without a filesystem dependency on the platform.
-fn sanitize(part: &str) -> String {
-    let sanitized: String = part
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    if sanitized.is_empty() {
-        "default".to_string()
-    } else {
-        sanitized
+/// Remove the directories a removed file leaves empty, up to the root.
+pub(crate) fn remove_empty_parents(root: &Path, path: &str) {
+    let mut parent = Path::new(path).parent();
+    while let Some(directory) = parent.filter(|directory| !directory.as_os_str().is_empty()) {
+        // It refuses a directory that still holds anything.
+        if std::fs::remove_dir(root.join(directory)).is_err() {
+            break;
+        }
+        parent = directory.parent();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn renders_frontmatter_with_supersession() {
-        let mut entry = MemoryEntry::new(EntityId::new(), "正文内容");
-        entry.applicability = Some("只在办公室".into());
-        entry.confidence = Some(0.8);
-        let text = render_entry(&entry);
-        assert!(text.contains("entry_id:"));
-        assert!(text.contains("applicability: 只在办公室"));
-        assert!(text.contains("confidence: 0.8"));
-        assert!(text.ends_with("正文内容\n"));
-    }
-
-    #[test]
-    fn sanitize_maps_unsafe_path_parts() {
-        assert_eq!(sanitize("personal"), "personal");
-        assert_eq!(sanitize("a/b c"), "a_b_c");
-        assert_eq!(sanitize(""), "default");
-    }
 
     fn native_root(tag: &str) -> PathBuf {
         let root=std::env::var_os("SHENKO_NATIVE_ARTIFACT_ROOT")
@@ -714,15 +571,18 @@ mod tests {
     fn open_repairs_what_an_interrupted_git_command_left() {
         let root = native_root("interrupted");
         let git = GitKnowledgeStore::open(root.join("knowledge")).unwrap();
-        let entry = MemoryEntry::new(EntityId::new(), "before");
-        git.sync_entry(&entry).unwrap();
+        let commit = |git: &GitKnowledgeStore, path: &str| {
+            std::fs::write(git.root().join(path), b"text\n").unwrap();
+            git.commit_paths(&[DocumentTreeChange { path, bytes: Some(b"text\n") }], path).unwrap()
+        };
+        commit(&git, "before.md");
         let head = std::fs::read_to_string(git.git_dir().join("refs/heads/main")).unwrap();
         for lock in ["index.lock", "refs/heads/main.lock"] { std::fs::write(git.git_dir().join(lock), b"").unwrap(); }
         std::fs::write(git.git_dir().join("index"), b"half").unwrap();
         let git = GitKnowledgeStore::open(root.join("knowledge")).unwrap();
         assert_eq!(std::fs::read_to_string(git.git_dir().join("refs/heads/main")).unwrap(), head);
         assert!(git.run_git(&["status", "--porcelain"]).unwrap().is_empty(), "the index differs from the last commit");
-        git.sync_entry(&MemoryEntry::new(EntityId::new(), "after")).unwrap();
+        commit(&git, "after.md").unwrap();
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -746,73 +606,9 @@ mod tests {
     }
 
     #[test]
-    fn projection_preserves_divergent_candidates_and_retries_exact_bytes() -> Result<()> {
-        let root = native_root("candidate");
-        let store = Store::open(root.join("ledger.db"), root.join("cas"))?;
-        let agent = EntityId::new();
+    fn an_object_pointer_never_follows_a_link_out() -> Result<()> {
+        let root = native_root("pointer");
         let git = GitKnowledgeStore::open(root.join("knowledge"))?;
-        let entry = MemoryEntry::new(agent, "original memory");
-        store.insert_memory_entry(&entry)?;
-        assert_eq!(git.sync_pending(&store, agent)?, 1);
-        let old_head = git.head_commit()?;
-        let path = git.entry_path(&entry);
-        let absolute = git.root.join(&path);
-        let old_bytes = std::fs::read(&absolute)?;
-        let conn = rusqlite::Connection::open(root.join("ledger.db"))?;
-        conn.execute("UPDATE memory_entries SET content='next memory',record_revision=record_revision+1 WHERE entry_id=?1",
-            [entry.entry_id.to_string()])?;
-        let current = store.memory_entry(entry.entry_id)?.context("updated memory entry missing")?;
-        let desired = render_entry(&current);
-
-        // An outside edit is neither the previous projection nor the exact
-        // candidate for this revision. Do not change the file or acknowledge it.
-        std::fs::write(&absolute, b"uncommitted candidate\n")?;
-        assert!(git.sync_pending(&store, agent).is_err());
-        assert_eq!(std::fs::read(&absolute)?.as_slice(), b"uncommitted candidate\n");
-        assert_eq!(git.head_commit()?, old_head);
-        // Immediately after the failure the revision sits behind its retry
-        // backoff; age the backoff to prove the work was retained for retry,
-        // not acknowledged.
-        assert_eq!(store.pending_memory_git_page(agent, None, 10)?.len(), 0);
-        conn.execute("UPDATE memory_git_ack SET last_attempt_ms=last_attempt_ms-60000 WHERE entry_id=?1 AND state='failed'",
-            [entry.entry_id.to_string()])?;
-        assert_eq!(store.pending_memory_git_page(agent, None, 10)?.len(), 1);
-
-        // Even an exact worktree must not discard a different staged candidate.
-        git.run_git(&["add", "--", &path])?;
-        std::fs::write(&absolute, &desired)?;
-        assert!(git.sync_pending(&store, agent).is_err());
-        assert_eq!(git.run_git_bytes(&["show", &format!(":{path}")])?.as_slice(), b"uncommitted candidate\n");
-        assert_eq!(std::fs::read(&absolute)?.as_slice(), desired.as_bytes());
-        assert_eq!(git.head_commit()?, old_head);
-
-        // Once the fixture restores the old committed index, the exact
-        // worktree bytes represent a retry of the already committed memory.
-        git.run_git(&["reset", "--quiet", "HEAD", "--", &path])?;
-        assert_eq!(git.run_git_bytes(&["show", &format!(":{path}")])?, old_bytes);
-        conn.execute("UPDATE memory_git_ack SET last_attempt_ms=last_attempt_ms-60000 WHERE entry_id=?1 AND state='failed'",
-            [entry.entry_id.to_string()])?;
-        assert_eq!(git.sync_pending(&store, agent)?, 1);
-        assert_eq!(git.run_git_bytes(&["show", &format!("HEAD:{path}")])?.as_slice(), desired.as_bytes());
-        assert!(store.pending_memory_git_page(agent, None, 10)?.is_empty());
-
-        // A new path must not overwrite a pre-existing untracked file.
-        let other = MemoryEntry::new(agent, "new document");
-        store.insert_memory_entry(&other)?;
-        let other_path = git.entry_path(&other);
-        let other_absolute = git.root.join(&other_path);
-        std::fs::create_dir_all(other_absolute.parent().context("missing projection parent")?)?;
-        std::fs::write(&other_absolute, b"untracked candidate\n")?;
-        assert!(git.sync_pending(&store, agent).is_err());
-        assert_eq!(std::fs::read(&other_absolute)?.as_slice(), b"untracked candidate\n");
-        let other = store.memory_entry(other.entry_id)?.context("new memory entry missing")?;
-        std::fs::write(&other_absolute, render_entry(&other))?;
-        git.run_git(&["add", "--", &other_path])?;
-        conn.execute("UPDATE memory_git_ack SET last_attempt_ms=last_attempt_ms-60000 WHERE entry_id=?1 AND state='failed'",
-            [other.entry_id.to_string()])?;
-        assert_eq!(git.sync_pending(&store, agent)?, 1);
-        assert!(store.pending_memory_git_page(agent, None, 10)?.is_empty());
-
         #[cfg(unix)]
         {
             let outside = root.join("outside-target");
@@ -844,53 +640,7 @@ mod tests {
     }
 
     #[test]
-    fn projection_pages_pass_4096_acked_rows_and_keep_retired_work() {
-        let root=native_root("pages");
-        let store=Store::open(root.join("ledger.db"),root.join("cas")).unwrap();
-        let agent=EntityId::new();
-        let git=GitKnowledgeStore::open(root.join("knowledge")).unwrap();
-        // Fixture rows are actual memory rows; the test never registers a
-        // cognition content by hand or fabricates a local Git acknowledgement.
-        let mut conn=rusqlite::Connection::open(root.join("ledger.db")).unwrap();
-        let tx=conn.transaction().unwrap();
-        for index in 0..4105 {
-            tx.execute("INSERT INTO memory_entries(entry_id,agent_id,kind,content,created_at_ms)
-                VALUES(?1,?2,'note',?3,?4)",
-                rusqlite::params![EntityId::new().to_string(),agent.to_string(),format!("fact {index}"),index]).unwrap();
-        }
-        tx.commit().unwrap();
-        let mut all=Vec::new();
-        let mut cursor=None;
-        loop {
-            let page=store.pending_memory_git_page(agent,cursor,113).unwrap();
-            if page.is_empty(){break;}
-            cursor=page.last().map(|entry|entry.entry_id);
-            all.extend(page);
-        }
-        assert_eq!(all.len(),4105);
-        // Materialize the full text projection in one real Git commit, then
-        // acknowledge its first 4096 entries with that actual commit/path.
-        for entry in &all {
-            let path=git.entry_path(entry);
-            std::fs::create_dir_all(git.root.join(&path).parent().unwrap()).unwrap();
-            std::fs::write(git.root.join(path),render_entry(entry)).unwrap();
-        }
-        git.run_git(&["add","--","knowledge"]).unwrap();
-        git.run_git(&["commit","--quiet","-m","native memory projection fixture"]).unwrap();
-        let commit=git.head_commit().unwrap();
-        for entry in &all[..4096] {
-            assert!(store.mark_memory_git(entry.entry_id,entry.record_revision,&commit,&git.entry_path(entry)).unwrap());
-        }
-        let retired=&all[4096];
-        conn.execute("UPDATE memory_entries SET deleted=1,record_revision=record_revision+1 WHERE entry_id=?1",
-            [retired.entry_id.to_string()]).unwrap();
-        assert_eq!(git.sync_pending(&store,agent).unwrap(),9);
-        assert!(store.pending_memory_git_page(agent,None,4096).unwrap().is_empty());
-        assert!(git.run_git(&["show",&format!("HEAD:{}",git.entry_path(retired))]).unwrap().contains("deleted: true"));
-    }
-
-    #[test]
-    fn failed_projection_does_not_starve_and_stale_revision_cannot_ack() {
+    fn the_repository_takes_no_template_and_keeps_its_own_hooks() {
         // The child owns its Git environment; parallel tests and the developer's
         // Git configuration are not changed.
         const TEMPLATE_CHILD: &str = "SHENKO_MEMORY_GIT_TEMPLATE_FIXTURE";
@@ -910,7 +660,7 @@ mod tests {
                 }
             }
             let status = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "knowledge::tests::failed_projection_does_not_starve_and_stale_revision_cannot_ack", "--nocapture"])
+                .args(["--exact", "knowledge::tests::the_repository_takes_no_template_and_keeps_its_own_hooks", "--nocapture"])
                 .env(TEMPLATE_CHILD, &fixture)
                 .env("GIT_TEMPLATE_DIR", &template)
                 .status().unwrap();
@@ -930,33 +680,12 @@ mod tests {
                 std::fs::read(template_fixture.join("template").join(relative)).unwrap());
         }
         let root=native_root("failure-race");
-        let store=Store::open(root.join("ledger.db"),root.join("cas")).unwrap();
-        let agent=EntityId::new();
         let git=GitKnowledgeStore::open(root.join("knowledge")).unwrap();
         for relative in ["hooks/pre-commit", "hooks/post-update.sample", "template-extra"] {
             assert!(!git.git_dir().join(relative).exists(),
                 "managed Git inherited an ambient template: {relative}");
         }
-        let entries=(0..3).map(|i|MemoryEntry::new(agent,format!("fact {i}"))).collect::<Vec<_>>();
-        for entry in &entries {store.insert_memory_entry(entry).unwrap();}
-        let broken=git.root.join(git.entry_path(&entries[0]));
-        std::fs::create_dir_all(&broken).unwrap(); // real filesystem write failure
-        assert!(git.sync_pending(&store,agent).is_err());
-        let conn=rusqlite::Connection::open(root.join("ledger.db")).unwrap();
-        let projected:i64=conn.query_row("SELECT COUNT(*) FROM memory_git_ack WHERE state='projected'",[],|row|row.get(0)).unwrap();
-        let failed:i64=conn.query_row("SELECT COUNT(*) FROM memory_git_ack WHERE state='failed'",[],|row|row.get(0)).unwrap();
-        assert_eq!((projected,failed),(2,1));
-        let old=store.memory_entry(entries[1].entry_id).unwrap().unwrap();
-        let (commit,path)=git.sync_entry(&old).unwrap();
-        conn.execute("UPDATE memory_entries SET content='new exact revision',record_revision=record_revision+1 WHERE entry_id=?1",
-            [old.entry_id.to_string()]).unwrap();
-        assert!(!store.mark_memory_git(old.entry_id,old.record_revision,&commit,&path).unwrap());
-        assert!(store.pending_memory_git_page(agent,None,4096).unwrap().iter().any(|entry|entry.entry_id==old.entry_id));
-        // A captured older revision must not overwrite a newer Git projection.
-        let current=store.memory_entry(old.entry_id).unwrap().unwrap();
-        assert!(git.sync_projected_entry(&store,&current).unwrap());
-        assert!(!git.sync_projected_entry(&store,&old).unwrap());
-        assert!(git.run_git(&["show",&format!("HEAD:{path}")]).unwrap().contains("new exact revision"));
+        git.commit_paths(&[DocumentTreeChange { path: "note.md", bytes: Some(b"text\n") }], "note").unwrap();
         let retained_hook = git.git_dir().join("hooks/pre-commit");
         std::fs::create_dir_all(retained_hook.parent().unwrap()).unwrap();
         std::fs::write(&retained_hook, b"#!/bin/sh\n# retained memory hook\nexit 0\n").unwrap();
