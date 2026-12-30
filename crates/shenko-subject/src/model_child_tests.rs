@@ -5014,7 +5014,7 @@ async fn paused_source_input_is_held_before_yielding_queued_model_child() -> any
     );
     let _publication = publish_service(&mut subject, &native);
     let review_after = chrono::Utc::now() + chrono::Duration::minutes(10);
-    commit_tools(
+    super::commit_tools(
         &store,
         &mut subject,
         1,
