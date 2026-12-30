@@ -805,14 +805,22 @@ pub(crate) fn object_closure_increment_with_limits(
 /// One settlement asks for the same predecessors several times; the answer
 /// stands while each stored file it came from is still the same one.
 pub(crate) fn verified_predecessors(cas: &ContentStore, predecessors: &[ObjectRef]) -> Result<Arc<DeclaredObjects>> {
+    verified_predecessors_gated(cas, predecessors, ClosureGate::default())
+}
+
+/// The same check for a caller that may have to stop before it is complete.
+pub(crate) fn verified_predecessors_gated(
+    cas: &ContentStore, predecessors: &[ObjectRef], gate: ClosureGate<'_>,
+) -> Result<Arc<DeclaredObjects>> {
     if let Some(base) = cas.predecessor_memo.get(cas, predecessors) { return Ok(base); }
     let started = std::time::SystemTime::now();
     let mut base = BTreeSet::new();
     let mut absent = Vec::new();
+    let mut budget = ClosureBudget { gate, ..Default::default() };
     let walk = object_closure_visit(
         cas,
         predecessors,
-        &mut ClosureBudget::default(),
+        &mut budget,
         ClosureVisitOptions {
             exact_aliases: true,
             absent_out: Some(&mut absent),
@@ -822,6 +830,7 @@ pub(crate) fn verified_predecessors(cas: &ContentStore, predecessors: &[ObjectRe
             base.insert(shenko_types::native_evidence::NativeEvidenceObjectIdentity::from(object));
         },
     );
+    if let Some(stop) = budget.stopped { bail!(stop.message()); }
     if !walk.missing.is_empty() {
         bail!("anchored E1 predecessor closure is missing or corrupt");
     }
