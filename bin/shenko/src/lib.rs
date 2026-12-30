@@ -23,6 +23,7 @@ mod poppy;
 mod context_policy;
 mod continuity_plugins;
 mod installed_observers;
+mod cognitive_documents;
 mod policy_config;
 mod disk_room;
 mod document;

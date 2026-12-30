@@ -1,3 +1,4 @@
+import { CognitiveDocuments } from './cognitive-documents';
 import { text as t } from './messages';
 import * as React from 'react';
 import { Icon } from './icons';
@@ -196,6 +197,7 @@ export function FilesView({ source, recentHints = [], openRequest }: {
   const [rootsAvailable, setRootsAvailable] = React.useState(false);
   const [rootsError, setRootsError] = React.useState<string | null>(null);
   const [nodesKnown, setNodesKnown] = React.useState(false);
+  const [documents, setDocuments] = React.useState(false);
   const [rootId, setRootId] = React.useState<string | null>(null);
   const [path, setPath] = React.useState<Array<{ id: string; name: string }>>([]);
   const [entries, setEntries] = React.useState<FileEntry[] | null>(null);
@@ -270,6 +272,7 @@ export function FilesView({ source, recentHints = [], openRequest }: {
       return false;
     });
     if (match) {
+      setDocuments(false);
       setRootId(match.id);
       setPath([]);
       setSelected(null);
@@ -299,6 +302,7 @@ export function FilesView({ source, recentHints = [], openRequest }: {
   }, [source, root?.id, root?.browsable, rootsAvailable, pathId]);
 
   const open = (id: string, nextPath: Array<{ id: string; name: string }> = []) => {
+    setDocuments(false);
     setRootId(id);
     setPath(nextPath);
     setSelected(null);
@@ -438,6 +442,13 @@ export function FilesView({ source, recentHints = [], openRequest }: {
         </div>
         <ScrollBox className="files-side-scroll" viewportClassName="files-side-viewport">
           <nav className="files-side-nav" aria-label={t('files.locations')}>
+            {source === liveFiles && (
+              <button type="button" className="files-root" data-active={documents ? '' : undefined} onClick={() => setDocuments(true)}>
+                <Icon name="file" size={15} />
+                <span className="files-root-label">{t('documents.title')}</span>
+                <Icon name="lock" size={12} />
+              </button>
+            )}
             {hasRecent && (
               <section className="files-group">
                 <button
@@ -454,7 +465,7 @@ export function FilesView({ source, recentHints = [], openRequest }: {
                   <div className="files-group-list">
                     {visibleVisited.map((place) => {
                       const leaf = place.path[place.path.length - 1]?.name ?? place.rootLabel;
-                      const active = rootId === place.rootId && pathId === place.path.map((s) => s.id).join('/');
+                      const active = !documents && rootId === place.rootId && pathId === place.path.map((s) => s.id).join('/');
                       return (
                         <button
                           key={place.key}
@@ -524,7 +535,7 @@ export function FilesView({ source, recentHints = [], openRequest }: {
                             key={item.id}
                             type="button"
                             className="files-root"
-                            data-active={item.id === rootId ? '' : undefined}
+                            data-active={!documents && item.id === rootId ? '' : undefined}
                             data-protocol={item.protocol}
                             data-browsable={item.browsable ? 'true' : 'false'}
                             onClick={() => open(item.id)}
@@ -556,12 +567,19 @@ export function FilesView({ source, recentHints = [], openRequest }: {
       <div className="files-mobile-bar" aria-label={t('files.locations')}>
         <ScrollBox orientation="horizontal" className="files-mobile-scroll" viewportClassName="files-mobile-viewport">
           <div className="files-mobile-pills">
+            {source === liveFiles && (
+              <button type="button" className="files-mobile-pill" data-active={documents ? '' : undefined} onClick={() => setDocuments(true)}>
+                <Icon name="file" size={15} />
+                <span className="files-root-label">{t('documents.title')}</span>
+                <Icon name="lock" size={12} />
+              </button>
+            )}
             {visibleRoots.map((item) => (
               <button
                 key={item.id}
                 type="button"
                 className="files-mobile-pill"
-                data-active={item.id === rootId ? '' : undefined}
+                data-active={!documents && item.id === rootId ? '' : undefined}
                 data-browsable={item.browsable ? 'true' : 'false'}
                 onClick={() => open(item.id)}
               >
@@ -579,6 +597,7 @@ export function FilesView({ source, recentHints = [], openRequest }: {
         </ScrollBox>
       </div>
 
+      {documents && source === liveFiles ? <CognitiveDocuments /> :
       <section className="files-main" aria-label={root?.label ?? t('files.title')}>
         <header className="files-bar">
           <ScrollBox orientation="horizontal" className="files-path-scroll" viewportClassName="files-path-viewport">
@@ -703,7 +722,7 @@ export function FilesView({ source, recentHints = [], openRequest }: {
             </footer>
           </>
         )}
-      </section>
+      </section>}
     </div>
   );
 }
