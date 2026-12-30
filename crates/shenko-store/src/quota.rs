@@ -355,6 +355,24 @@ pub(crate) fn quota_request_sends(
     Ok(sends)
 }
 
+pub(crate) fn quota_send_claimable(
+    tx: &Transaction<'_>, request_id: EntityId, send_id: EntityId, max_output_tokens: Option<NonZeroU32>,
+) -> Result<bool, ShenkoError> {
+    let sends = quota_request_sends(tx, request_id)?;
+    let Some((_, claimed_seq)) = sends.iter().find(|(known, _)| *known == send_id) else {
+        return Ok(false);
+    };
+    if *claimed_seq != 0 {
+        return Ok(false);
+    }
+    let pacer = read_pacer(tx)?;
+    Ok(pacer.reservation(&send_id).is_some_and(|reservation| {
+        reservation.admission.state == shenko_quota::AdmissionState::Admitted
+            && reservation.dispatch == Some(DispatchEvidence::ArmedOrUnknown)
+            && reservation.admission.max_output_tokens == max_output_tokens
+    }))
+}
+
 /// The dispatch claim inside every AwaitingModel step CAS: once quota is
 /// configured, a request may be dispatched only through the exact send the
 /// admitting gate selected. The claim verifies the send's lineage to this
@@ -370,20 +388,7 @@ pub(crate) fn quota_claim_send(
     claim_seq: LedgerSeq,
     max_output_tokens: Option<NonZeroU32>,
 ) -> Result<bool, ShenkoError> {
-    let sends = quota_request_sends(tx, request_id)?;
-    let Some((_, claimed_seq)) = sends.iter().find(|(known, _)| *known == send_id) else {
-        return Ok(false);
-    };
-    if *claimed_seq != 0 {
-        return Ok(false);
-    }
-    let pacer = read_pacer(tx)?;
-    let armed = pacer.reservation(&send_id).is_some_and(|reservation| {
-        reservation.admission.state == shenko_quota::AdmissionState::Admitted
-            && reservation.dispatch == Some(DispatchEvidence::ArmedOrUnknown)
-            && reservation.admission.max_output_tokens == max_output_tokens
-    });
-    if !armed {
+    if !quota_send_claimable(tx, request_id, send_id, max_output_tokens)? {
         return Ok(false);
     }
     Ok(tx

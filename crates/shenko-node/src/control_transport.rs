@@ -433,6 +433,27 @@ impl Node {
         Ok(objects)
     }
 
+    /// 只取根对象供 Store 判定重放路径，不展开任何子引用。
+    pub fn admission_envelope(&self, root: &ObjectRef) -> Result<Vec<u8>> {
+        Self::read_admission_object(&self.conn, root)
+    }
+
+    fn read_admission_object(conn: &Connection, reference: &ObjectRef) -> Result<Vec<u8>> {
+        let bytes: Option<Vec<u8>> = conn
+            .query_row(
+                "SELECT bytes FROM objects WHERE digest=?1",
+                [&reference.digest.0],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let bytes = bytes.ok_or_else(|| {
+            anyhow::anyhow!("control admission object missing: {}", reference.digest)
+        })?;
+        ensure!(u64::try_from(bytes.len())? == reference.bytes && Digest::blake3(&bytes) == reference.digest,
+            "invalid control admission object");
+        Ok(bytes)
+    }
+
     pub(crate) fn visit_admission_objects_conn(
         conn: &Connection,
         root: &ObjectRef,
@@ -449,10 +470,7 @@ impl Node {
                 ensure!(length == reference.bytes, "invalid control admission object length");
                 if !expand { continue; }
             }
-            let bytes: Vec<u8> = conn.query_row("SELECT bytes FROM objects WHERE digest=?1", [&reference.digest.0], |row| row.get(0))
-                .with_context(|| format!("control admission object missing: {}", reference.digest))?;
-            ensure!(u64::try_from(bytes.len())? == reference.bytes && Digest::blake3(&bytes) == reference.digest,
-                "invalid control admission object");
+            let bytes = Self::read_admission_object(conn, &reference)?;
             if expand {
                 collect_admission_references(&serde_json::from_slice(&bytes)?, &mut pending);
             }

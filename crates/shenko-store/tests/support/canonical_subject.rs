@@ -12,6 +12,58 @@ pub fn recorded_result_with_docket(
 ) -> Result<shenko_types::subject::SubjectStep> {
     use shenko_types::{ids::*, subject::*};
     let initial_revision = step.record_revision.0;
+    step = preparing_with_docket(store, head, step, semantic_wait, reconciliation_docket)?;
+    step.state = SubjectStepState::AwaitingModel;
+    step.record_revision = RecordRevision(initial_revision + 2);
+    step.active_request_id = Some(EntityId::new());
+    store
+        .upsert_step(&step, head, RecordRevision(initial_revision + 1))
+        .unwrap();
+    step.state = SubjectStepState::ResultRecorded;
+    step.record_revision = RecordRevision(initial_revision + 3);
+    step.model_result_ref = Some(
+        store
+            .cas
+            .seal_object("继续先前关注".as_bytes(), "text/plain", "test", "raw", 1)
+            .unwrap()
+            .object,
+    );
+    step.model_outcome_ref = Some(
+        store
+            .cas
+            .seal_object(
+                &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
+                    schema_version: 2,
+                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
+                    result_ref: step.model_result_ref.clone().unwrap(),
+                    stop_reason: "end_turn".into(),
+                    raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
+                    usage: None,
+                })
+                .unwrap(),
+                "application/json",
+                "model_outcomes",
+                "SubjectModelOutcome",
+                2,
+            )
+            .unwrap()
+            .object,
+    );
+    store
+        .upsert_step(&step, head, RecordRevision(initial_revision + 2))
+        .unwrap();
+    Ok(step)
+}
+
+pub fn preparing_with_docket(
+    store: &Arc<Store>,
+    head: &shenko_types::subject::SubjectBranchHead,
+    mut step: shenko_types::subject::SubjectStep,
+    semantic_wait: Option<shenko_types::subject::SemanticWait>,
+    reconciliation_docket: &[serde_json::Value],
+) -> Result<shenko_types::subject::SubjectStep> {
+    use shenko_types::{ids::*, subject::*};
+    let initial_revision = step.record_revision.0;
     let ledger = shenko_context_policy::WindowLedger::new(Arc::new(
         shenko_context_policy::StoreWindowLog::new(Arc::clone(store), EntityId(head.branch_id.0)),
     ));
@@ -72,45 +124,6 @@ pub fn recorded_result_with_docket(
     );
     store
         .upsert_step(&step, head, RecordRevision(initial_revision))
-        .unwrap();
-    step.state = SubjectStepState::AwaitingModel;
-    step.record_revision = RecordRevision(initial_revision + 2);
-    step.active_request_id = Some(EntityId::new());
-    store
-        .upsert_step(&step, head, RecordRevision(initial_revision + 1))
-        .unwrap();
-    step.state = SubjectStepState::ResultRecorded;
-    step.record_revision = RecordRevision(initial_revision + 3);
-    step.model_result_ref = Some(
-        store
-            .cas
-            .seal_object("继续先前关注".as_bytes(), "text/plain", "test", "raw", 1)
-            .unwrap()
-            .object,
-    );
-    step.model_outcome_ref = Some(
-        store
-            .cas
-            .seal_object(
-                &serde_json::to_vec(&shenko_types::subject::SubjectModelOutcome {
-                    schema_version: 2,
-                    tool_calls: vec![], request_id: step.active_request_id.unwrap(),
-                    result_ref: step.model_result_ref.clone().unwrap(),
-                    stop_reason: "end_turn".into(),
-                    raw_response: r#"{"fixture":true,"stop_reason":"end_turn"}"#.into(),
-                    usage: None,
-                })
-                .unwrap(),
-                "application/json",
-                "model_outcomes",
-                "SubjectModelOutcome",
-                2,
-            )
-            .unwrap()
-            .object,
-    );
-    store
-        .upsert_step(&step, head, RecordRevision(initial_revision + 2))
         .unwrap();
     Ok(step)
 }

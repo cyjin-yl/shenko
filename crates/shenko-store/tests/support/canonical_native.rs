@@ -129,9 +129,9 @@ impl shenko_types::authority::CommitAuthorityProvider for NativeT2Authority {
     > {
         let mut state = self.state.lock();
         if std::mem::take(&mut state.fail_before_choose) {
-            return Err(shenko_types::error::ShenkoError::conflict(
-                "fixture failed before choosing dispatch",
-            ));
+            return Err(shenko_types::error::ShenkoError::AdmissionNotSubmitted(Box::new(
+                shenko_types::error::ShenkoError::conflict("fixture failed before choosing dispatch"),
+            )));
         }
         if std::mem::take(&mut state.supersede) {
             return Err(shenko_types::authority::admission_superseded("fixture predecessor consumed"));
