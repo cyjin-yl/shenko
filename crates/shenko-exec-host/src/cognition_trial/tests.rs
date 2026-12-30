@@ -509,9 +509,13 @@ async fn single_sample_deadline_leaves_time_to_join_installed_plugins() -> Resul
         }
     }
 
+    // Setup shares the sample window and its length depends on the machine.
+    // The held observation moves the clock to its own end, so the test neither
+    // waits for the window nor loses it to a slow setup.
     struct HeldObservation {
         entered: AtomicBool,
         retired: Arc<AtomicBool>,
+        ends: tokio::time::Instant,
     }
     impl SandboxRuntime for HeldObservation {
         async fn install(&self, supervisor: &Supervisor, _: &PreparedSandbox, _: &Arc<CognitionCatalog>) -> Result<()> {
@@ -520,6 +524,9 @@ async fn single_sample_deadline_leaves_time_to_join_installed_plugins() -> Resul
         }
         async fn prepare_subject(&self, _: &Supervisor, _: &PreparedSandbox, _: SubjectLoopState) -> Result<SubjectLoopState> {
             self.entered.store(true, Ordering::SeqCst);
+            tokio::time::pause();
+            tokio::time::advance(self.ends.saturating_duration_since(tokio::time::Instant::now())).await;
+            tokio::time::resume();
             std::future::pending().await
         }
     }
@@ -530,11 +537,9 @@ async fn single_sample_deadline_leaves_time_to_join_installed_plugins() -> Resul
     let catalog = Arc::new(CognitionCatalog::new(Arc::new(parking_lot::Mutex::new(node))));
     let (_broker, handle) = Broker::with_local_provider(
         LocalModelProvider::new("http://127.0.0.1:9".into(), "unused-trial-provider".into()), 1)?;
-    let runtime = HeldObservation { entered: AtomicBool::new(false), retired: Arc::new(AtomicBool::new(false)) };
-    // Installation shares the sample window. A cold CI filesystem can spend
-    // several seconds before prepare_subject; the behavior under test is that
-    // the installed plugin is joined after the deadline, not setup latency.
-    let stop = tokio::time::Instant::now() + Duration::from_secs(30);
+    let stop = tokio::time::Instant::now() + Duration::from_secs(600);
+    let runtime = HeldObservation { entered: AtomicBool::new(false), retired: Arc::new(AtomicBool::new(false)),
+        ends: sandbox_observation_stop(stop) };
     let error = run_prepared_sandbox(prepared, &handle, catalog, "held observation", stop, &runtime)
         .await.err().context("a held observation unexpectedly finished")?;
     assert!(runtime.entered.load(Ordering::SeqCst), "the sandbox never reached the held observation: {error:#}");
