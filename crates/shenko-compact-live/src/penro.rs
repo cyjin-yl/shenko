@@ -286,6 +286,49 @@ fn foldable(item: &HistoryItem) -> bool {
     }
 }
 
+fn recover_prior_folds(items: &[HistoryItem], prior_entries: &[WindowEntry]) -> Vec<CommittedFold> {
+    let mut recovered = Vec::new();
+    for entry in prior_entries {
+        let WindowEntry::Text {
+            from,
+            to,
+            text,
+            tokens,
+        } = entry
+        else {
+            continue;
+        };
+        if !text.starts_with(HEADER) || estimate_tokens(text) != *tokens {
+            continue;
+        }
+        let Ok(start) = items.binary_search_by_key(from, |item| item.at.seq) else {
+            return Vec::new();
+        };
+        let Ok(end_incl) = items.binary_search_by_key(to, |item| item.at.seq) else {
+            return Vec::new();
+        };
+        let end = end_incl + 1;
+        if start >= end {
+            return Vec::new();
+        }
+        let Some(raw_tokens) = items[start..end]
+            .iter()
+            .try_fold(0u32, |sum, item| sum.checked_add(item.tokens))
+        else {
+            return Vec::new();
+        };
+        recovered.push(CommittedFold {
+            from: *from,
+            to: *to,
+            item_count: end - start,
+            raw_tokens,
+            text: text.clone(),
+            tokens: *tokens,
+        });
+    }
+    recovered
+}
+
 fn resolve_committed_folds(
     items: &[HistoryItem],
     unit_ranges: &[Range<usize>],
@@ -584,7 +627,12 @@ impl ContextPolicy for PenroCompactPolicy {
             .at
             .seq;
         let (mut session, before_decide) = self.session(input, last_user)?;
-        let surface = Surface::build(items, &session.committed_folds, &self.config, input)?;
+        let recovered_folds = if !input.prior_entries.is_empty() {
+            recover_prior_folds(items, input.prior_entries)
+        } else {
+            session.committed_folds.clone()
+        };
+        let surface = Surface::build(items, &recovered_folds, &self.config, input)?;
         let mut effective_source_tokens = source_tokens;
         for (range, fold) in &surface.carried {
             let raw_span = items[range.clone()]
