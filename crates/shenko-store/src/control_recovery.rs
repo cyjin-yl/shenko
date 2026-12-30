@@ -16,7 +16,7 @@ use shenko_types::{
     object::{Digest, ObjectRef},
     operation::EffectStatus,
     subject::{SubjectBranchHead, SubjectStep},
-    task::TaskRecord,
+    task::{ImplementationRef, TaskRecord},
 };
 
 use crate::{ControlPredecessorEvidence, Store, authority::{admission_applied, admission_materialized}};
@@ -44,6 +44,38 @@ struct AdmissionEnvelope {
     action: serde_json::Value,
 }
 
+/// A chosen action that [`Store::finish_chosen_action`] commits from its plan.
+enum ChosenAction {
+    RequestArm(Box<RequestArm>),
+    NativeClaim { task_id: EntityId, implementation: ImplementationRef, settlement_only: bool },
+    TaskRecovery { snapshot: serde_json::Value },
+}
+
+#[derive(Deserialize)]
+struct RequestArm {
+    step: SubjectStep,
+    expected_head: SubjectBranchHead,
+    expected_revision: RecordRevision,
+    claim_send: Option<EntityId>,
+    attempt: crate::SubjectRequestAttempt,
+}
+
+impl ChosenAction {
+    fn read(action: &serde_json::Value) -> Option<Self> {
+        if action.get("transition_ref").is_some() { return None; }
+        match action["kind"].as_str()? {
+            "subject.request_arm" => RequestArm::deserialize(action).ok().map(|arm| Self::RequestArm(Box::new(arm))),
+            "native.claim" => Some(Self::NativeClaim {
+                task_id: EntityId::deserialize(&action["task_id"]).ok()?,
+                implementation: ImplementationRef::deserialize(&action["implementation"]).ok()?,
+                settlement_only: action["settlement_only"].as_bool()?,
+            }),
+            "native.recover_batch" => Some(Self::TaskRecovery { snapshot: action.get("snapshot")?.clone() }),
+            _ => None,
+        }
+    }
+}
+
 enum ReplayAction {
     NativeClaim,
     NativeArm,
@@ -53,6 +85,15 @@ enum ReplayAction {
 }
 
 impl AdmissionEnvelope {
+    fn verified(bytes: &[u8], admission: &CommitAdmission) -> Result<Self> {
+        ensure!(bytes.len() as u64 == admission.payload_ref.bytes
+            && Digest::blake3(bytes) == admission.payload_ref.digest,
+            "chosen control envelope differs from its identity");
+        let envelope: Self = serde_json::from_slice(bytes)?;
+        envelope.validate_identity(admission)?;
+        Ok(envelope)
+    }
+
     fn validate_identity(&self, admission: &CommitAdmission) -> Result<()> {
         ensure!(self.schema_version == 1 && self.kind == "store.control_admission"
             && self.head.agent_id == admission.subject_id
@@ -520,14 +561,13 @@ impl Store {
         Ok(ControlRecoveryOutcome::ReconciliationRequired)
     }
 
-    /// Resolve an unapplied action from its small admission envelope alone.
-    /// `try_original` finishes the kinds of [`Self::finish_chosen_action`]; any
-    /// other one without a canonical replay path becomes reconciliation debt.
-    /// Reading and verifying a legacy whole-snapshot predecessor closure
-    /// cannot change the outcome. Returning `None` leaves recoverable action
-    /// kinds to the full recovery path.
-    pub fn recover_from_admission_envelope(
-        &self, grant: &CommitAuthorityGrant, try_original: bool, load_root: impl FnOnce() -> Result<Vec<u8>>,
+    /// Resolve an unapplied action kind that has no canonical replay path
+    /// from its small admission envelope alone. Reading and verifying a
+    /// legacy whole-snapshot predecessor closure cannot change the outcome:
+    /// the action always becomes retained reconciliation debt. Returning
+    /// `None` leaves recoverable action kinds to the full recovery path.
+    pub fn reconcile_unreplayable_control_admission(
+        &self, grant: &CommitAuthorityGrant, load_root: impl FnOnce() -> Result<Vec<u8>>,
     ) -> Result<Option<ControlRecoveryOutcome>> {
         if let Some(outcome) = self.settled_control_recovery(grant)? {
             return Ok(Some(outcome));
@@ -538,18 +578,8 @@ impl Store {
             return Ok(None);
         }
         // 由调用方核验排序日志的根对象，避免本地 CAS 副本掩盖日志证据损坏。
-        let bytes = load_root()?;
-        ensure!(bytes.len() as u64 == grant.admission.payload_ref.bytes
-            && Digest::blake3(&bytes) == grant.admission.payload_ref.digest,
-            "chosen control envelope differs from its identity");
-        let envelope: AdmissionEnvelope = serde_json::from_slice(&bytes)?;
-        envelope.validate_identity(&grant.admission)?;
-        if try_original && self.cas.object_exists(&envelope.predecessor_ref.digest)
-            && self.finish_chosen_action(grant, &envelope)?
-        {
-            return Ok(Some(ControlRecoveryOutcome::RecoveredOriginal));
-        }
-        // 其余可重放动作种类（含未能按原计划补做的 native.claim）都走完整路径核验前驱。
+        let envelope = AdmissionEnvelope::verified(&load_root()?, &grant.admission)?;
+        // 所有可重放动作种类（含无冻结结果的 native.claim）都走完整路径核验前驱。
         if envelope.replay_action().is_some() {
             return Ok(None);
         }
@@ -566,49 +596,42 @@ impl Store {
     /// read nothing beyond the rows their commit compares with the live ones.
     /// None of them has an effect outside this Store: the process that chose the
     /// action stopped before it could go on, so the rows are those of a process
-    /// that stopped just after the commit. `false` when the action is of another
-    /// kind or no longer fits.
-    fn finish_chosen_action(&self, grant: &CommitAuthorityGrant, envelope: &AdmissionEnvelope) -> Result<bool> {
-        let action = &envelope.action;
-        if envelope.source_ledger_id != self.ledger.ledger_id() || action.get("transition_ref").is_some() {
+    /// that stopped just after the commit.
+    ///
+    /// `false` leaves the action to the other recovery paths: it is of another
+    /// kind, its evidence is not readable here, or it no longer fits. A failed
+    /// write or a refused authority is an error, so that a later start tries
+    /// again instead of giving up the branch.
+    pub fn finish_chosen_action(
+        &self, grant: &CommitAuthorityGrant, load_root: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<bool> {
+        let Ok(envelope) = load_root().and_then(|bytes| AdmissionEnvelope::verified(&bytes, &grant.admission)) else {
+            return Ok(false);
+        };
+        if envelope.source_ledger_id != self.ledger.ledger_id() || !self.cas.object_exists(&envelope.predecessor_ref.digest) {
             return Ok(false);
         }
-        let reserve = || self.reserve_recovered_admission(grant.clone(),
-            envelope.expected_tasks.clone(), envelope.expected_steps.clone());
-        let finished = match action["kind"].as_str() {
+        let Some(action) = ChosenAction::read(&envelope.action) else { return Ok(false) };
+        let reservation = self.reserve_recovered_admission(grant.clone(),
+            envelope.expected_tasks.clone(), envelope.expected_steps.clone())?;
+        let finished = reservation.with_mutation(&self.ledger, || match &action {
             // The subject settles the armed request as never sent.
-            Some("subject.request_arm") => (|| {
-                let head = SubjectBranchHead::deserialize(&action["expected_head"])?;
-                let step = SubjectStep::deserialize(&action["step"])?;
-                let revision = RecordRevision::deserialize(&action["expected_revision"])?;
-                let send = Option::<EntityId>::deserialize(&action["claim_send"])?;
-                let attempt = crate::SubjectRequestAttempt::deserialize(&action["attempt"])?;
-                let reservation = reserve()?;
-                reservation.with_mutation(&self.ledger,
-                    || self.try_upsert_step(&step, &head, revision, send, Some(&attempt), &reservation),
-                    |error| matches!(error, ShenkoError::Storage(_)))?;
+            ChosenAction::RequestArm(arm) => {
+                self.try_upsert_step(&arm.step, &arm.expected_head, arm.expected_revision, arm.claim_send,
+                    Some(&arm.attempt), &reservation)?;
                 Ok(true)
-            })(),
+            }
             // Recovery of running tasks puts the claimed one back in the queue.
-            Some("native.claim") => (|| {
-                let task = EntityId::deserialize(&action["task_id"])?;
-                let implementation = shenko_types::task::ImplementationRef::deserialize(&action["implementation"])?;
-                let settlement_only = bool::deserialize(&action["settlement_only"])?;
-                let reservation = reserve()?;
-                Ok(reservation.with_mutation(&self.ledger,
-                    || self.apply_native_claim(task, &implementation, settlement_only, &reservation),
-                    local_storage_failure)?.is_some())
-            })(),
-            Some("native.recover_batch") => (|| {
-                let reservation = reserve()?;
-                reservation.with_mutation(&self.ledger,
-                    || self.apply_native_recovery(&action["snapshot"], &reservation), local_storage_failure)?;
+            ChosenAction::NativeClaim { task_id, implementation, settlement_only } =>
+                Ok(self.apply_native_claim(*task_id, implementation, *settlement_only, &reservation)?.is_some()),
+            ChosenAction::TaskRecovery { snapshot } => {
+                self.apply_native_recovery(snapshot, &reservation)?;
                 Ok(true)
-            })(),
-            _ => Ok(false),
-        };
+            }
+        }, local_storage_failure);
         match finished {
-            Err(error) if !local_storage_failure(&error) => {
+            Err(error) if !local_storage_failure(&error) && error.downcast_ref::<ShenkoError>().is_none_or(|error|
+                matches!(error, ShenkoError::Conflict(_) | ShenkoError::NotFound(_) | ShenkoError::ResnapshotRequired { .. })) => {
                 tracing::warn!(grant_id = %grant.grant_id, ?error, "chosen action no longer fits its ledger");
                 Ok(false)
             }

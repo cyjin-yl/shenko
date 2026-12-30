@@ -1168,6 +1168,17 @@ fn chosen_action_is_finished_after_a_crash_without_a_branch() -> Result<()> {
         assert_eq!(status.code(), Some(71), "{action}");
         let store = fixture.open()?;
         assert!(store.subject_request_attempts_for_step(agent, planned.step_id)?.is_empty());
+        // A write that fails stops this start and leaves the action to the next one.
+        let disk = rusqlite::Connection::open(fixture.0.join("shenko.db"))?;
+        disk.execute_batch("CREATE TRIGGER write_fails BEFORE INSERT ON control_materializations
+            BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;")?;
+        let failed = runtime(&fixture.0, &store).err().context("a failed write was swallowed")?;
+        assert!(format!("{failed:#}").contains("fixture write failure"), "{action}: {failed:#}");
+        assert_eq!(store.load_subject(agent)?.0.branch_id, head.branch_id, "{action}");
+        assert!(store.pending_control_reconciliations(agent)?.is_empty(), "{action}");
+        disk.execute_batch("DROP TRIGGER write_fails;")?;
+        drop(store);
+        let store = fixture.open()?;
         let authority = runtime(&fixture.0, &store)?;
         let (reopened, step) = store.load_subject(agent)?;
         assert_eq!((reopened.branch_id, step.step_id), (head.branch_id, planned.step_id), "{action}");
@@ -2126,7 +2137,7 @@ fn empty_cas_receiver_recovers_node_only_unreplayable_closure_and_exports_archiv
     assert!(empty_store.cas.object_digests()?.is_empty());
     let node = crate::node_sync::open_node(&fixture.0, &store)?;
     assert_eq!(
-        empty_store.recover_from_admission_envelope(&grant, true, || {
+        empty_store.reconcile_unreplayable_control_admission(&grant, || {
             node.admission_envelope(&grant.admission.payload_ref)
         })?,
         None,
