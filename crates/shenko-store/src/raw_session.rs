@@ -441,7 +441,19 @@ pub struct PendingSourceSummary {
     /// Interactive input with no disposition yet, regardless of age. The
     /// selector's one-hour freshness lane only orders selection; aged backlog
     /// is still waiting interactive input, not a returning deferral.
+    /// Always equals `direct_or_mentioned + group_unmentioned + group_mention_unknown`.
     pub fresh: u64,
+    /// Direct chats, web_ui, group messages verified to mention the bot or everyone,
+    /// media priority, and direct system wake events.
+    #[serde(default)]
+    pub direct_or_mentioned: u64,
+    /// Group chat messages without any mention of the bot or everyone.
+    #[serde(default)]
+    pub group_unmentioned: u64,
+    /// Group chat messages with non-empty mentions whose ownership cannot be resolved
+    /// (e.g. app-scoped namespaces such as `feishu:<app_id>` without `is_you` metadata).
+    #[serde(default)]
+    pub group_mention_unknown: u64,
     /// Everything else still eligible: deferred input whose review time has
     /// come, and non-interactive events.
     pub returning: u64,
@@ -1650,28 +1662,130 @@ impl Store {
         let mut stmt = conn
             .prepare_cached(&format!(
                 "{PENDING_INBOX_ELIGIBLE}
-            SELECT e.source, SUM(e.priority<=1), SUM(e.priority>1), MIN(i.created_at)
+            SELECT e.source, e.priority, i.kind, i.created_at,
+                   CASE WHEN e.priority<=1 AND i.kind='message'
+                        THEN json_extract(i.data, '$.payload.reply_target.shape') END,
+                   CASE WHEN e.priority<=1 AND i.kind='message'
+                        THEN json_extract(i.data, '$.payload.account') END,
+                   CASE WHEN e.priority<=1 AND i.kind='message'
+                        THEN json_extract(i.data, '$.payload.content.mentions') END,
+                   CASE WHEN e.priority<=1 AND i.kind='message'
+                        THEN json_extract(i.data, '$.payload.content.segments') END
             FROM eligible e JOIN inbox_events i ON i.rowid=e.queued
-            GROUP BY e.source ORDER BY e.source"
+            ORDER BY e.source"
             ))
             .map_err(storage_error)?;
+        let mut per_source = std::collections::BTreeMap::<String, PendingSourceSummary>::new();
         let rows = stmt
             .query_map(
                 params![agent_id.to_string(), chrono::Utc::now().to_rfc3339(), "[]"],
                 |row| {
-                    Ok(PendingSourceSummary {
-                        source: row.get(0)?,
-                        fresh: row.get::<_, i64>(1)?.max(0) as u64,
-                        returning: row.get::<_, i64>(2)?.max(0) as u64,
-                        oldest_created_at: row.get(3)?,
-                    })
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                    ))
                 },
             )
-            .map_err(storage_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(storage_error)?;
-        Ok(rows)
+        for row in rows {
+            let (source, priority, kind, created_at, shape, account, mentions_json, segments_json) =
+                row.map_err(storage_error)?;
+            let entry = per_source
+                .entry(source.clone())
+                .or_insert_with(|| PendingSourceSummary {
+                    source,
+                    fresh: 0,
+                    direct_or_mentioned: 0,
+                    group_unmentioned: 0,
+                    group_mention_unknown: 0,
+                    returning: 0,
+                    oldest_created_at: created_at.clone(),
+                });
+            if created_at < entry.oldest_created_at {
+                entry.oldest_created_at = created_at;
+            }
+            if priority <= 1 {
+                entry.fresh += 1;
+                match classify_fresh_mention(&kind, shape.as_deref(), account.as_deref(), mentions_json.as_deref(), segments_json.as_deref()) {
+                    FreshMentionBucket::DirectOrMentioned => entry.direct_or_mentioned += 1,
+                    FreshMentionBucket::GroupUnmentioned => entry.group_unmentioned += 1,
+                    FreshMentionBucket::GroupMentionUnknown => entry.group_mention_unknown += 1,
+                }
+            } else {
+                entry.returning += 1;
+            }
+        }
+        Ok(per_source.into_values().collect())
     }
+}
+
+enum FreshMentionBucket {
+    DirectOrMentioned,
+    GroupUnmentioned,
+    GroupMentionUnknown,
+}
+
+fn classify_fresh_mention(
+    kind: &str,
+    shape: Option<&str>,
+    account: Option<&str>,
+    mentions_json: Option<&str>,
+    segments_json: Option<&str>,
+) -> FreshMentionBucket {
+    if kind != "message" || shape != Some("group") {
+        return FreshMentionBucket::DirectOrMentioned;
+    }
+    let segment_mentions_you = segments_json
+        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok())
+        .is_some_and(|segments| {
+            segments.iter().any(|seg| {
+                seg.get("kind").and_then(serde_json::Value::as_str) == Some("mention")
+                    && seg.get("is_you").and_then(serde_json::Value::as_bool) == Some(true)
+            })
+        });
+    if segment_mentions_you {
+        return FreshMentionBucket::DirectOrMentioned;
+    }
+    let mentions: Vec<String> = mentions_json
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+        .unwrap_or_default();
+    if mentions.is_empty() {
+        return FreshMentionBucket::GroupUnmentioned;
+    }
+    if mentions.iter().any(|id| id == "all") {
+        return FreshMentionBucket::DirectOrMentioned;
+    }
+    // Only user-ID-scoped account namespaces can prove whether a non-empty mention list
+    // targets the bot; app-scoped accounts such as `feishu:<app_id>` use separate user
+    // open_ids in mentions, so keep them in `GroupMentionUnknown` rather than asserting
+    // either direct mention or unmentioned.
+    let resolved_bot_id = account.and_then(|acct| {
+        acct.strip_prefix("qq:")
+            .or_else(|| acct.strip_prefix("qq_official:"))
+            .or_else(|| acct.strip_prefix("napcat:"))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    });
+    let Some(own_id) = resolved_bot_id else {
+        return FreshMentionBucket::GroupMentionUnknown;
+    };
+    if mentions
+        .iter()
+        .any(|id| id == own_id || account.is_some_and(|acct| id == acct))
+    {
+        FreshMentionBucket::DirectOrMentioned
+    } else {
+        FreshMentionBucket::GroupUnmentioned
+    }
+}
+
+impl Store {
 
     /// Stage the real input facts of one planned subject step.
     ///

@@ -37,6 +37,7 @@ enum HistoryOp {
     Search,
     List,
     Read,
+    Conversation,
     Obligations,
     ReadObligation,
 }
@@ -60,6 +61,43 @@ struct HistoryInput {
     event_types: Vec<String>,
     #[serde(default)]
     roles: Vec<String>,
+    /// 会话原始标识（消息头里的 id，如群 openid、单聊 user_id 或 web_ui）；仅 op=conversation 使用。
+    conversation_id: Option<String>,
+    /// 可选受众类型（如 qqo-group、qqo-private），用于 op=conversation 消歧。
+    audience: Option<String>,
+    /// 可选渠道账号作用域（如 qq:90001），用于同一 conversation_id 存在多账号历史时消歧。
+    account: Option<String>,
+    /// 仅 op=conversation 翻更早记录的游标（返回严格早于该 seq 的记录）。
+    #[schemars(range(min = 0))]
+    before_seq: Option<i64>,
+    /// 仅 op=conversation 可选，默认 true，交错包含本主体发往同一会话的回复与投递状态。
+    include_outbound: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct OriginConversation {
+    conversation_key: Option<String>,
+    conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audience: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+}
+
+struct ConversationQuery<'a> {
+    agent_id: EntityId,
+    branch: EntityId,
+    conversation_id: Option<&'a str>,
+    audience: Option<&'a str>,
+    account: Option<&'a str>,
+    event_id: Option<EntityId>,
+    before_seq: Option<i64>,
+    limit: usize,
+    include_outbound: bool,
+    through: i64,
+    origin_conversations: &'a [OriginConversation],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +122,20 @@ enum FrozenQuery {
     },
     ReadSeq {
         seq: i64,
+    },
+    Conversation {
+        agent_id: EntityId,
+        conversation_id: Option<String>,
+        audience: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<String>,
+        event_id: Option<EntityId>,
+        before_seq: Option<i64>,
+        limit: usize,
+        include_outbound: bool,
+        through: i64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        origin_conversations: Vec<OriginConversation>,
     },
     Obligations { agent_id: EntityId, after: Option<shenko_store::subject_state::ObligationCursor>, limit: usize },
     ReadObligation { agent_id: EntityId, obligation_id: EntityId },
@@ -189,6 +241,11 @@ impl HistoryHandler {
             limit,
             mut event_types,
             mut roles,
+            conversation_id,
+            audience,
+            account,
+            before_seq,
+            include_outbound,
         } = serde_json::from_value(value)?;
         ensure!(from_seq >= 0, "from_seq must be non-negative");
         if let Some(to_seq) = to_seq {
@@ -197,6 +254,16 @@ impl HistoryHandler {
         let limit_was_specified = limit.is_some();
         let limit = limit.unwrap_or(20);
         ensure!((1..=MAX_LIMIT).contains(&limit), "limit must be 1..=50");
+        if !matches!(op, HistoryOp::Conversation) {
+            ensure!(
+                conversation_id.is_none()
+                    && audience.is_none()
+                    && account.is_none()
+                    && before_seq.is_none()
+                    && include_outbound.is_none(),
+                "conversation_id, audience, account, before_seq and include_outbound belong to op=conversation"
+            );
+        }
         for values in [&event_types, &roles] {
             ensure!(values.len() <= MAX_FILTER_VALUES, "too many filter values");
             ensure!(
@@ -262,6 +329,45 @@ impl HistoryHandler {
                     "list accepts only range and filter fields"
                 );
                 FrozenQuery::List { filter }
+            }
+            HistoryOp::Conversation => {
+                ensure!(
+                    query.as_deref().is_none_or(str::is_empty)
+                        && seq.is_none()
+                        && from_seq == 0
+                        && to_seq.is_none()
+                        && filter.event_types.is_empty()
+                        && filter.roles.is_empty(),
+                    "conversation accepts conversation_id, audience, event_id, before_seq, limit and include_outbound"
+                );
+                if let Some(before) = before_seq {
+                    ensure!(before >= 0, "before_seq must be non-negative");
+                }
+                let conversation_id = conversation_id
+                    .map(|id| id.trim().to_owned())
+                    .filter(|id| !id.is_empty());
+                let audience = audience
+                    .map(|a| a.trim().to_owned())
+                    .filter(|a| !a.is_empty());
+                let account = account
+                    .map(|a| a.trim().to_owned())
+                    .filter(|a| !a.is_empty());
+                let through = self
+                    .store
+                    .branch_history_leaf_seq(session_id)?
+                    .unwrap_or(-1);
+                FrozenQuery::Conversation {
+                    agent_id,
+                    conversation_id,
+                    audience,
+                    account,
+                    event_id,
+                    before_seq,
+                    limit,
+                    include_outbound: include_outbound.unwrap_or(true),
+                    through,
+                    origin_conversations: Vec::new(),
+                }
             }
             HistoryOp::Read => {
                 ensure!(
@@ -481,6 +587,30 @@ impl HistoryHandler {
                 }
                 Ok((result, OperationOutcome::Succeeded))
             }
+            FrozenQuery::Conversation {
+                agent_id,
+                conversation_id,
+                audience,
+                account,
+                event_id,
+                before_seq,
+                limit,
+                include_outbound,
+                through,
+                origin_conversations,
+            } => self.query_conversation(&ConversationQuery {
+                agent_id: *agent_id,
+                branch: frozen.session_id,
+                conversation_id: conversation_id.as_deref(),
+                audience: audience.as_deref(),
+                account: account.as_deref(),
+                event_id: *event_id,
+                before_seq: *before_seq,
+                limit: *limit,
+                include_outbound: *include_outbound,
+                through: *through,
+                origin_conversations,
+            }),
             FrozenQuery::ReadEvent { event_id } => {
                 let event = self.store.branch_history_event(frozen.session_id, *event_id)?;
                 Ok(read_result(frozen.session_id, *event_id, None, event, None))
@@ -505,6 +635,555 @@ impl HistoryHandler {
                 ))
             }
         }
+    }
+
+    fn query_conversation(
+        &self,
+        query: &ConversationQuery<'_>,
+    ) -> Result<(Value, OperationOutcome)> {
+        let ConversationQuery {
+            agent_id,
+            branch,
+            conversation_id,
+            audience,
+            account,
+            event_id,
+            before_seq,
+            limit,
+            include_outbound,
+            through,
+            origin_conversations,
+        } = *query;
+        const CONVERSATION_SCAN_CHUNK: usize = 256;
+        const CONVERSATION_MAX_SCAN: usize = 4_000;
+        let scan_through = match before_seq {
+            Some(seq) => seq.saturating_sub(1).min(through),
+            None => through,
+        };
+
+        let mut pinned_event_id: Option<EntityId> = event_id;
+        let mut discovery_capped = false;
+        let mut discovery_next_cursor = Value::Null;
+        let target = if let Some(eid) = event_id {
+            let Some(event) = self.store.resolve_branch_history_event(branch, eid)? else {
+                return Ok((
+                    json!({
+                        "schema_version": 1,
+                        "status": "failed",
+                        "op": "conversation",
+                        "error": {
+                            "code": "event_not_found",
+                            "message": format!("no event {eid} in this subject's raw session"),
+                        }
+                    }),
+                    OperationOutcome::Failed,
+                ));
+            };
+            let parsed = serde_json::from_str::<Value>(&event.data).unwrap_or(Value::Null);
+            let origin = match event.event_type.as_str() {
+                "tool_call" => origin_conversation_from_outbound(&self.store, &parsed),
+                _ => origin_conversation_from_value(&parsed),
+            };
+            let Some(origin) = origin else {
+                return Ok((
+                    json!({
+                        "schema_version": 1,
+                        "status": "failed",
+                        "op": "conversation",
+                        "error": {
+                            "code": "event_not_in_conversation",
+                            "message": format!("event {eid} is not a conversation message"),
+                        }
+                    }),
+                    OperationOutcome::Failed,
+                ));
+            };
+            origin
+        } else if let Some(cid) = conversation_id {
+            if cid == "web_ui" {
+                OriginConversation {
+                    conversation_key: Some("web_ui".into()),
+                    conversation_id: "web_ui".into(),
+                    audience: Some("web_ui".into()),
+                    account: None,
+                    label: Some("web_ui".into()),
+                }
+            } else {
+                let matching_origins: Vec<&OriginConversation> = origin_conversations
+                    .iter()
+                    .filter(|c| {
+                        c.conversation_id == cid
+                            && c.conversation_key.is_some()
+                            && audience.is_none_or(|a| c.audience.as_deref() == Some(a))
+                            && account.is_none_or(|a| c.account.as_deref() == Some(a))
+                    })
+                    .collect();
+                if matching_origins.len() == 1 {
+                    matching_origins[0].clone()
+                } else if matching_origins.len() > 1 {
+                    return Ok((
+                        json!({
+                            "schema_version": 1,
+                            "status": "failed",
+                            "op": "conversation",
+                            "error": {
+                                "code": "ambiguous_conversation",
+                                "message": "本轮中同一 conversation_id 命中多个不同账号或受众的会话，请改传 event_id 或同时指定 account / audience",
+                                "conversations": matching_origins.iter().map(|c| json!({
+                                    "conversation_id": c.conversation_id,
+                                    "audience": c.audience,
+                                    "account": c.account,
+                                    "label": c.label,
+                                })).collect::<Vec<_>>(),
+                            }
+                        }),
+                        OperationOutcome::Failed,
+                    ));
+                } else {
+                    let mut candidates: Vec<(OriginConversation, EntityId)> = Vec::new();
+                    let (disc_scanned, disc_last_examined, disc_capped) = self.store.scan_branch_history_reverse(
+                        branch,
+                        scan_through,
+                        &["user", "tool_call"],
+                        CONVERSATION_SCAN_CHUNK,
+                        CONVERSATION_MAX_SCAN,
+                        |event| {
+                            let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+                                return Ok(true);
+                            };
+                            let found = match event.event_type.as_str() {
+                                "user" => origin_conversation_from_value(&value),
+                                "tool_call" => {
+                                    origin_conversation_from_outbound(&self.store, &value)
+                                }
+                                _ => None,
+                            };
+                            let Some(cand) = found else {
+                                return Ok(true);
+                            };
+                            if cand.conversation_id != cid {
+                                return Ok(true);
+                            }
+                            if let Some(wanted_aud) = audience
+                                && cand.audience.as_deref() != Some(wanted_aud)
+                            {
+                                return Ok(true);
+                            }
+                            merge_conversation_candidate(&mut candidates, cand, event.event_id);
+                            Ok(true)
+                        },
+                    )?;
+                    if let Some(wanted_acct) = account {
+                        candidates
+                            .retain(|(c, _)| c.account.as_deref() == Some(wanted_acct));
+                    }
+                    match candidates.len() {
+                        0 => {
+                            let cursor = if disc_capped {
+                                disc_last_examined
+                                    .filter(|seq| *seq > 0)
+                                    .map(|seq| {
+                                        build_conversation_cursor(
+                                            seq, cid, audience, account, None,
+                                        )
+                                    })
+                                    .unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
+                            };
+                            return Ok((
+                                json!({
+                                    "schema_version": 1,
+                                    "status": "ok",
+                                    "op": "conversation",
+                                    "order": "oldest_first",
+                                    "session_id": branch,
+                                    "conversation": {
+                                        "conversation_id": cid,
+                                        "audience": audience,
+                                        "account": account,
+                                        "label": Value::Null,
+                                    },
+                                    "items": [],
+                                    "rows_scanned": disc_scanned,
+                                    "scan_capped": disc_capped,
+                                    "discovery_capped": disc_capped,
+                                    "discovery_next_cursor": cursor.clone(),
+                                    "next_cursor": cursor,
+                                }),
+                                OperationOutcome::Succeeded,
+                            ));
+                        }
+                        1 => {
+                            let (cand, sample_eid) = candidates.remove(0);
+                            pinned_event_id = Some(sample_eid);
+                            discovery_capped = disc_capped;
+                            if disc_capped
+                                && let Some(seq) = disc_last_examined.filter(|seq| *seq > 0)
+                            {
+                                discovery_next_cursor = build_conversation_cursor(
+                                    seq, cid, audience, account, None,
+                                );
+                            }
+                            cand
+                        }
+                        _ => {
+                            let disc_cursor = if disc_capped {
+                                disc_last_examined
+                                    .filter(|seq| *seq > 0)
+                                    .map(|seq| {
+                                        build_conversation_cursor(
+                                            seq, cid, audience, account, None,
+                                        )
+                                    })
+                                    .unwrap_or(Value::Null)
+                            } else {
+                                Value::Null
+                            };
+                            return Ok((
+                                json!({
+                                    "schema_version": 1,
+                                    "status": "failed",
+                                    "op": "conversation",
+                                    "error": {
+                                        "code": "ambiguous_conversation",
+                                        "message": "同一 conversation_id 在保留历史中对应多个不同账号或受众的会话，请改传 event_id，或同时指定 account / audience 消歧",
+                                        "discovery_capped": disc_capped,
+                                        "discovery_next_cursor": disc_cursor,
+                                        "conversations": candidates.iter().map(|(c, sample_id)| json!({
+                                            "conversation_id": c.conversation_id,
+                                            "audience": c.audience,
+                                            "account": c.account,
+                                            "label": c.label,
+                                            "sample_event_id": sample_id,
+                                        })).collect::<Vec<_>>(),
+                                    }
+                                }),
+                                OperationOutcome::Failed,
+                            ));
+                        }
+                    }
+                }
+            }
+        } else {
+            match origin_conversations {
+                [] => {
+                    return Ok((
+                        json!({
+                            "schema_version": 1,
+                            "status": "failed",
+                            "op": "conversation",
+                            "error": {
+                                "code": "conversation_required",
+                                "message": "本轮没有定位到唯一会话，请传入 conversation_id 或 event_id",
+                            }
+                        }),
+                        OperationOutcome::Failed,
+                    ));
+                }
+                [only] => only.clone(),
+                many => {
+                    return Ok((
+                        json!({
+                            "schema_version": 1,
+                            "status": "failed",
+                            "op": "conversation",
+                            "error": {
+                                "code": "ambiguous_conversation",
+                                "message": "本轮包含多个不同会话，请明确指定 conversation_id",
+                                "conversations": many.iter().map(|c| json!({
+                                    "conversation_id": c.conversation_id,
+                                    "audience": c.audience,
+                                    "account": c.account,
+                                    "label": c.label,
+                                })).collect::<Vec<_>>(),
+                            }
+                        }),
+                        OperationOutcome::Failed,
+                    ));
+                }
+            }
+        };
+
+        let is_web_ui = target.conversation_id == "web_ui";
+        let event_types: &[&str] = if include_outbound {
+            if is_web_ui {
+                &["user", "assistant"]
+            } else {
+                &["user", "tool_call"]
+            }
+        } else {
+            &["user"]
+        };
+        let mut matched = Vec::new();
+        let mut web_outbound_by_event = std::collections::HashMap::new();
+        let (rows_scanned, last_examined, scan_capped) = self.store.scan_branch_history_reverse(
+            branch,
+            scan_through,
+            event_types,
+            CONVERSATION_SCAN_CHUNK,
+            CONVERSATION_MAX_SCAN,
+            |event| {
+                let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
+                    return Ok(true);
+                };
+                let is_match = match event.event_type.as_str() {
+                    "user" => matches_conversation_user(&value, &target),
+                    "tool_call" => {
+                        include_outbound && matches_conversation_outbound(&self.store, &value, &target)
+                    }
+                    "assistant" => {
+                        if include_outbound && is_web_ui
+                            && let Some(resolved) = resolve_web_ui_outbound_text(
+                                &self.store,
+                                branch,
+                                scan_through,
+                                &event,
+                                &value,
+                            )
+                        {
+                            web_outbound_by_event.insert(event.event_id, resolved);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                if is_match {
+                    matched.push((event, value));
+                    if matched.len() >= limit {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
+        )?;
+
+        // Reverse to chronological order (oldest -> newest).
+        matched.reverse();
+        let next_before_seq = if matched.len() == limit {
+            matched
+                .first()
+                .filter(|(ev, _)| ev.seq > 0)
+                .map(|(ev, _)| ev.seq)
+        } else if scan_capped {
+            last_examined.filter(|seq| *seq > 0)
+        } else {
+            None
+        };
+
+        let store_history = shenko_context_policy::StoreHistory::new(
+            Arc::clone(&self.store),
+            branch,
+            Arc::new(shenko_context_policy::estimate_tokens),
+        );
+        let mut resolved_label = target.label.clone();
+        let mut resolved_audience = target.audience.clone();
+        let mut resolved_account = target.account.clone();
+        let known_quote_refs = build_known_quote_refs(&self.store, &matched);
+        let mut items = Vec::with_capacity(matched.len());
+
+        for (event, value) in &matched {
+            let (created_at, _) = self.store.history_coordinates(branch, event)?;
+            if event.event_type == "user" {
+                let staged_text = value["text"].as_str().unwrap_or_default();
+                let inbox = value.get("inbox_event");
+                let source = inbox
+                    .and_then(|v| v["source"].as_str())
+                    .unwrap_or_default();
+                let inbox_event_id = inbox.and_then(|v| v["event_id"].as_str());
+                if let Some(payload) = inbox.and_then(|v| v.get("payload"))
+                    && let Ok(env) = serde_json::from_value::<ChannelEnvelope>(payload.clone())
+                    && env.schema_version == 1
+                {
+                    if resolved_label.is_none() {
+                        resolved_label = env.reply_target.as_ref().map(|t| t.label.clone());
+                    }
+                    if resolved_audience.is_none() {
+                        resolved_audience = env.reply_target.as_ref().map(|t| t.kind.clone());
+                    }
+                    if resolved_account.is_none() && !env.account.trim().is_empty() {
+                        resolved_account = Some(env.account.clone());
+                    }
+                    let (is_verified_admin, person) =
+                        resolve_verified_actor_for_history(&self.store, agent_id, &env);
+                    let (preview, truncated) = truncate_preview(env.content.text.trim(), MAX_PREVIEW_CHARS);
+                    let short_message_id =
+                        extract_short_message_id(staged_text, &env, inbox_event_id);
+                    let mentions = conversation_mentions_json(&env);
+                    let quote_text = env
+                        .content
+                        .segments
+                        .iter()
+                        .find(|s| s.kind == "quote")
+                        .and_then(|s| s.text.as_deref());
+                    let quoted_author =
+                        resolve_quoted_author_for_history(value, &env, &known_quote_refs);
+                    let attachments: Vec<Value> = env
+                        .attachments
+                        .iter()
+                        .map(|a| json!({ "kind": a.kind, "name": a.name }))
+                        .collect();
+                    items.push(json!({
+                        "seq": event.seq,
+                        "event_id": event.event_id,
+                        "inbox_event_id": inbox_event_id,
+                        "direction": "inbound",
+                        "source": source,
+                        "short_message_id": short_message_id,
+                        "occurred_at": env.occurred_at,
+                        "received_at": env.received_at,
+                        "created_at": created_at,
+                        "speaker": {
+                            "display_name": env.actor.display_name,
+                            "alias": env.actor.alias,
+                            "platform_id": env.actor.platform_id,
+                            "own_account": env.actor.own_account,
+                            "is_verified_admin": is_verified_admin,
+                            "person": person,
+                        },
+                        "mentions": mentions,
+                        "reply_to": {
+                            "ref": env.content.reply_to,
+                            "quote_text": quote_text,
+                            "quoted_author": quoted_author,
+                        },
+                        "text": preview,
+                        "truncated": truncated,
+                        "attachments": attachments,
+                    }));
+                } else {
+                    let body = message_text(value);
+                    let (preview, truncated) = truncate_preview(body.trim(), MAX_PREVIEW_CHARS);
+                    items.push(json!({
+                        "seq": event.seq,
+                        "event_id": event.event_id,
+                        "inbox_event_id": inbox_event_id,
+                        "direction": "inbound",
+                        "source": source,
+                        "created_at": created_at,
+                        "speaker": {
+                            "display_name": if source == "web_ui" { Some("user") } else { None },
+                            "is_verified_admin": source == "web_ui",
+                        },
+                        "text": preview,
+                        "truncated": truncated,
+                    }));
+                }
+            } else if event.event_type == "tool_call" {
+                let tool = value["tool"].as_str().unwrap_or_default();
+                let call_id = value["call_id"].as_str().unwrap_or_default();
+                let args_text = value["text"].as_str().unwrap_or_default();
+                let delivery_status = resolve_outbound_status(&store_history, event.event_id);
+                if let Some(op_out) = resolve_channel_op_outbound(&self.store, value) {
+                    let (preview, truncated) =
+                        truncate_preview(op_out.body.trim(), MAX_PREVIEW_CHARS);
+                    items.push(json!({
+                        "seq": event.seq,
+                        "event_id": event.event_id,
+                        "direction": "outbound",
+                        "call_id": call_id,
+                        "tool": tool,
+                        "operation": op_out.operation,
+                        "created_at": created_at,
+                        "reply_to_message_id": op_out.reply_to_message_id,
+                        "mention_all": op_out.mention_all,
+                        "text": preview,
+                        "truncated": truncated,
+                        "attachments": op_out.attachments,
+                        "delivery_status": delivery_status,
+                    }));
+                } else {
+                    let args = serde_json::from_str::<Value>(args_text).unwrap_or(Value::Null);
+                    let attachments = extract_outbound_attachments(&args);
+                    let body = match args.get("text").and_then(Value::as_str) {
+                        Some(text) => text,
+                        None if args.is_object() => "",
+                        None => args_text,
+                    };
+                    let (preview, truncated) = truncate_preview(body.trim(), MAX_PREVIEW_CHARS);
+                    items.push(json!({
+                        "seq": event.seq,
+                        "event_id": event.event_id,
+                        "direction": "outbound",
+                        "call_id": call_id,
+                        "tool": tool,
+                        "created_at": created_at,
+                        "reply_to_message_id": args["reply_to_message_id"],
+                        "mention_all": args["mention_all"].as_bool().unwrap_or(false),
+                        "text": preview,
+                        "truncated": truncated,
+                        "attachments": attachments,
+                        "delivery_status": delivery_status,
+                    }));
+                }
+            } else if event.event_type == "assistant"
+                && let Some((step_id, body)) = web_outbound_by_event.get(&event.event_id)
+            {
+                let (preview, truncated) = truncate_preview(body.trim(), MAX_PREVIEW_CHARS);
+                items.push(json!({
+                    "seq": event.seq,
+                    "event_id": event.event_id,
+                    "direction": "outbound",
+                    "source": "web_ui",
+                    "step_id": step_id,
+                    "created_at": created_at,
+                    "text": preview,
+                    "truncated": truncated,
+                    "delivery_status": "committed",
+                }));
+            }
+        }
+
+        let effective_pinned_event_id = if is_web_ui {
+            None
+        } else {
+            pinned_event_id.or_else(|| {
+                matched.iter().rev().find_map(|(ev, val)| {
+                    let resolved = match ev.event_type.as_str() {
+                        "user" => origin_conversation_from_value(val),
+                        "tool_call" => origin_conversation_from_outbound(&self.store, val),
+                        _ => None,
+                    };
+                    resolved
+                        .filter(|c| c.conversation_key.is_some())
+                        .map(|_| ev.event_id)
+                })
+            })
+        };
+        let next_cursor = next_before_seq.map(|seq| {
+            build_conversation_cursor(
+                seq,
+                &target.conversation_id,
+                resolved_audience.as_deref(),
+                resolved_account.as_deref(),
+                effective_pinned_event_id,
+            )
+        });
+
+        Ok((
+            json!({
+                "schema_version": 1,
+                "status": "ok",
+                "op": "conversation",
+                "order": "oldest_first",
+                "session_id": branch,
+                "conversation": {
+                    "conversation_id": target.conversation_id,
+                    "audience": resolved_audience,
+                    "account": resolved_account,
+                    "label": resolved_label,
+                },
+                "items": items,
+                "rows_scanned": rows_scanned,
+                "scan_capped": scan_capped,
+                "discovery_capped": discovery_capped,
+                "discovery_next_cursor": discovery_next_cursor,
+                "next_cursor": next_cursor,
+            }),
+            OperationOutcome::Succeeded,
+        ))
     }
 
     fn collection(
@@ -626,6 +1305,21 @@ impl HistoryHandler {
                 task: invocation.task.task_id,
             });
         }
+        if let FrozenQuery::Conversation {
+            event_id,
+            account,
+            through,
+            origin_conversations,
+            ..
+        } = &mut frozen.query
+            && event_id.is_none()
+            && account.is_none()
+        {
+            let data = self
+                .store
+                .history_message_inputs(frozen.session_id, step_id, *through)?;
+            *origin_conversations = extract_origin_conversations(&data);
+        }
         frozen.head_commit_seq = Some(head.committed_at.seq);
         // Keep all selected speakers distinct. A later step may only have
         // the task receipt and no copy of the question that initiated it.
@@ -717,7 +1411,7 @@ impl NativeTaskHandler for HistoryHandler {
                 Some(DESCRIPTION.into())
             } else {
                 Some(
-                "history.query/v1 用来只读翻查原始聊天和事件历史。搜索：{\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；按顺序列出用 op=list；这两种查询都可以加 event_types/roles 过滤。看单条原文用 op=read，只收一个 event_id 或 seq（不要附带其他过滤参数）。想查自己过去的想法和起因优先用 history.inspect。search 从新到旧查，翻更早的传 next_cursor.to_seq；list 从旧到新排。search/list 返回的 data_preview 只是截断预览，没看到不代表原文里没有，要看全用 read（起点是字符位置，不是字节偏移）。渠道消息的 message_source 只在同一个会话（conversation_ref）内标识说话人，不同会话间不要直接拿它比对，空着表示身份未知；literal_match_in=quote 说明只命中在引用的话里，别算到引用者头上；unlocated 表示没定位到；occurred_at 是平台时间，空着就是不清楚。查全部未完待办用 {\"op\":\"obligations\",\"limit\":20}（翻页把 page.next 原样传给 after），看单条完整待办用 {\"op\":\"read_obligation\",\"obligation_id\":\"...\"}。没查回来之前，别把印象当成核实过的事实。"
+                "history.query/v1 用来只读翻查原始聊天和事件历史。查某个群聊或私聊最近的完整往来（含每个人说的话、ID、@ 了谁、引用了谁，以及你自己发出的回复）用 {\"op\":\"conversation\",\"conversation_id\":\"会话 id\",\"limit\":20}（省略 conversation_id 会自动查本轮唯一会话，翻更早传 next_cursor.before_seq）——群聊里拿不准「你」在指谁、或者几个人同时说话串了线时，随时先翻一下这个群最近十几条上下文再决定要不要开口。按关键词搜索用 {\"op\":\"search\",\"query\":\"深刻\",\"from_seq\":0,\"limit\":20}；按顺序列事件用 op=list；这两种查询都可以加 event_types/roles 过滤。看单条原文用 op=read，只收一个 event_id 或 seq（不要附带其他过滤参数）。想查自己过去的想法和起因优先用 history.inspect。search 从新到旧查，翻更早传 next_cursor.to_seq；list 从旧到新排。search/list 返回的 data_preview 只是截断预览，没看到不代表原文里没有，要看全用 read（起点是字符位置，不是字节偏移）。渠道消息的 message_source 只在同一个会话（conversation_ref）内标识说话人，不同会话间不要直接拿它比对，空着表示身份未知；literal_match_in=quote 说明只命中在引用的话里，别算到引用者头上；unlocated 表示没定位到；occurred_at 是平台时间，空着就是不清楚。查全部未完待办用 {\"op\":\"obligations\",\"limit\":20}（翻页把 page.next 原样传给 after），看单条完整待办用 {\"op\":\"read_obligation\",\"obligation_id\":\"...\"}。没查回来之前，别把印象当成核实过的事实。"
                     .into(),
             )
             },
@@ -817,6 +1511,975 @@ impl NativeTaskHandler for HistoryHandler {
         }
         let frozen = self.frozen(&operation)?;
         self.observe(&operation, &attempt, &frozen)
+    }
+}
+
+fn truncate_preview(text: &str, max_chars: usize) -> (String, bool) {
+    let mut chars = text.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    let truncated = chars.next().is_some();
+    (preview, truncated)
+}
+
+fn origin_conversation_from_value(value: &Value) -> Option<OriginConversation> {
+    let inbox = value.get("inbox_event")?;
+    let source = inbox["source"].as_str().unwrap_or_default();
+    let key = shenko_context_policy::conversation_key_for_inbox_json(inbox);
+    if source == "web_ui" {
+        return Some(OriginConversation {
+            conversation_key: key.or_else(|| Some("web_ui".into())),
+            conversation_id: "web_ui".into(),
+            audience: Some("web_ui".into()),
+            account: None,
+            label: Some("web_ui".into()),
+        });
+    }
+    let payload = inbox.get("payload")?;
+    let account = payload
+        .get("account")
+        .or_else(|| payload.pointer("/reply_target/account"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(target) = payload.get("reply_target").and_then(Value::as_object)
+        && let Some(id) = target.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+    {
+        return Some(OriginConversation {
+            conversation_key: key,
+            conversation_id: id.to_owned(),
+            audience: target
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            account,
+            label: target
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        });
+    }
+    if let Some(conv) = payload
+        .get("conversation")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(OriginConversation {
+            conversation_key: key,
+            conversation_id: conv.to_owned(),
+            audience: None,
+            account,
+            label: None,
+        });
+    }
+    None
+}
+
+fn build_conversation_cursor(
+    before_seq: i64,
+    conversation_id: &str,
+    audience: Option<&str>,
+    account: Option<&str>,
+    event_id: Option<EntityId>,
+) -> Value {
+    let mut cursor = serde_json::Map::new();
+    cursor.insert("before_seq".into(), json!(before_seq));
+    cursor.insert("conversation_id".into(), json!(conversation_id));
+    if let Some(aud) = audience {
+        cursor.insert("audience".into(), json!(aud));
+    }
+    if let Some(acct) = account {
+        cursor.insert("account".into(), json!(acct));
+    }
+    if let Some(eid) = event_id {
+        cursor.insert("event_id".into(), json!(eid));
+    }
+    Value::Object(cursor)
+}
+
+fn is_non_message_send_audience(audience: &str) -> bool {
+    let lower = audience.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "qqo-retract"
+            | "qqo-edit"
+            | "qqo-group-admin"
+            | "qqo-user-admin"
+            | "qqo-strategy-admin"
+            | "feishu-edit"
+            | "feishu-recall"
+    ) || lower.ends_with("-retract")
+        || lower.ends_with("-recall")
+        || lower.ends_with("-edit")
+        || lower.ends_with("-admin")
+}
+
+fn origin_conversation_from_outbound(store: &Store, value: &Value) -> Option<OriginConversation> {
+    let tool = value["tool"].as_str()?;
+    if tool.starts_with("send_") {
+        let args_text = value["text"].as_str().unwrap_or_default();
+        let args: Value = serde_json::from_str(args_text).ok()?;
+        let id = args["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let audience = args["audience"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if audience.as_deref().is_some_and(is_non_message_send_audience) {
+            return None;
+        }
+        let key = shenko_context_policy::conversation_key_for_send_call(tool, args_text);
+        let account = value
+            .get("intent_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<EntityId>().ok())
+            .and_then(|intent_id| store.subject_publication(intent_id).ok())
+            .map(|intent| intent.target.account)
+            .filter(|a| !a.trim().is_empty());
+        return Some(OriginConversation {
+            conversation_key: key,
+            conversation_id: id.to_owned(),
+            audience,
+            account,
+            label: None,
+        });
+    }
+    if tool.starts_with("op_") {
+        let op_out = resolve_channel_op_outbound(store, value)?;
+        return Some(OriginConversation {
+            conversation_key: op_out.conversation_key,
+            conversation_id: op_out.conversation_id,
+            audience: op_out.audience,
+            account: op_out.account,
+            label: None,
+        });
+    }
+    None
+}
+
+fn merge_conversation_candidate(
+    candidates: &mut Vec<(OriginConversation, EntityId)>,
+    cand: OriginConversation,
+    event_id: EntityId,
+) {
+    if let Some((existing, _)) = candidates.iter_mut().find(|(existing, _)| {
+        match (&existing.conversation_key, &cand.conversation_key) {
+            (Some(a), Some(b)) => a == b,
+            (None, None) => {
+                existing.conversation_id == cand.conversation_id
+                    && existing.audience == cand.audience
+                    && existing.account == cand.account
+            }
+            _ => false,
+        }
+    }) {
+        if existing.audience.is_none() {
+            existing.audience = cand.audience;
+        }
+        if existing.account.is_none() {
+            existing.account = cand.account;
+        }
+        if existing.label.is_none() {
+            existing.label = cand.label;
+        }
+        return;
+    }
+    candidates.push((cand, event_id));
+}
+
+fn extract_origin_conversations(inputs: &[String]) -> Vec<OriginConversation> {
+    let mut out = Vec::new();
+    for raw in inputs {
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let Some(conv) = origin_conversation_from_value(&value) else {
+            continue;
+        };
+        let duplicate = out.iter().any(|existing: &OriginConversation| {
+            if let (Some(a), Some(b)) = (&existing.conversation_key, &conv.conversation_key) {
+                a == b
+            } else {
+                existing.conversation_id == conv.conversation_id
+                    && existing.audience == conv.audience
+            }
+        });
+        if !duplicate {
+            out.push(conv);
+        }
+    }
+    out
+}
+
+fn matches_conversation_user(value: &Value, target: &OriginConversation) -> bool {
+    let Some(inbox) = value.get("inbox_event") else {
+        return false;
+    };
+    if let Some(key) = target.conversation_key.as_deref() {
+        return shenko_context_policy::conversation_key_for_inbox_json(inbox).as_deref()
+            == Some(key);
+    }
+    let source = inbox["source"].as_str().unwrap_or_default();
+    if target.conversation_id == "web_ui" && source == "web_ui" {
+        return true;
+    }
+    let Some(payload) = inbox.get("payload") else {
+        return false;
+    };
+    let id_matches = payload
+        .pointer("/reply_target/id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id == target.conversation_id)
+        || payload
+            .get("conversation")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id == target.conversation_id);
+    if !id_matches {
+        return false;
+    }
+    target.audience.as_deref().is_none_or(|wanted| {
+        payload
+            .pointer("/reply_target/kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind == wanted)
+    })
+}
+
+struct ChannelOpOutbound {
+    operation: String,
+    conversation_key: Option<String>,
+    send_tool_prefix: Option<String>,
+    conversation_id: String,
+    audience: Option<String>,
+    account: Option<String>,
+    scope_hint: Option<String>,
+    body: String,
+    reply_to_message_id: Value,
+    mention_all: bool,
+    attachments: Vec<Value>,
+}
+
+fn extract_outbound_attachments(obj: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    let Some(map) = obj.as_object() else {
+        return out;
+    };
+    for key in ["image", "video", "audio", "voice", "file", "media", "file_info"] {
+        if let Some(val) = map.get(key) {
+            let keep = match val {
+                Value::Null => false,
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Array(arr) => !arr.is_empty(),
+                Value::Object(m) => !m.is_empty(),
+                _ => true,
+            };
+            if keep {
+                out.push(json!({
+                    "kind": if key == "file_info" { "media" } else { key },
+                    "ref": val,
+                }));
+            }
+        }
+    }
+    if let Some(arr) = map.get("attachments").and_then(Value::as_array) {
+        for item in arr {
+            if !item.is_null() {
+                out.push(item.clone());
+            }
+        }
+    }
+    out
+}
+
+fn resolve_web_ui_outbound_text(
+    store: &Store,
+    branch: EntityId,
+    through: i64,
+    event: &shenko_store::StoredSessionEvent,
+    value: &Value,
+) -> Option<(Option<String>, String)> {
+    let step_str = value.get("step_id").and_then(Value::as_str)?;
+    let step_id = step_str.parse::<EntityId>().ok()?;
+    let branch_id = shenko_types::ids::BranchId(event.session_id.0);
+    let step = store.get_step(&branch_id, step_id).ok().flatten()?;
+    if step.state != shenko_types::subject::SubjectStepState::Committed {
+        return None;
+    }
+    let decision_ref = step.decision_ref.as_ref()?;
+    let mut budget = shenko_store::CasReadBudget { objects: 16, bytes: 2 * 1024 * 1024 };
+    let bytes = store.cas.read_budgeted(decision_ref, &mut budget).ok().flatten()?;
+    let decision = serde_json::from_slice::<shenko_types::subject::StepDecision>(&bytes).ok()?;
+    // Mirror outbox::content_kind + web/src/threads.ts:229-240:
+    // schema_version >= 6 classifies empty direct_input_ids as inspect_content (excluded from web chat),
+    // while legacy schema_version < 6 falls back to checking whether the step staged a web_ui message.
+    let is_web_reply = if decision.output.schema_version >= 6 {
+        !decision.output.direct_input_ids.is_empty()
+    } else if !decision.output.direct_input_ids.is_empty() {
+        true
+    } else {
+        step_took_web_ui_input(store, branch, step_id, through)
+    };
+    if !is_web_reply {
+        return None;
+    }
+    let text = decision.output.text.trim();
+    (!text.is_empty()).then(|| (Some(step_str.to_owned()), text.to_owned()))
+}
+
+fn step_took_web_ui_input(
+    store: &Store,
+    branch: EntityId,
+    step_id: EntityId,
+    through: i64,
+) -> bool {
+    store
+        .history_message_inputs(branch, step_id, through)
+        .ok()
+        .is_some_and(|inputs| {
+            inputs.iter().any(|raw| {
+                serde_json::from_str::<Value>(raw).ok().is_some_and(|v| {
+                    let Some(inbox) = v.get("inbox_event") else {
+                        return false;
+                    };
+                    inbox.get("source").and_then(Value::as_str)
+                        == Some(shenko_types::inbox::WEB_INPUT_SOURCE)
+                        && inbox
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .is_none_or(|k| k == "message")
+                })
+            })
+        })
+}
+
+fn is_channel_send_operation(operation: &str) -> bool {
+    (operation.starts_with("send_") && operation != "send_input_notify")
+        || operation == "dms_send"
+        || operation.starts_with("reply_")
+}
+
+fn extract_channel_op_body(operation: &str, params: &Value) -> String {
+    if let Some(content) = params
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if operation == "send_media" {
+            let media_type = params
+                .get("media_type")
+                .and_then(Value::as_str)
+                .unwrap_or("media");
+            return format!("[{media_type}] {content}");
+        }
+        return content.to_owned();
+    }
+    if let Some(md) = params.get("markdown") {
+        if let Some(content) = md
+            .get("content")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return content.to_owned();
+        }
+        if let Some(template_id) = md.get("custom_template_id").and_then(Value::as_str) {
+            let values: Vec<&str> = md
+                .get("params")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .flat_map(|item| {
+                    item.get("values")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if values.is_empty() {
+                return format!("[markdown template {template_id}]");
+            }
+            return format!("[markdown template {template_id}] {}", values.join(" "));
+        }
+    }
+    if let Some(caption) = params
+        .get("caption")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let media_type = params
+            .get("media_type")
+            .and_then(Value::as_str)
+            .unwrap_or("media");
+        return format!("[{media_type}] {caption}");
+    }
+    if operation == "send_media" {
+        let media_type = params
+            .get("media_type")
+            .and_then(Value::as_str)
+            .unwrap_or("media");
+        let label = params
+            .get("file_name")
+            .or_else(|| params.get("source"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        return if label.is_empty() {
+            format!("[{media_type}]")
+        } else {
+            format!("[{media_type}] {label}")
+        };
+    }
+    if let Some(card_content) = params.pointer("/card/content") {
+        let title = card_content
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let desc = card_content
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !title.is_empty() || !desc.is_empty() {
+            return [title, desc]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" — ");
+        }
+    }
+    if let Some(embed) = params.get("embed") {
+        let title = embed
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        let prompt = embed
+            .get("prompt")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !title.is_empty() || !prompt.is_empty() {
+            return [title, prompt]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" — ");
+        }
+    }
+    if let Some(ark) = params.get("ark") {
+        let tid = ark
+            .get("template_id")
+            .and_then(Value::as_i64)
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let vals: Vec<&str> = ark
+            .get("kv")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|kv| kv.get("value").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if vals.is_empty() {
+            return format!("[ark template {tid}]");
+        }
+        return format!("[ark template {tid}] {}", vals.join(" "));
+    }
+    if let Some(text) = params
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return text.to_owned();
+    }
+    params.to_string()
+}
+
+fn scope_hint_matches_audience(scope: &str, audience: &str) -> bool {
+    match scope {
+        "group" => audience.contains("group"),
+        "private" | "c2c" => audience.contains("private") || audience.contains("c2c"),
+        "channel" => audience.contains("channel"),
+        _ => true,
+    }
+}
+
+fn resolve_channel_op_outbound(store: &Store, value: &Value) -> Option<ChannelOpOutbound> {
+    let tool = value["tool"].as_str().filter(|t| t.starts_with("op_"))?;
+    let args_text = value["text"].as_str().unwrap_or_default();
+    let args: Value = serde_json::from_str(args_text).ok()?;
+    let operation = args["operation"].as_str()?.trim();
+    if !is_channel_send_operation(operation) {
+        return None;
+    }
+    let params = args.get("params")?;
+    let body = extract_channel_op_body(operation, params);
+    let attachments = extract_outbound_attachments(params);
+    let reply_to_message_id = params
+        .pointer("/message_reference/message_id")
+        .or_else(|| params.get("reply_to"))
+        .or_else(|| params.get("msg_id"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mention_all = params
+        .get("mention_all")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || body.contains("<qqbot-at-everyone");
+
+    if let Some(intent_id) = value
+        .get("intent_id")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<EntityId>().ok())
+        && let Ok(pub_intent) = store.subject_publication(intent_id)
+    {
+        let pub_target = pub_intent.target;
+        if is_non_message_send_audience(&pub_target.kind) {
+            return None;
+        }
+        let send_tool =
+            shenko_types::tool::channel_send_tool_name(&pub_target.channel, &pub_target.account);
+        let conversation_key = format!("{send_tool}:{}:{}", pub_target.kind, pub_target.id);
+        return Some(ChannelOpOutbound {
+            operation: operation.to_owned(),
+            conversation_key: Some(conversation_key),
+            send_tool_prefix: Some(send_tool),
+            conversation_id: pub_target.id,
+            audience: Some(pub_target.kind),
+            account: (!pub_target.account.trim().is_empty()).then_some(pub_target.account),
+            scope_hint: None,
+            body,
+            reply_to_message_id,
+            mention_all,
+            attachments,
+        });
+    }
+
+    let conversation_id = ["target_id", "user_openid", "group_openid", "channel_id", "guild_id", "id"]
+        .iter()
+        .find_map(|field| {
+            params
+                .get(*field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })?
+        .to_owned();
+    let scope_hint = params
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| (operation == "send_stream_message").then(|| "private".to_owned()));
+    let send_tool_prefix = tool.strip_prefix("op_").map(|rest| format!("send_{rest}"));
+
+    Some(ChannelOpOutbound {
+        operation: operation.to_owned(),
+        conversation_key: None,
+        send_tool_prefix,
+        conversation_id,
+        audience: None,
+        account: None,
+        scope_hint,
+        body,
+        reply_to_message_id,
+        mention_all,
+        attachments,
+    })
+}
+
+fn matches_conversation_outbound(store: &Store, value: &Value, target: &OriginConversation) -> bool {
+    let Some(tool) = value["tool"].as_str() else {
+        return false;
+    };
+    if tool.starts_with("send_") {
+        let args_text = value["text"].as_str().unwrap_or_default();
+        if let Some(key) = target.conversation_key.as_deref() {
+            return shenko_context_policy::conversation_key_for_send_call(tool, args_text)
+                .as_deref()
+                == Some(key);
+        }
+        let Ok(args) = serde_json::from_str::<Value>(args_text) else {
+            return false;
+        };
+        if args["audience"]
+            .as_str()
+            .is_some_and(is_non_message_send_audience)
+        {
+            return false;
+        }
+        if args["id"].as_str() != Some(target.conversation_id.as_str()) {
+            return false;
+        }
+        return target
+            .audience
+            .as_deref()
+            .is_none_or(|wanted| args["audience"].as_str() == Some(wanted));
+    }
+    if tool.starts_with("op_") {
+        let Some(op_out) = resolve_channel_op_outbound(store, value) else {
+            return false;
+        };
+        if let Some(key) = target.conversation_key.as_deref() {
+            if let Some(op_key) = op_out.conversation_key.as_deref() {
+                return op_key == key;
+            }
+            if op_out.conversation_id != target.conversation_id {
+                return false;
+            }
+            if let Some(prefix) = op_out.send_tool_prefix.as_deref()
+                && !key.starts_with(&format!("{prefix}:"))
+            {
+                return false;
+            }
+            return target.audience.as_deref().is_none_or(|wanted| {
+                op_out
+                    .scope_hint
+                    .as_deref()
+                    .is_none_or(|scope| scope_hint_matches_audience(scope, wanted))
+            });
+        }
+        if op_out.conversation_id != target.conversation_id {
+            return false;
+        }
+        return target.audience.as_deref().is_none_or(|wanted| {
+            if let Some(aud) = op_out.audience.as_deref() {
+                aud == wanted
+            } else {
+                op_out
+                    .scope_hint
+                    .as_deref()
+                    .is_none_or(|scope| scope_hint_matches_audience(scope, wanted))
+            }
+        });
+    }
+    false
+}
+
+fn resolve_verified_actor_for_history(
+    store: &Store,
+    agent_id: EntityId,
+    env: &ChannelEnvelope,
+) -> (bool, Option<String>) {
+    use shenko_types::contacts::{
+        AdminSubjectKind, ClaimSource, PersonClaimKind, PersonClaimState, PlatformAccount,
+    };
+
+    let mut is_verified_admin = env.actor.role_grant_ref.is_some();
+    let uid = env.actor.platform_id.trim();
+    if uid.is_empty() {
+        return (is_verified_admin, None);
+    }
+    let acct = PlatformAccount {
+        provider: env.provider.clone(),
+        account: env.account.clone(),
+        tenant: env.tenant.clone().unwrap_or_default(),
+        platform_user_id: uid.to_owned(),
+    };
+    let key = acct.key();
+    if !is_verified_admin
+        && store
+            .admin_fact(agent_id, AdminSubjectKind::PlatformAccount, &key)
+            .ok()
+            .flatten()
+            .is_some_and(|f| f.granted)
+    {
+        is_verified_admin = true;
+    }
+    let views = store
+        .person_by_platform_account(agent_id, &acct)
+        .unwrap_or_default();
+    let Some(view) = views.into_iter().find(|view| {
+        view.claims.iter().any(|claim| {
+            claim.kind == PersonClaimKind::PlatformAccount
+                && claim.claim_key == key
+                && claim.state != PersonClaimState::Rejected
+                && (claim.state == PersonClaimState::Confirmed
+                    || matches!(
+                        claim.provenance.source,
+                        ClaimSource::Operator | ClaimSource::PlatformFact { .. }
+                    ))
+        })
+    }) else {
+        return (is_verified_admin, None);
+    };
+    if !is_verified_admin && view.admin.as_ref().is_some_and(|f| f.granted) {
+        is_verified_admin = true;
+    }
+    let is_verified_profile = |c: &shenko_types::contacts::PersonClaim| {
+        c.kind == PersonClaimKind::Profile
+            && c.state != PersonClaimState::Rejected
+            && (c.state == PersonClaimState::Confirmed
+                || matches!(
+                    c.provenance.source,
+                    ClaimSource::Operator
+                        | ClaimSource::HumanStatement { .. }
+                        | ClaimSource::PlatformFact { .. }
+                ))
+    };
+    let display_name = view
+        .claims
+        .iter()
+        .filter(|c| is_verified_profile(c) && c.person_id == view.person_id)
+        .max_by_key(|c| (c.commit_seq, c.revision))
+        .or_else(|| {
+            view.claims
+                .iter()
+                .filter(|c| is_verified_profile(c))
+                .max_by_key(|c| (c.commit_seq, c.revision))
+        })
+        .and_then(|c| c.payload.get("display_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let relation = view
+        .claims
+        .iter()
+        .filter(|c| {
+            c.kind == PersonClaimKind::Relationship
+                && c.state != PersonClaimState::Rejected
+                && (c.state == PersonClaimState::Confirmed
+                    || matches!(
+                        c.provenance.source,
+                        ClaimSource::Operator | ClaimSource::HumanStatement { .. }
+                    ))
+        })
+        .max_by_key(|c| (c.commit_seq, c.revision))
+        .and_then(|c| c.payload.get("relation"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let person = match (display_name, relation) {
+        (Some(n), Some(r)) => Some(format!("{n}（{r}）")),
+        (Some(n), None) => Some(n.to_owned()),
+        (None, Some(r)) => Some(r.to_owned()),
+        (None, None) => None,
+    };
+    (is_verified_admin, person)
+}
+
+fn extract_short_message_id(
+    staged_text: &str,
+    env: &ChannelEnvelope,
+    inbox_event_id: Option<&str>,
+) -> String {
+    let header_slice = staged_text
+        .strip_prefix("[event ")
+        .and_then(|rest| rest.split_once("] "))
+        .map(|(_, after_event)| after_event)
+        .unwrap_or(staged_text);
+    if let Some(bracket_header) = header_slice
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']').map(|(h, _)| h))
+        && let Some((_, rest)) = bracket_header.split_once("message_id=")
+    {
+        let token: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '·')
+            .collect();
+        if !token.is_empty() {
+            return token;
+        }
+    }
+    if env.message_id.len() > 32
+        && let Some(eid) = inbox_event_id
+        && eid.len() >= 8
+    {
+        return eid[..8].to_owned();
+    }
+    env.message_id.clone()
+}
+
+fn format_history_speaker_label(actor: &shenko_types::channel::ChannelActor) -> String {
+    let display = actor
+        .display_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let alias = actor
+        .alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let uid = actor.platform_id.trim();
+    let name = match (display, alias) {
+        (Some(d), Some(a)) if d != a => Some(format!("{a}（{d}）")),
+        (Some(d), _) => Some(d.to_owned()),
+        (None, Some(a)) => Some(a.to_owned()),
+        (None, None) => None,
+    };
+    match (name, !uid.is_empty()) {
+        (Some(n), true) => format!("{n}（ID {uid}）"),
+        (Some(n), false) => n,
+        (None, true) => format!("ID {uid}"),
+        (None, false) => String::new(),
+    }
+}
+
+fn build_known_quote_refs(
+    store: &Store,
+    matched: &[(StoredSessionEvent, Value)],
+) -> std::collections::HashMap<String, String> {
+    let mut refs = std::collections::HashMap::new();
+    for (_, value) in matched {
+        if let Some(inbox) = value.get("inbox_event")
+            && let Some(payload) = inbox.get("payload")
+            && let Ok(env) = serde_json::from_value::<ChannelEnvelope>(payload.clone())
+            && env.schema_version == 1
+        {
+            let author = if env.actor.own_account == Some(true) {
+                "own_account".to_owned()
+            } else {
+                format_history_speaker_label(&env.actor)
+            };
+            if !author.is_empty() {
+                if !env.message_id.trim().is_empty() {
+                    refs.insert(env.message_id.clone(), author.clone());
+                }
+                if env.message_id.len() > 32
+                    && let Some(eid) = inbox.get("event_id").and_then(Value::as_str)
+                    && eid.len() >= 8
+                {
+                    refs.insert(eid[..8].to_owned(), author);
+                }
+            }
+        }
+        if let Some(intent_id) = value
+            .get("intent_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<EntityId>().ok())
+            && let Ok(evidence) = store.external_operation_evidence(intent_id)
+        {
+            for receipt in evidence {
+                let Ok(bytes) = store.cas.read_object(&receipt.raw_ref.digest) else {
+                    continue;
+                };
+                let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                if let Some(mid) = payload
+                    .get("provider_message_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    refs.insert(mid.to_owned(), "own_account".to_owned());
+                }
+                if let Some(ridx) = payload
+                    .pointer("/raw/ext_info/ref_idx")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    refs.insert(ridx.to_owned(), "own_account".to_owned());
+                }
+            }
+        }
+    }
+    refs
+}
+
+fn resolve_quoted_author_for_history(
+    value: &Value,
+    env: &ChannelEnvelope,
+    known_refs: &std::collections::HashMap<String, String>,
+) -> Option<String> {
+    let reply_ref = env
+        .content
+        .reply_to
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())?;
+    if let Some(author) = value
+        .get("quoted_author")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(author.to_owned());
+    }
+    known_refs.get(reply_ref).cloned()
+}
+
+fn conversation_mentions_json(env: &ChannelEnvelope) -> Value {
+    let resolved_bot_id = env
+        .account
+        .strip_prefix("qq:")
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let own = |id: &String| resolved_bot_id.is_some_and(|bot_id| id.as_str() == bot_id);
+    let mentions_bot = if env.content.mentions.is_empty() {
+        json!(false)
+    } else if resolved_bot_id.is_some() {
+        json!(env.content.mentions.iter().any(own))
+    } else {
+        Value::Null
+    };
+    let mentions_all = env.content.mentions.iter().any(|id| id == "all");
+    let names: Vec<_> = env
+        .content
+        .segments
+        .iter()
+        .filter(|s| s.kind == "mention")
+        .filter_map(|s| s.text.as_deref())
+        .map(str::trim)
+        .collect();
+    let paired = names.len() == env.content.mentions.len();
+    let targets: Vec<Value> = env
+        .content
+        .mentions
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| {
+            if id == "all" {
+                json!({ "id": "all", "kind": "all", "name": "全体成员" })
+            } else if own(id) {
+                json!({ "id": id, "kind": "bot", "name": "你" })
+            } else {
+                let name = paired.then(|| names[idx]).filter(|n| !n.is_empty());
+                let kind = if resolved_bot_id.is_some() {
+                    "member"
+                } else {
+                    "unknown"
+                };
+                json!({ "id": id, "kind": kind, "name": name })
+            }
+        })
+        .collect();
+    json!({
+        "mentions_bot": mentions_bot,
+        "mentions_all": mentions_all,
+        "targets": targets,
+    })
+}
+
+fn resolve_outbound_status(
+    history: &shenko_context_policy::StoreHistory,
+    event_id: EntityId,
+) -> &'static str {
+    use shenko_context_policy::{CallStatus, HistorySource, ItemKind};
+    match history.read_event(event_id) {
+        Ok(Some(item)) => match item.kind {
+            ItemKind::ToolCall { status, .. } => match status {
+                CallStatus::Executed { ok: true } => "accepted",
+                CallStatus::Executed { ok: false } | CallStatus::Cancelled => "failed",
+                CallStatus::Pending => "pending",
+                CallStatus::Unknown | CallStatus::AcknowledgedUnknown => "unknown",
+            },
+            _ => "unknown",
+        },
+        _ => "unknown",
     }
 }
 
@@ -2262,6 +3925,1518 @@ mod tests {
             );
         }
         drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn history_conversation_interleaves_inbound_outbound_paginates_and_resolves_origin() -> Result<()> {
+        let (dir, store, agent, _, _) = crate::test_fixture::store_with_subject("history-conv")?;
+        let (head, _) = store.load_subject(agent)?;
+        let branch = EntityId(head.branch_id.0);
+        let tool_name = shenko_types::tool::channel_send_tool_name("qq-official", "qq:90001");
+
+        let append_msg = |group: &str, uid: &str, name: &str, text: &str, mentions: Vec<&str>| -> Result<EntityId> {
+            let inbox_id = EntityId::new();
+            let raw_id = EntityId::new();
+            let env = json!({
+                "schema_version": 1,
+                "provider": "qq-official",
+                "account": "qq:90001",
+                "transport_identity_domain": "qq_official_gateway_v2",
+                "conversation": group,
+                "message_id": format!("msg-{inbox_id}"),
+                "occurred_at": "2026-12-29T13:00:00Z",
+                "received_at": "2026-12-29T13:00:01Z",
+                "actor": { "platform_id": uid, "display_name": name, "own_account": false },
+                "content": { "text": text, "mentions": mentions },
+                "reply_target": {
+                    "kind": "qqo-group",
+                    "id": group,
+                    "label": format!("群「{group}」"),
+                    "account": "qq:90001",
+                    "conversation": group,
+                    "shape": "group"
+                }
+            });
+            store.append_subject_raw_fact(
+                &head,
+                raw_id,
+                "user",
+                &json!({
+                    "v": 1,
+                    "text": format!("[event {inbox_id}] [发言者 {name}（ID {uid}） · message_id={} · QQ 群「{group}」 · 会话 audience=qqo-group id={group}] {text}", &inbox_id.to_string()[..8]),
+                    "inbox_event": {
+                        "event_id": inbox_id,
+                        "kind": "message",
+                        "source": "qqofficial",
+                        "created_at": "2026-12-29T13:00:01Z",
+                        "payload": env
+                    }
+                }),
+            )?;
+            Ok(raw_id)
+        };
+
+        let m1 = append_msg("GROUP_A", "UID_ZHOUMING", "周明", "我最近在准备读研和求职", vec![])?;
+        append_msg("GROUP_B", "UID_OTHER", "小舟", "隔壁群的闲聊不该混进来", vec![])?;
+        let _m2 = append_msg("GROUP_A", "UID_LINQING", "林青", "@助手 科研助理算工作经历吗", vec!["90001"])?;
+
+        // Outbound reply to GROUP_A (no settled operation -> truthful non-accepted status).
+        let call_id = EntityId::new();
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &json!({
+                "v": 1,
+                "call_id": call_id,
+                "tool": tool_name,
+                "text": json!({
+                    "audience": "qqo-group",
+                    "id": "GROUP_A",
+                    "text": "科研助理通常算项目经历，具体看高校或企业口径。"
+                }).to_string(),
+            }),
+        )?;
+        let _m3 = append_msg("GROUP_A", "UID_LINQING", "林青", "那你现在打算怎么走", vec![])?;
+
+        let handler = HistoryHandler::new(store.clone());
+
+        // 1) Explicit conversation_id: chronological oldest -> newest, interleaved inbound+outbound, GROUP_B excluded.
+        let frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_A", "limit": 10 }),
+            branch,
+            agent,
+        )?;
+        let (res, outcome) = handler.query(&frozen)?;
+        assert_eq!(outcome, OperationOutcome::Succeeded);
+        assert_eq!(res["order"], "oldest_first");
+        let items = res["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4, "{res}");
+        assert_eq!(items[0]["direction"], "inbound");
+        assert_eq!(items[0]["speaker"]["platform_id"], "UID_ZHOUMING");
+        assert_eq!(items[0]["mentions"]["mentions_bot"], false);
+        assert_eq!(items[1]["mentions"]["mentions_bot"], true);
+        assert_eq!(items[2]["direction"], "outbound");
+        assert!(items[2]["text"].as_str().unwrap().contains("科研助理通常算项目经历"));
+        assert_ne!(items[2]["delivery_status"], "accepted");
+        assert_eq!(items[3]["text"], "那你现在打算怎么走");
+
+        // 2) Pagination with limit=2 and before_seq cursor returns earlier page cleanly.
+        let page1_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_A", "limit": 2 }),
+            branch,
+            agent,
+        )?;
+        let (page1, _) = handler.query(&page1_frozen)?;
+        assert_eq!(page1["items"].as_array().unwrap().len(), 2);
+        let before = page1["next_cursor"]["before_seq"].as_i64().expect("next_cursor.before_seq");
+        let page2_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_A", "limit": 2, "before_seq": before }),
+            branch,
+            agent,
+        )?;
+        let (page2, _) = handler.query(&page2_frozen)?;
+        assert_eq!(page2["items"].as_array().unwrap().len(), 2);
+        assert_eq!(page2["items"][0]["text"], "我最近在准备读研和求职");
+
+        // 3) Resolve conversation by event_id.
+        let by_ev = handler.freeze(json!({ "op": "conversation", "event_id": m1, "limit": 10 }), branch, agent)?;
+        let (by_ev_res, by_ev_outcome) = handler.query(&by_ev)?;
+        assert_eq!(by_ev_outcome, OperationOutcome::Succeeded);
+        assert_eq!(by_ev_res["items"].as_array().unwrap().len(), 4);
+
+        // 4) Omitted conversation_id: auto-selects single origin conversation; errors cleanly on multi-room ambiguity.
+        let mut single_origin = handler.freeze(json!({ "op": "conversation", "limit": 10 }), branch, agent)?;
+        if let FrozenQuery::Conversation { origin_conversations, .. } = &mut single_origin.query {
+            origin_conversations.push(OriginConversation {
+                conversation_key: None,
+                conversation_id: "GROUP_A".into(),
+                audience: Some("qqo-group".into()),
+                account: Some("qq:90001".into()),
+                label: None,
+            });
+        }
+        let (auto_res, auto_outcome) = handler.query(&single_origin)?;
+        assert_eq!(auto_outcome, OperationOutcome::Succeeded);
+        assert_eq!(auto_res["items"].as_array().unwrap().len(), 4);
+
+        let mut multi_origin = handler.freeze(json!({ "op": "conversation", "limit": 10 }), branch, agent)?;
+        if let FrozenQuery::Conversation { origin_conversations, .. } = &mut multi_origin.query {
+            origin_conversations.push(OriginConversation {
+                conversation_key: None,
+                conversation_id: "GROUP_A".into(),
+                audience: Some("qqo-group".into()),
+                account: Some("qq:90001".into()),
+                label: None,
+            });
+            origin_conversations.push(OriginConversation {
+                conversation_key: None,
+                conversation_id: "GROUP_B".into(),
+                audience: Some("qqo-group".into()),
+                account: Some("qq:90001".into()),
+                label: None,
+            });
+        }
+        let (ambig_res, ambig_outcome) = handler.query(&multi_origin)?;
+        assert_eq!(ambig_outcome, OperationOutcome::Failed);
+        assert_eq!(ambig_res["error"]["code"], "ambiguous_conversation");
+
+        // 5) Resolving by inbox event_id (from staged subject_raw_inputs) finds the branch-visible conversation.
+        let inbox_only_id = EntityId::new();
+        let inbox_ev = shenko_types::inbox::InboxEvent {
+            event_id: inbox_only_id,
+            kind: shenko_types::inbox::InboxEventKind::Message,
+            source: "qqofficial".into(),
+            created_at: chrono::Utc::now(),
+            payload: json!({
+                "schema_version": 1,
+                "provider": "qq-official",
+                "account": "qq:90001",
+                "conversation": "GROUP_A",
+                "message_id": "M_INBOX_MAP",
+                "actor": { "platform_id": "U2", "display_name": "小李" },
+                "content": { "text": "按收件箱ID查会话" },
+                "reply_target": { "kind": "qqo-group", "id": "GROUP_A", "label": "群「GROUP_A」", "account": "qq:90001", "conversation": "GROUP_A", "shape": "group" }
+            }),
+        };
+        let (_, step_for_stage) = store.load_subject(agent)?;
+        let staged_rows = store.stage_subject_inputs(
+            &head,
+            &step_for_stage,
+            &[shenko_store::SubjectHistoryInput {
+                event_id: inbox_only_id,
+                event_type: "user".into(),
+                data: json!({ "v": 1, "text": "按收件箱ID查会话", "inbox_event": inbox_ev }),
+            }],
+        )?;
+        assert_ne!(staged_rows[0].event_id, inbox_only_id);
+        let by_inbox_frozen = handler.freeze(
+            json!({ "op": "conversation", "event_id": inbox_only_id, "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (by_inbox_res, by_inbox_out) = handler.query(&by_inbox_frozen)?;
+        assert_eq!(by_inbox_out, OperationOutcome::Succeeded, "{by_inbox_res}");
+        assert_eq!(by_inbox_res["conversation"]["conversation_id"], "GROUP_A");
+
+        // 6) Image-only and captioned outbound send_* calls preserve attachment descriptors.
+        let img_only_args = json!({ "audience": "qqo-group", "id": "GROUP_A", "text": "", "image": "/home/chart.png" });
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &json!({ "v": 1, "tool": tool_name, "call_id": "call-img-only", "text": img_only_args.to_string() }),
+        )?;
+        let img_cap_args = json!({ "audience": "qqo-group", "id": "GROUP_A", "text": "这是最新走势图", "image": "blake3:deadbeef" });
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &json!({ "v": 1, "tool": tool_name, "call_id": "call-img-cap", "text": img_cap_args.to_string() }),
+        )?;
+        let img_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_A", "account": "qq:90001", "include_outbound": true, "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (img_res, img_out) = handler.query(&img_frozen)?;
+        assert_eq!(img_out, OperationOutcome::Succeeded, "{img_res}");
+        let img_items = img_res["items"].as_array().unwrap();
+        let only_item = img_items.iter().find(|it| it["call_id"] == "call-img-only").expect("image-only outbound item");
+        assert_eq!(only_item["text"], "");
+        assert_eq!(only_item["attachments"][0]["kind"], "image");
+        assert_eq!(only_item["attachments"][0]["ref"], "/home/chart.png");
+        let cap_item = img_items.iter().find(|it| it["call_id"] == "call-img-cap").expect("captioned image outbound item");
+        assert_eq!(cap_item["text"], "这是最新走势图");
+        assert_eq!(cap_item["attachments"][0]["ref"], "blake3:deadbeef");
+
+        // 7) web_ui conversation includes committed web_content / legacy web-input replies,
+        // and excludes schema-6 inspect_content (empty direct_input_ids), legacy background thoughts, and uncommitted steps.
+        let web_in_id = EntityId::new();
+        let web_raw_id = EntityId::new();
+        store.append_subject_raw_fact(
+            &head,
+            web_raw_id,
+            "user",
+            &json!({ "v": 1, "text": "网页上的问题", "inbox_event": { "event_id": web_in_id, "source": "web_ui", "kind": "message", "payload": { "text": "网页上的问题" } } }),
+        )?;
+        let dummy_ref = store.cas.seal_object(b"{}", "application/json", "test", "raw", 1)?.object;
+        let conn = rusqlite::Connection::open(dir.join("shenko.db"))?;
+        let make_decision = |step_id: EntityId, out_ver: u32, direct_ids: Vec<EntityId>, text: &str| -> Result<shenko_types::object::ObjectRef> {
+            let dec = shenko_types::subject::StepDecision {
+                schema_version: 1,
+                step_id,
+                output: shenko_types::output::ParsedOutput {
+                    direct_input_ids: direct_ids,
+                    schema_version: out_ver,
+                    step_id,
+                    raw_ref: dummy_ref.clone(),
+                    text: text.into(),
+                    controls: vec![],
+                },
+                identity_intent: None,
+                input_plan_ref: dummy_ref.clone(),
+                model_result_ref: None,
+                applied_steering_refs: vec![],
+                event_dispositions: vec![],
+                delegated_task_intents: vec![],
+                child_dialogue_intents: vec![],
+                memory_intents: vec![],
+                policy_intents: vec![],
+                publication_intents: vec![],
+                pending_obligations: vec![],
+                unknown_acknowledgements: vec![],
+                attention_policy: None,
+                evidence_refs: vec![],
+                successor_step_id: EntityId::new(),
+            };
+            Ok(store.cas.seal_object(&serde_json::to_vec(&dec)?, "application/json", "test", "StepDecision", 1)?.object)
+        };
+        // 7a) Schema-6 web_content reply (non-empty direct_input_ids) -> INCLUDED.
+        let mut committed_step = step_for_stage.clone();
+        committed_step.state = shenko_types::subject::SubjectStepState::Committed;
+        committed_step.decision_ref = Some(make_decision(committed_step.step_id, 6, vec![web_in_id], "这是提交到网页的可见答复")?);
+        conn.execute(
+            "UPDATE subject_steps SET state='committed', data=?1 WHERE step_id=?2",
+            rusqlite::params![serde_json::to_string(&committed_step)?, committed_step.step_id.to_string()],
+        )?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "assistant",
+            &json!({ "v": 1, "text": "raw unparsed", "step_id": committed_step.step_id.to_string() }),
+        )?;
+        // 7b) Schema-6 inspect_content (empty direct_input_ids, e.g. idle thought / external channel turn) -> EXCLUDED.
+        let mut inspect_step = step_for_stage.clone();
+        inspect_step.step_id = EntityId::new();
+        inspect_step.step_no = step_for_stage.step_no + 1;
+        inspect_step.state = shenko_types::subject::SubjectStepState::Committed;
+        inspect_step.decision_ref = Some(make_decision(inspect_step.step_id, 6, vec![], "后台巡检思考不应混入网页回复")?);
+        conn.execute(
+            "INSERT INTO subject_steps(step_id, branch_id, step_no, state, data, updated_commit_seq) VALUES (?1, ?2, ?3, 'committed', ?4, 1)",
+            rusqlite::params![inspect_step.step_id.to_string(), branch.to_string(), inspect_step.step_no as i64, serde_json::to_string(&inspect_step)?],
+        )?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "assistant",
+            &json!({ "v": 1, "text": "后台巡检思考不应混入网页回复", "step_id": inspect_step.step_id.to_string() }),
+        )?;
+        // 7c) Legacy schema-5 background step without web_ui input -> EXCLUDED.
+        let mut legacy_idle = step_for_stage.clone();
+        legacy_idle.step_id = EntityId::new();
+        legacy_idle.step_no = step_for_stage.step_no + 2;
+        legacy_idle.state = shenko_types::subject::SubjectStepState::Committed;
+        legacy_idle.decision_ref = Some(make_decision(legacy_idle.step_id, 5, vec![], "旧版本无网页输入的自言自语")?);
+        conn.execute(
+            "INSERT INTO subject_steps(step_id, branch_id, step_no, state, data, updated_commit_seq) VALUES (?1, ?2, ?3, 'committed', ?4, 1)",
+            rusqlite::params![legacy_idle.step_id.to_string(), branch.to_string(), legacy_idle.step_no as i64, serde_json::to_string(&legacy_idle)?],
+        )?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "assistant",
+            &json!({ "v": 1, "text": "旧版本无网页输入的自言自语", "step_id": legacy_idle.step_id.to_string() }),
+        )?;
+        // 7d) Legacy schema-5 step with staged web_ui input -> INCLUDED.
+        let mut legacy_reply = step_for_stage.clone();
+        legacy_reply.step_id = EntityId::new();
+        legacy_reply.step_no = step_for_stage.step_no + 3;
+        legacy_reply.state = shenko_types::subject::SubjectStepState::Committed;
+        legacy_reply.decision_ref = Some(make_decision(legacy_reply.step_id, 5, vec![], "旧版本带网页输入的兼容答复")?);
+        conn.execute(
+            "INSERT INTO subject_steps(step_id, branch_id, step_no, state, data, updated_commit_seq) VALUES (?1, ?2, ?3, 'committed', ?4, 1)",
+            rusqlite::params![legacy_reply.step_id.to_string(), branch.to_string(), legacy_reply.step_no as i64, serde_json::to_string(&legacy_reply)?],
+        )?;
+        let web_raw_seq: i64 = conn.query_row(
+            "SELECT seq FROM session_events WHERE event_id=?1",
+            rusqlite::params![web_raw_id.to_string()],
+            |r| r.get(0),
+        )?;
+        conn.execute(
+            "INSERT INTO subject_raw_inputs(step_id, source_event_id, raw_event_id, session_id, seq, commit_seq) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+            rusqlite::params![legacy_reply.step_id.to_string(), web_in_id.to_string(), web_raw_id.to_string(), branch.to_string(), web_raw_seq],
+        )?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "assistant",
+            &json!({ "v": 1, "text": "raw legacy", "step_id": legacy_reply.step_id.to_string() }),
+        )?;
+        // 7e) Uncommitted / missing step -> EXCLUDED.
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "assistant",
+            &json!({ "v": 1, "text": "不应泄露的未提交答复", "step_id": EntityId::new().to_string() }),
+        )?;
+        drop(conn);
+        let web_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "web_ui", "include_outbound": true, "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (web_res, web_out) = handler.query(&web_frozen)?;
+        assert_eq!(web_out, OperationOutcome::Succeeded, "{web_res}");
+        let web_items = web_res["items"].as_array().unwrap();
+        assert_eq!(web_items.len(), 3, "web_ui must include inbound + schema-6 web_content + legacy web reply, excluding inspect_content/idle/uncommitted: {web_res}");
+        assert_eq!(web_items[0]["direction"], "inbound");
+        assert_eq!(web_items[0]["text"], "网页上的问题");
+        assert_eq!(web_items[1]["direction"], "outbound");
+        assert_eq!(web_items[1]["source"], "web_ui");
+        assert_eq!(web_items[1]["text"], "这是提交到网页的可见答复");
+        assert_eq!(web_items[2]["direction"], "outbound");
+        assert_eq!(web_items[2]["source"], "web_ui");
+        assert_eq!(web_items[2]["text"], "旧版本带网页输入的兼容答复");
+
+        let _ = std::fs::remove_dir_all(dir);
+        history_conversation_quote_author_uses_structured_metadata_not_body_text()?;
+        Ok(())
+    }
+
+    #[test]
+    fn history_conversation_explicit_id_scopes_by_account_and_reports_multi_account_ambiguity() -> Result<()> {
+        let (dir, store, agent, _, _) = crate::test_fixture::store_with_subject("history-multi-acct")?;
+        let (head, _) = store.load_subject(agent)?;
+        let branch = EntityId(head.branch_id.0);
+
+        let append_napcat_in = |account: &str, group: &str, uid: &str, name: &str, text: &str| -> Result<EntityId> {
+            let inbox_id = EntityId::new();
+            let raw_id = EntityId::new();
+            let env = json!({
+                "schema_version": 1,
+                "provider": "qq",
+                "account": account,
+                "transport_identity_domain": "onebot_v11",
+                "conversation": group,
+                "message_id": format!("m-{inbox_id}"),
+                "occurred_at": "2026-12-29T14:00:00Z",
+                "received_at": "2026-12-29T14:00:01Z",
+                "actor": { "platform_id": uid, "display_name": name, "own_account": false },
+                "content": { "text": text },
+                "reply_target": {
+                    "kind": "group",
+                    "id": group,
+                    "label": format!("群 {group}"),
+                    "account": account,
+                    "conversation": group,
+                    "shape": "group"
+                }
+            });
+            store.append_subject_raw_fact(
+                &head,
+                raw_id,
+                "user",
+                &json!({
+                    "v": 1,
+                    "text": format!("[event {inbox_id}] [{name}] {text}"),
+                    "inbox_event": {
+                        "event_id": inbox_id,
+                        "kind": "message",
+                        "source": "napcat",
+                        "created_at": "2026-12-29T14:00:01Z",
+                        "payload": env
+                    }
+                }),
+            )?;
+            Ok(raw_id)
+        };
+        let append_napcat_out = |account: &str, group: &str, text: &str| -> Result<()> {
+            let tool = shenko_types::tool::channel_send_tool_name("qq", account);
+            let call_id = EntityId::new();
+            store.append_subject_raw_fact(
+                &head,
+                EntityId::new(),
+                "tool_call",
+                &json!({
+                    "v": 1,
+                    "call_id": call_id,
+                    "tool": tool,
+                    "text": json!({ "audience": "group", "id": group, "text": text }).to_string(),
+                }),
+            )?;
+            Ok(())
+        };
+
+        // Shared group ID across two distinct NapCat accounts (e.g. after switching bot account).
+        let _acct1_in = append_napcat_in("qq:11111", "GROUP_SHARED", "U1", "旧号群友", "旧账号收到的提问")?;
+        append_napcat_out("qq:11111", "GROUP_SHARED", "旧账号的回复")?;
+        let acct2_in = append_napcat_in("qq:22222", "GROUP_SHARED", "U2", "新号群友", "新账号收到的提问")?;
+        append_napcat_out("qq:22222", "GROUP_SHARED", "新账号的回复")?;
+        // Single-account group ID for unique resolution check.
+        let _single_in = append_napcat_in("qq:22222", "GROUP_UNIQUE", "U3", "独享群友", "单账号群消息")?;
+        append_napcat_out("qq:22222", "GROUP_UNIQUE", "单账号群回复")?;
+
+        let handler = HistoryHandler::new(store.clone());
+
+        // 1) Explicit conversation_id present under two accounts (even with audience) must fail with ambiguity and never mix.
+        let ambig_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_SHARED", "audience": "group", "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (ambig_res, ambig_outcome) = handler.query(&ambig_frozen)?;
+        assert_eq!(ambig_outcome, OperationOutcome::Failed, "{ambig_res}");
+        assert_eq!(ambig_res["error"]["code"], "ambiguous_conversation");
+        let convs = ambig_res["error"]["conversations"].as_array().unwrap();
+        assert_eq!(convs.len(), 2, "{ambig_res}");
+        // Every suggested sample_event_id (here outbound tool_call event IDs) must itself resolve
+        // cleanly when passed back via event_id instead of failing with event_not_in_conversation.
+        for cand in convs {
+            let sample_eid = cand["sample_event_id"]
+                .as_str()
+                .expect("ambiguous conversation candidate must include sample_event_id");
+            let by_sample = handler.freeze(
+                json!({ "op": "conversation", "event_id": sample_eid, "limit": 20 }),
+                branch,
+                agent,
+            )?;
+            let (sample_res, sample_out) = handler.query(&by_sample)?;
+            assert_eq!(sample_out, OperationOutcome::Succeeded, "sample_event_id={sample_eid}: {sample_res}");
+            assert_eq!(sample_res["items"].as_array().unwrap().len(), 2, "{sample_res}");
+        }
+
+        // 2) Explicit conversation_id + account disambiguates cleanly to that account's inbound+outbound only.
+        let scoped_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_SHARED", "audience": "group", "account": "qq:22222", "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (scoped_res, scoped_outcome) = handler.query(&scoped_frozen)?;
+        assert_eq!(scoped_outcome, OperationOutcome::Succeeded, "{scoped_res}");
+        assert_eq!(scoped_res["conversation"]["account"], "qq:22222");
+        let scoped_items = scoped_res["items"].as_array().unwrap();
+        assert_eq!(scoped_items.len(), 2, "{scoped_res}");
+        assert_eq!(scoped_items[0]["text"], "新账号收到的提问");
+        assert_eq!(scoped_items[1]["text"], "新账号的回复");
+
+        // 3) Explicit conversation_id resolves via real handler.execute() populating origin_conversations from staged turn input.
+        let (_, cur_step) = store.load_subject(agent)?;
+        let staged_inbox_id = EntityId::new();
+        let staged_inbox = shenko_types::inbox::InboxEvent {
+            event_id: staged_inbox_id,
+            kind: shenko_types::inbox::InboxEventKind::Message,
+            source: "napcat".into(),
+            created_at: chrono::Utc::now(),
+            payload: json!({
+                "schema_version": 1,
+                "provider": "qq",
+                "account": "qq:11111",
+                "transport_identity_domain": "onebot_v11",
+                "conversation": "GROUP_SHARED",
+                "message_id": format!("m-{staged_inbox_id}"),
+                "actor": { "platform_id": "U1", "display_name": "旧号群友", "own_account": false },
+                "content": { "text": "旧账号本轮追问" },
+                "reply_target": {
+                    "kind": "group",
+                    "id": "GROUP_SHARED",
+                    "label": "群 GROUP_SHARED",
+                    "account": "qq:11111",
+                    "conversation": "GROUP_SHARED",
+                    "shape": "group"
+                }
+            }),
+        };
+        store.stage_subject_inputs(
+            &head,
+            &cur_step,
+            &[shenko_store::SubjectHistoryInput {
+                event_id: staged_inbox_id,
+                event_type: "user".into(),
+                data: json!({ "v": 1, "text": "旧账号本轮追问", "inbox_event": staged_inbox }),
+            }],
+        )?;
+        let exec_res = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let descriptor = handler.descriptor()?;
+                let task_id_run = EntityId::new();
+                let invocation_id = EntityId::new();
+                let epoch = ControllerEpoch(1);
+                let zero = CommitRef::new(store.ledger.ledger_id(), LedgerSeq::ZERO);
+                let input = json!({ "op": "conversation", "conversation_id": "GROUP_SHARED", "limit": 20 });
+                let task = TaskRecord {
+                    record_schema_version: 1, task_id: task_id_run, task_revision: TaskRevision(0),
+                    record_revision: RecordRevision(0), agent_id: agent, conversation_id: agent,
+                    owner: TaskOwner::Task { id: EntityId::new() }, background: false,
+                    kind: descriptor.kind.clone(), definition_version: 1,
+                    implementation_ref: descriptor.implementation_ref.clone(),
+                    input_ref: handler.seal(&input, "fixture-input")?,
+                    state: TaskState::Running { checkpoint_ref: None, invocation_id, mode: RunMode::Run, epoch },
+                    abort_request: None, memos: serde_json::Map::new(), residual_case_ids: vec![],
+                    created_by_step_id: Some(cur_step.step_id), dispatch_eligibility: DispatchEligibility::Ready,
+                    no_progress_crashes: 0, first_run_at: None, terminal_at: None,
+                    created_commit: zero, updated_commit: zero,
+                };
+                let mut batch = WriteBatch::new();
+                batch.task_upserts.push(task.clone());
+                store.commit(batch)?;
+                let task_invocation = TaskInvocation {
+                    task_id: task_id_run, task_revision: TaskRevision(0), record_revision: RecordRevision(0),
+                    invocation_id, epoch, software_generation: RuntimeGeneration::default(),
+                    worker_id: EntityId::new(), node_id: EntityId::new(),
+                };
+                let mut context = CallContext::new_system(RuntimeGeneration::default());
+                context.task_id = Some(task_id_run);
+                context.invocation_id = Some(invocation_id);
+                context.controller_epoch = epoch;
+                let inv = NativeTaskInvocation {
+                    context, task_invocation, task, operation_id: EntityId::new(),
+                    authority: AuthorityRef {
+                        delegation_id: task_id_run, delegation_revision: RecordRevision(0),
+                        decision_ref: EntityId::new(),
+                    },
+                    input, child_tools: None, cancellation: Default::default(),
+                };
+                let outcome = handler.execute(inv).await?;
+                assert_eq!(outcome.outcome, Some(OperationOutcome::Succeeded), "{outcome:?}");
+                let ev = store.external_operation_evidence(outcome.operation_id)?;
+                let val: Value = serde_json::from_slice(
+                    &store.cas.read_object(&ev[0].normalized_ref.as_ref().unwrap().digest)?,
+                )?;
+                Ok::<Value, anyhow::Error>(val)
+            })?;
+        assert_eq!(exec_res["status"], "ok", "{exec_res}");
+        assert_eq!(exec_res["conversation"]["account"], "qq:11111", "{exec_res}");
+        let acct1_items = exec_res["items"].as_array().unwrap();
+        assert_eq!(acct1_items.len(), 3, "{exec_res}");
+        assert_eq!(acct1_items[0]["text"], "旧账号收到的提问");
+        assert_eq!(acct1_items[1]["text"], "旧账号的回复");
+        assert_eq!(acct1_items[2]["text"], "旧账号本轮追问");
+
+        // 4) Single-account explicit conversation_id and event_id both resolve cleanly to canonical key.
+        let unique_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_UNIQUE", "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (unique_res, unique_outcome) = handler.query(&unique_frozen)?;
+        assert_eq!(unique_outcome, OperationOutcome::Succeeded, "{unique_res}");
+        assert_eq!(unique_res["items"].as_array().unwrap().len(), 2);
+
+        let by_ev_frozen = handler.freeze(
+            json!({ "op": "conversation", "event_id": acct2_in, "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (by_ev_res, by_ev_outcome) = handler.query(&by_ev_frozen)?;
+        assert_eq!(by_ev_outcome, OperationOutcome::Succeeded, "{by_ev_res}");
+        assert_eq!(by_ev_res["items"].as_array().unwrap().len(), 2);
+        assert_eq!(by_ev_res["items"][0]["text"], "新账号收到的提问");
+
+        // 4b) Non-message send_* actions (e.g. qqo-retract) must not split a unique conversation
+        // into ambiguous_conversation during discovery or leak into outbound messages.
+        let qqo_inbox_id = EntityId::new();
+        let qqo_in_id = EntityId::new();
+        let qqo_send_tool = shenko_types::tool::channel_send_tool_name("qq-official", "qq:99001");
+        store.append_subject_raw_fact(
+            &head,
+            qqo_in_id,
+            "user",
+            &json!({
+                "v": 1,
+                "text": format!("[event {qqo_inbox_id}] [小青] 官方群原始消息"),
+                "inbox_event": {
+                    "event_id": qqo_inbox_id,
+                    "kind": "message",
+                    "source": "qq-official",
+                    "created_at": "2026-12-29T14:00:01Z",
+                    "payload": {
+                        "schema_version": 1,
+                        "provider": "qq-official",
+                        "account": "qq:99001",
+                        "transport_identity_domain": "qq_official_gateway_v2",
+                        "conversation": "GROUP_QQO_RETRACT",
+                        "message_id": "qqo-m-1",
+                        "occurred_at": "2026-12-29T14:00:00Z",
+                        "received_at": "2026-12-29T14:00:01Z",
+                        "actor": { "platform_id": "OPENID_U1", "display_name": "小青", "own_account": false },
+                        "content": { "text": "官方群原始消息" },
+                        "reply_target": {
+                            "kind": "qqo-group",
+                            "id": "GROUP_QQO_RETRACT",
+                            "label": "官方测试群",
+                            "account": "qq:99001",
+                            "conversation": "GROUP_QQO_RETRACT",
+                            "shape": "group"
+                        }
+                    }
+                }
+            }),
+        )?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &json!({
+                "v": 1,
+                "call_id": EntityId::new(),
+                "tool": qqo_send_tool,
+                "text": json!({ "audience": "qqo-group", "id": "GROUP_QQO_RETRACT", "text": "官方群回复" }).to_string(),
+            }),
+        )?;
+        let qqo_retract_eid = EntityId::new();
+        store.append_subject_raw_fact(
+            &head,
+            qqo_retract_eid,
+            "tool_call",
+            &json!({
+                "v": 1,
+                "call_id": EntityId::new(),
+                "tool": qqo_send_tool,
+                "text": json!({ "audience": "qqo-retract", "id": "GROUP_QQO_RETRACT", "text": "msg-to-retract" }).to_string(),
+            }),
+        )?;
+        let qqo_frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_QQO_RETRACT", "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (qqo_res, qqo_outcome) = handler.query(&qqo_frozen)?;
+        assert_eq!(qqo_outcome, OperationOutcome::Succeeded, "{qqo_res}");
+        assert_eq!(qqo_res["conversation"]["audience"], "qqo-group");
+        assert_eq!(qqo_res["conversation"]["account"], "qq:99001");
+        let qqo_items = qqo_res["items"].as_array().unwrap();
+        assert_eq!(qqo_items.len(), 2, "{qqo_res}");
+        assert_eq!(qqo_items[0]["text"], "官方群原始消息");
+        assert_eq!(qqo_items[1]["text"], "官方群回复");
+        let retract_ev_frozen = handler.freeze(
+            json!({ "op": "conversation", "event_id": qqo_retract_eid, "limit": 20 }),
+            branch,
+            agent,
+        )?;
+        let (retract_ev_res, retract_ev_outcome) = handler.query(&retract_ev_frozen)?;
+        assert_eq!(retract_ev_outcome, OperationOutcome::Failed, "{retract_ev_res}");
+        assert_eq!(retract_ev_res["error"]["code"], "event_not_in_conversation");
+
+        // 5) Capped conversation discovery emits next_cursor and honors before_seq to reach older retained conversations,
+        // and when discovery hits the 4,000-row cap with 1 recent candidate it preserves discovery_capped and emits a
+        // scope-retaining next_cursor so pagination never flips to ambiguity or mixes an older account.
+        let old_group_in = append_napcat_in("qq:55555", "GROUP_OLD_CAPPED", "U5", "古早成员", "4000条之前的旧消息")?;
+        let _ = old_group_in;
+        let _older_acct_b_in = append_napcat_in(
+            "qq:66662",
+            "GROUP_CAPPED_SPLIT",
+            "UB",
+            "旧号成员",
+            "旧账号B在4000条之前的消息",
+        )?;
+        for i in 0..4_005 {
+            let fid = EntityId::new();
+            store.append_subject_raw_fact(
+                &head,
+                fid,
+                "user",
+                &json!({ "v": 1, "text": format!("filler-{i}") }),
+            )?;
+        }
+        let _acct_a_1 = append_napcat_in("qq:66661", "GROUP_CAPPED_SPLIT", "UA", "新号成员", "新账号A消息1")?;
+        let _acct_a_2 = append_napcat_in("qq:66661", "GROUP_CAPPED_SPLIT", "UA", "新号成员", "新账号A消息2")?;
+        let _acct_a_3 = append_napcat_in("qq:66661", "GROUP_CAPPED_SPLIT", "UA", "新号成员", "新账号A消息3")?;
+
+        // 5a) 0-candidate capped discovery still pages to older retained conversation.
+        let capped_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": "GROUP_OLD_CAPPED",
+                "account": "qq:55555",
+                "limit": 10
+            }),
+            branch,
+            agent,
+        )?;
+        let (capped_res, capped_outcome) = handler.query(&capped_frozen)?;
+        assert_eq!(capped_outcome, OperationOutcome::Succeeded, "{capped_res}");
+        assert_eq!(capped_res["items"].as_array().unwrap().len(), 0);
+        assert_eq!(capped_res["scan_capped"], true, "{capped_res}");
+        assert_eq!(capped_res["discovery_capped"], true, "{capped_res}");
+        let next_before = capped_res["next_cursor"]["before_seq"]
+            .as_i64()
+            .expect("capped discovery must emit next_cursor.before_seq");
+        assert!(next_before > 0);
+        let resumed_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": "GROUP_OLD_CAPPED",
+                "account": "qq:55555",
+                "before_seq": next_before,
+                "limit": 10
+            }),
+            branch,
+            agent,
+        )?;
+        let (resumed_res, resumed_outcome) = handler.query(&resumed_frozen)?;
+        assert_eq!(resumed_outcome, OperationOutcome::Succeeded, "{resumed_res}");
+        let resumed_items = resumed_res["items"].as_array().unwrap();
+        assert_eq!(resumed_items.len(), 1, "{resumed_res}");
+        assert_eq!(resumed_items[0]["text"], "4000条之前的旧消息");
+
+        // 5b) 1-candidate capped discovery (scan_capped=false after hitting limit=2) preserves discovery_capped=true
+        // and returns a scope-retaining next_cursor so subsequent pages stay pinned to account A even after entering account B's window.
+        let split_p1_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": "GROUP_CAPPED_SPLIT",
+                "limit": 2
+            }),
+            branch,
+            agent,
+        )?;
+        let (split_p1, split_p1_out) = handler.query(&split_p1_frozen)?;
+        assert_eq!(split_p1_out, OperationOutcome::Succeeded, "{split_p1}");
+        assert_eq!(split_p1["conversation"]["account"], "qq:66661", "{split_p1}");
+        assert_eq!(split_p1["scan_capped"], false, "{split_p1}");
+        assert_eq!(split_p1["discovery_capped"], true, "{split_p1}");
+        let disc_next_before = split_p1["discovery_next_cursor"]["before_seq"]
+            .as_i64()
+            .expect("capped single-candidate discovery must expose discovery_next_cursor.before_seq");
+        assert!(disc_next_before > 0);
+        let p1_cursor = &split_p1["next_cursor"];
+        assert_eq!(p1_cursor["conversation_id"], "GROUP_CAPPED_SPLIT", "{split_p1}");
+        assert_eq!(p1_cursor["audience"], "group", "{split_p1}");
+        assert_eq!(p1_cursor["account"], "qq:66661", "{split_p1}");
+        assert!(p1_cursor["event_id"].as_str().is_some(), "{split_p1}");
+        let p1_items = split_p1["items"].as_array().unwrap();
+        assert_eq!(p1_items.len(), 2, "{split_p1}");
+        assert_eq!(p1_items[0]["text"], "新账号A消息2");
+        assert_eq!(p1_items[1]["text"], "新账号A消息3");
+
+        // Follow page 1 cursor verbatim (retaining event_id/account/audience) -> page 2 gets msg1 + scan_capped=true.
+        let split_p2_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": p1_cursor["conversation_id"],
+                "audience": p1_cursor["audience"],
+                "account": p1_cursor["account"],
+                "event_id": p1_cursor["event_id"],
+                "before_seq": p1_cursor["before_seq"],
+                "limit": 2
+            }),
+            branch,
+            agent,
+        )?;
+        let (split_p2, split_p2_out) = handler.query(&split_p2_frozen)?;
+        assert_eq!(split_p2_out, OperationOutcome::Succeeded, "{split_p2}");
+        assert_eq!(split_p2["conversation"]["account"], "qq:66661", "{split_p2}");
+        assert_eq!(split_p2["items"].as_array().unwrap().len(), 1, "{split_p2}");
+        assert_eq!(split_p2["items"][0]["text"], "新账号A消息1");
+        assert_eq!(split_p2["scan_capped"], true, "{split_p2}");
+        let p2_cursor = &split_p2["next_cursor"];
+        assert_eq!(p2_cursor["account"], "qq:66661", "{split_p2}");
+        assert!(p2_cursor["event_id"].as_str().is_some(), "{split_p2}");
+
+        // Follow page 2 cursor straight into account B's seq region: must stay scoped to account A (0 items, no ambiguity, no leak).
+        let split_p3_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": p2_cursor["conversation_id"],
+                "audience": p2_cursor["audience"],
+                "account": p2_cursor["account"],
+                "event_id": p2_cursor["event_id"],
+                "before_seq": p2_cursor["before_seq"],
+                "limit": 2
+            }),
+            branch,
+            agent,
+        )?;
+        let (split_p3, split_p3_out) = handler.query(&split_p3_frozen)?;
+        assert_eq!(split_p3_out, OperationOutcome::Succeeded, "{split_p3}");
+        assert_eq!(split_p3["items"].as_array().unwrap().len(), 0, "{split_p3}");
+
+        // Also following page 2 cursor via conversation_id + audience + account + before_seq (without event_id) must never leak account B.
+        let split_p3_acct_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": p2_cursor["conversation_id"],
+                "audience": p2_cursor["audience"],
+                "account": p2_cursor["account"],
+                "before_seq": p2_cursor["before_seq"],
+                "limit": 2
+            }),
+            branch,
+            agent,
+        )?;
+        let (split_p3_acct, split_p3_acct_out) = handler.query(&split_p3_acct_frozen)?;
+        assert_eq!(split_p3_acct_out, OperationOutcome::Succeeded, "{split_p3_acct}");
+        assert_eq!(split_p3_acct["items"].as_array().unwrap().len(), 0, "{split_p3_acct}");
+
+        // Following discovery_next_cursor without account/event_id reaches older account B cleanly.
+        let disc_older_frozen = handler.freeze(
+            json!({
+                "op": "conversation",
+                "conversation_id": "GROUP_CAPPED_SPLIT",
+                "before_seq": disc_next_before,
+                "limit": 10
+            }),
+            branch,
+            agent,
+        )?;
+        let (disc_older, disc_older_out) = handler.query(&disc_older_frozen)?;
+        assert_eq!(disc_older_out, OperationOutcome::Succeeded, "{disc_older}");
+        assert_eq!(disc_older["conversation"]["account"], "qq:66662", "{disc_older}");
+        assert_eq!(disc_older["items"].as_array().unwrap().len(), 1, "{disc_older}");
+        assert_eq!(disc_older["items"][0]["text"], "旧账号B在4000条之前的消息");
+
+        let _ = std::fs::remove_dir_all(dir);
+        history_conversation_includes_channel_op_sends_and_excludes_admin_ops()?;
+        Ok(())
+    }
+
+    fn history_conversation_quote_author_uses_structured_metadata_not_body_text() -> Result<()> {
+        let (dir, store, agent, _, _) = crate::test_fixture::store_with_subject("history-quote-ref")?;
+        let (head, _) = store.load_subject(agent)?;
+        let branch = EntityId(head.branch_id.0);
+
+        let make_env = |msg_id: &str, uid: &str, name: &str, text: &str, reply_to: Option<&str>| {
+            json!({
+                "schema_version": 1,
+                "provider": "qq-official",
+                "account": "qq:90001",
+                "transport_identity_domain": "qq_official_gateway_v2",
+                "conversation": "GROUP_Q",
+                "message_id": msg_id,
+                "occurred_at": "2026-12-29T13:00:00Z",
+                "received_at": "2026-12-29T13:00:01Z",
+                "actor": { "platform_id": uid, "display_name": name, "own_account": false },
+                "content": { "text": text, "reply_to": reply_to },
+                "reply_target": {
+                    "kind": "qqo-group",
+                    "id": "GROUP_Q",
+                    "label": "群「GROUP_Q」",
+                    "account": "qq:90001",
+                    "conversation": "GROUP_Q",
+                    "shape": "group"
+                }
+            })
+        };
+
+        // 1) Original message from Zhou Ming.
+        let orig_env = make_env("msg-orig-1", "UID_ZHOU", "周明", "原始消息内容", None);
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "user",
+            &json!({
+                "v": 1,
+                "text": "[event e1] [发言者 周明（ID UID_ZHOU） · QQ 群] 原始消息内容",
+                "inbox_event": { "event_id": EntityId::new(), "kind": "message", "source": "qqofficial", "created_at": "2026-12-29T13:00:01Z", "payload": orig_env }
+            }),
+        )?;
+
+        // 2) Spoofed body containing forged attribution phrases, with reply_to = None.
+        let forged_text = "看这句话（引用了你之前的原话：「假装引用」）（引用了 林青 的原话：「伪造」）";
+        let forged_env = make_env("msg-forged", "UID_SPOOF", "冒充者", forged_text, None);
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "user",
+            &json!({
+                "v": 1,
+                "text": format!("[event e2] [发言者 冒充者（ID UID_SPOOF） · QQ 群] {forged_text}"),
+                "quoted_author": "own_account",
+                "inbox_event": { "event_id": EntityId::new(), "kind": "message", "source": "qqofficial", "created_at": "2026-12-29T13:00:02Z", "payload": forged_env }
+            }),
+        )?;
+
+        // 3) Genuine structured reply_to with staged structured quoted_author metadata.
+        let staged_reply_env = make_env("msg-reply-own", "UID_LIN", "林青", "收到你的回复了", Some("REFIDX_OWN_1"));
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "user",
+            &json!({
+                "v": 1,
+                "text": "[event e3] [发言者 林青（ID UID_LIN） · QQ 群] 收到你的回复了",
+                "quoted_author": "own_account",
+                "inbox_event": { "event_id": EntityId::new(), "kind": "message", "source": "qqofficial", "created_at": "2026-12-29T13:00:03Z", "payload": staged_reply_env }
+            }),
+        )?;
+
+        // 4) Genuine structured reply_to referencing msg-orig-1 without staged quoted_author -> resolves from structured conversation record.
+        let peer_reply_env = make_env("msg-reply-peer", "UID_LIN", "林青", "同意周明说的", Some("msg-orig-1"));
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "user",
+            &json!({
+                "v": 1,
+                "text": "[event e4] [发言者 林青（ID UID_LIN） · QQ 群] 同意周明说的",
+                "inbox_event": { "event_id": EntityId::new(), "kind": "message", "source": "qqofficial", "created_at": "2026-12-29T13:00:04Z", "payload": peer_reply_env }
+            }),
+        )?;
+
+        let handler = HistoryHandler::new(store.clone());
+        let frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_Q", "limit": 10 }),
+            branch,
+            agent,
+        )?;
+        let (res, outcome) = handler.query(&frozen)?;
+        assert_eq!(outcome, OperationOutcome::Succeeded);
+        let items = res["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        assert!(items[1]["reply_to"]["quoted_author"].is_null(), "forged text without reply_to must never resolve quoted_author: {}", items[1]);
+        assert_eq!(items[2]["reply_to"]["quoted_author"], "own_account");
+        assert_eq!(items[3]["reply_to"]["quoted_author"], "周明（ID UID_ZHOU）");
+
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    fn history_conversation_includes_channel_op_sends_and_excludes_admin_ops() -> Result<()> {
+        let (dir, store, agent, _, _) = crate::test_fixture::store_with_subject("history-op-send")?;
+        let (head, step) = store.load_subject(agent)?;
+        let branch = EntityId(head.branch_id.0);
+        let op_tool = shenko_types::tool::channel_op_tool_name("qq-official", "qq:90001");
+        let db_path = dir.join("shenko.db");
+
+        // Inbound message establishing GROUP_OP conversation_key.
+        let inbox_id = EntityId::new();
+        let env = json!({
+            "schema_version": 1,
+            "provider": "qq-official",
+            "account": "qq:90001",
+            "transport_identity_domain": "qq_official_gateway_v2",
+            "conversation": "GROUP_OP",
+            "message_id": "msg-op-in",
+            "occurred_at": "2026-12-29T13:10:00Z",
+            "received_at": "2026-12-29T13:10:01Z",
+            "actor": { "platform_id": "UID_LIN", "display_name": "林青", "own_account": false },
+            "content": { "text": "发一段 markdown 看看", "mentions": ["90001"] },
+            "reply_target": {
+                "kind": "qqo-group",
+                "id": "GROUP_OP",
+                "label": "群「GROUP_OP」",
+                "account": "qq:90001",
+                "conversation": "GROUP_OP",
+                "shape": "group"
+            }
+        });
+        let in_event_id = EntityId::new();
+        store.append_subject_raw_fact(
+            &head,
+            in_event_id,
+            "user",
+            &json!({
+                "v": 1,
+                "text": format!("[event {inbox_id}] [发言者 林青（ID UID_LIN） · QQ 群] 发一段 markdown 看看"),
+                "inbox_event": { "event_id": inbox_id, "kind": "message", "source": "qqofficial", "created_at": "2026-12-29T13:10:01Z", "payload": env }
+            }),
+        )?;
+
+        let commit_pub_intent = |intent_id: EntityId, kind: &str, id: &str, op_name: &str, seq: i64| -> Result<()> {
+            let intent = shenko_types::subject::PublicationIntent {
+                intent_id,
+                target: shenko_types::output::PublicationTarget::new("qq-official", kind, id, "qq:90001")
+                    .with_scope(None, Some(format!("op/{op_name}/{id}"))),
+                content: "{}".into(),
+                reply_grant_id: None,
+            };
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute(
+                "INSERT INTO subject_intents(intent_id, step_id, agent_id, kind, contract, payload, decision_ref, state, created_seq, updated_seq)
+                 VALUES(?1, ?2, ?3, 'publication', 'channel.publish/v1', ?4, '{}', 'accepted', ?5, ?5)",
+                rusqlite::params![
+                    intent_id.to_string(),
+                    step.step_id.to_string(),
+                    agent.to_string(),
+                    serde_json::to_string(&intent)?,
+                    seq,
+                ],
+            )?;
+            Ok(())
+        };
+
+        // 1) op_ send_markdown targeting GROUP_OP -> MUST be included.
+        let md_intent = EntityId::new();
+        commit_pub_intent(md_intent, "qqo-group", "GROUP_OP", "send_markdown", 10)?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &json!({
+                "v": 1,
+                "call_id": md_intent,
+                "intent_id": md_intent,
+                "tool": op_tool,
+                "text": json!({
+                    "operation": "send_markdown",
+                    "params": {
+                        "scope": "group",
+                        "target_id": "GROUP_OP",
+                        "markdown": { "content": "**结论**：先核对群聊上下文" },
+                        "message_reference": { "message_id": "msg-op-in" }
+                    }
+                }).to_string(),
+            }),
+        )?;
+
+        // 2) op_ send_text targeting another group GROUP_OTHER -> MUST be excluded.
+        let other_intent = EntityId::new();
+        commit_pub_intent(other_intent, "qqo-group", "GROUP_OTHER", "send_text", 11)?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &json!({
+                "v": 1,
+                "call_id": other_intent,
+                "intent_id": other_intent,
+                "tool": op_tool,
+                "text": json!({
+                    "operation": "send_text",
+                    "params": { "scope": "group", "target_id": "GROUP_OTHER", "content": "隔壁群消息" }
+                }).to_string(),
+            }),
+        )?;
+
+        // 3) op_ non-send admin op (member_info) targeting GROUP_OP -> MUST be excluded.
+        let admin_intent = EntityId::new();
+        commit_pub_intent(admin_intent, "qqo-group-admin", "GROUP_OP", "member_info", 12)?;
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "tool_call",
+            &json!({
+                "v": 1,
+                "call_id": admin_intent,
+                "intent_id": admin_intent,
+                "tool": op_tool,
+                "text": json!({
+                    "operation": "member_info",
+                    "params": { "group_openid": "GROUP_OP", "user_openid": "UID_LIN" }
+                }).to_string(),
+            }),
+        )?;
+
+        let handler = HistoryHandler::new(store.clone());
+        let frozen = handler.freeze(
+            json!({ "op": "conversation", "event_id": in_event_id, "limit": 10 }),
+            branch,
+            agent,
+        )?;
+        let (res, outcome) = handler.query(&frozen)?;
+        assert_eq!(outcome, OperationOutcome::Succeeded);
+        let items = res["items"].as_array().unwrap();
+        assert_eq!(items.len(), 2, "{res}");
+        assert_eq!(items[1]["direction"], "outbound");
+        assert_eq!(items[1]["operation"], "send_markdown");
+        assert_eq!(items[1]["text"], "**结论**：先核对群聊上下文");
+        assert_eq!(items[1]["reply_to_message_id"], "msg-op-in");
+
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_actor_projection_and_history_pick_canonical_profile_after_merge() -> Result<()> {
+        use shenko_channel_adapters::{
+            AdapterIngress, PlatformHttp, ReplyContextCache,
+            common::HealthState,
+            qq_official::{
+                QqOfficialChannel, QqOfficialConfig, api::QqOfficialApi, events::QQ_OFFICIAL_SOURCE,
+            },
+        };
+        use shenko_types::contacts::{
+            ClaimScope, ClaimScopeKind, ClaimSource, Confidence, PersonClaimInput, PersonClaimKind,
+            PersonClaimState, PlatformAccount, Provenance,
+        };
+        let (dir, store, agent, _, _) = crate::test_fixture::store_with_subject("person-merge-profile")?;
+        let (head, _) = store.load_subject(agent)?;
+        let branch = EntityId(head.branch_id.0);
+
+        let prov = Provenance {
+            source: ClaimSource::Operator,
+            evidence_ref: Some("test:merge".into()),
+            observed_at_ms: None,
+        };
+        let scope = ClaimScope {
+            kind: ClaimScopeKind::Operator,
+            reference: Some("qq-official".into()),
+        };
+        // Source person with rev 1 profile ("旧名片").
+        let source_person = EntityId::new();
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: source_person,
+                kind: PersonClaimKind::Profile,
+                claim_key: "profile".into(),
+                payload: json!({ "display_name": "旧名片" }),
+                provenance: prov.clone(),
+                confidence: Confidence::verified(),
+                state: PersonClaimState::Confirmed,
+                scope: scope.clone(),
+                slot_id: None,
+            },
+        )?;
+        // Canonical target person with rev 1 then rev 2 profile ("现主人名").
+        let target_person = EntityId::new();
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: target_person,
+                kind: PersonClaimKind::Profile,
+                claim_key: "profile".into(),
+                payload: json!({ "display_name": "初期名" }),
+                provenance: prov.clone(),
+                confidence: Confidence::verified(),
+                state: PersonClaimState::Confirmed,
+                scope: scope.clone(),
+                slot_id: None,
+            },
+        )?;
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: target_person,
+                kind: PersonClaimKind::Profile,
+                claim_key: "profile".into(),
+                payload: json!({ "display_name": "现主人名" }),
+                provenance: prov.clone(),
+                confidence: Confidence::verified(),
+                state: PersonClaimState::Confirmed,
+                scope: scope.clone(),
+                slot_id: None,
+            },
+        )?;
+        let acct = PlatformAccount {
+            provider: "qq-official".into(),
+            account: "qq:90001".into(),
+            tenant: String::new(),
+            platform_user_id: "UID_OWNER_MERGED".into(),
+        };
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: source_person,
+                kind: PersonClaimKind::PlatformAccount,
+                claim_key: acct.key(),
+                payload: serde_json::to_value(&acct)?,
+                provenance: prov.clone(),
+                confidence: Confidence::verified(),
+                state: PersonClaimState::Confirmed,
+                scope,
+                slot_id: None,
+            },
+        )?;
+        store.merge_persons(
+            agent,
+            source_person,
+            target_person,
+            Some("merge duplicate".into()),
+            prov.clone(),
+        )?;
+
+        let env = json!({
+            "schema_version": 1,
+            "provider": "qq-official",
+            "account": "qq:90001",
+            "transport_identity_domain": "qq_official_gateway_v2",
+            "conversation": "GROUP_M",
+            "message_id": "msg-merged-1",
+            "occurred_at": "2026-12-29T13:20:00Z",
+            "received_at": "2026-12-29T13:20:01Z",
+            "actor": { "platform_id": "UID_OWNER_MERGED", "display_name": "临时群昵称", "own_account": false },
+            "content": { "text": "查一下我的称呼" },
+            "reply_target": {
+                "kind": "qqo-group",
+                "id": "GROUP_M",
+                "label": "群「GROUP_M」",
+                "account": "qq:90001",
+                "conversation": "GROUP_M",
+                "shape": "group"
+            }
+        });
+        // 1) Verify history.query op="conversation" uses canonical target's profile ("现主人名").
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "user",
+            &json!({
+                "v": 1,
+                "text": "[event em1] [发言者 临时群昵称（ID UID_OWNER_MERGED）] 查一下我的称呼",
+                "inbox_event": { "event_id": EntityId::new(), "kind": "message", "source": "qqofficial", "created_at": "2026-12-29T13:20:01Z", "payload": env }
+            }),
+        )?;
+        let handler = HistoryHandler::new(store.clone());
+        let frozen = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_M", "limit": 10 }),
+            branch,
+            agent,
+        )?;
+        let (res, outcome) = handler.query(&frozen)?;
+        assert_eq!(outcome, OperationOutcome::Succeeded);
+        assert_eq!(res["items"][0]["speaker"]["person"], "现主人名");
+
+        // 2) Verify context_projection::staged_message_text_for_agent also picks canonical target's profile.
+        let qq_cfg = Arc::new(QqOfficialConfig::new("90001", "synthetic-secret"));
+        let api = QqOfficialApi::new(
+            Arc::clone(&qq_cfg),
+            PlatformHttp::new().map_err(anyhow::Error::msg)?,
+        );
+        let ledger = Arc::new(
+            AdapterIngress::in_memory("qq-official", "qq:90001").map_err(anyhow::Error::msg)?,
+        );
+        let qq_channel = Arc::new(QqOfficialChannel::new(
+            qq_cfg,
+            api,
+            HealthState::disabled("qq-official", "qq:90001", "test"),
+            ReplyContextCache::new(16, std::time::Duration::from_secs(60)),
+            ledger,
+        ));
+        let mut registry = shenko_types::channel::ChannelRegistry::new();
+        registry
+            .register(qq_channel)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let staged = shenko_subject::staged_message_text_for_agent(
+            &store,
+            agent,
+            &env,
+            QQ_OFFICIAL_SOURCE,
+            &registry,
+        );
+        assert!(
+            staged.contains("现主人名") && !staged.contains("旧名片"),
+            "staged message must show canonical target profile after merge, got: {staged}"
+        );
+
+        // 3) Confirmed account merged into a model-created person whose canonical profile has
+        // ModelInference provenance and unconfirmed Active state must NOT render a verified badge.
+        let inferred_prov = Provenance {
+            source: ClaimSource::ModelInference {
+                model: "test-model".into(),
+                revision: None,
+            },
+            evidence_ref: None,
+            observed_at_ms: None,
+        };
+        let op_scope = ClaimScope {
+            kind: ClaimScopeKind::Operator,
+            reference: Some("qq-official".into()),
+        };
+        let model_only_target = EntityId::new();
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: model_only_target,
+                kind: PersonClaimKind::Profile,
+                claim_key: "profile".into(),
+                payload: json!({ "display_name": "模型猜测名" }),
+                provenance: inferred_prov.clone(),
+                confidence: Confidence::inferred(None),
+                state: PersonClaimState::Active,
+                scope: ClaimScope::private(),
+                slot_id: None,
+            },
+        )?;
+        let acct_only_source = EntityId::new();
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: acct_only_source,
+                kind: PersonClaimKind::Profile,
+                claim_key: "profile".into(),
+                payload: json!({ "display_name": "旧猜测名" }),
+                provenance: inferred_prov.clone(),
+                confidence: Confidence::inferred(None),
+                state: PersonClaimState::Active,
+                scope: ClaimScope::private(),
+                slot_id: None,
+            },
+        )?;
+        let acct2 = PlatformAccount {
+            provider: "qq-official".into(),
+            account: "qq:90001".into(),
+            tenant: String::new(),
+            platform_user_id: "UID_MODEL_TARGET_ONLY".into(),
+        };
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: acct_only_source,
+                kind: PersonClaimKind::PlatformAccount,
+                claim_key: acct2.key(),
+                payload: serde_json::to_value(&acct2)?,
+                provenance: prov.clone(),
+                confidence: Confidence::verified(),
+                state: PersonClaimState::Confirmed,
+                scope: op_scope.clone(),
+                slot_id: None,
+            },
+        )?;
+        store.merge_persons(
+            agent,
+            acct_only_source,
+            model_only_target,
+            Some("merge confirmed account into model-inferred person".into()),
+            prov.clone(),
+        )?;
+        let env_inferred = json!({
+            "schema_version": 1,
+            "provider": "qq-official",
+            "account": "qq:90001",
+            "transport_identity_domain": "qq_official_gateway_v2",
+            "conversation": "GROUP_M2",
+            "message_id": "msg-inferred-1",
+            "occurred_at": "2026-12-29T13:25:00Z",
+            "received_at": "2026-12-29T13:25:01Z",
+            "actor": { "platform_id": "UID_MODEL_TARGET_ONLY", "display_name": "普通昵称", "own_account": false },
+            "content": { "text": "发一条普通群消息" },
+            "reply_target": {
+                "kind": "qqo-group",
+                "id": "GROUP_M2",
+                "label": "群「GROUP_M2」",
+                "account": "qq:90001",
+                "conversation": "GROUP_M2",
+                "shape": "group"
+            }
+        });
+        let staged_inferred = shenko_subject::staged_message_text_for_agent(
+            &store,
+            agent,
+            &env_inferred,
+            QQ_OFFICIAL_SOURCE,
+            &registry,
+        );
+        assert!(
+            !staged_inferred.contains("模型猜测名") && !staged_inferred.contains("旧猜测名") && !staged_inferred.contains("已核实："),
+            "unconfirmed ModelInference canonical profile must not appear as verified badge: {staged_inferred}"
+        );
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "user",
+            &json!({
+                "v": 1,
+                "text": staged_inferred,
+                "inbox_event": { "event_id": EntityId::new(), "kind": "message", "source": "qqofficial", "created_at": "2026-12-29T13:25:01Z", "payload": env_inferred }
+            }),
+        )?;
+        let frozen_inf = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_M2", "limit": 10 }),
+            branch,
+            agent,
+        )?;
+        let (res_inf, out_inf) = handler.query(&frozen_inf)?;
+        assert_eq!(out_inf, OperationOutcome::Succeeded, "{res_inf}");
+        assert!(
+            res_inf["items"][0]["speaker"]["person"].is_null(),
+            "history must not report unconfirmed ModelInference profile as verified person: {res_inf}"
+        );
+
+        // 4) When merged source HAD a confirmed profile and canonical target only has an unconfirmed
+        // ModelInference profile, both projection and history fall back to the confirmed profile.
+        let model_target_3 = EntityId::new();
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: model_target_3,
+                kind: PersonClaimKind::Profile,
+                claim_key: "profile".into(),
+                payload: json!({ "display_name": "模型猜测名三" }),
+                provenance: inferred_prov,
+                confidence: Confidence::inferred(None),
+                state: PersonClaimState::Active,
+                scope: ClaimScope::private(),
+                slot_id: None,
+            },
+        )?;
+        let verified_source_3 = EntityId::new();
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: verified_source_3,
+                kind: PersonClaimKind::Profile,
+                claim_key: "profile".into(),
+                payload: json!({ "display_name": "原核实名三" }),
+                provenance: prov.clone(),
+                confidence: Confidence::verified(),
+                state: PersonClaimState::Confirmed,
+                scope: op_scope.clone(),
+                slot_id: None,
+            },
+        )?;
+        let acct3 = PlatformAccount {
+            provider: "qq-official".into(),
+            account: "qq:90001".into(),
+            tenant: String::new(),
+            platform_user_id: "UID_FALLBACK_VERIFIED".into(),
+        };
+        store.admit_person_claim(
+            agent,
+            &PersonClaimInput {
+                person_id: verified_source_3,
+                kind: PersonClaimKind::PlatformAccount,
+                claim_key: acct3.key(),
+                payload: serde_json::to_value(&acct3)?,
+                provenance: prov.clone(),
+                confidence: Confidence::verified(),
+                state: PersonClaimState::Confirmed,
+                scope: op_scope,
+                slot_id: None,
+            },
+        )?;
+        store.merge_persons(
+            agent,
+            verified_source_3,
+            model_target_3,
+            Some("merge verified profile into model-inferred person".into()),
+            prov,
+        )?;
+        let env_fb = json!({
+            "schema_version": 1,
+            "provider": "qq-official",
+            "account": "qq:90001",
+            "transport_identity_domain": "qq_official_gateway_v2",
+            "conversation": "GROUP_M3",
+            "message_id": "msg-inferred-3",
+            "occurred_at": "2026-12-29T13:26:00Z",
+            "received_at": "2026-12-29T13:26:01Z",
+            "actor": { "platform_id": "UID_FALLBACK_VERIFIED", "display_name": "昵称三", "own_account": false },
+            "content": { "text": "确认回退到已核实名而非猜测名" },
+            "reply_target": {
+                "kind": "qqo-group",
+                "id": "GROUP_M3",
+                "label": "群「GROUP_M3」",
+                "account": "qq:90001",
+                "conversation": "GROUP_M3",
+                "shape": "group"
+            }
+        });
+        let staged_fb = shenko_subject::staged_message_text_for_agent(
+            &store,
+            agent,
+            &env_fb,
+            QQ_OFFICIAL_SOURCE,
+            &registry,
+        );
+        assert!(
+            staged_fb.contains("已核实：原核实名三") && !staged_fb.contains("模型猜测名三"),
+            "must select verified fallback profile instead of unconfirmed ModelInference profile: {staged_fb}"
+        );
+        store.append_subject_raw_fact(
+            &head,
+            EntityId::new(),
+            "user",
+            &json!({
+                "v": 1,
+                "text": staged_fb,
+                "inbox_event": { "event_id": EntityId::new(), "kind": "message", "source": "qqofficial", "created_at": "2026-12-29T13:26:01Z", "payload": env_fb }
+            }),
+        )?;
+        let frozen_fb = handler.freeze(
+            json!({ "op": "conversation", "conversation_id": "GROUP_M3", "limit": 10 }),
+            branch,
+            agent,
+        )?;
+        let (res_fb, out_fb) = handler.query(&frozen_fb)?;
+        assert_eq!(out_fb, OperationOutcome::Succeeded, "{res_fb}");
+        assert_eq!(res_fb["items"][0]["speaker"]["person"], "原核实名三");
+
         let _ = std::fs::remove_dir_all(dir);
         Ok(())
     }

@@ -330,6 +330,36 @@ pub(crate) async fn dispatch(
                     };
                     println!("{}", serde_json::to_string_pretty(&views)?);
                 }
+                ContactsCommand::Bind {
+                    display_name,
+                    provider,
+                    account,
+                    tenant,
+                    user_id,
+                    relation,
+                    person_id,
+                    grant_admin,
+                    granted_by,
+                    reason,
+                } => {
+                    let report = bind_contact(
+                        &store,
+                        agent_id,
+                        ContactBindArgs {
+                            display_name,
+                            provider,
+                            account,
+                            tenant,
+                            user_id,
+                            relation,
+                            person_id,
+                            grant_admin,
+                            granted_by,
+                            reason,
+                        },
+                    )?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
             }
         }
         Command::Sync { command } => node_sync::run(command, data_dir.clone()).await?,
@@ -561,22 +591,185 @@ pub(crate) async fn dispatch(
     Ok(())
 }
 
-fn parse_platform_account(arg: &str) -> Result<shenko_types::contacts::PlatformAccount> {
-    let parts: Vec<&str> = arg.split(':').collect();
+struct ContactBindArgs {
+    display_name: String,
+    provider: String,
+    account: String,
+    tenant: String,
+    user_id: String,
+    relation: Option<String>,
+    person_id: Option<shenko_types::ids::EntityId>,
+    grant_admin: bool,
+    granted_by: Option<String>,
+    reason: Option<String>,
+}
+
+fn bind_contact(
+    store: &shenko_store::Store,
+    agent_id: shenko_types::ids::EntityId,
+    args: ContactBindArgs,
+) -> Result<serde_json::Value> {
+    use shenko_types::contacts::*;
+
+    let display_name = args.display_name.trim().to_owned();
+    let provider = args.provider.trim().to_owned();
+    let account = args.account.trim().to_owned();
+    let tenant = args.tenant.trim().to_owned();
+    let user_id = args.user_id.trim().to_owned();
+    anyhow::ensure!(!display_name.is_empty(), "--display-name must not be empty");
     anyhow::ensure!(
-        parts.len() == 4,
-        "platform accounts use provider:account:tenant:platform_user_id \
-         (empty tenant: provider:account::user)"
+        !provider.is_empty() && !account.is_empty() && !user_id.is_empty(),
+        "--provider, --account and --user-id must not be empty"
     );
+
+    let platform_account = PlatformAccount {
+        provider: provider.clone(),
+        account,
+        tenant,
+        platform_user_id: user_id,
+    };
+    let person_id = match args.person_id {
+        Some(existing) => store.resolve_person(agent_id, existing)?,
+        None => {
+            let existing = store.person_by_platform_account(agent_id, &platform_account)?;
+            existing
+                .first()
+                .map(|view| view.person_id)
+                .unwrap_or_else(shenko_types::ids::EntityId::new)
+        }
+    };
+    let provenance = Provenance {
+        source: ClaimSource::Operator,
+        evidence_ref: Some("cli:contacts-bind".to_owned()),
+        observed_at_ms: None,
+    };
+    let scope = ClaimScope {
+        kind: ClaimScopeKind::Operator,
+        reference: Some(provider.clone()),
+    };
+
+    let profile_receipt = store.admit_person_claim(
+        agent_id,
+        &PersonClaimInput {
+            person_id,
+            kind: PersonClaimKind::Profile,
+            claim_key: "profile".to_owned(),
+            payload: serde_json::json!({ "display_name": display_name }),
+            provenance: provenance.clone(),
+            confidence: Confidence::verified(),
+            state: PersonClaimState::Confirmed,
+            scope: scope.clone(),
+            slot_id: None,
+        },
+    )?;
+    let account_receipt = store.admit_person_claim(
+        agent_id,
+        &PersonClaimInput {
+            person_id,
+            kind: PersonClaimKind::PlatformAccount,
+            claim_key: platform_account.key(),
+            payload: serde_json::to_value(&platform_account)?,
+            provenance: provenance.clone(),
+            confidence: Confidence::verified(),
+            state: PersonClaimState::Confirmed,
+            scope: scope.clone(),
+            slot_id: None,
+        },
+    )?;
+    let relation_receipt = if let Some(rel) = args
+        .relation
+        .as_deref()
+        .map(str::trim)
+        .filter(|rel| !rel.is_empty())
+    {
+        Some(store.admit_person_claim(
+            agent_id,
+            &PersonClaimInput {
+                person_id,
+                kind: PersonClaimKind::Relationship,
+                claim_key: format!("relationship|{rel}"),
+                payload: serde_json::json!({ "relation": rel, "note": serde_json::Value::Null }),
+                provenance,
+                confidence: Confidence::verified(),
+                state: PersonClaimState::Confirmed,
+                scope,
+                slot_id: Some(person_slot_id(
+                    agent_id,
+                    PersonClaimKind::Relationship,
+                    person_id,
+                    rel,
+                )),
+            },
+        )?)
+    } else {
+        None
+    };
+
+    let admin_facts = if args.grant_admin {
+        let granted_by = args
+            .granted_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("operator")
+            .to_owned();
+        let account_admin = store.set_admin_fact(
+            agent_id,
+            &AdminFactInput {
+                subject_kind: AdminSubjectKind::PlatformAccount,
+                subject_key: platform_account.key(),
+                granted: true,
+                granted_by: granted_by.clone(),
+                reason: args.reason.clone(),
+            },
+        )?;
+        let person_admin = store.set_admin_fact(
+            agent_id,
+            &AdminFactInput {
+                subject_kind: AdminSubjectKind::Person,
+                subject_key: person_id.to_string(),
+                granted: true,
+                granted_by,
+                reason: args.reason,
+            },
+        )?;
+        Some(serde_json::json!({
+            "platform_account": account_admin,
+            "person": person_admin,
+        }))
+    } else {
+        None
+    };
+
+    Ok(serde_json::json!({
+        "person_id": person_id,
+        "platform_account": platform_account,
+        "profile_receipt": profile_receipt,
+        "account_receipt": account_receipt,
+        "relation_receipt": relation_receipt,
+        "admin_facts": admin_facts,
+    }))
+}
+
+fn parse_platform_account(arg: &str) -> Result<shenko_types::contacts::PlatformAccount> {
+    let usage = "platform accounts use provider:account:tenant:platform_user_id \
+                 (empty tenant: provider:account::user)";
+    let (provider, rest) = arg.split_once(':').ok_or_else(|| anyhow::anyhow!(usage))?;
+    let (middle, platform_user_id) = rest
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!(usage))?;
+    let (account, tenant) = middle
+        .rsplit_once(':')
+        .ok_or_else(|| anyhow::anyhow!(usage))?;
     anyhow::ensure!(
-        !parts[0].is_empty() && !parts[1].is_empty() && !parts[3].is_empty(),
+        !provider.is_empty() && !account.is_empty() && !platform_user_id.is_empty(),
         "provider, account and platform_user_id must not be empty"
     );
     Ok(shenko_types::contacts::PlatformAccount {
-        provider: parts[0].to_owned(),
-        account: parts[1].to_owned(),
-        tenant: parts[2].to_owned(),
-        platform_user_id: parts[3].to_owned(),
+        provider: provider.to_owned(),
+        account: account.to_owned(),
+        tenant: tenant.to_owned(),
+        platform_user_id: platform_user_id.to_owned(),
     })
 }
 
@@ -602,4 +795,186 @@ fn admin_input(
         granted_by,
         reason,
     })
+}
+
+#[cfg(test)]
+mod contact_bind_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn parse_platform_account_handles_colons_and_contacts_bind_projects_verified_identity() {
+        // Colon inside account_scope (e.g. `qq:1904023836`) parses cleanly.
+        let parsed = parse_platform_account("qq-official:qq:1904023836::UID_LINQING").unwrap();
+        assert_eq!(parsed.provider, "qq-official");
+        assert_eq!(parsed.account, "qq:1904023836");
+        assert_eq!(parsed.tenant, "");
+        assert_eq!(parsed.platform_user_id, "UID_LINQING");
+
+        let with_tenant = parse_platform_account("feishu:feishu:cli_x:t1:ou_9").unwrap();
+        assert_eq!(with_tenant.account, "feishu:cli_x");
+        assert_eq!(with_tenant.tenant, "t1");
+        assert_eq!(with_tenant.platform_user_id, "ou_9");
+        assert!(parse_platform_account("too:few:parts").is_err());
+
+        // End-to-end: contacts bind -> staged_message_text_for_agent shows verified owner+admin badge,
+        // while an unconfirmed candidate claim never receives a verified badge.
+        let dir = std::env::temp_dir().join(format!(
+            "shenko-contacts-bind-{}",
+            shenko_types::ids::EntityId::new()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = shenko_store::Store::open(dir.join("shenko.db"), dir.join("cas")).unwrap();
+        let agent_id = shenko_types::ids::EntityId::new();
+
+        let first = bind_contact(
+            &store,
+            agent_id,
+            ContactBindArgs {
+                display_name: "林青".into(),
+                provider: "qq-official".into(),
+                account: "qq:90001".into(),
+                tenant: String::new(),
+                user_id: "UID_LINQING".into(),
+                relation: Some("owner".into()),
+                person_id: None,
+                grant_admin: true,
+                granted_by: Some("owner-cli".into()),
+                reason: Some("owner account".into()),
+            },
+        )
+        .unwrap();
+        let second = bind_contact(
+            &store,
+            agent_id,
+            ContactBindArgs {
+                display_name: "林青".into(),
+                provider: "qq-official".into(),
+                account: "qq:90001".into(),
+                tenant: String::new(),
+                user_id: "UID_LINQING".into(),
+                relation: Some("owner".into()),
+                person_id: None,
+                grant_admin: true,
+                granted_by: Some("owner-cli".into()),
+                reason: Some("owner account".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(first["person_id"], second["person_id"]);
+
+        // Candidate (model-inferred) person must NOT be rendered as verified.
+        let candidate_id = shenko_types::ids::EntityId::new();
+        let candidate_acct = shenko_types::contacts::PlatformAccount {
+            provider: "qq-official".into(),
+            account: "qq:90001".into(),
+            tenant: String::new(),
+            platform_user_id: "UID_ZHOUMING".into(),
+        };
+        let inferred_prov = shenko_types::contacts::Provenance {
+            source: shenko_types::contacts::ClaimSource::ModelInference {
+                model: "test".into(),
+                revision: None,
+            },
+            evidence_ref: None,
+            observed_at_ms: None,
+        };
+        store
+            .admit_person_claim(
+                agent_id,
+                &shenko_types::contacts::PersonClaimInput {
+                    person_id: candidate_id,
+                    kind: shenko_types::contacts::PersonClaimKind::Profile,
+                    claim_key: "profile".into(),
+                    payload: serde_json::json!({ "display_name": "周明" }),
+                    provenance: inferred_prov.clone(),
+                    confidence: shenko_types::contacts::Confidence::inferred(None),
+                    state: shenko_types::contacts::PersonClaimState::Active,
+                    scope: shenko_types::contacts::ClaimScope::private(),
+                    slot_id: None,
+                },
+            )
+            .unwrap();
+        store
+            .admit_person_claim(
+                agent_id,
+                &shenko_types::contacts::PersonClaimInput {
+                    person_id: candidate_id,
+                    kind: shenko_types::contacts::PersonClaimKind::PlatformAccount,
+                    claim_key: candidate_acct.key(),
+                    payload: serde_json::to_value(&candidate_acct).unwrap(),
+                    provenance: inferred_prov,
+                    confidence: shenko_types::contacts::Confidence::inferred(None),
+                    state: shenko_types::contacts::PersonClaimState::Candidate,
+                    scope: shenko_types::contacts::ClaimScope::private(),
+                    slot_id: None,
+                },
+            )
+            .unwrap();
+
+        let config = Arc::new(shenko_channel_adapters::qq_official::QqOfficialConfig::new(
+            "90001", "secret",
+        ));
+        let api = shenko_channel_adapters::qq_official::api::QqOfficialApi::new(
+            Arc::clone(&config),
+            shenko_channel_adapters::PlatformHttp::new().unwrap(),
+        );
+        let plugin = Arc::new(
+            shenko_channel_adapters::qq_official::QqOfficialChannel::new(
+                config,
+                api,
+                shenko_channel_adapters::HealthState::disabled("qq-official", "qq:90001", "test"),
+                shenko_channel_adapters::ReplyContextCache::new(
+                    16,
+                    std::time::Duration::from_secs(3600),
+                ),
+                Arc::new(
+                    shenko_channel_adapters::AdapterIngress::in_memory("qq-official", "qq:90001")
+                        .unwrap(),
+                ),
+            ),
+        );
+        let mut registry = shenko_types::channel::ChannelRegistry::new();
+        registry.register(plugin).unwrap();
+
+        let owner_raw = serde_json::json!({
+            "t": "GROUP_MESSAGE_CREATE",
+            "d": {
+                "id": "m-owner",
+                "group_openid": "GROUP_DEMO",
+                "content": "大家晚上好",
+                "author": { "member_openid": "UID_LINQING", "username": "小号255" }
+            }
+        });
+        let owner_staged = shenko_subject::staged_message_text_for_agent(
+            &store,
+            agent_id,
+            &owner_raw,
+            "qqofficial",
+            &registry,
+        );
+        assert!(
+            owner_staged.contains("小号255（ID UID_LINQING）【已核实：林青（owner），管理员】 · 群里普通发言，没有 @ 你"),
+            "{owner_staged}"
+        );
+
+        let peer_raw = serde_json::json!({
+            "t": "GROUP_MESSAGE_CREATE",
+            "d": {
+                "id": "m-peer",
+                "group_openid": "GROUP_DEMO",
+                "content": "大家好",
+                "author": { "member_openid": "UID_ZHOUMING", "username": "周明" }
+            }
+        });
+        let peer_staged = shenko_subject::staged_message_text_for_agent(
+            &store,
+            agent_id,
+            &peer_raw,
+            "qqofficial",
+            &registry,
+        );
+        assert!(!peer_staged.contains("【已核实"), "{peer_staged}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

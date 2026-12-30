@@ -148,7 +148,7 @@ pub(super) enum ContextSelection {
 }
 
 /// 已呈现的模型输入和运行时请求分成两条消息，群聊、工具输出和历史原文均保持原样。
-const FRESH_TURN_BOUNDARY: &str = "[运行时：本轮输入已呈现完毕] 现在轮到你完成这一轮。上面是收到的原始消息和此前的经历；无需抄录事件清单。请形成自己的完整判断，在可见正文写下给网页读者的完整回答，其他动作使用本轮提供的工具。";
+const FRESH_TURN_BOUNDARY: &str = "[这一轮的消息看完了] 上面是新进来的消息和之前的经过，不用照抄清单。先分清每条消息是谁发的、有没有 @ 你或在回复谁——群里没 @ 你的话可能是群友互相聊的，拿不准就先用 history.query（op=\"conversation\"）翻一下这个群最近十几条聊天再判断。网页正文写给网页读者看，要回外部渠道或处理消息就调工具。";
 
 /// Exact partitions of the sealed payload. Counts describe rendered messages,
 /// never raw-history sequence numbers. Only the history partition may be
@@ -1106,7 +1106,7 @@ pub fn selectable_events_prompt<'a>(
         return "\n[这一轮的新消息] 没有（不用调 dispose）。\n".into();
     }
     format!(
-        "\n[这一轮收到的消息] 只有下面这些 event_id 属于这一轮（调用 dispose 时只能填这里面的 ID）：{}\n",
+        "\n[这一轮收到的消息] 只有下面这些 event_id 属于这一轮（调 dispose 时只能填这里面的 ID；选进来只是给你过目，不代表对方都在跟你说话）：{}\n",
         ids.join(", ")
     )
 }
@@ -1146,6 +1146,166 @@ pub fn selectable_event_text(
 /// unknown sources keep the plain `[speaker]` header. This is a projection
 /// only: `inbox_event` keeps the untrusted payload verbatim, and an event
 /// that declares no account keeps the plain `[speaker]` header.
+/// Resolve authoritative, verified identity facts (`admin_facts`, channel
+/// `role_grant_ref`, and confirmed/operator `person_claims`) for an inbound
+/// channel speaker. Model-inferred `Candidate` claims are never promoted to
+/// verified badges.
+fn resolve_verified_actor(
+    store: &Store,
+    agent_id: EntityId,
+    envelope: &shenko_types::channel::ChannelEnvelope,
+) -> (bool, Option<String>) {
+    use shenko_types::contacts::{
+        AdminSubjectKind, ClaimSource, PersonClaimKind, PersonClaimState, PlatformAccount,
+    };
+
+    let mut is_verified_admin = envelope.actor.role_grant_ref.is_some();
+    let user_id = envelope.actor.platform_id.trim();
+    if user_id.is_empty() {
+        return (is_verified_admin, None);
+    }
+    let account = PlatformAccount {
+        provider: envelope.provider.clone(),
+        account: envelope.account.clone(),
+        tenant: envelope.tenant.clone().unwrap_or_default(),
+        platform_user_id: user_id.to_owned(),
+    };
+    let acct_key = account.key();
+    if !is_verified_admin
+        && store
+            .admin_fact(agent_id, AdminSubjectKind::PlatformAccount, &acct_key)
+            .ok()
+            .flatten()
+            .is_some_and(|fact| fact.granted)
+    {
+        is_verified_admin = true;
+    }
+    let views = store
+        .person_by_platform_account(agent_id, &account)
+        .unwrap_or_default();
+    let verified_view = views.into_iter().find(|view| {
+        view.claims.iter().any(|claim| {
+            claim.kind == PersonClaimKind::PlatformAccount
+                && claim.claim_key == acct_key
+                && claim.state != PersonClaimState::Rejected
+                && (claim.state == PersonClaimState::Confirmed
+                    || matches!(
+                        claim.provenance.source,
+                        ClaimSource::Operator | ClaimSource::PlatformFact { .. }
+                    ))
+        })
+    });
+    let Some(view) = verified_view else {
+        return (is_verified_admin, None);
+    };
+    if !is_verified_admin && view.admin.as_ref().is_some_and(|fact| fact.granted) {
+        is_verified_admin = true;
+    }
+    let is_verified_profile = |claim: &shenko_types::contacts::PersonClaim| {
+        claim.kind == PersonClaimKind::Profile
+            && claim.state != PersonClaimState::Rejected
+            && (claim.state == PersonClaimState::Confirmed
+                || matches!(
+                    claim.provenance.source,
+                    ClaimSource::Operator
+                        | ClaimSource::HumanStatement { .. }
+                        | ClaimSource::PlatformFact { .. }
+                ))
+    };
+    let display_name = view
+        .claims
+        .iter()
+        .filter(|claim| is_verified_profile(claim) && claim.person_id == view.person_id)
+        .max_by_key(|claim| (claim.commit_seq, claim.revision))
+        .or_else(|| {
+            view.claims
+                .iter()
+                .filter(|claim| is_verified_profile(claim))
+                .max_by_key(|claim| (claim.commit_seq, claim.revision))
+        })
+        .and_then(|claim| claim.payload.get("display_name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let relation = view
+        .claims
+        .iter()
+        .filter(|claim| {
+            claim.kind == PersonClaimKind::Relationship
+                && claim.state != PersonClaimState::Rejected
+                && (claim.state == PersonClaimState::Confirmed
+                    || matches!(
+                        claim.provenance.source,
+                        ClaimSource::Operator | ClaimSource::HumanStatement { .. }
+                    ))
+        })
+        .max_by_key(|claim| (claim.commit_seq, claim.revision))
+        .and_then(|claim| claim.payload.get("relation"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|rel| !rel.is_empty());
+    let person_label = match (display_name, relation) {
+        (Some(name), Some(rel)) => Some(format!("{name}（{rel}）")),
+        (Some(name), None) => Some(name.to_owned()),
+        (None, Some(rel)) => Some(rel.to_owned()),
+        (None, None) => None,
+    };
+    (is_verified_admin, person_label)
+}
+
+/// Resolve the structured original author of a quoted/replied inbound message
+/// through the owning channel plugin's durable reference ledger. Returns `None`
+/// whenever the message carries no structured `reply_to` reference.
+pub fn staged_quoted_author(
+    payload: &serde_json::Value,
+    source: &str,
+    channels: &shenko_types::channel::ChannelRegistry,
+) -> Option<String> {
+    let channel = channels.channel_for_source(source)?;
+    let envelope = channel.classify(source, payload).ok()??;
+    let has_reply_ref = envelope
+        .content
+        .reply_to
+        .as_deref()
+        .is_some_and(|r| !r.trim().is_empty());
+    if !has_reply_ref {
+        return None;
+    }
+    channel
+        .resolve_quoted_author(&envelope)
+        .ok()
+        .flatten()
+        .map(|author| author.trim().to_owned())
+        .filter(|author| !author.is_empty())
+}
+
+/// Render an inbound event using the owning channel plugin enriched with
+/// authoritative verified identity facts from `store` (without mutating the
+/// persisted `InboxEvent` original).
+pub fn staged_message_text_for_agent(
+    store: &Store,
+    agent_id: EntityId,
+    payload: &serde_json::Value,
+    source: &str,
+    channels: &shenko_types::channel::ChannelRegistry,
+) -> String {
+    if let Some(channel) = channels.channel_for_source(source)
+        && let Ok(Some(mut envelope)) = channel.classify(source, payload)
+    {
+        envelope.actor.person_ref = None;
+        let (is_verified_admin, verified_person) =
+            resolve_verified_actor(store, agent_id, &envelope);
+        if is_verified_admin && envelope.actor.role_grant_ref.is_none() {
+            envelope.actor.role_grant_ref = Some("admin-fact".to_owned());
+        }
+        envelope.actor.person_ref = verified_person;
+        if let Ok(text) = channel.staged_text(&envelope) {
+            return text;
+        }
+    }
+    staged_message_text(payload, source, channels)
+}
+
 pub fn staged_message_text(
     payload: &serde_json::Value,
     source: &str,
@@ -1183,12 +1343,11 @@ pub fn staged_message_text(
 }
 
 fn stage_input(state: &SubjectLoopState, event: &InboxEvent) -> Result<SubjectHistoryInput, ShenkoError> {
-    // A deferred channel message may enter a later step after a projector
-    // upgrade. Keep the first exact source original AND its visible text;
-    // missing historical attribution must not be reinterpreted by new code.
-    if event.kind == InboxEventKind::Message
-        && state.channels.channel_for_source(&event.source).is_some()
-        && let Some(staged) = state.store.first_subject_input(state.agent_id, event.event_id)?
+    // A deferred or undisposed input may enter a later step after a projector
+    // upgrade or after `contacts bind` updates verified identity / admin facts.
+    // Reuse the first durable staged projection verbatim for any matching source
+    // delivery so restaging never conflicts with the earlier immutable row.
+    if let Some(staged) = state.store.first_subject_input(state.agent_id, event.event_id)?
         && same_source_delivery(&staged_original(&staged.data)?, event)
     {
         return Ok(SubjectHistoryInput {
@@ -1249,11 +1408,21 @@ fn stage_input(state: &SubjectLoopState, event: &InboxEvent) -> Result<SubjectHi
             let mut text = if attachments_only {
                 format!("[{}]", event.source)
             } else {
-                staged_message_text(&event.payload, &event.source, &state.channels)
+                staged_message_text_for_agent(
+                    &state.store,
+                    state.agent_id,
+                    &event.payload,
+                    &event.source,
+                    &state.channels,
+                )
             };
             if web {
                 text.push_str(&web_attachment_description(&state.store, &event.payload,
                     "（图片；是否传递画面由本轮封存请求的视觉能力与栅格验证决定）")?);
+            } else if let Some(quoted_author) =
+                staged_quoted_author(&event.payload, &event.source, &state.channels)
+            {
+                data["quoted_author"] = serde_json::Value::String(quoted_author);
             }
             data["text"] = serde_json::Value::String(text);
             // Untrusted ingress kinds never acquire system/assistant authority.

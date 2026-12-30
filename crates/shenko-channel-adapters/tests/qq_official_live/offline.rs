@@ -593,7 +593,7 @@ async fn resume_durably_admits_the_first_gap_event_once_and_replies_to_the_right
         let envelope = plugin.classify(QQ_OFFICIAL_SOURCE, &first).unwrap();
         let staged = plugin.staged_text(&envelope);
         assert!(
-            staged.contains("QQ 群「目标测试群」回复目标 audience=qqo-group id=target"),
+            staged.contains("QQ 群「目标测试群」 · 会话 audience=qqo-group id=target"),
             "{staged}"
         );
         // The speaker's OpenID is visible alongside the group OpenID. Copying
@@ -692,10 +692,19 @@ async fn a_mention_says_whether_it_means_the_bot() {
     let person = |id: &str, name: &str, you: bool| json!({"member_openid":id, "username":name, "is_you":you, "scope":"single"});
 
     let other = staged("<@OTHER>", json!([person("OTHER", "拉康", false)]), json!(null));
-    assert!(other.contains("三鲜（群名片 焖子） · @ 了拉康（成员 OTHER），没有 @ 你") && other.ends_with("] @拉康"), "{other}");
+    assert!(
+        other.contains("三鲜（群名片 焖子，ID SPEAKER） · @ 了拉康（ID OTHER），没有 @ 你")
+            && other.ends_with("] @拉康"),
+        "{other}"
+    );
 
-    let own = staged("<@BOT> 在吗", json!([person("BOT", "噗噗", true)]), json!([{"content":"原话"}]));
-    assert!(own.contains(" · @ 了你 ·") && !own.contains("BOT") && own.ends_with("@噗噗 在吗（引用的原话：「原话」）"), "{own}");
+    let own = staged("<@BOT> 在吗", json!([person("BOT", "助手", true)]), json!([{"content":"原话"}]));
+    assert!(
+        own.contains(" · @ 了你 ·")
+            && !own.contains("BOT")
+            && own.ends_with("@助手 在吗（引用的原话，原作者待核对：「原话」）"),
+        "{own}"
+    );
 
     let correction = staged("是别人说的", json!(null), json!([{"content":"甲".repeat(300)}]));
     assert!(correction.chars().take(240).collect::<String>().contains("是别人说的"));
@@ -709,8 +718,49 @@ async fn a_mention_says_whether_it_means_the_bot() {
     let all = staged("开会", json!([{"scope":"all", "is_you":true, "username":"全体成员"}]), json!(null));
     assert!(all.contains("@ 了全体成员 ·"), "{all}");
 
-    // Typing a name is not a mention.
-    assert!(!staged("@噗噗 在吗", json!(null), json!(null)).contains("@ 了"));
+    // Typing a name is not a mention; an unmentioned group message says so explicitly.
+    let plain_group = staged("@助手 在吗", json!(null), json!(null));
+    assert!(!plain_group.contains("@ 了") && plain_group.contains("群里普通发言，没有 @ 你"), "{plain_group}");
+
+    // Quote author resolution via AdapterIngress msg_idx (other member) and outbound ext_info.ref_idx (own account).
+    let ledger = &adapters.ingress()[0];
+    let prior_raw = json!({"t":"GROUP_MESSAGE_CREATE", "d":{"id":"prior-1", "group_openid":"room",
+        "content":"我在准备论文", "author":{"member_openid":"UID_ZHOUMING", "username":"周明"},
+        "message_scene":{"ext":["msg_idx=REFIDX_PEER_1"]}}});
+    let prior_env = plugin.classify(QQ_OFFICIAL_SOURCE, &prior_raw).unwrap();
+    ledger.record(QQ_OFFICIAL_SOURCE, &prior_env, &prior_raw).unwrap();
+    let reply_to_peer = json!({"t":"GROUP_MESSAGE_CREATE", "d":{"id":"reply-peer", "group_openid":"room",
+        "content":"那你现在打算怎么走", "author":{"member_openid":"UID_LINQING", "username":"林青"},
+        "message_scene":{"ext":["ref_msg_idx=REFIDX_PEER_1"]},
+        "msg_elements":[{"content":"我在准备论文"}]}});
+    let reply_peer_staged = plugin.staged_text(&plugin.classify(QQ_OFFICIAL_SOURCE, &reply_to_peer).unwrap());
+    assert!(
+        reply_peer_staged.ends_with("（引用了 周明（ID UID_ZHOUMING） 的原话：「我在准备论文」）"),
+        "{reply_peer_staged}"
+    );
+
+    ledger
+        .record_message_ref(
+            "room",
+            "REFIDX_OWN_1",
+            &shenko_channel_adapters::ingress::MessageRefAuthor {
+                is_own_account: true,
+                platform_id: String::new(),
+                display_name: None,
+                alias: None,
+                short_message_id: Some("out-1".into()),
+            },
+        )
+        .unwrap();
+    let reply_to_own = json!({"t":"GROUP_MESSAGE_CREATE", "d":{"id":"reply-own", "group_openid":"room",
+        "content":"你刚才说的方案很清楚", "author":{"member_openid":"UID_LINQING", "username":"林青"},
+        "message_scene":{"ext":["ref_msg_idx=REFIDX_OWN_1"]},
+        "msg_elements":[{"content":"刚才那个方案分三步"}]}});
+    let reply_own_staged = plugin.staged_text(&plugin.classify(QQ_OFFICIAL_SOURCE, &reply_to_own).unwrap());
+    assert!(
+        reply_own_staged.ends_with("（引用了你之前的原话：「刚才那个方案分三步」）"),
+        "{reply_own_staged}"
+    );
 }
 
 /// One message can quote another and carry a picture; both are optional and
@@ -756,9 +806,15 @@ async fn a_quote_and_a_picture_reach_the_wire() {
         let dispatch = plugin.describe(&room(Some(&short), Some("https://example.com/p.png")), "**看**").unwrap();
         let (sent, (upload, message)) = tokio::join!(plugin.dispatch(&dispatch, "**看**"), async {
             let upload = respond(&http, "POST /v2/groups/room/files", Some((200, r#"{"file_info":"file"}"#))).await;
-            (upload, respond(&http, "POST /v2/groups/room/messages", Some((200, r#"{"id":"out","timestamp":"2026-07-21T10:00:00+08:00"}"#))).await)
+            (upload, respond(&http, "POST /v2/groups/room/messages", Some((200, r#"{"id":"out","timestamp":"2026-07-21T10:00:00+08:00","ext_info":{"ref_idx":"REFIDX_DISPATCHED_1"}}"#))).await)
         });
         assert!(sent.unwrap().accepted);
+        assert!(
+            ledger
+                .lookup_message_ref("room", "REFIDX_DISPATCHED_1")
+                .unwrap()
+                .is_some_and(|author| author.is_own_account)
+        );
         assert_eq!(upload["url"], "https://example.com/p.png");
         assert_eq!((&message["msg_type"], &message["media"]["file_info"], &message["content"], &message["message_reference"]["message_id"]),
             (&json!(7), &json!("file"), &json!("看"), &json!("REFIDX_1")));

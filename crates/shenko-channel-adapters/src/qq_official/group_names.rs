@@ -412,7 +412,7 @@ mod tests {
         // Fallback when group name is unknown keeps the original header shape.
         let without_name = plugin.staged_text(&envelope);
         assert!(
-            without_name.contains("QQ 群回复目标 audience=qqo-group id=A7DE841309BF462D925FC8B0E6974381]"),
+            without_name.contains("QQ 群 · 会话 audience=qqo-group id=A7DE841309BF462D925FC8B0E6974381]"),
             "{without_name}"
         );
 
@@ -420,7 +420,7 @@ mod tests {
         cache.insert("A7DE841309BF462D925FC8B0E6974381", "户外徒步群");
         let with_cached = plugin.staged_text(&envelope);
         assert!(
-            with_cached.contains("QQ 群「户外徒步群」回复目标 audience=qqo-group id=A7DE841309BF462D925FC8B0E6974381]"),
+            with_cached.contains("QQ 群「户外徒步群」 · 会话 audience=qqo-group id=A7DE841309BF462D925FC8B0E6974381]"),
             "{with_cached}"
         );
 
@@ -438,7 +438,7 @@ mod tests {
         envelope.reply_target.as_mut().unwrap().label = labeled_group_name("户外徒步群");
         let from_label = cold_plugin.staged_text(&envelope);
         assert!(
-            from_label.contains("QQ 群「户外徒步群」回复目标 audience=qqo-group id=A7DE841309BF462D925FC8B0E6974381]"),
+            from_label.contains("QQ 群「户外徒步群」 · 会话 audience=qqo-group id=A7DE841309BF462D925FC8B0E6974381]"),
             "{from_label}"
         );
     }

@@ -450,6 +450,7 @@ pub const RETIRED_SEEDS: &[(&str, &str)] = &[
     ("subject.idle", "0.2.0"),
     ("subject.idle", "0.3.0"),
     ("awareness.rest", "0.1.0"),
+    ("awareness.participation", "0.1.0"),
 ];
 
 pub fn is_retired_seed(unit: &CognitionUnit) -> bool {
@@ -468,6 +469,10 @@ pub fn is_retired_seed(unit: &CognitionUnit) -> bool {
         ("subject.idle", "0.2.0") => matches(include_bytes!("../retired-seeds/idle-0.2.0.txt")),
         ("subject.idle", "0.3.0") => matches(include_bytes!("../retired-seeds/idle-0.3.0.txt")),
         ("awareness.rest", "0.1.0") => matches(include_bytes!("../retired-seeds/rest-0.1.0.txt")),
+        ("awareness.participation", "0.1.0") => {
+            matches(include_bytes!("../retired-seeds/participation-0.1.0-spec57-4.txt"))
+                || matches(include_bytes!("../retired-seeds/participation-0.1.0.txt"))
+        }
         // 原有 child-frame 迁移淘汰了已无法执行的文本调用协议。
         _ => true,
     }

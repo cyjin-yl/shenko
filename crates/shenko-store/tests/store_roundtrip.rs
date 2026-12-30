@@ -1879,8 +1879,85 @@ fn pending_inbox_summary_counts_input_beyond_the_selector_page() -> Result<()> {
     };
     assert_eq!(count(&waiting, "napcat"), Some((9, 0)), "{waiting:?}");
     assert_eq!(count(&waiting, "web_ui"), Some((3, 0)), "{waiting:?}");
+
+    // Group messages without mention of bot/all count in `group_unmentioned`,
+    // while @bot / @all / one-to-one messages count in `direct_or_mentioned`.
+    let group_env = |mentions: Vec<&str>| serde_json::json!({
+        "schema_version": 1,
+        "provider": "qq-official",
+        "account": "qq:90001",
+        "transport_identity_domain": "qq_official_gateway_v2",
+        "conversation": "GROUP_1",
+        "message_id": format!("m-{}", EntityId::new()),
+        "received_at": chrono::Utc::now().to_rfc3339(),
+        "actor": { "platform_id": "UID_1", "display_name": "周明", "own_account": false },
+        "content": { "text": "hello", "mentions": mentions },
+        "reply_target": {
+            "kind": "qqo-group",
+            "id": "GROUP_1",
+            "label": "群「测试」",
+            "account": "qq:90001",
+            "conversation": "GROUP_1",
+            "shape": "group"
+        }
+    });
+    for payload in [
+        group_env(vec![]),
+        group_env(vec!["UID_OTHER"]),
+        group_env(vec!["90001"]),
+        group_env(vec!["all"]),
+    ] {
+        let id = EntityId::new();
+        let event = InboxEvent {
+            event_id: id,
+            kind: InboxEventKind::Message,
+            payload,
+            source: "qqofficial".into(),
+            created_at: chrono::Utc::now(),
+        };
+        store.admit_inbox_event(id, agent, "message", "qqofficial", &serde_json::to_value(&event)?)?;
+    }
+    // Feishu app-scoped accounts (`feishu:<app_id>`) use open_ids in mentions:
+    // empty mentions still count as group_unmentioned, while unresolved non-empty
+    // mentions stay in group_mention_unknown instead of claiming either @bot or unmentioned.
+    for mentions in [vec![], vec!["ou_bot_open_id"]] {
+        let id = EntityId::new();
+        let payload = serde_json::json!({
+            "schema_version": 1,
+            "provider": "feishu",
+            "account": "feishu:cli_app_123",
+            "transport_identity_domain": "feishu_im_v1",
+            "conversation": "oc_group_1",
+            "message_id": format!("om-{id}"),
+            "received_at": chrono::Utc::now().to_rfc3339(),
+            "actor": { "platform_id": "ou_sender_1", "display_name": "同事甲", "own_account": false },
+            "content": { "text": "在吗", "mentions": mentions },
+            "reply_target": {
+                "kind": "chat",
+                "id": "oc_group_1",
+                "label": "飞书群",
+                "account": "feishu:cli_app_123",
+                "conversation": "oc_group_1",
+                "shape": "group"
+            }
+        });
+        let event = InboxEvent {
+            event_id: id,
+            kind: InboxEventKind::Message,
+            payload,
+            source: "feishu".into(),
+            created_at: chrono::Utc::now(),
+        };
+        store.admit_inbox_event(id, agent, "message", "feishu", &serde_json::to_value(&event)?)?;
+    }
+    let waiting_after = store.pending_inbox_summary(agent)?;
+    let qq = waiting_after.iter().find(|s| s.source == "qqofficial").expect("qqofficial summary");
+    assert_eq!((qq.fresh, qq.direct_or_mentioned, qq.group_unmentioned, qq.group_mention_unknown, qq.returning), (4, 2, 2, 0, 0));
+    let feishu = waiting_after.iter().find(|s| s.source == "feishu").expect("feishu summary");
+    assert_eq!((feishu.fresh, feishu.direct_or_mentioned, feishu.group_unmentioned, feishu.group_mention_unknown, feishu.returning), (2, 0, 1, 1, 0));
+
     assert_eq!(store.pending_inbox_events(agent, 2)?.len(), 2);
-    assert_eq!(store.pending_inbox_summary(agent)?, waiting);
+    assert_eq!(store.pending_inbox_summary(agent)?, waiting_after);
     Ok(())
 }
 
@@ -8693,5 +8770,74 @@ fn s1_rechecks_the_selected_installation_after_the_unlocked_seal() -> Result<()>
     std::fs::remove_file(slot)?;
     fixture.store.commit_step_and_advance_head(&fixture.step, &fixture.head, fixture.next)?;
     assert_eq!(fixture.store.load_subject(agent)?.0.committed_step_no, 1);
+    Ok(())
+}
+
+#[test]
+fn scan_branch_history_reverse_preserves_pagination_at_branch_boundary() -> Result<()> {
+    use shenko_types::ids::{BranchId, EntityId};
+
+    let (_dir, store, agent) = initialized_subject();
+    let (parent_head, _) = store.load_subject(agent)?;
+
+    // Append 2 qualifying events on the parent branch (seq 0, 1).
+    let parent_ev0 = EntityId::new();
+    let parent_ev1 = EntityId::new();
+    store.append_subject_raw_fact(&parent_head, parent_ev0, "user", &serde_json::json!({"v":1,"text":"parent-0"}))?;
+    store.append_subject_raw_fact(&parent_head, parent_ev1, "user", &serde_json::json!({"v":1,"text":"parent-1"}))?;
+
+    // Fork a child branch and append exactly max_scan (= 2) qualifying events on the child segment (seq 2, 3).
+    let child_branch = BranchId(EntityId::new().0);
+    store.fork_subject_branch(&parent_head, child_branch, "scan-cap boundary fork")?;
+    let (child_head, _) = store.load_subject(agent)?;
+    let child_ev2 = EntityId::new();
+    let child_ev3 = EntityId::new();
+    store.append_subject_raw_fact(&child_head, child_ev2, "user", &serde_json::json!({"v":1,"text":"child-2"}))?;
+    store.append_subject_raw_fact(&child_head, child_ev3, "user", &serde_json::json!({"v":1,"text":"child-3"}))?;
+
+    let branch = EntityId(child_head.branch_id.0);
+    let mut page1_ids = Vec::new();
+    let (scanned1, last1, capped1) = store.scan_branch_history_reverse(
+        branch,
+        i64::MAX,
+        &["user"],
+        2,
+        2,
+        |ev| {
+            page1_ids.push(ev.event_id);
+            Ok(true)
+        },
+    )?;
+    assert_eq!(scanned1, 2);
+    assert_eq!(page1_ids, vec![child_ev3, child_ev2]);
+    assert!(last1.is_some_and(|seq| seq > 0));
+    assert!(
+        capped1,
+        "hitting max_scan on the child segment's lowest seq must report capped=true when ancestor segments remain"
+    );
+
+    // Continuation from last1 - 1 enters the parent segment cleanly.
+    let mut page2_ids = Vec::new();
+    let (scanned2, last2, _) = store.scan_branch_history_reverse(
+        branch,
+        last1.unwrap() - 1,
+        &["user"],
+        2,
+        2,
+        |ev| {
+            page2_ids.push(ev.event_id);
+            Ok(true)
+        },
+    )?;
+    assert_eq!(scanned2, 2);
+    assert_eq!(page2_ids, vec![parent_ev1, parent_ev0]);
+    // Once we pass the oldest qualifying row, pagination terminates cleanly.
+    if let Some(seq) = last2.filter(|seq| *seq > 0) {
+        let (scanned3, _, capped3) =
+            store.scan_branch_history_reverse(branch, seq - 1, &["user"], 2, 2, |_| Ok(true))?;
+        assert_eq!(scanned3, 0);
+        assert!(!capped3);
+    }
+
     Ok(())
 }

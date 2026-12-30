@@ -414,11 +414,45 @@ pub enum ContactsCommand {
     Lookup {
         #[arg(long, conflicts_with_all = ["platform_account", "alias"])]
         person: Option<shenko_types::ids::EntityId>,
-        /// provider:account:tenant:platform_user_id (empty tenant: a::b)
+        /// provider:account:tenant:platform_user_id (empty tenant: a::b; account may contain colons)
         #[arg(long, conflicts_with_all = ["person", "alias"])]
         platform_account: Option<String>,
         #[arg(long, conflicts_with_all = ["person", "platform_account"])]
         alias: Option<String>,
+    },
+    /// Bind a platform account to a confirmed person (and optionally grant
+    /// admin) as an explicit owner-verified fact.
+    Bind {
+        /// Display name for the person profile.
+        #[arg(long)]
+        display_name: String,
+        /// Channel provider id, e.g. `qq-official`, `qq`, `feishu`, `ilink`.
+        #[arg(long)]
+        provider: String,
+        /// Channel account scope, e.g. `qq:1904023836`.
+        #[arg(long)]
+        account: String,
+        /// Optional platform tenant namespace (empty when absent).
+        #[arg(long, default_value = "")]
+        tenant: String,
+        /// Platform's stable user id (e.g. OpenID or QQ number).
+        #[arg(long)]
+        user_id: String,
+        /// Optional confirmed relationship to the owner (e.g. `owner`).
+        #[arg(long)]
+        relation: Option<String>,
+        /// Optional existing person id to attach this account to.
+        #[arg(long)]
+        person_id: Option<shenko_types::ids::EntityId>,
+        /// Also record an explicit admin fact for this person and account.
+        #[arg(long)]
+        grant_admin: bool,
+        /// Human actor recorded on the admin grant (defaults to `operator`).
+        #[arg(long)]
+        granted_by: Option<String>,
+        /// Optional reason recorded on the admin grant.
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 

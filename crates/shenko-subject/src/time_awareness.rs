@@ -81,7 +81,7 @@ pub fn inbox_backlog_text(
         .sum();
     let at = now.format("%H:%M");
     if total == 0 {
-        return format!("[还在等你的消息] 截至 {at}（UTC），没有其他输入在等你。");
+        return format!("[待看的消息] 截至 {at}（UTC），没有其他新消息在排队。");
     }
     let mut sources: Vec<&shenko_store::PendingSourceSummary> = waiting.iter().collect();
     sources.sort_by(|a, b| {
@@ -90,13 +90,37 @@ pub fn inbox_backlog_text(
             .then(a.source.cmp(&b.source))
     });
     let mut text = format!(
-        "[还在等你的消息] 截至 {at}（UTC），还有 {total} 条消息在等你（共 {total} 条，包含这轮可能看到的）："
+        "[待看的消息] 截至 {at}（UTC），共有 {total} 条待处理记录（含这轮选进来的）："
     );
     for source in sources.iter().take(MAX_LISTED_SOURCES) {
-        text.push_str(&format!("\n- {}：交互 {} 条", source.source, source.fresh));
-        if source.returning > 0 {
-            text.push_str(&format!("，推迟后到期或非对话事件 {} 条", source.returning));
+        let (direct_or_mentioned, group_mention_unknown, group_unmentioned) =
+            if source.direct_or_mentioned == 0
+                && source.group_mention_unknown == 0
+                && source.group_unmentioned == 0
+                && source.fresh > 0
+            {
+                (source.fresh, 0, 0)
+            } else {
+                (
+                    source.direct_or_mentioned,
+                    source.group_mention_unknown,
+                    source.group_unmentioned,
+                )
+            };
+        let mut parts = Vec::new();
+        if direct_or_mentioned > 0 {
+            parts.push(format!("私聊或 @ 你的 {direct_or_mentioned} 条"));
         }
+        if group_mention_unknown > 0 {
+            parts.push(format!("群聊含 @ 但对象待核对的 {group_mention_unknown} 条"));
+        }
+        if group_unmentioned > 0 {
+            parts.push(format!("群聊未 @ 你的 {group_unmentioned} 条"));
+        }
+        if source.returning > 0 {
+            parts.push(format!("延后到期或其他事件 {} 条", source.returning));
+        }
+        text.push_str(&format!("\n- {}：{}", source.source, parts.join("，")));
         if let Some(age) = waited(now, &source.oldest_created_at) {
             text.push_str(&format!("；最早一条已等 {age}"));
         }
@@ -111,7 +135,7 @@ pub fn inbox_backlog_text(
             sources.len() - MAX_LISTED_SOURCES
         ));
     }
-    text.push_str("\n每轮只先拿出一部分给你看；没轮到的输入没有被丢弃，也不算已经处理过。");
+    text.push_str("\n每轮只先拿出一部分给你看；没轮到的记录没有被丢弃，也不算已经处理过。群里没 @ 你的消息大多是群友彼此聊天，不一定在等你回复。");
     text
 }
 
@@ -169,30 +193,37 @@ mod tests {
             shenko_store::PendingSourceSummary {
                 source: "napcat".into(),
                 fresh: 3_753,
+                direct_or_mentioned: 153,
+                group_unmentioned: 3_600,
+                group_mention_unknown: 0,
                 returning: 708,
                 oldest_created_at: "2026-12-04 03:18:00".into(),
             },
             shenko_store::PendingSourceSummary {
                 source: "web_ui".into(),
                 fresh: 2,
+                direct_or_mentioned: 2,
+                group_unmentioned: 0,
+                group_mention_unknown: 0,
                 returning: 0,
                 oldest_created_at: "2026-12-05T18:00:00Z".into(),
             },
         ];
         let text = super::inbox_backlog_text(now, &waiting);
-        assert!(text.contains("共 4463 条"), "{text}");
+        assert!(text.contains("共有 4463 条待处理记录"), "{text}");
         assert!(
             text.contains(
-                "napcat：交互 3753 条，推迟后到期或非对话事件 708 条；最早一条已等 约 38 小时"
+                "napcat：私聊或 @ 你的 153 条，群聊未 @ 你的 3600 条，延后到期或其他事件 708 条；最早一条已等 约 38 小时"
             ),
             "{text}"
         );
         assert!(
-            text.contains("web_ui：交互 2 条；最早一条已等 14 分钟"),
+            text.contains("web_ui：私聊或 @ 你的 2 条；最早一条已等 14 分钟"),
             "{text}"
         );
         assert!(text.contains("没有被丢弃"), "{text}");
-        assert!(super::inbox_backlog_text(now, &[]).contains("没有其他输入在等你"));
+        assert!(text.contains("不一定在等你回复"), "{text}");
+        assert!(super::inbox_backlog_text(now, &[]).contains("没有其他新消息在排队"));
     }
 
     #[test]
@@ -200,17 +231,36 @@ mod tests {
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-19T12:00:00Z")
             .unwrap()
             .to_utc();
-        let waiting = [shenko_store::PendingSourceSummary {
-            source: "qqofficial".into(),
-            fresh: 72,
-            returning: 0,
-            oldest_created_at: "2026-12-04 11:59:00".into(),
-        }];
+        let waiting = [
+            shenko_store::PendingSourceSummary {
+                source: "qqofficial".into(),
+                fresh: 72,
+                direct_or_mentioned: 0,
+                group_unmentioned: 72,
+                group_mention_unknown: 0,
+                returning: 0,
+                oldest_created_at: "2026-12-04 11:59:00".into(),
+            },
+            shenko_store::PendingSourceSummary {
+                source: "feishu".into(),
+                fresh: 2,
+                direct_or_mentioned: 0,
+                group_unmentioned: 1,
+                group_mention_unknown: 1,
+                returning: 0,
+                oldest_created_at: "2026-12-19 11:50:00".into(),
+            },
+        ];
         let text = super::inbox_backlog_text(now, &waiting);
         assert!(
-            text.contains("qqofficial：交互 72 条；最早一条已等 约 15 天"),
+            text.contains("qqofficial：群聊未 @ 你的 72 条；最早一条已等 约 15 天"),
             "{text}"
         );
+        assert!(
+            text.contains("feishu：群聊含 @ 但对象待核对的 1 条，群聊未 @ 你的 1 条"),
+            "{text}"
+        );
+        assert!(!text.contains("feishu：私聊或 @ 你的"), "{text}");
         assert!(!text.contains("新 72 条"), "{text}");
     }
 }

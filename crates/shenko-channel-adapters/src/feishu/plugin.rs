@@ -32,7 +32,8 @@ use shenko_types::object::Digest;
 use shenko_types::output::PublicationTarget;
 
 use crate::common::{
-    ChannelHealth, HealthState, PlatformAnswer, ReplyContextCache, staged_message, text_field,
+    BotMentionIdentity, ChannelHealth, HealthState, PlatformAnswer, ReplyContextCache,
+    StagedMessageOptions, staged_message_with_options, text_field,
 };
 
 use super::api::{FeishuApi, FeishuError, ReceiveIdType};
@@ -285,7 +286,15 @@ impl ChannelPlugin for FeishuChannel {
     }
 
     fn staged_text(&self, envelope: &ChannelEnvelope) -> String {
-        staged_message(envelope, None)
+        staged_message_with_options(
+            envelope,
+            &StagedMessageOptions {
+                audience: None,
+                verified_identity: None,
+                quoted_author: None,
+                bot_mention_identity: Some(BotMentionIdentity::Unknown),
+            },
+        )
     }
 
     fn resolve_reply(&self, kind: &str, id: &str) -> Option<PublicationTarget> {
