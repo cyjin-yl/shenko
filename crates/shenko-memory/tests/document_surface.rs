@@ -810,12 +810,15 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
     fixture.publish_change("revise", vec![Fixture::content("家/厨房.md", "# 厨房\n\n锅还在。\n")])?;
     fixture.publish_change("create", vec![Fixture::content("坏页.md", "读不出来的一页")])?;
     let broken = fixture.store.memory_document_at_path(agent, "坏页.md")?.context("the page to break")?;
-    let digest = shenko_types::object::Digest(broken.digest);
-    let lost = fixture.store.cas.verified_object_path(&shenko_types::object::ObjectRef {
-        bytes: fixture.store.cas.object_size(&digest).context("its size")?, digest: digest.clone(), media_type: String::new(),
-        store_namespace: String::new(), locator: String::new(),
-        codec: shenko_types::object::SchemaRef { name: String::new(), major: 1, digest },
-    })?;
+    let bytes_of = |digest: String| -> Result<PathBuf> {
+        let digest = shenko_types::object::Digest(digest);
+        Ok(fixture.store.cas.verified_object_path(&shenko_types::object::ObjectRef {
+            bytes: fixture.store.cas.object_size(&digest).context("its size")?, digest: digest.clone(), media_type: String::new(),
+            store_namespace: String::new(), locator: String::new(),
+            codec: shenko_types::object::SchemaRef { name: String::new(), major: 1, digest },
+        })?)
+    };
+    let lost = bytes_of(broken.digest)?;
     let kept = std::fs::read(&lost)?;
     std::fs::remove_file(&lost)?;
     let mut red = MemoryEntry::new(agent, "杯子换成红的了");
@@ -903,6 +906,14 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
         path: Some(old),
         ..Default::default()
     })?;
+    // While its bytes are missing it waits alone; the others still move.
+    let lost = bytes_of(held.digest)?;
+    let kept = std::fs::read(&lost)?;
+    std::fs::remove_file(&lost)?;
+    fixture.store.insert_memory_entry(&MemoryEntry::new(agent, "别人的事照样搬"))?;
+    let outcome = fixture.documents.write_pages(agent, fixture.branch)?;
+    assert_eq!((outcome.written, outcome.failed), (1, 1));
+    std::fs::write(&lost, kept)?;
     for _ in 0..2 {
         assert_eq!(fixture.documents.write_pages(agent, fixture.branch)?.failed, 0);
         assert!(page(&day.path)?.is_some_and(|text| text.contains("后来自己重写的一大段")));

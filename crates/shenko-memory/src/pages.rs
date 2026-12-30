@@ -71,9 +71,13 @@ fn note(entry: &MemoryEntry) -> String {
 }
 
 /// The bytes of a note on a page, while they are still the ones written here.
+/// The subject may have copied it: a rewritten copy does not hide a plain one.
 fn find_note(text: &str, entry: &MemoryEntry) -> Option<std::ops::Range<usize>> {
     let marker = marker(entry.entry_id);
-    let at = text.find(&marker)?;
+    text.match_indices(&marker).find_map(|(at, _)| note_at(text, entry, at, &marker))
+}
+
+fn note_at(text: &str, entry: &MemoryEntry, at: usize, marker: &str) -> Option<std::ops::Range<usize>> {
     let start = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
     // Any time will do: the machine's time zone may have changed since.
     let time = text[start..at].strip_prefix("## ")?.strip_suffix(' ')?.strip_suffix(&heading_kind(entry))?;
@@ -139,9 +143,19 @@ impl MemoryDocumentStore {
             // The subject rewrote it there: that text moves, not the first one,
             // and it stays when the note itself is replaced or forgotten.
             let mut rewritten = false;
-            if let Some(record) = own_file.filter(|record| record.revision > 1)
-                && let Some(read) = self.read_current(agent_id, &record.path)?
-            {
+            let edited = own_file.filter(|record| record.revision > 1);
+            let read = match edited.map(|record| self.read_current(agent_id, &record.path)).transpose() {
+                Ok(read) => read.flatten(),
+                Err(error) => {
+                    // Its own trouble: the other notes still move.
+                    let reason = format!("{error:#}");
+                    tracing::warn!(entry = %entry.entry_id, reason, "an edited note can't be read and stays where it is");
+                    self.journal(&entry, "failed", held.as_ref(), Some(reason))?;
+                    outcome.failed += 1;
+                    continue;
+                }
+            };
+            if let Some(read) = read {
                 let text = String::from_utf8_lossy(&read.body).into_owned();
                 entry.content = text
                     .strip_prefix("---\n")
@@ -345,7 +359,7 @@ impl MemoryDocumentStore {
         }
         for entry in &work.remove {
             for text in texts.values_mut() {
-                if let Some(range) = find_note(text, entry) {
+                while let Some(range) = find_note(text, entry) {
                     text.replace_range(range, "");
                 }
             }
@@ -466,6 +480,9 @@ mod tests {
         assert!(!without.contains("小明喜欢猫") && find_note(&without, &other).is_some());
         assert!(find_note(&text.replace("喜欢猫", "喜欢狗"), &old).is_none(), "rewritten text belongs to the subject");
         assert!(find_note(&text.replace("## 20", "## 小明 20"), &old).is_none(), "so does a rewritten heading");
+        let copied = format!("{}\n{text}", text.replace("喜欢猫", "喜欢狗"));
+        let range = find_note(&copied, &old).expect("a rewritten copy does not hide the plain one");
+        assert!(range.start > text.len() && copied[range].contains("喜欢猫"));
         assert_eq!(part_path("people/小明.md", 2), "people/小明-2.md");
         assert!(is_blank("a/b.md", "---\ndocument_id: x\n---\n\n# b\n\n"));
     }
