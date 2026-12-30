@@ -21,6 +21,19 @@ shenko context policy enable live-compact
 
 `ingress` 的默认价格、读阈值、携带步数和回读先验来自 `shenko-penro-policy`。`read_hard_cap_tokens` 默认为 12000，最小为预览成本的两倍。非读工具的预览使用 Penro 的 `compute_bash_ingress_threshold` 和 `should_offload_measured_ingress`。重复准备窗口不会给会话重复计租。此路径不调用模型、不发折叠通知，也不提供 `context.fold`。
 
+## 单独启用 Penro Compact
+
+`policy.penro-compact` 与 `policy.live-compact` 共用历史读取合同，分别安装、配置和停用。新节点和升级节点首次安装 Penro 时都保持停用。可用以下命令设置相对费率后启用。
+
+```sh
+shenko context policy config penro-compact '{"preset":"latest","rates":[10,1,50],"trigger_ratio":0.85,"keep_recent_units":2}'
+shenko context policy enable penro-compact
+```
+
+如需优先尝试该策略，将 `compaction_preference` 设为 `["penro-compact"]`。`shenko context policy disable penro-compact` 可撤回实例。三个预设为 `latest`（默认）、`paper-v1`、`experimental`。`rates` 依次为输入、缓存读取、输出价格，缓存读取价须大于零且不超过输入价。`paper-v1` 固定保守系数，其余预设可设正数 `lambda`。`keep_recent_units` 默认 0，表示在最后一轮用户消息及其后续事件之外，不再额外保留更早的可折叠单元。
+
+策略从只读事件生成授权，按整个条目生成摘录，使用原始序号提供回读位置。短 JSON 正文经 [Penro 可逆视图](../shenko-penro-policy/README.md) 展开，`@@json-layout` 等归档元数据不进入摘录。每条摘录默认最多 1200 个 UTF-16 单元，`digest_max_chars` 可设为 256 至 32000。每批最多 8 条。任一条未通过配对、授权或净节省校验时，注册表可尝试后续策略。策略不调用模型，不把内部通知或工具说明添加到请求，也不修改历史或安装权限。
+
 ## 接入约定
 
 - `preview(&IngressInput)` 只计算候选。宿主提供结果原文、经核实的前台退出码、估算函数（可用 `shenko_context_policy::estimate_tokens`）以及不可变归档地址。仅当原文已成功归档且可按该地址回读时，宿主才可替换文本，保留原始错误状态和非文本内容。无候选、写入失败或地址冲突均保留原文。`seq:42` 或 `42` 表示 `history.query` 的原始事件序号。使用 CAS 地址时需由宿主提供对应的 `context_read` 解析服务。

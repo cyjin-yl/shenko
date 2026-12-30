@@ -6,12 +6,16 @@ mod card;
 mod cut;
 pub mod ingress;
 mod ingress_econ;
+mod penro;
 mod plan;
 mod policy;
 pub mod readback;
 
 pub use ingress::{IngressInput, IngressPreview, preview};
 pub use ingress_econ::IngressEconomics;
+pub use penro::{
+    PenroCompactConfig, PenroCompactPlugin, PenroCompactPolicy, POLICY_ID as PENRO_POLICY_ID,
+};
 pub use policy::{LiveCompactConfig, LiveCompactPlugin, LiveCompactPolicy, POLICY_ID};
 pub use readback::{ReadLine, ReadPage, read_page};
 

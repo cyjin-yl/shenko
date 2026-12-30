@@ -1021,17 +1021,21 @@ impl PolicyRegistry {
     ) -> Result<CommittedWindow, CommitError> {
         // Held across the ledger commit so uninstall/replace cannot interleave.
         let state = self.state.lock();
-        let live = state
+        let Some(live) = state
             .installed
             .iter()
-            .any(|i| i.manifest.id == prepared.policy.id && i.epoch == prepared.base.policy_epoch);
-        if !live {
+            .find(|i| i.manifest.id == prepared.policy.id && i.epoch == prepared.base.policy_epoch)
+        else {
             return Err(CommitError::StalePolicy {
                 policy: prepared.policy.id,
                 epoch: prepared.base.policy_epoch,
             });
-        }
-        self.ledger.commit(prepared, history)
+        };
+        let policy = Arc::clone(&live.policy);
+        let window = self.ledger.commit(prepared, history)?;
+        drop(state);
+        policy.on_window_committed(&window);
+        Ok(window)
     }
 }
 

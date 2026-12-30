@@ -1,0 +1,588 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! `penro-compact`：把 `shenko-penro-policy` 的成本决策、最小授权与折叠计划校验
+//! 接到 Shenko 的 `ContextPolicy` 合同上。
+//!
+//! 每次从本轮原始事件生成临时授权。窗口被账本采纳后才核销整批反馈，
+//! 取消、重试和过期候选不改变下一次准备的估算基线。
+
+use crate::card::HEADER;
+use cordis_core::{Context, InjectSpec, Plugin, Service};
+use serde::{Deserialize, Serialize};
+use shenko_context_policy::{
+    Availability, CONTRACT_VERSION, CallStatus, CommittedWindow, ContextInput, ContextPolicy,
+    CostReport, HistoryItem, ItemKind, ModelCaps, PolicyError, PolicyManifest, PolicyRegistry,
+    PreparedWindow, TriggerInput, WindowBase, WindowEntry, estimate_tokens, install_on, units,
+    unresolved_calls,
+};
+use shenko_penro_policy::{
+    DecisionInput, Node, NodeKind, PolicyConfig, PolicyController, ValidatedFold,
+    fold::{FoldChange, FoldGroup, FoldValidationInput, validate_fold_changes},
+    notice::{NoticeOptions, render_fold_notice},
+    presets::{PolicyOptions, Preset},
+    structure_view,
+};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::{Arc, Mutex, PoisonError},
+};
+
+pub const POLICY_ID: &str = "penro-compact";
+
+// 不把整个历史重排为 JSON 树。只对小型工具回执做可逆的结构化预览。
+const VIEW_BYTES: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PenroCompactConfig {
+    /// 触发比例：已用 token 超过窗口的这个比例才准备新窗口。
+    pub trigger_ratio: f32,
+    /// 额外保护最后一个用户轮之前的最近若干个可折叠单元。
+    pub keep_recent_units: usize,
+    /// 未缓存输入、缓存读取、输出的相对价格。
+    pub rates: [f64; 3],
+    pub cache_write_multiplier: f64,
+    pub read_hard_cap_tokens: u64,
+    pub preset: Preset,
+    pub lambda: Option<f64>,
+    pub conservatism: Option<f64>,
+    /// 通知条目低于这个净节省门槛就不展示。
+    pub min_checkpoint_tokens: u64,
+    /// 折叠摘录的字符上限。
+    pub digest_max_chars: usize,
+}
+
+impl Default for PenroCompactConfig {
+    fn default() -> Self {
+        let defaults = PolicyConfig::new(1);
+        Self {
+            trigger_ratio: 0.85,
+            keep_recent_units: 0,
+            rates: defaults.rates,
+            cache_write_multiplier: defaults.cache_write_multiplier,
+            read_hard_cap_tokens: defaults.read_hard_cap_tokens,
+            preset: Preset::default(),
+            lambda: None,
+            conservatism: None,
+            min_checkpoint_tokens: 0,
+            digest_max_chars: 1200,
+        }
+    }
+}
+
+impl PenroCompactConfig {
+    fn policy_config(&self, usable_window: u64) -> PolicyConfig {
+        PolicyConfig {
+            usable_window,
+            rates: self.rates,
+            cache_write_multiplier: self.cache_write_multiplier,
+            read_hard_cap_tokens: self.read_hard_cap_tokens,
+            options: PolicyOptions {
+                preset: self.preset,
+                lambda: self.lambda,
+                conservatism: self.conservatism,
+                ..PolicyOptions::default()
+            },
+            ..PolicyConfig::new(usable_window)
+        }
+    }
+}
+
+// 只有同一策略安装、模型和来源窗口的反馈可以继承。授权本身从不缓存。
+#[derive(Debug, Clone)]
+struct Session {
+    base: WindowBase,
+    last_user: u64,
+    controller: PolicyController,
+}
+
+#[derive(Debug)]
+struct Pending {
+    session: Session,
+    batch: ValidatedFold,
+    positions: Vec<usize>,
+}
+
+#[derive(Debug, Default)]
+struct PenroState {
+    committed: Option<Session>,
+    pending: Option<Pending>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PenroCompactPolicy {
+    config: PenroCompactConfig,
+    state: Arc<Mutex<PenroState>>,
+}
+
+impl PenroCompactPolicy {
+    pub fn config_from_json(value: &serde_json::Value) -> Result<PenroCompactConfig, String> {
+        if !value.is_object() {
+            return Err("penro-compact 配置必须为对象".into());
+        }
+        let config = serde_json::from_value(value.clone()).map_err(|err| err.to_string())?;
+        Ok(Self::new(config)?.config)
+    }
+
+    pub fn new(config: PenroCompactConfig) -> Result<Self, String> {
+        if !(config.trigger_ratio > 0. && config.trigger_ratio <= 1.) {
+            return Err("trigger_ratio 必须在 (0, 1] 内".into());
+        }
+        if !(256..=32_000).contains(&config.digest_max_chars) {
+            return Err("digest_max_chars 必须在 [256, 32000] 内".into());
+        }
+        if config.preset == Preset::PaperV1
+            && (config.lambda.is_some() || config.conservatism.is_some())
+        {
+            return Err("paper-v1 使用固定系数，不接受 lambda 或 conservatism".into());
+        }
+        // 控制器构造会校验价格、倍率、预设与保守系数；窗口大小在准备时才知道。
+        PolicyController::new(config.policy_config(1)).map_err(str::to_owned)?;
+        Ok(Self {
+            config,
+            state: Arc::new(Mutex::new(PenroState::default())),
+        })
+    }
+
+    fn session(&self, input: &ContextInput<'_>, last_user: u64) -> Result<Session, PolicyError> {
+        let config = self.config.policy_config(u64::from(input.caps.max_context));
+        let base = input.base;
+        let previous = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .committed
+            .clone();
+        let controller = if let Some(old) = previous.filter(|old| {
+            old.base.source_window == base.source_window
+                && old.base.model_generation == base.model_generation
+                && old.base.policy_epoch == base.policy_epoch
+        }) {
+            let mut controller = old.controller;
+            controller
+                .update_config(config)
+                .map_err(|e| PolicyError::Other(e.into()))?;
+            if old.last_user != last_user {
+                controller.on_user_turn();
+            }
+            controller
+        } else {
+            PolicyController::new(config).map_err(|e| PolicyError::Other(e.into()))?
+        };
+        Ok(Session {
+            base,
+            last_user,
+            controller,
+        })
+    }
+}
+
+/// 当前 surface：按顺序排列的组、原始序号与工具调用配平标记。
+struct Surface {
+    groups: Vec<FoldGroup>,
+    ranges: Vec<Range<usize>>,
+    surface_seqs: Vec<u64>,
+    balanced_before: Vec<bool>,
+    balanced_after: Vec<bool>,
+}
+
+// 文字没有授权效力，带检查点标记的系统项也不能据此变成可改写的摘要。
+// 任何用户消息（包括穿插在调用与回执之间的消息）都保留原文。
+fn foldable(item: &HistoryItem) -> bool {
+    if !item.readable_in_full || !item.images.is_empty() {
+        return false;
+    }
+    match &item.kind {
+        ItemKind::Assistant { cancelled: false } => true,
+        ItemKind::ToolCall {
+            call_id,
+            tool,
+            status: CallStatus::Executed { ok: true },
+            ..
+        } => {
+            !call_id.is_empty()
+                && call_id.len() + tool.len() <= 1024
+                && crate::ingress::eligible_tool(item).is_some()
+        }
+        ItemKind::ToolResult {
+            status: CallStatus::Executed { ok: true },
+            ..
+        } => item
+            .native_tool
+            .as_ref()
+            .is_none_or(|fact| fact.is_error == Some(false)),
+        _ => false,
+    }
+}
+
+impl Surface {
+    fn build(
+        items: &[HistoryItem],
+        config: &PenroCompactConfig,
+        input: &ContextInput<'_>,
+    ) -> Result<Self, PolicyError> {
+        let mut open = HashMap::new();
+        let mut seen = HashSet::new();
+        let mut balanced_before = Vec::with_capacity(items.len());
+        let mut balanced_after = Vec::with_capacity(items.len());
+        for item in items {
+            input.check_cancelled()?;
+            balanced_before.push(open.is_empty());
+            match &item.kind {
+                ItemKind::ToolCall { call_id, .. } => {
+                    if !seen.insert(call_id) {
+                        return Err(PolicyError::NoReduction);
+                    }
+                    open.insert(call_id, item.native_tool.as_ref().map(|fact| fact.exchange));
+                }
+                ItemKind::ToolResult { call_id, .. } => {
+                    let expected = item.native_tool.as_ref().map(|fact| fact.exchange);
+                    if open.remove(call_id) != Some(expected) {
+                        return Err(PolicyError::NoReduction);
+                    }
+                }
+                _ => {}
+            }
+            balanced_after.push(open.is_empty());
+        }
+        let ranges = units(items);
+        let last_user = items
+            .iter()
+            .rposition(|item| matches!(item.kind, ItemKind::User))
+            .ok_or(PolicyError::NoReduction)?;
+        let mut groups = Vec::with_capacity(ranges.len());
+        for (index, range) in ranges.iter().enumerate() {
+            input.check_cancelled()?;
+            let slice = &items[range.clone()];
+            let kind = if slice.iter().any(|item| matches!(item.kind, ItemKind::User)) {
+                NodeKind::User
+            } else if slice.iter().all(foldable) {
+                NodeKind::Work
+            } else {
+                NodeKind::Other
+            };
+            groups.push(FoldGroup {
+                node: Node {
+                    id: format!("r{index:06}"),
+                    kind,
+                    tokens: slice.iter().map(|item| u64::from(item.tokens)).sum(),
+                    complete: kind == NodeKind::Work
+                        && range.end <= last_user
+                        && balanced_before[range.start]
+                        && balanced_after[range.end - 1],
+                },
+                seqs: slice.iter().map(|item| item.at.seq).collect(),
+                // 通知只用于取得最小授权，不需要复制历史正文。
+                title: String::new(),
+            });
+        }
+        for group in groups
+            .iter_mut()
+            .rev()
+            .filter(|g| g.node.complete)
+            .take(config.keep_recent_units)
+        {
+            group.node.complete = false;
+        }
+        Ok(Self {
+            groups,
+            ranges,
+            surface_seqs: items.iter().map(|item| item.at.seq).collect(),
+            balanced_before,
+            balanced_after,
+        })
+    }
+
+    fn group_index(&self, id: &str) -> Option<usize> {
+        self.groups.iter().position(|group| group.node.id == id)
+    }
+}
+
+// 原始事件仍是回读权威。仅对限长的结构化正文生成可逆视图，
+// 布局元数据及续行编码不充当原始证据。
+fn excerpt(text: &str) -> String {
+    let view = (text.len() <= VIEW_BYTES && text.trim_start().starts_with(['{', '[']))
+        .then(|| structure_view::readable(text).ok())
+        .flatten();
+    let line = view
+        .as_deref()
+        .unwrap_or(text)
+        .lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !s.starts_with("@@") && !matches!(*s, "{" | "[" | "}" | "]"))
+        .unwrap_or_default();
+    match line.char_indices().nth(240) {
+        Some((at, _)) => format!("{}…", &line[..at]),
+        None => line.to_owned(),
+    }
+}
+
+fn digest(
+    input: &ContextInput<'_>,
+    range: Range<usize>,
+    limit: usize,
+) -> Result<String, PolicyError> {
+    let slice = &input.items[range];
+    let from = slice[0].at.seq;
+    let to = slice[slice.len() - 1].at.seq;
+    if to - from != slice.len() as u64 - 1 {
+        return Err(PolicyError::NoReduction);
+    }
+    let mut text = format!(
+        "{HEADER}\n[penro-compact:pointer history.query seq {from}..={to}] 共 {} 条原始事件，可按序号回读。",
+        slice.len()
+    );
+    let mut remaining = limit.saturating_sub(text.encode_utf16().count());
+    for item in slice {
+        input.check_cancelled()?;
+        let seq = item.at.seq;
+        let line = match &item.kind {
+            ItemKind::Assistant { cancelled: false } => {
+                format!("[assistant] #{seq} {}", excerpt(&item.text))
+            }
+            ItemKind::ToolCall { call_id, tool, .. } => {
+                format!("[tool_call] #{seq} {tool:?} id={call_id:?}")
+            }
+            ItemKind::ToolResult { call_id, status } => format!(
+                "[tool_result] #{seq} id={call_id:?} 状态={status:?}\n[tool] {}",
+                excerpt(&item.text)
+            ),
+            _ => return Err(PolicyError::NoReduction),
+        };
+        let Some(left) = remaining.checked_sub(line.encode_utf16().count() + 1) else {
+            break;
+        };
+        remaining = left;
+        text.push('\n');
+        text.push_str(&line);
+    }
+    Ok(text.trim_end().into())
+}
+
+impl ContextPolicy for PenroCompactPolicy {
+    fn manifest(&self) -> PolicyManifest {
+        PolicyManifest {
+            id: POLICY_ID.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            contract: CONTRACT_VERSION,
+            provides: vec!["context.penro-compact".into()],
+            summary: "按 Penro 成本决策折叠已完成的旧工作，保留系统前缀、未完成调用与最近用户轮，折叠计划先整体校验再提交。"
+                .into(),
+            ..PolicyManifest::default()
+        }
+    }
+
+    fn availability(&self, _: &ModelCaps) -> Availability {
+        Availability::Available
+    }
+
+    fn should_compact(&self, trigger: &TriggerInput<'_>) -> bool {
+        // f32 在大窗口上无法区分相邻整数，比较用 f64 精确进行。
+        f64::from(trigger.used_tokens)
+            > f64::from(trigger.caps.max_context) * f64::from(self.config.trigger_ratio)
+    }
+
+    fn prepare(&self, input: &ContextInput<'_>) -> Result<PreparedWindow, PolicyError> {
+        let items = input.items;
+        if items.is_empty() {
+            return Err(PolicyError::NoReduction);
+        }
+        let mut source_tokens = 0u32;
+        let mut previous = None;
+        for item in items {
+            input.check_cancelled()?;
+            if previous.is_some_and(|seq| seq >= item.at.seq) {
+                return Err(PolicyError::NoReduction);
+            }
+            previous = Some(item.at.seq);
+            source_tokens = source_tokens
+                .checked_add(item.tokens)
+                .ok_or(PolicyError::NoReduction)?;
+        }
+        let last_user = items
+            .iter()
+            .rfind(|item| matches!(item.kind, ItemKind::User))
+            .ok_or(PolicyError::NoReduction)?
+            .at
+            .seq;
+        let surface = Surface::build(items, &self.config, input)?;
+        let mut session = self.session(input, last_user)?;
+        let controller = &mut session.controller;
+        let pressure = u64::from(input.used_tokens);
+        let decision = controller
+            .decide(&DecisionInput {
+                nodes: surface.groups.iter().map(|g| g.node.clone()).collect(),
+                latest_tokens: pressure,
+            })
+            .map_err(|e| PolicyError::Other(e.into()))?;
+        let options = NoticeOptions {
+            usable_window: controller.config().usable_window,
+            pressure,
+            min_checkpoint_tokens: self.config.min_checkpoint_tokens,
+            preset: self.config.preset,
+            fidelity_contract: true,
+            ptc_only: false,
+        };
+        // 上游通知提及的交互工具没有安装。只用其有界条目生成内部折叠计划。
+        let grant = render_fold_notice(controller, &decision, &surface.groups, &options, |text| {
+            estimate_tokens(text) as usize
+        })
+        .ok_or(PolicyError::NoReduction)?
+        .grant;
+        input.check_cancelled()?;
+        let mut changes = Vec::with_capacity(grant.entries.len());
+        let mut retained_tokens = Vec::with_capacity(grant.entries.len());
+        for entry in &grant.entries {
+            let first = entry.first().ok_or(PolicyError::NoReduction)?;
+            let last = entry.last().ok_or(PolicyError::NoReduction)?;
+            let start = surface
+                .group_index(&first.id)
+                .ok_or(PolicyError::NoReduction)?;
+            let end = surface
+                .group_index(&last.id)
+                .ok_or(PolicyError::NoReduction)?;
+            let range = surface.ranges[start].start..surface.ranges[end].end;
+            let text = digest(input, range, self.config.digest_max_chars)?;
+            retained_tokens.push(u64::from(estimate_tokens(&text)));
+            changes.push(FoldChange {
+                start_id: first.id.clone(),
+                end_id: (start != end).then(|| last.id.clone()),
+                text: Some(text),
+                override_summary: None,
+                correction: None,
+            });
+        }
+        input.check_cancelled()?;
+        let batch = validate_fold_changes(&FoldValidationInput {
+            preset: self.config.preset,
+            grant,
+            changes,
+            groups: surface.groups,
+            surface_seqs: surface.surface_seqs,
+            balanced_before: surface.balanced_before,
+            balanced_after: surface.balanced_after,
+            outer_seq: input.base.leaf_seq,
+            retained_tokens,
+            todo_updates: Vec::new(),
+        })
+        .map_err(|_| PolicyError::NoReduction)?;
+
+        let verbatim = |item: &HistoryItem| WindowEntry::Verbatim {
+            at: item.at,
+            tokens: item.tokens,
+        };
+        let mut entries = Vec::with_capacity(items.len());
+        let mut positions = Vec::with_capacity(batch.plans.len());
+        let mut cursor = 0;
+        for plan in &batch.plans {
+            input.check_cancelled()?;
+            let from = *plan.seqs.first().ok_or(PolicyError::NoReduction)?;
+            let to = *plan.seqs.last().ok_or(PolicyError::NoReduction)?;
+            let start = items
+                .binary_search_by_key(&from, |item| item.at.seq)
+                .map_err(|_| PolicyError::NoReduction)?;
+            let text = plan.text.clone().ok_or(PolicyError::NoReduction)?;
+            let tokens = estimate_tokens(&text);
+            entries.extend(items[cursor..start].iter().map(verbatim));
+            positions.push(entries.len());
+            entries.push(WindowEntry::Text {
+                from,
+                to,
+                text,
+                tokens,
+            });
+            cursor = start + plan.seqs.len();
+        }
+        entries.extend(items[cursor..].iter().map(verbatim));
+        let window_tokens = entries
+            .iter()
+            .try_fold(0u32, |sum, e| sum.checked_add(e.tokens()))
+            .ok_or(PolicyError::NoReduction)?;
+        if window_tokens >= source_tokens {
+            return Err(PolicyError::NoReduction);
+        }
+        if window_tokens > input.reserved.max_context {
+            return Err(PolicyError::OverBudget {
+                window: window_tokens,
+                limit: input.reserved.max_context,
+            });
+        }
+        let mut carried_calls: Vec<_> = unresolved_calls(items).into_iter().collect();
+        carried_calls.sort_unstable();
+        let cost = CostReport {
+            source_tokens,
+            window_tokens,
+            model_calls: 0,
+            raw_events_covered: items.len() as u64,
+            open_calls: carried_calls.len() as u32,
+            ..CostReport::default()
+        };
+        input.check_cancelled()?;
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending = Some(Pending {
+            session,
+            batch,
+            positions,
+        });
+        Ok(PreparedWindow {
+            base: input.base,
+            policy: self.manifest(),
+            entries,
+            carried_calls,
+            derivatives: vec![],
+            cost,
+        })
+    }
+
+    fn on_window_committed(&self, window: &CommittedWindow) {
+        // 只检查上限为 MAX_FOLD_CHANGES 的派生条目。新候选可能已替换旧候选，
+        // 不确定时放弃学习，不把不同的折叠结果记到同一个控制器上。
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(pending) = state.pending.as_ref() else {
+            return;
+        };
+        if window.base != Some(pending.session.base) || !pending.positions.iter().zip(&pending.batch.plans).all(|(&i, plan)| {
+            matches!(window.entries.get(i), Some(WindowEntry::Text {from,to,text,tokens})
+            if Some(from) == plan.seqs.first() && Some(to) == plan.seqs.last()
+                && Some(text) == plan.text.as_ref() && u64::from(*tokens) == plan.observation.summary_tokens)
+        }) { return; }
+        if let Some(Pending {
+            mut session, batch, ..
+        }) = state.pending.take()
+        {
+            session.controller.on_fold_committed(&batch);
+            session.base.source_window = window.id;
+            state.committed = Some(session);
+        }
+    }
+}
+
+pub struct PenroCompactPlugin;
+
+impl Plugin for PenroCompactPlugin {
+    type Config = PenroCompactConfig;
+    type Input = PenroCompactPolicy;
+    type PrepareError = std::io::Error;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed(POLICY_ID)
+    }
+    fn inject(&self) -> InjectSpec {
+        InjectSpec::none().require(PolicyRegistry::NAME)
+    }
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        PenroCompactPolicy::new(config).map_err(std::io::Error::other)
+    }
+    async fn apply(&self, ctx: Context, input: &Self::Input) -> Result<(), Self::ApplyError> {
+        install_on(&ctx, Arc::new(input.clone()))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "penro_tests.rs"]
+mod tests;

@@ -4,7 +4,7 @@
 
 本文是 [§12.3.1](context-policies.md#spec-12-3-1)–[§12.3.2](context-policies.md#spec-12-3-2)、[§37.7](context-policies.md#spec-37-7)、[§41.8](context-policies.md#spec-41-8) 的实现边界说明，描述**已存在的接口与行为**，不替换、不删减 SPEC 的任何要求。本领域现行合同与 `docs/requirements/requirements.json` 的 R022、R115、R116 与验收项 A44、A45、V1-12、H04、PG01、PV07 仍是行为依据；接口名随实现演进。
 
-涉及的代码单元：`shenko-context-policy`（合同、注册表、窗口账本、贡献注册表）、`shenko-compact-budget`（BudgetCompact 插件）、`shenko-compact-snap`（SnapCompact 插件）、`shenko-compact-rollover`（工作笔记换窗）、`shenko-compact-live`（Live Compact 插件，使用 `shenko-penro-policy` 估价）。策略实现不进入核心；核心只持有可替换合同。
+涉及的代码单元：`shenko-context-policy`（合同、注册表、窗口账本、贡献注册表）、`shenko-compact-budget`（BudgetCompact 插件）、`shenko-compact-snap`（SnapCompact 插件）、`shenko-compact-rollover`（工作笔记换窗）、`shenko-compact-live`（Live Compact 与 Penro Compact 两个独立插件，使用 `shenko-penro-policy` 估价）。策略实现不进入核心；核心只持有可替换合同。
 
 ## 为什么切窗是"换表示"，不是"丢经历"
 
@@ -27,12 +27,17 @@ R116/A45 要求 budget compact 与 snapcompact 都是正式交付的独立插件
 | Snapcompact | `policy.snapcompact` | 已用 token 超过 `image_request_context * trigger_ratio` | `vision`（真实视觉信封） | 中段渲染为 PNG 帧，文字头尾保留 |
 | Notes rollover | `policy.notes-rollover-compact` | 压力阈值或显式换窗请求 | 工作笔记服务 | 保留笔记、未完成调用与近期单元 |
 | Live Compact | `policy.live-compact` | 已用 token 超过 `max_context * trigger_ratio` | 纯文本 | 从已提交历史中选完整工具轮，给出带原始序号的预览或摘录 |
+| Penro Compact | `policy.penro-compact` | 已用 token 超过 `max_context * trigger_ratio` | 纯文本 | 按成本与压力选择已完成的旧工作，逐条核对授权后生成带原始序号的摘录 |
 
-`bin/shenko/src/context_policy.rs` 的 `catalog()` 列出四个内建插件。首次 `reconcile_units` 按表中顺序安装，前三个默认启用，Live Compact 默认停用。升级沿用 Node 已保存的启停状态和有效配置。`context policy list` 中的 `default_enabled` 是首次安装默认值，`installation` 中的 `enabled` 才是本节点记录。
+`bin/shenko/src/context_policy.rs` 的 `catalog()` 列出五个内建插件。首次 `reconcile_units` 按表中顺序安装，前三个默认启用，Live Compact 和 Penro Compact 默认停用。升级沿用 Node 已保存的启停状态和有效配置。`context policy list` 中的 `default_enabled` 是首次安装默认值，`installation` 中的 `enabled` 才是本节点记录。
 
 Live 启用后排在原三项之后。要优先使用它，可通过 `shenko.context-policy` 的 `compaction_preference` 将 `live-compact` 放在首位。注册表按第一个可用策略判断压力，准备时按顺序试选窗口。Live 使用 [Penro 的入站阈值和回读成本](../../crates/shenko-compact-live/README.md)，不生成模型折叠通知，不注册工具，不修改工具权限。停用后已提交的窗口和原始历史仍可读取。
 
 Live 按分支账本里冻结的原生委托合同识别工具种类。历史回读、写入、未完成的调用及不能核实种类的原生工具不生成预览。MCP 纯文本结果的诊断和来源保留在卡片上。`history.query op=read` 的完整 JSON 响应受 480 KiB 上限约束，Live 在选区前检查每条原始事件，无法完整交付的事件保持原样。
+
+Penro Compact 可单独启用。策略用 `PolicyController::decide` 计算一次候选，按 `FoldGrant.entries` 的顺序生成确定性 `context.fold` 计划，在同一份历史上校验整批变更和净节省。通知仅用于内部授权，不进入请求，也不向模型提供交互工具。原文始终可按序号回读。所有用户消息、最后一条用户消息之后的事件、未完成或不配平的工具往返、带图片或不可完整回读的单元均保留。具体参数见[策略说明](../../crates/shenko-compact-live/README.md)。
+
+`PolicyRegistry::commit` 在窗口账本成功追加后释放安装锁，再通知本次安装的策略。`ContextPolicy::on_window_committed` 默认为空，反馈不影响账本。Penro 只在候选来源和派生条目均匹配时调用一次 `on_fold_committed`。反馈保存在当前实例中，重启、替换或切换模型后不复用。估价不作为实际 KV 命中记录。
 
 ### 安装权威只有一处
 

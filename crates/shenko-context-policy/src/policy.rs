@@ -275,6 +275,10 @@ pub trait ContextPolicy: Send + Sync + 'static {
     fn availability(&self, caps: &ModelCaps) -> Availability;
     fn should_compact(&self, trigger: &TriggerInput<'_>) -> bool;
     fn prepare(&self, input: &ContextInput<'_>) -> Result<PreparedWindow, PolicyError>;
+
+    /// 仅在账本成功追加窗口后通知本次安装的策略。注册表不持锁，反馈不得阻塞、
+    /// 执行 I/O 或改变提交结果。候选被替换、拒绝、取消时不会收到反馈。
+    fn on_window_committed(&self, _window: &crate::CommittedWindow) {}
 }
 
 /// Rough token estimate for derived text the policy itself produced: one per
