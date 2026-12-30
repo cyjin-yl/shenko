@@ -237,7 +237,9 @@ The time limit makes room for a successor, so it applies only while the
 committed configuration names another voter. The only voter keeps retrying and
 renews late: a disk that stalls for longer than the window must not end the
 subject. The late renewal still requires the same runtime in the stored
-observation and checks the configuration in its own transaction.
+observation and checks the configuration in its own transaction. While it is
+late, a separate read checks the membership about once per second without the
+installation permit. When it finds another voter, the runtime stops.
 启动选主在安装写许可和写事务之外逐条核对历史 primary 的最大 epoch，
 每读完一条就释放 SQLite 读游标。提议新 primary 前在原写事务中复核完整
 前缀、任期、成员和选票。普通 Node 打开、安装写入和权威保留仍使用原许可。
