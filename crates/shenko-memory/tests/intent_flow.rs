@@ -1,4 +1,5 @@
 //! Intent acceptance → commit → search.
+use shenko_memory::backend::RecallQuery;
 use shenko_memory::{MemoryStore, ProcessOutcome};
 use shenko_store::Store;
 use shenko_types::ids::EntityId;
@@ -59,9 +60,9 @@ fn accepted_intent_commits_and_is_searchable_by_chinese_substring() {
         Some("committed")
     );
 
-    let hits = memory.search("深刻", 10).unwrap();
+    let hits = memory.recall(&RecallQuery::new("深刻")).unwrap();
     assert_eq!(hits.len(), 1);
-    assert!(hits[0].content.contains("深刻"));
+    assert!(hits[0].text.contains("深刻"));
 
     assert!(matches!(
         memory.process_intent(intent.intent_id).unwrap(),
@@ -175,13 +176,13 @@ fn replay_after_reopen_preserves_the_original_memory() {
         memory.process_intent(intent.intent_id).unwrap();
     }
     assert_eq!(reopened.memory_intent_state(intent.intent_id).unwrap().as_deref(), Some("committed"));
-    let matches = memory.search("深刻", 10).unwrap();
+    let matches = memory.recall(&RecallQuery::new("深刻")).unwrap();
     assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0].entry_id, original);
-    assert_eq!(matches[0].content, text);
+    assert_eq!(matches[0].entry.as_ref().map(|entry| entry.entry_id), Some(original));
+    assert_eq!(matches[0].text, text);
 
     assert!(memory.accept_intent_with_content(intent.clone(), Some("改写原始事实".into())).is_err());
-    assert_eq!(memory.search("深刻", 10).unwrap()[0].entry_id, original);
+    assert_eq!(memory.recall(&RecallQuery::new("深刻")).unwrap()[0].entry.as_ref().map(|entry| entry.entry_id), Some(original));
     assert_eq!(reopened.memory_intent_state(intent.intent_id).unwrap().as_deref(), Some("committed"));
 }
 
@@ -207,10 +208,10 @@ fn stale_worker_and_late_failure_cannot_replace_a_committed_memory() {
     assert!(matches!(second.process_intent(intent.intent_id).unwrap(), ProcessOutcome::AlreadyProcessed(_)));
     let _ = store.fail_memory_intent(intent.intent_id, "late stale failure");
     assert_eq!(store.memory_intent_state(intent.intent_id).unwrap().as_deref(), Some("committed"));
-    let found = first.search("深刻", 10).unwrap();
+    let found = first.recall(&RecallQuery::new("深刻")).unwrap();
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].entry_id, original);
-    assert_eq!(found[0].content, text);
+    assert_eq!(found[0].entry.as_ref().map(|entry| entry.entry_id), Some(original));
+    assert_eq!(found[0].text, text);
 }
 
 #[test]
@@ -242,9 +243,9 @@ fn concurrent_equal_admissions_share_one_durable_entry_identity() {
         other => panic!("expected one commit, got {other:?}"),
     };
     assert!(matches!(second.process_intent(request.intent_id).unwrap(), ProcessOutcome::AlreadyProcessed(_)));
-    let facts = first.search("深刻", 10).unwrap();
+    let facts = first.recall(&RecallQuery::new("深刻")).unwrap();
     assert_eq!(facts.len(), 1);
-    assert_eq!(facts[0].entry_id, first_id);
+    assert_eq!(facts[0].entry.as_ref().map(|entry| entry.entry_id), Some(first_id));
 }
 
 /// semantic forget: the durable intent settles the target entry
@@ -266,7 +267,7 @@ fn forget_hides_from_search_but_keeps_original_text_after_reopen() {
         ProcessOutcome::Committed(entry) => entry.entry_id,
         other => panic!("expected save commit, got {other:?}"),
     };
-    assert_eq!(memory.search("深刻", 10).unwrap().len(), 1);
+    assert_eq!(memory.recall(&RecallQuery::new("深刻")).unwrap().len(), 1);
 
     // A Forget intent names the entry it retires as its durable binding.
     let forget = intent(MemoryIntentKind::Forget);
@@ -288,7 +289,7 @@ fn forget_hides_from_search_but_keeps_original_text_after_reopen() {
     );
 
     // Default recall no longer surfaces it; the original text is still there.
-    assert!(memory.search("深刻", 10).unwrap().is_empty());
+    assert!(memory.recall(&RecallQuery::new("深刻")).unwrap().is_empty());
     assert!(memory.list(10).unwrap().is_empty());
     let kept = memory.read(entry_id).unwrap().expect("forgotten entry stays durable");
     assert_eq!(kept.content, text);
@@ -307,7 +308,7 @@ fn forget_hides_from_search_but_keeps_original_text_after_reopen() {
         memory.process_intent(forget.intent_id).unwrap(),
         ProcessOutcome::AlreadyProcessed(_)
     ));
-    assert!(memory.search("深刻", 10).unwrap().is_empty());
+    assert!(memory.recall(&RecallQuery::new("深刻")).unwrap().is_empty());
     let kept = memory.read(entry_id).unwrap().expect("forgotten entry survives reopen");
     assert_eq!(kept.content, text);
     assert!(kept.deleted);
@@ -356,7 +357,7 @@ fn forget_of_missing_or_foreign_entry_stays_unsettled() {
 
     let kept = memory.read(kept_id).unwrap().expect("untouched entry");
     assert!(!kept.deleted);
-    assert_eq!(memory.search("深刻", 10).unwrap().len(), 1);
+    assert_eq!(memory.recall(&RecallQuery::new("深刻")).unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(
         std::env::temp_dir().join(format!("shenko-intent-{}-forget-missing", std::process::id())),
     );
@@ -404,7 +405,7 @@ fn terminal_forget_replay_with_a_different_target_is_refused() {
     ));
     let kept_b = memory.read(entry_b).unwrap().expect("untargeted entry");
     assert!(!kept_b.deleted);
-    assert_eq!(memory.search("仍被保留", 10).unwrap().len(), 1);
+    assert_eq!(memory.recall(&RecallQuery::new("仍被保留")).unwrap().len(), 1);
 
     // Failed terminal: the same rule holds; the durable binding wins over
     // the terminal status.

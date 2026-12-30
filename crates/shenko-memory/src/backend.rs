@@ -17,7 +17,6 @@ use shenko_store::{MemoryCommitOutcome, MemoryEntry, Store};
 use shenko_types::ids::EntityId;
 use shenko_types::object::ObjectRef;
 
-use crate::excerpt::MatchExcerpt;
 use crate::memory_store::{AcceptedRef, MemoryStore, ProcessOutcome};
 
 /// A memory request, as a caller states it. This is the full request
@@ -145,12 +144,19 @@ impl RecallQuery {
     }
 }
 
-/// One recall hit: the entry plus the match-centred excerpt that proves where
-/// the match actually is in the original text.
+/// One recall hit: the passage as it stands in memory, and the note it was
+/// written as.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryHit {
-    pub entry: MemoryEntry,
-    pub excerpt: Option<MatchExcerpt>,
+    /// Path below `/memory`. `None` while the note waits for its page.
+    pub page: Option<String>,
+    /// The heading above the passage. Empty for a note without a page.
+    pub heading: String,
+    pub text: String,
+    /// The words of the query that are in it, the rarest first.
+    pub matched: Vec<String>,
+    /// `None` for a passage the subject wrote on the page itself.
+    pub entry: Option<MemoryEntry>,
     pub supersession: MemorySupersessionStatus,
     /// Default revision projection for a fact whose family has older
     /// retained revisions. `None` means this fact has one revision.
@@ -244,7 +250,7 @@ pub trait MemoryBackend: Send + Sync {
     /// and gains a tombstone; nothing physically disappears.
     fn forget(&self, request: &MemoryRequest) -> Result<ForgetOutcome, anyhow::Error>;
 
-    /// Search memory with match-centred excerpts.
+    /// The passages of memory that fit the query best.
     fn recall(&self, query: &RecallQuery) -> Result<Vec<MemoryHit>, anyhow::Error>;
 
     /// Read one entry by id, including retired rows.

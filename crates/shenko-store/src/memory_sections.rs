@@ -1,0 +1,363 @@
+//! Finding a passage in the subject's memory.
+//!
+//! What is searched is the current pages, cut at their headings, and the notes
+//! that are not on a page yet. The index lives in memory only. It is built from
+//! the committed pages on the first search, and a page is read again when its
+//! digest changes, so it can neither go stale nor need a repair.
+use std::collections::{HashMap, HashSet};
+
+use shenko_types::{error::ShenkoError, ids::EntityId, object::Digest};
+
+use crate::{MemoryEntry, MemoryQueryFilter, Store};
+
+/// A longer passage without a heading of its own is cut at a blank line.
+const SECTION_CHARS: usize = 2_000;
+/// Distinct word pairs of a query that count; a pasted article has more.
+const QUERY_GRAMS: usize = 96;
+/// A word in the page name or the heading says more than one in the text.
+const NAME_WEIGHT: f32 = 2.0;
+
+/// One passage of a page, or a note that has no page yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemorySection {
+    /// Path below `/memory`. `None` while the note waits for its page.
+    pub page: Option<String>,
+    /// The heading above the passage, or the page title. Empty for a note.
+    pub heading: String,
+    pub text: String,
+    /// The note this passage was written as.
+    pub entry_id: Option<EntityId>,
+}
+
+/// A passage that was found, best first.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MemorySectionHit {
+    pub section: MemorySection,
+    /// About 1 for one word in common that no other passage has.
+    pub score: f32,
+    /// The words of the query that are in it, the rarest first.
+    pub matched: Vec<String>,
+}
+
+struct Indexed {
+    section: MemorySection,
+    /// Weighted count of every word and word pair, sorted by word.
+    grams: Vec<(u32, f32)>,
+    length: f32,
+}
+
+#[derive(Default)]
+struct AgentSections {
+    /// Page path and digest, with its passages.
+    pages: HashMap<EntityId, (String, String, Vec<Indexed>)>,
+    /// Notes that are not on a page yet.
+    waiting: HashMap<EntityId, Indexed>,
+}
+
+#[derive(Default)]
+pub(crate) struct SectionIndex {
+    agents: HashMap<EntityId, AgentSections>,
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c, '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}'
+        | '\u{20000}'..='\u{3ffff}')
+}
+
+/// Calls `found` with every word: a Latin word or number as a whole, a run of
+/// Chinese as its pairs of characters. `single` adds the characters one by one,
+/// for a query of one character.
+fn words(text: &str, single: bool, mut found: impl FnMut(&str, bool)) {
+    let lower = text.to_lowercase();
+    let mut run: Option<(usize, bool)> = None;
+    let mut close = |start: usize, end: usize, cjk: bool| {
+        let word = &lower[start..end];
+        if !cjk {
+            return found(word, true);
+        }
+        let ends: Vec<usize> = word.char_indices().map(|(at, c)| at + c.len_utf8()).collect();
+        let mut from = 0;
+        for (index, end) in ends.iter().enumerate() {
+            if let Some(next) = ends.get(index + 1) {
+                found(&word[from..*next], true);
+            }
+            if single || ends.len() == 1 {
+                found(&word[from..*end], ends.len() == 1);
+            }
+            from = *end;
+        }
+    };
+    for (at, c) in lower.char_indices() {
+        let kind = if is_cjk(c) { Some(true) } else if c.is_alphanumeric() || c == '_' { Some(false) } else { None };
+        if let Some((start, cjk)) = run
+            && kind != Some(cjk)
+        {
+            close(start, at, cjk);
+            run = None;
+        }
+        if let (None, Some(cjk)) = (run, kind) {
+            run = Some((at, cjk));
+        }
+    }
+    if let Some((start, cjk)) = run {
+        close(start, lower.len(), cjk);
+    }
+}
+
+fn gram(word: &str) -> u32 {
+    // FNV-1a. Two words that share a number only cost a wrong rank.
+    word.bytes().fold(0x811c_9dc5, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193))
+}
+
+impl Indexed {
+    fn new(section: MemorySection) -> Self {
+        let mut counts: HashMap<u32, f32> = HashMap::new();
+        let mut length = 0.0;
+        let page = section.page.as_deref().unwrap_or_default().trim_end_matches(".md");
+        for (text, weight) in [(page, NAME_WEIGHT), (section.heading.as_str(), NAME_WEIGHT), (section.text.as_str(), 1.0)] {
+            words(text, true, |word, counted| {
+                *counts.entry(gram(word)).or_default() += weight;
+                length += f32::from(u8::from(counted));
+            });
+        }
+        let mut grams: Vec<(u32, f32)> = counts.into_iter().collect();
+        grams.sort_unstable_by_key(|(gram, _)| *gram);
+        Self { section, grams, length }
+    }
+
+    fn count(&self, gram: u32) -> f32 {
+        self.grams.binary_search_by_key(&gram, |(gram, _)| *gram).map_or(0.0, |at| self.grams[at].1)
+    }
+
+    fn holds(&self, phrase: &str) -> bool {
+        self.section.text.to_lowercase().contains(phrase) || self.section.heading.to_lowercase().contains(phrase)
+    }
+}
+
+/// The note id that a heading carries out of sight.
+fn heading_entry(line: &str) -> Option<EntityId> {
+    line.rsplit_once("<!-- ")?.1.strip_suffix(" -->")?.parse().ok()
+}
+
+/// Cut a page at its first and second level headings.
+fn split_page(path: &str, text: &str) -> Vec<MemorySection> {
+    let body = text.strip_prefix("---\n").and_then(|rest| rest.split_once("\n---\n")).map_or(text, |(_, body)| body);
+    let mut sections = Vec::new();
+    let mut heading = (String::new(), None);
+    let mut passage = String::new();
+    let mut fenced = false;
+    let mut close = |heading: &(String, Option<EntityId>), passage: &mut String| {
+        let text = passage.trim();
+        if !text.is_empty() {
+            sections.push(MemorySection {
+                page: Some(path.to_owned()),
+                heading: heading.0.clone(),
+                text: text.to_owned(),
+                entry_id: heading.1,
+            });
+        }
+        passage.clear();
+    };
+    for line in body.lines() {
+        fenced ^= line.trim_start().starts_with("```");
+        let title = line.strip_prefix("## ").or_else(|| line.strip_prefix("# ")).filter(|_| !fenced);
+        if let Some(title) = title {
+            close(&heading, &mut passage);
+            heading = (title.split("<!--").next().unwrap_or(title).trim().to_owned(), heading_entry(line));
+            continue;
+        }
+        if line.trim().is_empty() && passage.chars().count() > SECTION_CHARS {
+            close(&heading, &mut passage);
+        }
+        passage.push_str(line);
+        passage.push('\n');
+    }
+    close(&heading, &mut passage);
+    sections
+}
+
+/// The phrases a query puts in quotes, in lower case.
+fn quoted(query: &str) -> Vec<String> {
+    let mut phrases = Vec::new();
+    for (open, close) in [('「', '」'), ('『', '』'), ('“', '”'), ('"', '"')] {
+        let mut rest = query;
+        while let Some((_, tail)) = rest.split_once(open)
+            && let Some((phrase, after)) = tail.split_once(close)
+        {
+            if (2..=32).contains(&phrase.trim().chars().count()) {
+                phrases.push(phrase.trim().to_lowercase());
+            }
+            rest = after;
+        }
+    }
+    phrases
+}
+
+fn rank(sections: &[&Indexed], query: &str) -> Vec<(f32, usize, Vec<String>)> {
+    let mut asked: Vec<(String, u32)> = Vec::new();
+    let mut seen = HashSet::new();
+    words(query, false, |word, _| {
+        let gram = gram(word);
+        if asked.len() < QUERY_GRAMS && seen.insert(gram) {
+            asked.push((word.to_owned(), gram));
+        }
+    });
+    let phrases = quoted(query);
+    let literal = !phrases.is_empty() && sections.iter().any(|one| phrases.iter().all(|phrase| one.holds(phrase)));
+
+    let total = sections.len() as f32;
+    let average = sections.iter().map(|one| one.length).sum::<f32>() / total.max(1.0);
+    let mut scores = vec![(0.0_f32, Vec::new()); sections.len()];
+    let mut weights = Vec::with_capacity(asked.len());
+    for (which, (_, gram)) in asked.iter().enumerate() {
+        let counts: Vec<f32> = sections.iter().map(|one| one.count(*gram)).collect();
+        let having = counts.iter().filter(|count| **count > 0.0).count() as f32;
+        // BM25, with a word that is everywhere counting for almost nothing.
+        let rarity = ((total - having + 0.5) / (having + 0.5) + 1.0).ln() / (total + 1.0).ln();
+        weights.push(rarity);
+        for ((count, one), score) in counts.iter().zip(sections).zip(&mut scores) {
+            if *count > 0.0 {
+                let room = 1.2 * (0.25 + 0.75 * one.length / average.max(1.0));
+                score.0 += rarity * count * 2.2 / (count + room);
+                score.1.push(which);
+            }
+        }
+    }
+    let mut ranked: Vec<(f32, usize, Vec<String>)> = scores
+        .into_iter()
+        .enumerate()
+        .filter(|(at, (score, _))| *score > 0.0 && (!literal || phrases.iter().all(|phrase| sections[*at].holds(phrase))))
+        .map(|(at, (score, mut matched))| {
+            matched.sort_by(|a, b| weights[*b].total_cmp(&weights[*a]));
+            (score, at, matched.into_iter().map(|which| asked[which].0.clone()).collect())
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+    ranked
+}
+
+impl Store {
+    /// The passages of a subject's memory that fit `query` best. The filter
+    /// applies before the limit; a passage that is no note has no kind and no
+    /// scope, so it is left out when one is asked for. `include_retired` adds
+    /// the notes that were replaced or forgotten.
+    pub fn search_memory_sections(
+        &self,
+        agent_id: EntityId,
+        query: &str,
+        filter: &MemoryQueryFilter<'_>,
+        limit: usize,
+    ) -> Result<Vec<MemorySectionHit>, ShenkoError> {
+        let mut index = self.section_index.lock();
+        let hidden = self.refresh_sections(index.agents.entry(agent_id).or_default(), agent_id)?;
+        let known = index.agents.entry(agent_id).or_default();
+        let retired: Vec<Indexed> = if filter.include_retired {
+            self.query_memory(None, &MemoryQueryFilter { agent_id: Some(agent_id), ..*filter }, i64::MAX as usize)?
+                .iter()
+                .filter(|entry| entry.deleted || entry.superseded_by.is_some())
+                .map(note_section)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut sections: Vec<&Indexed> = known.pages.values().flat_map(|(_, _, sections)| sections).collect();
+        sections.retain(|one| one.section.entry_id.is_none_or(|id| !hidden.contains(&id)));
+        sections.extend(known.waiting.values());
+        sections.extend(&retired);
+
+        let filtered = !filter.knowledge_kinds.is_empty() || !filter.scopes.is_empty();
+        let mut hits = Vec::new();
+        for (score, at, matched) in rank(&sections, query) {
+            if hits.len() == limit {
+                break;
+            }
+            let section = &sections[at].section;
+            if filtered {
+                let entry = section.entry_id.map(|id| self.memory_entry(id)).transpose()?.flatten();
+                let wanted = |list: &[String], value: &str| list.is_empty() || list.iter().any(|one| one == value);
+                if !entry.is_some_and(|entry| {
+                    wanted(filter.knowledge_kinds, &entry.kind) && wanted(filter.scopes, &entry.scope)
+                }) {
+                    continue;
+                }
+            }
+            hits.push(MemorySectionHit { section: section.clone(), score, matched });
+        }
+        Ok(hits)
+    }
+
+    /// Bring the index in line with the ledger. Returns the notes that a page
+    /// still shows although they were replaced or forgotten since.
+    fn refresh_sections(&self, known: &mut AgentSections, agent_id: EntityId) -> Result<HashSet<EntityId>, ShenkoError> {
+        let documents = self.memory_documents(agent_id, false)?;
+        let current: HashSet<EntityId> = documents.iter().map(|document| document.document_id).collect();
+        known.pages.retain(|id, _| current.contains(id));
+        for document in documents {
+            if known.pages.get(&document.document_id)
+                .is_some_and(|(path, digest, _)| *path == document.path && *digest == document.digest)
+            {
+                continue;
+            }
+            // One page that can't be read must not take the others with it.
+            let bytes = match self.cas.read_object(&Digest(document.digest.clone())) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    tracing::warn!(page = %document.path, %error, "a memory page is missing from the search");
+                    known.pages.remove(&document.document_id);
+                    continue;
+                }
+            };
+            let sections =
+                split_page(&document.path, &String::from_utf8_lossy(&bytes)).into_iter().map(Indexed::new).collect();
+            known.pages.insert(document.document_id, (document.path, document.digest, sections));
+        }
+        let mut hidden = HashSet::new();
+        let mut waiting = HashSet::new();
+        for entry in self.entries_off_their_page(agent_id, None, 4096)? {
+            if entry.deleted || entry.superseded_by.is_some() {
+                hidden.insert(entry.entry_id);
+            } else {
+                waiting.insert(entry.entry_id);
+                known.waiting.entry(entry.entry_id).or_insert_with(|| note_section(&entry));
+            }
+        }
+        known.waiting.retain(|id, _| waiting.contains(id));
+        Ok(hidden)
+    }
+}
+
+fn note_section(entry: &MemoryEntry) -> Indexed {
+    let text = match &entry.applicability {
+        Some(applicability) => format!("{}\n\n适用：{applicability}", entry.content),
+        None => entry.content.clone(),
+    };
+    Indexed::new(MemorySection { page: None, heading: String::new(), text, entry_id: Some(entry.entry_id) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_page_is_cut_at_its_headings_and_searched_by_word_pairs() {
+        let id = EntityId::new();
+        let page = format!(
+            "---\ndocument_id: x\n---\n\n# 小明\n\n第一次见面在群里。\n\n## 2026-12-30 10:00 <!-- {id} -->\n\n他养了一只橘猫，叫年糕。\n\n```\n# 不是标题\n```\n\n## 工作\n\n在做 shenko 的浏览器插件。\n"
+        );
+        let sections = split_page("people/小明.md", &page);
+        assert_eq!(sections.iter().map(|one| one.heading.as_str()).collect::<Vec<_>>(), ["小明", "2026-12-30 10:00", "工作"]);
+        assert_eq!(sections[1].entry_id, Some(id));
+        assert!(sections[1].text.contains("# 不是标题"));
+
+        let indexed: Vec<Indexed> = sections.into_iter().map(Indexed::new).collect();
+        let all: Vec<&Indexed> = indexed.iter().collect();
+        let best = |query: &str| rank(&all, query).first().map(|(_, at, matched)| (*at, matched[0].clone()));
+        assert_eq!(best("他家那只橘猫叫什么来着").map(|(at, _)| at), Some(1));
+        assert_eq!(best("猫"), Some((1, "猫".into())));
+        assert_eq!(best("SHENKO 插件").map(|(at, _)| at), Some(2));
+        assert_eq!(best("量子纠缠"), None);
+        // Quotes ask for these exact words, when something has them.
+        assert_eq!(rank(&all, "小明说的「橘猫，叫年糕」").len(), 1);
+        assert!(rank(&all, "小明说的「没人说过」").len() > 1);
+    }
+}

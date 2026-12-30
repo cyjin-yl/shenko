@@ -75,6 +75,8 @@ pub struct Store {
     pub(crate) snapshot_reader: Mutex<Option<Connection>>,
     /// Reasoning found in past answers, shared with the read views of this store.
     pub(crate) reasoning_memo: Arc<Mutex<crate::known_reasoning::ReasoningMemo>>,
+    /// The searchable passages of memory, shared with the read views.
+    pub(crate) section_index: Arc<Mutex<crate::memory_sections::SectionIndex>>,
     /// Set on a read view: the ledger that takes local rows found by its reads.
     pub(crate) writer: Option<std::sync::Weak<Ledger>>,
     pub(crate) fork_bounds: Mutex<std::collections::HashMap<EntityId, crate::subject_branches::ForkBounds>>,
@@ -287,6 +289,7 @@ impl Store {
             snapshot_reader: Mutex::new(None),
             writer: None,
             reasoning_memo: Arc::default(),
+            section_index: Arc::default(),
             fork_bounds: Mutex::new(Default::default()),
         };
         // Explicit migration of the sealed publication targets. It never
@@ -328,6 +331,7 @@ impl Store {
             db_path: self.db_path.clone(),
             snapshot_reader: Mutex::new(None),
             reasoning_memo: Arc::clone(&self.reasoning_memo),
+            section_index: Arc::clone(&self.section_index),
             fork_bounds: Mutex::new(Default::default()),
         }))
     }

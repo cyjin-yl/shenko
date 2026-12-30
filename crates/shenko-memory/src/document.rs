@@ -49,7 +49,6 @@ use shenko_types::error::ShenkoError;
 use shenko_types::ids::EntityId;
 use shenko_types::object::Digest;
 
-use crate::excerpt::excerpt_for;
 use crate::knowledge::{DocumentTreeChange, GitKnowledgeStore};
 use crate::pinned::PinnedParent;
 
@@ -118,13 +117,6 @@ pub struct MemoryDocumentChangeRequest {
 pub struct MemoryDocumentRead {
     pub record: MemoryDocumentRecord,
     pub body: Vec<u8>,
-}
-
-/// A search hit over the current document surface.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MemoryDocumentHit {
-    pub record: MemoryDocumentRecord,
-    pub excerpt: crate::excerpt::MatchExcerpt,
 }
 
 /// What one publish call did. Nothing here implies a commit that did not
@@ -1270,57 +1262,6 @@ impl MemoryDocumentStore {
     /// Every current document of one subject.
     pub fn list(&self, agent_id: EntityId, include_retired: bool) -> Result<Vec<MemoryDocumentRecord>> {
         Ok(self.store.memory_documents(agent_id, include_retired)?)
-    }
-
-    /// Chinese-capable full-text search over the current documents, with a
-    /// match-centred excerpt read from the committed bytes.
-    pub fn search(
-        &self,
-        agent_id: EntityId,
-        query: &str,
-        limit: usize,
-        including_retired: bool,
-    ) -> Result<Vec<MemoryDocumentHit>> {
-        let hits = self
-            .store
-            .search_memory_documents(agent_id, query, limit, including_retired)?;
-        let mut results = Vec::with_capacity(hits.len());
-        for hit in hits {
-            // The hit's own version, not whichever row is current when the
-            // bytes are read: a revision that lands mid-search must not pair
-            // the old text with the new version's metadata.
-            let record = self
-                .store
-                .memory_document_revision(hit.document_id, hit.revision)?
-                .ok_or_else(|| anyhow!("indexed document has no published version"))?;
-            let bytes = self
-                .store
-                .cas
-                .read_object(&Digest(hit.digest.clone()))
-                .context("read indexed document bytes")?;
-            let text = String::from_utf8_lossy(&bytes);
-            results.push(MemoryDocumentHit {
-                record: MemoryDocumentRecord {
-                    document_id: record.document_id,
-                    agent_id,
-                    path: record.path,
-                    revision: record.revision,
-                    digest: record.digest,
-                    head_commit: record.head_commit,
-                    retired: hit.retired,
-                    created_at_ms: record.created_at_ms,
-                    updated_at_ms: record.created_at_ms,
-                },
-                excerpt: excerpt_for(&text, query),
-            });
-        }
-        Ok(results)
-    }
-
-    /// Rebuild the search index from the committed versions. A lost index
-    /// costs search, never a document.
-    pub fn rebuild_index(&self) -> Result<usize> {
-        Ok(self.store.rebuild_memory_document_index()?)
     }
 
     /// The page that holds an entry, for reading it back by its old id.

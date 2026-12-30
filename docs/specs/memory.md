@@ -17,7 +17,7 @@
 
 ## 1. 职责边界
 
-记忆层负责：请求的持久接纳（intent）、提交为可检索记忆条目（entry）、检索（中文子串/FTS + 以匹配为中心的预览）、语义遗忘（tombstone）、真实取代（supersession）、写到记忆页（[决定 0016](../decisions/0016-memory-pages-2026-12-30.md)）与二进制对象指针（[§10.5](memory.md#spec-10-5)）。SQLite 台账 + CAS 是真相；条目是不改的原始记录，主体读到的当前记忆是[页](#document-first-memory-20261214)。
+记忆层负责：请求的持久接纳（intent）、提交为可检索记忆条目（entry）、按段查找（[怎样查](#memory-search-20261230)）、语义遗忘（tombstone）、真实取代（supersession）、写到记忆页（[决定 0016](../decisions/0016-memory-pages-2026-12-30.md)）与二进制对象指针（[§10.5](memory.md#spec-10-5)）。SQLite 台账 + CAS 是真相；条目是不改的原始记录，主体读到的当前记忆是[页](#document-first-memory-20261214)。
 
 不负责：原始会话存储（raw session，Ledger/ArchLedger）、受众过滤（[§6](subject-runtime.md#spec-6)/R104：无 audience ACL）、研究 worker 的 bank/intervention（ArchResearch 在同一合同接口上扩展）。
 
@@ -39,7 +39,7 @@ CAS 定位符跨节点比较使用内容寻址尾段（`<ab>/<cd>/<64hex>`，`po
 - **reflect**：knowledge_kind 默认 "reflection"，必带来源（sources）。
 - **correct**：新 entry 的 `supersedes` 指向旧 entry；旧 entry 保留原文、`superseded_by` 回填、`record_revision`+1。拒绝取代已删除/已取代/不存在的条目。`base_revision` 不匹配 → `conflicted` 持久行 + commit_log，两侧证据都保留。
 - **forget**：绑定目标 entry；提交时 tombstone 标记。原文通过 `read` 永远可读；`search/list/recall` 默认不返回（`*_including_retired` 返回并带状态）。
-- **recall**：agent、knowledge_kinds、scopes 与 retirement 条件必须在 SQL 排序和 LIMIT 之前应用；limit 限制匹配集合，不能先全局取若干条再过滤造成假空结果。`include_retired=true` 同时包含 forgotten 和 superseded，保留各自状态。无 audience ACL（[§6](subject-runtime.md#spec-6)/R104）。预览以匹配为中心（`MatchExcerpt`：preview、start_char(Unicode 标量偏移)、truncated_before/after、match_visible）；FTS 归一化导致匹配无法字面定位时如实报告不可见，绝不编造区间。
+- **recall**：按段查找，规则见[怎样查](#memory-search-20261230)。主体、knowledge_kinds、scopes 与 retirement 条件先于 limit 生效，不能先取若干条再过滤造成假空结果；给了 knowledge_kinds 或 scopes 时只剩由条目写成的段落。`include_retired=true` 同时包含 forgotten 和 superseded，保留各自状态。无 audience ACL（[§6](subject-runtime.md#spec-6)/R104）。文字为空时返回最近的条目。
 
 主体自存路径（`settle_subject_memory`）是刻意的不带 sidecar 表示，不算损坏；认知对账（cognition.rs）将其排除在绑定缺口之外。
 
@@ -52,14 +52,14 @@ Store 的持久操作协议由 `MEMORY_OP_*` 定义；未知操作在接纳前�
 Rust（`shenko-memory`）：
 - `MemoryBackend` trait：`retain/reflect/correct/forget/recall/read/lineage/flush/health`。可替换后端（R010：QMD/OpenViking/Hindsight 等是同一合同的其它实现）。
 - `StoreMemoryBackend`：台账真相实现；`with_knowledge(git)` 附加页所在的 Git 仓库，用于健康状态。
-- `MemoryRequest`（完整信封）、`RecallQuery`（无受众）、`MemoryHit`/`MatchExcerpt`、`RetainOutcome`/`ForgetOutcome`/`MemoryHealth`/`FlushOutcome`。
+- `MemoryRequest`（完整信封）、`RecallQuery`（无受众）、`MemoryHit`（页、标题、整段文字、命中的词、对应的条目）、`RetainOutcome`/`ForgetOutcome`/`MemoryHealth`/`FlushOutcome`。
 - `MemoryWorker` + `MemoryWorkerPlugin`（Cordis）：常驻 drain，间隔 5s，token 关闭即停；不阻塞主体循环，不持台账写锁。
 - `GitKnowledgeStore`：`open(data_dir/memory)`（缺 `.git` 时初始化，恢复复制来的数据目录同样成立）、`record_pointer`、`health`。
 
-原生 child（shenko-exec-host/src/memory_task.rs；只查旧 entry 台账。文档记忆在 WASM 空间里用普通 unix 工具直接查 `/memory`）：
+原生 child（shenko-exec-host/src/memory_task.rs；在 WASM 空间里也可以用普通 unix 工具直接查 `/memory`）：
 - `memory.query/v1`，只读、仅本主体（task.agent_id 必须是活体主体分支）、有界。op：
-  - `search`：`{"op":"search","query":"…","knowledge_kinds":[],"scopes":[],"include_retired":false,"limit":20}` → hits（含 excerpt + supersession_status）。
-  - `read`：`{"op":"read","entry_id":"…"}` → 全文（含已遗忘原文）。
+  - `search`：`{"op":"search","query":"…","knowledge_kinds":[],"scopes":[],"include_retired":false,"limit":8}` → hits：整段文字、所在的页 `page`、标题、命中的词 `matched`；由条目写成的段落另带 entry_id、出处与 supersession_status。
+  - `read`：`{"op":"read","page":"people/小明.md"}` → 整页；`{"op":"read","entry_id":"…"}` → 一条的原文（含已遗忘的）。
   - `lineage`：`{"op":"lineage","entry_id":"…"}` → 取代链。
 - 观测经 `record_external_evidence` 密封原始结果；规范化超 480KiB 时以 `normalized_result_too_large` 显式失败，不截断冒充。
 
@@ -255,6 +255,27 @@ owner 正常运行时只读（含 CLI、WebUI、远端入口）；可在对话�
 
 页出现之前，每条各占一个文件。它们按记下的日期搬进日记页，不猜主题；已被取代或遗忘的不再上页，按编号仍可读回。搬完后 `legacy/` 与 `knowledge/` 从当前树移除，字节留在历史里。
 
+<a id="memory-search-20261230"></a>
+### 怎样查（2026-12-30）
+
+- **查的是段，给的也是段。** 已发布的页按 `#`、`##` 标题切成段（代码块里的 `#` 不算标题，过长的一段再切开），结果是完整的一段和它所在的页，读的人不用再开第二次。主体直接写在页上的文字同样查得到。还没上页的条目先按原文查，不因等待而消失；`include_retired=true` 时已取代和已遗忘的条目也按原文查。
+- **怎样算像。** 中文按相邻两字切词，外文按整词、不分大小写；用 BM25 排序，页名和标题里的词算两倍。词和整句都可以查：一句话里常见的字几乎不计分，少见的词决定名次。引号里的内容必须一字不差；哪里都没有时，照普通的词查。
+- **得分可以跨记忆量比较。** 1 分约等于命中一个别处都没有的词。
+- **索引只是缓存。** 它在内存里，由已发布的页和台账直接建成，每次查找前只重读摘要变了的页；不写数据库，坏了、旧了都不会留下来。
+- **自动回忆用同一套查找。** 每条新消息单独查一次，取得分不低于 `min_query_score`（默认 1）的段落，合起来最多 `max_query_hits` 条，已经列在“最近记下来的事”里的不重复。先看人、再看场合尚未实现。
+
+选定这套做法的依据：在一个运行中的主体的 649 条真实记忆上，用另一个模型为其中 160 条各出一个问法，看前五条里有没有它。
+
+| 问法 | 旧（整句或词匹配，按时间） | 新 |
+| --- | --- | --- |
+| 关键词 | 88% | 100% |
+| 说不准原话的一句 | 1% | 80% |
+| 聊天里的一句（自动回忆） | 3% | 76% |
+
+问题由记忆本身生成，所以真实命中率会低一些。另取 121 条真实收到的消息，由模型判断带出来的段落是否有用：旧做法 133 条里 93 条有用，新做法在默认门槛附近 297 条里 188 条有用；有用的多了一倍，有用的比例从 70% 降到 63%。
+
+再让主体所用的模型拿着新旧两份工具说明从头答 80 题：查了记忆的由 36 次升到 53 次，答出笔记内容的由 52 题升到 59 题。没查却答对的也算在内，所以这个数字包含模型自己的常识。
+
 ### 实现状态（2026-12-15，issue #566）
 
 文档工作面已在 `shenko-store` 的 `memory_documents` 台账与 `shenko-memory` 的
@@ -265,7 +286,7 @@ owner 正常运行时只读（含 CLI、WebUI、远端入口）；可在对话�
 未纳管的工作树改动与外部 head 都被拒绝并保留候选，中断在 Git 提交与台账落账之间
 的发布按"仅本组路径差异"恢复。条目写到页上由 `shenko-memory` 的 `pages` 模块完成，
 `memory_document_migrations` 记下每条所在的页、失败原因与重试次数。中文全文检索、按路径/稳定 ID 读回、版本
-导航与索引重建均基于已提交版本；并发发布、重启与回放都保持唯一当前树。
+导航均基于已提交版本；并发发布、重启与回放都保持唯一当前树。
 
 ### 验收（目标；实现状态见上节，逐项验收证据待取得）
 

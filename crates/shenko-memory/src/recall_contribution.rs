@@ -4,9 +4,9 @@
 //! Surfaces a bounded, provenance-bearing index of:
 //! 1. Recently committed live `memory_entries` (so a `remember` written minutes
 //!    ago does not vanish into a cold warehouse across compactions);
-//! 2. Lightweight full-text/substring recall of older live `memory_entries`
-//!    matching non-trivial terms from the step's selected events (no hardcoded
-//!    domain keywords, no audience/channel/group filter — R104 compliant);
+//! 2. Older passages of memory that fit what was just said, found by the same
+//!    search as `memory.query` (no hardcoded domain keywords, no
+//!    audience/channel/group filter — R104 compliant);
 //! 3. A bounded preview of the committed `MEMORY.md` document when present
 //!    (document-memory context contract).
 //!
@@ -53,14 +53,17 @@ fn hook_id() -> EntityId {
     EntityId::derived("shenko.continuity.recent-memory-recall.hook.v1", b"context.collect")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryRecallConfig {
     /// Maximum recent live `memory_entries` listed in the recent-memory index.
     pub max_recent_entries: usize,
     /// Age window (hours) for the recent-memory index.
     pub recent_window_hours: u64,
-    /// Maximum older live `memory_entries` surfaced via lightweight query recall.
+    /// Maximum older passages surfaced because they fit what was said.
     pub max_query_hits: usize,
+    /// How well a passage must fit: 1 is one word in common that is in no
+    /// other passage, or a few words that are in several.
+    pub min_query_score: f64,
     /// Include a bounded preview of the committed `MEMORY.md` document if present.
     pub include_memory_index_doc: bool,
     /// Maximum characters per memory entry snippet.
@@ -77,6 +80,7 @@ impl Default for MemoryRecallConfig {
             max_recent_entries: 8,
             recent_window_hours: 24,
             max_query_hits: 4,
+            min_query_score: 1.0,
             include_memory_index_doc: true,
             max_snippet_chars: 180,
             max_doc_preview_chars: 600,
@@ -92,6 +96,7 @@ impl MemoryRecallConfig {
             "max_recent_entries": d.max_recent_entries,
             "recent_window_hours": d.recent_window_hours,
             "max_query_hits": d.max_query_hits,
+            "min_query_score": d.min_query_score,
             "include_memory_index_doc": d.include_memory_index_doc,
             "max_snippet_chars": d.max_snippet_chars,
             "max_doc_preview_chars": d.max_doc_preview_chars,
@@ -135,6 +140,12 @@ impl MemoryRecallConfig {
             max_recent_entries: usize_field("max_recent_entries", def.max_recent_entries, 32)?,
             recent_window_hours: u64_field("recent_window_hours", def.recent_window_hours, 720)?,
             max_query_hits: usize_field("max_query_hits", def.max_query_hits, 16)?,
+            min_query_score: match obj.get("min_query_score") {
+                None => def.min_query_score,
+                Some(v) => v.as_f64().filter(|score| (0.0..=1_000.0).contains(score)).ok_or_else(|| {
+                    "recent-memory-recall min_query_score must be a number in 0..=1000".to_string()
+                })?,
+            },
             include_memory_index_doc: bool_field(
                 "include_memory_index_doc",
                 def.include_memory_index_doc,
@@ -160,64 +171,10 @@ struct MemoryRecallHandler {
     config: MemoryRecallConfig,
 }
 
-/// Prefer short, explicitly delimited phrases before longer unquoted spans.
-/// Delimiters express search boundaries only, never authorship.
-fn extract_query_terms(request: &ContextCollectRequest) -> Vec<String> {
-    let mut candidates = Vec::new();
-    for event in &request.selected_events {
-        // Strip leading `[header] ` prefix added by `staged_message_text` so
-        // sender nicknames / bracket metadata do not dominate query terms.
-        let body = event
-            .text_preview
-            .strip_prefix('[')
-            .unwrap_or_default()
-            .split_once("] ")
-            .map_or(event.text_preview.as_str(), |(_, rest)| rest);
-        for (open, close) in [('「', '」'), ('『', '』'), ('“', '”'), ('‘', '’'), ('"', '"')] {
-            let mut rest = body;
-            while let Some((_, tail)) = rest.split_once(open)
-                && let Some((phrase, after)) = tail.split_once(close)
-            {
-                let phrase = phrase.trim();
-                let len = phrase.chars().count();
-                if (2..=32).contains(&len) {
-                    candidates.push((false, std::cmp::Reverse(len), phrase));
-                }
-                rest = after;
-            }
-        }
-        for raw in body.split(|c: char| {
-            c.is_whitespace()
-                || c.is_ascii_punctuation()
-                || matches!(
-                    c,
-                    '，' | '。' | '？' | '！' | '：' | '；' | '、' | '（' | '）' | '【' | '】'
-                        | '“' | '”' | '‘' | '’' | '《' | '》' | '·' | '—' | '…'
-                        | '「' | '」' | '『' | '』'
-                )
-        }) {
-            let token = raw.trim();
-            let len = token.chars().count();
-            if (2..=32).contains(&len) {
-                candidates.push((true, std::cmp::Reverse(len), token));
-            }
-        }
-    }
-    candidates.sort_unstable();
-    let mut seen = BTreeSet::new();
-    candidates.into_iter()
-        .filter(|(_, _, term)| seen.insert(*term))
-        .take(3)
-        .map(|(unquoted, _, term)| {
-            // Store splits bare whitespace into independently ranked terms.
-            // Only its double-quoted form preserves a multiword phrase.
-            if !unquoted && term.contains(char::is_whitespace) {
-                format!("\"{term}\"")
-            } else {
-                term.to_owned()
-            }
-        })
-        .collect()
+/// What was said, without the leading `[header] ` that `staged_message_text`
+/// puts before it.
+fn message_body(preview: &str) -> &str {
+    preview.strip_prefix('[').and_then(|rest| rest.split_once("] ")).map_or(preview, |(_, body)| body)
 }
 
 fn relative_age_label(now_ms: i64, created_at_ms: i64) -> String {
@@ -236,9 +193,11 @@ fn related_snippet(text: &str, term: &str, limit: usize) -> String {
         return bounded_excerpt(text, limit);
     }
     // bounded_excerpt 在给定长度之外追加省略号，先为它留一位。
-    let Some((start, len)) = crate::excerpt::locate_match(text, term) else {
+    let lower = text.to_lowercase();
+    let Some(at) = lower.find(term).filter(|_| !term.is_empty()) else {
         return bounded_excerpt(text, limit - 1);
     };
+    let (start, len) = (lower[..at].chars().count(), term.chars().count());
     let end = start + len;
     if end < limit {
         return bounded_excerpt(text, limit - 1);
@@ -319,26 +278,36 @@ impl MemoryRecallHandler {
             }
         }
 
-        // 2. Lightweight recall of older live entries matching current turn terms.
-        let mut recalled = Vec::new();
-        if self.config.max_query_hits > 0 && !request.selected_events.is_empty() {
-            for term in extract_query_terms(request) {
-                if recalled.len() >= self.config.max_query_hits {
-                    break;
-                }
-                let remaining = self.config.max_query_hits - recalled.len();
-                // A recent entry or an earlier term may occupy the entire
-                // first page. Reserve space before deduplicating by entry.
-                let hits = self.store.query_memory(Some(&term), &filter, remaining + seen_ids.len())?;
-                for entry in hits {
-                    if seen_ids.insert(entry.entry_id) {
-                        let snippet = related_snippet(&entry.content, &term, self.config.max_snippet_chars);
-                        recalled.push(format_entry_line(&entry, now_ms, &snippet));
-                        if recalled.len() >= self.config.max_query_hits {
-                            break;
-                        }
-                    }
-                }
+        // 2. Older passages that fit what was said, each message on its own.
+        let mut found = Vec::new();
+        if self.config.max_query_hits > 0 {
+            for event in &request.selected_events {
+                // What is listed above already may fill the first places.
+                found.extend(self.store.search_memory_sections(
+                    request.agent_id, message_body(&event.text_preview), &filter,
+                    self.config.max_query_hits + seen_ids.len(),
+                )?);
+            }
+        }
+        found.retain(|hit| f64::from(hit.score) >= self.config.min_query_score);
+        found.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut recalled: Vec<String> = Vec::new();
+        for hit in found {
+            if recalled.len() == self.config.max_query_hits {
+                break;
+            }
+            let snippet = related_snippet(
+                &hit.section.text, hit.matched.first().map_or("", String::as_str), self.config.max_snippet_chars);
+            let line = match hit.section.entry_id {
+                Some(id) if !seen_ids.insert(id) => continue,
+                Some(id) => match self.store.memory_entry(id)? {
+                    Some(entry) => format_entry_line(&entry, now_ms, &snippet),
+                    None => continue,
+                },
+                None => format!("- [{} · {}] {snippet}", hit.section.page.unwrap_or_default(), hit.section.heading),
+            };
+            if !recalled.contains(&line) {
+                recalled.push(line);
             }
         }
 
@@ -365,7 +334,7 @@ impl MemoryRecallHandler {
             return Ok(None);
         }
 
-        const RECENT: &str = "[最近记下来的事] 你的笔记摘要，时间与出处不等于原话本人。读全文按 entry_id 用 memory.query，核对原话用 history.query。";
+        const RECENT: &str = "[最近记下来的事] 你的笔记摘要，时间与出处不等于原话本人。读全文用 memory.query，核对原话用 history.query。";
         const RELATED: &str = "[翻到的相关笔记] 按关键词匹配出来的旧笔记，别直接把里面的经历安到眼下说话的人头上。看全文用 memory.query，查原话用 history.query。";
         let limit = self.config.max_total_chars;
         // 按检索顺序为首条能连同标题、出处一起放下的命中预留空间。

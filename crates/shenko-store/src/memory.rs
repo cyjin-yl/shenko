@@ -49,7 +49,7 @@ const ENTRY_COLUMNS: &str = "m.entry_id, m.agent_id, m.kind, m.content, m.source
 
 /// Predicates of a memory query. Every predicate is applied in SQL before
 /// ranking and LIMIT, so unrelated owners/kinds/scopes cannot consume slots.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct MemoryQueryFilter<'a> {
     pub agent_id: Option<EntityId>,
     pub knowledge_kinds: &'a [String],

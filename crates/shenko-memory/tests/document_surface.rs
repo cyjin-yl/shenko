@@ -53,6 +53,10 @@ impl Fixture {
         })
     }
 
+    fn search(&self, query: &str) -> Result<Vec<shenko_store::MemorySectionHit>> {
+        Ok(self.store.search_memory_sections(self.agent, query, &Default::default(), 10)?)
+    }
+
     fn repo(&self) -> &Path {
         self.knowledge.root()
     }
@@ -580,10 +584,11 @@ fn move_split_retire_and_refused_destinations_keep_one_identity() -> Result<()> 
     let receipt = fixture.subject_edit()?;
     assert_eq!(receipt.op, "retire");
     assert!(receipt.documents.iter().all(|entry| entry.retired));
-    let hits = fixture.documents.search(fixture.agent, "拆分出来的第二份", 10, false)?;
-    assert!(hits.is_empty(), "a retired document leaves the default surface");
-    let retired_hits = fixture.documents.search(fixture.agent, "拆分出来的第二份", 10, true)?;
-    assert_eq!(retired_hits.len(), 1, "the retired bytes stay searchable on request");
+    let hits = fixture.search("拆分出来的第二份")?;
+    assert!(
+        hits.iter().all(|hit| hit.section.page.as_deref() != Some("archive/a-part-2.md")),
+        "a retired document leaves the default surface"
+    );
     // A retired document leaves the default path surface; its original bytes
     // stay readable through its stable identity and its published versions.
     let retired_id: EntityId = receipt.documents[0]
@@ -757,7 +762,7 @@ fn notes_live_on_named_pages_and_the_generated_files_go() -> Result<()> {
     let text = page("people/小明.md")?.context("the page stays")?;
     assert!(text.contains("喜欢狗") && !text.contains("喜欢猫"));
     assert!(!page(&day.path)?.context("the day page stays")?.contains("没有指定页的事"));
-    assert!(fixture.documents.search(agent, "喜欢猫", 10, false)?.is_empty());
+    assert!(fixture.search("喜欢猫")?.iter().all(|hit| !hit.section.text.contains("喜欢猫")));
     assert_eq!(fixture.store.memory_entry(cat.entry_id)?.map(|entry| entry.content), Some("小明喜欢猫".into()));
 
     // An unmanaged file blocks the page: the note waits, then gets there.
@@ -851,12 +856,10 @@ fn chinese_search_history_and_rebuild_read_the_committed_tree() -> Result<()> {
         ],
     )?;
 
-    let hits = fixture.documents.search(fixture.agent, "深刻", 10, false)?;
-    assert_eq!(hits.len(), 1, "Chinese retrieval must be a substring match");
-    assert_eq!(hits[0].record.path, "notes/deep.md");
-    let excerpt = String::from_utf8(hits[0].excerpt.preview.clone().into_bytes())?;
-    assert!(excerpt.contains("深刻"));
-    assert!(hits[0].excerpt.match_visible);
+    let hits = fixture.search("深刻")?;
+    assert_eq!(hits.len(), 1, "Chinese is found by its word pairs");
+    assert_eq!(hits[0].section.page.as_deref(), Some("notes/deep.md"));
+    assert!(hits[0].section.text.contains("深刻"));
 
     // A revision is one document, not one row per version.
     fixture.publish_change(
@@ -866,17 +869,10 @@ fn chinese_search_history_and_rebuild_read_the_committed_tree() -> Result<()> {
             "# 深层\n\n我的深刻记忆需要中文子串检索，并且可以修订。\n",
         )],
     )?;
-    let hits = fixture.documents.search(fixture.agent, "深刻", 10, false)?;
+    let hits = fixture.search("深刻")?;
     assert_eq!(hits.len(), 1, "a revised document must not be counted twice");
-    assert_eq!(hits[0].record.revision, 2);
+    assert!(hits[0].section.text.contains("可以修订"));
 
-    // A damaged index costs a search, never a document: reading by path and
-    // by stable id still works, and the rebuild restores search exactly.
-    {
-        let connection = rusqlite::Connection::open(fixture.root.join("ledger.db"))?;
-        connection.execute("DELETE FROM memory_document_index", [])?;
-    }
-    assert!(fixture.documents.search(fixture.agent, "深刻", 10, false)?.is_empty());
     let by_path = fixture
         .documents
         .read_current(fixture.agent, "notes/deep.md")?
@@ -888,10 +884,6 @@ fn chinese_search_history_and_rebuild_read_the_committed_tree() -> Result<()> {
         .read_current(fixture.agent, by_path.record.document_id.to_string().as_str())?
         .context("reading by stable id must not depend on the index")?;
     assert_eq!(by_id.body, expected_body);
-    assert_eq!(fixture.documents.rebuild_index()?, 3);
-    let hits = fixture.documents.search(fixture.agent, "深刻", 10, false)?;
-    assert_eq!(hits.len(), 1);
-    assert_eq!(hits[0].record.revision, 2);
     // a_historical_read_answers_with_that_versions_metadata
     let fixture = Fixture::open("history-metadata")?;
     fixture.documents.ensure_default_entry(fixture.agent, fixture.branch)?;
@@ -1583,9 +1575,8 @@ fn durable_evidence_survives_roots_and_recovery() -> Result<()> {
         .context("the recovered publication must commit")?;
     assert!(String::from_utf8(published.body)?.contains("还没发布"));
     // The restored knowledge is searchable, not only readable.
-    let hits = documents.search(fixture.agent, "修订后的正文", 10, false)?;
-    assert_eq!(hits.len(), 1, "a restored document must be searchable");
-    assert_eq!(hits[0].record.revision, 2);
+    let hits = receiver.search_memory_sections(fixture.agent, "修订后的正文", &Default::default(), 10)?;
+    assert!(hits[0].section.text.contains("修订后的正文"), "a restored document must be searchable");
     let _ = std::fs::remove_dir_all(&fixture.root);
     Ok(())
 }

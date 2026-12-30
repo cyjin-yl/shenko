@@ -29,7 +29,7 @@ use shenko_types::ids::EntityId;
 use shenko_types::object::Digest;
 use shenko_types::error::ShenkoError;
 
-use crate::memory::{MemoryEntry, like_pattern};
+use crate::memory::MemoryEntry;
 use crate::store::Store;
 use shenko_types::object::ObjectRef;
 
@@ -400,16 +400,6 @@ pub struct MemoryDocumentMigrationUpdate {
     pub reason: Option<String>,
 }
 
-/// A current document row matched by the search index.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MemoryDocumentSearchHit {
-    pub document_id: EntityId,
-    pub path: String,
-    pub revision: u64,
-    pub digest: String,
-    pub retired: bool,
-}
-
 /// The published document tree of the installation: its head commit and how
 /// many change sets were applied on top of the empty tree.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -503,6 +493,8 @@ CREATE TABLE IF NOT EXISTS memory_document_migrations (
 CREATE INDEX IF NOT EXISTS idx_memory_document_migrations_agent
     ON memory_document_migrations(agent_id, entry_id);
 
+-- No longer written or read: memory_sections.rs searches the pages themselves.
+-- It stays because older archives and node records name it.
 CREATE TABLE IF NOT EXISTS memory_document_index (
     document_id TEXT PRIMARY KEY,
     agent_id TEXT NOT NULL,
@@ -956,15 +948,6 @@ impl Store {
                             ],
                         )
                         .map_err(db)?;
-                        // The retired document leaves the default surface but
-                        // keeps its indexed bytes: an explicitly retired-aware
-                        // search still finds it, and the rebuild reads it from
-                        // the committed version.
-                        tx.execute(
-                            "UPDATE memory_document_index SET retired=1 WHERE document_id=?1",
-                            params![entry.document_id],
-                        )
-                        .map_err(db)?;
                     }
                     Some(digest) => {
                         validate_digest(digest)?;
@@ -1048,36 +1031,6 @@ impl Store {
                             )
                             .map_err(db)?;
                         }
-                        let bytes = self
-                            .cas
-                            .read_object(&Digest(digest.clone()))
-                            .map_err(|error| {
-                                ShenkoError::storage(format!("read committed document bytes: {error}"))
-                            })?;
-                        let body = String::from_utf8(bytes).map_err(|_| {
-                            ShenkoError::storage("committed document bytes are not UTF-8")
-                        })?;
-                        tx.execute(
-                            "INSERT INTO memory_document_index
-                                (document_id, agent_id, path, revision, digest, retired, body)
-                             VALUES(?1,?2,?3,?4,?5,?6,?7)
-                             ON CONFLICT(document_id) DO UPDATE SET agent_id=excluded.agent_id,
-                                path=excluded.path, revision=excluded.revision,
-                                digest=excluded.digest, retired=excluded.retired,
-                                body=excluded.body",
-                            params![
-                                entry.document_id,
-                                intent.agent_id.to_string(),
-                                entry.path,
-                                i64::try_from(revision).map_err(|_| {
-                                    ShenkoError::conflict("document revision exceeds SQLite range")
-                                })?,
-                                digest,
-                                entry.retired,
-                                body,
-                            ],
-                        )
-                        .map_err(db)?;
                     }
                 }
             }
@@ -1504,116 +1457,6 @@ impl Store {
         }
     }
 
-    /// Search the current document surface. The query is a literal substring
-    /// with LIKE metacharacters escaped: Chinese retrieval needs substring
-    /// semantics (`unicode61` treats a run of Han characters as one token,
-    /// so a tokenized query cannot locate "深刻" inside "我的深刻记忆").
-    pub fn search_memory_documents(
-        &self,
-        agent_id: EntityId,
-        query: &str,
-        limit: usize,
-        including_retired: bool,
-    ) -> Result<Vec<MemoryDocumentSearchHit>, ShenkoError> {
-        let query = query.trim();
-        if query.is_empty() {
-            return Ok(Vec::new());
-        }
-        let conn = self.ledger.conn.lock();
-        let mut stmt = conn
-            .prepare(
-                "SELECT document_id, path, revision, digest, retired FROM memory_document_index
-                  WHERE agent_id=?1 AND body LIKE ?3 ESCAPE '\\' AND (?2 OR retired=0)
-                  ORDER BY revision DESC, document_id LIMIT ?4",
-            )
-            .map_err(db)?;
-        let rows = stmt
-            .query_map(
-                params![
-                    agent_id.to_string(),
-                    including_retired,
-                    like_pattern(query),
-                    limit.clamp(1, 4096) as i64,
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, bool>(4)?,
-                    ))
-                },
-            )
-            .map_err(db)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(db)?;
-        rows.into_iter()
-            .map(|(document_id, path, revision, digest, retired)| {
-                Ok(MemoryDocumentSearchHit {
-                    document_id: parse_id(&document_id, "document")?,
-                    path,
-                    revision: u64::try_from(revision).unwrap_or(u64::MAX),
-                    digest,
-                    retired,
-                })
-            })
-            .collect()
-    }
-
-    /// Rebuild the whole document search index from the committed versions
-    /// and their content-addressed bytes. A lost or corrupt index costs a
-    /// search, never a document: the committed tree is read directly.
-    pub fn rebuild_memory_document_index(&self) -> Result<usize, ShenkoError> {
-        self.ledger.with_mutation(|| {
-            let mut conn = self.ledger.conn.lock();
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
-            // The snapshot is read under the transaction that replaces the
-            // index: a publication that lands mid-read cannot be dropped from
-            // search while its authoritative row stays current.
-            let documents = read_all_documents(&tx)?;
-            tx.execute("DELETE FROM memory_document_index", []).map_err(db)?;
-            let mut rebuilt = 0usize;
-            for record in &documents {
-                let bytes = self
-                    .cas
-                    .read_object(&Digest(record.digest.clone()))
-                    .map_err(|error| {
-                        ShenkoError::storage(format!("read committed document bytes: {error}"))
-                    })?;
-                let body = String::from_utf8(bytes)
-                    .map_err(|_| ShenkoError::storage("committed document bytes are not UTF-8"))?;
-                // A retirement increments the row's revision without appending
-                // a version: the rebuilt hit must name the revision whose
-                // bytes the index actually holds, or reading the hit back
-                // names a version that never existed.
-                let revision = if record.retired {
-                    retained_revision(&tx, record)?
-                } else {
-                    record.revision
-                };
-                tx.execute(
-                    "INSERT INTO memory_document_index
-                        (document_id, agent_id, path, revision, digest, retired, body)
-                     VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                    params![
-                        record.document_id.to_string(),
-                        record.agent_id.to_string(),
-                        record.path,
-                        i64::try_from(revision).unwrap_or(i64::MAX),
-                        record.digest,
-                        record.retired,
-                        body,
-                    ],
-                )
-                .map_err(db)?;
-                rebuilt += 1;
-            }
-            tx.commit().map_err(db)?;
-            Ok(rebuilt)
-        }, storage_failure)
-    }
-
     /// Record one migration journal row. The journal is idempotent per entry
     /// id and is only ever written after a real publish or a real failure,
     /// so a retry never double-counts or rewrites history.
@@ -1785,22 +1628,6 @@ impl Store {
     }
 }
 
-/// Every document row, retired ones included, in one read. Reading it from
-/// the caller's connection keeps the read and what it enables atomic.
-fn read_all_documents(conn: &rusqlite::Connection) -> Result<Vec<MemoryDocumentRecord>, ShenkoError> {
-    let mut stmt = conn
-        .prepare(&format!(
-            "SELECT {DOCUMENT_COLUMNS} FROM memory_documents ORDER BY document_id"
-        ))
-        .map_err(db)?;
-    let rows = stmt
-        .query_map([], row_to_document)
-        .map_err(db)?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .map_err(db)?;
-    rows.into_iter().map(|row| row.finish()).collect()
-}
-
 fn tree_row(tx: &rusqlite::Transaction<'_>) -> Result<Option<(String, u64)>, ShenkoError> {
     let row: Option<(String, i64)> = tx
         .query_row(
@@ -1837,29 +1664,6 @@ fn admission_for_state(
             MemoryDocumentAdmission::Rejected
         }
     })
-}
-
-/// The revision whose bytes a retired document's index row holds. A
-/// retirement increments the row's revision without appending a version, so
-/// the retained content is identified by the last version that holds exactly
-/// these bytes; a document that never gained a version keeps its own.
-fn retained_revision(
-    tx: &rusqlite::Transaction<'_>,
-    record: &MemoryDocumentRecord,
-) -> Result<u64, ShenkoError> {
-    let row: Option<Option<i64>> = tx
-        .query_row(
-            "SELECT MAX(revision) FROM memory_document_revisions
-              WHERE document_id=?1 AND digest=?2",
-            params![record.document_id.to_string(), record.digest],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(db)?;
-    Ok(row
-        .flatten()
-        .map(|revision| u64::try_from(revision).unwrap_or(u64::MAX))
-        .unwrap_or(record.revision))
 }
 
 fn read_memory_document_intent(

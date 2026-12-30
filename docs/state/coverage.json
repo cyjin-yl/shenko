@@ -1735,6 +1735,7 @@
         "crates/shenko-store/src/migrations.rs#FTS_SCHEMA",
         "crates/shenko-exec-host/src/history_task.rs#FrozenQuery",
         "crates/shenko-store/src/memory.rs#Store::query_memory",
+        "crates/shenko-store/src/memory_sections.rs#Store::search_memory_sections",
         "crates/shenko-store/src/memory.rs#like_pattern",
         "crates/shenko-store/src/memory.rs#tests::fts_index_serves_ascii_and_repairs_on_reopen",
         "crates/shenko-store/src/migrations.rs#SESSION_EVENT_FTS_SCHEMA",
@@ -12637,7 +12638,7 @@
       "crates/shenko-memory/src/backend.rs#StoreMemoryBackend::with_knowledge": [
         "docs/specs/memory.md#spec-10-3"
       ],
-      "crates/shenko-memory/src/excerpt.rs#excerpt_for": [
+      "crates/shenko-store/src/memory_sections.rs#Store::search_memory_sections": [
         "docs/specs/context-policies.md#spec-12-3"
       ],
       "crates/shenko-memory/src/intervention.rs#MemoryInterventionPolicy": [
@@ -12647,13 +12648,6 @@
         "docs/specs/memory.md#spec-10-5"
       ],
       "crates/shenko-memory/src/lib.rs#backend": [
-        "docs/specs/context-policies.md#spec-12-3",
-        "docs/specs/memory.md#spec-10-3",
-        "docs/specs/memory.md#spec-10-5",
-        "docs/specs/memory.md#spec-12-2",
-        "docs/specs/memory.md#spec-12-4"
-      ],
-      "crates/shenko-memory/src/lib.rs#excerpt": [
         "docs/specs/context-policies.md#spec-12-3",
         "docs/specs/memory.md#spec-10-3",
         "docs/specs/memory.md#spec-10-5",
@@ -12706,11 +12700,9 @@
         "docs/specs/memory.md#spec-12-4"
       ],
       "crates/shenko-memory/src/memory_store.rs#MemoryStore::recall": [
+        "docs/specs/context-policies.md#spec-12-3",
         "docs/specs/memory.md#spec-12-1",
         "docs/specs/subject-runtime.md#spec-6"
-      ],
-      "crates/shenko-memory/src/memory_store.rs#MemoryStore::search": [
-        "docs/specs/context-policies.md#spec-12-3"
       ],
       "crates/shenko-memory/src/memory_store.rs#ProcessOutcome": [
         "docs/specs/memory.md#spec-12-2"
@@ -37927,7 +37919,6 @@
       "2d2e262c5bbbd65ce9bdb4c43d7f66a384d4b6c6c2d86e7f6e7ac464410800ae": {
         "symbol_refs": [
           "crates/shenko-memory/src/lib.rs#backend",
-          "crates/shenko-memory/src/lib.rs#excerpt",
           "crates/shenko-memory/src/lib.rs#intervention",
           "crates/shenko-memory/src/lib.rs#intervention_runtime",
           "crates/shenko-memory/src/lib.rs#knowledge",
@@ -39222,7 +39213,7 @@
       },
       "48c5bc9fe044b45a909988b8caa5b0ab3250a3efbb8cddb602e4150fc500de3b": {
         "symbol_refs": [
-          "crates/shenko-memory/src/memory_store.rs#MemoryStore::search"
+          "crates/shenko-memory/src/memory_store.rs#MemoryStore::recall"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {
@@ -41201,7 +41192,7 @@
       },
       "7360a9b4de3830d4fc5d92746d7dcca6691b3f82aa3c4404fb07ddba8f5c1fe0": {
         "symbol_refs": [
-          "crates/shenko-memory/src/lib.rs#excerpt"
+          "crates/shenko-store/src/memory_sections.rs#Store::search_memory_sections"
         ],
         "binding_scope": "module_declaration",
         "citation_locations": {
@@ -43937,7 +43928,6 @@
       "a9e334b908553e72703f1c22c288d9d9bcdc044f1111569e3d6b37b93b1d1708": {
         "symbol_refs": [
           "crates/shenko-memory/src/lib.rs#backend",
-          "crates/shenko-memory/src/lib.rs#excerpt",
           "crates/shenko-memory/src/lib.rs#intervention",
           "crates/shenko-memory/src/lib.rs#intervention_runtime",
           "crates/shenko-memory/src/lib.rs#knowledge",
@@ -45798,7 +45788,7 @@
       },
       "d0943bf3e82b9547294eb58e0be56d5be4b7d25b22d8868b6f254d9a136c4f9b": {
         "symbol_refs": [
-          "crates/shenko-memory/src/excerpt.rs#excerpt_for"
+          "crates/shenko-store/src/memory_sections.rs#Store::search_memory_sections"
         ],
         "binding_scope": "documented_declaration",
         "citation_locations": {

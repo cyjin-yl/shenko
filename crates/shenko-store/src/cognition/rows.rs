@@ -357,9 +357,7 @@ pub(crate) const TABLES: &[TableSpec] = &[
         kind: RowKind::Verbatim,
     },
     TableSpec {
-        // The search index travels with the documents it was built from, so a
-        // recovering store can search the knowledge it just restored instead
-        // of waiting for a rebuild nobody schedules.
+        // Written until pages were searched themselves. Older archives carry it.
         name: "memory_document_index",
         key: &["document_id"],
         columns: &[
