@@ -16,7 +16,7 @@ use shenko_context_policy::{
 };
 use shenko_penro_policy::{
     DecisionInput, Node, NodeKind, PolicyConfig, PolicyController, ValidatedFold,
-    fold::{FoldChange, FoldGroup, FoldValidationInput, validate_fold_changes},
+    fold::{FoldChange, FoldGroup, FoldValidationInput, minimum_saving, validate_fold_changes},
     notice::{NoticeOptions, render_fold_notice},
     presets::{PolicyOptions, Preset},
     structure_view,
@@ -104,10 +104,25 @@ struct Pending {
     positions: Vec<usize>,
 }
 
+#[derive(Debug, Clone)]
+struct ObservedStep {
+    base: WindowBase,
+    last_user: u64,
+    before: PolicyController,
+    after: PolicyController,
+}
+
 #[derive(Debug, Default)]
 struct PenroState {
     committed: Option<Session>,
+    observed: Option<ObservedStep>,
     pending: Option<Pending>,
+}
+
+fn same_lineage(a: WindowBase, b: WindowBase) -> bool {
+    a.source_window == b.source_window
+        && a.model_generation == b.model_generation
+        && a.policy_epoch == b.policy_epoch
 }
 
 #[derive(Debug, Clone, Default)]
@@ -145,20 +160,37 @@ impl PenroCompactPolicy {
         })
     }
 
-    fn session(&self, input: &ContextInput<'_>, last_user: u64) -> Result<Session, PolicyError> {
+    fn session(
+        &self,
+        input: &ContextInput<'_>,
+        last_user: u64,
+    ) -> Result<(Session, PolicyController), PolicyError> {
         let config = self.config.policy_config(u64::from(input.caps.max_context));
         let base = input.base;
-        let previous = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .committed
-            .clone();
-        let controller = if let Some(old) = previous.filter(|old| {
-            old.base.source_window == base.source_window
-                && old.base.model_generation == base.model_generation
-                && old.base.policy_epoch == base.policy_epoch
-        }) {
+        let (committed, observed) = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            (state.committed.clone(), state.observed.clone())
+        };
+        let controller = if let Some(obs) =
+            observed.as_ref().filter(|obs| obs.base == base && obs.last_user == last_user)
+        {
+            let mut controller = obs.before.clone();
+            controller
+                .update_config(config)
+                .map_err(|e| PolicyError::Other(e.into()))?;
+            controller
+        } else if let Some(obs) = observed
+            .filter(|obs| same_lineage(obs.base, base) && obs.base.leaf_seq < base.leaf_seq)
+        {
+            let mut controller = obs.after;
+            controller
+                .update_config(config)
+                .map_err(|e| PolicyError::Other(e.into()))?;
+            if obs.last_user != last_user {
+                controller.on_user_turn();
+            }
+            controller
+        } else if let Some(old) = committed.filter(|old| same_lineage(old.base, base)) {
             let mut controller = old.controller;
             controller
                 .update_config(config)
@@ -170,11 +202,31 @@ impl PenroCompactPolicy {
         } else {
             PolicyController::new(config).map_err(|e| PolicyError::Other(e.into()))?
         };
-        Ok(Session {
+        let before = controller.clone();
+        Ok((
+            Session {
+                base,
+                last_user,
+                controller,
+            },
+            before,
+        ))
+    }
+
+    fn record_observed(
+        &self,
+        base: WindowBase,
+        last_user: u64,
+        before: PolicyController,
+        after: PolicyController,
+    ) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.observed = Some(ObservedStep {
             base,
             last_user,
-            controller,
-        })
+            before,
+            after,
+        });
     }
 }
 
@@ -301,6 +353,25 @@ impl Surface {
 
 // 原始事件仍是回读权威。仅对限长的结构化正文生成可逆视图，
 // 布局元数据及续行编码不充当原始证据。
+fn tool_result_body(text: &str) -> Cow<'_, str> {
+    const MAX_ENVELOPE_BYTES: usize = 2 * 1024 * 1024;
+    if text.len() <= MAX_ENVELOPE_BYTES
+        && text.trim_start().starts_with('{')
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(text)
+        && let Some(inner) = value
+            .get("result")
+            .and_then(|r| {
+                r.get("observation")
+                    .and_then(|o| o.get("text"))
+                    .or_else(|| r.get("text"))
+            })
+            .and_then(serde_json::Value::as_str)
+    {
+        return Cow::Owned(inner.to_owned());
+    }
+    Cow::Borrowed(text)
+}
+
 fn excerpt(text: &str) -> String {
     let view = (text.len() <= VIEW_BYTES && text.trim_start().starts_with(['{', '[']))
         .then(|| structure_view::readable(text).ok())
@@ -346,7 +417,7 @@ fn digest(
             }
             ItemKind::ToolResult { call_id, status } => format!(
                 "[tool_result] #{seq} id={call_id:?} 状态={status:?}\n[tool] {}",
-                excerpt(&item.text)
+                excerpt(&tool_result_body(&item.text))
             ),
             _ => return Err(PolicyError::NoReduction),
         };
@@ -407,29 +478,96 @@ impl ContextPolicy for PenroCompactPolicy {
             .at
             .seq;
         let surface = Surface::build(items, &self.config, input)?;
-        let mut session = self.session(input, last_user)?;
-        let controller = &mut session.controller;
+        let (mut session, before_decide) = self.session(input, last_user)?;
         let pressure = u64::from(input.used_tokens);
-        let decision = controller
+        input.check_cancelled()?;
+        let decision = session
+            .controller
             .decide(&DecisionInput {
                 nodes: surface.groups.iter().map(|g| g.node.clone()).collect(),
                 latest_tokens: pressure,
             })
             .map_err(|e| PolicyError::Other(e.into()))?;
+        let after_decide = session.controller.clone();
+        if !decision.should_notify {
+            input.check_cancelled()?;
+            self.record_observed(input.base, last_user, before_decide, after_decide);
+            return Err(PolicyError::NoReduction);
+        }
+        let allowed: HashSet<&str> = decision.authorized_ids.iter().map(String::as_str).collect();
+        let eligible = |g: &FoldGroup| {
+            g.node.complete
+                && allowed.contains(g.node.id.as_str())
+                && (g.node.kind == NodeKind::Summary
+                    || (!decision.fold_only_authorized && g.node.kind == NodeKind::Work))
+        };
+        let mut excluded_ids = HashSet::new();
+        let mut precomputed: HashMap<(String, String), (String, u64)> = HashMap::new();
+        for chunk in surface
+            .groups
+            .chunk_by(|a, b| eligible(a) && eligible(b) && a.node.kind == b.node.kind)
+            .filter(|chunk| eligible(&chunk[0]))
+        {
+            input.check_cancelled()?;
+            let first = &chunk[0].node;
+            let last = &chunk[chunk.len() - 1].node;
+            let Some(start) = surface.group_index(&first.id) else {
+                continue;
+            };
+            let Some(end) = surface.group_index(&last.id) else {
+                continue;
+            };
+            let range = surface.ranges[start].start..surface.ranges[end].end;
+            let removed = chunk
+                .iter()
+                .fold(0u64, |sum, g| sum.saturating_add(g.node.tokens));
+            match digest(input, range, self.config.digest_max_chars) {
+                Ok(text) => {
+                    let retained = u64::from(estimate_tokens(&text));
+                    if removed.saturating_sub(retained) >= minimum_saving(removed) {
+                        precomputed.insert((first.id.clone(), last.id.clone()), (text, retained));
+                    } else {
+                        excluded_ids.extend(chunk.iter().map(|g| g.node.id.clone()));
+                    }
+                }
+                Err(PolicyError::NoReduction) => {
+                    excluded_ids.extend(chunk.iter().map(|g| g.node.id.clone()));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let filtered_groups: Vec<FoldGroup> = surface
+            .groups
+            .iter()
+            .cloned()
+            .map(|mut g| {
+                if excluded_ids.contains(&g.node.id) {
+                    g.node.complete = false;
+                }
+                g
+            })
+            .collect();
         let options = NoticeOptions {
-            usable_window: controller.config().usable_window,
+            usable_window: session.controller.config().usable_window,
             pressure,
             min_checkpoint_tokens: self.config.min_checkpoint_tokens,
             preset: self.config.preset,
             fidelity_contract: true,
             ptc_only: false,
         };
-        // 上游通知提及的交互工具没有安装。只用其有界条目生成内部折叠计划。
-        let grant = render_fold_notice(controller, &decision, &surface.groups, &options, |text| {
-            estimate_tokens(text) as usize
-        })
-        .ok_or(PolicyError::NoReduction)?
-        .grant;
+        // 上游通知提及的交互工具没有安装。只用实际有净节省的有界条目生成内部折叠计划。
+        let Some(notice) = render_fold_notice(
+            &mut session.controller,
+            &decision,
+            &filtered_groups,
+            &options,
+            |text| estimate_tokens(text) as usize,
+        ) else {
+            input.check_cancelled()?;
+            self.record_observed(input.base, last_user, before_decide, after_decide);
+            return Err(PolicyError::NoReduction);
+        };
+        let grant = notice.grant;
         input.check_cancelled()?;
         let mut changes = Vec::with_capacity(grant.entries.len());
         let mut retained_tokens = Vec::with_capacity(grant.entries.len());
@@ -442,9 +580,16 @@ impl ContextPolicy for PenroCompactPolicy {
             let end = surface
                 .group_index(&last.id)
                 .ok_or(PolicyError::NoReduction)?;
-            let range = surface.ranges[start].start..surface.ranges[end].end;
-            let text = digest(input, range, self.config.digest_max_chars)?;
-            retained_tokens.push(u64::from(estimate_tokens(&text)));
+            let (text, retained) =
+                if let Some(hit) = precomputed.remove(&(first.id.clone(), last.id.clone())) {
+                    hit
+                } else {
+                    let range = surface.ranges[start].start..surface.ranges[end].end;
+                    let text = digest(input, range, self.config.digest_max_chars)?;
+                    let retained = u64::from(estimate_tokens(&text));
+                    (text, retained)
+                };
+            retained_tokens.push(retained);
             changes.push(FoldChange {
                 start_id: first.id.clone(),
                 end_id: (start != end).then(|| last.id.clone()),
@@ -454,7 +599,7 @@ impl ContextPolicy for PenroCompactPolicy {
             });
         }
         input.check_cancelled()?;
-        let batch = validate_fold_changes(&FoldValidationInput {
+        let Ok(batch) = validate_fold_changes(&FoldValidationInput {
             preset: self.config.preset,
             grant,
             changes,
@@ -465,8 +610,11 @@ impl ContextPolicy for PenroCompactPolicy {
             outer_seq: input.base.leaf_seq,
             retained_tokens,
             todo_updates: Vec::new(),
-        })
-        .map_err(|_| PolicyError::NoReduction)?;
+        }) else {
+            input.check_cancelled()?;
+            self.record_observed(input.base, last_user, before_decide, after_decide);
+            return Err(PolicyError::NoReduction);
+        };
 
         let verbatim = |item: &HistoryItem| WindowEntry::Verbatim {
             at: item.at,
@@ -500,6 +648,8 @@ impl ContextPolicy for PenroCompactPolicy {
             .try_fold(0u32, |sum, e| sum.checked_add(e.tokens()))
             .ok_or(PolicyError::NoReduction)?;
         if window_tokens >= source_tokens {
+            input.check_cancelled()?;
+            self.record_observed(input.base, last_user, before_decide, after_decide);
             return Err(PolicyError::NoReduction);
         }
         if window_tokens > input.reserved.max_context {
@@ -519,14 +669,20 @@ impl ContextPolicy for PenroCompactPolicy {
             ..CostReport::default()
         };
         input.check_cancelled()?;
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending = Some(Pending {
-            session,
-            batch,
-            positions,
-        });
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.observed = Some(ObservedStep {
+                base: input.base,
+                last_user,
+                before: before_decide,
+                after: after_decide,
+            });
+            state.pending = Some(Pending {
+                session,
+                batch,
+                positions,
+            });
+        }
         Ok(PreparedWindow {
             base: input.base,
             policy: self.manifest(),
@@ -556,6 +712,7 @@ impl ContextPolicy for PenroCompactPolicy {
             session.controller.on_fold_committed(&batch);
             session.base.source_window = window.id;
             state.committed = Some(session);
+            state.observed = None;
         }
     }
 }

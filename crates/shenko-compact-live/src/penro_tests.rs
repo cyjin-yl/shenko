@@ -149,6 +149,76 @@ fn feedback_is_once_per_committed_batch() -> Result<(), Box<dyn std::error::Erro
     assert_eq!(session.base.source_window, committed.id);
     assert_eq!(session.controller, expected);
     assert_eq!(h.snapshot(), raw);
+    drop(state);
+
+    // 折叠提交后，非紧急步骤仍须推进控制器的决策步并清除 just_compacted，
+    // 同时对同一 base 的重试去重，使后续非紧急经济折叠不再被永久卡死。
+    let nonurgent_caps = self::caps(40_000);
+    let post = MemoryHistory::new();
+    post.append(ItemKind::System, "system", 20);
+    post.append(call("p1", "workspace.read"), "{}", 10);
+    post.append(result("p1"), "economic payload ".repeat(120), 10_000);
+    post.append(ItemKind::User, "继续观察", 5);
+    let first_items = post.snapshot();
+    let base_at = |items: &[HistoryItem]| WindowBase {
+        source_window: committed.id,
+        leaf_seq: items.last().map_or(0, |item| item.at.seq),
+        model_generation: 0,
+        policy_epoch: 1,
+    };
+    let step_prepare = |items: &[HistoryItem], used: u32| {
+        policy.prepare(&ContextInput {
+            base: base_at(items),
+            items,
+            reserved: &nonurgent_caps,
+            caps: &nonurgent_caps,
+            used_tokens: used,
+            rollover: false,
+        })
+    };
+    assert_eq!(step_prepare(&first_items, 12_000), Err(PolicyError::NoReduction));
+    let carry_after_first = policy
+        .state
+        .lock()
+        .unwrap()
+        .observed
+        .as_ref()
+        .expect("未折叠的决策步应保留进度")
+        .after
+        .get_carry_steps();
+    assert_eq!(step_prepare(&first_items, 12_000), Err(PolicyError::NoReduction));
+    assert_eq!(
+        policy
+            .state
+            .lock()
+            .unwrap()
+            .observed
+            .as_ref()
+            .unwrap()
+            .after
+            .get_carry_steps(),
+        carry_after_first,
+        "同一决策步重试不得重复推进步长"
+    );
+    let mut nonurgent_folded = false;
+    for step in 0..24 {
+        post.append(
+            ItemKind::Assistant { cancelled: false },
+            format!("step {step}"),
+            20,
+        );
+        post.append(ItemKind::User, format!("跟进 {step}"), 8);
+        let items = post.snapshot();
+        if let Ok(win) = step_prepare(&items, 12_000) {
+            assert!(win.cost.window_tokens < win.cost.source_tokens);
+            nonurgent_folded = true;
+            break;
+        }
+    }
+    assert!(
+        nonurgent_folded,
+        "提交一次折叠后，后续非紧急步骤应能清除 just_compacted 并触发经济折叠"
+    );
     Ok(())
 }
 
@@ -221,6 +291,51 @@ fn a_realistic_history_folds_only_authorized_work_and_keeps_the_protected_tail()
     assert!(window.cost.window_tokens < window.cost.source_tokens);
     assert!(window.derivatives.is_empty());
     assert_eq!(window.policy.id, crate::penro::POLICY_ID);
+
+    // 较短的已完成工作块若摘录后净节省不足 minimum_saving，必须逐字保留而不拖垮同批大块折叠。
+    let mixed = MemoryHistory::new();
+    mixed.append(ItemKind::System, "system", 20);
+    mixed.append(call("short1", "workspace.read"), "{}", 10);
+    mixed.append(result("short1"), "brief ".repeat(40), 290);
+    mixed.append(ItemKind::User, "第一问", 8);
+    mixed.append(call("big1", "workspace.read"), "{}", 10);
+    mixed.append(result("big1"), "large ".repeat(400), 6000);
+    mixed.append(ItemKind::User, "第二问", 8);
+    mixed.append(call("short2", "workspace.read"), "{}", 10);
+    mixed.append(result("short2"), "brief ".repeat(40), 290);
+    mixed.append(ItemKind::User, "第三问", 8);
+    mixed.append(call("big2", "workspace.read"), "{}", 10);
+    mixed.append(result("big2"), "large ".repeat(400), 6000);
+    mixed.append(ItemKind::User, "收尾", 8);
+    let mixed_items = mixed.snapshot();
+    let mixed_win = prepare(&PenroCompactPolicy::default(), &mixed_items, &caps, 19_000)
+        .expect("短块无净节省时应跳过短块并折叠大块");
+    let folded_spans: Vec<(u64, u64)> = mixed_win
+        .entries
+        .iter()
+        .filter_map(|e| match e {
+            WindowEntry::Text { from, to, .. } => Some((*from, *to)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        folded_spans,
+        vec![
+            (mixed_items[4].at.seq, mixed_items[5].at.seq),
+            (mixed_items[10].at.seq, mixed_items[11].at.seq),
+        ],
+        "仅折叠有净节省的两个大块，保留中间短块原文且不破坏授权顺序"
+    );
+    assert!(
+        mixed_win
+            .entries
+            .iter()
+            .any(|e| matches!(e, WindowEntry::Verbatim { at, .. } if at.seq == mixed_items[2].at.seq))
+            && mixed_win
+                .entries
+                .iter()
+                .any(|e| matches!(e, WindowEntry::Verbatim { at, .. } if at.seq == mixed_items[8].at.seq))
+    );
 }
 
 #[test]
