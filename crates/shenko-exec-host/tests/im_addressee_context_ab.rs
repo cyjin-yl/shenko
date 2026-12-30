@@ -15,10 +15,6 @@
 //! set. Run serially under `flock /home/ezra/orca/tb-builds/vllm-ab.lock` at
 //! concurrency 1. All personas, groups, and IDs are strictly synthetic.
 
-#[allow(dead_code)]
-#[path = "support/subject_ab.rs"]
-mod fixture;
-
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -26,7 +22,6 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use async_trait::async_trait;
-use fixture::{TempDir, init_subject};
 use serde_json::{Value, json};
 use shenko_awareness_core::{
     CognitionCatalog, CognitionCatalogHost, CognitionHookPlugin, cognition_package_root,
@@ -67,7 +62,8 @@ use shenko_types::contacts::{
     AdminFactInput, AdminSubjectKind, ClaimScope, ClaimScopeKind, ClaimSource, Confidence,
     PersonClaimInput, PersonClaimKind, PersonClaimState, PlatformAccount, Provenance,
 };
-use shenko_types::ids::{ControllerEpoch, EntityId};
+use shenko_types::commit::CommitRef;
+use shenko_types::ids::{BranchId, ControllerEpoch, EntityId, LedgerSeq, RecordRevision, RuntimeGeneration};
 use shenko_types::inbox::{InboxEvent, InboxEventKind};
 use shenko_types::operation::OperationRecord;
 use shenko_types::output::PublicationTarget;
@@ -75,9 +71,84 @@ use shenko_types::plugin_runtime::{
     ContextContribution, ContributionKind, ContributionLifetime, ContributionSlot,
     ContributionSource,
 };
-use shenko_types::subject::StepDecision;
+use shenko_types::subject::{
+    GenesisRef, StepDecision, SubjectBranchHead, SubjectGenesis, SubjectMode, SubjectStep,
+    SubjectStepState,
+};
 use shenko_types::task::TaskRecord;
 use tokio_util::sync::CancellationToken;
+
+struct TempDir(std::path::PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn init_subject(store: &Store) -> Result<SubjectBranchHead, String> {
+    let agent = EntityId::new();
+    let genesis_id = EntityId::new();
+    let first_id = EntityId::new();
+    let ledger_id = store.ledger.ledger_id();
+    let precommit = CommitRef::new(ledger_id, LedgerSeq(0));
+    let object = store
+        .cas
+        .seal_object(b"im632 ab fixture", "text/plain", "fixture", "raw", 1)
+        .map_err(|e| e.to_string())?
+        .object;
+    let genesis = SubjectGenesis {
+        genesis_id,
+        subject_id: agent,
+        bootstrap_id: EntityId::new(),
+        launch_id: EntityId::new(),
+        seed_manifest_ref: object.clone(),
+        initial_profile_ref: object.clone(),
+        home_manifest_ref: object.clone(),
+        bootstrap_event_ref: object.clone(),
+        created_commit: precommit,
+    };
+    let head = SubjectBranchHead {
+        branch_origin: None,
+        agent_id: agent,
+        branch_id: BranchId::new(),
+        subject_root_task_id: EntityId::new(),
+        controller_epoch: ControllerEpoch(1),
+        software_generation: RuntimeGeneration("im632-ab".into()),
+        genesis_ref: GenesisRef { ledger_id, genesis_id },
+        committed_step_no: 0,
+        committed_step_id: None,
+        committed_at: precommit,
+        next_step_id: first_id,
+        mode: SubjectMode::Active,
+        mode_reason_ref: None,
+        record_revision: RecordRevision(0),
+    };
+    let first = SubjectStep {
+        step_id: first_id,
+        branch_id: head.branch_id.clone(),
+        step_no: 1,
+        expected_parent_commit: precommit,
+        controller_epoch: head.controller_epoch,
+        software_generation: head.software_generation.clone(),
+        state: SubjectStepState::Planned,
+        input_plan_ref: None,
+        context_revision: None,
+        active_request_id: None,
+        active_attempt_id: None,
+        model_result_ref: None,
+        model_outcome_ref: None,
+        decision_ref: None,
+        commit_ref: None,
+        retry_reason_ref: None,
+        record_revision: RecordRevision(0),
+        created_by_step_id: None,
+    };
+    let root = TaskRecord::subject_root(head.subject_root_task_id, agent, object, precommit);
+    store
+        .initialize_genesis(&genesis, &head, &first, &root)
+        .map_err(|e| e.to_string())?;
+    Ok(store.load_subject(agent).map_err(|e| e.to_string())?.0)
+}
 
 const BOT_APP_ID: &str = "90001";
 const BOT_ACCOUNT: &str = "qq:90001";
