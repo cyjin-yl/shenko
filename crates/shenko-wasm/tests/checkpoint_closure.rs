@@ -424,10 +424,10 @@ fn unchanged_files_are_not_read_again_and_swapped_directories_are() -> Result<()
     fs::write(home.join("a/note"), b"first")?;
     fs::write(home.join("b/note"), b"other")?;
     fs::write(home.join("edited"), b"before")?;
-    // A stamp from the last two seconds is not trusted.
-    std::thread::sleep(std::time::Duration::from_millis(2_100));
+    let settled = std::time::Duration::from_millis(300);
+    std::thread::sleep(settled * 2);
     let cas = ContentStore::new(root.join("cas")).expect("cas");
-    let store = store_for(&cas, &root, EntityId::new());
+    let store = store_for(&cas, &root, EntityId::new()).settled_after(settled);
     let first = store.capture("first")?;
     let entries = |manifest: &shenko_wasm::checkpoint::CheckpointManifest| manifest.mounts[HOME_GUEST_PATH].entries.clone();
     let before = entries(&first.manifest);
@@ -438,7 +438,7 @@ fn unchanged_files_are_not_read_again_and_swapped_directories_are() -> Result<()
         store_namespace: String::new(), locator: String::new(),
         codec: shenko_types::object::SchemaRef { name: String::new(), major: 1, digest: before["a/note"].digest.clone() },
     })?;
-    fs::remove_file(copy)?;
+    fs::remove_file(&copy)?;
     let second = store.capture("second")?;
     ensure!(!second.published && second.objects_sealed == 0, "an unchanged file was read again");
 
@@ -451,7 +451,18 @@ fn unchanged_files_are_not_read_again_and_swapped_directories_are() -> Result<()
     ensure!(third.published && after["edited"].digest != before["edited"].digest, "an edit was missed");
     ensure!(after["a/note"].digest == before["b/note"].digest && after["b/note"].digest == before["a/note"].digest,
         "swapped directories kept the old contents");
-    store.verify(&third.manifest)?;
+
+    // The live file is the only copy of its bytes now. A restore that removes
+    // it stores them first.
+    fs::rename(home.join("b"), root.join("aside"))?;
+    let without = store.capture("without")?;
+    fs::rename(root.join("aside"), home.join("b"))?;
+    std::thread::sleep(settled * 2);
+    let with = store.capture("with")?;
+    fs::remove_file(&copy)?;
+    store.restore(&without.manifest, "older")?;
+    ensure!(!home.join("b/note").exists());
+    store.verify(&with.manifest)?;
     fs::remove_dir_all(&root)?;
     Ok(())
 }

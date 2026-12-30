@@ -250,6 +250,7 @@ pub struct HomeCheckpointStore<'a> {
     data_dir: &'a Path,
     installation_id: EntityId,
     mounts: Vec<(String, PathBuf)>,
+    settled_after: std::time::Duration,
 }
 
 impl<'a> HomeCheckpointStore<'a> {
@@ -284,7 +285,16 @@ impl<'a> HomeCheckpointStore<'a> {
             data_dir,
             installation_id,
             mounts,
+            settled_after: std::time::Duration::from_secs(120),
         })
+    }
+
+    /// How long a file has to be left alone before its change time vouches for
+    /// its contents. A write through a memory mapping is stamped only once per
+    /// write-back, about every 35 seconds, so the default is well above that.
+    pub fn settled_after(mut self, time: std::time::Duration) -> Self {
+        self.settled_after = time;
+        self
     }
 
     /// Guest paths this store covers, in declaration order.
@@ -540,9 +550,14 @@ impl<'a> HomeCheckpointStore<'a> {
     /// published head does not already hold, and publish the closure unless
     /// the captured view equals that head. An unchanged view writes nothing.
     pub fn capture(&self, reason: &str) -> Result<CaptureOutcome> {
-        let started_unix_ms = now_unix_ms();
+        let seen = self.head()?.and_then(|head| self.seen_files(&head)).unwrap_or_default();
+        self.capture_with(reason, seen)
+    }
+
+    /// `known_seen` are the files whose contents need no reading.
+    fn capture_with(&self, reason: &str, known_seen: SeenFiles) -> Result<CaptureOutcome> {
+        let settled_unix_ms = now_unix_ms().saturating_sub(self.settled_after.as_millis() as u64);
         let parent = self.head()?;
-        let known_seen = parent.as_ref().and_then(|head| self.seen_files(head)).unwrap_or_default();
         let mut seen = SeenFiles::new();
         let previous = parent.as_ref().map(|head| self.manifest(head)).transpose()?;
         let custom_excludes = load_custom_secret_excludes(self.data_dir)?;
@@ -578,7 +593,7 @@ impl<'a> HomeCheckpointStore<'a> {
                 known,
                 known_seen: known_seen.get(guest),
                 seen: seen.entry(guest.clone()).or_default(),
-                started_unix_ms,
+                settled_unix_ms,
                 exclude_secrets,
                 custom_excludes: &custom_excludes,
                 entries: &mut entries,
@@ -807,7 +822,9 @@ impl<'a> HomeCheckpointStore<'a> {
             );
         }
 
-        let safety = self.capture(&format!("pre-restore: {reason}"))?;
+        // The files are about to be replaced, so every one is read, and its
+        // stored copy checked, before the first is touched.
+        let safety = self.capture_with(&format!("pre-restore: {reason}"), SeenFiles::new())?;
         let intent = RestoreIntent {
             format: RESTORE_INTENT_FORMAT.into(),
             checkpoint: target_id.clone(),
@@ -991,7 +1008,8 @@ struct CaptureContext<'a> {
     known: Option<&'a MountTree>,
     known_seen: Option<&'a BTreeMap<String, (u64, i64)>>,
     seen: &'a mut BTreeMap<String, (u64, i64)>,
-    started_unix_ms: u64,
+    /// A change time before this one can be relied on.
+    settled_unix_ms: u64,
     exclude_secrets: bool,
     custom_excludes: &'a [String],
     entries: &'a mut BTreeMap<String, CheckpointEntry>,
@@ -1064,7 +1082,7 @@ fn capture_dir(
                 .filter(|entry| entry.kind == CheckpointEntryKind::File && entry.bytes == metadata.len());
             // Most files are the ones the last checkpoint read. The kernel
             // stamps the change time at every write, rename and mode change.
-            let stamp = settled_stamp(&metadata, ctx.started_unix_ms);
+            let stamp = settled_stamp(&metadata, ctx.settled_unix_ms);
             if let Some(stamp) = stamp { ctx.seen.insert(rel.clone(), stamp); }
             if let Some(entry) = known_file
                 && stamp.is_some()
@@ -1155,18 +1173,17 @@ fn file_identity(metadata: &Metadata) -> (u64, Option<i128>, u64) {
 }
 
 /// Identity of the file behind an entry. `None` when it changed so recently
-/// that a coarse clock could give a later write the same stamp.
-fn settled_stamp(metadata: &Metadata, now_unix_ms: u64) -> Option<(u64, i64)> {
+/// that a later write may carry the same stamp.
+fn settled_stamp(metadata: &Metadata, settled_unix_ms: u64) -> Option<(u64, i64)> {
     #[cfg(unix)]
     {
-        const COARSE_CLOCK_MS: i64 = 2_000;
         let changed = metadata.ctime().checked_mul(1_000_000_000)?.checked_add(metadata.ctime_nsec())?;
-        let settled = i64::try_from(now_unix_ms).ok()?.checked_sub(COARSE_CLOCK_MS)?;
+        let settled = i64::try_from(settled_unix_ms).ok()?;
         (changed / 1_000_000 < settled).then_some((metadata.ino(), changed))
     }
     #[cfg(not(unix))]
     {
-        let _ = (metadata, now_unix_ms);
+        let _ = (metadata, settled_unix_ms);
         None
     }
 }
