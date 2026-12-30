@@ -2,9 +2,9 @@
 use anyhow::{Context, Result, ensure};
 use shenko_memory::MemoryDocumentStore;
 use shenko_store::{
-    MemoryDocumentIntentRecord, MemoryDocumentRecord, MemoryDocumentRevisionRecord, Store,
+    MemoryDocumentIntentRecord, MemoryDocumentRecord, MemoryDocumentRevisionRecord, MemoryQueryFilter, Store,
 };
-use shenko_types::ids::EntityId;
+use shenko_types::{ids::EntityId, object::Digest};
 use shenko_ui::config_service::{
     CognitiveDocumentViewProvider, DocumentBody, DocumentEntry, DocumentKey, DocumentRevisions, DocumentSearch,
     DocumentTree, DocumentVersion, MatchExcerpt,
@@ -17,6 +17,11 @@ pub(crate) struct StoreGitCognitiveDocumentViewProvider {
 }
 
 impl StoreGitCognitiveDocumentViewProvider {
+    fn text(&self, page: &MemoryDocumentRecord) -> Result<String> {
+        let bytes = self.store.cas.read_object(&Digest(page.digest.clone()))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     fn owned(&self, agent: EntityId, id: EntityId) -> Result<bool> {
         Ok(self
             .store
@@ -267,27 +272,63 @@ impl CognitiveDocumentViewProvider for StoreGitCognitiveDocumentViewProvider {
         include_retired: bool,
         limit: usize,
     ) -> Result<DocumentSearch> {
-        let hits = self
-            .documents
-            .search(agent, query, limit + 1, include_retired)?;
-        let truncated = hits.len() > limit;
-        let entries = hits
+        let current = self.store.memory_documents(agent, false)?;
+        let filter = MemoryQueryFilter {
+            agent_id: Some(agent), knowledge_kinds: &[], scopes: &[], include_retired: false,
+        };
+        // The best passage of a page stands for the page.
+        let mut found: Vec<(&MemoryDocumentRecord, MatchExcerpt)> = Vec::new();
+        for hit in self.store.search_memory_sections(agent, query, &filter, usize::MAX)? {
+            if found.len() > limit {
+                break;
+            }
+            let Some(page) = current.iter().find(|page| Some(&page.path) == hit.section.page.as_ref()) else { continue };
+            if !found.iter().any(|(known, _)| known.document_id == page.document_id) {
+                let word = hit.matched.first().map_or("", String::as_str);
+                found.push((page, excerpt(&self.text(page)?, &hit.section.text, word)));
+            }
+        }
+        // A withdrawn page is in no index: it is read for the words themselves.
+        let withdrawn = if include_retired { self.store.memory_documents(agent, true)? } else { Vec::new() };
+        let words = query.trim().to_lowercase();
+        for page in withdrawn.iter().filter(|page| page.retired) {
+            if found.len() > limit {
+                break;
+            }
+            let text = self.text(page)?;
+            if text.to_lowercase().contains(&words) {
+                found.push((page, excerpt(&text, &text, &words)));
+            }
+        }
+        let truncated = found.len() > limit;
+        let entries = found
             .into_iter()
             .take(limit)
-            .map(|hit| {
-                let mut entry = self.entry(hit.record, false)?;
-                let excerpt = hit.excerpt;
-                entry.excerpt = Some(MatchExcerpt {
-                    preview: excerpt.preview,
-                    start_char: excerpt.start_char,
-                    truncated_before: excerpt.truncated_before,
-                    truncated_after: excerpt.truncated_after,
-                    match_visible: excerpt.match_visible,
-                });
+            .map(|(page, excerpt)| {
+                let mut entry = self.entry(page.clone(), false)?;
+                entry.excerpt = Some(excerpt);
                 Ok(entry)
             })
             .collect::<Result<_>>()?;
         Ok(DocumentSearch { entries, truncated })
+    }
+}
+
+/// 400 characters of a page around `word` in one of its passages.
+fn excerpt(text: &str, passage: &str, word: &str) -> MatchExcerpt {
+    let start = text.find(passage).unwrap_or(0);
+    let lower = text[start..].to_lowercase();
+    let word_at = (!word.is_empty()).then(|| lower.find(word)).flatten();
+    let at = text[..start].chars().count() + word_at.map_or(0, |byte| lower[..byte].chars().count());
+    let start_char = at.saturating_sub(100);
+    let mut rest = text.chars().skip(start_char);
+    let preview: String = rest.by_ref().take(400).collect();
+    MatchExcerpt {
+        preview,
+        start_char,
+        truncated_before: start_char > 0,
+        truncated_after: rest.next().is_some(),
+        match_visible: word_at.is_some(),
     }
 }
 
