@@ -1470,19 +1470,101 @@ fn model_message_event_marker(text: &str) -> Option<(EntityId, usize)> {
     None
 }
 
-fn model_message_text(message: &Value) -> Option<String> {
-    if let Some(parts) = message.get("parts").and_then(Value::as_array) {
-        let text = parts
-            .iter()
-            .filter(|part| part.get("type").and_then(Value::as_str).is_none_or(|kind| kind == "text"))
-            .filter_map(|part| part.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n");
-        return (!text.is_empty()).then_some(text);
+/// Streaming-only user message decoder for S0 inspection: reads `role` and text
+/// content/parts while letting serde skip inline image byte arrays / media
+/// payloads (`IgnoredAny`) without building a `serde_json::Value` DOM or
+/// buffering untagged variants.
+#[derive(serde::Deserialize)]
+struct InspectUserMessage {
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    parts: Option<InspectTextParts>,
+    #[serde(default)]
+    content: Option<InspectTextParts>,
+}
+
+struct InspectTextParts(Vec<String>);
+
+#[derive(serde::Deserialize)]
+struct InspectContentPart {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for InspectTextParts {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = InspectTextParts;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a message text string or array of content parts")
+            }
+
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Self::Value, E> {
+                Ok(InspectTextParts(if value.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![value.to_owned()]
+                }))
+            }
+
+            fn visit_string<E>(self, value: String) -> std::result::Result<Self::Value, E> {
+                Ok(InspectTextParts(if value.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![value]
+                }))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut texts = Vec::new();
+                while let Some(part) = seq.next_element::<InspectContentPart>()? {
+                    if part.kind.as_deref().is_none_or(|kind| kind == "text")
+                        && let Some(text) = part.text
+                    {
+                        texts.push(text);
+                    }
+                }
+                Ok(InspectTextParts(texts))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(InspectTextParts(Vec::new()))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(InspectTextParts(Vec::new()))
+            }
+
+            fn visit_none<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(InspectTextParts(Vec::new()))
+            }
+        }
+        deserializer.deserialize_any(Visitor)
     }
-    message.get("content").and_then(Value::as_str)
-        .filter(|text| !text.is_empty())
-        .map(str::to_owned)
+}
+
+fn model_message_text(message: InspectUserMessage) -> Option<String> {
+    let parts = message.parts.or(message.content)?.0;
+    let text = parts.join("\n");
+    (!text.is_empty()).then_some(text)
 }
 
 /// Map each fresh input's inbox event id to the exact user message text the
@@ -1490,22 +1572,27 @@ fn model_message_text(message: &Value) -> Option<String> {
 /// repeated in history is represented by its fresh occurrence.
 fn model_input_texts(
     messages: &[&serde_json::value::RawValue],
+    expected_event_ids: &[String],
 ) -> std::collections::HashMap<EntityId, String> {
     let mut texts = std::collections::HashMap::new();
+    if expected_event_ids.is_empty() {
+        return texts;
+    }
     for raw in messages {
         let source = raw.get();
-        // Large history and assistant bodies cannot be a fresh user input;
-        // skip them before decoding the whole message.
+        // Skip historical/assistant messages and unrelated turns before parsing:
+        // only fresh events in this step's `events` list can match.
         if (!source.contains("\"role\":\"user\"") && !source.contains("\"role\": \"user\""))
             || !source.contains("[event ")
+            || !expected_event_ids.iter().any(|id| source.contains(id.as_str()))
         {
             continue;
         }
-        let Ok(message) = serde_json::from_str::<Value>(source) else { continue };
-        if message.get("role").and_then(Value::as_str) != Some("user") {
+        let Ok(message) = serde_json::from_str::<InspectUserMessage>(source) else { continue };
+        if message.role.as_deref() != Some("user") {
             continue;
         }
-        let Some(text) = model_message_text(&message) else { continue };
+        let Some(text) = model_message_text(message) else { continue };
         let Some((event_id, _)) = model_message_event_marker(&text) else { continue };
         texts.insert(event_id, text);
     }
@@ -1539,7 +1626,14 @@ fn input_actor(event: &Value) -> Option<StepInputActor> {
 }
 
 fn extract_step_s0_facts(frozen: InspectInput<'_>) -> Result<(Vec<StepPerturbation>, Vec<StepSystemPrompt>)> {
-    let model_texts = model_input_texts(&frozen.payload.messages);
+    let expected_ids: Vec<String> = frozen
+        .events
+        .iter()
+        .filter_map(|event| event.get("event_id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let model_texts = model_input_texts(&frozen.payload.messages, &expected_ids);
     let mut inputs = Vec::new();
     for event in &frozen.events {
             let event_id = event
@@ -2209,5 +2303,25 @@ mod tests {
         assert_eq!(inputs[1].preview, "旧正文");
         assert!(inputs[1].model_text.is_none() && inputs[1].actor.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn inspect_model_input_texts_skips_inline_image_parts_without_dom() {
+        let fresh_id = EntityId::new();
+        let historic_id = EntityId::new();
+        let historic_raw = serde_json::value::RawValue::from_string(format!(
+            r#"{{"role":"user","parts":[{{"type":"text","text":"[event {historic_id}] old turn"}},{{"type":"image","bytes":[1,2,3,4,5,6,7,8]}}]}}"#
+        )).unwrap();
+        let fresh_raw = serde_json::value::RawValue::from_string(format!(
+            r#"{{"role":"user","parts":[{{"type":"text","text":"[event {fresh_id}] [发言者 阿青（群名片 青）· 蓝群] 看看这张图"}},{{"type":"image","media_type":"image/png","bytes":[137,80,78,71,13,10,26,10]}},{{"type":"image_url","image_url":{{"url":"data:image/png;base64,AAAA"}}}}]}}"#
+        )).unwrap();
+        let refs = [historic_raw.as_ref(), fresh_raw.as_ref()];
+        let expected = vec![fresh_id.to_string()];
+        let map = model_input_texts(&refs, &expected);
+        assert!(!map.contains_key(&historic_id), "historical image message must be skipped");
+        assert_eq!(
+            map.get(&fresh_id).map(String::as_str),
+            Some(format!("[event {fresh_id}] [发言者 阿青（群名片 青）· 蓝群] 看看这张图").as_str())
+        );
     }
 }
