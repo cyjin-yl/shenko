@@ -342,3 +342,57 @@ async fn heartbeat_renews_while_a_chunked_reader_keeps_node_locked() -> Result<(
     renewed.context("heartbeat did not renew while the chunked reader kept node.sqlite3 locked")??;
     Ok(())
 }
+
+/// The #788/#791 interaction through the real heartbeat: the first attempt
+/// finds the installation permit busy (100 ms retry), the retry acquires the
+/// permit but its commit meets a node.sqlite3 reader (SQLITE_BUSY, bounded
+/// backoff), and the third attempt commits inside the 20s window without
+/// cancelling the runtime.
+#[tokio::test]
+async fn permit_busy_then_sqlite_busy_still_renews_before_expiry() -> Result<()> {
+    let (fixture, mut node, reader) = Fixture::new()?;
+    let id = EntityId::new();
+    let observed = node.advertise_component_runtime(id, None)?;
+    let check = Connection::open(fixture.0.join("node").join("node.sqlite3"))?;
+    check.busy_timeout(Duration::from_secs(5))?;
+    let before = observation(&check)?;
+    // Hold node.sqlite3 SHARED from the start so renewal commits meet
+    // SQLITE_BUSY, and hold the installation permit so the first attempts
+    // report NodeBusy before they ever reach a commit.
+    reader.busy_timeout(Duration::from_secs(5))?;
+    reader.execute_batch("BEGIN")?;
+    let _: String = reader.query_row(
+        "SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))?;
+    let permit = InstallationDomain::open(&fixture.0)?.acquire()?;
+    let runtime = CancellationToken::new();
+    let (attempt, mut started) = tokio::sync::mpsc::unbounded_channel();
+    let heartbeat = spawn_heartbeat(node, observed, id, runtime.child_token(), runtime.clone(), move || {
+        let _ = attempt.send(());
+        None
+    });
+    // Attempt 1 finds the permit busy (NodeBusy) and is retried in 100 ms.
+    started.recv().await.context("first renewal attempt missing")?;
+    // Let attempt 1 pass its 250 ms permit wait and fail, then release the
+    // permit so the next attempt acquires it and meets the SHARED reader.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    drop(permit);
+    // A later attempt now acquires the permit, but its BEGIN IMMEDIATE commit
+    // meets the SHARED reader: SQLITE_BUSY after the 2 s cap, then ~1 s backoff.
+    let _ = tokio::time::timeout(Duration::from_secs(5), started.recv()).await
+        .context("retry after permit busy missing")?;
+    // Let that attempt's commit fail (2 s) and the backoff elapse, then free
+    // the reader so the next attempt commits inside the renewal window.
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    reader.execute_batch("ROLLBACK")?;
+    // The next attempt must commit inside the 20s renewal window.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while observation(&check)? == before {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Ok::<_, anyhow::Error>(())
+    }).await.context("renewal did not commit inside the window")??;
+    assert!(!runtime.is_cancelled(), "combined permit-busy and SQLITE_BUSY must not cancel the runtime");
+    runtime.cancel();
+    heartbeat.await??;
+    Ok(())
+}

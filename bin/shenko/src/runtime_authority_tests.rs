@@ -2003,3 +2003,229 @@ fn heartbeat_renews_while_s1_prepare_freezes_scoped_read() -> Result<()> {
     joined?;
     Ok(())
 }
+
+/// Real S1 commit fixture on the production `provider = Some` path: the
+/// attached `RuntimeAuthority` reserves the real Node authority (a Node
+/// RESERVED write lock on node.sqlite3), and `establish_runtime` owns the real
+/// observation heartbeat.
+struct S1SealRuntime {
+    fixture: Fixture,
+    store: Arc<Store>,
+    agent: EntityId,
+    runtime: tokio::runtime::Runtime,
+    cancel: CancellationToken,
+    heartbeat: tokio::task::JoinHandle<Result<()>>,
+    runtime_id: EntityId,
+    head: SubjectBranchHead,
+    step: SubjectStep,
+    next: EntityId,
+}
+
+fn s1_seal_runtime() -> Result<S1SealRuntime> {
+    use shenko_node::{ModelEligibility, ModelUsabilityEvidence, ModelUsabilityOutcome, ModelUsabilitySource};
+    let (fixture, store, agent) = Fixture::seeded()?;
+    let profile = shenko_seed::ModelProfile {
+        provider: Some("fixture".into()), model: Some("fixture-model".into()),
+        configured: true, capacity: shenko_seed::ModelCapacity::Unprobed,
+    };
+    let profile_digest = Digest::blake3(&serde_json::to_vec(&profile)?);
+    let mut eligibility = ModelEligibility::default();
+    let now = chrono::Utc::now();
+    eligibility.observe(profile_digest, ModelUsabilityOutcome::Available, ModelUsabilityEvidence {
+        evidence_digest: Digest::blake3(b"fixture-evidence"),
+        source: ModelUsabilitySource::CapabilityProbe,
+        observed_at: now - chrono::Duration::seconds(1),
+        valid_until: now + chrono::Duration::minutes(15),
+    })?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let cancel = CancellationToken::new();
+    let runtime_id = EntityId::new();
+    let selection = runtime.block_on(crate::node_sync::establish_runtime(
+        &fixture.0, &store, &cancel, runtime_id, &profile,
+        Arc::new(parking_lot::RwLock::new(eligibility)), std::future::pending(),
+    ))?;
+    let (authority, heartbeat) = match selection {
+        crate::node_sync::RuntimeSelection::Selected { authority, heartbeat, .. } => (authority, heartbeat),
+        _ => anyhow::bail!("fixture runtime was not selected"),
+    };
+    authority.activate()?;
+    let (head, step, next) = prepared_fixture_step(&store, agent)?;
+    Ok(S1SealRuntime { fixture, store, agent, runtime, cancel, heartbeat, runtime_id, head, step, next })
+}
+
+struct SealedS1Commit {
+    entered: Receiver<usize>,
+    release: mpsc::Sender<()>,
+    result: Receiver<Result<()>>,
+    handle: std::thread::JoinHandle<()>,
+    seals: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Run an S1 commit on its own thread with a thread-local transition seal hook
+/// that blocks every `store-s1-transition` seal until released. The hook wait
+/// is bounded so a regression can never leave this thread blocked forever.
+fn spawn_sealed_s1_commit(
+    store: Arc<Store>, head: SubjectBranchHead, step: SubjectStep, next: EntityId,
+) -> SealedS1Commit {
+    let (entered_tx, entered_rx) = mpsc::channel::<usize>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let (result_tx, result_rx) = mpsc::channel::<Result<()>>();
+    let seals = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = Arc::clone(&seals);
+    let handle = std::thread::spawn(move || {
+        let entered = Mutex::new(entered_tx);
+        // A bare Receiver is Send but not Sync; wrap it so the hook closure is
+        // Send + Sync as `CasSealHook` requires.
+        let release = Mutex::new(release_rx);
+        shenko_store::test_support::set_cas_seal_hook(Some(Arc::new(move |codec: &str| {
+            if codec != "store-s1-transition" { return; }
+            let ordinal = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            let _ = entered.lock().send(ordinal);
+            // Bounded wait: the hook cannot leave this thread blocked forever.
+            let _ = release.lock().recv_timeout(Duration::from_secs(20));
+        })));
+        let result = store.commit_step_and_advance_head(&step, &head, next)
+            .map(|_| ()).map_err(anyhow::Error::from);
+        shenko_store::test_support::set_cas_seal_hook(None);
+        let _ = result_tx.send(result);
+    });
+    SealedS1Commit { entered: entered_rx, release: release_tx, result: result_rx, handle, seals }
+}
+
+/// The production `provider = Some` S1 path must release the Node RESERVED
+/// write lock across the transition CAS seal, not only the installation
+/// permit. While the seal is blocked the real heartbeat renews, an independent
+/// `BEGIN IMMEDIATE` on node.sqlite3 and `Node::refresh_component_runtime`
+/// succeed, a competing writer still invalidates the frozen witness and forces
+/// exactly one retry, and the step commits exactly once.
+#[test]
+fn s1_seal_releases_node_write_lock_and_renews_heartbeat() -> Result<()> {
+    use std::time::Instant;
+    let S1SealRuntime { fixture, store, agent, runtime, cancel, heartbeat, runtime_id, head, step, next } = s1_seal_runtime()?;
+    let node_dir = fixture.0.join("node");
+    let node_db = node_dir.join("node.sqlite3");
+    let observation = || -> Result<String> {
+        let conn = rusqlite::Connection::open(&node_db)?;
+        conn.busy_timeout(Duration::from_secs(1))?;
+        Ok(conn.query_row("SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))?)
+    };
+    let node_write_lock_free = || -> Result<()> {
+        let conn = rusqlite::Connection::open(&node_db)?;
+        conn.busy_timeout(Duration::from_secs(2))?;
+        conn.execute_batch("BEGIN IMMEDIATE; ROLLBACK")?;
+        Ok(())
+    };
+    let commit = spawn_sealed_s1_commit(Arc::clone(&store), head, step, next);
+    let outcome: Result<()> = (|| {
+        let first = commit.entered.recv_timeout(Duration::from_secs(10))
+            .context("S1 commit did not reach the transition seal")?;
+        assert_eq!(first, 1);
+        // The Node RESERVED write lock must be released, not just the permit.
+        node_write_lock_free().context("Node RESERVED write lock held across the S1 seal")?;
+        let domain = shenko_types::installation::InstallationDomain::open(&fixture.0)?;
+        assert!(domain.try_acquire()?.is_some(), "installation permit held across the S1 seal");
+        // The owned heartbeat must renew the observation inside the window.
+        let before = observation()?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut renewed = false;
+        while Instant::now() < deadline {
+            if observation()? != before { renewed = true; break; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(renewed, "heartbeat did not renew while the S1 seal was blocked");
+        // A direct renewal also commits while the seal is still blocked.
+        let mut probe = shenko_node::Node::open(&node_dir)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        probe.refresh_component_runtime(runtime_id, None, deadline, |_| ())
+            .context("refresh_component_runtime failed while the S1 seal was blocked")?;
+        // A competing external writer during the seal invalidates the witness.
+        {
+            let conn = rusqlite::Connection::open(fixture.0.join("shenko.db"))?;
+            conn.busy_timeout(Duration::from_secs(5))?;
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let data = serde_json::json!({"event_id": "seal-race-ev", "kind": "system_event",
+                "source": "commit-authority", "payload": {"kind": "authority.bound"}}).to_string();
+            conn.execute("INSERT INTO inbox_events(event_id,agent_id,kind,source,consumed,data,created_at)
+                VALUES('seal-race-ev',?1,'system_event','commit-authority',1,?2,'2026-12-29 01:00:00')",
+                rusqlite::params![agent.to_string(), data])?;
+            conn.execute_batch("COMMIT")?;
+        }
+        commit.release.send(())?;
+        let second = commit.entered.recv_timeout(Duration::from_secs(10))
+            .context("S1 commit did not retry after the racing writer")?;
+        assert_eq!(second, 2);
+        node_write_lock_free().context("Node RESERVED write lock held across the retried S1 seal")?;
+        commit.release.send(())?;
+        let result = commit.result.recv_timeout(Duration::from_secs(20))
+            .context("S1 commit did not finish after the seal was released")?;
+        result?;
+        Ok(())
+    })();
+    // Always release any pending seal and join the commit thread.
+    let _ = commit.release.send(());
+    let _ = commit.release.send(());
+    let joined = commit.handle.join().map_err(|_| anyhow::anyhow!("commit thread panicked"));
+    cancel.cancel();
+    let heartbeat = runtime.block_on(heartbeat).map_err(anyhow::Error::from).and_then(std::convert::identity);
+    outcome?;
+    joined?;
+    assert_eq!(commit.seals.load(std::sync::atomic::Ordering::SeqCst), 2,
+        "the racing writer must invalidate exactly one frozen transition");
+    assert_eq!(store.load_subject(agent)?.0.committed_step_no, 1);
+    let reopened = Store::open(fixture.0.join("shenko.db"), fixture.0.join("cas"))?;
+    assert_eq!(reopened.load_subject(agent)?.0.committed_step_no, 1);
+    heartbeat?;
+    Ok(())
+}
+
+/// If the observation actually expires while the S1 seal is blocked, the real
+/// heartbeat fails with the renewal-window error and cancels the runtime; the
+/// resumed provider must refuse to re-acquire authority, so no prepared
+/// transition is published and the step is not committed. The 20s authority
+/// window is never extended.
+#[test]
+fn s1_seal_that_outlives_observation_renewal_is_fenced() -> Result<()> {
+    use std::time::Instant;
+    let S1SealRuntime { fixture, store, agent, runtime, cancel, heartbeat, runtime_id: _, head, step, next } = s1_seal_runtime()?;
+    let node_db = fixture.0.join("node").join("node.sqlite3");
+    let observation = || -> Result<String> {
+        let conn = rusqlite::Connection::open(&node_db)?;
+        conn.busy_timeout(Duration::from_secs(1))?;
+        Ok(conn.query_row("SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))?)
+    };
+    // Wait for one real heartbeat renewal so the next tick is ~5s away, then
+    // backdate the stored observation past the 20s window.
+    let before = observation()?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && observation()? == before {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    {
+        let conn = rusqlite::Connection::open(&node_db)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let raw: String = conn.query_row("SELECT v FROM meta WHERE k='component_candidate'", [], |row| row.get(0))?;
+        let mut value: serde_json::Value = serde_json::from_str(&raw)?;
+        value["observed_at"] = serde_json::json!((chrono::Utc::now() - chrono::Duration::seconds(25)).to_rfc3339());
+        conn.execute("UPDATE meta SET v=?1 WHERE k='component_candidate'", [value.to_string()])?;
+    }
+    let commit = spawn_sealed_s1_commit(Arc::clone(&store), head, step, next);
+    let first = commit.entered.recv_timeout(Duration::from_secs(10))
+        .context("S1 commit did not reach the transition seal")?;
+    assert_eq!(first, 1);
+    // The next heartbeat tick must observe expiry, fail and cancel the runtime.
+    runtime.block_on(tokio::time::timeout(Duration::from_secs(10), cancel.cancelled()))
+        .context("heartbeat did not cancel the runtime after the observation expired")?;
+    commit.release.send(())?;
+    let result = commit.result.recv_timeout(Duration::from_secs(20))
+        .context("S1 commit did not finish after the expired seal was released")?;
+    let _ = commit.release.send(());
+    commit.handle.join().map_err(|_| anyhow::anyhow!("commit thread panicked"))?;
+    result.err().context("an expired observation must fence the S1 commit")?;
+    assert_eq!(store.load_subject(agent)?.0.committed_step_no, 0);
+    let conn = rusqlite::Connection::open(fixture.0.join("shenko.db"))?;
+    let prepared: u64 = conn.query_row("SELECT count(*) FROM control_prepared_transitions", [], |row| row.get(0))?;
+    assert_eq!(prepared, 0, "a fenced commit must not publish a prepared transition");
+    let heartbeat = runtime.block_on(heartbeat).map_err(anyhow::Error::from).and_then(std::convert::identity);
+    assert!(heartbeat.is_err(), "expired observation heartbeat must fail");
+    Ok(())
+}
