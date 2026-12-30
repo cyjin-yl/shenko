@@ -90,18 +90,29 @@ impl PenroCompactConfig {
 }
 
 // 只有同一策略安装、模型和来源窗口的反馈可以继承。授权本身从不缓存。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CommittedFold {
+    from: u64,
+    to: u64,
+    item_count: usize,
+    raw_tokens: u32,
+    text: String,
+    tokens: u32,
+}
+
 #[derive(Debug, Clone)]
 struct Session {
     base: WindowBase,
     last_user: u64,
     controller: PolicyController,
+    committed_folds: Vec<CommittedFold>,
 }
 
 #[derive(Debug)]
 struct Pending {
     session: Session,
     batch: ValidatedFold,
-    positions: Vec<usize>,
+    folds: Vec<(usize, CommittedFold)>,
 }
 
 #[derive(Debug, Clone)]
@@ -171,6 +182,11 @@ impl PenroCompactPolicy {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             (state.committed.clone(), state.observed.clone())
         };
+        let committed_folds = committed
+            .as_ref()
+            .filter(|old| same_lineage(old.base, base))
+            .map(|old| old.committed_folds.clone())
+            .unwrap_or_default();
         let controller = if let Some(obs) =
             observed.as_ref().filter(|obs| obs.base == base && obs.last_user == last_user)
         {
@@ -208,6 +224,7 @@ impl PenroCompactPolicy {
                 base,
                 last_user,
                 controller,
+                committed_folds,
             },
             before,
         ))
@@ -234,6 +251,7 @@ impl PenroCompactPolicy {
 struct Surface {
     groups: Vec<FoldGroup>,
     ranges: Vec<Range<usize>>,
+    carried: Vec<(Range<usize>, CommittedFold)>,
     surface_seqs: Vec<u64>,
     balanced_before: Vec<bool>,
     balanced_after: Vec<bool>,
@@ -268,9 +286,57 @@ fn foldable(item: &HistoryItem) -> bool {
     }
 }
 
+fn resolve_committed_folds(
+    items: &[HistoryItem],
+    unit_ranges: &[Range<usize>],
+    balanced_before: &[bool],
+    balanced_after: &[bool],
+    last_user: usize,
+    folds: &[CommittedFold],
+) -> Vec<(Range<usize>, CommittedFold)> {
+    if folds.is_empty() {
+        return Vec::new();
+    }
+    let unit_starts: HashSet<usize> = unit_ranges.iter().map(|r| r.start).collect();
+    let unit_ends: HashSet<usize> = unit_ranges.iter().map(|r| r.end).collect();
+    let mut carried = Vec::with_capacity(folds.len());
+    let mut prev_end = 0;
+    for fold in folds {
+        let Ok(start) = items.binary_search_by_key(&fold.from, |item| item.at.seq) else {
+            return Vec::new();
+        };
+        let Ok(end_incl) = items.binary_search_by_key(&fold.to, |item| item.at.seq) else {
+            return Vec::new();
+        };
+        let end = end_incl + 1;
+        if start < prev_end
+            || start >= end
+            || end > last_user
+            || end - start != fold.item_count
+            || !unit_starts.contains(&start)
+            || !unit_ends.contains(&end)
+            || !balanced_before[start]
+            || !balanced_after[end_incl]
+            || !items[start..end].iter().all(foldable)
+        {
+            return Vec::new();
+        }
+        let raw_tokens = items[start..end]
+            .iter()
+            .try_fold(0u32, |sum, item| sum.checked_add(item.tokens));
+        if raw_tokens != Some(fold.raw_tokens) {
+            return Vec::new();
+        }
+        carried.push((start..end, fold.clone()));
+        prev_end = end;
+    }
+    carried
+}
+
 impl Surface {
     fn build(
         items: &[HistoryItem],
+        committed_folds: &[CommittedFold],
         config: &PenroCompactConfig,
         input: &ContextInput<'_>,
     ) -> Result<Self, PolicyError> {
@@ -298,14 +364,51 @@ impl Surface {
             }
             balanced_after.push(open.is_empty());
         }
-        let ranges = units(items);
+        let unit_ranges = units(items);
         let last_user = items
             .iter()
             .rposition(|item| matches!(item.kind, ItemKind::User))
             .ok_or(PolicyError::NoReduction)?;
-        let mut groups = Vec::with_capacity(ranges.len());
-        for (index, range) in ranges.iter().enumerate() {
+        let carried = resolve_committed_folds(
+            items,
+            &unit_ranges,
+            &balanced_before,
+            &balanced_after,
+            last_user,
+            committed_folds,
+        );
+        let mut groups = Vec::with_capacity(unit_ranges.len());
+        let mut ranges = Vec::with_capacity(unit_ranges.len());
+        let mut u = 0;
+        let mut c = 0;
+        while u < unit_ranges.len() {
             input.check_cancelled()?;
+            if let Some((carried_range, fold)) = carried.get(c)
+                && unit_ranges[u].start == carried_range.start
+            {
+                while u < unit_ranges.len() && unit_ranges[u].end <= carried_range.end {
+                    u += 1;
+                }
+                let idx = groups.len();
+                groups.push(FoldGroup {
+                    node: Node {
+                        id: format!("c{idx:06}"),
+                        kind: NodeKind::Other,
+                        tokens: u64::from(fold.tokens),
+                        complete: false,
+                    },
+                    seqs: items[carried_range.clone()]
+                        .iter()
+                        .map(|item| item.at.seq)
+                        .collect(),
+                    title: String::new(),
+                });
+                ranges.push(carried_range.clone());
+                c += 1;
+                continue;
+            }
+            let range = unit_ranges[u].clone();
+            u += 1;
             let slice = &items[range.clone()];
             let kind = if slice.iter().any(|item| matches!(item.kind, ItemKind::User)) {
                 NodeKind::User
@@ -314,9 +417,10 @@ impl Surface {
             } else {
                 NodeKind::Other
             };
+            let idx = groups.len();
             groups.push(FoldGroup {
                 node: Node {
-                    id: format!("r{index:06}"),
+                    id: format!("r{idx:06}"),
                     kind,
                     tokens: slice.iter().map(|item| u64::from(item.tokens)).sum(),
                     complete: kind == NodeKind::Work
@@ -328,6 +432,7 @@ impl Surface {
                 // 通知只用于取得最小授权，不需要复制历史正文。
                 title: String::new(),
             });
+            ranges.push(range);
         }
         for group in groups
             .iter_mut()
@@ -340,6 +445,7 @@ impl Surface {
         Ok(Self {
             groups,
             ranges,
+            carried,
             surface_seqs: items.iter().map(|item| item.at.seq).collect(),
             balanced_before,
             balanced_after,
@@ -477,8 +583,19 @@ impl ContextPolicy for PenroCompactPolicy {
             .ok_or(PolicyError::NoReduction)?
             .at
             .seq;
-        let surface = Surface::build(items, &self.config, input)?;
         let (mut session, before_decide) = self.session(input, last_user)?;
+        let surface = Surface::build(items, &session.committed_folds, &self.config, input)?;
+        let mut effective_source_tokens = source_tokens;
+        for (range, fold) in &surface.carried {
+            let raw_span = items[range.clone()]
+                .iter()
+                .try_fold(0u32, |sum, item| sum.checked_add(item.tokens))
+                .ok_or(PolicyError::NoReduction)?;
+            effective_source_tokens = effective_source_tokens
+                .checked_sub(raw_span)
+                .and_then(|v| v.checked_add(fold.tokens))
+                .ok_or(PolicyError::NoReduction)?;
+        }
         let pressure = u64::from(input.used_tokens);
         input.check_cancelled()?;
         let decision = session
@@ -616,13 +733,8 @@ impl ContextPolicy for PenroCompactPolicy {
             return Err(PolicyError::NoReduction);
         };
 
-        let verbatim = |item: &HistoryItem| WindowEntry::Verbatim {
-            at: item.at,
-            tokens: item.tokens,
-        };
-        let mut entries = Vec::with_capacity(items.len());
-        let mut positions = Vec::with_capacity(batch.plans.len());
-        let mut cursor = 0;
+        let mut all_folds = Vec::with_capacity(surface.carried.len() + batch.plans.len());
+        all_folds.extend(surface.carried);
         for plan in &batch.plans {
             input.check_cancelled()?;
             let from = *plan.seqs.first().ok_or(PolicyError::NoReduction)?;
@@ -630,24 +742,57 @@ impl ContextPolicy for PenroCompactPolicy {
             let start = items
                 .binary_search_by_key(&from, |item| item.at.seq)
                 .map_err(|_| PolicyError::NoReduction)?;
+            let end = start + plan.seqs.len();
+            if end > items.len() || items[end - 1].at.seq != to {
+                return Err(PolicyError::NoReduction);
+            }
+            let raw_tokens = items[start..end]
+                .iter()
+                .try_fold(0u32, |sum, item| sum.checked_add(item.tokens))
+                .ok_or(PolicyError::NoReduction)?;
             let text = plan.text.clone().ok_or(PolicyError::NoReduction)?;
             let tokens = estimate_tokens(&text);
-            entries.extend(items[cursor..start].iter().map(verbatim));
-            positions.push(entries.len());
+            all_folds.push((
+                start..end,
+                CommittedFold {
+                    from,
+                    to,
+                    item_count: plan.seqs.len(),
+                    raw_tokens,
+                    text,
+                    tokens,
+                },
+            ));
+        }
+        all_folds.sort_by_key(|(range, _)| range.start);
+        let verbatim = |item: &HistoryItem| WindowEntry::Verbatim {
+            at: item.at,
+            tokens: item.tokens,
+        };
+        let mut entries = Vec::with_capacity(items.len());
+        let mut folds = Vec::with_capacity(all_folds.len());
+        let mut cursor = 0;
+        for (range, fold) in all_folds {
+            input.check_cancelled()?;
+            if range.start < cursor {
+                return Err(PolicyError::NoReduction);
+            }
+            entries.extend(items[cursor..range.start].iter().map(verbatim));
+            folds.push((entries.len(), fold.clone()));
             entries.push(WindowEntry::Text {
-                from,
-                to,
-                text,
-                tokens,
+                from: fold.from,
+                to: fold.to,
+                text: fold.text,
+                tokens: fold.tokens,
             });
-            cursor = start + plan.seqs.len();
+            cursor = range.end;
         }
         entries.extend(items[cursor..].iter().map(verbatim));
         let window_tokens = entries
             .iter()
             .try_fold(0u32, |sum, e| sum.checked_add(e.tokens()))
             .ok_or(PolicyError::NoReduction)?;
-        if window_tokens >= source_tokens {
+        if window_tokens >= effective_source_tokens || window_tokens >= source_tokens {
             input.check_cancelled()?;
             self.record_observed(input.base, last_user, before_decide, after_decide);
             return Err(PolicyError::NoReduction);
@@ -680,7 +825,7 @@ impl ContextPolicy for PenroCompactPolicy {
             state.pending = Some(Pending {
                 session,
                 batch,
-                positions,
+                folds,
             });
         }
         Ok(PreparedWindow {
@@ -700,17 +845,39 @@ impl ContextPolicy for PenroCompactPolicy {
         let Some(pending) = state.pending.as_ref() else {
             return;
         };
-        if window.base != Some(pending.session.base) || !pending.positions.iter().zip(&pending.batch.plans).all(|(&i, plan)| {
-            matches!(window.entries.get(i), Some(WindowEntry::Text {from,to,text,tokens})
-            if Some(from) == plan.seqs.first() && Some(to) == plan.seqs.last()
-                && Some(text) == plan.text.as_ref() && u64::from(*tokens) == plan.observation.summary_tokens)
-        }) { return; }
+        if window.base != Some(pending.session.base)
+            || window
+                .entries
+                .iter()
+                .filter(|e| matches!(e, WindowEntry::Text { .. }))
+                .count()
+                != pending.folds.len()
+            || !pending.folds.iter().all(|(i, fold)| {
+                matches!(
+                    window.entries.get(*i),
+                    Some(WindowEntry::Text {
+                        from,
+                        to,
+                        text,
+                        tokens,
+                    }) if *from == fold.from
+                        && *to == fold.to
+                        && text == &fold.text
+                        && *tokens == fold.tokens
+                )
+            })
+        {
+            return;
+        }
         if let Some(Pending {
-            mut session, batch, ..
+            mut session,
+            batch,
+            folds,
         }) = state.pending.take()
         {
             session.controller.on_fold_committed(&batch);
             session.base.source_window = window.id;
+            session.committed_folds = folds.into_iter().map(|(_, fold)| fold).collect();
             state.committed = Some(session);
             state.observed = None;
         }

@@ -219,6 +219,55 @@ fn feedback_is_once_per_committed_batch() -> Result<(), Box<dyn std::error::Erro
         nonurgent_folded,
         "提交一次折叠后，后续非紧急步骤应能清除 just_compacted 并触发经济折叠"
     );
+
+    // 跨批次承接已提交折叠：历史中有超过 8 组被用户轮分隔的已完成工作时，
+    // 第二次压缩必须承接前 8 组已提交摘要并继续折叠新批次，而非反复重选旧前缀被拒绝。
+    let multi_registry = PolicyRegistry::new();
+    let multi_policy = Arc::new(PenroCompactPolicy::default());
+    multi_registry.install(multi_policy.clone())?;
+    let multi_h = MemoryHistory::new();
+    for i in 0..10 {
+        let id = format!("b{i}");
+        multi_h.append(call(&id, "workspace.read"), "{}", 10);
+        multi_h.append(result(&id), format!("batch payload {i} ").repeat(90), 5_000);
+        multi_h.append(ItemKind::User, format!("用户轮 {i}"), 5);
+    }
+    let multi_caps = self::caps(60_000);
+    let (batch1, _) = multi_registry.prepare(&multi_h, &multi_caps, 55_000)?;
+    let batch1_folds: Vec<_> = batch1
+        .entries
+        .iter()
+        .filter(|e| matches!(e, WindowEntry::Text { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(batch1_folds.len(), 8, "第一批受 8 项单批上限约束");
+    let committed1 = multi_registry.commit(batch1, &multi_h)?;
+
+    for i in 10..12 {
+        let id = format!("b{i}");
+        multi_h.append(call(&id, "workspace.read"), "{}", 10);
+        multi_h.append(result(&id), format!("batch payload {i} ").repeat(90), 5_000);
+        multi_h.append(ItemKind::User, format!("用户轮 {i}"), 5);
+    }
+    let (batch2, _) = multi_registry.prepare(&multi_h, &multi_caps, 55_000)?;
+    let batch2_folds: Vec<_> = batch2
+        .entries
+        .iter()
+        .filter(|e| matches!(e, WindowEntry::Text { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(batch2_folds.len(), 12, "第二批须承接前 8 项并继续折叠剩余 4 项");
+    assert_eq!(
+        &batch2_folds[..8],
+        batch1_folds.as_slice(),
+        "前 8 项已提交摘要须原样承接"
+    );
+    let committed2 = multi_registry.commit(batch2, &multi_h)?;
+    assert_ne!(committed2.id, committed1.id);
+    assert!(
+        multi_registry.prepare(&multi_h, &multi_caps, 55_000).is_err(),
+        "所有旧工作均已折叠后再次压缩应返回无缩减"
+    );
     Ok(())
 }
 
