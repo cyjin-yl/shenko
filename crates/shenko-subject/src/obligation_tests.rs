@@ -629,6 +629,28 @@ async fn obligation_late_sealed_request_rejects_without_discarding_other_actions
         "{:?}",
         export.manifest.gaps
     );
+    // The only settlement of the refused request is lost after that start.
+    assert_eq!(conn.execute(
+        "DELETE FROM subject_intents WHERE contract='subject/obligation-terminal/1' AND result_ref LIKE '%rejected%'",
+        [],
+    ).unwrap(), 1);
+    assert!(store.start_subject_dispatcher().is_err());
+}
+
+#[tokio::test]
+async fn a_later_start_skips_only_decisions_without_obligations() {
+    let (dir, store, agent) = fixture();
+    let mut subject = state(store.clone(), agent).unwrap();
+    let plain = commit_output(&store, &mut subject, 1, &[], "nothing promised").await;
+    commit_output(&store, &mut subject, 2, &[], "[obligation] {\"description\":\"an open promise\"}").await;
+    store.start_subject_dispatcher().unwrap();
+    let conn = rusqlite::Connection::open(dir.join("store.db")).unwrap();
+    let known: Vec<String> = conn.prepare("SELECT step_id FROM local_obligation_free_decisions").unwrap()
+        .query_map([], |row| row.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    assert_eq!(known, [plain.to_string()]);
+    store.start_subject_dispatcher().unwrap();
+    assert_eq!(conn.execute("DELETE FROM subject_obligations", []).unwrap(), 1);
+    assert!(store.start_subject_dispatcher().is_err(), "a lost promise must stay visible");
 }
 
 #[tokio::test]

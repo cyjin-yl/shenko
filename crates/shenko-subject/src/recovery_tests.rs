@@ -2629,6 +2629,19 @@ async fn budget_projection_commits_window_and_keeps_unknown_call_verbatim() -> a
         resumed.context.source.window_generation,
         source.window_generation
     );
+    // Another output budget is another profile. The carried window was not
+    // prepared for it, so a wanted preparation starts, as a first round.
+    reopened.previous_window_id = Some(window_id);
+    reopened.context_registry.install(Arc::new(MispricedPointerPolicy::with_recompaction(16, 1)))?;
+    reopened.max_tokens = Some(9);
+    let rebound = crate::context_projection::prepare_context(&mut reopened, &[])
+        .unwrap()
+        .expect("fixture projection must fit");
+    assert_ne!(rebound.context.source.window_id, window_id);
+    assert!(matches!(rebound.context.selection,
+        crate::context_projection::ContextSelection::Preparing { .. }));
+    assert_eq!(store.subject_context_recompactions(&reopened.head.branch_id, reopened.step.step_id, 0)?, 0);
+    crate::context_projection::stop_context_preparer(&mut reopened).await;
     drop((reopened, offline));
     Ok(())
 }
@@ -5407,8 +5420,7 @@ async fn identity_s1_crash_and_concurrent_editor_keep_durable_decision() -> anyh
             .unwrap()
             .object,
     );
-    // A successor collision happens after identity insertion inside S1. It must
-    // roll back the identity, receipt and event disposition as well as the head.
+    // 后继不得复用当前步。拒绝后身份、回执、事件处置和 head 都保持原样。
     assert!(
         store
             .commit_step_and_advance_head(&step, &head, step.step_id)

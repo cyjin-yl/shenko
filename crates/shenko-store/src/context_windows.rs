@@ -441,9 +441,8 @@ impl Store {
         self.append_window(scope_id, expected_head, expected_model_generation, None, window)
     }
 
-    /// Atomically invalidate an old model's window prefix. The new head is a
-    /// full-raw root: an old compressed/image projection cannot leak into a
-    /// different binding merely because automatic compaction is unavailable.
+    /// Atomically move the scope to a new binding together with the window
+    /// that the binding starts from.
     pub fn rebind_context_model_generation(
         &self,
         scope_id: EntityId,

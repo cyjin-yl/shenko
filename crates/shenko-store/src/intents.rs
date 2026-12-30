@@ -239,6 +239,8 @@ pub struct CommittedPosition {
 struct SubjectDispatcherPlan {
     rows: Vec<crate::cognition_archive::CognitionRow>,
     old_steps: Vec<(SubjectStep, SubjectBranchHead, Option<StepDecision>)>,
+    /// Decisions read for this plan that hold no obligation.
+    free: Vec<(String, String)>,
 }
 
 type DispatcherSnapshot = (Vec<crate::cognition_archive::CognitionRow>, Vec<(String, String)>);
@@ -1137,7 +1139,8 @@ impl Store {
     /// dispatch authority; old callbacks can still enter EvidenceIngress.
     ///
     /// Obligation validation authenticates a CAS decision object for every
-    /// committed step. That read may take minutes on a cold disk, so it runs
+    /// committed step whose decision is not known to hold no obligation. The
+    /// first such read may take minutes on a cold disk, so it runs
     /// on a read snapshot before the writer reservation and installation
     /// permit are acquired, streaming each object straight from CAS: no
     /// object bytes are cached and nothing is read under the permit. The
@@ -1183,6 +1186,8 @@ impl Store {
                 // created message as an undelivered intent.
                 tx.execute("UPDATE subject_intents SET state=CASE WHEN EXISTS(SELECT 1 FROM operations o WHERE o.operation_id=subject_intents.intent_id) THEN 'unknown' ELSE 'ready' END, owner=NULL,revision=revision+1,updated_seq=?1 WHERE state='claimed' AND NOT (kind='dialogue' AND contract=?2)",params![seq.0 as i64, crate::child::CHILD_DIALOGUE_CONTRACT])?;
                 self.intent_log(&tx,CommitRef::new(self.ledger.ledger_id(),seq))?;
+                // In this transaction: a start that took ownership can not fail afterwards.
+                crate::obligation_free_decisions::record(&tx, &plan.free)?;
                 tx.commit()?;
                 Ok(true)
             }, storage_failure)?;
@@ -1210,10 +1215,11 @@ impl Store {
                 .filter(|d| d.schema_version == 3);
             old_steps.push((step, head, decoded));
         }
-        if old_steps.is_empty() {
+        let known = self.obligation_free_decisions()?;
+        let free = if old_steps.is_empty() {
             // Nothing is written before validation, so validate the snapshot
             // now; no object bytes survive into the write transaction.
-            self.validate_obligation_rows(&rows)?;
+            self.validate_obligations(&rows, &known)?
         } else {
             // Historical steps are materialized by the write transaction,
             // but their validation must not read CAS under the installation
@@ -1223,9 +1229,9 @@ impl Store {
             // calls to the same state, and the snapshot check above proves
             // that state is still current at write time.
             let projected = self.project_dispatcher_old_steps(&old_steps)?;
-            self.validate_obligation_rows(&projected)?;
-        }
-        Ok(SubjectDispatcherPlan { rows, old_steps })
+            self.validate_obligations(&projected, &known)?
+        };
+        Ok(SubjectDispatcherPlan { rows, old_steps, free })
     }
 
     /// Materializes the historical dispatcher steps in a throwaway writer
